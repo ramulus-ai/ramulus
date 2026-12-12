@@ -1,0 +1,35 @@
+# 本地 Host 服务管理
+
+[English](README.md)
+
+Node 守护监督进程（supervisor）按产品主目录独占管理一个受管 Host 进程。Desktop 主进程与 CLI 均使用其本地控制 API，Workbench 仅导入 API 类型。前台直接启动的 Host 会独立监听，并在管理视图中显示为外部实例。
+
+监督进程绑定一个临时回环端口，并在私有产品主目录中发布其监听地址与按实例生成的凭据，同时在同一服务目录下记录审查与操作日志。派发变更前，监督进程会将最新一次观测结果与已审查的目标及替换入口逐一核对。监督进程在 Desktop 退出后仍继续运行；而受管 Host 会在其监督进程的 IPC 通道关闭时主动退出。
+
+独占的 SQLite 租约用于阻止多个监督进程竞争。每个正常启动的 Host 进程在打开业务数据库前也必须先获取独占的 SQLite 租约，该租约在进程退出时释放。Host 会在关闭监听器及自有资源后写入停机观测记录，并仅在关停即将结束进程时才释放租约。重启流程会同时等待原实例退出并确认其干净释放资源的证据。
+
+手动停止服务会在后续重启期间抑制 Desktop 的自动拉起；只有经过审查的显式启动在新实例完成鉴权后才会恢复自动启动。状态观测与操作查询绝不会暗中拉起 Host。结果未知的副作用会保留在原操作记录中，不能被静默重放。本地服务端口及其凭据仅对控制客户端私有可见。
+
+控制客户端通过随机 nonce 观测本地配置的 Host，并使用产品主目录中的操作者凭据校验其回复；观测请求本身不携带凭据。Desktop Workbench 无需等待监听器就绪即可获取其本地源地址。
+
+`@ramulus/host-service/computer-stdio` 入口会为 Desktop 与 Host 逐行转发内嵌 Computer 守护进程的警告日志，省略常规就绪与干净退出信息，并在快速重试期间合并相同的启动失败日志。
+
+受管 Host 默认监听配置好的回环地址，也接受同 IP 地址族的显式 `RAMULUS_HOST_LISTEN` 通配地址，从而在 Host 对网络接口提供服务时本地观测仍保持可用。监督进程自身的控制端点始终仅绑定回环地址。
+
+在源码仓库检出环境中，Host 入口指向同级的 `apps/host/src/main.ts`；分发包可通过 `RAMULUS_HOST_ENTRY` 指定已安装的 Node 兼容 Host 入口。审查流程会对可执行入口文件计算指纹。原生 Host 依赖运行在系统 Node 上。`@ramulus/host-service/node-path` 负责识别按版本固定的 Node 安装路径（Homebrew Cellar、pnpm `nodejs/<ver>`、nvm、fnm、mise、asdf、Volta、Scoop、Nix），并将其规范化为稳定的非版本化符号链接，确保长生命周期的监督进程与生成的 CLI shim 在 Node 及共享库升级后依然正常工作。监督进程由 Desktop 或本地管理命令按需拉起。
+
+`@ramulus/host-service/paths` 定义由 Host、Desktop、CLI 与监督进程共享的规范双根目录布局：隐藏的产品主目录 `~/.ramulus`（`RAMULUS_HOME`）用于存放 `host/`、`runtimes/`、`models/`、`cache/`、`host-service/`、`desktop/` 与 `cli/`；可见的用户空间目录 `~/Ramulus`（`RAMULUS_SPACES_DIR`）用于存放 `Personal/`、`Pet/` 与 `Worktrees/`。当 `RAMULUS_HOME` 指向非默认目录且未显式设置 `RAMULUS_SPACES_DIR` 时，用户空间会自动隔离在 `<RAMULUS_HOME>/spaces` 下。
+
+当环境变量中未固定 `RAMULUS_HOST_URL` 或 `RAMULUS_HOST_PORT` 时，位于 `<RAMULUS_HOME>/host-service/listen.json` 的按主目录监听覆盖文件可保持 Desktop 与 CLI 同步在同一个活跃回环端口上。自动引导时，若默认端口已被另一个 Ramulus 产品主目录或其他本地服务占用且当前主目录没有活跃受管实例，引导流程会在不打扰占用者的前提下挑选空闲回环端口，并在默认端口重新空闲后自动恢复。`diagnose()` 负责检查端口占用者（只读）、陈旧锁、过期构建（综合 `main.mjs`、可选同级 `build-manifest.json` 及监督进程修订号）以及脱敏日志尾部；`recover()` 支持切换端口（`switch_port`）、停止同用户竞争的 Ramulus Host（`takeover_port`，严格拒绝非 Ramulus 或其他用户进程）以及重置同主目录陈旧锁（`reset_and_start`）。`deferRestart()`、`cancelDeferredRestart()`、`reconcileBuild()` 与 `setAutoUpgradeWatch()` 共同协调基于空闲门控的自动构建升级：观测统计活跃/待定 Agent、阻塞审批/提问（排除已落定的失败与审查）以及活跃的 Host 后台任务（`busyJobs`）；延迟重启会等待连续空闲采样（默认 3 秒静默期）后再执行重启；`journal.json` 中的持久化 `autoUpgrade` 记录强制执行按修订号的熔断保护与取消记忆；当监督进程脚本或 Host 入口路径本身发生变化时，退出中的监督进程会在确认 Host 干净关闭后跨租约边界平稳交接，由替代监督进程继续执行同一重启操作的第 2 步。受管 Host 启动期间，`openDb()` 发出的 `{ type: "migrating", ... }` IPC 心跳会自动将就绪超时从默认 20 秒（`RAMULUS_HOST_START_TIMEOUT_MS`）延长至 5 分钟迁移上限（`RAMULUS_HOST_MIGRATION_TIMEOUT_MS`），并在当前操作步骤上实时发布备份/迁移状态。
+
+监督进程会隔离损坏的 `journal.json`，清理或重建无效的 `control.json` 与损坏的租约文件，并保留最新 50 条已落定的操作、`latest` 与未决回执。它会在 `host.log` 和 `supervisor.log` 超过 20 MiB 时轮转，将 `kill(pid, 0)` 返回的 `EPERM` 视为进程仍存活，并在操作员发起的停机等待达到 `stopTimeout` 一半时升级发送 `SIGTERM`。
+
+看门狗通过专用 IPC 通道检查已就绪的受管 Host 主事件循环。HTTP 观测接口继续供身份确认、活动检查和生命周期审查使用。看门狗默认每 30 秒探测一次（`RAMULUS_HOST_LIVENESS_WATCH_MS`，设为 `0` 可关闭）。默认连续三次成功发出探测却未获回应（`RAMULUS_HOST_LIVENESS_FAILURES`），且再次确认仍无响应后，才会请求关停。监督暂停或探测结果不明确时会重新计数。看门狗等待 Host 完整的清理期限后才强制退出，并在看门狗触发的正常退出或异常退出后尝试恢复。
+
+自动恢复采用指数退避（`RAMULUS_HOST_CRASH_RETRY_BASE_MS`，默认 1 秒）。每个滑动窗口（`RAMULUS_HOST_CRASH_WINDOW_MS`，默认 5 分钟）最多允许看门狗主动关停一次，自动重启最多尝试四次（`RAMULUS_HOST_MAX_AUTO_RESTARTS`）。替代实例沿用同一监督进程的额度。显式停机后会抑制自动启动，自动升级期间的早期失败保留各自的恢复状态。
+
+本机状态响应按 UTF-8 编码后的字节数限制在 4096 字节内。必要时省略末尾的任务摘要，保留完整的身份与活动计数。状态检查临时超时会重置连续空闲计数，保留已排队的重启。确认操作时会重新检查 Agent 和后台任务的活动量。若 Host 在确认期间崩溃，旧操作不会作用于替代实例。自动恢复会核对原 Host 身份。即便进程成功释放了资源，运行时致命故障仍触发恢复。
+
+在 macOS 上，桌面端与监督进程通过系统自带的 JavaScript 自动化桥接调用 Security.framework 的 `SessionGetInfo`。监督进程将十六进制审计会话标识写入 `control.json`。查询异步执行，有超时限制，不依赖 `SECURITYSESSIONID`。只有能访问 Aqua 启动管理器的本地图形客户端才可发起会话交接。旧版本记录缺少标识时可交接。若记录显式写入 null，表示原生探测失败，自动会话恢复会保留当前监督进程。
+
+`status()` 报告 `supervisorSessionMismatch` 时，由当前有效会话中的客户端直接替换监督进程，防止新进程继承失效的登录会话。自动交接前，客户端会重新认证并确认是同一个空闲 Host，发送停止信号前再次核对监督进程身份。等待服务退出时状态为 `stopping`，并保留 SQLite 租约文件。交接时会去除临时的桌面桥接地址、令牌与所有者进程号，让 Host 从磁盘读取当前桌面端的连接信息。

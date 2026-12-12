@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "Ramulus は Host ペアリング用 QR コードの読み取りや会話への写真添付にカメラを使用します。";
+"NSFaceIDUsageDescription" = "生体認証ロックが有効な場合、Ramulus は Face ID でペアリング済みリモート Host へのアクセスを解除します。";
+"NSLocalNetworkUsageDescription" = "Ramulus はローカル Wi-Fi 上のペアリング済み Ramulus Host を検出して直接接続します。";
+"NSMicrophoneUsageDescription" = "Ramulus は音声入力や添付用の録音にマイクを使用します。音声入力時は文字起こし用の Host またはシステムの音声サービスに音声を送る場合があります。";
+"NSPhotoLibraryUsageDescription" = "Ramulus は会話への画像添付や Host ペアリング用 QR コードの読み込みに写真ライブラリへアクセスします。";
+"NSSpeechRecognitionUsageDescription" = "音声入力を下書きに変換するため、システムの音声サービスが音声を Apple に送信する場合があります。";

@@ -1,0 +1,1583 @@
+// Shell actions shared by destinations: tabs and window groups, navigation, panels and overlays.
+
+import type { HostStore } from "@ramulus/client";
+import { isBlockingAttention, isPetFsWorkspaceId } from "@ramulus/core";
+import { runCommand } from "../host.tsx";
+import type { T } from "../i18n.tsx";
+import { isPetViewTabKey, petIdOfTabKey, petTalkKey, petViewOfTabKey } from "../pet/keys.ts";
+import type { WorkbenchPlatform } from "../platform.ts";
+import type { SettingPageId } from "../settings/registry.ts";
+import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
+import { revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import {
+  activeKey,
+  adjacentPanes,
+  allKeys,
+  closeAllOtherTabs,
+  closeOtherTabs,
+  closePane,
+  closeTab,
+  createGroup,
+  cycleActiveTab,
+  cycleFocusPane,
+  findPane,
+  focusedPane,
+  type Group,
+  type LayoutNode,
+  openTab,
+  openTabInPane,
+  type PaneNode,
+  paneOfKey,
+  panes,
+  prune,
+  replaceKey,
+  type Side,
+  selectTab,
+  splitEmptyPane,
+  splitMobileAware,
+  splitWith,
+} from "../state/layout.ts";
+import {
+  type DestId,
+  groupOf,
+  mobileTabForDest,
+  newId,
+  type StashedNewDraft,
+  type UiState,
+  type UiStore,
+} from "../state/ui-store.ts";
+import type { Overlays } from "../ui/overlays.tsx";
+import {
+  computeSeats,
+  currentFormTier,
+  currentStageSplitCapability,
+  getActiveCssZoom,
+  getViewport,
+  RAIL,
+} from "./context.ts";
+import type { DestDef } from "./types.ts";
+
+export type OpenBesideOption = boolean | { paneId?: string; force?: boolean };
+
+export interface ShellApi {
+  ui: UiStore;
+  host: HostStore;
+  overlays: Overlays;
+  platform: WorkbenchPlatform;
+  dests: Readonly<Record<DestId, DestDef>>;
+  t: T;
+  /** True when backed by the in-memory synthetic fixture client. */
+  synthetic?: boolean;
+  scope(s?: UiState, dest?: DestId): string;
+  group(s?: UiState, dest?: DestId): Group;
+  updateGroup(fn: (g: Group) => Group, dest?: DestId): void;
+  activeKey(): string | null;
+  go(dest: DestId): void;
+  splitPane(side: Side, paneId?: string): void;
+  openTab(
+    key: string,
+    o?: { dest?: DestId; split?: Side; paneId?: string; beside?: OpenBesideOption; forceWorkspace?: boolean },
+  ): void;
+  closeTab(key: string, paneId?: string, o?: { silent?: boolean }): void;
+  closeOtherTabs(paneId?: string, o?: { keepKey?: string; allPanes?: boolean }): void;
+  closeGroup(paneId: string): void;
+  cycleTab(dir: -1 | 1): void;
+  focusAdjacentGroup(dir: -1 | 1): void;
+  navigateHistory(dir: -1 | 1): void;
+  reopenClosed(): void;
+  replaceKey(from: string, to: string): void;
+  setWs(ws: string): void;
+  setRight(open: boolean): void;
+  setRtab(tab: string, options?: { reveal?: boolean }): void;
+  openSettings(page?: SettingPageId, target?: string | null): void;
+  openPalette(mode: NonNullable<UiState["palette"]>, opts?: { paneId?: string }): void;
+  openCheatsheet(): void;
+  focusComposer(): boolean;
+  stopActiveAgent(): boolean;
+  jumpNextAttention(): boolean;
+  openOnboarding(step?: "welcome" | "connect"): void;
+  closeOnboarding(markComplete?: boolean): void;
+  /** Navigates back cleanly inside the mobile Master–Detail stack (handles Plans overview, Computer deck, History origin). */
+  goBackMobile(): boolean;
+  /** Unified LIFO back handler for Android hardware back button & layered dismissal. Returns true if consumed. */
+  handleBackNavigation(): boolean;
+  /** Workbench actions registered by the Workbench destination. */
+  actions: WorkbenchActions;
+}
+
+export interface WorkbenchActions {
+  newAgent(ws?: string | null, opts?: { paneId?: string }): void;
+  newTerminal(ws?: string | null, opts?: { paneId?: string }): void;
+  newBrowser(ws?: string | null, opts?: { url?: string; name?: string; paneId?: string }): void;
+  createProject(): void;
+  addWorkspace(projectId?: string | null, opts?: { initialPath?: string | null }): void;
+}
+
+/**
+ * Resolves the target pane for Workbench creation actions (`newTerminal`, `newBrowser`, `openComputerWizard`):
+ * - Explicit `paneId` (from a pane's `+` menu, empty split start, or in-pane button) always targets that pane.
+ * - When Workbench is already split into 2+ window groups, creation stays inside the user's focused pane
+ *   rather than letting smart-split (`beside: true`) bounce the new tab into another pane.
+ * - When Workbench has a single pane (or the user is on another destination), returns `undefined` so
+ *   `beside: true` can smart-split beside the active Agent when `openMode === "split"`.
+ */
+export function resolveCreationTargetPaneId(api: ShellApi, explicitPaneId?: string): string | undefined {
+  if (explicitPaneId) return explicitPaneId;
+  const uiState = api.ui.getState();
+  if (uiState.dest !== "workbench") return undefined;
+  const currentGroup = api.group(uiState, "workbench");
+  if (panes(currentGroup.root).length >= 2) {
+    return focusedPane(currentGroup).id;
+  }
+  return undefined;
+}
+
+export const DRAFT_PREFIX = "new:";
+export const draftKey = (ws: string) => `new:${ws}:${newId("d")}`;
+
+function pruneRecord<T>(record: Record<string, T>, keep: (key: string) => boolean): Record<string, T> | null {
+  let pruned = false;
+  for (const key of Object.keys(record)) {
+    if (!keep(key)) {
+      pruned = true;
+      break;
+    }
+  }
+  if (!pruned) return null;
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (keep(key)) next[key] = value;
+  }
+  return next;
+}
+
+function draftWorkspaceOf(key: string, st: UiState): string | null {
+  if (!key.startsWith(DRAFT_PREFIX)) return null;
+  const override = st.comp[key]?.workspaceId;
+  if (override) return override;
+  const arg = key.slice(DRAFT_PREFIX.length);
+  const sep = arg.indexOf(":");
+  const ws = sep < 0 ? arg : arg.slice(0, sep);
+  return ws || null;
+}
+
+/** Unsaved work belongs to the resource. Only its last open view may discard or stash it. */
+function lastViewKeys(s: UiState, scope: string, paneId: string, keys: readonly string[]): string[] {
+  const closing = new Set(keys);
+  for (const [otherScope, group] of Object.entries(s.groups)) {
+    for (const pane of panes(group.root)) {
+      if (otherScope === scope && pane.id === paneId) continue;
+      for (const key of pane.tabs) closing.delete(key);
+    }
+  }
+  return [...closing];
+}
+
+/** Last-view check when closing every tab in `scope` except `keepKey` across all panes. */
+function lastViewKeysForScope(
+  s: UiState,
+  scope: string,
+  keepKey: string | undefined,
+  keys: readonly string[],
+): string[] {
+  const closing = new Set(keys);
+  if (keepKey) closing.delete(keepKey);
+  for (const [otherScope, group] of Object.entries(s.groups)) {
+    if (otherScope === scope) continue;
+    for (const key of allKeys(group)) closing.delete(key);
+  }
+  return [...closing];
+}
+
+function isPetHomeTabKey(key: string | null | undefined): boolean {
+  return Boolean(key && (key.startsWith("pet-talk:") || key.startsWith("pet-empty:")));
+}
+
+function mobilePostClosePatch(
+  st: UiState,
+  closedDest: DestId,
+  closedScope: string,
+  activeScope: string,
+  nextGroup: Group,
+): Partial<UiState> {
+  if (st.dest !== closedDest || closedScope !== activeScope || st.mobileView !== "detail") return {};
+  if (closedDest === "workbench" && allKeys(nextGroup).length === 0) {
+    return {
+      mobileView: "hub",
+      mobileTab: st.mobileReturnTab ?? "workbench",
+      mobileReturnTab: null,
+      rightSheet: false,
+    };
+  }
+  if (closedDest === "pet") {
+    const nextKey = activeKey(nextGroup);
+    if (!nextKey || isPetHomeTabKey(nextKey)) {
+      return {
+        mobileView: "hub",
+        mobileTab: "pet",
+        mobileReturnTab: null,
+        rightSheet: false,
+        petView: "talk",
+      };
+    }
+  }
+  return {};
+}
+
+/**
+ * Stashes any closed `new:` tabs that hold unsent text or materials into `newDraftStash[wsId]`
+ * so closing a draft tab never permanently loses work.
+ */
+function stashClosedNewDrafts(
+  st: UiState,
+  closedKeys: readonly string[],
+  replacedByFill: boolean,
+): { stash: Record<string, StashedNewDraft> | null; stashedWorkspaces: string[] } {
+  let nextStash: Record<string, StashedNewDraft> | null = null;
+  const stashedWorkspaces: string[] = [];
+  for (const key of closedKeys) {
+    if (!key.startsWith(DRAFT_PREFIX) || st.submissions[key]) continue;
+    const text = st.drafts[key] ?? "";
+    const materials = st.draftMaterials[key] ?? [];
+    if (!text.trim() && materials.length === 0) continue;
+    const wsId = draftWorkspaceOf(key, st);
+    if (!wsId) continue;
+    const comp = st.comp[key];
+    if (!nextStash) nextStash = { ...st.newDraftStash };
+    nextStash[wsId] = {
+      text,
+      materials,
+      ...(comp?.suite ? { suite: comp.suite } : {}),
+      ...(comp?.profile ? { profile: comp.profile } : {}),
+      ...(replacedByFill ? { requirePrompt: true } : {}),
+      savedAt: Date.now(),
+    };
+    stashedWorkspaces.push(wsId);
+  }
+  return { stash: nextStash, stashedWorkspaces };
+}
+
+/** Removes orphaned tab-owned metadata once a tab is absent from all open groups and the reopen stack. */
+function pruneOrphanedTabState(
+  st: UiState,
+  nextGroups: Record<string, Group>,
+  nextClosed: UiState["closed"],
+): Partial<UiState> {
+  const liveKeys = new Set<string>();
+  for (const g of Object.values(nextGroups)) {
+    for (const key of allKeys(g)) liveKeys.add(key);
+  }
+  for (const entry of nextClosed) liveKeys.add(entry.key);
+
+  const patch: Partial<UiState> = {};
+  const browsers = pruneRecord(st.browsers, (k) => liveKeys.has(k));
+  if (browsers) patch.browsers = browsers;
+  const terms = pruneRecord(st.terms, (id) => liveKeys.has(`term:${id}`));
+  if (terms) patch.terms = terms;
+  const fileSrc = pruneRecord(st.fileSrc, (k) => liveKeys.has(k));
+  if (fileSrc) patch.fileSrc = fileSrc;
+  // Preserve non-tab composer targets (e.g. `pet-main:*`, `pet-matter:*`) while pruning closed tab composer prefs.
+  const comp = pruneRecord(st.comp, (k) => liveKeys.has(k) || (!k.startsWith("new:") && !k.startsWith("agent:")));
+  if (comp) patch.comp = comp;
+  // Prune truly orphaned `new:*` draft buffers once evicted from both open groups and reopen stack (keep `agent:` / `pet-*`).
+  const drafts = pruneRecord(
+    st.drafts,
+    (k) => !k.startsWith(DRAFT_PREFIX) || liveKeys.has(k) || Boolean(st.submissions[k]),
+  );
+  if (drafts) patch.drafts = drafts;
+  const draftMaterials = pruneRecord(
+    st.draftMaterials,
+    (k) => !k.startsWith(DRAFT_PREFIX) || liveKeys.has(k) || Boolean(st.submissions[k]),
+  );
+  if (draftMaterials) {
+    for (const [k, list] of Object.entries(st.draftMaterials)) {
+      if (!(k in draftMaterials)) revokeDraftMaterialUrls(list);
+    }
+    patch.draftMaterials = draftMaterials;
+  }
+  return patch;
+}
+
+function tabBelongsToArchivedWorkspace(
+  key: string,
+  archivedWsIds: ReadonlySet<string>,
+  hostState?: import("@ramulus/client").HostState,
+  uiState?: UiState,
+): boolean {
+  if (!archivedWsIds.size) return false;
+  if (key.startsWith("new:")) {
+    const rest = key.slice("new:".length);
+    const sep = rest.indexOf(":");
+    const wsId = sep < 0 ? rest : rest.slice(0, sep);
+    return archivedWsIds.has(wsId);
+  }
+  if (key.startsWith("file:") || key.startsWith("diff:")) {
+    const rest = key.slice(key.indexOf(":") + 1);
+    const sep = rest.indexOf(":");
+    const wsId = sep < 0 ? rest : rest.slice(0, sep);
+    return archivedWsIds.has(wsId);
+  }
+  if (key.startsWith("wtdiff:")) {
+    const rest = key.slice("wtdiff:".length);
+    const sep = rest.indexOf(":");
+    const pair = sep < 0 ? rest : rest.slice(0, sep);
+    const bar = pair.indexOf("|");
+    if (bar < 0) return archivedWsIds.has(pair);
+    return archivedWsIds.has(pair.slice(0, bar)) || archivedWsIds.has(pair.slice(bar + 1));
+  }
+  if (key.startsWith("term:")) {
+    const id = key.slice("term:".length);
+    const wsId = hostState?.terminals?.find((t) => t.id === id)?.workspaceId ?? uiState?.terms[id]?.workspaceId ?? null;
+    return Boolean(wsId && archivedWsIds.has(wsId));
+  }
+  if (key.startsWith("browser:")) {
+    const arg = key.slice("browser:".length);
+    const hostWs = hostState?.browserSessions?.find((b) => b.id === arg)?.workspaceId;
+    if (hostWs) return archivedWsIds.has(hostWs);
+    const colon = arg.indexOf(":");
+    const legacyWs = colon >= 0 ? arg.slice(0, colon) : "";
+    return Boolean(legacyWs && archivedWsIds.has(legacyWs));
+  }
+  if (key.startsWith("computer:")) {
+    const sid = key.slice("computer:".length);
+    const wsId = hostState?.computerSessions?.find((c) => c.id === sid)?.workspaceId ?? null;
+    return Boolean(wsId && archivedWsIds.has(wsId));
+  }
+  if (key.startsWith("context:")) {
+    const arg = key.slice("context:".length);
+    if (archivedWsIds.has(arg)) return true;
+    const agWs = hostState?.agents.find((a) => a.id === arg)?.workspaceId;
+    return Boolean(agWs && archivedWsIds.has(agWs));
+  }
+  return false;
+}
+
+/** Reacts to committed Agent, Workspace, and Project archives/deletions across all Workbench groups without changing the current destination. */
+export function observeArchivedAgentTabs(
+  host: HostStore,
+  ui: UiStore,
+  fillTab: NonNullable<DestDef["tabs"]>["fill"],
+  api?: ShellApi,
+): () => void {
+  let previousProjects = host.getState().projects;
+  let previousAgents = host.getState().agents;
+  let previousWorkspaces = host.getState().workspaces;
+  let previousTerminals = host.getState().terminals ?? [];
+  let previousBrowsers = host.getState().browserSessions ?? [];
+  let previousComputers = host.getState().computerSessions ?? [];
+  const subscribe = host.subscribeTree ?? host.subscribe;
+  return subscribe(() => {
+    const state = host.getState();
+    const curTerminals = state.terminals ?? [];
+    const curBrowsers = state.browserSessions ?? [];
+    const curComputers = state.computerSessions ?? [];
+    if (
+      state.projects === previousProjects &&
+      state.agents === previousAgents &&
+      state.workspaces === previousWorkspaces &&
+      curTerminals === previousTerminals &&
+      curBrowsers === previousBrowsers &&
+      curComputers === previousComputers
+    ) {
+      return;
+    }
+    const beforeProjects = previousProjects;
+    const beforeAgents = previousAgents;
+    const beforeWorkspaces = previousWorkspaces;
+    const beforeTerminals = previousTerminals;
+    const beforeBrowsers = previousBrowsers;
+    const beforeComputers = previousComputers;
+    previousProjects = state.projects;
+    previousAgents = state.agents;
+    previousWorkspaces = state.workspaces;
+    previousTerminals = curTerminals;
+    previousBrowsers = curBrowsers;
+    previousComputers = curComputers;
+    const s = ui.getState();
+
+    const removedSessionKeys = new Set<string>();
+    const deletedProjectIds = new Set<string>();
+    const deletedWsIds = new Set<string>();
+    if (state.projects !== beforeProjects && beforeProjects.length > 0) {
+      const liveProjectIds = new Set(state.projects.map((p) => p.id));
+      for (const old of beforeProjects) {
+        if (!liveProjectIds.has(old.id)) {
+          deletedProjectIds.add(old.id);
+          removedSessionKeys.add(`project:${old.id}`);
+        }
+      }
+    }
+    if (state.workspaces !== beforeWorkspaces && beforeWorkspaces.length > 0) {
+      const liveWsIds = new Set(state.workspaces.map((w) => w.id));
+      for (const old of beforeWorkspaces) {
+        if (!liveWsIds.has(old.id)) deletedWsIds.add(old.id);
+      }
+    }
+    if (state.agents !== beforeAgents && beforeAgents.length > 0) {
+      const liveAgentIds = new Set(state.agents.map((a) => a.id));
+      for (const old of beforeAgents) {
+        if (!liveAgentIds.has(old.id)) {
+          removedSessionKeys.add(`agent:${old.id}`);
+          removedSessionKeys.add(`context:${old.id}`);
+        }
+      }
+    }
+    if (curTerminals !== beforeTerminals && beforeTerminals.length > 0) {
+      const liveIds = new Set(curTerminals.map((t) => t.id));
+      for (const old of beforeTerminals) {
+        if (!liveIds.has(old.id)) removedSessionKeys.add(`term:${old.id}`);
+      }
+    }
+    if (curBrowsers !== beforeBrowsers && beforeBrowsers.length > 0) {
+      const liveIds = new Set(curBrowsers.map((b) => b.id));
+      for (const old of beforeBrowsers) {
+        if (!liveIds.has(old.id)) removedSessionKeys.add(`browser:${old.id}`);
+      }
+    }
+    if (curComputers !== beforeComputers && beforeComputers.length > 0) {
+      const liveIds = new Set(curComputers.filter((c) => c.state !== "closed").map((c) => c.id));
+      for (const old of beforeComputers) {
+        if (old.state !== "closed" && !liveIds.has(old.id)) removedSessionKeys.add(`computer:${old.id}`);
+      }
+    }
+
+    const archivedKeys = new Set<string>(removedSessionKeys);
+    const newlyArchivedWsIds = new Set<string>(deletedWsIds);
+    if (s.prefs.closeTabsOnArchive) {
+      const previousArchiveTimes = new Map(beforeAgents.map((agent) => [agent.id, agent.archivedAt ?? null]));
+      for (const agent of state.agents) {
+        const oldTime = previousArchiveTimes.get(agent.id);
+        if (oldTime !== undefined && agent.archivedAt != null && oldTime !== agent.archivedAt) {
+          archivedKeys.add(`agent:${agent.id}`);
+        }
+      }
+
+      const previousWsArchived = new Map(beforeWorkspaces.map((ws) => [ws.id, Boolean(ws.archived)]));
+      for (const ws of state.workspaces) {
+        const wasArchived = previousWsArchived.get(ws.id);
+        if (wasArchived === false && ws.archived) {
+          newlyArchivedWsIds.add(ws.id);
+        }
+      }
+      if (newlyArchivedWsIds.size > 0) {
+        for (const agent of state.agents) {
+          if (newlyArchivedWsIds.has(agent.workspaceId)) {
+            archivedKeys.add(`agent:${agent.id}`);
+          }
+        }
+      }
+    }
+
+    const wsNeedsReassign = Boolean(s.ws && deletedWsIds.has(s.ws));
+    if (
+      !archivedKeys.size &&
+      !newlyArchivedWsIds.size &&
+      !wsNeedsReassign &&
+      !deletedProjectIds.size &&
+      !deletedWsIds.size
+    ) {
+      return;
+    }
+
+    const isMobile = currentFormTier(undefined, api) === "mobile";
+    const activeWbScope = `workbench@${s.ws ?? "-"}`;
+    const groups = { ...s.groups };
+    const newlyClosed: UiState["closed"] = [];
+    let mobilePatch: Partial<UiState> = {};
+    let groupsChanged = false;
+    for (const [scope, group] of Object.entries(s.groups)) {
+      const isWbScope = scope.startsWith("workbench@");
+      const isPetScope = scope.startsWith("pet@");
+      if (!isWbScope && !isPetScope) continue;
+      const ws = isWbScope ? scope.slice("workbench@".length) : "";
+      if (isWbScope && deletedWsIds.has(ws)) {
+        delete groups[scope];
+        groupsChanged = true;
+        if (isMobile && scope === activeWbScope && s.dest === "workbench" && s.mobileView === "detail") {
+          mobilePatch = {
+            mobileView: "hub",
+            mobileTab: s.mobileReturnTab ?? "workbench",
+            mobileReturnTab: null,
+            rightSheet: false,
+          };
+        }
+        continue;
+      }
+      // On mobile, never spawn a phantom `new:` Detail tab when archiving empties a Workbench scope;
+      // let the empty scope return smoothly to Mobile Hub if it is the currently viewed Detail screen.
+      const petIdForScope = isPetScope ? scope.slice("pet@".length) : "";
+      const fill = isPetScope
+        ? () => (petIdForScope && petIdForScope !== "-" ? petTalkKey(petIdForScope) : null)
+        : isMobile
+          ? undefined
+          : () => fillTab?.(state, ws === "-" || deletedWsIds.has(ws) ? null : ws) ?? null;
+      const closedKeys = new Set<string>();
+      let next = group;
+      for (const pane of panes(group.root)) {
+        for (const key of pane.tabs) {
+          const matchedDeletedWs = tabBelongsToArchivedWorkspace(key, deletedWsIds, state, s);
+          if (
+            !archivedKeys.has(key) &&
+            !matchedDeletedWs &&
+            !tabBelongsToArchivedWorkspace(key, newlyArchivedWsIds, state, s)
+          ) {
+            continue;
+          }
+          next = closeTab(next, key, pane.id, fill);
+          closedKeys.add(key);
+        }
+      }
+      if (!closedKeys.size) continue;
+      groupsChanged = true;
+      groups[scope] = next;
+      if (isMobile && isWbScope && scope === activeWbScope) {
+        mobilePatch = mobilePostClosePatch(s, "workbench", scope, activeWbScope, next);
+      }
+      for (const key of closedKeys) {
+        if (!removedSessionKeys.has(key) && !tabBelongsToArchivedWorkspace(key, deletedWsIds, state, s)) {
+          newlyClosed.push({ scope, key });
+        }
+      }
+    }
+    const nextWsPatch: Partial<UiState> = wsNeedsReassign
+      ? {
+          ws:
+            state.workspaces.find((w) => !w.archived && !w.unavailable)?.id ??
+            state.workspaces.find((w) => !w.archived)?.id ??
+            null,
+        }
+      : {};
+    const filteredExistingClosed =
+      removedSessionKeys.size > 0 || deletedWsIds.size > 0
+        ? s.closed.filter((entry) => {
+            if (removedSessionKeys.has(entry.key)) return false;
+            if (tabBelongsToArchivedWorkspace(entry.key, deletedWsIds, state, s)) return false;
+            if (entry.scope.startsWith("workbench@") && deletedWsIds.has(entry.scope.slice("workbench@".length))) {
+              return false;
+            }
+            return true;
+          })
+        : s.closed;
+    const closedChanged = filteredExistingClosed.length !== s.closed.length || newlyClosed.length > 0;
+    const closed = closedChanged ? [...filteredExistingClosed, ...newlyClosed].slice(-20) : s.closed;
+
+    const stashPatch: Partial<UiState> = {};
+    if (deletedWsIds.size > 0) {
+      const nextStash = pruneRecord(s.newDraftStash, (wsKey) => !deletedWsIds.has(wsKey));
+      if (nextStash) stashPatch.newDraftStash = nextStash;
+    }
+    const openPatch: Partial<UiState> = {};
+    if (deletedWsIds.size > 0 || deletedProjectIds.size > 0) {
+      const nextOpen = pruneRecord(s.open, (foldKey) => {
+        if (foldKey.startsWith("workbench:w:")) return !deletedWsIds.has(foldKey.slice("workbench:w:".length));
+        if (foldKey.startsWith("workbench:p:")) return !deletedProjectIds.has(foldKey.slice("workbench:p:".length));
+        return true;
+      });
+      if (nextOpen) openPatch.open = nextOpen;
+    }
+    const orphanPatch = pruneOrphanedTabState(s, groups, closed);
+    if (deletedWsIds.size > 0) {
+      const baseComp = orphanPatch.comp ?? s.comp;
+      let compAdjusted = false;
+      const nextComp: UiState["comp"] = {};
+      for (const [k, v] of Object.entries(baseComp)) {
+        if (v?.workspaceId && deletedWsIds.has(v.workspaceId)) {
+          compAdjusted = true;
+          nextComp[k] = { ...v, workspaceId: null };
+        } else {
+          nextComp[k] = v;
+        }
+      }
+      if (compAdjusted) orphanPatch.comp = nextComp;
+    }
+
+    if (
+      !groupsChanged &&
+      !wsNeedsReassign &&
+      !closedChanged &&
+      !stashPatch.newDraftStash &&
+      !openPatch.open &&
+      Object.keys(orphanPatch).length === 0
+    ) {
+      return;
+    }
+    s.set(() => ({
+      ...(groupsChanged ? { groups } : {}),
+      ...(closedChanged ? { closed } : {}),
+      ...nextWsPatch,
+      ...mobilePatch,
+      ...stashPatch,
+      ...openPatch,
+      ...orphanPatch,
+    }));
+  });
+}
+
+export function createShellApi(o: {
+  ui: UiStore;
+  host: HostStore;
+  overlays: Overlays;
+  platform: WorkbenchPlatform;
+  dests: Readonly<Record<DestId, DestDef>>;
+  t: T;
+  synthetic?: boolean;
+  actions: (api: ShellApi) => WorkbenchActions;
+}): ShellApi {
+  const { ui, host, dests } = o;
+  const get = () => ui.getState();
+  const petScopeId = (s: UiState): string => {
+    const ref = s.selectedPetRef;
+    if (ref?.petId) return ref.petId;
+    const st = host.getState();
+    const list = st.allPets ?? st.pets ?? [];
+    const first = list.find((p) => p.petId === st.primaryPetId) ?? list[0];
+    return first?.petId ?? "-";
+  };
+  const scope = (s = get(), dest: DestId = s.dest) =>
+    dest === "workbench" ? `workbench@${s.ws ?? "-"}` : dest === "pet" ? `pet@${petScopeId(s)}` : dest;
+  const scopeTarget = (s: UiState, dest: DestId): string | null => {
+    if (dest === "pet") {
+      const id = petScopeId(s);
+      return id === "-" ? null : id;
+    }
+    return s.ws;
+  };
+  const fillOf = (s: UiState, dest: DestId) => {
+    const t = dests[dest].tabs;
+    return () => t?.fill?.(host.getState(), scopeTarget(s, dest)) ?? null;
+  };
+  const group = (s = get(), dest: DestId = s.dest) =>
+    groupOf(s, scope(s, dest), () => dests[dest].tabs?.seed(host.getState(), scopeTarget(s, dest)) ?? []);
+  const updateGroup = (fn: (g: Group) => Group, dest?: DestId) => {
+    ui.getState().set((s) => {
+      const d = dest ?? s.dest;
+      const k = scope(s, d);
+      return { groups: { ...s.groups, [k]: prune(fn(group(s, d)), fillOf(s, d)) } };
+    });
+  };
+
+  const api: ShellApi = {
+    ...o,
+    actions: undefined as unknown as WorkbenchActions,
+    scope,
+    group,
+    updateGroup,
+    activeKey: () => (dests[get().dest].Single ? null : activeKey(group())),
+    go(dest) {
+      const mtab = mobileTabForDest(dest);
+      get().set(() => ({
+        dest,
+        settings: null,
+        palette: null,
+        palettePaneId: null,
+        onboarding: false,
+        sheet: false,
+        rightSheet: false,
+        browsing: null,
+        mobileTab: mtab,
+        mobileReturnTab: null,
+        mobileView: mtab === "more" ? "detail" : "hub",
+      }));
+    },
+    splitPane(side, paneId) {
+      if (dests[get().dest].Single) return;
+      const cap = currentStageSplitCapability(undefined, api);
+      const g = group();
+      if (panes(g.root).length >= cap.maxPanes) return;
+      const direction = !cap.allowRow ? "down" : !cap.allowCol ? "right" : side;
+      updateGroup((current) => splitEmptyPane(current, paneId ?? current.focus, direction, newId));
+    },
+    openTab(key, opt = {}) {
+      const dest = opt.dest ?? (key.includes(":") ? destOfKey(key) : get().dest);
+      const def = dests[dest];
+      if (def.Single && !def.tabs) {
+        api.go(dest);
+        return;
+      }
+      // Kick off lazy chunk, grammar, and Host data fetches immediately before React commits.
+      def.tabs?.prefetch?.(host, key, "commit");
+      const ws = def.tabs?.wsOf?.(key, host.getState(), get()) ?? null;
+      const current = get();
+      const focus = current.dest === dest ? api.activeKey() : null;
+      const focusedWorkspace = focus ? def.tabs?.wsOf?.(focus, host.getState(), current) : null;
+      const isMobile = currentFormTier(undefined, api) === "mobile";
+      const splitCap = currentStageSplitCapability(undefined, api);
+      const normalizedSplit: Side | undefined = opt.split
+        ? splitCap.mode === "single"
+          ? undefined
+          : splitCap.mode === "mobile-pair"
+            ? !splitCap.allowRow && (opt.split === "left" || opt.split === "right")
+              ? opt.split === "left"
+                ? "up"
+                : "down"
+              : !splitCap.allowCol && (opt.split === "up" || opt.split === "down")
+                ? opt.split === "up"
+                  ? "left"
+                  : "right"
+                : opt.split
+            : opt.split
+        : undefined;
+      const allowSplit = Boolean(normalizedSplit);
+      const besideOpt = opt.beside === true ? {} : opt.beside && typeof opt.beside === "object" ? opt.beside : null;
+      const allowBeside =
+        Boolean(besideOpt) &&
+        ((!isMobile &&
+          (Boolean(besideOpt?.force) ||
+            ((dest === "workbench" || dest === "pet") && current.prefs.openMode === "split"))) ||
+          (isMobile && splitCap.mode === "mobile-pair" && Boolean(besideOpt?.force)));
+      const tabPetId = dest === "pet" ? petIdOfTabKey(key) : null;
+      const currentPetId = dest === "pet" ? petScopeId(current) : null;
+      const matchedPet =
+        tabPetId && tabPetId !== currentPetId
+          ? (host.getState().allPets ?? host.getState().pets ?? []).find((p) => p.petId === tabPetId)
+          : undefined;
+      const mountedGroup = current.groups[scope(current, dest)];
+      const explicitPane = opt.paneId && mountedGroup ? findPane(mountedGroup, opt.paneId) : undefined;
+      const sourcePane = explicitPane || (mountedGroup ? focusedPane(mountedGroup) : undefined);
+      const manualTarget = sourcePane?.keepEmpty;
+      const keepCurrentGroup =
+        !opt.forceWorkspace &&
+        dest === "workbench" &&
+        current.dest === dest &&
+        (Boolean(explicitPane) ||
+          allowSplit ||
+          allowBeside ||
+          manualTarget ||
+          Boolean(besideOpt && ws && ws === focusedWorkspace));
+      const nextWs = ws && ws !== current.ws && !keepCurrentGroup ? ws : current.ws;
+      const sameMountedStage =
+        current.dest === dest &&
+        (dest !== "workbench" || nextWs === current.ws) &&
+        (dest !== "pet" || !tabPetId || tabPetId === currentPetId);
+      const isPetHomeTab = dest === "pet" && (key.startsWith("pet-talk:") || key.startsWith("pet-empty:"));
+      const computeNextGroup = (g: Group, state: UiState): Group => {
+        if (allowSplit && normalizedSplit) {
+          const target = (opt.paneId && findPane(g, opt.paneId)) || focusedPane(g);
+          if (splitCap.mode === "mobile-pair") {
+            return splitMobileAware({ ...g, focus: target.id }, key, normalizedSplit, target.id, newId, {
+              keepSource: true,
+            }).group;
+          }
+          return splitWith(g, key, normalizedSplit, target.id, newId, { keepSource: true });
+        }
+        if (opt.paneId) {
+          const target = findPane(g, opt.paneId);
+          if (target) return openTabInPane(g, target, key);
+        }
+        const target = (besideOpt?.paneId && findPane(g, besideOpt.paneId)) || focusedPane(g);
+        if (target.keepEmpty && !besideOpt?.force && (!besideOpt?.paneId || !target.tabs.length)) {
+          return openTabInPane(g, target, key);
+        }
+        if (allowBeside && besideOpt) {
+          if (isMobile && splitCap.mode === "mobile-pair") {
+            const focused = focusedPane(g);
+            const side: Side = splitCap.defaultDir === "col" ? "down" : "right";
+            return splitMobileAware(g, key, side, focused.id, newId, { keepSource: true }).group;
+          }
+          return openBeside(g, key, besideOpt, state, sameMountedStage);
+        }
+        // On mobile when the user has already entered a 2-pane split, opening an auxiliary item
+        // reuses the companion pane so browsing files never overwrites the paired Agent conversation.
+        if (isMobile && besideOpt && panes(g.root).length >= 2) {
+          const src = (besideOpt.paneId ? findPane(g, besideOpt.paneId) : undefined) ?? focusedPane(g);
+          const all = panes(g.root);
+          const srcActive = src.tabs[src.act];
+          const existingOther = all.find((p) => p.id !== src.id && p.tabs.includes(key));
+          if (existingOther) return selectTab(g, existingOther.id, key);
+          if (srcActive !== key && isPrimaryTab(state, srcActive)) {
+            const neighbors = adjacentPanes(g.root, src.id) ?? [];
+            const companion = neighbors[0] ?? all.find((p) => p.id !== src.id);
+            if (companion) return openTabInPane(g, companion, key);
+          }
+        }
+        if (besideOpt?.paneId && findPane(g, besideOpt.paneId)) {
+          return openTab({ ...g, focus: besideOpt.paneId }, key);
+        }
+        return openTab(g, key);
+      };
+
+      // Commit navigation, workspace scope, overlay dismissal, and window-group mutation atomically
+      // in a single store update so subscribers render once per openTab call.
+      ui.getState().set((s) => {
+        const basePatch: Partial<UiState> = {
+          dest,
+          settings: null,
+          palette: null,
+          palettePaneId: null,
+          onboarding: false,
+          sheet: false,
+          rightSheet: false,
+          browsing: null,
+          mobileTab: mobileTabForDest(dest),
+          mobileView: isPetHomeTab ? "hub" : "detail",
+          ...(ws && ws !== s.ws && !keepCurrentGroup ? { ws, inspectedWorktreeId: null } : {}),
+          ...(matchedPet
+            ? {
+                selectedPetRef: {
+                  hostId: matchedPet.hostId,
+                  dataEpoch: matchedPet.dataEpoch,
+                  petId: matchedPet.petId,
+                },
+              }
+            : {}),
+          ...(dest === "pet" && isPetViewTabKey(key) ? { petView: petViewOfTabKey(key) } : {}),
+        };
+        if (def.Single) return basePatch;
+        const nextState: UiState = { ...s, ...basePatch };
+        const scopeKey = scope(nextState, dest);
+        // On mobile, opening a Workbench item into an uninitialized scope starts cleanly with only that tab.
+        // On desktop/tablet, opening a New Agent draft into an uninitialized empty workspace avoids
+        // pre-seeding a duplicate blank `new:<ws>:initial` tab behind the requested draft.
+        const seededGroup = !s.groups[scopeKey] && dest === "workbench" ? group(nextState, dest) : null;
+        const seededSoleTab =
+          seededGroup?.root.kind === "pane" && seededGroup.root.tabs.length === 1 ? seededGroup.root.tabs[0] : null;
+        const isSoleBlankInitialDraft = Boolean(
+          seededSoleTab?.startsWith(DRAFT_PREFIX) && !(s.drafts[seededSoleTab] ?? "").trim(),
+        );
+        const currentGroup =
+          dest === "workbench" &&
+          !s.groups[scopeKey] &&
+          (isMobile || (key.startsWith(DRAFT_PREFIX) && isSoleBlankInitialDraft))
+            ? createGroup([])
+            : (seededGroup ?? group(nextState, dest));
+        const fill = isMobile && dest === "workbench" ? undefined : fillOf(nextState, dest);
+        const nextGroup = prune(computeNextGroup(currentGroup, nextState), fill);
+        return {
+          ...basePatch,
+          groups: { ...s.groups, [scopeKey]: nextGroup },
+        };
+      });
+    },
+    closeTab(key, paneId, closeOpts) {
+      const s = get();
+      const closedDest = s.dest;
+      const sc = scope(s, closedDest);
+      const id = paneId ?? paneOfKey(group(s, closedDest), key)?.id;
+      if (!id) return;
+      const run = () => {
+        let stashedWs: string | null = null;
+        let replacedByFill = false;
+        let lastViewClosed: string[] = [];
+        let didClose = false;
+        const isMobile = currentFormTier(undefined, api) === "mobile";
+        ui.getState().set((st) => {
+          const prevGroup = st.groups[sc] ?? group(st, closedDest);
+          if (!findPane(prevGroup, id)?.tabs.includes(key)) return {};
+          didClose = true;
+          const prevKeySet = new Set(allKeys(prevGroup));
+          const fill = isMobile && closedDest === "workbench" ? undefined : fillOf(st, closedDest);
+          const nextGroup = closeTab(prevGroup, key, id, fill);
+          replacedByFill = allKeys(nextGroup).some((k) => k.startsWith(DRAFT_PREFIX) && !prevKeySet.has(k));
+          lastViewClosed = lastViewKeys(st, sc, id, [key]);
+          const { stash, stashedWorkspaces } = stashClosedNewDrafts(st, lastViewClosed, replacedByFill);
+          stashedWs = stashedWorkspaces[0] ?? null;
+          const closed = [...st.closed, { scope: sc, key }].slice(-20);
+          const groups = { ...st.groups, [sc]: nextGroup };
+          const mobilePatch = isMobile ? mobilePostClosePatch(st, closedDest, sc, scope(st, st.dest), nextGroup) : {};
+          return {
+            closed,
+            groups,
+            ...mobilePatch,
+            ...(stash ? { newDraftStash: stash } : {}),
+            ...pruneOrphanedTabState(st, groups, closed),
+          };
+        });
+        if (!didClose) return;
+        // Tab = Viewport, Session = Host Entity. Auto-clean only cleanly-exited (exit 0) terminals
+        // and blank user Start-Page browsers when their last viewport tab closes.
+        if (lastViewClosed.includes(key)) {
+          const hostState = host.getState();
+          if (key.startsWith("term:")) {
+            const tid = key.slice("term:".length);
+            const term = hostState.terminals?.find((tm) => tm.id === tid);
+            if (term && !term.running && term.exitCode === 0) {
+              void host.client.closeTerminal(term.id).catch(() => {});
+            }
+          } else if (key.startsWith("browser:")) {
+            const bid = key.slice("browser:".length);
+            const br = hostState.browserSessions?.find((b) => b.id === bid);
+            if (br && !br.url && br.ownerKind === "user") {
+              void host.client.browser?.closeSession(br.id).catch(() => {});
+            }
+          }
+        }
+        if (stashedWs && !replacedByFill) {
+          const targetWs = stashedWs;
+          o.overlays.toast(o.t("draft.stashedToast"), {
+            kind: "info",
+            ms: 4500,
+            action: {
+              label: o.t("continuity.dismissDraft"),
+              run: () => {
+                ui.getState().set((st) => {
+                  if (!st.newDraftStash[targetWs]) return {};
+                  const next = { ...st.newDraftStash };
+                  delete next[targetWs];
+                  return { newDraftStash: next };
+                });
+              },
+            },
+          });
+        } else if (isMobile && !closeOpts?.silent && !replacedByFill) {
+          o.overlays.toast(o.t("shell.tabClosed"), {
+            ms: 3600,
+            action: {
+              label: o.t("common.undo"),
+              run: () => {
+                ui.getState().set((st) => {
+                  const idx = st.closed.findLastIndex((c) => c.scope === sc && c.key === key);
+                  const nextClosed = idx >= 0 ? st.closed.filter((_, i) => i !== idx) : st.closed;
+                  const wsId = draftWorkspaceOf(key, st);
+                  let nextStash = st.newDraftStash;
+                  if (wsId && st.newDraftStash[wsId]) {
+                    nextStash = { ...st.newDraftStash };
+                    delete nextStash[wsId];
+                  }
+                  return {
+                    ...(nextClosed !== st.closed ? { closed: nextClosed } : {}),
+                    ...(nextStash !== st.newDraftStash ? { newDraftStash: nextStash } : {}),
+                  };
+                });
+                api.openTab(key, { dest: closedDest });
+              },
+            },
+          });
+        }
+      };
+      const guard = dests[closedDest].tabs?.beforeClose?.(api, lastViewKeys(s, sc, id, [key]));
+      if (guard === false) return;
+      if (guard && typeof guard !== "boolean") {
+        void guard.then((ok) => {
+          if (ok) run();
+        });
+        return;
+      }
+      run();
+    },
+    closeOtherTabs(paneId, closeOpts) {
+      const s = get();
+      const closedDest = s.dest;
+      if (dests[closedDest].Single) return;
+      const sc = scope(s, closedDest);
+      const cur = group(s, closedDest);
+      const targetId = paneId ?? focusedPane(cur).id;
+      const allPanes = Boolean(closeOpts?.allPanes);
+      const keepKey = closeOpts?.keepKey;
+      const preview = allPanes ? closeAllOtherTabs(cur, targetId, keepKey) : closeOtherTabs(cur, targetId, keepKey);
+      if (!preview.closed.length) return;
+      const run = () => {
+        let closedCount = 0;
+        let snapshot: Group | null = null;
+        let closedBatch: string[] = [];
+        const isMobile = currentFormTier(undefined, api) === "mobile";
+        ui.getState().set((st) => {
+          const prevGroup = st.groups[sc] ?? cur;
+          const latest = allPanes
+            ? closeAllOtherTabs(prevGroup, targetId, keepKey)
+            : closeOtherTabs(prevGroup, targetId, keepKey);
+          if (!latest.closed.length) return {};
+          snapshot = prevGroup;
+          closedBatch = latest.closed;
+          closedCount = latest.closed.length;
+          const kept = activeKey(latest.group) ?? undefined;
+          const closingLast = allPanes
+            ? lastViewKeysForScope(st, sc, kept, latest.closed)
+            : lastViewKeys(st, sc, targetId, latest.closed);
+          const { stash } = stashClosedNewDrafts(st, closingLast, false);
+          const nextClosed = [...st.closed, ...latest.closed.map((key) => ({ scope: sc, key }))].slice(-20);
+          const groups = { ...st.groups, [sc]: latest.group };
+          return {
+            closed: nextClosed,
+            groups,
+            ...(stash ? { newDraftStash: stash } : {}),
+            ...pruneOrphanedTabState(st, groups, nextClosed),
+          };
+        });
+        if (isMobile && closedCount > 0 && snapshot) {
+          const restoreSnapshot = snapshot;
+          const batchSet = new Set(closedBatch);
+          o.overlays.toast(o.t("shell.otherTabsClosed", { n: closedCount }), {
+            ms: 4000,
+            action: {
+              label: o.t("common.undo"),
+              run: () =>
+                ui.getState().set((st) => ({
+                  groups: { ...st.groups, [sc]: restoreSnapshot },
+                  closed: st.closed.filter((c) => c.scope !== sc || !batchSet.has(c.key)),
+                })),
+            },
+          });
+        }
+      };
+      const keptPreview = activeKey(preview.group) ?? undefined;
+      const checkKeys = allPanes
+        ? lastViewKeysForScope(s, sc, keptPreview, preview.closed)
+        : lastViewKeys(s, sc, targetId, preview.closed);
+      const guard = dests[closedDest].tabs?.beforeClose?.(api, checkKeys);
+      if (guard === false) return;
+      if (guard && typeof guard !== "boolean") {
+        void guard.then((ok) => {
+          if (ok) run();
+        });
+        return;
+      }
+      run();
+    },
+    closeGroup(paneId) {
+      const s = get();
+      const closedDest = s.dest;
+      const sc = scope(s, closedDest);
+      const isMobileNow = currentFormTier(undefined, api) === "mobile";
+      const previewFill = isMobileNow && closedDest === "workbench" ? undefined : fillOf(s, closedDest);
+      const preview = closePane(group(s, closedDest), paneId, previewFill);
+      if (!preview.closed.length && preview.group === group(s, closedDest)) return;
+      const run = () => {
+        const curState = get();
+        const isMobile = currentFormTier(undefined, api) === "mobile";
+        const snapshot = curState.groups[sc] ?? group(curState, closedDest);
+        const prevKeySet = new Set(allKeys(snapshot));
+        const fill = isMobile && closedDest === "workbench" ? undefined : fillOf(curState, closedDest);
+        const { group: g, closed } = closePane(snapshot, paneId, fill);
+        if (!closed.length && g === snapshot) return;
+        const replacedByFill = allKeys(g).some((k) => k.startsWith(DRAFT_PREFIX) && !prevKeySet.has(k));
+        ui.getState().set((st) => {
+          const { stash } = stashClosedNewDrafts(st, lastViewKeys(st, sc, paneId, closed), replacedByFill);
+          const nextClosed = [...st.closed, ...closed.map((key) => ({ scope: sc, key }))].slice(-20);
+          const groups = { ...st.groups, [sc]: g };
+          const mobilePatch = isMobile ? mobilePostClosePatch(st, closedDest, sc, scope(st, st.dest), g) : {};
+          return {
+            closed: nextClosed,
+            groups,
+            ...mobilePatch,
+            ...(stash ? { newDraftStash: stash } : {}),
+            ...pruneOrphanedTabState(st, groups, nextClosed),
+          };
+        });
+        o.overlays.toast(o.t("shell.groupClosed"), {
+          action: {
+            label: o.t("common.undo"),
+            run: () =>
+              ui.getState().set((st) => ({
+                groups: { ...st.groups, [sc]: snapshot },
+                ...(isMobile && st.dest === closedDest ? { mobileView: "detail" as const } : {}),
+              })),
+          },
+        });
+      };
+      const guard = dests[closedDest].tabs?.beforeClose?.(api, lastViewKeys(s, sc, paneId, preview.closed));
+      if (guard === false) return;
+      if (guard && typeof guard !== "boolean") {
+        void guard.then((ok) => {
+          if (ok) run();
+        });
+        return;
+      }
+      run();
+    },
+    cycleTab(dir) {
+      const s = get();
+      if (dests[s.dest].Single) return;
+      updateGroup((g) => cycleActiveTab(g, dir));
+    },
+    focusAdjacentGroup(dir) {
+      const s = get();
+      if (dests[s.dest].Single) return;
+      updateGroup((g) => cycleFocusPane(g, dir));
+    },
+    navigateHistory(dir) {
+      const s = get();
+      const to = s.nav.stack[s.nav.i + dir];
+      if (!to) return;
+      s.set((x) => ({
+        nav: { ...x.nav, i: x.nav.i + dir },
+        dest: to.dest,
+        settings: null,
+        palette: null,
+        palettePaneId: null,
+      }));
+      if (to.key) {
+        const g = group(get(), to.dest);
+        const p = panes(g.root).find((x) => x.tabs.includes(to.key as string));
+        if (p) updateGroup((gg) => selectTab(gg, p.id, to.key as string), to.dest);
+      }
+    },
+    reopenClosed() {
+      const s = get();
+      const sc = scope(s);
+      const last = [...s.closed].reverse().find((c) => c.scope === sc);
+      if (!last) return;
+      ui.getState().set((st) => {
+        const wsId = draftWorkspaceOf(last.key, st);
+        let nextStash = st.newDraftStash;
+        if (wsId && st.newDraftStash[wsId]) {
+          nextStash = { ...st.newDraftStash };
+          delete nextStash[wsId];
+        }
+        return {
+          closed: st.closed.filter((c) => c !== last),
+          ...(nextStash !== st.newDraftStash ? { newDraftStash: nextStash } : {}),
+        };
+      });
+      api.openTab(last.key, { dest: s.dest });
+    },
+    replaceKey(from, to) {
+      const curDest = get().dest;
+      const curGroup = group(get(), curDest);
+      const dest = allKeys(curGroup).includes(from) ? curDest : to.includes(":") ? destOfKey(to) : curDest;
+      dests[dest]?.tabs?.prefetch?.(host, to, "commit");
+      ui.getState().set((s) => {
+        const groups: Record<string, Group> = {};
+        for (const [k, g] of Object.entries(s.groups)) groups[k] = replaceKey(g, from, to);
+        return { groups };
+      });
+    },
+    setWs(ws) {
+      get().set((s) => (s.ws === ws && s.inspectedWorktreeId === null ? {} : { ws, inspectedWorktreeId: null }));
+    },
+    setRight(open) {
+      const tier = currentFormTier(undefined, api);
+      if (tier === "wide" || tier === "medium-dock") {
+        get().set(() => ({
+          right: open,
+          rightSheet: false,
+          ...(open ? { dockPriority: "right" as const, sheet: false, browsing: null } : {}),
+        }));
+      } else {
+        get().set(() => ({
+          rightSheet: open,
+          ...(open ? { sheet: false, browsing: null } : {}),
+        }));
+      }
+    },
+    setRtab(tab, { reveal = true } = {}) {
+      if (!reveal) {
+        get().set((s) => ({ rtab: { ...s.rtab, [s.dest]: tab } }));
+        return;
+      }
+      const tier = currentFormTier(undefined, api);
+      if (tier === "wide" || tier === "medium-dock") {
+        get().set((s) => ({
+          rtab: { ...s.rtab, [s.dest]: tab },
+          right: true,
+          rightSheet: false,
+          dockPriority: "right",
+          sheet: false,
+          browsing: null,
+        }));
+      } else {
+        get().set((s) => ({
+          rtab: { ...s.rtab, [s.dest]: tab },
+          rightSheet: true,
+          sheet: false,
+          browsing: null,
+        }));
+      }
+    },
+    openSettings(page = "general", target = null) {
+      // Start a direct destination alongside the lazy dialog. The mobile root only needs its menu.
+      if (page !== "general" && (page !== "systemPermissions" || o.platform.systemPermissions)) {
+        preloadSettingsPage(page);
+      }
+      get().set((s) => ({
+        settings: page,
+        settingsTarget: target ?? null,
+        sheet: false,
+        rightSheet: false,
+        browsing: null,
+        palette: null,
+        palettePaneId: null,
+        cheatsheet: false,
+        onboarding: false,
+        ...(s.onboarding ? { onboarded: true } : {}),
+      }));
+    },
+    openPalette(mode, opts) {
+      get().set(() => ({ palette: mode, palettePaneId: opts?.paneId ?? null, cheatsheet: false }));
+    },
+    openCheatsheet() {
+      get().set((s) => ({ cheatsheet: !s.cheatsheet, palette: null, palettePaneId: null }));
+    },
+    focusComposer() {
+      if (typeof document === "undefined") return false;
+      const createHub = document.querySelector<HTMLElement>(".mob-create:not([aria-hidden='true'])");
+      if (createHub) {
+        const createTarget = createHub.querySelector<HTMLElement>(".composer-editor, .ProseMirror");
+        if (createTarget) {
+          createTarget.focus({ preventScroll: true });
+          return true;
+        }
+      }
+      const activeStage = document.querySelector<HTMLElement>('[data-stage-active="true"]') ?? document.body;
+      const focused = activeStage.querySelector<HTMLElement>(
+        '.pane[data-focus="true"] .composer-editor, .pane[data-focus="true"] .ProseMirror',
+      );
+      const fallback = activeStage.querySelector<HTMLElement>(".composer-editor, .ProseMirror");
+      const target = focused ?? fallback;
+      if (!target) return false;
+      target.focus({ preventScroll: true });
+      return true;
+    },
+    stopActiveAgent() {
+      const key = api.activeKey();
+      if (!key?.startsWith("agent:")) return false;
+      const agentId = key.slice(6);
+      const st = host.getState();
+      const agent = st.agents.find((a) => a.id === agentId);
+      if (!agent || (agent.state !== "running" && agent.state !== "pending")) return false;
+      void runCommand(host, "agent.stop", { agentId });
+      return true;
+    },
+    jumpNextAttention() {
+      const st = host.getState();
+      const activeWsIds = new Set(st.workspaces.filter((w) => !w.archived).map((w) => w.id));
+      const targets: Array<{ key: string; workspaceId: string | null }> = [];
+      const seenKeys = new Set<string>();
+      for (const a of st.agents) {
+        if (
+          !a.archived &&
+          activeWsIds.has(a.workspaceId) &&
+          (isBlockingAttention(a.attention) || a.state === "waiting")
+        ) {
+          const k = `agent:${a.id}`;
+          seenKeys.add(k);
+          targets.push({ key: k, workspaceId: a.workspaceId });
+        }
+      }
+      for (const asgn of st.assignments ?? []) {
+        if (asgn.status !== "pending_gate") continue;
+        const parentId = asgn.fromAgent.agentId !== "operator" ? asgn.fromAgent.agentId : null;
+        const k = parentId ? `agent:${parentId}` : `graph:${asgn.coordinationId}`;
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          targets.push({ key: k, workspaceId: asgn.fromAgent.workspaceId });
+        }
+      }
+      for (const q of st.crossQuestions ?? []) {
+        if (q.status !== "open" || !q.blocking) continue;
+        const k = `agent:${q.fromAgent.agentId}`;
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          targets.push({ key: k, workspaceId: q.fromAgent.workspaceId });
+        }
+      }
+      if (!targets.length) return false;
+      const curKey = api.activeKey();
+      const idx = curKey ? targets.findIndex((t) => t.key === curKey) : -1;
+      const next = targets[(idx + 1) % targets.length];
+      if (!next) return false;
+      const curWs = get().ws;
+      const crossWs = Boolean(next.workspaceId && curWs && next.workspaceId !== curWs);
+      api.openTab(next.key, { dest: "workbench", ...(crossWs ? { beside: true } : {}) });
+      return true;
+    },
+    openOnboarding(step?: "welcome" | "connect") {
+      get().set(() => ({
+        onboarding: true,
+        onboardingStep: step ?? null,
+        settings: null,
+        palette: null,
+        palettePaneId: null,
+        sheet: false,
+        rightSheet: false,
+        browsing: null,
+      }));
+    },
+    closeOnboarding(markComplete = true) {
+      get().set((s) => ({
+        onboarding: false,
+        onboardingStep: null,
+        onboarded: markComplete ? true : s.onboarded,
+      }));
+    },
+    goBackMobile() {
+      const s = get();
+      if (s.mobileView === "hub" && s.mobileTab === "create") {
+        s.set(() => ({ dest: "workbench", mobileTab: "workbench", mobileReturnTab: null, rightSheet: false }));
+        return true;
+      }
+      // 1. Plans detail views restore their overview tab before popping back to More Hub.
+      if (s.dest === "plans") {
+        const overviewKey = "plans:overview";
+        const curKey = api.activeKey();
+        if (curKey && curKey !== overviewKey) {
+          updateGroup((g) => openTab(g, overviewKey), s.dest);
+          s.set(() => ({ mobileTab: "more", mobileReturnTab: "more", mobileView: "detail", rightSheet: false }));
+          return true;
+        }
+      }
+      // 1.5. Pet secondary tabs return smoothly to the active Pet's Talk hub.
+      if (s.dest === "pet") {
+        const pid = petScopeId(s);
+        const talkKey = pid !== "-" ? `pet-talk:${pid}` : null;
+        const curKey = api.activeKey();
+        if (talkKey && curKey && curKey !== talkKey) {
+          updateGroup((g) => openTab(g, talkKey), "pet");
+          s.set(() => ({ mobileTab: "pet", mobileView: "hub", rightSheet: false, petView: "talk" }));
+          return true;
+        }
+      }
+      // 2. Computer Session -> Device Deck pop (works even after Desktop -> Phone resize)
+      if (s.dest === "computer" && typeof window !== "undefined") {
+        const ev = new CustomEvent("ramulus:computer-back", { cancelable: true });
+        window.dispatchEvent(ev);
+        if (ev.defaultPrevented) return true;
+      }
+      if (s.mobileView !== "detail") return false;
+      const returnTab = s.mobileReturnTab ?? mobileTabForDest(s.dest);
+      s.set(() => ({
+        mobileView: "hub",
+        mobileTab: returnTab,
+        mobileReturnTab: null,
+        rightSheet: false,
+      }));
+      return true;
+    },
+    handleBackNavigation() {
+      // 1. Lightbox or custom fullscreen overlay
+      if (typeof document !== "undefined") {
+        const lightbox = document.querySelector(".img-lightbox");
+        if (lightbox) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          return true;
+        }
+      }
+      // 2. Topmost OverlayProvider popover / dialog / confirm
+      if (o.overlays.hasOverlay()) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+        return true;
+      }
+      const s = get();
+      // 3. Command palette / shortcut cheatsheet
+      if (s.cheatsheet) {
+        s.set(() => ({ cheatsheet: false }));
+        return true;
+      }
+      if (s.palette) {
+        s.set(() => ({ palette: null, palettePaneId: null }));
+        return true;
+      }
+      // 4. Onboarding overlay
+      if (s.onboarding) {
+        api.closeOnboarding(true);
+        return true;
+      }
+      // 5. Settings overlay (allow push subpage -> root before closing Settings)
+      if (s.settings !== null) {
+        if (typeof window !== "undefined") {
+          const ev = new CustomEvent("ramulus:settings-back", { cancelable: true });
+          window.dispatchEvent(ev);
+          if (ev.defaultPrevented) return true;
+        }
+        s.set(() => ({ settings: null }));
+        return true;
+      }
+      // 6. Temporary side sheets / mobile inspector sheet
+      if (s.rightSheet || s.sheet) {
+        s.set(() => ({ rightSheet: false, sheet: false, browsing: null }));
+        return true;
+      }
+      // 6.5. Manual Computer Cinema Immersion -> exit immersion before popping session
+      if (s.dest === "computer" && s.computerPrefs.immersive) {
+        s.set((st) => ({ computerPrefs: { ...st.computerPrefs, immersive: false } }));
+        return true;
+      }
+      // 7. Mobile Detail -> Hub / internal destination pop
+      if (currentFormTier(undefined, api) === "mobile" && api.goBackMobile()) {
+        return true;
+      }
+      // 8. Navigation history back
+      if (s.nav.i > 0) {
+        api.navigateHistory(-1);
+        return true;
+      }
+      return false;
+    },
+  };
+  api.actions = o.actions(api);
+  return api;
+
+  function isEmptyDraftTab(state: UiState, key: string | undefined): boolean {
+    if (!key || !key.startsWith(DRAFT_PREFIX)) return false;
+    if ((state.drafts[key] ?? "").trim().length > 0) return false;
+    if ((state.draftMaterials[key]?.length ?? 0) > 0) return false;
+    if (state.submissions[key]) return false;
+    return true;
+  }
+
+  function isPrimaryTab(state: UiState, key: string | undefined): boolean {
+    if (!key) return false;
+    if (key.startsWith("agent:") || key.startsWith("pet-talk:")) return true;
+    return key.startsWith(DRAFT_PREFIX) && !isEmptyDraftTab(state, key);
+  }
+
+  function openBeside(
+    g: Group,
+    key: string,
+    opt: { paneId?: string; force?: boolean },
+    state: UiState,
+    sameMountedStage: boolean,
+  ): Group {
+    const force = Boolean(opt.force);
+    const hasExplicitSource = Boolean(opt.paneId);
+    const src = (opt.paneId ? findPane(g, opt.paneId) : undefined) ?? focusedPane(g);
+    const cssZoom = getActiveCssZoom();
+    // Mobile stays single-pane; tabs remain accessible via the Mobile Open-Tabs sheet.
+    if (currentFormTier(cssZoom, api) === "mobile") return openTab({ ...g, focus: src.id }, key);
+
+    const all = panes(g.root);
+    const srcActive = src.tabs[src.act];
+
+    if (!force) {
+      // If the target is already open in another pane, focus it there instead of duplicating or collapsing panes.
+      const existingOther = all.find((p) => p.id !== src.id && p.tabs.includes(key));
+      if (existingOther) return selectTab(g, existingOther.id, key);
+
+      // Clicking the active tab in the source pane stays in place rather than duplicating it beside itself.
+      if (srcActive === key) return selectTab(g, src.id, key);
+
+      // An empty pane or untouched blank New-Agent draft opens in place rather than splitting an empty screen.
+      if (src.tabs.length === 0 || isEmptyDraftTab(state, srcActive)) {
+        return openTab({ ...g, focus: src.id }, key);
+      }
+
+      // External triggers (Files/Changes/Structure/Palette/Toolbar/Cross-destination) reuse the focused
+      // auxiliary pane when a split already exists so browsing multiple files never covers a companion Agent.
+      if (!hasExplicitSource && all.length >= 2 && !isPrimaryTab(state, srcActive)) {
+        return openTab({ ...g, focus: src.id }, key);
+      }
+    }
+
+    const stage =
+      sameMountedStage && typeof document !== "undefined"
+        ? (document.querySelector<HTMLElement>('.stage > [data-stage-active="true"]') ??
+          document.querySelector<HTMLElement>(".stage"))
+        : null;
+    const domRect = (id: string): RectBox | undefined => {
+      const r = stage?.querySelector(`.pane[data-pane="${CSS.escape(id)}"]`)?.getBoundingClientRect();
+      if (!r || (r.width <= 0 && r.height <= 0)) return undefined;
+      return {
+        left: r.left / cssZoom,
+        top: r.top / cssZoom,
+        right: r.right / cssZoom,
+        bottom: r.bottom / cssZoom,
+        width: r.width / cssZoom,
+        height: r.height / cssZoom,
+      };
+    };
+    const domSource = domRect(src.id);
+    const hasMeasuredStage = Boolean(stage && domSource && stage.clientWidth > 0 && stage.clientHeight > 0);
+
+    let stageW: number;
+    let stageH: number;
+    let rectOf: (id: string) => RectBox | undefined;
+    if (hasMeasuredStage && stage) {
+      stageW = stage.clientWidth;
+      stageH = stage.clientHeight;
+      rectOf = domRect;
+    } else {
+      const vp = getViewport();
+      const effW = vp.w / cssZoom;
+      const effH = vp.h / cssZoom;
+      const railVisible = state.prefs.rail.visible;
+      const seats = computeSeats(effW, effH, {
+        sbw: state.sbw,
+        rbw: state.rbw,
+        left: state.left,
+        right: state.right,
+        dockPriority: state.dockPriority,
+        railVisible,
+      });
+      stageW = Math.max(0, effW - (railVisible ? RAIL : 0) - seats.leftW - seats.rightW);
+      stageH = Math.max(0, effH - 44);
+      const estimated = new Map<string, RectBox>();
+      layoutPaneRects(g.root, 0, 0, stageW, stageH, estimated);
+      rectOf = (id) => estimated.get(id);
+    }
+
+    const source = rectOf(src.id);
+    if (!source || (source.width <= 0 && source.height <= 0)) return openTab({ ...g, focus: src.id }, key);
+
+    // Shares the stage container-query thresholds used to stack column-sized panes.
+    const stacked = stageW <= 600 && stageH >= 460;
+    const isAuxiliaryPane = (pane: PaneNode): boolean => {
+      const active = pane.tabs[pane.act];
+      return pane.tabs.length === 0 || !isPrimaryTab(state, active);
+    };
+    const neighbors = adjacentPanes(g.root, src.id) ?? [];
+    const sideNeighbors = neighbors.filter((pane) => {
+      const other = rectOf(pane.id);
+      return Boolean(other && (other.right <= source.left + 2 || other.left >= source.right - 2));
+    });
+    const auxSide = sideNeighbors.find(isAuxiliaryPane);
+    const auxNeighbor = neighbors.find(isAuxiliaryPane);
+    const side = auxSide ?? sideNeighbors[0];
+    const split = (direction: Side) => splitWith(g, key, direction, src.id, newId, { keepSource: true });
+
+    // For external triggers (`!hasExplicitSource`, `!force`) in an existing multi-pane layout where
+    // every neighbor also holds a primary conversation/draft, keep the user's focused pane rather
+    // than overwriting a different primary pane.
+    if (!force && !hasExplicitSource && all.length >= 2) {
+      if (auxSide) return openTabInPane(g, auxSide, key);
+      if (auxNeighbor) return openTabInPane(g, auxNeighbor, key);
+      return openTab({ ...g, focus: src.id }, key);
+    }
+
+    // Match `@container stage (max-width: 600px)` so side-by-side splits work whenever the stage
+    // stays unstacked (including 1280px dual-dock windows where stageW ≈ 614px).
+    const minRowSplitWidth = 2 * 300 + 4;
+    if (auxSide) return openTabInPane(g, auxSide, key);
+    if (!stacked && source.width >= minRowSplitWidth) return split("right");
+    if (side) return openTabInPane(g, side, key);
+    const fallbackNeighbor = auxNeighbor ?? neighbors[0];
+    if (fallbackNeighbor) return openTabInPane(g, fallbackNeighbor, key);
+    if (source.height >= 2 * 240 + 4) return split(stacked ? "right" : "down");
+    return openTab({ ...g, focus: src.id }, key);
+  }
+}
+
+type RectBox = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+
+function layoutPaneRects(
+  node: LayoutNode,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  out: Map<string, RectBox>,
+): void {
+  if (node.kind === "pane") {
+    out.set(node.id, { left: x, top: y, right: x + w, bottom: y + h, width: w, height: h });
+    return;
+  }
+  if (node.dir === "row") {
+    const aw = w * node.ratio;
+    layoutPaneRects(node.a, x, y, aw, h, out);
+    layoutPaneRects(node.b, x + aw, y, w - aw, h, out);
+  } else {
+    const ah = h * node.ratio;
+    layoutPaneRects(node.a, x, y, w, ah, out);
+    layoutPaneRects(node.b, x, y + ah, w, h - ah, out);
+  }
+}
+
+/** Destination that owns a tab key, by prefix. */
+function destOfKey(key: string): DestId {
+  const t = key.slice(0, key.indexOf(":"));
+  if (t === "file") {
+    const rest = key.slice(5);
+    const colon = rest.indexOf(":");
+    const ws = colon < 0 ? rest : rest.slice(0, colon);
+    return isPetFsWorkspaceId(ws) ? "pet" : "workbench";
+  }
+  if (t.startsWith("pet-")) return "pet";
+  if (["agent", "new", "diff", "wtdiff", "term", "browser", "computer", "graph", "context", "project"].includes(t)) {
+    return "workbench";
+  }
+  if (t === "history") return "history";
+  if (t === "plans" || t === "schedule" || t === "run") return "plans";
+  if (t === "spec") return "spec";
+  return "workbench";
+}
+
+export const keyType = (k: string) => k.slice(0, Math.max(0, k.indexOf(":")));
+export const keyArg = (k: string) => k.slice(k.indexOf(":") + 1);

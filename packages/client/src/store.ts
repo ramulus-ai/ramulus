@@ -1,0 +1,7381 @@
+// Read-model projection of one Host: snapshot + durable events + frame-aligned streaming deltas +
+// unified ResourceCache + local-first IDB v2 hydration + built-in ConnectionMonitor.
+// Framework-neutral (getState/subscribe); the Workbench binds it with useSyncExternalStore.
+import {
+  type Agent,
+  type AgentPendingPreview,
+  type AgentProfile,
+  type AgentReport,
+  type AgentSoftwareStatus,
+  type Assignment,
+  type AutoResumeSettings,
+  assignmentReportIds,
+  type BrowserSession,
+  builtinSkillsPoliciesEqual,
+  type CachedHostTree,
+  type Command,
+  type CommandInput,
+  type CommandType,
+  type CompositeProject,
+  type ComputerSession,
+  type ComputerSettings,
+  type CrossAgentQuestion,
+  DEFAULT_COMPUTER_SETTINGS,
+  DEFAULT_LIBRARY_SETTINGS,
+  type ExecutorBinding,
+  type ExecutorInfo,
+  type Host,
+  type HostCapacitySnapshot,
+  type HostCredential,
+  type HostEvent,
+  type HostPermissionSettings,
+  type HostPetDefaults,
+  type Item,
+  isAllBuiltinSkillsEnabled,
+  type KnowledgeSource,
+  type LibraryEntry,
+  type LibrarySettings,
+  type McpOAuthStreamEvent,
+  mergeExecutorModels,
+  type NotificationRecord,
+  normalizeBuiltinSkillsPolicy,
+  type PeerHostSummary,
+  type PetArtifact,
+  type PetCompactionProposal,
+  type PetDelegation,
+  type PetInstanceConfig,
+  type PetMatter,
+  type PetMemoryEntry,
+  type PetNotificationDelivery,
+  type PetPendingPermission,
+  type PetPublicMessage,
+  type PetStreamPhase,
+  type PetSummary,
+  type PetTraceEntry,
+  type PetTriggerRule,
+  type PetTriggerRun,
+  type PetTurn,
+  type PetWorkerSession,
+  type Project,
+  type ProtocolDecodeAction,
+  type ProtocolDecodeIssue,
+  type ProtocolDecodeScope,
+  petMessagePreview,
+  preserveHydratedExecutorModels,
+  projectAgentPendingPreview,
+  projectAgentReports,
+  projectCompactExecutor,
+  type Receipt,
+  type RouteKind,
+  Routes,
+  type Schedule,
+  type SlashCommand,
+  type Snapshot,
+  type SoftwareStreamEvent,
+  type SpecChange,
+  type StreamDelta,
+  type StreamProfile,
+  type SyncedDraft,
+  type SyncedDraftScope,
+  syncedDraftKey,
+  type TerminalInfo,
+  type Turn,
+  type UserPreferencesDocument,
+  type WorkRun,
+  type Workspace,
+  type WorkspaceChanges,
+  type WorktreeOperation,
+} from "@ramulus/core";
+import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
+import {
+  createSilentReconnectGraceTracker,
+  type HostClient,
+  HostEventDecodeError,
+  HostRequestError,
+  isCursorExpiredError,
+  newCommandId,
+  type ObserveMeta,
+  SILENT_RECONNECT_GRACE_MS,
+} from "./host-client.ts";
+import type { HostDirectory, HostSourceSummary } from "./host-directory.ts";
+import {
+  type CachedConversationRecord,
+  type CachedPetHotMemoryRecord,
+  type CachedTreeRecord,
+  type CacheScope,
+  type ClientCacheStorage,
+  cacheScopeKey,
+  createClientCacheStorage,
+  detectStreamProfile,
+  estimateRecordBytes,
+  inferDirectRouteKind,
+  isLoopbackUrl,
+  MediaFetchScheduler,
+  type PetOutboxItem,
+  type PetSyncedDraft,
+  reconcilePetOutboxItem,
+} from "./local-cache.ts";
+import { isTransientHostReadError } from "./remote-host.ts";
+import { createResourceCache, type ResourceCache, type ResourceInvalidationOptions } from "./resource-cache.ts";
+import { createSharedSseSession, type SharedSseEnvironment, type SharedSseSession } from "./shared-sse.ts";
+import {
+  createWorkspaceFileIndex,
+  type WorkspaceFileIndex,
+  type WorkspaceFilesInvalidatedListener,
+} from "./workspace-files.ts";
+
+export type ConnectionStatus = "connecting" | "live" | "reconnecting" | "unauthorized";
+
+export interface HostSyncWarning {
+  id: string;
+  scope: ProtocolDecodeScope;
+  slice: string;
+  recordId: string | null;
+  path: string;
+  code: string;
+  message: string;
+  action: ProtocolDecodeAction;
+  count: number;
+  firstSeenAt: number;
+  lastSeenAt: number;
+}
+
+export interface ConversationState {
+  status: "loading" | "ready" | "error";
+  turns: Turn[];
+  items: Item[];
+  error: string | null;
+  hasMore?: boolean;
+  oldestTurnIndex?: number | null;
+  hasNewer?: boolean;
+  newestTurnIndex?: number | null;
+  loadingOlder?: boolean;
+  loadingNewer?: boolean;
+  cached?: boolean;
+  seq?: number;
+}
+
+const conversationLayouts = new WeakMap<ConversationState, ConversationState>();
+
+/** A stable snapshot for consumers that handle streaming item text separately. */
+export function conversationLayout(conversation: ConversationState): ConversationState {
+  return conversationLayouts.get(conversation) ?? conversation;
+}
+
+export function retainConversationLayout(next: ConversationState, previous: ConversationState): ConversationState {
+  conversationLayouts.set(next, conversationLayout(previous));
+  return next;
+}
+
+export interface PetConversationState {
+  status: "loading" | "ready" | "error";
+  messages: PetPublicMessage[];
+  hasMore: boolean;
+  hasNewer: boolean;
+  oldestSeq: number | null;
+  newestSeq: number | null;
+  loadingOlder: boolean;
+  loadingNewer: boolean;
+  cached: boolean;
+  error: string | null;
+  matterId?: string | null;
+  seq?: number;
+}
+
+export interface ChangesState {
+  data: WorkspaceChanges | null;
+  pending: boolean;
+  refreshing: boolean;
+  error: string | null;
+  updatedAt: number | null;
+}
+
+interface WorkspaceChangesReadOptions {
+  force?: boolean;
+  silent?: boolean;
+  /** Skip automatic work after the workspace's last observer releases its watch. */
+  whileObserved?: boolean;
+}
+
+export interface HostState {
+  hostSources?: HostSourceSummary[];
+  connection: ConnectionStatus;
+  /** User-language reason for the last connection problem. */
+  connectionError: string | null;
+  /** Non-fatal protocol decode diagnostics (quarantined/sanitized records or skipped events while staying live). */
+  syncWarnings?: readonly HostSyncWarning[];
+  seq: number;
+  host: Host | null;
+  executors: ExecutorInfo[];
+  projects: Project[];
+  workspaces: Workspace[];
+  agents: Agent[];
+  archivedAgentTotal?: number;
+  library: LibraryEntry[];
+  librarySettings?: LibrarySettings;
+  userPreferences?: UserPreferencesDocument | null;
+  userPreferencesByHost?: Readonly<Record<string, UserPreferencesDocument | null>>;
+  permissionSettings?: HostPermissionSettings | undefined;
+  permissionSettingsByHost?: Readonly<Record<string, HostPermissionSettings | undefined>>;
+  autoResumeSettings?: AutoResumeSettings | undefined;
+  autoResumeSettingsByHost?: Readonly<Record<string, AutoResumeSettings | undefined>>;
+  schedules: Schedule[];
+  runs: WorkRun[];
+  petDefaults: HostPetDefaults | null;
+  pets: readonly PetSummary[];
+  primaryPetId: string | null;
+  petsByHost?: Readonly<Record<string, readonly PetSummary[]>>;
+  allPets?: readonly PetSummary[];
+  primaryPet?: PetSummary | null;
+  capacityByHost?: Readonly<Record<string, HostCapacitySnapshot | null>>;
+  petConfigs?: Readonly<Record<string, PetInstanceConfig>>;
+  petConversations?: Readonly<Record<string, PetConversationState>>;
+  petPhases?: Readonly<Record<string, PetStreamPhase>>;
+  petTurns?: Readonly<Record<string, readonly PetTurn[]>>;
+  petPermissions?: Readonly<Record<string, readonly PetPendingPermission[]>>;
+  petArtifacts?: Readonly<Record<string, readonly PetArtifact[]>>;
+  petLiveTraces?: Readonly<Record<string, readonly PetTraceEntry[]>>;
+  petWorkers?: Readonly<Record<string, readonly PetWorkerSession[]>>;
+  petDelegations?: Readonly<Record<string, readonly PetDelegation[]>>;
+  petMatters?: Readonly<Record<string, readonly PetMatter[]>>;
+  petTriggers?: Readonly<Record<string, readonly PetTriggerRule[]>>;
+  petTriggerRuns?: Readonly<Record<string, readonly PetTriggerRun[]>>;
+  petCompactions?: Readonly<Record<string, readonly PetCompactionProposal[]>>;
+  petNotifications?: Readonly<Record<string, readonly PetNotificationDelivery[]>>;
+  petOutbox?: Readonly<Record<string, readonly PetOutboxItem[]>>;
+  petDrafts?: Readonly<Record<string, PetSyncedDraft>>;
+  petHotMemory?: Readonly<Record<string, CachedPetHotMemoryRecord>>;
+  silentReconnectGrace?: boolean;
+  disconnectNoticeVisible?: boolean;
+  assignments?: Assignment[];
+  reports?: AgentReport[];
+  crossQuestions?: CrossAgentQuestion[];
+  worktreeOps?: WorktreeOperation[];
+  peerHosts?: PeerHostSummary[];
+  compositeProjects?: CompositeProject[];
+  capacity?: HostCapacitySnapshot | null;
+  computerSessions?: ComputerSession[];
+  terminals?: TerminalInfo[];
+  browserSessions?: BrowserSession[];
+  computerSettings?: ComputerSettings;
+  vaultCredentials?: HostCredential[];
+  agentProfiles?: AgentProfile[];
+  executorBindings?: ExecutorBinding[];
+  agentSoftware?: AgentSoftwareStatus[];
+  agentSoftwareLogs?: Readonly<Record<string, readonly string[]>>;
+  mcpOAuthEvent?: McpOAuthStreamEvent | null;
+  mcpOAuthSeq?: number;
+  knowledgeSources?: KnowledgeSource[];
+  specChanges?: SpecChange[];
+  notifications?: NotificationRecord[];
+  syncedDrafts?: Readonly<Record<string, SyncedDraft>>;
+  /** True once at least one authoritative Host snapshot (including `syncedDrafts`) has hydrated this store. */
+  syncedDraftsHydrated?: boolean;
+  /** True once secondary heavy slices (`library`, `reports`, `runs`, `specChanges`, etc.) are hydrated. */
+  deferredSlicesHydrated?: boolean;
+  /** Compact pending approval/question previews keyed by agentId for zero-N+1 Mobile Hub actions. */
+  pendingPreviews?: Readonly<Record<string, AgentPendingPreview>>;
+  conversations: Readonly<Record<string, ConversationState>>;
+  changesByWorkspace: Readonly<Partial<Record<string, ChangesState>>>;
+}
+
+export const PET_DETAIL_KEYS = [
+  "petConversations",
+  "petPhases",
+  "petOutbox",
+  "petDrafts",
+  "petTurns",
+  "petPermissions",
+  "petArtifacts",
+  "petLiveTraces",
+  "petWorkers",
+  "petDelegations",
+  "petMatters",
+  "petTriggers",
+  "petTriggerRuns",
+  "petCompactions",
+  "petConfigs",
+  "petHotMemory",
+  "petNotifications",
+] as const satisfies readonly (keyof HostState)[];
+
+export interface StoreChange {
+  treeChanged: boolean;
+  convIds?: readonly string[];
+  petIds?: readonly string[];
+  syncedDraftKeys?: readonly string[];
+}
+
+export interface HostStore {
+  readonly client: HostClient;
+  readonly directory?: HostDirectory;
+  readonly cache?: ClientCacheStorage;
+  readonly resources: ResourceCache;
+  readonly mediaScheduler?: MediaFetchScheduler;
+  /** Resolve the exact cache scope `(hostId, dataEpoch, grantId)` owning a workspace/agent/attachment ID. */
+  scopeForResource?(resourceId?: string): CacheScope | null;
+  /** Resolve the owning Host's priority media fetch scheduler (preserving Relay/constrained throttling). */
+  mediaSchedulerForResource?(resourceId?: string): MediaFetchScheduler | undefined;
+  /** Returns true when the resource (workspace, attachment, or primary Host) is served by a local loopback Host. */
+  isLocalResource?(resourceId?: string): boolean;
+  /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) for the Host owning `resourceId`, or `null` on loopback. */
+  routeKindForResource?(resourceId?: string): RouteKind | null;
+  recoverReceipt?(command: Command, signal?: AbortSignal): Promise<Receipt | null>;
+  connectionForWorkspace?(id: string): ConnectionStatus;
+  executorsForWorkspace?(id: string): ExecutorInfo[];
+  isLocalWorkspace?(id: string): boolean;
+  canWriteWorkspace?(id: string): boolean;
+  getState(): HostState;
+  subscribe(listener: () => void): () => void;
+  /** Subscribe with granular change hints (used by HostDirectory to skip full compose on streaming deltas). */
+  subscribeChange?(listener: (change: StoreChange) => void): () => void;
+  /** Subscribe only to non-conversation tree updates (Sidebar/Header/Tabs stay idle during streaming). */
+  subscribeTree?(listener: () => void): () => void;
+  /** Subscribe only to one Agent's conversation updates (zero cross-pane re-renders during streaming). */
+  subscribeConversation?(agentId: string, listener: () => void): () => void;
+  getConversation?(agentId: string): ConversationState | undefined;
+  /** Subscribe only to one Pet's stream, phase, outbox, and draft updates. */
+  subscribePet?(petId: string, listener: () => void, observeMessages?: boolean): () => void;
+  revalidateObservedPetMessages?(): void;
+  getPetConversation?(petId: string): PetConversationState | undefined;
+  setPetScrollAnchor?(petId: string, seq: number | null): void;
+  getPetScrollAnchor?(petId: string): number | null;
+  loadPetMessages?(
+    petId: string,
+    options?: { silent?: boolean; forceTail?: boolean; matterId?: string | null; limit?: number },
+  ): Promise<void>;
+  loadOlderPetMessages?(petId: string, limit?: number): Promise<void>;
+  loadNewerPetMessages?(petId: string, limit?: number): Promise<void>;
+  loadPetConfig?(petId: string): Promise<PetInstanceConfig | null>;
+  loadPetMatters?(petId: string): Promise<PetMatter[]>;
+  loadPetHotMemory?(petId: string): Promise<PetMemoryEntry[]>;
+  loadPetDelegations?(petId: string): Promise<PetDelegation[]>;
+  loadPetWorkers?(petId: string): Promise<PetWorkerSession[]>;
+  loadPetTurns?(petId: string, limit?: number): Promise<PetTurn[]>;
+  loadPetArtifacts?(petId: string): Promise<PetArtifact[]>;
+  loadPetPermissions?(petId: string): Promise<PetPendingPermission[]>;
+  loadPetTriggers?(petId: string): Promise<PetTriggerRule[]>;
+  loadPetTriggerRuns?(petId: string, options?: { triggerId?: string; limit?: number }): Promise<PetTriggerRun[]>;
+  loadPetCompactions?(petId: string): Promise<PetCompactionProposal[]>;
+  loadPetNotificationDeliveries?(petId: string, limit?: number): Promise<PetNotificationDelivery[]>;
+  sendPetOutbox?(
+    petId: string,
+    input: Omit<CommandInput<"pet.send">, "petId">,
+    commandId?: string,
+  ): Promise<PetOutboxItem>;
+  reconcilePetOutbox?(petId: string, commandId?: string): Promise<PetOutboxItem[]>;
+  retryPetOutboxItem?(petId: string, commandId: string): Promise<PetOutboxItem>;
+  dismissPetOutboxItem?(petId: string, commandId: string): Promise<void>;
+  /** Subscribe only to one synced draft key (`agent:<id>`, `new_agent:<wsId>`, `pet:<petId>`). */
+  subscribeSyncedDraft?(key: string, listener: () => void): () => void;
+  /** Re-fetch all visible cross-device synced drafts from the Host (1 lightweight read). */
+  refreshSyncedDrafts?(signal?: AbortSignal): Promise<void>;
+  /** Synchronize a saved, conflicted, or deleted draft directly into the store projection. */
+  setSyncedDraftState?(scope: SyncedDraftScope, targetId: string, draft: SyncedDraft | null, revision?: number): void;
+  savePetDraft?(
+    petId: string,
+    draft: Omit<PetSyncedDraft, "petId" | "updatedAt"> & { updatedAt?: number },
+  ): Promise<PetSyncedDraft>;
+  clearPetDraft?(petId: string): Promise<void>;
+  /** Notify Host SSE focus filter of currently visible agent IDs to suppress unfocused delta traffic. */
+  setObservedAgents?(agentIds: readonly string[] | null): void;
+  /** Loads the snapshot and keeps observing until stop(). */
+  start(): void;
+  stop(): void;
+  /** Softly suspends observation (e.g. mobile OS background) without clearing warm caches. */
+  suspend?(): void;
+  /** Resumes observation from the last durable cursor when warm state is intact. */
+  resume?(): void;
+  /** Wakes backoff or restarts stalled observation streams immediately. */
+  recheck?(options?: {
+    resetBackoff?: boolean;
+    force?: boolean;
+    waitForAttempt?: boolean;
+    routeChanged?: boolean;
+  }): Promise<void>;
+  /** Timestamp (epoch ms) of the last received SSE event or `: ping` heartbeat. */
+  lastActivityAt?(): number;
+  /** Stops observation, cleans listeners/timers/resources, and closes owned cache storage. */
+  dispose?(): void;
+  invalidate?(reason: string): void;
+  /** Clears acknowledged non-fatal protocol sync warnings from the store state. */
+  dismissSyncWarnings?(hostKey?: string): void;
+  /** Navigation may reuse an idle tail at the live stream cursor. Refreshes always read by default. */
+  loadConversation(
+    agentId: string,
+    options?: { silent?: boolean; prefetch?: boolean; reuseCurrent?: boolean },
+  ): Promise<void>;
+  /** Hydrates a single `detailOmitted` conversation item on demand and patches it into the live conversation projection. */
+  loadConversationItem?(agentId: string, itemId: string, signal?: AbortSignal): Promise<Item | null>;
+  /** Hydrates full executor model catalogs (`GET /api/executors/models`) on demand when compact snapshots omitted them. */
+  ensureExecutorModels?(executor?: string, signal?: AbortSignal): Promise<void>;
+  /** Re-probe just this executor and apply its full catalog even when compact SSE metadata is unchanged. */
+  refreshExecutorModels?(executor: string, signal?: AbortSignal): Promise<ExecutorInfo | null>;
+  /** Hydrates secondary heavy snapshot slices (`GET /api/snapshot/deferred`) on demand when `?deferHeavy=1` omitted them. */
+  ensureDeferredSnapshot?(signal?: AbortSignal): Promise<void>;
+  /** Speculatively pre-warms an idle resumable Agent's native CLI process (throttled, best-effort). */
+  warmAgent?(agentId: string): void;
+  /** While detached, keep this turn in the window when revalidating the conversation. */
+  setConversationReadAnchor?(agentId: string, turnIndex: number | null): void;
+  /** Preserve a native text selection while paging through a long transcript. */
+  setConversationSelection?(agentId: string, active: boolean): void;
+  prefetchOlderTurns?(agentId: string): void;
+  loadOlderTurns?(agentId: string): Promise<void>;
+  loadConversationAroundTurn?(agentId: string, turnIndex: number, signal?: AbortSignal): Promise<void>;
+  loadNewerTurns?(agentId: string): Promise<void>;
+  returnToLatestTurns?(agentId: string): Promise<void>;
+  peekWorkspaceFiles?(workspaceId: string): WorkspaceFileIndex | null;
+  workspaceFiles(workspaceId: string, refresh?: boolean): Promise<WorkspaceFileIndex>;
+  invalidateWorkspaceFiles?(workspaceId: string, paths?: readonly string[]): void;
+  subscribeWorkspaceFilesInvalidated?(listener: WorkspaceFilesInvalidatedListener): () => void;
+  loadWorkspaceChanges(workspaceId: string, options?: WorkspaceChangesReadOptions): void;
+  /** Actively observes a workspace's changes (pins Host FS watcher + auto-reloads on invalidation/reconnect). */
+  watchWorkspaceChanges?(workspaceId: string): () => void;
+  /** Commits freshly returned WorkspaceChanges directly into store + ResourceCache and invalidates open diffs. */
+  primeWorkspaceChanges?(workspaceId: string, data: WorkspaceChanges): void;
+  command<T extends CommandType>(type: T, input: CommandInput<T>, commandId?: string): Promise<Receipt>;
+}
+
+export interface HostStoreOptions {
+  isPetObserved?: (petId: string) => boolean;
+  reconnectDelayMs?: number;
+  cachedTree?: CachedHostTree["tree"];
+  /** Explicit IDB tree cache key, or `null` to disable IDB tree persistence for this store. */
+  treeCacheKey?: string | null;
+  /** Start after a credential exchange without consuming a previous session's boot hints. */
+  skipInitialCache?: boolean;
+  /** A same-origin cookie may be replaced in another tab while a boot read is pending. */
+  isCurrentCacheScope?: () => boolean;
+  /** Paired sources also require the binding's Host, epoch, grant and expiry to match on read. */
+  acceptCachedTree?: (tree: CachedHostTree) => boolean;
+  onInvalidated?: () => void;
+  onResourceInvalidated?: (prefixOrTag: string, options?: ResourceInvalidationOptions) => void;
+  /** Called when an SSE push primes a fresh resource payload (e.g. `agent.commands.updated`) so HostDirectory can prime instead of re-fetching. */
+  onSlashCommandsPrimed?: (event: {
+    workspaceId: string;
+    executor: string;
+    agentId: string | null;
+    commands: SlashCommand[];
+    origin: "live_session" | "workspace_probe" | "static";
+    probedAt: number;
+  }) => void;
+  cache?: ClientCacheStorage;
+  grantId?: string | null;
+  getProfile?: () => StreamProfile;
+  maxRamConversations?: number;
+  /** Soft limit for a paged conversation. Active and adjacent turns stay in memory even if larger. */
+  maxRamConversationBytes?: number;
+  /** Optional cross-tab shared SSE coordination key (Web/H5). Tabs sharing this key elect 1 Leader SSE stream via Web Locks + BroadcastChannel. */
+  sharedSseKey?: string | null;
+  /** Optional custom BroadcastChannel + Web Locks implementation for unit tests. */
+  sharedSseEnv?: SharedSseEnvironment;
+  /** Delay before suspending a hidden tab's Relay SSE stream to save free-tier Durable Object wakeups (default 30s; `0` disables). */
+  relayBgSuspendMs?: number;
+}
+
+const MAX_SYNC_WARNINGS = 20;
+const EMPTY_SYNC_WARNINGS: readonly HostSyncWarning[] = [];
+
+function sameSyncWarnings(a: readonly HostSyncWarning[] | undefined, b: readonly HostSyncWarning[]): boolean {
+  if (!a) return b.length === 0;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      !x ||
+      !y ||
+      x.id !== y.id ||
+      x.count !== y.count ||
+      x.code !== y.code ||
+      x.message !== y.message ||
+      x.recordId !== y.recordId ||
+      x.action !== y.action
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const initial: HostState = {
+  connection: "connecting",
+  connectionError: null,
+  syncWarnings: EMPTY_SYNC_WARNINGS,
+  seq: 0,
+  host: null,
+  executors: [],
+  projects: [],
+  workspaces: [],
+  agents: [],
+  library: [],
+  librarySettings: DEFAULT_LIBRARY_SETTINGS,
+  userPreferences: null,
+  schedules: [],
+  runs: [],
+  petDefaults: null,
+  pets: [],
+  primaryPetId: null,
+  petConfigs: {},
+  petConversations: {},
+  petPhases: {},
+  petTurns: {},
+  petWorkers: {},
+  petDelegations: {},
+  petMatters: {},
+  petTriggers: {},
+  petTriggerRuns: {},
+  petCompactions: {},
+  petNotifications: {},
+  petOutbox: {},
+  petDrafts: {},
+  petHotMemory: {},
+  silentReconnectGrace: false,
+  disconnectNoticeVisible: false,
+  assignments: [],
+  reports: [],
+  crossQuestions: [],
+  worktreeOps: [],
+  peerHosts: [],
+  capacity: null,
+  computerSessions: [],
+  terminals: [],
+  browserSessions: [],
+  computerSettings: DEFAULT_COMPUTER_SETTINGS,
+  vaultCredentials: [],
+  agentProfiles: [],
+  executorBindings: [],
+  agentSoftware: [],
+  agentSoftwareLogs: {},
+  mcpOAuthEvent: null,
+  mcpOAuthSeq: 0,
+  knowledgeSources: [],
+  specChanges: [],
+  notifications: [],
+  syncedDrafts: {},
+  syncedDraftsHydrated: false,
+  pendingPreviews: {},
+  conversations: {},
+  changesByWorkspace: {},
+};
+
+function upsert<T>(list: readonly T[], value: T, same: (a: T) => boolean): T[] {
+  const i = list.findIndex(same);
+  if (i === -1) return [...list, value];
+  const next = list.slice();
+  next[i] = value;
+  return next;
+}
+
+function turnRankLookup(turns: readonly Turn[], turnId: string): number {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn?.id === turnId) return turn.index;
+  }
+  return 0;
+}
+
+function sortItems(items: Item[], turns: readonly Turn[]): Item[] {
+  if (items.length <= 1) return items;
+  const index = new Map<string, number>();
+  for (const t of turns) index.set(t.id, t.index);
+  let sorted = true;
+  let previousRank = -Infinity;
+  let previousOrder = -Infinity;
+  for (const item of items) {
+    const rank = index.get(item.turnId) ?? 0;
+    if (previousRank > rank || (previousRank === rank && previousOrder > item.order)) {
+      sorted = false;
+      break;
+    }
+    previousRank = rank;
+    previousOrder = item.order;
+  }
+  if (sorted) return items;
+  return items.sort((a, b) => (index.get(a.turnId) ?? 0) - (index.get(b.turnId) ?? 0) || a.order - b.order);
+}
+
+function upsertSortedTurn(turns: readonly Turn[], turn: Turn, i: number): { turns: Turn[]; reordered: boolean } {
+  const prev = turns[i];
+  if (prev) {
+    const next = turns.slice();
+    next[i] = turn;
+    if (prev.index === turn.index) return { turns: next, reordered: false };
+    next.sort((a, b) => a.index - b.index);
+    return { turns: next, reordered: true };
+  }
+  const last = turns[turns.length - 1];
+  if (!last || last.index <= turn.index) {
+    return { turns: [...turns, turn], reordered: false };
+  }
+  const next = [...turns, turn].sort((a, b) => a.index - b.index);
+  return { turns: next, reordered: true };
+}
+
+function upsertSortedItem(items: readonly Item[], turns: readonly Turn[], item: Item, existingIdx: number): Item[] {
+  const prev = items[existingIdx];
+  if (prev) {
+    const next = items.slice();
+    next[existingIdx] = item;
+    if (prev.turnId === item.turnId && prev.order === item.order) {
+      return next;
+    }
+    return sortItems(next, turns);
+  }
+  const last = items[items.length - 1];
+  if (!last) return [item];
+  if (last.turnId === item.turnId) {
+    if (last.order <= item.order) return [...items, item];
+  } else {
+    const lastRank = turnRankLookup(turns, last.turnId);
+    const nextRank = turnRankLookup(turns, item.turnId);
+    if (lastRank < nextRank || (lastRank === nextRank && last.order <= item.order)) {
+      return [...items, item];
+    }
+  }
+  return sortItems([...items, item], turns);
+}
+
+type ConversationEvent = Extract<HostEvent, { type: "turn.upserted" | "item.upserted" | "item.removed" }> | StreamDelta;
+
+function extendStreamText(current: string, { offset, delta }: StreamDelta): string | null {
+  const overlap = current.length - offset;
+  if (overlap < 0) return null;
+  if (overlap >= delta.length) return current;
+  // HTTP can include the first part of a delta before SSE publishes the whole batch.
+  if (overlap > 0 && !current.endsWith(delta.slice(0, overlap))) return null;
+  return current + delta.slice(overlap);
+}
+
+function updateStreamingItem(item: Item, event: StreamDelta): Item | null | undefined {
+  if (event.field === "text" && (item.kind === "agent_message" || item.kind === "reasoning") && item.streaming) {
+    const text = extendStreamText(item.text, event);
+    if (text === null) return null;
+    return text === item.text ? undefined : { ...item, text };
+  }
+  if (event.field === "output" && item.kind === "tool_call" && item.status === "running") {
+    if (event.replace) {
+      return {
+        ...item,
+        output: event.delta,
+        ...(event.outputTruncated !== undefined ? { outputTruncated: event.outputTruncated } : {}),
+        ...(event.outputTotalBytes !== undefined ? { outputTotalBytes: event.outputTotalBytes } : {}),
+      };
+    }
+    const output = extendStreamText(item.output, event);
+    if (output === null) return null;
+    return output === item.output ? undefined : { ...item, output };
+  }
+  return undefined;
+}
+
+function mergeItem(current: Item | undefined, next: Item): Item {
+  // Conversation reads include unflushed text and can get ahead of the SSE replay.
+  if (next.kind === "agent_message" || next.kind === "reasoning") {
+    if (current?.kind === next.kind && next.streaming) {
+      if (!current.streaming) return current;
+      if (current.text.startsWith(next.text)) return { ...next, text: current.text };
+    }
+  } else if (next.kind === "tool_call" && current?.kind === next.kind) {
+    if (next.status === "running") {
+      if (current.status !== "running") return current;
+      if (current.output.startsWith(next.output)) return { ...next, output: current.output };
+    } else if (next.detailOmitted && !current.detailOmitted && current.status === next.status) {
+      // Preserve already-hydrated full tool_call details across compact refreshes / SSE replays.
+      return current;
+    }
+  } else if (next.kind === "permission_request" || next.kind === "question") {
+    if (current?.kind === next.kind && current.status !== "pending" && next.status === "pending") return current;
+  } else if (next.kind === "follow_up" && current?.kind === "follow_up" && current.revision > next.revision) {
+    return current;
+  }
+  return next;
+}
+
+function projectConversation(c: ConversationState, event: ConversationEvent): ConversationState {
+  if (event.type === "turn.upserted") {
+    const index = c.turns.findLastIndex((t) => t.id === event.turn.id);
+    const current = c.turns[index];
+    if (c.hasNewer && !current) return c;
+    if (current && current.status !== "running" && event.turn.status === "running") return c;
+    const { turns, reordered } = upsertSortedTurn(c.turns, event.turn, index);
+    const items = reordered ? sortItems(c.items.slice(), turns) : c.items;
+    const seq = "seq" in event && typeof event.seq === "number" ? Math.max(c.seq ?? 0, event.seq) : c.seq;
+    const oldestTurnIndex = c.oldestTurnIndex ?? turns[0]?.index ?? null;
+    const newestTurnIndex = turns[turns.length - 1]?.index ?? c.newestTurnIndex ?? null;
+    return { ...c, turns, items, oldestTurnIndex, newestTurnIndex, ...(seq !== undefined ? { seq } : {}) };
+  }
+  if (event.type === "item.removed") {
+    const seq = "seq" in event && typeof event.seq === "number" ? Math.max(c.seq ?? 0, event.seq) : c.seq;
+    const items = c.items.filter((item) => item.id !== event.itemId);
+    if (items.length === c.items.length) return seq !== c.seq ? { ...c, ...(seq !== undefined ? { seq } : {}) } : c;
+    return { ...c, items, ...(seq !== undefined ? { seq } : {}) };
+  }
+  if (event.type === "item.upserted") {
+    if (c.hasNewer && !c.turns.some((t) => t.id === event.item.turnId)) return c;
+    const index = c.items.findLastIndex((item) => item.id === event.item.id);
+    const current = c.items[index];
+    const item = mergeItem(current, event.item);
+    if (item === current) return c;
+    const items = upsertSortedItem(c.items, c.turns, item, index);
+    const seq = "seq" in event && typeof event.seq === "number" ? Math.max(c.seq ?? 0, event.seq) : c.seq;
+    return { ...c, items, ...(seq !== undefined ? { seq } : {}) };
+  }
+
+  const i = c.items.findLastIndex((item) => item.id === event.itemId);
+  const item = c.items[i];
+  if (!item) return c;
+  const next = updateStreamingItem(item, event);
+  if (!next) return c;
+  const items = c.items.slice();
+  items[i] = next;
+  return retainConversationLayout({ ...c, items }, c);
+}
+
+function replayConversationEvents(
+  conversation: ConversationState,
+  updates: ReadonlyMap<string, ConversationEvent[]>,
+  pageSeq: number | undefined,
+): ConversationState {
+  let next = conversation;
+  for (const events of updates.values()) {
+    for (const event of events) {
+      if ("seq" in event && pageSeq !== undefined && event.seq <= pageSeq) continue;
+      next = projectConversation(next, event);
+    }
+  }
+  return next;
+}
+
+function updateConversation(state: HostState, agentId: string, event: ConversationEvent): HostState {
+  const current = state.conversations[agentId];
+  if (current?.status !== "ready") return state;
+  const next = projectConversation(current, event);
+  if (next === current) return state;
+  return { ...state, conversations: { ...state.conversations, [agentId]: next } };
+}
+
+function omitKey<T>(record: Readonly<Record<string, T>> | undefined, key: string): Record<string, T> {
+  if (!record || !(key in record)) return { ...(record ?? {}) };
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+function petOutboxReceiptMessageId(item: PetOutboxItem): string | null {
+  const raw = item.receipt?.result?.messageId;
+  return typeof raw === "string" && raw.length > 0 ? raw : null;
+}
+
+function isPetOutboxSettledByMessage(item: PetOutboxItem, msg: PetPublicMessage): boolean {
+  if (item.petId !== msg.petId) return false;
+  if (msg.clientCommandId && msg.clientCommandId === item.commandId) return true;
+  const receiptMsgId = petOutboxReceiptMessageId(item);
+  if (receiptMsgId && receiptMsgId === msg.messageId) return true;
+  if (
+    item.commandType === "pet.choice.answer" &&
+    item.status === "accepted" &&
+    item.payload.messageId === msg.messageId &&
+    msg.choices.some((c) => c.chosen)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function prunePetOutboxForMessages(
+  outbox: readonly PetOutboxItem[] | undefined,
+  messages: readonly PetPublicMessage[],
+): { kept: readonly PetOutboxItem[]; prunedIds: string[] } {
+  if (!outbox || outbox.length === 0 || messages.length === 0) {
+    return { kept: outbox ?? [], prunedIds: [] };
+  }
+  const kept: PetOutboxItem[] = [];
+  const prunedIds: string[] = [];
+  for (const item of outbox) {
+    if (messages.some((m) => isPetOutboxSettledByMessage(item, m))) {
+      prunedIds.push(item.commandId);
+    } else {
+      kept.push(item);
+    }
+  }
+  return { kept, prunedIds };
+}
+
+function upsertSortedPetMessages(
+  existing: readonly PetPublicMessage[],
+  incoming: readonly PetPublicMessage[],
+): PetPublicMessage[] {
+  if (incoming.length === 0) return existing.slice();
+  if (incoming.length === 1) {
+    const [msg] = incoming;
+    if (msg) {
+      const last = existing[existing.length - 1];
+      if (!last || msg.seq > last.seq) {
+        return [...existing, msg];
+      }
+      if (last.messageId === msg.messageId && last.seq === msg.seq) {
+        const next = existing.slice();
+        next[next.length - 1] = msg;
+        return next;
+      }
+    }
+  }
+  const byId = new Map<string, PetPublicMessage>();
+  for (const m of existing) byId.set(m.messageId, m);
+  for (const m of incoming) byId.set(m.messageId, m);
+  return [...byId.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function pruneDeletedWorkspaces(s: HostState, workspaceIds: ReadonlySet<string>, deletedProjectId?: string): HostState {
+  const projects = deletedProjectId ? s.projects.filter((p) => p.id !== deletedProjectId) : s.projects;
+  if (workspaceIds.size === 0 && !deletedProjectId) return s;
+
+  let workspacesChanged = false;
+  const workspaces: Workspace[] = [];
+  for (const w of s.workspaces) {
+    if (workspaceIds.has(w.id)) {
+      workspacesChanged = true;
+      continue;
+    }
+    if (w.originWorkspaceId && workspaceIds.has(w.originWorkspaceId)) {
+      workspacesChanged = true;
+      workspaces.push({ ...w, originWorkspaceId: null });
+    } else {
+      workspaces.push(w);
+    }
+  }
+
+  const deletedAgentIds = new Set<string>();
+  let deletedArchivedAgents = 0;
+  for (const a of s.agents) {
+    if (workspaceIds.has(a.workspaceId)) {
+      deletedAgentIds.add(a.id);
+      if (a.archived) deletedArchivedAgents += 1;
+    }
+  }
+
+  const agents = deletedAgentIds.size > 0 ? s.agents.filter((a) => !deletedAgentIds.has(a.id)) : s.agents;
+  const archivedAgentTotal =
+    s.archivedAgentTotal !== undefined && deletedArchivedAgents > 0
+      ? Math.max(0, s.archivedAgentTotal - deletedArchivedAgents)
+      : s.archivedAgentTotal;
+
+  let conversations = s.conversations;
+  if (deletedAgentIds.size > 0) {
+    let convChanged = false;
+    const nextConvs: Record<string, ConversationState> = {};
+    for (const [k, v] of Object.entries(s.conversations)) {
+      if (deletedAgentIds.has(k)) {
+        convChanged = true;
+      } else {
+        nextConvs[k] = v;
+      }
+    }
+    if (convChanged) conversations = nextConvs;
+  }
+
+  const schedules =
+    workspaceIds.size > 0
+      ? s.schedules.filter((sched) => sched.workspaceId === null || !workspaceIds.has(sched.workspaceId))
+      : s.schedules;
+  const runs =
+    workspaceIds.size > 0 || deletedAgentIds.size > 0
+      ? s.runs.filter(
+          (run) =>
+            (run.workspaceId === null || !workspaceIds.has(run.workspaceId)) &&
+            (run.agentId === null || !deletedAgentIds.has(run.agentId)),
+        )
+      : s.runs;
+
+  let changesByWorkspace = s.changesByWorkspace;
+  if (workspaceIds.size > 0) {
+    let chChanged = false;
+    const nextChanges: Partial<Record<string, ChangesState>> = {};
+    for (const [k, v] of Object.entries(s.changesByWorkspace)) {
+      if (workspaceIds.has(k)) {
+        chChanged = true;
+      } else if (v !== undefined) {
+        nextChanges[k] = v;
+      }
+    }
+    if (chChanged) changesByWorkspace = nextChanges;
+  }
+
+  let syncedDrafts = s.syncedDrafts;
+  if (s.syncedDrafts && (workspaceIds.size > 0 || deletedAgentIds.size > 0)) {
+    let draftChanged = false;
+    const nextDrafts: Record<string, SyncedDraft> = {};
+    for (const [k, d] of Object.entries(s.syncedDrafts)) {
+      const drop =
+        (d.workspaceId !== null && workspaceIds.has(d.workspaceId)) ||
+        (d.scope === "new_agent" && workspaceIds.has(d.targetId)) ||
+        (d.scope === "agent" && deletedAgentIds.has(d.targetId));
+      if (drop) draftChanged = true;
+      else nextDrafts[k] = d;
+    }
+    if (draftChanged) syncedDrafts = nextDrafts;
+  }
+
+  let knowledgeSources = s.knowledgeSources;
+  let specChanges = s.specChanges;
+  if (s.knowledgeSources && (workspaceIds.size > 0 || deletedProjectId)) {
+    const removedSourceIds = new Set<string>();
+    const keptSources: KnowledgeSource[] = [];
+    for (const ks of s.knowledgeSources) {
+      const drop =
+        (ks.workspaceId !== null && workspaceIds.has(ks.workspaceId)) ||
+        (deletedProjectId !== undefined && ks.projectId === deletedProjectId);
+      if (drop) removedSourceIds.add(ks.id);
+      else keptSources.push(ks);
+    }
+    if (removedSourceIds.size > 0) {
+      knowledgeSources = keptSources;
+      if (s.specChanges) {
+        specChanges = s.specChanges.filter((c) => !removedSourceIds.has(c.sourceId));
+      }
+    }
+  }
+
+  const notifications =
+    s.notifications && (workspaceIds.size > 0 || deletedAgentIds.size > 0)
+      ? s.notifications.filter(
+          (n) =>
+            (!n.workspaceId || !workspaceIds.has(n.workspaceId)) && (!n.agentId || !deletedAgentIds.has(n.agentId)),
+        )
+      : s.notifications;
+  const terminals =
+    s.terminals && workspaceIds.size > 0
+      ? s.terminals.filter((term) => !workspaceIds.has(term.workspaceId))
+      : s.terminals;
+  const browserSessions =
+    s.browserSessions && workspaceIds.size > 0
+      ? s.browserSessions.filter((b) => !b.workspaceId || !workspaceIds.has(b.workspaceId))
+      : s.browserSessions;
+  const computerSessions =
+    s.computerSessions && (workspaceIds.size > 0 || deletedAgentIds.size > 0)
+      ? s.computerSessions.filter(
+          (c) =>
+            (!c.workspaceId || !workspaceIds.has(c.workspaceId)) && (!c.agentId || !deletedAgentIds.has(c.agentId)),
+        )
+      : s.computerSessions;
+  const assignments =
+    s.assignments && (workspaceIds.size > 0 || deletedAgentIds.size > 0)
+      ? s.assignments.filter(
+          (a) =>
+            !workspaceIds.has(a.targetWorkspaceId) &&
+            !deletedAgentIds.has(a.fromAgent.agentId) &&
+            (!a.toAgent || !deletedAgentIds.has(a.toAgent.agentId)),
+        )
+      : s.assignments;
+  const reports =
+    s.reports && deletedAgentIds.size > 0 ? s.reports.filter((r) => !deletedAgentIds.has(r.agentId)) : s.reports;
+  const crossQuestions =
+    s.crossQuestions && deletedAgentIds.size > 0
+      ? s.crossQuestions.filter(
+          (q) => !deletedAgentIds.has(q.fromAgent.agentId) && !deletedAgentIds.has(q.toAgent.agentId),
+        )
+      : s.crossQuestions;
+
+  let pendingPreviews = s.pendingPreviews;
+  if (s.pendingPreviews && deletedAgentIds.size > 0) {
+    let previewChanged = false;
+    const nextPreviews: Record<string, AgentPendingPreview> = {};
+    for (const [aid, preview] of Object.entries(s.pendingPreviews)) {
+      if (deletedAgentIds.has(aid)) previewChanged = true;
+      else nextPreviews[aid] = preview;
+    }
+    if (previewChanged) pendingPreviews = nextPreviews;
+  }
+
+  return {
+    ...s,
+    projects,
+    workspaces: workspacesChanged ? workspaces : s.workspaces,
+    agents,
+    ...(archivedAgentTotal !== undefined ? { archivedAgentTotal } : {}),
+    conversations,
+    schedules,
+    runs,
+    changesByWorkspace,
+    ...(syncedDrafts !== undefined ? { syncedDrafts } : {}),
+    ...(pendingPreviews !== undefined ? { pendingPreviews } : {}),
+    ...(knowledgeSources !== undefined ? { knowledgeSources } : {}),
+    ...(specChanges !== undefined ? { specChanges } : {}),
+    ...(notifications !== undefined ? { notifications } : {}),
+    ...(terminals !== undefined ? { terminals } : {}),
+    ...(browserSessions !== undefined ? { browserSessions } : {}),
+    ...(computerSessions !== undefined ? { computerSessions } : {}),
+    ...(assignments !== undefined ? { assignments } : {}),
+    ...(reports !== undefined ? { reports } : {}),
+    ...(crossQuestions !== undefined ? { crossQuestions } : {}),
+  };
+}
+
+/** Applies one durable event. Pure; exported for tests. */
+export function applyEvent(state: HostState, e: HostEvent): HostState {
+  if (e.seq <= state.seq) return state;
+  const s: HostState = { ...state, seq: e.seq };
+  switch (e.type) {
+    case "host.cursor":
+      return s;
+    case "library.upserted":
+      return { ...s, library: upsert(s.library, e.entry, (entry) => entry.id === e.entry.id) };
+    case "library.removed":
+      return { ...s, library: s.library.filter((entry) => entry.id !== e.entryId) };
+    case "library.settings.updated":
+      return { ...s, librarySettings: e.settings };
+    case "preferences.updated":
+      return { ...s, userPreferences: e.preferences };
+    case "host.permissions.updated":
+      return { ...s, permissionSettings: e.settings };
+    case "host.autoResume.updated":
+      return { ...s, autoResumeSettings: e.settings };
+    case "executors.updated":
+      return { ...s, executors: preserveHydratedExecutorModels(s.executors, e.executors) };
+    case "project.upserted":
+      return { ...s, projects: upsert(s.projects, e.project, (p) => p.id === e.project.id) };
+    case "project.deleted": {
+      const wsIds = new Set(s.workspaces.filter((w) => w.projectId === e.projectId).map((w) => w.id));
+      return pruneDeletedWorkspaces(s, wsIds, e.projectId);
+    }
+    case "workspace.upserted":
+      return { ...s, workspaces: upsert(s.workspaces, e.workspace, (w) => w.id === e.workspace.id) };
+    case "workspace.deleted":
+      return pruneDeletedWorkspaces(s, new Set([e.workspaceId]));
+    case "agent.upserted": {
+      const prev = s.agents.find((a) => a.id === e.agent.id);
+      let archivedAgentTotal = s.archivedAgentTotal;
+      if (archivedAgentTotal !== undefined && prev && prev.archived !== e.agent.archived) {
+        archivedAgentTotal = Math.max(0, archivedAgentTotal + (e.agent.archived ? 1 : -1));
+      }
+      const nextPreviews =
+        !e.agent.attention && s.pendingPreviews?.[e.agent.id]
+          ? omitKey(s.pendingPreviews, e.agent.id)
+          : s.pendingPreviews;
+      return {
+        ...s,
+        agents: upsert(s.agents, e.agent, (a) => a.id === e.agent.id),
+        ...(archivedAgentTotal !== undefined ? { archivedAgentTotal } : {}),
+        ...(nextPreviews !== s.pendingPreviews ? { pendingPreviews: nextPreviews } : {}),
+      };
+    }
+    case "schedule.upserted":
+      return {
+        ...s,
+        schedules:
+          e.schedule.deletedAt === null
+            ? upsert(s.schedules, e.schedule, (schedule) => schedule.id === e.schedule.id)
+            : s.schedules.filter((schedule) => schedule.id !== e.schedule.id),
+        ...(e.schedule.deletedAt !== null && s.notifications
+          ? { notifications: s.notifications.filter((n) => n.scheduleId !== e.schedule.id) }
+          : {}),
+      };
+    case "run.upserted":
+      return { ...s, runs: upsert(s.runs, e.run, (run) => run.id === e.run.id) };
+    case "pet.defaults.updated":
+      return { ...s, petDefaults: e.defaults };
+    case "pet.upserted": {
+      const nextPets = upsert(s.pets, e.pet, (p) => p.petId === e.pet.petId);
+      const pets = e.pet.isPrimary
+        ? nextPets.map((p) => (p.petId === e.pet.petId ? p : { ...p, isPrimary: false }))
+        : nextPets;
+      const primaryPetId = e.pet.isPrimary
+        ? e.pet.petId
+        : s.primaryPetId === e.pet.petId
+          ? (pets.find((p) => p.isPrimary && p.status !== "archived")?.petId ?? null)
+          : s.primaryPetId;
+      const petConfigs = e.config ? { ...(s.petConfigs ?? {}), [e.pet.petId]: e.config } : s.petConfigs;
+      return {
+        ...s,
+        pets,
+        primaryPetId,
+        ...(petConfigs !== undefined ? { petConfigs } : {}),
+      };
+    }
+    case "pet.removed": {
+      const pets = s.pets.filter((p) => p.petId !== e.petId);
+      const primaryPetId =
+        s.primaryPetId === e.petId
+          ? (pets.find((p) => p.isPrimary && p.status !== "archived")?.petId ?? null)
+          : s.primaryPetId;
+      const nextDelegations: Record<string, readonly PetDelegation[]> = {};
+      if (s.petDelegations) {
+        for (const [pid, list] of Object.entries(s.petDelegations)) {
+          if (pid === e.petId) continue;
+          nextDelegations[pid] = list.filter((d) => d.fromPet.petId !== e.petId && d.toPet.petId !== e.petId);
+        }
+      }
+      return {
+        ...s,
+        pets,
+        primaryPetId,
+        petConfigs: omitKey(s.petConfigs, e.petId),
+        petConversations: omitKey(s.petConversations, e.petId),
+        petPhases: omitKey(s.petPhases, e.petId),
+        petTurns: omitKey(s.petTurns, e.petId),
+        petPermissions: omitKey(s.petPermissions, e.petId),
+        petArtifacts: omitKey(s.petArtifacts, e.petId),
+        petWorkers: omitKey(s.petWorkers, e.petId),
+        petDelegations: nextDelegations,
+        petMatters: omitKey(s.petMatters, e.petId),
+        petTriggers: omitKey(s.petTriggers, e.petId),
+        petTriggerRuns: omitKey(s.petTriggerRuns, e.petId),
+        petCompactions: omitKey(s.petCompactions, e.petId),
+        petNotifications: omitKey(s.petNotifications, e.petId),
+        petOutbox: omitKey(s.petOutbox, e.petId),
+        petDrafts: omitKey(s.petDrafts, e.petId),
+        petHotMemory: omitKey(s.petHotMemory, e.petId),
+        ...(s.notifications ? { notifications: s.notifications.filter((n) => n.petId !== e.petId) } : {}),
+      };
+    }
+    case "pet.message.upserted": {
+      const msg = e.message;
+      const prevConvs = s.petConversations ?? {};
+      const curConv = prevConvs[msg.petId];
+      let nextConvs = prevConvs;
+      if (curConv?.status === "ready") {
+        const alreadyPresent = curConv.messages.some((m) => m.messageId === msg.messageId);
+        if (curConv.hasNewer && curConv.newestSeq !== null && msg.seq > curConv.newestSeq && !alreadyPresent) {
+          nextConvs = {
+            ...prevConvs,
+            [msg.petId]: { ...curConv, hasNewer: true, seq: Math.max(curConv.seq ?? 0, e.seq) },
+          };
+        } else {
+          const messages = upsertSortedPetMessages(curConv.messages, [msg]);
+          nextConvs = {
+            ...prevConvs,
+            [msg.petId]: {
+              ...curConv,
+              messages,
+              oldestSeq: messages[0]?.seq ?? curConv.oldestSeq,
+              newestSeq: messages.at(-1)?.seq ?? curConv.newestSeq,
+              seq: Math.max(curConv.seq ?? 0, e.seq),
+            },
+          };
+        }
+      }
+      let nextPhases = s.petPhases;
+      if (nextPhases?.[msg.petId] && msg.role === "pet" && msg.intent !== "progress") {
+        nextPhases = omitKey(nextPhases, msg.petId);
+      }
+      const petIdx = s.pets.findIndex((p) => p.petId === msg.petId);
+      let nextPets = s.pets;
+      const wasAlreadyInConv = Boolean(
+        curConv?.status === "ready" && curConv.messages.some((m) => m.messageId === msg.messageId),
+      );
+      const existingPet = petIdx !== -1 ? s.pets[petIdx] : undefined;
+      if (existingPet) {
+        const preview = petMessagePreview(msg);
+        const newerActivity = (existingPet.latestActivityAt ?? 0) < msg.createdAt;
+        const newerPreview = preview !== null && (existingPet.latestMessage?.createdAt ?? 0) <= msg.createdAt;
+        const isNewUnreadPetMsg =
+          !wasAlreadyInConv &&
+          msg.role === "pet" &&
+          msg.intent !== "progress" &&
+          msg.seq > (existingPet.lastReadSeq ?? 0);
+        if (newerActivity || newerPreview || isNewUnreadPetMsg) {
+          const copy = s.pets.slice();
+          copy[petIdx] = {
+            ...existingPet,
+            ...(newerActivity ? { latestActivityAt: msg.createdAt } : {}),
+            ...(newerPreview ? { latestMessage: preview } : {}),
+            ...(isNewUnreadPetMsg ? { unreadCount: (existingPet.unreadCount ?? 0) + 1 } : {}),
+          };
+          nextPets = copy;
+        }
+      }
+      let nextArtifacts = s.petArtifacts;
+      const prevArtifactList = nextArtifacts?.[msg.petId];
+      if (msg.artifacts.length > 0 && prevArtifactList) {
+        const byId = new Map(prevArtifactList.map((a) => [a.artifactId, a]));
+        for (const a of msg.artifacts) byId.set(a.artifactId, a);
+        const merged = [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
+        nextArtifacts = { ...nextArtifacts, [msg.petId]: merged };
+      }
+      const prevOutbox = s.petOutbox;
+      let nextOutbox = prevOutbox;
+      const existingOutbox = prevOutbox?.[msg.petId];
+      if (existingOutbox && existingOutbox.length > 0) {
+        const { kept, prunedIds } = prunePetOutboxForMessages(existingOutbox, [msg]);
+        if (prunedIds.length > 0) {
+          nextOutbox = kept.length > 0 ? { ...prevOutbox, [msg.petId]: kept } : omitKey(prevOutbox, msg.petId);
+        }
+      }
+      return {
+        ...s,
+        pets: nextPets,
+        petConversations: nextConvs,
+        ...(nextPhases !== undefined ? { petPhases: nextPhases } : {}),
+        ...(nextArtifacts !== s.petArtifacts ? { petArtifacts: nextArtifacts } : {}),
+        ...(nextOutbox !== prevOutbox ? { petOutbox: nextOutbox } : {}),
+      };
+    }
+    case "pet.message.removed": {
+      const prevConvs = s.petConversations ?? {};
+      const curConv = prevConvs[e.petId];
+      if (!curConv || curConv.status !== "ready") return s;
+      const messages = curConv.messages.filter((m) => m.messageId !== e.messageId);
+      if (messages.length === curConv.messages.length) return s;
+      return {
+        ...s,
+        petConversations: {
+          ...prevConvs,
+          [e.petId]: {
+            ...curConv,
+            messages,
+            oldestSeq: messages[0]?.seq ?? null,
+            newestSeq: messages.at(-1)?.seq ?? null,
+            seq: Math.max(curConv.seq ?? 0, e.seq),
+          },
+        },
+      };
+    }
+    case "pet.permission.upserted": {
+      const prevPerms = s.petPermissions ?? {};
+      const existing = prevPerms[e.permission.petId] ?? [];
+      const nextList = upsert(existing, e.permission, (p) => p.requestId === e.permission.requestId).sort(
+        (a, b) => a.createdAt - b.createdAt,
+      );
+      return {
+        ...s,
+        petPermissions: { ...prevPerms, [e.permission.petId]: nextList },
+      };
+    }
+    case "pet.permission.resolved": {
+      const prevPerms = s.petPermissions ?? {};
+      const existing = prevPerms[e.petId];
+      if (!existing || existing.length === 0) return s;
+      const nextList = existing.filter((p) => p.requestId !== e.requestId);
+      return {
+        ...s,
+        petPermissions: nextList.length > 0 ? { ...prevPerms, [e.petId]: nextList } : omitKey(prevPerms, e.petId),
+      };
+    }
+    case "pet.turn.upserted": {
+      const prevTurns = s.petTurns ?? {};
+      const existing = prevTurns[e.turn.petId] ?? [];
+      const nextList = upsert(existing, e.turn, (t) => t.turnId === e.turn.turnId)
+        .sort((a, b) => b.queuedAt - a.queuedAt || (a.turnId === b.turnId ? 0 : b.turnId < a.turnId ? -1 : 1))
+        .slice(0, 200);
+      let nextPhases = s.petPhases;
+      const hasActiveTurn = nextList.some((t) => t.status === "queued" || t.status === "running");
+      const phase = nextPhases?.[e.turn.petId];
+      if (
+        nextPhases &&
+        phase &&
+        e.turn.status !== "queued" &&
+        e.turn.status !== "running" &&
+        (phase.turnId === e.turn.turnId || !hasActiveTurn)
+      ) {
+        nextPhases = omitKey(nextPhases, e.turn.petId);
+      }
+      return {
+        ...s,
+        petTurns: { ...prevTurns, [e.turn.petId]: nextList },
+        ...(nextPhases !== undefined ? { petPhases: nextPhases } : {}),
+      };
+    }
+    case "pet.worker.upserted": {
+      const prevWorkers = s.petWorkers ?? {};
+      const existing = prevWorkers[e.worker.petId] ?? [];
+      const nextList = upsert(existing, e.worker, (w) => w.workerId === e.worker.workerId).sort(
+        (a, b) => b.updatedAt - a.updatedAt,
+      );
+      return {
+        ...s,
+        petWorkers: { ...prevWorkers, [e.worker.petId]: nextList },
+      };
+    }
+    case "pet.delegation.upserted": {
+      const prevDelegations = s.petDelegations ?? {};
+      const nextDelegations = { ...prevDelegations };
+      const hostId = s.host?.id;
+      const targetPetIds = new Set<string>();
+      if (!hostId || e.delegation.fromPet.hostId === hostId) targetPetIds.add(e.delegation.fromPet.petId);
+      if (hostId && e.delegation.toPet.hostId === hostId) targetPetIds.add(e.delegation.toPet.petId);
+      if (targetPetIds.size === 0) targetPetIds.add(e.delegation.fromPet.petId);
+      for (const pid of targetPetIds) {
+        const existing = nextDelegations[pid] ?? [];
+        nextDelegations[pid] = upsert(existing, e.delegation, (d) => d.delegationId === e.delegation.delegationId).sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        );
+      }
+      return {
+        ...s,
+        petDelegations: nextDelegations,
+      };
+    }
+    case "pet.matter.upserted": {
+      const prevMatters = s.petMatters ?? {};
+      const existing = prevMatters[e.matter.petId] ?? [];
+      const nextList = upsert(existing, e.matter, (m) => m.matterId === e.matter.matterId).sort(
+        (a, b) => b.updatedAt - a.updatedAt,
+      );
+      return {
+        ...s,
+        petMatters: { ...prevMatters, [e.matter.petId]: nextList },
+      };
+    }
+    case "pet.trigger.upserted": {
+      const prevTriggers = s.petTriggers ?? {};
+      const existing = prevTriggers[e.trigger.petId] ?? [];
+      const nextList = upsert(existing, e.trigger, (t) => t.triggerId === e.trigger.triggerId).sort(
+        (a, b) => b.updatedAt - a.updatedAt,
+      );
+      return {
+        ...s,
+        petTriggers: { ...prevTriggers, [e.trigger.petId]: nextList },
+      };
+    }
+    case "pet.triggerRun.created": {
+      const prevRuns = s.petTriggerRuns ?? {};
+      const existing = prevRuns[e.run.petId] ?? [];
+      const nextList = upsert(existing, e.run, (r) => r.runId === e.run.runId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 200);
+      return {
+        ...s,
+        petTriggerRuns: { ...prevRuns, [e.run.petId]: nextList },
+      };
+    }
+    case "pet.compaction.upserted": {
+      const prevCompactions = s.petCompactions ?? {};
+      const existing = prevCompactions[e.proposal.petId] ?? [];
+      const nextList = upsert(existing, e.proposal, (p) => p.proposalId === e.proposal.proposalId).sort(
+        (a, b) => b.createdAt - a.createdAt,
+      );
+      return {
+        ...s,
+        petCompactions: { ...prevCompactions, [e.proposal.petId]: nextList },
+      };
+    }
+    case "pet.notification.delivered": {
+      const prevNotifs = s.petNotifications ?? {};
+      const existing = prevNotifs[e.delivery.petId] ?? [];
+      const nextList = upsert(existing, e.delivery, (d) => d.deliveryId === e.delivery.deliveryId)
+        .sort((a, b) => b.createdAt - a.createdAt)
+        .slice(0, 200);
+      return {
+        ...s,
+        petNotifications: { ...prevNotifs, [e.delivery.petId]: nextList },
+      };
+    }
+    case "turn.upserted":
+      return updateConversation(s, e.turn.agentId, e);
+    case "item.upserted": {
+      const next = updateConversation(s, e.item.agentId, e);
+      if (e.item.kind === "permission_request" || e.item.kind === "question") {
+        const preview = projectAgentPendingPreview(e.item);
+        const curPreviews = next.pendingPreviews ?? {};
+        if (preview) {
+          return { ...next, pendingPreviews: { ...curPreviews, [e.item.agentId]: preview } };
+        }
+        if (curPreviews[e.item.agentId]?.requestId === e.item.requestId) {
+          return { ...next, pendingPreviews: omitKey(curPreviews, e.item.agentId) };
+        }
+      }
+      return next;
+    }
+    case "item.removed":
+      return updateConversation(s, e.agentId, e);
+    case "assignment.upserted": {
+      const previous = s.assignments?.find((a) => a.id === e.assignment.id);
+      const assignments = upsert(s.assignments ?? [], e.assignment, (a) => a.id === e.assignment.id);
+      const pins = new Set(assignmentReportIds(e.assignment));
+      const released = previous && assignmentReportIds(previous).some((id) => !pins.has(id));
+      return released
+        ? { ...s, assignments, reports: projectAgentReports(s.reports ?? [], assignments) }
+        : { ...s, assignments };
+    }
+    case "report.created":
+      return {
+        ...s,
+        reports: projectAgentReports(
+          upsert(s.reports ?? [], e.report, (r) => r.id === e.report.id),
+          s.assignments ?? [],
+        ),
+      };
+    case "crossQuestion.upserted":
+      return { ...s, crossQuestions: upsert(s.crossQuestions ?? [], e.question, (q) => q.id === e.question.id) };
+    case "worktreeOp.upserted":
+      return { ...s, worktreeOps: upsert(s.worktreeOps ?? [], e.operation, (op) => op.id === e.operation.id) };
+    case "peer.upserted":
+      return { ...s, peerHosts: upsert(s.peerHosts ?? [], e.peer, (p) => p.hostId === e.peer.hostId) };
+    case "peer.removed":
+      return { ...s, peerHosts: (s.peerHosts ?? []).filter((p) => p.hostId !== e.hostId) };
+    case "computer.session.upserted":
+      return {
+        ...s,
+        computerSessions: upsert(s.computerSessions ?? [], e.session, (sess) => sess.id === e.session.id),
+      };
+    case "computer.session.removed":
+      return {
+        ...s,
+        computerSessions: (s.computerSessions ?? []).filter((sess) => sess.id !== e.sessionId),
+      };
+    case "computer.handoff.requested": {
+      const list = s.computerSessions ?? [];
+      const idx = list.findIndex((sess) => sess.id === e.sessionId);
+      const existingSession = idx === -1 ? undefined : list[idx];
+      if (!existingSession) return s;
+      const computerSessions = list.slice();
+      computerSessions[idx] = { ...existingSession, state: "handoff_waiting", handoff: e.handoff };
+      return { ...s, computerSessions };
+    }
+    case "computer.settings.upserted":
+      return { ...s, computerSettings: e.settings };
+    case "terminal.upserted":
+      return {
+        ...s,
+        terminals: upsert(s.terminals ?? [], e.terminal, (t) => t.id === e.terminal.id),
+      };
+    case "terminal.removed":
+      return {
+        ...s,
+        terminals: (s.terminals ?? []).filter((t) => t.id !== e.terminalId),
+      };
+    case "browser.session.upserted":
+      return {
+        ...s,
+        browserSessions: upsert(s.browserSessions ?? [], e.session, (sess) => sess.id === e.session.id),
+      };
+    case "browser.session.removed":
+      return {
+        ...s,
+        browserSessions: (s.browserSessions ?? []).filter((sess) => sess.id !== e.sessionId),
+      };
+    case "browser.handoff.requested": {
+      const list = s.browserSessions ?? [];
+      const idx = list.findIndex((sess) => sess.id === e.sessionId);
+      const existingSession = idx === -1 ? undefined : list[idx];
+      if (!existingSession) return s;
+      const browserSessions = list.slice();
+      browserSessions[idx] = { ...existingSession, state: "handoff_waiting", handoff: e.handoff };
+      return { ...s, browserSessions };
+    }
+    case "vault.updated":
+      return { ...s, vaultCredentials: e.credentials };
+    case "profiles.updated":
+      return { ...s, agentProfiles: e.profiles };
+    case "bindings.updated":
+      return { ...s, executorBindings: e.bindings };
+    case "knowledge.source.upserted":
+      return {
+        ...s,
+        knowledgeSources: upsert(s.knowledgeSources ?? [], e.source, (src) => src.id === e.source.id),
+      };
+    case "knowledge.source.removed":
+      return {
+        ...s,
+        knowledgeSources: (s.knowledgeSources ?? []).filter((src) => src.id !== e.sourceId),
+      };
+    case "doc.index.updated":
+      return {
+        ...s,
+        knowledgeSources: (s.knowledgeSources ?? []).map((src) =>
+          src.id === e.sourceId ? { ...src, docCount: e.docCount } : src,
+        ),
+      };
+    case "spec.change.upserted":
+      return {
+        ...s,
+        specChanges: upsert(s.specChanges ?? [], e.change, (c) => c.id === e.change.id).sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        ),
+      };
+    case "spec.change.removed":
+      return {
+        ...s,
+        specChanges: (s.specChanges ?? []).filter((c) => c.id !== e.changeId),
+      };
+    case "spec.comment.upserted":
+    case "spec.task.upserted":
+      return s;
+    case "notification.upserted": {
+      const cur = s.notifications ?? [];
+      if (e.notification.dismissedAt !== null) {
+        return { ...s, notifications: cur.filter((n) => n.id !== e.notification.id) };
+      }
+      const next = upsert(cur, e.notification, (n) => n.id === e.notification.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+        .slice(0, 200);
+      return { ...s, notifications: next };
+    }
+    case "notification.removed":
+      return {
+        ...s,
+        notifications: (s.notifications ?? []).filter((n) => n.id !== e.notificationId),
+      };
+    case "notifications.cleared": {
+      const removed = new Set(e.ids);
+      return {
+        ...s,
+        notifications: (s.notifications ?? []).filter((n) => !removed.has(n.id)),
+      };
+    }
+    case "turn.usage.updated": {
+      const agentIdx = s.agents.findIndex((a) => a.id === e.usage.agentId);
+      let agents = s.agents;
+      const curAgent = agentIdx !== -1 ? s.agents[agentIdx] : undefined;
+      if (curAgent) {
+        const prevCtxTokens =
+          typeof curAgent.lastContextUsage?.contextTokens === "number" && curAgent.lastContextUsage.contextTokens > 0
+            ? curAgent.lastContextUsage.contextTokens
+            : null;
+        const nextContextUsage = {
+          ...e.usage,
+          breakdownAvailable: true,
+          ...(prevCtxTokens !== null ? { contextTokens: prevCtxTokens } : {}),
+        };
+        const nextBasicUsage =
+          prevCtxTokens !== null
+            ? {
+                inputTokens: prevCtxTokens,
+                outputTokens: 0,
+                contextWindow: e.usage.contextWindow ?? curAgent.usage?.contextWindow ?? null,
+                updatedAt: e.usage.updatedAt,
+              }
+            : e.usage;
+        agents = s.agents.slice();
+        agents[agentIdx] = { ...curAgent, lastContextUsage: nextContextUsage, usage: nextBasicUsage };
+      }
+      const conv = s.conversations[e.usage.agentId];
+      if (!conv || conv.status !== "ready") {
+        return agents === s.agents ? s : { ...s, agents };
+      }
+      const turnIdx = conv.turns.findIndex((t) => t.id === e.usage.turnId);
+      const curTurn = turnIdx !== -1 ? conv.turns[turnIdx] : undefined;
+      if (!curTurn) {
+        return agents === s.agents ? s : { ...s, agents };
+      }
+      const turns = conv.turns.slice();
+      turns[turnIdx] = { ...curTurn, usage: e.usage };
+      return {
+        ...s,
+        agents,
+        conversations: { ...s.conversations, [e.usage.agentId]: { ...conv, turns } },
+      };
+    }
+  }
+}
+
+/** Applies an ephemeral software progress or log frame from SSE. */
+export function applySoftwareEvent(state: HostState, e: SoftwareStreamEvent): HostState {
+  if (e.type === "agentSoftware.updated") {
+    const list = state.agentSoftware ?? [];
+    const prev = list.find((row) => row.executor === e.status.executor);
+    const opChanged = prev?.operationId !== e.status.operationId;
+    const prevLogs = state.agentSoftwareLogs ?? {};
+    const nextLogs = opChanged ? { ...prevLogs, [e.status.executor]: [...e.status.logTail] } : prevLogs;
+    return {
+      ...state,
+      agentSoftware: upsert(list, e.status, (row) => row.executor === e.status.executor),
+      agentSoftwareLogs: nextLogs,
+    };
+  }
+  const prevLogs = state.agentSoftwareLogs ?? {};
+  const existing = prevLogs[e.executor] ?? [];
+  const next = [...existing, e.line].slice(-200);
+  return {
+    ...state,
+    agentSoftwareLogs: { ...prevLogs, [e.executor]: next },
+  };
+}
+
+/** Applies a streaming delta when it lines up with the local copy; otherwise ignores it. */
+export function applyDelta(state: HostState, d: StreamDelta): HostState {
+  return updateConversation(state, d.agentId, d);
+}
+
+const BASE_RECONNECT_MS = 150;
+const MAX_RECONNECT_MS = 30_000;
+const DEFAULT_INITIAL_TURN_LIMIT = 30;
+const LAN_INITIAL_TURN_LIMIT = 15;
+const CONSTRAINED_INITIAL_TURN_LIMIT = 10;
+const ADJACENT_TURN_PAGE_LIMIT = 40;
+const CONSTRAINED_ADJACENT_TURN_PAGE_LIMIT = 20;
+const LOCAL_INITIAL_PAGE_BYTES = 3 * 1024 * 1024;
+const LOCAL_ADJACENT_PAGE_BYTES = 4 * 1024 * 1024;
+const LAN_INITIAL_PAGE_BYTES = 1024 * 1024;
+const LAN_ADJACENT_PAGE_BYTES = 1536 * 1024;
+const CONSTRAINED_CONVERSATION_PAGE_BYTES = 512 * 1024;
+const OLDER_PREFETCH_TTL_MS = 30_000;
+
+function initialTurnLimitForProfile(profile: StreamProfile): number {
+  if (profile === "constrained") return CONSTRAINED_INITIAL_TURN_LIMIT;
+  if (profile === "lan") return LAN_INITIAL_TURN_LIMIT;
+  return DEFAULT_INITIAL_TURN_LIMIT;
+}
+
+function adjacentTurnLimitForProfile(profile: StreamProfile): number {
+  return profile === "constrained" ? CONSTRAINED_ADJACENT_TURN_PAGE_LIMIT : ADJACENT_TURN_PAGE_LIMIT;
+}
+
+function conversationPageBytesForProfile(profile: StreamProfile, mode: "initial" | "adjacent" = "initial"): number {
+  if (profile === "constrained") return CONSTRAINED_CONVERSATION_PAGE_BYTES;
+  if (profile === "local") return mode === "adjacent" ? LOCAL_ADJACENT_PAGE_BYTES : LOCAL_INITIAL_PAGE_BYTES;
+  return mode === "adjacent" ? LAN_ADJACENT_PAGE_BYTES : LAN_INITIAL_PAGE_BYTES;
+}
+const DEFAULT_MAX_RAM_CONVERSATIONS = 12;
+const DEFAULT_MAX_RAM_CONVERSATION_BYTES = 8 * 1024 * 1024;
+const MAX_CONVERSATION_PREFETCHES = 2;
+const MAX_PET_LIVE_TRACES = 8;
+const MAX_IDLE_CHANGES = 16;
+const VISIBILITY_STALE_IDLE_MS = 30_000;
+const RECHECK_STALE_IDLE_MS = 30_000;
+export const RELAY_STALE_IDLE_MS = 125_000;
+const RECONNECT_STABLE_MS = 200;
+const CONVERSATION_CACHE_WAIT_MS = 32;
+const FRESH_STREAM_OPEN_GRACE_MS = 5_000;
+const RECHECK_WAIT_TIMEOUT_MS = 6_500;
+const DELTA_DESYNC_RESYNC_MS = 250;
+const MAX_FOCUS_QUERY_IDS = 64;
+const CONSTRAINED_STALE_MULTIPLIER = 2.5;
+
+function reconnectDelay(attempt: number, explicitDelay?: number): number {
+  if (explicitDelay !== undefined) return explicitDelay;
+  const base = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** Math.min(attempt, 10));
+  // ±20% jitter avoids thundering-herd reconnects on flaky networks.
+  const jitter = 0.8 + Math.random() * 0.4;
+  return Math.round(base * jitter);
+}
+
+function isBrowserOffline(): boolean {
+  return typeof globalThis.navigator !== "undefined" && globalThis.navigator.onLine === false;
+}
+
+/** Release network work on the deadline while a valid late cache read can still fill an empty view. */
+async function waitForCache<T>(read: Promise<T | null>, deadline: number, accept?: (value: T) => void): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const done = read.then(
+    (value) => {
+      if (value !== null) accept?.(value);
+    },
+    () => {},
+  );
+  try {
+    await Promise.race([
+      done,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, deadline);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function canonicalFocusKey(agentIds: readonly string[] | null): string {
+  if (agentIds === null) return "*";
+  if (agentIds.length === 0) return "";
+  return [...new Set(agentIds)].sort().join(",");
+}
+
+const READ_ONLY_CMD_RE =
+  /^\s*(?:git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|describe|remote|tag)(?:\s|$)|(?:ls|cat|head|tail|rg|grep|egrep|fgrep|find|fd|pwd|wc|which|stat|file|tree|env|printenv|uname|whoami|id|ps|df|du|echo)\b|(?:pnpm|npm|yarn|bun)\s+(?:test|typecheck|lint|check)\b|vitest\b|tsc\b.*--noEmit|biome\s+check\b|eslint\b)/;
+const SHELL_WRITE_OPERATOR_RE =
+  /(?:>>?|\btee\b|\brm\b|\bmv\b|\bcp\b|\bmkdir\b|\btouch\b|\bsed\s+-i|\bchmod\b|\bchown\b)/;
+
+function isReadOnlyToolExecution(item: Extract<Item, { kind: "tool_call" }>): boolean {
+  if (item.toolKind !== "execute" || item.diffs.length > 0) return false;
+  let cmd = "";
+  if (typeof item.input === "string") {
+    cmd = item.input;
+  } else if (item.input && typeof item.input === "object") {
+    const rec = item.input as Record<string, unknown>;
+    if (typeof rec.command === "string") cmd = rec.command;
+    else if (typeof rec.cmd === "string") cmd = rec.cmd;
+    else if (Array.isArray(rec.argv)) cmd = rec.argv.filter((v): v is string => typeof v === "string").join(" ");
+  }
+  const candidate = cmd.trim() || item.title.trim();
+  if (!candidate || SHELL_WRITE_OPERATOR_RE.test(candidate)) return false;
+  return READ_ONLY_CMD_RE.test(candidate);
+}
+
+function sameAgentRef(a: Agent["nativeRef"], b: Agent["nativeRef"]): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.executor === b.executor && a.nativeId === b.nativeId;
+}
+
+function samePendingNativeFork(a: Agent["pendingNativeFork"], b: Agent["pendingNativeFork"]): boolean {
+  if (a === b) return true;
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.targetSessionId === b.targetSessionId &&
+    (a.fromNativeTurnId ?? null) === (b.fromNativeTurnId ?? null) &&
+    (a.fromNativeEntryId ?? null) === (b.fromNativeEntryId ?? null) &&
+    sameAgentRef(a.sourceNativeRef, b.sourceNativeRef)
+  );
+}
+
+function sameNativeSubagent(a: Agent["nativeSubagent"], b: Agent["nativeSubagent"]): boolean {
+  if (a === b) return true;
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.nativeId === b.nativeId &&
+    a.ownerAgentId === b.ownerAgentId &&
+    (a.parentToolCallId ?? null) === (b.parentToolCallId ?? null) &&
+    (a.role ?? null) === (b.role ?? null) &&
+    Boolean(a.background) === Boolean(b.background)
+  );
+}
+
+function isAgentMetadataOnlyChange(prev: Agent, next: Agent): boolean {
+  return (
+    prev.workspaceId === next.workspaceId &&
+    prev.title === next.title &&
+    prev.executor === next.executor &&
+    prev.model === next.model &&
+    prev.effort === next.effort &&
+    prev.fast === next.fast &&
+    prev.permissionMode === next.permissionMode &&
+    prev.parentId === next.parentId &&
+    sameNativeSubagent(prev.nativeSubagent, next.nativeSubagent) &&
+    prev.forkOf === next.forkOf &&
+    (prev.forkMode ?? null) === (next.forkMode ?? null) &&
+    (prev.forkSourceTurnId ?? null) === (next.forkSourceTurnId ?? null) &&
+    samePendingNativeFork(prev.pendingNativeFork, next.pendingNativeFork) &&
+    prev.profile === next.profile &&
+    prev.suite === next.suite &&
+    builtinSkillsPoliciesEqual(prev.builtinSkills, next.builtinSkills) &&
+    prev.coordinationId === next.coordinationId &&
+    prev.assignmentId === next.assignmentId &&
+    prev.state === next.state &&
+    prev.attention === next.attention &&
+    prev.archived === next.archived &&
+    sameAgentRef(prev.nativeRef, next.nativeRef)
+  );
+}
+
+function isWorkspaceMetadataOnlyChange(prev: Workspace, next: Workspace): boolean {
+  return (
+    prev.path === next.path &&
+    prev.branch === next.branch &&
+    prev.worktree === next.worktree &&
+    prev.unavailable === next.unavailable &&
+    prev.git?.headCommit === next.git?.headCommit &&
+    prev.git?.repoKey === next.git?.repoKey &&
+    prev.git?.detached === next.git?.detached
+  );
+}
+
+interface OptimisticOverlay {
+  readonly commandId: string;
+  readonly treeChanged: boolean;
+  readonly convIds?: readonly string[];
+  apply(state: HostState): HostState;
+}
+
+function updateAgentById(agents: readonly Agent[], agentId: string, update: (a: Agent) => Agent): Agent[] {
+  const idx = agents.findIndex((a) => a.id === agentId);
+  const prev = idx === -1 ? undefined : agents[idx];
+  if (!prev) return agents as Agent[];
+  const next = update(prev);
+  if (next === prev) return agents as Agent[];
+  const copy = agents.slice();
+  copy[idx] = next;
+  return copy;
+}
+
+function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: string): OptimisticOverlay | null {
+  switch (type) {
+    case "agent.pin": {
+      const payload = input as CommandInput<"agent.pin">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const agents = updateAgentById(s.agents, payload.agentId, (a) =>
+            a.pinned === payload.pinned ? a : { ...a, pinned: payload.pinned },
+          );
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    case "agent.markRead": {
+      const payload = input as CommandInput<"agent.markRead">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const agents = updateAgentById(s.agents, payload.agentId, (a) => (a.unread ? { ...a, unread: false } : a));
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    case "agent.rename": {
+      const payload = input as CommandInput<"agent.rename">;
+      const title = payload.title.trim();
+      if (!title) return null;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const agents = updateAgentById(s.agents, payload.agentId, (a) =>
+            a.title === title && a.titleSource === "user" ? a : { ...a, title, titleSource: "user" },
+          );
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    case "agent.archive": {
+      const payload = input as CommandInput<"agent.archive">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const agents = updateAgentById(s.agents, payload.agentId, (a) =>
+            a.archived === payload.archived ? a : { ...a, archived: payload.archived },
+          );
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    case "agent.configure": {
+      const payload = input as CommandInput<"agent.configure">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const nextBuiltins =
+            payload.builtinSkills !== undefined
+              ? normalizeBuiltinSkillsPolicy(
+                  payload.builtinSkills === null
+                    ? (s.librarySettings?.builtinSkills ?? DEFAULT_LIBRARY_SETTINGS.builtinSkills)
+                    : payload.builtinSkills,
+                )
+              : undefined;
+          const agents = updateAgentById(s.agents, payload.agentId, (a) => ({
+            ...a,
+            ...(payload.executor !== undefined ? { executor: payload.executor } : {}),
+            model: payload.model,
+            effort: payload.effort,
+            permissionMode: payload.permissionMode,
+            ...(payload.fast !== undefined ? { fast: payload.fast } : {}),
+            ...(payload.authBindingOverride !== undefined ? { authBindingOverride: payload.authBindingOverride } : {}),
+            ...(payload.suite !== undefined ? { suite: payload.suite } : {}),
+            ...(payload.profile !== undefined ? { profile: payload.profile } : {}),
+            ...(nextBuiltins !== undefined
+              ? { builtinSkills: isAllBuiltinSkillsEnabled(nextBuiltins) ? null : nextBuiltins }
+              : {}),
+          }));
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    case "schedule.enable": {
+      const payload = input as CommandInput<"schedule.enable">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const idx = s.schedules.findIndex((sc) => sc.id === payload.scheduleId);
+          const prev = idx === -1 ? undefined : s.schedules[idx];
+          if (!prev) return s;
+          if (prev.enabled === payload.enabled) return s;
+          const schedules = s.schedules.slice();
+          schedules[idx] = { ...prev, enabled: payload.enabled };
+          return { ...s, schedules };
+        },
+      };
+    }
+    case "library.setDisabled": {
+      const payload = input as CommandInput<"library.setDisabled">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const idx = s.library.findIndex((entry) => entry.id === payload.entryId);
+          const entry = idx === -1 ? undefined : s.library[idx];
+          if (!entry) return s;
+          const { disabled: _prev, ...rest } = entry;
+          const library = s.library.slice();
+          library[idx] = { ...rest, ...(payload.disabled ? { disabled: true } : {}) };
+          return { ...s, library };
+        },
+      };
+    }
+    case "library.target": {
+      const payload = input as CommandInput<"library.target">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          const idx = s.library.findIndex((entry) => entry.id === payload.entryId);
+          const entry = idx === -1 ? undefined : s.library[idx];
+          if (!entry) return s;
+          const { workspaceId, executor } = payload.target;
+          const sameSlot = (t: LibraryEntry["targets"][number]) =>
+            t.workspaceId === workspaceId && t.executor === executor;
+          const globalTarget = entry.targets.find((t) => t.workspaceId === null && t.executor === executor);
+          const globalEnabled = Boolean(globalTarget && (globalTarget.mode ?? "enable") !== "disable");
+          const rest = entry.targets.filter((t) => !sameSlot(t));
+          let targets: LibraryEntry["targets"];
+          if (workspaceId === null) {
+            targets = payload.enabled
+              ? [...rest, payload.target]
+              : rest.filter((t) => !(t.workspaceId !== null && t.executor === executor && t.mode === "disable"));
+          } else if (payload.inherit) {
+            targets = rest;
+          } else if (payload.enabled) {
+            targets = globalEnabled && !payload.target.pinnedRevision ? rest : [...rest, payload.target];
+          } else if (globalEnabled) {
+            targets = [...rest, { workspaceId, executor, mode: "disable" }];
+          } else {
+            targets = rest;
+          }
+          const library = s.library.slice();
+          library[idx] = { ...entry, targets };
+          return { ...s, library };
+        },
+      };
+    }
+    case "library.settings.update": {
+      const payload = input as CommandInput<"library.settings.update">;
+      return {
+        commandId,
+        treeChanged: true,
+        apply(s) {
+          return { ...s, librarySettings: payload.settings };
+        },
+      };
+    }
+    case "agent.followUp.edit": {
+      const payload = input as CommandInput<"agent.followUp.edit">;
+      const text = payload.text.trim();
+      return {
+        commandId,
+        treeChanged: false,
+        convIds: [payload.agentId],
+        apply(s) {
+          const conv = s.conversations[payload.agentId];
+          if (!conv || conv.status !== "ready") return s;
+          const idx = conv.items.findIndex(
+            (item) => item.id === payload.itemId && item.kind === "follow_up" && item.status === "pending",
+          );
+          if (idx === -1) return s;
+          const prev = conv.items[idx] as Extract<Item, { kind: "follow_up" }>;
+          const items = conv.items.slice();
+          items[idx] = {
+            ...prev,
+            text,
+            mentions: payload.mentions,
+            ...(payload.attachments !== undefined ? { attachments: payload.attachments } : {}),
+          };
+          return { ...s, conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } } };
+        },
+      };
+    }
+    case "agent.followUp.withdraw": {
+      const payload = input as CommandInput<"agent.followUp.withdraw">;
+      return {
+        commandId,
+        treeChanged: false,
+        convIds: [payload.agentId],
+        apply(s) {
+          const conv = s.conversations[payload.agentId];
+          if (!conv || conv.status !== "ready") return s;
+          const idx = conv.items.findIndex(
+            (item) => item.id === payload.itemId && item.kind === "follow_up" && item.status === "pending",
+          );
+          if (idx === -1) return s;
+          const prev = conv.items[idx] as Extract<Item, { kind: "follow_up" }>;
+          const items = conv.items.slice();
+          items[idx] = { ...prev, status: "withdrawn" };
+          return { ...s, conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } } };
+        },
+      };
+    }
+    case "agent.followUp.steer":
+    case "agent.followUp.continue": {
+      const payload = input as CommandInput<"agent.followUp.steer" | "agent.followUp.continue">;
+      return {
+        commandId,
+        treeChanged: type === "agent.followUp.continue",
+        convIds: [payload.agentId],
+        apply(s) {
+          const conv = s.conversations[payload.agentId];
+          if (!conv || conv.status !== "ready") return s;
+          const idx = conv.items.findIndex(
+            (item) => item.id === payload.itemId && item.kind === "follow_up" && item.status === "pending",
+          );
+          if (idx === -1) return s;
+          const prev = conv.items[idx] as Extract<Item, { kind: "follow_up" }>;
+          const items = conv.items.slice();
+          items[idx] = { ...prev, status: "admitted", afterTurnId: null };
+          const agents =
+            type === "agent.followUp.continue" && prev.action === "compact"
+              ? updateAgentById(s.agents, payload.agentId, (a) => (a.compacting ? a : { ...a, compacting: true }))
+              : s.agents;
+          return {
+            ...s,
+            ...(agents !== s.agents ? { agents } : {}),
+            conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } },
+          };
+        },
+      };
+    }
+    case "agent.followUp.pause": {
+      const payload = input as CommandInput<"agent.followUp.pause">;
+      return {
+        commandId,
+        treeChanged: false,
+        convIds: [payload.agentId],
+        apply(s) {
+          const conv = s.conversations[payload.agentId];
+          if (!conv || conv.status !== "ready") return s;
+          const runningTurnId = payload.paused
+            ? null
+            : (conv.turns.findLast((t) => t.status === "running")?.id ?? null);
+          if (!payload.paused && !runningTurnId) return s;
+          let changed = false;
+          const items = conv.items.map((item) => {
+            if (item.kind !== "follow_up" || item.status !== "pending") return item;
+            if (item.afterTurnId === runningTurnId) return item;
+            changed = true;
+            return { ...item, afterTurnId: runningTurnId };
+          });
+          if (!changed) return s;
+          return { ...s, conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } } };
+        },
+      };
+    }
+    case "agent.followUp.move": {
+      const payload = input as CommandInput<"agent.followUp.move">;
+      if (payload.itemId === payload.relativeToId) return null;
+      return {
+        commandId,
+        treeChanged: false,
+        convIds: [payload.agentId],
+        apply(s) {
+          const conv = s.conversations[payload.agentId];
+          if (!conv || conv.status !== "ready") return s;
+          const pending = conv.items
+            .filter(
+              (item): item is Extract<Item, { kind: "follow_up" }> =>
+                item.kind === "follow_up" && item.status === "pending",
+            )
+            .sort((a, b) => a.position - b.position);
+          const moved = pending.find((item) => item.id === payload.itemId);
+          if (!moved || !pending.some((item) => item.id === payload.relativeToId)) return s;
+          const rest = pending.filter((item) => item.id !== payload.itemId);
+          const anchorIdx = rest.findIndex((item) => item.id === payload.relativeToId);
+          if (anchorIdx === -1) return s;
+          const insertAt = payload.side === "before" ? anchorIdx : anchorIdx + 1;
+          rest.splice(insertAt, 0, moved);
+          const newPos = new Map<string, number>();
+          for (let pos = 0; pos < rest.length; pos++) {
+            const entry = rest[pos];
+            if (entry) newPos.set(entry.id, pos);
+          }
+          let changed = false;
+          const items = conv.items.map((item) => {
+            if (item.kind !== "follow_up" || item.status !== "pending") return item;
+            const nextPos = newPos.get(item.id);
+            if (nextPos === undefined || nextPos === item.position) return item;
+            changed = true;
+            return { ...item, position: nextPos };
+          });
+          if (!changed) return s;
+          return { ...s, conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } } };
+        },
+      };
+    }
+    case "agent.compact": {
+      const payload = input as CommandInput<"agent.compact">;
+      const instructions = payload.instructions?.trim() ?? "";
+      const optimisticId = `opt-compact:${commandId}`;
+      const createdAt = Date.now();
+      return {
+        commandId,
+        treeChanged: true,
+        convIds: [payload.agentId],
+        apply(s) {
+          const agent = s.agents.find((a) => a.id === payload.agentId);
+          const conv = s.conversations[payload.agentId];
+          const runningTurn = conv?.turns.findLast((t) => t.status === "running") ?? null;
+          const isRunning = Boolean(runningTurn || agent?.state === "running");
+          if (isRunning) {
+            if (!conv || conv.status !== "ready") return s;
+            const pending = conv.items
+              .filter(
+                (item): item is Extract<Item, { kind: "follow_up" }> =>
+                  item.kind === "follow_up" && item.status === "pending",
+              )
+              .sort((a, b) => a.position - b.position);
+            const lastPending = pending.at(-1);
+            if (lastPending?.action === "compact") {
+              if (lastPending.text === instructions) return s;
+              const items = conv.items.map((item) =>
+                item.id === lastPending.id ? { ...lastPending, text: instructions } : item,
+              );
+              return { ...s, conversations: { ...s.conversations, [payload.agentId]: { ...conv, items } } };
+            }
+            const latestTurnId = runningTurn?.id ?? conv.turns.at(-1)?.id;
+            if (!latestTurnId) return s;
+            const optItem: Extract<Item, { kind: "follow_up" }> = {
+              id: optimisticId,
+              agentId: payload.agentId,
+              turnId: latestTurnId,
+              order: (conv.items.at(-1)?.order ?? -1) + 1,
+              createdAt,
+              kind: "follow_up",
+              action: "compact",
+              text: instructions,
+              mentions: [],
+              position: (lastPending?.position ?? -1) + 1,
+              revision: 0,
+              status: "pending",
+              afterTurnId: pending[0]?.afterTurnId === null ? null : latestTurnId,
+              admittedTurnId: null,
+            };
+            return {
+              ...s,
+              conversations: {
+                ...s.conversations,
+                [payload.agentId]: { ...conv, items: [...conv.items, optItem] },
+              },
+            };
+          }
+          const agents = updateAgentById(s.agents, payload.agentId, (a) =>
+            a.compacting ? a : { ...a, compacting: true },
+          );
+          return agents === s.agents ? s : { ...s, agents };
+        },
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+export function createHostStore(client: HostClient, options: HostStoreOptions = {}): HostStore {
+  const explicitDelay = options.reconnectDelayMs;
+  const ownsCache = !options.cache;
+  const cache = options.cache ?? createClientCacheStorage();
+  const resources = createResourceCache();
+  const maxRamConversations = Math.max(1, options.maxRamConversations ?? DEFAULT_MAX_RAM_CONVERSATIONS);
+  const maxRamConversationBytes = Math.max(1, options.maxRamConversationBytes ?? DEFAULT_MAX_RAM_CONVERSATION_BYTES);
+  const localLoopback = isLoopbackUrl(client.baseUrl);
+  const directRouteKind = inferDirectRouteKind(client.baseUrl);
+  const treeCacheKey =
+    options.treeCacheKey !== undefined
+      ? options.treeCacheKey
+      : options.cachedTree
+        ? null
+        : `tree:${client.baseUrl || "same-origin"}|${options.grantId ?? "local"}`;
+  type SnapshotMeta = { snapshot: Snapshot; etag: string; snapshotPath: string };
+  let persistedSnapshotMeta: SnapshotMeta | null = null;
+  let requireFreshSnapshot = Boolean(options.skipInitialCache);
+  if (requireFreshSnapshot) client.clearConditionalCaches?.();
+  const executorModelsInFlight = new Map<string, Promise<void>>();
+  // The projection owns these bodies. Only share the in-flight transport and its cancellation.
+  const deferredReads = createResourceCache({ maxEntries: 0 });
+  const itemReads = createResourceCache({ maxEntries: 0 });
+  let snapshotRequest = 0;
+  let deferredRequest = 0;
+  let executorMutationSeq = 0;
+  let deferredMutationSeq = 0;
+  let cacheReadGeneration = 0;
+  let deferredIdleCancel: (() => void) | null = null;
+  const scopeHintStorageKey = treeCacheKey ? `ramulus.scope:${treeCacheKey}` : null;
+  let scopeHint: CacheScope | null = (() => {
+    if (!scopeHintStorageKey || requireFreshSnapshot || options.isCurrentCacheScope?.() === false) return null;
+    try {
+      const raw = globalThis.localStorage?.getItem(scopeHintStorageKey);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { hostId?: unknown; dataEpoch?: unknown; grantId?: unknown } | null;
+      if (
+        parsed &&
+        typeof parsed.hostId === "string" &&
+        parsed.hostId &&
+        typeof parsed.dataEpoch === "string" &&
+        (parsed.grantId ?? "local") === (options.grantId ?? "local")
+      ) {
+        return {
+          hostId: parsed.hostId,
+          dataEpoch: parsed.dataEpoch,
+          grantId: typeof parsed.grantId === "string" ? parsed.grantId : (options.grantId ?? null),
+        };
+      }
+    } catch {
+      /* ignore restricted storage */
+    }
+    return null;
+  })();
+  const persistScopeHint = (scope: CacheScope | null) => {
+    scopeHint = scope;
+    if (!scopeHintStorageKey || options.isCurrentCacheScope?.() === false) return;
+    try {
+      if (scope) {
+        globalThis.localStorage?.setItem(scopeHintStorageKey, JSON.stringify(scope));
+      } else {
+        globalThis.localStorage?.removeItem(scopeHintStorageKey);
+      }
+    } catch {
+      /* ignore restricted storage */
+    }
+  };
+
+  let currentProfile: StreamProfile =
+    options.getProfile?.() ??
+    detectStreamProfile(directRouteKind, client.observedRttMs?.() ?? null, null, { loopback: localLoopback });
+  resources.setStaleMultiplier(currentProfile === "constrained" ? CONSTRAINED_STALE_MULTIPLIER : 1);
+  const mediaScheduler = new MediaFetchScheduler(cache, {
+    constrained: currentProfile === "constrained" || client.isRelayMetered?.() === true,
+  });
+  let state: HostState =
+    options.cachedTree && !requireFreshSnapshot && options.isCurrentCacheScope?.() !== false
+      ? { ...initial, ...options.cachedTree, connection: "reconnecting" }
+      : initial;
+  const optimisticOverlays = new Map<string, OptimisticOverlay>();
+  let publishedState: HostState = state;
+  const listeners = new Set<() => void>();
+  const changeListeners = new Set<(change: StoreChange) => void>();
+  const treeListeners = new Set<() => void>();
+  const convListeners = new Map<string, Set<() => void>>();
+  const observedPetWindows = new Map<string, number>();
+  const petListeners = new Map<string, Set<() => void>>();
+  const syncedDraftListeners = new Map<string, Set<() => void>>();
+  const files = createWorkspaceFileIndex(client);
+  const loading = new Map<
+    string,
+    {
+      controller: AbortController;
+      updates: Map<string, ConversationEvent[]>;
+      done: Promise<void>;
+      silent: boolean;
+      prefetch: boolean;
+      cancel: () => void;
+      wakePrefetch?: () => void;
+      forceTail: boolean;
+      aroundTurn: number | undefined;
+    }
+  >();
+  type PageRead = {
+    controller: AbortController;
+    updates: Map<string, ConversationEvent[]>;
+    done: Promise<void>;
+  };
+  type OlderPage = {
+    wakePrefetch?: () => void;
+    before: number;
+    expires: number;
+    expiryTimer: ReturnType<typeof setTimeout>;
+    controller: AbortController;
+    response: ReturnType<HostClient["conversation"]>;
+    settled?: Awaited<ReturnType<HostClient["conversation"]>>;
+  };
+  const loadingOlder = new Map<string, PageRead>();
+  const loadingNewer = new Map<string, PageRead>();
+  const prefetchedOlder = new Map<string, OlderPage>();
+  const petLoading = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const petLoadingOlder = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const petLoadingNewer = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const petScrollAnchors = new Map<string, number>();
+  const dirtyPetConversations = new Set<string>();
+  const convLastAccess = new Map<string, number>();
+  const conversationReadAnchors = new Map<string, number>();
+  const selectedConversations = new Map<string, number>();
+  const dirtyConversations = new Set<string>();
+  const deltaDesyncedConversations = new Set<string>();
+  const desyncTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+  let deltaBuffer: StreamDelta[] = [];
+  let deltaFlushCancel: (() => void) | null = null;
+  let activeStreamId: string | null = null;
+  let activeSharedSse: SharedSseSession | null = null;
+  let activeStreamAttempt: AbortController | null = null;
+  let activeStreamStartedAt = 0;
+  let snapshotInFlight: Promise<void> | null = null;
+  const attemptWaiters = new Set<() => void>();
+  let wakeStreamImmediately = false;
+  let resyncRequested = false;
+  let observedAgentIds: readonly string[] | null = null;
+  let lastObservedKey: string | null = null;
+  let lastSentFocusKey: string | null = null;
+  let focusWrite: { streamId: string; queued: boolean } | null = null;
+  let hasFocusFilter = false;
+  let abort: AbortController | null = null;
+  const changesReads = new Map<
+    string,
+    { controller: AbortController; rerun?: { silent: boolean; requiresObserver: boolean } }
+  >();
+  const watchedChangesRefs = new Map<string, number>();
+  const watchedChangesOrder: { workspaceId: string }[] = [];
+  const changesReloadTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  let observedChangesWorkspaceId: string | null = null;
+  let hasObservedWorkspace = false;
+  let reconnectWake: (() => void) | null = null;
+  let reconnectAttemptRef = 0;
+  let lastEventAt = Date.now();
+  let lastSseEventId: string | null = null;
+  let selfPurging = false;
+  let treeSaveCancel: (() => void) | null = null;
+  let treeSavePendingFn: (() => void) | null = null;
+  let interactiveInFlight = 0;
+  const interactiveIdleWaiters = new Set<() => void>();
+
+  const enterInteractiveTraffic = (): (() => void) => {
+    interactiveInFlight++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      interactiveInFlight = Math.max(0, interactiveInFlight - 1);
+      if (interactiveInFlight === 0 && interactiveIdleWaiters.size > 0) {
+        const waiters = [...interactiveIdleWaiters];
+        interactiveIdleWaiters.clear();
+        for (const fn of waiters) fn();
+      }
+    };
+  };
+
+  const waitForInteractiveIdle = (
+    signal?: AbortSignal,
+    maxWaitMs = 1_500,
+    pending?: { wakePrefetch?: () => void },
+  ): Promise<void> => {
+    if (interactiveInFlight === 0 || disposed || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        interactiveIdleWaiters.delete(done);
+        if (pending) delete pending.wakePrefetch;
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      interactiveIdleWaiters.add(done);
+      if (pending) pending.wakePrefetch = done;
+      signal?.addEventListener("abort", done, { once: true });
+      timer = setTimeout(done, maxWaitMs);
+    });
+  };
+
+  const scheduleIdlePersist = (delayMs: number, idleTimeoutMs: number, fn: () => void): (() => void) => {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let idleId: number | null = null;
+    const ric = (
+      globalThis as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+    const cic = (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+
+    const invoke = () => {
+      if (cancelled || disposed) return;
+      // Avoid IDB structuredClone/put right inside an active 60fps streaming burst.
+      const sinceDelta = Date.now() - lastDeltaFrameAt;
+      if (lastDeltaFrameAt > 0 && sinceDelta < 600) {
+        timer = setTimeout(armIdle, 600 - sinceDelta + 40);
+        return;
+      }
+      fn();
+    };
+
+    const armIdle = () => {
+      timer = null;
+      if (cancelled || disposed) return;
+      if (typeof ric === "function") {
+        idleId = ric(
+          () => {
+            idleId = null;
+            invoke();
+          },
+          { timeout: idleTimeoutMs },
+        );
+      } else {
+        invoke();
+      }
+    };
+
+    timer = setTimeout(armIdle, delayMs);
+    return () => {
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (idleId !== null) {
+        cic?.(idleId);
+        idleId = null;
+      }
+    };
+  };
+  let lastSavedTreeRef: {
+    host: Host | null;
+    executors: ExecutorInfo[];
+    projects: Project[];
+    workspaces: Workspace[];
+    agents: Agent[];
+    snapshotMeta: SnapshotMeta | null;
+  } | null = null;
+  let monitorCleanup: (() => void) | null = null;
+  let disposed = false;
+
+  const graceTracker = createSilentReconnectGraceTracker(SILENT_RECONNECT_GRACE_MS, () => {
+    if (disposed || state.connection !== "reconnecting") return;
+    set({ ...state, silentReconnectGrace: false, disconnectNoticeVisible: true }, { treeChanged: true });
+  });
+
+  const resolveProfile = (): StreamProfile => {
+    const rtt = client.observedRttMs?.() ?? null;
+    const next = options.getProfile
+      ? options.getProfile()
+      : detectStreamProfile(directRouteKind, rtt, currentProfile, { loopback: localLoopback });
+    mediaScheduler.setConstrained(next === "constrained" || client.isRelayMetered?.() === true);
+    if (next !== currentProfile) {
+      currentProfile = next;
+      resources.setStaleMultiplier(next === "constrained" ? CONSTRAINED_STALE_MULTIPLIER : 1);
+    }
+    return next;
+  };
+
+  const computePublishedState = (): HostState => {
+    if (optimisticOverlays.size === 0) return state;
+    let projected = state;
+    for (const overlay of optimisticOverlays.values()) {
+      projected = overlay.apply(projected);
+    }
+    return projected;
+  };
+
+  const currentScope = (): CacheScope | null =>
+    state.host?.id
+      ? { hostId: state.host.id, dataEpoch: state.host.dataEpoch ?? "", grantId: options.grantId ?? null }
+      : scopeHint;
+
+  const invalidateResource = (prefixOrTag: string, invOptions?: ResourceInvalidationOptions) => {
+    resources.invalidate(prefixOrTag, invOptions);
+    options.onResourceInvalidated?.(prefixOrTag, invOptions);
+  };
+
+  type PublishOpts = {
+    convIds?: readonly string[];
+    petIds?: readonly string[];
+    syncedDraftKeys?: readonly string[];
+    treeChanged?: boolean;
+  };
+
+  let pendingPublish: {
+    treeChanged: boolean;
+    convIds: Set<string> | null;
+    petIds: Set<string> | null;
+    syncedDraftKeys: Set<string> | null;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
+
+  const mergePendingPublish = (opts?: PublishOpts) => {
+    const incomingTree = opts?.treeChanged ?? true;
+    if (!pendingPublish) {
+      pendingPublish = {
+        treeChanged: incomingTree,
+        convIds: opts?.convIds ? new Set(opts.convIds) : null,
+        petIds: opts?.petIds ? new Set(opts.petIds) : null,
+        syncedDraftKeys: opts?.syncedDraftKeys ? new Set(opts.syncedDraftKeys) : null,
+        timer: null,
+      };
+      return;
+    }
+    if (incomingTree) pendingPublish.treeChanged = true;
+    if (opts?.convIds === undefined) {
+      pendingPublish.convIds = null;
+    } else if (pendingPublish.convIds !== null) {
+      for (const id of opts.convIds) pendingPublish.convIds.add(id);
+    }
+    if (opts?.petIds === undefined) {
+      pendingPublish.petIds = null;
+    } else if (pendingPublish.petIds !== null) {
+      for (const id of opts.petIds) pendingPublish.petIds.add(id);
+    }
+    if (opts?.syncedDraftKeys === undefined) {
+      pendingPublish.syncedDraftKeys = null;
+    } else if (pendingPublish.syncedDraftKeys !== null) {
+      for (const dk of opts.syncedDraftKeys) pendingPublish.syncedDraftKeys.add(dk);
+    }
+  };
+
+  const clearPendingPublish = () => {
+    if (pendingPublish?.timer !== null && pendingPublish?.timer !== undefined) {
+      clearTimeout(pendingPublish.timer);
+    }
+    pendingPublish = null;
+  };
+
+  const republishNow = (opts?: PublishOpts) => {
+    const prevPublished = publishedState;
+    const nextPublished = computePublishedState();
+    if (nextPublished === prevPublished) return;
+    const prevConvs = prevPublished.conversations;
+    const prevSyncedDrafts = prevPublished.syncedDrafts;
+    publishedState = nextPublished;
+    const treeChanged = opts?.treeChanged ?? true;
+    if (treeChanged) {
+      for (const l of treeListeners) l();
+    }
+    const convIds = opts?.convIds;
+    if (convIds) {
+      for (const id of convIds) {
+        const setForAgent = convListeners.get(id);
+        if (setForAgent) for (const l of setForAgent) l();
+      }
+    } else if (nextPublished.conversations !== prevConvs) {
+      for (const [id, setForAgent] of convListeners) {
+        if (nextPublished.conversations[id] !== prevConvs[id]) {
+          for (const l of setForAgent) l();
+        }
+      }
+    }
+    const petIds = opts?.petIds;
+    if (petIds) {
+      for (const pid of petIds) {
+        const setForPet = petListeners.get(pid);
+        if (setForPet) for (const l of setForPet) l();
+      }
+    } else if (petListeners.size && PET_DETAIL_KEYS.some((key) => nextPublished[key] !== prevPublished[key])) {
+      for (const [pid, setForPet] of petListeners) {
+        if (PET_DETAIL_KEYS.some((key) => nextPublished[key]?.[pid] !== prevPublished[key]?.[pid])) {
+          for (const l of setForPet) l();
+        }
+      }
+    }
+    const draftKeys = opts?.syncedDraftKeys;
+    if (draftKeys) {
+      for (const dk of draftKeys) {
+        const setForDraft = syncedDraftListeners.get(dk);
+        if (setForDraft) for (const l of setForDraft) l();
+      }
+    } else if (nextPublished.syncedDrafts !== prevSyncedDrafts) {
+      for (const [dk, setForDraft] of syncedDraftListeners) {
+        if (nextPublished.syncedDrafts?.[dk] !== prevSyncedDrafts?.[dk]) {
+          for (const l of setForDraft) l();
+        }
+      }
+    }
+    if (changeListeners.size > 0) {
+      const change: StoreChange = {
+        treeChanged,
+        ...(convIds ? { convIds } : {}),
+        ...(petIds ? { petIds } : {}),
+        ...(draftKeys ? { syncedDraftKeys: draftKeys } : {}),
+      };
+      for (const l of changeListeners) l(change);
+    }
+    for (const l of listeners) l();
+  };
+
+  const flushPendingPublish = () => {
+    if (!pendingPublish) return;
+    const batch = pendingPublish;
+    pendingPublish = null;
+    if (batch.timer !== null) clearTimeout(batch.timer);
+    if (disposed) return;
+    republishNow({
+      treeChanged: batch.treeChanged,
+      ...(batch.convIds !== null ? { convIds: [...batch.convIds] } : {}),
+      ...(batch.petIds !== null ? { petIds: [...batch.petIds] } : {}),
+      ...(batch.syncedDraftKeys !== null ? { syncedDraftKeys: [...batch.syncedDraftKeys] } : {}),
+    });
+  };
+
+  const republish = (opts?: PublishOpts) => {
+    if (pendingPublish) {
+      mergePendingPublish(opts);
+      flushPendingPublish();
+      return;
+    }
+    republishNow(opts);
+  };
+
+  const set = (next: HostState, opts?: PublishOpts) => {
+    if (next === state) return;
+    state = next;
+    republish(opts);
+  };
+
+  /**
+   * Updates canonical `state` synchronously while coalescing consecutive SSE replay/burst
+   * subscriber notifications into a single macrotask flush.
+   */
+  const setBatched = (next: HostState, opts?: PublishOpts) => {
+    if (next === state) return;
+    state = next;
+    mergePendingPublish(opts);
+    if (pendingPublish && pendingPublish.timer === null) {
+      pendingPublish.timer = setTimeout(() => {
+        if (pendingPublish) pendingPublish.timer = null;
+        flushPendingPublish();
+      }, 0);
+    }
+  };
+
+  // An SSE delete can beat the HTTP response to the corresponding save. Keep only
+  // recent revisions, scoped to this Host and epoch, without retaining draft contents.
+  const removedDraftRevisions = new Map<string, number>();
+  const applySyncedDraftState = (
+    scope: SyncedDraftScope,
+    targetId: string,
+    draft: SyncedDraft | null,
+    revision?: number,
+  ) => {
+    const key = syncedDraftKey(scope, targetId);
+    const prev = state.syncedDrafts ?? {};
+    const cur = prev[key];
+    if (draft === null) {
+      if (
+        revision === undefined ||
+        (cur && cur.revision > revision) ||
+        (removedDraftRevisions.get(key) ?? 0) >= revision
+      )
+        return;
+      removedDraftRevisions.set(key, revision);
+      if (removedDraftRevisions.size > 256) {
+        const oldest = removedDraftRevisions.keys().next().value;
+        if (oldest !== undefined) removedDraftRevisions.delete(oldest);
+      }
+      if (!cur) return;
+      set(
+        { ...state, syncedDrafts: omitKey(prev, key) },
+        { convIds: [], petIds: [], syncedDraftKeys: [key], treeChanged: false },
+      );
+      return;
+    }
+    if ((removedDraftRevisions.get(key) ?? 0) >= draft.revision || (cur && cur.revision > draft.revision)) return;
+    if (
+      cur &&
+      cur.revision === draft.revision &&
+      cur.text === draft.text &&
+      cur.updatedAt === draft.updatedAt &&
+      cur.deviceId === draft.deviceId
+    ) {
+      return;
+    }
+    set(
+      { ...state, syncedDrafts: { ...prev, [key]: draft } },
+      { convIds: [], petIds: [], syncedDraftKeys: [key], treeChanged: false },
+    );
+  };
+
+  // Merge both list and snapshot reads with the live changes since the request
+  // started. Draft SSE events have independent revisions and no durable tree seq.
+  const mergeSyncedDrafts = (list: readonly SyncedDraft[], baseline: HostState["syncedDrafts"], sameTree: boolean) => {
+    const next: Record<string, SyncedDraft> = {};
+    const current = sameTree ? state.syncedDrafts : undefined;
+    for (const draft of list) {
+      const key = syncedDraftKey(draft.scope, draft.targetId);
+      if ((removedDraftRevisions.get(key) ?? 0) >= draft.revision) continue;
+      const prev = current?.[key];
+      next[key] = prev && prev.revision >= draft.revision ? prev : draft;
+    }
+    if (current && current !== baseline) {
+      for (const [key, draft] of Object.entries(current)) {
+        if (!next[key] && baseline?.[key] !== draft) next[key] = draft;
+      }
+    }
+    return next;
+  };
+
+  let syncedDraftsRefreshInFlight: Promise<void> | null = null;
+  let draftScopeGeneration = 0;
+  const resetDraftScope = () => {
+    removedDraftRevisions.clear();
+    syncedDraftsRefreshInFlight = null;
+    draftScopeGeneration++;
+  };
+  let syncedDraftsStale = false;
+  const refreshSyncedDrafts = (signal?: AbortSignal): Promise<void> => {
+    const listDrafts = client.listSyncedDrafts;
+    if (!listDrafts || disposed) return Promise.resolve();
+    if (syncedDraftsRefreshInFlight && !signal) return syncedDraftsRefreshInFlight;
+    syncedDraftsStale = false;
+    const baseline = state.syncedDrafts;
+    const generation = draftScopeGeneration;
+    const req = listDrafts(undefined, signal)
+      .then((list) => {
+        if (disposed || signal?.aborted || generation !== draftScopeGeneration) return;
+        const nextMap = mergeSyncedDrafts(list, baseline, true);
+        const prevMap = state.syncedDrafts ?? {};
+        const changedKeys = new Set([...Object.keys(prevMap), ...Object.keys(nextMap)]);
+        const diffKeys = Array.from(changedKeys).filter((k) => prevMap[k] !== nextMap[k]);
+        if (diffKeys.length === 0) return;
+        set(
+          { ...state, syncedDrafts: nextMap },
+          { convIds: [], petIds: [], syncedDraftKeys: diffKeys, treeChanged: false },
+        );
+      })
+      .catch(() => {
+        // Best-effort continuity hydration; ignore unsupported/offline errors quietly.
+      })
+      .finally(() => {
+        if (syncedDraftsRefreshInFlight === req) syncedDraftsRefreshInFlight = null;
+      });
+    if (!signal) syncedDraftsRefreshInFlight = req;
+    return req;
+  };
+
+  const cancelDesyncTimer = (agentId: string) => {
+    const timer = desyncTimers.get(agentId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      desyncTimers.delete(agentId);
+    }
+  };
+
+  const clearAllDesyncTimers = () => {
+    for (const timer of desyncTimers.values()) clearTimeout(timer);
+    desyncTimers.clear();
+  };
+
+  const scheduleDesyncResync = (agentId: string, reason: "delta" | "stale" = "delta") => {
+    if (reason === "stale") {
+      dirtyConversations.add(agentId);
+    } else {
+      deltaDesyncedConversations.add(agentId);
+    }
+    if (disposed || state.connection !== "live" || desyncTimers.has(agentId) || loading.has(agentId)) return;
+    const timer = setTimeout(() => {
+      desyncTimers.delete(agentId);
+      if (
+        disposed ||
+        state.connection !== "live" ||
+        (!dirtyConversations.has(agentId) && !deltaDesyncedConversations.has(agentId))
+      ) {
+        return;
+      }
+      if (observedAgentIds !== null && !observedAgentIds.includes(agentId)) {
+        if (deltaDesyncedConversations.has(agentId)) dirtyConversations.add(agentId);
+        return;
+      }
+      void loadConversation(agentId, { silent: true });
+    }, DELTA_DESYNC_RESYNC_MS);
+    desyncTimers.set(agentId, timer);
+  };
+
+  const cancelPendingTreePersist = () => {
+    treeSaveCancel?.();
+    treeSaveCancel = null;
+    treeSavePendingFn = null;
+  };
+
+  const flushPendingTreePersist = () => {
+    const fn = treeSavePendingFn;
+    cancelPendingTreePersist();
+    fn?.();
+  };
+
+  const scheduleTreePersist = (immediate = false) => {
+    if (!treeCacheKey || !state.host || disposed) return;
+    const { host, executors, projects, workspaces, agents } = state;
+    if (
+      lastSavedTreeRef &&
+      lastSavedTreeRef.host === host &&
+      lastSavedTreeRef.executors === executors &&
+      lastSavedTreeRef.projects === projects &&
+      lastSavedTreeRef.workspaces === workspaces &&
+      lastSavedTreeRef.agents === agents &&
+      lastSavedTreeRef.snapshotMeta === persistedSnapshotMeta
+    ) {
+      return;
+    }
+    const write = () => {
+      treeSaveCancel = null;
+      treeSavePendingFn = null;
+      if (!treeCacheKey || !state.host || disposed || options.isCurrentCacheScope?.() === false) return;
+      const slimExecutors = state.executors.map((ex) => {
+        const { auth: _auth, installation: _inst, environment: _env, ...rest } = ex;
+        return projectCompactExecutor(rest);
+      });
+      const snapshotTree = {
+        host: state.host,
+        executors: slimExecutors,
+        projects: state.projects,
+        workspaces: state.workspaces,
+        agents: state.agents,
+      };
+      lastSavedTreeRef = {
+        snapshotMeta: persistedSnapshotMeta,
+        host: state.host,
+        executors: state.executors,
+        projects: state.projects,
+        workspaces: state.workspaces,
+        agents: state.agents,
+      };
+      const meta = persistedSnapshotMeta;
+      const snapExtra =
+        persistedSnapshotMeta &&
+        persistedSnapshotMeta.snapshot.host.id === state.host.id &&
+        persistedSnapshotMeta.snapshot.host.dataEpoch === state.host.dataEpoch &&
+        persistedSnapshotMeta.snapshot.host.instanceId === state.host.instanceId
+          ? {
+              snapshot: persistedSnapshotMeta.snapshot,
+              etag: persistedSnapshotMeta.etag,
+              snapshotPath: persistedSnapshotMeta.snapshotPath,
+            }
+          : undefined;
+      const saved = cache.putTree(
+        treeCacheKey,
+        {
+          observedAt: Date.now(),
+          grantId: options.grantId ?? "local",
+          tree: snapshotTree,
+        },
+        snapExtra ?? {},
+      );
+      if (client.baseUrl === "") {
+        void saved.then((committed) => {
+          if (!committed || disposed || meta !== persistedSnapshotMeta || options.isCurrentCacheScope?.() === false)
+            return;
+          // A hint published before the matching IDB transaction committed can
+          // cause the next page to receive a 304 with no usable response body.
+          try {
+            if (snapExtra) {
+              globalThis.localStorage?.setItem(
+                "ramulus.snap.etag.v1",
+                JSON.stringify({
+                  treeCacheKey,
+                  path: snapExtra.snapshotPath,
+                  etag: snapExtra.etag,
+                }),
+              );
+            } else {
+              globalThis.localStorage?.removeItem("ramulus.snap.etag.v1");
+            }
+          } catch {
+            /* Storage access is optional. */
+          }
+        });
+      }
+    };
+    if (immediate) {
+      cancelPendingTreePersist();
+      write();
+    } else if (treeSaveCancel === null) {
+      treeSavePendingFn = write;
+      treeSaveCancel = scheduleIdlePersist(500, 2_500, write);
+    }
+  };
+
+  const cancelDeltaFlush = () => {
+    deltaFlushCancel?.();
+    deltaFlushCancel = null;
+  };
+
+  /**
+   * Applies buffered streaming deltas in ONE immutable state update.
+   * When `onlyAgentId` is provided (e.g. before a durable SSE event for one agent), only that
+   * agent's deltas are flushed synchronously while sibling streaming agents remain rAF-coalesced.
+   */
+  const flushDeltaBuffer = (onlyAgentId?: string) => {
+    if (deltaBuffer.length === 0) {
+      if (!onlyAgentId) cancelDeltaFlush();
+      return;
+    }
+    let batch: StreamDelta[];
+    if (onlyAgentId) {
+      batch = [];
+      let remaining: StreamDelta[] | null = null;
+      for (const d of deltaBuffer) {
+        if (d.agentId === onlyAgentId) {
+          batch.push(d);
+        } else {
+          remaining ??= [];
+          remaining.push(d);
+        }
+      }
+      if (batch.length === 0) return;
+      deltaBuffer = remaining ?? [];
+      if (deltaBuffer.length === 0) cancelDeltaFlush();
+    } else {
+      cancelDeltaFlush();
+      batch = deltaBuffer;
+      deltaBuffer = [];
+    }
+
+    const byAgent = new Map<string, StreamDelta[]>();
+    for (const d of batch) {
+      recordConversationUpdate(d);
+      let list = byAgent.get(d.agentId);
+      if (!list) {
+        list = [];
+        byAgent.set(d.agentId, list);
+      }
+      list.push(d);
+    }
+
+    let nextConvs: Record<string, ConversationState> | null = null;
+    const touched: string[] = [];
+
+    for (const [agentId, rawDeltas] of byAgent) {
+      const conv = state.conversations[agentId];
+      if (conv?.status !== "ready") continue;
+      // Coalesce contiguous deltas for the same (itemId, field) in this frame to avoid O(N^2) string clones.
+      let deltas: StreamDelta[];
+      const [firstDelta] = rawDeltas;
+      if (rawDeltas.length <= 1 || !firstDelta) {
+        deltas = rawDeltas;
+      } else {
+        deltas = [];
+        let runHead = firstDelta;
+        let runEnd = runHead.offset + runHead.delta.length;
+        let runParts: string[] | null = null;
+        for (let i = 1; i < rawDeltas.length; i++) {
+          const next = rawDeltas[i];
+          if (!next) continue;
+          if (next.itemId === runHead.itemId && next.field === runHead.field && next.offset === runEnd) {
+            if (!runParts) runParts = [runHead.delta];
+            runParts.push(next.delta);
+            runEnd += next.delta.length;
+          } else {
+            deltas.push(runParts ? { ...runHead, delta: runParts.join("") } : runHead);
+            runHead = next;
+            runEnd = next.offset + next.delta.length;
+            runParts = null;
+          }
+        }
+        deltas.push(runParts ? { ...runHead, delta: runParts.join("") } : runHead);
+      }
+      let itemsCopy: Item[] | null = null;
+      // Most streams update only the last few items. Extend the batch index backwards on demand.
+      const idxById = deltas.length > 1 ? new Map<string, number>() : null;
+      let unindexed = conv.items.length;
+      let desynced = false;
+      for (const d of deltas) {
+        const currentItems = itemsCopy ?? conv.items;
+        let idx: number;
+        if (idxById) {
+          while (!idxById.has(d.itemId) && unindexed > 0) {
+            unindexed--;
+            const indexedItem = conv.items[unindexed];
+            if (indexedItem) idxById.set(indexedItem.id, unindexed);
+          }
+          idx = idxById.get(d.itemId) ?? -1;
+        } else {
+          idx = currentItems.findLastIndex((item) => item.id === d.itemId);
+        }
+        if (idx === -1) {
+          if (!conv.hasNewer) desynced = true;
+          continue;
+        }
+        const item = currentItems[idx];
+        if (!item) continue;
+        const updatedItem = updateStreamingItem(item, d);
+        if (updatedItem === null) desynced = true;
+        if (updatedItem) {
+          itemsCopy ??= conv.items.slice();
+          itemsCopy[idx] = updatedItem;
+        }
+      }
+      if (desynced) scheduleDesyncResync(agentId);
+      if (itemsCopy) {
+        nextConvs ??= { ...state.conversations };
+        nextConvs[agentId] = retainConversationLayout({ ...conv, items: itemsCopy }, conv);
+        convLastAccess.set(agentId, Date.now());
+        touched.push(agentId);
+      }
+    }
+
+    if (nextConvs && touched.length > 0) {
+      set({ ...state, conversations: nextConvs }, { convIds: touched, treeChanged: false });
+    }
+  };
+
+  let lastDeltaFrameAt = 0;
+  const enqueueDeltas = (deltas: readonly StreamDelta[]) => {
+    if (deltas.length === 0) return;
+    const wasEmpty = deltaBuffer.length === 0;
+    deltaBuffer.push(...deltas);
+    if (deltaFlushCancel) return;
+    const isPageHidden = typeof globalThis.document !== "undefined" && globalThis.document.visibilityState === "hidden";
+    // While the page/window is hidden (minimized or in another Space), coalesce streaming deltas at
+    // 250ms instead of 60Hz so background multi-agent streams stop burning main-thread CPU; returning
+    // to visible flushes any buffered deltas immediately in `visibilitychange`.
+    if (isPageHidden) {
+      const timer = setTimeout(() => {
+        deltaFlushCancel = null;
+        lastDeltaFrameAt = Date.now();
+        flushDeltaBuffer();
+      }, 250);
+      deltaFlushCancel = () => clearTimeout(timer);
+      return;
+    }
+    // Leading-edge 0ms macrotask flush on the first token of a new burst (0–1ms client TTFT while
+    // still coalescing all buffered SSE frames arriving in the same socket read/microtask turn into
+    // one React render), followed by frame-aligned rAF coalescing for subsequent tokens.
+    const now = Date.now();
+    if (wasEmpty && now - lastDeltaFrameAt >= 16) {
+      const id = setTimeout(() => {
+        deltaFlushCancel = null;
+        lastDeltaFrameAt = Date.now();
+        flushDeltaBuffer();
+      }, 0);
+      deltaFlushCancel = () => clearTimeout(id);
+      return;
+    }
+    const useRaf =
+      typeof globalThis.requestAnimationFrame === "function" && typeof globalThis.cancelAnimationFrame === "function";
+    if (useRaf) {
+      const rafId = globalThis.requestAnimationFrame(() => {
+        deltaFlushCancel = null;
+        lastDeltaFrameAt = Date.now();
+        flushDeltaBuffer();
+      });
+      deltaFlushCancel = () => globalThis.cancelAnimationFrame(rafId);
+    } else {
+      const timer = setTimeout(() => {
+        deltaFlushCancel = null;
+        lastDeltaFrameAt = Date.now();
+        flushDeltaBuffer();
+      }, 16);
+      deltaFlushCancel = () => clearTimeout(timer);
+    }
+  };
+
+  let focusSyncMicrotaskScheduled = false;
+  const scheduleFocusSync = () => {
+    if (focusSyncMicrotaskScheduled) return;
+    focusSyncMicrotaskScheduled = true;
+    queueMicrotask(() => {
+      focusSyncMicrotaskScheduled = false;
+      if (!disposed) syncFocus();
+    });
+  };
+
+  const resolveDeltaWindowMs = (profile: StreamProfile): number | null => {
+    if (profile !== "lan") return null;
+    const rtt = client.observedRttMs?.();
+    if (rtt === null || rtt === undefined || !Number.isFinite(rtt) || rtt < 50) return 16;
+    if (rtt < 150) return 50;
+    return 90;
+  };
+
+  const syncFocus = () => {
+    const localFocus = hasFocusFilter ? observedAgentIds : null;
+    if (activeSharedSse) {
+      if (activeSharedSse.role() === "follower") {
+        activeSharedSse.setLocalFocus(localFocus);
+        return;
+      }
+      if (activeSharedSse.role() === "leader") {
+        // Keep Leader's local focus updated before computing the union with Follower tabs.
+        activeSharedSse.setLocalFocus(localFocus);
+      }
+    }
+    const profile = resolveProfile();
+    if (!activeStreamId || !activeStreamAttempt || activeStreamAttempt.signal.aborted || !client.updateEventFocus)
+      return;
+    const effectiveFocus =
+      activeSharedSse && activeSharedSse.role() === "leader" ? activeSharedSse.getEffectiveFocus() : localFocus;
+    const deltaWindowMs = resolveDeltaWindowMs(profile);
+    const focusPart = effectiveFocus !== null ? canonicalFocusKey(effectiveFocus) : "*";
+    const wsPart = hasObservedWorkspace ? `|ws:${observedChangesWorkspaceId ?? ""}` : "";
+    const deltaPart = deltaWindowMs !== null ? `|d:${deltaWindowMs}` : "";
+    const payloadKey = `${focusPart}|${profile}${wsPart}${deltaPart}`;
+    if (focusWrite?.streamId === activeStreamId) {
+      focusWrite.queued = payloadKey !== lastSentFocusKey;
+      return;
+    }
+    if (payloadKey === lastSentFocusKey) return;
+    const sentStreamId = activeStreamId;
+    const write = { streamId: sentStreamId, queued: false };
+    focusWrite = write;
+    lastSentFocusKey = payloadKey;
+    void client
+      .updateEventFocus(
+        sentStreamId,
+        effectiveFocus,
+        profile,
+        activeStreamAttempt.signal,
+        hasObservedWorkspace ? observedChangesWorkspaceId : undefined,
+        deltaWindowMs,
+      )
+      .catch(() => {
+        if (activeStreamId === sentStreamId && lastSentFocusKey === payloadKey) {
+          lastSentFocusKey = null;
+        }
+      })
+      .finally(() => {
+        if (focusWrite !== write) return;
+        focusWrite = null;
+        if (write.queued && activeStreamId === sentStreamId) syncFocus();
+      });
+  };
+
+  function conversationTail<T extends Pick<ConversationState, "turns" | "items" | "hasMore" | "oldestTurnIndex">>(
+    conversation: T,
+  ): T {
+    if (conversation.turns.length <= DEFAULT_INITIAL_TURN_LIMIT) return conversation;
+    const turns = conversation.turns.slice(-DEFAULT_INITIAL_TURN_LIMIT);
+    const [firstTurn] = turns;
+    if (!firstTurn) return conversation;
+    const keepTurnIds = new Set(turns.map((turn) => turn.id));
+    const items = conversation.items.filter((item) => keepTurnIds.has(item.turnId) || item.kind === "follow_up");
+    return { ...conversation, turns, items, hasMore: true, oldestTurnIndex: firstTurn.index };
+  }
+
+  function hydrateCachedConversation(cached: CachedConversationRecord): ConversationState {
+    const { turns, items, hasMore, oldestTurnIndex, seq } = conversationTail(cached);
+    return {
+      status: "ready",
+      turns,
+      items,
+      hasMore,
+      oldestTurnIndex,
+      hasNewer: false,
+      newestTurnIndex: turns.at(-1)?.index ?? null,
+      seq,
+      cached: true,
+      error: null,
+    };
+  }
+
+  // Keep the projection contiguous. Drop only the far edge and leave the existing
+  // before/after cursor contract intact so reversing direction can refill it.
+  function trimPagedConversation(
+    agentId: string,
+    conversation: ConversationState,
+    older: boolean,
+    added: number,
+  ): ConversationState {
+    const { turns, items } = conversation;
+    const protectedCount = added + adjacentTurnLimitForProfile(currentProfile);
+    if (
+      !added ||
+      turns.length <= protectedCount ||
+      selectedConversations.has(agentId) ||
+      state.connection !== "live" ||
+      isBrowserOffline() ||
+      (older ? loadingNewer : loadingOlder).has(agentId)
+    )
+      return conversation;
+    let bytes = 0;
+    for (const turn of turns) bytes += estimateRecordBytes(turn);
+    for (const item of items) bytes += estimateRecordBytes(item);
+    if (bytes <= maxRamConversationBytes) return conversation;
+
+    const itemBytes = new Map<string, number>();
+    const pinned = new Set<string>();
+    for (const item of items) {
+      itemBytes.set(item.turnId, (itemBytes.get(item.turnId) ?? 0) + estimateRecordBytes(item));
+      if (
+        ((item.kind === "permission_request" || item.kind === "question" || item.kind === "follow_up") &&
+          item.status === "pending") ||
+        ((item.kind === "agent_message" || item.kind === "reasoning") && item.streaming) ||
+        (item.kind === "tool_call" && item.status === "running")
+      )
+        pinned.add(item.turnId);
+    }
+    const anchor = conversationReadAnchors.get(agentId);
+    const anchorIndex = anchor === undefined ? -1 : turns.findIndex((turn) => turn.index === anchor);
+    const dropped = new Set<string>();
+    // Reclaim some headroom so small pages do not churn both edges every time.
+    while (bytes > maxRamConversationBytes * 0.8 && turns.length - dropped.size > protectedCount) {
+      const index = older ? turns.length - dropped.size - 1 : dropped.size;
+      const turn = turns[index];
+      if (
+        !turn ||
+        turn.status === "running" ||
+        pinned.has(turn.id) ||
+        (anchorIndex >= 0 && Math.abs(index - anchorIndex) <= ADJACENT_TURN_PAGE_LIMIT)
+      )
+        break;
+      dropped.add(turn.id);
+      bytes -= estimateRecordBytes(turn) + (itemBytes.get(turn.id) ?? 0);
+    }
+    if (!dropped.size) return conversation;
+    const kept = older ? turns.slice(0, -dropped.size) : turns.slice(dropped.size);
+    return {
+      ...conversation,
+      turns: kept,
+      items: items.filter((item) => !dropped.has(item.turnId)),
+      ...(older
+        ? { hasNewer: true, newestTurnIndex: kept.at(-1)?.index ?? null }
+        : { hasMore: true, oldestTurnIndex: kept[0]?.index ?? null }),
+    };
+  }
+
+  const pendingConvPersistCancels = new Map<string, () => void>();
+
+  const cancelPendingConvPersist = (agentId?: string) => {
+    if (agentId !== undefined) {
+      const cancel = pendingConvPersistCancels.get(agentId);
+      if (cancel !== undefined) {
+        cancel();
+        pendingConvPersistCancels.delete(agentId);
+      }
+      return;
+    }
+    for (const cancel of pendingConvPersistCancels.values()) cancel();
+    pendingConvPersistCancels.clear();
+  };
+
+  const persistConversation = (agentId: string, conv: ConversationState) => {
+    cancelPendingConvPersist(agentId);
+    const scope = currentScope();
+    // Historical windows never replace the cached tail.
+    if (!scope || conv.status !== "ready" || conv.hasNewer) return;
+    const { turns, items, hasMore, oldestTurnIndex } = conversationTail(conv);
+    void cache.putConversation(scope, {
+      agentId,
+      turns,
+      items,
+      hasMore: hasMore ?? false,
+      oldestTurnIndex: oldestTurnIndex ?? turns[0]?.index ?? null,
+      seq: conv.seq ?? state.seq,
+    });
+  };
+
+  /** Coalesces rapid `turn.upserted` replay bursts into a single idle IndexedDB write per agent. */
+  const schedulePersistConversation = (agentId: string) => {
+    if (disposed || pendingConvPersistCancels.has(agentId)) return;
+    const cancel = scheduleIdlePersist(220, 2_000, () => {
+      pendingConvPersistCancels.delete(agentId);
+      if (disposed) return;
+      const latest = state.conversations[agentId];
+      if (latest) persistConversation(agentId, latest);
+    });
+    pendingConvPersistCancels.set(agentId, cancel);
+  };
+
+  const flushPendingConvPersists = () => {
+    if (pendingConvPersistCancels.size === 0) return;
+    const ids = [...pendingConvPersistCancels.keys()];
+    cancelPendingConvPersist();
+    for (const id of ids) {
+      const latest = state.conversations[id];
+      if (latest) persistConversation(id, latest);
+    }
+  };
+
+  const evictColdConversations = () => {
+    const allIds = Object.keys(state.conversations);
+    if (allIds.length <= maxRamConversations) return;
+    const observedSet = observedAgentIds ? new Set(observedAgentIds) : null;
+    const candidates: string[] = [];
+    for (const id of allIds) {
+      if (observedSet?.has(id) || selectedConversations.has(id)) continue;
+      if (loading.has(id) || loadingOlder.has(id) || loadingNewer.has(id)) continue;
+      const conv = state.conversations[id];
+      if (conv?.turns.some((t) => t.status === "running")) continue;
+      candidates.push(id);
+    }
+    if (candidates.length === 0) return;
+    candidates.sort((a, b) => (convLastAccess.get(a) ?? 0) - (convLastAccess.get(b) ?? 0));
+    const excess = allIds.length - maxRamConversations;
+    const victims = candidates.slice(0, excess);
+    if (victims.length === 0) return;
+    const nextConvs = { ...state.conversations };
+    for (const victimId of victims) {
+      const conv = nextConvs[victimId];
+      if (conv?.status === "ready") persistConversation(victimId, conv);
+      delete nextConvs[victimId];
+      convLastAccess.delete(victimId);
+      conversationReadAnchors.delete(victimId);
+      discardOlderPrefetch(victimId);
+      itemReads.invalidate(JSON.stringify(victimId), { hard: true });
+    }
+    set({ ...state, conversations: nextConvs }, { convIds: victims, treeChanged: false });
+  };
+
+  const describe = (err: unknown) => formatClientErrorMessage(err);
+
+  function mergeSyncWarnings(
+    existing: readonly HostSyncWarning[] | undefined,
+    incoming: readonly ProtocolDecodeIssue[],
+  ): HostSyncWarning[] {
+    if (incoming.length === 0) return existing ? [...existing] : [];
+    const map = new Map<string, HostSyncWarning>();
+    for (const item of existing ?? []) map.set(item.id, item);
+    for (const issue of incoming) {
+      const id = `${issue.scope}:${issue.slice}:${issue.path}:${issue.action}`;
+      const prev = map.get(id);
+      if (prev) {
+        map.delete(id);
+        map.set(id, {
+          ...prev,
+          recordId: issue.recordId ?? prev.recordId,
+          code: issue.code,
+          message: issue.message,
+          count: prev.count + 1,
+          lastSeenAt: Math.max(prev.lastSeenAt, issue.observedAt),
+        });
+      } else {
+        map.set(id, {
+          id,
+          scope: issue.scope,
+          slice: issue.slice,
+          recordId: issue.recordId,
+          path: issue.path,
+          code: issue.code,
+          message: issue.message,
+          action: issue.action,
+          count: 1,
+          firstSeenAt: issue.observedAt,
+          lastSeenAt: issue.observedAt,
+        });
+      }
+    }
+    const ordered = [...map.values()];
+    return ordered.length > MAX_SYNC_WARNINGS ? ordered.slice(-MAX_SYNC_WARNINGS) : ordered;
+  }
+
+  function recordDecodeIssues(issues: readonly ProtocolDecodeIssue[]): void {
+    if (disposed || issues.length === 0) return;
+    const nextWarnings = mergeSyncWarnings(state.syncWarnings, issues);
+    set({ ...state, syncWarnings: nextWarnings }, { convIds: [], petIds: [], treeChanged: true });
+  }
+
+  function dismissSyncWarnings(): void {
+    if (disposed || !(state.syncWarnings && state.syncWarnings.length > 0)) return;
+    set({ ...state, syncWarnings: EMPTY_SYNC_WARNINGS }, { convIds: [], petIds: [], treeChanged: true });
+  }
+
+  const hasRunningTurn = (agentId: string, conv?: ConversationState): boolean => {
+    const agentState = state.agents.find((a) => a.id === agentId)?.state;
+    return Boolean(
+      conv?.turns.some((t) => t.status === "running") || agentState === "running" || agentState === "waiting",
+    );
+  };
+
+  function sameWorkspaceChanges(a: WorkspaceChanges | null, b: WorkspaceChanges): boolean {
+    if (!a || a.branch !== b.branch || a.files.length !== b.files.length) return false;
+    for (const [i, x] of a.files.entries()) {
+      const y = b.files[i];
+      if (
+        !y ||
+        x.path !== y.path ||
+        x.area !== y.area ||
+        x.status !== y.status ||
+        x.additions !== y.additions ||
+        x.deletions !== y.deletions ||
+        Boolean(x.untracked) !== Boolean(y.untracked)
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function clearChangesReloadTimers() {
+    for (const timer of changesReloadTimers.values()) clearTimeout(timer);
+    changesReloadTimers.clear();
+  }
+
+  function scheduleObservedChangesReload(workspaceId: string, delayMs = 180) {
+    if (disposed || state.connection !== "live" || !watchedChangesRefs.has(workspaceId)) return;
+    const existing = changesReloadTimers.get(workspaceId);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      changesReloadTimers.delete(workspaceId);
+      if (disposed || state.connection !== "live" || !watchedChangesRefs.has(workspaceId)) return;
+      loadWorkspaceChanges(workspaceId, { force: true, silent: true, whileObserved: true });
+    }, delayMs);
+    changesReloadTimers.set(workspaceId, timer);
+  }
+
+  function trimIdleChanges(rows: HostState["changesByWorkspace"]): HostState["changesByWorkspace"] {
+    const idle = Object.keys(rows).filter((id) => !watchedChangesRefs.has(id) && !changesReads.has(id));
+    if (idle.length <= MAX_IDLE_CHANGES) return rows;
+    const trimmed = { ...rows };
+    for (const id of idle.slice(0, -MAX_IDLE_CHANGES)) delete trimmed[id];
+    return trimmed;
+  }
+
+  function publishWorkspaceChanges(workspaceId: string, changes: ChangesState) {
+    const rows = { ...state.changesByWorkspace };
+    delete rows[workspaceId];
+    rows[workspaceId] = changes;
+    set({ ...state, changesByWorkspace: trimIdleChanges(rows) });
+  }
+
+  function cancelChangesReads() {
+    if (changesReads.size === 0) return state.changesByWorkspace;
+    const rows = { ...state.changesByWorkspace };
+    for (const [workspaceId, read] of changesReads) {
+      read.controller.abort();
+      const row = rows[workspaceId];
+      if (row?.data) rows[workspaceId] = { ...row, pending: false, refreshing: false };
+      else delete rows[workspaceId];
+    }
+    changesReads.clear();
+    return trimIdleChanges(rows);
+  }
+
+  function primeWorkspaceChanges(workspaceId: string, data: WorkspaceChanges) {
+    if (!abort || disposed || state.connection === "unauthorized") return;
+    changesReads.get(workspaceId)?.controller.abort();
+    changesReads.delete(workspaceId);
+    const key = `changes:${workspaceId}`;
+    const prev = state.changesByWorkspace[workspaceId]?.data ?? null;
+    const stableData = sameWorkspaceChanges(prev, data) && prev ? prev : data;
+    resources.prime(key, stableData, { staleTimeMs: 15_000, tags: [`workspace:${workspaceId}`] });
+    invalidateResource(`diff:${workspaceId}:`);
+    publishWorkspaceChanges(workspaceId, {
+      data: stableData,
+      pending: false,
+      refreshing: false,
+      error: null,
+      updatedAt: Date.now(),
+    });
+  }
+
+  function loadWorkspaceChanges(workspaceId: string, loadOpts?: WorkspaceChangesReadOptions) {
+    if (state.connection !== "live" || disposed) return;
+    const force = loadOpts?.force ?? false;
+    const silent = loadOpts?.silent ?? false;
+    const requiresObserver = loadOpts?.whileObserved ?? false;
+    if (requiresObserver && !watchedChangesRefs.has(workspaceId)) return;
+    const active = changesReads.get(workspaceId);
+    if (active) {
+      if (force) {
+        active.rerun = {
+          silent: (active.rerun?.silent ?? true) && silent,
+          requiresObserver: (active.rerun?.requiresObserver ?? true) && requiresObserver,
+        };
+      }
+      return;
+    }
+    const key = `changes:${workspaceId}`;
+    const warmEntry = resources.peek<WorkspaceChanges>(key);
+    const current = state.changesByWorkspace[workspaceId];
+    if (!force && warmEntry && !warmEntry.stale) {
+      if (current?.data === warmEntry.data && !current.refreshing && current.error === null) return;
+      publishWorkspaceChanges(workspaceId, {
+        data: warmEntry.data,
+        pending: false,
+        refreshing: false,
+        error: null,
+        updatedAt: warmEntry.updatedAt,
+      });
+      return;
+    }
+    const controller = new AbortController();
+    changesReads.set(workspaceId, { controller });
+    const previous = warmEntry?.data ?? current?.data ?? null;
+    const prevUpdatedAt = current?.updatedAt ?? warmEntry?.updatedAt ?? null;
+    const quietRefresh =
+      silent &&
+      previous !== null &&
+      Boolean(current && current.data === previous && !current.pending && !current.refreshing);
+    const publish = (data: WorkspaceChanges | null, error: string | null, updatedAt: number | null) => {
+      const read = changesReads.get(workspaceId);
+      if (read?.controller !== controller || controller.signal.aborted) return;
+      changesReads.delete(workspaceId);
+      const nextData = data && sameWorkspaceChanges(previous, data) && previous ? previous : data;
+      const latestRow = state.changesByWorkspace[workspaceId];
+      if (
+        quietRefresh &&
+        latestRow &&
+        latestRow.data === nextData &&
+        latestRow.error === error &&
+        !latestRow.pending &&
+        !latestRow.refreshing
+      ) {
+        // Silent refresh returned identical data: stamp updatedAt without broadcasting treeChanged to the whole UI.
+        const rows = { ...state.changesByWorkspace, [workspaceId]: { ...latestRow, updatedAt } };
+        set({ ...state, changesByWorkspace: trimIdleChanges(rows) }, { treeChanged: false });
+      } else {
+        publishWorkspaceChanges(workspaceId, {
+          data: nextData,
+          pending: false,
+          refreshing: false,
+          error,
+          updatedAt,
+        });
+      }
+      if (read.rerun) {
+        loadWorkspaceChanges(workspaceId, {
+          force: true,
+          silent: read.rerun.silent,
+          whileObserved: read.rerun.requiresObserver,
+        });
+      }
+    };
+    if (!quietRefresh) {
+      publishWorkspaceChanges(workspaceId, {
+        data: previous,
+        pending: !(silent && previous !== null),
+        refreshing: true,
+        error: silent ? (current?.error ?? null) : null,
+        updatedAt: prevUpdatedAt,
+      });
+    }
+    void resources
+      .read(key, (sig) => client.workspaceChanges(workspaceId, sig, force ? { fresh: true } : undefined), {
+        force: true,
+        signal: controller.signal,
+        staleTimeMs: 15_000,
+        tags: [`workspace:${workspaceId}`],
+      })
+      .then(
+        (data) => publish(data, null, Date.now()),
+        (err: unknown) => {
+          if (controller.signal.aborted) return;
+          if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+            invalidate(err.message);
+            return;
+          }
+          const denied = err instanceof HostRequestError && err.status === 403;
+          if (denied) invalidateResource(key, { hard: true, exact: true });
+          const keepCached = silent && previous !== null && isTransientHostReadError(err);
+          publish(denied ? null : previous, keepCached ? (current?.error ?? null) : describe(err), prevUpdatedAt);
+        },
+      );
+  }
+
+  function cancelAgentConversationReads(agentId: string) {
+    itemReads.invalidate(JSON.stringify(agentId), { hard: true });
+    discardOlderPrefetch(agentId);
+    const tail = loading.get(agentId);
+    if (tail) {
+      tail.updates.clear();
+      tail.controller.abort();
+      loading.delete(agentId);
+    }
+    const older = loadingOlder.get(agentId);
+    if (older) {
+      older.controller.abort();
+      loadingOlder.delete(agentId);
+    }
+    const newer = loadingNewer.get(agentId);
+    if (newer) {
+      newer.controller.abort();
+      loadingNewer.delete(agentId);
+    }
+  }
+
+  function hydrateAgentIfMissing(
+    baseState: HostState,
+    hydratedAgent: Agent | undefined,
+  ): { state: HostState; hydrated: boolean } {
+    if (!hydratedAgent) return { state: baseState, hydrated: false };
+    if (baseState.agents.some((a) => a.id === hydratedAgent.id)) return { state: baseState, hydrated: false };
+    return { state: { ...baseState, agents: [...baseState.agents, hydratedAgent] }, hydrated: true };
+  }
+
+  function cancelConversationReads() {
+    itemReads.clear();
+    for (const id of prefetchedOlder.keys()) discardOlderPrefetch(id);
+    for (const read of loading.values()) {
+      read.updates.clear();
+      read.controller.abort();
+    }
+    loading.clear();
+    for (const read of loadingOlder.values()) read.controller.abort();
+    loadingOlder.clear();
+    for (const read of loadingNewer.values()) read.controller.abort();
+    loadingNewer.clear();
+  }
+
+  function detachConnectionMonitors() {
+    monitorCleanup?.();
+    monitorCleanup = null;
+  }
+
+  function settleAttemptWaiters() {
+    if (attemptWaiters.size === 0) return;
+    const waiters = [...attemptWaiters];
+    attemptWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
+  function waitForNextAttemptSettlement(signal?: AbortSignal): Promise<void> {
+    if (disposed || signal?.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const done = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        attemptWaiters.delete(done);
+        signal?.removeEventListener("abort", done);
+        resolve();
+      };
+      attemptWaiters.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+      timer = setTimeout(done, RECHECK_WAIT_TIMEOUT_MS);
+    });
+  }
+
+  function isOpeningFreshStream(): boolean {
+    return (
+      activeStreamAttempt !== null &&
+      state.connection !== "live" &&
+      Date.now() - activeStreamStartedAt < FRESH_STREAM_OPEN_GRACE_MS
+    );
+  }
+
+  const relayBgSuspendMs = options.relayBgSuspendMs ?? 30_000;
+  let relayBgSuspended = false;
+  let relayBgSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+  let relayBgResumeWake: (() => void) | null = null;
+
+  function clearRelayBgSuspendTimer() {
+    if (relayBgSuspendTimer !== null) {
+      clearTimeout(relayBgSuspendTimer);
+      relayBgSuspendTimer = null;
+    }
+  }
+
+  function resumeFromRelayBgSuspend() {
+    clearRelayBgSuspendTimer();
+    if (!relayBgSuspended) return false;
+    relayBgSuspended = false;
+    const wake = relayBgResumeWake;
+    if (wake) {
+      relayBgResumeWake = null;
+      wake();
+    }
+    return true;
+  }
+
+  function waitForRelayBgResume(signal: AbortSignal): Promise<void> {
+    if (!relayBgSuspended || signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const finish = () => {
+        if (relayBgResumeWake === finish) relayBgResumeWake = null;
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      relayBgResumeWake = finish;
+      signal.addEventListener("abort", finish, { once: true });
+    });
+  }
+
+  function wakeReconnectLoop(resetBackoff = true) {
+    if (resetBackoff) reconnectAttemptRef = 0;
+    resumeFromRelayBgSuspend();
+    const wake = reconnectWake;
+    if (wake) {
+      reconnectWake = null;
+      wake();
+    }
+  }
+
+  function wakeStalledStream() {
+    if (!abort || state.connection === "unauthorized") return;
+    if (resumeFromRelayBgSuspend()) return;
+    if (reconnectWake) {
+      wakeReconnectLoop(true);
+      return;
+    }
+    if (activeStreamAttempt) {
+      wakeStreamImmediately = true;
+      reconnectAttemptRef = 0;
+      activeStreamAttempt.abort();
+    }
+  }
+
+  function attachConnectionMonitors() {
+    detachConnectionMonitors();
+    const cleanups: (() => void)[] = [];
+    if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
+      const onOnline = () => {
+        reconnectAttemptRef = 0;
+        if (reconnectWake) {
+          wakeReconnectLoop(true);
+        } else if (
+          !snapshotInFlight &&
+          !isOpeningFreshStream() &&
+          Date.now() - lastEventAt >
+            (client.getRouteKind?.() === "relay" ? RELAY_STALE_IDLE_MS : VISIBILITY_STALE_IDLE_MS)
+        ) {
+          wakeStalledStream();
+        }
+      };
+      const onOffline = () => {
+        // Reconnect loop checks navigator.onLine before retrying; keep active loopback streams intact.
+      };
+      const onPageHide = () => {
+        flushPendingTreePersist();
+        flushPendingConvPersists();
+      };
+      globalThis.window.addEventListener("online", onOnline);
+      globalThis.window.addEventListener("offline", onOffline);
+      globalThis.window.addEventListener("pagehide", onPageHide);
+      cleanups.push(() => {
+        globalThis.window.removeEventListener("online", onOnline);
+        globalThis.window.removeEventListener("offline", onOffline);
+        globalThis.window.removeEventListener("pagehide", onPageHide);
+      });
+    }
+    if (typeof globalThis.document !== "undefined" && typeof globalThis.document.addEventListener === "function") {
+      let lastHiddenAt: number | null = null;
+      const isRemoteOrNonLoopback = () =>
+        currentProfile !== "local" || directRouteKind !== null || client.getRouteKind?.() != null;
+      const isRelayRoute = () => client.getRouteKind?.() === "relay";
+      const onVisibilityChange = () => {
+        if (globalThis.document.visibilityState === "hidden") {
+          lastHiddenAt = Date.now();
+          flushPendingTreePersist();
+          flushPendingConvPersists();
+          // When backgrounded on a Relay route, suspend the SSE stream after 30s so idle
+          // mobile/browser tabs stop waking Cloudflare Durable Objects until the user returns.
+          if (relayBgSuspendMs > 0 && isRelayRoute()) {
+            clearRelayBgSuspendTimer();
+            relayBgSuspendTimer = setTimeout(() => {
+              relayBgSuspendTimer = null;
+              if (
+                !abort ||
+                abort.signal.aborted ||
+                globalThis.document.visibilityState !== "hidden" ||
+                !isRelayRoute()
+              ) {
+                return;
+              }
+              relayBgSuspended = true;
+              activeStreamAttempt?.abort();
+            }, relayBgSuspendMs);
+          }
+          return;
+        }
+        if (globalThis.document.visibilityState !== "visible") return;
+        if (deltaBuffer.length > 0) {
+          deltaFlushCancel?.();
+          deltaFlushCancel = null;
+          lastDeltaFrameAt = Date.now();
+          flushDeltaBuffer();
+        }
+        const now = Date.now();
+        const hiddenStart = lastHiddenAt;
+        const hiddenDuration = hiddenStart !== null ? Math.max(0, now - hiddenStart) : 0;
+        lastHiddenAt = null;
+        clearRelayBgSuspendTimer();
+        if (relayBgSuspended) {
+          wakeStreamImmediately = true;
+          reconnectAttemptRef = 0;
+          resumeFromRelayBgSuspend();
+          return;
+        }
+        if (reconnectWake) {
+          if (!isBrowserOffline()) wakeReconnectLoop(true);
+          return;
+        }
+        const nonLocal = isRemoteOrNonLoopback();
+        const onRelay = isRelayRoute();
+        // Relay SSE heartbeat is 110s (outer WS checks 55s zero-wake ping/pong), so allow 125s before declaring stale.
+        const staleThreshold = onRelay ? RELAY_STALE_IDLE_MS : nonLocal ? 18_000 : VISIBILITY_STALE_IDLE_MS;
+        const missedWhileHidden =
+          !onRelay && nonLocal && hiddenStart !== null && hiddenDuration >= 10_000 && lastEventAt <= hiddenStart;
+        if (!snapshotInFlight && !isOpeningFreshStream() && (missedWhileHidden || now - lastEventAt > staleThreshold)) {
+          wakeStalledStream();
+        }
+        // On non-loopback mobile/Tailscale returns after >=3s backgrounded, immediately run a lightweight
+        // 1-RTT incremental catch-up on actively viewed conversations without waiting for SSE liveness probes.
+        // After >=5s backgrounded, also run a silent conditional ETag snapshot probe (304 · 0 B when unchanged)
+        // so background approvals or finished sibling agents surface immediately without waiting 18s for SSE timeout.
+        if (nonLocal && hiddenDuration >= 3_000 && !isBrowserOffline() && state.connection === "live") {
+          const currentAbort = abort;
+          const triggeredSnapshot =
+            hiddenDuration >= 5_000 && !snapshotInFlight && currentAbort !== null && !currentAbort.signal.aborted;
+          if (triggeredSnapshot) {
+            // `loadSnapshot`'s post-snapshot loop revalidates all observed stale conversations once the
+            // latest `seq` is known, avoiding racing duplicate `loadConversation()` calls.
+            void loadSnapshot(currentAbort.signal, false, true).catch((error) => {
+              if (currentAbort.signal.aborted) return;
+              if (
+                error instanceof HostRequestError &&
+                (error.status === 401 || error.code.startsWith("host_identity_"))
+              ) {
+                invalidate(error.message);
+              }
+            });
+          } else {
+            const observedSet = observedAgentIds !== null ? new Set(observedAgentIds) : null;
+            for (const [id, conv] of Object.entries(state.conversations)) {
+              if (conv.status !== "ready" || conv.hasNewer) continue;
+              if (observedSet !== null && !observedSet.has(id)) continue;
+              void loadConversation(id, { silent: true });
+            }
+          }
+          for (const [petId, petConv] of Object.entries(state.petConversations ?? {})) {
+            if (petConv.status !== "ready" || petConv.hasNewer) continue;
+            if (!petObserved(petId)) continue;
+            dirtyPetConversations.add(petId);
+          }
+          revalidateObservedPetMessages();
+        }
+      };
+      globalThis.document.addEventListener("visibilitychange", onVisibilityChange);
+      cleanups.push(() => {
+        clearRelayBgSuspendTimer();
+        resumeFromRelayBgSuspend();
+        globalThis.document.removeEventListener("visibilitychange", onVisibilityChange);
+      });
+    }
+    const netConn = (globalThis.navigator as { connection?: EventTarget } | undefined)?.connection;
+    if (netConn && typeof netConn.addEventListener === "function") {
+      const onNetChange = () => {
+        resolveProfile();
+        syncFocus();
+      };
+      netConn.addEventListener("change", onNetChange);
+      cleanups.push(() => {
+        netConn.removeEventListener("change", onNetChange);
+      });
+    }
+    monitorCleanup = () => {
+      for (const fn of cleanups) fn();
+    };
+  }
+
+  function waitForReconnect(delay: number, signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const finish = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (reconnectWake === finish) reconnectWake = null;
+        signal.removeEventListener("abort", finish);
+        resolve();
+      };
+      reconnectWake = finish;
+      signal.addEventListener("abort", finish, { once: true });
+      // Pause reconnect timer while browser reports offline; `online` or `recheck()` wakes immediately.
+      if (!isBrowserOffline()) {
+        timer = setTimeout(finish, delay);
+      }
+    });
+  }
+
+  function cancelPetReads(petId?: string) {
+    if (petId !== undefined) {
+      const p1 = petLoading.get(petId);
+      if (p1) {
+        p1.controller.abort();
+        petLoading.delete(petId);
+      }
+      const p2 = petLoadingOlder.get(petId);
+      if (p2) {
+        p2.controller.abort();
+        petLoadingOlder.delete(petId);
+      }
+      const p3 = petLoadingNewer.get(petId);
+      if (p3) {
+        p3.controller.abort();
+        petLoadingNewer.delete(petId);
+      }
+      return;
+    }
+    for (const r of petLoading.values()) r.controller.abort();
+    petLoading.clear();
+    for (const r of petLoadingOlder.values()) r.controller.abort();
+    petLoadingOlder.clear();
+    for (const r of petLoadingNewer.values()) r.controller.abort();
+    petLoadingNewer.clear();
+  }
+
+  function resetStream() {
+    activeStreamId = null;
+    activeStreamAttempt = null;
+    activeSharedSse = null;
+    activeStreamStartedAt = 0;
+    lastSentFocusKey = null;
+    focusWrite = null;
+  }
+
+  function invalidate(reason: string) {
+    const prevScope = currentScope();
+    requireFreshSnapshot = true;
+    abort?.abort();
+    abort = null;
+    resetStream();
+    lastSseEventId = null;
+    graceTracker.dispose();
+    optimisticOverlays.clear();
+    dirtyConversations.clear();
+    deltaDesyncedConversations.clear();
+    dirtyPetConversations.clear();
+    clearAllDesyncTimers();
+    clearChangesReloadTimers();
+    detachConnectionMonitors();
+    cancelDeltaFlush();
+    deltaBuffer = [];
+    flushPendingConvPersists();
+    clearPendingPublish();
+    cancelPendingTreePersist();
+    lastSavedTreeRef = null;
+    persistedSnapshotMeta = null;
+    cancelDeferredReads();
+    executorMutationSeq = 0;
+    deferredMutationSeq = 0;
+    client.clearConditionalCaches?.();
+    cancelConversationReads();
+    cancelPetReads();
+    cancelChangesReads();
+    files.clear();
+    resources.clear();
+    convLastAccess.clear();
+    conversationReadAnchors.clear();
+    selectedConversations.clear();
+    if (treeCacheKey) void cache.deleteTree(treeCacheKey);
+    persistScopeHint(null);
+    if (prevScope) {
+      selfPurging = true;
+      try {
+        void cache.purgeScope(prevScope);
+      } finally {
+        selfPurging = false;
+      }
+    }
+    resetDraftScope();
+    set({ ...initial, connection: "unauthorized", connectionError: reason });
+    options.onInvalidated?.();
+  }
+
+  const unsubScopePurge = cache.onScopePurged((purgedKey) => {
+    if (selfPurging || disposed) return;
+    cacheReadGeneration++;
+    const scope = currentScope();
+    if (purgedKey === "*" || (scope && cacheScopeKey(scope) === purgedKey)) {
+      cancelDeferredReads();
+      cancelPendingTreePersist();
+      persistedSnapshotMeta = null;
+      lastSavedTreeRef = null;
+      client.clearConditionalCaches?.();
+      cancelConversationReads();
+      cancelPetReads();
+      clearChangesReloadTimers();
+      cancelChangesReads();
+      files.clear();
+      resources.clear();
+      convLastAccess.clear();
+      conversationReadAnchors.clear();
+      selectedConversations.clear();
+      const touched = Object.keys(state.conversations);
+      const touchedPets = Object.keys(state.petConversations ?? {});
+      resetDraftScope();
+      if (
+        touched.length > 0 ||
+        touchedPets.length > 0 ||
+        Object.keys(state.changesByWorkspace).length > 0 ||
+        Object.keys(state.syncedDrafts ?? {}).length > 0
+      ) {
+        set(
+          {
+            ...state,
+            conversations: {},
+            petConversations: {},
+            petOutbox: {},
+            petDrafts: {},
+            petMatters: {},
+            petHotMemory: {},
+            syncedDrafts: {},
+            changesByWorkspace: {},
+          },
+          { convIds: touched, petIds: touchedPets, treeChanged: true },
+        );
+      }
+    }
+  });
+
+  const unsubPetSync = cache.onPetCacheUpdated?.((ev) => {
+    if (disposed) return;
+    const scope = currentScope();
+    if (!scope || cacheScopeKey(scope) !== ev.scopeKey) return;
+    if (ev.kind === "draft") {
+      const prevDrafts = state.petDrafts ?? {};
+      const nextDrafts = ev.draft ? { ...prevDrafts, [ev.petId]: ev.draft } : omitKey(prevDrafts, ev.petId);
+      set({ ...state, petDrafts: nextDrafts }, { petIds: [ev.petId], treeChanged: false });
+    } else if (ev.kind === "outbox") {
+      const petId =
+        ev.item?.petId ??
+        Object.keys(state.petOutbox ?? {}).find((id) =>
+          state.petOutbox?.[id]?.some((item) => item.commandId === ev.commandId),
+        );
+      if (petId) setPetOutboxInState(petId, ev.item, ev.item ? undefined : ev.commandId);
+    }
+  });
+
+  function recordConversationUpdate(event: ConversationEvent) {
+    const agentId =
+      event.type === "turn.upserted"
+        ? event.turn.agentId
+        : event.type === "item.upserted"
+          ? event.item.agentId
+          : event.agentId;
+    if (event.type !== "item.delta") discardOlderPrefetch(agentId);
+    for (const read of [loading.get(agentId), loadingOlder.get(agentId), loadingNewer.get(agentId)]) {
+      if (!read) continue;
+      if (event.type === "turn.upserted") {
+        read.updates.set(`turn:${event.turn.id}`, [event]);
+      } else if (event.type === "item.upserted") {
+        // A full upsert includes earlier deltas.
+        read.updates.set(`item:${event.item.id}`, [event]);
+      } else if (event.type === "item.removed") {
+        // Removal supersedes earlier upserts/deltas for this item.
+        read.updates.set(`item:${event.itemId}`, [event]);
+      } else {
+        const key = `item:${event.itemId}`;
+        const updates = read.updates.get(key);
+        if (updates) updates.push(event);
+        else read.updates.set(key, [event]);
+      }
+    }
+  }
+
+  function invalidateGraphDag(coordinationId: string) {
+    invalidateResource(`graphDag:${coordinationId}`, { exact: true });
+  }
+
+  function applyEventInvalidations(e: HostEvent, next: HostState, prev: HostState) {
+    switch (e.type) {
+      case "item.upserted": {
+        if (e.item.kind === "note" || e.item.kind === "carried_context") {
+          invalidateResource(`agentContextDetail:${e.item.agentId}`, { exact: true });
+        }
+        if (
+          e.item.kind === "tool_call" &&
+          e.item.status === "completed" &&
+          (e.item.diffs.length > 0 ||
+            e.item.toolKind === "edit" ||
+            e.item.toolKind === "write" ||
+            (e.item.toolKind === "execute" && !isReadOnlyToolExecution(e.item)))
+        ) {
+          const agent = next.agents.find((a) => a.id === e.item.agentId);
+          if (agent?.workspaceId) {
+            let affectedPaths: string[] | undefined;
+            if (e.item.toolKind !== "execute") {
+              const ws = next.workspaces.find((w) => w.id === agent.workspaceId);
+              const root = ws?.path ? ws.path.replace(/[\\/]+$/, "") : "";
+              const rawPaths = [...e.item.diffs.map((d) => d.path), ...e.item.locations.map((loc) => loc.path)];
+              if (rawPaths.length > 0) {
+                const rel = new Set<string>();
+                let allRelative = true;
+                for (const raw of rawPaths) {
+                  const normalized = raw.replace(/\\/g, "/");
+                  if (!normalized) {
+                    allRelative = false;
+                    break;
+                  }
+                  if (normalized.startsWith("/")) {
+                    const normRoot = root.replace(/\\/g, "/");
+                    if (normRoot && normalized.startsWith(`${normRoot}/`)) {
+                      rel.add(normalized.slice(normRoot.length + 1));
+                    } else {
+                      allRelative = false;
+                      break;
+                    }
+                  } else {
+                    rel.add(normalized.replace(/^\.\//, ""));
+                  }
+                }
+                if (allRelative && rel.size > 0) affectedPaths = [...rel];
+              }
+            }
+            files.invalidate(agent.workspaceId, affectedPaths);
+            invalidateResource(`files:${agent.workspaceId}`);
+            invalidateResource(`tree:${agent.workspaceId}`);
+            invalidateResource(`changes:${agent.workspaceId}`, { exact: true });
+            invalidateResource(`diff:${agent.workspaceId}:`);
+            scheduleObservedChangesReload(agent.workspaceId);
+          }
+        }
+        break;
+      }
+      case "project.upserted":
+        invalidateResource("history:");
+        break;
+      case "project.deleted":
+        invalidateResource("history:");
+        invalidateResource("worktrees:");
+        for (const ws of prev.workspaces) {
+          if (ws.projectId !== e.projectId) continue;
+          files.invalidate(ws.id);
+          invalidateResource(`files:${ws.id}`);
+          invalidateResource(`tree:${ws.id}`);
+          invalidateResource(`changes:${ws.id}`, { exact: true });
+          invalidateResource(`diff:${ws.id}:`);
+        }
+        break;
+      case "workspace.deleted":
+        files.invalidate(e.workspaceId);
+        invalidateResource("history:");
+        invalidateResource("worktrees:");
+        invalidateResource(`files:${e.workspaceId}`);
+        invalidateResource(`tree:${e.workspaceId}`);
+        invalidateResource(`changes:${e.workspaceId}`, { exact: true });
+        invalidateResource(`diff:${e.workspaceId}:`);
+        break;
+      case "workspace.upserted": {
+        const prevWs = prev.workspaces.find((w) => w.id === e.workspace.id);
+        const metadataOnly = Boolean(prevWs && isWorkspaceMetadataOnlyChange(prevWs, e.workspace));
+        invalidateResource("history:");
+        invalidateResource(`worktrees:${e.workspace.id}`);
+        if (!metadataOnly) {
+          invalidateResource("worktrees:");
+          invalidateResource(`changes:${e.workspace.id}`, { exact: true });
+          invalidateResource(`tree:${e.workspace.id}`);
+          scheduleObservedChangesReload(e.workspace.id);
+        }
+        break;
+      }
+      case "worktreeOp.upserted":
+        invalidateResource("worktrees:");
+        if (e.operation.workspaceId) {
+          files.invalidate(e.operation.workspaceId);
+          invalidateResource(`changes:${e.operation.workspaceId}`, { exact: true });
+          invalidateResource(`tree:${e.operation.workspaceId}`);
+          scheduleObservedChangesReload(e.operation.workspaceId);
+        }
+        if (e.operation.sourceWorkspaceId) {
+          invalidateResource(`changes:${e.operation.sourceWorkspaceId}`, { exact: true });
+          invalidateResource(`tree:${e.operation.sourceWorkspaceId}`);
+          scheduleObservedChangesReload(e.operation.sourceWorkspaceId);
+        }
+        if (!e.operation.workspaceId && !e.operation.sourceWorkspaceId) {
+          invalidateResource("changes:");
+          invalidateResource("tree:");
+          for (const id of watchedChangesRefs.keys()) scheduleObservedChangesReload(id);
+        }
+        break;
+      case "turn.upserted":
+        invalidateResource("history:");
+        invalidateResource(`agentContextDetail:${e.turn.agentId}`, { exact: true });
+        break;
+      case "turn.usage.updated":
+        invalidateResource(`agentContextDetail:${e.usage.agentId}`, { exact: true });
+        break;
+      case "agent.upserted": {
+        invalidateResource("history:");
+        const prevAgent = prev.agents.find((a) => a.id === e.agent.id);
+        if (
+          prevAgent &&
+          (prevAgent.nativeRef?.nativeId !== e.agent.nativeRef?.nativeId ||
+            prevAgent.executor !== e.agent.executor ||
+            JSON.stringify(prevAgent.authBindingOverride) !== JSON.stringify(e.agent.authBindingOverride))
+        ) {
+          invalidateResource(`agentCommands:${prevAgent.id}`, {
+            exact: true,
+            hard: true,
+          });
+        }
+        const usageChanged =
+          !prevAgent ||
+          prevAgent.usage?.updatedAt !== e.agent.usage?.updatedAt ||
+          prevAgent.usage?.inputTokens !== e.agent.usage?.inputTokens ||
+          prevAgent.usage?.outputTokens !== e.agent.usage?.outputTokens ||
+          prevAgent.lastContextUsage?.updatedAt !== e.agent.lastContextUsage?.updatedAt ||
+          prevAgent.lastContextUsage?.contextTokens !== e.agent.lastContextUsage?.contextTokens ||
+          prevAgent.lastContextUsage?.inputTokens !== e.agent.lastContextUsage?.inputTokens;
+        if (usageChanged) {
+          invalidateResource(`agentContextDetail:${e.agent.id}`, { exact: true });
+        }
+        if (prevAgent && isAgentMetadataOnlyChange(prevAgent, e.agent)) {
+          break;
+        }
+        invalidateResource("graph:");
+        invalidateResource("graph", { exact: true });
+        const affectedCoordinations = new Set<string>();
+        for (const assignment of next.assignments ?? []) {
+          if (assignment.toAgent?.agentId === e.agent.id && assignment.toAgent.hostId === next.host?.id) {
+            affectedCoordinations.add(assignment.coordinationId);
+          }
+        }
+        for (const coordinationId of affectedCoordinations) invalidateGraphDag(coordinationId);
+        invalidateResource(`agentContext:${e.agent.id}`, { exact: true });
+        invalidateResource(`agentContextDetail:${e.agent.id}`, { exact: true });
+        if (
+          !prevAgent ||
+          prevAgent.workspaceId !== e.agent.workspaceId ||
+          prevAgent.archived !== e.agent.archived ||
+          !sameAgentRef(prevAgent.nativeRef, e.agent.nativeRef) ||
+          !samePendingNativeFork(prevAgent.pendingNativeFork, e.agent.pendingNativeFork)
+        ) {
+          invalidateResource("nativeSessions:");
+        }
+        break;
+      }
+      case "assignment.upserted":
+      case "report.created":
+      case "crossQuestion.upserted": {
+        invalidateResource("graph:");
+        invalidateResource("graph", { exact: true });
+        const coordinationId =
+          e.type === "assignment.upserted"
+            ? e.assignment.coordinationId
+            : e.type === "report.created"
+              ? e.report.coordinationId
+              : e.question.coordinationId;
+        if (coordinationId) invalidateGraphDag(coordinationId);
+        const affectedAgentIds = new Set<string>();
+        if (e.type === "assignment.upserted") {
+          affectedAgentIds.add(e.assignment.rootAgent.agentId);
+          affectedAgentIds.add(e.assignment.fromAgent.agentId);
+          if (e.assignment.toAgent?.agentId) affectedAgentIds.add(e.assignment.toAgent.agentId);
+        } else if (e.type === "report.created") {
+          affectedAgentIds.add(e.report.agentId);
+          if (e.report.assignmentId) {
+            const matched = next.assignments?.find((a) => a.id === e.report.assignmentId);
+            if (matched) {
+              affectedAgentIds.add(matched.rootAgent.agentId);
+              affectedAgentIds.add(matched.fromAgent.agentId);
+            }
+          }
+        } else {
+          affectedAgentIds.add(e.question.fromAgent.agentId);
+          affectedAgentIds.add(e.question.toAgent.agentId);
+        }
+        for (const agentId of affectedAgentIds) {
+          invalidateResource(`agentContext:${agentId}`, { exact: true });
+          invalidateResource(`agentContextDetail:${agentId}`, { exact: true });
+        }
+        break;
+      }
+      case "vault.updated":
+        invalidateResource("vault:status");
+        invalidateResource("accountQuotas:");
+        invalidateResource("slashCommands");
+        break;
+      case "executors.updated":
+      case "profiles.updated":
+        invalidateResource("accountQuotas:");
+        invalidateResource("slashCommands");
+        break;
+      case "library.upserted":
+      case "library.removed":
+      case "bindings.updated":
+        invalidateResource("slashCommands");
+        invalidateResource("agentContextDetail:");
+        break;
+      case "knowledge.source.upserted":
+      case "knowledge.source.removed":
+      case "doc.index.updated": {
+        const sourceId = e.type === "knowledge.source.upserted" ? e.source.id : e.sourceId;
+        invalidateResource(`knowledgeSource:${sourceId}`, { exact: true, hard: e.type === "knowledge.source.removed" });
+        invalidateResource("knowledge:");
+        invalidateResource("spec:");
+        break;
+      }
+      case "spec.change.upserted":
+      case "spec.change.removed":
+      case "spec.comment.upserted":
+      case "spec.task.upserted": {
+        let tag: string;
+        if (e.type === "spec.comment.upserted") {
+          tag = e.thread.changeId ? `specChange:${e.thread.changeId}` : `knowledgeSource:${e.thread.sourceId}`;
+        } else {
+          const changeId =
+            e.type === "spec.change.upserted"
+              ? e.change.id
+              : e.type === "spec.change.removed"
+                ? e.changeId
+                : e.task.changeId;
+          tag = `specChange:${changeId}`;
+        }
+        invalidateResource(tag, { exact: true, hard: e.type === "spec.change.removed" });
+        invalidateResource("spec:");
+        invalidateResource("knowledge:history:");
+        break;
+      }
+      case "pet.worker.upserted":
+      case "pet.delegation.upserted":
+      case "pet.matter.upserted":
+        invalidateResource("graph:");
+        invalidateResource("graph", { exact: true });
+        invalidateResource("graphDag:");
+        break;
+    }
+  }
+
+  const persistPetMessagesSnapshot = (petId: string, conv: PetConversationState) => {
+    const scope = currentScope();
+    if (!scope || conv.status !== "ready" || conv.hasNewer) return;
+    void cache.putPetMessages?.(scope, {
+      petId,
+      messages: conv.messages,
+      hasMore: conv.hasMore,
+      oldestSeq: conv.oldestSeq,
+      newestSeq: conv.newestSeq,
+      ...(conv.seq !== undefined ? { hostSeq: conv.seq } : {}),
+    });
+  };
+
+  const setPetOutboxInState = (petId: string, nextItem: PetOutboxItem | null, removeCommandId?: string) => {
+    const prevOutbox = state.petOutbox ?? {};
+    const currentList = prevOutbox[petId] ?? [];
+    if (nextItem?.status === "accepted") removeCommandId = nextItem.commandId;
+    if (removeCommandId && !currentList.some((item) => item.commandId === removeCommandId)) return;
+    const nextList = removeCommandId
+      ? currentList.filter((i) => i.commandId !== removeCommandId)
+      : nextItem
+        ? upsert(currentList, nextItem, (i) => i.commandId === nextItem.commandId).sort(
+            (a, b) => a.createdAt - b.createdAt,
+          )
+        : currentList;
+    set({ ...state, petOutbox: { ...prevOutbox, [petId]: nextList } }, { petIds: [petId], treeChanged: false });
+  };
+
+  let flushingPetOutbox = false;
+  const inFlightPetOutboxIds = new Set<string>();
+  async function flushQueuedPetOutbox() {
+    if (flushingPetOutbox || disposed || state.connection !== "live" || isBrowserOffline()) return;
+    const scope = currentScope();
+    if (!scope) return;
+    flushingPetOutbox = true;
+    try {
+      const items = (await cache.getPetOutbox?.(scope)) ?? [];
+      // Reconcile unconfirmed and crash-interrupted `sending` items read-only via GET /api/receipts/:id
+      // (NEVER silently re-send `unconfirmed` or orphaned `sending` items!).
+      for (const item of items) {
+        if (disposed || state.connection !== "live") break;
+        const needsUnconfirmedReconcile = item.status === "unconfirmed" && !item.reconciledAt;
+        const needsCrashedSendingReconcile = item.status === "sending" && !inFlightPetOutboxIds.has(item.commandId);
+        if (needsUnconfirmedReconcile || needsCrashedSendingReconcile) {
+          try {
+            const reconciled = await reconcilePetOutboxItem(cache, scope, client, item.commandId);
+            if (reconciled) setPetOutboxInState(reconciled.petId, reconciled);
+          } catch {
+            /* keep unconfirmed/sending until receipt lookup succeeds */
+          }
+        }
+      }
+      // Auto-send ONLY items in `queued_offline`.
+      for (const item of items) {
+        if (disposed || state.connection !== "live" || isBrowserOffline()) break;
+        if (item.status !== "queued_offline") continue;
+        await executeOutboxItem(scope, item);
+      }
+    } finally {
+      flushingPetOutbox = false;
+    }
+  }
+
+  async function executeOutboxItem(scope: CacheScope, item: PetOutboxItem): Promise<PetOutboxItem> {
+    const now = Date.now();
+    const sending: PetOutboxItem = {
+      ...item,
+      status: "sending",
+      attemptCount: item.attemptCount + 1,
+      updatedAt: now,
+      canExplicitRetry: false,
+    };
+    inFlightPetOutboxIds.add(item.commandId);
+    setPetOutboxInState(item.petId, sending);
+    await cache.putPetOutboxItem?.(scope, sending);
+    try {
+      const receipt =
+        item.commandType === "pet.choice.answer"
+          ? await client.command("pet.choice.answer", item.payload as CommandInput<"pet.choice.answer">, item.commandId)
+          : await client.command("pet.send", item.payload as CommandInput<"pet.send">, item.commandId);
+      const settledAt = Date.now();
+      const next: PetOutboxItem =
+        receipt.status === "accepted"
+          ? {
+              ...sending,
+              status: "accepted",
+              receipt,
+              reconciledAt: settledAt,
+              updatedAt: settledAt,
+              errorCode: null,
+              errorMessage: null,
+              canExplicitRetry: false,
+            }
+          : {
+              ...sending,
+              status: "rejected",
+              receipt,
+              reconciledAt: settledAt,
+              updatedAt: settledAt,
+              errorCode: receipt.error?.code ?? "rejected",
+              errorMessage: receipt.error?.message ?? "Command rejected",
+              canExplicitRetry: false,
+            };
+      setPetOutboxInState(item.petId, next);
+      if (next.status === "accepted") await cache.deletePetOutboxItem?.(scope, next.commandId);
+      else await cache.putPetOutboxItem?.(scope, next);
+      return next;
+    } catch (err) {
+      const settledAt = Date.now();
+      if (err instanceof HostRequestError) {
+        if (err.status === 401 || err.code.startsWith("host_identity_")) {
+          invalidate(err.message);
+          throw err;
+        }
+        const rejected: PetOutboxItem = {
+          ...sending,
+          status: "rejected",
+          updatedAt: settledAt,
+          errorCode: err.code,
+          errorMessage: err.message,
+          canExplicitRetry: false,
+        };
+        setPetOutboxInState(item.petId, rejected);
+        await cache.putPetOutboxItem?.(scope, rejected);
+        return rejected;
+      }
+      const unconfirmed: PetOutboxItem = {
+        ...sending,
+        status: "unconfirmed",
+        updatedAt: settledAt,
+        reconciledAt: null,
+        errorCode: "outcome_unknown",
+        errorMessage: describe(err),
+        canExplicitRetry: false,
+      };
+      setPetOutboxInState(item.petId, unconfirmed);
+      await cache.putPetOutboxItem?.(scope, unconfirmed);
+      return unconfirmed;
+    } finally {
+      inFlightPetOutboxIds.delete(item.commandId);
+    }
+  }
+
+  async function resyncPetAnchoredWindow(petId: string, conv: PetConversationState, signal: AbortSignal) {
+    if (!client.pet || conv.oldestSeq == null) return;
+    try {
+      const page = await client.pet.messages(petId, {
+        afterSeq: Math.max(0, conv.oldestSeq - 1),
+        limit: Math.max(50, conv.messages.length),
+        ...(conv.matterId ? { matterId: conv.matterId } : {}),
+        signal,
+      });
+      if (signal.aborted) return;
+      const latest = state.petConversations?.[petId];
+      if (!latest || latest.status !== "ready") return;
+      const merged = upsertSortedPetMessages(latest.messages, page.messages);
+      const updated: PetConversationState = {
+        ...latest,
+        messages: merged,
+        hasMore: latest.hasMore,
+        hasNewer: page.hasNewer || latest.hasNewer,
+        oldestSeq: latest.oldestSeq ?? merged[0]?.seq ?? null,
+        newestSeq: merged.at(-1)?.seq ?? latest.newestSeq,
+        cached: false,
+        error: null,
+        seq: state.seq,
+      };
+      const prevOutboxList = state.petOutbox?.[petId];
+      const { kept: keptOutbox, prunedIds } = prunePetOutboxForMessages(prevOutboxList, merged);
+      const nextPetOutbox =
+        prunedIds.length > 0
+          ? keptOutbox.length > 0
+            ? { ...(state.petOutbox ?? {}), [petId]: keptOutbox }
+            : omitKey(state.petOutbox, petId)
+          : state.petOutbox;
+      set(
+        {
+          ...state,
+          petConversations: { ...(state.petConversations ?? {}), [petId]: updated },
+          ...(nextPetOutbox !== state.petOutbox ? { petOutbox: nextPetOutbox } : {}),
+        },
+        { petIds: [petId], treeChanged: false },
+      );
+      const scope = currentScope();
+      if (scope && cache.deletePetOutboxItem) {
+        const knownOutboxIds = new Set<string>(prunedIds);
+        const peekedOutbox = cache.peekPetOutbox?.(scope, petId);
+        if (peekedOutbox && peekedOutbox.length > 0) {
+          const pendingIds = new Set(peekedOutbox.map((item) => item.commandId));
+          for (const msg of merged) {
+            if (msg.clientCommandId && pendingIds.has(msg.clientCommandId)) knownOutboxIds.add(msg.clientCommandId);
+          }
+        }
+        for (const cid of knownOutboxIds) {
+          void cache.deletePetOutboxItem(scope, cid);
+        }
+      }
+      dirtyPetConversations.delete(petId);
+    } catch {
+      if (!signal.aborted) dirtyPetConversations.add(petId);
+    }
+  }
+
+  // Each Host recovers up to three observed windows at a time. Unseen windows stay
+  // dirty until subscribed again, including history windows with a saved scroll anchor.
+  const petRecovery = new Set<string>();
+  const pendingPetRecovery = new Set<string>();
+  const petObserved = (id: string) => observedPetWindows.has(id) || options.isPetObserved?.(id);
+  function revalidateObservedPetMessages() {
+    for (const id of dirtyPetConversations) {
+      if (!petRecovery.has(id) && petObserved(id)) pendingPetRecovery.add(id);
+    }
+    drainPetRecovery();
+  }
+  function drainPetRecovery() {
+    const signal = abort?.signal;
+    if (!signal || signal.aborted || disposed || state.connection !== "live") return;
+    for (const petId of pendingPetRecovery) {
+      if (petRecovery.size >= 3) break;
+      pendingPetRecovery.delete(petId);
+      const conv = state.petConversations?.[petId];
+      if (!conv || !dirtyPetConversations.has(petId) || !petObserved(petId)) continue;
+      petRecovery.add(petId);
+      const opts = { silent: true, ...(conv.matterId !== undefined ? { matterId: conv.matterId } : {}) };
+      const read = loadPetMessages(petId, opts);
+      void read
+        .catch(() => {})
+        .finally(() => {
+          petRecovery.delete(petId);
+          drainPetRecovery();
+        });
+    }
+  }
+
+  const cancelDeferredIdleHydration = () => {
+    if (deferredIdleCancel) {
+      deferredIdleCancel();
+      deferredIdleCancel = null;
+    }
+  };
+
+  function cancelDeferredReads() {
+    ++deferredRequest;
+    deferredReads.clear();
+    cancelDeferredIdleHydration();
+  }
+
+  const scheduleDeferredIdleHydration = (revalidate = false) => {
+    if (disposed || !client.snapshotDeferred) return;
+    const conn = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
+    if (conn?.saveData) return;
+    cancelDeferredIdleHydration();
+    const runHydrate = () => {
+      deferredIdleCancel = null;
+      const signal = abort?.signal;
+      const generation = deferredRequest;
+      if (disposed || !signal) return;
+      void waitForInteractiveIdle(signal, 1_500).then(() => {
+        if (disposed || signal.aborted || generation !== deferredRequest) return;
+        void ensureDeferredSnapshot(undefined, revalidate).catch(() => {});
+      });
+    };
+    const ric = (
+      globalThis as {
+        requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+        cancelIdleCallback?: (id: number) => void;
+      }
+    ).requestIdleCallback;
+    const cic = (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
+    const timer = setTimeout(() => {
+      if (typeof ric === "function") {
+        const idleId = ric(runHydrate, { timeout: 2500 });
+        deferredIdleCancel = () => cic?.(idleId);
+      } else {
+        runHydrate();
+      }
+    }, 800);
+    deferredIdleCancel = () => clearTimeout(timer);
+  };
+
+  function resyncAfterInstanceChange() {
+    resyncRequested = true;
+    ++snapshotRequest;
+    cancelDeferredReads();
+    cancelConversationReads();
+    client.clearConditionalCaches?.();
+    persistedSnapshotMeta = null;
+    lastSseEventId = null;
+    wakeStalledStream();
+  }
+
+  type BootTreeRead = { started: number; done: Promise<void> };
+  async function loadSnapshot(signal: AbortSignal, isResync = false, foregroundProbe = false, bootRead?: BootTreeRead) {
+    const request = ++snapshotRequest;
+    const flight = (async () => {
+      const snapshotIssues: ProtocolDecodeIssue[] = [];
+      const profile = resolveProfile();
+      const archivedLimit = profile === "local" ? 200 : profile === "constrained" ? 15 : 30;
+      const deferHeavy = profile !== "local" && Boolean(client.snapshotDeferred);
+      const expectedPath = `${Routes.snapshot}?compact=1${deferHeavy ? "&deferHeavy=1" : ""}&archivedLimit=${archivedLimit}`;
+      const cachedSnapshot = () => {
+        const meta = persistedSnapshotMeta;
+        if (
+          !meta ||
+          requireFreshSnapshot ||
+          signal.aborted ||
+          request !== snapshotRequest ||
+          options.isCurrentCacheScope?.() === false ||
+          meta.snapshotPath !== expectedPath
+        )
+          return null;
+        const host = meta.snapshot.host;
+        if (
+          state.host &&
+          (host.id !== state.host.id ||
+            host.dataEpoch !== state.host.dataEpoch ||
+            host.instanceId !== state.host.instanceId)
+        )
+          return null;
+        return { etag: meta.etag, value: meta.snapshot };
+      };
+      const seed = cachedSnapshot();
+      let capturedEtag: string | null = null;
+      let capturedPath: string | null = null;
+      const draftBaseline = state.syncedDrafts;
+      let snap = await client.snapshot(signal, {
+        ...(requireFreshSnapshot ? { skipEarlySnapshot: true } : {}),
+        compact: true,
+        ...(deferHeavy ? { deferHeavy: true } : {}),
+        archivedLimit,
+        ...(treeCacheKey ? { treeCacheKey } : {}),
+        ...(options.isCurrentCacheScope ? { isCurrentCacheScope: options.isCurrentCacheScope } : {}),
+        ...(seed
+          ? { initialEtag: seed.etag, initialValue: seed.value }
+          : bootRead
+            ? {
+                readInitialSnapshot: async (budgetMs: number) => {
+                  const elapsed = Math.max(0, Date.now() - bootRead.started);
+                  await waitForCache(bootRead.done, Math.max(0, budgetMs - elapsed));
+                  return cachedSnapshot();
+                },
+              }
+            : {}),
+        onEtag: (etag, path) => {
+          capturedEtag = etag;
+          capturedPath = path;
+        },
+        onDecodeIssues: (issues) => {
+          snapshotIssues.push(...issues);
+        },
+      });
+      if (signal.aborted || request !== snapshotRequest) return;
+      resolveProfile();
+      const sameTree = !state.host || (state.host.id === snap.host.id && state.host.dataEpoch === snap.host.dataEpoch);
+      // Never splice a new process's snapshot into the previous process's event stream.
+      if (foregroundProbe) {
+        if (
+          !sameTree ||
+          (state.host?.instanceId && snap.host.instanceId && state.host.instanceId !== snap.host.instanceId)
+        ) {
+          resyncAfterInstanceChange();
+          return;
+        }
+        if (currentProfile !== profile) return;
+      }
+      // A foreground probe can finish behind the active SSE stream. Reject the whole
+      // response, including its cache validator. A reset or a new epoch may start lower.
+      if (sameTree && !isResync && snap.seq < state.seq) return;
+      cacheReadGeneration++;
+      cancelDeferredReads();
+      if (!sameTree || isResync) deferredMutationSeq = 0;
+      if (capturedEtag && capturedPath && snapshotIssues.length === 0) {
+        const previous = persistedSnapshotMeta;
+        if (
+          sameTree &&
+          !isResync &&
+          previous &&
+          previous.snapshotPath === capturedPath &&
+          previous.etag === capturedEtag &&
+          previous.snapshot.seq === snap.seq &&
+          previous.snapshot.host.id === snap.host.id &&
+          previous.snapshot.host.dataEpoch === snap.host.dataEpoch &&
+          previous.snapshot.host.instanceId === snap.host.instanceId
+        ) {
+          // Preserve tree references across identical conditional reads and skip repeat IDB writes.
+          snap = previous.snapshot;
+        } else {
+          persistedSnapshotMeta = { snapshot: snap, etag: capturedEtag, snapshotPath: capturedPath };
+        }
+      } else {
+        persistedSnapshotMeta = null;
+      }
+      // A replacement snapshot can absorb knowledge events, including comment-only changes
+      // with unchanged file digests. Refresh displayed knowledge after a cursor gap.
+      if (sameTree && state.host && (isResync || state.seq !== snap.seq)) invalidateResource("knowledgeView:");
+      if (!sameTree || isResync) {
+        cancelConversationReads();
+      }
+      if (!sameTree) {
+        const prevScope = currentScope();
+        if (prevScope) {
+          selfPurging = true;
+          try {
+            void cache.purgeScope(prevScope);
+          } finally {
+            selfPurging = false;
+          }
+        }
+        optimisticOverlays.clear();
+        dirtyConversations.clear();
+        deltaDesyncedConversations.clear();
+        dirtyPetConversations.clear();
+        petScrollAnchors.clear();
+        lastSseEventId = null;
+        clearAllDesyncTimers();
+        cancelPetReads();
+        clearChangesReloadTimers();
+        cancelChangesReads();
+        files.clear();
+        resources.clear();
+        convLastAccess.clear();
+        conversationReadAnchors.clear();
+        selectedConversations.clear();
+      }
+      // Keep loaded conversations; reload only currently observed stale conversations to avoid a thundering herd.
+      const nextPets = snap.pets ?? [];
+      const nextPrimaryPetId =
+        snap.primaryPetId ?? nextPets.find((p) => p.isPrimary && p.status !== "archived")?.petId ?? null;
+      const nextPetDefaults = snap.petDefaults ?? null;
+      const nextPetPermissions: Record<string, PetPendingPermission[]> = {};
+      for (const perm of snap.petPermissions ?? []) {
+        const arr = nextPetPermissions[perm.petId] ?? [];
+        arr.push(perm);
+        nextPetPermissions[perm.petId] = arr;
+      }
+      if (!sameTree) resetDraftScope();
+      let nextSyncedDrafts: Record<string, SyncedDraft>;
+      if (snap.syncedDrafts !== undefined) {
+        syncedDraftsStale = false;
+        nextSyncedDrafts = mergeSyncedDrafts(snap.syncedDrafts, draftBaseline, sameTree);
+      } else {
+        nextSyncedDrafts = sameTree ? (state.syncedDrafts ?? {}) : {};
+      }
+      const priorNonSnapshot = sameTree ? (state.syncWarnings ?? []).filter((w) => w.scope !== "snapshot") : [];
+      const mergedSyncWarnings =
+        snapshotIssues.length > 0 ? mergeSyncWarnings(priorNonSnapshot, snapshotIssues) : priorNonSnapshot;
+      const nextSyncWarnings =
+        mergedSyncWarnings.length === 0
+          ? EMPTY_SYNC_WARNINGS
+          : sameSyncWarnings(state.syncWarnings, mergedSyncWarnings)
+            ? (state.syncWarnings ?? mergedSyncWarnings)
+            : mergedSyncWarnings;
+      executorMutationSeq = snap.seq;
+      const mergedExecutors = preserveHydratedExecutorModels(sameTree ? state.executors : [], snap.executors);
+      const keepHydratedDeferred = Boolean(snap.deferredSlices && sameTree && state.deferredSlicesHydrated);
+      const mergedNotifications = (() => {
+        const incoming = snap.notifications ?? [];
+        if (!keepHydratedDeferred) return incoming;
+        const existing = state.notifications ?? [];
+        if (existing.length === 0) return incoming;
+        // Compact snapshots always include every active unread notification plus the newest read rows.
+        // Never resurrect stale unread rows that were read, dismissed, or cleared while disconnected.
+        const byId = new Map<string, (typeof existing)[number]>();
+        for (const n of existing) {
+          if (n.readAt !== null && n.dismissedAt === null) {
+            byId.set(n.id, n);
+          }
+        }
+        for (const n of incoming) byId.set(n.id, n);
+        return [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt).slice(0, 200);
+      })();
+      set({
+        ...(sameTree ? state : initial),
+        syncWarnings: nextSyncWarnings,
+        seq: snap.seq,
+        host: snap.host,
+        executors: mergedExecutors,
+        projects: snap.projects,
+        workspaces: snap.workspaces,
+        agents: snap.agents,
+        ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
+        library: keepHydratedDeferred ? state.library : snap.library,
+        librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
+        userPreferences: snap.userPreferences ?? null,
+        permissionSettings: snap.permissionSettings,
+        ...(snap.autoResumeSettings !== undefined ? { autoResumeSettings: snap.autoResumeSettings } : {}),
+        schedules: snap.schedules ?? [],
+        runs: keepHydratedDeferred ? state.runs : (snap.runs ?? []),
+        petDefaults: nextPetDefaults,
+        pets: nextPets,
+        primaryPetId: nextPrimaryPetId,
+        petPermissions: nextPetPermissions,
+        assignments: snap.assignments ?? [],
+        reports: keepHydratedDeferred ? (state.reports ?? []) : (snap.reports ?? []),
+        crossQuestions: snap.crossQuestions ?? [],
+        worktreeOps: snap.worktreeOps ?? [],
+        peerHosts: snap.peerHosts ?? [],
+        capacity: snap.capacity ?? null,
+        computerSessions: snap.computerSessions ?? [],
+        terminals: snap.terminals ?? [],
+        browserSessions: snap.browserSessions ?? [],
+        computerSettings: snap.computerSettings ?? DEFAULT_COMPUTER_SETTINGS,
+        vaultCredentials: keepHydratedDeferred ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
+        agentProfiles: keepHydratedDeferred ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
+        executorBindings: keepHydratedDeferred ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
+        knowledgeSources: keepHydratedDeferred ? (state.knowledgeSources ?? []) : (snap.knowledgeSources ?? []),
+        specChanges: keepHydratedDeferred ? (state.specChanges ?? []) : (snap.specChanges ?? []),
+        notifications: mergedNotifications,
+        syncedDrafts: nextSyncedDrafts,
+        syncedDraftsHydrated:
+          snap.syncedDrafts !== undefined ? true : sameTree ? Boolean(state.syncedDraftsHydrated) : false,
+        deferredSlicesHydrated: snap.deferredSlices ? keepHydratedDeferred : true,
+        pendingPreviews: snap.pendingPreviews ?? {},
+      });
+      if (snap.deferredSlices) {
+        scheduleDeferredIdleHydration(keepHydratedDeferred);
+      } else {
+        cancelDeferredIdleHydration();
+      }
+      const nextScope = currentScope();
+      if (nextScope) {
+        persistScopeHint(nextScope);
+        void cache.putPetSummaries?.(nextScope, {
+          pets: nextPets,
+          primaryPetId: nextPrimaryPetId,
+          petDefaults: nextPetDefaults,
+        });
+        void cache.getPetOutbox?.(nextScope).then((items) => {
+          if (signal.aborted || disposed || request !== snapshotRequest) return;
+          const grouped: Record<string, PetOutboxItem[]> = {};
+          const settledIds: string[] = [];
+          for (const item of items) {
+            const loadedMsgs = state.petConversations?.[item.petId]?.messages ?? [];
+            if (loadedMsgs.some((m) => isPetOutboxSettledByMessage(item, m))) {
+              settledIds.push(item.commandId);
+              continue;
+            }
+            const list = grouped[item.petId] ?? [];
+            list.push(item);
+            grouped[item.petId] = list;
+          }
+          for (const cid of settledIds) {
+            void cache.deletePetOutboxItem?.(nextScope, cid);
+          }
+          if (Object.keys(grouped).length > 0) {
+            set({ ...state, petOutbox: grouped }, { treeChanged: false });
+          }
+        });
+      }
+      // Schedule deferred idle IDB tree persistence (avoid canceling the idle write above with an
+      // immediate synchronous structuredClone + IDB count right in the cold-boot critical path).
+      scheduleTreePersist(requireFreshSnapshot);
+      requireFreshSnapshot = false;
+      if (!signal.aborted) {
+        const observedSet = observedAgentIds !== null ? new Set(observedAgentIds) : null;
+        for (const [id, conv] of Object.entries(state.conversations)) {
+          if (!isResync && conv.hasNewer && conv.status === "ready") continue;
+          const stale =
+            isResync ||
+            conv.status !== "ready" ||
+            conv.cached === true ||
+            conv.error !== null ||
+            hasRunningTurn(id, conv) ||
+            (conv.seq !== undefined && conv.seq < snap.seq) ||
+            dirtyConversations.has(id) ||
+            deltaDesyncedConversations.has(id);
+          if (!stale) continue;
+          if (observedSet !== null && !observedSet.has(id)) {
+            dirtyConversations.add(id);
+            continue;
+          }
+          void loadConversation(id, { silent: true });
+        }
+        // Anchor-preserving Pet resync on 410 cursor_expired / snapshot resync.
+        if (sameTree) {
+          for (const [petId, petConv] of Object.entries(state.petConversations ?? {})) {
+            if (petConv.status !== "ready") continue;
+            const anchored = petConv.hasNewer || petScrollAnchors.has(petId);
+            if (isResync || (!anchored && (petConv.cached || (petConv.seq !== undefined && petConv.seq < snap.seq)))) {
+              dirtyPetConversations.add(petId);
+            }
+          }
+          revalidateObservedPetMessages();
+        }
+      }
+    })();
+    snapshotInFlight = flight;
+    try {
+      await flight;
+    } finally {
+      if (snapshotInFlight === flight) snapshotInFlight = null;
+    }
+  }
+
+  async function run(signal: AbortSignal, runOptions?: { resumeFromSeq?: boolean }) {
+    // A same-origin HTML fetch may already have the full snapshot. Start the
+    // IDB read now, but let that request determine whether it needs the body.
+    let bootRead: BootTreeRead | undefined;
+    if (
+      !requireFreshSnapshot &&
+      treeCacheKey &&
+      options.isCurrentCacheScope?.() !== false &&
+      (!state.host || !persistedSnapshotMeta)
+    ) {
+      const syncRec: CachedTreeRecord | null = cache.peekTreeRecord
+        ? cache.peekTreeRecord(treeCacheKey)
+        : (() => {
+            const t = cache.peekTree(treeCacheKey);
+            return t ? { tree: t } : null;
+          })();
+      const generation = cacheReadGeneration;
+      const hydrateTree = (record: CachedTreeRecord) => {
+        if (
+          signal.aborted ||
+          generation !== cacheReadGeneration ||
+          state.connection === "unauthorized" ||
+          options.isCurrentCacheScope?.() === false
+        )
+          return;
+        const { tree, snapshot, etag, snapshotPath } = record;
+        if (tree.grantId !== (options.grantId ?? "local") || options.acceptCachedTree?.(tree) === false) return;
+        const host = tree.tree.host;
+        const expected = currentScope();
+        if (expected && (expected.hostId !== host.id || expected.dataEpoch !== (host.dataEpoch ?? ""))) return;
+        if (
+          !persistedSnapshotMeta &&
+          snapshot &&
+          etag &&
+          snapshotPath &&
+          snapshot.host.id === host.id &&
+          snapshot.host.dataEpoch === host.dataEpoch &&
+          snapshot.host.instanceId === host.instanceId
+        )
+          persistedSnapshotMeta = { snapshot, etag, snapshotPath };
+        if (!state.host) set({ ...state, ...tree.tree });
+      };
+      if (syncRec) hydrateTree(syncRec);
+      else {
+        const started = Date.now();
+        const read = cache.getTreeRecord
+          ? cache.getTreeRecord(treeCacheKey)
+          : cache.getTree(treeCacheKey).then((tree): CachedTreeRecord | null => (tree ? { tree } : null));
+        if (client.baseUrl === "") {
+          bootRead = {
+            started,
+            done: read.then(
+              (record) => {
+                if (record) hydrateTree(record);
+              },
+              () => {},
+            ),
+          };
+        } else {
+          await waitForCache(read, 60, hydrateTree);
+        }
+        if (signal.aborted) return;
+      }
+    }
+
+    let needSnapshot = !(runOptions?.resumeFromSeq && state.host && state.seq > 0);
+    let resumedWithoutSnapshot = !needSnapshot;
+    let isResyncSnapshot = false;
+    reconnectAttemptRef = 0;
+    while (!signal.aborted) {
+      let resyncImmediately = false;
+      let loadedSnapshotInTurn = false;
+      wakeStreamImmediately = false;
+      try {
+        if (resyncRequested) {
+          resyncRequested = false;
+          needSnapshot = true;
+          isResyncSnapshot = true;
+        }
+        if (needSnapshot) {
+          loadedSnapshotInTurn = true;
+          const firstRead = bootRead;
+          bootRead = undefined;
+          await loadSnapshot(signal, isResyncSnapshot, false, firstRead);
+          needSnapshot = false;
+          isResyncSnapshot = false;
+        }
+        if (signal.aborted) return;
+        const streamAttempt = new AbortController();
+        activeStreamAttempt = streamAttempt;
+        activeStreamStartedAt = Date.now();
+        const onParentAbort = () => streamAttempt.abort();
+        signal.addEventListener("abort", onParentAbort, { once: true });
+        try {
+          const profile = resolveProfile();
+          // Always register streamId on /api/events so dynamic setObservedAgents() focus updates always work.
+          const streamId = `s-${newCommandId()}`;
+          const initialFocus =
+            hasFocusFilter && observedAgentIds !== null && observedAgentIds.length <= MAX_FOCUS_QUERY_IDS
+              ? observedAgentIds
+              : null;
+          const initialWorkspaceId = hasObservedWorkspace ? observedChangesWorkspaceId : null;
+          const wsPart = hasObservedWorkspace ? `|ws:${initialWorkspaceId ?? ""}` : "";
+          const initialDeltaWindowMs = resolveDeltaWindowMs(profile);
+          const deltaPart = initialDeltaWindowMs !== null ? `|d:${initialDeltaWindowMs}` : "";
+          const openedFocusKey =
+            initialFocus !== null
+              ? `${canonicalFocusKey(initialFocus)}|${profile}${wsPart}${deltaPart}`
+              : `*|${profile}${wsPart}${deltaPart}`;
+          let pendingOpen: ReturnType<typeof setTimeout> | null = null;
+          const confirmOpen = () => {
+            if (pendingOpen !== null) {
+              clearTimeout(pendingOpen);
+              pendingOpen = null;
+            }
+            if (signal.aborted || streamAttempt.signal.aborted) return;
+            reconnectAttemptRef = 0;
+            lastEventAt = Date.now();
+            activeStreamId = activeSharedSse?.role() === "follower" ? null : streamId;
+            lastSentFocusKey = openedFocusKey;
+            syncFocus();
+            graceTracker.markConnected();
+            const needsPostReconnectRefresh = state.connection === "reconnecting" || resumedWithoutSnapshot;
+            resumedWithoutSnapshot = false;
+            set({
+              ...state,
+              connection: "live",
+              connectionError: null,
+              silentReconnectGrace: false,
+              disconnectNoticeVisible: false,
+            });
+            settleAttemptWaiters();
+            void flushQueuedPetOutbox();
+            if (!needsPostReconnectRefresh || signal.aborted) return;
+            if (!loadedSnapshotInTurn) {
+              if (syncedDraftListeners.size > 0) void refreshSyncedDrafts();
+              else syncedDraftsStale = true;
+            }
+            for (const id of watchedChangesRefs.keys()) scheduleObservedChangesReload(id, 60);
+            const observedSet = observedAgentIds !== null ? new Set(observedAgentIds) : null;
+            for (const [id, conversation] of Object.entries(state.conversations)) {
+              const needsRefresh = Boolean(
+                conversation.error || dirtyConversations.has(id) || deltaDesyncedConversations.has(id),
+              );
+              if (!needsRefresh) continue;
+              if (observedSet !== null && !observedSet.has(id)) {
+                dirtyConversations.add(id);
+                continue;
+              }
+              void loadConversation(id, { silent: true });
+            }
+            revalidateObservedPetMessages();
+          };
+          const onStreamOpen = (meta?: ObserveMeta) => {
+            if (signal.aborted || streamAttempt.signal.aborted) return;
+            if (meta?.instanceId && state.host?.instanceId && meta.instanceId !== state.host.instanceId) {
+              resyncAfterInstanceChange();
+              return;
+            }
+            // A proxy can accept an SSE request and close it without delivering any
+            // data. Do not clear sustained-outage grace or backoff for that response.
+            if (graceTracker.disconnectedSince() === null) confirmOpen();
+            else if (pendingOpen === null) {
+              pendingOpen = setTimeout(confirmOpen, RECONNECT_STABLE_MS);
+              streamAttempt.signal.addEventListener(
+                "abort",
+                () => {
+                  if (pendingOpen !== null) clearTimeout(pendingOpen);
+                },
+                { once: true },
+              );
+            }
+          };
+          const observeOpts = {
+            streamId,
+            ...(profile !== "local" ? { profile } : {}),
+            ...(initialFocus !== null ? { focus: initialFocus } : {}),
+            ...(initialWorkspaceId ? { workspaceId: initialWorkspaceId } : {}),
+            ...(initialDeltaWindowMs !== null ? { deltaWindowMs: initialDeltaWindowMs } : {}),
+            ...(lastSseEventId !== null ? { lastEventId: lastSseEventId } : {}),
+            onEventId: (id: string) => {
+              if (!streamAttempt.signal.aborted) lastSseEventId = id;
+            },
+            onHeartbeat: () => {
+              if (streamAttempt.signal.aborted) return;
+              if (pendingOpen !== null) confirmOpen();
+              lastEventAt = Date.now();
+            },
+            onDecodeIssues: (issues: readonly ProtocolDecodeIssue[]) => {
+              if (!streamAttempt.signal.aborted) recordDecodeIssues(issues);
+            },
+          };
+          const sharedSession = options.sharedSseKey
+            ? createSharedSseSession({
+                key: options.sharedSseKey,
+                since: state.seq,
+                signal: streamAttempt.signal,
+                initialFocus,
+                openDirect: (since, sig, openCb, opts) => client.observe(since, sig, openCb, opts),
+                onOpen: onStreamOpen,
+                observeOpts,
+                onLeaderFocusChange: () => syncFocus(),
+                ...(options.sharedSseEnv ? { env: options.sharedSseEnv } : {}),
+              })
+            : null;
+          activeSharedSse = sharedSession;
+          const stream = sharedSession
+            ? sharedSession.stream
+            : client.observe(state.seq, streamAttempt.signal, onStreamOpen, observeOpts);
+          for await (const e of stream) {
+            if (signal.aborted || streamAttempt.signal.aborted || resyncImmediately) break;
+            if (pendingOpen !== null) confirmOpen();
+            lastEventAt = Date.now();
+            if ("seq" in e) {
+              if (e.type === "turn.upserted") flushDeltaBuffer(e.turn.agentId);
+              else if (e.type === "item.upserted") flushDeltaBuffer(e.item.agentId);
+              else if (e.type === "item.removed") flushDeltaBuffer(e.agentId);
+              else if (e.type === "agent.upserted") flushDeltaBuffer(e.agent.id);
+              else if (e.type === "turn.usage.updated") flushDeltaBuffer(e.usage.agentId);
+              else if (e.type === "project.deleted" || e.type === "workspace.deleted") flushDeltaBuffer();
+              if (e.seq <= state.seq) continue;
+              lastSseEventId = String(e.seq);
+              if (e.type === "turn.upserted" || e.type === "item.upserted" || e.type === "item.removed") {
+                recordConversationUpdate(e);
+              }
+              const prevState = state;
+              const next = applyEvent(state, e);
+              if (e.type === "executors.updated") executorMutationSeq = e.seq;
+              if (
+                next.notifications !== state.notifications ||
+                next.library !== state.library ||
+                next.reports !== state.reports ||
+                next.runs !== state.runs ||
+                next.vaultCredentials !== state.vaultCredentials ||
+                next.agentProfiles !== state.agentProfiles ||
+                next.executorBindings !== state.executorBindings ||
+                next.knowledgeSources !== state.knowledgeSources ||
+                next.specChanges !== state.specChanges
+              )
+                deferredMutationSeq = e.seq;
+              if (e.type === "assignment.upserted") {
+                const ids = assignmentReportIds(e.assignment);
+                const previous = state.assignments?.find((a) => a.id === e.assignment.id);
+                const priorIds = previous ? assignmentReportIds(previous) : [];
+                // A new handoff may pin a historical report outside this client's current projection.
+                if (ids.some((id) => !priorIds.includes(id) && !next.reports?.some((r) => r.id === id))) {
+                  resyncImmediately = true;
+                  needSnapshot = true;
+                  isResyncSnapshot = true;
+                  streamAttempt.abort();
+                  break;
+                }
+              }
+              const isConvOnly = e.type === "item.upserted" || e.type === "item.removed" || e.type === "turn.upserted";
+              const isTurnUsage = e.type === "turn.usage.updated";
+              const isCursorOnly = e.type === "host.cursor";
+              const isPetStreamOnly =
+                e.type === "pet.message.upserted" ||
+                e.type === "pet.message.removed" ||
+                e.type === "pet.turn.upserted" ||
+                e.type === "pet.permission.upserted" ||
+                e.type === "pet.permission.resolved" ||
+                e.type === "pet.worker.upserted" ||
+                e.type === "pet.delegation.upserted" ||
+                e.type === "pet.matter.upserted" ||
+                e.type === "pet.trigger.upserted" ||
+                e.type === "pet.triggerRun.created" ||
+                e.type === "pet.compaction.upserted" ||
+                e.type === "pet.notification.delivered";
+              const petEventPid =
+                e.type === "pet.message.upserted"
+                  ? e.message.petId
+                  : e.type === "pet.message.removed"
+                    ? e.petId
+                    : e.type === "pet.turn.upserted"
+                      ? e.turn.petId
+                      : e.type === "pet.permission.upserted"
+                        ? e.permission.petId
+                        : e.type === "pet.permission.resolved"
+                          ? e.petId
+                          : e.type === "pet.worker.upserted"
+                            ? e.worker.petId
+                            : e.type === "pet.matter.upserted"
+                              ? e.matter.petId
+                              : e.type === "pet.trigger.upserted"
+                                ? e.trigger.petId
+                                : e.type === "pet.triggerRun.created"
+                                  ? e.run.petId
+                                  : e.type === "pet.compaction.upserted"
+                                    ? e.proposal.petId
+                                    : e.type === "pet.notification.delivered"
+                                      ? e.delivery.petId
+                                      : undefined;
+              const convAgentId =
+                e.type === "item.upserted"
+                  ? e.item.agentId
+                  : e.type === "item.removed"
+                    ? e.agentId
+                    : e.type === "turn.upserted"
+                      ? e.turn.agentId
+                      : isTurnUsage
+                        ? e.usage.agentId
+                        : undefined;
+              if (convAgentId) {
+                convLastAccess.set(convAgentId, Date.now());
+                deltaDesyncedConversations.delete(convAgentId);
+                if (!dirtyConversations.has(convAgentId)) {
+                  cancelDesyncTimer(convAgentId);
+                }
+              }
+              setBatched(
+                next,
+                isCursorOnly
+                  ? { convIds: [], petIds: [], treeChanged: false }
+                  : isConvOnly && convAgentId
+                    ? {
+                        convIds: [convAgentId],
+                        petIds: [],
+                        treeChanged: next.pendingPreviews !== prevState.pendingPreviews,
+                      }
+                    : isTurnUsage
+                      ? {
+                          convIds: convAgentId ? [convAgentId] : [],
+                          petIds: [],
+                          treeChanged: next.agents !== prevState.agents,
+                        }
+                      : isPetStreamOnly
+                        ? {
+                            convIds: [],
+                            ...(petEventPid ? { petIds: [petEventPid] } : {}),
+                            treeChanged:
+                              next.pets !== prevState.pets ||
+                              next.petWorkers !== prevState.petWorkers ||
+                              next.petMatters !== prevState.petMatters ||
+                              next.petDelegations !== prevState.petDelegations,
+                          }
+                        : undefined,
+              );
+              if (e.type === "agent.upserted") {
+                const prevAgent = prevState.agents.find((a) => a.id === e.agent.id);
+                const wasActive =
+                  prevAgent?.state === "running" || prevAgent?.state === "waiting" || prevAgent?.state === "pending";
+                const isActive =
+                  e.agent.state === "running" || e.agent.state === "waiting" || e.agent.state === "pending";
+                const loadedConv = next.conversations[e.agent.id];
+                if (
+                  currentProfile !== "local" &&
+                  hasFocusFilter &&
+                  observedAgentIds !== null &&
+                  !observedAgentIds.includes(e.agent.id) &&
+                  loadedConv?.status === "ready" &&
+                  (prevAgent?.updatedAt !== e.agent.updatedAt || prevAgent?.state !== e.agent.state)
+                ) {
+                  // Non-local SSE omits unfocused conversation-body events; mark cached RAM conversations
+                  // dirty so returning to that tab runs a lightweight 1-RTT incremental catch-up.
+                  dirtyConversations.add(e.agent.id);
+                }
+                if (
+                  wasActive &&
+                  !isActive &&
+                  loadedConv?.status === "ready" &&
+                  !loadedConv.hasNewer &&
+                  loadedConv.turns.some((t) => t.status === "running")
+                ) {
+                  scheduleDesyncResync(e.agent.id, "stale");
+                }
+              }
+              if (e.type === "turn.upserted" && e.turn.status !== "running") {
+                const updatedConv = next.conversations[e.turn.agentId];
+                if (updatedConv) schedulePersistConversation(e.turn.agentId);
+              }
+              if (e.type === "pet.message.upserted") {
+                const updatedPetConv = next.petConversations?.[e.message.petId];
+                if (updatedPetConv) persistPetMessagesSnapshot(e.message.petId, updatedPetConv);
+                const prevOutboxList = prevState.petOutbox?.[e.message.petId];
+                const { prunedIds } = prunePetOutboxForMessages(prevOutboxList, [e.message]);
+                if (prunedIds.length > 0) {
+                  const scope = currentScope();
+                  if (scope) {
+                    for (const cid of prunedIds) {
+                      void cache.deletePetOutboxItem?.(scope, cid);
+                    }
+                  }
+                }
+              }
+              if (e.type === "pet.matter.upserted") {
+                const scope = currentScope();
+                const updatedMatters = next.petMatters?.[e.matter.petId];
+                if (scope && updatedMatters) void cache.putPetMatters?.(scope, e.matter.petId, updatedMatters);
+              }
+              if (e.type === "pet.defaults.updated" || e.type === "pet.upserted" || e.type === "pet.removed") {
+                const scope = currentScope();
+                if (scope) {
+                  void cache.putPetSummaries?.(scope, {
+                    pets: [...next.pets],
+                    primaryPetId: next.primaryPetId,
+                    petDefaults: next.petDefaults,
+                  });
+                }
+              }
+              if (
+                e.type === "executors.updated" ||
+                e.type === "project.upserted" ||
+                e.type === "project.deleted" ||
+                e.type === "workspace.upserted" ||
+                e.type === "workspace.deleted" ||
+                e.type === "agent.upserted"
+              ) {
+                scheduleTreePersist(false);
+              }
+              applyEventInvalidations(e, next, prevState);
+            } else if (e.type === "pet.phase") {
+              setBatched(
+                { ...state, petPhases: { ...(state.petPhases ?? {}), [e.petId]: e } },
+                { convIds: [], petIds: [e.petId], treeChanged: false },
+              );
+            } else if (e.type === "pet.trace.entry") {
+              const prevTraces = state.petLiveTraces ?? {};
+              const existing = prevTraces[e.turnId] ?? [];
+              const nextEntries = existing.some((x) => x.seq === e.entry.seq)
+                ? existing
+                : [...existing, e.entry].slice(-500);
+              const nextTraces: Record<string, readonly PetTraceEntry[]> = { ...prevTraces, [e.turnId]: nextEntries };
+              const traceKeys = Object.keys(nextTraces);
+              if (traceKeys.length > MAX_PET_LIVE_TRACES) {
+                for (const staleKey of traceKeys.slice(0, traceKeys.length - MAX_PET_LIVE_TRACES)) {
+                  if (staleKey !== e.turnId) delete nextTraces[staleKey];
+                }
+              }
+              setBatched(
+                { ...state, petLiveTraces: nextTraces },
+                { convIds: [], petIds: [e.petId], treeChanged: false },
+              );
+            } else if (e.type === "agentSoftware.updated" || e.type === "agentSoftware.log") {
+              setBatched(applySoftwareEvent(state, e));
+            } else if (e.type === "agent.commands.updated") {
+              const catalog = {
+                workspaceId: e.workspaceId,
+                executor: e.executor,
+                agentId: e.agentId,
+                commands: e.commands,
+                origin: e.origin,
+                probedAt: e.probedAt,
+              };
+              const tags = ["slashCommands", `slashCommands:${e.workspaceId}`];
+              if (e.agentId) tags.push(`agentCommands:${e.agentId}`);
+              const key = `slashCommands:${e.workspaceId}:${e.executor}:${e.agentId ?? "draft"}`;
+              resources.prime(key, catalog, { staleTimeMs: 300_000, tags });
+              if (options.onSlashCommandsPrimed) {
+                options.onSlashCommandsPrimed(catalog);
+              } else {
+                options.onResourceInvalidated?.(`slashCommands:${e.workspaceId}`);
+              }
+            } else if (e.type === "workspace.changes.dirty") {
+              if (e.reason !== "git") {
+                files.invalidate(e.workspaceId, e.paths, e.fileSizes);
+                invalidateResource(`files:${e.workspaceId}`);
+                invalidateResource(`tree:${e.workspaceId}`);
+              }
+              invalidateResource(`changes:${e.workspaceId}`, { exact: true });
+              invalidateResource(`diff:${e.workspaceId}:`);
+              if (e.reason === "git" || e.reason === "worktree" || e.reason === "agent") {
+                invalidateResource(`commits:${e.workspaceId}`);
+              }
+              scheduleObservedChangesReload(e.workspaceId, 120);
+            } else if (e.type === "history.index.updated") {
+              invalidateResource("history:");
+            } else if (e.type === "continuity.draft.updated") {
+              applySyncedDraftState(e.scope, e.targetId, e.draft, e.revision);
+            } else if (e.type === "mcp.oauth.updated") {
+              set({
+                ...state,
+                mcpOAuthEvent: e,
+                mcpOAuthSeq: (state.mcpOAuthSeq ?? 0) + 1,
+              });
+            } else if (e.type === "item.deltas") {
+              enqueueDeltas(e.deltas);
+            } else {
+              enqueueDeltas([e]);
+            }
+          }
+          if (activeStreamAttempt === streamAttempt) {
+            flushDeltaBuffer();
+            flushPendingPublish();
+          }
+        } finally {
+          // An aborted iterator can finish after resume has installed a new stream.
+          if (activeStreamAttempt === streamAttempt) {
+            resetStream();
+            for (const [id, read] of prefetchedOlder) {
+              if (!read.settled) discardOlderPrefetch(id);
+            }
+            for (const read of loading.values()) {
+              if (read.prefetch) read.cancel();
+            }
+          }
+          signal.removeEventListener("abort", onParentAbort);
+          streamAttempt.abort();
+        }
+        if (signal.aborted) return;
+        if (relayBgSuspended) {
+          await waitForRelayBgResume(signal);
+          if (signal.aborted) return;
+          continue;
+        }
+        if (resyncImmediately || wakeStreamImmediately) continue;
+        clearChangesReloadTimers();
+        const changesByWorkspace = cancelChangesReads();
+        const withinGrace = graceTracker.markDisconnected();
+        set({
+          ...state,
+          connection: "reconnecting",
+          connectionError: "Disconnected from Host",
+          changesByWorkspace,
+          silentReconnectGrace: withinGrace,
+          disconnectNoticeVisible: !withinGrace,
+        });
+        settleAttemptWaiters();
+      } catch (err) {
+        if (signal.aborted) return;
+        if (relayBgSuspended) {
+          await waitForRelayBgResume(signal);
+          if (signal.aborted) return;
+          continue;
+        }
+        if (resyncImmediately || wakeStreamImmediately) continue;
+        clearChangesReloadTimers();
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+          settleAttemptWaiters();
+          return;
+        }
+        // A rejected cursor or unreadable durable event requires a fresh snapshot.
+        if (err instanceof HostEventDecodeError || isCursorExpiredError(err)) {
+          ++snapshotRequest;
+          cancelDeferredReads();
+          needSnapshot = true;
+          isResyncSnapshot = true;
+          if (isCursorExpiredError(err)) {
+            lastSseEventId = null;
+          }
+          cancelConversationReads();
+          if (isCursorExpiredError(err) && !loadedSnapshotInTurn) {
+            resyncImmediately = true;
+            continue;
+          }
+        }
+        const changesByWorkspace = cancelChangesReads();
+        const withinGrace = graceTracker.markDisconnected();
+        const protocolFatal = err instanceof HostProtocolDecodeError;
+        set({
+          ...state,
+          connection: "reconnecting",
+          connectionError: describe(err),
+          changesByWorkspace,
+          silentReconnectGrace: protocolFatal ? false : withinGrace,
+          disconnectNoticeVisible: protocolFatal ? true : !withinGrace,
+        });
+        settleAttemptWaiters();
+        const retryMs = reconnectDelay(reconnectAttemptRef++, explicitDelay);
+        await waitForReconnect(
+          protocolFatal && explicitDelay === undefined ? Math.max(5_000, retryMs) : retryMs,
+          signal,
+        );
+        continue;
+      }
+      await waitForReconnect(reconnectDelay(reconnectAttemptRef++, explicitDelay), signal);
+    }
+  }
+
+  function canPrefetchConversation() {
+    return !disposed && state.connection === "live" && currentProfile !== "constrained" && !client.isRelayMetered?.();
+  }
+
+  function loadConversation(
+    agentId: string,
+    loadOptions?: {
+      silent?: boolean;
+      forceTail?: boolean;
+      aroundTurn?: number;
+      signal?: AbortSignal;
+      prefetch?: boolean;
+      reuseCurrent?: boolean;
+    },
+  ): Promise<void> {
+    const externalSignal = loadOptions?.signal;
+    if (externalSignal?.aborted) return Promise.resolve();
+    const isPrefetch = Boolean(loadOptions?.prefetch);
+    if (isPrefetch) {
+      if (!canPrefetchConversation()) return Promise.resolve();
+      const existing = state.conversations[agentId];
+      if (
+        existing &&
+        (existing.status === "ready" || existing.status === "loading") &&
+        !dirtyConversations.has(agentId)
+      ) {
+        return Promise.resolve();
+      }
+    }
+    convLastAccess.set(agentId, Date.now());
+    const forceTail = loadOptions?.forceTail ?? false;
+    const silent = (loadOptions?.silent ?? false) || isPrefetch;
+    const requestedTurn = loadOptions?.aroundTurn;
+    const pending = loading.get(agentId);
+    if (
+      pending &&
+      (forceTail ? pending.forceTail : requestedTurn === undefined || pending.aroundTurn === requestedTurn)
+    ) {
+      pending.silent &&= silent;
+      if (!isPrefetch && pending.prefetch) {
+        pending.prefetch = false;
+        pending.wakePrefetch?.();
+      }
+      return pending.done;
+    }
+    if (isPrefetch) {
+      const speculative = [...loading.values()].filter((read) => read.prefetch);
+      if (speculative.length >= MAX_CONVERSATION_PREFETCHES) speculative[0]?.cancel();
+    }
+    if (forceTail || requestedTurn !== undefined) {
+      cancelAgentConversationReads(agentId);
+    }
+    const current = state.conversations[agentId];
+    // Only navigation can skip the round trip. A matching cursor alone cannot
+    // prove that a cached, filtered or interrupted stream delivered every item.
+    if (
+      loadOptions?.reuseCurrent &&
+      !forceTail &&
+      requestedTurn === undefined &&
+      current?.status === "ready" &&
+      !current.cached &&
+      !current.error &&
+      !current.hasNewer &&
+      state.connection === "live" &&
+      state.seq > 0 &&
+      current.seq === state.seq &&
+      !snapshotInFlight &&
+      Date.now() - lastEventAt < RECHECK_STALE_IDLE_MS &&
+      !dirtyConversations.has(agentId) &&
+      !deltaDesyncedConversations.has(agentId) &&
+      !current.turns.some((turn) => turn.status === "running") &&
+      state.agents.find((agent) => agent.id === agentId)?.state === "idle"
+    ) {
+      return Promise.resolve();
+    }
+    const readAnchor = conversationReadAnchors.get(agentId);
+    const aroundTurn = forceTail
+      ? undefined
+      : (requestedTurn ??
+        (current?.hasNewer
+          ? ((readAnchor !== undefined && current.turns.some((turn) => turn.index === readAnchor)
+              ? readAnchor
+              : undefined) ?? current.turns[Math.floor(current.turns.length / 2)]?.index)
+          : undefined));
+    const controller = new AbortController();
+    const { signal } = controller;
+    const updates = new Map<string, ConversationEvent[]>();
+    const cancel = () => {
+      if (loading.get(agentId)?.controller !== controller) return;
+      controller.abort();
+      loading.delete(agentId);
+      if (!current) convLastAccess.delete(agentId);
+      if (state.conversations[agentId]?.status === "loading") {
+        const conversations = { ...state.conversations };
+        if (current?.status === "error") conversations[agentId] = current;
+        else delete conversations[agentId];
+        set({ ...state, conversations }, { convIds: [agentId], treeChanged: false });
+      }
+    };
+
+    const scope = currentScope();
+    const canHydrateTail = aroundTurn === undefined && (forceTail || current?.status !== "ready");
+    const memoryTail = canHydrateTail && scope ? cache.peekConversation(scope, agentId) : null;
+    // Each new read owns a distinct placeholder, even if it replaces a silent
+    // offline read whose cache promise is still pending. Keep visible errors.
+    if (memoryTail || (current?.status !== "ready" && (!silent || current?.status !== "error"))) {
+      set(
+        {
+          ...state,
+          conversations: {
+            ...state.conversations,
+            [agentId]: memoryTail
+              ? hydrateCachedConversation(memoryTail)
+              : { status: "loading", turns: [], items: [], error: null },
+          },
+        },
+        { convIds: [agentId], treeChanged: false },
+      );
+    }
+
+    const done = Promise.resolve()
+      .then(async () => {
+        if (signal.aborted) return;
+        const read = loading.get(agentId);
+        if (!read || read.controller !== controller) return;
+        // The network slot must be free for reconnect, even if IndexedDB is
+        // still reading. A late result may only fill the original empty view.
+        let offlinePlaceholder: ConversationState | undefined;
+        const generation = cacheReadGeneration;
+        if (canHydrateTail && !memoryTail && scope) {
+          await waitForCache(cache.getConversation(scope, agentId), CONVERSATION_CACHE_WAIT_MS, (cached) => {
+            if (signal.aborted || externalSignal?.aborted || disposed || options.isCurrentCacheScope?.() === false)
+              return;
+            const activeScope = currentScope();
+            if (!activeScope || cached.agentId !== agentId || cached.scope !== cacheScopeKey(activeScope)) return;
+            const active = state.conversations[agentId];
+            const owner = loading.get(agentId);
+            const canFillOffline =
+              !owner &&
+              generation === cacheReadGeneration &&
+              state.connection === "reconnecting" &&
+              active?.status === "loading" &&
+              active === offlinePlaceholder;
+            if (owner !== read && !canFillOffline) return;
+            if (active?.status === "ready" && !(forceTail && active.hasNewer)) return;
+            set(
+              {
+                ...state,
+                conversations: {
+                  ...state.conversations,
+                  [agentId]: hydrateCachedConversation(cached),
+                },
+              },
+              { convIds: [agentId], treeChanged: false },
+            );
+          });
+          if (signal.aborted) return;
+        }
+        if (read.prefetch) {
+          await waitForInteractiveIdle(signal, 1_500, read);
+          if (signal.aborted) return;
+          if (read.prefetch && !canPrefetchConversation()) return read.cancel();
+        }
+        let cur = state.conversations[agentId];
+        let cachedSeq: number | undefined;
+        let incrementalAllowed = false;
+        if (
+          aroundTurn === undefined &&
+          cur?.status === "ready" &&
+          !cur.hasNewer &&
+          typeof cur.seq === "number" &&
+          cur.seq > 0 &&
+          !deltaDesyncedConversations.has(agentId)
+        ) {
+          cachedSeq = cur.seq;
+          incrementalAllowed = true;
+        }
+
+        // Reconnect will refresh observed conversations when the Host is reachable again.
+        if (!forceTail && loading.get(agentId)?.silent && state.connection === "reconnecting") {
+          if (cur?.status === "loading") offlinePlaceholder = cur;
+          dirtyConversations.add(agentId);
+          if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
+          return;
+        }
+
+        const releaseInteractive = !read.prefetch ? enterInteractiveTraffic() : null;
+
+        let next: ConversationState;
+        let hydratedAgent: Agent | undefined;
+        try {
+          const conv = await client.conversation(agentId, {
+            limit: initialTurnLimitForProfile(currentProfile),
+            maxBytes: conversationPageBytesForProfile(currentProfile),
+            compact: true,
+            ...(aroundTurn !== undefined ? { aroundTurn } : {}),
+            ...(cachedSeq !== undefined ? { sinceSeq: cachedSeq } : {}),
+            ...(incrementalAllowed ? { incremental: true } : {}),
+            signal,
+            onDecodeIssues: recordDecodeIssues,
+          });
+          if (signal.aborted) return;
+          if (requestedTurn !== undefined && !conv.turns.some((turn) => turn.index === requestedTurn)) {
+            throw new HostRequestError(404, "turn_not_found", "The requested turn is no longer available");
+          }
+          resolveProfile();
+          hydratedAgent = conv.agent;
+          cur = state.conversations[agentId];
+          if (conv.unchanged && cur?.status === "ready") {
+            next = {
+              ...(forceTail ? conversationTail(cur) : cur),
+              cached: false,
+              error: null,
+              loadingOlder: false,
+              loadingNewer: false,
+              hasNewer: cur.hasNewer ?? false,
+              newestTurnIndex: cur.newestTurnIndex ?? cur.turns[cur.turns.length - 1]?.index ?? null,
+              ...(conv.seq !== undefined ? { seq: conv.seq } : {}),
+            };
+            next = replayConversationEvents(next, updates, conv.seq);
+          } else if (conv.incremental && cur?.status === "ready" && !cur.hasNewer) {
+            const baseCur = forceTail ? conversationTail(cur) : cur;
+            const turnById = new Map(baseCur.turns.map((t) => [t.id, t]));
+            for (const t of conv.turns) turnById.set(t.id, t);
+            const mergedTurns = [...turnById.values()].sort((a, b) => a.index - b.index);
+            const removedSet = new Set(conv.removedItemIds ?? []);
+            const itemById = new Map<string, Item>();
+            for (const existingItem of baseCur.items) {
+              if (!removedSet.has(existingItem.id)) itemById.set(existingItem.id, existingItem);
+            }
+            for (const incomingItem of conv.items) {
+              if (removedSet.has(incomingItem.id)) continue;
+              itemById.set(incomingItem.id, mergeItem(itemById.get(incomingItem.id), incomingItem));
+            }
+            next = {
+              status: "ready",
+              turns: mergedTurns,
+              items: sortItems([...itemById.values()], mergedTurns),
+              hasMore: baseCur.hasMore ?? false,
+              oldestTurnIndex: baseCur.oldestTurnIndex ?? mergedTurns[0]?.index ?? null,
+              hasNewer: false,
+              newestTurnIndex: mergedTurns.at(-1)?.index ?? baseCur.newestTurnIndex ?? null,
+              loadingOlder: false,
+              loadingNewer: false,
+              seq: conv.seq ?? state.seq,
+              cached: false,
+              error: null,
+            };
+            next = replayConversationEvents(next, updates, conv.seq);
+            persistConversation(agentId, next);
+          } else {
+            const prevItemById = cur?.status === "ready" ? new Map(cur.items.map((it) => [it.id, it])) : null;
+            const freshTurns = [...conv.turns].sort((a, b) => a.index - b.index);
+            let mergedTurns = freshTurns;
+            let mergedItems = prevItemById
+              ? conv.items.map((it) => mergeItem(prevItemById.get(it.id), it))
+              : [...conv.items];
+            let hasMore = conv.hasMore ?? false;
+            let oldestTurnIndex = conv.oldestTurnIndex ?? freshTurns[0]?.index ?? null;
+            const hasNewer = conv.hasNewer ?? false;
+            const newestTurnIndex = conv.newestTurnIndex ?? freshTurns[freshTurns.length - 1]?.index ?? null;
+
+            const freshFirstTurn = freshTurns[0];
+            const curLastTurn = cur?.status === "ready" ? cur.turns.at(-1) : undefined;
+            // Keep the already paginated prefix when the new tail overlaps or touches it.
+            if (
+              !forceTail &&
+              aroundTurn === undefined &&
+              !cur?.hasNewer &&
+              cur?.status === "ready" &&
+              curLastTurn &&
+              freshFirstTurn
+            ) {
+              const freshOldest = freshFirstTurn.index;
+              const curNewest = curLastTurn.index;
+              const freshTurnIds = new Set(freshTurns.map((t) => t.id));
+              const hasOverlapOrAdjacent =
+                curNewest >= freshOldest - 1 || cur.turns.some((t) => freshTurnIds.has(t.id));
+              if (hasOverlapOrAdjacent) {
+                const olderTurns = cur.turns.filter((t) => t.index < freshOldest);
+                if (olderTurns.length > 0) {
+                  const olderTurnIds = new Set(olderTurns.map((t) => t.id));
+                  const freshItemIds = new Set(conv.items.map((i) => i.id));
+                  const olderItems = cur.items.filter((i) => olderTurnIds.has(i.turnId) && !freshItemIds.has(i.id));
+                  mergedTurns = [...olderTurns, ...freshTurns];
+                  mergedItems = [...olderItems, ...conv.items];
+                  hasMore = cur.hasMore ?? false;
+                  oldestTurnIndex = cur.oldestTurnIndex ?? mergedTurns[0]?.index ?? null;
+                }
+              }
+            }
+
+            next = {
+              status: "ready",
+              turns: mergedTurns,
+              items: sortItems(mergedItems, mergedTurns),
+              hasMore,
+              oldestTurnIndex,
+              hasNewer,
+              newestTurnIndex,
+              loadingOlder: false,
+              loadingNewer: false,
+              seq: conv.seq ?? state.seq,
+              cached: false,
+              error: null,
+            };
+            next = replayConversationEvents(next, updates, conv.seq);
+            if (!next.hasNewer) persistConversation(agentId, next);
+          }
+          dirtyConversations.delete(agentId);
+          deltaDesyncedConversations.delete(agentId);
+          cancelDesyncTimer(agentId);
+        } catch (err) {
+          if (signal.aborted) return;
+          if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+            invalidate(err.message);
+            return;
+          }
+          const latest = state.conversations[agentId];
+          if (
+            requestedTurn === undefined &&
+            loading.get(agentId)?.silent &&
+            isTransientHostReadError(err) &&
+            (latest?.status === "ready" || state.connection === "reconnecting")
+          ) {
+            if (latest?.status === "loading") offlinePlaceholder = latest;
+            dirtyConversations.add(agentId);
+            if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
+            return;
+          }
+          next =
+            latest?.status === "ready"
+              ? { ...latest, error: describe(err), loadingOlder: false, loadingNewer: false }
+              : { status: "error", turns: [], items: [], error: describe(err) };
+        } finally {
+          releaseInteractive?.();
+        }
+        if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
+        convLastAccess.set(agentId, Date.now());
+        const { state: baseState, hydrated } = hydrateAgentIfMissing(state, hydratedAgent);
+        set(
+          { ...baseState, conversations: { ...baseState.conversations, [agentId]: next } },
+          { convIds: [agentId], treeChanged: hydrated },
+        );
+        if (next.status === "ready" && !next.error) {
+          if (!next.hasNewer) conversationReadAnchors.delete(agentId);
+          else if (requestedTurn !== undefined) conversationReadAnchors.set(agentId, requestedTurn);
+        }
+        evictColdConversations();
+      })
+      .finally(() => externalSignal?.removeEventListener("abort", cancel));
+    loading.set(agentId, { controller, updates, done, silent, forceTail, aroundTurn, prefetch: isPrefetch, cancel });
+    externalSignal?.addEventListener("abort", cancel, { once: true });
+    return done;
+  }
+
+  function discardOlderPrefetch(agentId: string) {
+    const read = prefetchedOlder.get(agentId);
+    if (!read) return;
+    prefetchedOlder.delete(agentId);
+    clearTimeout(read.expiryTimer);
+    read.controller.abort();
+  }
+
+  function prefetchOlderTurns(agentId: string) {
+    const conv = state.conversations[agentId];
+    if (!canPrefetchConversation() || !conv?.hasMore || conv.oldestTurnIndex == null || loadingOlder.has(agentId))
+      return;
+    const before = conv.oldestTurnIndex;
+    const previous = prefetchedOlder.get(agentId);
+    if (previous?.before === before && previous.expires > Date.now()) return;
+    discardOlderPrefetch(agentId);
+    // Each page can retain a multi-MiB response even after its promise settles.
+    if (prefetchedOlder.size >= MAX_CONVERSATION_PREFETCHES) {
+      const oldest = prefetchedOlder.keys().next().value;
+      if (oldest !== undefined) discardOlderPrefetch(oldest);
+    }
+    const controller = new AbortController();
+    const priority: { wakePrefetch?: () => void } = {};
+    const response = waitForInteractiveIdle(controller.signal, 1_500, priority).then(() => {
+      if (controller.signal.aborted || (prefetchedOlder.has(agentId) && !canPrefetchConversation())) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      return client.conversation(agentId, {
+        beforeTurn: before,
+        limit: adjacentTurnLimitForProfile(currentProfile),
+        maxBytes: conversationPageBytesForProfile(currentProfile, "adjacent"),
+        compact: true,
+        signal: controller.signal,
+        onDecodeIssues: recordDecodeIssues,
+      });
+    });
+    const expiryTimer = setTimeout(() => discardOlderPrefetch(agentId), OLDER_PREFETCH_TTL_MS);
+    (expiryTimer as unknown as { unref?: () => void }).unref?.();
+    const read: OlderPage = {
+      ...priority,
+      before,
+      expires: Date.now() + OLDER_PREFETCH_TTL_MS,
+      expiryTimer,
+      controller,
+      response,
+    };
+    prefetchedOlder.set(agentId, read);
+    void response.then(
+      (page) => {
+        if (prefetchedOlder.get(agentId) === read) read.settled = page;
+      },
+      (err: unknown) => {
+        if (prefetchedOlder.get(agentId) !== read) return;
+        discardOlderPrefetch(agentId);
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+        }
+      },
+    );
+  }
+
+  function loadAdjacentTurns(agentId: string, older: boolean): Promise<void> {
+    const reads = older ? loadingOlder : loadingNewer;
+    const existing = reads.get(agentId);
+    if (existing) return existing.done;
+    const current = state.conversations[agentId];
+    const cursor = older ? current?.oldestTurnIndex : current?.newestTurnIndex;
+    if (current?.status !== "ready" || cursor == null || !(older ? current.hasMore : current.hasNewer)) {
+      return Promise.resolve();
+    }
+    convLastAccess.set(agentId, Date.now());
+    const prefetch = older ? prefetchedOlder.get(agentId) : undefined;
+    const usable = prefetch?.before === cursor && prefetch.expires > Date.now() ? prefetch : undefined;
+    if (usable) {
+      prefetchedOlder.delete(agentId);
+      clearTimeout(usable.expiryTimer);
+      usable.wakePrefetch?.();
+    } else if (older) discardOlderPrefetch(agentId);
+    const flag = older ? "loadingOlder" : "loadingNewer";
+    const commitPage = (
+      page: Awaited<ReturnType<HostClient["conversation"]>>,
+      updates?: ReadonlyMap<string, ConversationEvent[]>,
+    ) => {
+      const latest = state.conversations[agentId];
+      if (latest?.status !== "ready" || (older ? latest.oldestTurnIndex : latest.newestTurnIndex) !== cursor) return;
+      const seenTurns = new Set(latest.turns.map((turn) => turn.id));
+      const addedTurns = page.turns.filter((turn) => !seenTurns.has(turn.id)).sort((a, b) => a.index - b.index);
+      const turns = older ? [...addedTurns, ...latest.turns] : [...latest.turns, ...addedTurns];
+      const seenItems = new Set(latest.items.map((item) => item.id));
+      const addedItems = page.items.filter((item) => !seenItems.has(item.id));
+      const items = sortItems(older ? [...addedItems, ...latest.items] : [...latest.items, ...addedItems], turns);
+      const merged: ConversationState = {
+        ...latest,
+        turns,
+        items,
+        [flag]: false,
+        ...(older
+          ? { hasMore: page.hasMore ?? false, oldestTurnIndex: page.oldestTurnIndex ?? turns[0]?.index ?? null }
+          : {
+              hasNewer: page.hasNewer ?? false,
+              newestTurnIndex: page.newestTurnIndex ?? turns.at(-1)?.index ?? null,
+            }),
+        ...(!older && page.seq !== undefined ? { seq: Math.max(latest.seq ?? 0, page.seq) } : {}),
+      };
+      const replayed = updates ? replayConversationEvents(merged, updates, page.seq) : merged;
+      const updated = trimPagedConversation(agentId, replayed, older, addedTurns.length);
+      if (!older && !updated.hasNewer) {
+        conversationReadAnchors.delete(agentId);
+        persistConversation(agentId, updated);
+        dirtyConversations.delete(agentId);
+        deltaDesyncedConversations.delete(agentId);
+        cancelDesyncTimer(agentId);
+      }
+      const { state: baseState, hydrated } = hydrateAgentIfMissing(state, page.agent);
+      set(
+        { ...baseState, conversations: { ...baseState.conversations, [agentId]: updated } },
+        { convIds: [agentId], treeChanged: hydrated },
+      );
+    };
+    // Consume an already-settled background prefetch synchronously in one render without flashing loadingOlder.
+    if (usable?.settled) {
+      commitPage(usable.settled);
+      return Promise.resolve();
+    }
+    const controller = usable?.controller ?? new AbortController();
+    const { signal } = controller;
+    const updates = new Map<string, ConversationEvent[]>();
+    const done = Promise.resolve().then(async () => {
+      if (signal.aborted) return;
+      try {
+        const page = await (usable?.response ??
+          client.conversation(agentId, {
+            ...(older ? { beforeTurn: cursor } : { afterTurn: cursor }),
+            limit: adjacentTurnLimitForProfile(currentProfile),
+            maxBytes: conversationPageBytesForProfile(currentProfile, "adjacent"),
+            compact: true,
+            signal,
+            onDecodeIssues: recordDecodeIssues,
+          }));
+        if (signal.aborted) return;
+        commitPage(page, updates);
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+          return;
+        }
+        throw err;
+      } finally {
+        if (reads.get(agentId)?.controller === controller) {
+          reads.delete(agentId);
+          const latest = state.conversations[agentId];
+          if (latest?.status === "ready" && latest[flag]) {
+            set(
+              { ...state, conversations: { ...state.conversations, [agentId]: { ...latest, [flag]: false } } },
+              { convIds: [agentId], treeChanged: false },
+            );
+          }
+        }
+      }
+    });
+    reads.set(agentId, { controller, updates, done });
+    set(
+      { ...state, conversations: { ...state.conversations, [agentId]: { ...current, [flag]: true } } },
+      { convIds: [agentId], treeChanged: false },
+    );
+    return done;
+  }
+
+  const lastWarmAt = new Map<string, number>();
+  const WARM_THROTTLE_MS = 30_000;
+  function warmAgent(agentId: string): void {
+    if (disposed || state.connection !== "live" || currentProfile === "constrained") return;
+    const now = Date.now();
+    const prev = lastWarmAt.get(agentId) ?? 0;
+    if (now - prev < WARM_THROTTLE_MS) return;
+    if (lastWarmAt.size > 64) lastWarmAt.clear();
+    lastWarmAt.set(agentId, now);
+    void client.warmAgent?.(agentId);
+  }
+
+  async function loadConversationItem(agentId: string, itemId: string, signal?: AbortSignal): Promise<Item | null> {
+    if (disposed || signal?.aborted || state.connection === "unauthorized") return null;
+    const existing = state.conversations[agentId]?.items.findLast((it) => it.id === itemId);
+    if (existing && !(existing.kind === "tool_call" && existing.detailOmitted)) return existing;
+    const fetchItem = client.conversationItem;
+    if (!fetchItem) return existing ?? null;
+    const key = `${JSON.stringify(agentId)}:${itemId}`;
+    try {
+      return await itemReads.read(
+        key,
+        async (shared) => {
+          let expected = existing;
+          for (let attempt = 0; ; attempt++) {
+            const full = await fetchItem(agentId, itemId, shared);
+            if (shared.aborted || disposed || full.agentId !== agentId || full.id !== itemId) return null;
+            const conv = state.conversations[agentId];
+            if (conv?.status !== "ready") return full;
+            const idx = conv.items.findLastIndex((it) => it.id === itemId);
+            const current = conv.items[idx];
+            if (!current) return null;
+            if (current !== expected) {
+              // A newer streamed result wins. A replacement preview still needs detail for the open row.
+              if (attempt > 0 || current.kind !== "tool_call" || !current.detailOmitted) return current;
+              expected = current;
+              continue;
+            }
+            const items = conv.items.slice();
+            items[idx] = full;
+            set(
+              { ...state, conversations: { ...state.conversations, [agentId]: { ...conv, items } } },
+              { convIds: [agentId], treeChanged: false },
+            );
+            return full;
+          }
+        },
+        signal ? { signal } : {},
+      );
+    } catch (err) {
+      if (signal?.aborted || disposed || (err instanceof Error && err.name === "AbortError")) return null;
+      if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+        invalidate(err.message);
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  function loadConversationAroundTurn(agentId: string, turnIndex: number, signal?: AbortSignal): Promise<void> {
+    const cur = state.conversations[agentId];
+    if (cur?.status === "ready" && cur.turns.some((turn) => turn.index === turnIndex)) return Promise.resolve();
+    return loadConversation(agentId, { aroundTurn: turnIndex, ...(signal ? { signal } : {}) });
+  }
+
+  function returnToLatestTurns(agentId: string): Promise<void> {
+    conversationReadAnchors.delete(agentId);
+    return loadConversation(agentId, { forceTail: true });
+  }
+
+  function loadPetMessages(
+    petId: string,
+    loadOptions?: { silent?: boolean; forceTail?: boolean; matterId?: string | null; limit?: number },
+  ): Promise<void> {
+    const forceTail = loadOptions?.forceTail ?? false;
+    const matterId = loadOptions?.matterId;
+    const limit = loadOptions?.limit ?? 50;
+    if (!forceTail) {
+      const pending = petLoading.get(petId);
+      if (pending) return pending.done;
+    } else {
+      cancelPetReads(petId);
+    }
+    const silent = loadOptions?.silent ?? false;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const scope = currentScope();
+
+    if (!forceTail && state.petConversations?.[petId]?.status !== "ready") {
+      const memCached = scope ? cache.peekPetMessages?.(scope, petId) : null;
+      if (memCached) {
+        set(
+          {
+            ...state,
+            petConversations: {
+              ...(state.petConversations ?? {}),
+              [petId]: {
+                status: "ready",
+                messages: memCached.messages,
+                hasMore: memCached.hasMore,
+                hasNewer: false,
+                oldestSeq: memCached.oldestSeq,
+                newestSeq: memCached.newestSeq,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: true,
+                error: null,
+                ...(memCached.hostSeq !== undefined ? { seq: memCached.hostSeq } : {}),
+                ...(matterId !== undefined ? { matterId } : {}),
+              },
+            },
+          },
+          { petIds: [petId], treeChanged: false },
+        );
+      } else if (!silent) {
+        set(
+          {
+            ...state,
+            petConversations: {
+              ...(state.petConversations ?? {}),
+              [petId]: {
+                status: "loading",
+                messages: [],
+                hasMore: false,
+                hasNewer: false,
+                oldestSeq: null,
+                newestSeq: null,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: false,
+                error: null,
+                ...(matterId !== undefined ? { matterId } : {}),
+              },
+            },
+          },
+          { petIds: [petId], treeChanged: false },
+        );
+      }
+    }
+
+    const done = Promise.resolve().then(async () => {
+      if (signal.aborted) return;
+      const curScope = currentScope();
+      const getCurPetConv = () => state.petConversations?.[petId];
+      if (curScope) {
+        const needCachedMsgs = !forceTail && getCurPetConv()?.status !== "ready";
+        const [cached, cachedDraft, cachedMatters, cachedMem] = await Promise.all([
+          needCachedMsgs ? (cache.getPetMessages?.(curScope, petId) ?? Promise.resolve(null)) : Promise.resolve(null),
+          !state.petDrafts?.[petId]
+            ? Promise.resolve(cache.peekPetDraft?.(curScope, petId) ?? cache.getPetDraft?.(curScope, petId) ?? null)
+            : Promise.resolve(null),
+          !state.petMatters?.[petId]
+            ? Promise.resolve(cache.peekPetMatters?.(curScope, petId) ?? cache.getPetMatters?.(curScope, petId) ?? null)
+            : Promise.resolve(null),
+          !state.petHotMemory?.[petId]
+            ? Promise.resolve(
+                cache.peekPetHotMemory?.(curScope, petId) ?? cache.getPetHotMemory?.(curScope, petId) ?? null,
+              )
+            : Promise.resolve(null),
+        ]);
+        if (!signal.aborted) {
+          let nextState = state;
+          if (cached && getCurPetConv()?.status !== "ready") {
+            nextState = {
+              ...nextState,
+              petConversations: {
+                ...(nextState.petConversations ?? {}),
+                [petId]: {
+                  status: "ready",
+                  messages: cached.messages,
+                  hasMore: cached.hasMore,
+                  hasNewer: false,
+                  oldestSeq: cached.oldestSeq,
+                  newestSeq: cached.newestSeq,
+                  loadingOlder: false,
+                  loadingNewer: false,
+                  cached: true,
+                  error: null,
+                  ...(cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
+                  ...(matterId !== undefined ? { matterId } : {}),
+                },
+              },
+            };
+          }
+          if (cachedDraft && !nextState.petDrafts?.[petId]) {
+            nextState = { ...nextState, petDrafts: { ...(nextState.petDrafts ?? {}), [petId]: cachedDraft } };
+          }
+          if (cachedMatters && !nextState.petMatters?.[petId]) {
+            nextState = {
+              ...nextState,
+              petMatters: { ...(nextState.petMatters ?? {}), [petId]: cachedMatters.matters },
+            };
+          }
+          if (cachedMem && !nextState.petHotMemory?.[petId]) {
+            nextState = { ...nextState, petHotMemory: { ...(nextState.petHotMemory ?? {}), [petId]: cachedMem } };
+          }
+          if (nextState !== state) {
+            set(nextState, { petIds: [petId], treeChanged: false });
+          }
+        }
+      }
+
+      if (
+        !forceTail &&
+        state.petConversations?.[petId]?.status === "ready" &&
+        !state.petConversations?.[petId]?.hasNewer &&
+        (state.connection === "reconnecting" || isBrowserOffline())
+      ) {
+        dirtyPetConversations.add(petId);
+        if (petLoading.get(petId)?.controller === controller) petLoading.delete(petId);
+        return;
+      }
+
+      const window = getCurPetConv();
+      if (
+        !forceTail &&
+        dirtyPetConversations.has(petId) &&
+        window?.status === "ready" &&
+        (window.matterId ?? null) === (matterId ?? null) &&
+        window.oldestSeq !== null &&
+        (window.hasNewer || petScrollAnchors.has(petId))
+      ) {
+        try {
+          await resyncPetAnchoredWindow(petId, window, signal);
+        } finally {
+          if (petLoading.get(petId)?.controller === controller) petLoading.delete(petId);
+        }
+        return;
+      }
+
+      if (!client.pet) {
+        if (petLoading.get(petId)?.controller === controller) petLoading.delete(petId);
+        return;
+      }
+
+      let next: PetConversationState;
+      try {
+        const curBefore = state.petConversations?.[petId];
+        const petSinceSeq =
+          !forceTail &&
+          curBefore?.status === "ready" &&
+          !curBefore.hasNewer &&
+          typeof curBefore.seq === "number" &&
+          curBefore.seq > 0 &&
+          (curBefore.matterId ?? null) === (matterId ?? null)
+            ? curBefore.seq
+            : undefined;
+        const page = await client.pet.messages(petId, {
+          limit,
+          ...(matterId ? { matterId } : {}),
+          ...(petSinceSeq !== undefined ? { sinceSeq: petSinceSeq, incremental: true } : {}),
+          signal,
+        });
+        if (signal.aborted) return;
+        const cur = state.petConversations?.[petId];
+        if (page.unchanged && cur?.status === "ready") {
+          next = {
+            ...cur,
+            cached: false,
+            error: null,
+            loadingOlder: false,
+            loadingNewer: false,
+            seq: page.seq ?? cur.seq ?? state.seq,
+          };
+          dirtyPetConversations.delete(petId);
+        } else if (page.incremental && cur?.status === "ready" && !cur.hasNewer && !forceTail) {
+          const removedIds = new Set(page.removedMessageIds ?? []);
+          const base = removedIds.size > 0 ? cur.messages.filter((m) => !removedIds.has(m.messageId)) : cur.messages;
+          const merged = upsertSortedPetMessages(base, page.messages);
+          next = {
+            ...cur,
+            status: "ready",
+            messages: merged,
+            oldestSeq: merged[0]?.seq ?? cur.oldestSeq,
+            newestSeq: merged.at(-1)?.seq ?? cur.newestSeq,
+            loadingOlder: false,
+            loadingNewer: false,
+            cached: false,
+            error: null,
+            seq: page.seq ?? state.seq,
+            ...(matterId !== undefined ? { matterId } : {}),
+          };
+          persistPetMessagesSnapshot(petId, next);
+          dirtyPetConversations.delete(petId);
+        } else {
+          const freshMessages = [...page.messages].sort((a, b) => a.seq - b.seq);
+          let merged = freshMessages;
+          let hasMore = page.hasMore;
+          let oldestSeq = page.oldestSeq ?? freshMessages[0]?.seq ?? null;
+
+          const freshFirstMsg = freshMessages[0];
+          const curLastMsg = cur?.status === "ready" ? cur.messages.at(-1) : undefined;
+          if (!forceTail && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
+            const freshOldest = freshFirstMsg.seq;
+            const curNewest = curLastMsg.seq;
+            if (curNewest >= freshOldest - 1) {
+              const older = cur.messages.filter((m) => m.seq < freshOldest);
+              if (older.length > 0) {
+                merged = upsertSortedPetMessages(older, freshMessages);
+                hasMore = cur.hasMore;
+                oldestSeq = cur.oldestSeq ?? merged[0]?.seq ?? null;
+              }
+            }
+          }
+
+          next = {
+            status: "ready",
+            messages: merged,
+            hasMore,
+            hasNewer: page.hasNewer,
+            oldestSeq,
+            newestSeq: page.newestSeq ?? merged.at(-1)?.seq ?? null,
+            loadingOlder: false,
+            loadingNewer: false,
+            cached: false,
+            error: null,
+            seq: page.seq ?? state.seq,
+            ...(matterId !== undefined ? { matterId } : {}),
+          };
+          if (!next.hasNewer) persistPetMessagesSnapshot(petId, next);
+          dirtyPetConversations.delete(petId);
+        }
+      } catch (err) {
+        if (signal.aborted) return;
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+          return;
+        }
+        const latest = state.petConversations?.[petId];
+        if (silent && latest?.status === "ready") {
+          if (petLoading.get(petId)?.controller === controller) petLoading.delete(petId);
+          return;
+        }
+        next =
+          latest?.status === "ready"
+            ? { ...latest, error: describe(err) }
+            : {
+                status: "error",
+                messages: [],
+                hasMore: false,
+                hasNewer: false,
+                oldestSeq: null,
+                newestSeq: null,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: false,
+                error: describe(err),
+                ...(matterId !== undefined ? { matterId } : {}),
+              };
+      }
+      if (petLoading.get(petId)?.controller === controller) petLoading.delete(petId);
+      const prevOutboxList = state.petOutbox?.[petId];
+      const { kept: keptOutbox, prunedIds } =
+        next.status === "ready"
+          ? prunePetOutboxForMessages(prevOutboxList, next.messages)
+          : { kept: prevOutboxList ?? [], prunedIds: [] };
+      const nextPetOutbox =
+        prunedIds.length > 0
+          ? keptOutbox.length > 0
+            ? { ...(state.petOutbox ?? {}), [petId]: keptOutbox }
+            : omitKey(state.petOutbox, petId)
+          : state.petOutbox;
+      set(
+        {
+          ...state,
+          petConversations: { ...(state.petConversations ?? {}), [petId]: next },
+          ...(nextPetOutbox !== state.petOutbox ? { petOutbox: nextPetOutbox } : {}),
+        },
+        { petIds: [petId], treeChanged: false },
+      );
+      if (curScope && cache.deletePetOutboxItem && next.status === "ready") {
+        const idsToDelete = new Set<string>(prunedIds);
+        const peekedOutbox = cache.peekPetOutbox?.(curScope, petId);
+        if (peekedOutbox && peekedOutbox.length > 0) {
+          const pendingIds = new Set(peekedOutbox.map((item) => item.commandId));
+          for (const msg of next.messages) {
+            if (msg.clientCommandId && pendingIds.has(msg.clientCommandId)) idsToDelete.add(msg.clientCommandId);
+          }
+        }
+        if (idsToDelete.size > 0) {
+          void Promise.all([...idsToDelete].map((cid) => cache.deletePetOutboxItem?.(curScope, cid).catch(() => {})));
+        }
+      }
+    });
+    petLoading.set(petId, { controller, done });
+    return done;
+  }
+
+  function loadOlderPetMessages(petId: string, limit = 50): Promise<void> {
+    const existing = petLoadingOlder.get(petId);
+    if (existing) return existing.done;
+    const cur = state.petConversations?.[petId];
+    const petClient = client.pet;
+    if (!cur || cur.status !== "ready" || !cur.hasMore || cur.oldestSeq == null || !petClient) {
+      return Promise.resolve();
+    }
+    const controller = new AbortController();
+    const beforeSeq = cur.oldestSeq;
+    set(
+      { ...state, petConversations: { ...(state.petConversations ?? {}), [petId]: { ...cur, loadingOlder: true } } },
+      { petIds: [petId], treeChanged: false },
+    );
+    const done = (async () => {
+      try {
+        const older = await petClient.messages(petId, {
+          beforeSeq,
+          limit,
+          ...(cur.matterId ? { matterId: cur.matterId } : {}),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        const latest = state.petConversations?.[petId];
+        if (!latest || latest.status !== "ready") return;
+        const merged = upsertSortedPetMessages(older.messages, latest.messages);
+        const updated: PetConversationState = {
+          ...latest,
+          messages: merged,
+          hasMore: older.hasMore,
+          oldestSeq: older.oldestSeq ?? merged[0]?.seq ?? null,
+          newestSeq: latest.newestSeq ?? merged.at(-1)?.seq ?? null,
+          loadingOlder: false,
+        };
+        set(
+          { ...state, petConversations: { ...(state.petConversations ?? {}), [petId]: updated } },
+          { petIds: [petId], treeChanged: false },
+        );
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+          return;
+        }
+        const latest = state.petConversations?.[petId];
+        if (latest?.status === "ready") {
+          set(
+            {
+              ...state,
+              petConversations: { ...(state.petConversations ?? {}), [petId]: { ...latest, loadingOlder: false } },
+            },
+            { petIds: [petId], treeChanged: false },
+          );
+        }
+      } finally {
+        if (petLoadingOlder.get(petId)?.controller === controller) petLoadingOlder.delete(petId);
+      }
+    })();
+    petLoadingOlder.set(petId, { controller, done });
+    return done;
+  }
+
+  function loadNewerPetMessages(petId: string, limit = 50): Promise<void> {
+    const existing = petLoadingNewer.get(petId);
+    if (existing) return existing.done;
+    const cur = state.petConversations?.[petId];
+    const petClient = client.pet;
+    if (!cur || cur.status !== "ready" || !cur.hasNewer || cur.newestSeq == null || !petClient) {
+      return Promise.resolve();
+    }
+    const controller = new AbortController();
+    const afterSeq = cur.newestSeq;
+    set(
+      { ...state, petConversations: { ...(state.petConversations ?? {}), [petId]: { ...cur, loadingNewer: true } } },
+      { petIds: [petId], treeChanged: false },
+    );
+    const done = (async () => {
+      try {
+        const newer = await petClient.messages(petId, {
+          afterSeq,
+          limit,
+          ...(cur.matterId ? { matterId: cur.matterId } : {}),
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted) return;
+        const latest = state.petConversations?.[petId];
+        if (!latest || latest.status !== "ready") return;
+        const merged = upsertSortedPetMessages(latest.messages, newer.messages);
+        const updated: PetConversationState = {
+          ...latest,
+          messages: merged,
+          hasNewer: newer.hasNewer,
+          oldestSeq: latest.oldestSeq ?? merged[0]?.seq ?? null,
+          newestSeq: newer.newestSeq ?? merged.at(-1)?.seq ?? null,
+          loadingNewer: false,
+        };
+        if (!updated.hasNewer) persistPetMessagesSnapshot(petId, updated);
+        set(
+          { ...state, petConversations: { ...(state.petConversations ?? {}), [petId]: updated } },
+          { petIds: [petId], treeChanged: false },
+        );
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+          return;
+        }
+        const latest = state.petConversations?.[petId];
+        if (latest?.status === "ready") {
+          set(
+            {
+              ...state,
+              petConversations: { ...(state.petConversations ?? {}), [petId]: { ...latest, loadingNewer: false } },
+            },
+            { petIds: [petId], treeChanged: false },
+          );
+        }
+      } finally {
+        if (petLoadingNewer.get(petId)?.controller === controller) petLoadingNewer.delete(petId);
+      }
+    })();
+    petLoadingNewer.set(petId, { controller, done });
+    return done;
+  }
+
+  // Cancelling the fetch also removes the owner's finally handler from the read map.
+  // Clear its UI flags here while retaining the visible history window and anchor.
+  function idlePages<T extends { loadingOlder?: boolean; loadingNewer?: boolean }>(
+    rows: Record<string, T>,
+  ): Record<string, T> {
+    let result = rows;
+    for (const [id, row] of Object.entries(rows)) {
+      if (!row.loadingOlder && !row.loadingNewer) continue;
+      if (result === rows) result = { ...rows };
+      result[id] = { ...row, loadingOlder: false, loadingNewer: false };
+    }
+    return result;
+  }
+
+  function stopInternal(preserveCache: boolean) {
+    // Detached offline cache callbacks no longer have a network controller to cancel.
+    cacheReadGeneration++;
+    cancelDeferredReads();
+    abort?.abort();
+    abort = null;
+    resetStream();
+    graceTracker.dispose();
+    optimisticOverlays.clear();
+    clearAllDesyncTimers();
+    clearChangesReloadTimers();
+    detachConnectionMonitors();
+    cancelDeltaFlush();
+    deltaBuffer = [];
+    flushPendingConvPersists();
+    flushPendingTreePersist();
+    clearPendingPublish();
+    for (const [id, read] of loading) {
+      if (read.prefetch) read.cancel();
+      else dirtyConversations.add(id);
+    }
+    for (const id of petLoading.keys()) dirtyPetConversations.add(id);
+    const conversations = idlePages(state.conversations);
+    const petConversations = state.petConversations && idlePages(state.petConversations);
+    cancelConversationReads();
+    cancelPetReads();
+    const changesByWorkspace = cancelChangesReads();
+    settleAttemptWaiters();
+    const paused = {
+      ...state,
+      conversations,
+      ...(petConversations ? { petConversations } : {}),
+      changesByWorkspace,
+    };
+    if (preserveCache) {
+      set(
+        state.connection === "live"
+          ? { ...paused, connection: "reconnecting", silentReconnectGrace: true, disconnectNoticeVisible: false }
+          : paused,
+      );
+      return;
+    }
+    files.clear();
+    resources.clear();
+    if (state.connection === "live" || Object.keys(state.changesByWorkspace).length > 0) {
+      set({
+        ...paused,
+        connection: "reconnecting",
+        changesByWorkspace: {},
+        silentReconnectGrace: false,
+        disconnectNoticeVisible: false,
+      });
+    } else set(paused);
+  }
+
+  function stop() {
+    stopInternal(false);
+  }
+
+  function suspend() {
+    stopInternal(true);
+  }
+
+  function startInternal(startOptions?: { resumeFromSeq?: boolean }) {
+    if (abort || disposed) return;
+    const controller = new AbortController();
+    abort = controller;
+    attachConnectionMonitors();
+    if (startOptions?.resumeFromSeq) {
+      if (state.connection !== "connecting" && !state.connectionError) {
+        set({
+          ...state,
+          connection: "connecting",
+          connectionError: null,
+          silentReconnectGrace: true,
+          disconnectNoticeVisible: false,
+        });
+      }
+    } else if (state.connection !== "connecting") {
+      set({ ...state, connection: "connecting", connectionError: null });
+    }
+    void run(controller.signal, startOptions).finally(() => {
+      if (abort !== controller) return;
+      abort = null;
+      settleAttemptWaiters();
+    });
+  }
+
+  async function reconcileNotRunningAgent(agentId: string): Promise<void> {
+    if (disposed || state.connection === "unauthorized") return;
+    try {
+      let fresh: Agent | undefined;
+      if (client.agentById) {
+        fresh = await client.agentById(agentId);
+      } else {
+        const snap = await client.snapshot();
+        fresh = snap.agents.find((a) => a.id === agentId);
+      }
+      if (!disposed && fresh) {
+        const idx = state.agents.findIndex((a) => a.id === fresh.id);
+        const agents = idx >= 0 ? state.agents.map((a, i) => (i === idx ? fresh : a)) : [...state.agents, fresh];
+        set({ ...state, agents }, { treeChanged: true });
+      }
+    } catch {
+      // Best-effort agent state refresh; still attempt conversation resync below.
+    }
+    if (!disposed && state.conversations[agentId]) {
+      dirtyConversations.add(agentId);
+      await loadConversation(agentId, { silent: true, forceTail: true });
+    }
+  }
+
+  async function ensureDeferredSnapshot(signal?: AbortSignal, revalidate = false): Promise<void> {
+    if (disposed || !client.snapshotDeferred || state.connection === "unauthorized" || signal?.aborted) return;
+    if (!revalidate && state.deferredSlicesHydrated === true) return;
+    cancelDeferredIdleHydration();
+    const request = deferredRequest;
+    const hydrate = async (readSignal: AbortSignal) => {
+      // Only a write to these slices supersedes a read. Unrelated cursor advances,
+      // text streaming and usage events must never cause repeated full downloads.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const baseline = deferredMutationSeq;
+        let watermark: number | undefined;
+        const slices = await client.snapshotDeferred?.(readSignal, {
+          onSeq: (seq) => {
+            watermark = seq;
+          },
+          ...(state.host ? { expectedHost: state.host } : {}),
+        });
+        if (!slices || disposed || readSignal?.aborted || request !== deferredRequest) return;
+        if (watermark !== undefined ? watermark < deferredMutationSeq : baseline !== deferredMutationSeq) {
+          if (watermark !== undefined) continue;
+          // No comparable server cursor. Keep the live projection and coalesce an idle retry.
+          scheduleDeferredIdleHydration(true);
+          return;
+        }
+        set({ ...state, ...slices, deferredSlicesHydrated: true }, { treeChanged: true });
+        return;
+      }
+    };
+    try {
+      await deferredReads.read("slices", hydrate, signal ? { signal } : {});
+    } catch (error) {
+      if (request !== deferredRequest || signal?.aborted) return;
+      if (error instanceof HostRequestError && error.code === "snapshot_instance_changed") {
+        resyncAfterInstanceChange();
+        return;
+      }
+      if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_"))) {
+        invalidate(error.message);
+      }
+      throw error;
+    }
+  }
+
+  const executorRefreshes = new Map<string, Promise<ExecutorInfo | null>>();
+  async function refreshExecutorModels(executor: string, signal?: AbortSignal): Promise<ExecutorInfo | null> {
+    const scope = currentScope();
+    if (disposed || !scope || !client.refreshExecutor || signal?.aborted || state.connection === "unauthorized")
+      return null;
+    const scopeKey = cacheScopeKey(scope);
+    const key = `${scopeKey}:${executor}`;
+    const pending = executorRefreshes.get(key);
+    if (!signal && pending) return pending;
+    let watermark = executorMutationSeq;
+    const request = client
+      .refreshExecutor(executor, signal, (seq) => {
+        watermark = seq;
+      })
+      .then((info) => {
+        const current = currentScope();
+        if (!info || disposed || signal?.aborted || !current || cacheScopeKey(current) !== scopeKey) return null;
+        const index = state.executors.findIndex((entry) => entry.id === executor);
+        if (index < 0 || info.id !== executor) return null;
+        // The POST can arrive after an account switch or a background recovery.
+        // Only hydrate a newer compact event if its identity and revision still match.
+        if (state.connection === "unauthorized") return null;
+        const latest = state.executors[index];
+        if (!latest) return null;
+        const updated = watermark < executorMutationSeq ? preserveHydratedExecutorModels([info], [latest])[0] : info;
+        if (!updated || updated === latest) return latest;
+        const executors = state.executors.slice();
+        executors[index] = updated;
+        set({ ...state, executors }, { treeChanged: true });
+        return updated;
+      });
+    if (signal) return request;
+    executorRefreshes.set(key, request);
+    try {
+      return await request;
+    } finally {
+      executorRefreshes.delete(key);
+    }
+  }
+
+  async function ensureExecutorModels(executor?: string, signal?: AbortSignal): Promise<void> {
+    const scope = currentScope();
+    if (disposed || !scope || !client.executorModels || signal?.aborted || state.connection === "unauthorized") return;
+    if (!state.executors.some((e) => (executor === undefined || e.id === executor) && e.readiness.modelsOmitted))
+      return;
+    const scopeKey = cacheScopeKey(scope);
+    const key = JSON.stringify([scopeKey, executor]);
+    if (!signal) {
+      const pending = executorModelsInFlight.get(key) ?? executorModelsInFlight.get(JSON.stringify([scopeKey, null]));
+      if (pending) return pending;
+    }
+    const req = (async () => {
+      // A compact event can supersede an in-flight read without changing the
+      // model count. Only fill matching omissions, then catch up once.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const catalog = await client.executorModels?.(executor, signal);
+        const current = currentScope();
+        if (
+          !catalog ||
+          disposed ||
+          signal?.aborted ||
+          state.connection === "unauthorized" ||
+          !current ||
+          cacheScopeKey(current) !== scopeKey
+        )
+          return;
+        let outdated = false;
+        const models: typeof catalog.executors = {};
+        for (const { id, readiness } of state.executors) {
+          if ((executor !== undefined && id !== executor) || !readiness.modelsOmitted) continue;
+          const list = catalog.executors[id];
+          if (!list || catalog.revisions?.[id] !== readiness.modelRevision) {
+            outdated = true;
+            continue;
+          }
+          models[id] = list;
+        }
+        const merged = mergeExecutorModels(state.executors, models);
+        if (merged !== state.executors) set({ ...state, executors: merged }, { treeChanged: true });
+        if (!outdated) break;
+      }
+    })();
+    if (signal) return req;
+    executorModelsInFlight.set(key, req);
+    try {
+      await req;
+    } finally {
+      executorModelsInFlight.delete(key);
+    }
+  }
+
+  return {
+    client,
+    cache,
+    resources,
+    mediaScheduler,
+    scopeForResource: () => currentScope(),
+    mediaSchedulerForResource: () => mediaScheduler,
+    // A loopback Host (127.0.0.1 / localhost / ::1) remains a local loopback Host even during
+    // transient CPU/RTT spikes; decoupling from `currentProfile` prevents upload/media fallback
+    // spirals that would otherwise trigger extra main-thread thumbnail synthesis and hash probes.
+    isLocalResource: () => localLoopback,
+    routeKindForResource: () => client.getRouteKind?.() ?? directRouteKind,
+    connectionForWorkspace: () => publishedState.connection,
+    lastActivityAt: () => lastEventAt,
+    ...(client.getReceipt && {
+      recoverReceipt: (command: Command, signal?: AbortSignal) =>
+        client.getReceipt?.(command.commandId, signal) ?? Promise.resolve(null),
+    }),
+    getState: () => publishedState,
+    subscribe(l) {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    subscribeChange(l) {
+      changeListeners.add(l);
+      return () => changeListeners.delete(l);
+    },
+    subscribeTree(l) {
+      treeListeners.add(l);
+      return () => treeListeners.delete(l);
+    },
+    subscribeConversation(agentId, l) {
+      let setForAgent = convListeners.get(agentId);
+      if (!setForAgent) {
+        setForAgent = new Set();
+        convListeners.set(agentId, setForAgent);
+      }
+      setForAgent.add(l);
+      return () => {
+        setForAgent?.delete(l);
+        if (setForAgent?.size === 0) convListeners.delete(agentId);
+      };
+    },
+    getConversation: (agentId) => publishedState.conversations[agentId],
+    revalidateObservedPetMessages,
+    subscribePet(petId, l, observeMessages = true) {
+      let setForPet = petListeners.get(petId);
+      if (!setForPet) {
+        setForPet = new Set();
+        petListeners.set(petId, setForPet);
+      }
+      setForPet.add(l);
+      if (observeMessages) {
+        const n = observedPetWindows.get(petId) ?? 0;
+        observedPetWindows.set(petId, n + 1);
+        if (!n) revalidateObservedPetMessages();
+      }
+      return () => {
+        if (observeMessages) {
+          const n = observedPetWindows.get(petId) ?? 0;
+          if (n <= 1) observedPetWindows.delete(petId);
+          else observedPetWindows.set(petId, n - 1);
+        }
+        setForPet?.delete(l);
+        if (setForPet?.size === 0) petListeners.delete(petId);
+      };
+    },
+    subscribeSyncedDraft(key, l) {
+      let setForDraft = syncedDraftListeners.get(key);
+      if (!setForDraft) {
+        setForDraft = new Set();
+        syncedDraftListeners.set(key, setForDraft);
+      }
+      setForDraft.add(l);
+      if (syncedDraftsStale && state.connection === "live") {
+        syncedDraftsStale = false;
+        void refreshSyncedDrafts();
+      }
+      return () => {
+        setForDraft?.delete(l);
+        if (setForDraft?.size === 0) syncedDraftListeners.delete(key);
+      };
+    },
+    refreshSyncedDrafts,
+    setSyncedDraftState: applySyncedDraftState,
+    getPetConversation: (petId) => publishedState.petConversations?.[petId],
+    setPetScrollAnchor(petId, seq) {
+      if (seq === null) petScrollAnchors.delete(petId);
+      else petScrollAnchors.set(petId, seq);
+    },
+    getPetScrollAnchor: (petId) => petScrollAnchors.get(petId) ?? null,
+    loadPetMessages,
+    loadOlderPetMessages,
+    loadNewerPetMessages,
+    async loadPetConfig(petId) {
+      if (!client.pet) return null;
+      const cfg = await client.pet.get(petId);
+      set(
+        { ...state, petConfigs: { ...(state.petConfigs ?? {}), [petId]: cfg } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return cfg;
+    },
+    async loadPetMatters(petId) {
+      if (!client.pet) return [];
+      const matters = await client.pet.matters(petId);
+      const scope = currentScope();
+      if (scope) void cache.putPetMatters?.(scope, petId, matters);
+      set(
+        { ...state, petMatters: { ...(state.petMatters ?? {}), [petId]: matters } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return matters;
+    },
+    async loadPetHotMemory(petId) {
+      if (!client.pet) return [];
+      const entries = await client.pet.memory(petId, { tier: "hot" });
+      const scope = currentScope();
+      const record: CachedPetHotMemoryRecord = {
+        scope: scope ? cacheScopeKey(scope) : "anon",
+        petId,
+        markdown: entries.map((e) => `- [${e.topic}] ${e.text}`).join("\n"),
+        entries,
+        updatedAt: Date.now(),
+        cachedAt: Date.now(),
+      };
+      if (scope) {
+        void cache.putPetHotMemory?.(scope, {
+          petId,
+          markdown: record.markdown,
+          entries: record.entries,
+          updatedAt: record.updatedAt,
+        });
+      }
+      set(
+        { ...state, petHotMemory: { ...(state.petHotMemory ?? {}), [petId]: record } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return entries;
+    },
+    async loadPetDelegations(petId) {
+      if (!client.pet) return [];
+      const delegations = await client.pet.delegations(petId);
+      set(
+        { ...state, petDelegations: { ...(state.petDelegations ?? {}), [petId]: delegations } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return delegations;
+    },
+    async loadPetWorkers(petId) {
+      if (!client.pet) return [];
+      const workers = await client.pet.workers(petId);
+      set(
+        { ...state, petWorkers: { ...(state.petWorkers ?? {}), [petId]: workers } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return workers;
+    },
+    async loadPetTurns(petId, limit) {
+      if (!client.pet) return [];
+      const turns = await client.pet.turns(petId, limit !== undefined ? { limit } : undefined);
+      set(
+        { ...state, petTurns: { ...(state.petTurns ?? {}), [petId]: turns } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return turns;
+    },
+    async loadPetArtifacts(petId) {
+      if (!client.pet) return [];
+      const artifacts = await client.pet.artifacts(petId);
+      set(
+        { ...state, petArtifacts: { ...(state.petArtifacts ?? {}), [petId]: artifacts } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return artifacts;
+    },
+    async loadPetPermissions(petId) {
+      if (!client.pet) return [];
+      const permissions = await client.pet.permissions(petId);
+      set(
+        { ...state, petPermissions: { ...(state.petPermissions ?? {}), [petId]: permissions } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return permissions;
+    },
+    async loadPetTriggers(petId) {
+      if (!client.pet) return [];
+      const triggers = await client.pet.triggers(petId);
+      set(
+        { ...state, petTriggers: { ...(state.petTriggers ?? {}), [petId]: triggers } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return triggers;
+    },
+    async loadPetTriggerRuns(petId, opts) {
+      if (!client.pet) return [];
+      const runs = await client.pet.triggerRuns(petId, opts);
+      set(
+        { ...state, petTriggerRuns: { ...(state.petTriggerRuns ?? {}), [petId]: runs } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return runs;
+    },
+    async loadPetCompactions(petId) {
+      if (!client.pet) return [];
+      const compactions = await client.pet.compactions(petId);
+      set(
+        { ...state, petCompactions: { ...(state.petCompactions ?? {}), [petId]: compactions } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return compactions;
+    },
+    async loadPetNotificationDeliveries(petId, limit) {
+      if (!client.pet) return [];
+      const deliveries = await client.pet.notificationDeliveries(petId, limit !== undefined ? { limit } : undefined);
+      set(
+        { ...state, petNotifications: { ...(state.petNotifications ?? {}), [petId]: deliveries } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return deliveries;
+    },
+    async sendPetOutbox(petId, input, commandId = newCommandId()) {
+      const scope = currentScope() ?? {
+        hostId: state.host?.id ?? "pending",
+        dataEpoch: state.host?.dataEpoch ?? "",
+        grantId: options.grantId ?? null,
+      };
+      const now = Date.now();
+      const payload: CommandInput<"pet.send"> = { petId, ...input };
+      const offline = state.connection !== "live" || isBrowserOffline();
+      const baseItem: PetOutboxItem = {
+        commandId,
+        petId,
+        commandType: "pet.send",
+        payload: payload as Record<string, unknown>,
+        status: offline ? "queued_offline" : "sending",
+        createdAt: now,
+        updatedAt: now,
+        attemptCount: 0,
+        errorCode: null,
+        errorMessage: null,
+        receipt: null,
+        reconciledAt: null,
+        canExplicitRetry: false,
+      };
+      if (offline) {
+        setPetOutboxInState(petId, baseItem);
+        await cache.putPetOutboxItem?.(scope, baseItem);
+        return baseItem;
+      }
+      return executeOutboxItem(scope, baseItem);
+    },
+    async reconcilePetOutbox(petId, commandId) {
+      const scope = currentScope();
+      if (!scope) return [];
+      if (commandId) {
+        const updated = await reconcilePetOutboxItem(cache, scope, client, commandId);
+        if (updated) setPetOutboxInState(updated.petId, updated);
+        return updated ? [updated] : [];
+      }
+      const items = (await cache.getPetOutbox?.(scope, petId)) ?? [];
+      const out: PetOutboxItem[] = [];
+      for (const item of items) {
+        if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightPetOutboxIds.has(item.commandId))) {
+          const updated = await reconcilePetOutboxItem(cache, scope, client, item.commandId);
+          if (updated) {
+            setPetOutboxInState(updated.petId, updated);
+            out.push(updated);
+          }
+        } else {
+          out.push(item);
+        }
+      }
+      return out;
+    },
+    async retryPetOutboxItem(petId, commandId) {
+      const scope = currentScope();
+      if (!scope) throw new Error("Cannot retry outbox item before Host scope is initialized");
+      let item = await cache.getPetOutboxItem?.(scope, commandId);
+      if (!item || item.petId !== petId) {
+        throw new HostRequestError(404, "outbox_item_not_found", `Outbox item not found: ${commandId}`);
+      }
+      if (item.status === "accepted") return item;
+      if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightPetOutboxIds.has(commandId))) {
+        // Must reconcile via GET /api/receipts/:id before permitting explicit user-confirmed retry.
+        const reconciled = await reconcilePetOutboxItem(cache, scope, client, commandId);
+        if (!reconciled) {
+          throw new HostRequestError(404, "outbox_item_not_found", `Outbox item not found: ${commandId}`);
+        }
+        setPetOutboxInState(petId, reconciled);
+        if (reconciled.status === "accepted" || reconciled.status === "rejected" || !reconciled.canExplicitRetry) {
+          return reconciled;
+        }
+        item = reconciled;
+      }
+      if (item.status === "rejected") {
+        throw new HostRequestError(
+          409,
+          "outbox_item_rejected",
+          item.errorMessage ?? "Rejected outbox item cannot reuse commandId",
+        );
+      }
+      return executeOutboxItem(scope, item);
+    },
+    async dismissPetOutboxItem(petId, commandId) {
+      const scope = currentScope();
+      if (scope) await cache.deletePetOutboxItem?.(scope, commandId);
+      setPetOutboxInState(petId, null, commandId);
+    },
+    async savePetDraft(petId, draft) {
+      const scope = currentScope() ?? {
+        hostId: state.host?.id ?? "pending",
+        dataEpoch: state.host?.dataEpoch ?? "",
+        grantId: options.grantId ?? null,
+      };
+      const normalized: PetSyncedDraft = {
+        petId,
+        text: draft.text,
+        matterId: draft.matterId ?? null,
+        mode: draft.mode ?? "queue",
+        updatedAt: draft.updatedAt ?? Date.now(),
+        deviceId: draft.deviceId ?? null,
+      };
+      await cache.putPetDraft?.(scope, normalized);
+      set(
+        { ...state, petDrafts: { ...(state.petDrafts ?? {}), [petId]: normalized } },
+        { petIds: [petId], treeChanged: false },
+      );
+      return normalized;
+    },
+    async clearPetDraft(petId) {
+      const scope = currentScope();
+      if (scope) await cache.deletePetDraft?.(scope, petId);
+      set({ ...state, petDrafts: omitKey(state.petDrafts, petId) }, { petIds: [petId], treeChanged: false });
+    },
+    setObservedAgents(agentIds) {
+      const nextKey = canonicalFocusKey(agentIds);
+      if (hasFocusFilter && nextKey === lastObservedKey) return;
+      const prevObserved = observedAgentIds ? new Set(observedAgentIds) : null;
+      observedAgentIds = agentIds ? [...new Set(agentIds)] : null;
+      lastObservedKey = nextKey;
+      hasFocusFilter = true;
+      if (observedAgentIds) {
+        const now = Date.now();
+        for (const id of observedAgentIds) {
+          convLastAccess.set(id, now);
+          const newlyFocused = !prevObserved || !prevObserved.has(id);
+          if (newlyFocused) {
+            const conv = state.conversations[id];
+            const isDirty = dirtyConversations.has(id) || deltaDesyncedConversations.has(id);
+            if (isDirty || (!conv?.hasNewer && prevObserved && conv?.status === "ready" && hasRunningTurn(id, conv))) {
+              if (state.connection === "live") {
+                void loadConversation(id, { silent: true });
+              }
+            }
+          }
+        }
+      }
+      syncFocus();
+      evictColdConversations();
+    },
+    start() {
+      startInternal();
+    },
+    stop,
+    suspend,
+    resume() {
+      startInternal({ resumeFromSeq: Boolean(state.host && state.seq > 0) });
+    },
+    async recheck(recheckOptions) {
+      if (!abort || disposed || state.connection === "unauthorized") return;
+      const resetBackoff = recheckOptions?.resetBackoff ?? true;
+      const force = recheckOptions?.force ?? false;
+      const waitForAttempt = recheckOptions?.waitForAttempt ?? false;
+      if (!resetBackoff && !force && isBrowserOffline()) return;
+      resolveProfile();
+      // Keep the live projection and cursor through a verified path change.
+      // A follower's stream belongs to another tab and is still valid.
+      if (recheckOptions?.routeChanged) {
+        if (!snapshotInFlight && !relayBgSuspended && activeSharedSse?.role() !== "follower") wakeStalledStream();
+        return;
+      }
+      if (reconnectWake) {
+        if (resetBackoff || force) {
+          const settled = waitForAttempt ? waitForNextAttemptSettlement(abort.signal) : null;
+          wakeReconnectLoop(true);
+          if (settled) await settled;
+        }
+        return;
+      }
+      // Never abort an in-flight warm-boot snapshot; wait for its outcome when requested.
+      if (snapshotInFlight) {
+        if (waitForAttempt) await waitForNextAttemptSettlement(abort.signal);
+        return;
+      }
+      if (state.connection === "live") {
+        if (
+          Date.now() - lastEventAt >
+          (client.getRouteKind?.() === "relay" ? RELAY_STALE_IDLE_MS : RECHECK_STALE_IDLE_MS)
+        ) {
+          const settled = waitForAttempt ? waitForNextAttemptSettlement(abort.signal) : null;
+          wakeStalledStream();
+          if (settled) await settled;
+        }
+        return;
+      }
+      if (isOpeningFreshStream()) {
+        if (waitForAttempt) await waitForNextAttemptSettlement(abort.signal);
+        return;
+      }
+      const settled = waitForAttempt ? waitForNextAttemptSettlement(abort.signal) : null;
+      wakeStalledStream();
+      if (settled) await settled;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      stop();
+      unsubScopePurge();
+      unsubPetSync?.();
+      listeners.clear();
+      changeListeners.clear();
+      treeListeners.clear();
+      convListeners.clear();
+      petListeners.clear();
+      syncedDraftListeners.clear();
+      watchedChangesRefs.clear();
+      watchedChangesOrder.length = 0;
+      observedPetWindows.clear();
+      pendingPetRecovery.clear();
+      convLastAccess.clear();
+      conversationReadAnchors.clear();
+      selectedConversations.clear();
+      dirtyConversations.clear();
+      deltaDesyncedConversations.clear();
+      dirtyPetConversations.clear();
+      petScrollAnchors.clear();
+      lastWarmAt.clear();
+      cancelDeferredIdleHydration();
+      client.clearConditionalCaches?.();
+      if (ownsCache) cache.close();
+    },
+    loadConversation,
+    loadConversationItem,
+    ensureExecutorModels,
+    refreshExecutorModels,
+    ensureDeferredSnapshot,
+    warmAgent,
+    setConversationReadAnchor(agentId, turnIndex) {
+      if (turnIndex === null) conversationReadAnchors.delete(agentId);
+      else conversationReadAnchors.set(agentId, turnIndex);
+    },
+    setConversationSelection(agentId, active) {
+      const count = (selectedConversations.get(agentId) ?? 0) + (active ? 1 : -1);
+      if (count > 0) selectedConversations.set(agentId, count);
+      else selectedConversations.delete(agentId);
+    },
+    prefetchOlderTurns,
+    loadOlderTurns: (agentId) => loadAdjacentTurns(agentId, true),
+    loadConversationAroundTurn,
+    loadNewerTurns: (agentId) => loadAdjacentTurns(agentId, false),
+    returnToLatestTurns,
+    invalidate,
+    dismissSyncWarnings,
+    peekWorkspaceFiles: files.peek,
+    workspaceFiles: files.read,
+    invalidateWorkspaceFiles(workspaceId: string, paths?: readonly string[]) {
+      invalidateResource(`files:${workspaceId}`);
+      invalidateResource(`tree:${workspaceId}`);
+      invalidateResource(`changes:${workspaceId}`, { exact: true });
+      invalidateResource(`diff:${workspaceId}:`);
+      scheduleObservedChangesReload(workspaceId, 80);
+      files.invalidate(workspaceId, paths);
+    },
+    subscribeWorkspaceFilesInvalidated: files.subscribe,
+    canWriteWorkspace: () => true,
+    loadWorkspaceChanges,
+    primeWorkspaceChanges,
+    watchWorkspaceChanges(workspaceId: string) {
+      hasObservedWorkspace = true;
+      watchedChangesRefs.set(workspaceId, (watchedChangesRefs.get(workspaceId) ?? 0) + 1);
+      const lease = { workspaceId };
+      watchedChangesOrder.push(lease);
+      if (workspaceId !== observedChangesWorkspaceId) {
+        observedChangesWorkspaceId = workspaceId;
+        scheduleFocusSync();
+      }
+      return () => {
+        const idx = watchedChangesOrder.indexOf(lease);
+        if (idx === -1) return;
+        watchedChangesOrder.splice(idx, 1);
+        const prevCount = watchedChangesRefs.get(workspaceId) ?? 0;
+        if (prevCount <= 1) {
+          watchedChangesRefs.delete(workspaceId);
+          const timer = changesReloadTimers.get(workspaceId);
+          if (timer !== undefined) {
+            clearTimeout(timer);
+            changesReloadTimers.delete(workspaceId);
+          }
+          const rows = trimIdleChanges(state.changesByWorkspace);
+          if (rows !== state.changesByWorkspace) set({ ...state, changesByWorkspace: rows });
+        } else {
+          watchedChangesRefs.set(workspaceId, prevCount - 1);
+        }
+        const nextAfterRelease = watchedChangesOrder.at(-1)?.workspaceId ?? null;
+        if (nextAfterRelease !== observedChangesWorkspaceId) {
+          observedChangesWorkspaceId = nextAfterRelease;
+          scheduleFocusSync();
+        }
+      };
+    },
+    async command(type, input, commandId) {
+      const cid = commandId ?? newCommandId();
+      const overlay = buildOptimisticOverlay(type, input, cid);
+      if (overlay) {
+        optimisticOverlays.set(cid, overlay);
+        republish({
+          treeChanged: overlay.treeChanged,
+          ...(overlay.convIds ? { convIds: overlay.convIds } : {}),
+        });
+      }
+      const clearOverlay = () => {
+        if (overlay && optimisticOverlays.delete(cid)) {
+          republish({
+            treeChanged: overlay.treeChanged,
+            ...(overlay.convIds ? { convIds: overlay.convIds } : {}),
+          });
+        }
+      };
+      const releaseInteractive = enterInteractiveTraffic();
+      try {
+        const receipt = await client.command(type, input, cid);
+        if (
+          type === "agent.compact" &&
+          receipt.status === "accepted" &&
+          receipt.result?.queued === "true" &&
+          receipt.result.followUpId &&
+          input &&
+          typeof (input as unknown as { agentId?: unknown }).agentId === "string"
+        ) {
+          const compactPayload = input as unknown as CommandInput<"agent.compact">;
+          const realId = receipt.result.followUpId;
+          const convNow = state.conversations[compactPayload.agentId];
+          const alreadyEchoed = Boolean(convNow?.items.some((it) => it.id === realId));
+          if (!alreadyEchoed && overlay) {
+            const bridgeInstructions = compactPayload.instructions?.trim() ?? "";
+            const bridgeCreatedAt = Date.now();
+            const bridgeKey = `bridge-compact:${cid}`;
+            optimisticOverlays.delete(cid);
+            optimisticOverlays.set(bridgeKey, {
+              commandId: bridgeKey,
+              treeChanged: false,
+              convIds: [compactPayload.agentId],
+              apply(s) {
+                const c = s.conversations[compactPayload.agentId];
+                if (!c || c.status !== "ready") return s;
+                if (c.items.some((it) => it.id === realId)) return s;
+                const runningTurn = c.turns.findLast((t) => t.status === "running") ?? null;
+                const latestTurnId = runningTurn?.id ?? c.turns.at(-1)?.id;
+                if (!latestTurnId) return s;
+                const pending = c.items
+                  .filter(
+                    (it): it is Extract<Item, { kind: "follow_up" }> =>
+                      it.kind === "follow_up" && it.status === "pending",
+                  )
+                  .sort((a, b) => a.position - b.position);
+                const bridgeItem: Extract<Item, { kind: "follow_up" }> = {
+                  id: realId,
+                  agentId: compactPayload.agentId,
+                  turnId: latestTurnId,
+                  order: (c.items.at(-1)?.order ?? -1) + 1,
+                  createdAt: bridgeCreatedAt,
+                  kind: "follow_up",
+                  action: "compact",
+                  text: bridgeInstructions,
+                  mentions: [],
+                  position: (pending.at(-1)?.position ?? -1) + 1,
+                  revision: 0,
+                  status: "pending",
+                  afterTurnId: pending[0]?.afterTurnId === null ? null : latestTurnId,
+                  admittedTurnId: null,
+                };
+                return {
+                  ...s,
+                  conversations: {
+                    ...s.conversations,
+                    [compactPayload.agentId]: { ...c, items: [...c.items, bridgeItem] },
+                  },
+                };
+              },
+            });
+            republish({ treeChanged: false, convIds: [compactPayload.agentId] });
+            const timer = setTimeout(() => {
+              if (optimisticOverlays.delete(bridgeKey)) {
+                republish({ treeChanged: false, convIds: [compactPayload.agentId] });
+              }
+            }, 5_000);
+            (timer as unknown as { unref?: () => void }).unref?.();
+          } else {
+            clearOverlay();
+          }
+        } else {
+          clearOverlay();
+        }
+        if (
+          type === "agent.stop" &&
+          receipt.status === "rejected" &&
+          receipt.error?.code === "not_running" &&
+          input &&
+          typeof (input as unknown as { agentId?: unknown }).agentId === "string"
+        ) {
+          void reconcileNotRunningAgent((input as unknown as { agentId: string }).agentId);
+        }
+        return receipt;
+      } catch (err) {
+        clearOverlay();
+        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
+          invalidate(err.message);
+        }
+        throw err;
+      } finally {
+        releaseInteractive();
+      }
+    },
+  };
+}

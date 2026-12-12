@@ -1,0 +1,441 @@
+// Native global software recipes, strategy selection, and lightweight latest-version checks.
+import { delimiter } from "node:path";
+import type { ExecutorId, InstallProvenance, InstallStrategy } from "@ramulus/core";
+import { AgentVersion } from "@ramulus/core";
+import { findNpmAsync, npmRegistry } from "../distribution/npm.ts";
+import { agentDistributionSupported } from "../distribution.ts";
+import { parseVersion } from "../internal/probe.ts";
+import {
+  BINARY_CACHE_TTL_MS,
+  findExecutableOnPath,
+  getBinaryCacheEpoch,
+  readPathEnv,
+  runCommand,
+} from "../internal/process.ts";
+import { type AgentManifestEntry, getAgentManifest } from "../registry.ts";
+
+export interface DetectedToolchains {
+  brew: string | null;
+  pnpm: string | null;
+  npm: string | null;
+  bun: string | null;
+  yarn: string | null;
+  bash: string | null;
+}
+
+const MAX_TOOLCHAIN_CACHE_ENTRIES = 64;
+const toolchainCache = new Map<string, { epoch: number; value: DetectedToolchains; expiresAt: number }>();
+const toolchainInFlight = new Map<string, Promise<DetectedToolchains>>();
+
+export async function detectToolchains(env: NodeJS.ProcessEnv): Promise<DetectedToolchains> {
+  const epoch = getBinaryCacheEpoch();
+  const pathEnv = readPathEnv(env);
+  const pathext = process.platform === "win32" ? (env.PATHEXT ?? "") : "";
+  const key = `${pathEnv}\0${pathext}`;
+  const cached = toolchainCache.get(key);
+  if (cached) {
+    if (cached.epoch === epoch && Date.now() < cached.expiresAt) {
+      return { ...cached.value };
+    }
+    toolchainCache.delete(key);
+  }
+
+  const inflightKey = `${epoch}\0${key}`;
+  const existing = toolchainInFlight.get(inflightKey);
+  if (existing) return existing.then((result) => ({ ...result }));
+
+  const dirs = pathEnv.split(delimiter).filter(Boolean);
+  const pending = Promise.all([
+    findExecutableOnPath("brew", dirs, env),
+    findExecutableOnPath("pnpm", dirs, env),
+    findExecutableOnPath("npm", dirs, env),
+    findExecutableOnPath("bun", dirs, env),
+    findExecutableOnPath("yarn", dirs, env),
+    process.platform === "win32"
+      ? findExecutableOnPath("powershell", dirs, env).then((p) => p ?? findExecutableOnPath("pwsh", dirs, env))
+      : findExecutableOnPath("bash", dirs, env),
+    // Pre-warm async npm/bun cache so subsequent synchronous `resolveSoftwareCapabilities()` -> `findNpm()` never blocks.
+    findNpmAsync(env).catch(() => undefined),
+  ]).then(([brew, pnpm, npm, bun, yarn, bash]) => {
+    const result: DetectedToolchains = { brew, pnpm, npm, bun, yarn, bash };
+    if (toolchainInFlight.get(inflightKey) === pending) toolchainInFlight.delete(inflightKey);
+    if (epoch === getBinaryCacheEpoch()) {
+      if (toolchainCache.size >= MAX_TOOLCHAIN_CACHE_ENTRIES) {
+        const oldest = toolchainCache.keys().next();
+        if (!oldest.done) toolchainCache.delete(oldest.value);
+      }
+      toolchainCache.set(key, { epoch, value: result, expiresAt: Date.now() + BINARY_CACHE_TTL_MS });
+    }
+    return result;
+  });
+
+  toolchainInFlight.set(inflightKey, pending);
+  return pending.then((result) => ({ ...result }));
+}
+
+export interface SoftwareCapabilities {
+  canInstall: boolean;
+  canUpdate: boolean;
+  canRollback: boolean;
+  canUninstall: boolean;
+  requiresInstallConfirmation: boolean;
+  installSummary: string | null;
+  updateStrategyLabel: string | null;
+  availableStrategies: InstallStrategy[];
+}
+
+/** Canonical priority order for global Node installs (`npm > pnpm > bun`), shared by display and execution. */
+export function preferredGlobalNodeManager(toolchains: DetectedToolchains): "npm" | "pnpm" | "bun" {
+  if (toolchains.npm) return "npm";
+  if (toolchains.pnpm) return "pnpm";
+  if (toolchains.bun) return "bun";
+  return "npm";
+}
+
+export function strategyLabel(
+  manifest: AgentManifestEntry,
+  strategy: InstallStrategy,
+  toolchains: DetectedToolchains,
+): string {
+  const inst = manifest.installer;
+  if (!inst) return "Built-in Engine";
+  switch (strategy) {
+    case "native_default": {
+      const scriptUrl = process.platform === "win32" ? inst.windowsPsUrl : inst.unixScriptUrl;
+      const displayCmd =
+        process.platform === "win32" ? (inst.windowsDisplayCommand ?? inst.displayCommand) : inst.displayCommand;
+      return scriptUrl
+        ? `Official native installer (${new URL(scriptUrl).hostname})`
+        : `Native install (${displayCmd})`;
+    }
+    case "homebrew":
+      return inst.homebrewCask
+        ? `Homebrew Cask (${inst.homebrewCask})`
+        : `Homebrew (${inst.homebrewFormula ?? manifest.command})`;
+    case "npm_global": {
+      const mgr = preferredGlobalNodeManager(toolchains);
+      return `${mgr} global (${inst.npmPackage ?? manifest.command})`;
+    }
+    case "ramulus_managed":
+      return "Ramulus Managed (isolated)";
+  }
+}
+
+export function describeUpdateStrategy(
+  manifest: AgentManifestEntry,
+  provenance: InstallProvenance | null,
+): string | null {
+  const inst = manifest.installer;
+  if (!inst || !provenance) return null;
+  switch (provenance.kind) {
+    case "ramulus_managed":
+      return "Ramulus Managed update (one-click rollback)";
+    case "homebrew":
+      return provenance.isCask ? `brew upgrade --cask ${provenance.formula}` : `brew upgrade ${provenance.formula}`;
+    case "package_manager":
+      if (provenance.manager === "npm" && provenance.scope === "local" && provenance.prefix) {
+        return `npm isolated-directory update (${provenance.packageName})`;
+      }
+      if (
+        provenance.manager === "npm" ||
+        provenance.manager === "pnpm" ||
+        provenance.manager === "bun" ||
+        provenance.manager === "yarn"
+      ) {
+        return `${provenance.manager} global in-place update (${provenance.packageName})`;
+      }
+      if (inst.selfUpdateArgs?.length && manifest.command) {
+        return `${manifest.command} ${inst.selfUpdateArgs.join(" ")} (native self-update)`;
+      }
+      return `${provenance.manager} in-place update (${provenance.packageName})`;
+    case "native_self_managed":
+      if (inst.selfUpdateArgs?.length && manifest.command) {
+        return `${manifest.command} ${inst.selfUpdateArgs.join(" ")}`;
+      }
+      return (process.platform === "win32" ? inst.windowsPsUrl : inst.unixScriptUrl)
+        ? "Official native installer in-place update"
+        : null;
+    case "standalone_binary":
+      if (inst.selfUpdateArgs?.length && manifest.command) {
+        return `${manifest.command} ${inst.selfUpdateArgs.join(" ")}`;
+      }
+      return null;
+    case "custom_override":
+      if (inst.selfUpdateArgs?.length && manifest.command) {
+        return `${manifest.command} ${inst.selfUpdateArgs.join(" ")} (custom path)`;
+      }
+      return null;
+  }
+}
+
+export function resolveSoftwareCapabilities(
+  executor: ExecutorId,
+  provenance: InstallProvenance | null,
+  toolchains: DetectedToolchains,
+  hasManagedRollback: boolean,
+): SoftwareCapabilities {
+  const manifest = getAgentManifest(executor);
+  const inst = manifest?.installer;
+  if (!manifest || !inst) {
+    return {
+      canInstall: false,
+      canUpdate: false,
+      canRollback: false,
+      canUninstall: false,
+      requiresInstallConfirmation: false,
+      installSummary: null,
+      updateStrategyLabel: null,
+      availableStrategies: [],
+    };
+  }
+
+  const availableStrategies: InstallStrategy[] = [];
+  for (const strategy of inst.preferredStrategies) {
+    if (strategy === "native_default") {
+      if ((process.platform === "win32" ? inst.windowsPsUrl : inst.unixScriptUrl) && toolchains.bash) {
+        availableStrategies.push(strategy);
+      }
+    } else if (strategy === "homebrew") {
+      if (toolchains.brew && (inst.homebrewFormula || inst.homebrewCask)) {
+        availableStrategies.push(strategy);
+      }
+    } else if (strategy === "npm_global") {
+      if (inst.npmPackage && (toolchains.npm || toolchains.pnpm || toolchains.bun)) {
+        availableStrategies.push(strategy);
+      }
+    } else if (strategy === "ramulus_managed") {
+      if (inst.managedNpmId && agentDistributionSupported()) {
+        availableStrategies.push(strategy);
+      }
+    }
+  }
+
+  const primary = availableStrategies[0] ?? null;
+  const canInstall = availableStrategies.length > 0;
+  const requiresInstallConfirmation = Boolean(primary === "native_default" && inst.usesRemoteScript);
+  const fallbackCommand =
+    process.platform === "win32" ? (inst.windowsDisplayCommand ?? inst.displayCommand) : inst.displayCommand;
+  const installSummary = primary ? strategyLabel(manifest, primary, toolchains) : fallbackCommand;
+
+  let canUpdate = false;
+  let canRollback = false;
+  let canUninstall = false;
+
+  if (provenance) {
+    switch (provenance.kind) {
+      case "ramulus_managed":
+        canUpdate = Boolean(inst.managedNpmId && agentDistributionSupported());
+        canRollback = hasManagedRollback;
+        canUninstall = true;
+        break;
+      case "homebrew":
+        canUpdate = Boolean(toolchains.brew);
+        canUninstall = Boolean(toolchains.brew);
+        break;
+      case "package_manager":
+        canUpdate = Boolean(
+          inst.selfUpdateArgs?.length ||
+            (provenance.manager === "npm" && toolchains.npm) ||
+            (provenance.manager === "pnpm" && toolchains.pnpm) ||
+            (provenance.manager === "bun" && toolchains.bun) ||
+            (provenance.manager === "yarn" && toolchains.yarn),
+        );
+        canRollback = Boolean(inst.rollbackArgs?.length);
+        canUninstall = Boolean(
+          inst.uninstallArgs?.length ||
+            (provenance.manager === "npm" && toolchains.npm) ||
+            (provenance.manager === "pnpm" && toolchains.pnpm) ||
+            (provenance.manager === "bun" && toolchains.bun) ||
+            (provenance.manager === "yarn" && toolchains.yarn),
+        );
+        break;
+      case "native_self_managed": {
+        const scriptUrl = process.platform === "win32" ? inst.windowsPsUrl : inst.unixScriptUrl;
+        canUpdate = Boolean(inst.selfUpdateArgs?.length || (scriptUrl && toolchains.bash));
+        canRollback = Boolean(inst.rollbackArgs?.length);
+        canUninstall = Boolean(inst.uninstallArgs?.length);
+        break;
+      }
+      case "standalone_binary":
+      case "custom_override":
+        canUpdate = Boolean(inst.selfUpdateArgs?.length);
+        canRollback = Boolean(inst.rollbackArgs?.length);
+        canUninstall = Boolean(inst.uninstallArgs?.length);
+        break;
+    }
+  }
+
+  return {
+    canInstall,
+    canUpdate,
+    canRollback,
+    canUninstall,
+    requiresInstallConfirmation,
+    installSummary,
+    updateStrategyLabel: describeUpdateStrategy(manifest, provenance),
+    availableStrategies,
+  };
+}
+
+function resolveRegistryBase(env: NodeJS.ProcessEnv): string {
+  const candidate = env.npm_config_registry?.trim();
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "https:") return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+    } catch {
+      // fall back to official registry
+    }
+  }
+  return npmRegistry;
+}
+
+async function fetchNpmLatestVersion(
+  packageName: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const base = resolveRegistryBase(env);
+  const url = `${base}/${encodeURIComponent(packageName)}/latest`;
+  const response = await fetch(url, {
+    signal,
+    headers: { Accept: "application/vnd.npm.install-v1+json, application/json" },
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const data = (await response.json()) as { version?: unknown };
+  const parsed = AgentVersion.safeParse(data.version);
+  return parsed.success ? parsed.data : null;
+}
+
+const MAX_GITHUB_REDIRECT_HOPS = 4;
+
+function parseGithubTagVersion(tag: string): string | null {
+  const cleaned = tag.replace(/^v/i, "").trim();
+  const parsed = AgentVersion.safeParse(cleaned);
+  return parsed.success ? parsed.data : null;
+}
+
+async function fetchGithubLatestViaRedirect(repo: string, signal: AbortSignal): Promise<string | null> {
+  let currentUrl = `https://github.com/${repo}/releases/latest`;
+  for (let hop = 0; hop < MAX_GITHUB_REDIRECT_HOPS; hop += 1) {
+    const response = await fetch(currentUrl, {
+      method: "HEAD",
+      redirect: "manual",
+      signal,
+      headers: { "User-Agent": "Ramulus-Host" },
+    });
+    await response.body?.cancel();
+    if (response.status < 300 || response.status >= 400) return null;
+    const location = response.headers.get("location");
+    if (!location) return null;
+    let next: URL;
+    try {
+      next = new URL(location, currentUrl);
+    } catch {
+      return null;
+    }
+    if (next.protocol !== "https:" || next.hostname !== "github.com") return null;
+    const tagMatch = next.pathname.match(/\/releases\/tag\/([^/?#]+)/);
+    if (tagMatch?.[1]) {
+      try {
+        return parseGithubTagVersion(decodeURIComponent(tagMatch[1]));
+      } catch {
+        return null;
+      }
+    }
+    currentUrl = next.toString();
+  }
+  return null;
+}
+
+async function fetchGithubLatestViaApi(
+  repo: string,
+  token: string | null,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "Ramulus-Host",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+    signal,
+    headers,
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    return null;
+  }
+  const data = (await response.json()) as { tag_name?: unknown };
+  if (typeof data.tag_name !== "string") return null;
+  return parseGithubTagVersion(data.tag_name);
+}
+
+async function fetchGithubLatestVersion(
+  repo: string,
+  env: NodeJS.ProcessEnv,
+  signal: AbortSignal,
+): Promise<string | null> {
+  const token = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || null;
+  if (token) {
+    const fromApi = await fetchGithubLatestViaApi(repo, token, signal).catch(() => null);
+    if (fromApi) return fromApi;
+    return fetchGithubLatestViaRedirect(repo, signal).catch(() => null);
+  }
+  // Prefer lightweight HEAD redirect when unauthenticated to avoid burning GitHub's 60 req/hr API quota.
+  const fromRedirect = await fetchGithubLatestViaRedirect(repo, signal).catch(() => null);
+  if (fromRedirect) return fromRedirect;
+  return fetchGithubLatestViaApi(repo, null, signal).catch(() => null);
+}
+
+/**
+ * Lightweight, non-mutating check for the latest published version of an Agent.
+ * Honors AbortSignal and never throws on transient upstream errors (returns null).
+ */
+export async function checkLatestAgentVersion(
+  executor: ExecutorId,
+  options: {
+    env: NodeJS.ProcessEnv;
+    binary?: string | null;
+    signal?: AbortSignal;
+  },
+): Promise<string | null> {
+  const manifest = getAgentManifest(executor);
+  const inst = manifest?.installer;
+  if (!inst) return null;
+  const timeout = AbortSignal.timeout(12_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+
+  try {
+    if (inst.npmPackage) {
+      const fromNpm = await fetchNpmLatestVersion(inst.npmPackage, options.env, signal);
+      if (fromNpm) return fromNpm;
+    }
+    if (inst.githubRepo) {
+      const fromGh = await fetchGithubLatestVersion(inst.githubRepo, options.env, signal);
+      if (fromGh) return fromGh;
+    }
+    if (options.binary && inst.checkUpdateArgs?.length) {
+      const result = await runCommand(options.binary, inst.checkUpdateArgs, {
+        env: options.env,
+        timeoutMs: 10_000,
+        signal,
+      });
+      const text = `${result.stdout}\n${result.stderr}`;
+      // Look for version numbers (prefer the last version mentioned, which is typically the target/latest version)
+      const versions = text.match(/\b\d+\.\d+\.\d+(?:[-+][\w.]+)?\b/g);
+      if (versions && versions.length > 0) {
+        const candidate = versions[versions.length - 1];
+        if (candidate && AgentVersion.safeParse(candidate).success) return candidate;
+      }
+      const parsed = parseVersion(text);
+      if (parsed && AgentVersion.safeParse(parsed).success) return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}

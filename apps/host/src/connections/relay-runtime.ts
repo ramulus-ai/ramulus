@@ -1,0 +1,225 @@
+import { HostRoute, PetRoutes } from "@ramulus/core";
+import {
+  isRelayToken,
+  RELAY_INFO_PATH,
+  relayHttpOrigin,
+  relayPublicKey,
+  startRelayHost,
+} from "@ramulus/relay-transport";
+import type { HostInstance } from "../host.ts";
+import { loadOrCreateRelayKey } from "./relay-key.ts";
+
+const internalRelayWebhookRequests = new WeakSet<Request>();
+
+/** Marks an internal Hono `Request` originating from RelayWebhookBridge so `/api/hooks/public/:publicHookId` accepts it. */
+export function markInternalRelayWebhookRequest(req: Request): Request {
+  internalRelayWebhookRequests.add(req);
+  return req;
+}
+
+export function isInternalRelayWebhookRequest(req: Request): boolean {
+  return internalRelayWebhookRequests.has(req);
+}
+
+export function configuredDirectRoutes(env: NodeJS.ProcessEnv): HostRoute[] {
+  const entries = [
+    { envName: "RAMULUS_LAN_ORIGIN", kind: "lan" as const, origin: env.RAMULUS_LAN_ORIGIN?.trim() },
+    { envName: "RAMULUS_TAILSCALE_ORIGIN", kind: "tailscale" as const, origin: env.RAMULUS_TAILSCALE_ORIGIN?.trim() },
+  ];
+  const out: HostRoute[] = [];
+  for (const entry of entries) {
+    if (!entry.origin) continue;
+    const parsed = HostRoute.safeParse({ kind: entry.kind, origin: entry.origin });
+    if (parsed.success) {
+      out.push(parsed.data);
+    } else {
+      console.warn(
+        `[host] Ignoring invalid ${entry.envName} (${entry.origin}): ${parsed.error.issues[0]?.message ?? "invalid route"}`,
+      );
+    }
+  }
+  return out;
+}
+
+async function probeRelayWebAppUrl(relayUrl: string, signal: AbortSignal): Promise<string | null> {
+  let infoUrl: URL;
+  try {
+    infoUrl = new URL(RELAY_INFO_PATH, relayHttpOrigin(relayUrl));
+  } catch {
+    return null;
+  }
+  try {
+    const res = await fetch(infoUrl, {
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => null)) as { webAppAvailable?: unknown; webAppUrl?: unknown } | null;
+    if (typeof data?.webAppUrl === "string" && /^https?:\/\//i.test(data.webAppUrl.trim())) {
+      return data.webAppUrl.trim();
+    }
+    if (data?.webAppAvailable === true) {
+      return new URL("/invite", relayHttpOrigin(relayUrl)).toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function startConfiguredRelay(
+  host: HostInstance,
+  env: NodeJS.ProcessEnv = process.env,
+  fetch: (request: Request) => Response | Promise<Response>,
+) {
+  const envUrl = env.RAMULUS_RELAY_URL?.trim();
+  const envRegistration = env.RAMULUS_RELAY_REGISTRATION_TOKEN?.trim();
+  const envAccess = env.RAMULUS_RELAY_ACCESS_TOKEN?.trim();
+
+  let relayUrl: string | undefined;
+  let registrationToken: string | undefined;
+  let accessToken: string | undefined;
+
+  if (envUrl || envRegistration || envAccess) {
+    relayUrl = envUrl;
+    registrationToken = envRegistration;
+    accessToken = envAccess;
+  } else {
+    const persisted = host.remoteAccess?.getRelayRuntimeConfig();
+    if (!persisted) return null;
+    relayUrl = persisted.relayUrl;
+    registrationToken = persisted.registrationToken;
+    accessToken = persisted.accessToken;
+  }
+
+  if (
+    !relayUrl ||
+    !registrationToken ||
+    !accessToken ||
+    registrationToken === accessToken ||
+    !isRelayToken(registrationToken) ||
+    !isRelayToken(accessToken)
+  ) {
+    throw new Error("Relay requires a valid WSS/loopback-WS URL and distinct 32–128 char URL-safe tokens");
+  }
+  const privateKey = await loadOrCreateRelayKey(host.config.dataDir);
+  const route = HostRoute.parse({
+    kind: "relay",
+    origin: relayUrl,
+    hostPublicKey: relayPublicKey(privateKey),
+    accessToken,
+  });
+  if (route.kind !== "relay") throw new Error("Expected a Relay route");
+  let disposed = false;
+  const infoAbort = new AbortController();
+  let discoveredWebAppUrl: string | null = env.RAMULUS_RELAY_WEB_APP_URL?.trim() || null;
+  host.remoteAccess?.setRelayStatus({
+    state: "connecting",
+    connected: false,
+    error: null,
+    hostPublicKey: route.hostPublicKey,
+    ...(discoveredWebAppUrl ? { webAppUrl: discoveredWebAppUrl } : {}),
+  });
+  const listHooks = () => host.pet.listPublicHooks?.() ?? [];
+  let lastNotifiedConnected: boolean | null = null;
+  let lastNotifiedEdge: string | null = null;
+  const connector = startRelayHost({
+    relayUrl,
+    hostId: host.hostId,
+    registrationToken,
+    privateKey,
+    fetch,
+    publicHooks: listHooks(),
+    getEntitlementsJwt: () => host.cloudAccount?.getEntitlementsJwt() ?? null,
+    onStateChange: (snapshot) => {
+      if (disposed) return;
+      if (snapshot.state === "closed") return;
+      if (snapshot.webAppUrl && !discoveredWebAppUrl) {
+        discoveredWebAppUrl = snapshot.webAppUrl;
+      }
+      host.remoteAccess?.setRelayStatus({
+        state: snapshot.state,
+        connected: snapshot.connected,
+        error: snapshot.error,
+        hostPublicKey: route.hostPublicKey,
+        ...(discoveredWebAppUrl ? { webAppUrl: discoveredWebAppUrl } : {}),
+        ...(snapshot.edgeRegion !== undefined ? { edgeRegion: snapshot.edgeRegion } : {}),
+        ...(snapshot.edgeRttMs !== undefined ? { edgeRttMs: snapshot.edgeRttMs } : {}),
+        ...(snapshot.tier !== undefined ? { tier: snapshot.tier } : {}),
+        ...(snapshot.quotaState !== undefined ? { quotaState: snapshot.quotaState } : {}),
+        ...(snapshot.quotaResetAt !== undefined ? { quotaResetAt: snapshot.quotaResetAt } : {}),
+      });
+      const nextEdge = snapshot.edgeRegion ?? null;
+      if (snapshot.connected !== lastNotifiedConnected || (snapshot.connected && nextEdge !== lastNotifiedEdge)) {
+        lastNotifiedConnected = snapshot.connected;
+        lastNotifiedEdge = nextEdge;
+        host.cloudAccount?.notifyRoutesChanged();
+      }
+      if (snapshot.connected && !discoveredWebAppUrl) {
+        void probeRelayWebAppUrl(relayUrl, infoAbort.signal).then((webAppUrl) => {
+          if (disposed || !webAppUrl) return;
+          discoveredWebAppUrl = webAppUrl;
+          host.remoteAccess?.setRelayStatus({ webAppUrl });
+        });
+      }
+    },
+    onPublicWebhook: async (payload) => {
+      const bodyBytes = payload.bodyBase64 ? Buffer.from(payload.bodyBase64, "base64") : new Uint8Array(0);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(payload.headers)) {
+        headers.set(k, v);
+      }
+      headers.set("x-ramulus-relay-delivery-id", payload.deliveryId);
+      headers.set("x-ramulus-relay-received-at", String(payload.receivedAt));
+      headers.set("x-ramulus-relay-delayed", payload.delayedDelivery ? "1" : "0");
+      const url = `http://127.0.0.1${PetRoutes.petPublicWebhookIngress(payload.publicHookId)}`;
+      const req = markInternalRelayWebhookRequest(
+        new Request(url, {
+          method: payload.method || "POST",
+          headers,
+          body: bodyBytes,
+        }),
+      );
+      const res = await fetch(req);
+      const ct = res.headers.get("content-type") ?? "";
+      let body: unknown;
+      if (ct.includes("application/json")) {
+        body = await res.json().catch(() => null);
+      } else {
+        const text = await res.text().catch(() => "");
+        body = text ? { text } : undefined;
+      }
+      return { status: res.status, ...(body !== undefined ? { body } : {}) };
+    },
+  });
+  connector.syncPublicHooks(listHooks());
+  const unsub = host.repo.subscribe((ev) => {
+    if (ev.type === "pet.trigger.upserted" || ev.type === "pet.removed" || ev.type === "pet.defaults.updated") {
+      connector.syncPublicHooks(listHooks());
+    }
+  });
+  const origClose = connector.close.bind(connector);
+  const wrappedConnector = {
+    get connected() {
+      return connector.connected;
+    },
+    get state() {
+      return connector.state;
+    },
+    get lastError() {
+      return connector.lastError;
+    },
+    route,
+    syncPublicHooks(hooks: Parameters<typeof connector.syncPublicHooks>[0]) {
+      connector.syncPublicHooks(hooks);
+    },
+    async close() {
+      disposed = true;
+      infoAbort.abort();
+      unsub();
+      await origClose();
+    },
+  };
+  host.setRelayRoute(route);
+  return wrappedConnector;
+}

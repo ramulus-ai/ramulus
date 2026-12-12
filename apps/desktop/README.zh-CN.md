@@ -1,0 +1,61 @@
+# @ramulus/desktop
+
+[English](README.md) · [发版与应用更新](../../docs/zh-CN/engineering/releases.md)
+
+发布包在 `Resources/legal/`（Windows 和 Linux 为 `resources/legal/`）保留许可和版权声明。安装包内含 uv、uvx 和 ripgrep。需要 Bun 或 Git 时，可使用已有安装，或通过运行时管理按需获取 Bun 和 Windows 版 MinGit。首次下载需要网络。
+
+内嵌浏览器在受控客体页的隔离世界中对选中节点保持弱引用；捕获停靠栏直接读取其实时边界，而桌面端剪贴板桥接由受信任的 Workbench 渲染进程直接写入捕获文本，全程无需抢占焦点。
+
+Ramulus Desktop 基于 Electron 运行。
+
+桌面端客户端挂载 `@ramulus/workbench-ui`，仅其自身渲染进程的主帧可调用 preload 桥接。沙箱化的 GenUI 与带脚本 HTML 预览 iframe 通过独立的主进程自定义协议 `ramulus-sandbox://frame/<token>`（`src/main/sandbox-frame.ts`）提供服务，具备不可预测的 192 位令牌、有界 LRU 内存缓存、活跃令牌 `will-frame-navigate` 白名单以及不可绕过的上限 CSP（`connect-src 'none'; object-src 'none'; frame-src 'none'`），确保打包构建中的非受信任预览脚本与 `<base href>` 正常工作，同时不削弱主渲染进程严格的 `script-src 'self'; base-uri 'none'` CSP。preload 桥接提供本机 Host 连接、受限的本机服务管理操作、系统目录选择器、已注册本地 Workspace 目录的 Finder 定位、HTTP(S) 外链打开、通过 `systemPermissions` 探测/申请/局域网探测桥接（`src/main/system-permissions.ts`）跳转白名单内的 macOS 隐私与通知设置面板（`microphone` / `camera` / `screen_recording` / `accessibility` / `full_disk_access` / `automation` / `local_network` / `notifications`）、内嵌 Computer 守护进程管理与刷新（`refreshComputerRuntime`、`src/main/computer.ts`）及干净重启；提供中英双语（`en` / `zh-CN`）原生外壳界面，完整覆盖应用程序菜单（`src/main/menu.ts`，将 `⌘W`/`⌘R`/`⌘+`/`⌘-`/`⌘0` 的归属权保留给 Workbench 而不劫持用户自定义快捷键）、多 DPI 自适应托盘图标（macOS 使用 `ramulus-tray*-template.png` / `@2x.png`，Windows 使用浅/深自适应图标及任务栏 `setOverlayIcon` / `flashFrame`，Linux 使用 AppIndicator 菜单）搭配左键第 4 层毛玻璃托盘浮窗（`src/main/tray-panel.ts`）与右键本地化原生菜单（`src/main/tray.ts`）、悬浮快捷入口伴随窗口（`src/main/quick-entry.ts`）、原生对话框与更新状态（主进程通过 `app.getPreferredSystemLanguages()` / `app.getLocale()` 在渲染进程水合前预解析系统语言，并与 Workbench 语言实时同步；macOS 系统权限文案则由 `build/en.lproj/InfoPlist.strings` 与 `build/zh-Hans.lproj/InfoPlist.strings` 提供双语本地化）；支持基于 `webFrame.setZoomFactor` 的原生显示缩放并联动主进程重排 macOS 窗口红绿灯位置（`ramulus:set-window-zoom`，启动挂载前预应用）、多显示器窗口几何状态持久化（`src/main/window-bounds.ts`）、带标签去重、紧急提醒弹跳/闪烁以及点击直达 Agent/Pet/计划深链的原生系统通知，以及经过加固的内嵌 Browser 控制器（`src/main/browser.ts`），锁死沙箱化 `<webview>` 客体（`persist:ramulus-browser-*` 分区、剥离客体 preload、禁止 Node 访问、校验受控客体 IPC，并将非编辑类快捷键安全转发回 Workbench），用于实时页面捕获、隔离世界元素审查、外观模拟、Cookie/扩展管理及本地开发服务发现。
+
+在仓库根目录运行 `pnpm dev` 启动桌面端（同时为开发态托管 Host 开启进程内 L1 HTTP/命令热替换）。如需连同 L1 + L2 Host 自动重载一并运行，请执行 `pnpm dev:all`（或传入 `pnpm dev:all --takeover` 接管空闲的托管 Host）。
+
+左键托盘浮窗在默认 `0%` 透明度下采用配色匹配的纯色表面，仅当用户调高透明度（且未启用系统「降低透明度」）时按需开启 macOS 原生 `under-window` 毛玻璃材质，与全部六套 Workbench 主题配色及浅色/深色外观保持同步，且无需联网即可渲染内置执行器图标、实时运行状态指示、相对时间戳与项目上下文。在 macOS 上，菜单栏图标在空闲或正常运行时保持纯粹的 Ramulus 剪影，仅在存在待用户处理事项时叠加克制的提醒圆点（离线时则调暗）。
+
+桌面端可独立于本机 Host 挂载。启动时可请求本机监督进程使用系统 Node 启动受管 Host；退出桌面端不会停止受管 Host。「设置」提供服务变更审查、确认与原始操作查询。显式停止后将抑制后续自动启动，直至再次显式启动成功。外部独立启动的 Host 会作为外部实例呈现在 Workbench 中。
+
+在 macOS 上，桌面端会在启动、系统唤醒和屏幕解锁时检查受管监督进程的登录会话。如果会话失效，桌面端会等运行中和排队中的 Agent 及后台任务结束，再替换监督进程与 Host。关闭自动升级不会禁用唤醒时的会话检查。用户主动停止的 Host 会保持停止状态。
+
+默认开启「关闭窗口时保持在托盘 / 菜单栏常驻」。关闭主窗口或选择「退出工作台」（macOS 为 `⌘Q`，Windows 和 Linux 为 `Ctrl+Q`）会释放工作台渲染进程。托盘菜单仍可打开工作台、设置或快捷入口。重新打开工作台后，实时活动计数和桌面通知会恢复。「退出 Ramulus 桌面端」会退出托盘和桌面进程。可在「设置」中通过服务控件停止受管 Host。
+
+如需使用其他端口，请将 `RAMULUS_HOST_URL` 设为对应的回环 HTTP 源地址；复用已运行实例时，将 `RAMULUS_HOME` 设为与该 Host 一致的主目录。桌面端会先校验回环监听端口身份，再携带本机操作者凭据请求 Host 数据。
+
+本机 Host 服务统一持有桌面端与 CLI 的配对记录。桌面端在启动时读取共享连接，并在窗口重新获得焦点时重新校验。新建配对会立即连接；替换已有配对时会保留其连接开关、别名与可用的首选路由。
+
+受管 Host 默认仅监听回环地址。若需在局域网接口监听，请配合 IPv4 本机源地址设置 `RAMULUS_HOST_LISTEN=0.0.0.0`，或配合 IPv6 本机源地址设置 `RAMULUS_HOST_LISTEN=::`。对外通告的 HTTPS 局域网或 Tailscale 源地址需在 Host 侧单独配置。
+
+账号菜单与「设置 › 通用」直接调用主窗口的原生全屏控制；共享 Workbench 实时跟随原生进入与退出全屏事件，包括从系统菜单栏发起的全屏切换。
+
+安装版构建在仓库相对路径不可用时，必须通过 `RAMULUS_HOST_ENTRY` 提供 Node 兼容的 Host 入口路径。
+
+打包后的 CLI 将其 `cli/main.mjs` 入口与 `cli/chunks/` 分包模块一并置于桌面端资源目录下，由 Host 管理的 CLI 垫片脚本指向该入口。
+
+本地 macOS 打包（`pnpm --filter @ramulus/desktop package:local`）前，请先运行一次 `pnpm --filter @ramulus/desktop setup:mac-cert`，在登录钥匙串中创建并信任自签名的 `"Ramulus Local"` 代码签名证书。`package:local` 会自动发现 `"Ramulus Local"`（也可通过 `APPLE_SIGNING_IDENTITY` 覆盖，或传 `APPLE_SIGNING_IDENTITY=-` 强制 ad-hoc 签名），并按由内而外顺序签署嵌套的 Mach-O 二进制、框架、辅助进程与外层 `.app` 应用包，从而保证 macOS TCC 权限（辅助功能、录屏、本地网络、麦克风/相机）与钥匙串 ACL（`Ramulus Safe Storage`）在多次重建之间保持稳定。
+
+Electron 将其配置档与会话数据保存在 `RAMULUS_HOME`（默认为 `~/.ramulus`）下的 `desktop` 目录中。执行隔离试用时，将 `RAMULUS_HOME` 指向该试用专属目录即可（用户空间也会自动隔离到 `<RAMULUS_HOME>/spaces`；仅在需要单独重定向位置时才传入 `RAMULUS_SPACES_DIR` 或 `RAMULUS_PERSONAL_DIR`）。
+
+在 macOS 上，主窗口默认以不透明模式启动（`translucency: false`、`0%`），确保低内存或 GPU 受限机器默认零原生毛玻璃开销；当用户在外观设置中将透明度调高至 `0%` 以上（且未开启 macOS「降低透明度」）时，通过 `ramulus:set-translucency` 按需启用 `visualEffectState: "followWindow"` 的原生 `under-window` 毛玻璃材质，调回 `0%` 时则调用 `setVibrancy(null)` 恢复跨启动持久化的配色匹配纯色窗口画布。主进程同时在失焦 5 秒后或隐藏/最小化时通过 `ramulus:window-activity` 通知渲染进程暂停无限动效并降频后台时钟；桌面浏览器实时桥接（`src/main/browser-bridge.ts`）默认以 `backgroundThrottling: true` 创建离屏 `BrowserWindow`，仅在执行命令期间按引用计数临时解除节流（附 1.5 秒尾随冷却），并将离屏窗口池收敛至最多 3 个、空闲 3 分钟自动回收。
+
+- 主进程入口：`src/main/index.ts`
+- 工作区依赖：`@ramulus/core`、`@ramulus/client`、`@ramulus/host-service`、`@ramulus/workbench-ui`、`@ramulus/i18n`
+
+[源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
+
+
+## 软件更新
+
+在「设置 › 关于与更新」中，可选择稳定版或测试版，以及三种更新方式。自动模式在退出应用时安装已下载的安装包。下载后提醒模式在后台下载，等你主动确认重启后再安装。手动模式只在你主动检查时运行。也可暂停自动更新七天，期间仍可在设置中主动检查。退出桌面端后，托管 Host 继续运行，并通过现有的空闲升级流程切换到新安装包内的 Host。
+
+后台检查至少在启动一分钟后开始。稳定版每 12 小时最多检查一次，测试版每 6 小时最多一次。常规更新下载后等待 24 小时再提醒，重要更新下载完成后立即提醒。关闭提醒后，设置页仍保留该版本的安装入口。
+
+从托盘检查或查看更新时，会打开「关于与更新」页面，显示检查进度或已下载版本的详情。已关闭的提醒不会在托盘面板重复出现。更新卡片提供更新说明链接，保存编辑中的文件后即可重启更新。
+
+安装包的 Host 资源包含监督进程和 WAL 检查点线程。Host 构建清单为这两个入口计算指纹。检查点线程加载随 Host 一起打包的 SQLite 原生模块。
+
+发布工作流将 `vMAJOR.MINOR.PATCH` 或 `vMAJOR.MINOR.PATCH-beta.N` 写入桌面端、随附 Host 和 CLI，以及 Web 的关于页面。所有安装包构建完成后，工作流一起发布至 GitHub Releases，并提供校验和与包含两种 Mac 架构的更新清单。桌面端和 Web 使用附注标签标题作为更新摘要。在标题开头添加 `[important] ` 可标记重要更新。标签发布要求 macOS 产物签名并公证，Windows 产物签名。手动运行工作流会生成预览产物。Linux 的应用内更新适用于 AppImage，DEB 和 RPM 通过系统包管理器更新。
+
+## Linux 容器与 Android UserLAnd
+
+原生桌面端要求 Linux 环境能够正常启动 Chromium 进程沙箱。若启动时因 zygote 错误或 `SIGTRAP` 退出，请在同一会话中对同版本原版 Electron 可执行文件运行 `--version` 排查；若其同样失败，说明底层运行时在 Ramulus 加载前即无法启动。请保持沙箱启用，并在这类环境中改用[独立 Host 与 Web 工作台](../host/README.zh-CN.md#从仓库运行)。在具备图形会话的环境下，Host 仍可启动[独立 Linux Computer 守护进程](../../docs/zh-CN/architecture/computer-control.md#运行时归属与系统权限模型)。

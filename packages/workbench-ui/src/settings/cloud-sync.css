@@ -1,0 +1,236 @@
+/* Zero-Knowledge E2EE Cloud Sync card (Settings › Sync & data).
+   Matches Ramulus concentric geometry: --radius-card (22px), --radius-control (16px), --radius-pill (999px). */
+
+.rm-sync-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+
+.rm-sync-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rm-sync-ident {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+
+.rm-sync-ic {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-round);
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
+  color: var(--brand-accent);
+}
+
+.rm-sync-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rm-sync-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rm-sync-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rm-sync-sub {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.rm-sync-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.rm-sync-badge.is-live {
+  border-color: color-mix(in oklab, var(--status-accepted) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 12%, var(--raised));
+  color: var(--status-accepted);
+}
+
+.rm-sync-badge.is-warn {
+  border-color: color-mix(in oklab, var(--status-attention) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 12%, var(--raised));
+  color: var(--status-attention);
+}
+
+.rm-sync-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  padding: 13px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+
+.rm-sync-panel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rm-sync-panel-row > .rm-sync-ns-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.rm-sync-panel-row > .btn {
+  flex-shrink: 0;
+}
+
+.rm-sync-panel-row > .rm-sync-acts {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rm-sync-recovery-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 32%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 8%, var(--surface));
+}
+
+.rm-sync-recovery-box code {
+  font-size: var(--text-code);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.rm-sync-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rm-sync-form-row .input {
+  flex: 1 1 200px;
+  min-height: 38px;
+}
+
+.rm-sync-ack {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-caption);
+  color: var(--text);
+  cursor: pointer;
+}
+
+.rm-sync-ns-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-sync-ns-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.rm-sync-ns-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rm-sync-ns-title {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rm-sync-ns-sub {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.4;
+}
+
+.rm-sync-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.rm-sync-alert {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-error) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 9%, var(--surface));
+  color: var(--status-error);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+.rm-sync-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}

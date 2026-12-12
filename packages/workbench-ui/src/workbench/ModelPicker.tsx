@@ -1,0 +1,911 @@
+// Composer model & reasoning-effort selector: expressive tier-colored trigger chip, tactile kinetic
+// effort slider with clickable stops, dedicated Fast-tier (lightning) utility slot, and searchable
+// keyboard-navigable model browser.
+import type { ExecutorInfo, ModelOption } from "@ramulus/core";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  type CSSProperties,
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useEnsureExecutorModels, useHostStore, useOptionalHostTree } from "../host.tsx";
+import { useLocale, useT } from "../i18n.tsx";
+import { ExecMark, Icon } from "../icons.tsx";
+import { useDeviceEnvironment } from "../shell/environment.ts";
+import { useOverlays } from "../ui/overlays.tsx";
+import { ReloadButton, useReloadFeedback } from "../ui/ReloadButton.tsx";
+import { catalogStatus } from "./model/catalog-status.ts";
+import { matchCatalogEffort, modelHasKnownEfforts, modelSupportsFast } from "./model/composer.ts";
+import { type EffortTier, effortCompactLabel, effortTierLevel, resolveEffortTier } from "./model/effort-tier.ts";
+import { useListScrollFade } from "./use-list-scroll-fade.ts";
+import { useModelEffortOptions } from "./use-model-effort-options.ts";
+
+export interface ModelChipProps {
+  exec: ExecutorInfo;
+  workspaceId: string;
+  modelId: string | null;
+  effort: string | null;
+  /** Optional extra class name(s) for trigger styling outside the Composer bar. */
+  className?: string | undefined;
+  /** Preferred popover side (defaults to "top"). */
+  side?: "top" | "bottom" | undefined;
+  /** Preferred popover alignment (defaults to "center"). */
+  align?: "start" | "center" | "end" | undefined;
+  /** Initial view when opened via click ("browse" shows all models first; undefined preserves default effort-first behavior). */
+  initialView?: "browse" | "effort" | undefined;
+  /** When provided, enables the native Fast service-tier toggle whenever the executor & model support it. */
+  fast?: boolean;
+  /** Optional custom explanation shown when Fast tier is unavailable. */
+  fastDisabledReason?: string;
+  /** Optional per-model tier resolver so switching between models recalls each model's remembered effort & Fast. */
+  resolveTierForModel?:
+    | ((
+        nextModel: ModelOption,
+        currentModelId: string | null,
+        currentEffort: string | null,
+        currentFast: boolean,
+      ) => { effort: string | null; fast: boolean })
+    | undefined;
+  /** Optional explicit pinned default for this executor (highlighted in browse view & toggled in footer). */
+  pinnedDefault?: { model: string | null; effort: string | null; fast: boolean } | null | undefined;
+  /** Pin the active model + effort + Fast as this executor's default. */
+  onPinDefault?: ((sel: { model: string | null; effort: string | null; fast: boolean }) => void) | undefined;
+  /** Clear the pinned default for this executor so auto-memory / catalog default resumes. */
+  onClearPinnedDefault?: (() => void) | undefined;
+  onPick: (c: { model?: string | null; effort?: string | null; fast?: boolean }) => void;
+}
+
+export function effortLabel(t: ReturnType<typeof useT>, e: string): string {
+  const normalized = e.trim().toLowerCase();
+  const key = `effort.${normalized}` as "effort.medium";
+  const value = t(key);
+  if (value !== key) return value;
+  if (normalized.endsWith("-fast") || normalized.endsWith("_fast")) {
+    const base = normalized.slice(0, -5);
+    const baseKey = `effort.${base}` as "effort.medium";
+    const baseVal = t(baseKey);
+    if (baseVal !== baseKey) return `${baseVal} Fast`;
+  }
+  return e;
+}
+
+/** 4-bar intensity glyph driven purely by reasoning depth (0..6); visually distinct from Fast lightning. */
+function EffortMeterIcon({ level }: { level: number }) {
+  const activeBars = level <= 0 ? 0 : level <= 2 ? 1 : level === 3 ? 2 : level === 4 ? 3 : 4;
+  return (
+    <span className="effort-meter" data-level={level} aria-hidden="true">
+      {[0, 1, 2, 3].map((bar) => (
+        <i key={bar} data-on={bar < activeBars ? "true" : "false"} />
+      ))}
+    </span>
+  );
+}
+
+const GENERIC_DEFAULT_RE = /^default(?:\s*\(.*\))?$/i;
+
+function modelDisplayName(m: ModelOption | undefined, fallbackId: string | null, noneLabel: string): string {
+  if (!m) return fallbackId ?? noneLabel;
+  if (m.resolvedModel && GENERIC_DEFAULT_RE.test(m.label.trim())) return m.resolvedModel;
+  return m.label || m.resolvedModel || m.id;
+}
+
+function modelSubId(m: ModelOption, displayName: string): string {
+  if (m.resolvedModel && m.resolvedModel !== m.id) return `${m.id} · ${m.resolvedModel}`;
+  return m.id !== displayName ? m.id : "";
+}
+
+export interface ModelChipHandle {
+  open: (options?: { view?: "browse" | "effort"; query?: string }) => void;
+}
+
+export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function ModelChip(p, ref) {
+  const overlays = useOverlays();
+  const t = useT();
+  const btnRef = useRef<HTMLButtonElement>(null);
+  const latestPropsRef = useRef(p);
+  latestPropsRef.current = p;
+  const latestOnPickRef = useRef(p.onPick);
+  latestOnPickRef.current = p.onPick;
+  const m = p.exec.readiness.models.find((x) => x.id === p.modelId);
+  const label = modelDisplayName(m, p.modelId, t("model.none"));
+  const efforts = m?.efforts ?? [];
+  const displayEffort = matchCatalogEffort(efforts, p.effort) ?? p.effort;
+  const effortIdx = displayEffort ? Math.max(0, efforts.indexOf(displayEffort)) : 0;
+  const eff = displayEffort ? effortLabel(t, displayEffort) : "";
+  const effCompact = displayEffort && eff ? effortCompactLabel(eff, displayEffort, true) : "";
+  const effShort = effCompact && effCompact !== eff ? effCompact : undefined;
+  const tier: EffortTier | null = displayEffort
+    ? resolveEffortTier(displayEffort, effortIdx, Math.max(1, efforts.length))
+    : null;
+  const fastActive = p.fast !== undefined && modelSupportsFast(p.exec, m) && p.fast;
+  const tip = eff
+    ? t(fastActive ? "model.tipFast" : "model.tip", { model: label, effort: eff, src: p.exec.name })
+    : t(fastActive ? "model.tipNoEffortFast" : "model.tipNoEffort", { model: label, src: p.exec.name });
+
+  const openWith = (opts?: { view?: "browse" | "effort"; query?: string }) => {
+    const anchor = btnRef.current;
+    if (!anchor) return;
+    const latest = latestPropsRef.current;
+    const view = opts?.view ?? latest.initialView;
+    overlays.popover(
+      anchor,
+      (close) => (
+        <ModelPopover
+          {...latest}
+          {...(view ? { initialView: view } : {})}
+          {...(opts?.query !== undefined ? { initialQuery: opts.query } : {})}
+          onPick={(c) => latestOnPickRef.current(c)}
+          close={close}
+        />
+      ),
+      {
+        side: latest.side ?? "top",
+        align: latest.align ?? "center",
+        cls: "model-pop",
+        focus: false,
+        lockX: (latest.align ?? "center") === "center",
+      },
+    );
+  };
+
+  const openWithRef = useRef(openWith);
+  openWithRef.current = openWith;
+  useImperativeHandle(ref, () => ({ open: (opts) => openWithRef.current(opts) }), []);
+
+  return (
+    <button
+      ref={btnRef}
+      type="button"
+      className={p.className ? `chip model ${p.className}` : "chip model"}
+      data-effort-tier={tier ?? undefined}
+      data-fast={fastActive ? "true" : undefined}
+      aria-haspopup="dialog"
+      aria-label={tip}
+      data-tip={tip}
+      onClick={() => openWith()}
+    >
+      <span className="mn">{label}</span>
+      {fastActive ? (
+        <span className="chip-fast" role="img" aria-label={t("model.fastAria")}>
+          <Icon name="bolt" cls="xs" />
+        </span>
+      ) : null}
+      {eff ? (
+        <span className="ef" data-tier={tier ?? undefined} data-short={effShort}>
+          <span className="ef-dot" aria-hidden="true" />
+          <span className="ef-txt">{eff}</span>
+        </span>
+      ) : null}
+      <Icon name="down" cls="xs" />
+    </button>
+  );
+});
+
+interface ModelPopoverProps extends ModelChipProps {
+  close: () => void;
+  initialView?: "effort" | "browse" | undefined;
+  initialQuery?: string | undefined;
+}
+
+function ModelPopover(p: ModelPopoverProps) {
+  const t = useT();
+  const env = useDeviceEnvironment();
+  const isVirtualKb = env.input.keyboardMode === "virtual";
+  const liveExec = useOptionalHostTree((s) => s.executors.find((e) => e.id === p.exec.id) ?? null, null);
+  const exec = liveExec ?? p.exec;
+  const fallback = exec.readiness.catalogFallback;
+  const notice = catalogStatus(fallback, t, useLocale());
+  const host = useHostStore();
+  const reload = useReloadFeedback(exec.id);
+  const refreshing = reload.phase === "spinning";
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  useEnsureExecutorModels(!refreshing && Boolean(exec.readiness.modelsOmitted), exec.id);
+  const refreshModels = () => {
+    setRefreshFailed(false);
+    void reload.run(async () => {
+      const updated = await host.refreshExecutorModels?.(exec.id).catch(() => null);
+      const ok =
+        !updated?.readiness.catalogFallback &&
+        !updated?.readiness.probeFailure &&
+        (updated?.readiness.status === "ready" || updated?.readiness.status === "partial");
+      // Native failures live on the projection and clear when background recovery succeeds.
+      setRefreshFailed(!ok && !updated?.readiness.probeFailure && !updated?.readiness.catalogFallback);
+      return ok;
+    });
+  };
+  const [model, setModel] = useState(p.modelId);
+  const [effort, setEffort] = useState(p.effort);
+  const [fast, setFast] = useState(Boolean(p.fast));
+  const m = exec.readiness.models.find((x) => x.id === model);
+  const hasKnownEfforts = modelHasKnownEfforts(m);
+  const dynamic = Boolean(p.workspaceId && exec.capabilities.modelEffortOptions);
+  const needsDynamicFetch = Boolean(dynamic && model && !hasKnownEfforts);
+  const native = useModelEffortOptions(
+    p.workspaceId,
+    needsDynamicFetch ? exec.id : undefined,
+    needsDynamicFetch ? model : null,
+  );
+  const options = hasKnownEfforts ? m : (native.data ?? (needsDynamicFetch ? undefined : m));
+  const effectiveModel = m && options && options !== m ? { ...m, ...options } : m;
+  const fastWired = p.fast !== undefined;
+  const fastSupported = fastWired && modelSupportsFast(exec, effectiveModel);
+  const fastActive = fastSupported && fast;
+  const fastTip = fastSupported
+    ? fastActive
+      ? t("model.fastOn")
+      : t("model.fastOff")
+    : (p.fastDisabledReason ?? t("model.fastUnavailable"));
+  const efforts = options?.efforts ?? [];
+  const hasEffortView = needsDynamicFetch || efforts.length >= 2;
+  const [requestedView, setView] = useState<"effort" | "browse">(
+    p.initialView === "browse" || !hasEffortView ? "browse" : "effort",
+  );
+  const view = hasEffortView ? requestedView : "browse";
+  const [navDir, setNavDir] = useState<"forward" | "back" | null>(null);
+  const [q, setQ] = useState(p.initialQuery ?? "");
+  const [dragging, setDragging] = useState(false);
+  const [stepMeta, setStepMeta] = useState<{ seq: number; dir: "up" | "down" | "none" }>({ seq: 0, dir: "none" });
+  const rangeRef = useRef<HTMLInputElement>(null);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const browseRef = useRef<HTMLDivElement>(null);
+  const draggingRef = useRef(false);
+  const pendingEffortRef = useRef<string | null | undefined>(undefined);
+  const modelRef = useRef(model);
+  modelRef.current = model;
+  const effortRef = useRef(effort);
+  effortRef.current = effort;
+  const fastRef = useRef(fast);
+  fastRef.current = fast;
+  const fastSupportedRef = useRef(fastSupported);
+  fastSupportedRef.current = fastSupported;
+  const onPickRef = useRef(p.onPick);
+  onPickRef.current = p.onPick;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => dragCleanupRef.current?.(), []);
+
+  const effectiveEffort = matchCatalogEffort(efforts, effort) ?? options?.defaultEffort ?? "";
+  const activeIndex = Math.max(0, efforts.indexOf(effectiveEffort));
+  const last = efforts.length - 1;
+  const ratio = last > 0 ? activeIndex / last : 0;
+  const activeEffort = efforts[activeIndex] ?? null;
+  const activeEffortLabel = activeEffort ? effortLabel(t, activeEffort) : "";
+  const activeTier: EffortTier = resolveEffortTier(activeEffort, activeIndex, Math.max(1, efforts.length));
+  const tierLevel = effortTierLevel(activeTier);
+
+  const navigate = (next: "effort" | "browse") => {
+    setNavDir(next === "browse" ? "forward" : "back");
+    setView(next);
+  };
+
+  const emitSelection = (nextModel: string | null, nextEffort: string | null, nextFast: boolean) => {
+    const includeFast = fastWired && (Boolean(exec.capabilities.fastTier) || Boolean(p.fast) || nextFast);
+    onPickRef.current({
+      model: nextModel,
+      effort: nextEffort,
+      ...(includeFast ? { fast: nextFast } : {}),
+    });
+  };
+
+  const toggleFast = () => {
+    if (!fastSupportedRef.current) return;
+    const nextFast = !fastRef.current;
+    setFast(nextFast);
+    fastRef.current = nextFast;
+    emitSelection(modelRef.current, effortRef.current, nextFast);
+  };
+
+  const commitEffort = (nextValue: string | null, dir: "up" | "down" | "none", defer = false) => {
+    setEffort(nextValue);
+    effortRef.current = nextValue;
+    setStepMeta((prev) => ({ seq: prev.seq + 1, dir }));
+    if (defer && draggingRef.current) {
+      pendingEffortRef.current = nextValue;
+    } else {
+      pendingEffortRef.current = undefined;
+      emitSelection(modelRef.current, nextValue, fastSupportedRef.current && fastRef.current);
+    }
+  };
+
+  const selectEffortIndex = (nextIdx: number, defer = false) => {
+    const clamped = Math.min(Math.max(0, nextIdx), last);
+    const nextValue = efforts[clamped] ?? null;
+    if (!nextValue || clamped === activeIndex) return;
+    commitEffort(nextValue, clamped > activeIndex ? "up" : "down", defer);
+  };
+
+  const beginRangeDrag = () => {
+    dragCleanupRef.current?.();
+    draggingRef.current = true;
+    pendingEffortRef.current = undefined;
+    setDragging(true);
+    const finish = () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      dragCleanupRef.current = null;
+      draggingRef.current = false;
+      setDragging(false);
+      const pending = pendingEffortRef.current;
+      pendingEffortRef.current = undefined;
+      if (pending !== undefined) {
+        emitSelection(modelRef.current, pending, fastSupportedRef.current && fastRef.current);
+      }
+    };
+    dragCleanupRef.current = () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      draggingRef.current = false;
+    };
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+
+  const needle = q.trim().toLowerCase();
+  const rows = useMemo(
+    () =>
+      !needle
+        ? exec.readiness.models
+        : exec.readiness.models.filter((x) =>
+            `${x.label} ${x.id} ${x.resolvedModel ?? ""}`.toLowerCase().includes(needle),
+          ),
+    [exec.readiness.models, needle],
+  );
+  // Measure the real one- or two-line row, including touch and enlarged typography.
+  const windowed = view === "browse" && rows.length > 80;
+  const rowKey = useCallback((index: number) => rows[index]?.id ?? index, [rows]);
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    enabled: windowed,
+    getItemKey: rowKey,
+    getScrollElement: () => listRef.current,
+    estimateSize: () => 52,
+    overscan: 6,
+  });
+  const { fade, onScroll } = useListScrollFade(listRef, `${view}:${rows.length}:${needle}`);
+  const selectedRowIdx = useMemo(() => {
+    const idx = rows.findIndex((x) => x.id === model);
+    return Math.max(idx, 0);
+  }, [rows, model]);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const focusedIndex = focusedId ? rows.findIndex((row) => row.id === focusedId) : -1;
+  const focusIdx = focusedIndex < 0 ? selectedRowIdx : focusedIndex;
+  // Reopen a long catalog at the current choice, including after compact hydration.
+  useLayoutEffect(() => {
+    if (view !== "browse" || !listRef.current) return;
+    if (needle || selectedRowIdx === 0) {
+      listRef.current.scrollTop = 0;
+    } else if (windowed) {
+      virtualizer.scrollToIndex(selectedRowIdx, { align: "center" });
+    } else {
+      listRef.current.querySelector<HTMLElement>('[aria-checked="true"]')?.scrollIntoView({ block: "nearest" });
+    }
+  }, [view, selectedRowIdx, needle, windowed, virtualizer]);
+
+  const pickModelRef = useRef<(x: ModelOption) => void>(() => {});
+  const pickModel = (x: ModelOption) => {
+    const nextFastSupported = fastWired && modelSupportsFast(exec, x);
+    let keep: string | null;
+    let nextFast: boolean;
+    const xKnown = modelHasKnownEfforts(x);
+    const xNeedsFetch = Boolean(dynamic && !xKnown);
+    if (p.resolveTierForModel) {
+      const resolved = p.resolveTierForModel(x, modelRef.current, effortRef.current, fastRef.current);
+      keep = resolved.effort;
+      nextFast = nextFastSupported && resolved.fast;
+    } else {
+      keep = xNeedsFetch
+        ? x.id === model
+          ? effort
+          : null
+        : (matchCatalogEffort(x.efforts, effort) ?? x.defaultEffort ?? x.efforts[0] ?? null);
+      nextFast = nextFastSupported && fastRef.current;
+    }
+    setModel(x.id);
+    setEffort(keep);
+    setFast(nextFast);
+    modelRef.current = x.id;
+    effortRef.current = keep;
+    fastRef.current = nextFast;
+    fastSupportedRef.current = nextFastSupported;
+    setStepMeta({ seq: 0, dir: "none" });
+    emitSelection(x.id, keep, nextFast);
+    if (xNeedsFetch || x.efforts.length >= 2) navigate("effort");
+    else p.close();
+  };
+  pickModelRef.current = pickModel;
+
+  // Keep keyboard focus inside the active popover view so the trigger chip does not hold a stuck focus ring.
+  // Suppress autoFocus on virtual keyboards so browsing models does not pop the soft keyboard unexpectedly.
+  useEffect(() => {
+    if (isVirtualKb) return;
+    if (view === "effort" && last > 0) {
+      rangeRef.current?.focus({ preventScroll: true });
+    } else if (view === "browse") {
+      searchRef.current?.focus({ preventScroll: true });
+    }
+  }, [view, last, isVirtualKb]);
+
+  // Handle keyboard navigation and staged Escape inside the model browser before OverlayProvider's document-capture handler.
+  useEffect(() => {
+    if (view !== "browse") return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.defaultPrevented) return;
+      if (browseRef.current && e.target instanceof Node && !browseRef.current.contains(e.target)) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        if (!rows.length) return;
+        e.preventDefault();
+        const delta = e.key === "ArrowDown" ? 1 : -1;
+        const next = (focusIdx + delta + rows.length) % rows.length;
+        setFocusedId(rows[next]?.id ?? null);
+        if (windowed) virtualizer.scrollToIndex(next);
+        else listRef.current?.querySelectorAll<HTMLElement>(".mi.opt")[next]?.scrollIntoView({ block: "nearest" });
+      } else if (e.key === "Enter" && rows[focusIdx]) {
+        if (e.target instanceof HTMLButtonElement && !e.target.classList.contains("mv-row")) return;
+        e.preventDefault();
+        pickModelRef.current(rows[focusIdx] as ModelOption);
+      } else if (e.key === "Escape") {
+        if (q) {
+          e.preventDefault();
+          e.stopPropagation();
+          setQ("");
+        } else if (hasEffortView) {
+          e.preventDefault();
+          e.stopPropagation();
+          setNavDir("back");
+          setView("effort");
+        }
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [view, q, hasEffortView, rows, focusIdx, windowed, virtualizer]);
+
+  const renderRow = (x: ModelOption, idx: number) => {
+    const checked = x.id === model;
+    const highlighted = idx === focusIdx;
+    const display = modelDisplayName(x, x.id, t("model.none"));
+    const subId = modelSubId(x, display);
+    return (
+      <button
+        key={x.id}
+        type="button"
+        className="mi opt mv-row"
+        role="menuitemradio"
+        aria-checked={checked}
+        aria-posinset={idx + 1}
+        aria-setsize={rows.length}
+        data-active={highlighted ? "true" : undefined}
+        onMouseEnter={() => setFocusedId(x.id)}
+        onFocus={() => setFocusedId(x.id)}
+        onClick={() => pickModel(x)}
+      >
+        <span className="ot">
+          <span className="mv-row-top">
+            <b>{display}</b>
+            {p.pinnedDefault?.model === x.id ? (
+              <span className="mv-def-pill is-pinned">{t("model.pinnedBadge")}</span>
+            ) : x.isDefault ? (
+              <span className="mv-def-pill">{t("model.defaultBadge")}</span>
+            ) : null}
+          </span>
+          {subId || x.efforts.length >= 2 ? (
+            <small className="mv-row-sub">
+              {subId ? <span className="mv-row-id">{subId}</span> : null}
+              {x.efforts.length >= 2 ? (
+                <span className="mv-pips" aria-hidden="true">
+                  {x.efforts.map((ef, ei) => (
+                    <i key={ef} data-tier={resolveEffortTier(ef, ei, x.efforts.length)} />
+                  ))}
+                </span>
+              ) : null}
+            </small>
+          ) : null}
+        </span>
+        <Icon name="check" cls="sm ck" />
+      </button>
+    );
+  };
+
+  const fastButton = (
+    <span className="tipwrap" data-tip={fastTip}>
+      <button
+        type="button"
+        className="effort-fast"
+        data-active={fastActive ? "true" : undefined}
+        disabled={!fastSupported}
+        aria-label={t("model.fastAria")}
+        aria-pressed={fastActive}
+        onClick={toggleFast}
+      >
+        <Icon name="bolt" cls="xs" />
+        <span>{t("model.fast")}</span>
+      </button>
+    </span>
+  );
+
+  const currentEffectiveEffort = activeEffort ?? effort ?? null;
+  const isCurrentPinned = Boolean(
+    p.pinnedDefault &&
+      p.pinnedDefault.model === model &&
+      (p.pinnedDefault.effort ?? null) === currentEffectiveEffort &&
+      Boolean(p.pinnedDefault.fast) === Boolean(fastActive),
+  );
+  const pinFooter =
+    p.onPinDefault && model ? (
+      <div className="mv-mem-foot">
+        {isCurrentPinned && p.onClearPinnedDefault ? (
+          <button
+            type="button"
+            className="mv-mem-btn"
+            onClick={() => {
+              p.onClearPinnedDefault?.();
+              p.close();
+            }}
+          >
+            <Icon name="reset" cls="xs" />
+            <span className="grow ell">{t("model.clearPinnedDefault")}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="mv-mem-btn"
+            onClick={() => {
+              p.onPinDefault?.({ model, effort: currentEffectiveEffort, fast: Boolean(fastActive) });
+              p.close();
+            }}
+          >
+            <Icon name="pin" cls="xs" />
+            <span className="grow ell">{t("model.pinDefault", { exec: p.exec.name })}</span>
+          </button>
+        )}
+      </div>
+    ) : null;
+
+  if (view === "effort") {
+    const modelLabel = modelDisplayName(m, model, t("model.none"));
+    const modelTitle = m?.resolvedModel ? `${modelLabel} (${m.resolvedModel})` : modelLabel;
+    const defaultEffort = options?.defaultEffort ?? null;
+    const canReset = !!defaultEffort && !!activeEffort && activeEffort !== defaultEffort;
+    const modelCount = exec.readiness.modelCount ?? exec.readiness.models.length;
+
+    return (
+      <div className="model-view" data-view="effort" data-nav={navDir ?? undefined} data-tier={activeTier}>
+        <button type="button" className="mv-trigger" onClick={() => navigate("browse")} title={modelTitle}>
+          <span className="mv-trigger-mark">
+            <ExecMark executor={exec.id} />
+          </span>
+          <span className="mv-trigger-meta">
+            <span className="mv-trigger-head">
+              <span className="mv-trigger-name">{modelLabel}</span>
+              {m?.isDefault ? <span className="mv-def-pill">{t("model.defaultBadge")}</span> : null}
+            </span>
+            <span className="mv-trigger-sub">
+              <span>{exec.name}</span>
+              {modelCount > 1 ? (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{t("model.switch")}</span>
+                </>
+              ) : null}
+            </span>
+          </span>
+          <span className="mv-trigger-go" aria-hidden="true">
+            <Icon name="chev" cls="xs" />
+          </span>
+        </button>
+
+        {notice ? (
+          <div className="mv-catalog-status" role="status">
+            {notice}
+          </div>
+        ) : null}
+
+        <div
+          className="effort-panel"
+          data-tier={activeTier}
+          data-level={tierLevel}
+          data-dragging={dragging ? "true" : undefined}
+          style={{ "--p": ratio } as CSSProperties}
+        >
+          <div className="effort-section-head">
+            <span className="effort-title">
+              <EffortMeterIcon level={tierLevel} />
+              <span>{t("model.effort")}</span>
+            </span>
+            {activeEffort ? (
+              <span className="effort-badge" data-tier={activeTier}>
+                <span key={`${activeEffort}-${stepMeta.seq}`} className="effort-badge-val" data-dir={stepMeta.dir}>
+                  {activeEffortLabel}
+                </span>
+              </span>
+            ) : null}
+          </div>
+
+          {native.pending ? (
+            <div className="effort-skeleton" role="status" aria-label={t("model.effortsLoading")}>
+              <span className="sr">{t("model.effortsLoading")}</span>
+              <div className="skel effort-skel-track" />
+              <div className="effort-skel-stops" aria-hidden="true">
+                <span className="skel" />
+                <span className="skel" />
+                <span className="skel" />
+                <span className="skel" />
+              </div>
+            </div>
+          ) : null}
+
+          {native.error ? (
+            <div className="effort-error" role="alert">
+              <Icon name="info" cls="xs" />
+              <span className="grow">{native.error}</span>
+              <button className="btn xs" type="button" onClick={native.retry}>
+                {t("common.retry")}
+              </button>
+            </div>
+          ) : null}
+
+          {last > 0 ? (
+            <div className="effort-control">
+              <div className="effort-slider">
+                <span className="effort-track-bg" aria-hidden="true" />
+                <i className="effort-fill" aria-hidden="true">
+                  <i className="effort-flow" />
+                  <i className="effort-sheen" />
+                  {activeTier === "max" || activeTier === "xhigh" ? (
+                    <span className="effort-sparks" aria-hidden="true">
+                      <i />
+                      <i />
+                      <i />
+                    </span>
+                  ) : null}
+                </i>
+                <span className="effort-dots" aria-hidden="true">
+                  {efforts.map((e, n) => (
+                    <i
+                      key={e}
+                      style={{ left: `${(n / last) * 100}%` }}
+                      data-on={String(n <= activeIndex)}
+                      data-current={String(n === activeIndex)}
+                      data-default={String(e === defaultEffort)}
+                    />
+                  ))}
+                </span>
+                {stepMeta.seq > 0 ? (
+                  <span
+                    key={stepMeta.seq}
+                    className="effort-ripple"
+                    data-tier={activeTier}
+                    style={{
+                      left: `calc(var(--effort-track-size) / 2 + (100% - var(--effort-track-size)) * ${ratio})`,
+                    }}
+                    aria-hidden="true"
+                  />
+                ) : null}
+                <i className="effort-thumb" aria-hidden="true">
+                  <i
+                    key={stepMeta.seq}
+                    className="effort-thumb-core"
+                    data-pop={stepMeta.seq > 0 ? "true" : undefined}
+                  />
+                </i>
+                <input
+                  ref={rangeRef}
+                  type="range"
+                  className="effort-range"
+                  min={0}
+                  max={last}
+                  step={1}
+                  value={activeIndex}
+                  aria-label={t("model.effort")}
+                  aria-valuetext={activeEffortLabel}
+                  onPointerDown={beginRangeDrag}
+                  onChange={(e) => selectEffortIndex(Number(e.target.value), true)}
+                />
+              </div>
+
+              <fieldset
+                className="effort-stops"
+                data-layout={efforts.length >= 8 ? "pills" : undefined}
+                aria-label={t("model.effort")}
+              >
+                {efforts.map((e, n) => {
+                  const full = effortLabel(t, e);
+                  const compact = effortCompactLabel(full, e, efforts.length >= 5);
+                  const stopTier = resolveEffortTier(e, n, efforts.length);
+                  const isCurrent = n === activeIndex;
+                  const isDefault = e === defaultEffort;
+                  const edge = n === 0 ? "start" : n === last ? "end" : "mid";
+                  return (
+                    <button
+                      key={e}
+                      type="button"
+                      className="effort-stop"
+                      style={{ "--sp": last > 0 ? n / last : 0 } as CSSProperties}
+                      data-edge={edge}
+                      data-active={isCurrent ? "true" : undefined}
+                      data-default={isDefault ? "true" : undefined}
+                      data-tier={stopTier}
+                      aria-pressed={isCurrent}
+                      title={isDefault ? `${full} · ${t("model.defaultBadge")}` : full}
+                      onClick={() => selectEffortIndex(n)}
+                    >
+                      <span className="effort-stop-lbl">{compact}</span>
+                      {isDefault ? <span className="effort-stop-def" aria-hidden="true" /> : null}
+                    </button>
+                  );
+                })}
+              </fieldset>
+            </div>
+          ) : null}
+
+          {needsDynamicFetch && !native.pending && !native.error && efforts.length < 2 ? (
+            <p className="empty-note">{t("model.noEfforts")}</p>
+          ) : null}
+
+          <div className="effort-foot">
+            {fastButton}
+
+            {canReset ? (
+              <button
+                type="button"
+                className="effort-reset"
+                aria-label={t("model.reset")}
+                data-tip={t("model.reset")}
+                onClick={() => {
+                  const defIdx = defaultEffort ? efforts.indexOf(defaultEffort) : -1;
+                  if (defIdx >= 0) selectEffortIndex(defIdx);
+                  else commitEffort(defaultEffort, "none");
+                }}
+              >
+                <Icon name="reset" cls="xs" />
+                <span>{t("model.resetShort")}</span>
+              </button>
+            ) : defaultEffort ? (
+              <span className="effort-default-tag">{t("model.defaultAt")}</span>
+            ) : null}
+          </div>
+          {pinFooter}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div ref={browseRef} className="model-view" data-view="browse" data-nav={navDir ?? undefined}>
+      <div className="mv-head">
+        {hasEffortView ? (
+          <button
+            type="button"
+            className="ibtn"
+            aria-label={t("model.effort")}
+            data-tip={t("model.effort")}
+            onClick={() => navigate("effort")}
+          >
+            <Icon name="left" cls="sm" />
+          </button>
+        ) : null}
+        <h3>{t("model.selectTitle")}</h3>
+        <span className="mv-exec-tag">
+          <ExecMark executor={exec.id} />
+          <span className="ell" title={exec.name}>
+            {exec.name}
+          </span>
+          <span className="mv-exec-count">
+            {t("model.count", { count: exec.readiness.modelCount ?? exec.readiness.models.length })}
+          </span>
+        </span>
+        {host.refreshExecutorModels ? (
+          <ReloadButton
+            phase={reload.phase}
+            disabled={refreshing}
+            label={t("model.refresh")}
+            busyLabel={t("right.refreshing")}
+            doneLabel={t("right.refreshed")}
+            onClick={refreshModels}
+          />
+        ) : null}
+      </div>
+
+      <div className="input-wrap mv-search">
+        <Icon name="search" cls="sm" />
+        <input
+          ref={searchRef}
+          value={q}
+          placeholder={t("model.search")}
+          aria-label={t("model.search")}
+          onChange={(e) => {
+            setQ(e.target.value);
+            setFocusedId(null);
+          }}
+        />
+        {q ? (
+          <button
+            type="button"
+            className="mv-clear"
+            aria-label={t("model.clearSearch")}
+            onClick={() => {
+              setQ("");
+              if (!isVirtualKb) searchRef.current?.focus();
+            }}
+          >
+            <Icon name="x" cls="xs" />
+          </button>
+        ) : null}
+      </div>
+
+      {!refreshing && (notice || refreshFailed || exec.readiness.probeFailure) ? (
+        <div
+          className="mv-catalog-status"
+          role={refreshFailed || exec.readiness.probeFailure || fallback?.reason === "failed" ? "alert" : "status"}
+        >
+          <Icon name="info" cls="sm" />
+          <span>{refreshFailed || !notice ? t("changes.refreshFailed") : notice}</span>
+          {refreshFailed || !fallback || fallback.reason === "failed" || fallback.reason === "empty" ? (
+            <button type="button" className="link-btn" onClick={refreshModels}>
+              {t("common.retry")}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <div
+        ref={listRef}
+        className="mv-list"
+        data-fade-top={fade.top}
+        data-fade-bottom={fade.bottom}
+        onScroll={onScroll}
+        role="radiogroup"
+        aria-label={t("model.label")}
+        aria-busy={refreshing}
+      >
+        {windowed ? (
+          <div className="mv-window" style={{ height: virtualizer.getTotalSize() }}>
+            {virtualizer.getVirtualItems().map((item) => {
+              const row = rows[item.index];
+              if (!row) return null;
+              return (
+                <div
+                  key={item.key}
+                  ref={virtualizer.measureElement}
+                  data-index={item.index}
+                  className="mv-window-row"
+                  style={{ transform: `translateY(${item.start}px)` }}
+                >
+                  {renderRow(row, item.index)}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          rows.map(renderRow)
+        )}
+        {rows.length ? null : (
+          <div className="mv-empty">
+            <span>{t(needle ? "model.noMatch" : refreshing ? "common.loading" : "model.empty")}</span>
+            {q ? (
+              <button
+                type="button"
+                className="link-btn"
+                onClick={() => {
+                  setQ("");
+                  if (!isVirtualKb) searchRef.current?.focus();
+                }}
+              >
+                {t("model.clearSearch")}
+              </button>
+            ) : null}
+          </div>
+        )}
+      </div>
+
+      {!hasEffortView && fastWired && exec.capabilities.fastTier ? <div className="mv-foot">{fastButton}</div> : null}
+      {!hasEffortView ? pinFooter : null}
+    </div>
+  );
+}

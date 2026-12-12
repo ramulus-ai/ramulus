@@ -1,0 +1,407 @@
+// Real two-Host HTTP/SSE end-to-end tests for Phase 5 Cross-Host Workflows:
+// - Real non-null capacity limits + ranked scheduling recommendations filtered by allowedPeerHostIds
+// - CompositeProject aggregation (including empty projects) + GitHub link suggestions
+// - Cross-Host remote `createWorktree` delegation (with repo-family derived-worktree auth + negative boundary)
+// - Host-to-Host reverse sync (`AgentReport` mirroring + remote permission/attention propagation)
+// - Cross-Host `assignment.cancel` (remote `agent.stop`), `assignment.retry`, and live `assignment.reconcile`
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import type { Server } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { serve } from "@hono/node-server";
+import {
+  buildCompositeProjects,
+  createHostClient,
+  encodeHostInvitation,
+  suggestCompositeProjectLinks,
+} from "@ramulus/client";
+import { afterEach, describe, expect, it } from "vitest";
+import { createHost, type HostInstance } from "./host.ts";
+import { createApp } from "./server.ts";
+import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
+
+interface HostHarness {
+  dir: string;
+  host: HostInstance;
+  origin: string;
+  server: Server;
+  adapter: ControlledAdapter;
+  client: ReturnType<typeof createHostClient>;
+  repoDir: string;
+  projectId: string;
+  workspaceId: string;
+  close(): Promise<void>;
+}
+
+const activeHarnesses: HostHarness[] = [];
+
+function initGitRepo(dir: string, remoteUrl?: string) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  writeFileSync(join(dir, "README.md"), "# repo\n");
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: dir });
+  if (remoteUrl) {
+    execFileSync("git", ["remote", "add", "origin", remoteUrl], { cwd: dir });
+  }
+}
+
+async function startRealHost(name: string, remoteUrl?: string): Promise<HostHarness> {
+  const dir = mkdtempSync(join(tmpdir(), `ramulus-p5-${name.toLowerCase()}-`));
+  const home = join(dir, "home");
+  const dataDir = join(home, "host");
+  const personalDir = join(dir, "personal");
+  const repoDir = join(dir, "repo");
+  initGitRepo(repoDir, remoteUrl);
+
+  const adapter = createControlledAdapter("fake");
+  const host = createHost(
+    {
+      home,
+      dataDir,
+      personalDir,
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: name,
+    },
+    {
+      adapters: [adapter],
+      probeOnStart: false,
+      routes: [{ kind: "lan", origin: "http://127.0.0.1:4317" }],
+      env: { ...process.env, RAMULUS_VAULT_FILE_ONLY: "1" },
+    },
+  );
+  await host.executors.refresh();
+
+  const app = createApp(host);
+  const server = await new Promise<Server>((resolve) => {
+    const s = serve({ fetch: app.fetch, hostname: "127.0.0.1", port: 0 }, () => resolve(s as Server));
+  });
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+  host.setBoundPort(port);
+  const origin = `http://127.0.0.1:${port}`;
+  const client = createHostClient({ baseUrl: origin, token: host.token });
+
+  const addRes = await client.command("workspace.add", {
+    path: repoDir,
+    projectId: null,
+    name: "app-repo",
+  });
+  if (addRes.status !== "accepted" || !addRes.result?.workspaceId || !addRes.result?.projectId) {
+    throw new Error(`Failed to add workspace on ${name}: ${addRes.error?.message}`);
+  }
+
+  const h: HostHarness = {
+    dir,
+    host,
+    origin,
+    server,
+    adapter,
+    client,
+    repoDir,
+    projectId: addRes.result.projectId,
+    workspaceId: addRes.result.workspaceId,
+    async close() {
+      await host.close();
+      server.closeAllConnections?.();
+      await new Promise<void>((r) => server.close(() => r()));
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+  activeHarnesses.push(h);
+  return h;
+}
+
+afterEach(async () => {
+  while (activeHarnesses.length > 0) {
+    const h = activeHarnesses.pop();
+    if (h) await h.close().catch(() => {});
+  }
+});
+
+describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E", () => {
+  it("supports capacity limits, ranked recommendations, CompositeProject link suggestions, remote worktree delegation, report/attention reverse sync, cancel, retry, and live reconcile", async () => {
+    const hostA = await startRealHost("Mac-Alpha", "https://github.com/acme/ramulus-app.git");
+    const hostB = await startRealHost("Linux-Beta", "https://github.com/acme/ramulus-app.git");
+
+    // 1. Real non-null capacity limits on both Hosts
+    const capA = await hostA.client.capacity!();
+    expect(capA.slots.hostLimit).not.toBeNull();
+    expect(capA.slots.hostLimit!).toBeGreaterThanOrEqual(4);
+    expect(capA.slots.queueLimit).not.toBeNull();
+    expect(capA.executors.find((e) => e.id === "fake")?.limit).not.toBeNull();
+
+    // 2. CompositeProject link suggestions & empty-project hostIds
+    const emptyProjRes = await hostA.client.command("project.create", { name: "Empty Cross Project" });
+    expect(emptyProjRes.status).toBe("accepted");
+    const emptyProjId = emptyProjRes.result!.projectId!;
+    const projA = hostA.host.repo.project(hostA.projectId)!;
+    const projB = hostB.host.repo.project(hostB.projectId)!;
+    const wsA = hostA.host.repo.workspace(hostA.workspaceId)!;
+    const wsB = hostB.host.repo.workspace(hostB.workspaceId)!;
+
+    const suggestions = suggestCompositeProjectLinks(
+      [projA, { ...projB, id: `b~${projB.id}` }],
+      [wsA, { ...wsB, id: `b~${wsB.id}`, projectId: `b~${projB.id}` }],
+      (pid) =>
+        pid.startsWith("b~")
+          ? ({ key: "b", name: "Linux-Beta", local: false, enabled: true, connection: "live" } as never)
+          : ({ key: "local", name: "Mac-Alpha", local: true, enabled: true, connection: "live" } as never),
+    );
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0]?.groupKey).toBe("github:acme/ramulus-app");
+
+    const composites = buildCompositeProjects(
+      [
+        hostA.host.repo.project(emptyProjId)!,
+        { ...projA, groupKey: "github:acme/ramulus-app" },
+        { ...projB, id: `b~${projB.id}`, groupKey: "github:acme/ramulus-app" },
+      ],
+      [wsA, { ...wsB, id: `b~${wsB.id}`, projectId: `b~${projB.id}` }],
+      undefined,
+      (pid) =>
+        pid.startsWith("b~") ? { hostId: hostB.host.hostId, key: "b" } : { hostId: hostA.host.hostId, key: "local" },
+    );
+    const emptyComp = composites.find((c) => c.projectIds.includes(emptyProjId));
+    expect(emptyComp?.hostIds).toContain(hostA.host.hostId);
+    const linkedComp = composites.find((c) => c.groupKey === "github:acme/ramulus-app");
+    expect(linkedComp?.hostIds).toEqual(expect.arrayContaining([hostA.host.hostId, hostB.host.hostId]));
+
+    // 3. Pair Host B as a live Peer of Host A (with Host B's workspace authorized for dispatch + worktrees)
+    const invite = hostB.host.devices.issue({
+      capabilities: ["read", "operate", "dispatch"],
+      scope: "selected_workspaces",
+      workspaceIds: [hostB.workspaceId],
+      agentDispatchWorkspaceIds: [hostB.workspaceId],
+    });
+    expect(invite).not.toBeNull();
+    const peerSummary = await hostA.host.peers.addPeer({
+      invitation: encodeHostInvitation({
+        ...invite!,
+        routes: [{ kind: "lan", origin: hostB.origin }],
+      }),
+      alias: "Linux-Beta",
+    });
+    expect(peerSummary.hostId).toBe(hostB.host.hostId);
+    await expect
+      .poll(() => hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.connection)
+      .toBe("live");
+    await expect
+      .poll(() => Boolean(hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.capacity))
+      .toBe(true);
+
+    // Ranked `POST /api/scheduling/recommend` includes both Hosts and respects `allowedPeerHostIds`
+    const recAll = await hostA.client.schedulingRecommend!({
+      executor: "fake",
+      preferredHostId: hostB.host.hostId,
+      allowedPeerHostIds: [hostB.host.hostId],
+    });
+    expect(recAll.hostId).toBe(hostB.host.hostId);
+    expect(recAll.candidates?.length).toBe(2);
+
+    const recLocalOnly = await hostA.client.schedulingRecommend!({
+      executor: "fake",
+      preferredHostId: hostB.host.hostId,
+      allowedPeerHostIds: [],
+    });
+    expect(recLocalOnly.hostId).toBe(hostA.host.hostId);
+    expect(recLocalOnly.candidates?.length).toBe(1);
+
+    // 4. Create coordinator on Host A allowed to dispatch to Host B
+    const rootRes = await hostA.client.command("agent.create", {
+      workspaceId: hostA.workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      parentId: null,
+      text: "Coordinate cross-host remote worktree task",
+      mentions: [],
+      suite: "parallel-fanout",
+      profile: "coordinator",
+      allowedPeerHostIds: [hostB.host.hostId],
+    });
+    expect(rootRes.status, rootRes.error?.message).toBe("accepted");
+    const rootAgentId = rootRes.result!.agentId!;
+    const rootSession = await hostA.adapter.waitForSend(1);
+    rootSession.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => hostA.host.repo.agent(rootAgentId)?.state).toBe("idle");
+
+    // 5. Cross-Host `agent.delegate` with remote `createWorktree`!
+    const delRes = await hostA.client.command("agent.delegate", {
+      fromAgentId: rootAgentId,
+      targetHostId: hostB.host.hostId,
+      targetWorkspaceId: hostB.workspaceId,
+      createWorktree: {
+        sourceWorkspaceId: hostB.workspaceId,
+        branch: "feat/remote-wt-p5",
+        createBranch: true,
+        baseRef: "main",
+        carryChanges: "none",
+        includeUntracked: true,
+        runBootstrap: false,
+      },
+      title: "Build on Linux-Beta worktree",
+      profile: "builder",
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      dependsOn: [],
+      gate: "auto",
+      context: {
+        objective: "Implement feature in remote worktree",
+        background: "",
+        decisions: [],
+        constraints: [],
+        acceptanceCriteria: [],
+        refs: [],
+      },
+      mentions: [],
+    });
+    expect(delRes.status, delRes.error?.message).toBe("accepted");
+    const asgnId = delRes.result!.assignmentId!;
+    const remoteAgentId = delRes.result!.agentId!;
+    const remoteWtWsId = delRes.result!.workspaceId!;
+    expect(remoteWtWsId).not.toBe(hostB.workspaceId);
+    expect(hostB.host.repo.workspace(remoteWtWsId)?.branch).toBe("feat/remote-wt-p5");
+    expect(hostB.host.repo.agent(remoteAgentId)?.workspaceId).toBe(remoteWtWsId);
+
+    // 6. Remote attention & AgentReport reverse sync back to Host A!
+    const remoteSession1 = await hostB.adapter.waitForSend(1);
+    remoteSession1.emit({
+      type: "permission.requested",
+      requestId: "perm-remote-1",
+      toolCallId: null,
+      title: "Run cargo test",
+      detail: "cargo test --workspace",
+      options: [{ id: "allow", label: "Allow", kind: "allow_once" }],
+    });
+    await expect.poll(() => hostA.host.repo.assignment(asgnId)?.status).toBe("blocked");
+    expect(hostA.host.repo.assignment(asgnId)?.blockerDetail?.kind).toBe("approval");
+
+    await hostB.client.command("agent.answer", {
+      agentId: remoteAgentId,
+      requestId: "perm-remote-1",
+      answer: { kind: "permission", optionId: "allow" },
+    });
+    const repRes = await hostB.client.command("agent.report", {
+      agentId: remoteAgentId,
+      assignmentId: asgnId,
+      status: "done",
+      summary: "Remote Linux-Beta feature built & tested",
+      findings: [],
+      artifacts: [],
+      nextAction: null,
+    });
+    expect(repRes.status, repRes.error?.message).toBe("accepted");
+    remoteSession1.emit({ type: "turn.done", status: "completed", message: null });
+
+    await expect.poll(() => hostA.host.repo.assignment(asgnId)?.hasExplicitReport).toBe(true);
+    expect(hostA.host.repo.assignment(asgnId)?.status).toBe("completed");
+    const mirroredCard = hostA.host.repo
+      .items(rootAgentId)
+      .find((it) => it.kind === "agent_report" && it.assignmentId === asgnId);
+    expect(mirroredCard?.kind === "agent_report" && mirroredCard.summary).toContain("Linux-Beta");
+
+    // 7. Cross-Host `assignment.cancel` stops remote Agent, `assignment.retry` relaunches on Host B, and `assignment.reconcile` converges!
+    const delRes2 = await hostA.client.command("agent.delegate", {
+      fromAgentId: rootAgentId,
+      targetHostId: hostB.host.hostId,
+      targetWorkspaceId: hostB.workspaceId,
+      title: "Second remote task",
+      profile: "builder",
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      dependsOn: [],
+      gate: "auto",
+      context: {
+        objective: "Test cancel & retry",
+        background: "",
+        decisions: [],
+        constraints: [],
+        acceptanceCriteria: [],
+        refs: [],
+      },
+      mentions: [],
+    });
+    expect(delRes2.status, delRes2.error?.message).toBe("accepted");
+    const asgn2Id = delRes2.result!.assignmentId!;
+    const remoteAgent2Id = delRes2.result!.agentId!;
+    const remoteSession2 = await hostB.adapter.waitForSend(2);
+
+    const cancelRes = await hostA.client.command("assignment.cancel", {
+      assignmentId: asgn2Id,
+      cascade: false,
+    });
+    expect(cancelRes.status, cancelRes.error?.message).toBe("accepted");
+    expect(hostA.host.repo.assignment(asgn2Id)?.status).toBe("cancelled");
+    expect(hostA.host.repo.assignment(asgn2Id)?.remoteCancelPending).toBe(false);
+    remoteSession2.emit({ type: "turn.done", status: "interrupted", message: "Stopped" });
+
+    // Retry cross-Host assignment in place!
+    const retryRes = await hostA.client.command("assignment.retry", { assignmentId: asgn2Id });
+    expect(retryRes.status, retryRes.error?.message).toBe("accepted");
+    const remoteAgent3Id = retryRes.result!.agentId!;
+    expect(remoteAgent3Id).not.toBe(remoteAgent2Id);
+    const remoteSession3 = await hostB.adapter.waitForSend(3);
+    remoteSession3.emit({ type: "turn.done", status: "completed", message: null });
+
+    // Live `assignment.reconcile` converges status even when `toAgent` is already linked
+    const recRes = await hostA.client.command("assignment.reconcile", { assignmentId: asgn2Id });
+    expect(recRes.status, recRes.error?.message).toBe("accepted");
+    expect(recRes.result?.status).toBe("completed");
+
+    // 8. Negative boundary: creating a remote worktree on an UNAUTHORIZED repo on Host B is rejected with `peer_worktree_dispatch_forbidden`!
+    const secretRepoDir = join(hostB.dir, "secret-repo");
+    initGitRepo(secretRepoDir);
+    const secretAdd = await hostB.client.command("workspace.add", {
+      path: secretRepoDir,
+      projectId: null,
+      name: "secret-repo",
+    });
+    expect(secretAdd.status).toBe("accepted");
+    const secretWsId = secretAdd.result!.workspaceId!;
+
+    const badRemoteWt = await hostA.client.command("agent.delegate", {
+      fromAgentId: rootAgentId,
+      targetHostId: hostB.host.hostId,
+      targetWorkspaceId: secretWsId,
+      createWorktree: {
+        sourceWorkspaceId: secretWsId,
+        branch: "feat/unauthorized",
+        createBranch: true,
+        baseRef: "main",
+        carryChanges: "none",
+        includeUntracked: true,
+        runBootstrap: false,
+      },
+      title: "Unauthorized remote worktree",
+      profile: "builder",
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      dependsOn: [],
+      gate: "auto",
+      context: {
+        objective: "Should be denied",
+        background: "",
+        decisions: [],
+        constraints: [],
+        acceptanceCriteria: [],
+        refs: [],
+      },
+      mentions: [],
+    });
+    expect(badRemoteWt.status).toBe("rejected");
+    expect(badRemoteWt.error?.code).toBe("peer_worktree_dispatch_forbidden");
+  });
+});

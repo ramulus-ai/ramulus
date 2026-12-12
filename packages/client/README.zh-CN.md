@@ -1,0 +1,132 @@
+# @ramulus/client
+
+[English](README.md)
+
+`dispatchPushNotification` 测试推送时不会发送邮件。任务邮件只发往已验证的邮箱，且须当前套餐支持、账号持有人已主动开启。
+
+移动外壳可为 `createHostDirectoryStore` 注册 `beforeRemoteCommand`。SDK 在远程命令发出前提供当前投影与命令参数，离线 Pet 发件箱重试也会经过检查。拒绝或等待期间连接被替换会阻止本次命令。查询、草稿同步和文件上传使用独立接口。
+
+`HostClient` 与 `HostDirectory` 暴露了 `createFileStreamTicket`、`createAttachmentStreamTicket`、`probeFilePreview`、`probeAttachment`、`readFilePreviewRange`、`readAttachmentRange`、`pet.artifactRange`、`readFileThumbnail`（支持 ETag `304` 复用）、`HostStore.isLocalResource` 与 `HostStore.routeKindForResource`，使视频、音频和 PDF 查看器可以直接通过 HTTP Range `206` 流式读取，而无需将大体积 Blob 缓冲进 32 MiB 的 `ResourceCache`（经由 Relay 时 PDF 也可按需进行 Range `206` 分片流式加载，旧版 Host 平滑回退为 Blob 读取）；本地回环 Host 直接提供原始无损的 Workspace/附件图片，远程 Host 则按需获取适配 DPR 的缩略图。
+
+`agent.commands.updated` 事件仅更新对应会话或草稿。命令缓存按 Host、工作区、执行器和 Agent 标识区分。原生线程、执行器或认证变化后，原目录失效。并发读取复用同一请求。冷启动探测的时限为 60 秒，支持取消。
+
+实时存储将最新的 Agent 报告与显式任务指派引用维持为投影视图。查询历史交接请使用 `listReports({ reportId })`，历史筛选可使用报告列表过滤参数，或通过 `snapshot(signal, { reports: "all" })` 在同一 Host 序列号上读取全部可见历史。默认快照与完整快照使用各自独立的条件缓存条目。实时存储会在收到引用旧报告的新交接时，结合当前已授权的 Host 快照进行对账。
+
+语音 API 负责管理 Host 上用于本地离线语音转文字（`transcribeVoiceAudio`）、音频附件提取与朗读合成的模型。对于 Qwen 朗读播放，`streamQwenSpeech` 会在首个音频包到达时立即 resolve，并支持在读取响应体期间取消。文件消费者可使用 `synthesizeVoiceSpeech` 获取完整的 WAV 文件。
+
+Client SDK：类型化 HTTP/SSE 传输层、直连与 Relay 连接、命令发送、读模型与投影、统一 `ResourceCache`、本地优先 IndexedDB v2 缓存、`ConnectionMonitor` 以及回执匹配。
+
+`getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。
+
+本包本身不执行授权写入操作。
+
+Workspace 文件索引失效事件可能携带发生变更的 Workspace 相对路径。文件树会定向刷新受影响的目录列表；当文件监听器确认文件不存在或回报其大小时，持有匹配列表行的订阅方可复用这些行。不带路径范围的文件系统事件则会请求全 Workspace 重新校验。
+
+会话消费者可向 `listAgentCheckpoints(agentId, signal, range)` 传入闭区间的回合索引范围。同一事件流上的焦点变更会串行化发送，避免快速切换标签页后 Host 仍停留在旧的可见集合订阅上。
+
+- 入口：`src/index.ts`
+- Workspace 依赖：`@ramulus/core`、`@ramulus/relay-transport`
+
+CLI 入口可通过 `@ramulus/client/host-client` 与 `@ramulus/client/remote-host` 加载传输层，而无需引入 Workbench 投影。`@ramulus/client/errors` 导出与主入口一致的请求与回执错误类型。
+
+历史分页会为每个参与的 Host 记录原生游标和已消费前缀，从而让目录层能够跨 Host 合并部分消费的分页。每个 Host 的资源缓存会按操作保留两页相邻在线分页 1 分钟，并在历史索引更新或授权失效时清除。
+
+Host 目录会为每个已授权来源组合一个独立存储，并将共享同一 `Project.groupKey` 或 Git `repoKey` 的跨 Host Workspace 聚合为 `CompositeProject` 投影。每个 Workspace、Agent、执行器、Plan、Worktree、编排对象（assignment、report、cross-question、graph）、终端以及 Computer 会话引用都会路由至其所属来源，并清晰隔离返回的标识符。每个条目的投影与顶层目录的 `compose()` 会对所有切片进行记忆化缓存（并通过 WeakMap 缓存单个投影回合与条目），使流式 `item.delta` 更新仅变更当前活跃会话条目，不会对无关切片造成引用抖动。自动化的非会话切片 diff 驱动 `subscribeTree`，而动态 `subscribeWorkspaceFilesInvalidated`、统一 `resources` 转发、本地 + 远程 `recheck()`、共享 `mediaScheduler` 与 `dispose()` 保证在动态增删 Host 时生命周期管理无泄漏。
+
+`createHostClient` 支持操作者 Bearer 令牌（`token` 或带单飞缓存的 `getToken()`，在遇到 `401` 或 `x-ramulus-instance-id` 变化时自动失效并单次重试）、用于 Pinned Agent Mode 的 `agentToken`（`Authorization: Ramulus-Agent <token>`）以及 `Ramulus-Device` 凭据。标准读请求默认带有 30 秒有界超时，同时遵守调用方传入的 `AbortSignal`。`HostClient` 提供以下类型化读取接口：`workspaceTree`（带按客户端的 ETag/`If-None-Match` `304` 缓存）、内置 Skill（`listSkills`、`getSkill`）、Worktree 家族与冲突预检（`workspaceWorktrees`、`worktreeDiff`、`worktreeCheckConflicts`）、Agent 自上下文（`agentContext`）、编排图投影（`graphDag`、`graphTree`、`graphLineage`、`graphImpact`）、Host 槽位容量（`capacity`）、Peer Host（`peerHosts`）、Library 修订历史（`libraryRevisions`）、按 Host 路由的便携用户偏好（`getPreferences`、`updatePreferences`、`patchPreferences`）以及 Host 权威的断线自动恢复策略（`getAutoResumeSettings`、`updateAutoResumeSettings`）、Host 权限偏好（`getPermissionSettings`、`updatePermissionSettings`、`HostState.permissionSettingsByHost`）；同时为 `assignment.*`、`report.created`、`crossQuestion.*`、`worktreeOp.upserted`、`peer.upserted`、`peer.removed`、`computer.*`、`vault.updated`、`profiles.updated`、`bindings.updated`、`preferences.updated`（`HostState.userPreferences` / `userPreferencesByHost`）与 `host.autoResume.updated`（`HostState.autoResumeSettings` / `autoResumeSettingsByHost`）维护持久化事件投影。
+
+设备传输层会为初始连接与故障切换对已配置的 LAN、Tailscale 与 Relay 路由排序（在蜂窝网络下优先尝试 Tailscale 与自定义公网 HTTPS，其次 Relay，同时保留私有局域网作为回退路径），并在选定路径前校验签名后的 Host 身份与有效设备授权。事件流建立使用按路由类型区分的超时（私有 LAN 2.5 秒、Tailscale 5 秒、自定义公网 HTTPS 6 秒、Relay 8 秒）。流打开后由心跳看门狗监控存活状态，单次瞬态非流式 HTTP 错误不会直接打断刚收到心跳的活跃 SSE 连接。路由切换时观察流会从同一持久化游标继续。干净的 SSE EOF 不会取消该路由的重连资格。失败的 Relay 传输工厂会被驱逐，以便重试能够恢复。自动重检会并发探测优先级更高的路径。上次使用的 Relay 可与符合条件的直连地址同时开始，仍给直连保留 120 毫秒的优先窗口。自动模式下，前台运行的连接在 Relay 上首次重检到可用直连地址后，1.5 秒后只复核该地址一次。若写请求仍在等待响应头，复核延后到请求结束。只有连续两次间隔至少 1.5 秒的重检在有效期窗口内验证到同一首选地址与 Host 实例时，才会切换当前工作路由；候选探测失败或网络变化会清空确认状态。当前路由失效时，已验证的替代路由可立即接管。显式指定的路由选择会严格尊重所选路由类型，路径诊断可检查全部可用路由。丢失响应的请求会保留原始 ID 以支持回执恢复。
+
+用户给在线 Host 切换线路时，SDK 在验证新地址期间保留原线路。新地址须通过 Host 身份、数据代次、运行实例和设备授权校验。各 Host 独立探测，验证或偏好保存失败时保留当前连接。在自动模式和当前线路之间切换时复用连接。切换成功后，事件流从当前游标续订。尚未收到响应头就因切换取消的普通 GET 或 HEAD 最多重试一次。切换会等待已发出的写请求返回响应头，不会重放写操作。详见[中继路由](../../docs/zh-CN/architecture/relay-modernization.md)和 [Viewer 切换](../../docs/zh-CN/architecture/viewer-streaming.md)。
+
+同一路由类型内以首个通过验证的地址为准。连接延迟展示测量的是访问 Host 身份端点直到收到响应头的耗时。Relay 路由可复用近期 Host 请求数据，覆盖到 Host 的整条路径。免费 Relay 和未上报中继预算的 Host 保持较低的媒体并发，并跳过会话预取。配对路由使用通过签名身份与设备授权校验后的样本；本地连接在配置源上校验回显挑战，并在存储上线、页面变为可见以及大约每 30 秒测量一次。界面显示取最近三个新鲜样本的中位数。在配对路由上，较快的热态样本会替换较慢的初始读数；若样本窗口填充期间出现陡增或与中位数偏差过大，会在 1.5 秒后触发复核。漏采样本会保留上一次有效读数直至过期。暂停、隐藏或离线状态的客户端跳过自动探测。流配置档（stream profile）会结合实测请求响应时间进行自适应，使其同时反映应用负载与传输网络状况；回环 Host 会忽略广域网 `navigator.connection` 提示，避免浏览器保守网络估值将本机回环误降级为 `constrained`。
+
+同源 Web/H5 使用页面源建立经过票据认证的 Browser WebSocket。连接建立失败时回退到截图轮询。在非计量 Relay 上，[浏览器客户端](src/browser-client.ts) 向 Host 请求二进制 JPEG 串流。推流不可用或停滞时，每 750 毫秒轮询一次截图。计量 Relay 或预算未知时，初始截图间隔为 2.5 秒。同一时刻只发起一个截图请求。用户输入可触发提前刷新。文档隐藏时取消 Relay 传输，再次可见时恢复。详见[远程浏览器画面](../../docs/zh-CN/architecture/browser.md)。
+
+在 HTTPS 页面上，Browser 和 Computer 在申请串流票据前检查每条直连路由。HTTPS Host 使用 WSS。只有回环地址可以使用明文 WS。连接其他 HTTP Host 时，Browser 轮询截图，Computer 在当前路由上使用 WebRTC 或 HTTP 串流。HTTP 流量仍需经过可信网络。
+
+同源 Web/H5 调用 `deviceAccess` 时携带 Host 会话 Cookie。签发邀请或管理设备授权前，Host 会检查操作者权限或浏览器提权状态。
+
+`ClientCacheStorage`（`local-cache.ts`）提供按 `(hostId, dataEpoch, grantId)` 隔离的本地优先 IndexedDB v2 持久化，并具备内存回退、`BroadcastChannel` 跨标签页清理同步、Zod 自愈、瞬态 `openIdb()` 错误恢复与 `sweepStaleScopes()` 清理能力：
+
+- **Host 树与快照 ETag（`ramulus-tree-v1`，`"trees"`）**：持久化精简 `CachedHostTree` 以及最新精简 `Snapshot`、结构 `etag` 与 `snapshotPath`（TTL 24 小时），为 Local Host、Web/H5、远程 Host 与 Mobile 提供瞬时冷启动水合以及 `304 Not Modified` + `X-Ramulus-Seq` 零字节校验（同时避免 Mobile 将大体积树反复写入 Keychain），并配合极小的 `ramulus.scope:*` `localStorage` 作用域提示，使冷启动会话读取在 `/api/snapshot` 完成前即可水合 IndexedDB。
+- **会话（`ramulus-conv-v1`，`"conversations"`）**：提供同步的 `peekConversation()` 以立即水合、采用 `_v: 2` 结构化快路径读取（遇到旧版或损坏行自动回退至完整 Zod 自愈）、强制 7 天 TTL、异步更新 `lastAccess` 以支撑 LRU 淘汰，在 IndexedDB 最多保留 12 条（内存 8 条），并将每个会话的持久化快照上限控制在最新 30 轮及 2 MiB 以内。
+- **媒体（`ramulus-media-v2`，拆分 `"meta"` + `"blobs"`）**：将轻量元数据（`key, scope, size, lastAccess, cachedAt, mime, etag?`）与原始 `Blob` 分开存储，使缓存命中与 `touchMedia()`（`304 Not Modified` 重验）仅触及 `"meta"`，`getMediaRecord()` 向 SWR 校验暴露 `cachedAt` 与 `etag`；通过事务性字节计数器跟踪替换与插入；图片加载完成后再异步写入缓存以免阻塞展示；配额淘汰直接遍历 `"meta"` 的 `lastAccess` 索引而无需反序列化 Blob；`mediaBudgetBytes()` 将媒体预算收敛至 64 MiB（内存 24 MiB）并加回自身已计字节数，同时 Host 二进制拉取均带 `cache: "no-store"`，避免在 Chromium HTTP 磁盘缓存中双份落盘。
+
+`ResourceCache`（`resource-cache.ts`）提供统一的作用域感知内存缓存（`peek`、`read`、`prime`、`subscribe`、`invalidate`、`clear`），支持第 0 帧同步读取、单飞去重（仅当所有调用方都中止时才中止底层请求）、stale-while-revalidate（SWR）后台刷新，以及按键、前缀或标签失效。其 256 条目与 32 MiB LRU 目标会保留存在订阅者或正在读取的条目，并在条目空闲后裁剪超额部分。即使被替换的读取在淘汰之后才返回，也只有当前有效读取才能向其键发布结果。`HostStore` 暴露了 `resources` 并绑定声明式 `HostEvent` 失效规则（`item.upserted` 工具编辑 → `files:`/`tree:`/`changes:`/`diff:`，`workspace.upserted`/`worktreeOp.upserted` → `worktrees:`/`changes:`/`tree:`，`agent.upserted`/`assignment.upserted`/`report.created`/`crossQuestion.upserted` → `graph:`/`agentContext:`/`nativeSessions:`，`vault.updated` → `vault:status`）。DAG 读取按协调 ID 分键，指派、报告、跨 Agent 提问或被指派本地 Agent 的变化会按精确键使受影响的 DAG 失效。
+
+每个存储实例在内存中维护单个 Host 客户端与授权上下文的快照及会话投影，并暴露解耦的 `subscribeTree` 与按 Agent 订阅的 `subscribeConversation(agentId)` 通道，确保流式增量与 `host.cursor` 心跳不会触发无关视图重渲染。流式增量按帧边界合并（页面可见时使用 `requestAnimationFrame`，隐藏或 Node 环境下回退至 `16ms` 定时器，且在任意持久化 `HostEvent` 之前同步冲刷）为单次不可变状态更新。会话会通过 `peekConversation()` 同步水合、空闲时基于 `sinceSeq` 重新校验、在重校验时无断层保留已分页加载的旧回合、合并并发的 `loadOlderTurns`、超出 12 个 Agent 的内存 LRU 上限时将冷门未观察会话驱逐回 IDB，并订阅 `cache.onScopePurged`。SSE 观察始终在 `/api/events` 上注册 `streamId`，使动态 `setObservedAgents` 焦点过滤从启动伊始即生效（并对新聚焦的运行中 Agent 静默重校验），支持同源 Web/H5 多标签页共享单条 SSE（`shared-sse.ts`，基于 Web Locks + `BroadcastChannel` 选主、焦点并集转发与毫秒级零丢帧游标故障接管），同时包含 35 秒存活看门狗、指数抖动重连退避（`150ms` → `30s`）、`navigator.onLine === false` 时暂停离线重试、浏览器 `online`/`offline`/`visibilitychange` 唤醒监听、不清空热缓存并直接从上次持久化游标续传的软挂起/恢复（`suspend()`/`resume()`）、支持等待单次探测落定且不中断新开流的 `recheck()` 与 `dispose()`。
+
+同一存储实例内，多个调用方共享进行中的延迟快照读取和同一 Agent 下同一条目的详情读取。每个调用方可以单独取消，最后一个离开时取消底层请求。读取缓存不保留已完成的正文，补全后的详情由会话持有。较新的流式条目优先于迟到的响应，若期间换成了新的精简预览，所有读者共享一次重试。挂起时释放这些读取，重置中断的分页和刷新标记，保留可见内容。只有当前事件流可以更新焦点、推进游标或结束重连尝试。
+
+发起常规网络读取前，存储等候树缓存最多 60 毫秒，等候会话缓存最多 32 毫秒。迟到的树在 Host、数据代次和授权范围一致时仍可填补空白视图。当前会话请求仍在等待 Host 应答时，也会接受迟到的缓存。交换凭证时使用新缓存范围和 `skipInitialCache`，首份已授权快照立即写入缓存。
+
+重连期间，静默读取会话会让出网络请求位置。若同一会话仍在等待重连，迟到的 IndexedDB 正文可以填入原请求留下的空白位置。新请求接管、取消读取、清空缓存、销毁实例、收到新快照或更换配对都会使这条回填路径失效。接收正文前还会核对 Agent 和授权范围。
+
+同源 HTML 预载与唯一一次 IndexedDB 树读取并行。范围和路径匹配的 `200` 可以立即用于启动，即使没有 ETag。收到 `304` 时，最多等到本次缓存读取开始后的 120 毫秒，给迟到的正文多留最多 60 毫秒。若正文缺失、超时、不完整，或与校验器、查询、Host、数据代次不一致，SDK 会补读一次完整响应。只有 `putTree` 确认 IndexedDB 事务提交后，存储才把 `treeCacheKey`、路径和 ETag 写入 `ramulus.snap.etag.v1`。`isCurrentCacheScope` 检查可防止旧标签页使用新会话的预载或覆盖新提示。无法读取本地范围时，SDK 仍可请求新快照。
+
+前台复查拒绝落后于实时游标的快照。延迟切片对比 Host 响应序号和影响这些切片的事件序号，过期时重取一次，无关游标推进不会使读取失效。快照校验器、路径、序号和树引用均未变化时会跳过重复写入。
+
+从列表进入会话可指定 `reuseCurrent`。只有在线事件流最近 30 秒内有活动、会话末页来自本次在线读取且游标与存储一致、Agent 空闲且没有运行轮次、错误或待补齐的数据，才能跳过重新读取。手动刷新保持默认行为。
+
+每个 Host 的存储最多预取两个会话，另保留最多两个历史页，包含在途读取。历史页从调度起 30 秒后主动释放，名额满时先淘汰最早的一页。受限网络或按流量计费的 Relay 跳过两类预取。断流时取消未完成的预取，已完成的页面保留至过期。用户主动打开会话或翻页时立即接管匹配的请求，不再受预取限制。分页按每个会话估算 8 MiB 软上限（`maxRamConversationBytes`）。超出后从远端逐轮回收，目标为预算的 80%，保留连续窗口和双向重读游标。新读入页、相邻页、阅读锚点、活跃选区、流式轮次和待确认操作受到保护。存在保护项或断线时允许超过预算。独立持久化的最新会话片段不会被历史窗口覆盖。
+
+重连时收到有效事件、心跳或连接稳定 200 毫秒后才重置退避。刚打开就结束的流保留累计中断时间。Relay 按 110 秒心跳使用 125 秒空闲阈值。Host 目录在启动、恢复、复查和批量加载时每批最多调度 3 台 Host，优先主 Host 和可见会话。首次尝试完成或等待达到 6.5 秒后释放启动名额。
+
+自动会话与 Changes 读取遇到瞬态传输失败时，会保留最近一次成功的投影。在断连期间跳过或在缓存刷新中途被打断的被观察会话，会在重连后重新获得校验资格。前台主动读取与重试则会直接暴露其失败。对于已启用的远程 Host，重连会更新其连接摘要，同时每个 Workspace 保留各自上报的可用状态。
+
+精简事件与目录读取并发时，客户端检查各目录版本，只补全匹配的缺失项。如果响应已被新事件取代，客户端会再读取一次。单个目录只从该执行器所属的 Host 读取。同一目录的并发读取共享请求。迟到的刷新响应不会覆盖事件流中更新的执行器状态。
+
+`HostStore.refreshExecutorModels(executor)` 将带作用域的 ID 路由到所属 Host，合并同一执行器的并发请求。即使版本和模型数量没变，也会用 `POST /api/executors/:id/refresh` 返回的完整结果更新该 Host 的内存视图。延迟加载只补全仍标记为省略的目录。
+
+快照读取默认请求 `?compact=1&archivedLimit=N`（`local` 200、`lan` 30、`constrained` 15），并在非本地配置档下附加 `deferHeavy=1`（将 `library`、`reports`、`runs`、`specChanges`、`vaultCredentials`、`agentProfiles`、`executorBindings` 与完整 `notifications` 推迟至空闲期或二级页面按需单飞调用 `ensureDeferredSnapshot()` 水合，且在后续精简刷新中保留已水合切片）、消费同源 HTML 首屏早期预取（`window.__ramulusEarlySnapshot`）、从 IDB 持久化的快照 ETag 发起 `If-None-Match`（命中 `304` 时通过 `X-Ramulus-Seq` 推进游标，并为同源 H5 持久化精简 ETag 提示 `ramulus.snap.etag.v1`），在权威草稿加载后置位 `syncedDraftsHydrated`，并在需要完整模型目录时经单飞 `ensureExecutorModels()`（`GET /api/executors/models`）按需水合并在后续精简刷新中予以保留。远程 Happy Eyeballs（`remote-host.ts`）按 `(hostId, networkType)` 在 `localStorage` 中记忆最近验证通过的胜出路由（24 小时 TTL），在 `auto` 模式下零延迟优先探测并直接收敛，免去等待不可达 LAN 阶梯与宽限窗。会话读取通过 `inferDirectRouteKind()` 识别非回环同源与显式地址（将 Tailscale `*.ts.net`/`100.64.0.0/10`、LAN 与自定义公网 HTTPS 源归类为 `"lan"` 而非 `"local"`），对不带 `sinceSeq` 的读取（如历史 `beforeTurn` 分页与空闲重开）启用 ETag `304` 条件缓存，按流配置档请求首屏回合数与字节预算（`local` 首屏 30 回合/`3 MiB`、相邻页 40 回合/`4 MiB`；`lan` 首屏 15 回合/`1 MiB`、相邻页 `1.5 MiB`；`constrained` 首屏 10 回合/`512 KiB`、相邻页 20 回合/`512 KiB`），并默认携带 `compact=1` 及尾部已就绪时的 `sinceSeq` + `incremental=1`（Pet 消息同样通过 `?sinceSeq=&incremental=1` 与缓存 `hostSeq` 增量同步）。`loadConversationItem(agentId, itemId)` 对并发单条详情水合去重并就地回填 `detailOmitted` `tool_call` 条目，且在后续精简刷新与 SSE 回放中保留已水合内容。在非本地流上，SSE `observe()` 与 `updateEventFocus()` 按 `client.observedRttMs()` 自适应调整 `deltaWindowMs`（`16ms`/`50ms`/`90ms`），页面切回前台（`visibilitychange`）会更快唤醒僵死 SSE 连接、对活跃观察中的 Agent 与 Pet 会话执行静默 1-RTT 增量追赶（切入后台 ≥3 秒），并在后台 ≥5 秒时顺带发起静默 ETag 条件快照校对（未变更即 `304 · 0 B`），使后台产生的审批红点秒级显现。仅当处于脱离尾部的历史窗口（`hasNewer === true`）时，游标过期后的重同步才会传入 `aroundTurn`，确保普通向上滚动的尾部视图停留在实时尾部而不会丢弃新回合或绕过 `sinceSeq`。回到最新位置或向下加载新回合到达尾部时，会清除历史锚点并恢复缓存尾部，同时校验其序列号。上一页预取会与显式或滚动触发的翻页操作共享同一请求；若预取结果已就绪，则会以单次同步更新直接拼入对话而不闪烁 `loadingOlder`。所属存储为每个会话保留一份预取结果最多 30 秒，并在会话写入、替换读取、作用域变更或淘汰时使其失效。IndexedDB 树与会话落盘通过 `requestIdleCallback` 调度至浏览器空闲切片（流式突发期主动退让，切后台/`pagehide` 立即同步刷盘防丢），交互优先带宽门控在用户命令或前台会话加载在途时暂停低优先级后台预取与延迟切片拉取，`HostState.pendingPreviews` 同步由快照与实时 `permission_request`/`question` SSE 事件维护，Pet、连续性草稿/最近页签、通知、斜杠命令与历史读接口均统一通过 `jsonConditional` 接入 ETag `304` 缓存。
+
+普通文本与工具输出增量不会改变会话的结构化快照引用。消费者可将单个活跃行直接订阅到当前条目；只有持久化条目、回合或窗口变更才会发布新的结构化快照。
+
+文件侧边栏搜索、文件面板与输入框共享由存储维护的有界 Workspace 文件索引（`workspaceFiles` 与同步的 `peekWorkspaceFiles`）。读取优先使用单次请求 `client.workspaceTree()`（1 次带 ETag 缓存的 HTTP 调用），仅当 `/tree` 不可用（`404`）时回退至有界 BFS `listFiles`。进行中的读取会去重共享，`refresh: true` 会取代陈旧的在途扫描，成功扫描在完成后 30 秒过期。热缓存投影按 Host 最多保留 16 个近期 Workspace 与 20,000 条文件记录。已确认的内容编辑会复用纯路径索引；`304` 响应复用已有映射行。停止、销毁或失去授权会清空缓存。
+
+文件读取器为文本与二进制预览均接受中止信号。预览传输层会核验附件类型与声明大小，再按共享格式白名单为 Workbench 本地 Blob 赋予媒体类型。调用方可传入当前预览 Blob 进行条件重校验；匹配 `304` 时 SDK 会复用该 Blob，并将校验器限定在同一客户端与文件作用域内。端点 URL 中不包含任何授权凭据。
+
+待发送跟进消息通过 HTTP 与 SSE 从会话条目投影而来。条目修订号防止重放事件覆盖会话读取中已获得的更新编辑、排序位置或准入状态。
+
+终端输入传输层会批量合并待发送按键，并按终端在单个客户端上逐次串行发送请求。某次写入失败会拒绝队列中的后续输入，便于操作者在继续输入前检查终端状态。
+
+Changes 以 `HostState.changesByWorkspace` 投影。Host 存储按 Workspace 去重请求，并在被观察或在途投影之外为每个 Host 最多保留 16 个空闲投影。Host 目录会将键限定到各自所属来源。资源缓存将热结果缓存在 `changes:<workspaceId>`，默认流配置档下复用 15 秒内的新鲜结果。失去授权或 Host 数据纪元变化会清空对应作用域。重连时保留上次有效结果并对仍有读取者的 Workspace 重新校验。
+
+`watchWorkspaceChanges(workspaceId)` 会为每条 Host 事件流上的最新活跃观察者固定文件系统监听。每个被监听的 Workspace 会在收到相关 SSE 失效事件以及重连时重新校验。请求进行中到达的强制刷新会合并为一次尾部刷新；释放最后一个观察者时会丢弃所有仅由观察者触发的排队刷新。`primeWorkspaceChanges` 会发布该 Workspace 的变更结果、取消被其取代的在途请求，并使已打开的 diff 失效。文件补丁按选中的暂存或未暂存变更按需拉取。携带已知路径的文件失效事件让面板仅刷新受影响目录，未知路径则触发已展开树的重新校验。
+
+Library 目录条目、定时自动化与运行记录在相同的 Host 与授权上下文中使用同一快照与持久化事件流。重连期间旧快照仍可读，授权被拒时清空。`scheduleForecast()` 向 Workspace 所属 Host 查询未来触发时间而不修改任何计划。
+
+事件流中断后，存储从最后应用的持久化事件恢复。错过的实时增量可能使某个条目暂时落后，直到收到完整条目更新；Host 会在回合期间定期刷盘增长中的条目，并在回合完成时持久化最终状态。若 Host 拒绝游标（`410`）或上报了新的 `x-ramulus-instance-id`，存储会拉取全新快照并重新加载活跃会话。Pet 消息恢复会保留已加载的历史窗口，并限制每个 Host 最多立即恢复三个被观察会话；其他 Pet 会话在再次被观察时重新校验。已提交的发送回执会完结其发件箱条目；未知结果则保留原始命令 ID 以便回执恢复。
+
+Pet 详情订阅跟踪每个 Pet 的消息、触发器运行、通知与缓存记忆。单个 Pet 的变化不会影响同一 Host 上其他 Pet 的作用域投影。树订阅者还会收到共享默认配置，以及图视图和权限视图所需的记录。
+
+当 SDK 无法取得匹配回执时，`CommandOutcomeUnknownError` 会附带原始 `commandId`。确定性的执行前拒绝（`400`、`401`、`403`、`404`、`409`、`413`、`422`、`429`）直接以 `HostRequestError` 抛出，其中 `401` / `host_identity_*` 失败会使存储失效并清空对应作用域缓存。请将命令 ID 与原始输入一并保留：使用 `getReceipt()` 或目录层按来源隔离的恢复 API 查询该回执而不重新执行命令；若要显式重发，必须使用原始权限、命令 ID 与负载。若匹配回执的 `error.code` 为 `outcome_unknown`，则说明原生 Agent 副作用仍未确定。
+
+快照、会话与持久化 SSE 事件解码统一使用 `@ramulus/core` 的容错解码器（`parseSnapshotResilient`、`parseConversationResilient`、`parseHostEventResilient`）：单个畸形记录或未知的未来事件类型会被挽救或隔离至非致命、已去重的 `HostState.syncWarnings`（可通过 `dismissSyncWarnings()` 关闭），同时维持活跃的 `live` 连接并继续推进持久化游标。致命的核心/Schema 解码错误会作为类型化的 `HostProtocolDecodeError` 抛出（附带精简字段摘要而非原始 Zod JSON），避免与网络故障或用户输入错误混淆。
+
+`listHostExtensions()` 读取 Host 注册的版本化 Agent 与 Computer 扩展。`getSystemDoctor()` 与 `installManagedRuntime()` 用于检查 Host 环境诊断并触发托管运行时安装（`SystemDoctorRoutes`）。令牌客户端同时暴露 `agentSoftware`、`agentAuth`、`vault`、`profiles` 与 `bindings`。`modelEffortOptions()` 读取单个 Workspace 与模型的原生推理深度选项，将两个标识符路由至所属 Host 并转发中止信号。
+
+走 Relay 时，`setPublicDirect` 和 `setManagedTurn` 分别表示本次观看的两种授权。SDK 等待控制通道和首帧解码就绪后才替换 HTTP。协商期限内，按键释放和待确认的输入仍走原链路。尝试失败或取消时继续使用原 HTTP 链路。若已建立的直连视频在前台且没有未结束的输入时断开，SDK 先恢复 HTTP，再尝试申请新直连票据。每次观看授权最多自动恢复一次，不会自动申请托管 TURN。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
+
+`client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
+
+位于网络路由上或启用了播放反馈的直连 WebSocket 查看器会协商 `ramulus-computer-flow-v1` 并批量确认已消费媒体。`getPlaybackFpsLimit` 可在确认中携带当前显示帧率上限。自动路由在回环地址（包括经验证的直连回环地址）上优先使用二进制流。若同源 WebSocket 升级失败，客户端可降级打开 HTTP 流。Relay 读超时随入站字节动态续期，并在流停滞时取消读取器。
+
+`computer.connectStream` 通过可选的 `onStats` 管道指标暴露 macOS 采集帧率、编码提交帧率、编码完成帧率以及平均编码往返耗时；流本身的 `fps` 反映的是守护进程输出帧率。
+
+查看器通过在活跃控制传输上发送轻量回显包测量 RTT，并在探测过期或流重连时清空读数。回显请求绕过原生输入与辅助功能路径。已确认输入严格保持顺序。同一租约与几何纪元下，新的绝对指针动作可覆盖排队中的悬停事件。针对同一点且方向、滚轴、模式一致的滚轮事件，若能合并进单次原生滚轮动作，则会合批发送。
+
+会话画质变更在所有媒体传输方式下均通过带确认的 HTTP 控制端点下发，确保后续订阅以已保存的预设打开。
+
+对于高刷 WebCodecs 查看器，连接可在经验证的直连 Host 路由上优先选择二进制 WebSocket；当该套接字打开失败或超时时，自动协商仍可选择 WebRTC 或 Relay。
+
+当经验证的 Host 实例报告其 Computer 守护进程不可用时，Computer 请求返回该错误，但已配对设备会保持其活跃传输与 Host 事件流不断开。
+
+`client.history` 暴露类型化的纯 Ramulus 历史与全栈搜索读取及触发接口（`sessions`、`search`、`exportSession`、`status`、`reindex`），并配套按需拉取的 `listNativeSessions(workspaceId, { scope, executor, unimported, refresh, limit })`、`searchConversation`、`agentById`、`conversation({ aroundTurn, afterTurn })` 与 `searchAgents({ includeArchived, includeMessages })`。`HostStore` 额外提供 `loadConversationAroundTurn`、`loadNewerTurns` 与 `returnToLatestTurns`（在 `hasNewer === true` 时保留 IndexedDB 近期回合缓存）、按需水合 `conv.agent`、追踪 `archivedAgentTotal`，并在收到临时 SSE `history.index.updated` 以及持久化 `agent.upserted` / `turn.upserted` / `workspace.upserted` / `project.upserted` 事件时使 `history:` 缓存失效。`HostDirectory` 会直连单 Host 查询，对跨 Host 查询以 6 秒单 Host 超时并行扇出，跨 Host 聚合分面（通过 `CompositeProject` `groupKey` 与共享 Git `repoKey` 合并 `byProject`），清晰拆分跨 Host `agent.archiveBatch` 命令，并为离线 Host 返回如实的 `hostStates` 及本地 IndexedDB / 内存回退（`cachedOffline: true`）。
+
+跨设备草稿连续性（`listSyncedDrafts`、`getSyncedDraft`、`saveSyncedDraft`、`deleteSyncedDraft`、`DraftConflictError`）直接从 `/api/snapshot` 水合 `HostState.syncedDrafts`（启动阶段零额外请求），通过临时 SSE `event: continuity`（`continuity.draft.updated`）实时更新，通知细粒度的 `subscribeSyncedDraft(key)` 监听器而不触发无关树重渲染，在无快照的 SSE 重连时刷新已订阅作用域，并在 `HostDirectory` 中对 `targetId`/`workspaceId`/`AttachmentRef.id` 进行来源隔离。
+
+`HostClient` 与 `HostDirectory` 还暴露类型化的 GenUI 界面 API（`publishAgentGenui`、`listAgentGenui`、`publishPetGenui`、`listPetGenui`，以及支持条件 ETag/`304` 缓存与多 Host ID 路由的 `getGenui`）。
+
+[源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

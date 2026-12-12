@@ -1,0 +1,22 @@
+{
+  "name": "@ramulus/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "bin": {
+    "ramulus": "./src/main.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ramulus/client": "workspace:*",
+    "@ramulus/core": "workspace:*",
+    "@ramulus/host-service": "workspace:*",
+    "@ramulus/i18n": "workspace:*",
+    "@ramulus/profile": "workspace:*",
+    "zod": "catalog:"
+  }
+}

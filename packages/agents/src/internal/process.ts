@@ -1,0 +1,741 @@
+// Child-process plumbing shared by every adapter: binary discovery, bounded commands,
+// process-group spawn, JSON-lines framing and clean termination.
+import { AsyncLocalStorage } from "node:async_hooks";
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { accessSync, constants, statSync } from "node:fs";
+import { access, lstat, open, stat } from "node:fs/promises";
+import { homedir, constants as osConstants, setPriority, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { ManagedNpmExecutor, stripAnsiEscapes } from "@ramulus/core";
+import { readManagedBinary } from "../managed-binary.ts";
+import type { AdapterOptions } from "../types.ts";
+import { AgentError, errorMessage } from "./errors.ts";
+import { type JsonObject, parseLine, redact } from "./json.ts";
+
+// Scope scheduling hints to discovery. Interactive Agent turns run at their normal priority.
+const discovery = new AsyncLocalStorage<boolean>();
+
+export function withDiscoveryPriority<T>(fn: () => T): T {
+  return discovery.run(true, fn);
+}
+
+function lowerDiscoveryPriority(pid: number | undefined) {
+  if (!pid || !discovery.getStore()) return;
+  try {
+    setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
+  } catch {
+    // Short-lived helpers may already have exited. Scheduling is a best-effort hint.
+  }
+}
+
+/** Short TTL for PATH-based binary & toolchain discovery caches. */
+export const BINARY_CACHE_TTL_MS = 15_000;
+const MAX_BINARY_CACHE_ENTRIES = 512;
+
+let binaryCacheEpoch = 0;
+const binaryPathCache = new Map<string, { value: string | null; expiresAt: number }>();
+const binaryInFlight = new Map<string, Promise<string | null>>();
+type ManagedBinaryEntry = { path: string; version?: string } | null;
+type ManagedBinaryCacheRecord = { value: ManagedBinaryEntry; pointerSig: string; entrySig: string };
+const managedBinaryCache = new Map<string, ManagedBinaryCacheRecord>();
+const managedBinaryInFlight = new Map<string, Promise<ManagedBinaryEntry>>();
+const envNodeCache = new Map<string, { value: boolean; expiresAt: number }>();
+const tempDirCache = new Map<string, { ok: boolean; expiresAt: number }>();
+const TEMP_DIR_CACHE_TTL_MS = 10_000;
+
+/** Monotonic invalidation counter shared across binary, npm, and toolchain caches. */
+export function getBinaryCacheEpoch(): number {
+  return binaryCacheEpoch;
+}
+
+/** Clear cached PATH binary / toolchain / npm lookups (call after software install, update, rollback, or uninstall). */
+export function invalidateBinaryCache(): void {
+  binaryCacheEpoch += 1;
+  binaryPathCache.clear();
+  binaryInFlight.clear();
+  managedBinaryCache.clear();
+  managedBinaryInFlight.clear();
+  envNodeCache.clear();
+  tempDirCache.clear();
+}
+
+async function statSignature(path: string): Promise<{ sig: string; isSymlink: boolean } | null> {
+  try {
+    const info = await lstat(path);
+    return { sig: `${info.ino}:${info.size}:${info.mtimeMs}`, isSymlink: info.isSymbolicLink() };
+  } catch {
+    return null;
+  }
+}
+
+async function readManagedBinaryCached(managedRoot: string, id: ManagedNpmExecutor): Promise<ManagedBinaryEntry> {
+  const epoch = binaryCacheEpoch;
+  const cacheKey = `${epoch}\0${managedRoot}\0${id}`;
+  const pointerPath = join(managedRoot, id, "current.json");
+  const pointerStat = await statSignature(pointerPath);
+  if (!pointerStat) {
+    managedBinaryCache.delete(cacheKey);
+    return null;
+  }
+  const cached = managedBinaryCache.get(cacheKey);
+  if (cached && !pointerStat.isSymlink && cached.pointerSig === pointerStat.sig) {
+    if (!cached.value) return null;
+    const entryStat = await statSignature(cached.value.path);
+    if (entryStat && !entryStat.isSymlink && entryStat.sig === cached.entrySig) {
+      return cached.value;
+    }
+    managedBinaryCache.delete(cacheKey);
+  }
+  const existing = managedBinaryInFlight.get(cacheKey);
+  if (existing) return existing;
+  const pending = readManagedBinary(managedRoot, id)
+    .then(async (found) => {
+      if (epoch === binaryCacheEpoch && !pointerStat.isSymlink) {
+        const afterPointer = await statSignature(pointerPath);
+        const entryStat = found ? await statSignature(found.path) : null;
+        if (afterPointer && !afterPointer.isSymlink && (!found || (entryStat && !entryStat.isSymlink))) {
+          if (managedBinaryCache.size >= MAX_BINARY_CACHE_ENTRIES) {
+            const oldest = managedBinaryCache.keys().next();
+            if (!oldest.done) managedBinaryCache.delete(oldest.value);
+          }
+          managedBinaryCache.set(cacheKey, {
+            value: found,
+            pointerSig: afterPointer.sig,
+            entrySig: entryStat?.sig ?? "",
+          });
+        }
+      }
+      return found;
+    })
+    .finally(() => {
+      if (managedBinaryInFlight.get(cacheKey) === pending) managedBinaryInFlight.delete(cacheKey);
+    });
+  managedBinaryInFlight.set(cacheKey, pending);
+  return pending;
+}
+
+/** Env var that overrides an executor's binary, e.g. `RAMULUS_AGENT_CODEX_BIN`. */
+export function binaryOverrideVar(executorId: string): string {
+  return `RAMULUS_AGENT_${executorId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_BIN`;
+}
+
+async function isExecutable(path: string): Promise<boolean> {
+  try {
+    await access(path, process.platform === "win32" ? constants.R_OK : constants.X_OK);
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function windowsCandidates(name: string, env: NodeJS.ProcessEnv): string[] {
+  if (process.platform !== "win32") return [name];
+  if (/\.[A-Za-z0-9]+$/.test(name)) return [name];
+  const exts = (env.PATHEXT || ".EXE;.CMD;.BAT;.COM")
+    .split(";")
+    .map((e) => e.trim())
+    .filter(Boolean);
+  return [name, ...exts.map((ext) => `${name}${ext}`), ...exts.map((ext) => `${name}${ext.toLowerCase()}`)];
+}
+
+/** Cached, single-flight async executable lookup over PATH directories (15s TTL). */
+export async function findExecutableOnPath(
+  wanted: string,
+  directories: readonly (string | undefined)[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  if (!wanted) return null;
+  const names = windowsCandidates(wanted, env);
+  if (isAbsolute(wanted) || /[/\\]/.test(wanted)) {
+    for (const candidate of names) {
+      const path = resolve(candidate);
+      if (await isExecutable(path)) return path;
+    }
+    return null;
+  }
+  const dirs = directories.filter((dir): dir is string => Boolean(dir));
+  if (dirs.length === 0) return null;
+
+  const epoch = binaryCacheEpoch;
+  const pathext = process.platform === "win32" ? (env.PATHEXT ?? "") : "";
+  const cacheKey = `${epoch}\0${wanted}\0${dirs.join("\0")}\0${pathext}`;
+  const now = Date.now();
+  const cached = binaryPathCache.get(cacheKey);
+  if (cached) {
+    if (now < cached.expiresAt) {
+      binaryPathCache.delete(cacheKey);
+      binaryPathCache.set(cacheKey, cached);
+      return cached.value;
+    }
+    binaryPathCache.delete(cacheKey);
+  }
+  const existing = binaryInFlight.get(cacheKey);
+  if (existing) return existing;
+
+  const pending = (async () => {
+    const candidates: string[] = [];
+    for (const dir of dirs) {
+      for (const candidate of names) {
+        candidates.push(resolve(dir, candidate));
+      }
+    }
+    const results = await Promise.all(candidates.map((path) => isExecutable(path)));
+    const hitIdx = results.indexOf(true);
+    return hitIdx >= 0 ? (candidates[hitIdx] ?? null) : null;
+  })().then((found) => {
+    if (binaryInFlight.get(cacheKey) === pending) binaryInFlight.delete(cacheKey);
+    if (epoch === binaryCacheEpoch) {
+      if (binaryPathCache.size >= MAX_BINARY_CACHE_ENTRIES) {
+        const oldest = binaryPathCache.keys().next();
+        if (!oldest.done) binaryPathCache.delete(oldest.value);
+      }
+      binaryPathCache.set(cacheKey, { value: found, expiresAt: Date.now() + BINARY_CACHE_TTL_MS });
+    }
+    return found;
+  });
+  binaryInFlight.set(cacheKey, pending);
+  return pending;
+}
+
+/** Read PATH case-insensitively (`PATH`, `Path`, `path`) so plain env copies work reliably on Windows. */
+export function readPathEnv(env: NodeJS.ProcessEnv): string {
+  return env.PATH ?? env.Path ?? env.path ?? "";
+}
+
+async function findAgentBinaryImpl(
+  id: string,
+  command: string,
+  env: NodeJS.ProcessEnv,
+  managedRoot?: string,
+  explicitOverride?: string | null,
+): Promise<{ path: string; source: "external" | "managed"; version?: string; overridden?: boolean } | null> {
+  const override = explicitOverride?.trim() || env[binaryOverrideVar(id)]?.trim();
+  const directories = readPathEnv(env).split(delimiter);
+  if (override) {
+    const path = await findExecutableOnPath(override, directories, env);
+    return path ? { path, source: "external", overridden: true } : null;
+  }
+  if (managedRoot !== undefined) {
+    const parsedManaged = ManagedNpmExecutor.safeParse(id);
+    if (parsedManaged.success) {
+      const selected = await readManagedBinaryCached(managedRoot, parsedManaged.data);
+      if (selected) return { ...selected, source: "managed" };
+    }
+  }
+  const userHome = env.HOME?.trim() || env.USERPROFILE?.trim();
+  const extraUserBins =
+    userHome && isAbsolute(userHome)
+      ? [
+          resolve(userHome, ".local", "bin"),
+          resolve(userHome, ".opencode", "bin"),
+          resolve(userHome, ".grok", "bin"),
+          resolve(userHome, ".pi", "agent", "bin"),
+          resolve(userHome, ".kimi-code", "bin"),
+          resolve(userHome, ".hermes", "bin"),
+          resolve(userHome, ".bun", "bin"),
+          resolve(userHome, ".cargo", "bin"),
+        ]
+      : [];
+  const path = await findExecutableOnPath(command, [...directories, ...extraUserBins], env);
+  return path ? { path, source: "external" } : null;
+}
+
+/** Find the explicit override, managed selection, PATH executable, or a CLI in the supplied home's .local/bin. */
+export const findAgentBinary: typeof findAgentBinaryImpl & { invalidateCache: () => void } = Object.assign(
+  findAgentBinaryImpl,
+  { invalidateCache: invalidateBinaryCache },
+);
+
+export async function resolveBinary(id: string, command: string, env: NodeJS.ProcessEnv): Promise<string | null> {
+  return (await findAgentBinary(id, command, env))?.path ?? null;
+}
+
+const MAX_ENV_NODE_CACHE = 256;
+function rememberEnvNode(key: string, value: boolean, expiresAt: number): void {
+  if (envNodeCache.has(key)) envNodeCache.delete(key);
+  else if (envNodeCache.size >= MAX_ENV_NODE_CACHE) {
+    const oldest = envNodeCache.keys().next().value;
+    if (oldest !== undefined) envNodeCache.delete(oldest);
+  }
+  envNodeCache.set(key, { value, expiresAt });
+}
+
+async function usesEnvNode(binary: string): Promise<boolean> {
+  const key = `${binaryCacheEpoch}\0${binary}`;
+  const now = Date.now();
+  const cached = envNodeCache.get(key);
+  if (cached && now < cached.expiresAt) return cached.value;
+  // An execute-only native binary can still run. A shebang script requires read access anyway.
+  const file = await open(binary, "r").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EACCES" || error.code === "EPERM") return null;
+    throw error;
+  });
+  if (!file) {
+    rememberEnvNode(key, false, now + BINARY_CACHE_TTL_MS);
+    return false;
+  }
+  try {
+    const buffer = Buffer.alloc(256);
+    const { bytesRead } = await file.read(buffer);
+    const result = /^#![ \t]*\/[^\s]*\/env[ \t]+(?:-S[ \t]+)?node(?:\s|$)/.test(buffer.toString("utf8", 0, bytesRead));
+    rememberEnvNode(key, result, now + BINARY_CACHE_TTL_MS);
+    return result;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Host/Desktop-internal credentials & raw sockets that must never leak into spawned Agent processes. */
+const HOST_INTERNAL_ENV_KEYS = new Set([
+  "RAMULUS_HOST_TOKEN",
+  "RAMULUS_VAULT_KEY_FILE",
+  "RAMULUS_PUSH_GATEWAY_TOKEN",
+  "RAMULUS_DESKTOP_BROWSER_BRIDGE_URL",
+  "RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN",
+  "RAMULUS_DESKTOP_RENDER_BRIDGE_URL",
+  "RAMULUS_DESKTOP_RENDER_BRIDGE_TOKEN",
+  "RAMULUS_COMPUTER_SOCKET",
+  "RAMULUS_COMPUTER_MEDIA_SOCKET",
+  "RAMULUS_COMPUTER_OWNER_PID",
+]);
+
+/** Strips Host/Desktop-internal bridge tokens and raw computer sockets before passing env to any Agent CLI. */
+export function stripHostInternalEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  let next: NodeJS.ProcessEnv | null = null;
+  for (const key of Object.keys(env)) {
+    const normalized = process.platform === "win32" ? key.toUpperCase() : key;
+    if (!HOST_INTERNAL_ENV_KEYS.has(normalized)) continue;
+    next ??= { ...env };
+    delete next[key];
+  }
+  return next ?? env;
+}
+
+/** Resolve one launch for discovery and sessions, including the runtime needed by managed Node scripts. */
+export async function resolveAgentLaunch(
+  id: string,
+  command: string,
+  { env, managedRoot, cliShimDir }: AdapterOptions,
+  explicitOverride?: string | null,
+): Promise<{
+  binary: string;
+  env: NodeJS.ProcessEnv;
+  source: "external" | "managed";
+  version?: string;
+  overridden?: boolean;
+} | null> {
+  try {
+    const selected = await findAgentBinary(id, command, env, managedRoot, explicitOverride);
+    if (!selected) return null;
+    let nextEnv: NodeJS.ProcessEnv = stripHostInternalEnv(env);
+    if (selected.source === "managed" && !process.versions.electron && (await usesEnvNode(selected.path))) {
+      const nodeDirectory = dirname(process.execPath);
+      const currentPath = readPathEnv(nextEnv);
+      const segments = currentPath.split(delimiter).filter(Boolean);
+      // Append (never prepend) Host's own Node dir as a fallback so live `node` on PATH
+      // (after Homebrew/nvm/fnm/pnpm upgrades) always takes precedence over a stale versioned Cellar dir.
+      if (!segments.includes(nodeDirectory)) {
+        const PATH = currentPath ? `${currentPath}${delimiter}${nodeDirectory}` : nodeDirectory;
+        nextEnv = { ...nextEnv, PATH };
+      }
+    }
+    if (cliShimDir) {
+      const currentPath = readPathEnv(nextEnv);
+      const segments = currentPath.split(delimiter).filter(Boolean);
+      const PATH = segments[0] === cliShimDir ? currentPath : [cliShimDir, ...segments].join(delimiter);
+      nextEnv = {
+        ...nextEnv,
+        PATH,
+        RAMULUS_CLI_BIN: resolve(cliShimDir, process.platform === "win32" ? "ramulus.cmd" : "ramulus"),
+      };
+    }
+    return {
+      binary: selected.path,
+      env: nextEnv,
+      source: selected.source,
+      ...(selected.version ? { version: selected.version } : {}),
+      ...(selected.overridden ? { overridden: true } : {}),
+    };
+  } catch (error) {
+    throw new AgentError("unsupported", `Cannot use managed executor ${id}: ${errorMessage(error)}`);
+  }
+}
+
+export interface CommandResult {
+  ok: boolean;
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  /** Set when the command could not be started or timed out. */
+  failure: string | null;
+}
+
+function isUsableTempDir(dir: string | undefined): boolean {
+  const trimmed = dir?.trim();
+  if (!trimmed) return false;
+  const now = Date.now();
+  const cached = tempDirCache.get(trimmed);
+  if (cached && now < cached.expiresAt) return cached.ok;
+  let ok = false;
+  try {
+    if (statSync(trimmed).isDirectory()) {
+      accessSync(
+        trimmed,
+        process.platform === "win32"
+          ? constants.R_OK | constants.W_OK
+          : constants.R_OK | constants.W_OK | constants.X_OK,
+      );
+      ok = true;
+    }
+  } catch {
+    ok = false;
+  }
+  if (tempDirCache.size > 64) tempDirCache.clear();
+  tempDirCache.set(trimmed, { ok, expiresAt: now + TEMP_DIR_CACHE_TTL_MS });
+  return ok;
+}
+
+/**
+ * Returns an existing writable temp directory even if `TMPDIR`/`TMP`/`TEMP` in the process or
+ * adapter environment points at a deleted short-lived scratch directory.
+ */
+export function resolveSafeTempDir(env: NodeJS.ProcessEnv = process.env): string {
+  const candidates =
+    process.platform === "win32" ? [env.TEMP, env.TMP, tmpdir()] : [env.TMPDIR, env.TMP, env.TEMP, tmpdir(), "/tmp"];
+  for (const candidate of candidates) {
+    if (candidate && isUsableTempDir(candidate)) return candidate.trim();
+  }
+  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  if (isUsableTempDir(home)) return home;
+  return tmpdir();
+}
+
+/**
+ * Repairs or removes broken `TMPDIR`/`TMP`/`TEMP` entries before spawning external Agent CLIs so a
+ * deleted parent temp directory cannot cause `spawn ENOENT` or break CLI temp/SQLite operations.
+ */
+export function sanitizeChildTempEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  let next: NodeJS.ProcessEnv | null = null;
+  let safeDir: string | undefined;
+  const getSafeDir = () => {
+    safeDir ??= resolveSafeTempDir(env);
+    return safeDir;
+  };
+  for (const key of Object.keys(env)) {
+    const isTempKey =
+      process.platform === "win32"
+        ? key.toLowerCase() === "temp" || key.toLowerCase() === "tmp"
+        : key === "TMPDIR" || key === "TMP" || key === "TEMP";
+    if (!isTempKey) continue;
+    if (isUsableTempDir(env[key])) continue;
+    next ??= { ...env };
+    if (process.platform !== "win32" && key === "TMPDIR") {
+      next.TMPDIR = getSafeDir();
+    } else {
+      delete next[key];
+    }
+  }
+  return next ?? env;
+}
+
+/** Run a short command with a hard timeout and process-group cleanup. Never throws. */
+export function runCommand(
+  binary: string,
+  args: readonly string[],
+  options: { env: NodeJS.ProcessEnv; cwd?: string; timeoutMs?: number; signal?: AbortSignal },
+): Promise<CommandResult> {
+  if (options.signal?.aborted) {
+    return Promise.resolve({ ok: false, code: null, stdout: "", stderr: "", failure: "aborted" });
+  }
+  const childEnv = stripHostInternalEnv(sanitizeChildTempEnv(options.env));
+  const timeoutMs = options.timeoutMs ?? 8_000;
+  const maxBuffer = 4 * 1024 * 1024;
+  return new Promise((done) => {
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(binary, args, {
+        env: childEnv,
+        cwd: options.cwd,
+        stdio: ["ignore", "pipe", "pipe"],
+        detached: process.platform !== "win32",
+        windowsHide: true,
+      });
+    } catch (error) {
+      done({ ok: false, code: null, stdout: "", stderr: "", failure: errorMessage(error) });
+      return;
+    }
+
+    lowerDiscoveryPriority(child.pid);
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let exitedCode: number | null = null;
+    let exitedSignal: NodeJS.Signals | null = null;
+    let timeoutTimer: NodeJS.Timeout | undefined;
+    let exitDrainTimer: NodeJS.Timeout | undefined;
+
+    const killGroup = (sig: NodeJS.Signals = "SIGKILL") => {
+      if (child.pid === undefined) return;
+      try {
+        if (process.platform === "win32") child.kill(sig);
+        else process.kill(-child.pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          /* already gone */
+        }
+      }
+    };
+
+    const readText = (chunks: Buffer[]) => (chunks.length > 0 ? Buffer.concat(chunks).toString("utf8") : "");
+
+    const finish = (result: CommandResult) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      options.signal?.removeEventListener("abort", onAbort);
+      done(result);
+    };
+
+    const onAbort = () => {
+      killGroup("SIGKILL");
+      finish({
+        ok: false,
+        code: null,
+        stdout: readText(stdoutChunks),
+        stderr: readText(stderrChunks),
+        failure: "aborted",
+      });
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
+    if (timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        finish({
+          ok: false,
+          code: null,
+          stdout: readText(stdoutChunks),
+          stderr: readText(stderrChunks),
+          failure: "timed out",
+        });
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxBuffer) {
+        killGroup("SIGKILL");
+        finish({
+          ok: false,
+          code: null,
+          stdout: readText(stdoutChunks),
+          stderr: readText(stderrChunks),
+          failure: "stdout maxBuffer length exceeded",
+        });
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+
+    child.stderr?.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      stderrBytes += chunk.length;
+      if (stderrBytes > maxBuffer) {
+        killGroup("SIGKILL");
+        finish({
+          ok: false,
+          code: null,
+          stdout: readText(stdoutChunks),
+          stderr: readText(stderrChunks),
+          failure: "stderr maxBuffer length exceeded",
+        });
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+
+    child.once("error", (error) => {
+      finish({
+        ok: false,
+        code: null,
+        stdout: readText(stdoutChunks),
+        stderr: readText(stderrChunks),
+        failure: error.message,
+      });
+    });
+
+    child.once("exit", (code, sig) => {
+      exitedCode = code;
+      exitedSignal = sig;
+      if (settled || process.platform === "win32") return;
+      // If a background descendant inherited stdout/stderr pipes, reap the process group after a brief drain window.
+      exitDrainTimer = setTimeout(() => {
+        killGroup("SIGKILL");
+        const out = readText(stdoutChunks);
+        const err = readText(stderrChunks);
+        if (exitedCode === 0 && !exitedSignal) {
+          finish({ ok: true, code: 0, stdout: out, stderr: err, failure: null });
+        } else {
+          const failure = exitedCode === null ? (exitedSignal ? `killed (${exitedSignal})` : "terminated") : null;
+          finish({ ok: false, code: exitedCode, stdout: out, stderr: err, failure });
+        }
+      }, 250);
+      exitDrainTimer.unref?.();
+    });
+
+    child.once("close", (code, sig) => {
+      const out = readText(stdoutChunks);
+      const err = readText(stderrChunks);
+      if (code === 0 && !sig) {
+        finish({ ok: true, code: 0, stdout: out, stderr: err, failure: null });
+        return;
+      }
+      const failure = code === null ? (sig ? `killed (${sig})` : "terminated") : null;
+      finish({ ok: false, code, stdout: out, stderr: err, failure });
+    });
+  });
+}
+
+export interface ExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  /** Spawn failure (e.g. ENOENT), if the process never ran. */
+  error: string | null;
+}
+
+const live = new Set<AgentProcess>();
+let exitHookInstalled = false;
+
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  // Last resort on Host exit: never leave an Agent process group behind.
+  process.once("exit", () => {
+    for (const p of live) p.kill("SIGKILL");
+  });
+}
+
+/** A spawned Agent CLI in its own process group, speaking JSON lines on stdio. */
+export class AgentProcess {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly exited: Promise<ExitInfo>;
+  #exit: ExitInfo | null = null;
+  #stderr = "";
+  #termination: Promise<void> | null = null;
+
+  constructor(binary: string, args: readonly string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+    installExitHook();
+    this.child = spawn(binary, args, {
+      cwd: options.cwd,
+      env: stripHostInternalEnv(sanitizeChildTempEnv(options.env)),
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: process.platform !== "win32",
+      windowsHide: true,
+    });
+    lowerDiscoveryPriority(this.child.pid);
+    live.add(this);
+    this.exited = new Promise((resolveExit) => {
+      const finish = (info: ExitInfo) => {
+        if (this.#exit) return;
+        this.#exit = info;
+        live.delete(this);
+        resolveExit(info);
+      };
+      this.child.once("error", (error) => finish({ code: null, signal: null, error: error.message }));
+      this.child.once("close", (code, signal) => finish({ code, signal, error: null }));
+    });
+    this.child.once("exit", () => {
+      // Descendants in the owned process group can keep the stdio pipes open after the CLI exits.
+      if (process.platform !== "win32") this.kill("SIGKILL");
+    });
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk: string) => {
+      this.#stderr = (this.#stderr + chunk).slice(-16 * 1024);
+    });
+    this.child.stdin.on("error", () => {
+      /* EPIPE after exit: the exit path reports it. */
+    });
+  }
+
+  get hasExited(): boolean {
+    return this.#exit !== null;
+  }
+
+  get exitInfo(): ExitInfo | null {
+    return this.#exit;
+  }
+
+  stderrTail(maxChars = 600): string {
+    return redact(stripAnsiEscapes(this.#stderr)).trim().slice(-maxChars).trim();
+  }
+
+  /** Deliver every parsed JSON line to `handler`; non-JSON lines are ignored. */
+  onFrame(handler: (frame: JsonObject) => void): void {
+    const reader = createInterface({ input: this.child.stdout, crlfDelay: Number.POSITIVE_INFINITY });
+    reader.on("line", (line) => {
+      const frame = parseLine(line);
+      if (frame) handler(frame);
+    });
+  }
+
+  write(frame: JsonObject): Promise<void> {
+    return new Promise((done, fail) => {
+      if (this.#exit || !this.child.stdin.writable) {
+        fail(new Error("Agent process stdin is closed"));
+        return;
+      }
+      this.child.stdin.write(`${JSON.stringify(frame)}\n`, (error) => (error ? fail(error) : done()));
+    });
+  }
+
+  kill(signal: NodeJS.Signals): void {
+    if (this.#exit || this.child.pid === undefined) return;
+    try {
+      if (process.platform === "win32") this.child.kill(signal);
+      else process.kill(-this.child.pid, signal);
+    } catch {
+      try {
+        this.child.kill(signal);
+      } catch {
+        /* already gone */
+      }
+    }
+  }
+
+  /** SIGTERM the process group, SIGKILL after `graceMs`, and wait for exit. */
+  terminate(graceMs = 2_000): Promise<void> {
+    if (this.#exit) return Promise.resolve();
+    this.#termination ??= this.#terminate(graceMs);
+    return this.#termination;
+  }
+
+  async #terminate(graceMs: number): Promise<void> {
+    this.child.stdin.end();
+    this.kill("SIGTERM");
+    const timer = setTimeout(() => this.kill("SIGKILL"), graceMs);
+    timer.unref?.();
+    try {
+      await this.exited;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+
+/** Reject with a timeout error unless `promise` settles in `ms`. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, fail) => {
+    timer = setTimeout(() => fail(new Error(`${what} timed out after ${ms} ms`)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}

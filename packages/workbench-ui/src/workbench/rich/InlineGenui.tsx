@@ -1,0 +1,2495 @@
+// Seamless native inline GenUI surface (`ramulus-genui`).
+// Renders Host-persisted HTML visuals fetched through Client SDK (`ResourceCache` + offline IDB cache)
+// inside a strict offline `sandbox="allow-scripts allow-forms"` iframe (NEVER `allow-same-origin`) with:
+// - Live zero-reload synchronization of all 6 Ramulus palettes, light/dark, typography, density, 4-tier Liquid Glass & motion
+// - On-demand 100% offline library injection (`chart`, `d3`, `katex`, `marked`, `react`, `three`) + Host Mermaid RPC bridge
+// - Auto-fit height (80–1500px inline, clipping only above 1720px, expandable to 3600px or Liquid Glass Fullscreen Studio Modal)
+// - Nonce-authenticated `window.ramulus` interactive bridge (openFile, openDiff, fillComposer, copy, toast, haptic, lightbox, Design, icon, mermaid)
+import { type CacheScope, cacheScopeKey, HostRequestError } from "@ramulus/client";
+import {
+  checkGenuiCompleteness,
+  type GenuiCompletenessResult,
+  type GenuiDirective,
+  type GenuiKind,
+  type GenuiLib,
+  type GenuiSurfaceDocument,
+  GenuiSurfaceDocument as GenuiSurfaceDocumentSchema,
+  hostFsLocation,
+  isSafeRamulusHref,
+  stabilizeStreamingHtml,
+} from "@ramulus/core";
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import { openRamulusUri } from "../../model/ramulus-navigation.ts";
+import { copyClientText, openExternalUrl, saveClientFile } from "../../platform-io.ts";
+import { ShellContext } from "../../shell/context.ts";
+import { popSystemChromeOverride, pushSystemChromeOverride } from "../../theme-transition.ts";
+import { CodeBlock } from "./CodeBlock.tsx";
+import {
+  buildGenuiSrcDoc,
+  buildGenuiStreamingShellDoc,
+  buildStandaloneGenuiExportHtml,
+  type GenuiStreamPatchPayload,
+  inferGenuiLibs,
+  postGenuiStreamPatch,
+  postRamulusThemeToFrame,
+  type RamulusVisualSnapshot,
+  readRamulusVisualSnapshot,
+  rewriteRawLocalMediaTags,
+  subscribeRamulusVisualTheme,
+} from "./genui-kit.ts";
+import { loadOfflineGenuiLibs } from "./genui-libs.ts";
+import { type GenuiStatePatch, patchGenuiSurfaceState, readGenuiSurfaceState } from "./genui-state.ts";
+import { type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
+import { sanitizeUntrustedSvg } from "./InlineHtmlCard.tsx";
+import { prewarmMermaid, renderMermaidSvgForGenui } from "./InlineMermaid.tsx";
+import { useSandboxedFrameSrc } from "./use-sandbox-frame.ts";
+import { resolveFileTarget, type WorkspacePathCandidate } from "./workspace-href.ts";
+
+const DEFAULT_INLINE_MAX_HEIGHT = 1500;
+const INLINE_CLIP_HYSTERESIS = 220;
+const EXPANDED_INLINE_MAX_HEIGHT = 3600;
+const GENUI_MEDIA_MIME = "application/vnd.ramulus.genui+json";
+const STREAM_PATCH_THROTTLE_MS = 85;
+const DOUBLE_BUFFER_SWAP_TIMEOUT_MS = 550;
+
+// Ensures at most one GenUI card displays a fine-pointer hover toolbar at a time (prevents sticky hover across fast iframe transitions).
+let activeGenuiHoverClear: (() => void) | null = null;
+
+function genuiResourceKey(scopeKey: string, id: string): string {
+  return `genui:${scopeKey}:${id}`;
+}
+
+function genuiMediaCacheKey(id: string): string {
+  return `genui:${id}`;
+}
+
+function sanitizeExportBaseName(title: string): string {
+  const cleaned = title
+    .replace(/[\\/:*?"<>|\r\n]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 64);
+  return cleaned || "ramulus-genui";
+}
+
+const MAX_LIGHTBOX_SRC_CHARS = 12_000_000;
+const MAX_LIGHTBOX_GALLERY_ITEMS = 24;
+const MAX_LIGHTBOX_GALLERY_CHARS = 24_000_000;
+const MAX_GENUI_RPC_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_GENUI_RPC_IMAGES_PER_FRAME = 32;
+const MAX_GENUI_RPC_MEDIA_BYTES = 25 * 1024 * 1024;
+const MAX_GENUI_RPC_MEDIA_PER_FRAME = 8;
+const MAX_GENUI_RPC_TEXT_BYTES = 64 * 1024;
+const MAX_GENUI_RPC_TEXT_LINES = 400;
+const DEFAULT_GENUI_IMAGE_MAX_EDGE = 960;
+const MIN_GENUI_IMAGE_MAX_EDGE = 240;
+const MAX_GENUI_IMAGE_MAX_EDGE = 1600;
+const GENUI_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)$/i;
+const GENUI_VIDEO_EXT_RE = /\.(?:mp4|webm|mov|m4v|ogv)$/i;
+const GENUI_AUDIO_EXT_RE = /\.(?:mp3|wav|ogg|m4a|aac|flac|opus|weba)$/i;
+const GENUI_ASSET_PREFIX = "genui-asset:";
+const GENUI_ASSET_KEY_RE = /^[a-f0-9]{64}\.[a-z0-9]{2,6}$/i;
+
+function parseGenuiAssetKey(rawPath: string): string | null {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith(GENUI_ASSET_PREFIX)) return null;
+  const key = trimmed.slice(GENUI_ASSET_PREFIX.length);
+  return GENUI_ASSET_KEY_RE.test(key) ? key.toLowerCase() : null;
+}
+
+function inferMediaMimeAndKind(filePath: string): { mime: string; kind: "video" | "audio" } | null {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return { mime: "video/mp4", kind: "video" };
+  if (lower.endsWith(".webm")) return { mime: "video/webm", kind: "video" };
+  if (lower.endsWith(".mov")) return { mime: "video/quicktime", kind: "video" };
+  if (lower.endsWith(".ogv")) return { mime: "video/ogg", kind: "video" };
+  if (lower.endsWith(".mp3")) return { mime: "audio/mpeg", kind: "audio" };
+  if (lower.endsWith(".wav")) return { mime: "audio/wav", kind: "audio" };
+  if (lower.endsWith(".ogg") || lower.endsWith(".opus")) return { mime: "audio/ogg", kind: "audio" };
+  if (lower.endsWith(".m4a")) return { mime: "audio/mp4", kind: "audio" };
+  if (lower.endsWith(".aac")) return { mime: "audio/aac", kind: "audio" };
+  if (lower.endsWith(".flac")) return { mime: "audio/flac", kind: "audio" };
+  if (lower.endsWith(".weba")) return { mime: "audio/webm", kind: "audio" };
+  return null;
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  return `${(bytes / 1024).toFixed(bytes < 10_240 ? 1 : 0)} KB`;
+}
+
+function formatGenuiSubmitText(payload: Record<string, unknown>, fallbackTitle?: string): string {
+  if (typeof payload.text === "string" && payload.text.trim()) {
+    return payload.text.trim().slice(0, 16_000);
+  }
+  const lines: string[] = [];
+  const heading =
+    typeof payload.summary === "string" && payload.summary.trim()
+      ? payload.summary.trim()
+      : typeof payload.title === "string" && payload.title.trim()
+        ? payload.title.trim()
+        : fallbackTitle?.trim() || "";
+  if (heading) lines.push(heading);
+  if (Array.isArray(payload.choices) && payload.choices.length > 0) {
+    for (const item of payload.choices.slice(0, 40)) {
+      const s = typeof item === "string" ? item.trim() : String(item ?? "").trim();
+      if (s) lines.push(`- ${s}`);
+    }
+  }
+  if (typeof payload.note === "string" && payload.note.trim()) {
+    lines.push(payload.note.trim());
+  }
+  if (payload.data !== undefined && lines.length === 0) {
+    try {
+      lines.push(JSON.stringify(payload.data, null, 2));
+    } catch {
+      // Ignore non-serializable data
+    }
+  }
+  return lines.join("\n").slice(0, 16_000);
+}
+
+interface ResolvedGenuiImageRef {
+  workspaceId: string;
+  path: string;
+  crossWorkspace: boolean;
+  displayPath: string;
+  name: string;
+  isSvg: boolean;
+  assetKey?: string | undefined;
+}
+
+type ThumbnailCapableClient = {
+  readFileThumbnail?: (
+    workspaceId: string,
+    path: string,
+    opts?: { maxEdge?: number; signal?: AbortSignal; previous?: Blob; allowLarge?: boolean },
+  ) => Promise<Blob>;
+  getGenuiAsset?: (
+    genuiId: string,
+    assetKey: string,
+    opts?: { agentId?: string | null; petId?: string | null; resourceId?: string | null; signal?: AbortSignal },
+  ) => Promise<Blob>;
+};
+
+function inferImageMimeFromPath(filePath: string): string {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".avif")) return "image/avif";
+  if (lower.endsWith(".bmp")) return "image/bmp";
+  if (lower.endsWith(".ico")) return "image/x-icon";
+  return "image/png";
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const nativeToBase64 = (Uint8Array.prototype as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof nativeToBase64 === "function") {
+    return nativeToBase64.call(bytes);
+  }
+  // 24,576 = 8,192 * 3 bytes: strictly divisible by 3 so intermediate btoa() chunks never emit '=' padding
+  // mid-stream, while keeping per-chunk string concatenation bounded across all JS engines.
+  const chunkSize = 0x6000;
+  let out = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    let chunk = "";
+    for (let j = 0; j < slice.length; j++) chunk += String.fromCharCode(slice[j] ?? 0);
+    out += btoa(chunk);
+  }
+  return out;
+}
+
+function pickHostScopeId(...candidates: Array<string | null | undefined>): string | undefined {
+  for (const id of candidates) {
+    if (id && id.includes("~")) return id;
+  }
+  for (const id of candidates) {
+    if (id) return id;
+  }
+  return undefined;
+}
+
+async function blobToSafeGenuiDataUrl(blob: Blob, fallbackMime: string): Promise<string> {
+  if (blob.size > MAX_GENUI_RPC_IMAGE_BYTES) {
+    throw new Error("Image exceeds inline preview size limit");
+  }
+  const rawMime = (blob.type || fallbackMime || "image/png").split(";", 1)[0]?.trim().toLowerCase() || "image/png";
+  if (rawMime === "image/svg+xml") {
+    const rawSvg = await blob.text();
+    const cleanSvg = sanitizeUntrustedSvg(rawSvg);
+    if (!cleanSvg) throw new Error("SVG image could not be sanitized");
+    const encoded = new TextEncoder().encode(cleanSvg);
+    return `data:image/svg+xml;base64,${bytesToBase64(encoded)}`;
+  }
+  const spec = RASTER_MIME_EXT[rawMime];
+  if (!spec) throw new Error(`Unsupported image MIME type: ${rawMime}`);
+  const buf = await blob.arrayBuffer();
+  return `data:${spec.mime};base64,${bytesToBase64(new Uint8Array(buf))}`;
+}
+
+function clampGenuiMaxEdge(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return DEFAULT_GENUI_IMAGE_MAX_EDGE;
+  return Math.max(MIN_GENUI_IMAGE_MAX_EDGE, Math.min(MAX_GENUI_IMAGE_MAX_EDGE, Math.round(raw)));
+}
+
+const RASTER_MIME_EXT: Record<string, { mime: string; ext: string }> = {
+  "image/png": { mime: "image/png", ext: "png" },
+  "image/jpeg": { mime: "image/jpeg", ext: "jpg" },
+  "image/jpg": { mime: "image/jpeg", ext: "jpg" },
+  "image/webp": { mime: "image/webp", ext: "webp" },
+  "image/gif": { mime: "image/gif", ext: "gif" },
+  "image/avif": { mime: "image/avif", ext: "avif" },
+  "image/bmp": { mime: "image/bmp", ext: "bmp" },
+  "image/x-icon": { mime: "image/x-icon", ext: "ico" },
+  "image/vnd.microsoft.icon": { mime: "image/x-icon", ext: "ico" },
+};
+
+const HAS_IMAGE_EXT_RE = /\.(?:svg|png|jpe?g|webp|gif|avif|bmp|ico)$/i;
+
+function normalizeLightboxName(rawName: unknown, fallbackTitle: string, ext: string): string {
+  const base =
+    typeof rawName === "string" && rawName.trim() ? rawName.trim().slice(0, 80) : sanitizeExportBaseName(fallbackTitle);
+  return HAS_IMAGE_EXT_RE.test(base) ? base : `${base}.${ext}`;
+}
+
+function decodeBase64ToBytes(rawB64: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    const compact = rawB64.replace(/\s+/g, "");
+    const bin = atob(compact);
+    const bytes = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+interface DecodedLightboxMedia {
+  blob: Blob;
+  name: string;
+  previewUrl?: string | undefined;
+}
+
+function decodeLightboxSource(rawSrc: string, rawName: unknown, fallbackTitle: string): DecodedLightboxMedia | null {
+  const trimmed = rawSrc.trim();
+  if (!trimmed || trimmed.length > MAX_LIGHTBOX_SRC_CHARS) return null;
+
+  const strippedXml = trimmed
+    .replace(/^\uFEFF/, "")
+    .trim()
+    .replace(/^<\?xml\b[\s\S]*?\?>\s*/i, "")
+    .replace(/^<!doctype\b[^>]*>\s*/i, "");
+  if (/^<svg[\s>]/i.test(strippedXml)) {
+    const cleanSvg = sanitizeUntrustedSvg(strippedXml);
+    if (!cleanSvg) return null;
+    return {
+      blob: new Blob([cleanSvg], { type: "image/svg+xml;charset=utf-8" }),
+      name: normalizeLightboxName(rawName, fallbackTitle, "svg"),
+    };
+  }
+
+  const svgDataMatch = /^data:image\/svg\+xml((?:;[a-z0-9._-]+(?:=[^;,]+)?)*),(.*)$/is.exec(trimmed);
+  if (svgDataMatch) {
+    const params = (svgDataMatch[1] ?? "").toLowerCase();
+    const body = svgDataMatch[2] ?? "";
+    let svgText = "";
+    if (/;base64(?:;|$)/.test(params)) {
+      const bytes = decodeBase64ToBytes(body);
+      if (!bytes) return null;
+      svgText = new TextDecoder("utf-8").decode(bytes);
+    } else {
+      try {
+        svgText = decodeURIComponent(body);
+      } catch {
+        if (/<svg[\s>]/i.test(body)) svgText = body;
+        else return null;
+      }
+    }
+    const cleanSvg = sanitizeUntrustedSvg(svgText);
+    if (!cleanSvg) return null;
+    return {
+      blob: new Blob([cleanSvg], { type: "image/svg+xml;charset=utf-8" }),
+      name: normalizeLightboxName(rawName, fallbackTitle, "svg"),
+    };
+  }
+
+  const rasterMatch = /^data:(image\/[a-z0-9.+-]+)(?:;[a-z0-9._-]+(?:=[^;,]+)?)*;base64,([A-Za-z0-9+/=\s]+)$/i.exec(
+    trimmed,
+  );
+  if (rasterMatch?.[1] && rasterMatch[2]) {
+    const spec = RASTER_MIME_EXT[rasterMatch[1].toLowerCase()];
+    if (!spec) return null;
+    const compactB64 = rasterMatch[2].replace(/\s+/g, "");
+    const bytes = decodeBase64ToBytes(compactB64);
+    if (!bytes) return null;
+    return {
+      blob: new Blob([bytes], { type: spec.mime }),
+      name: normalizeLightboxName(rawName, fallbackTitle, spec.ext),
+      previewUrl: `data:${spec.mime};base64,${compactB64}`,
+    };
+  }
+
+  return null;
+}
+
+export interface InlineGenuiProps {
+  directive: GenuiDirective;
+  agentId?: string | undefined;
+  petId?: string | undefined;
+  /** Optional multi-Host resource scope hint (e.g. `peer~...`) when workspaceId/agentId are absent. */
+  hostScopeId?: string | undefined;
+  workspaceId?: string | undefined;
+  workspacePath?: string | null | undefined;
+  workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
+  knownFiles?: ReadonlySet<string> | null | undefined;
+  onOpenFile?: ((path: string, line?: number, opts?: { endLine?: number; workspaceId?: string }) => void) | undefined;
+  onOpenDiff?: ((path: string) => void) | undefined;
+  onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
+  onSendComposer?: ((text: string) => void) | undefined;
+  onOpenRamulusUri?: ((uri: string) => void) | undefined;
+  onCopy?: ((text: string) => void) | undefined;
+  onOpenLightbox?: ((blob: Blob, name: string) => void) | undefined;
+  /** True while an inline ```genui fence is still streaming; renders progressively in a persistent sandbox shell. */
+  streaming?: boolean | undefined;
+  /** Live partial HTML body while streaming an inline ```genui fence. */
+  streamingHtml?: string | undefined;
+  /** Declared libraries from a streaming ```genui fence header for parallel preloading. */
+  streamingLibs?: readonly GenuiLib[] | undefined;
+  /** Whether the surrounding Markdown fence received a genuine closing delimiter (defaults to `true` for persisted surfaces). */
+  fenceClosed?: boolean | undefined;
+  /** Optional live streaming metadata for calm progress indication while composing inline ```genui. */
+  streamingMeta?: { kind?: GenuiKind; bytes?: number } | undefined;
+  /** Optional direct document override for inline ```genui blocks, deterministic tests, or synthetic previews. */
+  documentOverride?: GenuiSurfaceDocument | undefined;
+}
+
+export const InlineGenui = memo(function InlineGenui({
+  directive,
+  agentId,
+  petId,
+  hostScopeId,
+  workspaceId,
+  workspacePath,
+  workspaces,
+  onOpenFile,
+  onOpenDiff,
+  onFillComposer,
+  onSendComposer,
+  onOpenRamulusUri,
+  onCopy,
+  onOpenLightbox,
+  streaming = false,
+  streamingHtml,
+  streamingLibs,
+  fenceClosed = true,
+  streamingMeta,
+  documentOverride,
+}: InlineGenuiProps) {
+  const t = useT();
+  const api = useContext(ShellContext);
+  const lightbox = useImageLightbox();
+  const frameId = useId();
+  const nonce = useMemo(() => `rmg-${Math.random().toString(36).slice(2)}`, []);
+  const streamNonce = useMemo(() => `rmgs-${Math.random().toString(36).slice(2)}`, []);
+  const modalNonce = useMemo(() => `rmgm-${Math.random().toString(36).slice(2)}`, []);
+
+  const hostScope = pickHostScopeId(hostScopeId, workspaceId, agentId, petId);
+  const ownerHint = agentId || petId || workspaceId || hostScopeId || directive.id;
+  const scope: CacheScope | null = useMemo(() => {
+    if (!api) return null;
+    const resolved = api.host.scopeForResource?.(ownerHint);
+    if (resolved) return resolved;
+    const h = api.host.getState().host;
+    return h?.id ? { hostId: h.id, dataEpoch: h.dataEpoch ?? "", grantId: null } : null;
+  }, [api, ownerHint]);
+  const scopeKey = scope ? cacheScopeKey(scope) : "local";
+  const resKey = genuiResourceKey(scopeKey, directive.id);
+
+  // Frame-0 synchronous warm lookup from ResourceCache so tab switches and virtual scroll remounts never flash.
+  const initialWarmDoc = useMemo<GenuiSurfaceDocument | null>(() => {
+    if (streaming) return null;
+    if (documentOverride) return documentOverride;
+    return api?.host.resources?.peek<GenuiSurfaceDocument>(resKey)?.data ?? null;
+  }, [api, documentOverride, resKey, streaming]);
+
+  const [docState, setDoc] = useState<GenuiSurfaceDocument | null>(initialWarmDoc);
+  const doc = !streaming && documentOverride ? documentOverride : docState;
+  const [loading, setLoading] = useState<boolean>(!streaming && !initialWarmDoc);
+  const [error, setError] = useState<string | null>(null);
+  const [runtimeError, setRuntimeError] = useState<string | null>(null);
+  const [auditIssue, setAuditIssue] = useState<"empty_mount" | "empty_render" | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+  const surfaceStateKey = `${scopeKey}:${ownerHint}:${doc?.id ?? directive.id}`;
+  const [libScripts, setLibScripts] = useState<Partial<Record<GenuiLib, string>>>({});
+  const libScriptsRef = useRef(libScripts);
+  libScriptsRef.current = libScripts;
+  const [libsReady, setLibsReady] = useState<boolean>(() =>
+    Boolean(initialWarmDoc && inferGenuiLibs(initialWarmDoc.html, initialWarmDoc.libs).length === 0),
+  );
+  const [libsFailed, setLibsFailed] = useState(false);
+  const [view, setView] = useState<"preview" | "source">("preview");
+  const [viewEverSource, setViewEverSource] = useState(false);
+  const [measuredHeight, setMeasuredHeight] = useState<number>(directive.height ?? initialWarmDoc?.heightHint ?? 240);
+  const [heightExpanded, setHeightExpanded] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+  const [hovered, setHovered] = useState(false);
+  const hoverLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  // Progressive streaming shell + double-buffered atomic cutover state
+  const [streamShellEverActivated, setStreamShellEverActivated] = useState(false);
+  const [streamShellReady, setStreamShellReady] = useState(false);
+  const [streamShellPainted, setStreamShellPainted] = useState(false);
+  const [canonicalReady, setCanonicalReady] = useState(false);
+
+  const initialSnapshotRef = useRef<RamulusVisualSnapshot | null>(null);
+  if (initialSnapshotRef.current === null) {
+    initialSnapshotRef.current = readRamulusVisualSnapshot();
+  }
+  const latestSnapshotRef = useRef<RamulusVisualSnapshot>(initialSnapshotRef.current);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const streamIframeRef = useRef<HTMLIFrameElement>(null);
+  const modalIframeRef = useRef<HTMLIFrameElement>(null);
+  const streamPatchSeqRef = useRef(0);
+  const streamLastSentSigRef = useRef("");
+  const streamLastSentAtRef = useRef(0);
+  const streamPatchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestStreamPatchRef = useRef<Omit<GenuiStreamPatchPayload, "seq"> | null>(null);
+  const streamingRef = useRef(streaming);
+  streamingRef.current = streaming;
+  const mermaidSvgsRef = useRef<Map<string, string>>(new Map());
+  const resolvedImagesRef = useRef<Map<string, { url: string; maxEdge: number }>>(new Map());
+  const loadedMediaKeysRef = useRef<Set<string>>(new Set());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const resolveGenuiImageRef = useCallback(
+    (rawPath: string): ResolvedGenuiImageRef | null => {
+      const trimmed = rawPath.trim();
+      if (!trimmed || trimmed.length > 1024 || /[\r\n\0]/.test(trimmed)) return null;
+      const assetKey = parseGenuiAssetKey(trimmed);
+      if (assetKey && GENUI_IMAGE_EXT_RE.test(assetKey)) {
+        return {
+          workspaceId: workspaceId ?? "",
+          path: assetKey,
+          crossWorkspace: false,
+          displayPath: trimmed,
+          name: assetKey,
+          isSvg: /\.svg$/i.test(assetKey),
+          assetKey,
+        };
+      }
+      if (/^(?:https?|data|blob|javascript|vbscript):/i.test(trimmed)) return null;
+      const resolved = resolveFileTarget({
+        href: trimmed,
+        activeWorkspaceId: workspaceId,
+        activeWorkspacePath: workspacePath,
+        workspaces,
+      });
+      if (resolved.kind === "workspace" && GENUI_IMAGE_EXT_RE.test(resolved.path)) {
+        const name = resolved.path.split("/").pop() || resolved.path;
+        return {
+          workspaceId: resolved.workspaceId,
+          path: resolved.path,
+          crossWorkspace: resolved.crossWorkspace,
+          displayPath: resolved.path,
+          name,
+          isSvg: /\.svg$/i.test(resolved.path),
+        };
+      }
+      if (resolved.kind === "external-local" && GENUI_IMAGE_EXT_RE.test(resolved.absPath)) {
+        const hostFs = hostFsLocation(resolved.absPath, hostScope);
+        if (!hostFs) return null;
+        const name = resolved.absPath.split(/[\\/]/).pop() || resolved.absPath;
+        return {
+          workspaceId: hostFs.workspaceId,
+          path: hostFs.path,
+          crossWorkspace: true,
+          displayPath: resolved.absPath,
+          name,
+          isSvg: /\.svg$/i.test(resolved.absPath),
+        };
+      }
+      return null;
+    },
+    [hostScope, workspaceId, workspacePath, workspaces],
+  );
+
+  const fetchGenuiArchivedAsset = useCallback(
+    (assetKey: string, signal?: AbortSignal): Promise<Blob> => {
+      const client = api?.host.client as ThumbnailCapableClient | undefined;
+      const getGenuiAsset = client?.getGenuiAsset;
+      const surfaceId = doc?.id ?? directive.id;
+      if (!client || !getGenuiAsset || !surfaceId || surfaceId.startsWith("inline_genui_")) {
+        return Promise.reject(new Error("GenUI asset storage unavailable"));
+      }
+      const assetResKey = `genuiAsset:${scopeKey}:${surfaceId}:${assetKey}`;
+      const fetcher = (sig?: AbortSignal) =>
+        getGenuiAsset.call(client, surfaceId, assetKey, {
+          agentId: agentId ?? null,
+          petId: petId ?? null,
+          resourceId: ownerHint,
+          ...(sig ? { signal: sig } : {}),
+        });
+      if (api?.host.resources) {
+        return api.host.resources.read(assetResKey, (sig) => fetcher(sig), {
+          staleTimeMs: 300_000,
+          gcTimeMs: 900_000,
+          ...(signal ? { signal } : {}),
+        });
+      }
+      return fetcher(signal);
+    },
+    [agentId, api, directive.id, doc?.id, ownerHint, petId, scopeKey],
+  );
+
+  const isResourceRelayRoute = useCallback(
+    (resourceId?: string): boolean =>
+      (api?.host.routeKindForResource?.(resourceId) ?? api?.host.client?.getRouteKind?.() ?? null) === "relay",
+    [api],
+  );
+
+  const readFullGenuiImageBlob = useCallback(
+    (ref: ResolvedGenuiImageRef, signal?: AbortSignal, opts?: { allowLarge?: boolean }): Promise<Blob> => {
+      if (ref.assetKey) {
+        return fetchGenuiArchivedAsset(ref.assetKey, signal);
+      }
+      const client = api?.host.client;
+      if (!client?.readFilePreview) return Promise.reject(new Error("Host file preview unavailable"));
+      const fileResKey = `filePreview:${ref.workspaceId}:${ref.path}`;
+      const previewOpts = opts?.allowLarge ? { allowLarge: true } : undefined;
+      if (api?.host.resources) {
+        return api.host.resources.read(
+          fileResKey,
+          (sig) => {
+            const prev = api.host.resources?.peek<Blob>(fileResKey)?.data;
+            return prev instanceof Blob
+              ? client.readFilePreview(ref.workspaceId, ref.path, sig, prev, previewOpts)
+              : client.readFilePreview(ref.workspaceId, ref.path, sig, undefined, previewOpts);
+          },
+          {
+            staleTimeMs: 30_000,
+            gcTimeMs: 300_000,
+            tags: [`files:${ref.workspaceId}`],
+            ...(opts?.allowLarge ? { force: true } : {}),
+            ...(signal ? { signal } : {}),
+          },
+        );
+      }
+      return client.readFilePreview(ref.workspaceId, ref.path, signal, undefined, previewOpts);
+    },
+    [api, fetchGenuiArchivedAsset],
+  );
+
+  const loadGenuiImageDataUrl = useCallback(
+    async (
+      rawPath: string,
+      requestedMaxEdge?: unknown,
+      opts?: { allowLarge?: boolean; force?: boolean },
+    ): Promise<{ url: string; name: string; path: string }> => {
+      const trimmed = rawPath.trim();
+      const ref = resolveGenuiImageRef(trimmed);
+      if (!ref) throw new Error("Image path not accessible");
+      const client = api?.host.client;
+      const isRelayRoute = isResourceRelayRoute(ref.workspaceId);
+      const maxEdge = isRelayRoute
+        ? Math.min(clampGenuiMaxEdge(requestedMaxEdge), 960)
+        : clampGenuiMaxEdge(requestedMaxEdge);
+      const warm = opts?.force ? undefined : resolvedImagesRef.current.get(trimmed);
+      if (warm && (ref.isSvg || ref.assetKey || warm.maxEdge >= maxEdge)) {
+        return { url: warm.url, name: ref.name, path: ref.displayPath };
+      }
+      if (!warm && resolvedImagesRef.current.size >= MAX_GENUI_RPC_IMAGES_PER_FRAME) {
+        throw new Error("Image limit reached");
+      }
+      if (!ref.assetKey && !client?.readFilePreview) throw new Error("Host file preview unavailable");
+      const readThumb = (client as ThumbnailCapableClient | undefined)?.readFileThumbnail;
+      const allowLarge = opts?.allowLarge === true;
+      let blob: Blob;
+      if (ref.assetKey) {
+        blob = await fetchGenuiArchivedAsset(ref.assetKey);
+      } else if (!ref.isSvg && typeof readThumb === "function" && client) {
+        const thumbResKey = `fileThumb:${ref.workspaceId}:${ref.path}:${maxEdge}`;
+        try {
+          blob = await (api?.host.resources
+            ? api.host.resources.read(
+                thumbResKey,
+                (sig) => {
+                  const prev = api.host.resources?.peek<Blob>(thumbResKey)?.data;
+                  return readThumb.call(client, ref.workspaceId, ref.path, {
+                    maxEdge,
+                    signal: sig,
+                    ...(prev instanceof Blob ? { previous: prev } : {}),
+                    ...(allowLarge ? { allowLarge: true } : {}),
+                  });
+                },
+                {
+                  staleTimeMs: 30_000,
+                  gcTimeMs: 300_000,
+                  tags: [`files:${ref.workspaceId}`],
+                  ...(allowLarge || opts?.force ? { force: true } : {}),
+                },
+              )
+            : readThumb.call(client, ref.workspaceId, ref.path, {
+                maxEdge,
+                ...(allowLarge ? { allowLarge: true } : {}),
+              }));
+        } catch (err) {
+          if (
+            (err instanceof HostRequestError && err.code === "relay_large_media") ||
+            (err instanceof DOMException && err.name === "AbortError")
+          ) {
+            throw err;
+          }
+          // Fall back to direct file preview when thumbnail generation fails or is unavailable on older Hosts.
+          blob = await readFullGenuiImageBlob(ref, undefined, { allowLarge });
+        }
+      } else {
+        blob = await readFullGenuiImageBlob(ref, undefined, { allowLarge });
+      }
+      const url = await blobToSafeGenuiDataUrl(blob, inferImageMimeFromPath(ref.path));
+      if (!warm || maxEdge >= warm.maxEdge) {
+        resolvedImagesRef.current.set(trimmed, {
+          url,
+          maxEdge: ref.isSvg || ref.assetKey ? MAX_GENUI_IMAGE_MAX_EDGE : maxEdge,
+        });
+      }
+      return { url, name: ref.name, path: ref.displayPath };
+    },
+    [api, fetchGenuiArchivedAsset, isResourceRelayRoute, readFullGenuiImageBlob, resolveGenuiImageRef],
+  );
+
+  const loadGenuiMediaBuffer = useCallback(
+    async (
+      rawPath: string,
+      opts?: { allowLarge?: boolean },
+    ): Promise<{
+      buffer: ArrayBuffer;
+      mime: string;
+      name: string;
+      path: string;
+      kind: "video" | "audio";
+      size: number;
+    }> => {
+      const trimmed = rawPath.trim();
+      if (!trimmed || trimmed.length > 1024 || /[\r\n\0]/.test(trimmed)) {
+        throw new Error("Invalid media path");
+      }
+      if (
+        !loadedMediaKeysRef.current.has(trimmed) &&
+        loadedMediaKeysRef.current.size >= MAX_GENUI_RPC_MEDIA_PER_FRAME
+      ) {
+        throw new Error("Media preview limit reached");
+      }
+      const allowLarge = opts?.allowLarge === true;
+      const assetKey = parseGenuiAssetKey(trimmed);
+      let blob: Blob;
+      let displayPath = trimmed;
+      let name = trimmed.split(/[\\/]/).pop() || "media";
+      let inferred = inferMediaMimeAndKind(assetKey ?? trimmed);
+      let resourceScopeId: string | undefined = ownerHint;
+
+      if (assetKey) {
+        if (!inferred) throw new Error("Unsupported media format");
+        blob = await fetchGenuiArchivedAsset(assetKey);
+      } else {
+        if (/^(?:https?|data|blob|javascript|vbscript):/i.test(trimmed)) {
+          throw new Error("External media URLs are blocked");
+        }
+        const resolved = resolveFileTarget({
+          href: trimmed,
+          activeWorkspaceId: workspaceId,
+          activeWorkspacePath: workspacePath,
+          workspaces,
+        });
+        let targetWsId: string;
+        let targetPath: string;
+        if (
+          resolved.kind === "workspace" &&
+          (GENUI_VIDEO_EXT_RE.test(resolved.path) || GENUI_AUDIO_EXT_RE.test(resolved.path))
+        ) {
+          targetWsId = resolved.workspaceId;
+          targetPath = resolved.path;
+          displayPath = resolved.path;
+          name = resolved.path.split("/").pop() || resolved.path;
+          inferred = inferMediaMimeAndKind(resolved.path);
+        } else if (
+          resolved.kind === "external-local" &&
+          (GENUI_VIDEO_EXT_RE.test(resolved.absPath) || GENUI_AUDIO_EXT_RE.test(resolved.absPath))
+        ) {
+          const hostFs = hostFsLocation(resolved.absPath, hostScope);
+          if (!hostFs) throw new Error("Media path not accessible");
+          targetWsId = hostFs.workspaceId;
+          targetPath = hostFs.path;
+          displayPath = resolved.absPath;
+          name = resolved.absPath.split(/[\\/]/).pop() || resolved.absPath;
+          inferred = inferMediaMimeAndKind(resolved.absPath);
+        } else {
+          throw new Error("Unsupported or inaccessible media path");
+        }
+        resourceScopeId = targetWsId;
+        const client = api?.host.client;
+        if (!client?.readFilePreview) throw new Error("Host media preview unavailable");
+        const isRelayRoute = isResourceRelayRoute(targetWsId);
+        // Probe HEAD over Relay before pulling a multi-megabyte blob so >5 MiB media prompts confirmation without wasting bandwidth.
+        if (isRelayRoute && !allowLarge && typeof client.probeFilePreview === "function") {
+          const probed = await client.probeFilePreview(targetWsId, targetPath).catch(() => null);
+          if (probed && probed.size > 5 * 1024 * 1024) {
+            throw new HostRequestError(
+              413,
+              "relay_large_media",
+              `Large media (${Math.max(1, Math.round(probed.size / (1024 * 1024)))} MB) requires confirmation over Relay`,
+            );
+          }
+        }
+        const mediaResKey = `filePreview:${targetWsId}:${targetPath}`;
+        const previewOpts = allowLarge ? { allowLarge: true } : undefined;
+        blob = api?.host.resources
+          ? await api.host.resources.read(
+              mediaResKey,
+              (sig) => {
+                const prev = api.host.resources?.peek<Blob>(mediaResKey)?.data;
+                return prev instanceof Blob
+                  ? client.readFilePreview(targetWsId, targetPath, sig, prev, previewOpts)
+                  : client.readFilePreview(targetWsId, targetPath, sig, undefined, previewOpts);
+              },
+              {
+                staleTimeMs: 30_000,
+                gcTimeMs: 300_000,
+                tags: [`files:${targetWsId}`],
+                ...(allowLarge ? { force: true } : {}),
+              },
+            )
+          : await client.readFilePreview(targetWsId, targetPath, undefined, undefined, previewOpts);
+      }
+
+      if (!inferred) throw new Error("Unsupported media format");
+      const isRelayRoute = isResourceRelayRoute(resourceScopeId);
+      if (isRelayRoute && !allowLarge && blob.size > 5 * 1024 * 1024) {
+        throw new HostRequestError(
+          413,
+          "relay_large_media",
+          `Large media (${Math.max(1, Math.round(blob.size / (1024 * 1024)))} MB) requires confirmation over Relay`,
+        );
+      }
+      if (blob.size > MAX_GENUI_RPC_MEDIA_BYTES) {
+        throw new Error(`Media exceeds ${Math.round(MAX_GENUI_RPC_MEDIA_BYTES / (1024 * 1024))} MiB inline limit`);
+      }
+      loadedMediaKeysRef.current.add(trimmed);
+      const buffer = await blob.arrayBuffer();
+      const rawMime = (blob.type || inferred.mime).split(";", 1)[0]?.trim().toLowerCase() || inferred.mime;
+      const safeMime = rawMime.startsWith("video/") || rawMime.startsWith("audio/") ? rawMime : inferred.mime;
+      return {
+        buffer,
+        mime: safeMime,
+        name,
+        path: displayPath,
+        kind: inferred.kind,
+        size: blob.size,
+      };
+    },
+    [api, fetchGenuiArchivedAsset, hostScope, isResourceRelayRoute, ownerHint, workspaceId, workspacePath, workspaces],
+  );
+
+  const readWorkspaceFileForGenui = useCallback(
+    async (
+      rawPath: string,
+      opts?: { startLine?: unknown; endLine?: unknown; maxBytes?: unknown },
+    ): Promise<{
+      path: string;
+      content: string;
+      totalLines: number;
+      startLine: number;
+      endLine: number;
+      truncated: boolean;
+    }> => {
+      const trimmed = rawPath.trim();
+      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) {
+        throw new Error("Invalid file path");
+      }
+      const resolved = resolveFileTarget({
+        href: trimmed,
+        activeWorkspaceId: workspaceId,
+        activeWorkspacePath: workspacePath,
+        workspaces,
+      });
+      if (resolved.kind !== "workspace" || !resolved.path) {
+        throw new Error("Only files inside the active workspace can be read");
+      }
+      const client = api?.host.client;
+      if (!client?.readFile) throw new Error("Host file read unavailable");
+      const fileResKey = `file:${resolved.workspaceId}:${resolved.path}`;
+      const file = api?.host.resources
+        ? await api.host.resources.read(
+            fileResKey,
+            (sig) => client.readFile(resolved.workspaceId, resolved.path, sig),
+            {
+              staleTimeMs: 15_000,
+              gcTimeMs: 120_000,
+              tags: [`files:${resolved.workspaceId}`],
+            },
+          )
+        : await client.readFile(resolved.workspaceId, resolved.path);
+      if (file.text === null) throw new Error("Binary or oversized file cannot be displayed as text");
+      const allLines = file.text.replace(/\r\n?/g, "\n").split("\n");
+      const totalLines = allLines.length;
+      const reqStart =
+        typeof opts?.startLine === "number" && Number.isInteger(opts.startLine) && opts.startLine > 0
+          ? opts.startLine
+          : 1;
+      const reqEnd =
+        typeof opts?.endLine === "number" && Number.isInteger(opts.endLine) && opts.endLine >= reqStart
+          ? opts.endLine
+          : Math.min(totalLines, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
+      const boundedEnd = Math.min(totalLines, reqEnd, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
+      const maxBytes =
+        typeof opts?.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
+          ? Math.min(MAX_GENUI_RPC_TEXT_BYTES, Math.floor(opts.maxBytes))
+          : MAX_GENUI_RPC_TEXT_BYTES;
+      let content = allLines.slice(reqStart - 1, boundedEnd).join("\n");
+      let truncated = file.truncated || boundedEnd < Math.min(totalLines, reqEnd);
+      if (content.length > maxBytes) {
+        content = content.slice(0, maxBytes);
+        truncated = true;
+      }
+      return {
+        path: resolved.path,
+        content,
+        totalLines,
+        startLine: reqStart,
+        endLine: Math.max(reqStart, boundedEnd),
+        truncated,
+      };
+    },
+    [api, workspaceId, workspacePath, workspaces],
+  );
+
+  const readWorkspaceDiffForGenui = useCallback(
+    async (
+      rawPath: string,
+      areaRaw?: unknown,
+    ): Promise<{ path: string; area: "unstaged" | "staged"; patch: string; truncated: boolean }> => {
+      const trimmed = rawPath.trim();
+      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) {
+        throw new Error("Invalid diff path");
+      }
+      const resolved = resolveFileTarget({
+        href: trimmed,
+        activeWorkspaceId: workspaceId,
+        activeWorkspacePath: workspacePath,
+        workspaces,
+      });
+      const targetWsId = resolved.kind === "workspace" ? resolved.workspaceId : workspaceId;
+      const targetPath =
+        resolved.kind === "workspace" && resolved.path
+          ? resolved.path
+          : !trimmed.includes("..") && !trimmed.startsWith("/")
+            ? trimmed.replace(/^\.\//, "")
+            : null;
+      if (!targetWsId || !targetPath) {
+        throw new Error("Diff path must be inside the active workspace");
+      }
+      const area: "unstaged" | "staged" = areaRaw === "staged" ? "staged" : "unstaged";
+      const client = api?.host.client;
+      if (!client?.workspaceDiff) throw new Error("Host diff read unavailable");
+      const diffResKey = `diff:${targetWsId}:${area}:${targetPath}`;
+      const diff = api?.host.resources
+        ? await api.host.resources.read(diffResKey, (sig) => client.workspaceDiff(targetWsId, targetPath, area, sig), {
+            staleTimeMs: 10_000,
+            gcTimeMs: 60_000,
+            tags: [`diff:${targetWsId}`],
+          })
+        : await client.workspaceDiff(targetWsId, targetPath, area);
+      const rawPatch = diff.patch ?? "";
+      const truncated = rawPatch.length > MAX_GENUI_RPC_TEXT_BYTES;
+      return {
+        path: targetPath,
+        area,
+        patch: truncated ? rawPatch.slice(0, MAX_GENUI_RPC_TEXT_BYTES) : rawPatch,
+        truncated,
+      };
+    },
+    [api, workspaceId, workspacePath, workspaces],
+  );
+
+  const exportResolvedImageMap = useCallback((): Record<string, string> => {
+    const out: Record<string, string> = {};
+    for (const [k, v] of resolvedImagesRef.current.entries()) out[k] = v.url;
+    return out;
+  }, []);
+
+  const clearHoverSelfRef = useRef<() => void>(() => {});
+  clearHoverSelfRef.current = () => {
+    if (hoverLeaveTimerRef.current) {
+      clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+    setHovered(false);
+  };
+  const activateHover = useCallback(() => {
+    if (hoverLeaveTimerRef.current) {
+      clearTimeout(hoverLeaveTimerRef.current);
+      hoverLeaveTimerRef.current = null;
+    }
+    if (activeGenuiHoverClear && activeGenuiHoverClear !== clearHoverSelfRef.current) {
+      activeGenuiHoverClear();
+    }
+    activeGenuiHoverClear = clearHoverSelfRef.current;
+    setHovered(true);
+  }, []);
+  const scheduleHoverClear = useCallback(() => {
+    if (hoverLeaveTimerRef.current) clearTimeout(hoverLeaveTimerRef.current);
+    hoverLeaveTimerRef.current = setTimeout(() => {
+      hoverLeaveTimerRef.current = null;
+      if (activeGenuiHoverClear === clearHoverSelfRef.current) activeGenuiHoverClear = null;
+      setHovered(false);
+    }, 160);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (hoverLeaveTimerRef.current) clearTimeout(hoverLeaveTimerRef.current);
+      if (streamPatchTimerRef.current) clearTimeout(streamPatchTimerRef.current);
+      if (activeGenuiHoverClear === clearHoverSelfRef.current) activeGenuiHoverClear = null;
+    },
+    [],
+  );
+
+  // Fetch GenUI document via Client SDK with ResourceCache dedup + offline IndexedDB fallback.
+  useEffect(() => {
+    if (streaming) return;
+    if (documentOverride) {
+      setDoc((prev) =>
+        prev &&
+        prev.id === documentOverride.id &&
+        prev.html === documentOverride.html &&
+        prev.title === documentOverride.title &&
+        prev.kind === documentOverride.kind &&
+        prev.libs.join(",") === documentOverride.libs.join(",")
+          ? prev
+          : documentOverride,
+      );
+      setLoading(false);
+      setError(null);
+      if (documentOverride.heightHint) setMeasuredHeight(documentOverride.heightHint);
+      return;
+    }
+    const client = api?.host.client;
+    const getGenui = client?.getGenui;
+    if (!client || !getGenui) {
+      setLoading(false);
+      setError("unavailable");
+      return;
+    }
+
+    const warm = api?.host.resources?.peek<GenuiSurfaceDocument>(resKey)?.data ?? null;
+    if (warm && retrySeq === 0) {
+      setDoc(warm);
+      setLoading(false);
+      setError(null);
+      if (warm.heightHint && !directive.height) setMeasuredHeight(warm.heightHint);
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoading(true);
+    setError(null);
+
+    const fetchAndCache = async (signal: AbortSignal): Promise<GenuiSurfaceDocument> => {
+      try {
+        const fetched = await getGenui.call(client, directive.id, {
+          agentId: agentId ?? null,
+          petId: petId ?? null,
+          resourceId: ownerHint,
+          signal,
+        });
+        if (scope && api?.host.cache) {
+          void api.host.cache
+            .putMedia(
+              scope,
+              genuiMediaCacheKey(directive.id),
+              new Blob([JSON.stringify(fetched)], { type: GENUI_MEDIA_MIME }),
+            )
+            .catch(() => {});
+        }
+        return fetched;
+      } catch (err) {
+        if (signal.aborted) throw err;
+        // Offline / weak-network fallback to scoped IndexedDB cache.
+        if (scope && api?.host.cache) {
+          try {
+            const cachedBlob = await api.host.cache.getMedia(scope, genuiMediaCacheKey(directive.id));
+            if (cachedBlob) {
+              const parsed = GenuiSurfaceDocumentSchema.safeParse(JSON.parse(await cachedBlob.text()));
+              if (parsed.success) return parsed.data;
+            }
+          } catch {
+            // Fall through to original error
+          }
+        }
+        throw err;
+      }
+    };
+
+    const req = api?.host.resources
+      ? api.host.resources.read(resKey, fetchAndCache, {
+          staleTimeMs: 300_000,
+          gcTimeMs: 900_000,
+          tags: [agentId ? `genui:${agentId}` : petId ? `genui:${petId}` : "genui"],
+          signal: controller.signal,
+          ...(retrySeq > 0 ? { force: true } : {}),
+        })
+      : fetchAndCache(controller.signal);
+
+    void req
+      .then((loaded) => {
+        if (cancelled) return;
+        setDoc(loaded);
+        setLoading(false);
+        setError(null);
+        const heightHint = loaded.heightHint;
+        if (heightHint && !directive.height) {
+          setMeasuredHeight((prev) => (prev === 240 ? heightHint : prev));
+        }
+      })
+      .catch((err) => {
+        if (cancelled || controller.signal.aborted) return;
+        setLoading(false);
+        setError(err instanceof Error ? err.message : "unavailable");
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    agentId,
+    api,
+    directive.height,
+    directive.id,
+    documentOverride,
+    ownerHint,
+    petId,
+    resKey,
+    retrySeq,
+    scope,
+    streaming,
+  ]);
+
+  const stabilizedStream = useMemo(() => {
+    if (!streaming || !streamingHtml) return null;
+    return stabilizeStreamingHtml(streamingHtml, { stripScripts: true, markOpenWidgets: true });
+  }, [streaming, streamingHtml]);
+
+  const canMountStreamShell = Boolean(streaming && stabilizedStream?.hasRenderableContent);
+  if (canMountStreamShell && !streamShellEverActivated) {
+    setStreamShellEverActivated(true);
+  }
+
+  const completeness = useMemo<GenuiCompletenessResult | null>(() => {
+    if (streaming || !doc) return null;
+    return checkGenuiCompleteness(doc.html, { fenceClosed });
+  }, [doc, fenceClosed, streaming]);
+
+  // If output stopped mid-script or mid-tag, render the stabilized safe HTML so partial content still displays cleanly without SyntaxError crashes.
+  const effectiveDocHtml = useMemo(() => {
+    if (!doc) return "";
+    if (!completeness || completeness.complete) return doc.html;
+    const hasScriptOrStyleTruncation = completeness.issues.some(
+      (i) =>
+        i.code === "unclosed_script" ||
+        i.code === "unclosed_style" ||
+        i.code === "unbalanced_script_syntax" ||
+        i.code === "truncated_tag" ||
+        i.code === "unclosed_fence",
+    );
+    if (!hasScriptOrStyleTruncation) return doc.html;
+    const safe = stabilizeStreamingHtml(doc.html, { stripScripts: true, markOpenWidgets: false });
+    if (!safe.bodyHtml.trim() && !safe.styles.trim()) return doc.html;
+    const styleBlock = safe.styles.trim() ? `<style>${safe.styles}</style>` : "";
+    return `${styleBlock}${safe.bodyHtml}`;
+  }, [completeness, doc]);
+
+  const effectiveLibs = useMemo(() => {
+    if (doc) return inferGenuiLibs(effectiveDocHtml, doc.libs);
+    if (streaming && (streamingHtml || streamingLibs?.length)) {
+      return inferGenuiLibs(streamingHtml ?? "", streamingLibs);
+    }
+    return [];
+  }, [doc, effectiveDocHtml, streaming, streamingHtml, streamingLibs]);
+  const effectiveLibsKey = effectiveLibs.join(",");
+
+  // Lazy load declared + inferred offline libraries (`chart`, `d3`, `katex`, `marked`, `react`, `three`) — starts in parallel during streaming!
+  useEffect(() => {
+    if (!doc && !streaming) return;
+    const requested = effectiveLibsKey ? (effectiveLibsKey.split(",") as GenuiLib[]) : [];
+    if (requested.length === 0 || requested.every((lib) => typeof libScriptsRef.current[lib] === "string")) {
+      setLibsFailed(false);
+      setLibsReady(true);
+      return;
+    }
+    let cancelled = false;
+    setLibsFailed(false);
+    setLibsReady(false);
+    void loadOfflineGenuiLibs(requested)
+      .then((loaded) => {
+        if (cancelled) return;
+        setLibScripts((prev) => ({ ...prev, ...loaded }));
+        setLibsReady(true);
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLibsFailed(true);
+          setLibsReady(true);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [doc, effectiveLibsKey, streaming]);
+
+  // Prewarm the lazy Mermaid chunk as soon as either streaming or loaded GenUI HTML references Mermaid.
+  useEffect(() => {
+    const source = doc?.html ?? (streaming ? (streamingHtml ?? "") : "");
+    if (!source) return;
+    if (source.includes("ramulus.mermaid") || source.includes("data-rm-mermaid")) {
+      prewarmMermaid();
+    }
+  }, [doc?.html, streaming, streamingHtml]);
+
+  const hasRequiredLibs = Boolean(
+    doc &&
+      (effectiveLibs.length === 0 || libsFailed || effectiveLibs.every((lib) => typeof libScripts[lib] === "string")),
+  );
+  const readyToRender = Boolean(!streaming && doc && libsReady && hasRequiredLibs);
+
+  // Track 1 (zero-reload in-place final morph) vs Track 2 (double-buffered clean canonical iframe cutover for scripted/lib cards).
+  const docNeedsCanonicalSwap = Boolean(
+    doc &&
+      (effectiveLibs.length > 0 ||
+        /<script\b/i.test(effectiveDocHtml) ||
+        /\bon[a-z]+\s*=/i.test(effectiveDocHtml) ||
+        /<(?:html|head|body)\b/i.test(effectiveDocHtml) ||
+        !streamShellPainted ||
+        viewEverSource),
+  );
+  const useStreamShellAsFinal = Boolean(
+    !streaming && doc && view === "preview" && streamShellPainted && !docNeedsCanonicalSwap && !viewEverSource,
+  );
+  const keepStreamShellMounted = Boolean(
+    view === "preview" &&
+      ((streaming && streamShellEverActivated) ||
+        useStreamShellAsFinal ||
+        (!streaming && streamShellPainted && docNeedsCanonicalSwap && !canonicalReady)),
+  );
+  const doubleBufferHolding = Boolean(
+    !streaming && doc && view === "preview" && docNeedsCanonicalSwap && streamShellPainted && !canonicalReady,
+  );
+  const doubleBufferStaging = Boolean(doubleBufferHolding && readyToRender);
+
+  const runtimeErrorTemplate = useMemo(() => t("genui.runtimeError", { message: "{message}" }), [t]);
+  const mermaidLoadingLabel = useMemo(() => t("genui.mermaidLoading"), [t]);
+  const mermaidZoomLabel = useMemo(() => t("genui.mermaidZoom"), [t]);
+  const kitLabels = useMemo<Record<string, string>>(
+    () => ({
+      previewUnavailable: t("genui.kit.previewUnavailable"),
+      retry: t("common.retry"),
+      relayLargeMediaTitle: t("preview.relayLargeMediaTitle"),
+      relayLargeMediaLoad: t("preview.relayLargeMediaLoad"),
+      before: t("genui.kit.before"),
+      after: t("genui.kit.after"),
+      wipe: t("genui.kit.wipe"),
+      sideBySide: t("genui.kit.sideBySide"),
+      zoom: t("genui.kit.zoom"),
+      dragCompare: t("genui.kit.dragCompare"),
+      spotlight: t("genui.kit.spotlight"),
+      grid: t("genui.kit.grid"),
+      all: t("genui.kit.all"),
+      shots: t("genui.kit.shots"),
+      compare: t("genui.kit.compare"),
+      openFullRes: t("genui.kit.openFullRes"),
+      prev: t("genui.kit.prev"),
+      next: t("genui.kit.next"),
+      audio: t("genui.kit.audio"),
+      video: t("genui.kit.video"),
+      loadingMedia: t("genui.kit.loadingMedia"),
+      open: t("genui.kit.open"),
+      mediaUnavailable: t("genui.kit.mediaUnavailable"),
+      openMediaWorkbench: t("genui.kit.openMediaWorkbench"),
+      details: t("genui.kit.details"),
+      copy: t("genui.kit.copy"),
+      loadingSnippet: t("genui.kit.loadingSnippet"),
+      unableReadFile: t("genui.kit.unableReadFile"),
+      diff: t("genui.kit.diff"),
+      openDiff: t("genui.kit.openDiff"),
+      noChanges: t("genui.kit.noChanges"),
+      loadingDiff: t("genui.kit.loadingDiff"),
+      unableReadDiff: t("genui.kit.unableReadDiff"),
+      filterRows: t("genui.kit.filterRows"),
+      noMatchingRows: t("genui.kit.noMatchingRows"),
+      rows: t("genui.kit.rows"),
+      clearFilter: t("genui.kit.clearFilter"),
+      copyTable: t("genui.kit.copyTable"),
+      tableView: t("genui.kit.tableView"),
+      cardView: t("genui.kit.cardView"),
+    }),
+    [t],
+  );
+
+  const streamShellConfigRef = useRef({
+    surfaceStateKey,
+    labels: kitLabels,
+    runtimeErrorTemplate,
+    mermaidLoadingLabel,
+    mermaidZoomLabel,
+  });
+  streamShellConfigRef.current = {
+    surfaceStateKey,
+    labels: kitLabels,
+    runtimeErrorTemplate,
+    mermaidLoadingLabel,
+    mermaidZoomLabel,
+  };
+
+  // Persistent streaming shell built ONCE when progressive streaming activates (never rebuilt per chunk!).
+  const streamShellSrcDoc = useMemo(() => {
+    if (!keepStreamShellMounted) return null;
+    const cfg = streamShellConfigRef.current;
+    return buildGenuiStreamingShellDoc({
+      nonce: streamNonce,
+      snapshot: latestSnapshotRef.current,
+      initialState: readGenuiSurfaceState(cfg.surfaceStateKey),
+      labels: cfg.labels,
+      runtimeErrorTemplate: cfg.runtimeErrorTemplate,
+      mermaidLoadingLabel: cfg.mermaidLoadingLabel,
+      mermaidZoomLabel: cfg.mermaidZoomLabel,
+    });
+  }, [keepStreamShellMounted, streamNonce]);
+
+  // Build canonical srcDoc once per loaded document + libs (NEVER rebuilt on theme changes — theme syncs live via postMessage!).
+  const srcDoc = useMemo(() => {
+    if (!doc || !readyToRender || view !== "preview" || useStreamShellAsFinal) return null;
+    return buildGenuiSrcDoc(effectiveDocHtml, {
+      nonce,
+      snapshot: latestSnapshotRef.current,
+      initialState: readGenuiSurfaceState(surfaceStateKey),
+      labels: kitLabels,
+      libs: effectiveLibs,
+      libScripts,
+      runtimeErrorTemplate,
+      mermaidLoadingLabel,
+      mermaidZoomLabel,
+    });
+  }, [
+    doc,
+    effectiveDocHtml,
+    effectiveLibs,
+    kitLabels,
+    libScripts,
+    mermaidLoadingLabel,
+    mermaidZoomLabel,
+    nonce,
+    readyToRender,
+    runtimeErrorTemplate,
+    surfaceStateKey,
+    useStreamShellAsFinal,
+    view,
+  ]);
+
+  const modalSrcDoc = useMemo(() => {
+    if (!doc || !readyToRender || !fullscreen) return null;
+    return buildGenuiSrcDoc(effectiveDocHtml, {
+      nonce: modalNonce,
+      snapshot: latestSnapshotRef.current,
+      initialState: readGenuiSurfaceState(surfaceStateKey),
+      labels: kitLabels,
+      libs: effectiveLibs,
+      libScripts,
+      runtimeErrorTemplate,
+      mermaidLoadingLabel,
+      mermaidZoomLabel,
+    });
+  }, [
+    doc,
+    effectiveDocHtml,
+    effectiveLibs,
+    fullscreen,
+    kitLabels,
+    libScripts,
+    mermaidLoadingLabel,
+    mermaidZoomLabel,
+    modalNonce,
+    readyToRender,
+    runtimeErrorTemplate,
+    surfaceStateKey,
+  ]);
+
+  const docRevisionKey = `${doc?.id ?? ""}:${doc?.html.length ?? 0}`;
+  const prevDocRevisionRef = useRef(docRevisionKey);
+  if (prevDocRevisionRef.current !== docRevisionKey) {
+    prevDocRevisionRef.current = docRevisionKey;
+    if (runtimeError !== null) setRuntimeError(null);
+    if (auditIssue !== null) setAuditIssue(null);
+    if (canonicalReady) setCanonicalReady(false);
+  }
+  const streamFrameSource = useSandboxedFrameSrc(streamShellSrcDoc);
+  const frameSource = useSandboxedFrameSrc(srcDoc);
+  const modalFrameSource = useSandboxedFrameSrc(modalSrcDoc);
+
+  // Dispatch throttled incremental DOM morph patches (and immediate Track 1 final commit) into the persistent streaming shell.
+  const flushStreamPatchNow = useCallback(
+    (force = false) => {
+      if (streamPatchTimerRef.current) {
+        clearTimeout(streamPatchTimerRef.current);
+        streamPatchTimerRef.current = null;
+      }
+      const patch = latestStreamPatchRef.current;
+      const frame = streamIframeRef.current;
+      if (!patch || !frame) return;
+      const sig = `${patch.final ? "F" : "S"}\0${patch.styles}\0${patch.bodyClass ?? ""}\0${patch.bodyStyle ?? ""}\0${patch.bodyHtml}`;
+      if (!force && sig === streamLastSentSigRef.current) return;
+      streamLastSentSigRef.current = sig;
+      streamLastSentAtRef.current = Date.now();
+      postGenuiStreamPatch(frame, streamNonce, {
+        ...patch,
+        seq: ++streamPatchSeqRef.current,
+      });
+    },
+    [streamNonce],
+  );
+
+  useEffect(() => {
+    if (!keepStreamShellMounted) return;
+    if (streaming && stabilizedStream && stabilizedStream.hasRenderableContent) {
+      latestStreamPatchRef.current = {
+        styles: stabilizedStream.styles,
+        bodyHtml: rewriteRawLocalMediaTags(stabilizedStream.bodyHtml),
+        bodyClass: stabilizedStream.bodyClass,
+        bodyStyle: stabilizedStream.bodyStyle,
+        final: false,
+      };
+    } else if (useStreamShellAsFinal && doc) {
+      const settledStabilized = stabilizeStreamingHtml(effectiveDocHtml, {
+        stripScripts: true,
+        markOpenWidgets: false,
+      });
+      latestStreamPatchRef.current = {
+        styles: settledStabilized.styles,
+        bodyHtml: rewriteRawLocalMediaTags(settledStabilized.bodyHtml),
+        bodyClass: settledStabilized.bodyClass,
+        bodyStyle: settledStabilized.bodyStyle,
+        final: true,
+      };
+    } else {
+      return;
+    }
+
+    if (!streamShellReady) return;
+    if (latestStreamPatchRef.current.final) {
+      flushStreamPatchNow();
+      return;
+    }
+    const elapsed = Date.now() - streamLastSentAtRef.current;
+    if (elapsed >= STREAM_PATCH_THROTTLE_MS) {
+      flushStreamPatchNow();
+      return;
+    }
+    if (!streamPatchTimerRef.current) {
+      streamPatchTimerRef.current = setTimeout(() => {
+        streamPatchTimerRef.current = null;
+        flushStreamPatchNow();
+      }, STREAM_PATCH_THROTTLE_MS - elapsed);
+    }
+  }, [
+    doc,
+    effectiveDocHtml,
+    flushStreamPatchNow,
+    keepStreamShellMounted,
+    stabilizedStream,
+    streamShellReady,
+    streaming,
+    useStreamShellAsFinal,
+  ]);
+
+  // Bounded safety timer for Track 2 double-buffered atomic swap in case a scripted frame loads slowly or in headless tests.
+  useEffect(() => {
+    if (!doubleBufferStaging || !(frameSource.src || frameSource.srcDoc)) return;
+    const timer = setTimeout(() => {
+      setCanonicalReady(true);
+    }, DOUBLE_BUFFER_SWAP_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [doubleBufferStaging, frameSource.src, frameSource.srcDoc]);
+
+  // Live zero-reload synchronization of palette, appearance, typography, density, glass & radial transitions.
+  useEffect(() => {
+    return subscribeRamulusVisualTheme((snapshot) => {
+      latestSnapshotRef.current = snapshot;
+      postRamulusThemeToFrame(iframeRef.current, nonce, snapshot);
+      postRamulusThemeToFrame(streamIframeRef.current, streamNonce, snapshot);
+      if (fullscreen) {
+        postRamulusThemeToFrame(modalIframeRef.current, modalNonce, snapshot);
+      }
+    });
+  }, [fullscreen, modalNonce, nonce, streamNonce]);
+
+  // Immersive mobile status-bar / Escape handling when Fullscreen Studio Modal is open.
+  useEffect(() => {
+    if (!fullscreen) return;
+    const snap = readRamulusVisualSnapshot();
+    pushSystemChromeOverride({
+      id: `genui-modal-${frameId}`,
+      appearance: snap.appearance,
+      statusBarColor: snap.tokens["--surface"] || (snap.appearance === "dark" ? "#242a26" : "#fcfcf9"),
+    });
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") {
+        if (ev.defaultPrevented || api?.overlays.hasOverlay() || document.querySelector(".img-lightbox")) return;
+        ev.preventDefault();
+        setFullscreen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      popSystemChromeOverride(`genui-modal-${frameId}`);
+    };
+  }, [api, frameId, fullscreen]);
+
+  const handleBridgeAction = useCallback(
+    (action: string, payload: Record<string, unknown>) => {
+      const haptics = api?.platform.haptics;
+      const toast = api?.overlays.toast;
+      switch (action) {
+        case "haptic": {
+          const style = typeof payload.style === "string" ? payload.style : "selection";
+          if (style === "light" || style === "medium" || style === "heavy") haptics?.impact(style);
+          else if (style === "success" || style === "warning" || style === "error") haptics?.notify(style);
+          else haptics?.selection?.();
+          return;
+        }
+        case "toast": {
+          const message = typeof payload.message === "string" ? payload.message.trim().slice(0, 180) : "";
+          if (!message) return;
+          const kind = payload.kind === "ok" || payload.kind === "err" ? payload.kind : "info";
+          toast?.(message, { kind });
+          return;
+        }
+        case "copy": {
+          const text = typeof payload.text === "string" ? payload.text : "";
+          if (!text || text.length > 200_000) return;
+          if (onCopy) onCopy(text);
+          else void copyClientText(text);
+          haptics?.impact("light");
+          const label = typeof payload.label === "string" && payload.label.trim() ? payload.label.trim() : null;
+          toast?.(label ? `${t("genui.copied")} · ${label}` : t("genui.copied"), { kind: "ok" });
+          return;
+        }
+        case "openFile": {
+          if (!onOpenFile) return;
+          const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
+          if (!rawPath || rawPath.length > 512 || /[\r\n\0]/.test(rawPath)) return;
+          const resolved = resolveFileTarget({
+            href: rawPath,
+            activeWorkspaceId: workspaceId,
+            activeWorkspacePath: workspacePath,
+            workspaces,
+          });
+          const explicitLine =
+            typeof payload.line === "number" && Number.isInteger(payload.line) && payload.line > 0
+              ? payload.line
+              : undefined;
+          const explicitEndLine =
+            typeof payload.endLine === "number" && Number.isInteger(payload.endLine) && payload.endLine > 0
+              ? payload.endLine
+              : undefined;
+          if (resolved.kind === "workspace" && resolved.path) {
+            const line = explicitLine ?? resolved.line;
+            const endLine = explicitEndLine ?? resolved.endLine;
+            haptics?.impact("light");
+            onOpenFile(resolved.path, line, {
+              ...(endLine !== undefined ? { endLine } : {}),
+              ...(resolved.crossWorkspace ? { workspaceId: resolved.workspaceId } : {}),
+            });
+            return;
+          }
+          if (resolved.kind === "external-local") {
+            const hostFs = hostFsLocation(resolved.absPath, hostScope);
+            if (!hostFs) return;
+            const line = explicitLine ?? resolved.line;
+            const endLine = explicitEndLine ?? resolved.endLine;
+            haptics?.impact("light");
+            onOpenFile(hostFs.path, line, {
+              ...(endLine !== undefined ? { endLine } : {}),
+              workspaceId: hostFs.workspaceId,
+            });
+            return;
+          }
+          return;
+        }
+        case "openDiff": {
+          if (!onOpenDiff) return;
+          const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
+          if (!rawPath || rawPath.length > 512 || /[\r\n\0]/.test(rawPath)) return;
+          const resolved = resolveFileTarget({
+            href: rawPath,
+            activeWorkspaceId: workspaceId,
+            activeWorkspacePath: workspacePath,
+            workspaces,
+          });
+          const diffPath =
+            resolved.kind === "workspace" && resolved.path
+              ? resolved.path
+              : !rawPath.includes("..") && !rawPath.startsWith("/")
+                ? rawPath.replace(/^\.\//, "")
+                : null;
+          if (!diffPath) return;
+          haptics?.impact("light");
+          onOpenDiff(diffPath);
+          return;
+        }
+        case "openUri": {
+          const rawUri = typeof payload.uri === "string" ? payload.uri.trim() : "";
+          if (!rawUri || rawUri.length > 1024 || !isSafeRamulusHref(rawUri)) return;
+          haptics?.impact("light");
+          if (onOpenRamulusUri) {
+            onOpenRamulusUri(rawUri);
+            return;
+          }
+          if (api) {
+            openRamulusUri(api, rawUri, { activeWorkspaceId: workspaceId });
+          }
+          return;
+        }
+        case "openUrl": {
+          const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+          if (!rawUrl || rawUrl.length > 2048 || !/^https?:\/\//i.test(rawUrl)) return;
+          let parsed: URL;
+          try {
+            parsed = new URL(rawUrl);
+          } catch {
+            return;
+          }
+          if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return;
+          haptics?.impact("light");
+          const launch = () => openExternalUrl(parsed.href, api?.platform);
+          if (api?.overlays.confirm) {
+            void api.overlays
+              .confirm({
+                title: t("genui.openUrlConfirmTitle"),
+                body: t("genui.openUrlConfirmBody", { url: parsed.href }),
+                ok: t("genui.openUrlConfirmOk"),
+              })
+              .then((confirmed) => {
+                if (confirmed) launch();
+              });
+          } else {
+            launch();
+          }
+          return;
+        }
+        case "submit": {
+          const formatted = formatGenuiSubmitText(payload, doc?.title);
+          if (!formatted.trim()) return;
+          if (payload.send === true && onSendComposer) {
+            haptics?.notify?.("success");
+            onSendComposer(formatted);
+            toast?.(t("genui.sentDecision"), { kind: "ok" });
+            return;
+          }
+          if (!onFillComposer) {
+            if (onCopy) onCopy(formatted);
+            else void copyClientText(formatted);
+            haptics?.impact("light");
+            toast?.(t("genui.copied"), { kind: "ok" });
+            return;
+          }
+          haptics?.impact("light");
+          onFillComposer(formatted, { append: payload.append === true });
+          toast?.(t("genui.filledComposer"), { kind: "ok" });
+          return;
+        }
+        case "fillComposer": {
+          const text = typeof payload.text === "string" ? payload.text.slice(0, 16_000) : "";
+          if (!text.trim()) return;
+          if (!onFillComposer) {
+            if (onCopy) onCopy(text);
+            else void copyClientText(text);
+            haptics?.impact("light");
+            toast?.(t("genui.copied"), { kind: "ok" });
+            return;
+          }
+          haptics?.impact("light");
+          onFillComposer(text, { append: payload.append === true });
+          toast?.(t("genui.filledComposer"), { kind: "ok" });
+          return;
+        }
+        case "openLightbox": {
+          if (!onOpenLightbox && !lightbox) return;
+          const fallbackTitle = doc?.title ?? "visual";
+          const stamp = Date.now();
+          const buildPathLightboxItem = (
+            rawPath: string,
+            rawName: unknown,
+            previewSrc: string,
+            idx: number,
+          ): LightboxImageItem | null => {
+            const ref = resolveGenuiImageRef(rawPath);
+            if (!ref) return null;
+            const label =
+              typeof rawName === "string" && rawName.trim() ? rawName.trim().slice(0, 80) : ref.name || fallbackTitle;
+            const warmPreview =
+              resolvedImagesRef.current.get(rawPath.trim())?.url ??
+              (previewSrc.toLowerCase().startsWith("data:image/") ? previewSrc : null);
+            const isRelay = isResourceRelayRoute(ref.workspaceId);
+            return {
+              id: `genui-path:${ref.workspaceId}:${ref.path}:${idx}:${stamp}`,
+              name: label,
+              previewUrl: warmPreview,
+              loadFull: (sig) => readFullGenuiImageBlob(ref, sig, { allowLarge: true }),
+              ...(!isRelay ? { prefetch: (sig) => readFullGenuiImageBlob(ref, sig) } : {}),
+              sourcePath: ref.displayPath,
+              ...(!ref.assetKey && onOpenFile
+                ? {
+                    onLocate: () =>
+                      onOpenFile(
+                        ref.path,
+                        undefined,
+                        ref.crossWorkspace ? { workspaceId: ref.workspaceId } : undefined,
+                      ),
+                  }
+                : {}),
+            };
+          };
+
+          const rawItems = Array.isArray(payload.items) ? payload.items : null;
+          if (rawItems && rawItems.length > 0) {
+            const requestedIndex =
+              typeof payload.index === "number" && Number.isInteger(payload.index) ? payload.index : 0;
+            const lbItems: LightboxImageItem[] = [];
+            let singleFallbackBlob: { blob: Blob; name: string } | null = null;
+            let activeIndex = 0;
+            let totalChars = 0;
+            for (let i = 0; i < rawItems.length && lbItems.length < MAX_LIGHTBOX_GALLERY_ITEMS; i++) {
+              const entry = rawItems[i] as { src?: unknown; path?: unknown; name?: unknown } | null;
+              const entryPath = typeof entry?.path === "string" ? entry.path.trim() : "";
+              const entrySrc = typeof entry?.src === "string" ? entry.src.trim() : "";
+              if (entryPath) {
+                const pathItem = buildPathLightboxItem(entryPath, entry?.name, entrySrc, i);
+                if (pathItem) {
+                  if (i === requestedIndex) activeIndex = lbItems.length;
+                  lbItems.push(pathItem);
+                  continue;
+                }
+              }
+              if (!entrySrc) continue;
+              if (i !== requestedIndex && totalChars + entrySrc.length > MAX_LIGHTBOX_GALLERY_CHARS) continue;
+              const decoded = decodeLightboxSource(entrySrc, entry?.name, `${fallbackTitle}-${i + 1}`);
+              if (!decoded) continue;
+              if (i === requestedIndex) {
+                activeIndex = lbItems.length;
+                singleFallbackBlob = { blob: decoded.blob, name: decoded.name };
+              }
+              totalChars += entrySrc.length;
+              lbItems.push({
+                id: `genui:${doc?.id ?? frameId}:${i}:${stamp}`,
+                name: decoded.name,
+                blob: decoded.blob,
+                previewUrl: decoded.previewUrl ?? null,
+              });
+            }
+            if (lbItems.length === 0) return;
+            haptics?.impact("light");
+            if (lightbox) {
+              lightbox.open(lbItems, activeIndex);
+              return;
+            }
+            if (onOpenLightbox && singleFallbackBlob) {
+              onOpenLightbox(singleFallbackBlob.blob, singleFallbackBlob.name);
+            }
+            return;
+          }
+          const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
+          const rawSrc = typeof payload.src === "string" ? payload.src.trim() : "";
+          if (rawPath && lightbox) {
+            const pathItem = buildPathLightboxItem(rawPath, payload.name, rawSrc, 0);
+            if (pathItem) {
+              haptics?.impact("light");
+              lightbox.open([pathItem], 0);
+              return;
+            }
+          }
+          const decoded = decodeLightboxSource(rawSrc, payload.name, fallbackTitle);
+          if (!decoded) return;
+          haptics?.impact("light");
+          if (onOpenLightbox) {
+            onOpenLightbox(decoded.blob, decoded.name);
+          } else if (lightbox) {
+            lightbox.open(
+              [
+                {
+                  id: `genui:${doc?.id ?? frameId}:${stamp}`,
+                  name: decoded.name,
+                  blob: decoded.blob,
+                  previewUrl: decoded.previewUrl ?? null,
+                },
+              ],
+              0,
+            );
+          }
+          return;
+        }
+      }
+    },
+    [
+      api,
+      doc,
+      frameId,
+      hostScope,
+      isResourceRelayRoute,
+      lightbox,
+      onCopy,
+      onFillComposer,
+      onOpenDiff,
+      onOpenFile,
+      onOpenLightbox,
+      onOpenRamulusUri,
+      onSendComposer,
+      readFullGenuiImageBlob,
+      resolveGenuiImageRef,
+      t,
+      workspaceId,
+      workspacePath,
+      workspaces,
+    ],
+  );
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const bridgeRef = useRef({
+    activateHover,
+    canonicalReady,
+    flushStreamPatchNow,
+    handleBridgeAction,
+    loadGenuiImageDataUrl,
+    loadGenuiMediaBuffer,
+    readWorkspaceDiffForGenui,
+    readWorkspaceFileForGenui,
+    scheduleHoverClear,
+    surfaceStateKey,
+    useStreamShellAsFinal,
+  });
+  bridgeRef.current = {
+    activateHover,
+    canonicalReady,
+    flushStreamPatchNow,
+    handleBridgeAction,
+    loadGenuiImageDataUrl,
+    loadGenuiMediaBuffer,
+    readWorkspaceDiffForGenui,
+    readWorkspaceFileForGenui,
+    scheduleHoverClear,
+    surfaceStateKey,
+    useStreamShellAsFinal,
+  };
+
+  // Nonce + source-window authenticated postMessage listener for inline, streaming, & fullscreen frames.
+  // Attached via useLayoutEffect (before paint) and kept mounted across render/state updates so fast initial
+  // iframe messages and in-flight async RPC replies (loadImage, loadMedia, mermaid, readFile/Diff/Json) are never dropped.
+  useLayoutEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      const fromInline = Boolean(iframeRef.current && ev.source === iframeRef.current.contentWindow);
+      const fromStream = Boolean(streamIframeRef.current && ev.source === streamIframeRef.current.contentWindow);
+      const fromModal = Boolean(modalIframeRef.current && ev.source === modalIframeRef.current.contentWindow);
+      if (!fromInline && !fromStream && !fromModal) return;
+      const expectedNonce = fromInline ? nonce : fromStream ? streamNonce : modalNonce;
+      const sourceFrameRef = fromInline ? iframeRef : fromStream ? streamIframeRef : modalIframeRef;
+      const sourceWin = sourceFrameRef.current?.contentWindow ?? null;
+      const b = bridgeRef.current;
+      const data = ev.data as {
+        __ramulusGenuiHeight?: boolean;
+        __ramulusGenuiHover?: boolean;
+        __ramulusGenuiAction?: boolean;
+        __ramulusGenuiRpc?: boolean;
+        __ramulusGenuiState?: boolean;
+        __ramulusGenuiError?: boolean;
+        __ramulusGenuiShellReady?: boolean;
+        __ramulusGenuiStreamAck?: boolean;
+        __ramulusGenuiReady?: boolean;
+        __ramulusGenuiAudit?: boolean;
+        nonce?: string;
+        height?: number;
+        hovered?: boolean;
+        action?: string;
+        callId?: string;
+        method?: string;
+        payload?: Record<string, unknown>;
+        patch?: GenuiStatePatch;
+        message?: string;
+        issue?: "empty_mount" | "empty_render";
+      } | null;
+      if (!data || data.nonce !== expectedNonce) return;
+      if (data.__ramulusGenuiShellReady && fromStream) {
+        setStreamShellReady(true);
+        postRamulusThemeToFrame(streamIframeRef.current, streamNonce, latestSnapshotRef.current);
+        b.flushStreamPatchNow(true);
+        return;
+      }
+      if (data.__ramulusGenuiStreamAck && fromStream) {
+        setStreamShellPainted(true);
+        if (typeof data.height === "number" && Number.isFinite(data.height)) {
+          const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
+          setMeasuredHeight((prev) => {
+            const candidate = streamingRef.current ? Math.max(prev, next) : next;
+            return Math.abs(prev - candidate) > 2 ? candidate : prev;
+          });
+        }
+        return;
+      }
+      if (data.__ramulusGenuiReady && fromInline) {
+        if (typeof data.height === "number" && Number.isFinite(data.height)) {
+          const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
+          setMeasuredHeight((prev) => (Math.abs(prev - next) > 2 ? next : prev));
+        }
+        setCanonicalReady(true);
+        return;
+      }
+      if (data.__ramulusGenuiAudit && (fromInline || (fromStream && !streamingRef.current))) {
+        if (data.issue === "empty_mount" || data.issue === "empty_render") {
+          setAuditIssue(data.issue);
+        }
+        return;
+      }
+      if (data.__ramulusGenuiState && data.patch && typeof data.patch === "object") {
+        if (streamingRef.current && fromStream) return;
+        const nextState = patchGenuiSurfaceState(b.surfaceStateKey, data.patch);
+        const siblingFrame = fromModal
+          ? b.useStreamShellAsFinal
+            ? streamIframeRef.current
+            : iframeRef.current
+          : modalIframeRef.current;
+        const siblingNonce = fromModal ? (b.useStreamShellAsFinal ? streamNonce : nonce) : modalNonce;
+        if (siblingFrame?.contentWindow) {
+          try {
+            siblingFrame.contentWindow.postMessage(
+              { __ramulusGenuiStateSync: true, nonce: siblingNonce, state: nextState },
+              "*",
+            );
+          } catch {
+            // Sibling frame unavailable
+          }
+        }
+        return;
+      }
+      if (data.__ramulusGenuiError && typeof data.message === "string" && data.message.trim()) {
+        if (!streamingRef.current) {
+          setRuntimeError(data.message.trim().slice(0, 600));
+        }
+        return;
+      }
+      if (data.__ramulusGenuiHover && (fromInline || fromStream) && typeof data.hovered === "boolean") {
+        if (streamingRef.current) return;
+        if (data.hovered) {
+          b.activateHover();
+        } else {
+          b.scheduleHoverClear();
+        }
+        return;
+      }
+      if (
+        data.__ramulusGenuiHeight &&
+        (fromInline || fromStream) &&
+        typeof data.height === "number" &&
+        Number.isFinite(data.height)
+      ) {
+        // Ignore stale height reports from the retiring streaming shell once canonical frame took over
+        if (fromStream && !b.useStreamShellAsFinal && !streamingRef.current && b.canonicalReady) return;
+        const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
+        setMeasuredHeight((prev) => {
+          const candidate = streamingRef.current ? Math.max(prev, next) : next;
+          return Math.abs(prev - candidate) > 2 ? candidate : prev;
+        });
+        return;
+      }
+      if (data.__ramulusGenuiRpc && typeof data.callId === "string" && typeof data.method === "string") {
+        const callId = data.callId;
+        const reply = (res: Record<string, unknown>, transfer?: Transferable[]) => {
+          if (!mountedRef.current || !sourceWin || sourceFrameRef.current?.contentWindow !== sourceWin) return;
+          try {
+            const msg = { __ramulusGenuiRpcResult: true, nonce: expectedNonce, callId, ...res };
+            if (transfer && transfer.length > 0) sourceWin.postMessage(msg, "*", transfer);
+            else sourceWin.postMessage(msg, "*");
+          } catch {
+            // Frame may have been torn down
+          }
+        };
+        if (data.method === "mermaid") {
+          const code = typeof data.payload?.code === "string" ? data.payload.code.trim() : "";
+          if (!code || code.length > 64_000) {
+            reply({ ok: false, error: "Invalid Mermaid diagram source" });
+            return;
+          }
+          void renderMermaidSvgForGenui(code)
+            .then((svg) => {
+              mermaidSvgsRef.current.set(code, svg);
+              reply({ ok: true, svg });
+            })
+            .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "Mermaid render failed" }));
+          return;
+        }
+        if (data.method === "loadImage") {
+          const rawPath = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
+          if (!rawPath || rawPath.length > 1024) {
+            reply({ ok: false, error: "Invalid image path" });
+            return;
+          }
+          void b
+            .loadGenuiImageDataUrl(rawPath, data.payload?.maxEdge, {
+              allowLarge: data.payload?.allowLarge === true,
+              force: data.payload?.force === true,
+            })
+            .then((res) => reply({ ok: true, ...res }))
+            .catch((err) =>
+              reply({
+                ok: false,
+                error: err instanceof Error ? err.message : "Image load failed",
+                ...(err instanceof HostRequestError ? { code: err.code } : {}),
+              }),
+            );
+          return;
+        }
+        if (data.method === "loadMedia") {
+          const rawPath = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
+          if (!rawPath || rawPath.length > 1024) {
+            reply({ ok: false, error: "Invalid media path" });
+            return;
+          }
+          void b
+            .loadGenuiMediaBuffer(rawPath, { allowLarge: data.payload?.allowLarge === true })
+            .then((res) => reply({ ok: true, ...res }, [res.buffer]))
+            .catch((err) =>
+              reply({
+                ok: false,
+                error: err instanceof Error ? err.message : "Media load failed",
+                ...(err instanceof HostRequestError ? { code: err.code } : {}),
+              }),
+            );
+          return;
+        }
+        if (data.method === "readFile") {
+          const rawPath = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
+          if (!rawPath) {
+            reply({ ok: false, error: "Invalid file path" });
+            return;
+          }
+          void b
+            .readWorkspaceFileForGenui(rawPath, {
+              startLine: data.payload?.startLine,
+              endLine: data.payload?.endLine,
+              maxBytes: data.payload?.maxBytes,
+            })
+            .then((res) => reply({ ok: true, ...res }))
+            .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "File read failed" }));
+          return;
+        }
+        if (data.method === "readDiff") {
+          const rawPath = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
+          if (!rawPath) {
+            reply({ ok: false, error: "Invalid diff path" });
+            return;
+          }
+          void b
+            .readWorkspaceDiffForGenui(rawPath, data.payload?.area)
+            .then((res) => reply({ ok: true, ...res }))
+            .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "Diff read failed" }));
+          return;
+        }
+        if (data.method === "readJson") {
+          const rawPath = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
+          if (!rawPath) {
+            reply({ ok: false, error: "Invalid JSON path" });
+            return;
+          }
+          void b
+            .readWorkspaceFileForGenui(rawPath)
+            .then((res) => {
+              const parsed = JSON.parse(res.content);
+              reply({ ok: true, path: res.path, data: parsed });
+            })
+            .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "JSON read failed" }));
+          return;
+        }
+        reply({ ok: false, error: `Unsupported RPC method: ${data.method}` });
+        return;
+      }
+      if (data.__ramulusGenuiAction && typeof data.action === "string") {
+        // Block side-effect bridge actions while still streaming so users cannot accidentally submit half-drawn cards.
+        if (
+          streamingRef.current &&
+          (data.action === "submit" ||
+            data.action === "fillComposer" ||
+            data.action === "openUrl" ||
+            data.action === "openFile" ||
+            data.action === "openDiff" ||
+            data.action === "openUri")
+        ) {
+          return;
+        }
+        b.handleBridgeAction(data.action, data.payload && typeof data.payload === "object" ? data.payload : {});
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => {
+      window.removeEventListener("message", onMessage);
+    };
+  }, [modalNonce, nonce, streamNonce]);
+
+  const title = doc?.title ?? directive.title ?? t("genui.label");
+
+  const handleCopyHtml = () => {
+    if (!doc) return;
+    if (onCopy) onCopy(doc.html);
+    else void copyClientText(doc.html);
+    api?.platform.haptics?.impact("light");
+    setCopied(true);
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1500);
+  };
+
+  const handleDownloadHtml = () => {
+    if (!doc) return;
+    const standalone = buildStandaloneGenuiExportHtml(
+      { ...doc, libs: effectiveLibs },
+      latestSnapshotRef.current,
+      libScripts,
+      {
+        mermaidSvgs: mermaidSvgsRef.current,
+        resolvedImages: exportResolvedImageMap(),
+        labels: kitLabels,
+      },
+    );
+    void saveClientFile(
+      {
+        filename: `${sanitizeExportBaseName(doc.title)}.html`,
+        mimeType: "text/html;charset=utf-8",
+        text: standalone,
+      },
+      api?.platform,
+    ).then((ok) => {
+      if (ok) {
+        api?.platform.haptics?.notify("success");
+        api?.overlays.toast(t("genui.downloaded"), { kind: "ok" });
+      }
+    });
+  };
+
+  const streamKind = streamingMeta?.kind ?? doc?.kind ?? "custom";
+  const streamBytes = streamingMeta?.bytes ?? streamingHtml?.length ?? doc?.sizeBytes ?? 0;
+  const streamStatus = streaming
+    ? stabilizedStream?.insideScript && !streamShellEverActivated
+      ? t("genui.composingScript", { size: formatByteSize(streamBytes) })
+      : streamBytes > 0
+        ? t("genui.buildingDetail", {
+            kind: t(`genui.kind.${streamKind}` as Parameters<typeof t>[0]),
+            size: formatByteSize(streamBytes),
+          })
+        : t("genui.building")
+    : doubleBufferHolding
+      ? t("genui.finalizing")
+      : t("genui.loading");
+  const streamPct =
+    streaming && streamBytes > 0
+      ? Math.min(94, Math.max(14, Math.round(Math.log2(streamBytes + 64) * 8)))
+      : doubleBufferHolding
+        ? 98
+        : null;
+
+  // Pure loading / pre-content streaming skeleton (before first renderable DOM node arrives, or Host fetch / non-streamed lib load)
+  const showPureSkeleton =
+    (streaming && !streamShellEverActivated) ||
+    (!streaming && loading) ||
+    (!streaming && Boolean(doc) && !readyToRender && !streamShellPainted);
+
+  if (showPureSkeleton) {
+    return (
+      <div
+        className="genui-shell is-loading"
+        data-genui-streaming={streaming ? "true" : undefined}
+        style={{ minHeight: `${Math.min(directive.height ?? 180, 320)}px` }}
+        aria-busy="true"
+      >
+        <div className="genui-skel-head">
+          <span className="genui-skel-dot" aria-hidden="true" />
+          <span className="genui-skel-title">{title}</span>
+          <span className="genui-skel-status">{streamStatus}</span>
+        </div>
+        {streamPct !== null ? (
+          <div className="genui-skel-prog" aria-hidden="true">
+            <span style={{ width: `${streamPct}%` }} />
+          </div>
+        ) : null}
+        <div className="genui-skel-bars" aria-hidden="true">
+          <span style={{ width: "68%" }} />
+          <span style={{ width: "92%" }} />
+          <span style={{ width: "54%" }} />
+        </div>
+      </div>
+    );
+  }
+
+  // Calm error / offline-uncached recovery card
+  if (!streaming && (error || !doc)) {
+    return (
+      <div className="genui-shell is-error" role="status">
+        <div className="genui-err-row">
+          <Icon name="info" cls="sm" />
+          <div className="genui-err-copy">
+            <div className="genui-err-title">{title}</div>
+            <div className="genui-err-sub">{t("genui.unavailable")}</div>
+          </div>
+          <button
+            type="button"
+            className="btn xs ghost"
+            onClick={() => {
+              api?.platform.haptics?.impact("light");
+              setRetrySeq((n) => n + 1);
+            }}
+          >
+            <Icon name="reload" cls="xs" />
+            <span>{t("genui.retry")}</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const isLiveStreamingChrome = streaming || doubleBufferHolding;
+  const frameHeight = Math.min(measuredHeight, EXPANDED_INLINE_MAX_HEIGHT);
+  const canExpandHeight =
+    !isLiveStreamingChrome && view === "preview" && frameHeight > DEFAULT_INLINE_MAX_HEIGHT + INLINE_CLIP_HYSTERESIS;
+  const clipped = canExpandHeight && !heightExpanded;
+  const displayHeight = clipped ? DEFAULT_INLINE_MAX_HEIGHT : frameHeight;
+  const showIncompleteBar =
+    !streaming && !doubleBufferHolding && ((completeness && !completeness.complete) || auditIssue !== null);
+  const incompleteDetail =
+    completeness && !completeness.complete
+      ? completeness.issues.map((i) => i.message).join("; ")
+      : auditIssue === "empty_mount"
+        ? "Interactive script did not mount visible content"
+        : auditIssue === "empty_render"
+          ? "Surface rendered with empty layout height"
+          : "";
+
+  const triggerAgentAssist = (promptText: string) => {
+    api?.platform.haptics?.impact("light");
+    if (onFillComposer) {
+      onFillComposer(promptText);
+      api?.overlays.toast(t("genui.filledComposer"), { kind: "ok" });
+    } else if (onCopy) {
+      onCopy(promptText);
+      api?.overlays.toast(t("genui.copied"), { kind: "ok" });
+    } else {
+      void copyClientText(promptText);
+      api?.overlays.toast(t("genui.copied"), { kind: "ok" });
+    }
+  };
+
+  return (
+    <div
+      className={`genui-shell${isLiveStreamingChrome ? " is-streaming-live" : ""}${view === "source" ? " is-source" : ""}${hovered ? " is-hovered" : ""}`}
+      data-genui-id={doc?.id ?? directive.id}
+      data-genui-kind={doc?.kind ?? streamKind}
+      data-genui-streaming={streaming ? "true" : undefined}
+      aria-busy={isLiveStreamingChrome ? "true" : undefined}
+      onPointerEnter={(ev) => {
+        if (ev.pointerType === "touch" || isLiveStreamingChrome) return;
+        activateHover();
+      }}
+      onPointerLeave={(ev) => {
+        if (ev.pointerType === "touch" || isLiveStreamingChrome) return;
+        scheduleHoverClear();
+      }}
+    >
+      {/* Keep the exact calm header + thin hairline progress feel while progressive content draws underneath */}
+      {isLiveStreamingChrome ? (
+        <div className="genui-stream-head">
+          <div className="genui-skel-head">
+            <span className="genui-skel-dot" aria-hidden="true" />
+            <span className="genui-skel-title">{title}</span>
+            <span className="genui-skel-status">{streamStatus}</span>
+          </div>
+          {streamPct !== null ? (
+            <div className="genui-skel-prog" aria-hidden="true">
+              <span style={{ width: `${streamPct}%` }} />
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Floating Tier-4 frosted glass pill on desktop hover/focus; quiet always-reachable bar on coarse pointers */}
+      {!isLiveStreamingChrome && doc ? (
+        <div className="genui-chrome">
+          <div className="genui-chrome-pill">
+            <button
+              type="button"
+              className="ibtn xs genui-act-btn"
+              aria-label={t("genui.fullscreen")}
+              data-tip={t("genui.fullscreen")}
+              onClick={() => {
+                api?.platform.haptics?.impact("light");
+                setFullscreen(true);
+              }}
+            >
+              <Icon name="fullscreen" cls="xs" />
+            </button>
+            <button
+              type="button"
+              className={`ibtn xs genui-act-btn${view === "source" ? " is-on" : ""}`}
+              aria-pressed={view === "source"}
+              aria-label={t(view === "source" ? "genui.preview" : "genui.source")}
+              data-tip={t(view === "source" ? "genui.preview" : "genui.source")}
+              onClick={() => {
+                api?.platform.haptics?.selection?.();
+                setViewEverSource(true);
+                setView((v) => (v === "preview" ? "source" : "preview"));
+              }}
+            >
+              <Icon name="code" cls="xs" />
+            </button>
+            <button
+              type="button"
+              className="ibtn xs genui-act-btn copy-btn"
+              data-copied={copied ? "true" : undefined}
+              aria-label={t("genui.copyHtml")}
+              data-tip={t("genui.copyHtml")}
+              onClick={handleCopyHtml}
+            >
+              <span className="copy-ic is-copy" aria-hidden="true">
+                <Icon name="copy" cls="xs" />
+              </span>
+              <span className="copy-ic is-check" aria-hidden="true">
+                <Icon name="check" cls="xs" />
+              </span>
+            </button>
+            <button
+              type="button"
+              className="ibtn xs genui-act-btn"
+              aria-label={t("genui.download")}
+              data-tip={t("genui.download")}
+              onClick={handleDownloadHtml}
+            >
+              <Icon name="download" cls="xs" />
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {view === "source" && doc ? (
+        <div className="genui-source-wrap">
+          <CodeBlock code={doc.html} lang="html" onCopy={onCopy} />
+        </div>
+      ) : (keepStreamShellMounted && (streamFrameSource.src || streamFrameSource.srcDoc)) ||
+        (srcDoc && (frameSource.src || frameSource.srcDoc)) ? (
+        <>
+          <div
+            className={`genui-frame-wrap${clipped ? " is-clipped" : ""}`}
+            style={clipped ? { maxHeight: `${DEFAULT_INLINE_MAX_HEIGHT}px` } : undefined}
+          >
+            {keepStreamShellMounted && (streamFrameSource.src || streamFrameSource.srcDoc) ? (
+              <iframe
+                key="stream-shell"
+                ref={streamIframeRef}
+                className={`genui-frame${isLiveStreamingChrome ? " is-streaming-frame" : ""}`}
+                title={title}
+                /* SECURITY INVARIANT: NEVER grant allow-same-origin, allow-top-navigation, or allow-popups */
+                sandbox="allow-scripts allow-forms"
+                referrerPolicy="no-referrer"
+                src={streamFrameSource.src}
+                srcDoc={streamFrameSource.srcDoc}
+                style={{ height: `${frameHeight}px` }}
+                onLoad={() => {
+                  postRamulusThemeToFrame(streamIframeRef.current, streamNonce, latestSnapshotRef.current);
+                  flushStreamPatchNow();
+                }}
+              />
+            ) : null}
+            {srcDoc && (frameSource.src || frameSource.srcDoc) ? (
+              <iframe
+                key="canonical-frame"
+                ref={iframeRef}
+                className={`genui-frame${doubleBufferStaging ? " is-double-buffer-staging" : ""}`}
+                title={title}
+                /* SECURITY INVARIANT: NEVER grant allow-same-origin, allow-top-navigation, or allow-popups */
+                sandbox="allow-scripts allow-forms"
+                referrerPolicy="no-referrer"
+                src={frameSource.src}
+                srcDoc={frameSource.srcDoc}
+                style={{ height: `${frameHeight}px` }}
+                aria-hidden={doubleBufferStaging ? "true" : undefined}
+                onLoad={() => {
+                  postRamulusThemeToFrame(iframeRef.current, nonce, latestSnapshotRef.current);
+                }}
+              />
+            ) : null}
+          </div>
+          {canExpandHeight ? (
+            <div className={`genui-foot${!heightExpanded ? " is-overlay" : ""}`}>
+              <button
+                type="button"
+                className="btn xs genui-expand-btn"
+                onClick={() => {
+                  api?.platform.haptics?.selection?.();
+                  setHeightExpanded((v) => !v);
+                }}
+              >
+                {t(heightExpanded ? "genui.collapseHeight" : "genui.expandHeight")}
+              </button>
+            </div>
+          ) : null}
+          {!isLiveStreamingChrome && runtimeError ? (
+            <div className="genui-fix-bar" role="status">
+              <span className="genui-fix-msg" title={runtimeError}>
+                <Icon name="info" cls="xs" />
+                <span>{t("genui.runtimeError", { message: runtimeError })}</span>
+              </span>
+              <div className="genui-fix-acts">
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => {
+                    api?.platform.haptics?.selection?.();
+                    setViewEverSource(true);
+                    setView("source");
+                  }}
+                >
+                  <Icon name="code" cls="xs" />
+                  <span>{t("genui.source")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  onClick={() => triggerAgentAssist(t("genui.fixPrompt", { title, error: runtimeError }))}
+                >
+                  <Icon name="spark" cls="xs" />
+                  <span>{t("genui.fixWithAgent")}</span>
+                </button>
+              </div>
+            </div>
+          ) : showIncompleteBar ? (
+            <div className="genui-fix-bar is-warn" role="status" data-genui-incomplete="true">
+              <span className="genui-fix-msg" title={incompleteDetail}>
+                <Icon name="info" cls="xs" />
+                <span>
+                  {completeness && !completeness.complete ? t("genui.streamInterrupted") : t("genui.incompleteAudit")}
+                </span>
+              </span>
+              <div className="genui-fix-acts">
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  onClick={() => {
+                    api?.platform.haptics?.selection?.();
+                    setViewEverSource(true);
+                    setView("source");
+                  }}
+                >
+                  <Icon name="code" cls="xs" />
+                  <span>{t("genui.source")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  onClick={() =>
+                    triggerAgentAssist(
+                      t("genui.completePrompt", {
+                        title,
+                        reason: incompleteDetail || t("genui.streamInterrupted"),
+                      }),
+                    )
+                  }
+                >
+                  <Icon name="spark" cls="xs" />
+                  <span>{t("genui.completeWithAgent")}</span>
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </>
+      ) : srcDoc || keepStreamShellMounted ? (
+        <div className="genui-frame-wrap is-pending" style={{ minHeight: `${displayHeight}px` }} aria-busy="true">
+          <div className="genui-skel-bars" aria-hidden="true" style={{ padding: "18px 20px" }}>
+            <span style={{ width: "68%" }} />
+            <span style={{ width: "92%" }} />
+            <span style={{ width: "54%" }} />
+          </div>
+        </div>
+      ) : null}
+
+      {/* Full-viewport Ramulus Glass Studio Modal */}
+      {fullscreen && doc && modalSrcDoc && typeof document !== "undefined"
+        ? createPortal(
+            <div className="genui-modal" role="dialog" aria-modal="true" aria-label={title}>
+              <div className="genui-modal-veil" onClick={() => setFullscreen(false)} aria-hidden="true" />
+              <div className="genui-modal-sheet">
+                <div className="genui-modal-head">
+                  <div className="genui-modal-title-group">
+                    <span className="genui-modal-title">{title}</span>
+                    {doc.summary ? <span className="genui-modal-sub">{doc.summary}</span> : null}
+                  </div>
+                  <div className="genui-modal-actions">
+                    <button type="button" className="btn xs ghost" onClick={handleDownloadHtml}>
+                      <Icon name="download" cls="xs" />
+                      <span>{t("genui.download")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="ibtn sm"
+                      aria-label={t("genui.exitFullscreen")}
+                      data-tip={t("genui.exitFullscreen")}
+                      onClick={() => setFullscreen(false)}
+                    >
+                      <Icon name="x" cls="sm" />
+                    </button>
+                  </div>
+                </div>
+                <div className="genui-modal-body">
+                  {modalFrameSource.src || modalFrameSource.srcDoc ? (
+                    <iframe
+                      ref={modalIframeRef}
+                      className="genui-modal-frame"
+                      title={title}
+                      sandbox="allow-scripts allow-forms"
+                      referrerPolicy="no-referrer"
+                      src={modalFrameSource.src}
+                      srcDoc={modalFrameSource.srcDoc}
+                      onLoad={() =>
+                        postRamulusThemeToFrame(modalIframeRef.current, modalNonce, latestSnapshotRef.current)
+                      }
+                    />
+                  ) : null}
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+    </div>
+  );
+});

@@ -1,0 +1,947 @@
+import { generateKeyPair } from "@libp2p/crypto/keys";
+import type { Ed25519PrivateKey } from "@libp2p/interface";
+import {
+  authenticateRelay,
+  authenticateRelayStream,
+  importRelayKey,
+  MuxedHostSessionStream,
+  openRelaySocket,
+  RelayUnavailableError,
+} from "./channel.ts";
+import { RelayMux } from "./mux.ts";
+import {
+  decodeSessionFrame,
+  encodeRelayControlMessage,
+  isRelayToken,
+  parseRelayControlMessage,
+  RELAY_AUTH_FAILED_CODE,
+  RELAY_CTRL_PREFIX,
+  RELAY_FRAME_BYTES,
+  RELAY_HOST_SESSIONS,
+  RELAY_PING,
+  RELAY_PING_INTERVAL_MS,
+  RELAY_PONG,
+  RELAY_PONG_TIMEOUT_MS,
+  RELAY_QUOTA_EXCEEDED_CODE,
+  RELAY_SUPERSEDED_CODE,
+  type RelayCtrlHookDeliverMessage,
+  type RelayCtrlHookResultMessage,
+  type RelayPublicHookRegistration,
+  type RelayPublicWebhookDelivery,
+  type RelayPublicWebhookResponse,
+  type RelayQuotaState,
+  relayEndpoint,
+} from "./routing.ts";
+
+const textEncoder = new TextEncoder();
+
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
+const DEFAULT_INACTIVITY_TIMEOUT_MS = 45_000;
+const DEFAULT_IDLE_DEVICE_SESSION_MS = 10 * 60 * 1000;
+
+function unrefTimer(timer: unknown): void {
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    const unref = (timer as { unref?: unknown }).unref;
+    if (typeof unref === "function") unref.call(timer);
+  }
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+}
+
+function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+export interface RelayFetchTelemetry {
+  connected: boolean;
+  edgeRttMs: number | null;
+  lastPongAt: number | null;
+  activeStreams: number;
+}
+
+interface RelayFetchControl {
+  telemetry(): RelayFetchTelemetry;
+  close(): void;
+}
+
+const relayFetchRegistry = new WeakMap<typeof fetch, RelayFetchControl>();
+
+/** Returns live zero-wake edge telemetry for a `createRelayFetch` adapter, or null for non-Relay fetches. */
+export function getRelayFetchTelemetry(fetchImpl: typeof fetch): RelayFetchTelemetry | null {
+  return relayFetchRegistry.get(fetchImpl)?.telemetry() ?? null;
+}
+
+/** Gracefully closes any warm persistent session held by a `createRelayFetch` adapter. */
+export function closeRelayFetch(fetchImpl: typeof fetch): void {
+  relayFetchRegistry.get(fetchImpl)?.close();
+}
+
+export interface RelayFetchOptions {
+  relayUrl: string;
+  hostId: string;
+  hostPublicKey: string;
+  accessToken: string;
+  /** When supplied, uses a stable device-owned Noise key across requests. */
+  privateKey?: string;
+  connectTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  /** Client-initiated zero-wake keepalive ping interval (default 55s). */
+  pingIntervalMs?: number;
+  /** Maximum wait for edge `"pong"` reply before reconnecting (default 15s). */
+  pongTimeoutMs?: number;
+  /** Close dormant device session after this much idle time with 0 active streams (default 10 min). */
+  idleSessionTimeoutMs?: number;
+}
+
+/**
+ * Persistent single-WebSocket multiplexed HTTP adapter for a paired Host (`ramulus-relay-v2`).
+ * Shares one Noise XX session across all concurrent HTTP requests and SSE streams, with
+ * zero-wake edge `"ping"`/`"pong"` keepalives and passive RTT measurement.
+ * A transport failure rejects without retrying its request.
+ */
+export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
+  const { hostId, hostPublicKey, accessToken } = options;
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const inactivityTimeoutMs = options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+  const pingIntervalMs = options.pingIntervalMs ?? RELAY_PING_INTERVAL_MS;
+  const pongTimeoutMs = options.pongTimeoutMs ?? RELAY_PONG_TIMEOUT_MS;
+  const idleSessionTimeoutMs = options.idleSessionTimeoutMs ?? DEFAULT_IDLE_DEVICE_SESSION_MS;
+  const endpoint = relayEndpoint(options.relayUrl, hostId, "device");
+  if (!isRelayToken(accessToken)) throw new TypeError("Invalid Relay access token");
+  const configuredKey = options.privateKey === undefined ? null : importRelayKey(options.privateKey);
+  let generatedKey: Promise<Ed25519PrivateKey> | undefined;
+
+  interface DeviceSession {
+    socket: WebSocket;
+    mux: RelayMux;
+    stop: AbortController;
+    pingTimer: ReturnType<typeof setInterval> | null;
+    pongTimer: ReturnType<typeof setTimeout> | null;
+    idleTimer: ReturnType<typeof setTimeout> | null;
+    pingSentAt: number | null;
+    edgeRttMs: number | null;
+    lastPongAt: number | null;
+    disposed: boolean;
+  }
+
+  let activeSession: DeviceSession | null = null;
+  let connecting: Promise<DeviceSession> | null = null;
+
+  function clearIdleTimer(session: DeviceSession): void {
+    if (session.idleTimer !== null) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+  }
+
+  function scheduleIdleClose(session: DeviceSession): void {
+    if (session.idleTimer !== null) return;
+    if (session.disposed || idleSessionTimeoutMs <= 0 || !Number.isFinite(idleSessionTimeoutMs)) return;
+    if (session.mux.activeStreamCount > 0) return;
+    session.idleTimer = setTimeout(() => {
+      session.idleTimer = null;
+      if (!session.disposed && session.mux.activeStreamCount === 0) {
+        disposeSession(session, new Error("Relay idle session closed"));
+      }
+    }, idleSessionTimeoutMs);
+    unrefTimer(session.idleTimer);
+  }
+
+  function disposeSession(session: DeviceSession, reason?: unknown): void {
+    if (session.disposed) return;
+    session.disposed = true;
+    if (activeSession === session) activeSession = null;
+    clearIdleTimer(session);
+    if (session.pingTimer !== null) {
+      clearInterval(session.pingTimer);
+      session.pingTimer = null;
+    }
+    if (session.pongTimer !== null) {
+      clearTimeout(session.pongTimer);
+      session.pongTimer = null;
+    }
+    const err = reason instanceof Error ? reason : new Error("Relay channel closed");
+    void session.mux.close(err);
+    if (!session.stop.signal.aborted) session.stop.abort(err);
+    try {
+      session.socket.close();
+    } catch {
+      // Ignore already-closed WebSocket.
+    }
+  }
+
+  function sendKeepalivePing(session: DeviceSession): void {
+    if (session.disposed || session.socket.readyState !== WebSocket.OPEN) return;
+    if (session.pongTimer !== null) return; // Ping already in flight
+    session.pingSentAt = nowMs();
+    try {
+      session.socket.send(RELAY_PING);
+    } catch {
+      disposeSession(session, new Error("Relay ping send failed"));
+      return;
+    }
+    session.pongTimer = setTimeout(() => {
+      session.pongTimer = null;
+      disposeSession(session, new Error("Relay keepalive pong timed out"));
+    }, pongTimeoutMs);
+    unrefTimer(session.pongTimer);
+  }
+
+  async function openSession(): Promise<DeviceSession> {
+    generatedKey ??= configuredKey ? Promise.resolve(configuredKey) : generateKeyPair("Ed25519");
+    const key = await generatedKey;
+    const stop = new AbortController();
+    const opening = AbortSignal.any([stop.signal, AbortSignal.timeout(connectTimeoutMs)]);
+    const socket = await openRelaySocket(endpoint, accessToken, opening);
+
+    let sessionRef: DeviceSession | null = null;
+    const onTextMessage = (text: string) => {
+      const s = sessionRef;
+      if (!s || s.disposed) return;
+      if (text === RELAY_PONG) {
+        if (s.pongTimer !== null) {
+          clearTimeout(s.pongTimer);
+          s.pongTimer = null;
+        }
+        if (s.pingSentAt !== null) {
+          s.edgeRttMs = Math.max(0, Math.round(nowMs() - s.pingSentAt));
+          s.lastPongAt = Date.now();
+          s.pingSentAt = null;
+        }
+        return;
+      }
+      if (text === RELAY_PING) {
+        if (s.socket.readyState === WebSocket.OPEN) {
+          try {
+            s.socket.send(RELAY_PONG);
+          } catch {
+            // Ignore close race
+          }
+        }
+      }
+    };
+
+    try {
+      const { stream } = await authenticateRelay(socket, key, hostId, stop.signal, opening, hostPublicKey, {
+        onTextMessage,
+      });
+      const mux = new RelayMux(stream, {
+        ioTimeoutMs: inactivityTimeoutMs,
+        onClientIdle: () => {
+          if (sessionRef) scheduleIdleClose(sessionRef);
+        },
+        onClose: (err) => {
+          if (sessionRef) disposeSession(sessionRef, err);
+        },
+      });
+      const session: DeviceSession = {
+        socket,
+        mux,
+        stop,
+        pingTimer: null,
+        pongTimer: null,
+        idleTimer: null,
+        pingSentAt: null,
+        edgeRttMs: null,
+        lastPongAt: null,
+        disposed: false,
+      };
+      sessionRef = session;
+      socket.addEventListener("close", () => disposeSession(session, new Error("Relay channel closed")), {
+        once: true,
+      });
+
+      if (pingIntervalMs > 0 && Number.isFinite(pingIntervalMs)) {
+        session.pingTimer = setInterval(() => sendKeepalivePing(session), pingIntervalMs);
+        unrefTimer(session.pingTimer);
+        // Immediate zero-wake edge RTT probe on connect (answered at CF edge without waking DO).
+        sendKeepalivePing(session);
+      }
+
+      activeSession = session;
+      scheduleIdleClose(session);
+      return session;
+    } catch (error) {
+      stop.abort(error);
+      socket.close();
+      throw error;
+    }
+  }
+
+  async function ensureSession(signal: AbortSignal): Promise<DeviceSession> {
+    if (
+      activeSession &&
+      !activeSession.disposed &&
+      activeSession.mux.isOpen &&
+      activeSession.socket.readyState === WebSocket.OPEN
+    ) {
+      return activeSession;
+    }
+    if (activeSession) {
+      disposeSession(activeSession, new Error("Relay socket no longer open"));
+    }
+    if (!connecting) {
+      const attempt = openSession().finally(() => {
+        if (connecting === attempt) connecting = null;
+      });
+      connecting = attempt;
+    }
+    return raceAbort(connecting, signal);
+  }
+
+  const relayFetch: typeof fetch = async (input, init) => {
+    const request = new Request(input, init);
+    request.signal.throwIfAborted();
+    const session = await ensureSession(request.signal);
+    clearIdleTimer(session);
+    try {
+      return await session.mux.request(request);
+    } finally {
+      scheduleIdleClose(session);
+    }
+  };
+
+  relayFetchRegistry.set(relayFetch, {
+    telemetry() {
+      const s = activeSession;
+      return {
+        connected: Boolean(s && !s.disposed && s.mux.isOpen),
+        edgeRttMs: s && !s.disposed ? s.edgeRttMs : null,
+        lastPongAt: s && !s.disposed ? s.lastPongAt : null,
+        activeStreams: s && !s.disposed ? s.mux.activeStreamCount : 0,
+      };
+    },
+    close() {
+      if (activeSession) disposeSession(activeSession, new Error("Relay fetch closed"));
+    },
+  });
+
+  return relayFetch;
+}
+
+export type RelayHostConnectionState = "connecting" | "connected" | "error" | "closed";
+
+export interface RelayHostStateSnapshot {
+  state: RelayHostConnectionState;
+  connected: boolean;
+  error: string | null;
+  edgeRegion?: string | null;
+  edgeRttMs?: number | null;
+  tier?: string | null;
+  quotaState?: RelayQuotaState | null;
+  quotaResetAt?: number | null;
+  webAppUrl?: string | null;
+}
+
+export interface RelayHostOptions {
+  relayUrl: string;
+  hostId: string;
+  registrationToken: string;
+  privateKey: string;
+  /** Handle on the remote-device HTTP boundary. The peer is the authenticated Noise device key. */
+  fetch(request: Request, peerPublicKey: string): Promise<Response> | Response;
+  /** Initial public webhook registrations synced whenever the Host control WebSocket connects. */
+  publicHooks?: RelayPublicHookRegistration[];
+  /** Handle Relay-forwarded public webhook deliveries received on the Host control WebSocket. */
+  onPublicWebhook?: (
+    payload: RelayPublicWebhookDelivery,
+  ) => Promise<RelayPublicWebhookResponse> | RelayPublicWebhookResponse;
+  /** Invoked whenever the outbound Relay control connection transitions between states. */
+  onStateChange?: (snapshot: RelayHostStateSnapshot) => void;
+  /** Optional signed Ramulus Cloud Entitlements JWT supplier sent to Relay for dynamic Pro quota elevation. */
+  getEntitlementsJwt?: () => string | null;
+  connectTimeoutMs?: number;
+  inactivityTimeoutMs?: number;
+  /** Host-initiated zero-wake keepalive ping interval (default 55s). */
+  pingIntervalMs?: number;
+  /** Maximum wait for `"pong"` reply before reconnecting control socket (default 15s). */
+  pongTimeoutMs?: number;
+}
+
+export interface RelayHostConnector {
+  readonly connected: boolean;
+  readonly state: RelayHostConnectionState;
+  readonly lastError: string | null;
+  syncPublicHooks(hooks: RelayPublicHookRegistration[]): void;
+  close(): Promise<void>;
+}
+
+export type RelayHostBridge = RelayHostConnector;
+
+function delay(milliseconds: number, signal: AbortSignal) {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, milliseconds);
+    unrefTimer(timer);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
+async function probeRelayEndpointError(relayUrl: string, signal: AbortSignal): Promise<string | null> {
+  let healthUrl: URL;
+  try {
+    const parsed = new URL(relayUrl);
+    parsed.protocol = parsed.protocol === "wss:" ? "https:" : "http:";
+    parsed.pathname = "/healthz";
+    parsed.search = "";
+    parsed.hash = "";
+    healthUrl = parsed;
+  } catch {
+    return null;
+  }
+  try {
+    const res = await fetch(healthUrl, {
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(2_000)]),
+    });
+    if (res.ok || res.status === 401 || res.status === 403) {
+      return "Relay authentication failed — verify Host ID and registration token";
+    }
+    if (res.status === 429) {
+      return "Relay daily fair-use quota reached — retry after reset or switch to direct/self-hosted route";
+    }
+    return `Relay server returned HTTP ${res.status}`;
+  } catch (err) {
+    if (signal.aborted) return null;
+    const cause =
+      err instanceof Error && err.cause && typeof err.cause === "object"
+        ? (err.cause as { code?: unknown; message?: unknown })
+        : null;
+    const text = [
+      err instanceof Error ? err.message : "",
+      typeof cause?.code === "string" ? cause.code : "",
+      typeof cause?.message === "string" ? cause.message : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    if (/ENOTFOUND|EAI_AGAIN|getaddrinfo/i.test(text)) return "Relay hostname could not be resolved";
+    if (/ECONNREFUSED/i.test(text)) return "Relay server refused the connection";
+    if (/CERT|TLS|SSL|SELF_SIGNED/i.test(text)) return "Relay TLS certificate verification failed";
+    if (err instanceof Error && (err.name === "TimeoutError" || /timed out/i.test(text))) {
+      return "Relay connection timed out";
+    }
+    return null;
+  }
+}
+
+async function describeRelayConnectError(error: unknown, relayUrl: string, signal: AbortSignal): Promise<string> {
+  if (error instanceof RelayUnavailableError) {
+    if (error.reason === "auth_failed") {
+      return "Relay authentication failed — verify Host ID and registration token";
+    }
+    if (error.reason === "superseded") {
+      return "Relay connection superseded by another Host session";
+    }
+    if (error.reason === "quota_exceeded") {
+      return error.detail || "Relay daily fair-use quota reached — retry after reset or use direct/self-hosted route";
+    }
+    if (error.reason === "protocol_mismatch") {
+      return error.detail || "Relay server protocol mismatch";
+    }
+    if (error.detail) {
+      if (/ENOTFOUND|getaddrinfo/i.test(error.detail)) return "Relay hostname could not be resolved";
+      if (/ECONNREFUSED/i.test(error.detail)) return "Relay server refused the connection";
+      if (/CERT|TLS|SSL|SELF_SIGNED/i.test(error.detail)) return "Relay TLS certificate verification failed";
+      return `Could not reach Relay server (${error.detail})`;
+    }
+    const probed = await probeRelayEndpointError(relayUrl, signal);
+    if (probed) return probed;
+    return "Could not reach Relay server";
+  }
+  if (error instanceof Error && (error.name === "TimeoutError" || /timed out/i.test(error.message))) {
+    return "Relay connection timed out";
+  }
+  return "Could not reach Relay server";
+}
+
+/**
+ * Register the Host's single persistent outbound WebSocket (`ramulus-relay-v2`) and multiplex
+ * all paired devices over it using 4-byte `sid`-tagged Noise XX sessions (zero `role=bridge` sockets).
+ */
+export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+  const inactivityTimeoutMs = options.inactivityTimeoutMs ?? DEFAULT_INACTIVITY_TIMEOUT_MS;
+  const pingIntervalMs = options.pingIntervalMs ?? RELAY_PING_INTERVAL_MS;
+  const pongTimeoutMs = options.pongTimeoutMs ?? RELAY_PONG_TIMEOUT_MS;
+  const endpoint = relayEndpoint(options.relayUrl, options.hostId, "host");
+  const key = importRelayKey(options.privateKey);
+  if (!isRelayToken(options.registrationToken)) throw new TypeError("Invalid Relay registration token");
+  const stop = new AbortController();
+
+  let connected = false;
+  let state: RelayHostConnectionState = "connecting";
+  let lastError: string | null = null;
+  let edgeRegion: string | null = null;
+  let edgeRttMs: number | null = null;
+  let tier: string | null = null;
+  let quotaState: RelayQuotaState | null = null;
+  let quotaResetAt: number | null = null;
+  let webAppUrl: string | null = null;
+
+  let activeControlSocket: WebSocket | null = null;
+  let hooksConfigured = options.publicHooks !== undefined;
+  let publicHooks: RelayPublicHookRegistration[] = options.publicHooks
+    ? options.publicHooks.map((hook) => ({ publicHookId: hook.publicHookId, offlinePolicy: hook.offlinePolicy }))
+    : [];
+  const tasks = new Set<Promise<void>>();
+
+  function emitState(): void {
+    try {
+      options.onStateChange?.({
+        state,
+        connected,
+        error: lastError,
+        edgeRegion,
+        edgeRttMs,
+        tier,
+        quotaState,
+        quotaResetAt,
+        webAppUrl,
+      });
+    } catch {
+      // Never let observer exceptions break Relay reconnection.
+    }
+  }
+
+  function updateState(nextState: RelayHostConnectionState, nextError: string | null): void {
+    const nextConnected = nextState === "connected";
+    if (state === nextState && connected === nextConnected && lastError === nextError) return;
+    state = nextState;
+    connected = nextConnected;
+    lastError = nextError;
+    emitState();
+  }
+
+  function sendHookSync(socket: WebSocket | null): void {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    socket.send(
+      encodeRelayControlMessage({
+        type: "hook.sync",
+        hooks: publicHooks,
+      }),
+    );
+  }
+
+  async function handlePublicWebhookDelivery(socket: WebSocket, frame: RelayCtrlHookDeliverMessage): Promise<void> {
+    let response: RelayPublicWebhookResponse;
+    if (!options.onPublicWebhook) {
+      response = { status: 501, body: { error: "public_webhook_handler_not_configured" } };
+    } else {
+      try {
+        response = await options.onPublicWebhook({
+          deliveryId: frame.deliveryId,
+          publicHookId: frame.publicHookId,
+          method: frame.method,
+          headers: frame.headers,
+          bodyBase64: frame.bodyBase64,
+          receivedAt: frame.receivedAt,
+          delayedDelivery: frame.delayedDelivery,
+        });
+      } catch {
+        response = { status: 500, body: { error: "public_webhook_handler_failed" } };
+      }
+    }
+    if (socket.readyState !== WebSocket.OPEN) return;
+    const status =
+      Number.isInteger(response.status) && response.status >= 100 && response.status <= 599 ? response.status : 500;
+    const resultMessage: RelayCtrlHookResultMessage = {
+      type: "hook.result",
+      deliveryId: frame.deliveryId,
+      status,
+      ...(response.body !== undefined ? { body: response.body } : {}),
+    };
+    let encoded = encodeRelayControlMessage(resultMessage);
+    if (textEncoder.encode(encoded).byteLength > RELAY_FRAME_BYTES) {
+      encoded = encodeRelayControlMessage({
+        type: "hook.result",
+        deliveryId: frame.deliveryId,
+        status,
+        body: { ok: status >= 200 && status < 300, truncated: true },
+      });
+    }
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.send(encoded);
+    }
+  }
+
+  async function listen(socket: WebSocket): Promise<{ reason: string | null; quotaLimited: boolean }> {
+    return await new Promise((resolve) => {
+      activeControlSocket = socket;
+      let finished = false;
+      let pingSentAt: number | null = null;
+      let pingTimer: ReturnType<typeof setInterval> | null = null;
+      let pongTimer: ReturnType<typeof setTimeout> | null = null;
+
+      interface ActiveDeviceSession {
+        sid: number;
+        carrier: MuxedHostSessionStream;
+        stop: AbortController;
+        mux: RelayMux | null;
+      }
+      const sessions = new Map<number, ActiveDeviceSession>();
+
+      const notifySessionClosed = (sid: number, reason?: string) => {
+        if (socket.readyState !== WebSocket.OPEN) return;
+        try {
+          socket.send(encodeRelayControlMessage({ type: "session.close", sid, ...(reason ? { reason } : {}) }));
+        } catch {
+          // Ignore close race.
+        }
+      };
+
+      const openDeviceSession = (sid: number) => {
+        if (sessions.has(sid)) return;
+        if (sessions.size >= RELAY_HOST_SESSIONS) {
+          notifySessionClosed(sid, "host_session_limit");
+          return;
+        }
+        const sessionStop = new AbortController();
+        const carrier = new MuxedHostSessionStream(socket, sid, sessionStop.signal, {
+          onSessionClosed: (closedSid, local) => {
+            const removed = sessions.delete(closedSid);
+            if (removed && local) notifySessionClosed(closedSid);
+          },
+        });
+        const entry: ActiveDeviceSession = { sid, carrier, stop: sessionStop, mux: null };
+        sessions.set(sid, entry);
+
+        const handshakeSignal = AbortSignal.any([
+          stop.signal,
+          sessionStop.signal,
+          AbortSignal.timeout(connectTimeoutMs),
+        ]);
+        const operation = (async () => {
+          try {
+            const { stream, peerPublicKey } = await authenticateRelayStream(
+              carrier,
+              key,
+              options.hostId,
+              handshakeSignal,
+            );
+            if (finished || sessionStop.signal.aborted) {
+              await stream.close().catch(() => {});
+              return;
+            }
+            const mux = new RelayMux(stream, {
+              ioTimeoutMs: inactivityTimeoutMs,
+              onClose: () => {
+                sessions.delete(sid);
+                if (!sessionStop.signal.aborted) sessionStop.abort();
+              },
+            });
+            entry.mux = mux;
+            mux.serve((request) => options.fetch(request, peerPublicKey));
+            await new Promise<void>((done) => {
+              if (!mux.isOpen) {
+                done();
+                return;
+              }
+              const onAbort = () => done();
+              sessionStop.signal.addEventListener("abort", onAbort, { once: true });
+              stream.addEventListener(
+                "close",
+                () => {
+                  sessionStop.signal.removeEventListener("abort", onAbort);
+                  done();
+                },
+                { once: true },
+              );
+            });
+          } catch {
+            // Handshake timeout, invalid peer key, or disconnect — tear down cleanly.
+          } finally {
+            sessions.delete(sid);
+            if (!sessionStop.signal.aborted) sessionStop.abort();
+            void entry.mux?.close().catch(() => {});
+            void carrier.close().catch(() => {});
+          }
+        })();
+        tasks.add(operation);
+        void operation.finally(() => tasks.delete(operation));
+      };
+
+      const finish = (reason: string | null = null, quotaLimited = false) => {
+        if (finished) return;
+        finished = true;
+        if (activeControlSocket === socket) activeControlSocket = null;
+        if (pingTimer !== null) {
+          clearInterval(pingTimer);
+          pingTimer = null;
+        }
+        if (pongTimer !== null) {
+          clearTimeout(pongTimer);
+          pongTimer = null;
+        }
+        for (const s of [...sessions.values()]) {
+          s.carrier.remoteDisconnect("Relay control connection closed");
+          if (!s.stop.signal.aborted) s.stop.abort();
+        }
+        sessions.clear();
+        socket.removeEventListener("message", accept);
+        socket.removeEventListener("close", onClose);
+        socket.removeEventListener("error", onError);
+        stop.signal.removeEventListener("abort", onAbort);
+        try {
+          socket.close();
+        } catch {
+          // Ignore already closed.
+        }
+        resolve({ reason, quotaLimited });
+      };
+
+      const sendPing = () => {
+        if (finished || socket.readyState !== WebSocket.OPEN) return;
+        if (pongTimer !== null) return;
+        pingSentAt = nowMs();
+        try {
+          socket.send(RELAY_PING);
+        } catch {
+          finish("Relay control connection dropped");
+          return;
+        }
+        pongTimer = setTimeout(() => {
+          pongTimer = null;
+          finish("Relay heartbeat timed out");
+        }, pongTimeoutMs);
+        unrefTimer(pongTimer);
+      };
+
+      const onClose = (event: CloseEvent) => {
+        if (event.code === RELAY_AUTH_FAILED_CODE) {
+          finish("Relay authentication failed — verify Host ID and registration token");
+        } else if (event.code === RELAY_SUPERSEDED_CODE) {
+          finish("Relay connection superseded by another Host session");
+        } else if (event.code === RELAY_QUOTA_EXCEEDED_CODE) {
+          quotaState = "limited";
+          finish(
+            event.reason ||
+              "Relay daily fair-use quota reached — retry after reset or switch to direct/self-hosted route",
+            true,
+          );
+        } else {
+          finish(null);
+        }
+      };
+      const onError = () => finish("Relay control connection dropped");
+      const onAbort = () => finish(null);
+
+      const accept = (event: MessageEvent) => {
+        if (finished) return;
+
+        // Binary message: 4-byte sid prefix + Noise ciphertext frame for one device session.
+        if (event.data instanceof ArrayBuffer) {
+          const decoded = decodeSessionFrame(event.data);
+          if (!decoded) {
+            finish("Invalid Relay session frame");
+            return;
+          }
+          const session = sessions.get(decoded.sid);
+          if (session) {
+            session.carrier.receiveFrame(decoded.payload);
+          } else {
+            notifySessionClosed(decoded.sid, "session_unknown");
+          }
+          return;
+        }
+
+        if (typeof event.data !== "string") {
+          finish("Unexpected Relay control message");
+          return;
+        }
+
+        if (event.data === RELAY_PONG) {
+          if (pongTimer !== null) {
+            clearTimeout(pongTimer);
+            pongTimer = null;
+          }
+          if (pingSentAt !== null) {
+            const measured = Math.max(0, Math.round(nowMs() - pingSentAt));
+            pingSentAt = null;
+            const prev = edgeRttMs;
+            edgeRttMs = measured;
+            if (prev === null || Math.abs(prev - measured) >= 15) emitState();
+          }
+          return;
+        }
+
+        if (event.data === RELAY_PING) {
+          if (socket.readyState === WebSocket.OPEN) {
+            try {
+              socket.send(RELAY_PONG);
+            } catch {
+              // Ignore close race.
+            }
+          }
+          return;
+        }
+
+        if (event.data.startsWith(RELAY_CTRL_PREFIX)) {
+          const control = parseRelayControlMessage(event.data);
+          if (!control) return;
+          if (control.type === "session.open") {
+            openDeviceSession(control.sid);
+            return;
+          }
+          if (control.type === "session.close") {
+            const session = sessions.get(control.sid);
+            if (session) {
+              sessions.delete(control.sid);
+              session.carrier.remoteDisconnect(control.reason || "Relay device disconnected");
+              if (!session.stop.signal.aborted) session.stop.abort();
+            }
+            return;
+          }
+          if (control.type === "session.meta") {
+            let changed = false;
+            if (control.region !== undefined && control.region !== edgeRegion) {
+              edgeRegion = control.region;
+              changed = true;
+            }
+            if (control.tier !== undefined && control.tier !== tier) {
+              tier = control.tier;
+              changed = true;
+            }
+            if (control.quotaState !== undefined && control.quotaState !== quotaState) {
+              quotaState = control.quotaState;
+              changed = true;
+            }
+            if (control.quotaResetAt !== undefined && control.quotaResetAt !== quotaResetAt) {
+              quotaResetAt = control.quotaResetAt;
+              changed = true;
+            }
+            if (control.webAppUrl !== undefined && control.webAppUrl !== webAppUrl) {
+              webAppUrl = control.webAppUrl;
+              changed = true;
+            }
+            if (changed) emitState();
+            return;
+          }
+          if (control.type === "hook.deliver") {
+            const operation = handlePublicWebhookDelivery(socket, control).catch(() => {});
+            tasks.add(operation);
+            void operation.finally(() => tasks.delete(operation));
+            return;
+          }
+          return;
+        }
+
+        finish("Unexpected Relay control message");
+      };
+
+      socket.addEventListener("message", accept);
+      socket.addEventListener("close", onClose);
+      socket.addEventListener("error", onError);
+      stop.signal.addEventListener("abort", onAbort, { once: true });
+      if (stop.signal.aborted) {
+        finish(null);
+        return;
+      }
+      if (hooksConfigured) sendHookSync(socket);
+      if (pingIntervalMs > 0 && Number.isFinite(pingIntervalMs)) {
+        pingTimer = setInterval(sendPing, pingIntervalMs);
+        unrefTimer(pingTimer);
+        // Immediate zero-wake ping measures edge RTT right after connecting.
+        sendPing();
+      }
+    });
+  }
+
+  const quotaPauseMs = () => {
+    const minPauseMs = 5 * 60_000;
+    const maxPauseMs = 30 * 60_000;
+    if (quotaResetAt && quotaResetAt > Date.now()) {
+      return Math.max(minPauseMs, Math.min(maxPauseMs, quotaResetAt - Date.now()));
+    }
+    return 15 * 60_000;
+  };
+
+  const run = async () => {
+    let backoff = 250;
+    while (!stop.signal.aborted) {
+      let waitMsOverride: number | null = null;
+      if (state !== "error") updateState("connecting", null);
+      const opening = AbortSignal.any([stop.signal, AbortSignal.timeout(connectTimeoutMs)]);
+      try {
+        const entitlementsJwt = options.getEntitlementsJwt?.()?.trim() || null;
+        const socket = await openRelaySocket(
+          endpoint,
+          options.registrationToken,
+          opening,
+          {
+            key,
+            hostId: options.hostId,
+          },
+          entitlementsJwt ? { "x-ramulus-entitlements": entitlementsJwt } : undefined,
+        );
+        updateState("connected", null);
+        backoff = 250;
+        const { reason, quotaLimited } = await listen(socket);
+        if (quotaLimited) waitMsOverride = quotaPauseMs();
+        if (!stop.signal.aborted) {
+          updateState(reason ? "error" : "connecting", reason);
+        }
+      } catch (error) {
+        if (error instanceof RelayUnavailableError && error.reason === "quota_exceeded") {
+          quotaState = "limited";
+          waitMsOverride = quotaPauseMs();
+        }
+        if (!stop.signal.aborted) {
+          const message = await describeRelayConnectError(error, options.relayUrl, stop.signal);
+          if (!stop.signal.aborted) updateState("error", message);
+        }
+      } finally {
+        connected = false;
+      }
+      const sleepMs = waitMsOverride ?? backoff;
+      await delay(sleepMs + (Math.random() * Math.min(sleepMs, 10_000)) / 4, stop.signal);
+      backoff = Math.min(10_000, backoff * 2);
+    }
+    updateState("closed", null);
+  };
+  const runner = run();
+  return {
+    get connected() {
+      return connected;
+    },
+    get state() {
+      return state;
+    },
+    get lastError() {
+      return lastError;
+    },
+    syncPublicHooks(hooks: RelayPublicHookRegistration[]) {
+      hooksConfigured = true;
+      publicHooks = hooks.map((hook) => ({ publicHookId: hook.publicHookId, offlinePolicy: hook.offlinePolicy }));
+      sendHookSync(activeControlSocket);
+    },
+    async close() {
+      stop.abort();
+      await runner;
+      await Promise.all([...tasks]);
+    },
+  };
+}

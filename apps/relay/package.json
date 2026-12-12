@@ -1,0 +1,20 @@
+{
+  "name": "@ramulus/relay",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "start": "node src/main.ts",
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ramulus/relay-transport": "workspace:*",
+    "ws": "catalog:"
+  },
+  "devDependencies": {
+    "@types/ws": "catalog:",
+    "vitest": "catalog:"
+  }
+}

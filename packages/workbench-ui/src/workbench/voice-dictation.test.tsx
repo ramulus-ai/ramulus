@@ -1,0 +1,356 @@
+// @vitest-environment happy-dom
+import { createHostStore, type HostClient, type HostDirectory, type HostSourceSummary } from "@ramulus/client";
+import type { LocalVoiceStatus } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/fixture-client.ts";
+import { HostProvider } from "../host.tsx";
+import { I18nProvider } from "../i18n.tsx";
+import { webPlatform } from "../platform.ts";
+import { createShellApi, type ShellApi } from "../shell/api.ts";
+import { ShellContext } from "../shell/context.ts";
+import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
+import { createWorkbenchActions } from "./actions.tsx";
+import { Composer } from "./Composer.tsx";
+import { workbenchDest } from "./index.tsx";
+import { invalidateCachedVoiceStatus, resolveVoiceDictationPlan } from "./voice-stt-router.ts";
+
+function makeVoiceStatus(overrides: Partial<LocalVoiceStatus> = {}): LocalVoiceStatus {
+  return {
+    config: {
+      sttProvider: "auto",
+      activeModelId: "sensevoice-small-int8",
+      language: "zh",
+      mirror: "official",
+      ttsEnabled: true,
+      ttsProvider: "edge_neural",
+      ttsRate: 1.0,
+      ttsEdgeVoice: "auto",
+      ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
+      ttsLocalSpeakerId: 3,
+      ttsVoice: null,
+    },
+    models: [
+      {
+        id: "sensevoice-small-int8",
+        engine: "sherpa_onnx",
+        modelKind: "sense_voice",
+        tier: "zh_en",
+        fileName: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+        dirName: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+        sizeMb: 158,
+        languages: ["zh", "en"],
+        officialUrl: "https://example.com/sensevoice.tar.bz2",
+        cnMirrorUrl: "https://example.com/sensevoice.tar.bz2",
+        sha256: null,
+        recommended: true,
+        installed: true,
+        active: true,
+        downloading: false,
+        progressPercent: 100,
+        downloadedBytes: 100,
+        totalBytes: 100,
+        localPath: "/models/sensevoice",
+        error: null,
+      },
+    ],
+    ttsModels: [],
+    sherpaRuntime: {
+      installed: true,
+      installing: false,
+      managed: true,
+      version: "2.0.3",
+      asrPath: "/models/_runtime/sherpa-onnx/bin/sherpa-onnx-offline",
+      ttsPath: "/models/_runtime/sherpa-onnx/bin/sherpa-onnx-offline-tts",
+      progressPercent: 100,
+      error: null,
+    },
+    whisperCliAvailable: false,
+    whisperCliPath: null,
+    sherpaAvailable: true,
+    sherpaTtsAvailable: true,
+    modelsDir: "/models",
+    ...overrides,
+  };
+}
+
+function renderComposer(client: HostClient, opts: { locale?: "en" | "zh-CN"; workspaceId?: string } = {}) {
+  const store = createHostStore(client, { reconnectDelayMs: 50 });
+  const ui = createUiStore(null);
+  const i18n = createI18n(opts.locale ?? "zh-CN");
+  let capturedApi!: ShellApi;
+
+  function Inner() {
+    const overlays = useOverlays();
+    const api = createShellApi({
+      ui,
+      host: store,
+      overlays,
+      platform: webPlatform(),
+      dests: {
+        workbench: workbenchDest(),
+      } as unknown as ShellApi["dests"],
+      t: (k, values) => translate(i18n, k, values),
+      actions: createWorkbenchActions,
+    });
+    capturedApi = api;
+    return (
+      <ShellContext.Provider value={api}>
+        <Composer
+          target="agent:a1"
+          workspaceId={opts.workspaceId ?? "w-main"}
+          fixedExecutor="codex"
+          running={false}
+          blocked={null}
+          prepareSend={(r, commandId) => ({
+            type: "agent.send",
+            commandId,
+            agentId: "a1",
+            text: r.text,
+            mentions: r.mentions,
+            mode: r.how,
+          })}
+        />
+        <OverlayLayer />
+      </ShellContext.Provider>
+    );
+  }
+
+  const rendered = render(
+    <I18nProvider i18n={i18n}>
+      <HostProvider store={store}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Inner />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </HostProvider>
+    </I18nProvider>,
+  );
+  return {
+    ...rendered,
+    ui,
+    store,
+    api: capturedApi,
+    dispose: () => {
+      rendered.unmount();
+      store.stop();
+    },
+  };
+}
+
+describe("Remote & Multi-Host Voice Dictation", () => {
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    Object.defineProperty(navigator, "mediaDevices", { value: undefined, configurable: true });
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true });
+  });
+
+  it("routes STT automatically to a connected Remote Host when Local Host has no model installed", async () => {
+    const localClient = createFixtureClient({ script: false, latencyMs: 0 });
+    const remoteClient = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(localClient);
+    invalidateCachedVoiceStatus(remoteClient);
+
+    vi.spyOn(localClient, "getVoiceStatus").mockResolvedValue(
+      makeVoiceStatus({
+        models: makeVoiceStatus().models.map((m) => ({ ...m, installed: false, active: false })),
+      }),
+    );
+    vi.spyOn(remoteClient, "getVoiceStatus").mockResolvedValue(makeVoiceStatus());
+
+    const localSource: HostSourceSummary = {
+      key: "local",
+      name: "This Mac",
+      alias: null,
+      local: true,
+      enabled: true,
+      connection: "live",
+      host: { id: "h-local", name: "This Mac" } as never,
+    } as unknown as HostSourceSummary;
+    const remoteSource: HostSourceSummary = {
+      key: "remote-studio",
+      name: "Mac Studio",
+      alias: null,
+      local: false,
+      enabled: true,
+      connection: "live",
+      host: { id: "h-remote", name: "Mac Studio" } as never,
+    } as unknown as HostSourceSummary;
+
+    const fakeDirectory: Partial<HostDirectory> = {
+      clientForHost: (key) => (key === "local" ? localClient : key === "remote-studio" ? remoteClient : undefined),
+      sourceForWorkspace: (wsId) => (wsId === "remote-studio~w1" ? remoteSource : localSource),
+    };
+    const fakeStore = {
+      client: localClient,
+      directory: fakeDirectory as HostDirectory,
+      getState: () => ({
+        connection: "live" as const,
+        hostSources: [localSource, remoteSource],
+      }),
+    };
+
+    const plan = await resolveVoiceDictationPlan({
+      hostStore: fakeStore as never,
+      workspaceId: "remote-studio~w1",
+      hasBrowserSpeech: false,
+    });
+    expect(plan.kind).toBe("host_model");
+    if (plan.kind === "host_model") {
+      expect(plan.candidate.key).toBe("remote-studio");
+      expect(plan.candidate.local).toBe(false);
+      expect(plan.candidate.label).toBe("Mac Studio");
+    }
+
+    localClient.dispose();
+    remoteClient.dispose();
+  });
+
+  it("retains the recorded audio on remote transcription error and retries cleanly with binary audioBlob", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeVoiceStatus());
+    const transcribeSpy = vi
+      .spyOn(client, "transcribeVoiceAudio")
+      .mockRejectedValueOnce(new Error("Relay channel timed out"))
+      .mockResolvedValueOnce({
+        text: "重试后成功转写",
+        language: "zh",
+        durationMs: 140,
+        engine: "sherpa_onnx",
+        modelId: "sensevoice-small-int8",
+      });
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+      },
+      configurable: true,
+    });
+
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob(["recorded-audio"], { type: "audio/webm" }) });
+        this.onstop?.();
+      }
+    }
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+
+    const { ui, dispose } = renderComposer(client, { locale: "zh-CN" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(screen.getByText("正在录音…")).toBeTruthy());
+
+      // Finish via explicit "完成" button in the recording dock
+      fireEvent.click(screen.getByRole("button", { name: "完成" }));
+
+      // Error recovery dock appears with Retry button and retains audio
+      await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+      const retryBtn = screen.getByRole("button", { name: "重试" });
+      fireEvent.click(retryBtn);
+
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("重试后成功转写"));
+      expect(transcribeSpy).toHaveBeenCalledTimes(2);
+      const firstArg = transcribeSpy.mock.calls[0]?.[0];
+      expect(firstArg && "audioBlob" in firstArg && firstArg.audioBlob instanceof Blob).toBe(true);
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("cancels active recording cleanly with Escape without uploading audio", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeVoiceStatus());
+    const transcribeSpy = vi.spyOn(client, "transcribeVoiceAudio");
+    const stopTrack = vi.fn();
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: stopTrack }] })),
+      },
+      configurable: true,
+    });
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+      }
+    }
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+
+    const { dispose } = renderComposer(client, { locale: "zh-CN" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(screen.getByText("正在录音…")).toBeTruthy());
+
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+
+      await waitFor(() => expect(screen.queryByText("正在录音…")).toBeNull());
+      expect(stopTrack).toHaveBeenCalled();
+      expect(transcribeSpy).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("diagnoses non-HTTPS remote HTTP origins and offers working audio-file transcription fallback", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(makeVoiceStatus());
+    const transcribeSpy = vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+      text: "从音频文件转写成功",
+      language: "zh",
+      durationMs: 110,
+      engine: "sherpa_onnx",
+      modelId: "sensevoice-small-int8",
+    });
+
+    Object.defineProperty(window, "isSecureContext", { value: false, configurable: true });
+    Object.defineProperty(navigator, "mediaDevices", { value: undefined, configurable: true });
+
+    const { container, ui, dispose } = renderComposer(client, { locale: "zh-CN" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "语音输入" }));
+      await waitFor(() => expect(screen.getByText(/非 HTTPS 远程地址/)).toBeTruthy());
+      expect(screen.getByRole("button", { name: "音频转写" })).toBeTruthy();
+
+      const fileInput = container.querySelector<HTMLInputElement>('input[type="file"][accept="audio/*"]');
+      expect(fileInput).not.toBeNull();
+      const clip = new File([new Uint8Array(128)], "memo.wav", { type: "audio/wav" });
+      fireEvent.change(fileInput!, { target: { files: [clip] } });
+
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("从音频文件转写成功"));
+      expect(transcribeSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+});

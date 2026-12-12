@@ -1,0 +1,733 @@
+import { createHostStore } from "@ramulus/client";
+import { createI18n } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { createRef, Profiler } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../../fixtures/index.ts";
+import { HostProvider } from "../../host.tsx";
+import { I18nProvider } from "../../i18n.tsx";
+import { type BrowserInspectionTarget, type WorkbenchBrowserAdapter, webPlatform } from "../../platform.ts";
+import { ShellContext } from "../../shell/context.ts";
+import { createUiStore, UiContext } from "../../state/ui-store.ts";
+import { Workbench } from "../../Workbench.tsx";
+import { BrowserView } from "../lazy-surfaces.ts";
+import { BrowserRemoteCanvas } from "./BrowserRemoteCanvas.tsx";
+import { BrowserToolbar } from "./BrowserToolbar.tsx";
+
+afterEach(() => cleanup());
+
+function makeMockAdapter(): WorkbenchBrowserAdapter {
+  return {
+    nativeWebview: false,
+    discoverServers: vi.fn(async () => [
+      {
+        url: "http://127.0.0.1:4317",
+        host: "127.0.0.1",
+        port: 4317,
+        process: "node",
+        title: "Ramul",
+        favicon: null,
+        workspaceMatch: true,
+      },
+    ]),
+    capturePage: vi.fn(async () => ({ dataUrl: "data:image/png;base64,AA==", width: 800, height: 600 })),
+    copyImage: vi.fn(async () => {}),
+    saveImage: vi.fn(async () => null),
+    inspectAt: vi.fn(async () => null),
+    sendWheel: vi.fn(async () => {}),
+    setAppearance: vi.fn(async () => {}),
+    devTools: vi.fn(async () => true),
+    findInPage: vi.fn(async () => {}),
+    stopFindInPage: vi.fn(async () => {}),
+    importCookies: vi.fn(async () => ({ imported: 1, skipped: 0, errors: [] })),
+    pickImportFile: vi.fn(async () => null),
+    clearProfileData: vi.fn(async () => {}),
+    listExtensions: vi.fn(async () => []),
+    loadExtension: vi.fn(async () => null),
+    removeExtension: vi.fn(async () => {}),
+    onOpenTab: () => () => {},
+    onFoundInPage: () => () => {},
+  };
+}
+
+describe("BrowserView end-to-end interactions", () => {
+  it("retains an existing Host session URL when its title changes before the first local tab edit", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const browser = client.browser!;
+    const snapshot = await client.snapshot();
+    const url = "https://example.com/live";
+    const session = await browser.openSession({
+      workspaceId: snapshot.workspaces[0]!.id,
+      name: "Existing browser",
+      url,
+    });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const { container } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+
+    try {
+      fireEvent.keyDown(await screen.findByRole("treeitem", { name: "Existing browser" }), { key: "Enter" });
+      // Join the tab's lazy import before starting the DOM assertion deadline.
+      await act(async () => BrowserView.preload());
+      const omnibox = await waitFor(() => {
+        const input = container.querySelector<HTMLInputElement>(".wbb-omnibox-input");
+        if (!input) throw new Error("Expected the existing browser tab to open");
+        return input;
+      });
+      expect(omnibox.value).toBe(url);
+
+      await act(async () => {
+        await browser.syncState(session.id, { title: "Updated page title" });
+      });
+
+      await waitFor(() => {
+        expect(store.getState().browserSessions?.find((item) => item.id === session.id)?.title).toBe(
+          "Updated page title",
+        );
+        expect(omnibox.value).toBe(url);
+        expect(container.querySelector('.wb-browser[data-has-page="true"]')).toBeTruthy();
+      });
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("opens a browser tab, discovers workspace servers, navigates, toggles capture dock, and opens the overflow menu", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const adapter = makeMockAdapter();
+
+    render(<Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />);
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+    // Open a new Browser tab via the pane "+" menu
+    fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览器" }));
+    await act(async () => BrowserView.preload());
+
+    // Start page shows discovered workspace servers & Import browser data button
+    expect(await screen.findByRole("button", { name: /127\.0\.0\.1:5173/ }, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }).textContent).toContain("Ramulus Workbench");
+    expect(screen.getByRole("button", { name: "导入浏览器数据" })).toBeTruthy();
+
+    // Navigate via clicking the workspace server row
+    fireEvent.click(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }));
+    const omnibox = screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    await waitFor(() => expect(omnibox.value).toBe("http://127.0.0.1:5173"), { timeout: 5000 });
+
+    // Toggle Grab capture dock from toolbar button
+    const grabToggle = screen.getByRole("button", { name: "抓取页面元素" });
+    fireEvent.click(grabToggle);
+    expect(await screen.findByRole("button", { name: "抓取" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "批注" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "画笔" })).toBeTruthy();
+
+    // Switch to Annotate mode and close the dock
+    fireEvent.click(screen.getByRole("button", { name: "批注" }));
+    expect(screen.getByText("点击元素或框选区域添加批注")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "关闭工具条" }));
+    expect(screen.queryByRole("button", { name: "批注" })).toBeNull();
+
+    // Open the overflow menu (•••) and inspect inline Zoom + submenus
+    fireEvent.click(screen.getByRole("button", { name: "浏览器菜单" }));
+    expect(await screen.findByText("导入 Cookies…")).toBeTruthy();
+    expect(screen.getByText("100%")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "放大" }));
+    expect(screen.getAllByText("110%").length).toBeGreaterThanOrEqual(2);
+
+    // Navigate into Appearance submenu
+    fireEvent.click(screen.getByRole("menuitem", { name: /外观配色/ }));
+    expect(await screen.findByRole("menuitemradio", { name: "深色" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "深色" }));
+
+    // Open Import Cookies dialog from menu
+    fireEvent.click(screen.getByRole("button", { name: "浏览器菜单" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "导入 Cookies…" }));
+    const area = await screen.findByPlaceholderText(/粘贴导出的 JSON Cookies/);
+    fireEvent.change(area, { target: { value: '[{"name":"sid","value":"123","domain":"example.com"}]' } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() => expect(adapter.importCookies).toHaveBeenCalledOnce());
+
+    // Open docked DevTools directly from toolbar button, switch Console/Network tabs & dock position, evaluate JS
+    const dtBtn = screen.getByRole("button", { name: "打开浏览器开发者工具" });
+    fireEvent.click(dtBtn);
+    expect(await screen.findByRole("tab", { name: /控制台/ })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: /网络/ })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "停靠到右侧" }));
+    const evalInput = screen.getByLabelText("输入 JavaScript 表达式并回车执行…");
+    fireEvent.change(evalInput, { target: { value: "document.title" } });
+    fireEvent.submit(evalInput.closest("form") as HTMLFormElement);
+    expect(await screen.findByText("document.title")).toBeTruthy();
+    fireEvent.click(screen.getByRole("tab", { name: /网络/ }));
+    expect(await screen.findByText(/\/api\/preview\/metrics/)).toBeTruthy();
+    const closeDtBtns = screen.getAllByRole("button", { name: "关闭浏览器开发者工具" });
+    fireEvent.click(closeDtBtns[closeDtBtns.length - 1] as HTMLButtonElement);
+    expect(screen.queryByRole("tab", { name: /控制台/ })).toBeNull();
+
+    store.stop();
+    client.dispose();
+  });
+
+  it("supports 1-click local browser import when desktop browser discovery is available", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const importFromLocalBrowser = vi.fn(async () => ({
+      cookiesImported: 12,
+      cookiesSkipped: 1,
+      bookmarks: [{ url: "https://linear.app", title: "Linear" }],
+      warnings: [],
+      error: null,
+    }));
+    const adapter: WorkbenchBrowserAdapter = {
+      ...makeMockAdapter(),
+      detectLocalBrowsers: vi.fn(async () => [
+        {
+          id: "chrome" as const,
+          name: "Google Chrome",
+          family: "chromium" as const,
+          requiresKeychain: true,
+          profiles: [
+            {
+              id: "Default",
+              name: "Personal",
+              email: "me@example.com",
+              hasCookies: true,
+              hasBookmarks: true,
+              bookmarkCount: 8,
+            },
+            {
+              id: "Profile 1",
+              name: "Work",
+              email: "me@acme.dev",
+              hasCookies: true,
+              hasBookmarks: true,
+              bookmarkCount: 3,
+            },
+          ],
+        },
+        {
+          id: "arc" as const,
+          name: "Arc",
+          family: "chromium" as const,
+          requiresKeychain: true,
+          profiles: [{ id: "Default", name: "Default", hasCookies: true, hasBookmarks: false }],
+        },
+      ]),
+      importFromLocalBrowser,
+    };
+
+    render(<Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />);
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+    fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览器" }));
+    fireEvent.click(await screen.findByRole("button", { name: "导入浏览器数据" }, { timeout: 5000 }));
+
+    // Auto-detected browsers & profiles appear as guided option cards
+    const importDlg = screen.getByRole("dialog");
+    expect(await within(importDlg).findByRole("radio", { name: /Google Chrome/ })).toBeTruthy();
+    expect(within(importDlg).getByRole("radio", { name: /Arc/ })).toBeTruthy();
+    fireEvent.click(within(importDlg).getByRole("button", { name: /Work/ }));
+    fireEvent.click(within(importDlg).getByRole("button", { name: "从 Google Chrome 导入" }));
+
+    await waitFor(() =>
+      expect(importFromLocalBrowser).toHaveBeenCalledWith(
+        expect.objectContaining({
+          browserId: "chrome",
+          sourceProfileId: "Profile 1",
+          targetProfileId: "default",
+          importCookies: true,
+          importBookmarks: true,
+        }),
+      ),
+    );
+
+    store.stop();
+    client.dispose();
+  });
+
+  it("immediately copies element details on Grab click-lock and DOM ancestor walk by default, and honors disabling the setting", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const childEl = {
+      tagName: "button",
+      id: "",
+      classes: ["pet-list-add-btn"],
+      selector: "button.pet-list-add-btn",
+      role: "button",
+      ariaLabel: "",
+      text: "创建新 Pet",
+      outerHtml: '<button class="pet-list-add-btn">创建新 Pet</button>',
+      rect: { x: 10, y: 293, width: 276, height: 36 },
+      styles: {
+        fontFamily: "system-ui",
+        fontSize: "12px",
+        fontWeight: "500",
+        color: "rgb(95, 90, 117)",
+        backgroundColor: "transparent",
+        display: "flex",
+        padding: "0px 10px",
+        borderRadius: "12px",
+      },
+      ancestors: [
+        { selector: "button.pet-list-add-btn", tagName: "button" },
+        { selector: "div.pet-list", tagName: "div" },
+      ],
+      depth: 0,
+    };
+    const parentEl = {
+      ...childEl,
+      tagName: "div",
+      classes: ["pet-list"],
+      selector: "div.pet-list",
+      text: "Pet list",
+      outerHtml: '<div class="pet-list">...</div>',
+      rect: { x: 0, y: 80, width: 296, height: 420 },
+      depth: 1,
+    };
+    const copyText = vi.fn(async (_text: string) => {});
+    const inspectAt = vi.fn(async (_gid: number, target: BrowserInspectionTarget) =>
+      "depth" in target && target.depth === 1 ? parentEl : childEl,
+    );
+    const adapter: WorkbenchBrowserAdapter = {
+      ...makeMockAdapter(),
+      nativeWebview: true,
+      copyText,
+      inspectAt,
+      measureLocked: vi.fn(async () => childEl.rect),
+    };
+
+    const { container } = render(
+      <Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />,
+    );
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+    fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览器" }));
+    await waitFor(
+      () => {
+        const btn = screen.getByRole("button", { name: /127\.0\.0\.1:5173/ });
+        expect(btn.isConnected).toBe(true);
+        expect(btn.textContent).toContain("Ramulus Workbench");
+      },
+      { timeout: 5000 },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }));
+    const omnibox = screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement;
+    await waitFor(() => expect(omnibox.value).toBe("http://127.0.0.1:5173"), { timeout: 5000 });
+
+    const wv = await waitFor(() => {
+      const node = container.querySelector(".wbb-webview") as (HTMLElement & Record<string, unknown>) | null;
+      if (!node)
+        throw new Error(
+          `Expected .wbb-webview; wbb-body=${container.querySelector(".wbb-body")?.innerHTML.slice(0, 300)}`,
+        );
+      return node;
+    });
+    wv.getWebContentsId = () => 77;
+    wv.getURL = () => "http://127.0.0.1:4317/";
+    wv.getTitle = () => "Ramulus";
+    wv.canGoBack = () => false;
+    wv.canGoForward = () => false;
+    wv.setZoomFactor = () => {};
+    wv.dispatchEvent(new Event("dom-ready"));
+
+    fireEvent.click(screen.getByRole("button", { name: "抓取页面元素" }));
+    const hitSurface = await waitFor(() => {
+      const el = container.querySelector<HTMLElement>(".wbb-hit-surface");
+      if (!el) throw new Error("Expected grab hit surface");
+      return el;
+    });
+
+    // Clicking an element locks it AND immediately copies details to clipboard.
+    fireEvent.pointerDown(hitSurface, { button: 0, clientX: 40, clientY: 60 });
+    await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+    expect(copyText.mock.calls[0]?.[0]).toContain("Selector: button.pet-list-add-btn");
+    expect(await screen.findByText("已复制元素 button.pet-list-add-btn 的信息")).toBeTruthy();
+
+    // Stepping up the DOM with ArrowUp immediately copies the ancestor element too.
+    fireEvent.keyDown(hitSurface, { key: "ArrowUp" });
+    await waitFor(() => expect(copyText).toHaveBeenCalledTimes(2));
+    expect(copyText.mock.calls[1]?.[0]).toContain("Selector: div.pet-list");
+    expect(await screen.findByText("已复制元素 div.pet-list 的信息")).toBeTruthy();
+
+    // Turning off "抓取选中时自动复制" in Browser Settings disables automatic copy on lock while keeping manual copy working.
+    fireEvent.click(screen.getByRole("button", { name: "浏览器菜单" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /浏览器设置/ }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "浏览器设置" });
+    const autoCopySwitch = within(settingsDialog).getByRole("switch", { name: "抓取选中时自动复制" });
+    expect(autoCopySwitch.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(autoCopySwitch);
+    expect(autoCopySwitch.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(within(settingsDialog).getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "浏览器设置" })).toBeNull());
+
+    copyText.mockClear();
+    fireEvent.pointerDown(hitSurface, { button: 0, clientX: 45, clientY: 65 });
+    await waitFor(() => expect(inspectAt).toHaveBeenCalledTimes(3));
+    expect(copyText).not.toHaveBeenCalled();
+
+    // Manual C shortcut still copies the locked element.
+    fireEvent.keyDown(hitSurface, { key: "c" });
+    await waitFor(() => expect(copyText).toHaveBeenCalledTimes(1));
+
+    store.stop();
+    client.dispose();
+  });
+
+  it("preserves actively typed omnibox text during background SPA route updates while still syncing unfocused or clean-focused address bar", () => {
+    const i18n = createI18n("en");
+    const inputRef = createRef<HTMLInputElement>();
+    const noop = () => {};
+    const baseProps = {
+      url: "https://example.com/a",
+      favicon: null,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      captureMode: "off" as const,
+      zoom: 1,
+      viewportLabel: null,
+      servers: [],
+      searchEngine: "google" as const,
+      focusInputRef: inputRef,
+      onBack: noop,
+      onForward: noop,
+      onReload: noop,
+      onStop: noop,
+      onNavigateInput: noop,
+      onNavigateUrl: noop,
+      onToggleCapture: noop,
+      onOpenMenu: noop,
+      onResetZoom: noop,
+      onResetViewport: noop,
+    };
+
+    const ui = createUiStore(null);
+    const { rerender } = render(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <BrowserToolbar {...baseProps} />
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+
+    const input = screen.getByRole("combobox", { name: "Search or enter URL" }) as HTMLInputElement;
+    // Focus without typing (e.g. Start Page auto-focus) -> URL update still syncs cleanly.
+    input.focus();
+    fireEvent.focus(input);
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <BrowserToolbar {...baseProps} url="https://example.com/b" />
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    expect(input.value).toBe("https://example.com/b");
+
+    // Focus AND actively type -> background SPA redirect must NOT wipe the user's in-progress draft!
+    input.focus();
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "localhost:30" } });
+    expect(input.value).toBe("localhost:30");
+
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <BrowserToolbar {...baseProps} url="https://example.com/b?tab=feed" />
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    expect(input.value).toBe("localhost:30");
+  });
+
+  it("renders streamed frames onto BrowserRemoteCanvas <canvas> without per-frame React re-renders and coalesces non-passive wheel input", async () => {
+    const i18n = createI18n("en");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const hostStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const sentInputs: unknown[] = [];
+    let frameHandler:
+      | ((frame: { mime: string; dataBase64?: string; jpeg?: Uint8Array; width: number; height: number }) => void)
+      | null = null;
+
+    const fakeShell = {
+      platform: webPlatform(),
+      host: {
+        client: {
+          browser: {
+            connectStream: (_sid: string, cbs: { onFrame?: typeof frameHandler; onReady?: () => void }) => {
+              frameHandler = cbs.onFrame ?? null;
+              cbs.onReady?.();
+              return {
+                sendInput: async (action: unknown) => {
+                  sentInputs.push(action);
+                },
+                close: () => {},
+              };
+            },
+            takeControl: async () => ({ id: "lease-1" }),
+            releaseControl: async () => {},
+          },
+        },
+      },
+      overlays: { toast: () => {} },
+    };
+
+    const origBitmap = globalThis.createImageBitmap;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    const closeSpy = vi.fn();
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 1280, height: 800, close: closeSpy })),
+    );
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const flushRaf = () => {
+      for (const cb of rafQueue.splice(0, rafQueue.length)) cb(performance.now());
+    };
+
+    let renders = 0;
+    try {
+      const { container } = render(
+        <I18nProvider i18n={i18n}>
+          <HostProvider store={hostStore}>
+            <ShellContext.Provider value={fakeShell as never}>
+              <Profiler
+                id="remote-canvas"
+                onRender={() => {
+                  renders += 1;
+                }}
+              >
+                <BrowserRemoteCanvas
+                  session={
+                    {
+                      id: "br-remote-1",
+                      workspaceId: "ws-1",
+                      agentId: null,
+                      ownerKind: "user",
+                      name: null,
+                      customTitle: null,
+                      lifecycle: "workspace",
+                      url: "https://example.com",
+                      title: "Example",
+                      favicon: null,
+                      profileId: "default",
+                      viewport: "responsive",
+                      customViewport: null,
+                      rotated: false,
+                      zoom: 1,
+                      appearance: "system",
+                      state: "ready",
+                      backend: "headless_cdp",
+                      loading: false,
+                      canGoBack: false,
+                      canGoForward: false,
+                      audible: false,
+                      muted: false,
+                      consoleErrorCount: 0,
+                      networkErrorCount: 0,
+                      lastError: null,
+                      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+                      handoff: null,
+                      createdAt: 1,
+                      updatedAt: 1,
+                    } as never
+                  }
+                />
+              </Profiler>
+            </ShellContext.Provider>
+          </HostProvider>
+        </I18nProvider>,
+      );
+
+      // Push 1st frame -> flips hasFrame once and sizes <canvas>
+      await act(async () => {
+        frameHandler?.({ mime: "image/jpeg", jpeg: new Uint8Array([102, 49]), width: 1280, height: 800 });
+        await Promise.resolve();
+        flushRaf();
+      });
+      const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
+      expect(canvas).toBeTruthy();
+      expect(canvas.dataset.ready).toBe("true");
+      expect(canvas.width).toBe(1280);
+      expect(canvas.height).toBe(800);
+
+      // Push 10 subsequent frames -> ZERO additional React re-renders!
+      const rendersAfterFirstFrame = renders;
+      await act(async () => {
+        for (let i = 2; i <= 11; i += 1) {
+          frameHandler?.({ mime: "image/jpeg", dataBase64: btoa(`f${i}`), width: 1280, height: 800 });
+          await Promise.resolve();
+          flushRaf();
+        }
+      });
+      expect(renders).toBe(rendersAfterFirstFrame);
+      expect(closeSpy).toHaveBeenCalled();
+
+      // Native non-passive wheel coalesces multiple rapid deltas into 1 wheel action per rAF and calls preventDefault()
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
+        left: 0,
+        top: 0,
+        width: 1280,
+        height: 800,
+        right: 1280,
+        bottom: 800,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      } as DOMRect);
+      const stage = container.querySelector<HTMLElement>(".wbb-remote-stage")!;
+      const makeWheel = (dy: number, x = 640, y = 400) => {
+        const ev = new WheelEvent("wheel", { deltaX: 0, deltaY: dy, cancelable: true });
+        Object.defineProperty(ev, "clientX", { value: x });
+        Object.defineProperty(ev, "clientY", { value: y });
+        return ev;
+      };
+      const ev1 = makeWheel(30);
+      const ev2 = makeWheel(45);
+      stage.dispatchEvent(ev1);
+      stage.dispatchEvent(ev2);
+      expect(ev1.defaultPrevented).toBe(true);
+      expect(ev2.defaultPrevented).toBe(true);
+      expect(sentInputs).toHaveLength(0);
+      flushRaf();
+      expect(sentInputs).toHaveLength(0);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(sentInputs).toEqual([{ kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 75 }]);
+      const finger = (clientY: number) => ({ clientX: 640, clientY, identifier: 77 });
+      expect(stage.getAttribute("data-gesture-lock")).toBe("all");
+      for (const moves of [[], [350, 300, 250], [380, 350, 300, 250, 400]]) {
+        sentInputs.length = 0;
+        fireEvent.touchStart(stage, { touches: [finger(400)] });
+        for (const y of moves) {
+          fireEvent.touchMove(stage, { touches: [finger(y)] });
+          flushRaf();
+          await Promise.resolve();
+        }
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(moves.at(-1) ?? 400)] });
+        flushRaf();
+        await Promise.resolve();
+        expect(sentInputs).toEqual(
+          moves.length
+            ? moves.map(() => expect.objectContaining({ kind: "wheel" }))
+            : [expect.objectContaining({ kind: "click" })],
+        );
+      }
+      sentInputs.length = 0;
+      fireEvent.touchStart(stage, { touches: [finger(400)] });
+      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(400)] });
+      fireEvent.touchStart(stage, { touches: [finger(400), finger(500)] });
+      fireEvent.touchEnd(stage, { touches: [finger(400)], changedTouches: [finger(500)] });
+      fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(400)] });
+      flushRaf();
+      expect(sentInputs).toEqual([]);
+      // A portrait destination letterboxes the landscape image. Ignore the
+      // margin, then map a quarter-height wheel event in the actual picture.
+      vi.mocked(canvas.getBoundingClientRect).mockReturnValue(new DOMRect(0, 0, 640, 800));
+      const margin = makeWheel(20, 320, 150);
+      stage.dispatchEvent(margin);
+      expect(margin.defaultPrevented).toBe(false);
+      stage.dispatchEvent(makeWheel(20, 320, 300));
+      flushRaf();
+      expect(sentInputs).toEqual([{ kind: "wheel", nx: 0.5, ny: 0.25, deltaX: 0, deltaY: 20 }]);
+    } finally {
+      hostStore.stop();
+      client.dispose();
+      vi.stubGlobal("createImageBitmap", origBitmap);
+      vi.stubGlobal("requestAnimationFrame", origRaf);
+      vi.stubGlobal("cancelAnimationFrame", origCancelRaf);
+    }
+  });
+
+  it("ignores stale Host syncState echoes of a recent local URL after rapid A -> B navigation so the webview never jumps backwards", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const adapter: WorkbenchBrowserAdapter = {
+      ...makeMockAdapter(),
+      nativeWebview: true,
+    };
+
+    const { container } = render(
+      <Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />,
+    );
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+    // Open a Host-backed Browser tab so Host <-> Renderer sync is active.
+    fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "浏览器" }));
+
+    const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
+
+    // Navigate locally to URL A.
+    fireEvent.focus(omnibox);
+    fireEvent.change(omnibox, { target: { value: "https://example.com/page-a" } });
+    fireEvent.submit(omnibox.closest("form") as HTMLFormElement);
+    await waitFor(() => expect(omnibox.value).toBe("https://example.com/page-a"));
+
+    const wv = await waitFor(() => {
+      const node = container.querySelector(".wbb-webview") as (HTMLElement & Record<string, unknown>) | null;
+      if (!node) throw new Error("Expected .wbb-webview");
+      return node;
+    });
+    const loadUrlSpy = vi.fn(async () => {});
+    wv.getWebContentsId = () => 91;
+    wv.getURL = () => "https://example.com/page-a";
+    wv.getTitle = () => "Page A";
+    wv.canGoBack = () => false;
+    wv.canGoForward = () => false;
+    wv.setZoomFactor = () => {};
+    wv.loadURL = loadUrlSpy;
+    wv.dispatchEvent(new Event("dom-ready"));
+
+    // User immediately clicks a link inside the page to URL B before Host echoes A.
+    const navB = new Event("did-navigate") as Event & { url: string };
+    navB.url = "https://example.com/page-b";
+    wv.getURL = () => "https://example.com/page-b";
+    wv.dispatchEvent(navB);
+    await waitFor(() => expect(omnibox.value).toBe("https://example.com/page-b"));
+
+    fireEvent(
+      wv,
+      Object.assign(new Event("did-navigate-in-page"), {
+        url: "https://example.com/embed#section",
+        isMainFrame: false,
+      }),
+    );
+    expect(omnibox.value).toBe("https://example.com/page-b");
+    loadUrlSpy.mockClear();
+
+    // Now simulate a stale Host SSE echo arriving with URL A (controller=none, not agent-driven).
+    const sessions = store.getState().browserSessions ?? [];
+    const sess = sessions[sessions.length - 1];
+    expect(sess).toBeTruthy();
+    await act(async () => {
+      await client.browser?.syncState(sess!.id, {
+        url: "https://example.com/page-a",
+        title: "Page A",
+      });
+    });
+
+    // BrowserView MUST stay on Page B and NEVER call loadURL("https://example.com/page-a")!
+    expect(loadUrlSpy).not.toHaveBeenCalledWith("https://example.com/page-a");
+    expect(omnibox.value).toBe("https://example.com/page-b");
+
+    // Genuine external navigation to a brand-new URL C IS still honored cleanly.
+    await act(async () => {
+      await client.browser?.syncState(sess!.id, {
+        url: "https://example.com/page-c",
+        title: "Page C",
+      });
+    });
+    await waitFor(() => expect(loadUrlSpy).toHaveBeenCalledWith("https://example.com/page-c"));
+    expect(omnibox.value).toBe("https://example.com/page-c");
+
+    store.stop();
+    client.dispose();
+  });
+});

@@ -1,0 +1,20 @@
+/* CSS entry of @ramulus/workbench-ui. Shells import "@ramulus/workbench-ui/styles.css".
+   Deferred/lazy feature stylesheets (settings, onboarding, design, history, knowledge,
+   file previews, library, typography, local-host, computer, browser, changes, plans,
+   host-connections, pet destination) are imported directly by their lazy chunks so initial
+   Workbench startup only parses and matches active rules. */
+@import "./palettes.css";
+@import "./base.css";
+@import "./shell.css";
+@import "./sidebar.css";
+@import "./thread.css";
+@import "./rich.css";
+@import "./workbench.css";
+@import "./empty-state.css";
+@import "./controls.css";
+@import "./orchestration.css";
+@import "./inspector.css";
+@import "./avatar.css";
+/* Mobile overrides and touch physics MUST stay last so responsive sheet, dock, safe-area and 44px touch rules win the cascade. */
+@import "./mobile.css";
+@import "./touch.css";

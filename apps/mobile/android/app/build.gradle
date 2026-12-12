@@ -1,0 +1,124 @@
+apply plugin: 'com.android.application'
+
+def envOrProp = { String envKey, String propKey = envKey ->
+  def envVal = System.getenv(envKey)
+  if (envVal != null && !envVal.trim().isEmpty()) return envVal.trim()
+  if (project.hasProperty(propKey)) {
+    def propVal = project.property(propKey)?.toString()?.trim()
+    if (propVal) return propVal
+  }
+  return null
+}
+
+def releaseKeystorePath = envOrProp('ANDROID_KEYSTORE_PATH')
+def releaseKeystorePassword = envOrProp('ANDROID_KEYSTORE_PASSWORD')
+def releaseKeyAlias = envOrProp('ANDROID_KEY_ALIAS')
+def releaseKeyPassword = envOrProp('ANDROID_KEY_PASSWORD')
+def hasReleaseSigning = releaseKeystorePath && releaseKeystorePassword && releaseKeyAlias && releaseKeyPassword && file(releaseKeystorePath).exists()
+
+android {
+  namespace "dev.ramulus.mobile"
+  compileSdk (rootProject.ext.has('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 36)
+
+  defaultConfig {
+    applicationId "dev.ramulus.mobile"
+    minSdk (rootProject.ext.has('minSdkVersion') ? rootProject.ext.minSdkVersion : 26)
+    targetSdk (rootProject.ext.has('targetSdkVersion') ? rootProject.ext.targetSdkVersion : 36)
+    versionCode (envOrProp('ANDROID_VERSION_CODE')?.toInteger() ?: 1)
+    versionName (envOrProp('ANDROID_VERSION_NAME') ?: "0.1.0")
+    testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    aaptOptions {
+      ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+  }
+
+  signingConfigs {
+    // Release signing configuration: populated via CI secrets
+    // ANDROID_KEYSTORE_BASE64 -> ANDROID_KEYSTORE_PATH, ANDROID_KEYSTORE_PASSWORD,
+    // ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD. Builds remain valid unsigned when omitted.
+    release {
+      if (hasReleaseSigning) {
+        storeFile file(releaseKeystorePath)
+        storePassword releaseKeystorePassword
+        keyAlias releaseKeyAlias
+        keyPassword releaseKeyPassword
+      }
+    }
+  }
+
+  buildTypes {
+    debug {
+      applicationIdSuffix ".debug"
+      versionNameSuffix "-debug"
+    }
+    release {
+      minifyEnabled true
+      shrinkResources true
+      proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+      if (hasReleaseSigning) {
+        signingConfig signingConfigs.release
+      }
+    }
+  }
+
+  if (project.hasProperty('splitAbi') && project.property('splitAbi').toString().toBoolean()) {
+    splits {
+      abi {
+        enable true
+        reset()
+        include 'arm64-v8a', 'armeabi-v7a', 'x86_64'
+        universalApk true
+      }
+    }
+  }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_21
+    targetCompatibility JavaVersion.VERSION_21
+  }
+
+  sourceSets {
+    main {
+      // Include tracked adaptive launcher icon resources from apps/mobile/assets/android/res
+      res.srcDirs += ['../../assets/android/res']
+    }
+  }
+}
+
+repositories {
+  flatDir {
+    dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+  }
+}
+
+dependencies {
+  implementation fileTree(include: ['*.jar'], dir: 'libs')
+  implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+  implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+  implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+  if (findProject(':capacitor-android') != null) {
+    implementation project(':capacitor-android')
+  }
+  if (findProject(':capacitor-cordova-android-plugins') != null) {
+    implementation project(':capacitor-cordova-android-plugins')
+  }
+  testImplementation "junit:junit:$junitVersion"
+  androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+  androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+}
+
+if (file('capacitor.build.gradle').exists()) {
+  apply from: 'capacitor.build.gradle'
+}
+
+// Activate Firebase Cloud Messaging (FCM) automatically once google-services.json is present.
+if (file('google-services.json').exists()) {
+  try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+      apply plugin: 'com.google.gms.google-services'
+    }
+  } catch (Exception e) {
+    logger.info("google-services.json not applied; FCM push notifications remain dormant until configured.")
+  }
+}

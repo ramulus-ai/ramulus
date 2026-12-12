@@ -1,0 +1,100 @@
+// Lightweight local Host client for Electron main process (zero Zod / zero Workbench projections).
+// Keeps main-process bundle lean while honoring ARCHITECTURE.md (all clients reach Host via @ramulus/client).
+import type { Snapshot, SystemDoctorReport } from "@ramulus/core";
+
+export interface DesktopLocalHostClientOptions {
+  baseUrl: string;
+  token?: string | null | undefined;
+}
+
+export interface DesktopLocalHostClient {
+  snapshot(signal?: AbortSignal): Promise<Snapshot>;
+  getSystemDoctor(options?: AbortSignal | { fresh?: boolean; signal?: AbortSignal }): Promise<SystemDoctorReport>;
+  notifyPowerResume(signal?: AbortSignal): Promise<{ ok: boolean; woken: number; scheduled: number }>;
+  notifyPowerSuspend?(signal?: AbortSignal): Promise<{ ok: boolean }>;
+  computer: {
+    emergencyStop(sessionId?: string | "all", reason?: string, signal?: AbortSignal): Promise<{ stoppedCount: number }>;
+    closeSession(sessionId: string | "all", signal?: AbortSignal): Promise<void>;
+  };
+}
+
+export function createDesktopHostClient(options: DesktopLocalHostClientOptions): DesktopLocalHostClient {
+  const base = options.baseUrl.replace(/\/+$/, "");
+  const token = options.token ?? "";
+
+  async function requestJson<T>(
+    path: string,
+    init: {
+      method?: "GET" | "POST" | "DELETE";
+      body?: string;
+      operator?: boolean;
+      signal?: AbortSignal | undefined;
+    } = {},
+  ): Promise<T> {
+    const headers: Record<string, string> = { accept: "application/json" };
+    if (token) {
+      headers.authorization = `${init.operator ? "Ramulus-Host" : "Bearer"} ${token}`;
+    }
+    if (init.body !== undefined) {
+      headers["content-type"] = "application/json";
+    }
+    const res = await fetch(`${base}${path}`, {
+      method: init.method ?? "GET",
+      headers,
+      ...(init.body !== undefined ? { body: init.body } : {}),
+      ...(init.signal ? { signal: init.signal } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(`Host request failed (${res.status} ${path})`);
+    }
+    return (await res.json()) as T;
+  }
+
+  return {
+    snapshot: (signal) => requestJson<Snapshot>("/api/snapshot", { signal }),
+    getSystemDoctor: (opts) => {
+      const isSignal = opts !== undefined && "aborted" in opts;
+      const signal = isSignal ? opts : opts?.signal;
+      const fresh = !isSignal && Boolean(opts?.fresh);
+      return requestJson<SystemDoctorReport>(fresh ? "/api/system/doctor?fresh=1" : "/api/system/doctor", {
+        operator: true,
+        signal,
+      });
+    },
+    notifyPowerResume: (signal) =>
+      requestJson<{ ok: boolean; woken: number; scheduled: number }>("/api/host/power-resume", {
+        method: "POST",
+        body: "{}",
+        signal,
+      }),
+    notifyPowerSuspend: (signal) =>
+      requestJson<{ ok: boolean }>("/api/host/power-suspend", {
+        method: "POST",
+        body: "{}",
+        signal,
+      }),
+    computer: {
+      emergencyStop: (sessionId = "all", reason, signal) =>
+        requestJson<{ stoppedCount: number }>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/emergency-stop`,
+          {
+            method: "POST",
+            body: JSON.stringify(reason !== undefined ? { reason } : {}),
+            signal,
+          },
+        ),
+      async closeSession(sessionId, signal) {
+        const headers: Record<string, string> = { accept: "application/json" };
+        if (token) headers.authorization = `Bearer ${token}`;
+        const res = await fetch(`${base}/api/computer/sessions/${encodeURIComponent(sessionId)}`, {
+          method: "DELETE",
+          headers,
+          ...(signal ? { signal } : {}),
+        });
+        if (!res.ok && res.status !== 204 && res.status !== 404) {
+          throw new Error(`Host request failed (${res.status} closeSession)`);
+        }
+      },
+    },
+  };
+}

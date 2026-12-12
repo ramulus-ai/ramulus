@@ -1,0 +1,5 @@
+"NSMicrophoneUsageDescription" = "Ramulus verwendet das Mikrofon für lokale Spracheingabe und Audiotranskription.";
+"NSCameraUsageDescription" = "Ramulus verwendet die Kamera zum Scannen von Kopplungs-QR-Codes und für visuelle Kontextaufnahmen.";
+"NSAppleEventsUsageDescription" = "Ramulus sendet Apple Events, um macOS-Apps in deinem Auftrag zu automatisieren.";
+"NSScreenCaptureUsageDescription" = "Ramulus erfasst deinen Bildschirm für Schnelleingabe-Screenshots und Ramulus Computer-Automatisierung.";
+"NSLocalNetworkUsageDescription" = "Ramulus erkennt und verbindet sich mit Hosts, gekoppelten Geräten und lokalen Entwicklungsdiensten im Netzwerk.";

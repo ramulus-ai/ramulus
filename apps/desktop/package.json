@@ -1,0 +1,40 @@
+{
+  "name": "@ramulus/desktop",
+  "productName": "Ramulus",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "bundle:computer": "node scripts/bundle-computer.ts",
+    "prepare:bundle": "node scripts/prepare-bundle.ts",
+    "setup:mac-cert": "node scripts/mac-signing.ts --setup",
+    "package:local": "node scripts/bundle-computer.ts --package-local",
+    "package:mac": "pnpm run prepare:bundle && pnpm dlx electron-builder@26.18.1 --mac --config electron-builder.yml",
+    "package:win": "pnpm run prepare:bundle && pnpm dlx electron-builder@26.18.1 --win --config electron-builder.yml",
+    "package:linux": "pnpm run prepare:bundle && pnpm dlx electron-builder@26.18.1 --linux --config electron-builder.yml",
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@ramulus/client": "workspace:*",
+    "@ramulus/core": "workspace:*",
+    "@ramulus/host-service": "workspace:*",
+    "@ramulus/i18n": "workspace:*",
+    "@ramulus/workbench-ui": "workspace:*",
+    "electron-updater": "catalog:",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "main": "out/main/index.js",
+  "devDependencies": {
+    "@vitejs/plugin-react": "catalog:",
+    "electron": "catalog:",
+    "electron-vite": "catalog:",
+    "esbuild": "catalog:",
+    "vite": "catalog:"
+  }
+}

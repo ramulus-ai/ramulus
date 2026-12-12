@@ -1,0 +1,2193 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createHostStore } from "@ramulus/client";
+import type { GenuiSurfaceDocument } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../../fixtures/fixture-client.ts";
+import { HostProvider } from "../../host.tsx";
+import { I18nProvider } from "../../i18n.tsx";
+import { Markdown, stabilizeStreamingMarkdown } from "../../markdown.tsx";
+import { webPlatform } from "../../platform.ts";
+import { createShellApi } from "../../shell/api.ts";
+import { ShellContext } from "../../shell/context.ts";
+import { createUiStore, UiContext } from "../../state/ui-store.ts";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
+import { createWorkbenchActions } from "../actions.tsx";
+import {
+  formatChatAsHtml,
+  formatChatAsMarkdown,
+  markdownToPlainText,
+  markdownToRichHtml,
+  stripMarkdownForSpeech,
+} from "../export-chat.ts";
+import { workbenchDest } from "../index.tsx";
+import {
+  buildGenuiSrcDoc,
+  buildStandaloneGenuiExportHtml,
+  GENUI_OFFLINE_CSP,
+  inferGenuiLibs,
+  readRamulusVisualSnapshot,
+} from "./genui-kit.ts";
+import { loadOfflineGenuiLibs } from "./genui-libs.ts";
+import { patchGenuiSurfaceState, readGenuiSurfaceState, resetGenuiSurfaceStateStoreForTests } from "./genui-state.ts";
+import { ImageLightboxProvider } from "./ImageLightbox.tsx";
+import { bytesToBase64, InlineGenui } from "./InlineGenui.tsx";
+import * as InlineMermaidMod from "./InlineMermaid.tsx";
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+function renderInWorkbench(ui: React.ReactNode, client = createFixtureClient({ script: false, latencyMs: 0 })) {
+  const i18n = createI18n("zh-CN");
+  const store = createHostStore(client, { reconnectDelayMs: 50 });
+  const uiStore = createUiStore(null);
+
+  function Inner() {
+    const overlays = useOverlays();
+    const api = createShellApi({
+      ui: uiStore,
+      host: store,
+      overlays,
+      platform: webPlatform(),
+      dests: { workbench: workbenchDest() } as never,
+      t: (k, values) => translate(i18n, k, values),
+      actions: createWorkbenchActions,
+    });
+    return (
+      <ShellContext.Provider value={api}>
+        <ImageLightboxProvider>
+          {ui}
+          <OverlayLayer />
+        </ImageLightboxProvider>
+      </ShellContext.Provider>
+    );
+  }
+
+  const utils = render(
+    <I18nProvider i18n={i18n}>
+      <HostProvider store={store}>
+        <UiContext.Provider value={uiStore}>
+          <OverlayProvider>
+            <Inner />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </HostProvider>
+    </I18nProvider>,
+  );
+
+  return {
+    ...utils,
+    client,
+    dispose: () => {
+      store.stop();
+      client.dispose();
+    },
+  };
+}
+
+describe("ramulus-genui Workbench rendering, live theme kit, security invariants & bridge", () => {
+  it("builds strict offline byte-0 CSP srcDoc with native Ramulus tokens, .rm-* kit, and window.ramulus bridge", () => {
+    document.documentElement.dataset.theme = "ramulus";
+    document.documentElement.dataset.appearance = "dark";
+    const snap = readRamulusVisualSnapshot();
+    expect(snap.palette).toBe("ramulus");
+    expect(snap.appearance).toBe("dark");
+    expect(snap.chartColors).toHaveLength(6);
+
+    const doc = buildGenuiSrcDoc('<div class="rm-card"><div class="rm-title">Hello</div></div>', {
+      nonce: "test-nonce-1",
+      snapshot: snap,
+    });
+    expect(doc.indexOf(GENUI_OFFLINE_CSP)).toBeGreaterThan(0);
+    expect(doc.indexOf("Content-Security-Policy")).toBeLessThan(doc.indexOf('<div class="rm-card">'));
+    expect(doc).toContain("connect-src 'none'");
+    expect(doc).toContain("--chart-1:");
+    expect(doc).toContain("--glass-sheen-pop:");
+    expect(doc).toContain("--glass-highlight:");
+    expect(doc).toContain("--glass-lens-bg:");
+    expect(doc).toContain("--stage-rim:");
+    expect(doc).toContain(".rm-card{");
+    expect(doc).toContain(".rm-glass{");
+    expect(doc).toContain(".rm-glass-pill{");
+    expect(doc).toContain(".rm-glass-sheet{");
+    expect(doc).toContain("global.ramulus");
+    expect(doc).toContain("ramulus:theme");
+    expect(doc).toContain("renderIconSvg");
+    expect(doc).toContain("data-rm-ic");
+    expect(doc).toContain('"branch":');
+    expect(doc).toContain("unhandledrejection");
+    expect(doc).toContain("is-zoomable");
+    expect(doc).toContain("hydrateZoomableMedia");
+    expect(doc).toContain("serializeSvgElement");
+    expect(doc).toContain("XMLSerializer");
+    expect(doc).toContain("measureContentHeight");
+    expect(doc).toContain("lockUntil");
+    expect(doc).toContain(':root[data-tier="mobile"] .rm-card');
+    // Every injected <script> block in buildGenuiSrcDoc must parse as valid JS (catches template-literal escape bugs)
+    const scriptMatches = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(scriptMatches.length).toBeGreaterThan(0);
+    for (const m of scriptMatches) {
+      expect(() => new Function(m[1] ?? "")).not.toThrow();
+    }
+
+    // Standalone export embeds captured Mermaid SVGs instead of falling back to plain <pre>
+    const exported = buildStandaloneGenuiExportHtml(
+      { title: "Arch Export", html: '<div id="g"></div>', libs: [] },
+      snap,
+      undefined,
+      { mermaidSvgs: new Map([["flowchart LR; A-->B", '<svg data-exported="mmd-ok"></svg>']]) },
+    );
+    expect(exported).toContain('data-exported=\\"mmd-ok\\"');
+
+    // Collapsing glass to "off" collapses all Liquid Glass tokens to solid opaque defaults
+    document.documentElement.dataset.glass = "off";
+    const solidSnap = readRamulusVisualSnapshot();
+    expect(solidSnap.glass).toBe("off");
+    expect(solidSnap.glassSurface).toBe(0);
+    expect(solidSnap.tokens["--glass-blur"]).toBe("none");
+    expect(solidSnap.tokens["--glass-highlight"]).toBe("none");
+    expect(solidSnap.tokens["--glass-pop"]).toBe("var(--raised)");
+    delete document.documentElement.dataset.glass;
+  });
+
+  it("lazily loads all 6 offline GenUI libraries with syntactically valid JS and without network fetches", async () => {
+    const scripts = await loadOfflineGenuiLibs(["chart", "d3", "katex", "marked", "react", "three"]);
+    expect(scripts.chart).toContain("ramulusAnnotations");
+    expect(scripts.d3).toContain("ramulus.d3");
+    expect(scripts.katex).toContain('output: "mathml"');
+    expect(scripts.marked).toContain("ramulus.markdown");
+    expect(scripts.react).toContain("createRoot");
+    expect(scripts.three).toContain("global.THREE");
+    expect(scripts.three).toContain("ramulus.three");
+    expect(scripts.three).toContain("resetCamera");
+    expect(scripts.three).toContain("isDragging");
+    for (const [name, src] of Object.entries(scripts)) {
+      expect(() => new Function(src!), `offline GenUI bundle "${name}" must parse cleanly`).not.toThrow();
+    }
+  });
+
+  it("authenticates Mermaid Host RPC bridge calls by nonce and returns sanitized SVG", async () => {
+    const mermaidSpy = vi
+      .spyOn(InlineMermaidMod, "renderMermaidSvgForGenui")
+      .mockResolvedValue('<svg data-test="mermaid-ok"><path d="M0 0h10"/></svg>');
+
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_mermaid_rpc",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: "Architecture Graph",
+      summary: "Client to Host",
+      kind: "diagram",
+      libs: [],
+      heightHint: 240,
+      sha256: "def",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_mermaid_rpc" title="Architecture Graph"}',
+      html: '<div class="rm-card"><div id="g"></div></div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui directive={{ id: "gen_mermaid_rpc", title: "Architecture Graph" }} documentOverride={docOverride} />,
+    );
+
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).not.toBeNull();
+      const srcDoc = iframe!.getAttribute("srcdoc") ?? "";
+      const nonce = /"nonce":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+      expect(nonce).toBeTruthy();
+
+      const postSpy = vi.spyOn(iframe!.contentWindow!, "postMessage");
+
+      // Wrong nonce MUST be ignored
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiRpc: true,
+            nonce: "bad-nonce",
+            callId: "rpc-bad",
+            method: "mermaid",
+            payload: { code: "flowchart LR; A-->B" },
+          },
+        }),
+      );
+      expect(mermaidSpy).not.toHaveBeenCalled();
+
+      // Valid nonce triggers Host Mermaid renderer and replies to iframe with nonce + callId
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiRpc: true,
+            nonce,
+            callId: "rpc-1",
+            method: "mermaid",
+            payload: { code: "flowchart LR; A-->B" },
+          },
+        }),
+      );
+
+      await waitFor(() => {
+        expect(mermaidSpy).toHaveBeenCalledWith("flowchart LR; A-->B");
+        expect(postSpy).toHaveBeenCalledWith(
+          {
+            __ramulusGenuiRpcResult: true,
+            nonce,
+            callId: "rpc-1",
+            ok: true,
+            svg: '<svg data-test="mermaid-ok"><path d="M0 0h10"/></svg>',
+          },
+          "*",
+        );
+      });
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("renders ::genui{...} inside Markdown via HostClient with sandbox='allow-scripts' (never allow-same-origin) and enforces streaming stability", async () => {
+    expect(stabilizeStreamingMarkdown('Intro\n::genui{id="gen_1')).toBe("Intro\n");
+
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snap = await client.snapshot();
+    const agentId = snap.agents[0]!.id;
+    const published = await client.publishAgentGenui!(agentId, {
+      title: "Latency Breakdown",
+      kind: "card",
+      summary: "US-East 42ms, EU 68ms",
+      libs: [],
+      html: '<div class="rm-card"><div class="rm-title">Latency Breakdown</div></div>',
+    });
+
+    const view = renderInWorkbench(
+      <Markdown text={`Summary:\n\n${published.ref}\n\nNext steps.`} agentId={agentId} />,
+      client,
+    );
+    try {
+      await waitFor(() => {
+        const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+        expect(iframe).not.toBeNull();
+        expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+        expect(iframe?.getAttribute("sandbox")).not.toContain("allow-same-origin");
+        expect(iframe?.getAttribute("referrerpolicy")).toBe("no-referrer");
+        expect(iframe?.getAttribute("srcdoc")).toContain("Latency Breakdown");
+      });
+
+      // Toggle Source view and back to Preview
+      const sourceBtn = screen.getByRole("button", { name: "查看源码" });
+      fireEvent.click(sourceBtn);
+      expect(view.container.querySelector(".genui-source-wrap")).not.toBeNull();
+      const previewBtn = screen.getByRole("button", { name: "返回视图" });
+      fireEvent.click(previewBtn);
+      expect(view.container.querySelector("iframe.genui-frame")).not.toBeNull();
+
+      // Open Fullscreen Studio Modal and close via Escape
+      fireEvent.click(screen.getByRole("button", { name: "全屏查看" }));
+      expect(screen.getByRole("dialog", { name: "Latency Breakdown" })).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.queryByRole("dialog", { name: "Latency Breakdown" })).toBeNull();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("authenticates window.ramulus bridge messages by nonce + source window and dispatches native actions", async () => {
+    const onOpenFile = vi.fn();
+    const onOpenDiff = vi.fn();
+    const onFillComposer = vi.fn();
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_bridge_1",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: "Interactive Explorer",
+      summary: "Explores modules",
+      kind: "interactive",
+      libs: [],
+      heightHint: 280,
+      sha256: "abc",
+      sizeBytes: 42,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_bridge_1" title="Interactive Explorer"}',
+      html: '<div class="rm-card">Bridge test</div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_bridge_1", title: "Interactive Explorer" }}
+        workspaceId="w-1"
+        knownFiles={new Set(["src/app.ts"])}
+        onOpenFile={onOpenFile}
+        onOpenDiff={onOpenDiff}
+        onFillComposer={onFillComposer}
+        documentOverride={docOverride}
+      />,
+    );
+
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).not.toBeNull();
+      const srcDoc = iframe!.getAttribute("srcdoc") ?? "";
+      const nonceMatch = /"nonce":"([^"]+)"/.exec(srcDoc);
+      expect(nonceMatch?.[1]).toBeTruthy();
+      const nonce = nonceMatch![1]!;
+
+      // Spoofed wrong nonce MUST be ignored
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce: "wrong-nonce",
+            action: "fillComposer",
+            payload: { text: "spoof" },
+          },
+        }),
+      );
+      expect(onFillComposer).not.toHaveBeenCalled();
+
+      // Valid nonce + source window dispatches fillComposer, openFile (validated against knownFiles), and openDiff
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "fillComposer",
+            payload: { text: "Adopt option B", append: false },
+          },
+        }),
+      );
+      expect(onFillComposer).toHaveBeenCalledWith("Adopt option B", { append: false });
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openFile",
+            payload: { path: "src/app.ts", line: 42 },
+          },
+        }),
+      );
+      expect(onOpenFile).toHaveBeenCalledWith("src/app.ts", 42, {});
+
+      // Explicit openFile still opens valid workspace files even when knownFiles is stale
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openFile",
+            payload: { path: "src/newly-created.ts", line: 7 },
+          },
+        }),
+      );
+      expect(onOpenFile).toHaveBeenCalledWith("src/newly-created.ts", 7, {});
+
+      // Traversal path MUST still be rejected
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openFile",
+            payload: { path: "../../../etc/passwd" },
+          },
+        }),
+      );
+      expect(onOpenFile).toHaveBeenCalledTimes(2);
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openDiff",
+            payload: { path: "./src/app.ts" },
+          },
+        }),
+      );
+      expect(onOpenDiff).toHaveBeenCalledWith("src/app.ts");
+
+      // Height update adjusts iframe height cleanly
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiHeight: true, nonce, height: 412 },
+        }),
+      );
+      await waitFor(() => {
+        expect(iframe!.style.height).toBe("412px");
+      });
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("cleanly degrades ::genui{...} directives and fenced ```genui blocks in chat export and speech synthesis", () => {
+    const md = [
+      "Intro.",
+      "",
+      '::genui{id="gen_01" title="Revenue Q4"}',
+      "",
+      '```genui title="Latency Breakdown" kind=chart libs=chart',
+      '<div class="rm-card"><canvas id="c"></canvas></div>',
+      "```",
+      "",
+      "```genui",
+      '<div class="rm-card"><div class="rm-title">Inferred Heading</div></div>',
+      "```",
+      "",
+      "Done.",
+    ].join("\n");
+    const plain = markdownToPlainText(md);
+    expect(plain).toContain("[Visual: Revenue Q4]");
+    expect(plain).toContain("[Visual: Latency Breakdown]");
+    expect(plain).toContain("[Visual: Inferred Heading]");
+    expect(plain).not.toContain("::genui");
+    expect(plain).not.toContain("<canvas");
+    const speech = stripMarkdownForSpeech(md);
+    expect(speech).toContain("Revenue Q4");
+    expect(speech).toContain("Latency Breakdown");
+    expect(speech).toContain("Inferred Heading");
+    expect(speech).not.toContain("gen_01");
+    expect(speech).not.toContain("canvas");
+    const rich = markdownToRichHtml(md);
+    expect(rich).toContain("Revenue Q4");
+    expect(rich).toContain("Latency Breakdown");
+    expect(rich).toContain("Inferred Heading");
+    expect(rich).not.toContain("::genui");
+    expect(rich).not.toContain("<canvas");
+  });
+
+  it("renders zero-friction fenced ```genui blocks progressively in a strict nonce-CSP shell and settles cleanly", async () => {
+    const preContentMd = [
+      "Here is a visual comparison:",
+      "",
+      '```genui title="Cache Comparison" kind=card height=300',
+      "<style>.cmp{display:grid;gap:8px",
+    ].join("\n");
+    const streamingMd = [
+      "Here is a visual comparison:",
+      "",
+      '```genui title="Cache Comparison" kind=card height=300',
+      '<div class="rm-card"><div class="rm-title">Cache Comparison</div>',
+    ].join("\n");
+
+    const settledMd = `${streamingMd}\n<p>Redis vs SQLite</p></div>\n\`\`\``;
+    let setState!: (next: { text: string; streaming: boolean }) => void;
+    function Harness() {
+      const [s, setS] = useState({ text: preContentMd, streaming: true });
+      setState = setS;
+      return <Markdown text={s.text} streaming={s.streaming} />;
+    }
+
+    const view = renderInWorkbench(<Harness />);
+    try {
+      // Before any renderable body content arrives, stay calmly on the skeleton without flashing an empty iframe
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-genui-streaming="true"]')).toBeTruthy();
+      });
+      expect(view.container.querySelector("iframe.genui-frame")).toBeNull();
+      expect(view.container.textContent).toContain("Cache Comparison");
+      expect(view.container.textContent).toContain("正在构建");
+
+      // Once renderable HTML arrives mid-stream, mount the persistent nonce-CSP streaming shell while keeping the calm header + progress bar
+      act(() => {
+        setState({ text: streamingMd, streaming: true });
+      });
+      await waitFor(() => {
+        expect(view.container.querySelector("iframe.genui-frame.is-streaming-frame")).toBeTruthy();
+      });
+      const streamFrame = view.container.querySelector("iframe.genui-frame.is-streaming-frame") as HTMLIFrameElement;
+      expect(streamFrame.getAttribute("sandbox")).toBe("allow-scripts allow-forms");
+      expect(streamFrame.getAttribute("sandbox")).not.toContain("allow-same-origin");
+      expect(streamFrame.getAttribute("srcdoc")).toMatch(/script-src 'nonce-rmgs-[^']+'/);
+      expect(view.container.textContent).toContain("65 B");
+
+      // Simulate live browser shell boot + patch acknowledgment (Track 1 zero-reload settle for zero-script cards)
+      const streamNonce = /"nonce":"(rmgs-[^"]+)"/.exec(streamFrame.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      expect(streamNonce).toBeTruthy();
+      const postSpy = vi.fn();
+      Object.defineProperty(streamFrame, "contentWindow", {
+        configurable: true,
+        value: { postMessage: postSpy },
+      });
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: streamFrame.contentWindow,
+            data: { __ramulusGenuiShellReady: true, nonce: streamNonce },
+          }),
+        );
+      });
+      expect(postSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          __ramulusGenuiStreamPatch: true,
+          nonce: streamNonce,
+          final: false,
+        }),
+        "*",
+      );
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: streamFrame.contentWindow,
+            data: { __ramulusGenuiStreamAck: true, nonce: streamNonce, seq: 1, height: 220, final: false },
+          }),
+        );
+      });
+
+      // Settle the same mounted Markdown instance cleanly — zero-script card keeps the SAME iframe and sends final: true!
+      act(() => {
+        setState({ text: settledMd, streaming: false });
+      });
+
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-genui-streaming="true"]')).toBeNull();
+      });
+      const settledFrame = view.container.querySelector("iframe.genui-frame") as HTMLIFrameElement;
+      expect(settledFrame).toBe(streamFrame);
+      expect(postSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          __ramulusGenuiStreamPatch: true,
+          nonce: streamNonce,
+          final: true,
+        }),
+        "*",
+      );
+      const shell = view.container.querySelector(".genui-shell") as HTMLElement;
+      expect(shell.dataset.genuiKind).toBe("card");
+      expect(view.container.querySelector('[data-genui-incomplete="true"]')).toBeNull();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("double-buffers scripted GenUI settle without white flash and blocks side-effect bridge actions during streaming", async () => {
+    const onFillComposer = vi.fn();
+    const streamingMd = [
+      '```genui title="Decision Picker" kind=interactive',
+      '<div class="rm-card"><div class="rm-title">Decision Picker</div><button id="go">Pick</button>',
+    ].join("\n");
+    const settledMd = `${streamingMd}\n</div>\n<script>document.getElementById("go").onclick=function(){window.ramulus.submit({text:"A"});};</script>\n\`\`\`\n\nFollow-up prose still streaming...`;
+
+    let setState!: (next: { text: string; streaming: boolean }) => void;
+    function Harness() {
+      const [s, setS] = useState({ text: streamingMd, streaming: true });
+      setState = setS;
+      return <Markdown text={s.text} streaming={s.streaming} onFillComposer={onFillComposer} />;
+    }
+
+    const view = renderInWorkbench(<Harness />);
+    try {
+      await waitFor(() => {
+        expect(view.container.querySelector("iframe.genui-frame.is-streaming-frame")).toBeTruthy();
+      });
+      const streamFrame = view.container.querySelector("iframe.genui-frame.is-streaming-frame") as HTMLIFrameElement;
+      const streamNonce = /"nonce":"(rmgs-[^"]+)"/.exec(streamFrame.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      const streamWin = { postMessage: vi.fn() };
+      Object.defineProperty(streamFrame, "contentWindow", { configurable: true, value: streamWin });
+
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: streamWin as unknown as Window,
+            data: { __ramulusGenuiShellReady: true, nonce: streamNonce },
+          }),
+        );
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: streamWin as unknown as Window,
+            data: { __ramulusGenuiStreamAck: true, nonce: streamNonce, seq: 1, height: 260, final: false },
+          }),
+        );
+        // Side-effect submit during streaming must be ignored
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: streamWin as unknown as Window,
+            data: { __ramulusGenuiAction: true, nonce: streamNonce, action: "submit", payload: { text: "Premature" } },
+          }),
+        );
+      });
+      expect(onFillComposer).not.toHaveBeenCalled();
+
+      // Closing the ``` fence settles immediately even while trailing prose continues streaming (streaming: true)!
+      act(() => {
+        setState({ text: settledMd, streaming: true });
+      });
+
+      // Track 2: streaming frame stays visible while canonical scripted frame stages invisibly alongside it
+      await waitFor(() => {
+        expect(view.container.querySelector("iframe.genui-frame.is-double-buffer-staging")).toBeTruthy();
+      });
+      expect(view.container.querySelector("iframe.genui-frame.is-streaming-frame")).toBeTruthy();
+
+      const canonicalFrame = view.container.querySelector(
+        "iframe.genui-frame.is-double-buffer-staging",
+      ) as HTMLIFrameElement;
+      const canonicalNonce = /"nonce":"(rmg-[^"]+)"/.exec(canonicalFrame.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      const canonicalWin = { postMessage: vi.fn() };
+      Object.defineProperty(canonicalFrame, "contentWindow", { configurable: true, value: canonicalWin });
+
+      // Atomic swap on __ramulusGenuiReady
+      act(() => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: canonicalWin as unknown as Window,
+            data: { __ramulusGenuiReady: true, nonce: canonicalNonce, height: 310 },
+          }),
+        );
+      });
+
+      await waitFor(() => {
+        expect(view.container.querySelector("iframe.genui-frame.is-streaming-frame")).toBeNull();
+        expect(view.container.querySelector("iframe.genui-frame.is-double-buffer-staging")).toBeNull();
+      });
+      expect(view.container.querySelectorAll("iframe.genui-frame")).toHaveLength(1);
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("detects truncated unclosed ```genui streams, preserves safe partial preview, and offers one-click Agent completion", async () => {
+    const onFillComposer = vi.fn();
+    const truncatedMd = [
+      '```genui title="Interrupted Report" kind=report',
+      '<div class="rm-card"><div class="rm-title">Interrupted Report</div><p>Partial KPI</p><script>const broken = "cut',
+    ].join("\n");
+
+    const view = renderInWorkbench(<Markdown text={truncatedMd} streaming={false} onFillComposer={onFillComposer} />);
+    try {
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-genui-incomplete="true"]')).toBeTruthy();
+      });
+      const iframe = view.container.querySelector("iframe.genui-frame") as HTMLIFrameElement;
+      expect(iframe).toBeTruthy();
+      // Truncated script must have been stripped cleanly from the rendered fallback so partial markup renders safely
+      expect(iframe.getAttribute("srcdoc")).toContain("Partial KPI");
+      expect(iframe.getAttribute("srcdoc")).not.toContain('const broken = "cut');
+      expect(view.container.textContent).toContain("该交互视图未完整生成");
+
+      const completeBtn = Array.from(view.container.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("让 Agent 补全"),
+      );
+      expect(completeBtn).toBeTruthy();
+      fireEvent.click(completeBtn!);
+      expect(onFillComposer).toHaveBeenCalledWith(expect.stringContaining("Interrupted Report"));
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("renders tall-but-normal GenUI surfaces directly unclipped and only clips extreme heights (> 1720px) without resizing the iframe", async () => {
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_tall_1",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: "Tall System Diagram",
+      summary: "Multi-stage workflow",
+      kind: "diagram",
+      libs: [],
+      heightHint: 400,
+      sha256: "tall",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_tall_1" title="Tall System Diagram"}',
+      html: '<div class="rm-card"><div class="rm-title">Tall System Diagram</div></div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui directive={{ id: "gen_tall_1", title: "Tall System Diagram" }} documentOverride={docOverride} />,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).not.toBeNull();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe!.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      expect(nonce).toBeTruthy();
+
+      // Report tall-but-reasonable height (1120px and 1680px <= 1720px trigger): must stay directly visible & unclipped
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiHeight: true, nonce, height: 1120 },
+        }),
+      );
+      await waitFor(() => {
+        expect(iframe!.style.height).toBe("1120px");
+      });
+      const wrap = view.container.querySelector<HTMLElement>(".genui-frame-wrap");
+      expect(wrap?.classList.contains("is-clipped")).toBe(false);
+      expect(wrap?.style.maxHeight).toBe("");
+      expect(screen.queryByRole("button", { name: "展开完整高度" })).toBeNull();
+
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiHeight: true, nonce, height: 1680 },
+        }),
+      );
+      await waitFor(() => {
+        expect(iframe!.style.height).toBe("1680px");
+      });
+      expect(wrap?.classList.contains("is-clipped")).toBe(false);
+      expect(screen.queryByRole("button", { name: "展开完整高度" })).toBeNull();
+
+      // Report extreme content height (> 1500px cap + 220px hysteresis = 1720px)
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiHeight: true, nonce, height: 2200 },
+        }),
+      );
+
+      await waitFor(() => {
+        expect(iframe!.style.height).toBe("2200px");
+        expect(screen.getByRole("button", { name: "展开完整高度" })).toBeTruthy();
+      });
+
+      expect(wrap?.classList.contains("is-clipped")).toBe(true);
+      expect(wrap?.style.maxHeight).toBe("1500px");
+
+      // Expand full height: wrapper lifts maxHeight while iframe keeps its 2200px height (no resize feedback)
+      fireEvent.click(screen.getByRole("button", { name: "展开完整高度" }));
+      expect(wrap?.classList.contains("is-clipped")).toBe(false);
+      expect(wrap?.style.maxHeight).toBe("");
+      expect(iframe!.style.height).toBe("2200px");
+      expect(screen.getByRole("button", { name: "收起高度" })).toBeTruthy();
+
+      // Collapse height: wrapper restores 1500px clip while iframe still stays 2200px
+      fireEvent.click(screen.getByRole("button", { name: "收起高度" }));
+      expect(wrap?.classList.contains("is-clipped")).toBe(true);
+      expect(wrap?.style.maxHeight).toBe("1500px");
+      expect(iframe!.style.height).toBe("2200px");
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("keeps many concurrent GenUI surfaces directly live without play-button hibernation placeholders", () => {
+    const docs: GenuiSurfaceDocument[] = Array.from({ length: 8 }, (_, idx) => ({
+      id: `gen_live_${idx}`,
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: `Live Card ${idx + 1}`,
+      summary: `Card ${idx + 1}`,
+      kind: "card",
+      libs: [],
+      heightHint: 220,
+      sha256: `live-${idx}`,
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: `::genui{id="gen_live_${idx}" title="Live Card ${idx + 1}"}`,
+      html: `<div class="rm-card"><div class="rm-title">Live Card ${idx + 1}</div></div>`,
+    }));
+
+    const view = renderInWorkbench(
+      <div>
+        {docs.map((doc) => (
+          <InlineGenui key={doc.id} directive={{ id: doc.id, title: doc.title }} documentOverride={doc} />
+        ))}
+      </div>,
+    );
+    try {
+      expect(view.container.querySelectorAll("iframe.genui-frame")).toHaveLength(8);
+      expect(view.container.querySelector(".genui-hibernate")).toBeNull();
+
+      // Backgrounding the tab/window must never replace live GenUI surfaces with click-to-resume placeholders
+      act(() => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(view.container.querySelectorAll("iframe.genui-frame")).toHaveLength(8);
+      expect(view.container.querySelector(".genui-hibernate")).toBeNull();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("opens Studio ImageLightbox directly (including multi-image galleries, image/jpg, SVG data URLs, and fullscreen Esc layering)", async () => {
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_lb_gallery",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: "Visual Gallery",
+      summary: "Screenshots and diagrams",
+      kind: "card",
+      libs: [],
+      heightHint: 280,
+      sha256: "lb1",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_lb_gallery" title="Visual Gallery"}',
+      html: '<div class="rm-card"><div class="rm-title">Visual Gallery</div></div>',
+    };
+
+    // Intentionally omit `onOpenLightbox` prop to verify built-in ImageLightboxProvider fallback (e.g. HistoryPreview).
+    const view = renderInWorkbench(
+      <InlineGenui directive={{ id: "gen_lb_gallery", title: "Visual Gallery" }} documentOverride={docOverride} />,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).not.toBeNull();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe!.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      expect(nonce).toBeTruthy();
+
+      const tinyPng =
+        "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+      const tinyJpg =
+        "data:image/jpg;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==";
+      const uriSvg = `data:image/svg+xml;charset=utf-8,${encodeURIComponent('<svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="8" fill="#2f6b55"/></svg>')}`;
+      const xmlSvg =
+        '<?xml version="1.0" encoding="UTF-8"?><svg viewBox="0 0 40 20"><rect width="40" height="20"/></svg>';
+
+      // 1. Single image/jpg (non-standard alias) opens Studio Lightbox cleanly with normalized .jpg extension
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openLightbox",
+            payload: { src: tinyJpg, name: "Desktop 浅色预览" },
+          },
+        }),
+      );
+      await waitFor(() => {
+        const lb = document.querySelector(".img-lightbox");
+        expect(lb).not.toBeNull();
+        expect(lb?.textContent).toContain("Desktop 浅色预览.jpg");
+      });
+
+      // 2. Multi-image gallery opens directly on requested slide with gallery count & filmstrip (even while previous lightbox is open)
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openLightbox",
+            payload: {
+              index: 1,
+              items: [
+                { src: tinyPng, name: "第一张截图" },
+                { src: uriSvg, name: "SVG 架构图" },
+                { src: xmlSvg, name: "XML 示意图" },
+              ],
+            },
+          },
+        }),
+      );
+      await waitFor(() => {
+        const lb = document.querySelector(".img-lightbox");
+        expect(lb?.getAttribute("data-gallery")).toBe("true");
+        expect(lb?.textContent).toContain("SVG 架构图.svg");
+        expect(lb?.textContent).toContain("2 / 3");
+      });
+
+      // Close Lightbox via Escape
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => {
+        expect(document.querySelector(".img-lightbox")).toBeNull();
+      });
+
+      // 3. Opening Lightbox from inside Fullscreen Studio Modal: Escape closes ONLY Lightbox, keeping Fullscreen open!
+      fireEvent.click(screen.getByRole("button", { name: "全屏查看" }));
+      expect(screen.getByRole("dialog", { name: "Visual Gallery" })).toBeTruthy();
+      const modalIframe = document.querySelector<HTMLIFrameElement>("iframe.genui-modal-frame");
+      expect(modalIframe).not.toBeNull();
+      const modalNonce = /"nonce":"([^"]+)"/.exec(modalIframe!.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: modalIframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce: modalNonce,
+            action: "openLightbox",
+            payload: { src: xmlSvg, name: "全屏内图表" },
+          },
+        }),
+      );
+      await waitFor(() => {
+        expect(document.querySelector(".img-lightbox")).not.toBeNull();
+      });
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => {
+        expect(document.querySelector(".img-lightbox")).toBeNull();
+      });
+      expect(screen.getByRole("dialog", { name: "Visual Gallery" })).toBeTruthy();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("keeps GenUI iframe viewports and wrappers unrounded so corner content is never clipped", () => {
+    const richCssPath = join(dirname(fileURLToPath(import.meta.url)), "../../styles/rich.css");
+    const richCss = readFileSync(richCssPath, "utf8");
+    const readRule = (selector: string): string => {
+      const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const match = new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`).exec(richCss);
+      expect(match, `expected CSS rule for ${selector}`).not.toBeNull();
+      return match?.[1] ?? "";
+    };
+
+    // Transparent GenUI iframe containers must never round/clip corners of rendered content.
+    expect(readRule(".genui-shell")).not.toMatch(/border-radius\s*:/);
+    expect(readRule(".genui-frame")).toMatch(/border-radius\s*:\s*0\s*;/);
+    expect(readRule(".genui-frame-wrap")).toMatch(/border-radius\s*:\s*0\s*;/);
+    expect(readRule(".genui-modal-frame")).toMatch(/border-radius\s*:\s*0\s*;/);
+
+    // Card/dialog chrome states retain their Ramulus concentric radii, and legacy hibernation styles are removed.
+    expect(readRule(".genui-shell.is-loading")).toMatch(/border-radius\s*:\s*var\(--radius-card\)/);
+    expect(readRule(".genui-shell.is-error")).toMatch(/border-radius\s*:\s*var\(--radius-control\)/);
+    expect(richCss).not.toContain(".genui-hibernate");
+    expect(richCss).not.toContain(".rich-html-hibernate");
+    expect(readRule(".genui-modal-sheet")).toMatch(/border-radius\s*:\s*var\(--radius-dialog\)/);
+    // Floating desktop toolbar sits above the card and stays click-transparent while hidden so top-right controls stay clickable.
+    expect(readRule(".genui-chrome")).toMatch(/bottom\s*:\s*calc\(100%\s*\+\s*4px\)/);
+    expect(readRule(".genui-chrome-pill")).toMatch(/pointer-events\s*:\s*none\s*;/);
+  });
+
+  it("auto-infers undeclared offline libs, transpiles JSX scripts, strips blocked CDN tags, and shims opaque-origin APIs", () => {
+    const inferred = inferGenuiLibs(
+      '<div data-rm-math="x^2"></div><script src="https://cdn.jsdelivr.net/npm/chart.js"></script><script type="text/babel">function App(){return <button onClick={() => ramulus.chart("c", {})}>Go</button>;}</script>',
+      [],
+    );
+    expect(inferred).toEqual(["chart", "katex", "react"]);
+
+    const doc = buildGenuiSrcDoc(
+      '<div id="root"></div><script src="https://cdn.example.com/react.js"></script><script type="text/babel">function App(){return <button onClick={() => console.log("ok")}>Run</button>;} createRoot(document.getElementById("root")).render(<App />);</script>',
+      { nonce: "n-jsx", snapshot: readRamulusVisualSnapshot(), libs: ["react"] },
+    );
+    expect(doc).not.toContain("https://cdn.example.com/react.js");
+    expect(doc).not.toContain('type="text/babel"');
+    expect(doc).toContain('h("button"');
+    expect(doc).toContain("createMemoryStorage");
+    expect(doc).toContain("bridgedClipboard");
+    expect(doc).toContain("Array.isArray(srcOrTarget.items)");
+    expect(doc).toContain('document.addEventListener("submit"');
+  });
+
+  it("falls back to clipboard copy + toast when fillComposer is invoked on a read-only surface", () => {
+    const onCopy = vi.fn();
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_ro_fill",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-1",
+      turnId: null,
+      title: "Readonly Prompt Card",
+      summary: null,
+      kind: "card",
+      libs: [],
+      heightHint: 200,
+      sha256: "ro",
+      sizeBytes: 32,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_ro_fill" title="Readonly Prompt Card"}',
+      html: '<div class="rm-card">Readonly</div>',
+    };
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_ro_fill", title: "Readonly Prompt Card" }}
+        onCopy={onCopy}
+        documentOverride={docOverride}
+      />,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "fillComposer",
+            payload: { text: "Suggested follow-up" },
+          },
+        }),
+      );
+      expect(onCopy).toHaveBeenCalledWith("Suggested follow-up");
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("handles Host-authorized loadImage RPC (workspace + host-fs), respects maxEdge upgrades, and rejects remote or non-image paths", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+    const thumbSpy = vi.fn(async (_ws: string, _path: string, opts?: { maxEdge?: number }) => {
+      const marker = opts?.maxEdge ?? 0;
+      return new Blob([pngBytes, new Uint8Array([marker & 0xff])], { type: "image/png" });
+    });
+    const previewSpy = vi.fn(async () => new Blob([pngBytes], { type: "image/png" }));
+    Object.defineProperty(client, "readFileThumbnail", { value: thumbSpy, configurable: true });
+    Object.defineProperty(client, "readFilePreview", { value: previewSpy, configurable: true });
+
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_img_rpc",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-main",
+      turnId: null,
+      title: "Visual Acceptance",
+      summary: null,
+      kind: "report",
+      libs: [],
+      heightHint: 320,
+      sha256: "imgr",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_img_rpc" title="Visual Acceptance"}',
+      html: '<div class="rm-card" data-rm-showcase><figure data-rm-shot data-src="docs/shot.png"><figcaption>Shot</figcaption></figure></div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_img_rpc", title: "Visual Acceptance" }}
+        workspaceId="w-main"
+        workspacePath="/Users/dev/ramulus"
+        documentOverride={docOverride}
+      />,
+      client,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).toBeTruthy();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      const replies: Array<Record<string, unknown>> = [];
+      const postSpy = vi.fn((msg: unknown) => {
+        if (msg && typeof msg === "object") replies.push(msg as Record<string, unknown>);
+      });
+      Object.defineProperty(iframe!.contentWindow!, "postMessage", { value: postSpy, configurable: true });
+
+      const sendRpc = (callId: string, path: string, maxEdge?: number) => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe!.contentWindow,
+            data: {
+              __ramulusGenuiRpc: true,
+              nonce,
+              callId,
+              method: "loadImage",
+              payload: { path, ...(maxEdge !== undefined ? { maxEdge } : {}) },
+            },
+          }),
+        );
+      };
+
+      // 1. Workspace image at 320px thumbnail, then upgraded to 1200px hero (MUST NOT return stale 320px cached thumb)
+      sendRpc("c1", "docs/shot.png", 320);
+      await waitFor(() => expect(replies.find((r) => r.callId === "c1")).toBeTruthy());
+      const r1 = replies.find((r) => r.callId === "c1")!;
+      expect(r1.ok).toBe(true);
+      expect(String(r1.url)).toMatch(/^data:image\/png;base64,/);
+      expect(thumbSpy).toHaveBeenCalledWith("w-main", "docs/shot.png", expect.objectContaining({ maxEdge: 320 }));
+
+      sendRpc("c2", "docs/shot.png", 1200);
+      await waitFor(() => expect(replies.find((r) => r.callId === "c2")).toBeTruthy());
+      const r2 = replies.find((r) => r.callId === "c2")!;
+      expect(r2.ok).toBe(true);
+      expect(r2.url).not.toBe(r1.url);
+      expect(thumbSpy).toHaveBeenCalledWith("w-main", "docs/shot.png", expect.objectContaining({ maxEdge: 1200 }));
+
+      // 2. Subsequent lower-res request (320px) is satisfied from warm 1200px cache without extra Host call
+      const callsBeforeWarm = thumbSpy.mock.calls.length;
+      sendRpc("c3", "docs/shot.png", 320);
+      await waitFor(() => expect(replies.find((r) => r.callId === "c3")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "c3")?.url).toBe(r2.url);
+      expect(thumbSpy.mock.calls.length).toBe(callsBeforeWarm);
+
+      // 3. Out-of-repo Host-FS absolute screenshot path resolves cleanly via hostFsLocation
+      sendRpc("c4", "/Volumes/Data/verification/task/01-desktop.png", 960);
+      await waitFor(() => expect(replies.find((r) => r.callId === "c4")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "c4")?.ok).toBe(true);
+
+      // 4. Security boundaries: remote URLs and non-image source files fail closed
+      sendRpc("c5", "https://evil.example/pixel.png");
+      sendRpc("c6", "src/secret.ts");
+      await waitFor(() => expect(replies.find((r) => r.callId === "c5")).toBeTruthy());
+      await waitFor(() => expect(replies.find((r) => r.callId === "c6")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "c5")?.ok).toBe(false);
+      expect(replies.find((r) => r.callId === "c6")?.ok).toBe(false);
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("opens full-resolution native ImageLightbox galleries from path-backed GenUI showcase items", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const fullPng = new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" });
+    const previewSpy = vi.fn(async () => fullPng);
+    Object.defineProperty(client, "readFilePreview", { value: previewSpy, configurable: true });
+
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_lb_paths",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-main",
+      turnId: null,
+      title: "Showcase Gallery",
+      summary: null,
+      kind: "report",
+      libs: [],
+      heightHint: 300,
+      sha256: "lbp",
+      sizeBytes: 32,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_lb_paths" title="Showcase Gallery"}',
+      html: '<div class="rm-card">Gallery</div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_lb_paths", title: "Showcase Gallery" }}
+        workspaceId="w-main"
+        workspacePath="/Users/dev/ramulus"
+        documentOverride={docOverride}
+      />,
+      client,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openLightbox",
+            payload: {
+              index: 1,
+              items: [
+                { path: "/Volumes/Data/verification/01.png", name: "Desktop Light" },
+                { path: "/Volumes/Data/verification/02.png", name: "Desktop Dark" },
+              ],
+            },
+          },
+        }),
+      );
+      await waitFor(() => {
+        expect(document.querySelector(".img-lightbox")).not.toBeNull();
+        expect(document.querySelector(".img-lb-count")?.textContent?.trim()).toBe("2 / 2");
+      });
+      await waitFor(() => expect(previewSpy).toHaveBeenCalled());
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("ships visual showcase & before/after compare primitives in srcDoc and embeds resolved images in standalone export", () => {
+    const snap = readRamulusVisualSnapshot();
+    const html =
+      '<div class="rm-card" data-rm-showcase><figure data-rm-shot data-src="/Volumes/Data/01.png" data-group="Desktop"><figcaption>Desktop Light</figcaption></figure></div>';
+    const srcDoc = buildGenuiSrcDoc(html, { nonce: "n-sc", snapshot: snap });
+    expect(srcDoc).toContain(GENUI_OFFLINE_CSP);
+    expect(srcDoc).toContain("hydrateShowcases");
+    expect(srcDoc).toContain("hydrateCompareWidgets");
+    expect(srcDoc).toContain("hydrateLocalImages");
+    expect(srcDoc).toContain(".rm-sc-stage{");
+    expect(srcDoc).toContain(".rm-cmp-stage{");
+
+    const exported = buildStandaloneGenuiExportHtml(
+      { title: "Visual Report", html, libs: [] },
+      snap,
+      {},
+      { resolvedImages: { "/Volumes/Data/01.png": "data:image/png;base64,iVBORw0KGgo=" } },
+    );
+    expect(exported).toContain("data:image/png;base64,iVBORw0KGgo=");
+    expect(exported).toContain("data-rm-showcase");
+  });
+
+  it("persists per-surface UI state across remounts, syncs inline <-> fullscreen, and exposes Wave 1-4 actions & RPCs", async () => {
+    resetGenuiSurfaceStateStoreForTests();
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const readFileSpy = vi.fn(async (_ws: string, path: string) => ({
+      path,
+      size: 64,
+      text: "line 1\nline 2\nline 3\nline 4",
+      truncated: false,
+      version: "v1",
+    }));
+    const diffSpy = vi.fn(async () => ({ patch: "@@ -1,2 +1,2 @@\n-old\n+new\n" }));
+    const mp4Buf = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]);
+    const previewSpy = vi.fn(async () => new Blob([mp4Buf], { type: "video/mp4" }));
+    const getAssetSpy = vi.fn(
+      async () => new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])], { type: "image/png" }),
+    );
+    Object.defineProperty(client, "readFile", { value: readFileSpy, configurable: true });
+    Object.defineProperty(client, "workspaceDiff", { value: diffSpy, configurable: true });
+    Object.defineProperty(client, "readFilePreview", { value: previewSpy, configurable: true });
+    Object.defineProperty(client, "getGenuiAsset", { value: getAssetSpy, configurable: true });
+
+    const onSendComposer = vi.fn();
+    const onFillComposer = vi.fn();
+    const onOpenRamulusUri = vi.fn();
+
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_wave14",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-main",
+      turnId: null,
+      title: "Interactive Matrix",
+      summary: "Priorities P0-P2",
+      kind: "interactive",
+      libs: [],
+      heightHint: 320,
+      sha256: "w14",
+      sizeBytes: 120,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_wave14" title="Interactive Matrix"}',
+      html: '<div class="rm-card"><div data-rm-disclosure data-title="Notes">Body</div><div data-rm-code data-path="src/a.ts"></div><div data-rm-diff data-path="src/a.ts"></div><div data-rm-video="demos/run.mp4"></div></div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_wave14", title: "Interactive Matrix" }}
+        agentId="a-1"
+        workspaceId="w-main"
+        workspacePath="/Users/dev/ramulus"
+        onFillComposer={onFillComposer}
+        onSendComposer={onSendComposer}
+        onOpenRamulusUri={onOpenRamulusUri}
+        documentOverride={docOverride}
+      />,
+      client,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).toBeTruthy();
+      const srcDoc = iframe?.getAttribute("srcdoc") ?? "";
+      expect(srcDoc).toContain("hydrateDisclosures");
+      expect(srcDoc).toContain("hydrateCodeBlocks");
+      expect(srcDoc).toContain("hydrateDiffBlocks");
+      expect(srcDoc).toContain("hydrateSmartTables");
+      expect(srcDoc).toContain("hydrateMediaPlayers");
+      expect(srcDoc).toContain("media-src data: blob:;");
+
+      const nonce = /"nonce":"([^"]+)"/.exec(srcDoc)?.[1] ?? "";
+      const replies: Array<Record<string, unknown>> = [];
+      const postSpy = vi.fn((msg: unknown) => {
+        if (msg && typeof msg === "object") replies.push(msg as Record<string, unknown>);
+      });
+      Object.defineProperty(iframe!.contentWindow!, "postMessage", { value: postSpy, configurable: true });
+
+      // 1. Persisted state patch saves to localStorage store
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiState: true, nonce, patch: { set: { filter: '__rm_json:"P0"' } } },
+        }),
+      );
+      const savedKey = Object.keys(
+        JSON.parse(window.localStorage.getItem("ramulus:genui:state:v1") ?? '{"surfaces":{}}').surfaces,
+      )[0]!;
+      expect(readGenuiSurfaceState(savedKey).filter).toBe('__rm_json:"P0"');
+
+      // 2. Structured submit with send=true dispatches directly to onSendComposer (no confirmation dialog!)
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "submit",
+            payload: { summary: "Selected Plan", choices: ["Option A", "Option B"], send: true },
+          },
+        }),
+      );
+      expect(onSendComposer).toHaveBeenCalledWith("Selected Plan\n- Option A\n- Option B");
+
+      // 3. openUri routes safe ramulus:// URIs and blocks unsafe schemes
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiAction: true, nonce, action: "openUri", payload: { uri: "ramulus://spec/spc-1" } },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiAction: true, nonce, action: "openUri", payload: { uri: "javascript:alert(1)" } },
+        }),
+      );
+      expect(onOpenRamulusUri).toHaveBeenCalledTimes(1);
+      expect(onOpenRamulusUri).toHaveBeenCalledWith("ramulus://spec/spc-1");
+
+      // 4. Read-only workspace RPCs (readFile slices lines & blocks out-of-workspace; readDiff & readJson & loadMedia & archived genui-asset work)
+      const sendRpc = (callId: string, method: string, payload: Record<string, unknown>) => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe!.contentWindow,
+            data: { __ramulusGenuiRpc: true, nonce, callId, method, payload },
+          }),
+        );
+      };
+      sendRpc("rf1", "readFile", { path: "src/a.ts", startLine: 2, endLine: 3 });
+      sendRpc("rf2", "readFile", { path: "/etc/passwd" });
+      sendRpc("rd1", "readDiff", { path: "src/a.ts", area: "unstaged" });
+      sendRpc("lm1", "loadMedia", { path: "demos/run.mp4" });
+      sendRpc("ga1", "loadImage", { path: `genui-asset:${"a".repeat(64)}.png` });
+
+      await waitFor(() => expect(replies.find((r) => r.callId === "rf1")).toBeTruthy());
+      await waitFor(() => expect(replies.find((r) => r.callId === "rf2")).toBeTruthy());
+      await waitFor(() => expect(replies.find((r) => r.callId === "rd1")).toBeTruthy());
+      await waitFor(() => expect(replies.find((r) => r.callId === "lm1")).toBeTruthy());
+      await waitFor(() => expect(replies.find((r) => r.callId === "ga1")).toBeTruthy());
+
+      expect(replies.find((r) => r.callId === "rf1")).toMatchObject({
+        ok: true,
+        content: "line 2\nline 3",
+        startLine: 2,
+        endLine: 3,
+      });
+      expect(replies.find((r) => r.callId === "rf2")).toMatchObject({ ok: false });
+      expect(replies.find((r) => r.callId === "rd1")).toMatchObject({
+        ok: true,
+        patch: "@@ -1,2 +1,2 @@\n-old\n+new\n",
+      });
+      expect(replies.find((r) => r.callId === "lm1")).toMatchObject({ ok: true, mime: "video/mp4", kind: "video" });
+      expect(replies.find((r) => r.callId === "ga1")?.ok).toBe(true);
+      expect(getAssetSpy).toHaveBeenCalledWith("gen_wave14", `${"a".repeat(64)}.png`, expect.anything());
+
+      // 5. Runtime error notification renders calm recovery strip with one-click "Ask Agent to fix"
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: { __ramulusGenuiError: true, nonce, message: "ReferenceError: foo is not defined" },
+        }),
+      );
+      await waitFor(() => expect(view.container.querySelector(".genui-fix-bar")).not.toBeNull());
+      const fixBtn = view.container.querySelector<HTMLButtonElement>(".genui-fix-bar .btn.primary");
+      expect(fixBtn).toBeTruthy();
+      fireEvent.click(fixBtn!);
+      expect(onFillComposer).toHaveBeenCalledWith(expect.stringContaining("ReferenceError: foo is not defined"));
+
+      // 6. Fullscreen modal receives persisted state synchronously in its srcDoc
+      const fsBtn = view.container.querySelector<HTMLButtonElement>(
+        'button[aria-label*="Fullscreen"], button[aria-label*="全屏"]',
+      );
+      expect(fsBtn).toBeTruthy();
+      fireEvent.click(fsBtn!);
+      await waitFor(() => expect(document.querySelector("iframe.genui-modal-frame")).not.toBeNull());
+      const modalSrc =
+        document.querySelector<HTMLIFrameElement>("iframe.genui-modal-frame")?.getAttribute("srcdoc") ?? "";
+      expect(modalSrc).toContain('\\"P0\\"');
+    } finally {
+      view.dispose();
+      resetGenuiSurfaceStateStoreForTests();
+    }
+  });
+
+  it("renders live streaming progress metadata and preserves GenUI cards in standalone HTML/Markdown chat exports", () => {
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "inline_genui_stream", title: "Latency Chart" }}
+        streaming
+        streamingMeta={{ kind: "chart", bytes: 2048 }}
+      />,
+    );
+    try {
+      expect(view.container.querySelector(".genui-skel-prog")).not.toBeNull();
+      expect(view.container.textContent).toContain("2.0 KB");
+    } finally {
+      view.dispose();
+    }
+
+    const agent = {
+      id: "a-exp",
+      title: "Export GenUI",
+      executor: "claude",
+      model: "sonnet",
+      effort: null,
+      workspaceId: "w-1",
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const turns = [
+      { id: "t1", agentId: "a-exp", index: 1, status: "completed" as const, startedAt: 1, endedAt: 2, message: "Hi" },
+    ];
+    const items = [
+      {
+        id: "i1",
+        turnId: "t1",
+        agentId: "a-exp",
+        order: 1,
+        createdAt: 2,
+        kind: "agent_message" as const,
+        streaming: false,
+        text: [
+          "Summary below:",
+          "",
+          '```genui title="Perf KPI" summary="P95 dropped 40%" kind=report',
+          '<div class="rm-card"><div class="rm-title">Perf KPI</div></div>',
+          "```",
+        ].join("\n"),
+      },
+    ];
+    const md = formatChatAsMarkdown({ agent, turns, items });
+    expect(md).toContain("> **Perf KPI** — P95 dropped 40%");
+
+    const htmlExport = formatChatAsHtml({ agent, turns, items });
+    expect(htmlExport).toContain('class="export-genui"');
+    expect(htmlExport).toContain('class="export-genui-frame"');
+    expect(htmlExport).toContain("Perf KPI");
+    expect(htmlExport).toContain("P95 dropped 40%");
+
+    // Direct genui-state LRU store sanity check
+    resetGenuiSurfaceStateStoreForTests();
+    patchGenuiSurfaceState("surf-1", { set: { a: "1" } });
+    expect(readGenuiSurfaceState("surf-1")).toEqual({ a: "1" });
+    patchGenuiSurfaceState("surf-1", { remove: ["a"] });
+    expect(readGenuiSurfaceState("surf-1")).toEqual({});
+  });
+
+  it("encodes >32 KiB binary payloads in bytesToBase64 without mid-stream padding in both native and fallback paths", () => {
+    const decodeBase64 = (encoded: string): Uint8Array => {
+      expect(encoded).not.toMatch(/=[^=]/);
+      const bin = atob(encoded);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    };
+    const sizes = [0, 1, 2, 3, 24_575, 24_576, 24_577, 32_767, 32_768, 32_769, 65_536, 133_217];
+    const verifySizes = () => {
+      for (const size of sizes) {
+        const src = new Uint8Array(size);
+        for (let i = 0; i < size; i++) src[i] = (i * 37 + 13) & 0xff;
+        const encoded = bytesToBase64(src);
+        const decoded = decodeBase64(encoded);
+        expect(decoded.byteLength).toBe(size);
+        expect(decoded).toEqual(src);
+      }
+    };
+
+    // 1. Default runtime path (uses Uint8Array.prototype.toBase64 when available)
+    verifySizes();
+
+    // 2. Explicit 3-byte-aligned fallback path (older WebViews without Uint8Array.prototype.toBase64)
+    const proto = Uint8Array.prototype as Uint8Array & { toBase64?: () => string };
+    const originalDesc = Object.getOwnPropertyDescriptor(proto, "toBase64");
+    Object.defineProperty(proto, "toBase64", { value: undefined, configurable: true, writable: true });
+    try {
+      verifySizes();
+    } finally {
+      if (originalDesc) Object.defineProperty(proto, "toBase64", originalDesc);
+      else delete proto.toBase64;
+    }
+  });
+
+  it("round-trips >32 KiB PNGs through loadImage RPC, preserves multi-Host hostScopeId for hostfs_root, omits onLocate on genui-asset Lightbox, and opens external-local files", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const bigPng = new Uint8Array(72_197);
+    bigPng.set([137, 80, 78, 71, 13, 10, 26, 10], 0);
+    for (let i = 8; i < bigPng.length; i++) bigPng[i] = (i * 29 + 7) & 0xff;
+
+    const thumbSpy = vi.fn(async () => new Blob([bigPng], { type: "image/png" }));
+    const getAssetSpy = vi.fn(async () => new Blob([bigPng], { type: "image/png" }));
+    Object.defineProperty(client, "readFileThumbnail", { value: thumbSpy, configurable: true });
+    Object.defineProperty(client, "getGenuiAsset", { value: getAssetSpy, configurable: true });
+
+    const onOpenFile = vi.fn();
+    const assetKey = `${"b".repeat(64)}.png`;
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_big_multi",
+      ownerKind: "agent",
+      ownerId: "peerB~a-1",
+      workspaceId: null,
+      turnId: null,
+      title: "Multi-Host Visual Report",
+      summary: null,
+      kind: "report",
+      libs: [],
+      heightHint: 320,
+      sha256: "bigmulti",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_big_multi" title="Multi-Host Visual Report"}',
+      html: '<div class="rm-card">Big PNG</div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_big_multi", title: "Multi-Host Visual Report" }}
+        hostScopeId="peerB~native:sess-1"
+        onOpenFile={onOpenFile}
+        documentOverride={docOverride}
+      />,
+      client,
+    );
+
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).toBeTruthy();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      const replies: Array<Record<string, unknown>> = [];
+      Object.defineProperty(iframe!.contentWindow!, "postMessage", {
+        value: vi.fn((msg: unknown) => {
+          if (msg && typeof msg === "object") replies.push(msg as Record<string, unknown>);
+        }),
+        configurable: true,
+      });
+
+      // 1. Out-of-workspace >32 KiB PNG inherits peerB~ hostScopeId and decodes byte-for-byte
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiRpc: true,
+            nonce,
+            callId: "big-1",
+            method: "loadImage",
+            payload: { path: "/Volumes/Data/verification/big.png", maxEdge: 1200 },
+          },
+        }),
+      );
+      await waitFor(() => expect(replies.find((r) => r.callId === "big-1")).toBeTruthy());
+      const r1 = replies.find((r) => r.callId === "big-1")!;
+      expect(r1.ok).toBe(true);
+      expect(thumbSpy).toHaveBeenCalledWith(
+        "peerB~hostfs_root",
+        "Volumes/Data/verification/big.png",
+        expect.objectContaining({ maxEdge: 1200 }),
+      );
+      const dataUrl = String(r1.url);
+      expect(dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+      const b64 = dataUrl.slice("data:image/png;base64,".length);
+      expect(b64).not.toMatch(/=[^=]/);
+      const decodedBin = atob(b64);
+      expect(decodedBin.length).toBe(bigPng.length);
+      expect(decodedBin.charCodeAt(0)).toBe(137);
+      expect(decodedBin.charCodeAt(bigPng.length - 1)).toBe(bigPng[bigPng.length - 1]);
+
+      // 2. openFile action supports external-local paths scoped to peerB~hostfs_root
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openFile",
+            payload: { path: "/Volumes/Data/verification/big.png", line: 12 },
+          },
+        }),
+      );
+      expect(onOpenFile).toHaveBeenCalledWith("Volumes/Data/verification/big.png", 12, {
+        workspaceId: "peerB~hostfs_root",
+      });
+
+      // 3. Lightbox opened for genui-asset: hides onLocate so it never tries to open <sha>.png as a workspace file
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiAction: true,
+            nonce,
+            action: "openLightbox",
+            payload: { path: `genui-asset:${assetKey}`, name: "Archived Shot" },
+          },
+        }),
+      );
+      await waitFor(() => expect(document.querySelector(".img-lightbox")).not.toBeNull());
+      expect(document.querySelector('.img-lightbox button[aria-label="在文件中定位"]')).toBeNull();
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("wires img.onerror decode fallback in srcDoc and hydrates [data-rm-compare] with fallback in standalone HTML export", () => {
+    const snap = readRamulusVisualSnapshot();
+    const compareHtml =
+      '<div class="rm-card" data-rm-compare data-before="/Volumes/Data/before.png" data-after="/Volumes/Data/after.png" data-before-label="Old" data-after-label="New"></div>';
+    const srcDoc = buildGenuiSrcDoc(compareHtml, { nonce: "n-err", snapshot: snap });
+    expect(srcDoc).toContain("applyImageUrl");
+    expect(srcDoc).toContain("img.onerror");
+    expect(srcDoc).toContain("showImageFallback");
+    expect(srcDoc).toContain(".rm-sc-thumb-frame > .rm-img-fallback");
+
+    const exported = buildStandaloneGenuiExportHtml(
+      { title: "Compare Export", html: compareHtml, libs: [] },
+      snap,
+      {},
+      {
+        resolvedImages: {
+          "/Volumes/Data/before.png": "data:image/png;base64,iVBORw0KGgo=",
+          "/Volumes/Data/after.png": "data:image/png;base64,iVBORw0KGgo=",
+        },
+      },
+    );
+    expect(exported).toContain("[data-rm-compare]:not([data-rm-compare-ready])");
+    expect(exported).toContain("rm-cmp-split");
+    expect(exported).toContain("failImg");
+    const exportScripts = [...exported.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(exportScripts.length).toBeGreaterThan(0);
+    for (const m of exportScripts) {
+      expect(() => new Function(m[1] ?? "")).not.toThrow();
+    }
+  });
+
+  it("auto-bridges accidental raw local <img src>/<video src> tags, preserves data: URLs & scripts, and parses bridge script cleanly", () => {
+    const snap = readRamulusVisualSnapshot();
+    const mixedHtml = [
+      '<div class="rm-card">',
+      '  <img src="/Volumes/Data/shots/desktop.png" alt="Desktop" />',
+      '  <img src="./rel-shot.png" alt="Rel" />',
+      '  <img src="data:image/png;base64,iVBORw0KGgo=" alt="Inline" />',
+      '  <video src="/tmp/demo.mp4" controls></video>',
+      '  <video data-rm-video data-src="/tmp/alt.mp4" controls></video>',
+      '  <a href="packages/core/src/genui.ts">Open File</a>',
+      "</div>",
+      "<script>var sample = '<img src=\"./keep-in-script.png\" />';</script>",
+    ].join("\n");
+
+    const srcDoc = buildGenuiSrcDoc(mixedHtml, { nonce: "n-bridge", snapshot: snap });
+    expect(srcDoc).toContain('data-rm-img="/Volumes/Data/shots/desktop.png"');
+    expect(srcDoc).toContain('data-rm-img="./rel-shot.png"');
+    expect(srcDoc).toContain('src="data:image/png;base64,iVBORw0KGgo="');
+    expect(srcDoc).toContain('data-rm-video="/tmp/demo.mp4"');
+    expect(srcDoc).toContain('el.getAttribute("data-src")');
+    expect(srcDoc).toContain("fb.title = rawPath");
+    expect(srcDoc).toContain("global.ramulus.openFile(href)");
+    // Script literal is untouched
+    expect(srcDoc).toContain('<img src="./keep-in-script.png" />');
+    // Every injected <script> compiles without syntax errors
+    const scripts = [...srcDoc.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const m of scripts) {
+      expect(() => new Function(m[1] ?? "")).not.toThrow();
+    }
+
+    const exported = buildStandaloneGenuiExportHtml(
+      { title: "Bridged Export", html: '<img src="/Volumes/Data/shots/desktop.png" alt="Desktop" />', libs: [] },
+      snap,
+      {},
+      {
+        resolvedImages: {
+          "/Volumes/Data/shots/desktop.png": "data:image/png;base64,iVBORw0KGgo=",
+        },
+      },
+    );
+    expect(exported).toContain('data-rm-img="/Volumes/Data/shots/desktop.png"');
+    expect(exported).not.toContain('src="/Volumes/Data/shots/desktop.png"');
+  });
+
+  it("unifies [data-rm-table], base table/list/code styling, .rm-list, dual-chevron sorting, numeric alignment, and standalone export hydration", () => {
+    const snap = readRamulusVisualSnapshot();
+    const tableHtml = [
+      '<table data-rm-table data-sortable="true">',
+      "  <thead><tr><th>档位</th><th>P95</th><th>吞吐</th><th>驱动工具</th></tr></thead>",
+      "  <tbody>",
+      "    <tr><td><strong>B · 构建与鉴权</strong></td><td>214ms</td><td>165 req/s</td><td><code>ramulus browser + inner-ramulus host pair</code></td></tr>",
+      "    <tr><td><strong>A · 默认主力</strong></td><td>28ms</td><td>1,420 req/s</td><td><code>ramulus browser (snapshot/batch/viewport/console/network/screenshot)</code></td></tr>",
+      "    <tr><td><strong>C · 按需原生</strong></td><td>71ms</td><td>480 req/s</td><td><code>ramulus computer</code></td></tr>",
+      "  </tbody>",
+      "</table>",
+    ].join("\n");
+
+    const srcDoc = buildGenuiSrcDoc(tableHtml, { nonce: "n-tbl-kit", snapshot: snap });
+    // Base zero-specificity rules for tables, lists, inline code, and first-class .rm-list / .rm-disc-group primitives
+    expect(srcDoc).toContain(":where(:not(pre) > code){");
+    expect(srcDoc).toContain(":where(ul,ol){");
+    expect(srcDoc).toContain(":where(table:not(.rm-code-table):not(.rm-diff-table)){");
+    expect(srcDoc).toContain(".rm-list{");
+    expect(srcDoc).toContain(".rm-list-item{");
+    expect(srcDoc).toContain(".rm-disc-group{");
+    expect(srcDoc).toContain(".rm-tbl-shell::before,.rm-tbl-shell::after{");
+    expect(srcDoc).toContain("rm-sort-svg");
+    expect(srcDoc).toContain("insertCodeBreakHints");
+
+    // Execute the compiled bridge script in an isolated DOM container to verify live smart-table hydration
+    const bridgeScripts = [...srcDoc.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(bridgeScripts.length).toBeGreaterThan(0);
+    const bridgeCode = bridgeScripts[0]![1]!;
+    expect(() => new Function(bridgeCode)).not.toThrow();
+
+    const prevHtml = document.body.innerHTML;
+    try {
+      document.body.innerHTML = tableHtml;
+      new Function(bridgeCode)();
+
+      const tbl = document.body.querySelector("table");
+      expect(tbl?.classList.contains("rm-table")).toBe(true);
+      expect(document.body.querySelector(".rm-tbl-wrap > .rm-tbl-shell > .rm-tbl-scroll > table")).toBe(tbl);
+
+      const ths = Array.from(tbl!.querySelectorAll("thead th"));
+      expect(ths).toHaveLength(4);
+      // Lead CJK column gets CJK-safe width floor; numeric columns get auto right-alignment; long code col gets prose floor
+      expect(ths[0]!.classList.contains("is-col-lead")).toBe(true);
+      expect(ths[1]!.classList.contains("is-num")).toBe(true);
+      expect(ths[2]!.classList.contains("is-num")).toBe(true);
+      expect(ths[3]!.classList.contains("is-col-prose")).toBe(true);
+
+      // Dual-chevron outline sort button (never filled triangles or right-pointing breadcrumb chevron)
+      const sortBtn = ths[2]!.querySelector<HTMLButtonElement>("button.rm-tbl-sort-btn");
+      expect(sortBtn).not.toBeNull();
+      expect(sortBtn!.querySelector("svg.rm-sort-svg path.rm-sort-up")).not.toBeNull();
+      expect(sortBtn!.querySelector("svg.rm-sort-svg path.rm-sort-down")).not.toBeNull();
+      expect(ths[2]!.getAttribute("aria-sort")).toBe("none");
+
+      // Long slash-delimited inline <code> gets zero-width <wbr> break hints without changing textContent
+      const slashCode = Array.from(tbl!.querySelectorAll("tbody td code")).find((c) =>
+        (c.textContent ?? "").includes("snapshot/batch/viewport"),
+      );
+      expect(slashCode?.querySelectorAll("wbr").length).toBeGreaterThanOrEqual(4);
+      expect(slashCode?.textContent).toBe("ramulus browser (snapshot/batch/viewport/console/network/screenshot)");
+
+      // Click Throughput header -> numeric ascending (165 -> 480 -> 1,420), then descending (1,420 -> 480 -> 165)
+      const col2Texts = () =>
+        Array.from(tbl!.querySelectorAll("tbody tr")).map((r) => r.querySelectorAll("td")[2]!.textContent?.trim());
+
+      sortBtn!.click();
+      expect(ths[2]!.getAttribute("aria-sort")).toBe("ascending");
+      expect(col2Texts()).toEqual(["165 req/s", "480 req/s", "1,420 req/s"]);
+
+      sortBtn!.click();
+      expect(ths[2]!.getAttribute("aria-sort")).toBe("descending");
+      expect(col2Texts()).toEqual(["1,420 req/s", "480 req/s", "165 req/s"]);
+
+      sortBtn!.click();
+      expect(ths[2]!.getAttribute("aria-sort")).toBe("none");
+    } finally {
+      document.body.innerHTML = prevHtml;
+    }
+
+    // Standalone HTML export also hydrates [data-rm-table] cleanly and compiles without syntax errors
+    const exported = buildStandaloneGenuiExportHtml(
+      { title: "Table Export", html: tableHtml, libs: [] },
+      snap,
+      {},
+      { labels: { tableView: "表格", cardView: "卡片", clearFilter: "清空筛选", copyTable: "复制表格" } },
+    );
+    expect(exported).toContain("createGenuiTableRuntime");
+    expect(exported).toContain("rm-tbl-shell");
+    expect(exported).toContain("rm-sort-svg");
+    expect(exported).toContain("清空筛选");
+    const exportScripts = [...exported.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(exportScripts.length).toBeGreaterThan(0);
+    for (const m of exportScripts) {
+      expect(() => new Function(m[1] ?? "")).not.toThrow();
+    }
+  });
+
+  it("handles complex merged tables, bare/Markdown auto-wrap, filter clear, copy Markdown, sticky height, unbroken tokens, and narrow/H5 Card↔Table view", () => {
+    const snap = readRamulusVisualSnapshot();
+    const sha = "a3f9c02d8e4b71a95c3f014d9e82b6c17f4d8a2e5b9c01d3e4f6a7b8c9d0e1f2";
+    const complexAndResponsiveHtml = [
+      // 1. Smart table with searchable, copyable, sticky height, tfoot, row-header, mobile cards, and long tokens
+      '<table id="tbl-h5" data-rm-table data-searchable="true" data-copyable="true" data-max-height="280px" data-mobile="cards">',
+      "  <caption>Service Matrix</caption>",
+      "  <thead><tr><th>Service</th><th>Latency</th><th>Endpoint</th></tr></thead>",
+      "  <tbody>",
+      `    <tr><th scope="row">Auth</th><td>18ms</td><td><code>https://api.ramulus.local/v1/auth?mode=strict&amp;scope=read</code></td></tr>`,
+      `    <tr><th scope="row">Digest</th><td>42ms</td><td><code>${sha}</code></td></tr>`,
+      '    <tr><th scope="row">Sync</th><td>9ms</td><td><code>packages.workbench.ui.genui.table.runtime</code></td></tr>',
+      "  </tbody>",
+      "  <tfoot><tr><th>Total</th><td>69ms</td><td>3 services</td></tr></tfoot>",
+      "</table>",
+      // 2. Complex table with colspan / multi-row thead
+      '<table id="tbl-complex" data-rm-table data-searchable="true">',
+      '  <thead><tr><th rowspan="2">Metric</th><th colspan="2">Latency</th></tr><tr><th>P50</th><th>P99</th></tr></thead>',
+      "  <tbody><tr><td>Read</td><td>4ms</td><td>12ms</td></tr></tbody>",
+      "</table>",
+      // 3. Bare / Markdown table (should auto-wrap once) + already-wrapped table (must NOT double-wrap)
+      '<div class="rm-md"><table id="tbl-bare"><thead><tr><th>Key</th><th>Val</th></tr></thead><tbody><tr><td>a</td><td>b</td></tr></tbody></table></div>',
+      '<div class="rm-table-wrap"><table id="tbl-wrapped"><thead><tr><th>K</th><th>V</th></tr></thead><tbody><tr><td>1</td><td>2</td></tr></tbody></table></div>',
+    ].join("\n");
+
+    const srcDoc = buildGenuiSrcDoc(complexAndResponsiveHtml, {
+      nonce: "n-tbl-r2",
+      snapshot: snap,
+      labels: {
+        clearFilter: "清空筛选",
+        copyTable: "复制表格",
+        tableView: "表格",
+        cardView: "卡片",
+        rows: "行",
+        noMatchingRows: "无匹配行",
+      },
+    });
+
+    // CSS coverage for H5 touch, narrow panes, overscroll isolation, checklists, tbody th, tfoot, caption, and card view
+    expect(srcDoc).toContain("overscroll-behavior-x:contain");
+    expect(srcDoc).toContain("@media(max-width:520px){");
+    expect(srcDoc).toContain("@media(pointer:coarse){");
+    expect(srcDoc).toContain(".rm-tbl-search,.rm-input,.rm-select{font-size:16px;");
+    expect(srcDoc).toContain(".rm-tbl-wrap.is-card-view");
+    expect(srcDoc).toContain(':where(li:has(> input[type="checkbox"])){');
+    expect(srcDoc).toContain("code.is-code-break");
+
+    const bridgeScripts = [...srcDoc.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+    expect(bridgeScripts.length).toBeGreaterThan(0);
+    const bridgeCode = bridgeScripts[0]![1]!;
+    expect(() => new Function(bridgeCode)).not.toThrow();
+
+    const prevHtml = document.body.innerHTML;
+    const prevInnerWidth = window.innerWidth;
+    const posted: unknown[] = [];
+    const postSpy = vi.spyOn(window.parent, "postMessage").mockImplementation((msg: unknown) => {
+      posted.push(msg);
+    });
+    try {
+      Object.defineProperty(window, "innerWidth", { value: 390, configurable: true });
+      document.body.innerHTML = complexAndResponsiveHtml;
+      new Function(bridgeCode)();
+
+      // 1. H5 / narrow-pane Card view auto-activates for data-mobile="cards" at 390px and toggles cleanly
+      const h5Tbl = document.getElementById("tbl-h5") as HTMLTableElement;
+      const h5Wrap = h5Tbl.closest(".rm-tbl-wrap") as HTMLElement;
+      const h5Scroll = h5Tbl.closest(".rm-tbl-scroll") as HTMLElement;
+      expect(h5Scroll.classList.contains("is-sticky-y")).toBe(true);
+      expect(h5Scroll.style.maxHeight).toBe("280px");
+      expect(h5Wrap.classList.contains("is-card-view")).toBe(true);
+
+      // data-label injected onto body and tfoot cells for Card view
+      const firstBodyCells = h5Tbl.querySelectorAll("tbody tr")[0]!.querySelectorAll("th,td");
+      expect(firstBodyCells[1]!.getAttribute("data-label")).toBe("Latency");
+      expect(firstBodyCells[2]!.getAttribute("data-label")).toBe("Endpoint");
+      const tfootCells = h5Tbl.querySelectorAll("tfoot tr td");
+      expect(tfootCells[0]!.getAttribute("data-label")).toBe("Latency");
+
+      // Long unbroken SHA-256 gets .is-code-break; query string and dotted path get <wbr>
+      const codes = Array.from(h5Tbl.querySelectorAll("tbody code"));
+      expect(codes[0]!.querySelectorAll("wbr").length).toBeGreaterThanOrEqual(4);
+      expect(codes[1]!.classList.contains("is-code-break")).toBe(true);
+      expect(codes[2]!.querySelectorAll("wbr").length).toBeGreaterThanOrEqual(4);
+
+      // Table <-> Cards segmented buttons toggle cleanly
+      const segBtns = Array.from(h5Wrap.querySelectorAll<HTMLButtonElement>(".rm-tbl-view-seg > button"));
+      expect(segBtns.map((b) => b.textContent)).toEqual(["表格", "卡片"]);
+      expect(segBtns[1]!.getAttribute("aria-pressed")).toBe("true");
+      segBtns[0]!.click();
+      expect(h5Wrap.classList.contains("is-card-view")).toBe(false);
+      expect(segBtns[0]!.getAttribute("aria-pressed")).toBe("true");
+      segBtns[1]!.click();
+      expect(h5Wrap.classList.contains("is-card-view")).toBe(true);
+
+      // Search to 0 rows -> shows empty state & Clear filter button; clicking Clear filter restores all 3 rows
+      const searchInput = h5Wrap.querySelector<HTMLInputElement>("input.rm-tbl-search")!;
+      const emptyEl = h5Wrap.querySelector<HTMLElement>(".rm-tbl-empty")!;
+      const clearBtn = emptyEl.querySelector<HTMLButtonElement>("button")!;
+      expect(clearBtn.textContent).toBe("清空筛选");
+
+      searchInput.value = "zzznomatch";
+      searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      expect(h5Tbl.querySelectorAll("tbody tr")).toHaveLength(0);
+      expect(emptyEl.hidden).toBe(false);
+      expect(clearBtn.hidden).toBe(false);
+
+      clearBtn.click();
+      expect(searchInput.value).toBe("");
+      expect(h5Tbl.querySelectorAll("tbody tr")).toHaveLength(3);
+      expect(emptyEl.hidden).toBe(true);
+
+      // Copy Markdown button posts visible Markdown table via ramulus.copy
+      const copyBtn = h5Wrap.querySelector<HTMLButtonElement>("button.rm-tbl-copy-btn")!;
+      copyBtn.click();
+      const copyMsg = posted.find(
+        (m) => typeof m === "object" && m !== null && (m as { action?: string }).action === "copy",
+      ) as { payload?: { text?: string } } | undefined;
+      expect(copyMsg?.payload?.text).toContain("| Service | Latency | Endpoint |");
+      expect(copyMsg?.payload?.text).toContain("| Auth | 18ms |");
+
+      // 2. Complex table disables sort & card view cleanly without throwing
+      const complexTbl = document.getElementById("tbl-complex") as HTMLTableElement;
+      const complexWrap = complexTbl.closest(".rm-tbl-wrap") as HTMLElement;
+      expect(complexTbl.classList.contains("rm-table")).toBe(true);
+      expect(complexWrap.classList.contains("is-card-view")).toBe(false);
+      expect(complexTbl.querySelectorAll("button.rm-tbl-sort-btn")).toHaveLength(0);
+      expect(complexWrap.querySelector<HTMLElement>(".rm-tbl-view-seg")?.hidden).toBe(true);
+
+      // 3. Bare/Markdown table auto-wraps into .rm-tbl-shell > .rm-tbl-scroll; pre-wrapped .rm-table-wrap is NOT double-wrapped
+      const bareTbl = document.getElementById("tbl-bare") as HTMLTableElement;
+      expect(bareTbl.classList.contains("rm-table")).toBe(true);
+      expect(bareTbl.closest(".rm-tbl-shell > .rm-tbl-scroll")).not.toBeNull();
+
+      const preWrappedTbl = document.getElementById("tbl-wrapped") as HTMLTableElement;
+      expect(preWrappedTbl.classList.contains("rm-table")).toBe(true);
+      expect(preWrappedTbl.closest(".rm-tbl-shell")).toBeNull();
+    } finally {
+      postSpy.mockRestore();
+      Object.defineProperty(window, "innerWidth", { value: prevInnerWidth, configurable: true });
+      document.body.innerHTML = prevHtml;
+    }
+  });
+
+  it("delivers in-flight loadImage RPC replies even when __ramulusGenuiReady or workspaces updates re-render InlineGenui", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+    const resolvers: Array<() => void> = [];
+    const deferredAsset = vi.fn(
+      () =>
+        new Promise<Blob>((resolve) => {
+          resolvers.push(() => resolve(new Blob([pngBytes], { type: "image/png" })));
+        }),
+    );
+    const deferredThumb = vi.fn(
+      () =>
+        new Promise<Blob>((resolve) => {
+          resolvers.push(() => resolve(new Blob([pngBytes], { type: "image/png" })));
+        }),
+    );
+    Object.defineProperty(client, "getGenuiAsset", { value: deferredAsset, configurable: true });
+    Object.defineProperty(client, "readFileThumbnail", { value: deferredThumb, configurable: true });
+
+    const assetKey = `${"b".repeat(64)}.png`;
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_rpc_race",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-main",
+      turnId: null,
+      title: "Showcase Race",
+      summary: null,
+      kind: "report",
+      libs: [],
+      heightHint: 320,
+      sha256: "race1",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_rpc_race" title="Showcase Race"}',
+      html: `<div class="rm-card" data-rm-showcase><figure data-rm-shot data-src="genui-asset:${assetKey}"><figcaption>Shot</figcaption></figure></div>`,
+    };
+
+    let bumpWorkspaces!: () => void;
+    function Harness() {
+      const [rev, setRev] = useState(0);
+      bumpWorkspaces = () => setRev((n) => n + 1);
+      return (
+        <InlineGenui
+          directive={{ id: "gen_rpc_race", title: "Showcase Race" }}
+          workspaceId="w-main"
+          workspacePath="/Users/dev/ramulus"
+          workspaces={[{ id: "w-main", path: "/Users/dev/ramulus", name: `ws-${rev}` }]}
+          documentOverride={docOverride}
+        />
+      );
+    }
+
+    const view = renderInWorkbench(<Harness />, client);
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).toBeTruthy();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      expect(nonce).toBeTruthy();
+
+      const replies: Array<Record<string, unknown>> = [];
+      const postSpy = vi.fn((msg: unknown) => {
+        if (msg && typeof msg === "object") replies.push(msg as Record<string, unknown>);
+      });
+      Object.defineProperty(iframe!.contentWindow!, "postMessage", { value: postSpy, configurable: true });
+
+      // 1. Iframe dispatches both archived genui-asset and external hostfs loadImage RPCs while canonicalReady is still false.
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiRpc: true,
+            nonce,
+            callId: "race-asset",
+            method: "loadImage",
+            payload: { path: `genui-asset:${assetKey}`, maxEdge: 1200 },
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: iframe!.contentWindow,
+          data: {
+            __ramulusGenuiRpc: true,
+            nonce,
+            callId: "race-hostfs",
+            method: "loadImage",
+            payload: { path: "/Volumes/Data/verification/01.png", maxEdge: 1200 },
+          },
+        }),
+      );
+      expect(resolvers).toHaveLength(2);
+
+      // 2. Before either fetch settles, __ramulusGenuiReady flips canonicalReady (false -> true) AND workspaces updates.
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe!.contentWindow,
+            data: { __ramulusGenuiReady: true, nonce, height: 420 },
+          }),
+        );
+        bumpWorkspaces();
+      });
+
+      // 3. Now resolve both in-flight fetches — BOTH RPC replies must still reach the iframe without being dropped.
+      await act(async () => {
+        for (const fn of resolvers.splice(0)) fn();
+      });
+
+      await waitFor(() => {
+        expect(replies.find((r) => r.callId === "race-asset")?.ok).toBe(true);
+        expect(replies.find((r) => r.callId === "race-hostfs")?.ok).toBe(true);
+      });
+      expect(String(replies.find((r) => r.callId === "race-asset")?.url)).toMatch(/^data:image\/png;base64,/);
+      expect(String(replies.find((r) => r.callId === "race-hostfs")?.url)).toMatch(/^data:image\/png;base64,/);
+
+      // 4. Verify transparent loading placeholder, warm-preview fallback preservation, priority image queue, and generous RPC timeouts are shipped in srcDoc.
+      const srcdoc = iframe?.getAttribute("srcdoc") ?? "";
+      expect(srcdoc).toContain("LOADING_IMG_PLACEHOLDER");
+      expect(srcdoc).toContain('data-rm-img-state", "upgrading"');
+      expect(srcdoc).toContain("IMAGE_RPC_CONCURRENCY");
+      expect(srcdoc).toContain('method === "loadMedia" ? 120000 : method === "loadImage" ? 45000 : 20000');
+    } finally {
+      view.dispose();
+    }
+  });
+
+  it("falls back to full file preview when readFileThumbnail fails, propagates relay_large_media with allowLarge retry, and probes HEAD before pulling large Relay media", async () => {
+    const { HostRequestError } = await import("@ramulus/client");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+    const mp4Bytes = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]);
+
+    Object.defineProperty(client, "getRouteKind", { value: () => "relay", configurable: true });
+    const thumbSpy = vi.fn(async (_ws: string, path: string, opts?: { allowLarge?: boolean }) => {
+      if (path === "shots/gated.gif" && !opts?.allowLarge) {
+        throw new HostRequestError(413, "relay_large_media", "Large media requires confirmation over Free Relay");
+      }
+      if (path === "shots/broken-thumb.png") {
+        throw new Error("sips failed");
+      }
+      return new Blob([pngBytes], { type: "image/png" });
+    });
+    const previewSpy = vi.fn(
+      async (_ws: string, path: string, _sig?: AbortSignal, _prev?: Blob, opts?: { allowLarge?: boolean }) => {
+        if (path === "videos/big.mp4") {
+          if (!opts?.allowLarge) {
+            throw new HostRequestError(413, "relay_large_media", "Large media requires confirmation");
+          }
+          return new Blob([mp4Bytes], { type: "video/mp4" });
+        }
+        return new Blob([pngBytes], { type: "image/png" });
+      },
+    );
+    const probeSpy = vi.fn(async () => ({
+      size: 9 * 1024 * 1024,
+      mime: "video/mp4",
+      etag: 'W/"big-mp4"',
+      acceptRanges: true,
+    }));
+    Object.defineProperty(client, "readFileThumbnail", { value: thumbSpy, configurable: true });
+    Object.defineProperty(client, "readFilePreview", { value: previewSpy, configurable: true });
+    Object.defineProperty(client, "probeFilePreview", { value: probeSpy, configurable: true });
+
+    const docOverride: GenuiSurfaceDocument = {
+      id: "gen_relay_recovery",
+      ownerKind: "agent",
+      ownerId: "a-1",
+      workspaceId: "w-main",
+      turnId: null,
+      title: "Relay Media Recovery",
+      summary: null,
+      kind: "report",
+      libs: [],
+      heightHint: 320,
+      sha256: "relrec",
+      sizeBytes: 64,
+      createdAt: Date.now(),
+      ref: '::genui{id="gen_relay_recovery" title="Relay Media Recovery"}',
+      html: '<div class="rm-card"><img data-rm-img="shots/broken-thumb.png" alt="Broken thumb" /></div>',
+    };
+
+    const view = renderInWorkbench(
+      <InlineGenui
+        directive={{ id: "gen_relay_recovery", title: "Relay Media Recovery" }}
+        workspaceId="w-main"
+        workspacePath="/Users/dev/ramulus"
+        documentOverride={docOverride}
+      />,
+      client,
+    );
+    try {
+      const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+      expect(iframe).toBeTruthy();
+      const nonce = /"nonce":"([^"]+)"/.exec(iframe?.getAttribute("srcdoc") ?? "")?.[1] ?? "";
+      const replies: Array<Record<string, unknown>> = [];
+      Object.defineProperty(iframe!.contentWindow!, "postMessage", {
+        value: vi.fn((msg: unknown) => {
+          if (msg && typeof msg === "object") replies.push(msg as Record<string, unknown>);
+        }),
+        configurable: true,
+      });
+
+      const sendRpc = (callId: string, method: string, payload: Record<string, unknown>) => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe!.contentWindow,
+            data: { __ramulusGenuiRpc: true, nonce, callId, method, payload },
+          }),
+        );
+      };
+
+      // 1. Thumbnail failure gracefully falls back to readFilePreview.
+      sendRpc("fb-1", "loadImage", { path: "shots/broken-thumb.png", maxEdge: 1200 });
+      await waitFor(() => expect(replies.find((r) => r.callId === "fb-1")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "fb-1")?.ok).toBe(true);
+      expect(previewSpy).toHaveBeenCalledWith(
+        "w-main",
+        "shots/broken-thumb.png",
+        expect.anything(),
+        undefined,
+        undefined,
+      );
+
+      // 2. Free Relay >5 MiB image propagates code="relay_large_media" and succeeds once user confirms allowLarge=true.
+      sendRpc("gate-1", "loadImage", { path: "shots/gated.gif", maxEdge: 960 });
+      await waitFor(() => expect(replies.find((r) => r.callId === "gate-1")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "gate-1")?.ok).toBe(false);
+      expect(replies.find((r) => r.callId === "gate-1")?.code).toBe("relay_large_media");
+
+      sendRpc("gate-2", "loadImage", { path: "shots/gated.gif", maxEdge: 960, allowLarge: true, force: true });
+      await waitFor(() => expect(replies.find((r) => r.callId === "gate-2")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "gate-2")?.ok).toBe(true);
+
+      // 3. Large Relay video checks HEAD probe FIRST (never pulls 9 MB before confirmation), then succeeds on allowLarge=true.
+      const previewCallsBeforeVideo = previewSpy.mock.calls.length;
+      sendRpc("vid-1", "loadMedia", { path: "videos/big.mp4" });
+      await waitFor(() => expect(replies.find((r) => r.callId === "vid-1")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "vid-1")?.ok).toBe(false);
+      expect(replies.find((r) => r.callId === "vid-1")?.code).toBe("relay_large_media");
+      expect(probeSpy).toHaveBeenCalledWith("w-main", "videos/big.mp4");
+      expect(previewSpy.mock.calls.length).toBe(previewCallsBeforeVideo);
+
+      sendRpc("vid-2", "loadMedia", { path: "videos/big.mp4", allowLarge: true });
+      await waitFor(() => expect(replies.find((r) => r.callId === "vid-2")).toBeTruthy());
+      expect(replies.find((r) => r.callId === "vid-2")?.ok).toBe(true);
+      expect(previewSpy).toHaveBeenCalledWith("w-main", "videos/big.mp4", expect.anything(), undefined, {
+        allowLarge: true,
+      });
+    } finally {
+      view.dispose();
+    }
+  });
+});

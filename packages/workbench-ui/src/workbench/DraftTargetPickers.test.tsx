@@ -1,0 +1,511 @@
+import type { HostSourceSummary } from "@ramulus/client";
+import type { Agent, Host, Project, Workspace } from "@ramulus/core";
+import { createI18n } from "@ramulus/i18n";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { I18nProvider } from "../i18n.tsx";
+import { ShellContext } from "../shell/context.ts";
+import { createUiStore } from "../state/ui-store.ts";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
+import {
+  buildProjectSummaries,
+  buildWorkspaceTargetSections,
+  DraftTargetBar,
+  orderProjectWorkspaces,
+  pickDefaultWorkspaceForProject,
+} from "./DraftTargetPickers.tsx";
+
+afterEach(() => cleanup());
+
+const LOCAL_HOST: Host = {
+  id: "host-local",
+  name: "This Mac",
+  kind: "local",
+  status: "online",
+  version: "0.1.0",
+};
+
+const REMOTE_HOST: Host = {
+  id: "host-arm",
+  name: "UserLAnd ARM64",
+  kind: "remote",
+  status: "online",
+  version: "0.1.0",
+};
+
+const LOCAL_SOURCE: HostSourceSummary = {
+  key: "local",
+  reference: null,
+  host: LOCAL_HOST,
+  name: "This Mac",
+  local: true,
+  enabled: true,
+  connection: "live",
+  path: null,
+  observations: [],
+  observedAt: null,
+  capabilities: ["read", "operate"],
+  authorization: null,
+  paths: [],
+  mode: "auto",
+  error: null,
+  rttMs: 1,
+};
+
+const REMOTE_SOURCE: HostSourceSummary = {
+  key: "peer-arm",
+  reference: "100.64.0.10",
+  host: REMOTE_HOST,
+  name: "UserLAnd ARM64",
+  local: false,
+  enabled: true,
+  connection: "live",
+  path: "tailscale",
+  observations: [],
+  observedAt: null,
+  capabilities: ["read", "operate"],
+  authorization: null,
+  paths: ["tailscale"],
+  mode: "auto",
+  error: null,
+  rttMs: 24,
+};
+
+const SAMPLE_PROJECTS: Project[] = [
+  {
+    id: "proj-personal",
+    name: "Personal",
+    personal: true,
+    createdAt: 1,
+  },
+  {
+    id: "proj-ramulus",
+    name: "ramulus",
+    personal: false,
+    createdAt: 2,
+  },
+  {
+    id: "proj-empty",
+    name: "Sandbox",
+    personal: false,
+    createdAt: 3,
+  },
+];
+
+const SAMPLE_WORKSPACES: Workspace[] = [
+  {
+    id: "ws-home",
+    projectId: "proj-personal",
+    hostId: "host-local",
+    name: "Personal Space",
+    path: "/Users/dev/Ramulus/Personal",
+    branch: null,
+    role: "home",
+    primary: true,
+    worktree: false,
+    archived: false,
+    unavailable: null,
+    createdAt: 1,
+  },
+  {
+    id: "ws-pet",
+    projectId: "proj-personal",
+    hostId: "host-local",
+    name: "Pet",
+    path: "/Users/dev/Ramulus/Pet",
+    branch: null,
+    role: "pet",
+    primary: false,
+    worktree: false,
+    archived: false,
+    unavailable: null,
+    createdAt: 2,
+  },
+  {
+    id: "ws-ramulus-main",
+    projectId: "proj-ramulus",
+    hostId: "host-local",
+    name: "ramulus",
+    path: "/Users/dev/dev/ramulus",
+    branch: "main",
+    role: null,
+    primary: true,
+    worktree: false,
+    archived: false,
+    unavailable: null,
+    git: {
+      gitCommonDir: "/Users/dev/dev/ramulus/.git",
+      repoKey: "ramulus-repo",
+      primaryPath: "/Users/dev/dev/ramulus",
+      headCommit: "abc123",
+      detached: false,
+    },
+    createdAt: 3,
+  },
+  {
+    id: "ws-ramulus-wt",
+    projectId: "proj-ramulus",
+    hostId: "host-local",
+    name: "ramulus",
+    path: "/Users/dev/dev/ramulus-wt-ui",
+    branch: "feat/target-picker",
+    role: null,
+    primary: false,
+    worktree: true,
+    archived: false,
+    unavailable: null,
+    git: {
+      gitCommonDir: "/Users/dev/dev/ramulus/.git",
+      repoKey: "ramulus-repo",
+      primaryPath: "/Users/dev/dev/ramulus",
+      headCommit: "def456",
+      detached: false,
+    },
+    createdAt: 4,
+  },
+  {
+    id: "ws-ramulus-remote",
+    projectId: "proj-ramulus",
+    hostId: "host-arm",
+    name: "ramulus-arm",
+    path: "/home/userland/dev/ramulus",
+    branch: "main",
+    role: null,
+    primary: false,
+    worktree: false,
+    archived: false,
+    unavailable: null,
+    createdAt: 5,
+  },
+  {
+    id: "ws-offline",
+    projectId: "proj-ramulus",
+    hostId: "host-local",
+    name: "offline-repo",
+    path: "/Users/dev/dev/missing",
+    branch: null,
+    role: null,
+    primary: false,
+    worktree: false,
+    archived: false,
+    unavailable: "Workspace path not found",
+    createdAt: 6,
+  },
+];
+
+function Harness({
+  locale = "zh-CN",
+  projects = SAMPLE_PROJECTS,
+  workspaces = SAMPLE_WORKSPACES,
+  agents = [],
+  hostSources = [LOCAL_SOURCE, REMOTE_SOURCE],
+  initialWsId = "ws-home",
+  onSelectSpy,
+  onAddWsSpy = vi.fn(),
+  onCreateProjSpy = vi.fn(),
+}: {
+  locale?: "zh-CN" | "en";
+  projects?: Project[];
+  workspaces?: Workspace[];
+  agents?: Agent[];
+  hostSources?: HostSourceSummary[];
+  initialWsId?: string;
+  onSelectSpy?: (wsId: string) => void;
+  onAddWsSpy?: (projectId?: string | null) => void;
+  onCreateProjSpy?: () => void;
+}) {
+  const [wsId, setWsId] = useState(initialWsId);
+  const [uiStore] = useState(() => createUiStore(null));
+  const ws = workspaces.find((w) => w.id === wsId) ?? workspaces[0];
+  if (!ws) throw new Error("Expected at least one test workspace");
+  const activeWs: Workspace = ws;
+  const project = projects.find((p) => p.id === activeWs.projectId);
+
+  const sourceForWorkspace = (id: string) => {
+    const found = workspaces.find((w) => w.id === id);
+    if (!found) return undefined;
+    return hostSources.find((s) => s.host?.id === found.hostId);
+  };
+
+  function Inner() {
+    const overlays = useOverlays();
+    return (
+      <ShellContext.Provider value={{ overlays, ui: uiStore } as never}>
+        <DraftTargetBar
+          project={project}
+          workspace={activeWs}
+          projects={projects}
+          workspaces={workspaces}
+          agents={agents}
+          host={LOCAL_HOST}
+          hostSources={hostSources}
+          sourceForWorkspace={sourceForWorkspace}
+          onSelectWorkspace={(nextId) => {
+            setWsId(nextId);
+            onSelectSpy?.(nextId);
+          }}
+          onAddWorkspace={onAddWsSpy}
+          onCreateProject={onCreateProjSpy}
+        />
+        <OverlayLayer />
+      </ShellContext.Provider>
+    );
+  }
+
+  return (
+    <I18nProvider i18n={createI18n(locale)}>
+      <OverlayProvider>
+        <Inner />
+      </OverlayProvider>
+    </I18nProvider>
+  );
+}
+
+describe("DraftTargetPickers pure helpers", () => {
+  it("orders system spaces first and pairs child worktrees beneath their primary repo", () => {
+    const orderedPersonal = orderProjectWorkspaces(SAMPLE_WORKSPACES.filter((w) => w.projectId === "proj-personal"));
+    expect(orderedPersonal.map((x) => x.workspace.id)).toEqual(["ws-home", "ws-pet"]);
+
+    const orderedRamulus = orderProjectWorkspaces(SAMPLE_WORKSPACES.filter((w) => w.projectId === "proj-ramulus"));
+    expect(orderedRamulus.map((x) => [x.workspace.id, x.isWorktreeChild])).toEqual([
+      ["ws-ramulus-main", false],
+      ["ws-ramulus-wt", true],
+      ["ws-ramulus-remote", false],
+      ["ws-offline", false],
+    ]);
+  });
+
+  it("picks primary available workspace when switching projects and skips unavailable ones", () => {
+    const ordered = orderProjectWorkspaces(SAMPLE_WORKSPACES.filter((w) => w.projectId === "proj-ramulus"));
+    expect(pickDefaultWorkspaceForProject(ordered, "ws-home")?.id).toBe("ws-ramulus-main");
+    expect(pickDefaultWorkspaceForProject(ordered, "ws-ramulus-wt")?.id).toBe("ws-ramulus-wt");
+
+    const onlyUnav = orderProjectWorkspaces(SAMPLE_WORKSPACES.filter((w) => w.id === "ws-offline"));
+    expect(pickDefaultWorkspaceForProject(onlyUnav, "ws-home")).toBeNull();
+  });
+
+  it("filters workspace sections by query and project scope", () => {
+    const sections = buildWorkspaceTargetSections({
+      projects: SAMPLE_PROJECTS,
+      workspaces: SAMPLE_WORKSPACES,
+      host: LOCAL_HOST,
+      sourceForWorkspace: (id) => (id === "ws-ramulus-remote" ? REMOTE_SOURCE : LOCAL_SOURCE),
+      query: "target-picker",
+      filterProjectId: null,
+    });
+    expect(sections).toHaveLength(1);
+    expect(sections[0]?.project.id).toBe("proj-ramulus");
+    expect(sections[0]?.items.map((x) => x.workspace.id)).toEqual(["ws-ramulus-wt"]);
+  });
+
+  it("builds project summaries with workspace counts, remote host labels, and preview lines", () => {
+    const summaries = buildProjectSummaries({
+      projects: SAMPLE_PROJECTS,
+      workspaces: SAMPLE_WORKSPACES,
+      host: LOCAL_HOST,
+      sourceForWorkspace: (id) => (id === "ws-ramulus-remote" ? REMOTE_SOURCE : LOCAL_SOURCE),
+      currentWorkspaceId: "ws-home",
+      query: "",
+    });
+    expect(summaries.map((s) => s.project.id)).toEqual(["proj-personal", "proj-ramulus", "proj-empty"]);
+    expect(summaries[0]?.previewLine).toBe("Personal Space · Pet");
+    expect(summaries[1]?.remoteHostNames).toEqual(["UserLAnd ARM64"]);
+    expect(summaries[2]?.activeCount).toBe(0);
+    expect(summaries[2]?.availableWorkspace).toBeNull();
+  });
+});
+
+describe("DraftTargetBar & Tier-4 Target Pickers", () => {
+  it("renders Project & Workspace avatars in the trigger bar and opens Workspace Picker with icons, compact paths, branch pills, and clean focus", () => {
+    const onSelect = vi.fn();
+    const onAddWs = vi.fn();
+    render(<Harness locale="zh-CN" onSelectSpy={onSelect} onAddWsSpy={onAddWs} />);
+
+    const wsBtn = screen.getByRole("button", { name: /工作区：Personal Space/ });
+    expect(wsBtn.querySelector(".eav")).not.toBeNull();
+
+    fireEvent.click(wsBtn);
+
+    const pop = document.querySelector<HTMLElement>(".pop.target-picker.is-workspaces");
+    if (!pop) throw new Error("Expected workspace picker popover");
+
+    // Never auto-focus a .mi button on open (prevents harsh focus ring on mouse click)
+    expect(document.activeElement?.classList.contains("mi")).toBe(false);
+
+    // Project group headers render ProjectAvatar icons
+    const groupHeaders = pop.querySelectorAll(".tpk-group");
+    expect(groupHeaders.length).toBe(2);
+    for (const group of groupHeaders) {
+      expect(group.querySelector(".eav")).not.toBeNull();
+    }
+
+    // Workspace rows render WorkspaceAvatar icons (including Pet BrandMark & worktree corner pip)
+    const rows = pop.querySelectorAll(".tpk-row");
+    expect(rows.length).toBe(6);
+    for (const row of rows) {
+      expect(row.querySelector(".tpk-tile .eav")).not.toBeNull();
+    }
+    expect(pop.querySelector('[data-ws-id="ws-pet"] .eav.is-brand')).not.toBeNull();
+    expect(pop.querySelector('[data-ws-id="ws-ramulus-wt"] .eav.has-wt-pip')).not.toBeNull();
+    expect(pop.querySelector('[data-ws-id="ws-ramulus-wt"]')?.classList.contains("is-wt-child")).toBe(true);
+
+    // Compact paths are rendered instead of raw /Users/dev/...
+    expect(within(pop).getByText("~/Ramulus/Personal")).toBeTruthy();
+    expect(within(pop).getAllByText("~/dev/ramulus")).toHaveLength(2);
+    expect(within(pop).getByText("feat/target-picker")).toBeTruthy();
+
+    // Search filters live across branches and paths
+    const searchInput = within(pop).getByRole("textbox", { name: "搜索工作区、分支或路径…" });
+    fireEvent.change(searchInput, { target: { value: "ramulus-arm" } });
+    expect(pop.querySelectorAll(".tpk-row").length).toBe(1);
+    expect(within(pop).getByText("UserLAnd ARM64")).toBeTruthy();
+
+    // Pressing Enter selects the highlighted match and updates trigger bar
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+    expect(onSelect).toHaveBeenCalledWith("ws-ramulus-remote");
+    expect(document.querySelector(".pop.target-picker")).toBeNull();
+    expect(screen.getByRole("button", { name: /工作区：ramulus-arm/ })).toBeTruthy();
+  });
+
+  it("hides redundant local Host badges when only a single local Host exists", () => {
+    const localOnlyWorkspaces = SAMPLE_WORKSPACES.filter((w) => w.hostId === "host-local" && !w.unavailable);
+    render(<Harness locale="en" workspaces={localOnlyWorkspaces} hostSources={[LOCAL_SOURCE]} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Workspace: Personal Space/ }));
+    const pop = document.querySelector<HTMLElement>(".pop.target-picker.is-workspaces");
+    if (!pop) throw new Error("Expected workspace picker popover");
+    expect(pop.querySelectorAll(".tpk-pill.is-host").length).toBe(0);
+    expect(within(pop).queryByText("This Mac")).toBeNull();
+  });
+
+  it("opens Project Picker from Project segment, shows Project icons, switches project, and handles empty project & New Project footer", () => {
+    const onSelect = vi.fn();
+    const onAddWs = vi.fn();
+    const onCreateProj = vi.fn();
+    render(<Harness locale="en" onSelectSpy={onSelect} onAddWsSpy={onAddWs} onCreateProjSpy={onCreateProj} />);
+
+    const projBtn = screen.getByRole("button", { name: /Project: Personal/ });
+    expect(projBtn.querySelector(".eav")).not.toBeNull();
+
+    fireEvent.click(projBtn);
+    const pop = document.querySelector<HTMLElement>(".pop.target-picker.is-projects");
+    if (!pop) throw new Error("Expected project picker popover");
+    expect(within(pop).getByText("Switch Project")).toBeTruthy();
+
+    const rows = pop.querySelectorAll(".tpk-row.is-project");
+    expect(rows.length).toBe(3);
+    for (const row of rows) {
+      expect(row.querySelector(".tpk-tile .eav")).not.toBeNull();
+    }
+
+    // Selecting ramulus switches to its primary workspace
+    const ramulusRow = pop.querySelector('[data-project-id="proj-ramulus"]');
+    if (!ramulusRow) throw new Error("Expected ramulus project row");
+    fireEvent.click(ramulusRow);
+    expect(onSelect).toHaveBeenCalledWith("ws-ramulus-main");
+
+    // Reopen and click empty project -> opens addWorkspace for that project
+    fireEvent.click(screen.getByRole("button", { name: /Project: ramulus/ }));
+    const pop2 = document.querySelector<HTMLElement>(".pop.target-picker.is-projects");
+    const emptyRow = pop2?.querySelector('[data-project-id="proj-empty"]');
+    if (!emptyRow) throw new Error("Expected empty project row");
+    fireEvent.click(emptyRow);
+    expect(onAddWs).toHaveBeenCalledWith("proj-empty");
+
+    // Reopen and click New Project footer button
+    fireEvent.click(screen.getByRole("button", { name: /Project: ramulus/ }));
+    const pop3 = document.querySelector<HTMLElement>(".pop.target-picker.is-projects");
+    if (!pop3) throw new Error("Expected project picker popover");
+    fireEvent.click(within(pop3).getByRole("button", { name: "New Project" }));
+    expect(onCreateProj).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports staged Escape (clear search -> clear project filter -> close) and Add Workspace footer", () => {
+    const onAddWs = vi.fn();
+    render(<Harness locale="en" onAddWsSpy={onAddWs} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /Workspace: Personal Space/ }));
+    const pop = document.querySelector<HTMLElement>(".pop.target-picker.is-workspaces");
+    if (!pop) throw new Error("Expected workspace picker popover");
+
+    // Project filter strip appears (>=2 non-empty projects and >=6 workspaces)
+    const filterGroup = within(pop).getByRole("group", { name: "Switch Project" });
+    fireEvent.click(within(filterGroup).getByRole("button", { name: "ramulus" }));
+    expect(pop.querySelectorAll(".tpk-section").length).toBe(1);
+
+    const searchInput = within(pop).getByRole("textbox", { name: /Search workspaces/ });
+    fireEvent.change(searchInput, { target: { value: "main" } });
+    expect(pop.querySelectorAll(".tpk-row").length).toBe(2);
+
+    // 1st Escape clears search query while keeping popover open
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect((searchInput as HTMLInputElement).value).toBe("");
+    expect(document.querySelector(".pop.target-picker.is-workspaces")).not.toBeNull();
+
+    // 2nd Escape clears project filter while keeping popover open
+    fireEvent.keyDown(searchInput, { key: "Escape" });
+    expect(pop.querySelectorAll(".tpk-section").length).toBe(2);
+
+    // Footer button passes current project id
+    fireEvent.click(within(pop).getByRole("button", { name: "Add Workspace" }));
+    expect(onAddWs).toHaveBeenCalledWith("proj-personal");
+  });
+
+  it("renders inline Worktree toggle beside target location and reveals panel only when active", () => {
+    function WtInner({
+      wtActive,
+      onToggle,
+      ui,
+    }: {
+      wtActive: boolean;
+      onToggle: () => void;
+      ui: ReturnType<typeof createUiStore>;
+    }) {
+      const overlays = useOverlays();
+      return (
+        <ShellContext.Provider value={{ overlays, ui, host: { client: {} } } as never}>
+          <DraftTargetBar
+            project={SAMPLE_PROJECTS[1]}
+            workspace={SAMPLE_WORKSPACES[2]!}
+            projects={SAMPLE_PROJECTS}
+            workspaces={SAMPLE_WORKSPACES}
+            agents={[]}
+            host={LOCAL_HOST}
+            onSelectWorkspace={vi.fn()}
+            worktreeEnabled
+            worktreeActive={wtActive}
+            onToggleWorktree={onToggle}
+            worktreePanel={<div data-testid="wt-panel">branch-options</div>}
+          />
+          <OverlayLayer />
+        </ShellContext.Provider>
+      );
+    }
+
+    function WtHarness() {
+      const [wtActive, setWtActive] = useState(false);
+      const [ui] = useState(() => createUiStore(null));
+      return (
+        <I18nProvider i18n={createI18n("zh-CN")}>
+          <OverlayProvider>
+            <WtInner wtActive={wtActive} onToggle={() => setWtActive((v) => !v)} ui={ui} />
+          </OverlayProvider>
+        </I18nProvider>
+      );
+    }
+
+    render(<WtHarness />);
+    const wtBtn = screen.getByRole("button", { name: "新建 Worktree" });
+    expect(wtBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("wt-panel")).toBeNull();
+
+    fireEvent.click(wtBtn);
+    expect(screen.getByRole("button", { name: "新建 Worktree" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByTestId("wt-panel")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "新建 Worktree" }));
+    expect(screen.getByRole("button", { name: "新建 Worktree" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("wt-panel")).toBeNull();
+  });
+});

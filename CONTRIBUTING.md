@@ -1,0 +1,52 @@
+# Contributing to Ramulus
+
+Thank you for your interest in contributing to Ramulus!
+
+Before writing code, please read:
+- [ARCHITECTURE.md](ARCHITECTURE.md) — runtime path, layering, and package ownership
+- [DESIGN.md](DESIGN.md) — visual language, interaction surfaces, and craft standards
+- [AGENTS.md](AGENTS.md) — ground rules, i18n parity, and verification discipline
+- The `README.md` of the specific app or package you plan to change
+
+## Local Setup
+
+Requirements: **Node 24.22.2** (see `.node-version`) and **pnpm 10.28.1**.
+
+```sh
+pnpm install
+pnpm dev          # Launch Desktop + local Host
+pnpm dev:web      # Launch Web/H5 dev server (run `pnpm host` in another terminal)
+```
+
+## Verification Before Opening a PR
+
+Run the workspace checks matching your changes:
+
+```sh
+pnpm check            # Biome format/lint + architecture rules + ratchet
+pnpm check:licenses   # Verify workspace dependency licenses
+pnpm verify:changed   # Incremental typecheck & unit tests for changed packages
+```
+
+If you touch `native/computer/`, also run:
+
+```sh
+pnpm computer:check-licenses
+cargo test --manifest-path native/computer/Cargo.toml
+```
+
+## Key Engineering Standards
+
+1. **Respect one-way layering:** `core` stays pure; `host` owns authorization, SQLite transactions, and external effects; `client` owns typed transport and projections; `workbench-ui` talks to `host` exclusively through `client`.
+2. **Preserve `host.db` forward migrations:** Every `SCHEMA_VERSION` increment in `apps/host/src/storage/db.ts` must include a matching sequential migration in `apps/host/src/storage/migrations.ts` and rollback-safe tests.
+3. **Maintain bilingual parity (`en` + `zh-CN`):** Keep user-facing UI strings localized in `packages/i18n` with zero hardcoded prose, and keep English/Simplified Chinese documentation paired.
+4. **Keep dependencies license-clean:** Do not add GPL/AGPL/SSPL/proprietary runtime dependencies to workspace packages.
+5. **Never commit secrets or personal machine paths:** Keep tests, fixtures, and docs free of real tokens, personal usernames, private IPs, or local machine paths.
+
+## Licensing of Contributions
+
+By submitting a pull request or other contribution to this repository, you agree that your contribution is licensed under the [Apache License 2.0](LICENSE) (Section 5 — Submission of Contributions), or under the MIT License for contributions to `native/computer/`. You retain your rights in your work. No separate CLA or copyright assignment is required.
+
+Submit only work you have authority to contribute. Check employer, client and co-author rights first. Identify any borrowed code, models, fonts or artwork in the PR, with upstream revision, applicable license, changes and required acknowledgments. Preserve original notices and update [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the distributed copies. Keep evidence of permission for restricted art private. Keep existing Agent icons intact during attribution updates. Document the source and applicable brand guidelines when adding an integration logo.
+
+Please note that Ramulus trademarks and brand assets (`design/assets/brand/`) are governed separately by [TRADEMARKS.md](TRADEMARKS.md).

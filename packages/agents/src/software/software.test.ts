@@ -1,0 +1,795 @@
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { additionalAcpAgents } from "../acp-agents.ts";
+import { redact, registerSecretRedactor } from "../internal/json.ts";
+import { formatPromptText } from "../internal/mentions.ts";
+import { probeCli } from "../internal/probe.ts";
+import { getNativeSyncSpec, NATIVE_SYNC_PATH_ENV_VARS, NATIVE_SYNC_SPECS } from "../native-sync-spec.ts";
+import { AGENT_MANIFESTS, getAgentManifest } from "../registry.ts";
+import { parseCliProgressLine, type SoftwareProgressUpdate } from "./progress.ts";
+import { detectInstalledVersionFromPath, detectInstallProvenance, inspectNativeEnvironment } from "./provenance.ts";
+import {
+  checkLatestAgentVersion,
+  describeUpdateStrategy,
+  detectToolchains,
+  preferredGlobalNodeManager,
+  resolveSoftwareCapabilities,
+  strategyLabel,
+} from "./recipes.ts";
+import { resolveInstallerShell, resolveStreamingSpawn, runNativeUpdate } from "./runner.ts";
+
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(tempDirs.splice(0).map((d) => rm(d, { recursive: true, force: true })));
+});
+
+async function makeTempDir() {
+  const dir = await mkdtemp(join(tmpdir(), "ramulus-software-test-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+describe("agent manifest, provenance, redaction and mentions", () => {
+  it("declares complete manifests for all 18 external agents without exposing disconnected built-in ramulus", () => {
+    expect(AGENT_MANIFESTS.length).toBe(18);
+    expect(getAgentManifest("codex")?.profile.envVar).toBe("CODEX_HOME");
+    expect(getAgentManifest("claude")?.profile.envVar).toBe("CLAUDE_CONFIG_DIR");
+    expect(getAgentManifest("gemini")?.profile.envVar).toBe("GEMINI_CLI_HOME");
+    expect(getAgentManifest("grok")?.profile.envVar).toBe("GROK_HOME");
+    expect(getAgentManifest("cursor")).toBeUndefined();
+    expect(getAgentManifest("pi")?.profile.envVar).toBe("PI_CODING_AGENT_DIR");
+    expect(getAgentManifest("ramulus")).toBeUndefined();
+    // Ensure auth files are always excluded from isolated profile base config clones
+    for (const entry of AGENT_MANIFESTS) {
+      if (entry.profile.supported) {
+        expect(entry.profile.cloneExclude.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("detects wrapper-script npm provenance, native self-managed provenance, and custom overrides", async () => {
+    const dir = await makeTempDir();
+    // 1. Shell wrapper pointing to node_modules/@google/gemini-cli
+    const npmPkg = join(dir, "lib", "node_modules", "@google", "gemini-cli", "bundle");
+    await mkdir(npmPkg, { recursive: true });
+    const bundle = join(npmPkg, "gemini.js");
+    await writeFile(bundle, "// bundle\n", { mode: 0o700 });
+    const wrapper = join(dir, "gemini");
+    await writeFile(wrapper, `#!/bin/sh\nexec node "${bundle}" "$@"\n`, { mode: 0o700 });
+
+    const prov = await detectInstallProvenance("gemini", wrapper);
+    expect(prov).toMatchObject({
+      kind: "package_manager",
+      manager: "npm",
+      packageName: "@google/gemini-cli",
+    });
+
+    // 2. Native standalone directory (~/.codex/packages/standalone)
+    const standalone = join(dir, ".codex", "packages", "standalone");
+    await mkdir(standalone, { recursive: true });
+    const codexBin = join(standalone, "codex");
+    await writeFile(codexBin, "#!/bin/sh\n", { mode: 0o700 });
+    const link = join(dir, "codex-link");
+    await symlink(codexBin, link);
+    const codexProv = await detectInstallProvenance("codex", link);
+    expect(codexProv.kind).toBe("native_self_managed");
+
+    // 3. Explicit custom override
+    const overrideProv = await detectInstallProvenance("codex", codexBin, {
+      source: "override",
+      env: { RAMULUS_AGENT_CODEX_BIN: codexBin },
+    });
+    expect(overrideProv).toMatchObject({ kind: "custom_override", envVar: "RAMULUS_AGENT_CODEX_BIN" });
+  });
+
+  it("inspects native environment without exposing secret values", async () => {
+    const home = await makeTempDir();
+    await mkdir(join(home, ".claude", "skills", "demo-skill"), { recursive: true });
+    await writeFile(join(home, ".claude", "settings.json"), JSON.stringify({ model: "sonnet" }));
+    await writeFile(join(home, ".claude.json"), JSON.stringify({ mcpServers: { fs: {}, git: {} } }));
+
+    const envInfo = await inspectNativeEnvironment("claude", {
+      HOME: home,
+      ANTHROPIC_BASE_URL: "http://127.0.0.1:3425/v1",
+      CLAUDE_CODE_USE_BEDROCK: "1",
+    });
+    expect(envInfo.detectedGateway).toContain("Magpie");
+    expect(envInfo.detectedCloudAuth).toBe("Amazon Bedrock");
+    expect(envInfo.nativeMcpCount).toBe(2);
+    expect(envInfo.nativeSkillCount).toBe(1);
+    expect(envInfo.configFiles.every((f) => f.exists)).toBe(true);
+  });
+
+  it("computes provenance-aware software capabilities and update strategy labels", () => {
+    const toolchains = {
+      brew: "/opt/homebrew/bin/brew",
+      pnpm: null,
+      npm: "/usr/bin/npm",
+      bun: null,
+      yarn: null,
+      bash: "/bin/bash",
+    };
+    const hb = resolveSoftwareCapabilities(
+      "codex",
+      { kind: "homebrew", formula: "codex", isCask: true, label: "Homebrew Cask (codex)" },
+      toolchains,
+      false,
+    );
+    expect(hb.canUpdate).toBe(true);
+    expect(hb.canUninstall).toBe(true);
+    expect(hb.updateStrategyLabel).toBe("brew upgrade --cask codex");
+
+    const nativeClaude = describeUpdateStrategy(getAgentManifest("claude")!, {
+      kind: "native_self_managed",
+      root: "/home/u/.local/share/claude/versions",
+      label: "Official native install",
+    });
+    expect(nativeClaude).toBe("claude update");
+  });
+
+  it("redacts standard API tokens and dynamically registered Vault secrets", () => {
+    const fakeSecret = "my-ultra-secret-vault-value-987654321";
+    const unregister = registerSecretRedactor(() => [fakeSecret]);
+    try {
+      const text = `Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig sk-ant-api03-abcdef1234567890 ${fakeSecret}`;
+      const cleaned = redact(text);
+      expect(cleaned).not.toContain("eyJhbGciOiJIUzI1NiJ9");
+      expect(cleaned).not.toContain("sk-ant-api03-abcdef1234567890");
+      expect(cleaned).not.toContain(fakeSecret);
+    } finally {
+      unregister();
+    }
+  });
+
+  it("formats missing @mentions without duplicating paths already present in text", () => {
+    expect(
+      formatPromptText({
+        text: "Review src/app.ts please",
+        mentions: [
+          { kind: "file", ref: "src/app.ts", label: "app.ts" },
+          { kind: "file", ref: "src/my file.ts", label: "my file.ts" },
+        ],
+      }),
+    ).toBe('@"src/my file.ts"\n\nReview src/app.ts please');
+  });
+
+  it("detects local npm project wrappers distinctly from global npm prefixes", async () => {
+    const dir = await makeTempDir();
+    // Local project wrapper like ~/.local/share/gemini-cli/node_modules/@google/gemini-cli/bundle/gemini.js
+    const localProject = join(dir, ".local", "share", "gemini-cli");
+    const localBundle = join(localProject, "node_modules", "@google", "gemini-cli", "bundle", "gemini.js");
+    await mkdir(join(localProject, "node_modules", "@google", "gemini-cli", "bundle"), { recursive: true });
+    await writeFile(
+      join(localProject, "package.json"),
+      JSON.stringify({ dependencies: { "@google/gemini-cli": "^0.65.0" } }),
+    );
+    await writeFile(localBundle, "// gemini\n", { mode: 0o700 });
+    const wrapper = join(dir, "gemini");
+    await writeFile(wrapper, `#!/bin/sh\nexec node "${localBundle}" "$@"\n`, { mode: 0o700 });
+
+    const localProv = await detectInstallProvenance("gemini", wrapper);
+    expect(localProv).toMatchObject({
+      kind: "package_manager",
+      manager: "npm",
+      packageName: "@google/gemini-cli",
+      scope: "local",
+    });
+    expect(localProv.kind === "package_manager" ? localProv.prefix : null).toContain("gemini-cli");
+
+    // Global custom prefix like /opt/toolchains/lib/node_modules/cline/bin/cline
+    const globalPrefix = join(dir, "toolchains");
+    const clineBin = join(globalPrefix, "lib", "node_modules", "cline", "bin", "cline");
+    await mkdir(join(globalPrefix, "lib", "node_modules", "cline", "bin"), { recursive: true });
+    await writeFile(clineBin, "#!/bin/sh\n", { mode: 0o700 });
+    const globalProv = await detectInstallProvenance("cline", clineBin);
+    expect(globalProv).toMatchObject({
+      kind: "package_manager",
+      manager: "npm",
+      packageName: "cline",
+      scope: "global",
+    });
+    expect(globalProv.kind === "package_manager" ? globalProv.prefix : null).toContain("toolchains");
+  });
+
+  it("parses curl meters, byte pairs, speeds, percentages, and pnpm progress lines", () => {
+    const pair = parseCliProgressLine("\u001b[2KDownloading 18.4 MB / 45.2 MB (41%) 3.2 MB/s");
+    expect(pair).toMatchObject({
+      phase: "downloading",
+      progress: 41,
+      downloadedBytes: Math.round(18.4 * 1024 * 1024),
+      totalBytes: Math.round(45.2 * 1024 * 1024),
+      bytesPerSecond: Math.round(3.2 * 1024 * 1024),
+    });
+
+    const hash = parseCliProgressLine("############################## 64.8%");
+    expect(hash).toEqual({ phase: "downloading", progress: 65 });
+
+    const curlRow = parseCliProgressLine(
+      " 45 48.0M   45 21.6M    0     0  4.2M      0  0:00:11  0:00:05  0:00:06 5.1M",
+    );
+    expect(curlRow).toMatchObject({
+      phase: "downloading",
+      progress: 45,
+      downloadedBytes: Math.round(21.6 * 1024 * 1024),
+      totalBytes: Math.round(48.0 * 1024 * 1024),
+      bytesPerSecond: Math.round(5.1 * 1024 * 1024),
+    });
+
+    const pnpm = parseCliProgressLine("Progress: resolved 40, reused 10, downloaded 20, added 10");
+    expect(pnpm).toMatchObject({ phase: "downloading" });
+    expect(pnpm?.progress).toBeGreaterThan(0);
+  });
+
+  it("runs native self-update even when latestVersion is supplied and streams CR progress updates", async () => {
+    const dir = await makeTempDir();
+    const argsLog = join(dir, "args.txt");
+    const fakeCodex = join(dir, "codex");
+    await writeFile(
+      fakeCodex,
+      `#!/bin/sh
+echo "$@" > "${argsLog}"
+printf 'Downloading 10.0 MB / 20.0 MB 2.5 MB/s\\r' >&2
+sleep 0.15
+printf 'Downloading 20.0 MB / 20.0 MB 5.0 MB/s\\n' >&2
+`,
+      { mode: 0o700 },
+    );
+    const updates: SoftwareProgressUpdate[] = [];
+    await runNativeUpdate(
+      "codex",
+      fakeCodex,
+      { kind: "native_self_managed", root: dir, label: "Native standalone install (~/.codex)" },
+      {
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: dir },
+        version: "0.173.0",
+        signal: AbortSignal.timeout(10_000),
+        callbacks: { onProgress: (u) => updates.push(u) },
+      },
+    );
+    expect((await readFile(argsLog, "utf8")).trim()).toBe("update");
+    expect(updates.some((u) => u.progress === 50 && u.totalBytes === 20 * 1024 * 1024)).toBe(true);
+    expect(updates.some((u) => u.progress === 100 && u.downloadedBytes === 20 * 1024 * 1024)).toBe(true);
+  });
+
+  it("passes --prefix without -g for local npm wrapper updates and -g --prefix for global prefix updates", async () => {
+    const dir = await makeTempDir();
+    const binDir = join(dir, "bin");
+    const localProj = join(dir, "local-gemini");
+    const globalPrefix = join(dir, "global-tools");
+    await mkdir(binDir, { recursive: true });
+    await mkdir(localProj, { recursive: true });
+    await mkdir(globalPrefix, { recursive: true });
+    const argsLog = join(dir, "npm-args.log");
+    const fakeNpm = join(binDir, "npm");
+    await writeFile(
+      fakeNpm,
+      `#!/bin/sh
+echo "$*" >> "${argsLog}"
+exit 0
+`,
+      { mode: 0o700 },
+    );
+
+    const env = {
+      PATH: `${binDir}:/usr/bin:/bin`,
+      HOME: dir,
+      TMPDIR: dir,
+      npm_config_registry: "https://127.0.0.1:1",
+    };
+    await runNativeUpdate(
+      "gemini",
+      join(dir, "gemini"),
+      {
+        kind: "package_manager",
+        manager: "npm",
+        packageName: "@google/gemini-cli",
+        prefix: localProj,
+        scope: "local",
+        label: "npm isolated directory (@google/gemini-cli)",
+      },
+      { env, version: "0.72.0", signal: AbortSignal.timeout(10_000) },
+    );
+
+    await runNativeUpdate(
+      "cline",
+      join(dir, "cline"),
+      {
+        kind: "package_manager",
+        manager: "npm",
+        packageName: "cline",
+        prefix: globalPrefix,
+        scope: "global",
+        label: "npm global (cline)",
+      },
+      { env, version: "3.0.77", signal: AbortSignal.timeout(10_000) },
+    );
+
+    const lines = (await readFile(argsLog, "utf8")).trim().split("\n");
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).not.toContain(" -g ");
+    expect(lines[0]).toContain(`--prefix ${localProj}`);
+    expect(lines[0]).toContain("@google/gemini-cli@0.72.0");
+    expect(lines[1]).toContain("-g");
+    expect(lines[1]).toContain(`--prefix ${globalPrefix}`);
+    expect(lines[1]).toContain("cline@3.0.77");
+  });
+
+  it("accurately probes grok, copilot, omp, deepseek-harness, agy, and hanging qoder status", async () => {
+    const home = await makeTempDir();
+    const env: NodeJS.ProcessEnv = { HOME: home, PATH: process.env.PATH ?? "/usr/bin:/bin" };
+
+    const probeFor = (id: string) => {
+      const cfg = additionalAcpAgents.find((a) => a.id === id);
+      if (!cfg?.probeLogin) throw new Error(`Missing probeLogin for ${id}`);
+      return cfg.probeLogin;
+    };
+
+    // 1. Grok Build: empty `~/.grok` is needs-login; auth.json OAuth and config.toml Magpie gateway report ready
+    const probeGrok = probeFor("grok");
+    expect((await probeGrok("grok", env)).state).toBe("needs-login");
+    await mkdir(join(home, ".grok"), { recursive: true });
+    await writeFile(
+      join(home, ".grok", "auth.json"),
+      JSON.stringify({ "https://accounts.x.ai/sign-in": { key: "tok_test", email: "dev@grok.test" } }),
+    );
+    const grokRep = await probeGrok("grok", env);
+    expect(grokRep.state).toBe("ready");
+    expect(grokRep.auth?.accounts[0]?.email).toBe("dev@grok.test");
+
+    // Grok Build with isolated GROK_HOME + Magpie custom models in config.toml
+    const magpieGrokHome = join(home, "grok-magpie");
+    await mkdir(magpieGrokHome, { recursive: true });
+    await writeFile(
+      join(magpieGrokHome, "config.toml"),
+      '[model."magpie/codex/gpt-6-luna"]\nbase_url = "http://127.0.0.1:3425/v1"\n',
+    );
+    const grokMagpieRep = await probeGrok("grok", { ...env, GROK_HOME: magpieGrokHome });
+    expect(grokMagpieRep.state).toBe("ready");
+    expect(grokMagpieRep.auth?.accounts[0]?.provider).toBe("magpie");
+
+    // 2. Copilot: custom BYOK provider in `~/.copilot/providers.json`
+    const probeCopilot = probeFor("copilot");
+    expect((await probeCopilot("copilot", env)).state).toBe("needs-login");
+    await mkdir(join(home, ".copilot"), { recursive: true });
+    await writeFile(
+      join(home, ".copilot", "providers.json"),
+      JSON.stringify({ providers: [{ id: "magpie", type: "openai", baseUrl: "http://127.0.0.1:3425/v1" }] }),
+    );
+    const copilotRep = await probeCopilot("copilot", env);
+    expect(copilotRep.state).toBe("ready");
+    expect(copilotRep.auth?.accounts[0]?.provider).toBe("magpie");
+
+    // 3. Oh My Pi: non-secret `~/.omp/agent/models.yml` alone stays needs-login; `auth.json` reports ready
+    const probeOmp = probeFor("omp");
+    expect((await probeOmp("omp", env)).state).toBe("needs-login");
+    await mkdir(join(home, ".omp", "agent"), { recursive: true });
+    await writeFile(
+      join(home, ".omp", "agent", "models.yml"),
+      "providers:\n  magpie:\n    baseUrl: http://127.0.0.1:3425/v1\n",
+    );
+    expect((await probeOmp("omp", env)).state).toBe("needs-login");
+    await writeFile(join(home, ".omp", "agent", "auth.json"), JSON.stringify({ magpie: { apiKey: "mp_test_key" } }));
+    const ompRep = await probeOmp("omp", env);
+    expect(ompRep.state).toBe("ready");
+    expect(ompRep.auth?.accounts[0]?.provider).toBe("magpie");
+
+    // 4. DeepSeek Harness: `~/.dsh/.credentials.yaml` + `~/.dsh/settings.yaml`
+    const probeDsh = probeFor("deepseek-harness");
+    expect((await probeDsh("dsh", env)).state).toBe("needs-login");
+    await mkdir(join(home, ".dsh"), { recursive: true });
+    await writeFile(join(home, ".dsh", ".credentials.yaml"), "version: 1\nrefs:\n  MAGPIE_GATEWAY_KEY: test\n");
+    await writeFile(
+      join(home, ".dsh", "settings.yaml"),
+      "providers:\n  magpie:\n    baseURL: http://127.0.0.1:3425/v1\n",
+    );
+    const dshRep = await probeDsh("dsh", env);
+    expect(dshRep.state).toBe("ready");
+    expect(dshRep.auth?.accounts[0]?.provider).toBe("magpie");
+
+    // 5. Antigravity: `~/.gemini/antigravity-cli/antigravity-oauth-token`
+    const probeAgy = probeFor("agy");
+    expect((await probeAgy("agy", env)).state).toBe("needs-login");
+    await mkdir(join(home, ".gemini", "antigravity-cli"), { recursive: true });
+    await writeFile(join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "opaque-token-payload");
+    const agyRep = await probeAgy("agy", env);
+    expect(agyRep.state).toBe("ready");
+
+    // 6. Qoder: snake_case `logged_in: true` even if CLI hangs after printing JSON
+    const fakeQoder = join(home, "qodercli");
+    await writeFile(
+      fakeQoder,
+      `#!/bin/sh
+printf '{"logged_in":true,"email":"q@qoder.test","username":"Q","user_type":"personal_standard"}\n'
+exec sleep 30
+`,
+      { mode: 0o700 },
+    );
+    const probeQoder = probeFor("qoder");
+    const t0 = Date.now();
+    const qoderRep = await probeQoder(fakeQoder, env);
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(qoderRep.state).toBe("ready");
+    expect(qoderRep.auth?.accounts[0]?.email).toBe("q@qoder.test");
+
+    // 7. Grok Build: expired auth.json token reports needs-login with expired status
+    const expiredGrokHome = join(home, "grok-expired");
+    await mkdir(expiredGrokHome, { recursive: true });
+    await writeFile(
+      join(expiredGrokHome, "auth.json"),
+      JSON.stringify({ "https://accounts.x.ai/sign-in": { key: "tok_old", expires_at: 1_000_000 } }),
+    );
+    const grokExpired = await probeGrok("grok", { ...env, GROK_HOME: expiredGrokHome });
+    expect(grokExpired.state).toBe("needs-login");
+    expect(grokExpired.auth?.state).toBe("unauthenticated");
+    expect(grokExpired.auth?.accounts[0]?.status).toBe("expired");
+  }, 15_000);
+
+  it("reads installed versions directly from canonical package and native version layouts without spawning slow CLIs", async () => {
+    const dir = await makeTempDir();
+
+    // 1. npm wrapper script (`gemini` -> `node_modules/@google/gemini-cli/bundle/gemini.js`)
+    const geminiPkg = join(dir, ".local", "share", "gemini-cli", "node_modules", "@google", "gemini-cli");
+    await mkdir(join(geminiPkg, "bundle"), { recursive: true });
+    await writeFile(join(geminiPkg, "package.json"), JSON.stringify({ name: "@google/gemini-cli", version: "0.72.0" }));
+    const geminiBundle = join(geminiPkg, "bundle", "gemini.js");
+    await writeFile(geminiBundle, "// bundle\n", { mode: 0o700 });
+    const geminiBin = join(dir, "bin", "gemini");
+    await mkdir(join(dir, "bin"), { recursive: true });
+    // Even if running `--version` would sleep forever, zero-spawn metadata resolves version instantly!
+    await writeFile(geminiBin, `#!/bin/sh\n# exec node "${geminiBundle}" "$@"\nexec sleep 30\n`, { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(geminiBin)).toBe("0.72.0");
+    expect(await detectInstalledVersionFromPath(geminiBin, { source: "override" })).toBeNull();
+    expect(await detectInstalledVersionFromPath(geminiBin, { source: "managed" })).toBeNull();
+
+    const t0 = Date.now();
+    const probed = await probeCli({
+      executor: "gemini",
+      name: "Gemini CLI",
+      command: "gemini",
+      loginCommand: "gemini",
+      env: { PATH: join(dir, "bin"), HOME: dir },
+    });
+    expect(Date.now() - t0).toBeLessThan(3_000);
+    expect(probed.status).toBe("ready");
+    expect(probed.version).toBe("0.72.0");
+
+    // 2. Pi managed launcher (`~/.pi/agent/bin/pi` + `../install/current-version` + release bin)
+    const piRoot = join(dir, ".pi", "agent");
+    await mkdir(join(piRoot, "bin"), { recursive: true });
+    await mkdir(join(piRoot, "install", "releases", "1.6.0", "node_modules", ".bin"), { recursive: true });
+    await writeFile(join(piRoot, "install", "current-version"), "1.6.0\n");
+    await writeFile(join(piRoot, "install", "releases", "1.6.0", "node_modules", ".bin", "pi"), "#!/bin/sh\n", {
+      mode: 0o700,
+    });
+    const piBin = join(piRoot, "bin", "pi");
+    await writeFile(piBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(piBin)).toBe("1.6.0");
+
+    // 3. Grok Build native install (`~/.grok/bin/grok` + `../version.json`)
+    const grokRoot = join(dir, ".grok");
+    await mkdir(join(grokRoot, "bin"), { recursive: true });
+    await writeFile(join(grokRoot, "version.json"), JSON.stringify({ version: "1.0.97" }));
+    const grokBin = join(grokRoot, "bin", "grok");
+    await writeFile(grokBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(grokBin)).toBe("1.0.97");
+
+    // 4. Codex standalone release dir with platform triple suffix
+    const codexDir = join(dir, ".codex", "packages", "standalone", "releases", "0.174.0-aarch64-apple-darwin", "bin");
+    await mkdir(codexDir, { recursive: true });
+    const codexBin = join(codexDir, "codex");
+    await writeFile(codexBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(codexBin)).toBe("0.174.0");
+
+    // 5. Standalone versioned toolchain (`~/.local/toolchains-standalone/opencode-2.3.2/opencode`)
+    const opencodeDir = join(dir, ".local", "toolchains-standalone", "opencode-2.3.2");
+    await mkdir(opencodeDir, { recursive: true });
+    const opencodeBin = join(opencodeDir, "opencode");
+    await writeFile(opencodeBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(opencodeBin)).toBe("2.3.2");
+
+    // 6. Claude native version binary (`~/.local/share/claude/versions/2.1.334`)
+    const claudeDir = join(dir, ".local", "share", "claude", "versions");
+    await mkdir(claudeDir, { recursive: true });
+    const claudeBin = join(claudeDir, "2.1.334");
+    await writeFile(claudeBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(claudeBin)).toBe("2.1.334");
+
+    // 7. Homebrew Cellar with revision suffix (`.../Cellar/goose/1.61.1_1/bin/goose`)
+    const brewDir = join(dir, "opt", "homebrew", "Cellar", "goose", "1.61.1_1", "bin");
+    await mkdir(brewDir, { recursive: true });
+    const brewBin = join(brewDir, "goose");
+    await writeFile(brewBin, "#!/bin/sh\n", { mode: 0o700 });
+    expect(await detectInstalledVersionFromPath(brewBin)).toBe("1.61.1");
+
+    // 8. Custom override still runs `--version` and reports failure if binary exits non-zero
+    const failingOverride = join(dir, "bin", "failing-agent");
+    await writeFile(failingOverride, "#!/bin/sh\necho broken >&2\nexit 1\n", { mode: 0o700 });
+    const failedProbe = await probeCli({
+      executor: "gemini",
+      name: "Gemini CLI",
+      command: "gemini",
+      loginCommand: "gemini",
+      env: { PATH: join(dir, "bin"), HOME: dir, RAMULUS_AGENT_GEMINI_BIN: failingOverride },
+    });
+    expect(failedProbe.status).toBe("error");
+    expect(failedProbe.message).toContain("broken");
+  });
+
+  it("aligns registry manifests and native-sync-spec across hermes, kiro, kimi, codebuddy, agy, copilot, qoder, devin, omp, and dsh", () => {
+    expect(NATIVE_SYNC_SPECS).toHaveLength(18);
+    expect(NATIVE_SYNC_PATH_ENV_VARS).toContain("GEMINI_CLI_HOME");
+    expect(NATIVE_SYNC_PATH_ENV_VARS).toContain("ANTIGRAVITY_APP_DATA_DIR");
+
+    // Hermes MCP YAML spec
+    const hermesSpec = getNativeSyncSpec("hermes")!;
+    expect(hermesSpec.supportedKinds).toContain("mcp");
+    expect(hermesSpec.mcp).toMatchObject({ format: "hermes-yaml", key: "mcp_servers" });
+    expect(hermesSpec.mcp!.path("/home/u", {})).toBe(join("/home/u", ".hermes", "config.yaml"));
+
+    // Kiro, Kimi, CodeBuddy subagents specs (global + project)
+    const kiroSpec = getNativeSyncSpec("kiro")!;
+    expect(kiroSpec.supportedKinds).toContain("profile");
+    expect(kiroSpec.subagents?.dir("/home/u", {})).toBe(join("/home/u", ".kiro", "agents"));
+    expect(kiroSpec.project?.subagents?.dir).toBe(".kiro/agents");
+
+    const kimiSpec = getNativeSyncSpec("kimi")!;
+    expect(kimiSpec.supportedKinds).toContain("profile");
+    expect(kimiSpec.subagents?.dir("/home/u", {})).toBe(join("/home/u", ".kimi-code", "agents"));
+    expect(kimiSpec.project?.subagents?.dir).toBe(".kimi-code/agents");
+
+    const codebuddySpec = getNativeSyncSpec("codebuddy")!;
+    expect(codebuddySpec.supportedKinds).toContain("profile");
+    expect(codebuddySpec.subagents?.dir("/home/u", {})).toBe(join("/home/u", ".codebuddy", "agents"));
+    expect(codebuddySpec.project?.subagents?.dir).toBe(".codebuddy/agents");
+
+    // Antigravity respects GEMINI_CLI_HOME and ANTIGRAVITY_APP_DATA_DIR
+    const agySpec = getNativeSyncSpec("agy")!;
+    expect(agySpec.configRoot("/home/u", {})).toBe(join("/home/u", ".gemini", "config"));
+    expect(agySpec.configRoot("/home/u", { GEMINI_CLI_HOME: "/alt" })).toBe(join("/alt", ".gemini", "config"));
+    expect(agySpec.configRoot("/home/u", { ANTIGRAVITY_APP_DATA_DIR: "/iso/.gemini/antigravity-cli" })).toBe(
+      join("/iso", ".gemini", "config"),
+    );
+    expect(agySpec.configRoot("/home/u", { ANTIGRAVITY_APP_DATA_DIR: "/custom/agy-root" })).toBe("/custom/agy-root");
+    expect(agySpec.extraSkillsDirs?.("/home/u", { GEMINI_CLI_HOME: "/alt" })).toEqual([
+      join("/alt", ".gemini", "antigravity-cli", "skills"),
+    ]);
+
+    // Copilot XDG + COPILOT_HOME alignment
+    const copilotSpec = getNativeSyncSpec("copilot")!;
+    expect(copilotSpec.configRoot("/home/u", { COPILOT_HOME: "/cp-home", XDG_CONFIG_HOME: "/xdg" })).toBe("/cp-home");
+    expect(copilotSpec.configRoot("/home/u", { XDG_CONFIG_HOME: "/xdg" })).toBe(join("/xdg", "copilot"));
+    expect(copilotSpec.configRoot("/home/u", {})).toBe(join("/home/u", ".copilot"));
+
+    const copilotManifest = getAgentManifest("copilot")!;
+    expect(copilotManifest.profile.configSubpath).toBe("config/copilot");
+    expect(copilotManifest.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["skills", "agents", "copilot-instructions.md"]),
+    );
+
+    // Registry cloneInclude alignment (without auth/secrets)
+    expect(getAgentManifest("qoder")!.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["settings.json", "AGENTS.md", "skills"]),
+    );
+    expect(getAgentManifest("devin")!.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["config.json", "AGENTS.md", "mcp.json", "skills"]),
+    );
+    expect(getAgentManifest("omp")!.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["AGENTS.md", "mcp.json", "skills", "agents"]),
+    );
+    expect(getAgentManifest("deepseek-harness")!.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["AGENTS.md", "mcp.json", "skills"]),
+    );
+    expect(getAgentManifest("hermes")!.profile.cloneInclude).toEqual(
+      expect.arrayContaining(["config.yaml", "AGENTS.md", "skills"]),
+    );
+  });
+
+  it("hardens Windows spawning, shell resolution, package-manager priority, yarn uninstall, TOML MCP count, and native provenance dirs", async () => {
+    // 1. Windows .cmd/.bat wrapping via ComSpec /d /s /c
+    const winCmd = resolveStreamingSpawn(
+      "C:\\Program Files\\nodejs\\npm.cmd",
+      ["install", "-g", "--prefix", "C:\\My Tools", "@openai/codex@latest"],
+      { ComSpec: "C:\\Windows\\System32\\cmd.exe" },
+      "win32",
+    );
+    expect(winCmd.binary).toBe("C:\\Windows\\System32\\cmd.exe");
+    expect(winCmd.args.slice(0, 3)).toEqual(["/d", "/s", "/c"]);
+    expect(winCmd.args[3]).toContain('"C:\\Program Files\\nodejs\\npm.cmd"');
+    expect(winCmd.args[3]).toContain('"C:\\My Tools"');
+    expect(winCmd.windowsVerbatimArguments).toBe(true);
+
+    const winExe = resolveStreamingSpawn("C:\\bin\\codex.exe", ["update"], {}, "win32");
+    expect(winExe).toEqual({ binary: "C:\\bin\\codex.exe", args: ["update"], windowsVerbatimArguments: false });
+
+    const posixCmd = resolveStreamingSpawn("/usr/bin/npm", ["install", "-g", "cline"], {}, "darwin");
+    expect(posixCmd).toEqual({
+      binary: "/usr/bin/npm",
+      args: ["install", "-g", "cline"],
+      windowsVerbatimArguments: false,
+    });
+
+    // 2. Shell resolution prefers resolved toolchains.bash and falls back to pwsh on Windows / /bin/bash on Unix
+    const emptyToolchains = { brew: null, pnpm: null, npm: null, bun: null, yarn: null, bash: null };
+    expect(resolveInstallerShell({ ...emptyToolchains, bash: "/opt/homebrew/bin/bash" }, "darwin")).toBe(
+      "/opt/homebrew/bin/bash",
+    );
+    expect(resolveInstallerShell(emptyToolchains, "linux")).toBe("/bin/bash");
+    expect(
+      resolveInstallerShell({ ...emptyToolchains, bash: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" }, "win32"),
+    ).toBe("C:\\Program Files\\PowerShell\\7\\pwsh.exe");
+    expect(resolveInstallerShell(emptyToolchains, "win32")).toBe("pwsh");
+
+    // 3. Unified npm > pnpm > bun priority and yarn canUninstall
+    const allNodeMgrs = {
+      brew: null,
+      pnpm: "/usr/bin/pnpm",
+      npm: "/usr/bin/npm",
+      bun: "/usr/bin/bun",
+      yarn: "/usr/bin/yarn",
+      bash: "/bin/bash",
+    };
+    expect(preferredGlobalNodeManager(allNodeMgrs)).toBe("npm");
+    expect(strategyLabel(getAgentManifest("cline")!, "npm_global", allNodeMgrs)).toBe("npm global (cline)");
+    expect(preferredGlobalNodeManager({ ...allNodeMgrs, npm: null })).toBe("pnpm");
+    expect(preferredGlobalNodeManager({ ...allNodeMgrs, npm: null, pnpm: null })).toBe("bun");
+
+    const yarnCap = resolveSoftwareCapabilities(
+      "cline",
+      {
+        kind: "package_manager",
+        manager: "yarn",
+        packageName: "cline",
+        prefix: null,
+        scope: "global",
+        label: "yarn global (cline)",
+      },
+      allNodeMgrs,
+      false,
+    );
+    expect(yarnCap.canUpdate).toBe(true);
+    expect(yarnCap.canUninstall).toBe(true);
+
+    // 4. detectToolchains reads Windows-style `Path` fallback
+    const dir = await makeTempDir();
+    const fakeBinDir = join(dir, "tools");
+    await mkdir(fakeBinDir, { recursive: true });
+    await writeFile(join(fakeBinDir, "yarn"), "#!/bin/sh\necho 1.22.0\n", { mode: 0o755 });
+    const detected = await detectToolchains({ Path: fakeBinDir });
+    expect(detected.yarn).toBe(join(fakeBinDir, "yarn"));
+
+    // 5. Native self-managed provenance detection for kimi, hermes, goose, kiro, codebuddy, agy, omp
+    const nativeCases: Array<[Parameters<typeof detectInstallProvenance>[0], string[]]> = [
+      ["kimi", [".kimi-code", "bin", "kimi"]],
+      ["hermes", [".hermes", "bin", "hermes"]],
+      ["goose", [".goose", "bin", "goose"]],
+      ["kiro", [".kiro", "bin", "kiro-cli"]],
+      ["codebuddy", [".codebuddy", "bin", "codebuddy"]],
+      ["agy", [".gemini", "antigravity-cli", "bin", "agy"]],
+      ["omp", [".omp", "bin", "omp"]],
+    ];
+    for (const [execId, segments] of nativeCases) {
+      const binPath = join(dir, ...segments);
+      await mkdir(join(dir, ...segments.slice(0, -1)), { recursive: true });
+      await writeFile(binPath, "#!/bin/sh\n", { mode: 0o755 });
+      const prov = await detectInstallProvenance(execId, binPath);
+      expect(prov.kind, execId).toBe("native_self_managed");
+    }
+
+    // 6. Windows %APPDATA%\npm\node_modules\<pkg> global provenance (including .cmd shim & present package.json)
+    const winAppData = join(dir, "AppData", "Roaming");
+    const winNpmPrefix = join(winAppData, "npm");
+    const winCodexJs = join(winNpmPrefix, "node_modules", "@openai", "codex", "bin", "codex.js");
+    await mkdir(join(winNpmPrefix, "node_modules", "@openai", "codex", "bin"), { recursive: true });
+    await writeFile(join(winNpmPrefix, "package.json"), JSON.stringify({ name: "global-prefix" }));
+    await writeFile(winCodexJs, "// codex\n", { mode: 0o700 });
+    const winCodexCmd = join(winNpmPrefix, "codex.cmd");
+    await writeFile(winCodexCmd, '@ECHO off\r\n"%_prog%" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\r\n');
+
+    const winProvDirect = await detectInstallProvenance("codex", winCodexJs);
+    expect(winProvDirect).toMatchObject({
+      kind: "package_manager",
+      manager: "npm",
+      packageName: "@openai/codex",
+      scope: "global",
+    });
+    const winProvCmd = await detectInstallProvenance("codex", winCodexCmd, { env: { APPDATA: winAppData } });
+    expect(winProvCmd).toMatchObject({
+      kind: "package_manager",
+      manager: "npm",
+      packageName: "@openai/codex",
+      scope: "global",
+    });
+
+    // 7. TOML MCP server counting for `.grok/config.toml` (deduplicating nested subtables & ignoring comments)
+    const grokHome = await makeTempDir();
+    await mkdir(join(grokHome, ".grok"), { recursive: true });
+    await writeFile(
+      join(grokHome, ".grok", "config.toml"),
+      [
+        "# [mcp_servers.commented_out]",
+        "[mcp_servers.github]",
+        'command = "npx"',
+        "[mcp_servers.github.env]",
+        `GITHUB_TOKEN = "\${GITHUB_TOKEN}"`,
+        '[mcp_servers."my.remote"]',
+        'url = "https://mcp.example.com"',
+        '[mcp_servers."my.remote".http_headers]',
+        `Authorization = "Bearer \${TOKEN}"`,
+        "[model.default]",
+        'id = "grok-4.6"',
+      ].join("\n"),
+    );
+    const grokEnv = await inspectNativeEnvironment("grok", { HOME: grokHome });
+    expect(grokEnv.nativeMcpCount).toBe(2);
+  });
+
+  it("resolves GitHub latest versions via HEAD redirect without unauthenticated API quota and uses token auth when provided", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      // 1. Unauthenticated: follows multi-hop github.com redirects (301 repo rename -> 302 tag) without calling api.github.com
+      fetchSpy.mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "https://github.com/block/goose/releases/latest") {
+          expect(init?.method).toBe("HEAD");
+          expect(init?.redirect).toBe("manual");
+          return new Response(null, {
+            status: 301,
+            headers: { location: "https://github.com/aaif-goose/goose/releases/latest" },
+          });
+        }
+        if (url === "https://github.com/aaif-goose/goose/releases/latest") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://github.com/aaif-goose/goose/releases/tag/v1.62.0" },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      expect(await checkLatestAgentVersion("goose", { env: {} })).toBe("1.62.0");
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+      // 2. Authenticated: prefers api.github.com with Bearer token, falling back to redirect on 429/403
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest") {
+          const headers = init?.headers as Record<string, string> | undefined;
+          expect(headers?.Authorization).toBe("Bearer gh-test-token");
+          return new Response(null, { status: 429 });
+        }
+        if (url === "https://github.com/NousResearch/hermes-agent/releases/latest") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "/NousResearch/hermes-agent/releases/tag/v1.0.0" },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      expect(await checkLatestAgentVersion("hermes", { env: { GITHUB_TOKEN: "gh-test-token" } })).toBe("1.0.0");
+
+      // 3. Rejects cross-host redirects and falls back cleanly to api.github.com
+      fetchSpy.mockReset();
+      fetchSpy.mockImplementation(async (input) => {
+        const url = String(input);
+        if (url === "https://github.com/NousResearch/hermes-agent/releases/latest") {
+          return new Response(null, {
+            status: 302,
+            headers: { location: "https://evil.example/releases/tag/v9.9.9" },
+          });
+        }
+        if (url === "https://api.github.com/repos/NousResearch/hermes-agent/releases/latest") {
+          return new Response(JSON.stringify({ tag_name: "v1.2.3" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      });
+      expect(await checkLatestAgentVersion("hermes", { env: {} })).toBe("1.2.3");
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+});

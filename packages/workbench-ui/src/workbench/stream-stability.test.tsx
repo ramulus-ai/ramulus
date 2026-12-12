@@ -1,0 +1,2092 @@
+import { type AgentAuthClient, createHostStore, type HostClient } from "@ramulus/client";
+import type {
+  Agent,
+  AuthSessionView,
+  ExecutorInfo,
+  HostEvent,
+  Item,
+  StreamDelta,
+  Turn,
+  Workspace,
+} from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode, useMemo, useRef, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { HostProvider, useConversation, useStreamingItem } from "../host.tsx";
+import { I18nProvider } from "../i18n.tsx";
+import { webPlatform } from "../platform.ts";
+import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
+import { createShellApi, type ShellApi } from "../shell/api.ts";
+import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
+import { createWorkbenchActions } from "./actions.tsx";
+import { Conversation } from "./Conversation.tsx";
+import { workbenchDest } from "./index.tsx";
+import { buildEntries } from "./model/entries.ts";
+import {
+  clearThreadHeightCacheForTests,
+  estimateUnitHeight,
+  type ThreadActions,
+  type ThreadMeta,
+  ThreadView,
+} from "./Thread.tsx";
+import { clearScrollMemoryForTests, useLiveArrivals, useThreadArrivals, useThreadScroll } from "./use-thread-scroll.ts";
+
+it("suspends layout and row subscriptions in a kept-alive tab and reads the current delta on reveal", () => {
+  const client = createFixtureClient({ script: false });
+  const store = createHostStore(client);
+  const item = {
+    id: "msg",
+    agentId: "agent",
+    turnId: "turn",
+    order: 1,
+    createdAt: 1,
+    kind: "agent_message",
+    text: "first",
+    streaming: true,
+  } as const;
+  let live = { ...item, text: "first" };
+  const listeners = new Set<() => void>();
+  store.getConversation = () => ({ status: "ready", turns: [], items: [live], error: null });
+  // Each published snapshot has stable identity until the next Host update.
+  let current = store.getConversation("agent")!;
+  store.getConversation = () => current;
+  store.subscribeConversation = (_id, l) => {
+    listeners.add(l);
+    return () => listeners.delete(l);
+  };
+  let renders = 0;
+  function Row({ streaming }: { streaming: boolean }) {
+    useConversation("agent", true);
+    const row = useStreamingItem(item, streaming);
+    renders++;
+    return <span>{row.text}</span>;
+  }
+  const view = (hidden: boolean, streaming = true) => (
+    <HostProvider store={store}>
+      <TabVisibilityContext.Provider value={hidden}>
+        <Row streaming={streaming} />
+      </TabVisibilityContext.Provider>
+    </HostProvider>
+  );
+  const ui = render(view(false));
+  try {
+    expect(listeners.size).toBe(2);
+    ui.rerender(view(true));
+    expect(listeners.size).toBe(0);
+    const atHide = renders;
+    act(() => {
+      for (let n = 0; n < 100; n++) {
+        live = { ...item, text: String(n) };
+        current = { ...current, items: [live] };
+        for (const listener of listeners) listener();
+      }
+    });
+    expect(renders).toBe(atHide);
+    ui.rerender(view(false));
+    expect(listeners.size).toBe(2);
+    expect(ui.getByText("99")).toBeTruthy();
+    ui.rerender(view(false, false));
+    expect(listeners.size).toBe(1);
+    expect(ui.getByText("first")).toBeTruthy();
+  } finally {
+    ui.unmount();
+    store.dispose?.();
+    client.dispose();
+  }
+});
+
+function mockScrollMetrics(
+  el: HTMLElement,
+  metrics: { clientHeight: number; scrollHeight: number; scrollTop?: number; clientWidth?: number },
+) {
+  let ch = metrics.clientHeight;
+  let sh = metrics.scrollHeight;
+  let cw = metrics.clientWidth ?? 780;
+  let top = metrics.scrollTop ?? 0;
+  Object.defineProperty(el, "clientHeight", { configurable: true, get: () => ch });
+  Object.defineProperty(el, "clientWidth", { configurable: true, get: () => cw });
+  Object.defineProperty(el, "scrollHeight", { configurable: true, get: () => sh });
+  Object.defineProperty(el, "scrollTop", {
+    configurable: true,
+    get: () => top,
+    set: (v: number) => {
+      const maxTop = Math.max(0, sh - ch);
+      top = Math.max(0, Math.min(maxTop, v));
+    },
+  });
+  return {
+    set(next: Partial<{ clientHeight: number; scrollHeight: number; scrollTop: number; clientWidth: number }>) {
+      if (next.clientHeight !== undefined) ch = next.clientHeight;
+      if (next.clientWidth !== undefined) cw = next.clientWidth;
+      if (next.scrollHeight !== undefined) sh = next.scrollHeight;
+      if (next.scrollTop !== undefined) top = next.scrollTop;
+    },
+    getTop: () => top,
+  };
+}
+
+class MockResizeObserver {
+  static instances: MockResizeObserver[] = [];
+  readonly targets = new Set<Element>();
+  readonly cb: ResizeObserverCallback;
+  constructor(cb: ResizeObserverCallback) {
+    this.cb = cb;
+    MockResizeObserver.instances.push(this);
+  }
+  observe(target: Element) {
+    this.targets.add(target);
+  }
+  unobserve(target: Element) {
+    this.targets.delete(target);
+  }
+  disconnect() {
+    this.targets.clear();
+  }
+  trigger() {
+    if (this.targets.size) this.cb([], this as unknown as ResizeObserver);
+  }
+}
+
+const origResizeObserver = globalThis.ResizeObserver;
+
+afterEach(() => {
+  cleanup();
+  clearScrollMemoryForTests();
+  MockResizeObserver.instances = [];
+  globalThis.ResizeObserver = origResizeObserver;
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe("useThreadScroll & useLiveArrivals stability", () => {
+  it("restores the reading message when a prepend changes both the measured rows and estimated height", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    let messageTop = 110;
+
+    function Harness() {
+      ctrl = useThreadScroll({
+        agentId: "a-message-anchor",
+        ready: true,
+        offsetForAnchor: (anchor) => (anchor.entryId === "current-message" ? messageTop - anchor.offset : undefined),
+      });
+      return (
+        <div ref={ctrl.stageRef}>
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <div data-find-entry="current-message" />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const scroller = ctrl.scrollRef.current!;
+    const row = container.querySelector<HTMLElement>("[data-find-entry]")!;
+    const metrics = mockScrollMetrics(scroller, { clientHeight: 400, scrollHeight: 800, scrollTop: 100 });
+    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 780, 400));
+    vi.spyOn(row, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, messageTop - metrics.getTop(), 780, 100),
+    );
+    act(() => {
+      const finish = ctrl.beginPrependAnchor();
+      messageTop += 600;
+      metrics.set({ scrollHeight: 1_900 });
+      for (const observer of MockResizeObserver.instances) observer.trigger();
+      finish();
+      vi.advanceTimersToNextFrame();
+    });
+    expect(metrics.getTop()).toBe(700);
+    expect(row.getBoundingClientRect().top).toBe(10);
+    expect(ctrl.readingEntryId).toBe("current-message");
+  });
+
+  it("preserves ongoing upward scroll momentum across prepend settling without yanking or aborting the anchor", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    let messageTop = 110;
+
+    function Harness() {
+      ctrl = useThreadScroll({
+        agentId: "a-momentum-anchor",
+        ready: true,
+        offsetForAnchor: (anchor) => (anchor.entryId === "current-message" ? messageTop - anchor.offset : undefined),
+      });
+      return (
+        <div ref={ctrl.stageRef}>
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <div data-find-entry="current-message" />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const scroller = ctrl.scrollRef.current!;
+    const row = container.querySelector<HTMLElement>("[data-find-entry]")!;
+    const metrics = mockScrollMetrics(scroller, { clientHeight: 400, scrollHeight: 800, scrollTop: 100 });
+    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 780, 400));
+    vi.spyOn(row, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, messageTop - metrics.getTop(), 780, 100),
+    );
+
+    act(() => {
+      // Capture anchor, then finish() before layout commits — inertial wheel arrives before commit!
+      const finish = ctrl.beginPrependAnchor();
+      finish();
+      fireEvent.wheel(scroller, { deltaY: -24 });
+      // Commit arrives on the next frame: anchor must STILL be alive (not aborted by inertial wheel).
+      messageTop += 600;
+      metrics.set({ scrollHeight: 1_900 });
+      for (const observer of MockResizeObserver.instances) observer.trigger();
+      expect(metrics.getTop()).toBe(700);
+
+      // During settling frames, user's ongoing momentum scrolls UP by 45px (700 -> 655).
+      fireEvent.wheel(scroller, { deltaY: -45 });
+      metrics.set({ scrollTop: 655 });
+      fireEvent.scroll(scroller);
+
+      // Meanwhile a newly measured virtual row above grows by +120px (messageTop 710 -> 830).
+      // Settling must compensate ONLY the +120px layout shift (655 -> 775), preserving the -45px scroll!
+      messageTop += 120;
+      metrics.set({ scrollHeight: 2_020 });
+      vi.advanceTimersToNextFrame();
+      expect(metrics.getTop()).toBe(775);
+      expect(row.getBoundingClientRect().top).toBe(55); // original 10 + 45px user scroll
+    });
+  });
+
+  it("never fights an upward wheel scroll near the bottom and re-attaches only on downward scroll", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+    const flushRaf = () => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const cb of batch) cb(performance.now());
+    };
+
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-up", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1000, scrollTop: 600 });
+
+    // Trigger initial observation & confirm pinned at bottom.
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      flushRaf();
+    });
+    expect(metrics.getTop()).toBe(600);
+    expect(ctrl.pinned).toBe(true);
+
+    // User gently scrolls UP by 10px (still within REATTACH_PX=24 of bottom).
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -12 });
+      metrics.set({ scrollTop: 590 });
+      fireEvent.scroll(scrollEl);
+    });
+
+    // Streaming grows content below; viewport must stay at 590 (NEVER yanked back down to bottom!).
+    act(() => {
+      metrics.set({ scrollHeight: 1180 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      flushRaf();
+    });
+    expect(metrics.getTop()).toBe(590);
+
+    // Scrolling up further clears show threshold (80px at ch=400) and exposes the jump pill.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -40 });
+      metrics.set({ scrollTop: 550 }); // gap = 1180 - 550 - 400 = 230 >= 80
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(true);
+
+    // Content shrinks while detached reading (e.g. completed turn folds): must NOT silently re-pin,
+    // yet hides the jump pill immediately because the user is now only 10px from the bottom.
+    act(() => {
+      metrics.set({ scrollHeight: 960 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(false);
+
+    // User intentionally scrolls DOWN back to the bottom -> smoothly re-attaches!
+    act(() => {
+      vi.advanceTimersByTime(500);
+      fireEvent.wheel(scrollEl, { deltaY: 100 });
+      metrics.set({ scrollTop: 556 }); // gap = 960 - 556 - 400 = 4 <= 24
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(true);
+  });
+
+  it("does not falsely detach when a tall card arrives right after a downward wheel gesture", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-down", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1000, scrollTop: 600 });
+
+    act(() => {
+      vi.advanceTimersByTime(500);
+      fireEvent.wheel(scrollEl, { deltaY: 24 });
+      metrics.set({ scrollHeight: 2400 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      fireEvent.scroll(scrollEl);
+    });
+    expect(metrics.getTop()).toBe(600);
+    act(() => vi.advanceTimersByTime(32));
+    expect(metrics.getTop()).toBeGreaterThan(600);
+    expect(metrics.getTop()).toBeLessThan(1000);
+    act(() => vi.advanceTimersByTime(4000));
+    expect(metrics.getTop()).toBe(2000);
+    expect(ctrl.pinned).toBe(true);
+  });
+
+  it("attaches ResizeObserver and scroll listeners after cold-boot early-return mounts .scroll/.col", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    let showScroller!: (show: boolean) => void;
+
+    function Harness() {
+      const [mounted, setMounted] = useState(false);
+      showScroller = setMounted;
+      ctrl = useThreadScroll({ agentId: "a-cold", ready: true });
+      if (!mounted) return <div className="loading">loading</div>;
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    expect(MockResizeObserver.instances).toHaveLength(0);
+
+    act(() => {
+      showScroller(true);
+    });
+
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    expect(scrollEl).toBeTruthy();
+    expect(MockResizeObserver.instances.some((ro) => ro.targets.has(scrollEl))).toBe(true);
+
+    // Verify wheel listener attached after late mount actually detaches sticky-follow.
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1000, scrollTop: 600 });
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -60 });
+      metrics.set({ scrollTop: 520 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+  });
+
+  it("preserves reading scrollTop across keep-alive hidden tab display:none collapses", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+
+    function Inner() {
+      ctrl = useThreadScroll({ agentId: "a-tab", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <TabVisibilityContext.Provider value={false}>
+        <Inner />
+      </TabVisibilityContext.Provider>,
+    );
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1200, scrollTop: 800 });
+
+    // Detach and read at scrollTop=240.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -100 });
+      metrics.set({ scrollTop: 240 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(metrics.getTop()).toBe(240);
+
+    // Hide tab (display:none collapses dimensions & resets browser scrollTop to 0).
+    act(() => {
+      metrics.set({ clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+      rerender(
+        <TabVisibilityContext.Provider value={true}>
+          <Inner />
+        </TabVisibilityContext.Provider>,
+      );
+      fireEvent.scroll(scrollEl);
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+
+    // Revealing the tab and a queued scroll event must not force layout or replace the bookmark.
+    const heightRead = vi.spyOn(scrollEl, "clientHeight", "get");
+    act(() => {
+      metrics.set({ clientHeight: 400, scrollHeight: 1200, scrollTop: 0 });
+      rerender(
+        <TabVisibilityContext.Provider value={false}>
+          <Inner />
+        </TabVisibilityContext.Provider>,
+      );
+    });
+    fireEvent.scroll(scrollEl);
+    expect(heightRead).not.toHaveBeenCalled();
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(metrics.getTop()).toBe(240);
+  });
+
+  it("anchors scrollTop during prepend and excludes prepended history from live arrivals while expiring fresh IDs", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    let latestFresh = new Set<string>();
+
+    function Harness({ ids }: { ids: string[] }) {
+      ctrl = useThreadScroll({ agentId: "a-older", ready: true });
+      latestFresh = useLiveArrivals("a-older", true, ids);
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness ids={["e3", "e4"]} />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 800, scrollTop: 100 });
+
+    // Prepend older history with anchor active.
+    let finishAnchor!: () => void;
+    act(() => {
+      finishAnchor = ctrl.beginPrependAnchor();
+      rerender(<Harness ids={["e1", "e2", "e3", "e4"]} />);
+      metrics.set({ scrollHeight: 1300 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      finishAnchor();
+    });
+    // scrollTop shifts by exact +500px delta so visible content stays locked in place.
+    expect(metrics.getTop()).toBe(600);
+    // Prepended older entries are NOT marked fresh.
+    expect(latestFresh.has("e1")).toBe(false);
+    expect(latestFresh.has("e2")).toBe(false);
+
+    // Tail live arrival IS marked fresh, then expires after 900ms so future recycles never replay animations.
+    act(() => {
+      rerender(<Harness ids={["e1", "e2", "e3", "e4", "e5"]} />);
+    });
+    expect(latestFresh.has("e5")).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(950);
+    });
+    expect(latestFresh.has("e5")).toBe(false);
+  });
+
+  it("snaps initial post-load measurement settles directly to bottom without rAF chase, while yielding immediately to upward scroll", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(() => 1);
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness({ ready }: { ready: boolean }) {
+      ctrl = useThreadScroll({ agentId: "a-settle", ready });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness ready={false} />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1000, scrollTop: 0 });
+
+    // The first visible layout pins the initial history before the browser paints.
+    act(() => {
+      rerender(<Harness ready={true} />);
+    });
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(600);
+    rafSpy.mockClear();
+
+    // Virtualizer/media measurement refines height 60ms after load -> snaps cleanly (zero rAF chase bounce).
+    act(() => {
+      vi.advanceTimersByTime(60);
+      metrics.set({ scrollHeight: 1120 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(720);
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    // User scrolls upward immediately -> cancels settle window and preserves reading offset.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -40 });
+      metrics.set({ scrollTop: 640 });
+      fireEvent.scroll(scrollEl);
+      metrics.set({ scrollHeight: 1200 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(640);
+    expect(ctrl.pinned).toBe(false);
+  });
+
+  it("anchors incremental streaming growth synchronously before paint with zero rAF scrollbar lag and yields to scrollbar drag", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    const rafSpy = vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation(() => 1);
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-stream-anchor", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 800, scrollHeight: 2000, scrollTop: 1200 });
+
+    // Expire initial settle window so we test live streaming growth, not initial settle.
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    rafSpy.mockClear();
+
+    // Incremental line wraps (+21px, +42px, +120px) anchor synchronously inside ResizeObserver with zero rAF chase.
+    for (const nextSh of [2021, 2063, 2183]) {
+      act(() => {
+        metrics.set({ scrollHeight: nextSh });
+        for (const ro of MockResizeObserver.instances) ro.trigger();
+      });
+      expect(metrics.getTop()).toBe(nextSh - 800);
+      expect(ctrl.stageRef.current?.dataset.scrollBottom).toBe("false");
+    }
+    expect(rafSpy).not.toHaveBeenCalled();
+
+    // Active mouse scrollbar drag is never fought by ResizeObserver growth.
+    Object.defineProperty(scrollEl, "offsetWidth", { configurable: true, get: () => 780 });
+    vi.spyOn(scrollEl, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 780,
+      bottom: 800,
+      width: 780,
+      height: 800,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      fireEvent.pointerDown(scrollEl, { pointerType: "mouse", clientX: 775 });
+      metrics.set({ scrollHeight: 2225 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(2183 - 800);
+    act(() => {
+      fireEvent.pointerUp(window);
+    });
+  });
+
+  it("hides jump pill immediately when a folded turn or resize collapses content to fit the viewport", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-collapse-fit", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    // Simulate a live turn with 13 expanded tool calls overflowing an 800px desktop viewport.
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 800, scrollHeight: 2000, scrollTop: 1200 });
+
+    // User scrolls all the way to the top (scrollTop = 0) while agent is working.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -400 });
+      metrics.set({ scrollTop: 0 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(true);
+
+    // Turn finishes and folds down to 350px (fits completely inside 800px viewport).
+    // Browser does NOT fire a scroll event because scrollTop was already 0 — only ResizeObserver fires!
+    act(() => {
+      metrics.set({ scrollHeight: 350 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(ctrl.showJump).toBe(false);
+    expect(ctrl.pinned).toBe(true);
+
+    // Also verify the clamped-scroll path (user scrolled partway to 400, browser clamps scrollTop 400 -> 0 on fold).
+    act(() => {
+      metrics.set({ scrollHeight: 2000, scrollTop: 1200 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      fireEvent.wheel(scrollEl, { deltaY: -300 });
+      metrics.set({ scrollTop: 400 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(true);
+
+    act(() => {
+      metrics.set({ scrollHeight: 350, scrollTop: 0 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(false);
+    expect(ctrl.pinned).toBe(true);
+  });
+
+  it("applies positive hysteresis deadband so minor nudges and jitter never flicker the jump pill", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-hysteresis", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    // Desktop viewport ch=750 -> showPx=140, hidePx=40, maxTop=2250.
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 750, scrollHeight: 3000, scrollTop: 2250 });
+
+    // Small upward nudges (30px, 80px, 135px) detach auto-follow immediately without flashing the jump pill.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -30 });
+      metrics.set({ scrollTop: 2220 }); // gap = 30
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(false);
+
+    act(() => {
+      metrics.set({ scrollTop: 2115 }); // gap = 135 < 140
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(false);
+
+    // Crossing showPx (140px) reveals the pill cleanly.
+    act(() => {
+      metrics.set({ scrollTop: 2100 }); // gap = 150 >= 140
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(true);
+
+    // Scrolling back down into the deadband (41..139px) and oscillating never flickers the pill off/on.
+    for (const gap of [130, 95, 110, 60, 85, 45]) {
+      act(() => {
+        metrics.set({ scrollTop: 2250 - gap });
+        fireEvent.scroll(scrollEl);
+      });
+      expect(ctrl.showJump).toBe(true);
+    }
+
+    // Crossing below hidePx (40px) hides the pill immediately.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: 40 });
+      metrics.set({ scrollTop: 2212 }); // gap = 38 <= 40
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(false);
+
+    // Reaching REATTACH_PX (24px) re-attaches auto-follow cleanly.
+    act(() => {
+      metrics.set({ scrollTop: 2230 }); // gap = 20 <= 24
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(true);
+    expect(ctrl.showJump).toBe(false);
+  });
+
+  it("surfaces jump pill on sustained detached streaming growth while suppressing transient resize spikes", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-stream-grow", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    // ch=750 -> showPx=140, hidePx=40.
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 750, scrollHeight: 1500, scrollTop: 750 });
+
+    // User gently nudges up 20px (detached, pill hidden).
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -20 });
+      metrics.set({ scrollTop: 730 }); // gap = 20
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(false);
+
+    // Transient 40ms layout spike pushes gap to 220px then settles back to 20px -> zero flash!
+    act(() => {
+      metrics.set({ scrollHeight: 1700 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      vi.advanceTimersByTime(40);
+    });
+    expect(ctrl.showJump).toBe(false);
+    act(() => {
+      metrics.set({ scrollHeight: 1500 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      vi.advanceTimersByTime(100);
+    });
+    expect(ctrl.showJump).toBe(false);
+
+    // Sustained streaming output grows content by 300px below -> pill appears cleanly once confirmed!
+    act(() => {
+      metrics.set({ scrollHeight: 1800 }); // gap = 320 >= 140
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      vi.advanceTimersByTime(90);
+    });
+    expect(ctrl.showJump).toBe(true);
+    expect(ctrl.pinned).toBe(false);
+  });
+
+  it("ignores nested scroller wheels, horizontal gestures, shrink-clamps, and handles scrollbar drag-down & rubber-band", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    const innerRef = { current: null as HTMLDivElement | null };
+
+    function Harness() {
+      ctrl = useThreadScroll({ agentId: "a-nested", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef}>
+              <div
+                className="out"
+                style={{ overflowY: "auto" }}
+                ref={(node) => {
+                  innerRef.current = node;
+                }}
+              />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    const scrollEl = ctrl.scrollRef.current;
+    const innerEl = innerRef.current;
+    if (!scrollEl || !innerEl) throw new Error("Expected scroll and inner elements");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1200, scrollTop: 800 });
+    const innerMetrics = mockScrollMetrics(innerEl, { clientHeight: 150, scrollHeight: 500, scrollTop: 120 });
+
+    // Horizontal-dominant wheel (e.g. wide table/code swipe) never detaches.
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaX: 40, deltaY: -3 });
+    });
+    expect(ctrl.pinned).toBe(true);
+
+    // Upward wheel inside nested scrollable tool output (scrollTop=120 > 0) never detaches outer thread.
+    act(() => {
+      fireEvent.wheel(innerEl, { deltaY: -30 });
+    });
+    expect(ctrl.pinned).toBe(true);
+
+    // Once nested scroller hits scrollTop=0, scroll chaining upward detaches outer thread cleanly.
+    act(() => {
+      innerMetrics.set({ scrollTop: 0 });
+      fireEvent.wheel(innerEl, { deltaY: -30 });
+    });
+    expect(ctrl.pinned).toBe(false);
+
+    // Re-pin and test browser shrink-clamp (e.g. composer shrinks / viewport grows 400 -> 500 while pinned).
+    act(() => {
+      ctrl.pinToLatest();
+      vi.advanceTimersByTime(200);
+      metrics.set({ clientHeight: 500, scrollTop: 700 }); // clamped from 800 -> 700, gap = 0
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(true);
+    expect(ctrl.showJump).toBe(false);
+
+    // Detach, then drag desktop scrollbar thumb DOWN quickly (< 450ms) to bottom -> must re-attach & hide pill!
+    act(() => {
+      fireEvent.wheel(scrollEl, { deltaY: -200 });
+      metrics.set({ scrollTop: 200 }); // gap = 500 >= showPx
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(true);
+
+    Object.defineProperty(scrollEl, "offsetWidth", { configurable: true, get: () => 780 });
+    vi.spyOn(scrollEl, "getBoundingClientRect").mockReturnValue({
+      left: 0,
+      top: 0,
+      right: 780,
+      bottom: 500,
+      width: 780,
+      height: 500,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    });
+    act(() => {
+      fireEvent.pointerDown(scrollEl, { pointerType: "mouse", clientX: 775 });
+      metrics.set({ scrollTop: 700 }); // dragged all the way to bottom
+      fireEvent.scroll(scrollEl);
+      fireEvent.pointerUp(window);
+    });
+    expect(ctrl.pinned).toBe(true);
+    expect(ctrl.showJump).toBe(false);
+
+    // Detach, scroll fast down with macOS bottom rubber-band overscroll (scrollTop 740 -> 710 -> 700 on maxTop=700).
+    act(() => {
+      vi.advanceTimersByTime(500);
+      fireEvent.wheel(scrollEl, { deltaY: -200 });
+      metrics.set({ scrollTop: 300 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(true);
+    act(() => {
+      vi.advanceTimersByTime(500);
+      fireEvent.wheel(scrollEl, { deltaY: 400 });
+      // Overscroll past maxTop (700) then rubber-band settle back to 700:
+      metrics.set({ scrollTop: 740 });
+      fireEvent.scroll(scrollEl);
+      metrics.set({ scrollTop: 710 });
+      fireEvent.scroll(scrollEl);
+      metrics.set({ scrollTop: 700 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.pinned).toBe(true);
+    expect(ctrl.showJump).toBe(false);
+  });
+
+  it("never shows jump pill on detachForNavigation for short threads or after hidden-tab collapse-to-fit", () => {
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+
+    function Inner() {
+      ctrl = useThreadScroll({ agentId: "a-nav-short", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <TabVisibilityContext.Provider value={false}>
+        <Inner />
+      </TabVisibilityContext.Provider>,
+    );
+    const scrollEl = ctrl.scrollRef.current;
+    if (!scrollEl) throw new Error("Expected scroll element");
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 800, scrollHeight: 350, scrollTop: 0 });
+
+    // In-chat Find detaches auto-follow on a short conversation: data-pin becomes "reading" without showing jump pill!
+    act(() => {
+      ctrl.detachForNavigation();
+    });
+    expect(ctrl.pinned).toBe(false);
+    expect(ctrl.showJump).toBe(false);
+
+    // Long thread detached in Tab A, then hidden, collapses to fit while hidden, then restored -> zero stale pill!
+    act(() => {
+      metrics.set({ scrollHeight: 2000, scrollTop: 1200 });
+      ctrl.pinToLatest();
+      fireEvent.wheel(scrollEl, { deltaY: -300 });
+      metrics.set({ scrollTop: 200 });
+      fireEvent.scroll(scrollEl);
+    });
+    expect(ctrl.showJump).toBe(true);
+
+    act(() => {
+      metrics.set({ clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+      rerender(
+        <TabVisibilityContext.Provider value={true}>
+          <Inner />
+        </TabVisibilityContext.Provider>,
+      );
+    });
+
+    // While hidden, turn finished and folded down to 350px.
+    act(() => {
+      metrics.set({ clientHeight: 800, scrollHeight: 350, scrollTop: 0 });
+      rerender(
+        <TabVisibilityContext.Provider value={false}>
+          <Inner />
+        </TabVisibilityContext.Provider>,
+      );
+    });
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(ctrl.showJump).toBe(false);
+    expect(ctrl.pinned).toBe(true);
+  });
+
+  it("clears cold loading on disconnect, reveals the thread on recovery, and preserves cached messages", async () => {
+    const workspace: Workspace = {
+      id: "w-load",
+      projectId: "p-load",
+      hostId: "h-load",
+      name: "demo",
+      path: "/tmp/demo",
+      branch: "main",
+      primary: true,
+      worktree: false,
+      unavailable: null,
+      role: null,
+      originWorkspaceId: null,
+      baseRef: null,
+      archived: false,
+      createdAt: 1000,
+    };
+    const agent: Agent = {
+      id: "a-load",
+      workspaceId: "w-load",
+      title: "Load UX Test",
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      forkOf: null,
+      state: "idle",
+      attention: null,
+      unread: false,
+      archived: false,
+      pinned: false,
+      nativeRef: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    let resolveConv!: () => void;
+    let refreshError = false;
+    const baseClient = createFixtureClient({ script: false, latencyMs: 0 });
+    const customClient: HostClient = {
+      ...baseClient,
+      snapshot: async () => ({
+        seq: 1,
+        host: {
+          id: "h-load",
+          instanceId: "inst-load",
+          dataEpoch: "e1",
+          name: "local",
+          kind: "local",
+          status: "online",
+          version: "0.1.0",
+        },
+        executors: [],
+        projects: [{ id: "p-load", name: "Demo", personal: false, groupKey: null, createdAt: 1000 }],
+        workspaces: [workspace],
+        agents: [agent],
+        library: [],
+        schedules: [],
+        runs: [],
+      }),
+      conversation: async () => {
+        if (refreshError) throw new TypeError("Failed to fetch");
+        return new Promise((resolve) => {
+          resolveConv = () =>
+            resolve({
+              agentId: "a-load",
+              turns: [
+                {
+                  id: "t1",
+                  agentId: "a-load",
+                  index: 1,
+                  status: "completed",
+                  startedAt: 1000,
+                  endedAt: 2000,
+                  message: null,
+                },
+              ],
+              items: [
+                {
+                  id: "u1",
+                  agentId: "a-load",
+                  turnId: "t1",
+                  order: 0,
+                  createdAt: 1000,
+                  kind: "user_message",
+                  text: "Hello smooth thread",
+                  mentions: [],
+                },
+              ],
+              hasMore: false,
+              oldestTurnIndex: 1,
+              seq: 1,
+            });
+        });
+      },
+      observe: (_since, signal, onOpen) =>
+        (async function* () {
+          onOpen?.({ instanceId: "inst-load" });
+          await new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+        })(),
+    };
+
+    const store = createHostStore(customClient, { reconnectDelayMs: 50 });
+    store.start();
+    const ui = createUiStore(null);
+    const i18n = createI18n("zh-CN");
+
+    function ShellHarness() {
+      const overlays = useOverlays();
+      const api = useMemo(
+        () =>
+          createShellApi({
+            ui,
+            host: store,
+            overlays,
+            platform: webPlatform(),
+            dests: { workbench: workbenchDest() } as ShellApi["dests"],
+            t: (k, values) => translate(i18n, k, values),
+            actions: createWorkbenchActions,
+          }),
+        [overlays],
+      );
+      return (
+        <ShellContext.Provider value={api}>
+          <Conversation agentId="a-load" paneId="p-main" />
+          <OverlayLayer />
+        </ShellContext.Provider>
+      );
+    }
+
+    const { container } = render(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <HostProvider store={store}>
+            <OverlayProvider>
+              <ShellHarness />
+            </OverlayProvider>
+          </HostProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(container.querySelector(".thread-loading .thread-skel")).toBeTruthy());
+
+    await act(async () => store.stop());
+    expect(container.querySelector(".notice.err")).toBeNull();
+    const retry = await screen.findByRole("button", { name: "重试" });
+    expect(container.querySelector(".thread-loading")).toBeNull();
+    expect(retry.closest(".notice")?.classList.contains("err")).toBe(false);
+    expect(retry.closest(".conv-history-recovery")?.textContent).toContain(translate(i18n, "conv.waitingForHistory"));
+
+    fireEvent.click(retry);
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    await act(async () => {
+      resolveConv();
+    });
+    await waitFor(() => expect(container.querySelector(".m.user")).toBeTruthy());
+    expect(container.querySelector(".conv-swr-bar, .thread-loading")).toBeNull();
+    const col = container.querySelector<HTMLElement>(".col");
+    expect(col?.dataset.ready).toBe("true");
+    expect(col?.dataset.reveal).toBe("fade");
+
+    const message = container.querySelector(".m.user");
+    await act(async () => {
+      store.stop();
+    });
+    expect(container.querySelector(".thread-cache-banner")).toBeNull();
+    expect(container.querySelector(".m.user")).toBe(message);
+
+    refreshError = true;
+    await act(async () => {
+      await store.loadConversation("a-load");
+    });
+    expect(container.querySelector(".scroll-stage > .thread-cache-banner")).toBeTruthy();
+    expect(col?.querySelector(".thread-cache-banner")).toBeNull();
+    expect(container.querySelector(".m.user")).toBe(message);
+
+    baseClient.dispose();
+  });
+  afterEach(() => {
+    clearThreadHeightCacheForTests();
+  });
+
+  it("gates first-frame paint with data-scroll-settling until ResizeObserver anchors pinned tail without premature layout reads", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+
+    function Harness({ ready }: { ready: boolean }) {
+      ctrl = useThreadScroll({ agentId: "a-paint-gate", ready });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Harness ready={false} />);
+    const scrollEl = ctrl.scrollRef.current!;
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1600, scrollTop: 0 });
+    const heightRead = vi.spyOn(scrollEl, "clientHeight", "get");
+
+    act(() => {
+      rerender(<Harness ready={true} />);
+    });
+    // Before ResizeObserver delivers, scroll-settling hides the unpositioned frame with zero sync layout reads.
+    expect(scrollEl.dataset.scrollSettling).toBe("true");
+    expect(heightRead).not.toHaveBeenCalled();
+
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(1200);
+    expect(scrollEl.dataset.scrollSettling).toBeUndefined();
+  });
+
+  it("ignores in-flight H5 address-bar resizes while prepend anchor is armed, then restores cleanly on commit", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+    let messageTop = 110;
+
+    function Harness() {
+      ctrl = useThreadScroll({
+        agentId: "a-armed-resize",
+        ready: true,
+        offsetForAnchor: (anchor) => (anchor.entryId === "anchor-row" ? messageTop - anchor.offset : undefined),
+      });
+      return (
+        <div ref={ctrl.stageRef}>
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <div data-find-entry="anchor-row" />
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    const { container } = render(<Harness />);
+    const scroller = ctrl.scrollRef.current!;
+    const row = container.querySelector<HTMLElement>("[data-find-entry]")!;
+    const metrics = mockScrollMetrics(scroller, { clientHeight: 600, scrollHeight: 1200, scrollTop: 100 });
+    vi.spyOn(scroller, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 390, 600));
+    vi.spyOn(row, "getBoundingClientRect").mockImplementation(
+      () => new DOMRect(0, messageTop - metrics.getTop(), 390, 80),
+    );
+
+    act(() => {
+      const finish = ctrl.beginPrependAnchor();
+      // Simulated H5 address-bar collapse & tail growth while fetch is still on the wire (phase="armed"):
+      // must NOT prematurely mark anchor applied or yank scrollTop.
+      metrics.set({ clientHeight: 648, scrollHeight: 1260 });
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      expect(metrics.getTop()).toBe(100);
+
+      // Now older page actually arrives & commits (+720px above anchor).
+      messageTop += 720;
+      metrics.set({ scrollHeight: 1980 });
+      finish(true);
+    });
+    expect(metrics.getTop()).toBe(820);
+    expect(row.getBoundingClientRect().top).toBe(10);
+  });
+
+  it("yields scrollTop ownership to TanStack Virtual during virtualized prepends without setting data-restoring-anchor", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+
+    function Harness({ turns }: { turns: Turn[] }) {
+      ctrl = useThreadScroll({ agentId: "a-virt-single-writer", ready: true, windowTurns: turns });
+      return (
+        <div ref={ctrl.stageRef}>
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+
+    const turn2: Turn = {
+      id: "t2",
+      agentId: "a-virt-single-writer",
+      index: 2,
+      status: "completed",
+      startedAt: 2000,
+      endedAt: 3000,
+      message: null,
+    };
+    const turn1: Turn = {
+      id: "t1",
+      agentId: "a-virt-single-writer",
+      index: 1,
+      status: "completed",
+      startedAt: 1000,
+      endedAt: 1500,
+      message: null,
+    };
+    const { rerender } = render(<Harness turns={[turn2]} />);
+    const scroller = ctrl.scrollRef.current!;
+    scroller.dataset.threadVirtualized = "true";
+    const metrics = mockScrollMetrics(scroller, { clientHeight: 500, scrollHeight: 1000, scrollTop: 80 });
+    const scrollTopSetter = vi.spyOn(scroller, "scrollTop", "set");
+
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+      fireEvent.wheel(scroller, { deltaY: -40 });
+      metrics.set({ scrollTop: 60 });
+      fireEvent.scroll(scroller);
+      scrollTopSetter.mockClear();
+
+      const finish = ctrl.beginPrependAnchor();
+      // Virtualizer already owns offset / iOS _holdOffset (e.g. held at 60 during touch fling).
+      metrics.set({ scrollHeight: 1600 });
+      rerender(<Harness turns={[turn1, turn2]} />);
+      finish(true);
+    });
+
+    // useThreadScroll must NOT overwrite scrollTop or block virtualizer's shouldAdjustScrollPositionOnItemSizeChange.
+    expect(scrollTopSetter).not.toHaveBeenCalled();
+    expect(scroller.dataset.restoringAnchor).toBeUndefined();
+    expect(scroller.dataset.prependSettling).toBe("true");
+    act(() => {
+      vi.advanceTimersToNextFrame();
+      vi.advanceTimersToNextFrame();
+    });
+    expect(scroller.dataset.prependSettling).toBeUndefined();
+  });
+
+  it("suppresses live-arrival cascades across cached->live hydration while unveiling prepended history separately", () => {
+    vi.useFakeTimers();
+    let result: { freshIds: Set<string>; prependedIds: Set<string> } = {
+      freshIds: new Set(),
+      prependedIds: new Set(),
+    };
+
+    function Harness({ ids, isCached }: { ids: string[]; isCached: boolean }) {
+      result = useThreadArrivals("a-cache-hydrate", true, ids, isCached);
+      return null;
+    }
+
+    // 1. IndexedDB cached snapshot arrives first.
+    const { rerender } = render(<Harness ids={["e2", "e3"]} isCached={true} />);
+    expect(result.freshIds.size).toBe(0);
+    expect(result.prependedIds.size).toBe(0);
+
+    // 2. Network response upgrades cached -> live with newer catch-up turn e4: must NOT cascade fresh animations!
+    act(() => {
+      rerender(<Harness ids={["e2", "e3", "e4"]} isCached={false} />);
+    });
+    expect(result.freshIds.size).toBe(0);
+    expect(result.prependedIds.size).toBe(0);
+
+    // 3. Prepend older history e1: stays out of freshIds, briefly enters prependedIds for opacity-only unveil.
+    act(() => {
+      rerender(<Harness ids={["e1", "e2", "e3", "e4"]} isCached={false} />);
+    });
+    expect(result.freshIds.has("e1")).toBe(false);
+    expect(result.prependedIds.has("e1")).toBe(true);
+
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(result.prependedIds.has("e1")).toBe(false);
+
+    // 4. Genuine post-hydration live tail arrival e5 enters freshIds cleanly.
+    act(() => {
+      rerender(<Harness ids={["e1", "e2", "e3", "e4", "e5"]} isCached={false} />);
+    });
+    expect(result.freshIds.has("e5")).toBe(true);
+    expect(result.prependedIds.has("e5")).toBe(false);
+  });
+
+  it("scales height estimates for narrow mobile H5 CJK text and starts paginated ThreadView virtualized at the tail", () => {
+    const cjkText = "这是一段用于测试手机端 H5 中文换行的长回复内容。".repeat(12);
+    const proseItem: Item = {
+      id: "p-cjk",
+      agentId: "a-cjk",
+      turnId: "t1",
+      order: 1,
+      createdAt: 1000,
+      kind: "agent_message",
+      text: cjkText,
+      streaming: false,
+    };
+    const cjkUnit = {
+      kind: "single" as const,
+      key: "p-cjk",
+      entry: { k: "prose" as const, id: "p-cjk", item: proseItem, foot: null },
+    };
+    const desktopEst = estimateUnitHeight(cjkUnit, 780);
+    const mobileEst = estimateUnitHeight(cjkUnit, 390);
+    expect(mobileEst).toBeGreaterThan(desktopEst * 1.4);
+
+    // A short 10-turn paginated thread (`hasMore: true`, `initialPinned: true`) must mount virtualized immediately
+    // at the tail so Render 1 renders the latest turns and pulling older turns never tears down the DOM tree.
+    const turns: Turn[] = Array.from({ length: 12 }, (_, idx) => ({
+      id: `t-${idx + 1}`,
+      agentId: "a-tail",
+      index: idx + 10,
+      status: "completed",
+      startedAt: (idx + 1) * 1000,
+      endedAt: (idx + 1) * 1000 + 400,
+      message: null,
+    }));
+    const items: Item[] = turns.flatMap((turn, idx) => [
+      {
+        id: `u-${idx}`,
+        agentId: "a-tail",
+        turnId: turn.id,
+        order: 0,
+        createdAt: turn.startedAt,
+        kind: "user_message" as const,
+        text: `手机端提问 ${idx + 1}`,
+        mentions: [],
+      },
+      {
+        id: `p-${idx}`,
+        agentId: "a-tail",
+        turnId: turn.id,
+        order: 1,
+        createdAt: turn.startedAt + 100,
+        kind: "agent_message" as const,
+        text: cjkText,
+        streaming: false,
+      },
+    ]);
+    const entries = buildEntries(turns, items);
+    const actions: ThreadActions = {
+      agent: { id: "a-tail", workspaceId: "w1", executor: "codex", title: "Tail" },
+      openFile: vi.fn(),
+      openDiff: vi.fn(),
+      answerPermission: vi.fn(),
+      focusQuestion: vi.fn(),
+      stop: vi.fn(),
+      canStop: false,
+      inspectTurn: vi.fn(),
+      checkTurn: vi.fn(),
+      restoreInput: vi.fn(),
+      copy: vi.fn(),
+      onLink: vi.fn(),
+    };
+    const meta: ThreadMeta = {
+      unresolvedTurnId: null,
+      checkingTurn: null,
+      restorableTurnId: null,
+      requestErrors: {},
+      pendingRequests: new Set(),
+    };
+    const i18n = createI18n("zh-CN");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+
+    function Harness() {
+      const overlays = useOverlays();
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const api = useMemo(
+        () =>
+          createShellApi({
+            ui,
+            host: store,
+            overlays,
+            platform: webPlatform(),
+            dests: { workbench: workbenchDest() } as ShellApi["dests"],
+            t: (k, values) => translate(i18n, k, values),
+            actions: createWorkbenchActions,
+          }),
+        [overlays],
+      );
+      return (
+        <ShellContext.Provider value={api}>
+          <div
+            ref={(node) => {
+              scrollRef.current = node;
+              if (node) {
+                Object.defineProperty(node, "clientWidth", { value: 390, configurable: true });
+                Object.defineProperty(node, "clientHeight", { value: 600, configurable: true });
+                Object.defineProperty(node, "scrollHeight", {
+                  configurable: true,
+                  get: () => {
+                    const child = node.firstElementChild as HTMLElement | null;
+                    const parsed = child ? Number.parseFloat(child.style.height) : Number.NaN;
+                    return Number.isFinite(parsed) && parsed > 0 ? parsed : 6_000;
+                  },
+                });
+                node.getBoundingClientRect = () =>
+                  ({
+                    top: 0,
+                    left: 0,
+                    right: 390,
+                    bottom: 600,
+                    width: 390,
+                    height: 600,
+                    x: 0,
+                    y: 0,
+                    toJSON: () => {},
+                  }) as DOMRect;
+                node.scrollTo = ((arg: ScrollToOptions | number, y?: number) => {
+                  const top = typeof arg === "number" ? (y ?? 0) : (arg?.top ?? 0);
+                  node.scrollTop = top;
+                  node.dispatchEvent(new Event("scroll"));
+                }) as typeof node.scrollTo;
+              }
+            }}
+            style={{ width: 390, height: 600, overflow: "auto" }}
+          >
+            <ThreadView
+              entries={entries}
+              actions={actions}
+              meta={meta}
+              freshIds={new Set()}
+              initialPinned={true}
+              hasMore={true}
+              scrollRef={scrollRef}
+            />
+          </div>
+        </ShellContext.Provider>
+      );
+    }
+
+    const { container } = render(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Harness />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    // Virtualized immediately even though there are only 24 entries (< 36), AND Render 1 mounts the tail row!
+    expect(container.querySelector(".thread-vrow")).toBeTruthy();
+    expect(container.querySelector('[data-find-entry="p-11"]')).toBeTruthy();
+    expect(container.querySelector('[data-thread-virtualized="true"]')).toBeTruthy();
+
+    store.stop();
+    client.dispose();
+  });
+});
+
+describe("Approval trigger & AuthWizard single-render guarantees", () => {
+  it("keeps Approval DOM identity and skips re-rendering ThreadView on item.upserted + agent.upserted approval burst", async () => {
+    const workspace: Workspace = {
+      id: "w1",
+      projectId: "p1",
+      hostId: "h1",
+      name: "demo",
+      path: "/tmp/demo",
+      branch: "main",
+      primary: true,
+      worktree: false,
+      unavailable: null,
+      role: null,
+      originWorkspaceId: null,
+      baseRef: null,
+      archived: false,
+      createdAt: 1000,
+    };
+    const agentRunning: Agent = {
+      id: "a1",
+      workspaceId: "w1",
+      title: "Approval Test",
+      executor: "codex",
+      model: "gpt-5",
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      forkOf: null,
+      state: "running",
+      attention: null,
+      unread: false,
+      archived: false,
+      pinned: false,
+      nativeRef: null,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const initialTurns: Turn[] = [
+      { id: "t1", agentId: "a1", index: 1, status: "running", startedAt: 1000, endedAt: null, message: null },
+    ];
+    // The user message and live strip make 35 rows. Adding an approval crosses the
+    // virtualization threshold during the same turn.
+    const initialItems: Item[] = [
+      {
+        id: "u1",
+        agentId: "a1",
+        turnId: "t1",
+        order: 0,
+        createdAt: 1000,
+        kind: "user_message",
+        text: "Run build",
+        mentions: [],
+      },
+      ...Array.from(
+        { length: 33 },
+        (_, idx): Item => ({
+          id: `n-${idx}`,
+          agentId: "a1",
+          turnId: "t1",
+          order: idx + 1,
+          createdAt: 1001 + idx,
+          kind: "note",
+          text: `step ${idx}`,
+        }),
+      ),
+    ];
+
+    let pushEvent!: (ev: HostEvent | StreamDelta) => void;
+    let endStream!: () => void;
+    const baseClient = createFixtureClient({ script: false, latencyMs: 0 });
+    const customClient: HostClient = {
+      ...baseClient,
+      snapshot: async () => ({
+        seq: 10,
+        host: {
+          id: "h1",
+          instanceId: "inst-1",
+          dataEpoch: "e1",
+          name: "local",
+          kind: "local",
+          status: "online",
+          version: "0.1.0",
+        },
+        executors: [
+          {
+            id: "codex",
+            name: "Codex",
+            kind: "external",
+            protocol: "app-server",
+            readiness: {
+              status: "ready",
+              version: "1.0.0",
+              binary: "/usr/local/bin/codex",
+              message: null,
+              loginCommand: null,
+              models: [],
+            },
+            capabilities: {
+              permissionRequests: true,
+              permissionModes: ["ask", "auto", "full"],
+              questions: true,
+              plans: true,
+              cancel: true,
+              steer: true,
+              resume: true,
+              fork: false,
+              modelCatalog: true,
+            },
+          },
+        ],
+        projects: [{ id: "p1", name: "Demo", personal: false, groupKey: null, createdAt: 1000 }],
+        workspaces: [workspace],
+        agents: [agentRunning],
+        library: [],
+        schedules: [],
+        runs: [],
+      }),
+      conversation: async () => ({
+        agentId: "a1",
+        turns: initialTurns,
+        items: initialItems,
+        hasMore: false,
+        oldestTurnIndex: 1,
+        seq: 10,
+      }),
+      observe: (_since, signal, onOpen) =>
+        (async function* () {
+          onOpen?.({ instanceId: "inst-1" });
+          const queue: (HostEvent | StreamDelta)[] = [];
+          let wake: (() => void) | null = null;
+          let closed = false;
+          pushEvent = (ev) => {
+            queue.push(ev);
+            wake?.();
+            wake = null;
+          };
+          endStream = () => {
+            closed = true;
+            wake?.();
+            wake = null;
+          };
+          signal?.addEventListener("abort", () => endStream(), { once: true });
+          while (!closed && !signal?.aborted) {
+            if (queue.length === 0) {
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            }
+            while (queue.length > 0) {
+              const next = queue.shift();
+              if (next) yield next;
+            }
+          }
+        })(),
+    };
+
+    const store = createHostStore(customClient, { reconnectDelayMs: 50 });
+    store.start();
+    const ui = createUiStore(null);
+    const i18n = createI18n("zh-CN");
+
+    function ShellHarness() {
+      const overlays = useOverlays();
+      const api = useMemo(
+        () =>
+          createShellApi({
+            ui,
+            host: store,
+            overlays,
+            platform: webPlatform(),
+            dests: { workbench: workbenchDest() } as ShellApi["dests"],
+            t: (k, values) => translate(i18n, k, values),
+            actions: createWorkbenchActions,
+          }),
+        [overlays],
+      );
+      return (
+        <ShellContext.Provider value={api}>
+          <Conversation agentId="a1" paneId="p-main" />
+          <OverlayLayer />
+        </ShellContext.Provider>
+      );
+    }
+
+    const { container } = render(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <HostProvider store={store}>
+            <OverlayProvider>
+              <ShellHarness />
+            </OverlayProvider>
+          </HostProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(container.querySelector(".conv")).toBeTruthy());
+    await waitFor(() => expect(container.querySelectorAll(".decided").length).toBe(33));
+
+    // Wave 1 delivers the approval before the Agent state update.
+    const approvalItem: Item = {
+      id: "pr-1",
+      agentId: "a1",
+      turnId: "t1",
+      order: 34,
+      createdAt: 2000,
+      kind: "permission_request",
+      requestId: "req-1",
+      toolCallId: "tc-1",
+      title: "pnpm test",
+      detail: "cwd: /tmp/demo",
+      options: [
+        { id: "accept", label: "允许本次", kind: "allow_once" },
+        { id: "decline", label: "拒绝", kind: "reject_once" },
+      ],
+      status: "pending",
+      decision: null,
+      decidedAt: null,
+    };
+
+    await act(async () => {
+      pushEvent({ seq: 11, type: "item.upserted", item: approvalItem });
+    });
+
+    await waitFor(() => expect(container.querySelectorAll(".card.ask")).toHaveLength(1));
+    const cardAfterItem = container.querySelector(".card.ask");
+    expect(cardAfterItem).toBeTruthy();
+
+    // Wave 2: Host immediately emits agent.upserted (running -> waiting, attention: approval).
+    await act(async () => {
+      pushEvent({
+        seq: 12,
+        type: "agent.upserted",
+        agent: { ...agentRunning, state: "waiting", attention: "approval", updatedAt: 2001 },
+      });
+    });
+
+    // Also verify an active in-flight submission does NOT spawn a duplicate optimistic user bubble while state === "waiting".
+    await act(async () => {
+      ui.getState().set((s) => ({
+        submissions: {
+          ...s.submissions,
+          "agent:a1": {
+            command: {
+              type: "agent.send",
+              commandId: "cmd-wait-check",
+              agentId: "a1",
+              text: "Run build",
+              mentions: [],
+              mode: "queue",
+            },
+            sending: true,
+            sentAt: 1000,
+          },
+        },
+      }));
+    });
+
+    // Strictly ONE approval card, and exact SAME DOM node (zero unmount/remount or duplicate rendering).
+    const cardsAfterAgent = container.querySelectorAll(".card.ask");
+    expect(cardsAfterAgent).toHaveLength(1);
+    expect(cardsAfterAgent[0]).toBe(cardAfterItem);
+
+    // No duplicate optimistic bubble should appear when state is "waiting".
+    expect(container.querySelectorAll('.m.user[data-optimistic="true"]')).toHaveLength(0);
+
+    endStream();
+    store.stop();
+    baseClient.dispose();
+  });
+
+  it("does not re-render ThreadView entries when volatile agent fields change on approval", () => {
+    const turn: Turn = {
+      id: "t1",
+      agentId: "a1",
+      index: 1,
+      status: "running",
+      startedAt: 1000,
+      endedAt: null,
+      message: null,
+    };
+    const items: Item[] = [
+      {
+        id: "pr-1",
+        agentId: "a1",
+        turnId: "t1",
+        order: 0,
+        createdAt: 1000,
+        kind: "permission_request",
+        requestId: "req-1",
+        toolCallId: null,
+        title: "git push",
+        detail: null,
+        options: [{ id: "accept", label: "允许本次", kind: "allow_once" }],
+        status: "pending",
+        decision: null,
+        decidedAt: null,
+      },
+    ];
+    const entries = buildEntries([turn], items);
+    const freshIds = new Set<string>(["pr-1"]);
+    const actions: ThreadActions = {
+      agent: { id: "a1", workspaceId: "w1", executor: "codex", title: "Demo" },
+      openFile: vi.fn(),
+      openDiff: vi.fn(),
+      answerPermission: vi.fn(),
+      focusQuestion: vi.fn(),
+      stop: vi.fn(),
+      canStop: true,
+      inspectTurn: vi.fn(),
+      checkTurn: vi.fn(),
+      restoreInput: vi.fn(),
+      copy: vi.fn(),
+      onLink: vi.fn(),
+    };
+    const meta: ThreadMeta = {
+      unresolvedTurnId: null,
+      checkingTurn: null,
+      restorableTurnId: null,
+      requestErrors: {},
+      pendingRequests: new Set(),
+    };
+
+    const i18n = createI18n("zh-CN");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+
+    function Harness({ tick }: { tick: number }) {
+      const overlays = useOverlays();
+      const scrollRef = useRef<HTMLDivElement>(null);
+      const api = createShellApi({
+        ui,
+        host: store,
+        overlays,
+        platform: webPlatform(),
+        dests: { workbench: workbenchDest() } as ShellApi["dests"],
+        t: (k, values) => translate(i18n, k, values),
+        actions: createWorkbenchActions,
+      });
+      return (
+        <ShellContext.Provider value={api}>
+          <div ref={scrollRef} data-tick={tick}>
+            <ThreadView entries={entries} actions={actions} meta={meta} freshIds={freshIds} scrollRef={scrollRef} />
+          </div>
+        </ShellContext.Provider>
+      );
+    }
+
+    const { container, rerender } = render(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Harness tick={1} />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+
+    const firstCard = container.querySelector(".card.ask");
+    expect(firstCard).toBeTruthy();
+
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Harness tick={2} />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    expect(container.querySelectorAll(".card.ask")).toHaveLength(1);
+    expect(container.querySelector(".card.ask")).toBe(firstCard);
+
+    store.stop();
+    client.dispose();
+  });
+
+  it("prevents duplicate AuthWizard dialogs and double authClient.start() under StrictMode", async () => {
+    const baseSession: AuthSessionView = {
+      id: "auth-1",
+      executor: "codex",
+      methodId: "oauth",
+      channel: "protocol_oauth",
+      profileId: null,
+      state: "awaiting_browser",
+      browserUrl: "https://auth.example.test/oauth",
+      deviceCode: null,
+      detectedAssist: null,
+      account: null,
+      modelCount: null,
+      error: null,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const startMock = vi.fn<AgentAuthClient["start"]>(async () => baseSession);
+    const cancelMock = vi.fn<AgentAuthClient["cancel"]>(async () => ({ ...baseSession, state: "cancelled" }));
+    const openExternalMock = vi.fn();
+
+    const authClient: AgentAuthClient = {
+      start: startMock,
+      get: vi.fn(async () => baseSession),
+      cancel: cancelMock,
+      input: vi.fn(async () => {}),
+      resize: vi.fn(async () => {}),
+      callbackRelay: vi.fn(async () => ({ status: 200, ok: true })),
+      events: () => (async function* () {})(),
+      switchAccount: vi.fn(async () => ({ ok: true })),
+      logout: vi.fn(async () => ({ ok: true })),
+    };
+
+    const baseClient = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore({ ...baseClient, agentAuth: authClient }, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+    const i18n = createI18n("zh-CN");
+
+    const singleMethodExecutor: ExecutorInfo = {
+      id: "codex",
+      name: "Codex",
+      kind: "external",
+      protocol: "app-server",
+      readiness: {
+        status: "needs-login",
+        version: "1.0.0",
+        binary: "/usr/local/bin/codex",
+        message: null,
+        loginCommand: "codex login",
+        models: [],
+      },
+      capabilities: {
+        permissionRequests: true,
+        permissionModes: ["ask", "auto", "full"],
+        questions: true,
+        plans: true,
+        cancel: true,
+        steer: true,
+        resume: true,
+        fork: false,
+        modelCatalog: true,
+      },
+      auth: {
+        topology: "single-account",
+        state: "unauthenticated",
+        accounts: [],
+        activeAccountId: null,
+        canSwitchAccount: false,
+        canLogout: false,
+        supportsIsolatedProfiles: false,
+        manualCommand: "codex login",
+        lastCheckedAt: Date.now(),
+        methods: [
+          {
+            id: "oauth",
+            label: "Browser OAuth",
+            description: "Sign in in browser",
+            provider: null,
+            channel: "protocol_oauth",
+            remoteCompatible: false,
+            recommendedForLocal: true,
+            recommendedForRemote: false,
+            fields: [],
+          },
+        ],
+      },
+    };
+
+    let apiRef!: ShellApi;
+    function TriggerHarness() {
+      const overlays = useOverlays();
+      const api = useMemo(
+        () =>
+          createShellApi({
+            ui,
+            host: store,
+            overlays,
+            platform: { ...webPlatform(), openExternal: openExternalMock },
+            dests: { workbench: workbenchDest() } as ShellApi["dests"],
+            t: (k, values) => translate(i18n, k, values),
+            actions: createWorkbenchActions,
+          }),
+        [overlays],
+      );
+      apiRef = api;
+      return (
+        <ShellContext.Provider value={api}>
+          <div />
+          <OverlayLayer />
+        </ShellContext.Provider>
+      );
+    }
+
+    render(
+      <StrictMode>
+        <I18nProvider i18n={i18n}>
+          <UiContext.Provider value={ui}>
+            <HostProvider store={store}>
+              <OverlayProvider>
+                <TriggerHarness />
+              </OverlayProvider>
+            </HostProvider>
+          </UiContext.Provider>
+        </I18nProvider>
+      </StrictMode>,
+    );
+
+    // Calling openAuthWizard twice synchronously must only mount ONE wizard dialog and call start() ONCE.
+    act(() => {
+      openAuthWizard(apiRef, { executor: singleMethodExecutor });
+      openAuthWizard(apiRef, { executor: singleMethodExecutor });
+    });
+
+    await waitFor(() => expect(screen.getAllByRole("dialog")).toHaveLength(1));
+    await waitFor(() => expect(startMock).toHaveBeenCalledTimes(1));
+    expect(openExternalMock).toHaveBeenCalledTimes(1);
+
+    // Closing the wizard releases the guard so a subsequent open works cleanly.
+    const closeBtn = screen.getByRole("button", { name: "关闭" });
+    await act(async () => {
+      fireEvent.click(closeBtn);
+    });
+    await waitFor(() => expect(screen.queryAllByRole("dialog")).toHaveLength(0));
+
+    act(() => {
+      openAuthWizard(apiRef, { executor: singleMethodExecutor });
+    });
+    await waitFor(() => expect(screen.getAllByRole("dialog")).toHaveLength(1));
+    await waitFor(() => expect(startMock).toHaveBeenCalledTimes(2));
+
+    store.stop();
+    baseClient.dispose();
+  });
+});

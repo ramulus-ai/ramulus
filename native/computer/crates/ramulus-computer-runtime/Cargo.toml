@@ -1,0 +1,55 @@
+[package]
+name = "ramulus-computer-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust runtime boundary for Ramulus Computer"
+publish = false
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+async-trait = "0.1"
+ramulus-computer-contract = { path = "../ramulus-computer-contract" }
+ramulus-computer-core = { path = "../ramulus-computer-core", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+ramulus-computer-overlay = { path = "../ramulus-computer-overlay" }
+ramulus-computer-motion = { path = "../ramulus-computer-motion" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ramulus-computer-macos = { path = "../ramulus-computer-macos" }
+core-foundation = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ramulus-computer-windows = { path = "../ramulus-computer-windows" }
+
+# A musl Linux build is the static headless guest daemon (cua-spacesd in any
+# OCI image): no desktop platform, so none of the X11/AT-SPI C libraries.
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+ramulus-computer-linux = { path = "../ramulus-computer-linux" }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+oo7 = { version = "=0.6.0", default-features = false, features = ["async-std", "native_crypto"] }
+
+[features]
+default = []
+portal-input = ["ramulus-computer-linux/portal-input"]
+portal-capture = ["ramulus-computer-linux/portal-capture"]
+portal-libei = ["portal-input", "portal-capture"]
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { version = "0.61", features = [
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,41 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+# Local signing and store credentials
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.mobileprovision
+*.key
+*.pem
+/apps/mobile/android/app/google-services.json
+/apps/mobile/ios/App/App/GoogleService-Info.plist
+node_modules
+native/computer/target/
+dist/
+/apps/web/dist-fixtures/
+/apps/desktop/out/
+/apps/desktop/resources/bin/
+/apps/desktop/resources/legal/
+coverage/
+.turbo/
+*.tsbuildinfo
+
+# Capacitor native build & sync outputs
+apps/mobile/ios/App/build/
+apps/mobile/android/build/
+apps/mobile/android/app/build/
+apps/mobile/android/.gradle/
+apps/mobile/android/.kotlin/
+apps/mobile/android/capacitor.settings.gradle
+apps/mobile/android/app/capacitor.build.gradle
+apps/mobile/android/app/src/main/assets/
+apps/mobile/android/app/src/main/res/xml/config.xml
+apps/mobile/android/capacitor-cordova-android-plugins/
+
+# Local agent session state
+.claude/scheduled_tasks.lock
+.claude/settings.local.json

@@ -1,0 +1,214 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
+import {
+  AgentProcess,
+  findAgentBinary,
+  readPathEnv,
+  resolveAgentLaunch,
+  resolveSafeTempDir,
+  runCommand,
+  sanitizeChildTempEnv,
+  stripHostInternalEnv,
+  withTimeout,
+} from "./process.ts";
+
+it.skipIf(process.platform === "win32")(
+  "drains final frames and closes when a descendant inherits the pipe",
+  async () => {
+    const proc = new AgentProcess(
+      process.execPath,
+      [
+        "-e",
+        `
+      const { spawn } = require("node:child_process");
+      const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], {
+        stdio: ["ignore", "inherit", "ignore"],
+      });
+      descendant.unref();
+      console.log(JSON.stringify({ final: true }));
+      process.exitCode = 3;
+      `,
+      ],
+      { cwd: tmpdir(), env: process.env },
+    );
+    const frames: unknown[] = [];
+    proc.onFrame((frame) => frames.push(frame));
+    try {
+      expect(await withTimeout(proc.exited, 2_000, "process group close")).toMatchObject({ code: 3 });
+      expect(frames).toEqual([{ final: true }]);
+    } finally {
+      await proc.terminate(0);
+    }
+  },
+);
+
+it("repairs missing TMPDIR/TMP/TEMP before spawning child processes", async () => {
+  const missing = join(tmpdir(), `ramulus-missing-tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const brokenEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: missing, TMP: missing, TEMP: missing };
+
+  const safe = resolveSafeTempDir(brokenEnv);
+  expect(existsSync(safe)).toBe(true);
+  expect(safe).not.toBe(missing);
+
+  const sanitized = sanitizeChildTempEnv(brokenEnv);
+  expect(sanitized.TMP).toBeUndefined();
+  expect(sanitized.TEMP).toBeUndefined();
+  if (process.platform !== "win32") {
+    expect(sanitized.TMPDIR).toBe(safe);
+  }
+
+  const res = await runCommand(process.execPath, ["-e", "process.stdout.write(process.env.TMPDIR ?? '')"], {
+    env: brokenEnv,
+    timeoutMs: 5_000,
+  });
+  expect(res.ok).toBe(true);
+  expect(res.stdout).not.toBe(missing);
+  if (process.platform !== "win32") {
+    expect(existsSync(res.stdout)).toBe(true);
+  }
+});
+
+it.skipIf(process.platform === "win32")(
+  "runCommand reaps process-group grandchildren on timeout and finishes promptly when a grandchild holds stdout",
+  async () => {
+    // 1. Timeout reaps the entire process group (wrapper + sleeping child).
+    const t0 = Date.now();
+    const timed = await runCommand(
+      process.execPath,
+      [
+        "-e",
+        `
+        const { spawn } = require("node:child_process");
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], { stdio: "inherit" });
+        process.stdout.write(String(child.pid) + "\\n");
+        setTimeout(() => {}, 10000);
+        `,
+      ],
+      { env: process.env, timeoutMs: 250 },
+    );
+    expect(timed.ok).toBe(false);
+    expect(timed.failure).toBe("timed out");
+    expect(Date.now() - t0).toBeLessThan(2_000);
+    const childPid = Number(timed.stdout.trim());
+    if (Number.isInteger(childPid) && childPid > 0) {
+      await new Promise((r) => setTimeout(r, 150));
+      expect(() => process.kill(childPid, 0)).toThrow();
+    }
+
+    // 2. Normal exit settles promptly even if a background descendant inherited stdout.
+    const t1 = Date.now();
+    const drained = await runCommand(
+      process.execPath,
+      [
+        "-e",
+        `
+        const { spawn } = require("node:child_process");
+        const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 10000)"], {
+          stdio: ["ignore", "inherit", "ignore"],
+        });
+        descendant.unref();
+        process.stdout.write("1.2.3\\n");
+        `,
+      ],
+      { env: process.env, timeoutMs: 4_000 },
+    );
+    expect(drained.ok).toBe(true);
+    expect(drained.stdout.trim()).toBe("1.2.3");
+    expect(Date.now() - t1).toBeLessThan(2_000);
+  },
+);
+
+it("reads Path/path fallback env vars and discovers binaries in extraUserBins using HOME or USERPROFILE", async () => {
+  expect(readPathEnv({ PATH: "/a", Path: "/b" })).toBe("/a");
+  expect(readPathEnv({ Path: "/b" })).toBe("/b");
+  expect(readPathEnv({ path: "/c" })).toBe("/c");
+  expect(readPathEnv({})).toBe("");
+
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-proc-bins-"));
+  try {
+    const dirsToTest: Array<[string[], string]> = [
+      [[".opencode", "bin"], "opencode-fake"],
+      [[".grok", "bin"], "grok-fake"],
+      [[".pi", "agent", "bin"], "pi-fake"],
+      [[".bun", "bin"], "bun-fake"],
+      [[".cargo", "bin"], "cargo-fake"],
+    ];
+    for (const [segments, binName] of dirsToTest) {
+      const binDir = join(dir, ...segments);
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(join(binDir, binName), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    }
+
+    // Discovers extraUserBins via USERPROFILE when HOME is unset.
+    for (const [segments, binName] of dirsToTest) {
+      const found = await findAgentBinary(binName, binName, { USERPROFILE: dir });
+      expect(found?.path, binName).toBe(join(dir, ...segments, binName));
+    }
+
+    // Also respects Windows-style `Path` env casing when `PATH` is unset.
+    const customBinDir = join(dir, "custom-bin");
+    mkdirSync(customBinDir, { recursive: true });
+    writeFileSync(join(customBinDir, "win-tool"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const viaPath = await findAgentBinary("win-tool", "win-tool", { Path: customBinDir });
+    expect(viaPath?.path).toBe(join(customBinDir, "win-tool"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("stripHostInternalEnv & resolveAgentLaunch strip Desktop bridge tokens and raw computer sockets while keeping Agent vars", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-strip-env-"));
+  try {
+    const fakeBin = join(dir, "fake-agent");
+    writeFileSync(fakeBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const rawEnv: NodeJS.ProcessEnv = {
+      PATH: dir,
+      RAMULUS_HOST_URL: "http://127.0.0.1:4317",
+      RAMULUS_HOST_SOCKET: "/tmp/ramulus/agent.sock",
+      RAMULUS_AGENT_TOKEN: "agent-tok-123",
+      RAMULUS_SKILLS_DIR: "/tmp/ramulus/skills",
+      RAMULUS_HOST_TOKEN: "host-secret",
+      RAMULUS_VAULT_KEY_FILE: "/tmp/vault.key",
+      RAMULUS_PUSH_GATEWAY_TOKEN: "push-secret",
+      RAMULUS_DESKTOP_BROWSER_BRIDGE_URL: "http://127.0.0.1:49155",
+      RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN: "bridge-secret",
+      RAMULUS_DESKTOP_RENDER_BRIDGE_URL: "http://127.0.0.1:49154",
+      RAMULUS_DESKTOP_RENDER_BRIDGE_TOKEN: "render-secret",
+      RAMULUS_COMPUTER_SOCKET: "/tmp/ramulus/computer.sock",
+      RAMULUS_COMPUTER_MEDIA_SOCKET: "/tmp/ramulus/computer-media.sock",
+      RAMULUS_COMPUTER_OWNER_PID: "12345",
+    };
+
+    const stripped = stripHostInternalEnv(rawEnv);
+    expect(stripped.RAMULUS_AGENT_TOKEN).toBe("agent-tok-123");
+    expect(stripped.RAMULUS_HOST_URL).toBe("http://127.0.0.1:4317");
+    expect(stripped.RAMULUS_HOST_SOCKET).toBe("/tmp/ramulus/agent.sock");
+    expect(stripped.RAMULUS_SKILLS_DIR).toBe("/tmp/ramulus/skills");
+    for (const forbidden of [
+      "RAMULUS_HOST_TOKEN",
+      "RAMULUS_VAULT_KEY_FILE",
+      "RAMULUS_PUSH_GATEWAY_TOKEN",
+      "RAMULUS_DESKTOP_BROWSER_BRIDGE_URL",
+      "RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN",
+      "RAMULUS_DESKTOP_RENDER_BRIDGE_URL",
+      "RAMULUS_DESKTOP_RENDER_BRIDGE_TOKEN",
+      "RAMULUS_COMPUTER_SOCKET",
+      "RAMULUS_COMPUTER_MEDIA_SOCKET",
+      "RAMULUS_COMPUTER_OWNER_PID",
+    ]) {
+      expect(stripped[forbidden], forbidden).toBeUndefined();
+    }
+
+    const launch = await resolveAgentLaunch("fake", "fake-agent", { env: rawEnv });
+    expect(launch).not.toBeNull();
+    expect(launch?.env.RAMULUS_AGENT_TOKEN).toBe("agent-tok-123");
+    expect(launch?.env.RAMULUS_DESKTOP_BROWSER_BRIDGE_TOKEN).toBeUndefined();
+    expect(launch?.env.RAMULUS_DESKTOP_RENDER_BRIDGE_TOKEN).toBeUndefined();
+    expect(launch?.env.RAMULUS_COMPUTER_SOCKET).toBeUndefined();
+    expect(launch?.env.RAMULUS_HOST_TOKEN).toBeUndefined();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

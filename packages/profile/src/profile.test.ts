@@ -1,0 +1,1265 @@
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { estimateTokens } from "@ramulus/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveBuiltinsDir } from "./builtins-dir.ts";
+import { parseFrontmatter, renderFrontmatter } from "./frontmatter.ts";
+import {
+  exportProfilePackage,
+  exportSkillPackage,
+  exportSuitePackage,
+  loadProfileDirectory,
+  loadSkillDirectory,
+  loadSuiteDirectory,
+  loadSuiteFromMap,
+  validatePackageDirectory,
+} from "./loader.ts";
+import { ProfileCatalog } from "./registry.ts";
+import {
+  buildL0Bootstrap,
+  computePetWorkspaceRevision,
+  libraryProfileToPackage,
+  librarySkillToPackage,
+  librarySuiteToPackage,
+  resolveAgentAdoption,
+  resolvePetAdoption,
+} from "./resolver.ts";
+import { getHelpTopic, HELP_TOPICS, loadHelpTopics } from "./topics.ts";
+
+const tempDirs: string[] = [];
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("@ramulus/profile built-in catalog", () => {
+  it("loads and validates all 15 built-in Skills, 13 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
+    const catalog = new ProfileCatalog();
+    const skills = catalog.listSkills();
+    const suites = catalog.listSuites();
+    const standaloneProfiles = catalog.listProfiles().filter((p) => p.source === "builtin");
+
+    expect(skills.map((s) => s.name)).toEqual([
+      "ramulus-browser",
+      "ramulus-computer",
+      "ramulus-core",
+      "ramulus-genui",
+      "ramulus-help",
+      "ramulus-history",
+      "ramulus-library",
+      "ramulus-orchestration",
+      "ramulus-pet-delegate",
+      "ramulus-pet-main",
+      "ramulus-pet-worker",
+      "ramulus-plans",
+      "ramulus-spec",
+      "ramulus-workspace-ops",
+      "ramulus-worktree",
+    ]);
+    expect(standaloneProfiles.map((p) => p.name)).toEqual([
+      "builder",
+      "coordinator",
+      "researcher",
+      "reviewer",
+      "writer",
+    ]);
+    expect(suites.map((s) => s.name)).toEqual([
+      "bakeoff",
+      "council",
+      "cross-host",
+      "goal-driven",
+      "parallel-fanout",
+      "pipeline",
+      "spec-driven",
+    ]);
+
+    // Every RoleArchetype has a 1:1 standalone built-in Profile.
+    const coveredArchetypes = new Set(standaloneProfiles.map((p) => p.archetype));
+    expect([...coveredArchetypes].sort()).toEqual(["builder", "chronicler", "critic", "planner", "scout"]);
+
+    for (const skill of skills) {
+      expect(skill.digest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(estimateTokens(skill.entryMarkdown)).toBeLessThanOrEqual(900);
+      for (const ref of Object.values(skill.references)) {
+        expect(estimateTokens(ref)).toBeLessThanOrEqual(1500);
+      }
+    }
+
+    // Validate every built-in package directory under root `builtins/` with zero errors and zero warnings.
+    const builtinsDir = catalog.getBuiltinsDir();
+    for (const group of ["skills", "profiles", "suites"] as const) {
+      const groupDir = join(builtinsDir, group);
+      const dirs = readdirSync(groupDir, { withFileTypes: true })
+        .filter((e) => !e.name.startsWith(".") && e.isDirectory())
+        .map((e) => e.name)
+        .sort();
+      for (const dirName of dirs) {
+        const res = validatePackageDirectory(join(groupDir, dirName));
+        expect(res.ok, `${group}/${dirName}: ${JSON.stringify(res.issues)}`).toBe(true);
+        expect(res.issues, `${group}/${dirName} issues`).toEqual([]);
+      }
+    }
+
+    // Zero hardcoded executor, model, or effort across all built-in profiles and suites.
+    for (const profile of standaloneProfiles) {
+      expect(profile.executor ?? null).toBeNull();
+      expect(profile.model ?? null).toBeNull();
+      expect(profile.effort ?? null).toBeNull();
+      expect(profile.archetype).toBeTruthy();
+      expect(profile.whenToUse?.trim().length).toBeGreaterThan(0);
+      expect(profile.starters?.length).toBeGreaterThanOrEqual(2);
+      expect(estimateTokens(profile.entryMarkdown)).toBeLessThanOrEqual(900);
+    }
+    for (const suite of suites) {
+      expect(suite.whenToUse?.trim().length).toBeGreaterThan(0);
+      expect(suite.starters?.length).toBeGreaterThanOrEqual(1);
+      expect(estimateTokens(suite.entryMarkdown)).toBeLessThanOrEqual(900);
+      for (const profile of suite.profiles) {
+        expect(profile.executor ?? null, `${suite.name}/${profile.name} must not hardcode executor`).toBeNull();
+        expect(profile.model ?? null, `${suite.name}/${profile.name} must not hardcode model`).toBeNull();
+        expect(profile.effort ?? null, `${suite.name}/${profile.name} must not hardcode effort`).toBeNull();
+        expect(profile.archetype, `${suite.name}/${profile.name} must declare archetype`).toBeTruthy();
+        expect(estimateTokens(profile.entryMarkdown)).toBeLessThanOrEqual(900);
+      }
+    }
+
+    // Domain skills migrated into unified builtins/ carry only the references they actually need.
+    expect(Object.keys(catalog.getSkill("ramulus-spec")?.references ?? {}).sort()).toEqual([
+      "lint-checklist.md",
+      "review-protocol.md",
+      "templates.md",
+    ]);
+
+    expect(catalog.getProfile("coordinator")?.access).toBe("workspace");
+    expect(catalog.getProfile("coordinator")?.archetype).toBe("planner");
+    expect(catalog.getProfile("coordinator")?.nativeSubagentEligible).toBe(false);
+    expect(catalog.getProfile("researcher")?.access).toBe("read-only");
+    expect(catalog.getProfile("researcher")?.archetype).toBe("scout");
+    expect(catalog.getProfile("builder")?.access).toBe("workspace");
+    expect(catalog.getProfile("builder")?.archetype).toBe("builder");
+    expect(catalog.getProfile("reviewer")?.access).toBe("read-only");
+    expect(catalog.getProfile("reviewer")?.archetype).toBe("critic");
+    expect(catalog.getProfile("reviewer")?.preferHeterogeneousFrom).toEqual(["builder", "writer"]);
+    expect(catalog.getProfile("writer")?.access).toBe("workspace");
+    expect(catalog.getProfile("writer")?.archetype).toBe("chronicler");
+
+    const parallelFanout = catalog.getSuite("parallel-fanout");
+    expect(parallelFanout?.category).toBe("delivery");
+    expect(parallelFanout?.orchestration.mode).toBe("worktree-fanout");
+    expect(parallelFanout?.orchestration.entryProfile).toBe("coordinator");
+    expect(parallelFanout?.profiles).toEqual([]);
+    expect(parallelFanout?.requiresProfiles).toEqual(["coordinator", "researcher", "builder", "reviewer"]);
+    expect(Object.keys(parallelFanout?.templates ?? {})).toContain("AGENTS.md");
+
+    const pipeline = catalog.getSuite("pipeline");
+    expect(pipeline?.category).toBe("delivery");
+    expect(pipeline?.orchestration.mode).toBe("pipeline-dag");
+    expect(pipeline?.requiresProfiles).toEqual(["coordinator", "researcher", "builder", "reviewer"]);
+
+    const council = catalog.getSuite("council");
+    expect(council?.category).toBe("knowledge");
+    expect(council?.orchestration.mode).toBe("council");
+    expect(council?.requiresProfiles).toEqual(["coordinator", "researcher", "reviewer", "writer"]);
+    expect(council?.orchestration.delegationRules.some((r) => r.defaultGate === "human")).toBe(true);
+
+    const goalDriven = catalog.getSuite("goal-driven");
+    expect(goalDriven?.category).toBe("delivery");
+    expect(goalDriven?.orchestration.mode).toBe("hub-spoke");
+    expect(goalDriven?.requiresProfiles).toEqual(["coordinator", "researcher", "builder", "reviewer"]);
+    expect(goalDriven?.orchestration.acceptanceGates.map((g) => g.id)).toEqual(["goal-achieved"]);
+
+    const specDriven = catalog.getSuite("spec-driven");
+    expect(specDriven?.category).toBe("delivery");
+    expect(specDriven?.orchestration.mode).toBe("pipeline-dag");
+    expect(specDriven?.orchestration.worktreePolicy).toBe("parallel-writes-require-worktree");
+    expect(specDriven?.requiresSkills).toEqual(["ramulus-spec"]);
+    expect(specDriven?.requiresProfiles).toEqual(["coordinator", "researcher", "builder", "reviewer"]);
+    expect(
+      specDriven?.orchestration.delegationRules.some(
+        (r) => r.fromProfile === "coordinator" && r.toProfiles.includes("builder") && r.defaultGate === "human",
+      ),
+    ).toBe(true);
+    expect(specDriven?.orchestration.acceptanceGates.map((g) => g.id)).toEqual(["spec-approved", "spec-verified"]);
+    expect(specDriven?.orchestration.acceptanceGates.find((g) => g.id === "spec-approved")?.humanApprovalRequired).toBe(
+      true,
+    );
+
+    const bakeoff = catalog.getSuite("bakeoff");
+    expect(bakeoff?.category).toBe("quality");
+    expect(bakeoff?.requiresProfiles).toEqual(["coordinator", "builder", "writer", "reviewer"]);
+    expect(bakeoff?.orchestration.acceptanceGates.some((g) => g.humanApprovalRequired)).toBe(true);
+
+    const crossHost = catalog.getSuite("cross-host");
+    expect(crossHost?.category).toBe("multi-host");
+    expect(crossHost?.orchestration.entryProfile).toBe("coordinator");
+    expect(crossHost?.profiles).toEqual([]);
+    expect(crossHost?.requiresProfiles).toEqual(["coordinator", "builder", "reviewer"]);
+  });
+
+  it("resolves builtins directory across RAMULUS_BUILTINS_DIR override, packaged Resources, and monorepo source", () => {
+    expect(resolveBuiltinsDir({ env: { RAMULUS_BUILTINS_DIR: "/custom/builtins" } })).toBe("/custom/builtins");
+
+    const packagedResources = "/Applications/Ramulus.app/Contents/Resources/builtins";
+    expect(
+      resolveBuiltinsDir({
+        fromUrl: "file:///Applications/Ramulus.app/Contents/Resources/host/main.mjs",
+        env: {},
+        exists: (p) => p === `${packagedResources}/skills`,
+      }),
+    ).toBe(packagedResources);
+    expect(
+      resolveBuiltinsDir({
+        fromUrl: "file:///Applications/Ramulus.app/Contents/Resources/cli/main.mjs",
+        env: {},
+        exists: (p) => p === `${packagedResources}/skills`,
+      }),
+    ).toBe(packagedResources);
+  });
+
+  it("loads all 9 canonical CLI help topics from builtins/topics/ in curated order with valid skill links", () => {
+    const catalog = new ProfileCatalog();
+    expect(HELP_TOPICS.map((t) => t.id)).toEqual([
+      "work-model",
+      "agent-grants",
+      "worktrees",
+      "orchestration",
+      "multi-host",
+      "recovery",
+      "exit-codes",
+      "skills",
+      "spec",
+    ]);
+    expect(loadHelpTopics().length).toBe(9);
+    for (const topic of HELP_TOPICS) {
+      expect(topic.title.trim().length).toBeGreaterThan(0);
+      expect(topic.summary.trim().length).toBeGreaterThan(0);
+      expect(topic.body.trim().length).toBeGreaterThan(0);
+      for (const skillName of topic.relatedSkills) {
+        expect(catalog.getSkill(skillName), `topic ${topic.id} references unknown skill ${skillName}`).toBeTruthy();
+      }
+    }
+    expect(getHelpTopic("orchestration")?.body).toContain("ContextBundle");
+    expect(getHelpTopic("worktrees")?.body).toContain("check-conflicts");
+    expect(getHelpTopic("spec")?.relatedSkills).toContain("ramulus-spec");
+  });
+
+  it("enforces cross-catalog link integrity across all built-in Skills and Suites", () => {
+    const catalog = new ProfileCatalog();
+    for (const skill of catalog.listSkills()) {
+      for (const match of skill.entryMarkdown.matchAll(/\]\(references\/([^)#]+)\)/g)) {
+        const refFile = match[1];
+        expect(
+          refFile && skill.references[refFile],
+          `${skill.name} references missing file references/${refFile}`,
+        ).toBeTruthy();
+      }
+    }
+    for (const suite of catalog.listSuites()) {
+      const suiteProfileNames = new Set(suite.profiles.map((p) => p.name));
+      expect(
+        suiteProfileNames.has(suite.orchestration.entryProfile) ||
+          Boolean(catalog.getProfile(suite.orchestration.entryProfile)),
+        `suite ${suite.name} unknown entryProfile ${suite.orchestration.entryProfile}`,
+      ).toBe(true);
+      for (const req of suite.requiresProfiles ?? []) {
+        expect(
+          suiteProfileNames.has(req) || Boolean(catalog.getProfile(req)),
+          `suite ${suite.name} unknown requiresProfiles entry ${req}`,
+        ).toBe(true);
+      }
+      const suiteSkillNames = new Set(suite.sharedSkills.map((s) => s.name));
+      for (const reqSkill of suite.requiresSkills ?? []) {
+        expect(
+          suiteSkillNames.has(reqSkill) || Boolean(catalog.getSkill(reqSkill)),
+          `suite ${suite.name} unknown requiresSkills entry ${reqSkill}`,
+        ).toBe(true);
+      }
+      for (const rule of suite.orchestration.delegationRules) {
+        expect(
+          suiteProfileNames.has(rule.fromProfile) || Boolean(catalog.getProfile(rule.fromProfile)),
+          `suite ${suite.name} unknown fromProfile ${rule.fromProfile}`,
+        ).toBe(true);
+        for (const target of rule.toProfiles) {
+          expect(
+            suiteProfileNames.has(target) || Boolean(catalog.getProfile(target)),
+            `suite ${suite.name} unknown toProfile ${target}`,
+          ).toBe(true);
+        }
+      }
+      for (const gate of suite.orchestration.acceptanceGates) {
+        if (gate.requiredProfile) {
+          expect(
+            suiteProfileNames.has(gate.requiredProfile) || Boolean(catalog.getProfile(gate.requiredProfile)),
+            `suite ${suite.name} gate ${gate.id} unknown requiredProfile ${gate.requiredProfile}`,
+          ).toBe(true);
+        }
+      }
+      for (const profile of suite.profiles) {
+        for (const heteroTarget of profile.preferHeterogeneousFrom ?? []) {
+          expect(
+            suiteProfileNames.has(heteroTarget) || Boolean(catalog.getProfile(heteroTarget)),
+            `suite ${suite.name} profile ${profile.name} unknown preferHeterogeneousFrom ${heteroTarget}`,
+          ).toBe(true);
+        }
+      }
+    }
+  });
+
+  it("always mounts all non-Pet built-in Ramulus skills regardless of Grant capabilities while excluding ramulus-pet-*", () => {
+    const catalog = new ProfileCatalog();
+    const expectedNonPetBuiltins = catalog
+      .listSkills()
+      .map((s) => s.name)
+      .filter((name) => !name.startsWith("ramulus-pet-"));
+
+    for (const readOnly of [true, false]) {
+      const resolved = resolveAgentAdoption({
+        workspaceId: "ws-1",
+        executor: "codex",
+        cliVersion: "0.1.0",
+        libraryEntries: [],
+        readOnly,
+        catalog,
+      });
+      const names = resolved.adoption.skills.map((s) => s.name);
+      expect(names).toEqual(expectedNonPetBuiltins);
+      expect(resolved.adoption.skills.every((s) => s.source === "builtin")).toBe(true);
+      expect(resolved.summary.systemRouter).toBe(true);
+      expect(names).not.toContain("ramulus-pet-main");
+      expect(names).not.toContain("ramulus-pet-worker");
+      expect(names).not.toContain("ramulus-pet-delegate");
+    }
+  });
+});
+
+describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", () => {
+  it("injects compact default L0 guidance, live envContext facts, and non-Pet built-in skills on plain worker sessions", () => {
+    const catalog = new ProfileCatalog();
+    const res = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      envContext: {
+        hostName: "Mac-Studio",
+        workspaceName: "ramulus",
+        isGit: true,
+        gitBranch: "main",
+        isWorktree: false,
+        siblingWorktreeCount: 2,
+        activeSpecChangeCount: 2,
+        planCount: 0,
+        peerHostCount: 0,
+      },
+      catalog,
+    });
+
+    expect(res.adoption.guidanceScenario).toBe("default");
+    expect(res.summary.guidanceScenario).toBe("default");
+    expect(res.summary.systemRouter).toBe(true);
+    expect(res.summary.l0Tokens).toBeGreaterThan(40);
+    expect(res.summary.l0Tokens).toBeLessThanOrEqual(280);
+    expect(res.adoption.l0Bootstrap).toContain("Host Mac-Studio");
+    expect(res.adoption.l0Bootstrap).toContain("Workspace ramulus");
+    expect(res.adoption.l0Bootstrap).toContain("Git main (+2 sibling worktrees)");
+    expect(res.adoption.l0Bootstrap).toContain("2 active spec changes");
+    expect(res.adoption.l0Bootstrap).not.toContain("plan");
+    expect(res.adoption.l0Bootstrap).not.toContain("peer host");
+    expect(res.adoption.l0Bootstrap).toContain("ramulus-env");
+    expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"');
+    expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN"');
+    expect(res.adoption.l0Bootstrap).toContain("receipt get <command-id> --json");
+    expect(res.adoption.l0Bootstrap).not.toContain("Read-only role");
+    expect(res.adoption.instructions).toContain(res.adoption.l0Bootstrap ?? "");
+
+    const skillNames = res.adoption.skills.map((s) => s.name);
+    expect(skillNames).toContain("ramulus-core");
+    expect(skillNames).toContain("ramulus-browser");
+    expect(skillNames).toContain("ramulus-computer");
+    expect(skillNames).toContain("ramulus-worktree");
+    expect(skillNames).toContain("ramulus-genui");
+    expect(skillNames).not.toContain("ramulus-pet-main");
+  });
+
+  it("tailors L0 guidance across all four GuidanceScenario values and renders worktree & read-only cues within budget", () => {
+    const catalog = new ProfileCatalog();
+    const envCtx = {
+      hostName: "Workstation",
+      workspaceName: "ramulus-wt",
+      isGit: true,
+      gitBranch: "feat/guidance",
+      isWorktree: true,
+      siblingWorktreeCount: 1,
+      planCount: 3,
+      peerHostCount: 2,
+    };
+
+    const scenarios: Array<{
+      scenario: "default" | "spec" | "orchestration" | "pet";
+      expectedSnippet: string;
+      petRole?: "main";
+    }> = [
+      { scenario: "default", expectedSnippet: "Use native tools first" },
+      { scenario: "spec", expectedSnippet: "Planning Boundary (`allowCodeWrite=false`)" },
+      { scenario: "orchestration", expectedSnippet: "ramulus-orchestration" },
+      { scenario: "pet", expectedSnippet: "ramulus-pet-main", petRole: "main" },
+    ];
+
+    for (const item of scenarios) {
+      const res = resolveAgentAdoption({
+        workspaceId: "ws-1",
+        executor: "claude",
+        cliVersion: "0.1.0",
+        libraryEntries: [],
+        guidanceScenario: item.scenario,
+        ...(item.petRole ? { petRole: item.petRole } : {}),
+        envContext: envCtx,
+        catalog,
+      });
+      expect(res.adoption.guidanceScenario).toBe(item.scenario);
+      expect(res.summary.guidanceScenario).toBe(item.scenario);
+      expect(res.adoption.l0Bootstrap).toContain(item.expectedSnippet);
+      expect(res.adoption.l0Bootstrap).toContain("Git feat/guidance (worktree, +1 sibling worktree)");
+      expect(res.adoption.l0Bootstrap).toContain("3 plans, 2 peer hosts");
+      expect(res.summary.l0Tokens).toBeGreaterThan(40);
+      expect(res.summary.l0Tokens).toBeLessThanOrEqual(350);
+    }
+
+    // Read-only mode emits explicit non-mutating cue while still providing ramulus-env discovery.
+    const readOnlyRes = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      suiteName: "parallel-fanout",
+      profileName: "reviewer",
+      readOnly: true,
+      catalog,
+    });
+    expect(readOnlyRes.adoption.guidanceScenario).toBe("orchestration");
+    expect(readOnlyRes.adoption.l0Bootstrap).toContain("Read-only role");
+    expect(readOnlyRes.adoption.l0Bootstrap).toContain("without mutating repository files or Host state");
+    expect(readOnlyRes.summary.l0Tokens).toBeLessThanOrEqual(350);
+    expect(readOnlyRes.adoption.skills.map((s) => s.name)).toContain("ramulus-core");
+    expect(readOnlyRes.adoption.skills.map((s) => s.name)).toContain("ramulus-worktree");
+    expect(readOnlyRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-main");
+  });
+
+  it("resolves Suite entryProfile, bundled role skills, native subagents, and user override precedence", () => {
+    const catalog = new ProfileCatalog();
+    const res = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "claude",
+      cliVersion: "0.1.0",
+      libraryEntries: [
+        {
+          id: "lib-override-core",
+          revision: 3,
+          createdAt: 100,
+          targets: [{ workspaceId: "ws-1", executor: "claude" }],
+          resource: {
+            kind: "skill",
+            name: "ramulus-core",
+            description: "Custom workspace override for ramulus-core",
+            text: "# Custom Core Override",
+          },
+        },
+        {
+          id: "lib-custom-skill",
+          revision: 1,
+          createdAt: 101,
+          targets: [{ workspaceId: "ws-1", executor: "claude" }],
+          resource: {
+            kind: "skill",
+            name: "team-release-check",
+            description: "Team release validation steps",
+            text: "# Release Check",
+          },
+        },
+      ],
+      suiteName: "parallel-fanout",
+      catalog,
+    });
+
+    expect(res.adoption.guidanceScenario).toBe("orchestration");
+    expect(res.summary.guidanceScenario).toBe("orchestration");
+    expect(res.summary.systemRouter).toBe(true);
+    expect(res.suite?.name).toBe("parallel-fanout");
+    expect(res.profile?.name).toBe("coordinator");
+    expect(res.summary.l0Tokens).toBeGreaterThan(0);
+    expect(res.summary.l0Tokens).toBeLessThanOrEqual(350);
+
+    // User Library override of ramulus-core wins over built-in and keeps source="library".
+    const coreSkills = res.adoption.skills.filter((s) => s.name === "ramulus-core");
+    expect(coreSkills).toHaveLength(1);
+    expect(coreSkills[0]?.source).toBe("library");
+    expect(coreSkills[0]?.text).toBe("# Custom Core Override");
+
+    // User Library skill appears ahead of built-ins; built-ins preserve source="builtin".
+    const skillNames = res.adoption.skills.map((s) => s.name);
+    expect(skillNames.indexOf("team-release-check")).toBeLessThan(skillNames.indexOf("ramulus-worktree"));
+    expect(res.adoption.skills.find((s) => s.name === "ramulus-worktree")?.source).toBe("builtin");
+    expect(skillNames).not.toContain("ramulus-pet-main");
+
+    // Referenced standalone Suite roles are exposed as native subagents for Claude.
+    expect(res.adoption.subagents?.map((a) => a.name).sort()).toEqual(["builder", "researcher", "reviewer"]);
+
+    // Standalone profile derives orchestration scenario and mounts builder cleanly.
+    const withBuilderProfile = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "claude",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      profileName: "builder",
+      catalog,
+    });
+    expect(withBuilderProfile.profile?.name).toBe("builder");
+    expect(withBuilderProfile.adoption.guidanceScenario).toBe("orchestration");
+    expect(withBuilderProfile.adoption.skills.map((s) => s.name)).toContain("ramulus-computer");
+    expect(withBuilderProfile.summary.l0Tokens).toBeLessThanOrEqual(350);
+
+    // Empty custom catalog sets summary.systemRouter to false.
+    const emptyCatalogDir = makeTempDir("ramulus-empty-cat-");
+    mkdirSync(join(emptyCatalogDir, "skills"), { recursive: true });
+    const emptyCatalog = new ProfileCatalog(emptyCatalogDir);
+    const emptyRes = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      catalog: emptyCatalog,
+    });
+    expect(emptyRes.summary.systemRouter).toBe(false);
+    expect(emptyRes.adoption.guidanceScenario).toBe("default");
+    expect(emptyRes.summary.l0Tokens).toBeGreaterThan(0);
+    expect(emptyRes.summary.l0Tokens).toBeLessThanOrEqual(350);
+  });
+
+  it("isolates ramulus-pet-main, ramulus-pet-worker, and ramulus-pet-delegate by Pet role and computes deterministic workspaceRevision", () => {
+    const catalog = new ProfileCatalog();
+
+    const mainRes = resolvePetAdoption({
+      workspaceId: "pet_1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      petRole: "main",
+      agentsManagedBlock: "managed v1",
+      soulMarkdown: "# Ramulus",
+      memoryMarkdown: "- [pref] concise",
+      permissionMode: "ask",
+      catalog,
+    });
+    const mainSkills = mainRes.adoption.skills.map((s) => s.name);
+    expect(mainRes.adoption.guidanceScenario).toBe("pet");
+    expect(mainRes.summary.guidanceScenario).toBe("pet");
+    expect(mainRes.summary.systemRouter).toBe(true);
+    expect(mainRes.adoption.l0Bootstrap).toContain("ramulus-pet-main");
+    expect(mainSkills).toContain("ramulus-pet-main");
+    expect(mainSkills).toContain("ramulus-core");
+    expect(mainSkills).toContain("ramulus-genui");
+    expect(mainSkills).not.toContain("ramulus-pet-worker");
+    expect(mainSkills).not.toContain("ramulus-pet-delegate");
+    expect(mainRes.summary.l0Tokens).toBeLessThanOrEqual(350);
+    expect(mainRes.workspaceRevision).toMatch(/^sha256:[a-f0-9]{64}$/);
+
+    const workerRes = resolvePetAdoption({
+      workspaceId: "pet_1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      petRole: "worker",
+      catalog,
+    });
+    expect(workerRes.adoption.guidanceScenario).toBe("pet");
+    expect(workerRes.adoption.l0Bootstrap).toContain("ramulus-pet-worker");
+    expect(workerRes.adoption.skills.map((s) => s.name)).toContain("ramulus-pet-worker");
+    expect(workerRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-main");
+    expect(workerRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-delegate");
+
+    const delegateRes = resolvePetAdoption({
+      workspaceId: "pet_1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      petRole: "delegate",
+      catalog,
+    });
+    expect(delegateRes.adoption.guidanceScenario).toBe("pet");
+    expect(delegateRes.adoption.l0Bootstrap).toContain("ramulus-pet-delegate");
+    expect(delegateRes.adoption.skills.map((s) => s.name)).toContain("ramulus-pet-delegate");
+    expect(delegateRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-main");
+    expect(delegateRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-worker");
+
+    // Plain workbench worker gets zero ramulus-pet-* skills
+    const plainRes = resolveAgentAdoption({
+      workspaceId: "ws_1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      catalog,
+    });
+    expect(plainRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-main");
+    expect(plainRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-worker");
+    expect(plainRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-pet-delegate");
+
+    // workspaceRevision is deterministic and reacts to SOUL.md and AgentGrant changes
+    const fallbackDigest = `sha256:${"0".repeat(64)}`;
+    const revA = computePetWorkspaceRevision({
+      agentsManagedBlock: "m",
+      soulMarkdown: "# A",
+      memoryMarkdown: "",
+      instructions: "",
+      skills: [{ name: "ramulus-pet-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
+      grant: { readOnly: false, permissionMode: "ask" },
+    });
+    const revASame = computePetWorkspaceRevision({
+      agentsManagedBlock: "m",
+      soulMarkdown: "# A",
+      memoryMarkdown: "",
+      instructions: "",
+      skills: [{ name: "ramulus-pet-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
+      grant: { readOnly: false, permissionMode: "ask" },
+    });
+    const revB = computePetWorkspaceRevision({
+      agentsManagedBlock: "m",
+      soulMarkdown: "# A (edited)",
+      memoryMarkdown: "",
+      instructions: "",
+      skills: [{ name: "ramulus-pet-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
+      grant: { readOnly: false, permissionMode: "ask" },
+    });
+    const revGrantChanged = computePetWorkspaceRevision({
+      agentsManagedBlock: "m",
+      soulMarkdown: "# A",
+      memoryMarkdown: "",
+      instructions: "",
+      skills: [{ name: "ramulus-pet-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
+      grant: {
+        readOnly: false,
+        permissionMode: "ask",
+        workspaceGrants: [{ scopeKind: "workspace", scopeId: "ws-1", access: "workspace" }],
+      },
+    });
+    expect(revA).toBe(revASame);
+    expect(revB).not.toBe(revA);
+    expect(revGrantChanged).not.toBe(revA);
+  });
+});
+
+describe("portable package security & export/import round-trip", () => {
+  it("rejects symlinks, executable scripts, and hidden dotfiles", () => {
+    const dir = makeTempDir("ramulus-sec-");
+    writeFileSync(join(dir, "SKILL.md"), "---\nname: bad-skill\ndescription: Bad skill\n---\n# Bad\n", "utf8");
+    writeFileSync(join(dir, "run.sh"), "#!/bin/sh\necho hi\n", "utf8");
+    chmodSync(join(dir, "run.sh"), 0o755);
+    writeFileSync(join(dir, ".secret"), "nope", "utf8");
+    symlinkSync(join(dir, "SKILL.md"), join(dir, "link.md"));
+
+    const result = validatePackageDirectory(dir);
+    expect(result.ok).toBe(false);
+    const codes = new Set(result.issues.map((i) => i.code));
+    expect(codes.has("executable_script_forbidden")).toBe(true);
+    expect(codes.has("hidden_file_forbidden")).toBe(true);
+    expect(codes.has("symlink_forbidden")).toBe(true);
+  });
+
+  it("round-trips export -> validate -> import for Skill, Profile, and Suite", () => {
+    const catalog = new ProfileCatalog();
+    const outRoot = makeTempDir("ramulus-export-");
+
+    const origSkill = catalog.getSkill("ramulus-worktree");
+    expect(origSkill).toBeTruthy();
+    if (!origSkill) return;
+    const skillDir = join(outRoot, "skill");
+    const skillExp = exportSkillPackage(origSkill, skillDir);
+    const skillVal = validatePackageDirectory(skillDir);
+    expect(skillVal.ok).toBe(true);
+    expect(skillExp.digest).toBe(origSkill.digest);
+    expect(skillVal.digest).toBe(skillExp.digest);
+    const reSkill = loadSkillDirectory(skillDir, "library").pkg;
+    expect(reSkill?.name).toBe(origSkill.name);
+    expect(reSkill?.digest).toBe(origSkill.digest);
+    expect(Object.keys(reSkill?.references ?? {}).sort()).toEqual(Object.keys(origSkill.references).sort());
+
+    const origProfile = catalog.getProfile("coordinator");
+    expect(origProfile).toBeTruthy();
+    if (!origProfile) return;
+    const profileDir = join(outRoot, "profile");
+    const profileExp = exportProfilePackage(origProfile, profileDir);
+    const profileVal = validatePackageDirectory(profileDir);
+    expect(profileVal.ok).toBe(true);
+    expect(profileExp.digest).toBe(origProfile.digest);
+    expect(profileVal.digest).toBe(profileExp.digest);
+    const reProfile = loadProfileDirectory(profileDir, "library").pkg;
+    expect(reProfile?.name).toBe(origProfile.name);
+    expect(reProfile?.digest).toBe(origProfile.digest);
+    expect(reProfile?.whenToUse).toBe(origProfile.whenToUse);
+    expect(reProfile?.starters).toEqual(origProfile.starters);
+
+    const revOrig = catalog.getProfile("reviewer");
+    expect(revOrig).toBeTruthy();
+    if (!revOrig) return;
+    const revDir = join(outRoot, "reviewer");
+    const revExp = exportProfilePackage(revOrig, revDir);
+    const revVal = validatePackageDirectory(revDir);
+    expect(revVal.ok).toBe(true);
+    expect(revExp.digest).toBe(revOrig.digest);
+    expect(revVal.digest).toBe(revExp.digest);
+    const reRev = loadProfileDirectory(revDir, "library").pkg;
+    expect(reRev?.access).toBe(revOrig.access);
+    expect(reRev?.digest).toBe(revOrig.digest);
+
+    const origSuite = catalog.getSuite("parallel-fanout");
+    expect(origSuite).toBeTruthy();
+    if (!origSuite) return;
+    const suiteDir = join(outRoot, "suite");
+    const suiteExp = exportSuitePackage(origSuite, suiteDir);
+    const suiteVal = validatePackageDirectory(suiteDir);
+    expect(suiteVal.ok).toBe(true);
+    expect(suiteExp.digest).toBe(origSuite.digest);
+    expect(suiteVal.digest).toBe(suiteExp.digest);
+    const reSuite = loadSuiteDirectory(suiteDir, "library").pkg;
+    expect(reSuite?.name).toBe(origSuite.name);
+    expect(reSuite?.digest).toBe(origSuite.digest);
+    expect(reSuite?.orchestration).toEqual(origSuite.orchestration);
+    expect(reSuite?.requiresProfiles).toEqual(origSuite.requiresProfiles);
+    expect(reSuite?.templates).toEqual(origSuite.templates);
+
+    // Self-contained bundled export embeds referenced standalone Profiles into profiles/ and validates cleanly.
+    const bundledSuiteDir = join(outRoot, "suite-bundled");
+    const bundleProfiles = (origSuite.requiresProfiles ?? [])
+      .map((slug) => catalog.getProfile(slug))
+      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    exportSuitePackage(origSuite, bundledSuiteDir, { bundleProfiles });
+    const bundledVal = validatePackageDirectory(bundledSuiteDir, { knownProfileNames: new Set() });
+    expect(bundledVal.ok).toBe(true);
+    expect(bundledVal.issues.filter((i) => i.severity === "error")).toEqual([]);
+    const bundledValDefault = validatePackageDirectory(bundledSuiteDir);
+    expect(bundledValDefault.ok).toBe(true);
+    expect(bundledValDefault.issues).toEqual([]);
+    const bundledReload = loadSuiteDirectory(bundledSuiteDir, "library", { knownProfileNames: new Set() }).pkg;
+    expect(bundledReload?.profiles.map((p) => p.name).sort()).toEqual(bundleProfiles.map((p) => p.name).sort());
+    expect(bundledReload?.requiresProfiles ?? []).toEqual([]);
+
+    // Tampering with an exported file must fail manifest digest validation.
+    writeFileSync(join(suiteDir, "SUITE.md"), `${readFileSync(join(suiteDir, "SUITE.md"), "utf8")}\n<!-- tamper -->\n`);
+    const tampered = validatePackageDirectory(suiteDir);
+    expect(tampered.ok).toBe(false);
+    expect(tampered.issues.some((i) => i.code === "manifest_digest_mismatch")).toBe(true);
+  });
+
+  it("rejects a Suite whose entryProfile is undeclared and missing from profiles/ and known built-ins, while accepting external entryProfile declared in requiresProfiles", () => {
+    const dir = makeTempDir("ramulus-bad-suite-");
+    mkdirSync(join(dir, "profiles", "worker"), { recursive: true });
+    writeFileSync(join(dir, "SUITE.md"), "---\nname: broken\ndescription: Broken suite\n---\n# Broken\n", "utf8");
+    writeFileSync(
+      join(dir, "orchestration.yaml"),
+      "schemaVersion: 1\nmode: hub-spoke\nentryProfile: missing-lead\nworktreePolicy: none\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "profiles", "worker", "PROFILE.md"),
+      "---\nname: worker\ndescription: Worker\ngrantPreset: worker\n---\n# Worker\n",
+      "utf8",
+    );
+
+    const res = validatePackageDirectory(dir);
+    expect(res.ok).toBe(false);
+    expect(res.issues.some((i) => i.code === "missing_entry_profile")).toBe(true);
+
+    // Declaring the external entryProfile in requiresProfiles validates with only an external_profile_ref warning.
+    const refDir = makeTempDir("ramulus-ext-ref-suite-");
+    writeFileSync(
+      join(refDir, "SUITE.md"),
+      "---\nname: external-ref\ndescription: Suite referencing an external lead\nrequiresProfiles: [team-lead]\n---\n# External Ref\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(refDir, "orchestration.yaml"),
+      "schemaVersion: 1\nmode: hub-spoke\nentryProfile: team-lead\nworktreePolicy: none\n",
+      "utf8",
+    );
+    const refRes = validatePackageDirectory(refDir);
+    expect(refRes.ok).toBe(true);
+    expect(refRes.issues.some((i) => i.code === "external_profile_ref" && i.severity === "warning")).toBe(true);
+  });
+
+  it("round-trips starters, archetype, executor, preferHeterogeneousFrom, requiredHostTags, category, and whenToUse identically", () => {
+    const starters = [
+      { label: "Trace #123: alpha, beta", prompt: 'Check "quoted" path/file.ts#L1-L5, then verify.' },
+      { label: "Run QA", prompt: "Inspect multi-viewport screenshots and report findings." },
+    ];
+    const rendered = renderFrontmatter(
+      {
+        name: "custom-suite",
+        version: "1.0.0",
+        description: "Custom suite",
+        category: "quality",
+        whenToUse: "When testing frontmatter round-trip.",
+        starters,
+      },
+      "# Custom Suite\n",
+    );
+    const parsed = parseFrontmatter(rendered);
+    expect(parsed.data.category).toBe("quality");
+    expect(parsed.data.whenToUse).toBe("When testing frontmatter round-trip.");
+    expect(parsed.data.starters).toEqual(starters);
+
+    const outRoot = makeTempDir("ramulus-meta-rt-");
+    const catalog = new ProfileCatalog();
+    for (const suiteName of [
+      "goal-driven",
+      "spec-driven",
+      "parallel-fanout",
+      "cross-host",
+      "council",
+      "bakeoff",
+    ] as const) {
+      const orig = catalog.getSuite(suiteName);
+      expect(orig).toBeTruthy();
+      if (!orig) continue;
+      const suiteDir = join(outRoot, suiteName);
+      const exp = exportSuitePackage(orig, suiteDir);
+      const val = validatePackageDirectory(suiteDir);
+      expect(val.ok).toBe(true);
+      expect(val.issues).toEqual([]);
+      expect(exp.digest).toBe(orig.digest);
+      expect(val.digest).toBe(orig.digest);
+      const re = loadSuiteDirectory(suiteDir, "library").pkg;
+      expect(re?.digest).toBe(orig.digest);
+      expect(re?.category).toBe(orig.category);
+      expect(re?.whenToUse).toBe(orig.whenToUse);
+      expect(re?.starters).toEqual(orig.starters);
+    }
+
+    // Also test profile with explicit executor, archetype, preferHeterogeneousFrom, requiredHostTags
+    const customProfDir = join(outRoot, "custom-prof");
+    mkdirSync(customProfDir, { recursive: true });
+    writeFileSync(
+      join(customProfDir, "PROFILE.md"),
+      renderFrontmatter(
+        {
+          name: "custom-critic",
+          version: "1.0.0",
+          description: "Custom critic role",
+          grantPreset: "readonly",
+          archetype: "critic",
+          executor: "gemini",
+          preferHeterogeneousFrom: ["builder", "worker"],
+          requiredHostTags: ["display:virtual"],
+          nativeSubagentEligible: true,
+        },
+        "# Custom Critic\n",
+      ),
+      "utf8",
+    );
+    const profLoad = loadProfileDirectory(customProfDir, "library");
+    expect(profLoad.issues).toEqual([]);
+    expect(profLoad.pkg?.archetype).toBe("critic");
+    expect(profLoad.pkg?.executor).toBe("gemini");
+    expect(profLoad.pkg?.preferHeterogeneousFrom).toEqual(["builder", "worker"]);
+    expect(profLoad.pkg?.requiredHostTags).toEqual(["display:virtual"]);
+    if (profLoad.pkg) {
+      const profExportDir = join(outRoot, "custom-prof-export");
+      const exp = exportProfilePackage(profLoad.pkg, profExportDir);
+      const val = validatePackageDirectory(profExportDir);
+      expect(val.ok).toBe(true);
+      expect(val.digest).toBe(profLoad.pkg.digest);
+      expect(exp.digest).toBe(profLoad.pkg.digest);
+    }
+  });
+
+  it("emits unknown_profile_ref warning for non-builtin cross-profile refs and errors on invalid archetype/category", () => {
+    const issues: import("@ramulus/core").PackageValidationIssue[] = [];
+    const files = new Map<string, string>([
+      ["SUITE.md", "---\nname: custom-ref-suite\ndescription: Custom ref suite\ncategory: quality\n---\n# Custom\n"],
+      [
+        "orchestration.yaml",
+        [
+          "schemaVersion: 1",
+          "mode: hub-spoke",
+          "entryProfile: lead",
+          "worktreePolicy: none",
+          "delegationRules:",
+          "  - fromProfile: lead",
+          "    toProfiles: [custom-library-profile]",
+          "    allowedScopes: [same-workspace]",
+          "    defaultGate: auto",
+          "    requireExplicitReport: true",
+        ].join("\n"),
+      ],
+      [
+        "profiles/lead/PROFILE.md",
+        "---\nname: lead\ndescription: Lead\ngrantPreset: coordinator\narchetype: planner\npreferHeterogeneousFrom: [another-custom-profile]\n---\n# Lead\n",
+      ],
+    ]);
+    const pkg = loadSuiteFromMap(files, "library", issues, "custom-ref-suite");
+    expect(pkg).toBeTruthy();
+    expect(issues.filter((i) => i.severity === "error")).toEqual([]);
+    expect(issues.filter((i) => i.code === "unknown_profile_ref")).toHaveLength(2);
+
+    const badFiles = new Map<string, string>([
+      ["SUITE.md", "---\nname: bad-meta\ndescription: Bad\ncategory: bogus\n---\n# Bad\n"],
+      ["orchestration.yaml", "schemaVersion: 1\nmode: single\nentryProfile: lead\nworktreePolicy: none\n"],
+      [
+        "profiles/lead/PROFILE.md",
+        "---\nname: lead\ndescription: Lead\ngrantPreset: worker\narchetype: wizard\n---\n# Lead\n",
+      ],
+    ]);
+    const badIssues: import("@ramulus/core").PackageValidationIssue[] = [];
+    loadSuiteFromMap(badFiles, "library", badIssues, "bad-meta");
+    expect(badIssues.some((i) => i.code === "invalid_suite_category" && i.severity === "error")).toBe(true);
+    expect(badIssues.some((i) => i.code === "invalid_archetype" && i.severity === "error")).toBe(true);
+  });
+
+  it("injects resolvedRosterSummary and --profile delegation rule into L0 within <= 350 tokens and converts Library entries", () => {
+    const catalog = new ProfileCatalog();
+    const res = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "claude",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      suiteName: "parallel-fanout",
+      resolvedRosterSummary: [
+        { role: "coordinator", archetype: "planner", executor: "claude" },
+        { role: "researcher", archetype: "scout", executor: "gemini" },
+        { role: "builder", archetype: "builder", executor: "codex" },
+        { role: "reviewer", archetype: "critic", executor: "claude" },
+      ],
+      catalog,
+    });
+    expect(res.summary.l0Tokens).toBeLessThanOrEqual(350);
+    expect(res.adoption.l0Bootstrap).toContain("Team (parallel-fanout): coordinator[planner]=claude");
+    expect(res.adoption.l0Bootstrap).toContain("pass --profile <role> and omit --executor/--model/--effort");
+
+    const specRes = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      suiteName: "spec-driven",
+      catalog,
+    });
+    expect(specRes.suite?.name).toBe("spec-driven");
+    expect(specRes.adoption.l0Bootstrap).toContain("Spec-driven orchestration");
+    expect(specRes.adoption.l0Bootstrap).toContain("ramulus-spec");
+    expect(specRes.adoption.l0Bootstrap).toContain("ramulus spec task check");
+    expect(specRes.summary.l0Tokens).toBeLessThanOrEqual(350);
+
+    // Stress test with many custom skills, rich envContext, and large roster to confirm L0 never exceeds 350 tokens.
+    const manySkills = Array.from({ length: 14 }, (_, idx) => ({
+      name: `custom-skill-${idx}`,
+      description: "A fairly detailed custom skill description explaining CLI usage and recovery steps.",
+      source: "library",
+    }));
+    const stressed = buildL0Bootstrap({
+      scenario: "orchestration",
+      skills: manySkills,
+      suiteName: "parallel-fanout",
+      isReadOnly: true,
+      envContext: {
+        hostName: "Very-Long-Development-Workstation-Host-Name-01",
+        workspaceName: "ramulus-monorepo-workspace-worktree-feature-branch",
+        isGit: true,
+        gitBranch: "feat/very-long-branch-name-for-stress-testing-budget",
+        isWorktree: true,
+        siblingWorktreeCount: 4,
+        activeSpecChangeCount: 5,
+        planCount: 4,
+        peerHostCount: 3,
+      },
+      resolvedRosterSummary: [
+        { role: "architect", archetype: "planner", executor: "claude" },
+        { role: "cartographer", archetype: "scout", executor: "gemini" },
+        { role: "builder", archetype: "builder", executor: "codex" },
+        { role: "contract-auditor", archetype: "critic", executor: "claude" },
+      ],
+    });
+    expect(estimateTokens(stressed)).toBeLessThanOrEqual(350);
+
+    // L0 includes concise zero-friction GenUI guidance for default & pet scenarios.
+    const defaultL0 = buildL0Bootstrap({ scenario: "default" });
+    expect(defaultL0).toContain("Visual replies (GenUI");
+    expect(defaultL0).toContain("Prefer `genui` over ASCII art");
+    expect(defaultL0).toContain("UI motion");
+    expect(defaultL0).toContain("replay");
+    expect(defaultL0).toContain(".rm-card");
+    expect(defaultL0).toContain("abs paths in `data-rm-img`/`data-src`/`data-rm-video`");
+    expect(estimateTokens(defaultL0)).toBeLessThanOrEqual(260);
+
+    // L0 surfaces explicit Browser & Computer routing when Host reports them ready, while respecting token caps.
+    const defaultReadyL0 = buildL0Bootstrap({
+      scenario: "default",
+      envContext: { workspaceName: "demo", browserReady: true, computerReady: true },
+    });
+    expect(defaultReadyL0).toContain("**Browser & Computer (live):**");
+    expect(defaultReadyL0).toContain('"$RAMULUS_CLI_BIN" browser');
+    expect(defaultReadyL0).toContain('"$RAMULUS_CLI_BIN" computer');
+    expect(estimateTokens(defaultReadyL0)).toBeLessThanOrEqual(350);
+
+    const browserOnlyL0 = buildL0Bootstrap({
+      scenario: "default",
+      envContext: { workspaceName: "demo", browserReady: true, computerReady: false },
+    });
+    expect(browserOnlyL0).toContain("**Browser (live):**");
+    expect(browserOnlyL0).not.toContain("ramulus-computer");
+
+    const copilotBrowserL0 = buildL0Bootstrap({
+      scenario: "browser",
+      envContext: { workspaceName: "demo", browserReady: true, computerReady: true },
+    });
+    expect(copilotBrowserL0).not.toContain("**Browser & Computer (live):**");
+
+    const petL0 = buildL0Bootstrap({ scenario: "pet", petRole: "main" });
+    expect(petL0).toContain("Visual replies (GenUI");
+    expect(petL0).toContain("ramulus pet publish");
+    expect(petL0).toContain("UI motion");
+    expect(petL0).toContain("abs paths in `data-rm-img`/`data-src`/`data-rm-video`");
+    expect(estimateTokens(petL0)).toBeLessThanOrEqual(260);
+
+    // Pet main surfaces Browser when ready (computer remains gated by explicit computerScope); Pet worker omits both.
+    const petMainReadyL0 = buildL0Bootstrap({
+      scenario: "pet",
+      petRole: "main",
+      envContext: { workspaceName: "demo", browserReady: true, computerReady: true },
+    });
+    expect(petMainReadyL0).toContain("**Browser (live):**");
+    expect(petMainReadyL0).not.toContain("ramulus-computer");
+    expect(estimateTokens(petMainReadyL0)).toBeLessThanOrEqual(350);
+
+    const petWorkerReadyL0 = buildL0Bootstrap({
+      scenario: "pet",
+      petRole: "worker",
+      envContext: { workspaceName: "demo", browserReady: true, computerReady: true },
+    });
+    expect(petWorkerReadyL0).not.toContain("**Browser");
+    expect(petWorkerReadyL0).not.toContain("**Computer");
+
+    const profPkg = libraryProfileToPackage({
+      id: "lib-prof-1",
+      revision: 1,
+      createdAt: 1,
+      targets: [],
+      resource: {
+        kind: "profile",
+        name: "my-critic",
+        description: "Critic",
+        text: "# Critic",
+        archetype: "critic",
+        executor: "claude",
+        preferHeterogeneousFrom: ["builder"],
+        requiredHostTags: ["computer:ready"],
+      },
+    });
+    expect(profPkg?.archetype).toBe("critic");
+    expect(profPkg?.executor).toBe("claude");
+    expect(profPkg?.preferHeterogeneousFrom).toEqual(["builder"]);
+    expect(profPkg?.requiredHostTags).toEqual(["computer:ready"]);
+
+    const suitePkg = librarySuiteToPackage({
+      id: "lib-suite-1",
+      revision: 1,
+      createdAt: 1,
+      targets: [],
+      resource: {
+        kind: "suite",
+        name: "my-suite",
+        description: "My suite",
+        category: "quality",
+        whenToUse: "Use for custom quality loops.",
+        starters: [{ label: "Run check", prompt: "Verify layout" }],
+        text: "# Suite",
+        orchestration: {
+          schemaVersion: 1,
+          mode: "hub-spoke",
+          entryProfile: "lead",
+          worktreePolicy: "none",
+          delegationRules: [],
+          acceptanceGates: [],
+        },
+        profiles: [
+          {
+            kind: "profile",
+            name: "lead",
+            description: "Lead",
+            text: "# Lead",
+            archetype: "planner",
+          },
+        ],
+      },
+    });
+    expect(suitePkg?.category).toBe("quality");
+    expect(suitePkg?.whenToUse).toBe("Use for custom quality loops.");
+    expect(suitePkg?.starters).toEqual([{ label: "Run check", prompt: "Verify layout" }]);
+    expect(suitePkg?.profiles[0]?.archetype).toBe("planner");
+
+    // Preserve Skill domain across Library converters.
+    const skillPkg = librarySkillToPackage({
+      id: "lib-skill-1",
+      revision: 1,
+      createdAt: 1,
+      targets: [],
+      resource: {
+        kind: "skill",
+        name: "spec-lint",
+        description: "Lint spec docs",
+        text: "# Spec Lint",
+        domain: "spec",
+      },
+    });
+    expect(skillPkg?.domain).toBe("spec");
+
+    const suiteWithSkillsPkg = librarySuiteToPackage({
+      id: "lib-suite-skills",
+      revision: 1,
+      createdAt: 1,
+      targets: [],
+      resource: {
+        kind: "suite",
+        name: "suite-with-skills",
+        description: "Suite preserving skill metadata",
+        text: "# Suite",
+        orchestration: {
+          schemaVersion: 1,
+          mode: "hub-spoke",
+          entryProfile: "lead",
+          worktreePolicy: "none",
+          delegationRules: [],
+          acceptanceGates: [],
+        },
+        profiles: [
+          {
+            kind: "profile",
+            name: "lead",
+            description: "Lead",
+            text: "# Lead",
+            bundledSkills: [
+              {
+                kind: "skill",
+                name: "lead-check",
+                description: "Lead check",
+                text: "# Lead Check",
+                domain: "orchestration",
+              },
+            ],
+          },
+        ],
+        sharedSkills: [
+          {
+            kind: "skill",
+            name: "shared-worktree-rule",
+            description: "Worktree rule",
+            text: "# Worktree Rule",
+            domain: "worktree",
+          },
+        ],
+      },
+    });
+    expect(suiteWithSkillsPkg?.profiles[0]?.bundledSkills[0]?.domain).toBe("orchestration");
+    expect(suiteWithSkillsPkg?.sharedSkills[0]?.domain).toBe("worktree");
+  });
+
+  it("filters built-in skills and strips matching L0 guidance lines according to builtinSkillsPolicy", () => {
+    const partial = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "1.0.0",
+      libraryEntries: [],
+      envContext: {
+        hostName: "Mac",
+        projectName: "demo",
+        workspaceName: "main",
+        browserReady: true,
+        computerReady: true,
+      },
+      builtinSkillsPolicy: {
+        enabled: true,
+        disabled: ["ramulus-genui", "ramulus-browser", "ramulus-core"],
+      },
+    });
+    const partialBuiltins = partial.adoption.skills.filter((s) => s.source === "builtin").map((s) => s.name);
+    expect(partialBuiltins).not.toContain("ramulus-genui");
+    expect(partialBuiltins).not.toContain("ramulus-browser");
+    expect(partialBuiltins).not.toContain("ramulus-core");
+    expect(partialBuiltins).toContain("ramulus-computer");
+    expect(partialBuiltins).toContain("ramulus-worktree");
+    expect(partial.summary.systemRouter).toBe(true);
+    expect(partial.adoption.l0Bootstrap).not.toContain("ramulus-genui");
+    expect(partial.adoption.l0Bootstrap).not.toContain("ramulus-browser");
+    expect(partial.adoption.l0Bootstrap).not.toContain("ramulus-core");
+    expect(partial.adoption.l0Bootstrap).toContain("ramulus-computer");
+    expect(partial.adoption.l0Bootstrap).toContain("Ready: computer");
+    expect(partial.adoption.l0Bootstrap).not.toContain("Ready: browser");
+
+    const allOff = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "1.0.0",
+      libraryEntries: [],
+      envContext: {
+        hostName: "Mac",
+        projectName: "demo",
+        workspaceName: "main",
+        browserReady: true,
+        computerReady: true,
+      },
+      builtinSkillsPolicy: { enabled: false, disabled: [] },
+    });
+    expect(allOff.adoption.skills.filter((s) => s.source === "builtin")).toEqual([]);
+    expect(allOff.summary.systemRouter).toBe(false);
+    expect(allOff.adoption.l0Bootstrap).not.toContain("ramulus-env");
+    expect(allOff.adoption.l0Bootstrap).not.toContain("ramulus-genui");
+    expect(allOff.adoption.l0Bootstrap).not.toContain("ramulus-browser");
+    expect(allOff.adoption.l0Bootstrap).not.toContain("ramulus-computer");
+    expect(allOff.adoption.l0Bootstrap).not.toContain("RAMULUS_CLI_BIN");
+    expect(allOff.adoption.l0Bootstrap).toContain("Workspace main");
+
+    // Dedicated launch surfaces keep their required skill while honoring other disabled built-ins.
+    const browserCopilot = resolveAgentAdoption({
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "1.0.0",
+      libraryEntries: [],
+      guidanceScenario: "browser",
+      builtinSkillsPolicy: { enabled: false, disabled: [] },
+    });
+    expect(browserCopilot.adoption.skills.filter((s) => s.source === "builtin").map((s) => s.name)).toEqual([
+      "ramulus-browser",
+    ]);
+    expect(browserCopilot.adoption.l0Bootstrap).toContain("ramulus-browser");
+    expect(browserCopilot.adoption.l0Bootstrap).not.toContain("ramulus-computer");
+    expect(browserCopilot.adoption.l0Bootstrap).not.toContain("ramulus-genui");
+
+    // Pet role skills remain mounted and disjoint even when general built-in skills are off.
+    const petMain = resolveAgentAdoption({
+      workspaceId: "pet:p1",
+      executor: "codex",
+      cliVersion: "1.0.0",
+      libraryEntries: [],
+      petRole: "main",
+      builtinSkillsPolicy: { enabled: false, disabled: [] },
+    });
+    expect(petMain.adoption.skills.filter((s) => s.source === "builtin").map((s) => s.name)).toEqual([
+      "ramulus-pet-main",
+    ]);
+  });
+});

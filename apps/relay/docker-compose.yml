@@ -1,0 +1,48 @@
+# One-command self-hosted Ramulus Relay + Zero-Install Mobile Web/H5 + Automatic Let's Encrypt HTTPS/WSS.
+#
+# Quickstart:
+#   1. Point a DNS A/AAAA record (e.g. relay.yourdomain.com) at this server.
+#   2. Generate a master secret:
+#        openssl rand -base64 36 | tr '+/' '-_' | tr -d '='
+#   3. Start:
+#        RELAY_DOMAIN=relay.yourdomain.com \
+#        RAMULUS_RELAY_MASTER_SECRET=<your-secret> \
+#        RAMULUS_RELAY_ENROLLMENT_KEY=<optional-private-passphrase> \
+#        docker compose -f apps/relay/docker-compose.yml up -d --build
+
+services:
+  relay:
+    build:
+      context: ../..
+      dockerfile: apps/relay/Dockerfile
+    restart: unless-stopped
+    environment:
+      RAMULUS_RELAY_HOST: 0.0.0.0
+      RAMULUS_RELAY_PORT: 4318
+      RAMULUS_RELAY_MASTER_SECRET: ${RAMULUS_RELAY_MASTER_SECRET:?Set RAMULUS_RELAY_MASTER_SECRET (>= 32 chars)}
+      RAMULUS_RELAY_ENROLLMENT_KEY: ${RAMULUS_RELAY_ENROLLMENT_KEY:-}
+      RAMULUS_RELAY_PUBLIC_URL: https://${RELAY_DOMAIN:?Set RELAY_DOMAIN (e.g. relay.yourdomain.com)}
+      RAMULUS_RELAY_WEB_DIST: /app/apps/web/dist
+      RAMULUS_PUSH_GATEWAY_TOKEN: ${RAMULUS_PUSH_GATEWAY_TOKEN:-}
+    expose:
+      - "4318"
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - relay
+    environment:
+      RELAY_DOMAIN: ${RELAY_DOMAIN:?Set RELAY_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

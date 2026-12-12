@@ -1,0 +1,1638 @@
+/* Lazy-loaded Workbench Right Inspector body styles (Files, Changes, Structure). */
+/* ── 3. Unified Workbench Right Container & Stationary Workspace Card ────── */
+.rbody:has(> .rb-wb) {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.rb-wb {
+  --rb-pad: 10px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  contain: layout style;
+}
+
+.rb-pane-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rb-pane {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rb-pane.is-active {
+  animation: rb-pane-in 160ms var(--ease-expo);
+}
+
+.rctx-collapse {
+  flex: none;
+  min-width: 0;
+}
+
+.rb-wb .rctx {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: auto;
+  min-height: 46px;
+  margin: 4px var(--rb-pad) 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  background: var(--chrome-card);
+  border: 1px solid var(--chrome-border);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  flex: none;
+  min-width: 0;
+}
+
+.rb-peek-tabs + .rbody .rb-wb .rctx {
+  margin-top: 8px;
+}
+
+.rctx-mark {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-mark);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  color: var(--secondary);
+}
+
+.rctx-mark.is-home {
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+  color: var(--brand-accent);
+}
+
+.rctx-mark.is-remote {
+  background: color-mix(in oklab, var(--status-running) 12%, transparent);
+  color: var(--status-running);
+}
+
+.rctx-mark .i {
+  width: 15px;
+  height: 15px;
+}
+
+.rb-wb .rctx-id {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  line-height: 1.3;
+}
+
+.rb-wb .rctx-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rb-wb .rctx-top b {
+  flex: 0 1 auto;
+  max-width: none;
+  min-width: 0;
+  font-size: var(--text-nav, 13.5px);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rb-wb .rctx .ref {
+  margin: 0 0 0 auto;
+  height: 20px;
+  padding: 0 6px;
+  gap: 3px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+  font: 500 var(--text-micro) / 1 var(--font-mono);
+  color: var(--secondary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .rctx .ref .i {
+  width: 11px;
+  height: 11px;
+  margin-right: 0;
+}
+
+.rb-wb .rctx .ref .i:last-child {
+  margin-left: 1px;
+}
+
+.rb-wb .rctx-wt-n {
+  font-size: var(--text-micro);
+  line-height: 14px;
+  padding: 0 4.5px;
+}
+
+.rb-wb .rctx-path {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  border-radius: 4px;
+  font: var(--text-micro) / 1.35 var(--font-mono);
+  color: var(--secondary);
+  opacity: 0.78;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .rctx-path-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .rctx-path:hover {
+    color: var(--text);
+    opacity: 1;
+  }
+}
+
+.rb-wb .rctx-path:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+/* ── 4. Zero-Layout-Shift SWR Bar, Capsule Search & Action Toolbar ───────── */
+.rb-wb .fpanel {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.fpanel-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 var(--rb-pad) 6px;
+}
+
+.fhead {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 var(--rb-pad) 6px;
+  flex: none;
+}
+
+.fhead .fbar {
+  padding: 0;
+  gap: 6px;
+}
+
+.fhead .fsearch {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: var(--filter-h, 32px);
+  padding: 0 6px 0 11px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-well);
+  border: 1px solid var(--chrome-border);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  color: var(--secondary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .fhead .fsearch:hover {
+    background: var(--chrome-well-hover);
+    border-color: color-mix(in oklab, var(--text) 14%, var(--chrome-border));
+  }
+}
+
+.fhead .fsearch:focus-within {
+  background: var(--chrome-well-focus);
+  border-color: color-mix(in oklab, var(--focus) 58%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus) 14%, transparent);
+  color: var(--text);
+}
+
+.fhead .fsearch > .i {
+  width: 14px;
+  height: 14px;
+  color: var(--secondary);
+  flex: none;
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+
+.fhead .fsearch:focus-within > .i {
+  color: var(--brand-accent);
+}
+
+.fhead .fsearch input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: var(--text-nav, 13.5px);
+  color: var(--text);
+}
+
+.fhead .fsearch input::placeholder {
+  color: color-mix(in oklab, var(--secondary) 82%, transparent);
+}
+
+.ftoolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 2px;
+}
+
+.ftoolbar-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ftoolbar-count {
+  font-size: var(--text-caption, 12px);
+  font-weight: 500;
+  color: color-mix(in oklab, var(--secondary) 86%, transparent);
+  white-space: nowrap;
+}
+
+.f-unsaved-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--status-attention) 12%, transparent);
+  color: var(--status-attention);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+
+.ftoolbar-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.ftoolbar-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--hairline);
+  margin: 0 2px;
+  flex: none;
+}
+
+.rb-wb .changes-stale {
+  margin: 0 var(--rb-pad) 6px;
+  padding: 6px 9px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--status-attention) 9%, transparent);
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+.changes-stale-copy {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  color: inherit;
+  text-decoration: none;
+}
+
+.changes-stale-err {
+  display: block;
+  font-size: var(--text-caption);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+/* ── 5. Gutter-Separated `.row-pill` File / Changes / Structure Trees ────── */
+.rb-wb .ftree {
+  flex: 1;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  contain: layout style paint;
+  padding: 2px var(--rb-pad) 16px;
+  margin: 0;
+  --indent: 14px;
+  --fguide: color-mix(in oklab, var(--text) 10%, transparent);
+  --fguide-deep: color-mix(in oklab, var(--text) 7.5%, transparent);
+  --fguide-hover: color-mix(in oklab, var(--text) 16%, transparent);
+}
+
+:root[data-appearance="dark"] .rb-wb .ftree {
+  --fguide: color-mix(in oklab, var(--text) 12%, transparent);
+  --fguide-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
+  --fguide-hover: color-mix(in oklab, var(--text) 20%, transparent);
+}
+
+.rb-wb .ftree-inner {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.rb-wb .ftree-virt {
+  width: 100%;
+}
+
+.rb-wb .ftree-virt-item {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+}
+
+.rb-wb .ftree .row.frow {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-height: 0;
+  padding: 1px 0;
+  gap: 0;
+  border-radius: 0;
+  background: transparent;
+  outline: none;
+  position: relative;
+  text-align: left;
+}
+
+.rb-wb .ftree .row.frow[aria-selected="true"],
+.rb-wb .ftree .row.frow[aria-current="true"] {
+  background: transparent;
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:hover {
+    background: transparent;
+  }
+}
+
+.rb-wb .ftree .row.frow:focus-visible {
+  outline: none;
+}
+
+.rb-wb .ftree .row.frow > .row-pill {
+  flex: 1;
+  min-width: 0;
+  margin-left: calc(var(--d, 0) * var(--indent));
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--row-file, 31px);
+  padding: 0 8px 0 5px;
+  border-radius: var(--radius-nav);
+  color: var(--text);
+  font-size: var(--text-nav, 13.5px);
+  line-height: 1.35;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 110ms var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:hover > .row-pill {
+    background: color-mix(in oklab, var(--text) 5%, transparent);
+  }
+}
+
+.rb-wb .ftree .row.frow:active:not(:has(button:active)) > .row-pill {
+  transform: scale(0.988);
+}
+
+.rb-wb .ftree .row.frow:is([aria-selected="true"], [aria-current="true"]) > .row-pill {
+  background: var(--chrome-selection);
+  color: var(--selection-text);
+  box-shadow: var(--chrome-selection-shadow);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:is([aria-selected="true"], [aria-current="true"]):hover > .row-pill {
+    background: var(--chrome-selection-hover);
+  }
+}
+
+.rb-wb .ftree .row.frow:focus-visible > .row-pill {
+  box-shadow:
+    inset 0 0 0 1.5px var(--focus),
+    0 0 0 2px color-mix(in oklab, var(--focus) 14%, transparent);
+}
+
+/* Living pixel-centered ancestor guides sitting cleanly outside `.row-pill` */
+.rb-wb .ftree .guide {
+  position: absolute;
+  left: calc(11px + (var(--g) - 1) * var(--indent));
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--fguide);
+  pointer-events: none;
+  transition: background-color var(--motion-surface) var(--ease-standard);
+}
+
+.rb-wb .ftree .guide[data-g="3"],
+.rb-wb .ftree .guide[data-g="4"],
+.rb-wb .ftree .guide[data-g="5"],
+.rb-wb .ftree .guide[data-g="6"],
+.rb-wb .ftree .guide[data-g="7"] {
+  background: var(--fguide-deep);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree:hover .guide {
+    background: var(--fguide-hover);
+  }
+}
+
+.rb-wb .ftree .row.frow .tw {
+  width: 14px;
+  height: 14px;
+  translate: none;
+  color: color-mix(in oklab, var(--secondary) 72%, transparent);
+  flex: none;
+}
+
+.rb-wb .ftree .row.frow .tw .i {
+  width: 11px;
+  height: 11px;
+  stroke-width: 1.9;
+  transition: transform 200ms var(--ease-spring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:hover .tw {
+    color: var(--text);
+  }
+}
+
+.rb-wb .ftree .row.frow .fi {
+  width: 15px;
+  height: 15px;
+  translate: none;
+  flex: none;
+}
+
+.rb-wb .ftree .row.frow .fi img {
+  width: 15px;
+  height: 15px;
+}
+
+.rb-wb .ftree .row.frow .f-dir-ic {
+  color: color-mix(in oklab, var(--brand-accent) 48%, var(--secondary));
+}
+
+.rb-wb .ftree .row.frow .f-dir-ic .i {
+  width: 14.5px;
+  height: 14.5px;
+  --ic-wash: 0.14;
+}
+
+.rb-wb .ftree .row.frow .f-dir-ic[data-open="true"],
+.rb-wb .ftree .row.frow[data-branch-active="true"] .f-dir-ic {
+  color: var(--brand-accent);
+}
+
+.rb-wb .ftree .row.frow .f-dir-ic[data-open="true"] .i {
+  --ic-wash: 0.2;
+}
+
+.rb-wb .ftree .row.frow.is-dir .lbl .t {
+  font-weight: 400;
+}
+
+.rb-wb .ftree .row.frow[data-branch-active="true"] .lbl .t,
+.rb-wb .ftree .row.frow:is([aria-selected="true"], [aria-current="true"]) .lbl .t {
+  font-weight: 600;
+}
+
+.rb-wb .ftree .row.frow.cdir .lbl .t {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow.cdir:hover .lbl .t {
+    color: var(--text);
+  }
+}
+
+.f-hit {
+  background: color-mix(in oklab, var(--brand-accent) 20%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.rb-wb .ftree .f-match-path {
+  max-width: 42%;
+  font-size: var(--text-micro);
+  opacity: 0.78;
+}
+
+/* Floating solid-pill row actions (reclaims 32–57px of filename room without per-row backdrop-filter layers) */
+.rb-wb .ftree .row.frow .frow-acts {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%) translateX(4px) scale(0.96);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-float);
+  border: 1px solid var(--chrome-border);
+  box-shadow:
+    0 2px 8px color-mix(in oklab, var(--text) 10%, transparent),
+    inset 0 1px 0 var(--chrome-rim);
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 3;
+  transition:
+    opacity 130ms var(--ease-standard),
+    transform 170ms var(--ease-expo),
+    visibility 0s linear 130ms;
+}
+
+.rb-wb .ftree .row.frow .frow-acts .ibtn {
+  width: 22px;
+  height: 22px;
+}
+
+.rb-wb .ftree .row.frow .frow-acts .ibtn::before {
+  display: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow .frow-acts .ibtn:hover {
+    background: color-mix(in oklab, var(--text) 9%, transparent);
+    color: var(--text);
+  }
+}
+
+.rb-wb .ftree .row.frow.menu-open > .row-pill > .frow-acts,
+.rb-wb .ftree .row.frow > .row-pill > .frow-acts:focus-within {
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(-50%) translateX(0) scale(1);
+  transition-delay: 0s;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:hover > .row-pill > .frow-acts {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateY(-50%) translateX(0) scale(1);
+    transition-delay: 0s;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:focus-within:not(:hover, .menu-open) > .row-pill > .frow-acts:not(:focus-within) {
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.rb-wb .ftree .row.frow > .row-pill > :is(.meta, .fs, .f-dirty-dot) {
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .ftree .row.frow.menu-open > .row-pill > :is(.meta, .fs, .f-dirty-dot),
+.rb-wb .ftree .row.frow > .row-pill:has(> .frow-acts:focus-within) > :is(.meta, .fs, .f-dirty-dot) {
+  opacity: 0;
+}
+
+.rb-wb .ftree .row.frow.menu-open > .row-pill > .lbl {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 6px));
+  mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 6px));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .ftree .row.frow:hover > .row-pill > :is(.meta, .fs, .f-dirty-dot) {
+    opacity: 0;
+  }
+  .rb-wb .ftree .row.frow:hover > .row-pill > .lbl {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 6px));
+    mask-image: linear-gradient(to right, #000 calc(100% - 54px), transparent calc(100% - 6px));
+  }
+}
+
+/* Keep slow first reads quiet so the toolbar and already loaded rows stay usable. */
+.inspector-loading {
+  min-height: var(--row-file, 31px);
+  display: flex;
+  align-items: center;
+  padding-inline: calc(var(--d, 0) * var(--indent, 0px) + 12px) 12px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.ftree-inline-err {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 8px 5px calc(8px + var(--d, 0) * var(--indent));
+  font-size: var(--text-caption);
+}
+
+.f-more-wrap {
+  padding: 4px 6px 4px calc(var(--d, 0) * var(--indent) + 22px);
+}
+
+.f-more-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .f-more-btn:hover {
+    background: color-mix(in oklab, var(--brand-accent) 17%, transparent);
+  }
+}
+
+.rb-wb .ftree-foot.is-warn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px var(--rb-pad);
+  min-height: 0;
+  font-size: var(--text-caption);
+  white-space: normal;
+  line-height: 1.4;
+  border-top: 1px solid var(--hairline);
+}
+
+.rb-wb .cwrite {
+  margin: 0;
+  padding: 8px calc(var(--rb-pad) + 2px);
+  font-size: var(--text-caption);
+  border-top: 1px solid var(--hairline);
+}
+
+/* ── 6. Agent Structure Inspector Harmonization ──────────────────────────── */
+.rb-wb .struct-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 6px var(--rb-pad) 20px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  contain: layout style paint;
+  container-type: inline-size;
+  container-name: struct;
+}
+
+.rb-wb .struct-card {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-card);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rb-wb .struct-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.rb-wb .struct-card-head > .i {
+  flex: none;
+  color: var(--secondary);
+}
+
+.rb-wb .struct-card-head > strong {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-wb .struct-count-pill {
+  flex: none;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-track);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  font-family: var(--font-mono);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rb-wb .struct-head-pill {
+  flex: none;
+  margin-inline-start: auto;
+}
+
+.rb-wb .struct-head-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--chrome-border);
+  background: var(--chrome-pill);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-head-btn:hover {
+    background: var(--chrome-pill-hover);
+    border-color: var(--border);
+  }
+}
+
+.rb-wb .struct-head-btn:active {
+  transform: scale(0.97);
+}
+
+/* Hero identity card */
+.rb-wb .struct-hero {
+  gap: 10px;
+}
+
+.rb-wb .struct-hero-top {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.rb-wb .struct-hero-mark {
+  flex: none;
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-well);
+  border: 1px solid color-mix(in oklab, var(--chrome-border) 80%, transparent);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  display: inline-grid;
+  place-items: center;
+}
+
+.rb-wb .struct-hero-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 1px;
+}
+
+.rb-wb .struct-hero-title {
+  margin: 0;
+  font-size: var(--text-nav);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  line-height: 1.32;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.rb-wb .struct-hero-sub {
+  min-width: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.4;
+}
+
+.rb-wb .struct-hero-exec {
+  display: inline;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.rb-wb .struct-hero-exec-tail {
+  white-space: nowrap;
+}
+
+.rb-wb .struct-info-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  margin-inline-start: 4px;
+  vertical-align: -2.5px;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+  opacity: 0.72;
+  cursor: help;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-info-hint:hover {
+    opacity: 1;
+    color: var(--text);
+  }
+}
+
+.rb-wb .struct-hero-acts {
+  display: flex;
+  align-items: center;
+  padding-top: 2px;
+}
+
+.rb-wb .struct-inspect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--chrome-border));
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--chrome-well-subtle));
+  color: var(--brand-accent);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-inspect-btn:active {
+  transform: scale(0.98);
+}
+
+.rb-wb .struct-inspect-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 2px;
+}
+
+.rb-wb .struct-inspect-pct {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+}
+
+.rb-wb .struct-inspect-chev {
+  margin-left: auto;
+  flex: none;
+  opacity: 0.78;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-inspect-pct + .struct-inspect-chev {
+  margin-left: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-inspect-btn:hover {
+    background: color-mix(in oklab, var(--brand-accent) 19%, var(--chrome-well-subtle));
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--chrome-border));
+  }
+  .rb-wb .struct-inspect-btn:hover .struct-inspect-chev {
+    opacity: 1;
+    transform: translateX(1.5px);
+  }
+}
+
+.rb-wb .struct-hero-more {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+  margin-top: -1px;
+  margin-inline-end: -2px;
+}
+
+.rb-wb .struct-hero-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rb-wb .struct-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  flex: none;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+
+.rb-wb .struct-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: currentColor;
+  flex: none;
+}
+
+.rb-wb .struct-status-pill[data-tone="running"] {
+  color: var(--status-running);
+  background: color-mix(in oklab, var(--status-running) 12%, transparent);
+}
+
+.rb-wb .struct-status-pill[data-tone="running"] .struct-status-dot {
+  animation: orch-pulse var(--motion-activity) ease-in-out infinite;
+}
+
+.rb-wb .struct-status-pill[data-tone="attention"] {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+.rb-wb .struct-status-pill[data-tone="error"] {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 13%, transparent);
+}
+
+.rb-wb .struct-status-pill[data-tone="ok"] {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+}
+
+.rb-wb .struct-origin-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklab, var(--chrome-border) 80%, transparent);
+  background: var(--chrome-well-subtle);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+
+.rb-wb .struct-origin-pill.is-link {
+  cursor: pointer;
+  color: var(--text);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-origin-chev {
+  flex: none;
+  color: var(--secondary);
+  opacity: 0.7;
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-origin-pill.is-link:hover {
+    background: var(--chrome-well-hover);
+    border-color: var(--border);
+  }
+  .rb-wb .struct-origin-pill.is-link:hover .struct-origin-chev {
+    transform: translateX(1.5px);
+    opacity: 1;
+  }
+}
+
+/* Embedded multi-agent tree card */
+.rb-wb .struct-tree-card {
+  gap: 6px;
+}
+
+.rb-wb .struct-tree {
+  flex: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+  padding: 0;
+  margin: 0 -4px -2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.rb-wb .struct-tree .row.struct-row > .row-pill {
+  padding-left: 6px;
+  gap: 7px;
+  min-height: var(--row-sidebar, 32px);
+}
+
+.rb-wb .struct-tree .guide {
+  left: calc(15px + (var(--g) - 1) * var(--indent));
+}
+
+/* Shared list, runtime session & fork rows */
+.rb-wb .struct-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.rb-wb .struct-sess-row {
+  border-color: color-mix(in oklab, var(--chrome-border) 78%, transparent);
+  background: color-mix(in oklab, var(--text) 2.2%, var(--chrome-well-subtle));
+}
+
+.rb-wb .struct-fork-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 8px 6px 10px;
+  border-radius: var(--radius-nav);
+  border: 1px solid color-mix(in oklab, var(--chrome-border) 78%, transparent);
+  background: color-mix(in oklab, var(--text) 2.2%, var(--chrome-well-subtle));
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-fork-branch {
+  flex: none;
+  max-width: 96px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-track);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-wb .struct-fork-chev {
+  flex: none;
+  color: var(--secondary);
+  opacity: 0.65;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-fork-row:hover {
+    background: var(--chrome-well-hover);
+    border-color: var(--chrome-border);
+  }
+}
+
+/* Runtime & sessions card */
+.rb-wb .struct-kv-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.rb-wb .struct-kv-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+  padding: 5px 0;
+  min-width: 0;
+}
+
+.rb-wb .struct-kv-row + .struct-kv-row {
+  border-top: 1px solid color-mix(in oklab, var(--chrome-border) 65%, transparent);
+}
+
+.rb-wb .struct-kv-list.is-tight .struct-kv-row {
+  min-height: 26px;
+  padding: 4px 0;
+}
+
+.rb-wb .struct-kv-lbl {
+  flex: none;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.rb-wb .struct-perm-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  color: var(--text);
+  background: var(--chrome-well-subtle);
+  border: 1px solid color-mix(in oklab, var(--chrome-border) 80%, transparent);
+}
+
+.rb-wb .struct-perm-pill[data-perm="read-only"] {
+  color: var(--secondary);
+}
+
+.rb-wb .struct-perm-pill[data-perm="auto"] {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  border-color: color-mix(in oklab, var(--brand-accent) 24%, transparent);
+}
+
+.rb-wb .struct-perm-pill[data-perm="full"] {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 12%, transparent);
+  border-color: color-mix(in oklab, var(--status-attention) 26%, transparent);
+}
+
+.rb-wb .struct-account-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.rb-wb .struct-account-val > .i {
+  flex: none;
+  color: var(--secondary);
+}
+
+.rb-wb .struct-kv-row .right-auth-pill {
+  max-width: min(100%, 190px);
+  min-width: 0;
+}
+
+.rb-wb .struct-kv-row > .orch-chip {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.rb-wb .struct-sessions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in oklab, var(--chrome-border) 68%, transparent);
+}
+
+.rb-wb .struct-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--secondary);
+}
+
+.rb-wb .struct-sessions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Environment & skills card */
+.rb-wb .struct-adoption-card .struct-adoption-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rb-wb .struct-adoption-card .struct-router-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 10px;
+  border-radius: var(--radius-nav);
+  border: 1px solid color-mix(in oklab, var(--chrome-border) 82%, transparent);
+  background: color-mix(in oklab, var(--text) 2.4%, var(--chrome-well-subtle));
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-adoption-card .struct-router-ic {
+  flex: none;
+  color: var(--brand-accent);
+}
+
+.rb-wb .struct-adoption-card .struct-router-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-wb .struct-adoption-card .struct-router-toggle[aria-expanded="true"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 30%, var(--chrome-border));
+  background: color-mix(in oklab, var(--brand-accent) 7%, var(--chrome-well-subtle));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-adoption-card .struct-router-toggle:hover {
+    background: var(--chrome-well-hover);
+    border-color: var(--chrome-border);
+  }
+}
+
+.rb-wb .struct-router-list {
+  padding-top: 6px;
+}
+
+.rb-wb .struct-adoption-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid color-mix(in oklab, var(--chrome-border) 65%, transparent);
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.rb-wb .struct-adoption-foot.is-btn {
+  width: calc(100% + 12px);
+  margin: 0 -6px -4px;
+  padding: 7px 6px 5px;
+  border: 0;
+  border-top: 1px solid color-mix(in oklab, var(--chrome-border) 65%, transparent);
+  border-radius: 0 0 var(--radius-nav) var(--radius-nav);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-adoption-foot-lbl {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rb-wb .struct-adoption-foot-val {
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--secondary);
+}
+
+.rb-wb .struct-adoption-cta {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px 0 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  color: var(--brand-accent);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.rb-wb .struct-adoption-foot-chev {
+  flex: none;
+  color: currentColor;
+  opacity: 0.78;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rb-wb .struct-adoption-foot.is-btn:hover {
+    background: color-mix(in oklab, var(--brand-accent) 6%, transparent);
+    color: var(--text);
+  }
+  .rb-wb .struct-adoption-foot.is-btn:hover .struct-adoption-foot-val {
+    color: var(--text);
+  }
+  .rb-wb .struct-adoption-foot.is-btn:hover .struct-adoption-cta {
+    background: color-mix(in oklab, var(--brand-accent) 18%, transparent);
+  }
+  .rb-wb .struct-adoption-foot.is-btn:hover .struct-adoption-foot-chev {
+    opacity: 1;
+    transform: translateX(1.5px);
+  }
+}
+
+.rb-wb .struct-adoption-foot.is-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: -1px;
+}
+
+/* ── 7. Touch & Coarse-Pointer Overrides ─────────────────────────────────── */
+@media (hover: none), (pointer: coarse) {
+  .rb-wb .ftree .row.frow .frow-acts {
+    position: static;
+    transform: none;
+    background: none;
+    border: 0;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    padding: 0;
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .rb-wb .ftree .row.frow .frow-acts > :not(:last-child) {
+    display: none;
+  }
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .rb-wb .ftree .row.frow .frow-acts {
+  position: static;
+  transform: none;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  padding: 0;
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .rb-wb .ftree .row.frow .frow-acts > :not(:last-child) {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .rb-wb .ftree .row.frow > .row-pill {
+    min-height: 44px;
+  }
+  .fhead .fsearch {
+    min-height: 40px;
+  }
+  .fhead .fsearch input {
+    font-size: var(--text-title);
+  }
+  .ftoolbar-acts .ibtn.sm {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .f-more-btn {
+    position: relative;
+    min-height: 40px;
+    height: auto;
+    padding: 0 12px;
+  }
+  .f-more-btn::after {
+    content: "";
+    position: absolute;
+    inset: -2px 0;
+  }
+  .rb-wb .ftree .row.frow .frow-acts .ibtn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .rb-wb .ftree .row.frow .frow-acts .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+  .rb-wb .rctx .ref {
+    position: relative;
+    min-height: 30px;
+  }
+  .rb-wb .rctx .ref::after {
+    content: "";
+    position: absolute;
+    inset: -7px -4px;
+  }
+  .rb-wb .struct-hero-more {
+    position: relative;
+    width: 40px;
+    height: 40px;
+  }
+  .rb-wb .struct-hero-more::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+  }
+  .rb-wb .struct-head-btn,
+  .rb-wb .struct-origin-pill.is-link,
+  .rb-wb .struct-inspect-btn {
+    position: relative;
+    min-height: 38px;
+    padding: 0 11px;
+  }
+  .rb-wb .struct-head-btn::after,
+  .rb-wb .struct-origin-pill.is-link::after,
+  .rb-wb .struct-inspect-btn::after {
+    content: "";
+    position: absolute;
+    inset: -3px 0;
+  }
+  .rb-wb .struct-adoption-card .struct-router-toggle,
+  .rb-wb .struct-fork-row {
+    min-height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] {
+  .rb-wb .ftree .row.frow > .row-pill {
+    min-height: 44px;
+  }
+  .fhead .fsearch {
+    min-height: 40px;
+  }
+  .ftoolbar-acts .ibtn.sm {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .f-more-btn {
+    position: relative;
+    min-height: 40px;
+    height: auto;
+    padding: 0 12px;
+  }
+  .f-more-btn::after {
+    content: "";
+    position: absolute;
+    inset: -2px 0;
+  }
+  .rb-wb .ftree .row.frow .frow-acts .ibtn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .rb-wb .ftree .row.frow .frow-acts .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+  .rb-wb .rctx .ref {
+    position: relative;
+    min-height: 30px;
+  }
+  .rb-wb .rctx .ref::after {
+    content: "";
+    position: absolute;
+    inset: -7px -4px;
+  }
+  .rb-wb .struct-hero-more {
+    position: relative;
+    width: 40px;
+    height: 40px;
+  }
+  .rb-wb .struct-hero-more::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+  }
+  .rb-wb .struct-head-btn,
+  .rb-wb .struct-origin-pill.is-link,
+  .rb-wb .struct-inspect-btn {
+    position: relative;
+    min-height: 38px;
+    padding: 0 11px;
+  }
+  .rb-wb .struct-head-btn::after,
+  .rb-wb .struct-origin-pill.is-link::after,
+  .rb-wb .struct-inspect-btn::after {
+    content: "";
+    position: absolute;
+    inset: -3px 0;
+  }
+  .rb-wb .struct-adoption-card .struct-router-toggle,
+  .rb-wb .struct-fork-row {
+    min-height: 44px;
+  }
+}

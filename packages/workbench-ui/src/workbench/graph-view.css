@@ -1,0 +1,1572 @@
+/* Deferred styles for GraphView / GraphInspector (loaded lazily with workbench/GraphView.tsx). */
+/* ── Standalone Interactive Delegation / Orchestration Graph ──────────────────
+   Organic branching canvas, concentric cards, Tier-4 frosted glass HUDs,
+   living signal flow curves, interactive minimap, and contextual inspector. */
+.graph-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  background: var(--stage-fill);
+  outline: none;
+  container: graph-stage / inline-size;
+}
+
+/* Single-row calm top bar */
+.graph-bar {
+  position: relative;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-height: 40px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--stage-fill);
+  flex: none;
+}
+.graph-bar-left,
+.graph-bar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+}
+.graph-bar-left {
+  flex: 1 1 auto;
+}
+.graph-bar-right {
+  flex: none;
+}
+.graph-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 4%, var(--surface));
+  border: 1px solid var(--hairline);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  min-width: 0;
+}
+.graph-progress-label {
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+  flex: none;
+}
+.graph-suite-name {
+  color: var(--tertiary);
+  font-size: var(--text-micro);
+  padding-inline-start: 6px;
+  border-inline-start: 1px solid var(--hairline);
+  max-width: 148px;
+}
+.graph-mini-track {
+  width: 44px;
+  max-width: 44px;
+  height: 4px;
+  flex: none;
+}
+.graph-blocker-jump {
+  cursor: pointer;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in oklab, var(--status-attention) 28%, transparent);
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-blocker-jump:hover {
+    background: color-mix(in oklab, var(--status-attention) 20%, transparent);
+    border-color: color-mix(in oklab, var(--status-attention) 45%, transparent);
+  }
+}
+.graph-blocker-jump:active {
+  transform: scale(0.96);
+}
+
+/* Compact capsule triggers & Tier-4 frosted popovers for Filters and Gates */
+.graph-pop-anchor {
+  position: relative;
+  flex: none;
+}
+.graph-bar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 3.5%, var(--surface));
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-bar-pill:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: var(--border);
+  }
+}
+.graph-bar-pill:active {
+  transform: scale(0.96);
+}
+.graph-bar-pill.is-open,
+.graph-bar-pill.is-filtered {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--hairline));
+}
+.graph-bar-pill.is-ok {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 9%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-accepted) 22%, transparent);
+}
+.graph-bar-pill.is-att {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 9%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-attention) 24%, transparent);
+}
+.graph-filter-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  display: inline-grid;
+  place-items: center;
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--button-text);
+  background: var(--brand-accent);
+}
+.graph-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: 40;
+  width: max-content;
+  min-width: 224px;
+  max-width: min(320px, calc(100cqi - 24px));
+  padding: 10px 11px;
+  border-radius: var(--radius-menu);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  display: grid;
+  gap: 10px;
+  animation: orch-card-in var(--motion-feedback) var(--ease-expo) both;
+}
+.graph-pop.is-left {
+  left: 0;
+}
+.graph-pop.is-right {
+  right: 0;
+}
+.graph-pop-sec {
+  display: grid;
+  gap: 6px;
+}
+.graph-pop-k {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--tertiary);
+  padding-inline: 2px;
+}
+.graph-pop-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.graph-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+.graph-pop-gates {
+  display: grid;
+  gap: 6px;
+}
+.graph-pop-gate {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: var(--radius-nav);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  border: 1px solid transparent;
+}
+.graph-pop-gate .i {
+  margin-top: 2px;
+  flex: none;
+}
+.graph-pop-gate.is-ok {
+  color: var(--text);
+  background: color-mix(in oklab, var(--status-accepted) 8%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-accepted) 20%, transparent);
+}
+.graph-pop-gate.is-ok .i {
+  color: var(--status-accepted);
+}
+.graph-pop-gate.is-att {
+  color: var(--text);
+  background: color-mix(in oklab, var(--status-attention) 8%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-attention) 22%, transparent);
+}
+.graph-pop-gate.is-att .i {
+  color: var(--status-attention);
+}
+.graph-pop-gate-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.graph-pop-gate-copy small {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.graph-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+  border: 1px solid transparent;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-filter-pill:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+}
+.graph-filter-pill.is-active {
+  color: var(--text);
+  background: var(--raised);
+  border-color: var(--border);
+  box-shadow: var(--elevation-raised);
+}
+
+.graph-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: clip;
+}
+.graph-stage[data-mode="list"] .graph-body {
+  overflow: auto;
+}
+
+/* ── Tactile Spatial Canvas ────────────────────────────────────────────────── */
+.graph-canvas-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  overflow: clip;
+  cursor: grab;
+  background-color: var(--stage-fill);
+  background-image: radial-gradient(
+    circle,
+    color-mix(in oklab, var(--text) 11%, transparent) 1.05px,
+    transparent 1.05px
+  );
+  background-size: var(--graph-grid-step, 22px) var(--graph-grid-step, 22px);
+  background-position: var(--graph-grid-x, 0px) var(--graph-grid-y, 0px);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.graph-canvas-viewport.is-dragging {
+  cursor: grabbing;
+}
+.graph-canvas {
+  position: relative;
+  will-change: transform;
+}
+.graph-canvas.is-animating {
+  transition: transform 340ms var(--ease-expo);
+}
+
+/* Soft botanical atmosphere glow anchored softly behind root coordinator */
+.graph-origin-aura {
+  position: absolute;
+  width: 520px;
+  height: 520px;
+  transform: translate(-50%, -50%);
+  border-radius: var(--radius-round);
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    color-mix(in oklab, var(--brand-accent) 8%, transparent) 0%,
+    color-mix(in oklab, var(--brand-accent) 2.5%, transparent) 38%,
+    transparent 70%
+  );
+}
+
+/* ── Organic SVG Edges & Living Signal Flow ────────────────────────────────── */
+.graph-edges {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+.graph-marker-base {
+  stroke: color-mix(in oklab, var(--text) 34%, var(--border));
+}
+.graph-marker-crit {
+  stroke: var(--brand-accent);
+}
+.graph-marker-ok {
+  stroke: var(--status-accepted);
+}
+.graph-marker-att {
+  stroke: var(--status-attention);
+}
+.graph-marker-dim {
+  stroke: color-mix(in oklab, var(--border) 65%, transparent);
+}
+
+.graph-edge {
+  fill: none;
+  stroke: color-mix(in oklab, var(--text) 24%, var(--border));
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition:
+    opacity 200ms var(--ease-standard),
+    stroke 200ms var(--ease-standard),
+    stroke-width 200ms var(--ease-standard);
+}
+.graph-edge.is-depends_on {
+  stroke-dasharray: 6 5;
+  stroke: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+}
+.graph-edge.is-flow-satisfied {
+  stroke: color-mix(in oklab, var(--status-accepted) 56%, var(--border));
+}
+.graph-edge.is-flow-active {
+  stroke: color-mix(in oklab, var(--brand-accent) 68%, var(--border));
+  stroke-width: 2;
+}
+.graph-edge.is-flow-blocked {
+  stroke: color-mix(in oklab, var(--status-attention) 68%, var(--border));
+}
+.graph-edge.is-skip {
+  stroke-width: 1.4;
+  opacity: 0.52;
+}
+.graph-edge.is-crit {
+  stroke: var(--brand-accent);
+  stroke-width: 2.35;
+  opacity: 1;
+}
+.graph-edge.is-emph {
+  stroke: var(--brand-accent);
+  stroke-width: 2.35;
+  opacity: 1;
+}
+.graph-edge.is-emph.is-flow-blocked {
+  stroke: var(--status-attention);
+}
+.graph-edge.is-emph.is-flow-satisfied {
+  stroke: var(--status-accepted);
+}
+.graph-edge.is-dim {
+  opacity: 0.16;
+}
+
+/* Composited luminous pulse along active delegation / dependency paths (zero stroke-dashoffset repaint) */
+.graph-edge-pulse {
+  fill: none;
+  stroke: var(--brand-accent);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-dasharray: 12 18;
+  opacity: 0.92;
+  animation: graph-edge-flow 1.85s ease-in-out infinite;
+}
+.graph-edge-pulse.is-crit {
+  stroke-width: 3;
+}
+@keyframes graph-edge-flow {
+  0%,
+  100% {
+    opacity: 0.32;
+  }
+  50% {
+    opacity: 0.94;
+  }
+}
+
+/* Midpoint tinted pill badge on depends_on edges (no per-edge backdrop-filter inside pan/zoom canvas) */
+.graph-edge-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--secondary);
+  background: color-mix(in srgb, var(--raised) 92%, transparent);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-pill-rim),
+    var(--elevation-raised);
+  pointer-events: none;
+  white-space: nowrap;
+  z-index: 2;
+  transition:
+    opacity 200ms var(--ease-standard),
+    border-color 200ms var(--ease-standard),
+    color 200ms var(--ease-standard),
+    left 340ms var(--ease-expo),
+    top 340ms var(--ease-expo);
+}
+.graph-edge-pill .i {
+  width: 11px;
+  height: 11px;
+}
+.graph-edge-pill.is-crit,
+.graph-edge-pill.is-emph {
+  color: var(--brand-accent);
+  border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--glass-border));
+}
+.graph-edge-pill.is-gate {
+  color: var(--status-attention);
+  border-color: color-mix(in oklab, var(--status-attention) 36%, var(--glass-border));
+}
+.graph-edge-pill.is-dim {
+  opacity: 0.18;
+}
+
+/* ── Sculpted Concentric Node Cards ────────────────────────────────────────── */
+.graph-node {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 10px 12px 11px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim),
+    var(--elevation-raised);
+  text-align: start;
+  cursor: pointer;
+  overflow: visible;
+  animation: graph-node-in 300ms var(--ease-expo) backwards;
+  animation-delay: calc(var(--wave-i, 0) * 42ms);
+  transition:
+    left 340ms var(--ease-expo),
+    top 340ms var(--ease-expo),
+    transform var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-surface) var(--ease-standard),
+    background var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard),
+    opacity 200ms var(--ease-standard);
+}
+@keyframes graph-node-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.graph-node.is-root {
+  background: color-mix(in oklab, var(--brand-accent) 4%, var(--raised));
+  border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--border));
+  box-shadow:
+    inset 0 1px 0 var(--glass-rim),
+    0 2px 10px -2px color-mix(in oklab, var(--brand-accent) 12%, transparent),
+    var(--elevation-raised);
+}
+.graph-node[data-tone="run"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 32%, var(--border));
+}
+.graph-node[data-tone="ok"] {
+  border-color: color-mix(in oklab, var(--status-accepted) 28%, var(--border));
+}
+.graph-node.is-blocked,
+.graph-node[data-tone="att"] {
+  border-color: color-mix(in oklab, var(--status-attention) 44%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 3.5%, var(--raised));
+}
+.graph-node[data-tone="err"] {
+  border-color: color-mix(in oklab, var(--status-error) 44%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 3.5%, var(--raised));
+}
+.graph-node.is-offline {
+  opacity: 0.78;
+  border-style: dashed;
+  background: color-mix(in oklab, var(--text) 2.5%, var(--raised));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .graph-node:hover {
+    z-index: 6;
+    border-color: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+    box-shadow:
+      inset 0 1px 0 var(--glass-rim),
+      0 8px 22px -8px color-mix(in srgb, #16232b 18%, transparent),
+      var(--elevation-raised);
+  }
+}
+.graph-node:active {
+  transform: scale(0.985);
+}
+.graph-node.is-selected {
+  z-index: 7;
+  border-color: var(--brand-accent);
+  box-shadow:
+    0 0 0 2.5px color-mix(in oklab, var(--brand-accent) 22%, transparent),
+    0 10px 24px -8px color-mix(in oklab, var(--brand-accent) 20%, transparent),
+    var(--elevation-raised);
+}
+.graph-node.is-lineage:not(.is-selected) {
+  z-index: 5;
+}
+.graph-node.is-recede {
+  opacity: 0.62;
+}
+.graph-node.is-dim {
+  opacity: 0.34;
+}
+
+/* Tactile circular connection ports perched cleanly on card rim */
+.graph-port {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  background: var(--raised);
+  border: 1.75px solid color-mix(in oklab, var(--text) 28%, var(--border));
+  pointer-events: none;
+  transition:
+    transform var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+.graph-stage[data-orient="lr"] .graph-port.is-in {
+  left: -4.5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.graph-stage[data-orient="lr"] .graph-port.is-out {
+  right: -4.5px;
+  top: 50%;
+  transform: translateY(-50%);
+}
+.graph-stage[data-orient="tb"] .graph-port.is-in {
+  top: -4.5px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.graph-stage[data-orient="tb"] .graph-port.is-out {
+  bottom: -4.5px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+.graph-node.is-selected .graph-port,
+.graph-node.is-hovered .graph-port,
+.graph-node.is-lineage .graph-port {
+  background: var(--brand-accent);
+  border-color: var(--raised);
+}
+.graph-node[data-tone="ok"].is-lineage .graph-port,
+.graph-node[data-tone="ok"].is-selected .graph-port {
+  background: var(--status-accepted);
+}
+.graph-node[data-tone="att"].is-lineage .graph-port,
+.graph-node[data-tone="att"].is-selected .graph-port {
+  background: var(--status-attention);
+}
+
+/* Delicate GPU-composited top-rim shimmer on actively running nodes (zero background-position repaint) */
+.graph-node-shimmer {
+  position: absolute;
+  top: 0;
+  left: 20px;
+  right: 20px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  pointer-events: none;
+  contain: layout style paint;
+}
+.graph-node-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    color-mix(in oklab, var(--brand-accent) 78%, transparent) 50%,
+    transparent 100%
+  );
+  animation: graph-shimmer 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+@keyframes graph-shimmer {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+  100% {
+    transform: translate3d(100%, 0, 0);
+    opacity: 0.35;
+  }
+}
+
+/* Concentric executor tile (outer card 22px = inner 12px + 10px padding) */
+.graph-node-exec {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 32px;
+  height: 32px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 4.5%, var(--surface));
+  border: 1px solid var(--hairline);
+}
+.graph-node-exec .logo {
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+}
+.graph-node-exec.is-run {
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--brand-accent) 26%, var(--hairline));
+}
+.graph-node-exec.is-ok {
+  background: color-mix(in oklab, var(--status-accepted) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-accepted) 24%, var(--hairline));
+}
+.graph-node-exec.is-att {
+  background: color-mix(in oklab, var(--status-attention) 11%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
+}
+.graph-node-exec.is-err {
+  background: color-mix(in oklab, var(--status-error) 11%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-error) 26%, var(--hairline));
+}
+
+.graph-node-top {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.graph-node-title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.graph-node-title {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+.graph-node-subline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.graph-node-subline .orch-pill {
+  padding: 1px 7px;
+  font-size: var(--text-micro);
+}
+.graph-elapsed {
+  font-size: var(--text-micro);
+  color: var(--tertiary);
+  white-space: nowrap;
+}
+
+.graph-node-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+.graph-node-meta .orch-chip {
+  padding: 1px 7px;
+  font-size: var(--text-micro);
+  flex-shrink: 1;
+}
+.graph-root-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+  white-space: nowrap;
+  flex: none;
+}
+.graph-crit-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  white-space: nowrap;
+  flex: none;
+}
+.orch-chip.is-worktree {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 8%, transparent);
+  border-color: color-mix(in oklab, var(--brand-accent) 24%, var(--hairline));
+}
+.orch-chip.is-remote-host {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+.orch-chip.is-dep-tag {
+  color: var(--secondary);
+  border-style: dashed;
+}
+.graph-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  flex: none;
+}
+.graph-mini-badge.is-att {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+.graph-mini-badge.is-err {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
+}
+.graph-mini-badge.is-muted {
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+
+.graph-node-foot {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  color: var(--secondary);
+  min-width: 0;
+}
+.graph-node-foot .i {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+.graph-node-foot.is-critical {
+  color: var(--brand-accent);
+  font-weight: 600;
+}
+.graph-node-foot.is-offline,
+.graph-node-foot.is-blocker,
+.graph-node-foot.is-question {
+  color: var(--status-attention);
+  font-weight: 500;
+}
+.graph-node-foot.is-report .i {
+  color: var(--status-accepted);
+}
+
+/* ── Floating Tier-4 Frosted Glass Canvas HUD ──────────────────────────────── */
+.graph-hud-stack {
+  position: absolute;
+  left: 12px;
+  bottom: 12px;
+  z-index: 12;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.graph-hud {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  contain: layout style;
+}
+.graph-hud-btn {
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-hud-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+.graph-hud-btn:active {
+  transform: scale(0.92);
+}
+.graph-hud-btn.is-active {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+}
+.graph-hud-pct {
+  min-width: 42px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  color: var(--text);
+  text-align: center;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-hud-pct:hover {
+    background: var(--hover);
+  }
+}
+.graph-hud-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--hairline);
+}
+
+/* Interactive Frosted Minimap */
+.graph-minimap {
+  padding: 4px;
+  border-radius: var(--radius-control);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  contain: layout style;
+  cursor: crosshair;
+  overflow: hidden;
+  animation: orch-card-in var(--motion-surface) var(--ease-expo) both;
+}
+.graph-minimap svg {
+  display: block;
+}
+.graph-mm-edge {
+  fill: none;
+  stroke: color-mix(in oklab, var(--text) 22%, transparent);
+  stroke-linecap: round;
+}
+.graph-mm-edge.is-crit {
+  stroke: color-mix(in oklab, var(--brand-accent) 70%, transparent);
+}
+.graph-mm-node {
+  fill: color-mix(in oklab, var(--text) 16%, var(--raised));
+  stroke: var(--border);
+  stroke-width: 10;
+}
+.graph-mm-node.is-ok {
+  fill: color-mix(in oklab, var(--status-accepted) 45%, var(--raised));
+}
+.graph-mm-node.is-run {
+  fill: color-mix(in oklab, var(--brand-accent) 48%, var(--raised));
+}
+.graph-mm-node.is-att {
+  fill: color-mix(in oklab, var(--status-attention) 52%, var(--raised));
+}
+.graph-mm-node.is-err {
+  fill: color-mix(in oklab, var(--status-error) 52%, var(--raised));
+}
+.graph-mm-node.is-selected {
+  stroke: var(--brand-accent);
+  stroke-width: 24;
+}
+.graph-mm-viewport {
+  fill: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  stroke: var(--brand-accent);
+  stroke-width: 1.4;
+}
+
+/* ── Floating Frosted Glass Node Inspector (Wide Canvas >= 920px) ─────────── */
+.graph-inspector.is-floating {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  bottom: 14px;
+  width: 336px;
+  max-width: calc(100% - 28px);
+  z-index: 15;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-card);
+  background: var(--glass-sheen-sheet), var(--glass-sheet);
+  -webkit-backdrop-filter: var(--glass-blur-sheet);
+  backdrop-filter: var(--glass-blur-sheet);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  contain: layout style;
+  overflow: hidden;
+  animation: graph-ins-in var(--motion-surface) var(--ease-expo) both;
+}
+.graph-inspector.is-floating::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 22px;
+  right: 22px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-accent);
+  opacity: 0.65;
+  pointer-events: none;
+}
+.graph-inspector.is-floating[data-tone="ok"]::before {
+  background: var(--status-accepted);
+}
+.graph-inspector.is-floating[data-tone="att"]::before {
+  background: var(--status-attention);
+}
+.graph-inspector.is-floating[data-tone="err"]::before {
+  background: var(--status-error);
+}
+@keyframes graph-ins-in {
+  from {
+    opacity: 0;
+    transform: translateX(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes graph-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Contextual Floating Bottom Glass Sheet (Narrow / Split / Mobile Canvas, only shown on selection) */
+.graph-inspector.is-sheet {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  max-height: 60%;
+  z-index: 16;
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--radius-card);
+  background: var(--glass-sheen-sheet), var(--glass-sheet);
+  -webkit-backdrop-filter: var(--glass-blur-sheet);
+  backdrop-filter: var(--glass-blur-sheet);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  contain: layout style;
+  overflow: hidden;
+  animation: graph-sheet-in var(--motion-surface) var(--ease-expo) both;
+}
+.graph-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px 8px;
+  flex: none;
+}
+.graph-sheet-info {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+.graph-sheet-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.graph-sheet-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.graph-sheet-title-row strong {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+}
+.graph-sheet-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+.graph-sheet-cta {
+  padding: 0 12px 10px;
+  flex: none;
+}
+.graph-inspector.is-sheet.is-expanded .graph-sheet-cta {
+  border-bottom: 1px solid var(--hairline);
+}
+
+.graph-ins-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 14px 14px 10px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+.graph-ins-head-copy {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 5px;
+}
+.graph-ins-title-row strong {
+  font-size: var(--text-control);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.graph-ins-sub-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.graph-ins-close {
+  flex: none;
+}
+.graph-ins-cta {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+.graph-ins-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 14px 16px;
+}
+.graph-act-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Inspector interior sections (shared across Floating, Drawer & List Inline) */
+.graph-ins-sections {
+  display: grid;
+  gap: 14px;
+}
+.graph-ins-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 9px 11px;
+  border-radius: var(--radius-nav);
+  font-size: var(--text-caption);
+  line-height: 1.48;
+  color: var(--text);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 3.5%, var(--surface));
+}
+.graph-ins-callout .i {
+  margin-top: 2px;
+  flex: none;
+}
+.graph-ins-callout.is-att {
+  background: color-mix(in oklab, var(--status-attention) 9%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
+}
+.graph-ins-callout.is-att .i {
+  color: var(--status-attention);
+}
+.graph-ins-callout.is-err {
+  background: color-mix(in oklab, var(--status-error) 9%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-error) 26%, var(--hairline));
+}
+.graph-ins-callout.is-err .i {
+  color: var(--status-error);
+}
+
+.graph-ins-question {
+  display: grid;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: var(--radius-control);
+  background: color-mix(in oklab, var(--status-attention) 7%, var(--surface));
+  border: 1px solid color-mix(in oklab, var(--status-attention) 28%, var(--hairline));
+}
+.graph-ins-q-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--status-attention);
+}
+.graph-ins-q-body {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--text);
+}
+.graph-ins-q-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.graph-ins-q-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.graph-ins-q-input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 11px;
+  font-size: var(--text-caption);
+  border-radius: var(--radius-pill);
+}
+
+.graph-ins-sec {
+  display: grid;
+  gap: 7px;
+}
+.graph-ins-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.graph-ins-label {
+  margin: 0;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--secondary);
+  letter-spacing: 0.01em;
+}
+.graph-ins-prose {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.56;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.graph-ins-sub {
+  display: grid;
+  gap: 5px;
+  margin-top: 2px;
+}
+.graph-ins-sub-k {
+  font-size: var(--text-micro);
+  color: var(--tertiary);
+  font-weight: 600;
+}
+.graph-ins-bullets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 4px;
+}
+.graph-ins-bullets li {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--text);
+}
+.graph-ins-bullets .i {
+  margin-top: 2px;
+  color: var(--brand-accent);
+  flex: none;
+}
+.graph-ins-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.graph-ins-rel-groups {
+  display: grid;
+  gap: 7px;
+}
+.graph-ins-rel-row {
+  display: grid;
+  gap: 4px;
+}
+.graph-ins-rel-k {
+  font-size: var(--text-micro);
+  color: var(--tertiary);
+}
+.graph-ins-rel-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.graph-rel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+.graph-rel-chip.is-dep {
+  border-style: dashed;
+}
+@media (hover: hover) and (pointer: fine) {
+  .graph-rel-chip:hover {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+  }
+}
+.graph-rel-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  flex: none;
+  background: var(--secondary);
+}
+.graph-rel-dot.is-ok {
+  background: var(--status-accepted);
+}
+.graph-rel-dot.is-run {
+  background: var(--brand-accent);
+}
+.graph-rel-dot.is-att {
+  background: var(--status-attention);
+}
+.graph-rel-dot.is-err {
+  background: var(--status-error);
+}
+
+.graph-ins-findings {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.graph-ins-finding {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 7px 9px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 3%, var(--surface));
+  border: 1px solid var(--hairline);
+}
+.graph-ins-finding-copy {
+  display: grid;
+  gap: 2px;
+  font-size: var(--text-caption);
+  min-width: 0;
+}
+.graph-ins-finding-copy b {
+  color: var(--text);
+  font-weight: 600;
+}
+.graph-ins-finding-copy span {
+  color: var(--secondary);
+}
+
+.graph-ins-facts {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 5px 12px;
+  margin: 0;
+  padding: 9px 11px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
+  border: 1px solid var(--hairline);
+  font-size: var(--text-caption);
+}
+.graph-ins-facts dt {
+  color: var(--tertiary);
+  white-space: nowrap;
+}
+.graph-ins-facts dd {
+  margin: 0;
+  color: var(--text);
+  text-align: end;
+  overflow-wrap: anywhere;
+}
+
+.graph-detail-whisper {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.graph-detail-whisper.is-att {
+  color: var(--status-attention);
+}
+.graph-detail-whisper.is-err {
+  color: var(--status-error);
+}
+.graph-detail-expand-btn .chv.is-down {
+  transform: rotate(90deg);
+}
+.graph-detail-expand-btn .chv.is-up {
+  transform: rotate(-90deg);
+}
+
+/* ── Upgraded Hierarchical Task List (Narrow / Mobile / List Mode) ────────── */
+.graph-list {
+  display: grid;
+  gap: 8px;
+  padding: 14px 16px 24px;
+  max-width: 840px;
+  width: 100%;
+  margin: 0 auto;
+  container-type: inline-size;
+}
+.graph-list-empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 36px 16px;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+.graph-list-row {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+.graph-tree-guides {
+  display: flex;
+  flex: none;
+  padding-inline-start: 4px;
+}
+.graph-tree-col {
+  position: relative;
+  width: 18px;
+  flex: none;
+}
+.graph-tree-col.is-line::before {
+  content: "";
+  position: absolute;
+  top: -10px;
+  bottom: -10px;
+  left: 8px;
+  width: 1.5px;
+  background: color-mix(in oklab, var(--border) 85%, transparent);
+}
+.graph-tree-col.is-elbow::before,
+.graph-tree-col.is-elbow-last::before {
+  content: "";
+  position: absolute;
+  top: -10px;
+  left: 8px;
+  width: 1.5px;
+  background: color-mix(in oklab, var(--border) 85%, transparent);
+}
+.graph-tree-col.is-elbow::before {
+  bottom: -8px;
+}
+.graph-tree-col.is-elbow-last::before {
+  height: 36px;
+}
+.graph-tree-col.is-elbow::after,
+.graph-tree-col.is-elbow-last::after {
+  content: "";
+  position: absolute;
+  top: 26px;
+  left: 8px;
+  width: 10px;
+  height: 10px;
+  border-bottom: 1.5px solid color-mix(in oklab, var(--border) 85%, transparent);
+  border-left: 1.5px solid color-mix(in oklab, var(--border) 85%, transparent);
+  border-bottom-left-radius: 7px;
+  transform: translateY(-8px);
+}
+
+.graph-list-card {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  overflow: hidden;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+.graph-list-card.is-root {
+  background: color-mix(in oklab, var(--brand-accent) 3.5%, var(--raised));
+  border-color: color-mix(in oklab, var(--brand-accent) 30%, var(--border));
+}
+.graph-list-card[data-tone="att"] {
+  border-color: color-mix(in oklab, var(--status-attention) 36%, var(--border));
+}
+.graph-list-card[data-tone="err"] {
+  border-color: color-mix(in oklab, var(--status-error) 36%, var(--border));
+}
+.graph-list-card.is-selected {
+  border-color: var(--brand-accent);
+  box-shadow:
+    0 0 0 2px color-mix(in oklab, var(--brand-accent) 18%, transparent),
+    var(--elevation-raised);
+}
+.graph-list-card.is-offline {
+  opacity: 0.78;
+  border-style: dashed;
+}
+.graph-list-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 11px 13px;
+}
+.graph-list-main {
+  flex: 1 1 220px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+  text-align: start;
+}
+.graph-list-main .graph-node-meta {
+  flex-wrap: wrap;
+  overflow: visible;
+}
+.graph-list-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-inline-start: auto;
+  max-width: 100%;
+}
+.graph-list-chev .chv.open {
+  transform: rotate(90deg);
+}
+.graph-list-detail {
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 1.5%, var(--surface));
+}
+
+@container graph-stage (max-width: 560px) {
+  .graph-suite-name {
+    display: none;
+  }
+  .graph-bar-pill-lbl {
+    display: none;
+  }
+}
+@container graph-stage (max-width: 400px) {
+  .graph-bar {
+    padding: 5px 8px;
+    gap: 6px;
+  }
+  .graph-mini-track {
+    display: none;
+  }
+}

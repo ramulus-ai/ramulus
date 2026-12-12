@@ -1,0 +1,1706 @@
+import { createHostStore, type HostSourceSummary, type HostStore } from "@ramulus/client";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { webPlatform } from "../platform.ts";
+import { isMacPlatform } from "../state/shortcuts.ts";
+import { Workbench } from "../Workbench.tsx";
+import {
+  clampSidebarWidth,
+  computeSeats,
+  RAIL,
+  RB_FLOOR,
+  SB_FLOOR,
+  STAGE_DUAL_MIN,
+  useKeyboardInset,
+} from "./context.ts";
+import { dispatchNativeKeyboardEvent, keyboardVisible, useKeyboardStyles, useKeyboardValue } from "./keyboard.ts";
+import { chooseDestinationMenuItem } from "./navigation.test-support.ts";
+
+afterEach(() => cleanup());
+
+function setViewport(width: number, height: number) {
+  Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
+  Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: height });
+  window.dispatchEvent(new Event("resize"));
+}
+
+function pressPrimaryShortcut(key: string) {
+  fireEvent.keyDown(window, { key, ...(isMacPlatform() ? { metaKey: true } : { ctrlKey: true }) });
+}
+
+describe("responsive layout solver (computeSeats)", () => {
+  it("never traps the right sidebar in sheet mode when saved rbw is below the dock floor", () => {
+    for (const width of [1440, 1250, 1140, 1040]) {
+      const seats = computeSeats(width, 820, { sbw: 288, rbw: 220, left: true, right: true });
+      expect(seats.tier).toBe("wide");
+      expect(seats.right).toBe("dock");
+      expect(seats.rightDocked).toBe(true);
+      expect(seats.rightW).toBeGreaterThanOrEqual(RB_FLOOR);
+      expect(seats.leftDocked).toBe(true);
+      expect(seats.leftW).toBeGreaterThanOrEqual(SB_FLOOR);
+      expect(width - RAIL - seats.leftW - seats.rightW).toBeGreaterThanOrEqual(STAGE_DUAL_MIN);
+    }
+  });
+
+  it("cooperatively compresses both sidebars in wide tier (1040–1240px) instead of overlaying the stage", () => {
+    const s1140 = computeSeats(1140, 760, { sbw: 288, rbw: 308, left: true, right: true });
+    expect(s1140.tier).toBe("wide");
+    expect(s1140.leftDocked).toBe(true);
+    expect(s1140.rightDocked).toBe(true);
+    expect(s1140.leftW).toBeGreaterThanOrEqual(SB_FLOOR);
+    expect(s1140.rightW).toBeGreaterThanOrEqual(RB_FLOOR);
+    expect(1140 - RAIL - s1140.leftW - s1140.rightW).toBeGreaterThanOrEqual(550);
+
+    const s1040 = computeSeats(1040, 760, { sbw: 360, rbw: 360, left: true, right: true });
+    expect(s1040.leftW).toBe(SB_FLOOR);
+    expect(s1040.rightW).toBe(RB_FLOOR);
+    expect(1040 - RAIL - s1040.leftW - s1040.rightW).toBe(1040 - RAIL - SB_FLOOR - RB_FLOOR);
+  });
+
+  it("is strictly monotonic in docked panel capacity from 390px to 1600px (no 900→940px undocking cliff)", () => {
+    let maxDockedSeen = 0;
+    for (let w = 390; w <= 1600; w += 10) {
+      const s = computeSeats(w, 844, { sbw: 288, rbw: 308, left: true, right: true, dockPriority: "right" });
+      const docked = (s.leftDocked ? 1 : 0) + (s.rightDocked ? 1 : 0);
+      expect(docked).toBeGreaterThanOrEqual(maxDockedSeen);
+      maxDockedSeen = docked;
+    }
+    expect(maxDockedSeen).toBe(2);
+  });
+
+  it("enforces mutual-exclusion single dock in medium-dock (860–1039px)", () => {
+    const leftFirst = computeSeats(960, 760, { sbw: 288, rbw: 308, left: true, right: true, dockPriority: "left" });
+    expect(leftFirst.tier).toBe("medium-dock");
+    expect(leftFirst.leftDocked).toBe(true);
+    expect(leftFirst.rightDocked).toBe(false);
+    expect(leftFirst.rightW).toBe(0);
+
+    const rightFirst = computeSeats(960, 760, { sbw: 288, rbw: 308, left: true, right: true, dockPriority: "right" });
+    expect(rightFirst.tier).toBe("medium-dock");
+    expect(rightFirst.leftDocked).toBe(false);
+    expect(rightFirst.rightDocked).toBe(true);
+    expect(rightFirst.leftW).toBe(0);
+    expect(rightFirst.rightW).toBeGreaterThanOrEqual(RB_FLOOR);
+  });
+
+  it("uses symmetric scrimmed sheets in medium-sheet (720–859px) and mobile shell below 720px or short landscape", () => {
+    const tablet = computeSeats(820, 1180, { sbw: 288, rbw: 308, left: true, right: true });
+    expect(tablet.tier).toBe("medium-sheet");
+    expect(tablet.compact).toBe(false);
+    expect(tablet.left).toBe("sheet");
+    expect(tablet.right).toBe("sheet");
+
+    const phone = computeSeats(390, 844, { sbw: 288, rbw: 308, left: true, right: true });
+    expect(phone.tier).toBe("mobile");
+    expect(phone.compact).toBe(true);
+    expect(phone.left).toBe("hub");
+    expect(phone.right).toBe("bottom-sheet");
+
+    const landscape = computeSeats(844, 390, { sbw: 288, rbw: 308, left: true, right: true });
+    expect(landscape.tier).toBe("mobile");
+    expect(landscape.compact).toBe(true);
+  });
+
+  it("respects hasSidebar=false and aligns Resizer clamping with dock floors", () => {
+    const noLeft = computeSeats(1080, 760, { sbw: 320, rbw: 308, left: true, right: true, hasSidebar: false });
+    expect(noLeft.leftDocked).toBe(false);
+    expect(noLeft.leftW).toBe(0);
+    expect(noLeft.rightDocked).toBe(true);
+    expect(noLeft.rightW).toBe(308);
+
+    expect(clampSidebarWidth("left", 150, 1280)).toBe(SB_FLOOR);
+    expect(clampSidebarWidth("right", 150, 1280)).toBe(RB_FLOOR);
+  });
+});
+
+describe("responsive shell transitions and mobile-native UX", () => {
+  it("opens new tabs directly in an empty split while retaining content search and the drop hint", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const originalTab = screen.getByRole("tab", { selected: true });
+
+      fireEvent.click(screen.getByRole("button", { name: "向右分屏" }));
+      const actions = within(screen.getByRole("group", { name: "空白窗格" }));
+      expect(document.activeElement).toBe(actions.getByRole("button", { name: "新建 Agent" }));
+      expect(actions.getByRole("button", { name: "电脑屏幕会话" })).toBeTruthy();
+      expect(actions.getByRole("button", { name: "新建终端" })).toBeTruthy();
+      expect(screen.getByText("也可以把标签拖到这里")).toBeTruthy();
+
+      const search = actions.getByRole("button", { name: "打开内容…" });
+      const browser = actions.getByRole("button", { name: "浏览器" });
+      const pane = browser.closest<HTMLElement>(".pane");
+      if (!pane) throw new Error("Expected an empty split pane");
+      fireEvent.click(search);
+      expect(await screen.findByRole("dialog", { name: "打开内容…" })).toBeTruthy();
+      fireEvent.keyDown(window, { key: "Escape" });
+      fireEvent.click(browser);
+
+      expect(await within(pane).findByRole("tab", { name: /浏览器/, selected: true })).toBeTruthy();
+      expect(originalTab.isConnected).toBe(true);
+      expect(originalTab.getAttribute("aria-selected")).toBe("true");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("counts and lists matching child Agents in the phone status filters", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const cards = () => [...document.querySelectorAll(".mob-agent-main")];
+
+      for (const [filter, title] of [
+        ["需要你", "源码引用校验"],
+        ["进行中", "检查清理路径"],
+        ["已完成", "双语链接对齐"],
+      ] as const) {
+        const tab = screen.getByRole("tab", { name: new RegExp(`^${filter}`) });
+        fireEvent.click(tab);
+        expect(tab.getAttribute("aria-selected")).toBe("true");
+        expect(cards().some((card) => card.textContent?.includes(title))).toBe(true);
+        expect(tab.querySelector(".num")?.textContent).toBe(String(cards().length));
+        expect(document.querySelector(".mob-subagent-row")).toBeNull();
+      }
+      expect(cards().some((card) => card.textContent?.includes("旧 Run 契约清理"))).toBe(false);
+      fireEvent.click(screen.getByRole("tab", { name: /^全部/ }));
+      expect(cards().some((card) => card.textContent?.includes("完善仓库 Wiki 工作台"))).toBe(true);
+      expect(cards().some((card) => card.textContent?.includes("双语链接对齐"))).toBe(false);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("preserves desktop dual-dock intent across wide → medium-dock → wide and supports medium-sheet scrim", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1250, 780);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("wide");
+      expect(app?.dataset.left).toBe("on");
+
+      // Open right inspector at 1250px: both dock cleanly
+      fireEvent.click(screen.getByRole("button", { name: "右侧栏" }));
+      expect(app?.dataset.rightSeat).toBe("dock");
+      expect(app?.dataset.right).toBe("on");
+      expect(app?.dataset.left).toBe("on");
+
+      // Shrink into medium-dock (960px): mutual-exclusion single dock (right was last interacted with)
+      await act(async () => setViewport(960, 760));
+      expect(app?.dataset.tier).toBe("medium-dock");
+      expect(app?.dataset.right).toBe("on");
+      expect(app?.dataset.left).toBe("off");
+
+      // Click left toggle in medium-dock: left docks and right yields smoothly
+      const topLeftToggle = document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-left"]');
+      expect(topLeftToggle).toBeTruthy();
+      fireEvent.click(topLeftToggle as HTMLButtonElement);
+      expect(app?.dataset.left).toBe("on");
+      expect(app?.dataset.right).toBe("off");
+
+      // Widen back to 1250px: BOTH desktop docked intents automatically restore!
+      await act(async () => setViewport(1250, 780));
+      expect(app?.dataset.tier).toBe("wide");
+      expect(app?.dataset.left).toBe("on");
+      expect(app?.dataset.right).toBe("on");
+
+      // Shrink to tablet portrait (820x1180): symmetric scrimmed sheets, temporary right sheet starts closed
+      await act(async () => setViewport(820, 1180));
+      expect(app?.dataset.tier).toBe("medium-sheet");
+      expect(app?.dataset.rightSeat).toBe("sheet");
+      expect(app?.dataset.right).toBe("off");
+
+      fireEvent.click(screen.getByRole("button", { name: "右侧栏" }));
+      expect(app?.dataset.right).toBe("on");
+      // Clicking the scrim closes the right glass sheet
+      const scrim = document.querySelector<HTMLButtonElement>(".drawer-scrim");
+      expect(scrim).toBeTruthy();
+      fireEvent.click(scrim as HTMLButtonElement);
+      expect(app?.dataset.right).toBe("off");
+
+      // Chromium emits pointerdown before touchstart. A later pointercancel belongs
+      // to that pointer, not to the finger still controlling the drawer.
+      const stage = document.querySelector<HTMLElement>(".stage")!;
+      const finger = (x: number) => ({ identifier: 7, clientX: x, clientY: 260 });
+      fireEvent.pointerDown(stage, { pointerId: 8, pointerType: "touch", clientX: 32, clientY: 260 });
+      fireEvent.touchStart(stage, { touches: [finger(32)] });
+      fireEvent.pointerCancel(stage, { pointerId: 8, pointerType: "touch" });
+      fireEvent.touchMove(stage, { touches: [finger(145)], changedTouches: [finger(145)] });
+      fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(145)] });
+      expect(app?.dataset.sheet).toBe("on");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("renders mobile-native Hub, Detail stack, Bottom Nav, Bottom Inspector Sheet, Open-Tabs Sheet and 1-tap Settings", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("mobile");
+      expect(app?.dataset.mobileView).toBe("hub");
+
+      // Unified 5-tab bottom bar (Workbench · Pet · [+] New · Computer · More) is visible on Hub with no detached FAB
+      const bottomNav = screen.getByRole("navigation", { name: "底部导航" });
+      expect(bottomNav).toBeTruthy();
+      expect(bottomNav.querySelectorAll(".mob-btab").length).toBe(5);
+      expect(document.querySelector(".mob-fab")).toBeNull();
+      expect(screen.getByRole("button", { name: "工作台" }).getAttribute("aria-current")).toBe("page");
+      expect(screen.getByRole("button", { name: "新建" })).toBeTruthy();
+
+      // Attention banner and Agent cards load from fixture
+      await waitFor(() => expect(screen.getAllByText(/完善仓库 Wiki 工作台/).length).toBeGreaterThan(0));
+
+      // Tucking the Hub is temporary until a drop actually succeeds.
+      const card = document.querySelector<HTMLElement>(".mob-agent-card")!;
+      const list = document.querySelector<HTMLElement>(".mob-hub-scroll")!;
+      list.scrollTop = 128;
+      for (const id of [81, 82, 83]) {
+        const press = { pointerId: id, pointerType: "touch", clientX: 100, clientY: 375 };
+        fireEvent.pointerDown(card, press);
+        fireEvent.pointerMove(card, { ...press, clientX: 220 });
+        expect(app?.dataset.mobileView).toBe("detail");
+        if (id === 81) fireEvent.pointerCancel(card, press);
+        if (id === 82) fireEvent.touchStart(document.body, { touches: [{}, {}] });
+        if (id === 83) fireEvent.keyDown(window, { key: "Escape" });
+        expect(app?.dataset.mobileView).toBe("hub");
+        expect(document.querySelector(".mob-hub-scroll")).toBe(list);
+        expect(list.scrollTop).toBe(128);
+      }
+
+      // Tap an Agent card → drills into Detail view, hiding bottom nav
+      fireEvent.click(screen.getAllByText(/完善仓库 Wiki 工作台/)[0] as HTMLElement);
+      expect(app?.dataset.mobileView).toBe("detail");
+      expect(document.querySelector(".mob-bnav-wrap.is-hidden")).toBeTruthy();
+
+      // Open Inspector Bottom Sheet
+      fireEvent.click(screen.getByRole("button", { name: "工作区与详情" }));
+      expect(document.querySelector(".mob-insp-sheet.is-on")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
+      expect(document.querySelector(".mob-insp-sheet.is-on")).toBeNull();
+
+      // Open Mobile Open-Tabs Sheet via title pill: rendered inside draggable BottomSheet with `.pop.is-sheet` and no desktop "关闭当前窗组"
+      const titleBtn = document.querySelector<HTMLButtonElement>(".mob-title-btn");
+      expect(titleBtn).toBeTruthy();
+      fireEvent.click(titleBtn as HTMLButtonElement);
+      const sheet = document.querySelector<HTMLElement>(".pop.is-sheet");
+      expect(sheet?.style.width).toBe("100%");
+      expect(sheet?.style.minWidth).toMatch(/^0(?:px)?$/);
+      expect(sheet?.style.maxWidth).toBe("none");
+      expect(document.querySelector(".pop-rsheet-host .rsheet.pop-rsheet")).toBeTruthy();
+      expect(screen.queryByText("关闭当前窗组")).toBeNull();
+      fireEvent.click(document.querySelector(".pop-rsheet-host .rsheet-scrim") as HTMLElement);
+      expect(document.querySelector(".pop.is-sheet")).toBeNull();
+
+      // Tap Back → returns to Workbench Hub and restores Bottom Nav
+      fireEvent.click(screen.getByRole("button", { name: "返回" }));
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(document.querySelector(".mob-bnav-wrap.is-hidden")).toBeNull();
+
+      // Switch across Pet, standalone (+) Create primary page, and More without hook-order crashes
+      // Pet renders the Coming Soon frontend gate without a redundant substrip.
+      fireEvent.click(screen.getByRole("button", { name: "Pet" }));
+      expect(app?.dataset.mobileTab).toBe("pet");
+      expect(document.querySelector(".mob-substrip")).toBeNull();
+      await waitFor(() => expect(document.querySelector('[data-pet-coming-soon="true"]')).toBeTruthy());
+
+      // Centered (+) tab opens the standalone primary Create page with bottom nav intact
+      fireEvent.click(screen.getByRole("button", { name: "新建" }));
+      expect(app?.dataset.mobileTab).toBe("create");
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(document.querySelector(".mob-create-stage > .dock .mob-create-tray")).toBeNull();
+      expect(document.querySelector(".mob-bnav-wrap.is-hidden")).toBeNull();
+      expect(document.querySelector(".mob-create-stage .composer")).toBeTruthy();
+      expect(document.querySelector(".mob-create-quick")).toBeTruthy();
+
+      const slide = (selector: string, from: number, to: number, cancel = false) => {
+        const target = document.querySelector<HTMLElement>(selector)!;
+        const finger = (clientX: number) => ({ identifier: 25, clientX, clientY: 190 });
+        fireEvent.touchStart(target, { touches: [finger(from)] });
+        fireEvent.touchMove(target, { touches: [finger(to)], changedTouches: [finger(to)] });
+        fireEvent[cancel ? "touchCancel" : "touchEnd"](target, { touches: [], changedTouches: [finger(to)] });
+      };
+      slide(".mob-create-scroll", 270, 90, true);
+      expect(app?.dataset.right).toBe("off");
+      slide(".mob-create-scroll", 270, 90);
+      expect(app?.dataset.right).toBe("on");
+      expect(app?.dataset.mobileTab).toBe("create");
+      fireEvent.click(screen.getByRole("button", { name: "关闭右侧栏" }));
+      slide(".mob-create-scroll", 110, 290);
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.mobileTab).toBe("workbench");
+
+      // Switch to More tab → Planning featured section & 1-tap Settings access
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      expect(screen.getByText("更多与设置")).toBeTruthy();
+      slide(".mob-hub-scroll", 360, 160);
+      slide(".mob-hub-scroll", 250, 100);
+      expect(app?.dataset.mobileTab).toBe("more");
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.right).toBe("off");
+      expect(document.querySelectorAll(".mob-plan-grid .mob-plan-tile").length).toBe(2);
+      fireEvent.click(screen.getByRole("button", { name: "设置" }));
+      expect(await screen.findByRole("dialog", { name: "设置" }, { timeout: 4_000 })).toBeTruthy();
+
+      // Resize up to Desktop (1440x900) seamlessly transitions back to desktop shell
+      await act(async () => setViewport(1440, 900));
+      expect(app?.dataset.tier).toBe("wide");
+      expect(app?.dataset.compact).toBe("false");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps the destination rail fixed at 54px and renders concise English rail copy with full tooltips", async () => {
+    expect(RAIL).toBe(54);
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+      chooseDestinationMenuItem("显示左侧导航栏");
+
+      // Switch to English through the real avatar menu language submenu.
+      fireEvent.click(screen.getByRole("button", { name: "账户与设置" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "语言" }));
+      fireEvent.click(screen.getByRole("menuitemradio", { name: /English/ }));
+
+      await waitFor(() =>
+        expect(document.querySelector('.rail .ritem[data-dest="workbench"] .rlabel')?.textContent).toBe("Bench"),
+      );
+
+      const wbBtn = document.querySelector<HTMLButtonElement>('.rail .ritem[data-dest="workbench"]');
+      expect(wbBtn?.getAttribute("aria-label")).toBe("Workbench");
+      expect(wbBtn?.dataset.tip).toBe("Workbench");
+
+      expect(document.querySelector('.rail .ritem[data-dest="extensions"]')).toBeNull();
+
+      const libBtn = document.querySelector<HTMLButtonElement>('.rail .ritem[data-dest="library"]');
+      expect(libBtn?.querySelector(".rlabel")?.textContent).toBe("Library");
+      expect(libBtn?.getAttribute("aria-label")).toBe("Library");
+
+      // Rail destinations render as one flat ungrouped list without section headings.
+      expect(document.querySelectorAll(".rail .glabel")).toHaveLength(0);
+      expect(document.querySelectorAll(".rail .rgroup")).toHaveLength(0);
+      const railDests = Array.from(document.querySelectorAll<HTMLElement>(".rail .rail-flow .ritem")).map(
+        (el) => el.dataset.dest,
+      );
+      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library"]);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("unifies hysteresis FormTier across Shell, Palette and sibling OverlayLayer without split-brain", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      // Start at 720px (medium-sheet)
+      setViewport(720, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("medium-sheet");
+
+      // Shrink into 8px downward deadband (715px >= 712px): Shell, OverlayLayer Popover, and Palette ALL stay medium-sheet
+      await act(async () => setViewport(715, 900));
+      expect(app?.dataset.tier).toBe("medium-sheet");
+
+      fireEvent.click(screen.getByRole("button", { name: "账户与设置" }));
+      const pop = document.querySelector<HTMLElement>(".pop");
+      expect(pop).toBeTruthy();
+      expect(pop?.classList.contains("is-sheet")).toBe(false);
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      const palDlg = document.querySelector<HTMLElement>(".veil.pal .dlg");
+      expect(palDlg).toBeTruthy();
+      expect(palDlg?.classList.contains("pal-mobile")).toBe(false);
+      fireEvent.keyDown(palDlg as HTMLElement, { key: "Escape" });
+
+      // Cross below hysteresis deadband (710px < 712px): Shell, Popover and Palette ALL switch to mobile together
+      await act(async () => setViewport(710, 900));
+      expect(app?.dataset.tier).toBe("mobile");
+
+      fireEvent.keyDown(window, { key: "k", metaKey: true });
+      expect(document.querySelector(".dlg.pal-mobile")).toBeTruthy();
+      fireEvent.keyDown(document.querySelector(".dlg.pal-mobile") as HTMLElement, { key: "Escape" });
+
+      const titleBtn = document.querySelector<HTMLButtonElement>(".mob-title-btn");
+      expect(titleBtn).toBeTruthy();
+      fireEvent.click(titleBtn as HTMLButtonElement);
+      expect(document.querySelector(".pop.is-sheet")).toBeTruthy();
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("computes zoom-aware keyboard inset and mirrors --kb-inset onto :root with cleanup on unmount", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const prevVV = window.visualViewport;
+    const mockVV = Object.assign(new EventTarget(), { height: 844, offsetTop: 0, scale: 1 });
+    Object.defineProperty(window, "visualViewport", { configurable: true, writable: true, value: mockVV });
+
+    function ZoomProbe({ zoom }: { zoom: number }) {
+      const inset = useKeyboardInset(true, zoom);
+      return <output data-testid="kb-probe">{inset}</output>;
+    }
+
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(390, 844);
+      const { unmount: unmountProbe } = render(<ZoomProbe zoom={1.25} />);
+      await act(async () => {
+        mockVV.height = 544; // 300px raw occlusion / 1.25 zoom = 240px
+        window.dispatchEvent(new Event("resize"));
+      });
+      expect(screen.getByTestId("kb-probe").textContent).toBe("240");
+      unmountProbe();
+
+      // Verify Shell mirrors --kb-inset & data-kb-open onto :root for body-portaled overlays and cleans up on unmount
+      mockVV.height = 544;
+      const { unmount } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("300px");
+      expect(document.documentElement.dataset.kbOpen).toBe("true");
+      expect(document.querySelector<HTMLElement>(".app")?.dataset.kbOpen).toBe("true");
+
+      // Native Capacitor keyboard event fallback also updates --kb-inset
+      await act(async () => {
+        window.dispatchEvent(new CustomEvent("ramulus:keyboard-inset", { detail: { height: 340 } }));
+      });
+      expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("340px");
+
+      await act(async () => {
+        mockVV.height = 504;
+        setViewport(390, 504);
+      });
+      expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("0px");
+      expect(document.documentElement.style.getPropertyValue("--kb-viewport-loss")).toBe("340px");
+
+      unmount();
+      expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe("");
+      expect(document.documentElement.style.getPropertyValue("--kb-viewport-loss")).toBe("");
+      expect(document.documentElement.dataset.kbOpen).toBeUndefined();
+    } finally {
+      Object.defineProperty(window, "visualViewport", { configurable: true, writable: true, value: prevVV });
+      window.dispatchEvent(new CustomEvent("ramulus:keyboard-inset", { detail: { height: 0 } }));
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("updates geometry on every native frame without rendering the React consumer again", () => {
+    const renderProbe = vi.fn();
+    function Probe() {
+      useKeyboardStyles(true, 1);
+      const visible = useKeyboardValue(true, 1, keyboardVisible);
+      renderProbe(visible);
+      return null;
+    }
+    const { unmount } = render(<Probe />);
+    const frame = (height: number) =>
+      act(() => dispatchNativeKeyboardEvent({ height, durationMs: 0, phase: "opening" }));
+    try {
+      frame(20);
+      renderProbe.mockClear();
+      for (const height of [42, 88, 144, 210, 270, 300]) {
+        frame(height);
+        expect(document.documentElement.style.getPropertyValue("--kb-inset")).toBe(`${height}px`);
+      }
+      expect(renderProbe).not.toHaveBeenCalled();
+    } finally {
+      unmount();
+      dispatchNativeKeyboardEvent({ height: 0 });
+    }
+  });
+
+  it("shows the reconnecting Host route and Retry while hiding stale RTT", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const recheckSpy = vi.fn(async () => {});
+    const remoteSource: HostSourceSummary = {
+      key: "remote-studio",
+      reference: "host:studio",
+      host: null,
+      name: "Studio Mac",
+      local: false,
+      enabled: true,
+      path: "relay",
+      observations: [],
+      observedAt: Date.now(),
+      capabilities: ["read", "operate"],
+      authorization: null,
+      paths: ["lan", "tailscale", "relay"],
+      mode: "auto",
+      connection: "reconnecting",
+      error: "Relay heartbeat timeout",
+      rttMs: 185,
+    };
+    const hostSources: HostSourceSummary[] = [remoteSource];
+    let cachedBase = baseStore.getState();
+    let cachedWrapped = { ...cachedBase, hostSources };
+    const wrappedStore: HostStore = {
+      ...baseStore,
+      getState: () => {
+        const cur = baseStore.getState();
+        if (cur !== cachedBase) {
+          cachedBase = cur;
+          cachedWrapped = { ...cur, hostSources };
+        }
+        return cachedWrapped;
+      },
+      connectionForWorkspace: () => "reconnecting",
+      recheck: recheckSpy,
+      directory: {
+        add: async () => {},
+        remove: async () => {},
+        connect: async () => {},
+        setMode: async () => {},
+        setAlias: async () => {},
+        recheck: recheckSpy,
+        commandOn: (_key, type, input, commandId) => baseStore.command(type, input, commandId),
+        recoverOn: async () => null,
+        executors: () => [],
+        sourceForWorkspace: () => remoteSource,
+        sourceForProject: () => remoteSource,
+      },
+    };
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={wrappedStore} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(baseStore.getState().connection).toBe("live"));
+
+      // Host connection health lives on the topbar ConnectionTag rather than an avatar status dot.
+      expect(document.querySelector(".sb-dock .avatar .dot")).toBeNull();
+
+      // Keep Host and route visible during reconnect without an old latency sample.
+      const chip = document.querySelector<HTMLButtonElement>(".topbar .host-chip.conn-tag");
+      expect(chip).toBeTruthy();
+      expect(chip?.dataset.conn).toBe("reconnecting");
+      expect(chip?.textContent).toContain("Studio Mac");
+      expect(chip?.querySelector(".host-chip-route")).toBeTruthy();
+      expect(chip?.querySelector(".host-chip-rtt")).toBeNull();
+
+      // Clicking opens ConnectionPopover with friendly per-Host status and one-tap Retry calling directory.recheck
+      fireEvent.click(chip as HTMLButtonElement);
+      const pop = document.querySelector<HTMLElement>(".pop.conn-pop");
+      expect(pop).toBeTruthy();
+      expect(pop?.textContent).toContain("请求超时");
+      const retryBtn = pop?.querySelector<HTMLButtonElement>(".conn-pop-head button");
+      expect(retryBtn).toBeTruthy();
+      fireEvent.click(retryBtn as HTMLButtonElement);
+      await waitFor(() => expect(recheckSpy).toHaveBeenCalled());
+    } finally {
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("suppresses sticky hover tooltips for touch pointers", async () => {
+    vi.useFakeTimers();
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const target = document.querySelector<HTMLElement>('.topbar [data-act="toggle-right"][data-tip]');
+      expect(target).toBeTruthy();
+
+      // Touch pointerover must NOT open a sticky tooltip
+      fireEvent.touchStart(target as HTMLElement);
+      fireEvent.pointerOver(target as HTMLElement, { pointerType: "touch" });
+      await act(async () => {
+        vi.advanceTimersByTime(600);
+      });
+      expect(document.querySelector('[role="tooltip"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("supports BottomSheet MobileInspectorSheet drag, detents, pointercancel safety, close and MobileSubStrip scrollIntoView", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const scrollSpy = vi.fn();
+    const origScrollIntoView = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = scrollSpy;
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await waitFor(() => expect(screen.getAllByText(/完善仓库 Wiki 工作台/).length).toBeGreaterThan(0));
+
+      // Open Plans from More's featured Planning row -> MobileSubStrip auto-scrolls active pill into view
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      const plansTile = document.querySelector<HTMLButtonElement>('.mob-plan-grid .mob-plan-tile[data-dest="plans"]');
+      expect(plansTile).toBeTruthy();
+      fireEvent.click(plansTile as HTMLButtonElement);
+      expect(scrollSpy).toHaveBeenCalledWith({ inline: "nearest", block: "nearest" });
+
+      const planStage = document.querySelector<HTMLElement>(".stage")!;
+      const point = (x: number) => ({ identifier: 12, clientX: x, clientY: 300 });
+      const swipePlan = (from: number, to: number, cancel = false) => {
+        fireEvent.touchStart(planStage, { touches: [point(from)] });
+        fireEvent.touchMove(planStage, { touches: [point(to)], changedTouches: [point(to)] });
+        fireEvent[cancel ? "touchCancel" : "touchEnd"](planStage, { touches: [], changedTouches: [point(to)] });
+      };
+      const section = () => document.querySelector(".mob-subpill[aria-selected=true]")?.textContent;
+      const firstSection = section();
+      swipePlan(250, 120, true);
+      expect(section()).toBe(firstSection);
+      swipePlan(250, 120);
+      expect(section()).not.toBe(firstSection);
+      swipePlan(120, 250);
+      expect(section()).toBe(firstSection);
+
+      // Back to Workbench, open Detail & Inspector bottom sheet
+      fireEvent.click(screen.getAllByRole("button", { name: "工作台" }).at(-1) as HTMLElement);
+      fireEvent.click(screen.getAllByText(/完善仓库 Wiki 工作台/)[0] as HTMLElement);
+      fireEvent.click(screen.getByRole("button", { name: "工作区与详情" }));
+
+      const sheet = document.querySelector<HTMLElement>(".rsheet.mob-insp-sheet.is-on");
+      expect(sheet).toBeTruthy();
+      expect(sheet?.dataset.detent).toBe("half");
+
+      // Single-tap grab pill toggles half -> full cleanly (no double-toggle)
+      const grabPill = sheet?.querySelector<HTMLButtonElement>(".rsheet-grab-pill") as HTMLButtonElement;
+      expect(grabPill).toBeTruthy();
+      fireEvent.pointerDown(grabPill, { pointerId: 1, clientY: 300 });
+      fireEvent.pointerUp(grabPill, { pointerId: 1, clientY: 300 });
+      fireEvent.click(grabPill);
+      expect(sheet?.dataset.detent).toBe("full");
+
+      // Dragging the header (.mob-insp-head inside .rsheet-head) downward snaps full -> half
+      const head = sheet?.querySelector<HTMLElement>(".mob-insp-head") as HTMLElement;
+      fireEvent.pointerDown(head, { pointerId: 2, clientY: 120 });
+      fireEvent.pointerMove(head, { pointerId: 2, clientY: 220 });
+      fireEvent.pointerUp(head, { pointerId: 2, clientY: 220 });
+      expect(sheet?.dataset.detent).toBe("half");
+
+      // Dragging UPWARD on .rsheet-grab translates via GPU transform (never animates height) and snaps to full
+      const grab = sheet?.querySelector<HTMLElement>(".rsheet-grab") as HTMLElement;
+      fireEvent.pointerDown(grab, { pointerId: 3, clientY: 400 });
+      fireEvent.pointerMove(grab, { pointerId: 3, clientY: 310 });
+      expect(sheet?.style.transform).toContain("translateY");
+      expect(sheet?.style.height).toBe("");
+      fireEvent.pointerUp(grab, { pointerId: 3, clientY: 310 });
+      expect(sheet?.dataset.detent).toBe("full");
+
+      // pointercancel while dragging downward MUST abort cleanly without changing detent or closing
+      fireEvent.pointerDown(grab, { pointerId: 4, clientY: 120 });
+      fireEvent.pointerMove(grab, { pointerId: 4, clientY: 520 });
+      expect(sheet?.dataset.dragging).toBe("true");
+      fireEvent.pointerCancel(grab, { pointerId: 4, clientY: 520 });
+      expect(sheet?.dataset.dragging).toBeUndefined();
+      expect(sheet?.dataset.detent).toBe("full");
+      expect(document.querySelector(".rsheet.mob-insp-sheet.is-on")).toBeTruthy();
+
+      // Dragging down from full -> half via header, then dragging down from half dismisses the sheet cleanly
+      fireEvent.pointerDown(head, { pointerId: 5, clientY: 120 });
+      fireEvent.pointerMove(head, { pointerId: 5, clientY: 220 });
+      fireEvent.pointerUp(head, { pointerId: 5, clientY: 220 });
+      expect(sheet?.dataset.detent).toBe("half");
+      fireEvent.pointerDown(grab, { pointerId: 6, clientY: 320 });
+      fireEvent.pointerMove(grab, { pointerId: 6, clientY: 520 });
+      fireEvent.pointerUp(grab, { pointerId: 6, clientY: 520 });
+      expect(document.querySelector(".rsheet.mob-insp-sheet.is-on")).toBeNull();
+    } finally {
+      Element.prototype.scrollIntoView = origScrollIntoView;
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("provides centered standalone (+) Create primary page mode, inline Workbench sort trigger, and accurate two-stage back navigation for Planning under More", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+
+      // Permanent .mob-guide-fab is removed; warm dismissible welcome banner is shown instead
+      expect(document.querySelector(".mob-guide-fab")).toBeNull();
+      expect(document.querySelector(".mob-welcome-banner")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "不再提示" }));
+      expect(document.querySelector(".mob-welcome-banner")).toBeNull();
+
+      // Detached right-side FAB is gone; (+) is a dedicated center tab in the unified 5-tab bar
+      expect(document.querySelector('.mob-top [data-act="quick-create"]')).toBeNull();
+      expect(document.querySelector(".mob-fab")).toBeNull();
+      const createTab = document.querySelector<HTMLButtonElement>(
+        '.mob-bnav .mob-btab-create[data-act="mobile-create-tab"]',
+      );
+      expect(createTab).toBeTruthy();
+
+      // Inline sort trigger replaces standalone sort circle button in Workbench Hub
+      const sortTrigger = document.querySelector<HTMLButtonElement>(".mob-sec-h .mob-sort-trigger");
+      expect(sortTrigger).toBeTruthy();
+      fireEvent.click(sortTrigger as HTMLButtonElement);
+      expect(document.querySelector(".pop.is-sheet .mi")).toBeTruthy();
+      expect(screen.getByText(/显示已归档|隐藏已归档/)).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // Tapping the centered (+) tab opens the standalone Create primary page mode
+      fireEvent.click(createTab as HTMLButtonElement);
+      expect(app?.dataset.mobileTab).toBe("create");
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(document.querySelector(".mob-create-stage > .dock .mob-create-tray")).toBeNull();
+      expect(createTab?.getAttribute("aria-current")).toBe("page");
+      expect(document.querySelector(".mob-create-stage .composer")).toBeTruthy();
+
+      // Quick-launch actions surface Worktree toggle, Terminal, Browser, and Workspace without hidden long-press
+      const wtBtn = document.querySelector<HTMLButtonElement>('.mob-create-quick [data-act="quick-worktree"]');
+      expect(wtBtn).toBeTruthy();
+      expect(document.querySelector('.mob-create-quick [data-act="quick-terminal"]')).toBeTruthy();
+      expect(document.querySelector('.mob-create-quick [data-act="quick-browser"]')).toBeTruthy();
+      expect(document.querySelector('.mob-create-quick [data-act="quick-workspace"]')).toBeTruthy();
+      fireEvent.click(wtBtn as HTMLButtonElement);
+      expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");
+      expect(document.querySelector(".mob-create-tray .new-tray-drawer.is-wt")).toBeTruthy();
+      fireEvent.click(wtBtn as HTMLButtonElement);
+      expect(wtBtn?.getAttribute("aria-pressed")).toBe("false");
+
+      // Topbar workspace pill on Create Hub opens target-only Workspace picker (no "All Workspaces" row)
+      const createScopePill = document.querySelector<HTMLButtonElement>(".mob-top .mob-scope-pill");
+      expect(createScopePill).toBeTruthy();
+      fireEvent.click(createScopePill as HTMLButtonElement);
+      expect(document.querySelector(".mob-scope-sheet-body")).toBeTruthy();
+      expect(document.querySelector(".mob-scope-all")).toBeNull();
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // Opening a More destination (Spec) records mobileReturnTab="more", so Back returns to More
+      fireEvent.click(screen.getByRole("button", { name: "更多" }));
+      expect(app?.dataset.mobileTab).toBe("more");
+      expect(document.querySelectorAll(".mob-plan-grid .mob-plan-tile").length).toBe(2);
+      fireEvent.click(screen.getByRole("button", { name: /Spec/ }));
+      expect(app?.dataset.mobileView).toBe("detail");
+      const backToMore = document.querySelector<HTMLButtonElement>(".mob-top .mob-back");
+      expect(backToMore?.getAttribute("aria-label")).toBe("更多");
+      fireEvent.click(backToMore as HTMLButtonElement);
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.mobileTab).toBe("more");
+
+      // Opening Plans from More's featured Planning row shows the Plans · History substrip in Detail
+      const plansTile = document.querySelector<HTMLButtonElement>('.mob-plan-grid .mob-plan-tile[data-dest="plans"]');
+      expect(plansTile).toBeTruthy();
+      fireEvent.click(plansTile as HTMLButtonElement);
+      expect(app?.dataset.mobileTab).toBe("more");
+      expect(app?.dataset.mobileView).toBe("detail");
+      const subTabs = [...document.querySelectorAll<HTMLButtonElement>(".mob-substrip .mob-subpill")];
+      expect(subTabs.length).toBe(2);
+      expect(subTabs[0]?.getAttribute("aria-selected")).toBe("true");
+      expect(subTabs.some((el) => el.textContent?.includes("历史"))).toBe(true);
+
+      // Opening a Plan detail item inside Planning and tapping Back restores plans:overview first, then More Hub
+      await waitFor(() => expect(document.querySelector('.stage [data-stage-active="true"] .drow-open')).toBeTruthy());
+      const planRow = document.querySelector<HTMLButtonElement>('.stage [data-stage-active="true"] .drow-open');
+      expect(planRow).toBeTruthy();
+      fireEvent.click(planRow as HTMLButtonElement);
+      expect(app?.dataset.mobileView).toBe("detail");
+      expect(document.querySelector(".mob-substrip")).toBeNull();
+
+      // Edge swipe-back: pointercancel MUST abort cleanly and NEVER navigate back
+      fireEvent.pointerDown(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 28, clientY: 220 });
+      fireEvent.pointerMove(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 210, clientY: 224 });
+      expect(app?.classList.contains("is-swiping-back")).toBe(true);
+      fireEvent.pointerCancel(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 210, clientY: 224 });
+      expect(app?.classList.contains("is-swiping-back")).toBe(false);
+      expect(app?.dataset.mobileView).toBe("detail");
+
+      // 1st Back press pops Plan detail -> Plans overview (with substrip restored)
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-top .mob-back") as HTMLButtonElement);
+      expect(app?.dataset.mobileView).toBe("detail");
+      expect(document.querySelector(".mob-substrip")).toBeTruthy();
+      expect(document.querySelector('.stage [data-stage-active="true"] [data-key="plans:overview"]')).toBeTruthy();
+
+      // 2nd Back press pops Plans overview -> More Hub
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-top .mob-back") as HTMLButtonElement);
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.mobileTab).toBe("more");
+
+      // Switching back to Workbench Hub: tapping a workspace '...' menu inside MobileScopeSheet stacks cleanly without self-destructing
+      fireEvent.click(screen.getAllByRole("button", { name: "工作台" }).at(-1) as HTMLButtonElement);
+      expect(app?.dataset.mobileTab).toBe("workbench");
+      const scopePill = document.querySelector<HTMLButtonElement>(".mob-scope-pill");
+      expect(scopePill?.getAttribute("aria-haspopup")).toBe("dialog");
+      fireEvent.click(scopePill as HTMLButtonElement);
+      const wsMore = document.querySelector<HTMLButtonElement>(".mob-scope-ws-more");
+      expect(wsMore).toBeTruthy();
+      fireEvent.click(wsMore as HTMLButtonElement);
+      expect(document.querySelectorAll('[role="menuitem"]').length).toBeGreaterThan(0);
+      fireEvent.keyDown(document, { key: "Escape" });
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // Dedicated Host connection button in MobileTopBar opens ConnectionPopover directly
+      const hostBtn = document.querySelector<HTMLButtonElement>(".mob-host-btn");
+      expect(hostBtn).toBeTruthy();
+      fireEvent.click(hostBtn as HTMLButtonElement);
+      expect(document.querySelector(".conn-pop")).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // Mobile Palette portals outside inert .app, filters out desktop split commands, and closes on window Escape
+      fireEvent.click(screen.getByRole("button", { name: "搜索" }));
+      expect(document.querySelector(".veil.pal")).toBeTruthy();
+      expect(app?.inert).toBe(true);
+      const palInput = document.querySelector<HTMLInputElement>(".pal-search-wrap input");
+      expect(palInput).toBeTruthy();
+      fireEvent.change(palInput as HTMLInputElement, { target: { value: "分屏" } });
+      expect(document.querySelectorAll('.pal-list [role="option"]').length).toBe(0);
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(document.querySelector(".veil.pal")).toBeNull();
+      expect(app?.inert).toBe(false);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("offers one-click Start Local Host inside ConnectionPopover when local Host is stopped", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const recheckSpy = vi.fn().mockResolvedValue(undefined);
+    const reviewSpy = vi.fn().mockResolvedValue({
+      id: "rev-1",
+      action: "start",
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      target: {
+        state: "closed",
+        startup: "allowed",
+        connection: "unreachable",
+        home: "/tmp/ramulus",
+        baseUrl: "http://127.0.0.1:4317",
+        observedAt: Date.now(),
+        instance: null,
+        candidate: { entry: "/tmp/main.ts", revision: "abc" },
+        actions: ["start"],
+        operation: null,
+        message: null,
+      },
+      impact: { activeAgents: null, pendingAgents: null, coverage: "partial" as const },
+    });
+    const applySpy = vi.fn().mockResolvedValue({
+      id: "rev-1",
+      action: "start",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      outcome: "complete",
+      settled: true,
+      steps: [{ action: "start", state: "ready", instanceId: "inst-1", message: "ok" }],
+    });
+    const localOffline: HostSourceSummary = {
+      key: "local",
+      reference: null,
+      host: null,
+      name: "本机 Host",
+      local: true,
+      enabled: true,
+      path: null,
+      observations: [],
+      observedAt: null,
+      capabilities: null,
+      authorization: null,
+      paths: [],
+      mode: "auto",
+      connection: "reconnecting",
+      error: "无法验证本机 Host 连接",
+      rttMs: null,
+    };
+    const sources = [localOffline];
+    let lastBase = baseStore.getState();
+    let cachedState = {
+      ...lastBase,
+      connection: "reconnecting" as const,
+      connectionError: "无法验证本机 Host 连接",
+      hostSources: sources,
+    };
+    const wrappedStore: HostStore = {
+      ...baseStore,
+      getState: () => {
+        const cur = baseStore.getState();
+        if (cur !== lastBase) {
+          lastBase = cur;
+          cachedState = {
+            ...cur,
+            connection: "reconnecting",
+            connectionError: "无法验证本机 Host 连接",
+            hostSources: sources,
+          };
+        }
+        return cachedState;
+      },
+      directory: {
+        add: async () => {},
+        remove: async () => {},
+        connect: async () => {},
+        setMode: async () => {},
+        setAlias: async () => {},
+        recheck: recheckSpy,
+        commandOn: (_key, type, input, commandId) => baseStore.command(type, input, commandId),
+        recoverOn: async () => null,
+        executors: () => [],
+        sourceForWorkspace: () => localOffline,
+        sourceForProject: () => localOffline,
+      },
+    };
+    const platform = {
+      ...webPlatform(),
+      localHost: {
+        status: vi.fn().mockResolvedValue({
+          state: "closed",
+          startup: "suppressed",
+          connection: "unreachable",
+          home: "/tmp/ramulus",
+          baseUrl: "http://127.0.0.1:4317",
+          observedAt: Date.now(),
+          instance: null,
+          candidate: { entry: "/tmp/main.ts", revision: "abc" },
+          actions: ["start"],
+          operation: null,
+          message: null,
+        }),
+        review: reviewSpy,
+        apply: applySpy,
+        operation: vi.fn().mockResolvedValue(null),
+      },
+    };
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={wrappedStore} platform={platform} storageKey={null} synthetic />);
+      await waitFor(
+        () => expect(document.querySelector<HTMLButtonElement>(".topbar .host-chip.conn-tag")).toBeTruthy(),
+        { timeout: 1500 },
+      );
+
+      const chip = document.querySelector<HTMLButtonElement>(".topbar .host-chip.conn-tag") as HTMLButtonElement;
+      await waitFor(() => expect(chip.textContent).toContain("未启动"));
+      fireEvent.click(chip);
+
+      const pop = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(".pop.conn-pop");
+        expect(el).not.toBeNull();
+        return el!;
+      });
+      const startBtn = within(pop).getByRole("button", { name: "启动本机 Host" });
+      expect(pop.textContent).not.toContain("无法验证本机 Host 连接");
+      fireEvent.click(startBtn);
+      await waitFor(() => expect(reviewSpy).toHaveBeenCalledWith("start"));
+      await waitFor(() => expect(applySpy).toHaveBeenCalled());
+      await waitFor(() => expect(recheckSpy).toHaveBeenCalledWith("local", { reason: "manual" }));
+    } finally {
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("never promises one-click start when local Host runtime entry is missing (candidate=null)", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const localOffline: HostSourceSummary = {
+      key: "local",
+      reference: null,
+      host: null,
+      name: "这台 Mac",
+      local: true,
+      enabled: true,
+      path: null,
+      observations: [],
+      observedAt: null,
+      capabilities: null,
+      authorization: null,
+      paths: [],
+      mode: "auto",
+      connection: "reconnecting",
+      error: "本机 Host 未运行",
+      rttMs: null,
+    };
+    const sources = [localOffline];
+    let lastBase = baseStore.getState();
+    let cachedState = {
+      ...lastBase,
+      connection: "reconnecting" as const,
+      connectionError: "本机 Host 未运行",
+      hostSources: sources,
+    };
+    const wrappedStore: HostStore = {
+      ...baseStore,
+      getState: () => {
+        const cur = baseStore.getState();
+        if (cur !== lastBase) {
+          lastBase = cur;
+          cachedState = {
+            ...cur,
+            connection: "reconnecting",
+            connectionError: "本机 Host 未运行",
+            hostSources: sources,
+          };
+        }
+        return cachedState;
+      },
+    };
+    const platform = {
+      ...webPlatform(),
+      localHost: {
+        status: vi.fn().mockResolvedValue({
+          state: "closed",
+          startup: "suppressed",
+          connection: "unreachable",
+          home: "/tmp/ramulus",
+          baseUrl: "http://127.0.0.1:4317",
+          observedAt: Date.now(),
+          instance: null,
+          candidate: null,
+          actions: [],
+          operation: null,
+          message: "Local Host runtime entry was not found",
+        }),
+        review: vi.fn(),
+        apply: vi.fn(),
+        operation: vi.fn().mockResolvedValue(null),
+      },
+    };
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={wrappedStore} platform={platform} storageKey={null} synthetic />);
+      await waitFor(
+        () => expect(document.querySelector<HTMLButtonElement>(".topbar .host-chip.conn-tag")).toBeTruthy(),
+        { timeout: 1500 },
+      );
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".topbar .host-chip.conn-tag") as HTMLButtonElement);
+      await waitFor(() =>
+        expect(document.querySelector(".pop.conn-pop")?.textContent).toContain("未找到本机 Host 运行程序"),
+      );
+      expect(document.querySelector(".pop.conn-pop")?.textContent).not.toContain("可一键启动");
+    } finally {
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("restores the native traffic-light clearance after leaving full screen", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    store.start();
+    let fullscreen = false;
+    const fullscreenChanges = new EventTarget();
+    const setFullscreen = (active: boolean) => {
+      fullscreen = active;
+      fullscreenChanges.dispatchEvent(new Event("change"));
+    };
+    const platform = {
+      ...webPlatform(),
+      kind: "desktop" as const,
+      window: {
+        trafficLights: true,
+        translucency: true,
+        draggableTitleBar: true,
+        fullscreen: {
+          isActive: () => fullscreen,
+          subscribe(onChange: () => void) {
+            fullscreenChanges.addEventListener("change", onChange);
+            return () => fullscreenChanges.removeEventListener("change", onChange);
+          },
+          toggle: async () => setFullscreen(!fullscreen),
+        },
+      },
+    };
+    try {
+      setViewport(1440, 900);
+      const { container } = render(<Workbench store={store} platform={platform} storageKey={null} synthetic />);
+      const app = await waitFor(() => container.querySelector<HTMLElement>(".app"));
+      expect(app?.dataset.lights).toBe("on");
+      expect(container.querySelector(".hd-left")).toBeTruthy();
+      expect(container.querySelector(".lights")).toBeNull();
+
+      act(() => setFullscreen(true));
+      expect(app?.dataset.lights).toBe("off");
+
+      act(() => setFullscreen(false));
+      expect(app?.dataset.lights).toBe("on");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["web", "mobile"] as const)("sets a custom display size from More on a %s phone", async (kind) => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={{ ...webPlatform(), kind }} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByRole("button", { name: "更多" }));
+      const smaller = screen.getByRole("button", { name: "缩小" });
+      const larger = screen.getByRole("button", { name: "放大" });
+      fireEvent.click(larger);
+      expect(document.documentElement.style.zoom).toBe("1.1");
+      fireEvent.click(screen.getByRole("button", { name: "重置缩放" }));
+      expect(document.documentElement.style.zoom).toBe("");
+      fireEvent.click(smaller);
+      fireEvent.click(smaller);
+      fireEvent.click(smaller);
+      expect(document.documentElement.style.zoom).toBe("0.7");
+
+      const field = screen.getByRole<HTMLInputElement>("textbox", { name: "显示大小 (%)" });
+      field.focus();
+      fireEvent.change(field, { target: { value: "73%" } });
+      expect(document.documentElement.style.zoom).toBe("0.7");
+      fireEvent.keyDown(field, { key: "Enter" });
+      expect(document.documentElement.style.zoom).toBe("0.73");
+      fireEvent.change(field, { target: { value: "invalid" } });
+      fireEvent.blur(field);
+      expect(field.value).toBe("73");
+      pressPrimaryShortcut("-");
+      expect(document.documentElement.style.zoom).toBe("0.7");
+      fireEvent.change(field, { target: { value: "20" } });
+      fireEvent.blur(field);
+      expect(document.documentElement.style.zoom).toBe("0.5");
+      pressPrimaryShortcut("-");
+      expect(document.documentElement.style.zoom).toBe("0.5");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("opens and reuses a New Agent tab on a native tablet without focusing its editor", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(820, 1180);
+      render(<Workbench store={store} platform={{ ...webPlatform(), kind: "mobile" }} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      pressPrimaryShortcut("t");
+      const editor = await screen.findByRole("textbox", { name: "消息输入" });
+      expect(document.activeElement).not.toBe(editor);
+
+      pressPrimaryShortcut("t");
+      await act(async () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+      expect(document.activeElement).not.toBe(editor);
+      editor.focus();
+      expect(document.activeElement).toBe(editor);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("applies CSS zoom on :root for Web and keeps zoom + Display Size active even when zooming into mobile tier", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("wide");
+      expect(app?.dataset.vhBand).toBe("tall");
+
+      // Zoom in 5 times: 1 -> 1.1 -> 1.25 -> 1.5 -> 1.75 -> 2.0 (1440/2=720, 900/2=450 -> mobile tier)
+      for (let i = 0; i < 5; i += 1) {
+        fireEvent.keyDown(window, { key: "=", metaKey: true });
+      }
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--css-zoom")).toBe("2"));
+      expect(document.documentElement.style.zoom).toBe("2");
+      expect(app?.style.zoom).toBe("");
+      expect(app?.dataset.tier).toBe("mobile");
+      expect(app?.dataset.vhBand).toBe("tight");
+
+      // Reset zoom with Cmd+0 restores wide tier cleanly
+      fireEvent.keyDown(window, { key: "0", metaKey: true });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--css-zoom")).toBe("1"));
+      expect(document.documentElement.style.zoom).toBe("");
+      expect(app?.dataset.tier).toBe("wide");
+      expect(app?.dataset.vhBand).toBe("tall");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("delegates Desktop zoom to native setZoomFactor without CSS double-zooming or double-dividing breakpoints", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const setZoomFactor = vi.fn((factor: number) => {
+      // Simulate Chromium webFrame.setZoomFactor updating logical window dimensions
+      setViewport(Math.round(1440 / factor), Math.round(900 / factor));
+    });
+    const desktopPlatform = {
+      ...webPlatform(),
+      kind: "desktop" as const,
+      window: {
+        trafficLights: true,
+        translucency: true,
+        draggableTitleBar: true,
+        setZoomFactor,
+      },
+    };
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={desktopPlatform} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("wide");
+      expect(setZoomFactor).toHaveBeenCalledWith(1, 44);
+
+      // Zoom to 150% (1.1 -> 1.25 -> 1.5): native viewport becomes 960x600 -> medium-dock (NOT double-divided 640x400 mobile!)
+      fireEvent.keyDown(window, { key: "=", metaKey: true });
+      fireEvent.keyDown(window, { key: "=", metaKey: true });
+      fireEvent.keyDown(window, { key: "=", metaKey: true });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--native-zoom")).toBe("1.5"));
+      expect(document.documentElement.style.getPropertyValue("--css-zoom")).toBe("1");
+      expect(document.documentElement.style.zoom).toBe("");
+      expect(setZoomFactor).toHaveBeenLastCalledWith(1.5, 44);
+      expect(app?.dataset.tier).toBe("medium-dock");
+      expect(app?.dataset.vhBand).toBe("tight");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("reclaims RAIL width in computeSeats and switches cleanly between rail and header destination switcher", async () => {
+    // Pure layout solver check: hiding the rail reclaims 54px for docked sidebars/stage
+    const withRail = computeSeats(1060, 900, { sbw: 296, rbw: 316, left: true, right: true, railVisible: true });
+    const withoutRail = computeSeats(1060, 900, { sbw: 296, rbw: 316, left: true, right: true, railVisible: false });
+    expect(withoutRail.leftW + withoutRail.rightW).toBeGreaterThan(withRail.leftW + withRail.rightW);
+
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.rail).toBe("off");
+      chooseDestinationMenuItem("显示左侧导航栏");
+      expect(app?.dataset.rail).toBe("on");
+      expect(document.querySelector(".rail")).toBeTruthy();
+      expect(document.querySelector('[data-act="dest-switcher"]')).toBeNull();
+
+      // Toggle rail OFF from Avatar menu switch
+      const railAvatar = document.querySelector<HTMLButtonElement>(".rail .avatar");
+      expect(railAvatar).toBeTruthy();
+      if (railAvatar) fireEvent.click(railAvatar);
+      const railSwitch = await screen.findByRole("switch", { name: "左侧导航栏" });
+      expect(railSwitch.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(railSwitch);
+
+      await waitFor(() => expect(app?.dataset.rail).toBe("off"));
+      expect(document.querySelector(".rail")).toBeNull();
+      expect(document.querySelector("#destination-sidebar .sb-dock .avatar.is-dock")).toBeTruthy();
+      expect(document.querySelector(".topbar .avatar.is-topbar")).toBeNull();
+
+      // Collapsing the left sidebar moves the avatar & a compact mode button to the topbar
+      const collapseLeft = document.querySelector<HTMLButtonElement>('.hd-left [data-act="toggle-left"]');
+      expect(collapseLeft).toBeTruthy();
+      if (collapseLeft) fireEvent.click(collapseLeft);
+      await waitFor(() => expect(app?.dataset.left).toBe("off"));
+      expect(document.querySelector(".topbar .avatar.is-topbar")).toBeTruthy();
+      expect(document.querySelector(".topbar .tb-mode-btn")).toBeTruthy();
+
+      // Restore the left sidebar -> avatar returns to bottom-left dock
+      const expandLeft = document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-left"]');
+      expect(expandLeft).toBeTruthy();
+      if (expandLeft) fireEvent.click(expandLeft);
+      await waitFor(() => expect(app?.dataset.left).toBe("on"));
+      expect(document.querySelector("#destination-sidebar .sb-dock .avatar.is-dock")).toBeTruthy();
+      expect(document.querySelector(".topbar .avatar.is-topbar")).toBeNull();
+
+      // Open header destination switcher -> navigate to Plans -> restore rail in 1 click
+      const switcher = document.querySelector<HTMLButtonElement>('[data-act="dest-switcher"]');
+      expect(switcher).toBeTruthy();
+      if (switcher) fireEvent.click(switcher);
+      fireEvent.click(await screen.findByRole("menuitem", { name: /^计划/ }));
+      await waitFor(() => expect(document.querySelector('[data-act="dest-switcher"]')?.textContent).toContain("计划"));
+
+      const switcherAgain = document.querySelector<HTMLButtonElement>('[data-act="dest-switcher"]');
+      expect(switcherAgain).toBeTruthy();
+      if (switcherAgain) fireEvent.click(switcherAgain);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "显示左侧导航栏" }));
+      await waitFor(() => expect(app?.dataset.rail).toBe("on"));
+      expect(document.querySelector(".rail")).toBeTruthy();
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("submits from standalone (+) Create primary page into a live Agent detail view and deduplicates identical project/workspace names on cards", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+
+      // Switch to standalone (+) Create tab
+      const createTab = document.querySelector<HTMLButtonElement>(
+        '.mob-bnav .mob-btab-create[data-act="mobile-create-tab"]',
+      );
+      expect(createTab).toBeTruthy();
+      fireEvent.click(createTab as HTMLButtonElement);
+      expect(app?.dataset.mobileTab).toBe("create");
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(document.querySelector(".mob-create-stage > .dock .mob-create-tray")).toBeNull();
+
+      // Target workspace picker updates the Create Hub's target workspace
+      const targetPill = document.querySelector<HTMLButtonElement>(".mob-top .mob-scope-pill");
+      expect(targetPill).toBeTruthy();
+      fireEvent.click(targetPill as HTMLButtonElement);
+      const personalRow = [...document.querySelectorAll<HTMLButtonElement>(".mob-scope-ws-main")].find((b) =>
+        b.textContent?.includes("日常笔记"),
+      );
+      expect(personalRow).toBeTruthy();
+      fireEvent.click(personalRow as HTMLButtonElement);
+      await waitFor(() =>
+        expect(document.querySelector(".mob-top .mob-scope-pill")?.textContent).toContain("日常笔记"),
+      );
+
+      // Submit a prompt from the standalone (+) page -> opens the live Agent conversation in Detail view
+      const prevAgentCount = store.getState().agents.length;
+      const input = document.querySelector<HTMLElement>(".mob-create-stage .composer-editor");
+      expect(input).toBeTruthy();
+      fireEvent(
+        input as HTMLElement,
+        new CustomEvent("ramulus:set-value", { detail: "Check mobile create launch flow" }),
+      );
+      const sendBtn = await waitFor(() => {
+        const btn = document.querySelector<HTMLButtonElement>(".mob-create-stage .composer .send");
+        expect(btn).toBeTruthy();
+        expect(btn?.disabled).toBe(false);
+        return btn as HTMLButtonElement;
+      });
+      fireEvent.click(sendBtn);
+
+      await waitFor(() => expect(app?.dataset.mobileView).toBe("detail"));
+      expect(app?.dataset.mobileTab).toBe("workbench");
+      const exitingNav = document.querySelector(".mob-bnav-wrap.is-hidden");
+      expect(exitingNav?.hasAttribute("inert")).toBe(true);
+      expect(exitingNav?.querySelector('[aria-current="page"]')).toBe(createTab);
+      expect(document.querySelector(".mob-conv-strip")).toBeNull();
+      // The command receipt opens Detail before the Agent projection is guaranteed to arrive.
+      await waitFor(() => expect(store.getState().agents.length).toBeGreaterThan(prevAgentCount), {
+        timeout: 10_000,
+      });
+
+      // Tapping Back returns to Workbench Hub with bottom nav restored
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-top .mob-back") as HTMLButtonElement);
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.mobileTab).toBe("workbench");
+      expect(document.querySelector(".mob-bnav-wrap.is-hidden")).toBeNull();
+      expect(exitingNav?.hasAttribute("inert")).toBe(false);
+      expect(exitingNav?.querySelector('[aria-current="page"]')).toBe(exitingNav?.querySelector(".mob-btab"));
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("opens single clean tab on mobile without pre-seeding siblings, closes last tab cleanly to Hub with Undo, and supports Close others + Archive Undo", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app")!;
+
+      // Tap the second agent card in Mobile Hub (scope not yet initialized) -> opens ONLY 1 tab (no sibling pre-seed!)
+      const cards = [...document.querySelectorAll<HTMLButtonElement>(".mob-agent-main")];
+      expect(cards.length).toBeGreaterThanOrEqual(2);
+      fireEvent.click(cards[1]!);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("detail"));
+
+      // Open MobileTabsSheet -> verifies only 1 open tab (no unrequested sibling), Current pill shown, AND Close button enabled!
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-title-btn")!);
+      await waitFor(() => expect(document.querySelector(".mob-tabs-list")).toBeTruthy());
+      expect(document.querySelectorAll(".mob-tab-row")).toHaveLength(1);
+      expect(document.querySelector(".mob-tab-cur-pill")).toBeTruthy();
+
+      // Close the sole tab -> returns cleanly to Mobile Hub (no ghost `new:` tab!) and offers Undo toast
+      const closeBtn = document.querySelector<HTMLButtonElement>('.mob-tab-row [data-act="tab-close"]')!;
+      expect(closeBtn).toBeTruthy();
+      fireEvent.click(closeBtn);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("hub"));
+      expect(app.dataset.mobileTab).toBe("workbench");
+      // Sheet auto-dismissed cleanly when returning to Hub
+      expect(document.querySelector(".mob-tabs-list")).toBeNull();
+
+      // Tapping Undo on the "Tab closed" toast reopens the closed conversation smoothly back in Detail
+      const undoBtn = await waitFor(() => screen.getByRole("button", { name: "撤销" }));
+      fireEvent.click(undoBtn);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("detail"));
+
+      // Go back to Hub and open a second agent from the same workspace so we have 2 tabs open
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-top .mob-back")!);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("hub"));
+      const cardsAgain = [...document.querySelectorAll<HTMLButtonElement>(".mob-agent-main")];
+      fireEvent.click(cardsAgain[0]!);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("detail"));
+
+      // Open MobileTabsSheet -> verify 2 tabs & "Close others" header pill works atomically
+      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-title-btn")!);
+      await waitFor(() => expect(document.querySelectorAll(".mob-tab-row").length).toBeGreaterThanOrEqual(2));
+      const closeOthersBtn = document.querySelector<HTMLButtonElement>('.mob-tabs-head [data-act="close-others"]')!;
+      expect(closeOthersBtn).toBeTruthy();
+      fireEvent.click(closeOthersBtn);
+      await waitFor(() => expect(document.querySelectorAll(".mob-tab-row")).toHaveLength(1));
+      // Still in Detail on the active tab!
+      expect(app.dataset.mobileView).toBe("detail");
+
+      // Archive the sole open Agent directly from MobileTabsSheet -> returns cleanly to Hub (no phantom new: tab)
+      const archiveBtn = document.querySelector<HTMLButtonElement>('.mob-tab-row [data-act="tab-archive"]')!;
+      expect(archiveBtn).toBeTruthy();
+      fireEvent.click(archiveBtn);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("hub"));
+      expect(document.querySelector(".mob-tabs-list")).toBeNull();
+
+      // Tapping Undo on the Archive toast restores the Agent AND reopens it back in Detail!
+      const archiveUndoBtn = await waitFor(() => {
+        const btns = screen.getAllByRole("button", { name: "撤销" });
+        expect(btns.length).toBeGreaterThan(0);
+        return btns[btns.length - 1]!;
+      });
+      fireEvent.click(archiveUndoBtn);
+      await waitFor(() => expect(app.dataset.mobileView).toBe("detail"));
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("clears Mobile More attention dot and Plans badge once an unknown WorkRun is released", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await waitFor(() =>
+        expect(store.getState().runs.some((r) => r.id === "run-wb-unknown-1" && r.releasedAt === null)).toBe(true),
+      );
+
+      const moreBtn = screen.getByRole("button", { name: "更多" });
+      expect(moreBtn.querySelector(".mob-btab-dot")).toBeTruthy();
+
+      fireEvent.click(moreBtn);
+      const plansTile = document.querySelector<HTMLButtonElement>('.mob-plan-grid .mob-plan-tile[data-dest="plans"]');
+      expect(plansTile?.querySelector(".mob-plan-badge")?.textContent).toBe("1");
+
+      // Releasing the unknown run keeps status="unknown" with releasedAt set, and must clear both mobile indicators
+      const unknownRun = store.getState().runs.find((r) => r.id === "run-wb-unknown-1")!;
+      await store.client.command("workRun.release", { runId: unknownRun.id, revision: unknownRun.revision });
+
+      await waitFor(() => expect(plansTile?.querySelector(".mob-plan-badge")).toBeNull());
+      expect(moreBtn.querySelector(".mob-btab-dot")).toBeNull();
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("omits the redundant top attention banner in Mobile Workbench Hub while keeping status chip and card attention states", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await waitFor(() => expect(store.getState().agents.some((a) => !a.archived && a.attention !== null)).toBe(true));
+
+      await waitFor(() => expect(document.querySelector(".mob-hub")).toBeTruthy());
+      expect(document.querySelector(".mob-att-card")).toBeNull();
+      expect(document.querySelector(".mob-chip.has-att")).toBeTruthy();
+      expect(document.querySelector('.mob-agent-card[data-attention="true"]')).toBeTruthy();
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps landscape tablet bottom-left AvatarMenu compact, drills Language and Display in-place, toggles on re-click, and stays open when toggling rail", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      // Landscape tablet H5 (1024x640 -> medium-dock, data-vh-band="tight")
+      setViewport(1024, 640);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("medium-dock");
+      expect(app?.dataset.vhBand).toBe("tight");
+      expect(document.documentElement.dataset.vhBand).toBe("tight");
+
+      const dockAvatar = document.querySelector<HTMLButtonElement>(".sb-dock .avatar.is-dock");
+      expect(dockAvatar).toBeTruthy();
+      fireEvent.click(dockAvatar as HTMLButtonElement);
+
+      const pop = document.querySelector<HTMLElement>(".pop.avatar-menu");
+      expect(pop).toBeTruthy();
+      expect(dockAvatar?.getAttribute("aria-expanded")).toBe("true");
+
+      // In-place drill-in: Display & scale lives in the same popover instead of bloating the root menu
+      expect(pop?.querySelector(".display-zoom")).toBeNull();
+      const displayTrigger = within(pop as HTMLElement).getByRole("menuitem", { name: "显示与缩放" });
+      fireEvent.click(displayTrigger);
+      expect(pop?.querySelector(".display-zoom")).toBeTruthy();
+      expect(pop?.querySelector(".stage-scale-ctl")).toBeTruthy();
+
+      // Back returns cleanly to root view
+      fireEvent.click(within(pop as HTMLElement).getByRole("button", { name: "返回" }));
+      expect(pop?.querySelector(".display-zoom")).toBeNull();
+
+      // In-place Language drill-in switches locale without spawning a second stacked popover
+      fireEvent.click(within(pop as HTMLElement).getByRole("menuitem", { name: "语言" }));
+      expect(document.querySelectorAll(".pop")).toHaveLength(1);
+      expect(within(pop as HTMLElement).getByRole("menuitemradio", { name: /English/ })).toBeTruthy();
+      fireEvent.click(within(pop as HTMLElement).getByRole("button", { name: "返回" }));
+
+      // Toggling Navigation rail ON keeps AvatarMenu open and re-anchors it to .rail .avatar
+      const railSwitch = within(pop as HTMLElement).getByRole("switch", { name: "左侧导航栏" });
+      fireEvent.click(railSwitch);
+      await waitFor(() => expect(app?.dataset.rail).toBe("on"));
+      expect(document.querySelector(".pop.avatar-menu")).toBeTruthy();
+      const railAvatar = document.querySelector<HTMLButtonElement>(".rail .avatar");
+      expect(railAvatar?.getAttribute("aria-expanded")).toBe("true");
+
+      // Re-clicking the migrated avatar toggles the menu closed cleanly
+      fireEvent.click(railAvatar as HTMLButtonElement);
+      expect(document.querySelector(".pop.avatar-menu")).toBeNull();
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("marks dimmed topbar BrandHeader and AvatarButton inert when a medium-sheet drawer is open", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(820, 1180);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const app = document.querySelector<HTMLElement>(".app");
+      expect(app?.dataset.tier).toBe("medium-sheet");
+
+      const topAvatar = document.querySelector<HTMLButtonElement>(".topbar .avatar.is-topbar");
+      const switcher = document.querySelector<HTMLButtonElement>('.topbar [data-act="dest-switcher"]');
+      expect(topAvatar?.hasAttribute("inert")).toBe(false);
+      expect(switcher?.hasAttribute("inert")).toBe(false);
+
+      // Open left sheet -> dimmed topbar controls become inert
+      const toggleLeft = document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-left"]');
+      fireEvent.click(toggleLeft as HTMLButtonElement);
+      await waitFor(() => expect(app?.dataset.sheet).toBe("on"));
+      expect(topAvatar?.hasAttribute("inert")).toBe(true);
+      expect(switcher?.hasAttribute("inert")).toBe(true);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+});

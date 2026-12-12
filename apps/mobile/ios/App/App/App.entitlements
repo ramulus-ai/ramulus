@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Xcode / CI overrides this to "production" when signing TestFlight / App Store archives. -->
+  <key>aps-environment</key>
+  <string>development</string>
+  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>group.dev.ramulus.mobile</string>
+  </array>
+  <!-- Associated Domains placeholder for Universal Links (/pair and /invite); replace with your deployment domain. -->
+  <key>com.apple.developer.associated-domains</key>
+  <array>
+    <string>applinks:ramulus.app</string>
+  </array>
+</dict>
+</plist>

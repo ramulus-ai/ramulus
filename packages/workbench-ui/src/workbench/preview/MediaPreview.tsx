@@ -1,0 +1,1606 @@
+// Upgraded Media preview for images/SVG, audio and video:
+// - Images: 120fps viewport zoom/pan, backdrop swatches, rotate/flip, crisp pixel mode,
+//   sibling folder navigation, fullscreen Lightbox jump, copy & download.
+// - Video: HTTP Range 206 streaming (or Blob fallback), Ramulus Tier-4 frosted glass HUD,
+//   buffered pill scrubber with hover time preview, frame step, speed, loop, copy-frame,
+//   PiP, fullscreen, full keyboard shortcuts, tab-hidden auto-pause & codec error fallback.
+// - Audio: Ramulus acoustic card with subtle waveform bars, buffered pill scrubber,
+//   seek ±10s, volume, speed, loop, tab-hidden auto-pause & download.
+import {
+  type KeyboardEvent as ReactKeyboardEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import { useShell, useTabHidden } from "../../shell/context.ts";
+import { triggerHaptic } from "../../shell/environment.ts";
+import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
+import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
+import {
+  copyImageBlobToClipboard,
+  formatImageBytes,
+  type ImageBackdrop,
+  type ImageSlideDirection,
+  ImageStage,
+} from "../rich/ImageStage.tsx";
+import { mediaUrlPool } from "../rich/media-pool.ts";
+import { getPreparedImageBlobSync, isSvgBlob, prepareImageBlobForImg } from "../rich/svg-utils.ts";
+import { PreviewStatus, type PreviewZoom, stepZoom, triggerBlobDownload, triggerUrlDownload } from "./Controls.tsx";
+import { PreviewHeaderControls, usePreviewHeaderMenu, usePreviewHeaderState } from "./header-slot.tsx";
+import { usePreviewKeyboard } from "./use-preview-keyboard.ts";
+
+// Retain a paused decoder through brief tab switches. A long-hidden tab keeps
+// the seek position and user controls, without a live stream or decode buffer.
+const MEDIA_RELEASE_DELAY_MS = 30_000;
+
+export interface MediaSiblingImage {
+  path: string;
+  name: string;
+}
+
+const PREVIEW_POOL_SCOPE = "file-preview";
+
+function usePreviewUrlEntry(blob: Blob | null, poolKey?: string | null): { url: string | null; blob: Blob | null } {
+  const syncPrepared = blob ? getPreparedImageBlobSync(blob) : null;
+  const peekedUrl = syncPrepared && poolKey ? mediaUrlPool.peekBlob(PREVIEW_POOL_SCOPE, poolKey, syncPrepared) : null;
+  const [entry, setEntry] = useState<{ url: string | null; blob: Blob | null }>(() =>
+    peekedUrl && blob ? { url: peekedUrl, blob } : { url: null, blob: null },
+  );
+  const prevUrlRef = useRef<{ url: string; pooled: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!blob) {
+      const prev = prevUrlRef.current;
+      if (prev) {
+        prevUrlRef.current = null;
+        if (prev.pooled) {
+          mediaUrlPool.release(prev.url);
+        } else {
+          URL.revokeObjectURL(prev.url);
+        }
+      }
+      setEntry((prev) => (prev.url === null && prev.blob === null ? prev : { url: null, blob: null }));
+      return;
+    }
+    let active = true;
+    const commit = (prepared: Blob) => {
+      if (!active) return;
+      const usePool = Boolean(poolKey);
+      const nextUrl = usePool
+        ? mediaUrlPool.acquire(PREVIEW_POOL_SCOPE, poolKey as string, prepared)
+        : URL.createObjectURL(prepared);
+      const prev = prevUrlRef.current;
+      prevUrlRef.current = { url: nextUrl, pooled: usePool };
+      setEntry((cur) => (cur.url === nextUrl && cur.blob === blob ? cur : { url: nextUrl, blob }));
+      if (prev) {
+        if (prev.pooled) {
+          // Pool keeps released URLs warm for 30s so outgoing cross-slide ghosts & back-flips stay decoded.
+          mediaUrlPool.release(prev.url);
+        } else if (prev.url !== nextUrl) {
+          // Defer direct revocation past any outgoing transition so live Split SVG edits never flash blank.
+          const toRevoke = prev.url;
+          setTimeout(() => URL.revokeObjectURL(toRevoke), 320);
+        }
+      }
+    };
+    const fastPrepared = getPreparedImageBlobSync(blob);
+    if (fastPrepared) {
+      commit(fastPrepared);
+    } else if (isSvgBlob(blob)) {
+      void prepareImageBlobForImg(blob)
+        .then(commit)
+        .catch(() => commit(blob));
+    } else {
+      commit(blob);
+    }
+    return () => {
+      active = false;
+    };
+  }, [blob, poolKey]);
+
+  useEffect(
+    () => () => {
+      if (prevUrlRef.current) {
+        if (prevUrlRef.current.pooled) {
+          mediaUrlPool.release(prevUrlRef.current.url);
+        } else {
+          URL.revokeObjectURL(prevUrlRef.current.url);
+        }
+        prevUrlRef.current = null;
+      }
+    },
+    [],
+  );
+
+  if (peekedUrl && blob && entry.blob !== blob) {
+    return { url: peekedUrl, blob };
+  }
+  return entry;
+}
+
+export function usePreviewUrl(blob: Blob | null): string | null {
+  return usePreviewUrlEntry(blob).url;
+}
+
+const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+const BACKDROPS: readonly ImageBackdrop[] = ["surface", "checker", "light", "dark"];
+const FRAME_STEP_SEC = 1 / 30;
+const HUD_IDLE_HIDE_MS = 2400;
+const BUFFER_BADGE_DELAY_MS = 260;
+const KEY_REPEAT_STEP_MIN_MS = 85;
+
+interface BufferedRange {
+  key: string;
+  startPct: number;
+  widthPct: number;
+}
+
+function formatMediaTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${ss}`;
+  return `${m}:${ss}`;
+}
+
+function readBufferedRanges(media: HTMLMediaElement): BufferedRange[] {
+  const dur = media.duration;
+  if (!Number.isFinite(dur) || dur <= 0) return [];
+  const out: BufferedRange[] = [];
+  try {
+    const buf = media.buffered;
+    const seen = new Map<string, number>();
+    for (let i = 0; i < buf.length; i++) {
+      const start = Math.max(0, Math.min(dur, buf.start(i)));
+      const end = Math.max(start, Math.min(dur, buf.end(i)));
+      if (end > start) {
+        const startPct = (start / dur) * 100;
+        const widthPct = ((end - start) / dur) * 100;
+        const base = `${startPct}:${widthPct}`;
+        const count = (seen.get(base) ?? 0) + 1;
+        seen.set(base, count);
+        out.push({
+          key: count === 1 ? base : `${base}#${count}`,
+          startPct,
+          widthPct,
+        });
+      }
+    }
+  } catch {
+    // Some browsers throw on transient buffered reads before metadata settles.
+  }
+  return out;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+function MediaScrubber({
+  currentTime,
+  duration,
+  buffered,
+  onSeek,
+  onScrubStateChange,
+  variant = "video",
+}: {
+  currentTime: number;
+  duration: number;
+  buffered: readonly BufferedRange[];
+  onSeek: (time: number) => void;
+  onScrubStateChange?: (scrubbing: boolean) => void;
+  variant?: "video" | "audio";
+}) {
+  const t = useT();
+  const trackRef = useRef<HTMLDivElement>(null);
+  const [scrubTime, setScrubTime] = useState<number | null>(null);
+  const [hoverPos, setHoverPos] = useState<{ pct: number; time: number } | null>(null);
+
+  const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
+  const shownTime = scrubTime ?? currentTime;
+  const progressPct = safeDuration > 0 ? Math.max(0, Math.min(100, (shownTime / safeDuration) * 100)) : 0;
+
+  const timeFromClientX = useCallback(
+    (clientX: number): { pct: number; time: number } | null => {
+      const el = trackRef.current;
+      if (!el || safeDuration <= 0) return null;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0) return null;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      return { pct: ratio * 100, time: ratio * safeDuration };
+    },
+    [safeDuration],
+  );
+
+  return (
+    <div
+      ref={trackRef}
+      className={`preview-scrub${variant === "audio" ? " is-audio" : ""}${scrubTime !== null ? " is-scrubbing" : ""}`}
+      role="slider"
+      tabIndex={0}
+      aria-label={t("preview.seek")}
+      aria-valuemin={0}
+      aria-valuemax={Math.round(safeDuration)}
+      aria-valuenow={Math.round(shownTime)}
+      aria-valuetext={`${formatMediaTime(shownTime)} / ${formatMediaTime(safeDuration)}`}
+      onPointerMove={(e) => {
+        const pt = timeFromClientX(e.clientX);
+        if (pt) setHoverPos(pt);
+      }}
+      onPointerLeave={() => {
+        if (scrubTime === null) setHoverPos(null);
+      }}
+      onPointerDown={(e) => {
+        if (e.button !== 0 || safeDuration <= 0) return;
+        e.preventDefault();
+        const el = e.currentTarget;
+        try {
+          el.setPointerCapture(e.pointerId);
+        } catch {}
+        const startPt = timeFromClientX(e.clientX);
+        if (!startPt) return;
+        setScrubTime(startPt.time);
+        setHoverPos(startPt);
+        onScrubStateChange?.(true);
+        onSeek(startPt.time);
+
+        const onMove = (ev: PointerEvent) => {
+          const pt = timeFromClientX(ev.clientX);
+          if (!pt) return;
+          setScrubTime(pt.time);
+          setHoverPos(pt);
+          onSeek(pt.time);
+        };
+        const onEnd = () => {
+          setScrubTime(null);
+          onScrubStateChange?.(false);
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onEnd);
+          window.removeEventListener("pointercancel", onEnd);
+        };
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onEnd);
+        window.addEventListener("pointercancel", onEnd);
+      }}
+      onKeyDown={(e) => {
+        if (safeDuration <= 0) return;
+        let next: number | null = null;
+        if (e.key === "ArrowLeft") next = Math.max(0, currentTime - 5);
+        else if (e.key === "ArrowRight") next = Math.min(safeDuration, currentTime + 5);
+        else if (e.key === "Home") next = 0;
+        else if (e.key === "End") next = safeDuration;
+        if (next !== null) {
+          e.preventDefault();
+          e.stopPropagation();
+          onSeek(next);
+        }
+      }}
+    >
+      <div className="preview-scrub-rail" aria-hidden="true">
+        {buffered.map((seg) => (
+          <span
+            key={seg.key}
+            className="preview-scrub-buf"
+            style={{ left: `${seg.startPct}%`, width: `${seg.widthPct}%` }}
+          />
+        ))}
+        <span className="preview-scrub-fill" style={{ width: `${progressPct}%` }} />
+        <span className="preview-scrub-thumb" style={{ left: `${progressPct}%` }} />
+      </div>
+      {hoverPos ? (
+        <span className="preview-scrub-tip num" style={{ left: `${Math.max(4, Math.min(96, hoverPos.pct))}%` }}>
+          {formatMediaTime(hoverPos.time)}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+export default function MediaPreview({
+  blob,
+  streamUrl,
+  streamSize,
+  mime,
+  kind,
+  name,
+  retry,
+  loading = false,
+  cacheKey,
+  siblingImages,
+  currentPath,
+  onSelectSibling,
+  onPrefetchSibling,
+  onOpenLightbox,
+  keyboardActive,
+  compact = false,
+}: {
+  blob?: Blob | null | undefined;
+  streamUrl?: string | null | undefined;
+  streamSize?: number | null | undefined;
+  mime?: string | null | undefined;
+  kind: "image" | "audio" | "video";
+  name: string;
+  retry?: (() => void) | undefined;
+  /** True while the next sibling image is still fetching and the previous frame is kept mounted. */
+  loading?: boolean | undefined;
+  /** Optional stable mediaUrlPool key (e.g. `${ws}:${path}`) matching speculative sibling pre-decodes. */
+  cacheKey?: string | undefined;
+  siblingImages?: readonly MediaSiblingImage[] | undefined;
+  currentPath?: string | undefined;
+  onSelectSibling?: ((path: string) => void) | undefined;
+  onPrefetchSibling?: ((path: string) => void) | undefined;
+  onOpenLightbox?: (() => void) | undefined;
+  /** True when this preview is inside the focused visible pane (or standalone modal). */
+  keyboardActive?: boolean | undefined;
+  compact?: boolean | undefined;
+}) {
+  const t = useT();
+  const api = useShell();
+  const tabHidden = useTabHidden();
+  const imagePoolKey = kind === "image" ? (cacheKey ?? currentPath ?? name) : null;
+  const previewUrlEntry = usePreviewUrlEntry(blob ?? null, imagePoolKey);
+  const blobUrl = previewUrlEntry.url;
+  const url = streamUrl || blobUrl;
+  const urlMatchesCurrentSource = Boolean(streamUrl) || (blob != null && previewUrlEntry.blob === blob);
+  const byteSize = blob ? blob.size : (streamSize ?? null);
+  const { hasHost } = usePreviewHeaderState();
+
+  const [error, setError] = useState(false);
+
+  // Image controls state
+  const [zoom, setZoom] = useState<PreviewZoom>("fit");
+  const [rotation, setRotation] = useState(0);
+  const [flipH, setFlipH] = useState(false);
+  const [pixelated, setPixelated] = useState(false);
+  const [bg, setBg] = useState<ImageBackdrop>("surface");
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const [fitPercent, setFitPercent] = useState<number | undefined>(undefined);
+  const [livePercent, setLivePercent] = useState<number | undefined>(undefined);
+  const [gestureScale, setGestureScale] = useState(1);
+  const [resetToken, setResetToken] = useState(0);
+
+  // Video & Audio player state
+  const [playing, setPlaying] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [buffering, setBuffering] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [buffered, setBuffered] = useState<BufferedRange[]>([]);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [rate, setRate] = useState<number>(1);
+  const [loop, setLoop] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isPip, setIsPip] = useState(false);
+  const [hudVisible, setHudVisible] = useState(true);
+  const [scrubbing, setScrubbing] = useState(false);
+  const [flashBadge, setFlashBadge] = useState<{
+    id: number;
+    icon: "play" | "pause" | "volume" | "mute";
+    text?: string;
+  } | null>(null);
+
+  const mediaRef = useRef<HTMLAudioElement | HTMLVideoElement | null>(null);
+  const [retainedSource, setRetainedSource] = useState(tabHidden ? null : url);
+  const resume = useRef<{ url: string; time: number } | null>(null);
+  const mediaSource = tabHidden && retainedSource !== url ? undefined : (url ?? undefined);
+  const videoShellRef = useRef<HTMLElement>(null);
+  const imageRootRef = useRef<HTMLDivElement>(null);
+  const hudHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hudHoverRef = useRef(false);
+  const lastKeyRepeatAtRef = useRef(0);
+  const displayedImageKeyRef = useRef<string>(currentPath ?? name);
+  const pendingSlideDirRef = useRef<ImageSlideDirection>(0);
+  const lastCommittedIdxRef = useRef<number>(-1);
+  const [slideDir, setSlideDir] = useState<ImageSlideDirection>(0);
+
+  const siblingIndex = useMemo(() => {
+    if (!siblingImages?.length || !currentPath) return -1;
+    return siblingImages.findIndex((item) => item.path === currentPath);
+  }, [currentPath, siblingImages]);
+
+  if (!loading && urlMatchesCurrentSource) {
+    displayedImageKeyRef.current = currentPath ?? name;
+  }
+
+  // Reset per-image viewport transform and lock directional slide cue synchronously on the exact render
+  // the new image commits (never prematurely while a previous retained image is still displayed during fetch).
+  const activeDisplayedKey = displayedImageKeyRef.current;
+  const [trackedDisplayedKey, setTrackedDisplayedKey] = useState<string>(activeDisplayedKey);
+  if (trackedDisplayedKey !== activeDisplayedKey) {
+    setTrackedDisplayedKey(activeDisplayedKey);
+    const explicitDir = pendingSlideDirRef.current;
+    pendingSlideDirRef.current = 0;
+    const prevIdx = lastCommittedIdxRef.current;
+    const inferredDir: ImageSlideDirection =
+      explicitDir !== 0
+        ? explicitDir
+        : prevIdx >= 0 && siblingIndex >= 0 && siblingIndex !== prevIdx
+          ? siblingIndex > prevIdx
+            ? 1
+            : -1
+          : 0;
+    setSlideDir(inferredDir);
+    setError(false);
+    setZoom("fit");
+    setRotation(0);
+    setFlipH(false);
+    setGestureScale(1);
+    setLivePercent(undefined);
+  }
+  if (!loading && urlMatchesCurrentSource && siblingIndex >= 0) {
+    lastCommittedIdxRef.current = siblingIndex;
+  }
+
+  const clearTimers = useCallback(() => {
+    if (hudHideTimerRef.current !== null) {
+      clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
+    }
+    if (bufferTimerRef.current !== null) {
+      clearTimeout(bufferTimerRef.current);
+      bufferTimerRef.current = null;
+    }
+    if (flashTimerRef.current !== null) {
+      clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearTimers(), [clearTimers]);
+
+  const prevUrlRef = useRef(url);
+  useEffect(() => {
+    if (prevUrlRef.current === url) return;
+    prevUrlRef.current = url;
+    setError(false);
+    setReady(false);
+    setPlaying(false);
+    setBuffering(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setBuffered([]);
+    setHudVisible(true);
+    clearTimers();
+  }, [url, clearTimers]);
+
+  useEffect(() => {
+    const media = mediaRef.current;
+    if (!media || !url || kind === "image") return;
+    if (resume.current?.url !== url) resume.current = null;
+    if (!tabHidden) {
+      setRetainedSource(url);
+      return;
+    }
+    if (!media.paused) media.pause();
+    if (!media.hasAttribute("src")) return;
+    const timer = setTimeout(() => {
+      if (media !== mediaRef.current) return;
+      if (!resume.current && Number.isFinite(media.currentTime) && media.currentTime > 0) {
+        resume.current = { url, time: media.currentTime };
+      }
+      setRetainedSource(null);
+      setReady(false);
+      setBuffered([]);
+      setBuffering(false);
+      setPlaying(false);
+      clearTimers();
+      media.removeAttribute("src");
+      media.load();
+    }, MEDIA_RELEASE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [clearTimers, kind, tabHidden, url]);
+
+  const restoreMediaTime = (media: HTMLMediaElement) => {
+    const pending = resume.current;
+    if (!pending || pending.url !== mediaSource) return;
+    resume.current = null;
+    const time =
+      Number.isFinite(media.duration) && media.duration > 0 ? Math.min(media.duration, pending.time) : pending.time;
+    media.currentTime = time;
+    setCurrentTime(time);
+  };
+
+  useEffect(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    media.playbackRate = rate;
+  }, [rate]);
+
+  useEffect(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    media.loop = loop;
+  }, [loop]);
+
+  useEffect(() => {
+    const media = mediaRef.current;
+    if (!media) return;
+    media.volume = volume;
+    media.muted = muted;
+  }, [volume, muted]);
+
+  // Sync fullscreen & Picture-in-Picture status when changed via Esc or OS chrome.
+  useEffect(() => {
+    if (kind !== "video" || !url || typeof document === "undefined") return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === videoShellRef.current));
+    };
+    const video = mediaRef.current;
+    const onEnterPip = () => setIsPip(true);
+    const onLeavePip = () => setIsPip(false);
+    document.addEventListener("fullscreenchange", onFsChange);
+    video?.addEventListener("enterpictureinpicture", onEnterPip);
+    video?.addEventListener("leavepictureinpicture", onLeavePip);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      video?.removeEventListener("enterpictureinpicture", onEnterPip);
+      video?.removeEventListener("leavepictureinpicture", onLeavePip);
+    };
+  }, [kind, url]);
+
+  const scheduleHudHide = useCallback(() => {
+    if (hudHideTimerRef.current !== null) {
+      clearTimeout(hudHideTimerRef.current);
+      hudHideTimerRef.current = null;
+    }
+    if (!playing || scrubbing || hudHoverRef.current) return;
+    hudHideTimerRef.current = setTimeout(() => {
+      hudHideTimerRef.current = null;
+      setHudVisible(false);
+    }, HUD_IDLE_HIDE_MS);
+  }, [playing, scrubbing]);
+
+  useEffect(() => {
+    if (kind !== "video") return;
+    if (!playing || scrubbing) {
+      setHudVisible(true);
+      if (hudHideTimerRef.current !== null) {
+        clearTimeout(hudHideTimerRef.current);
+        hudHideTimerRef.current = null;
+      }
+    } else {
+      scheduleHudHide();
+    }
+  }, [kind, playing, scrubbing, scheduleHudHide]);
+
+  const wakeHud = useCallback(() => {
+    setHudVisible(true);
+    scheduleHudHide();
+  }, [scheduleHudHide]);
+
+  const triggerFlash = useCallback((icon: "play" | "pause" | "volume" | "mute", text?: string) => {
+    if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
+    setFlashBadge({ id: Date.now(), icon, ...(text ? { text } : {}) });
+    flashTimerRef.current = setTimeout(() => {
+      flashTimerRef.current = null;
+      setFlashBadge(null);
+    }, 520);
+  }, []);
+
+  const downloadMedia = useCallback(() => {
+    if (blob) triggerBlobDownload(blob, name);
+    else if (streamUrl) triggerUrlDownload(streamUrl, name, mime ?? undefined);
+  }, [blob, mime, name, streamUrl]);
+
+  const togglePlay = useCallback(
+    (showFlash = false) => {
+      const media = mediaRef.current;
+      if (!media) return;
+      if (media.paused) {
+        void media.play().catch(() => {});
+        if (showFlash) triggerFlash("play");
+      } else {
+        media.pause();
+        if (showFlash) triggerFlash("pause");
+      }
+      wakeHud();
+    },
+    [triggerFlash, wakeHud],
+  );
+
+  const seekTo = useCallback(
+    (targetSec: number) => {
+      const media = mediaRef.current;
+      if (!media) return;
+      const dur = Number.isFinite(media.duration) && media.duration > 0 ? media.duration : duration;
+      const clamped = dur > 0 ? Math.max(0, Math.min(dur, targetSec)) : Math.max(0, targetSec);
+      media.currentTime = clamped;
+      setCurrentTime(clamped);
+      wakeHud();
+    },
+    [duration, wakeHud],
+  );
+
+  const stepBy = useCallback(
+    (deltaSec: number, pauseFirst = false) => {
+      const media = mediaRef.current;
+      if (!media) return;
+      if (pauseFirst && !media.paused) media.pause();
+      seekTo(media.currentTime + deltaSec);
+    },
+    [seekTo],
+  );
+
+  const toggleMute = useCallback(
+    (showFlash = false) => {
+      setMuted((prev) => {
+        const next = !prev;
+        if (showFlash) triggerFlash(next ? "mute" : "volume");
+        return next;
+      });
+      wakeHud();
+    },
+    [triggerFlash, wakeHud],
+  );
+
+  const toggleFullscreen = useCallback(async () => {
+    const shell = videoShellRef.current;
+    if (!shell || typeof document === "undefined") return;
+    try {
+      if (document.fullscreenElement === shell) {
+        await document.exitFullscreen();
+      } else if (shell.requestFullscreen) {
+        await shell.requestFullscreen();
+      }
+    } catch {
+      // Ignore fullscreen denial in restricted iframes/environments.
+    }
+  }, []);
+
+  const canPip =
+    kind === "video" &&
+    typeof document !== "undefined" &&
+    "pictureInPictureEnabled" in document &&
+    Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
+
+  const togglePip = useCallback(async () => {
+    const video = mediaRef.current;
+    if (!(video instanceof HTMLVideoElement) || typeof document === "undefined") return;
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+      } else if (typeof video.requestPictureInPicture === "function") {
+        await video.requestPictureInPicture();
+      }
+    } catch {
+      // Ignore PiP rejection before video metadata loads.
+    }
+  }, []);
+
+  const canCopyFrame = kind === "video" && typeof ClipboardItem !== "undefined" && !!navigator.clipboard?.write;
+
+  const captureVideoFrame = useCallback(async () => {
+    const video = mediaRef.current;
+    if (!(video instanceof HTMLVideoElement) || video.videoWidth <= 0 || video.videoHeight <= 0) {
+      api.overlays.toast(t("preview.frameCopyFailed"), { kind: "err" });
+      return;
+    }
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("canvas_unavailable");
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      const pngBlob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!pngBlob) throw new Error("blob_failed");
+      await copyImageBlobToClipboard(pngBlob);
+      api.overlays.toast(t("preview.frameCopied"), { kind: "ok" });
+    } catch {
+      api.overlays.toast(t("preview.frameCopyFailed"), { kind: "err" });
+    }
+  }, [api.overlays, t]);
+
+  const hasSiblings = Boolean(siblingImages && siblingImages.length > 1 && siblingIndex >= 0 && onSelectSibling);
+
+  const prevSiblingPath =
+    hasSiblings && siblingImages
+      ? siblingImages[(siblingIndex - 1 + siblingImages.length) % siblingImages.length]?.path
+      : undefined;
+  const nextSiblingPath =
+    hasSiblings && siblingImages ? siblingImages[(siblingIndex + 1) % siblingImages.length]?.path : undefined;
+
+  const selectSiblingOffset = useCallback(
+    (delta: -1 | 1) => {
+      if (!hasSiblings || !siblingImages || !onSelectSibling) return;
+      const nextIdx = (siblingIndex + delta + siblingImages.length) % siblingImages.length;
+      const target = siblingImages[nextIdx];
+      if (target) {
+        pendingSlideDirRef.current = delta;
+        onSelectSibling(target.path);
+      }
+    },
+    [hasSiblings, onSelectSibling, siblingImages, siblingIndex],
+  );
+
+  const selectSiblingAt = useCallback(
+    (index: number) => {
+      if (!hasSiblings || !siblingImages || !onSelectSibling) return;
+      const clamped = Math.max(0, Math.min(siblingImages.length - 1, index));
+      const target = siblingImages[clamped];
+      if (target) {
+        pendingSlideDirRef.current = clamped > siblingIndex ? 1 : clamped < siblingIndex ? -1 : 0;
+        onSelectSibling(target.path);
+      }
+    },
+    [hasSiblings, onSelectSibling, siblingImages, siblingIndex],
+  );
+
+  const effectivePercent =
+    livePercent ??
+    (zoom === "fit"
+      ? fitPercent !== undefined
+        ? Math.round(fitPercent * gestureScale)
+        : undefined
+      : Math.round(Number(zoom) * gestureScale));
+  const isTransformed = zoom !== "fit" || rotation !== 0 || flipH || gestureScale > 1.02;
+
+  const resetView = useCallback(() => {
+    setZoom("fit");
+    setRotation(0);
+    setFlipH(false);
+    setResetToken((n) => n + 1);
+  }, []);
+
+  const canCopyImage =
+    kind === "image" && Boolean(blob) && typeof ClipboardItem !== "undefined" && !!navigator.clipboard?.write;
+
+  const copyImage = useCallback(async () => {
+    if (!blob) return;
+    try {
+      await copyImageBlobToClipboard(blob);
+      api.overlays.toast(t("preview.copied"));
+    } catch {
+      api.overlays.toast(t("preview.copyFailed"), { kind: "err" });
+    }
+  }, [api.overlays, blob, t]);
+
+  const prevHold = useHoldRepeat({
+    disabled: !hasSiblings,
+    onStep: () => selectSiblingOffset(-1),
+    haptic: () => triggerHaptic(api.platform, api.ui, "selection"),
+  });
+
+  const nextHold = useHoldRepeat({
+    disabled: !hasSiblings,
+    onStep: () => selectSiblingOffset(1),
+    haptic: () => triggerHaptic(api.platform, api.ui, "selection"),
+  });
+
+  usePreviewKeyboard({
+    enabled: kind === "image" && Boolean(url) && !error && (keyboardActive ?? !tabHidden),
+    rootRef: imageRootRef,
+    onKeyDown: (e) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowLeft" && hasSiblings) {
+        e.preventDefault();
+        if (e.repeat) {
+          const now = performance.now();
+          if (now - lastKeyRepeatAtRef.current < KEY_REPEAT_STEP_MIN_MS) return;
+          lastKeyRepeatAtRef.current = now;
+        } else {
+          lastKeyRepeatAtRef.current = performance.now();
+        }
+        selectSiblingOffset(-1);
+        return;
+      }
+      if (e.key === "ArrowRight" && hasSiblings) {
+        e.preventDefault();
+        if (e.repeat) {
+          const now = performance.now();
+          if (now - lastKeyRepeatAtRef.current < KEY_REPEAT_STEP_MIN_MS) return;
+          lastKeyRepeatAtRef.current = now;
+        } else {
+          lastKeyRepeatAtRef.current = performance.now();
+        }
+        selectSiblingOffset(1);
+        return;
+      }
+      if (e.key === "Home" && hasSiblings) {
+        e.preventDefault();
+        selectSiblingAt(0);
+        return;
+      }
+      if (e.key === "End" && hasSiblings && siblingImages) {
+        e.preventDefault();
+        selectSiblingAt(siblingImages.length - 1);
+        return;
+      }
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        setZoom((z) => stepZoom(z, 1, effectivePercent));
+      } else if (e.key === "-") {
+        e.preventDefault();
+        setZoom((z) => stepZoom(z, -1, effectivePercent));
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetView();
+      } else if (e.key === "1") {
+        e.preventDefault();
+        setZoom("100");
+      } else if (e.key === "r") {
+        e.preventDefault();
+        setRotation((r) => (r + 90) % 360);
+      } else if (e.key === "R") {
+        e.preventDefault();
+        setRotation((r) => (r + 270) % 360);
+      } else if (e.key === "h" || e.key === "H") {
+        e.preventDefault();
+        setFlipH((v) => !v);
+      } else if (e.key === "p" || e.key === "P") {
+        e.preventDefault();
+        setPixelated((v) => !v);
+      } else if (e.key === "b" || e.key === "B") {
+        e.preventDefault();
+        setBg((prev) => BACKDROPS[(BACKDROPS.indexOf(prev) + 1) % BACKDROPS.length] ?? "surface");
+      }
+    },
+  });
+
+  const openImageActionMenu = useCallback(
+    (pt: { x: number; y: number }) => {
+      const anchor = imageRootRef.current;
+      if (!anchor) return;
+      const items: MenuItem[] = [];
+      if (onOpenLightbox) {
+        items.push({ label: t("preview.openLightbox"), icon: "fullscreen", run: onOpenLightbox });
+      }
+      if (canCopyImage) {
+        items.push({ label: t("common.copy"), icon: "copy", run: () => void copyImage() });
+      }
+      items.push({ label: t("preview.download"), icon: "importData", run: downloadMedia });
+      if (hasSiblings) {
+        items.push(
+          { sep: true },
+          { label: t("preview.prevImage"), icon: "left", kbd: "←", run: () => selectSiblingOffset(-1) },
+          { label: t("preview.nextImage"), icon: "chev", kbd: "→", run: () => selectSiblingOffset(1) },
+        );
+      }
+      items.push(
+        { sep: true },
+        { label: t("preview.rotateRight"), icon: "rotate", kbd: "R", run: () => setRotation((r) => (r + 90) % 360) },
+        {
+          label: t("preview.flipH"),
+          icon: "compare",
+          kbd: "H",
+          ...(flipH ? { checked: true } : {}),
+          run: () => setFlipH((v) => !v),
+        },
+        {
+          label: t("preview.pixelated"),
+          icon: "region",
+          kbd: "P",
+          ...(pixelated ? { checked: true } : {}),
+          run: () => setPixelated((v) => !v),
+        },
+      );
+      if (isTransformed) {
+        items.push({ label: t("preview.resetView"), icon: "reset", kbd: "0", run: resetView });
+      }
+      api.overlays.menu(anchor, items, { point: pt });
+    },
+    [
+      api.overlays,
+      canCopyImage,
+      copyImage,
+      downloadMedia,
+      flipH,
+      hasSiblings,
+      isTransformed,
+      onOpenLightbox,
+      pixelated,
+      resetView,
+      selectSiblingOffset,
+      t,
+    ],
+  );
+
+  const buildImageMenu = (): MenuItem[] => {
+    const zoomChoices: PreviewZoom[] = ["fit", "50", "75", "100", "150", "200", "300"];
+    const backdropChoices: ReadonlyArray<readonly [ImageBackdrop, Parameters<typeof t>[0]]> = [
+      ["surface", "preview.bgTransparent"],
+      ["checker", "preview.bgChecker"],
+      ["light", "appearance.light"],
+      ["dark", "appearance.dark"],
+    ];
+    const items: MenuItem[] = [
+      ...foldSubmenu(
+        t("preview.zoom"),
+        "search",
+        zoomChoices.map((value) => ({
+          label: value === "fit" ? t("preview.fit") : `${value}%`,
+          checked: value === zoom,
+          run: () => setZoom(value),
+        })),
+      ),
+      {
+        label: t("preview.rotateRight"),
+        icon: "rotate",
+        kbd: "R",
+        run: () => setRotation((r) => (r + 90) % 360),
+      },
+      {
+        label: t("preview.rotateLeft"),
+        icon: "rotate",
+        kbd: "⇧R",
+        run: () => setRotation((r) => (r + 270) % 360),
+      },
+      {
+        label: t("preview.flipH"),
+        icon: "compare",
+        kbd: "H",
+        checked: flipH,
+        run: () => setFlipH((v) => !v),
+      },
+      {
+        label: t("preview.pixelated"),
+        icon: "region",
+        kbd: "P",
+        checked: pixelated,
+        run: () => setPixelated((v) => !v),
+      },
+      ...foldSubmenu(
+        t("preview.canvasBg"),
+        "sunMoon",
+        backdropChoices.map(([value, key]) => ({
+          label: t(key),
+          checked: bg === value,
+          run: () => setBg(value),
+        })),
+      ),
+    ];
+    if (isTransformed) {
+      items.push({ label: t("preview.resetView"), icon: "reset", kbd: "0", run: resetView });
+    }
+    if (canCopyImage || !hasHost) {
+      items.push({ sep: true });
+      if (canCopyImage) {
+        items.push({ label: t("common.copy"), icon: "copy", run: () => void copyImage() });
+      }
+      if (!hasHost) {
+        items.push({ label: t("preview.download"), icon: "importData", run: downloadMedia });
+      }
+    }
+    return items;
+  };
+
+  usePreviewHeaderMenu("image", kind === "image" && !error && (url || blob) ? buildImageMenu : null);
+
+  if (error) {
+    return (
+      <PreviewStatus
+        error={t(kind === "image" ? "preview.imageError" : "preview.mediaErrorDetail")}
+        retry={retry}
+        extraActions={
+          blob || streamUrl ? (
+            <button type="button" className="btn sm primary" onClick={downloadMedia}>
+              <Icon name="importData" cls="sm" />
+              {t("preview.download")}
+            </button>
+          ) : undefined
+        }
+      />
+    );
+  }
+  if (kind === "image") {
+    if (!url && !blob) return <PreviewStatus skeletonKind={kind} />;
+    return (
+      <div
+        ref={imageRootRef}
+        className="preview-body"
+        data-media-kind="image"
+        tabIndex={-1}
+        aria-busy={loading || undefined}
+      >
+        <PreviewHeaderControls standaloneMenu={buildImageMenu}>
+          {hasSiblings && siblingImages ? (
+            <div className="preview-inline-pager">
+              <button
+                type="button"
+                className="ibtn sm"
+                data-tip={`${t("preview.prevImage")} (←)`}
+                aria-label={t("preview.prevImage")}
+                aria-keyshortcuts="ArrowLeft"
+                onPointerEnter={() => prevSiblingPath && onPrefetchSibling?.(prevSiblingPath)}
+                onFocus={() => prevSiblingPath && onPrefetchSibling?.(prevSiblingPath)}
+                {...prevHold.bind}
+              >
+                <Icon name="chev" cls="sm preview-prev" />
+              </button>
+              <span className="preview-sibling-count num" data-loading={loading ? "true" : undefined}>
+                <span>
+                  {siblingIndex + 1} / {siblingImages.length}
+                </span>
+                <span className="spin preview-sibling-spin" aria-hidden="true" />
+              </span>
+              <button
+                type="button"
+                className="ibtn sm"
+                data-tip={`${t("preview.nextImage")} (→)`}
+                aria-label={t("preview.nextImage")}
+                aria-keyshortcuts="ArrowRight"
+                onPointerEnter={() => nextSiblingPath && onPrefetchSibling?.(nextSiblingPath)}
+                onFocus={() => nextSiblingPath && onPrefetchSibling?.(nextSiblingPath)}
+                {...nextHold.bind}
+              >
+                <Icon name="chev" cls="sm" />
+              </button>
+            </div>
+          ) : null}
+          {onOpenLightbox ? (
+            <button
+              type="button"
+              className="ibtn sm"
+              data-tip={t("preview.openLightbox")}
+              aria-label={t("preview.openLightbox")}
+              onClick={onOpenLightbox}
+            >
+              <Icon name="fullscreen" cls="sm" />
+            </button>
+          ) : null}
+        </PreviewHeaderControls>
+
+        <div
+          className="preview-image-stage-wrap"
+          data-pixelated={pixelated ? "true" : undefined}
+          onPointerDownCapture={() => {
+            if (imageRootRef.current && !imageRootRef.current.contains(document.activeElement)) {
+              imageRootRef.current.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <ImageStage
+            src={url ?? ""}
+            alt={name}
+            imageKey={activeDisplayedKey}
+            isVector={mime === "image/svg+xml" || /\.svg$/i.test(name)}
+            zoom={zoom}
+            rotation={rotation}
+            flipH={flipH}
+            pixelated={pixelated}
+            bg={bg}
+            resetToken={resetToken}
+            transitionDirection={slideDir}
+            onZoomChange={setZoom}
+            onNaturalSize={setNatural}
+            onFitPercentChange={setFitPercent}
+            onEffectivePercentChange={setLivePercent}
+            onGestureScaleChange={setGestureScale}
+            onSwipe={
+              hasSiblings
+                ? (dir) => {
+                    triggerHaptic(api.platform, api.ui, "selection");
+                    selectSiblingOffset(dir);
+                  }
+                : undefined
+            }
+            onLongPress={openImageActionMenu}
+            onContextMenu={openImageActionMenu}
+            onLongPressHaptic={() => triggerHaptic(api.platform, api.ui, "medium")}
+            onError={() => setError(true)}
+          />
+          {natural || effectivePercent !== undefined ? (
+            <output className="preview-stage-hud num">
+              {natural ? (
+                <span>
+                  {natural.width} × {natural.height}
+                </span>
+              ) : null}
+              {natural && effectivePercent !== undefined ? (
+                <span className="preview-hud-dot" aria-hidden="true" />
+              ) : null}
+              {effectivePercent !== undefined ? <span>{effectivePercent}%</span> : null}
+            </output>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  if (!url) return <PreviewStatus skeletonKind={kind} />;
+
+  const openRateMenu = (anchor: HTMLElement) => {
+    api.overlays.menu(
+      anchor,
+      PLAYBACK_RATES.map((r) => ({
+        label: `${r}×`,
+        checked: rate === r,
+        run: () => setRate(r),
+      })),
+    );
+  };
+
+  const handleMediaWaiting = () => {
+    if (bufferTimerRef.current !== null) return;
+    bufferTimerRef.current = setTimeout(() => {
+      bufferTimerRef.current = null;
+      setBuffering(true);
+    }, BUFFER_BADGE_DELAY_MS);
+  };
+
+  const handleMediaReady = (media: HTMLMediaElement) => {
+    if (bufferTimerRef.current !== null) {
+      clearTimeout(bufferTimerRef.current);
+      bufferTimerRef.current = null;
+    }
+    setBuffering(false);
+    setReady(true);
+    if (Number.isFinite(media.duration) && media.duration > 0) setDuration(media.duration);
+    setBuffered(readBufferedRanges(media));
+  };
+
+  const handleVideoKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+    const key = e.key;
+    if (key === " " || key === "k" || key === "K") {
+      e.preventDefault();
+      togglePlay(true);
+    } else if (key === "ArrowLeft") {
+      e.preventDefault();
+      stepBy(-5);
+    } else if (key === "ArrowRight") {
+      e.preventDefault();
+      stepBy(5);
+    } else if (key === "j" || key === "J") {
+      e.preventDefault();
+      stepBy(-10);
+    } else if (key === "l" || key === "L") {
+      e.preventDefault();
+      stepBy(10);
+    } else if (key === ",") {
+      e.preventDefault();
+      stepBy(-FRAME_STEP_SEC, true);
+    } else if (key === ".") {
+      e.preventDefault();
+      stepBy(FRAME_STEP_SEC, true);
+    } else if (key === "m" || key === "M") {
+      e.preventDefault();
+      toggleMute(true);
+    } else if (key === "f" || key === "F") {
+      e.preventDefault();
+      void toggleFullscreen();
+    } else if (key === "p" || key === "P") {
+      if (canPip) {
+        e.preventDefault();
+        void togglePip();
+      }
+    } else if (key >= "0" && key <= "9" && duration > 0) {
+      e.preventDefault();
+      seekTo((Number(key) / 10) * duration);
+    }
+  };
+
+  if (kind === "video") {
+    return (
+      <div className="preview-body">
+        <div className="preview-scroll preview-media preview-media-video">
+          <section
+            ref={videoShellRef}
+            className={`preview-video-shell${isFullscreen ? " is-fullscreen" : ""}`}
+            data-ready={ready ? "true" : "false"}
+            data-playing={playing ? "true" : "false"}
+            data-hud={hudVisible ? "visible" : "hidden"}
+            aria-label={name}
+            // biome-ignore lint/a11y/noNoninteractiveTabindex: focusable media player region for keyboard shortcuts
+            tabIndex={0}
+            onPointerMove={wakeHud}
+            onPointerLeave={() => {
+              hudHoverRef.current = false;
+              if (playing && !scrubbing) scheduleHudHide();
+            }}
+            onFocus={wakeHud}
+            onKeyDown={handleVideoKeyDown}
+          >
+            {/* biome-ignore lint/a11y/useMediaCaption: preview displays the supplied local media with its native tracks */}
+            <video
+              ref={(el) => {
+                mediaRef.current = el;
+                if (el) {
+                  el.playbackRate = rate;
+                  el.loop = loop;
+                  el.volume = volume;
+                  el.muted = muted;
+                }
+              }}
+              className="preview-video-el"
+              aria-label={name}
+              src={mediaSource}
+              playsInline
+              preload="metadata"
+              onClick={() => togglePlay(true)}
+              onDoubleClick={() => void toggleFullscreen()}
+              onLoadedMetadata={(e) => {
+                const v = e.currentTarget;
+                restoreMediaTime(v);
+                if (Number.isFinite(v.duration) && v.duration > 0) setDuration(v.duration);
+                setBuffered(readBufferedRanges(v));
+                if (v.readyState >= 1) setReady(true);
+              }}
+              onLoadedData={(e) => handleMediaReady(e.currentTarget)}
+              onCanPlay={(e) => handleMediaReady(e.currentTarget)}
+              onProgress={(e) => setBuffered(readBufferedRanges(e.currentTarget))}
+              onTimeUpdate={(e) => {
+                if (!scrubbing) setCurrentTime(e.currentTarget.currentTime);
+              }}
+              onPlay={() => setPlaying(true)}
+              onPause={() => {
+                if (bufferTimerRef.current !== null) {
+                  clearTimeout(bufferTimerRef.current);
+                  bufferTimerRef.current = null;
+                }
+                setBuffering(false);
+                setPlaying(false);
+              }}
+              onEnded={() => {
+                if (bufferTimerRef.current !== null) {
+                  clearTimeout(bufferTimerRef.current);
+                  bufferTimerRef.current = null;
+                }
+                setBuffering(false);
+                setPlaying(false);
+              }}
+              onWaiting={handleMediaWaiting}
+              onPlaying={(e) => handleMediaReady(e.currentTarget)}
+              onError={(e) => {
+                if (e.currentTarget.hasAttribute("src")) setError(true);
+              }}
+            />
+
+            {buffering ? (
+              <div className="preview-video-status-pill" role="status">
+                <span className="spin" aria-hidden="true" />
+                <span>{t("preview.buffering")}</span>
+              </div>
+            ) : !playing ? (
+              <button
+                type="button"
+                className="preview-video-center-play"
+                aria-label={t("preview.play")}
+                onClick={() => togglePlay(false)}
+              >
+                <Icon name="play" />
+              </button>
+            ) : null}
+
+            {flashBadge ? (
+              <div key={flashBadge.id} className="preview-video-flash" aria-hidden="true">
+                <Icon name={flashBadge.icon} />
+                {flashBadge.text ? <span>{flashBadge.text}</span> : null}
+              </div>
+            ) : null}
+
+            <div
+              className="preview-video-hud"
+              onPointerEnter={() => {
+                hudHoverRef.current = true;
+                setHudVisible(true);
+                if (hudHideTimerRef.current !== null) {
+                  clearTimeout(hudHideTimerRef.current);
+                  hudHideTimerRef.current = null;
+                }
+              }}
+              onPointerLeave={() => {
+                hudHoverRef.current = false;
+                scheduleHudHide();
+              }}
+            >
+              <MediaScrubber
+                currentTime={currentTime}
+                duration={duration}
+                buffered={buffered}
+                onSeek={seekTo}
+                onScrubStateChange={setScrubbing}
+                variant="video"
+              />
+              <div className="preview-video-controls">
+                <div className="preview-video-group">
+                  <button
+                    type="button"
+                    className="preview-hud-btn is-primary"
+                    aria-label={t(playing ? "preview.pause" : "preview.play")}
+                    data-tip={t(playing ? "preview.pause" : "preview.play")}
+                    onClick={() => togglePlay(false)}
+                  >
+                    <Icon name={playing ? "pause" : "play"} cls="sm" />
+                  </button>
+                  <button
+                    type="button"
+                    className="preview-hud-btn preview-hud-step"
+                    aria-label={t("preview.prevFrame")}
+                    data-tip={t("preview.prevFrame")}
+                    onClick={() => stepBy(-FRAME_STEP_SEC, true)}
+                  >
+                    <Icon name="chev" cls="xs preview-prev" />
+                  </button>
+                  <button
+                    type="button"
+                    className="preview-hud-btn preview-hud-step"
+                    aria-label={t("preview.nextFrame")}
+                    data-tip={t("preview.nextFrame")}
+                    onClick={() => stepBy(FRAME_STEP_SEC, true)}
+                  >
+                    <Icon name="chev" cls="xs" />
+                  </button>
+                  <button
+                    type="button"
+                    className="preview-hud-btn"
+                    aria-label={t(muted || volume === 0 ? "preview.unmute" : "preview.mute")}
+                    data-tip={t(muted || volume === 0 ? "preview.unmute" : "preview.mute")}
+                    onClick={() => toggleMute(false)}
+                  >
+                    <Icon name={muted || volume === 0 ? "mute" : "volume"} cls="sm" />
+                  </button>
+                  <input
+                    type="range"
+                    className="preview-vol-slider"
+                    aria-label={t("preview.volume")}
+                    min={0}
+                    max={1}
+                    step={0.02}
+                    value={muted ? 0 : volume}
+                    onChange={(e) => {
+                      const next = Number(e.currentTarget.value);
+                      setVolume(next);
+                      setMuted(next === 0);
+                    }}
+                  />
+                  <span className="preview-video-time num">
+                    {formatMediaTime(currentTime)}
+                    <span className="preview-video-time-sep">/</span>
+                    {formatMediaTime(duration)}
+                  </span>
+                </div>
+
+                <div className="preview-video-group">
+                  <button
+                    type="button"
+                    className="preview-hud-pill num"
+                    aria-label={`${t("preview.playbackSpeed")}: ${rate}×`}
+                    aria-haspopup="menu"
+                    data-tip={t("preview.playbackSpeed")}
+                    onClick={(e) => openRateMenu(e.currentTarget)}
+                  >
+                    {rate}×
+                  </button>
+                  <button
+                    type="button"
+                    className="preview-hud-btn"
+                    aria-pressed={loop}
+                    aria-label={t("preview.loop")}
+                    data-tip={t("preview.loop")}
+                    onClick={() => setLoop((v) => !v)}
+                  >
+                    <Icon name="reload" cls="sm" />
+                  </button>
+                  {canCopyFrame ? (
+                    <button
+                      type="button"
+                      className="preview-hud-btn"
+                      disabled={!ready}
+                      aria-label={t("preview.captureFrame")}
+                      data-tip={t("preview.captureFrame")}
+                      onClick={() => void captureVideoFrame()}
+                    >
+                      <Icon name="camera" cls="sm" />
+                    </button>
+                  ) : null}
+                  {canPip ? (
+                    <button
+                      type="button"
+                      className="preview-hud-btn"
+                      aria-pressed={isPip}
+                      aria-label={t("preview.pip")}
+                      data-tip={t("preview.pip")}
+                      onClick={() => void togglePip()}
+                    >
+                      <Icon name="pip" cls="sm" />
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="preview-hud-btn"
+                    aria-label={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
+                    data-tip={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
+                    onClick={() => void toggleFullscreen()}
+                  >
+                    <Icon name={isFullscreen ? "fullscreenExit" : "fullscreen"} cls="sm" />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    );
+  }
+
+  // Audio player: Ramulus concentric acoustic card (zero redundant top toolbar)
+  return (
+    <div className="preview-body">
+      <div className="preview-scroll preview-media">
+        <div className="preview-audio-card" data-playing={playing ? "true" : "false"}>
+          <div className="preview-audio-emblem" aria-hidden="true">
+            <div className="preview-audio-bars">
+              <span />
+              <span />
+              <span />
+              <span />
+              <span />
+            </div>
+          </div>
+
+          <div className="preview-audio-meta">
+            <div className="preview-audio-title">{name}</div>
+            <div className="preview-audio-sub num">
+              {byteSize !== null ? <span>{formatImageBytes(byteSize)}</span> : null}
+              {duration > 0 ? (
+                <>
+                  {byteSize !== null ? <span className="preview-hud-dot" aria-hidden="true" /> : null}
+                  <span>{formatMediaTime(duration)}</span>
+                </>
+              ) : null}
+              {buffering ? (
+                <>
+                  <span className="preview-hud-dot" aria-hidden="true" />
+                  <span>{t("preview.buffering")}</span>
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="preview-audio-scrub-wrap">
+            <MediaScrubber
+              currentTime={currentTime}
+              duration={duration}
+              buffered={buffered}
+              onSeek={seekTo}
+              onScrubStateChange={setScrubbing}
+              variant="audio"
+            />
+            <div className="preview-audio-times num">
+              <span>{formatMediaTime(currentTime)}</span>
+              <span>{formatMediaTime(duration)}</span>
+            </div>
+          </div>
+
+          <div className="preview-audio-controls">
+            <button
+              type="button"
+              className="ibtn sm"
+              aria-pressed={loop}
+              aria-label={t("preview.loop")}
+              data-tip={t("preview.loop")}
+              onClick={() => setLoop((v) => !v)}
+            >
+              <Icon name="reload" cls="sm" />
+            </button>
+            <button
+              type="button"
+              className="btn xs ghost num"
+              aria-label={t("preview.seekBack")}
+              data-tip={t("preview.seekBack")}
+              onClick={() => stepBy(-10)}
+            >
+              -10s
+            </button>
+            <button
+              type="button"
+              className="preview-audio-play"
+              aria-label={t(playing ? "preview.pause" : "preview.play")}
+              data-tip={t(playing ? "preview.pause" : "preview.play")}
+              onClick={() => togglePlay(false)}
+            >
+              <Icon name={playing ? "pause" : "play"} />
+            </button>
+            <button
+              type="button"
+              className="btn xs ghost num"
+              aria-label={t("preview.seekForward")}
+              data-tip={t("preview.seekForward")}
+              onClick={() => stepBy(10)}
+            >
+              +10s
+            </button>
+            <button
+              type="button"
+              className="btn xs ghost num"
+              aria-label={`${t("preview.playbackSpeed")}: ${rate}×`}
+              aria-haspopup="menu"
+              data-tip={t("preview.playbackSpeed")}
+              onClick={(e) => openRateMenu(e.currentTarget)}
+            >
+              {rate}×
+            </button>
+          </div>
+
+          <div className="preview-audio-vol-row">
+            <button
+              type="button"
+              className="ibtn sm"
+              aria-label={t(muted || volume === 0 ? "preview.unmute" : "preview.mute")}
+              data-tip={t(muted || volume === 0 ? "preview.unmute" : "preview.mute")}
+              onClick={() => toggleMute(false)}
+            >
+              <Icon name={muted || volume === 0 ? "mute" : "volume"} cls="sm" />
+            </button>
+            <input
+              type="range"
+              className="preview-vol-slider is-audio"
+              aria-label={t("preview.volume")}
+              min={0}
+              max={1}
+              step={0.02}
+              value={muted ? 0 : volume}
+              onChange={(e) => {
+                const next = Number(e.currentTarget.value);
+                setVolume(next);
+                setMuted(next === 0);
+              }}
+            />
+            {compact ? (
+              <button
+                type="button"
+                className="ibtn sm"
+                aria-label={t("preview.download")}
+                data-tip={t("preview.download")}
+                onClick={downloadMedia}
+              >
+                <Icon name="importData" cls="sm" />
+              </button>
+            ) : null}
+          </div>
+
+          {/* biome-ignore lint/a11y/useMediaCaption: preview displays the supplied local media with its native tracks */}
+          <audio
+            ref={(el) => {
+              mediaRef.current = el;
+              if (el) {
+                el.playbackRate = rate;
+                el.loop = loop;
+                el.volume = volume;
+                el.muted = muted;
+              }
+            }}
+            className="preview-audio-native"
+            aria-label={name}
+            src={mediaSource}
+            preload="metadata"
+            onLoadedMetadata={(e) => {
+              const a = e.currentTarget;
+              restoreMediaTime(a);
+              if (Number.isFinite(a.duration) && a.duration > 0) setDuration(a.duration);
+              setBuffered(readBufferedRanges(a));
+            }}
+            onLoadedData={(e) => handleMediaReady(e.currentTarget)}
+            onCanPlay={(e) => handleMediaReady(e.currentTarget)}
+            onProgress={(e) => setBuffered(readBufferedRanges(e.currentTarget))}
+            onTimeUpdate={(e) => {
+              if (!scrubbing) setCurrentTime(e.currentTarget.currentTime);
+            }}
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            onWaiting={handleMediaWaiting}
+            onPlaying={(e) => handleMediaReady(e.currentTarget)}
+            onError={(e) => {
+              if (e.currentTarget.hasAttribute("src")) setError(true);
+            }}
+          />
+        </div>
+      </div>
+    </div>
+  );
+}

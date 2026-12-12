@@ -1,0 +1,1033 @@
+// Guidance-First Adoption Resolver assembling scenario-tailored L0 Environment Guidance,
+// zero-install built-in Ramulus Skills (for `ramulus-env`), self-contained Profile & Suite packages,
+// and Workspace Library entries into an immutable snapshot.
+import { createHash } from "node:crypto";
+import {
+  type AdoptLibraryOptions,
+  type AgentAdoptionSummary,
+  adoptLibrary,
+  type BuiltinSkillsPolicy,
+  type ContentDigest,
+  estimateTokens,
+  type GuidanceScenario,
+  isBuiltinSkillEnabled,
+  type LibraryAdoption,
+  type LibraryEntry,
+  type LibraryMcp,
+  type LibrarySkill,
+  type PermissionMode,
+  type PetTurnRole,
+  type PetWorkspaceGrant,
+  type ProfilePackage,
+  type RamulusEnvContext,
+  type SkillPackage,
+  type SuitePackage,
+} from "@ramulus/core";
+import { computeTreeDigest } from "./digest.ts";
+import { defaultProfileCatalog, type ProfileCatalog } from "./registry.ts";
+
+const NATIVE_SUBAGENT_EXECUTORS = new Set([
+  "ramulus",
+  "claude",
+  "codex",
+  "opencode",
+  "gemini",
+  "grok",
+  "copilot",
+  "omp",
+  "agy",
+]);
+const MAX_DIGEST_CACHE_ENTRIES = 512;
+const entryDigestCache = new Map<string, ContentDigest>();
+
+function entryCachePrefix(entry: LibraryEntry): string {
+  return `${entry.id}:${entry.revision}:${entry.createdAt}`;
+}
+
+function cachedDigest(
+  key: string | null,
+  existing: string | undefined,
+  files: () => Record<string, string>,
+): ContentDigest {
+  if (existing) return existing as ContentDigest;
+  if (key) {
+    const hit = entryDigestCache.get(key);
+    if (hit) {
+      // Refresh LRU order.
+      entryDigestCache.delete(key);
+      entryDigestCache.set(key, hit);
+      return hit;
+    }
+  }
+  const digest = computeTreeDigest(files());
+  if (key) {
+    if (entryDigestCache.size >= MAX_DIGEST_CACHE_ENTRIES) {
+      const oldest = entryDigestCache.keys().next();
+      if (!oldest.done) entryDigestCache.delete(oldest.value);
+    }
+    entryDigestCache.set(key, digest);
+  }
+  return digest;
+}
+
+export interface ResolveAdoptionInput {
+  workspaceId: string;
+  executor: string;
+  cliVersion: string;
+  libraryEntries: readonly LibraryEntry[];
+  /** True when the Agent runs in unified `read-only` permission mode (injects concise L0 read-only cue). */
+  readOnly?: boolean | undefined;
+  /** Optional guidance scenario tailoring L0 Environment Guidance (derived from petRole/suite/profile if omitted). */
+  guidanceScenario?: GuidanceScenario | undefined;
+  /** Optional live workspace/repo/asset facts rendered into L0 Environment Guidance. */
+  envContext?: RamulusEnvContext | null | undefined;
+  /** Optional Pet turn role to keep role-specific builtin Pet skills disjoint (`main` vs `worker` vs `delegate`). */
+  petRole?: PetTurnRole | null | undefined;
+  suiteName?: string | null;
+  profileName?: string | null;
+  /** Optional explicit extra instructions (e.g. Planning Boundary or Design context header). */
+  extraInstructions?: string;
+  /** Optional explicit extra skill packages (e.g. Design package). */
+  extraSkills?: readonly SkillPackage[];
+  /** Active instruction set ID (default: "default"). */
+  activeInstructionSetId?: string;
+  /** Optional historical revision lookup for pinnedRevision targets. */
+  resolveRevision?: AdoptLibraryOptions["resolveRevision"];
+  /** Optional Skill Router configuration from Host LibrarySettings. */
+  skillRouter?: { enabled: boolean; generateSlashStubs?: boolean };
+  /** Optional policy enabling/disabling general built-in Ramulus capability skills (default: all enabled). */
+  builtinSkillsPolicy?: BuiltinSkillsPolicy | null | undefined;
+  /** Spec implementation can use orchestration guidance while still requiring its domain skill. */
+  requiresSpecSkill?: boolean;
+  /** Compact resolved team roster summary injected into L0 when a Suite is active. */
+  resolvedRosterSummary?: readonly L0RosterEntry[] | undefined;
+  now?: number;
+  catalog?: ProfileCatalog;
+}
+
+export interface ResolvedAdoption {
+  adoption: LibraryAdoption;
+  summary: AgentAdoptionSummary;
+  suite: SuitePackage | null;
+  profile: ProfilePackage | null;
+}
+
+const PET_ROLE_SKILLS = new Set(["ramulus-pet-main", "ramulus-pet-worker", "ramulus-pet-delegate"]);
+const PET_SKILL_BY_ROLE: Record<PetTurnRole, string> = {
+  main: "ramulus-pet-main",
+  worker: "ramulus-pet-worker",
+  delegate: "ramulus-pet-delegate",
+};
+
+function skillToLibrarySkill(pkg: SkillPackage): LibrarySkill {
+  return {
+    kind: "skill",
+    name: pkg.name,
+    description: pkg.description,
+    text: pkg.entryMarkdown,
+    ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
+    version: pkg.version,
+    digest: pkg.digest,
+    source: pkg.source,
+  };
+}
+
+export function librarySkillToPackage(entry: LibraryEntry): SkillPackage | null {
+  if (entry.resource.kind !== "skill") return null;
+  const r = entry.resource;
+  const prefix = entryCachePrefix(entry);
+  return {
+    kind: "skill",
+    name: r.name,
+    source: r.source ?? "library",
+    version: r.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:skill:${r.name}`, r.digest, () => ({
+      "SKILL.md": r.text,
+      ...(r.references ?? {}),
+    })),
+    description: r.description.slice(0, 256),
+    domain: r.domain ?? "custom",
+    entryMarkdown: r.text,
+    references: r.references ?? {},
+    readOnly: false,
+  };
+}
+
+export function libraryProfileToPackage(entry: LibraryEntry): ProfilePackage | null {
+  if (entry.resource.kind !== "profile") return null;
+  const r = entry.resource;
+  const prefix = entryCachePrefix(entry);
+  const bundledSkills: SkillPackage[] = (r.bundledSkills ?? []).map((s, idx) => ({
+    kind: "skill",
+    name: s.name,
+    source: "bundled",
+    version: s.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:profile:skill:${idx}:${s.name}`, s.digest, () => ({
+      "SKILL.md": s.text,
+      ...(s.references ?? {}),
+    })),
+    description: s.description.slice(0, 256),
+    domain: s.domain ?? "custom",
+    entryMarkdown: s.text,
+    references: s.references ?? {},
+    readOnly: false,
+  }));
+  return {
+    kind: "profile",
+    name: r.name,
+    source: "library",
+    version: r.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:profile:${r.name}`, r.digest, () => ({
+      "PROFILE.md": r.text,
+      ...(r.references ?? {}),
+    })),
+    description: r.description,
+    category: r.category ?? "delivery",
+    ...(r.whenToUse ? { whenToUse: r.whenToUse } : {}),
+    ...(r.starters?.length ? { starters: r.starters } : {}),
+    entryMarkdown: r.text,
+    references: r.references ?? {},
+    bundledSkills,
+    bundledMcp: r.bundledMcp ?? [],
+    optionalLibrarySkills: r.optionalLibrarySkills ?? [],
+    optionalLibraryMcp: r.optionalLibraryMcp ?? [],
+    access: r.access ?? "workspace",
+    ...(r.archetype ? { archetype: r.archetype } : {}),
+    ...(r.executor !== undefined ? { executor: r.executor } : {}),
+    ...(r.model !== undefined ? { model: r.model } : {}),
+    ...(r.effort !== undefined ? { effort: r.effort } : {}),
+    ...(r.preferHeterogeneousFrom?.length ? { preferHeterogeneousFrom: r.preferHeterogeneousFrom } : {}),
+    ...(r.requiredHostTags?.length ? { requiredHostTags: r.requiredHostTags } : {}),
+    nativeSubagentEligible: r.nativeSubagentEligible ?? true,
+    readOnly: false,
+  };
+}
+
+export function librarySuiteToPackage(entry: LibraryEntry): SuitePackage | null {
+  if (entry.resource.kind !== "suite") return null;
+  const r = entry.resource;
+  const prefix = entryCachePrefix(entry);
+  const profiles: ProfilePackage[] = r.profiles.map((p, pIdx) => ({
+    kind: "profile",
+    name: p.name,
+    source: "suite",
+    version: p.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:suite:profile:${pIdx}:${p.name}`, p.digest, () => ({
+      "PROFILE.md": p.text,
+      ...(p.references ?? {}),
+    })),
+    description: p.description,
+    category: p.category ?? "delivery",
+    ...(p.whenToUse ? { whenToUse: p.whenToUse } : {}),
+    ...(p.starters?.length ? { starters: p.starters } : {}),
+    entryMarkdown: p.text,
+    references: p.references ?? {},
+    bundledSkills: (p.bundledSkills ?? []).map((s, sIdx) => ({
+      kind: "skill",
+      name: s.name,
+      source: "bundled",
+      version: s.version ?? `rev-${entry.revision}`,
+      digest: cachedDigest(`${prefix}:suite:profile:${pIdx}:skill:${sIdx}:${s.name}`, s.digest, () => ({
+        "SKILL.md": s.text,
+        ...(s.references ?? {}),
+      })),
+      description: s.description.slice(0, 256),
+      domain: s.domain ?? "custom",
+      entryMarkdown: s.text,
+      references: s.references ?? {},
+      readOnly: false,
+    })),
+    bundledMcp: p.bundledMcp ?? [],
+    optionalLibrarySkills: p.optionalLibrarySkills ?? [],
+    optionalLibraryMcp: p.optionalLibraryMcp ?? [],
+    access: p.access ?? "workspace",
+    ...(p.archetype ? { archetype: p.archetype } : {}),
+    ...(p.executor !== undefined ? { executor: p.executor } : {}),
+    ...(p.model !== undefined ? { model: p.model } : {}),
+    ...(p.effort !== undefined ? { effort: p.effort } : {}),
+    ...(p.preferHeterogeneousFrom?.length ? { preferHeterogeneousFrom: p.preferHeterogeneousFrom } : {}),
+    ...(p.requiredHostTags?.length ? { requiredHostTags: p.requiredHostTags } : {}),
+    nativeSubagentEligible: p.nativeSubagentEligible ?? true,
+    readOnly: false,
+  }));
+  const sharedSkills: SkillPackage[] = (r.sharedSkills ?? []).map((s, idx) => ({
+    kind: "skill",
+    name: s.name,
+    source: "bundled",
+    version: s.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:suite:skill:${idx}:${s.name}`, s.digest, () => ({
+      "SKILL.md": s.text,
+      ...(s.references ?? {}),
+    })),
+    description: s.description,
+    domain: s.domain ?? "custom",
+    entryMarkdown: s.text,
+    references: s.references ?? {},
+    readOnly: false,
+  }));
+  return {
+    kind: "suite",
+    name: r.name,
+    source: "library",
+    version: r.version ?? `rev-${entry.revision}`,
+    digest: cachedDigest(`${prefix}:suite:${r.name}`, r.digest, () => ({
+      "SUITE.md": r.text,
+      ...(r.references ?? {}),
+    })),
+    description: r.description,
+    category: r.category ?? "delivery",
+    ...(r.whenToUse ? { whenToUse: r.whenToUse } : {}),
+    ...(r.starters?.length ? { starters: r.starters } : {}),
+    entryMarkdown: r.text,
+    orchestration: r.orchestration,
+    profiles,
+    ...(r.requiresProfiles?.length ? { requiresProfiles: r.requiresProfiles } : {}),
+    ...(r.requiresSkills?.length ? { requiresSkills: r.requiresSkills } : {}),
+    sharedSkills,
+    references: r.references ?? {},
+    templates: r.templates ?? {},
+    readOnly: false,
+  };
+}
+
+export interface L0RosterEntry {
+  role: string;
+  archetype?: string | null | undefined;
+  executor: string;
+}
+
+export interface L0BootstrapOptions {
+  scenario: GuidanceScenario;
+  envContext?: RamulusEnvContext | null | undefined;
+  skills?: readonly { name: string; description: string; source?: string | undefined }[] | undefined;
+  isReadOnly?: boolean | undefined;
+  suiteName?: string | null | undefined;
+  profileName?: string | null | undefined;
+  petRole?: PetTurnRole | null | undefined;
+  usesSpecSkill?: boolean | undefined;
+  resolvedRosterSummary?: readonly L0RosterEntry[] | undefined;
+}
+
+function clipLabel(value: string | null | undefined, max = 48): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
+}
+
+function formatEnvContextLine(
+  ctx: RamulusEnvContext | null | undefined,
+  opts: { allowBrowserReady?: boolean; allowComputerReady?: boolean } = {},
+): string | null {
+  if (!ctx) return null;
+  const parts: string[] = [];
+  const host = clipLabel(ctx.hostName);
+  if (host) parts.push(`Host ${host}`);
+  const project = clipLabel(ctx.projectName);
+  const projectWsCount = ctx.projectWorkspaceCount ?? 0;
+  if (project && projectWsCount > 1) {
+    parts.push(`Project ${project} (${projectWsCount} workspaces)`);
+  } else if (project) {
+    parts.push(`Project ${project}`);
+  }
+  const workspace = clipLabel(ctx.workspaceName);
+  if (workspace) parts.push(`Workspace ${workspace}`);
+
+  const branch = clipLabel(ctx.gitBranch);
+  const baseRef = clipLabel(ctx.baseRef);
+  const siblings = ctx.siblingWorktreeCount ?? 0;
+  if (ctx.isGit || branch || ctx.isWorktree || siblings > 0) {
+    const gitNotes: string[] = [];
+    if (ctx.isWorktree) {
+      gitNotes.push(baseRef && baseRef !== branch ? `worktree <- ${baseRef}` : "worktree");
+    }
+    if (siblings > 0) gitNotes.push(`+${siblings} sibling ${siblings === 1 ? "worktree" : "worktrees"}`);
+    const gitHead = branch ? `Git ${branch}` : "Git";
+    parts.push(gitNotes.length ? `${gitHead} (${gitNotes.join(", ")})` : gitHead);
+  }
+
+  const assets: string[] = [];
+  if (ctx.activeSpecChangeCount && ctx.activeSpecChangeCount > 0) {
+    assets.push(`${ctx.activeSpecChangeCount} active spec ${ctx.activeSpecChangeCount === 1 ? "change" : "changes"}`);
+  }
+  if (ctx.planCount && ctx.planCount > 0) {
+    assets.push(`${ctx.planCount} ${ctx.planCount === 1 ? "plan" : "plans"}`);
+  }
+  if (ctx.peerHostCount && ctx.peerHostCount > 0) {
+    assets.push(`${ctx.peerHostCount} peer ${ctx.peerHostCount === 1 ? "host" : "hosts"}`);
+  }
+  if (ctx.activeTerminalCount && ctx.activeTerminalCount > 0) {
+    assets.push(`${ctx.activeTerminalCount} ${ctx.activeTerminalCount === 1 ? "terminal" : "terminals"}`);
+  }
+  if (ctx.activeBrowserCount && ctx.activeBrowserCount > 0) {
+    assets.push(`${ctx.activeBrowserCount} ${ctx.activeBrowserCount === 1 ? "browser" : "browsers"}`);
+  }
+  if (ctx.activeComputerCount && ctx.activeComputerCount > 0) {
+    assets.push(`${ctx.activeComputerCount} computer ${ctx.activeComputerCount === 1 ? "session" : "sessions"}`);
+  }
+  if (assets.length > 0) {
+    parts.push(assets.join(", "));
+  }
+
+  const ready: string[] = [];
+  if (ctx.browserReady && opts.allowBrowserReady !== false) ready.push("browser");
+  if (ctx.computerReady && opts.allowComputerReady !== false) ready.push("computer");
+  if (ready.length > 0) {
+    parts.push(`Ready: ${ready.join(", ")}`);
+  }
+
+  if (ctx.boundBrowserSession?.id) {
+    const label = clipLabel(ctx.boundBrowserSession.url || ctx.boundBrowserSession.title, 42);
+    parts.push(
+      label ? `Bound browser ${ctx.boundBrowserSession.id} (${label})` : `Bound browser ${ctx.boundBrowserSession.id}`,
+    );
+  }
+  if (ctx.boundComputerSession?.id) {
+    const label = clipLabel(ctx.boundComputerSession.targetLabel, 36);
+    parts.push(
+      label
+        ? `Bound computer ${ctx.boundComputerSession.id} (${label})`
+        : `Bound computer ${ctx.boundComputerSession.id}`,
+    );
+  }
+
+  return parts.length > 0 ? `- Env: ${parts.join(" · ")}.` : null;
+}
+
+function scenarioGuidanceLine(
+  scenario: GuidanceScenario,
+  petRole?: PetTurnRole | null,
+  usesSpecSkill?: boolean,
+  envContext?: RamulusEnvContext | null,
+  capabilities: { hasAnyGeneralBuiltin: boolean; hasBuiltin: (name: string) => boolean } = {
+    hasAnyGeneralBuiltin: true,
+    hasBuiltin: () => true,
+  },
+): string | null {
+  switch (scenario) {
+    case "default":
+      if (!capabilities.hasAnyGeneralBuiltin) {
+        return "- Use native tools first for routine edits, search, and single-tree git.";
+      }
+      return '- Use native tools first for routine edits, search, and single-tree git; consult `ramulus-env` (`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"` or `load_skill`) for Ramulus capabilities.';
+    case "spec":
+      if (!capabilities.hasBuiltin("ramulus-spec")) {
+        return "- Spec session: honor any active Planning Boundary (`allowCodeWrite=false`) before editing code.";
+      }
+      return '- Spec session: prioritize `ramulus-spec` via `ramulus-env` (`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"` or `load_skill`); honor any active Planning Boundary (`allowCodeWrite=false`) before editing code.';
+    case "orchestration": {
+      const hasSpec = Boolean(usesSpecSkill && capabilities.hasBuiltin("ramulus-spec"));
+      const hasOrch = capabilities.hasBuiltin("ramulus-orchestration");
+      const hasWorktree = capabilities.hasBuiltin("ramulus-worktree");
+      if (usesSpecSkill) {
+        if (hasSpec && hasOrch && hasWorktree) {
+          return '- Spec-driven orchestration: coordinate via `ramulus-spec`, `ramulus-orchestration`, and `ramulus-worktree` in `ramulus-env` (`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"` or `load_skill`); honor Planning Boundary before approval, use sibling worktrees for parallel writes, and update verified tasks via `ramulus spec task check`.';
+        }
+        const active = [
+          ...(hasSpec ? ["`ramulus-spec`"] : []),
+          ...(hasOrch ? ["`ramulus-orchestration`"] : []),
+          ...(hasWorktree ? ["`ramulus-worktree`"] : []),
+        ];
+        return active.length > 0
+          ? `- Spec-driven orchestration: coordinate via ${active.join(", ")} in \`ramulus-env\` (\`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"\` or \`load_skill\`); honor Planning Boundary before approval.`
+          : "- Spec-driven orchestration: honor Planning Boundary before approval.";
+      }
+      if (hasOrch && hasWorktree) {
+        return '- Orchestration session: coordinate via `ramulus-orchestration` and `ramulus-worktree` in `ramulus-env` (`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"` or `load_skill`); use sibling worktrees for parallel writes and submit findings via `ramulus agent report`.';
+      }
+      const active = [...(hasOrch ? ["`ramulus-orchestration`"] : []), ...(hasWorktree ? ["`ramulus-worktree`"] : [])];
+      return active.length > 0
+        ? `- Orchestration session: coordinate via ${active.join(", ")} in \`ramulus-env\` (\`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"\` or \`load_skill\`).`
+        : null;
+    }
+    case "browser": {
+      if (!capabilities.hasBuiltin("ramulus-browser")) return null;
+      const bound = envContext?.boundBrowserSession?.id;
+      const hasComputer = capabilities.hasBuiltin("ramulus-computer");
+      if (bound) {
+        return hasComputer
+          ? `- Browser Co-Pilot session (\`${bound}\`): inspect and drive this live session via \`ramulus-browser\` (\`snapshot\`/\`batch\`/\`console\`/\`network\`); escalate to \`ramulus browser escalate ${bound}\` / \`ramulus-computer\` only for OS dialogs or blocked anti-bot gates.`
+          : `- Browser Co-Pilot session (\`${bound}\`): inspect and drive this live session via \`ramulus-browser\` (\`snapshot\`/\`batch\`/\`console\`/\`network\`).`;
+      }
+      return hasComputer
+        ? "- Browser Co-Pilot session: prioritize `ramulus-browser` via `ramulus-env` (`snapshot`/`batch`/`console`/`network`); escalate to `ramulus-computer` only for OS-level dialogs or anti-bot gates."
+        : "- Browser Co-Pilot session: prioritize `ramulus-browser` via `ramulus-env` (`snapshot`/`batch`/`console`/`network`).";
+    }
+    case "computer": {
+      if (!capabilities.hasBuiltin("ramulus-computer")) return null;
+      const bound = envContext?.boundComputerSession?.id;
+      const hasBrowser = capabilities.hasBuiltin("ramulus-browser");
+      if (bound) {
+        return hasBrowser
+          ? `- Computer Co-Pilot session (\`${bound}\`): observe and operate this live screen via \`ramulus-computer\` (\`inspect\`/\`act\`/\`batch\`/\`handoff\`); prefer \`ramulus-browser\` whenever inspecting ordinary web DOM/console/network.`
+          : `- Computer Co-Pilot session (\`${bound}\`): observe and operate this live screen via \`ramulus-computer\` (\`inspect\`/\`act\`/\`batch\`/\`handoff\`).`;
+      }
+      return hasBrowser
+        ? "- Computer Co-Pilot session: prioritize `ramulus-computer` via `ramulus-env` (virtual display first, `inspect`/`act`/`batch`, human `handoff` for login/CAPTCHA); prefer `ramulus-browser` for ordinary web pages."
+        : "- Computer Co-Pilot session: prioritize `ramulus-computer` via `ramulus-env` (virtual display first, `inspect`/`act`/`batch`, human `handoff` for login/CAPTCHA).";
+    }
+    case "pet": {
+      const petSkill = petRole ? PET_SKILL_BY_ROLE[petRole] : "ramulus-pet-*";
+      return `- Pet session: strictly follow \`${petSkill}\` via \`ramulus-env\` (\`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"\` or \`load_skill\`) and respect active Pet role and grant boundaries.`;
+    }
+  }
+}
+
+/** Builds a compact, scenario-tailored L0 Environment Guidance header strictly bounded to <= 350 tokens. */
+export function buildL0Bootstrap(options: L0BootstrapOptions): string {
+  const enabledBuiltinSet =
+    options.skills !== undefined
+      ? new Set(options.skills.filter((s) => s.source === "builtin").map((s) => s.name))
+      : null;
+  const hasBuiltin = (name: string) => (enabledBuiltinSet ? enabledBuiltinSet.has(name) : true);
+  const hasAnyGeneralBuiltin = enabledBuiltinSet
+    ? [...enabledBuiltinSet].some((name) => !PET_ROLE_SKILLS.has(name))
+    : true;
+  const hasAnyBuiltin = enabledBuiltinSet ? enabledBuiltinSet.size > 0 : true;
+
+  const heading = "## Ramulus Environment";
+  const envLine = formatEnvContextLine(options.envContext, {
+    allowBrowserReady: hasBuiltin("ramulus-browser"),
+    allowComputerReady: hasBuiltin("ramulus-computer"),
+  });
+  const scenarioLine = scenarioGuidanceLine(
+    options.scenario,
+    options.petRole,
+    options.usesSpecSkill,
+    options.envContext,
+    { hasAnyGeneralBuiltin, hasBuiltin },
+  );
+  const readOnlyLine = options.isReadOnly
+    ? "- Read-only role: inspect, analyze, and report without mutating repository files or Host state."
+    : null;
+  const profileLine = !options.suiteName && options.profileName ? `- Active role: \`${options.profileName}\`.` : null;
+  const rosterLine =
+    options.suiteName && options.resolvedRosterSummary?.length
+      ? `- Team (${options.suiteName}): ${options.resolvedRosterSummary
+          .map((r) => (r.archetype ? `${r.role}[${r.archetype}]=${r.executor}` : `${r.role}=${r.executor}`))
+          .join(", ")}`
+      : null;
+  const fullDelegationLine = options.suiteName
+    ? '- When delegating via "$RAMULUS_CLI_BIN" assignment apply or agent delegate, pass --profile <role> and omit --executor/--model/--effort so Host applies Capability Routing and user defaults.'
+    : null;
+  const conciseDelegationLine = options.suiteName
+    ? "- Delegate with `--profile <role>` (omit `--executor`/`--model`/`--effort` to respect Capability Routing)."
+    : null;
+  const hasGenui = hasBuiltin("ramulus-genui");
+  const genuiDelivery =
+    options.scenario === "pet" && (options.petRole === "main" || options.petRole == null)
+      ? "in `ramulus pet publish --text` (or `genui publish`)"
+      : "(or `create_genui`/`genui publish`)";
+  const fullGenuiLine = !hasGenui
+    ? null
+    : '- **Visual replies (GenUI, live)** Fenced `genui title="..." kind=<k> [libs=...]` ' +
+      genuiDelivery +
+      ". Prefer `genui` over ASCII art/tables for charts, flows, >=3 options, >=2 shots (`data-rm-showcase`) or choices (`ramulus.submit`). For UI motion, consider a short replay with optional slow motion (capture tips in `ramulus-genui`). Use `.rm-card`, theme vars and abs paths in `data-rm-img`/`data-src`/`data-rm-video` (never raw `src` or `./`). Skip brief prose.";
+  const conciseGenuiLine = !hasGenui
+    ? null
+    : "- **Visual replies (GenUI)** Prefer `genui` for charts, flows, >=3 options, >=2 shots (`data-rm-showcase`), UI motion replays (`data-rm-video`) and choices. Use `.rm-card` and absolute media paths (`ramulus-genui`). Skip brief prose.";
+  const emitAutomationRouting =
+    options.scenario !== "browser" &&
+    options.scenario !== "computer" &&
+    (options.scenario !== "pet" || options.petRole === "main" || options.petRole == null);
+  const browserReady = Boolean(
+    emitAutomationRouting && hasBuiltin("ramulus-browser") && options.envContext?.browserReady,
+  );
+  const computerReady = Boolean(
+    emitAutomationRouting &&
+      hasBuiltin("ramulus-computer") &&
+      options.scenario !== "pet" &&
+      options.envContext?.computerReady,
+  );
+  const fullAutomationLine =
+    browserReady && computerReady
+      ? '- **Browser & Computer (live):** Web/dev-server/DOM/console/network → `"$RAMULUS_CLI_BIN" browser` (`ramulus-browser`); native GUI/OS dialogs/computer use → `"$RAMULUS_CLI_BIN" computer` (`ramulus-computer`, virtual display first). Prefer these over external browser/GUI tools.'
+      : browserReady
+        ? '- **Browser (live):** Web/dev-server/DOM/console/network → `"$RAMULUS_CLI_BIN" browser` (`ramulus-browser`) over external browser tools.'
+        : computerReady
+          ? '- **Computer (live):** Native GUI/OS dialogs/computer use → `"$RAMULUS_CLI_BIN" computer` (`ramulus-computer`, virtual display first) over external GUI tools.'
+          : null;
+  const conciseAutomationLine =
+    browserReady && computerReady
+      ? "- **Browser & Computer:** Web/DOM → `ramulus browser` (`ramulus-browser`); native GUI → `ramulus computer` (`ramulus-computer`, virtual display first)."
+      : browserReady
+        ? "- **Browser:** Web/DOM/console → `ramulus browser` (`ramulus-browser`)."
+        : computerReady
+          ? "- **Computer:** Native GUI → `ramulus computer` (`ramulus-computer`, virtual display first)."
+          : null;
+  const customSkills = (options.skills ?? []).filter((s) => s.source !== "builtin");
+  const customSkillsLine = customSkills.length
+    ? `- Additional skills: ${customSkills.map((s) => `\`${s.name}\``).join(", ")}`
+    : null;
+  const refsLine = hasBuiltin("ramulus-core") ? "- Refs: `[Title](ramulus://<kind>/<id>)` (`ramulus-core`)." : null;
+  const cliLine = hasAnyBuiltin
+    ? '- CLI: `"$RAMULUS_CLI_BIN"` (`context --json`, `<family> --help`); on exit code 6 (`outcome_unknown`), verify `"$RAMULUS_CLI_BIN" receipt get <command-id> --json` before retrying.'
+    : null;
+
+  const assemble = (...lines: Array<string | null | undefined>) => {
+    const body = lines.filter(Boolean);
+    return body.length > 0 ? [heading, ...body].join("\n") : "";
+  };
+
+  const full = assemble(
+    envLine,
+    scenarioLine,
+    fullAutomationLine,
+    fullGenuiLine,
+    refsLine,
+    readOnlyLine,
+    profileLine,
+    rosterLine,
+    fullDelegationLine,
+    customSkillsLine,
+    cliLine,
+  );
+  if (estimateTokens(full) <= 350) return full;
+
+  const withoutCustom = assemble(
+    envLine,
+    scenarioLine,
+    fullAutomationLine,
+    fullGenuiLine,
+    refsLine,
+    readOnlyLine,
+    profileLine,
+    rosterLine,
+    fullDelegationLine,
+    cliLine,
+  );
+  if (estimateTokens(withoutCustom) <= 350) return withoutCustom;
+
+  const withoutRefs = assemble(
+    envLine,
+    scenarioLine,
+    fullAutomationLine,
+    fullGenuiLine,
+    readOnlyLine,
+    profileLine,
+    rosterLine,
+    fullDelegationLine,
+    cliLine,
+  );
+  if (estimateTokens(withoutRefs) <= 350) return withoutRefs;
+
+  const withConcise = assemble(
+    envLine,
+    scenarioLine,
+    conciseAutomationLine,
+    conciseGenuiLine,
+    refsLine,
+    readOnlyLine,
+    profileLine,
+    rosterLine,
+    conciseDelegationLine,
+    cliLine,
+  );
+  if (estimateTokens(withConcise) <= 350) return withConcise;
+
+  const withoutRoster = assemble(
+    envLine,
+    scenarioLine,
+    conciseAutomationLine,
+    conciseGenuiLine,
+    readOnlyLine,
+    profileLine,
+    conciseDelegationLine,
+    cliLine,
+  );
+  if (estimateTokens(withoutRoster) <= 350) return withoutRoster;
+
+  const withoutEnv = assemble(
+    scenarioLine,
+    conciseAutomationLine,
+    conciseGenuiLine,
+    readOnlyLine,
+    conciseDelegationLine,
+    cliLine,
+  );
+  if (estimateTokens(withoutEnv) <= 350) return withoutEnv;
+
+  const withoutGenui = assemble(scenarioLine, conciseAutomationLine, readOnlyLine, conciseDelegationLine, cliLine);
+  if (estimateTokens(withoutGenui) <= 350) return withoutGenui;
+
+  return assemble(scenarioLine, readOnlyLine, cliLine);
+}
+
+export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdoption {
+  const catalog = input.catalog ?? defaultProfileCatalog;
+  const now = input.now ?? Date.now();
+  const base = adoptLibrary(input.libraryEntries, input.workspaceId, input.executor, {
+    ...(input.activeInstructionSetId ? { activeInstructionSetId: input.activeInstructionSetId } : {}),
+    ...(input.resolveRevision ? { resolveRevision: input.resolveRevision } : {}),
+  });
+  const activeEntries = input.libraryEntries.filter((e) => !e.disabled);
+
+  // Map library skill resource objects back to their LibraryEntry for stable revision-keyed digest caching.
+  const skillEntryByResource = new Map<LibrarySkill, LibraryEntry>();
+  for (const entry of input.libraryEntries) {
+    if (entry.resource.kind === "skill") {
+      skillEntryByResource.set(entry.resource, entry);
+    }
+  }
+  const passDigests = new Map<LibrarySkill, ContentDigest>();
+  const digestForSkill = (s: LibrarySkill): ContentDigest => {
+    if (s.digest) return s.digest as ContentDigest;
+    const passHit = passDigests.get(s);
+    if (passHit) return passHit;
+    const owner = skillEntryByResource.get(s);
+    const cacheKey = owner ? `${entryCachePrefix(owner)}:skill:${s.name}` : null;
+    const digest = cachedDigest(cacheKey, s.digest, () => ({ "SKILL.md": s.text, ...(s.references ?? {}) }));
+    passDigests.set(s, digest);
+    return digest;
+  };
+
+  // Resolve optional Suite (Workspace Library first, then Builtin).
+  let suite: SuitePackage | null = null;
+  if (input.suiteName) {
+    const libSuiteEntry = activeEntries.find((e) => e.resource.kind === "suite" && e.resource.name === input.suiteName);
+    suite = (libSuiteEntry ? librarySuiteToPackage(libSuiteEntry) : null) ?? catalog.getSuite(input.suiteName);
+  }
+
+  // Resolve optional Profile (Suite bundled -> Workspace Library -> Builtin).
+  const effectiveProfileName = input.profileName ?? suite?.orchestration.entryProfile ?? null;
+  let profile: ProfilePackage | null = null;
+  if (effectiveProfileName) {
+    profile = suite?.profiles.find((p) => p.name === effectiveProfileName) ?? null;
+    if (!profile) {
+      const libProfEntry = activeEntries.find(
+        (e) => e.resource.kind === "profile" && e.resource.name === effectiveProfileName,
+      );
+      profile =
+        (libProfEntry ? libraryProfileToPackage(libProfEntry) : null) ?? catalog.getProfile(effectiveProfileName);
+    }
+  }
+
+  const activePetRole: PetTurnRole | null = input.petRole ?? null;
+  const scenario: GuidanceScenario =
+    input.guidanceScenario ?? (activePetRole ? "pet" : suite || profile ? "orchestration" : "default");
+  const isReadOnly = !activePetRole && Boolean(input.readOnly);
+
+  const skills: LibrarySkill[] = [];
+  const seenSkills = new Set<string>();
+  const addSkill = (s: LibrarySkill) => {
+    if (seenSkills.has(s.name)) return;
+    seenSkills.add(s.name);
+    skills.push(s);
+  };
+
+  // 1. User workspace library skills first (explicit workspace override precedence).
+  for (const s of base.skills) {
+    addSkill({
+      ...s,
+      source: s.source ?? "library",
+      digest: digestForSkill(s),
+      version: s.version ?? "library",
+    });
+  }
+  // 2. Profile self-contained bundled skills, optional Library skills, & Suite shared skills.
+  for (const s of profile?.bundledSkills ?? []) addSkill(skillToLibrarySkill(s));
+  for (const slug of profile?.optionalLibrarySkills ?? []) {
+    const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
+    if (entry && entry.resource.kind === "skill") {
+      addSkill({
+        ...entry.resource,
+        source: entry.resource.source ?? "library",
+        digest: digestForSkill(entry.resource),
+        version: entry.resource.version ?? `rev-${entry.revision}`,
+      });
+    }
+  }
+  for (const s of suite?.sharedSkills ?? []) addSkill(skillToLibrarySkill(s));
+  for (const slug of suite?.requiresSkills ?? []) {
+    const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
+    if (entry && entry.resource.kind === "skill") {
+      addSkill({
+        ...entry.resource,
+        source: entry.resource.source ?? "library",
+        digest: digestForSkill(entry.resource),
+        version: entry.resource.version ?? `rev-${entry.revision}`,
+      });
+    }
+  }
+  // 3. Explicit domain skills.
+  for (const s of input.extraSkills ?? []) addSkill(skillToLibrarySkill(s));
+  // 4. Built-in Ramulus system skills (filtered by global/session `builtinSkillsPolicy`).
+  // Pet-turn-internal `ramulus-pet-*` skills are excluded from non-Pet sessions and kept disjoint by Pet role.
+  const requiredBuiltin =
+    scenario === "browser"
+      ? "ramulus-browser"
+      : scenario === "computer"
+        ? "ramulus-computer"
+        : scenario === "spec" || input.requiresSpecSkill
+          ? "ramulus-spec"
+          : null;
+  for (const builtin of catalog.listSkills()) {
+    if (PET_ROLE_SKILLS.has(builtin.name)) {
+      if (!activePetRole || PET_SKILL_BY_ROLE[activePetRole] !== builtin.name) {
+        continue;
+      }
+    } else if (builtin.name !== requiredBuiltin && !isBuiltinSkillEnabled(builtin.name, input.builtinSkillsPolicy)) {
+      continue;
+    }
+    addSkill(skillToLibrarySkill(builtin));
+  }
+
+  // Merge MCP servers (Workspace Library + Profile bundledMcp + Profile optionalLibraryMcp).
+  const servers: { name: string; server: LibraryMcp }[] = [...base.servers];
+  const seenMcp = new Set(servers.map((s) => s.name));
+  for (const m of profile?.bundledMcp ?? []) {
+    const qualified = `ramulus-${m.name}`;
+    if (!seenMcp.has(qualified)) {
+      seenMcp.add(qualified);
+      servers.push({ name: qualified, server: m.server });
+    }
+  }
+  for (const slug of profile?.optionalLibraryMcp ?? []) {
+    const entry = activeEntries.find((e) => e.resource.kind === "mcp" && e.resource.name === slug);
+    if (entry && entry.resource.kind === "mcp") {
+      const qualified = `ramulus-${entry.resource.name}`;
+      if (!seenMcp.has(qualified)) {
+        seenMcp.add(qualified);
+        servers.push({ name: qualified, server: entry.resource.server });
+      }
+    }
+  }
+
+  const usesSpecSkill = Boolean(suite?.requiresSkills?.includes("ramulus-spec"));
+  const l0Bootstrap = buildL0Bootstrap({
+    scenario,
+    envContext: input.envContext,
+    skills,
+    isReadOnly,
+    suiteName: suite?.name ?? null,
+    profileName: profile?.name ?? null,
+    petRole: activePetRole,
+    usesSpecSkill,
+    resolvedRosterSummary: input.resolvedRosterSummary,
+  });
+  const instructionBlocks: string[] = [];
+  if (l0Bootstrap.trim()) instructionBlocks.push(l0Bootstrap);
+  if (base.instructions.trim()) instructionBlocks.push(base.instructions.trim());
+  if (suite) {
+    instructionBlocks.push(
+      `## Active Suite: ${suite.name} (${suite.orchestration.mode})\n\n${suite.entryMarkdown.trim()}`,
+    );
+  }
+  if (profile) {
+    instructionBlocks.push(`## Active Role Profile: ${profile.name}\n\n${profile.entryMarkdown.trim()}`);
+  }
+  const extraInstructions = input.extraInstructions?.trim();
+  if (extraInstructions) instructionBlocks.push(extraInstructions);
+  const instructions = instructionBlocks.filter(Boolean).join("\n\n");
+
+  // Project Suite sibling eligible roles (both suite-bundled and referenced standalone/Library Profiles)
+  // as native subagents for executors with native subagent support.
+  const subagents = [...(base.subagents ?? [])];
+  if (suite && profile && NATIVE_SUBAGENT_EXECUTORS.has(input.executor)) {
+    const allowedTargets = new Set<string>();
+    for (const rule of suite.orchestration.delegationRules) {
+      if (rule.fromProfile === profile.name) {
+        for (const t of rule.toProfiles) allowedTargets.add(t);
+      }
+    }
+    const candidateSlugs = new Set<string>(suite.profiles.map((p) => p.name));
+    for (const req of suite.requiresProfiles ?? []) candidateSlugs.add(req);
+    for (const t of allowedTargets) candidateSlugs.add(t);
+
+    const resolveRoleProfile = (slug: string): ProfilePackage | null => {
+      const fromSuite = suite.profiles.find((p) => p.name === slug);
+      if (fromSuite) return fromSuite;
+      const libEntry = activeEntries.find((e) => e.resource.kind === "profile" && e.resource.name === slug);
+      if (libEntry) return libraryProfileToPackage(libEntry);
+      return catalog.getProfile(slug, suite.name);
+    };
+
+    const seenSub = new Set(subagents.map((s) => s.name));
+    for (const slug of candidateSlugs) {
+      if (slug === profile.name) continue;
+      if (allowedTargets.size > 0 && !allowedTargets.has(slug)) continue;
+      if (seenSub.has(slug)) continue;
+      const candidate = resolveRoleProfile(slug);
+      if (!candidate || !candidate.nativeSubagentEligible) continue;
+      seenSub.add(candidate.name);
+      subagents.push({
+        name: candidate.name,
+        description: candidate.description,
+        text: candidate.entryMarkdown,
+        ...(candidate.model !== undefined ? { model: candidate.model } : {}),
+        ...(candidate.effort !== undefined ? { effort: candidate.effort } : {}),
+        ...(candidate.bundledSkills.length || candidate.optionalLibrarySkills.length
+          ? {
+              skills: [...candidate.bundledSkills.map((s) => s.name), ...candidate.optionalLibrarySkills],
+            }
+          : {}),
+        ...(candidate.bundledMcp.length || candidate.optionalLibraryMcp.length
+          ? {
+              mcpServers: [
+                ...candidate.bundledMcp.map((m) => `ramulus-${m.name}`),
+                ...candidate.optionalLibraryMcp.map((m) => `ramulus-${m}`),
+              ],
+            }
+          : {}),
+      });
+    }
+  }
+
+  const adoption: LibraryAdoption = {
+    instructions,
+    skills,
+    servers,
+    hooks: base.hooks,
+    ...(subagents.length ? { subagents } : {}),
+    ...(input.skillRouter?.enabled
+      ? {
+          skillRouter: {
+            enabled: true,
+            generateSlashStubs: input.skillRouter.generateSlashStubs ?? true,
+          },
+        }
+      : {}),
+    l0Bootstrap,
+    ...(extraInstructions ? { extraInstructions } : {}),
+    profile: profile
+      ? {
+          name: profile.name,
+          version: profile.version,
+          digest: profile.digest,
+          text: profile.entryMarkdown,
+          ...(profile.model !== undefined ? { model: profile.model } : {}),
+          ...(profile.effort !== undefined ? { effort: profile.effort } : {}),
+          ...(Object.keys(profile.references).length ? { references: profile.references } : {}),
+        }
+      : null,
+    suite: suite
+      ? {
+          name: suite.name,
+          version: suite.version,
+          digest: suite.digest,
+          orchestration: suite.orchestration,
+        }
+      : null,
+    adoptedAt: now,
+    cliVersion: input.cliVersion,
+    guidanceScenario: scenario,
+  };
+
+  const summary: AgentAdoptionSummary = {
+    adoptedAt: now,
+    cliVersion: input.cliVersion,
+    guidanceScenario: scenario,
+    systemRouter: skills.some((s) => s.source === "builtin"),
+    suite: suite
+      ? { name: suite.name, version: suite.version, digest: suite.digest, mode: suite.orchestration.mode }
+      : null,
+    profile: profile ? { name: profile.name, version: profile.version, digest: profile.digest } : null,
+    skills: skills.map((s) => ({
+      name: s.name,
+      source: s.source ?? "library",
+      version: s.version ?? "1.0.0",
+      digest: digestForSkill(s),
+      referenceCount: Object.keys(s.references ?? {}).length,
+    })),
+    instructionBytes: Buffer.byteLength(instructions, "utf8"),
+    l0Tokens: estimateTokens(l0Bootstrap),
+    mcpNames: servers.map((s) => s.name),
+    hookNames: base.hooks.map((h) => h.hook.name),
+  };
+
+  return { adoption, summary, suite, profile };
+}
+
+export interface PetWorkspaceRevisionInput {
+  agentsManagedBlock?: string | null | undefined;
+  soulMarkdown?: string | null | undefined;
+  memoryMarkdown?: string | null | undefined;
+  instructions?: string | null | undefined;
+  skills?: readonly { name: string; digest: string }[] | undefined;
+  grant?:
+    | {
+        readOnly?: boolean | undefined;
+        permissionMode?: PermissionMode | null | undefined;
+        workspaceGrants?: readonly Pick<PetWorkspaceGrant, "scopeKind" | "scopeId" | "access">[] | undefined;
+      }
+    | null
+    | undefined;
+}
+
+/**
+ * Computes a deterministic SHA-256 `workspaceRevision` over Pet managed instructions,
+ * SOUL.md, hot MEMORY.md, adopted Library instructions, materialized Skills, and effective workspace access.
+ */
+export function computePetWorkspaceRevision(input: PetWorkspaceRevisionInput): ContentDigest {
+  const hash = createHash("sha256");
+  const norm = (s: string | null | undefined) => (s ?? "").replace(/\r\n/g, "\n");
+  const sortedSkills = [...(input.skills ?? [])]
+    .map((s) => ({ name: s.name, digest: s.digest }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const sortedWorkspaceGrants = [...(input.grant?.workspaceGrants ?? [])]
+    .map((g) => ({ scopeKind: g.scopeKind, scopeId: g.scopeId, access: g.access }))
+    .sort((a, b) => `${a.scopeKind}:${a.scopeId}`.localeCompare(`${b.scopeKind}:${b.scopeId}`));
+
+  const canonical = JSON.stringify({
+    v: 3,
+    agentsManagedBlock: norm(input.agentsManagedBlock),
+    soulMarkdown: norm(input.soulMarkdown),
+    memoryMarkdown: norm(input.memoryMarkdown),
+    instructions: norm(input.instructions),
+    skills: sortedSkills,
+    grant: {
+      readOnly: Boolean(input.grant?.readOnly),
+      permissionMode: input.grant?.permissionMode ?? null,
+      workspaceGrants: sortedWorkspaceGrants,
+    },
+  });
+  hash.update(canonical, "utf8");
+  return `sha256:${hash.digest("hex")}`;
+}
+
+export interface ResolvePetAdoptionInput extends Omit<ResolveAdoptionInput, "petRole" | "readOnly"> {
+  petRole: PetTurnRole;
+  readOnly?: boolean | undefined;
+  agentsManagedBlock?: string | null | undefined;
+  soulMarkdown?: string | null | undefined;
+  memoryMarkdown?: string | null | undefined;
+  permissionMode?: PermissionMode | null | undefined;
+  workspaceGrants?: readonly Pick<PetWorkspaceGrant, "scopeKind" | "scopeId" | "access">[] | undefined;
+}
+
+export interface ResolvedPetAdoption extends ResolvedAdoption {
+  petRole: PetTurnRole;
+  workspaceRevision: ContentDigest;
+  attachedGrant: {
+    readOnly: boolean;
+    permissionMode: PermissionMode | null;
+    workspaceGrants: readonly Pick<PetWorkspaceGrant, "scopeKind" | "scopeId" | "access">[];
+  };
+}
+
+/** Resolves role-scoped Pet skill/library adoption and computes deterministic workspaceRevision with attached access. */
+export function resolvePetAdoption(input: ResolvePetAdoptionInput): ResolvedPetAdoption {
+  const resolved = resolveAgentAdoption({
+    ...input,
+    petRole: input.petRole,
+    guidanceScenario: input.guidanceScenario ?? "pet",
+  });
+  const attachedGrant = {
+    readOnly: Boolean(input.readOnly || input.permissionMode === "read-only"),
+    permissionMode: input.permissionMode ?? null,
+    workspaceGrants: input.workspaceGrants ?? [],
+  };
+  const workspaceRevision = computePetWorkspaceRevision({
+    agentsManagedBlock: input.agentsManagedBlock,
+    soulMarkdown: input.soulMarkdown,
+    memoryMarkdown: input.memoryMarkdown,
+    instructions: resolved.adoption.instructions,
+    skills: resolved.summary.skills.map((s) => ({ name: s.name, digest: s.digest })),
+    grant: attachedGrant,
+  });
+  return {
+    ...resolved,
+    petRole: input.petRole,
+    workspaceRevision,
+    attachedGrant,
+  };
+}

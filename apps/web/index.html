@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="neutral">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-visual" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Ramulus" />
+    <meta name="description" content="Local-first workbench for natively connecting and orchestrating external AI coding agents across Desktop, Web/H5, Mobile, and CLI." />
+    <link rel="author" href="https://ramulus.dev" />
+    <link rel="help" href="https://ramulus.dev/docs/" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <title>Ramulus</title>
+    <!-- RAMULUS_WORKBENCH_BOOT -->
+  </head>
+  <body>
+    <div id="root"></div>
+    <!-- RAMULUS_CLIENT_BOOT_SCREEN -->
+    <!-- Load the Workbench stylesheet with its modules so it cannot delay the launch paint. -->
+    <script type="module">
+      void import("/src/main.tsx");
+    </script>
+  </body>
+</html>

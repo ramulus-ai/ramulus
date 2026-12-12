@@ -1,0 +1,259 @@
+{
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true,
+    "defaultBranch": "main"
+  },
+  "files": {
+    "includes": [
+      "apps/**",
+      "packages/**",
+      "scripts/**",
+      "native/computer/scripts/**",
+      "*.json",
+      "!**/dist",
+      "!**/node_modules",
+      "!**/.turbo",
+      "!builtins"
+    ]
+  },
+  "formatter": {
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "double",
+      "semicolons": "always"
+    }
+  },
+  "markdown": {
+    "formatter": {
+      "enabled": false
+    }
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "recommended",
+      "complexity": {
+        "noImportantStyles": "off",
+        "noUselessStringRaw": "error",
+        "noUselessSwitchCase": "error",
+        "useLiteralKeys": "error",
+        "useMathMinMax": "off",
+        "useOptionalChain": "off"
+      },
+      "correctness": {
+        "noUnusedFunctionParameters": "error",
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error",
+        "useExhaustiveSwitchCases": "error"
+      },
+      "style": {
+        "noDescendingSpecificity": "off",
+        "noNonNullAssertion": "error",
+        "noRestrictedImports": {
+          "level": "error",
+          "options": {
+            "patterns": [
+              {
+                "group": ["@ramulus/*/src/**", "@ramulus/*/dist/**"],
+                "message": "Import workspace packages through their declared public entry points instead of internal paths."
+              }
+            ]
+          }
+        },
+        "useImportType": "error",
+        "useNodejsImportProtocol": "error",
+        "useTemplate": "error"
+      },
+      "suspicious": {
+        "noConfusingVoidType": "off",
+        "noExplicitAny": "error",
+        "noFocusedTests": "error",
+        "noSkippedTests": "error",
+        "noTemplateCurlyInString": "error",
+        "noTsIgnore": "error"
+      }
+    }
+  },
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "packages/workbench-ui/src/**",
+        "apps/web/src/**",
+        "apps/desktop/src/renderer/**",
+        "apps/mobile/src/**"
+      ],
+      "linter": {
+        "domains": {
+          "react": "recommended"
+        },
+        "rules": {
+          "correctness": {
+            "noNestedComponentDefinitions": "error",
+            "useExhaustiveDependencies": "error"
+          },
+          "suspicious": {
+            "noArrayIndexKey": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "packages/workbench-ui/src/**/*.{ts,tsx}",
+        "!packages/workbench-ui/src/platform-io.ts",
+        "!packages/workbench-ui/src/platform.ts",
+        "!**/*.test.{ts,tsx}"
+      ],
+      "plugins": ["./lint/platform-io-boundary.grit"]
+    },
+    {
+      "includes": [
+        "packages/core/src/**",
+        "packages/client/src/**",
+        "packages/workbench-ui/src/**",
+        "!packages/workbench-ui/src/vite-boot-plugin.ts",
+        "!packages/workbench-ui/src/vite-build-limit.ts",
+        "!packages/workbench-ui/src/vite-perf-plugin.ts",
+        "!**/*.test.{ts,tsx}",
+        "!**/fixtures/**"
+      ],
+      "linter": {
+        "rules": {
+          "correctness": {
+            "noNodejsModules": "error"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["packages/core/src/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "better-sqlite3": "packages/core must remain pure and storage-free.",
+                  "electron": "packages/core must remain platform-independent.",
+                  "react": "packages/core must remain UI-independent.",
+                  "react-dom": "packages/core must remain UI-independent."
+                },
+                "patterns": [
+                  {
+                    "group": ["@ramulus/**"],
+                    "message": "packages/core is the foundation layer and cannot depend on other @ramulus/* packages."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "packages/client/src/**",
+        "packages/workbench-ui/src/**",
+        "apps/cli/src/**",
+        "apps/desktop/src/**",
+        "apps/mobile/src/**",
+        "apps/web/src/**"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "better-sqlite3": "Only Host-side packages may access SQLite directly."
+                },
+                "patterns": [
+                  {
+                    "group": [
+                      "@ramulus/*/src/**",
+                      "@ramulus/*/dist/**",
+                      "@ramulus/host",
+                      "@ramulus/engine",
+                      "@ramulus/agents",
+                      "@ramulus/mcp-client"
+                    ],
+                    "message": "Client-side packages must communicate with the Host through @ramulus/client and never import Host/Engine/Agent packages."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["apps/host/src/**"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "electron": "apps/host must not depend on Electron.",
+                  "react": "apps/host must not depend on React.",
+                  "react-dom": "apps/host must not depend on React DOM."
+                },
+                "patterns": [
+                  {
+                    "group": ["@ramulus/*/src/**", "@ramulus/*/dist/**", "@ramulus/workbench-ui"],
+                    "message": "apps/host owns backend state and execution; it must never import UI packages or internal workspace paths."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": ["**/*.test.{ts,tsx}", "**/fixtures/**", "**/testing/**"],
+      "linter": {
+        "domains": {
+          "test": "recommended"
+        },
+        "rules": {
+          "correctness": {
+            "noComponentHookFactories": "off",
+            "noNestedComponentDefinitions": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": ["**/*.test.{ts,tsx}"],
+      "linter": {
+        "rules": {
+          "style": {
+            "noNonNullAssertion": "off"
+          }
+        }
+      }
+    }
+  ]
+}

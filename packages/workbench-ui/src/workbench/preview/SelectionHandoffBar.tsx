@@ -1,0 +1,559 @@
+// Shared Tier-4 frosted glass selection handoff bar, target Agent picker menu builder,
+// and inline Quick Ask surface for Source, Markdown Preview, Diff, and JSON file viewers.
+// Desktop floats beside the active selection (clamped inside pane bounds);
+// Touch / mobile docks cleanly at the bottom of the pane to avoid OS native selection callouts.
+import { isActiveAgentState } from "@ramulus/core";
+import { type CSSProperties, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import "./preview.css";
+import { useHostTree } from "../../host.tsx";
+import { useT } from "../../i18n.tsx";
+import { ExecLogo, FileIcon, Icon } from "../../icons.tsx";
+import type { ShellApi } from "../../shell/api.ts";
+import { useFormTier, useShell } from "../../shell/context.ts";
+import { triggerHaptic, useDeviceEnvironment } from "../../shell/environment.ts";
+import { type UiState, useOptionalUi, useShortcutChord } from "../../state/ui-store.ts";
+import type { MenuItem } from "../../ui/overlays.tsx";
+import { writeClipboardText } from "../actions.tsx";
+import {
+  deliverSelectionToTarget,
+  type FileSelectionPayload,
+  formatSelectionCopyRef,
+  formatSelectionRangeLabel,
+  type HandoffTarget,
+  quickAskWithSelection,
+  type ResolvedHandoffTargets,
+  rememberHandoffTarget,
+  resolveHandoffTargets,
+  shortTargetLabel,
+  useHandoffMemoryVersion,
+} from "../model/selection-handoff.ts";
+
+export interface SelectionAnchorRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+const EMPTY_GROUPS: UiState["groups"] = {};
+const EMPTY_DRAFTS: UiState["drafts"] = {};
+const EMPTY_DRAFT_MATERIALS: UiState["draftMaterials"] = {};
+
+/** Reactive hook resolving live HandoffTargets for a file pane. */
+export function useSelectionTargets(api: ShellApi, sourceWorkspaceId: string, paneId?: string): ResolvedHandoffTargets {
+  const agents = useHostTree((s) => s.agents);
+  const workspaces = useHostTree((s) => s.workspaces);
+  const allPets = useHostTree((s) => s.allPets ?? s.pets);
+  const primaryPetId = useHostTree((s) => s.primaryPetId);
+  const groups = useOptionalUi((s) => s.groups, EMPTY_GROUPS);
+  const ws = useOptionalUi((s) => s.ws, null);
+  const dest = useOptionalUi((s) => s.dest, "workbench");
+  const drafts = useOptionalUi((s) => s.drafts, EMPTY_DRAFTS);
+  const draftMaterials = useOptionalUi((s) => s.draftMaterials, EMPTY_DRAFT_MATERIALS);
+  const memVersion = useHandoffMemoryVersion();
+
+  return useMemo(() => {
+    // Depend explicitly on reactive store slices so target routing updates live across pane/agent/draft changes.
+    void agents;
+    void workspaces;
+    void allPets;
+    void primaryPetId;
+    void groups;
+    void ws;
+    void dest;
+    void drafts;
+    void draftMaterials;
+    void memVersion;
+    return resolveHandoffTargets(api, sourceWorkspaceId, paneId);
+  }, [
+    agents,
+    allPets,
+    api,
+    dest,
+    draftMaterials,
+    drafts,
+    groups,
+    memVersion,
+    paneId,
+    primaryPetId,
+    sourceWorkspaceId,
+    workspaces,
+    ws,
+  ]);
+}
+
+function targetStatusTone(target: HandoffTarget): "running" | "attention" | "idle" | "draft" | "pet" {
+  if (target.kind === "pet") return "pet";
+  if (target.kind === "draft" || target.kind === "new_agent") return "draft";
+  if (target.state === "running") return "running";
+  if (target.state === "waiting") return "attention";
+  return "idle";
+}
+
+function targetSubLabel(target: HandoffTarget, t: ReturnType<typeof useT>): string {
+  if (target.kind === "pet") return t("sel.target.pet", { name: target.name });
+  if (target.kind === "new_agent") return t("sel.target.newSub");
+  if (target.kind === "draft") {
+    return target.inAdjacentPane ? t("sel.target.adjacentSub") : t("sel.target.draftSub");
+  }
+  const parts: string[] = [];
+  if (target.inAdjacentPane) parts.push(t("sel.target.adjacentSub"));
+  if (target.crossWorktree && target.branch) parts.push(t("sel.snippet.branchBadge", { branch: target.branch }));
+  if (target.state === "running") parts.push(t("sel.target.runningSub"));
+  else if (target.state === "waiting") {
+    parts.push(t("sel.target.waitingSub"));
+  } else if (parts.length === 0) {
+    parts.push(t("sel.target.idleSub"));
+  }
+  return parts.join(" · ");
+}
+
+function renderTargetMark(target: HandoffTarget) {
+  if (target.kind === "pet") {
+    return (
+      <span className="sel-target-mark is-pet" aria-hidden="true">
+        <Icon name="pet" cls="xs" />
+      </span>
+    );
+  }
+  if (target.kind === "new_agent") {
+    return (
+      <span className="sel-target-mark is-new" aria-hidden="true">
+        <Icon name="plus" cls="xs" />
+      </span>
+    );
+  }
+  if (target.kind === "draft") {
+    return (
+      <span className="sel-target-mark is-draft" aria-hidden="true">
+        <Icon name="edit" cls="xs" />
+      </span>
+    );
+  }
+  const tone = targetStatusTone(target);
+  return (
+    <span className="sel-target-mark is-agent" aria-hidden="true">
+      <ExecLogo executor={target.executor} />
+      <span className={`sel-status-dot is-${tone}`} />
+    </span>
+  );
+}
+
+/**
+ * Builds grouped MenuItem[] for selecting a target Agent/Draft/Pet to receive a FileSelectionPayload.
+ * Shared across the floating split button, context menus, and Diff hunk actions.
+ */
+export function buildSelectionTargetMenuItems(opts: {
+  api: ShellApi;
+  selection: FileSelectionPayload;
+  resolved: ResolvedHandoffTargets;
+  paneId?: string | undefined;
+  onSelectTarget: (target: HandoffTarget, extra?: { stayInFile?: boolean }) => void;
+  onOpenQuickAsk?: (() => void) | undefined;
+  onCopyRef?: (() => void) | undefined;
+  includeAuxiliary?: boolean | undefined;
+}): MenuItem[] {
+  const { api, selection, resolved, onSelectTarget, onOpenQuickAsk, onCopyRef, includeAuxiliary = true } = opts;
+  const t = api.t;
+  const items: MenuItem[] = [];
+  const defaultId = resolved.defaultTarget?.id;
+
+  const adjacent = resolved.targets.filter((x) => (x.kind === "agent" || x.kind === "draft") && x.inAdjacentPane);
+  const openTabs = resolved.targets.filter(
+    (x) => (x.kind === "agent" || x.kind === "draft") && x.inOpenTab && !x.inAdjacentPane,
+  );
+  const recentSameWs = resolved.targets.filter(
+    (x) => x.kind === "agent" && !x.inOpenTab && !x.inAdjacentPane && !x.crossWorktree,
+  );
+  const worktreeAgents = resolved.targets.filter(
+    (x) => x.kind === "agent" && !x.inOpenTab && !x.inAdjacentPane && x.crossWorktree,
+  );
+  const others = resolved.targets.filter((x) => x.kind === "new_agent" || x.kind === "pet");
+
+  const appendGroup = (groupTitle: string, list: HandoffTarget[]) => {
+    if (list.length === 0) return;
+    if (items.length > 0) items.push({ sep: true });
+    items.push({ group: groupTitle });
+    for (const target of list) {
+      items.push({
+        label: shortTargetLabel(target, t),
+        sub: targetSubLabel(target, t),
+        mark: renderTargetMark(target),
+        checked: target.id === defaultId,
+        run: () => onSelectTarget(target),
+      });
+    }
+  };
+
+  appendGroup(t("sel.group.adjacent"), adjacent);
+  appendGroup(t("sel.group.open"), openTabs);
+  appendGroup(t("sel.group.recent"), recentSameWs);
+  appendGroup(t("sel.group.worktrees"), worktreeAgents);
+  appendGroup(t("sel.group.other"), others);
+
+  if (includeAuxiliary) {
+    if (items.length > 0) items.push({ sep: true });
+    if (resolved.defaultTarget) {
+      const defTarget = resolved.defaultTarget;
+      items.push({
+        label: t("sel.addAndStay"),
+        sub: shortTargetLabel(defTarget, t),
+        icon: "plus",
+        run: () => onSelectTarget(defTarget, { stayInFile: true }),
+      });
+    }
+    if (onOpenQuickAsk && resolved.defaultTarget) {
+      items.push({
+        label: t("sel.askInline"),
+        icon: "comment",
+        run: onOpenQuickAsk,
+      });
+    }
+    if (onCopyRef) {
+      const refStr = formatSelectionCopyRef(selection);
+      items.push({
+        label: t("sel.copyRef"),
+        sub: refStr,
+        icon: "copy",
+        run: onCopyRef,
+      });
+    }
+  }
+
+  return items;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function SelectionHandoffBar({
+  selection,
+  anchorRect,
+  containerRef,
+  paneId,
+  quickAskSeq = 0,
+  onDelivered,
+  onDismiss,
+}: {
+  selection: FileSelectionPayload | null;
+  /** Viewport coordinates of the active selection (used for desktop floating placement). */
+  anchorRect?: SelectionAnchorRect | null | undefined;
+  /** Bounding container element (the preview root) inside which the bar clamps cleanly. */
+  containerRef: RefObject<HTMLElement | null>;
+  paneId?: string | undefined;
+  /** Incrementing signal from keyboard shortcut (`file-quick-ask`) to open inline Quick Ask. */
+  quickAskSeq?: number | undefined;
+  onDelivered?: (() => void) | undefined;
+  onDismiss?: (() => void) | undefined;
+}) {
+  const api = useShell();
+  const t = useT();
+  const tier = useFormTier();
+  const env = useDeviceEnvironment();
+  const sendKbd = useShortcutChord("file-send-selection");
+  const askKbd = useShortcutChord("file-quick-ask");
+  const isTouchDock =
+    tier === "mobile" || env.input.primaryPointer === "coarse" || env.input.keyboardMode === "virtual";
+
+  const sourceWsId = selection?.sourceWorkspaceId ?? "";
+  const resolved = useSelectionTargets(api, sourceWsId, paneId);
+  const activeTarget = resolved.defaultTarget;
+
+  const [askOpen, setAskOpen] = useState(false);
+  const [askText, setAskText] = useState("");
+  const [askSending, setAskSending] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const askInputRef = useRef<HTMLInputElement>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAskSeqRef = useRef(quickAskSeq);
+
+  // Close Quick Ask cleanly when selection disappears.
+  useEffect(() => {
+    if (!selection) {
+      setAskOpen(false);
+      setAskText("");
+      setAskSending(false);
+    }
+  }, [selection]);
+
+  // Open Quick Ask when triggered via keyboard shortcut.
+  useEffect(() => {
+    if (quickAskSeq > lastAskSeqRef.current && selection && activeTarget) {
+      lastAskSeqRef.current = quickAskSeq;
+      setAskOpen(true);
+    } else {
+      lastAskSeqRef.current = quickAskSeq;
+    }
+  }, [activeTarget, quickAskSeq, selection]);
+
+  useEffect(() => {
+    if (!askOpen) return;
+    const raf = requestAnimationFrame(() => askInputRef.current?.focus());
+    return () => cancelAnimationFrame(raf);
+  }, [askOpen]);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const handleCopyRef = useCallback(() => {
+    if (!selection) return;
+    const refStr = formatSelectionCopyRef(selection);
+    void writeClipboardText(refStr).then((ok) => {
+      if (ok) {
+        triggerHaptic(api.platform, api.ui, "light");
+        setCopied(true);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopied(false), 1600);
+        api.overlays.toast(t("sel.refCopied", { ref: refStr }), { kind: "ok", ms: 2000 });
+      } else {
+        api.overlays.toast(t("common.copyFailed"), { kind: "err" });
+      }
+    });
+  }, [api.overlays, api.platform, api.ui, selection, t]);
+
+  const handleDeliver = useCallback(
+    (target: HandoffTarget, extra?: { stayInFile?: boolean }) => {
+      if (!selection) return;
+      deliverSelectionToTarget(api, selection, target, {
+        paneId,
+        stayInFile: extra?.stayInFile,
+        adjacentTabKey: resolved.adjacentTabKey,
+      });
+      setAskOpen(false);
+      onDelivered?.();
+    },
+    [api, onDelivered, paneId, resolved.adjacentTabKey, selection],
+  );
+
+  const openTargetMenu = useCallback(
+    (anchorEl: HTMLElement) => {
+      if (!selection) return;
+      const items = buildSelectionTargetMenuItems({
+        api,
+        selection,
+        resolved,
+        paneId,
+        onSelectTarget: (target, extra) => {
+          if (askOpen) {
+            rememberHandoffTarget(selection.sourceWorkspaceId, resolved.adjacentTabKey, target);
+          } else {
+            handleDeliver(target, extra);
+          }
+        },
+        onOpenQuickAsk: askOpen ? undefined : () => setAskOpen(true),
+        onCopyRef: handleCopyRef,
+        includeAuxiliary: !askOpen,
+      });
+      if (items.length > 0) {
+        api.overlays.menu(anchorEl, items, { align: "start", side: isTouchDock ? "top" : "bottom" });
+      }
+    },
+    [api, askOpen, handleCopyRef, handleDeliver, isTouchDock, paneId, resolved, selection],
+  );
+
+  const handleQuickAskSubmit = useCallback(
+    async (e?: React.FormEvent) => {
+      e?.preventDefault();
+      if (!selection || !activeTarget || askSending) return;
+      setAskSending(true);
+      try {
+        await quickAskWithSelection(api, selection, activeTarget, askText, {
+          paneId,
+          adjacentTabKey: resolved.adjacentTabKey,
+        });
+        setAskText("");
+        setAskOpen(false);
+        onDelivered?.();
+      } finally {
+        setAskSending(false);
+      }
+    },
+    [activeTarget, api, askSending, askText, onDelivered, paneId, resolved.adjacentTabKey, selection],
+  );
+
+  // Compute clamped container-relative coordinates on desktop.
+  const floatingStyle = useMemo<CSSProperties | undefined>(() => {
+    if (isTouchDock || !anchorRect) return undefined;
+    const container = containerRef.current;
+    if (!container) return undefined;
+    const box = container.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0) return undefined;
+
+    const estW = askOpen ? Math.min(420, Math.max(280, box.width - 24)) : Math.min(340, Math.max(220, box.width - 24));
+    const estH = askOpen ? 92 : 36;
+    const pad = 10;
+
+    const rawCenterX = (anchorRect.left + anchorRect.right) / 2 - box.left;
+    const clampedX = clamp(rawCenterX, estW / 2 + pad, Math.max(estW / 2 + pad, box.width - estW / 2 - pad));
+
+    const spaceAbove = anchorRect.top - box.top;
+    const preferBelow = spaceAbove < estH + 14;
+    const rawTop = preferBelow ? anchorRect.bottom - box.top + 8 : anchorRect.top - box.top - estH - 8;
+    const clampedTop = clamp(rawTop, pad, Math.max(pad, box.height - estH - pad));
+
+    return {
+      left: `${Math.round(clampedX)}px`,
+      top: `${Math.round(clampedTop)}px`,
+    };
+  }, [anchorRect, askOpen, containerRef, isTouchDock]);
+
+  if (!selection || !activeTarget) return null;
+
+  const rangeLabel = formatSelectionRangeLabel(selection);
+  const targetLabel = shortTargetLabel(activeTarget, t, true);
+  const fullTargetLabel = shortTargetLabel(activeTarget, t, false);
+  const copyRef = formatSelectionCopyRef(selection);
+  const tone = targetStatusTone(activeTarget);
+  const isLiveAgent =
+    activeTarget.kind === "agent" &&
+    (api.host.connectionForWorkspace?.(activeTarget.workspaceId) ?? api.host.getState().connection) === "live";
+  const askSubmitLabel = isLiveAgent
+    ? isActiveAgentState(activeTarget.state)
+      ? t("sel.askQueue")
+      : t("sel.askSend")
+    : t("sel.askOpenDraft");
+
+  const surfaceCls = isTouchDock || !floatingStyle ? "sel-handoff-dock" : "sel-handoff-float";
+
+  return (
+    <div
+      className={`${surfaceCls}${askOpen ? " is-asking" : ""}`}
+      style={floatingStyle}
+      role="toolbar"
+      aria-label={t("sel.sendSelectionToAgent")}
+      onMouseDown={(e) => {
+        // Keep CodeMirror / DOM text selection alive while clicking toolbar controls.
+        if (!askOpen) e.preventDefault();
+      }}
+    >
+      {askOpen ? (
+        <form className="sel-ask-card" onSubmit={(e) => void handleQuickAskSubmit(e)}>
+          <div className="sel-ask-head">
+            <span className="sel-ask-source">
+              <span className="sel-ask-file-ic" aria-hidden="true">
+                <FileIcon name={selection.name} />
+              </span>
+              <span className="ell">{selection.name}</span>
+              {rangeLabel ? <span className="sel-handoff-loc num">{rangeLabel}</span> : null}
+            </span>
+            <button
+              type="button"
+              className="sel-ask-target-btn"
+              aria-haspopup="menu"
+              aria-label={t("sel.pickTarget")}
+              onClick={(e) => openTargetMenu(e.currentTarget)}
+            >
+              <span className={`sel-status-dot is-${tone}`} aria-hidden="true" />
+              <span className="ell">{targetLabel}</span>
+              <Icon name="down" cls="xs" />
+            </button>
+            <button
+              type="button"
+              className="ibtn xs"
+              aria-label={t("common.close")}
+              onClick={() => {
+                setAskOpen(false);
+                onDismiss?.();
+              }}
+            >
+              <Icon name="x" cls="xs" />
+            </button>
+          </div>
+          <div className="sel-ask-row">
+            <input
+              ref={askInputRef}
+              className="sel-ask-input"
+              value={askText}
+              disabled={askSending}
+              placeholder={t("sel.askPlaceholder", { target: targetLabel })}
+              aria-label={t("sel.askPlaceholder", { target: targetLabel })}
+              onChange={(e) => setAskText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAskOpen(false);
+                  onDismiss?.();
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="btn xs primary sel-ask-submit"
+              disabled={askSending || (isLiveAgent && !askText.trim())}
+            >
+              {askSending ? <span className="spin" /> : <Icon name="up" cls="xs" />}
+              <span>{askSubmitLabel}</span>
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="sel-handoff-pill">
+          <div className="sel-handoff-split">
+            <button
+              type="button"
+              className="sel-handoff-main"
+              data-tip={
+                isTouchDock ? undefined : `${t("sel.addTo", { target: fullTargetLabel })} · ${t("sel.addAndStayHint")}`
+              }
+              data-kbd={isTouchDock ? undefined : sendKbd}
+              onClick={(e) => handleDeliver(activeTarget, { stayInFile: e.altKey })}
+            >
+              <span className="sel-handoff-ic" aria-hidden="true">
+                {activeTarget.kind === "pet" ? (
+                  <Icon name="pet" cls="xs" />
+                ) : activeTarget.kind === "agent" ? (
+                  <span className={`sel-status-dot is-${tone}`} />
+                ) : (
+                  <Icon name="agent" cls="xs" />
+                )}
+              </span>
+              <span className="sel-handoff-label ell">{t("sel.addTo", { target: targetLabel })}</span>
+              {rangeLabel ? <span className="sel-handoff-loc num">{rangeLabel}</span> : null}
+            </button>
+            <button
+              type="button"
+              className="sel-handoff-caret"
+              aria-haspopup="menu"
+              aria-label={t("sel.pickTarget")}
+              data-tip={isTouchDock ? undefined : t("sel.pickTarget")}
+              onClick={(e) => openTargetMenu(e.currentTarget)}
+            >
+              <Icon name="down" cls="xs" />
+            </button>
+          </div>
+
+          <span className="sel-handoff-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className="sel-handoff-act"
+            aria-label={t("sel.askInline")}
+            data-tip={isTouchDock ? undefined : t("sel.askInline")}
+            data-kbd={isTouchDock ? undefined : askKbd}
+            onClick={() => setAskOpen(true)}
+          >
+            <Icon name="comment" cls="xs" />
+            {!isTouchDock ? <span className="sel-handoff-act-lbl">{t("sel.askInline")}</span> : null}
+          </button>
+
+          <button
+            type="button"
+            className="sel-handoff-act is-icon"
+            data-copied={copied ? "true" : undefined}
+            aria-label={t("sel.copyRefWithLoc", { ref: copyRef })}
+            data-tip={isTouchDock ? undefined : t("sel.copyRefWithLoc", { ref: copyRef })}
+            onClick={handleCopyRef}
+          >
+            <Icon name={copied ? "check" : "copy"} cls="xs" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,891 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createHostStore, type HostDirectory, type HostSourceSummary } from "@ramulus/client";
+import type { Agent, HostCapacitySnapshot } from "@ramulus/core";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { formatWorkspacePath, indexAgents, workspaceSignals } from "../model/tree.ts";
+import { webPlatform } from "../platform.ts";
+import { chooseDestinationMenuItem } from "../shell/navigation.test-support.ts";
+import { buildRowRails } from "../shell/rails.ts";
+import { Workbench } from "../Workbench.tsx";
+// Compile the destinations before timing the cross-destination interaction.
+import "../destinations/LibraryViews.tsx";
+import "../destinations/SpecViews.tsx";
+
+afterEach(() => cleanup());
+
+function makeAgent(overrides: Partial<Agent> & Pick<Agent, "id" | "title">): Agent {
+  return {
+    workspaceId: "w-1",
+    executor: "codex",
+    model: null,
+    effort: null,
+    permissionMode: "ask",
+    state: "idle",
+    parentId: null,
+    forkOf: null,
+    attention: null,
+    unread: false,
+    archived: false,
+    pinned: false,
+    nativeRef: null,
+    createdAt: 100,
+    updatedAt: 100,
+    ...overrides,
+  };
+}
+
+describe("sidebar tree model", () => {
+  it("defaults to created order and supports recent, attention, created, name and settled recent maps while keeping pinned items first", () => {
+    const list: Agent[] = [
+      makeAgent({ id: "a", title: "Charlie", createdAt: 10, updatedAt: 500, state: "idle" }),
+      makeAgent({ id: "b", title: "Alpha", createdAt: 30, updatedAt: 200, state: "waiting", attention: "approval" }),
+      makeAgent({ id: "c", title: "Bravo", createdAt: 20, updatedAt: 100, pinned: true, state: "done" }),
+      makeAgent({ id: "d", title: "Delta", createdAt: 40, updatedAt: 300, state: "running" }),
+    ];
+
+    // Default sort is newest created first (with pinned first)
+    expect(
+      indexAgents(list)
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "d", "b", "a"]);
+    expect(
+      indexAgents(list, "recent")
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "a", "d", "b"]);
+    // Settled recent timestamp map overrides live updatedAt for calm recent ranking
+    expect(
+      indexAgents(
+        list,
+        "recent",
+        undefined,
+        new Map([
+          ["a", 150],
+          ["b", 400],
+          ["d", 250],
+        ]),
+      )
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "b", "d", "a"]);
+    expect(
+      indexAgents(list, "attention")
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "b", "d", "a"]);
+    expect(
+      indexAgents(list, "created")
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "d", "b", "a"]);
+    expect(
+      indexAgents(list, "name")
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["c", "b", "a", "d"]);
+  });
+
+  it("keeps active agents ahead of archived agents regardless of pinned status or recency", () => {
+    const list: Agent[] = [
+      makeAgent({ id: "arch-pin", title: "Archived Pinned", pinned: true, archived: true, updatedAt: 999 }),
+      makeAgent({ id: "active", title: "Active", archived: false, updatedAt: 100 }),
+    ];
+    expect(
+      indexAgents(list, "recent")
+        .roots.get("w-1")
+        ?.map((x) => x.id),
+    ).toEqual(["active", "arch-pin"]);
+  });
+
+  it("compacts OS home paths cleanly for workspace captions", () => {
+    expect(formatWorkspacePath("/Users/dev/Ramulus")).toBe("~/Ramulus");
+    expect(formatWorkspacePath("/Users/dev/dev/ramulus")).toBe("~/dev/ramulus");
+    expect(formatWorkspacePath("/Users/dev/dev/work/deep/ramulus")).toBe("~/…/ramulus");
+    expect(formatWorkspacePath("/home/dev/dev/ramulus")).toBe("~/dev/ramulus");
+    expect(formatWorkspacePath("/srv/ramulus")).toBe("/srv/ramulus");
+    expect(formatWorkspacePath("/var/lib/ci/builds/ramulus")).toBe("…/builds/ramulus");
+  });
+
+  it("aggregates attention and running signals across descendants while skipping archived agents", () => {
+    const idx = indexAgents([
+      makeAgent({ id: "root", title: "Root", state: "idle" }),
+      makeAgent({ id: "kid1", title: "Kid 1", parentId: "root", state: "running" }),
+      makeAgent({ id: "kid2", title: "Kid 2", parentId: "root", state: "waiting", attention: "question" }),
+      makeAgent({ id: "arch", title: "Archived", state: "failed", archived: true }),
+    ]);
+    expect(workspaceSignals(idx, "w-1")).toEqual({ attention: 1, running: 1 });
+  });
+
+  it("propagates descendantAttention, workspaceSignals, and parent resolution across cross-worktree assignments", async () => {
+    const { descendantAttention, resolveParentAgentId } = await import("../model/tree.ts");
+    const supervisor = makeAgent({ id: "sup", workspaceId: "w-main", title: "Supervisor", state: "idle" });
+    const wtWorker = makeAgent({
+      id: "wt-1",
+      workspaceId: "w-wt",
+      parentId: null,
+      title: "Worktree Worker",
+      state: "waiting",
+      attention: "approval",
+    });
+    const completedWorker = makeAgent({
+      id: "wt-2",
+      workspaceId: "w-wt2",
+      parentId: null,
+      title: "Done Worker",
+      state: "idle",
+      unread: true,
+    });
+    const assignments = [
+      {
+        id: "asgn-1",
+        coordinationId: "coord-1",
+        suiteName: null,
+        suiteDigest: null,
+        runId: null,
+        hasExplicitReport: false,
+        dispatchCommandId: null,
+        rootAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-main", agentId: "sup" },
+        parentAssignmentId: null,
+        fromAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-main", agentId: "sup" },
+        toAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-wt", agentId: "wt-1" },
+        targetWorkspaceId: "w-wt",
+        targetHostId: "local",
+        scope: "sibling-worktree" as const,
+        depth: 1,
+        title: "Fix in worktree",
+        profile: "worker",
+        executor: "codex",
+        model: null,
+        effort: null,
+        permissionMode: "auto" as const,
+        status: "running" as const,
+        dependsOn: [],
+        gate: "auto" as const,
+        gateApprovedAt: null,
+        context: {
+          objective: "Fix",
+          background: "",
+          decisions: [],
+          constraints: [],
+          acceptanceCriteria: [],
+          refs: [],
+        },
+        latestReportId: null,
+        reason: null,
+        createdAt: 1,
+        updatedAt: 1,
+        completedAt: null,
+      },
+      {
+        id: "asgn-2",
+        coordinationId: "coord-1",
+        suiteName: null,
+        suiteDigest: null,
+        runId: null,
+        hasExplicitReport: false,
+        dispatchCommandId: null,
+        rootAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-main", agentId: "sup" },
+        parentAssignmentId: null,
+        fromAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-main", agentId: "sup" },
+        toAgent: { hostId: "local", dataEpoch: "e1", workspaceId: "w-wt2", agentId: "wt-2" },
+        targetWorkspaceId: "w-wt2",
+        targetHostId: "local",
+        scope: "sibling-worktree" as const,
+        depth: 1,
+        title: "Completed work",
+        profile: "worker",
+        executor: "codex",
+        model: null,
+        effort: null,
+        permissionMode: "auto" as const,
+        status: "completed" as const,
+        dependsOn: [],
+        gate: "auto" as const,
+        gateApprovedAt: null,
+        context: {
+          objective: "Done",
+          background: "",
+          decisions: [],
+          constraints: [],
+          acceptanceCriteria: [],
+          refs: [],
+        },
+        latestReportId: null,
+        reason: null,
+        createdAt: 2,
+        updatedAt: 2,
+        completedAt: 3,
+      },
+    ];
+    const idx = indexAgents([supervisor, wtWorker, completedWorker], "attention", undefined, undefined, assignments);
+    expect(descendantAttention(idx, "sup")).toBe(1);
+    expect(workspaceSignals(idx, "w-main")).toEqual({ attention: 1, running: 0 });
+    expect(resolveParentAgentId(wtWorker, assignments)).toBe("sup");
+  });
+
+  it("builds nested connector rails with active path lighting and ancestor through-guides", () => {
+    const wsRails = buildRowRails({
+      d: 1,
+      hasNextSibling: false,
+      isSelfOnPath: false,
+      isAboveActiveSibling: false,
+      hasExpandedChildren: true,
+      childrenContainActive: true,
+      ancestors: [],
+    });
+    expect(wsRails).toEqual([{ cls: "guide stem", g: 2, path: true }]);
+
+    const midRails = buildRowRails({
+      d: 2,
+      hasNextSibling: true,
+      isSelfOnPath: true,
+      isAboveActiveSibling: false,
+      hasExpandedChildren: true,
+      childrenContainActive: true,
+      ancestors: [],
+    });
+    expect(midRails).toEqual([
+      { cls: "elbow mid", g: 2, path: true },
+      { cls: "guide up", g: 2, path: true },
+      { cls: "guide tail", g: 2, path: false },
+      { cls: "guide stem", g: 3, path: true },
+    ]);
+
+    const childRails = buildRowRails({
+      d: 3,
+      hasNextSibling: false,
+      isSelfOnPath: true,
+      isAboveActiveSibling: false,
+      hasExpandedChildren: false,
+      childrenContainActive: false,
+      ancestors: [{ g: 2, path: false }],
+    });
+    expect(childRails).toEqual([
+      { cls: "guide", g: 2, path: false },
+      { cls: "elbow end", g: 3, path: true },
+      { cls: "guide up end", g: 3, path: true },
+    ]);
+  });
+});
+
+describe("rebuilt destination sidebars", () => {
+  it("waits for a confirmed empty tree and recovers a failed cold start without offering a false create action", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const fail = vi.spyOn(client, "snapshot").mockRejectedValue(new Error("offline"));
+    const store = createHostStore(client, { treeCacheKey: null, reconnectDelayMs: 60_000 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("reconnecting"));
+      await waitFor(() => expect(document.querySelector(".sb-boot-skel")).toBeTruthy());
+      expect(screen.queryByText("还没有项目或工作区")).toBeNull();
+      expect(screen.queryByText("还没有可用的工作区")).toBeNull();
+      fail.mockRestore();
+      await act(async () => store.recheck?.({ resetBackoff: true, force: true }));
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台 · 另一版/ });
+      expect(document.querySelector(".sb-boot-skel")).toBeNull();
+    } finally {
+      fail.mockRestore();
+      store.stop();
+    }
+  });
+
+  it("filters an Agent by its running and completion marks until its reply is read", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0, streamIntervalMs: 1 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const title = "完善仓库 Wiki 工作台 · 另一版";
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const idleRow = await screen.findByRole("treeitem", { name: `${title}，Codex，空闲` });
+      expect(idleRow.querySelector(".amark .chk")).toBeNull();
+      const filters = within(screen.getByRole("group", { name: "按状态筛选" }));
+      fireEvent.click(filters.getByRole("button", { name: "已完成" }));
+      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(async () => {
+        const receipt = store.command("agent.send", {
+          agentId: "a-fork",
+          text: "Check completion",
+          mentions: [],
+          mode: "queue",
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        expect((await receipt).status).toBe("accepted");
+      });
+      fireEvent.click(filters.getByRole("button", { name: "进行中" }));
+      const runningRow = screen.getByRole("treeitem", { name: `${title}，Codex，运行中` });
+      expect(runningRow.querySelector(".amark .chk")).toBeNull();
+
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
+      fireEvent.click(filters.getByRole("button", { name: "已完成" }));
+      const unreadRow = screen.getByRole("treeitem", { name: `${title}，Codex，已完成` });
+      expect(unreadRow.classList.contains("is-unread")).toBe(true);
+      expect(unreadRow.querySelector('.amark [data-s="done"] .chk')).toBeTruthy();
+
+      fireEvent.click(unreadRow);
+      await act(async () => vi.advanceTimersByTimeAsync(16));
+      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
+      fireEvent.click(filters.getByRole("button", { name: "全部" }));
+      const readRow = screen.getByRole("treeitem", { name: `${title}，Codex，空闲` });
+      expect(readRow.classList.contains("is-unread")).toBe(false);
+      expect(readRow.querySelector(".amark .chk")).toBeNull();
+    } finally {
+      store.stop();
+      client.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("matches the attention indicator to the searched rows and puts approval ahead of running", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await screen.findByRole("treeitem", { name: /^完善仓库 Wiki 工作台，Codex/ });
+      const filters = within(screen.getByRole("group", { name: "按状态筛选" }));
+      const needs = filters.getByRole("button", { name: "需要你" });
+      const search = screen.getByRole("textbox", { name: "筛选 Agent 或工作区" });
+
+      fireEvent.change(search, { target: { value: "双语链接对齐" } });
+      expect(needs.querySelector(".sb-seg-dot")).toBeNull();
+      const projectRow = screen.getByRole("treeitem", { name: "Ramulus" });
+      const workspaceRow = screen.getByRole("treeitem", { name: "主检出，Ramulus" });
+      expect(projectRow.querySelector(".ws-count")?.textContent).toBe("1");
+      expect(workspaceRow.querySelector(".ws-count")?.textContent).toBe("1");
+      fireEvent.change(search, { target: { value: "完善仓库 Wiki 工作台" } });
+      expect(needs.querySelector(".sb-seg-dot")).toBeTruthy();
+
+      fireEvent.click(filters.getByRole("button", { name: "进行中" }));
+      expect(screen.queryByRole("treeitem", { name: /^完善仓库 Wiki 工作台，Codex/ })).toBeNull();
+      fireEvent.click(needs);
+      const row = screen.getByRole("treeitem", { name: /^完善仓库 Wiki 工作台，Codex/ });
+      expect(row.querySelector('.amark[data-state="waiting"]')).toBeTruthy();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("supports Workbench sort order switching, search clear, status filter reset and gutter-separated pills", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+
+      // Rows wrap content inside `.row-pill` separate from SVG cubic-Bézier connector rails
+      const agentRow = screen.getByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+      expect(agentRow.querySelector(":scope > .row-pill")).toBeTruthy();
+      expect(agentRow.querySelector(":scope > svg.elbow")).toBeTruthy();
+
+      // Collapsing a parent agent shows compact child-count badge
+      const collapseBtn = agentRow.querySelector<HTMLButtonElement>(".row-chev");
+      expect(collapseBtn).toBeTruthy();
+      fireEvent.click(collapseBtn as HTMLButtonElement);
+      expect(agentRow.querySelector(".kid-count")?.textContent).toBe("2");
+      fireEvent.click(collapseBtn as HTMLButtonElement);
+
+      // Default sort is created time ("创建时间"), listed first in the sort menu;
+      // switching to another sort does not keep the trigger highlighted
+      const sortBtn = screen.getByRole("button", { name: /排序方式/ });
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 创建时间");
+      fireEvent.click(sortBtn);
+      const sortRadios = await screen.findAllByRole("menuitemradio");
+      expect(sortRadios[0]?.textContent).toContain("创建时间");
+      expect(sortRadios[0]?.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "按名称" }));
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 按名称");
+      expect(sortBtn.classList.contains("is-active")).toBe(false);
+      fireEvent.click(sortBtn);
+      expect((await screen.findByRole("menuitemradio", { name: "按名称" })).getAttribute("aria-checked")).toBe("true");
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      // Filter with no match renders empty card with one-click clear button
+      const search = screen.getByRole("textbox", { name: "筛选 Agent 或工作区" });
+      fireEvent.change(search, { target: { value: "zzzz-no-such-agent" } });
+      expect(await screen.findByText(/没有匹配「zzzz-no-such-agent」/)).toBeTruthy();
+      const clearBtns = screen.getAllByRole("button", { name: "清除筛选" });
+      fireEvent.click(clearBtns[clearBtns.length - 1] as HTMLButtonElement);
+      await waitFor(() => expect((search as HTMLInputElement).value).toBe(""));
+      expect(await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ })).toBeTruthy();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("renders upgraded Spec, Library and Extensions sidebars with working filters and empty cards", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+      // Spec sidebar: renders seeded Spec sources and changes
+      chooseDestinationMenuItem(/^Spec/);
+      const sidebar = document.getElementById("destination-sidebar") as HTMLElement;
+      expect(await within(sidebar).findByText("Unified Spec Knowledge System")).toBeTruthy();
+      expect(within(sidebar).getByText("Local Spec Scratchpad")).toBeTruthy();
+
+      // Library sidebar groups capabilities and orchestration cleanly.
+      chooseDestinationMenuItem(/^Library/);
+      await act(async () => {
+        await import("../destinations/LibraryViews.tsx");
+      });
+      const librarySidebar = await waitFor(() => {
+        const current = within(screen.getByRole("complementary", { name: "目的地侧栏" }));
+        expect(current.getByText("编排与分工")).toBeTruthy();
+        return current;
+      });
+      expect(librarySidebar.getByText("能力与工具")).toBeTruthy();
+      expect(librarySidebar.getByText("技能 Skills")).toBeTruthy();
+      expect(librarySidebar.getByText("连接器")).toBeTruthy();
+      expect(librarySidebar.getByText("市场")).toBeTruthy();
+      expect(librarySidebar.getByText("全局指令")).toBeTruthy();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("archives failed and waiting agents from the sidebar directly (auto-stopping active work) with undo", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+
+      // Failed agent row (state: "failed", attention: "failure") is directly archivable
+      const failedRow = await screen.findByRole("treeitem", { name: /跑一遍组件测试/ });
+      const failedArchBtn = failedRow.querySelector<HTMLButtonElement>('button[aria-label="归档"]');
+      expect(failedArchBtn).toBeTruthy();
+      expect(failedArchBtn?.getAttribute("aria-disabled")).toBeNull();
+
+      // Waiting question agent is also directly archivable (archive automatically stops/cancels active work)
+      const waitingRow = screen.getByRole("treeitem", { name: /审阅渲染器订阅清理/ });
+      const waitingArchBtn = waitingRow.querySelector<HTMLButtonElement>('button[aria-label="归档"]');
+      expect(waitingArchBtn).toBeTruthy();
+      expect(waitingArchBtn?.getAttribute("aria-disabled")).toBeNull();
+
+      // Click archive on the waiting agent -> stops active wait and archives immediately
+      fireEvent.click(waitingArchBtn as HTMLButtonElement);
+      await waitFor(() => expect(store.getState().agents.find((a) => a.id === "a-review")?.archived).toBe(true));
+      expect(store.getState().agents.find((a) => a.id === "a-review")?.state).not.toBe("waiting_question");
+
+      // Click archive on the failed agent -> hides it and shows toast with Undo
+      fireEvent.click(failedArchBtn as HTMLButtonElement);
+      await waitFor(() => expect(store.getState().agents.find((a) => a.id === "a-test")?.archived).toBe(true));
+      const failedToastMsg = await screen.findByText("已归档「跑一遍组件测试」");
+      const failedToast = failedToastMsg.closest(".toast-item") ?? failedToastMsg.parentElement;
+      expect(failedToast).toBeTruthy();
+
+      // Undo restores it cleanly
+      fireEvent.click(within(failedToast as HTMLElement).getByRole("button", { name: "撤销" }));
+      await waitFor(() => expect(store.getState().agents.find((a) => a.id === "a-test")?.archived).toBe(false));
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("supports drag-and-drop and keyboard reordering of Projects, Workspaces, and Agents while preserving Stage drag", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+
+    const makeDataTransfer = () => {
+      const data = new Map<string, string>();
+      return {
+        data,
+        effectAllowed: "none",
+        dropEffect: "none",
+        types: [] as string[],
+        setData(type: string, val: string) {
+          data.set(type, val);
+          if (!this.types.includes(type)) this.types.push(type);
+        },
+        getData(type: string) {
+          return data.get(type) ?? "";
+        },
+      };
+    };
+
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+
+      const sidebar = document.getElementById("destination-sidebar") as HTMLElement;
+      const projectNodes = () =>
+        [...sidebar.querySelectorAll<HTMLElement>(".sb-proj-group > .row.proj")].map((el) => el.dataset.node);
+      const workspaceNodesOf = (projNode: string) => {
+        const group = sidebar
+          .querySelector<HTMLElement>(`.row.proj[data-node="${projNode}"]`)
+          ?.closest(".sb-proj-group");
+        return [...(group?.querySelectorAll<HTMLElement>(".sb-ws-group > .row.ws") ?? [])].map((el) => el.dataset.node);
+      };
+      const rootAgentNodesOf = (wsNode: string) => {
+        const group = sidebar.querySelector<HTMLElement>(`.row.ws[data-node="${wsNode}"]`)?.closest(".sb-ws-group");
+        return [
+          ...(group?.querySelectorAll<HTMLElement>(
+            ":scope > .sb-collapse > .sb-collapse-inner > .sb-flip > .sb-agent-node > .row.agent",
+          ) ?? []),
+        ].map((el) => el.dataset.node);
+      };
+
+      // 1. Reorder Projects via drag-and-drop (move second project above first)
+      const initialProjects = projectNodes();
+      expect(initialProjects.length).toBeGreaterThanOrEqual(2);
+      const p0 = initialProjects[0] as string;
+      const p1 = initialProjects[1] as string;
+      const p0Group = sidebar
+        .querySelector<HTMLElement>(`.row.proj[data-node="${p0}"]`)
+        ?.closest(".sb-proj-group") as HTMLElement;
+      const p1Row = sidebar.querySelector<HTMLElement>(`.row.proj[data-node="${p1}"]`) as HTMLElement;
+      const dtProj = makeDataTransfer();
+      fireEvent.dragStart(p1Row, { dataTransfer: dtProj });
+      fireEvent.dragOver(p0Group, { dataTransfer: dtProj, clientX: 20, clientY: 0 });
+      expect(p0Group.querySelector(".sb-drop-line")).toBeTruthy();
+      fireEvent.drop(p0Group, { dataTransfer: dtProj, clientX: 20, clientY: 0 });
+      fireEvent.dragEnd(p1Row, { dataTransfer: dtProj });
+      expect(projectNodes().slice(0, 2)).toEqual([p1, p0]);
+
+      // 2. Reorder Workspaces inside Personal project via drag-and-drop
+      const personalWs = workspaceNodesOf("p:p-personal");
+      expect(personalWs.length).toBeGreaterThanOrEqual(2);
+      const w0 = personalWs[0] as string;
+      const w1 = personalWs[1] as string;
+      const w0Group = sidebar
+        .querySelector<HTMLElement>(`.row.ws[data-node="${w0}"]`)
+        ?.closest(".sb-ws-group") as HTMLElement;
+      const w1Row = sidebar.querySelector<HTMLElement>(`.row.ws[data-node="${w1}"]`) as HTMLElement;
+      const dtWs = makeDataTransfer();
+      fireEvent.dragStart(w1Row, { dataTransfer: dtWs });
+      fireEvent.dragOver(w0Group, { dataTransfer: dtWs, clientX: 20, clientY: 0 });
+      expect(w0Group.querySelector(".sb-drop-line")).toBeTruthy();
+      fireEvent.drop(w0Group, { dataTransfer: dtWs, clientX: 20, clientY: 0 });
+      fireEvent.dragEnd(w1Row, { dataTransfer: dtWs });
+      expect(workspaceNodesOf("p:p-personal").slice(0, 2)).toEqual([w1, w0]);
+
+      // 3. Reorder unpinned root Agents inside the primary workspace (preserving pinned boundary and TAB_DRAG_TYPE)
+      const wsWithAgents =
+        [...sidebar.querySelectorAll<HTMLElement>(".row.ws")]
+          .map((el) => el.dataset.node as string)
+          .find((node) => {
+            const unpinned = rootAgentNodesOf(node).filter(
+              (n) => n && !store.getState().agents.find((a) => a.id === n.slice(2))?.pinned,
+            );
+            return unpinned.length >= 2;
+          }) ?? "";
+      expect(wsWithAgents).toBeTruthy();
+      const beforeAgents = rootAgentNodesOf(wsWithAgents);
+      const pinnedNodes = beforeAgents.filter(
+        (n): n is string =>
+          typeof n === "string" && Boolean(store.getState().agents.find((a) => a.id === n.slice(2))?.pinned),
+      );
+      const unpinnedNodes = beforeAgents.filter(
+        (n): n is string => typeof n === "string" && !store.getState().agents.find((a) => a.id === n.slice(2))?.pinned,
+      );
+      const a0 = unpinnedNodes[0] as string;
+      const a1 = unpinnedNodes[1] as string;
+      const firstUnpinnedIdx = pinnedNodes.length;
+
+      // Dragging an unpinned agent onto a pinned agent must not cross the pinned boundary
+      if (pinnedNodes[0]) {
+        const pinnedNodeEl = sidebar
+          .querySelector<HTMLElement>(`.row.agent[data-node="${pinnedNodes[0]}"]`)
+          ?.closest(".sb-agent-node") as HTMLElement;
+        const a0Row = sidebar.querySelector<HTMLElement>(`.row.agent[data-node="${a0}"]`) as HTMLElement;
+        const dtCross = makeDataTransfer();
+        fireEvent.dragStart(a0Row, { dataTransfer: dtCross });
+        fireEvent.dragOver(pinnedNodeEl, { dataTransfer: dtCross, clientX: 20, clientY: 0 });
+        expect(pinnedNodeEl.querySelector(".sb-drop-line")).toBeNull();
+        fireEvent.dragEnd(a0Row, { dataTransfer: dtCross });
+      }
+
+      const a0Node = sidebar
+        .querySelector<HTMLElement>(`.row.agent[data-node="${a0}"]`)
+        ?.closest(".sb-agent-node") as HTMLElement;
+      const a1Row = sidebar.querySelector<HTMLElement>(`.row.agent[data-node="${a1}"]`) as HTMLElement;
+      const dtAgent = makeDataTransfer();
+      fireEvent.dragStart(a1Row, { dataTransfer: dtAgent });
+      expect(dtAgent.getData("application/x-ramulus-tab")).toBe(`agent:${a1.slice(2)}`);
+      fireEvent.dragOver(a0Node, { dataTransfer: dtAgent, clientX: 20, clientY: 0 });
+      expect(a0Node.querySelector(".sb-drop-line")).toBeTruthy();
+      fireEvent.drop(a0Node, { dataTransfer: dtAgent, clientX: 20, clientY: 0 });
+      fireEvent.dragEnd(a1Row, { dataTransfer: dtAgent });
+      expect(rootAgentNodesOf(wsWithAgents).slice(firstUnpinnedIdx, firstUnpinnedIdx + 2)).toEqual([a1, a0]);
+      if (pinnedNodes[0]) expect(rootAgentNodesOf(wsWithAgents)[0]).toBe(pinnedNodes[0]);
+      expect(await screen.findByText("已切换为手动排序")).toBeTruthy();
+
+      // 4. Keyboard Alt+ArrowDown moves the first unpinned agent back down
+      const movedRow = sidebar.querySelector<HTMLElement>(`.row.agent[data-node="${a1}"]`) as HTMLElement;
+      fireEvent.keyDown(movedRow, { key: "ArrowDown", altKey: true });
+      expect(rootAgentNodesOf(wsWithAgents).slice(firstUnpinnedIdx, firstUnpinnedIdx + 2)).toEqual([a0, a1]);
+
+      // 5. Reset custom order from Sort menu restores default created sort and original order
+      const sortBtn = screen.getByRole("button", { name: /排序方式/ });
+      fireEvent.click(sortBtn);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "重置自定义顺序" }));
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 创建时间");
+      expect(projectNodes().slice(0, 2)).toEqual([p0, p1]);
+      expect(workspaceNodesOf("p:p-personal").slice(0, 2)).toEqual([w0, w1]);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("holds recent-activity sidebar order steady across live updates and flushes on demand when re-selecting recent", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+
+      const sidebar = document.getElementById("destination-sidebar") as HTMLElement;
+      const rootAgentIds = () => {
+        const group = sidebar.querySelector<HTMLElement>('.row.ws[data-node="w:w-main"]')?.closest(".sb-ws-group");
+        return [
+          ...(group?.querySelectorAll<HTMLElement>(
+            ":scope > .sb-collapse > .sb-collapse-inner > .sb-flip > .sb-agent-node > .row.agent",
+          ) ?? []),
+        ].map((el) => el.dataset.node?.slice(2));
+      };
+
+      // Switch to "最近活跃" ("recent")
+      const sortBtn = screen.getByRole("button", { name: /排序方式/ });
+      fireEvent.click(sortBtn);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "最近活跃" }));
+      expect(sortBtn.getAttribute("aria-label")).toBe("排序方式 · 最近活跃");
+
+      const initialOrder = rootAgentIds();
+      const unpinned = initialOrder.filter(
+        (id): id is string => Boolean(id) && !store.getState().agents.find((a) => a.id === id)?.pinned,
+      );
+      expect(unpinned.length).toBeGreaterThanOrEqual(2);
+      const firstId = unpinned[0] as string;
+      const targetId =
+        unpinned.slice(1).find((id) => {
+          const ag = store.getState().agents.find((a) => a.id === id);
+          return ag && ag.state !== "running" && ag.state !== "waiting";
+        }) ?? (unpinned[1] as string);
+      const initialTargetIdx = unpinned.indexOf(targetId);
+      const unpinnedIds = () =>
+        rootAgentIds().filter(
+          (id): id is string => Boolean(id) && !store.getState().agents.find((a) => a.id === id)?.pinned,
+        );
+
+      // Trigger real activity on a non-first unpinned agent: its updatedAt advances, but sidebar MUST NOT jump immediately
+      await act(async () => {
+        await store.command("agent.send", {
+          agentId: targetId,
+          text: "promote activity check",
+          mentions: [],
+          mode: "queue",
+        });
+      });
+      await waitFor(() => {
+        const a1 = store.getState().agents.find((a) => a.id === firstId);
+        const a2 = store.getState().agents.find((a) => a.id === targetId);
+        expect((a2?.updatedAt ?? 0) > (a1?.updatedAt ?? 0)).toBe(true);
+      });
+      expect(unpinnedIds()[0]).toBe(firstId);
+      expect(unpinnedIds().indexOf(targetId)).toBe(initialTargetIdx);
+
+      // Re-selecting "最近活跃" flushes the settled order immediately on demand
+      fireEvent.click(sortBtn);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "最近活跃" }));
+      expect(unpinnedIds().slice(0, 2)).toEqual([targetId, firstId]);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("renders hover actions and replaceable meta counts in fluid in-flow grid slots without hiding chevrons or masking inline pills", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+
+      const sidebar = document.getElementById("destination-sidebar") as HTMLElement;
+      const wsRow = sidebar.querySelector<HTMLElement>('.row.ws[data-node="w:w-main"]') as HTMLElement;
+      expect(wsRow).toBeTruthy();
+
+      // Hover actions live inside `.hov > .hov-in`, replaceable counts inside `.row-meta-slot > .row-meta-in`,
+      // and `.row-chev` sits at the trailing edge AFTER `.hov` so hover expansion never shifts the chevron sideways.
+      const pill = wsRow.querySelector<HTMLElement>(":scope > .row-pill") as HTMLElement;
+      const pillKids = [...pill.children];
+      const metaSlot = wsRow.querySelector(":scope > .row-pill > .row-meta-slot");
+      expect(metaSlot?.querySelector(":scope > .row-meta-in > .meta.ws-count.h")).toBeTruthy();
+      const hov = wsRow.querySelector(":scope > .row-pill > .hov");
+      const hovInner = hov?.querySelector(":scope > .hov-in");
+      const chev = wsRow.querySelector(":scope > .row-pill > .row-chev");
+      expect(hovInner).toBeTruthy();
+      expect(hovInner?.querySelectorAll("button").length).toBeGreaterThanOrEqual(2);
+      expect(chev).toBeTruthy();
+      expect(pillKids.at(-1)).toBe(chev);
+      expect(pillKids.indexOf(hov as Element)).toBeLessThan(pillKids.indexOf(chev as Element));
+
+      // Clicking anywhere on the workspace row body (e.g. name, tag, branch) toggles expand/collapse directly,
+      // never rendering standalone floating `.ws-sig` dots and tinting `.ws-count.is-att` only when collapsed with attention.
+      const wsName = wsRow.querySelector<HTMLElement>(".ws-two .n")!;
+      expect(wsRow.getAttribute("aria-expanded")).toBe("true");
+      expect(wsRow.querySelector(".ws-sig")).toBeNull();
+      expect(wsRow.querySelector(".ws-count")?.classList.contains("is-att")).toBe(false);
+      fireEvent.click(wsName);
+      expect(wsRow.getAttribute("aria-expanded")).toBe("false");
+      expect(wsRow.querySelector(".ws-sig")).toBeNull();
+      expect(wsRow.querySelector(".ws-count")?.classList.contains("is-att")).toBe(true);
+      fireEvent.click(wsName);
+      expect(wsRow.getAttribute("aria-expanded")).toBe("true");
+      expect(wsRow.querySelector(".ws-sig")).toBeNull();
+      expect(wsRow.querySelector(".ws-count")?.classList.contains("is-att")).toBe(false);
+
+      // CSS contract: in-flow CSS Grid drawer (zero absolute overlay), trailing chevron with full hit pad, no label mask occlusion
+      const sidebarCss = readFileSync(resolve(import.meta.dirname, "../styles/sidebar.css"), "utf8");
+      const touchCss = readFileSync(resolve(import.meta.dirname, "../styles/touch.css"), "utf8");
+      expect(sidebarCss).toMatch(
+        /\.sbb\[data-tree\]\s+\.row\s*>\s*\.row-pill\s*>\s*\.hov\s*\{[\s\S]*?position:\s*static;[\s\S]*?display:\s*grid;[\s\S]*?grid-template-columns:\s*0fr;/,
+      );
+      expect(sidebarCss).toMatch(
+        /\.sbb\[data-tree\]\s+\.row\s*>\s*\.row-pill\s*>\s*\.row-meta-slot\s*\{[\s\S]*?display:\s*grid;[\s\S]*?grid-template-columns:\s*1fr;/,
+      );
+      expect(sidebarCss).toMatch(/\.sbb\[data-tree\]\s+\.row-chev::after\s*\{/);
+      expect(sidebarCss).not.toMatch(/\.row\[data-has-hov\](?::hover|\.menu-open)[^>]*>\s*\.row-pill\s*>\s*\.row-chev/);
+      expect(sidebarCss).not.toMatch(
+        /\.row\[data-has-hov\](?::hover|\.menu-open)[^>]*>\s*\.row-pill\s*>\s*:is\(\.lbl,\s*\.ws-two\)\s*\{[^}]*mask-image/,
+      );
+      expect(touchCss).toMatch(/\.hov\s*>\s*\.hov-in\s*>\s*:not\(:last-child\)/);
+      expect(touchCss).toMatch(/\.sbb\[data-tree\]\s+\.row-chev::after\s*\{/);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("renders multi-Host sidebar headers with HostChip only (no slot-load badge or mount capacity polling)", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const refreshCapacity = vi.fn(async () => ({}));
+    const localSource: HostSourceSummary = {
+      key: "local",
+      reference: "local",
+      host: { id: "h-local", name: "This Mac", kind: "local", status: "online", version: "0.0.1" },
+      name: "This Mac",
+      local: true,
+      enabled: true,
+      path: null,
+      observations: [],
+      observedAt: Date.now(),
+      capabilities: ["read", "operate", "admin"],
+      authorization: null,
+      paths: [],
+      mode: "auto",
+      connection: "live",
+      error: null,
+      rttMs: 3,
+    };
+    const remoteSource: HostSourceSummary = {
+      key: "peer-1",
+      reference: "ref:peer-1",
+      host: { id: "h-remote", name: "Lab Linux", kind: "remote", status: "online", version: "0.0.1" },
+      name: "Lab Linux",
+      local: false,
+      enabled: true,
+      path: "tailscale",
+      observations: [],
+      observedAt: Date.now(),
+      capabilities: ["read", "operate"],
+      authorization: null,
+      paths: ["tailscale"],
+      mode: "auto",
+      connection: "live",
+      error: null,
+      rttMs: 24,
+    };
+    const capacityByHost: Record<string, HostCapacitySnapshot> = {
+      "h-local": {
+        hostId: "h-local",
+        observedAt: Date.now(),
+        slots: { hostUsed: 0, hostLimit: 10, queueUsed: 0, queueLimit: 32 },
+        executors: [],
+        platform: { os: "darwin", arch: "arm64", tags: ["local"] },
+      },
+      "h-remote": {
+        hostId: "h-remote",
+        observedAt: Date.now(),
+        slots: { hostUsed: 2, hostLimit: 8, queueUsed: 0, queueLimit: 32 },
+        executors: [],
+        platform: { os: "linux", arch: "arm64", tags: ["linux"] },
+      },
+    };
+    const emptyExecutors: never[] = [];
+    const directory: HostDirectory = {
+      add: vi.fn(async () => {}),
+      remove: vi.fn(async () => {}),
+      connect: vi.fn(async () => {}),
+      setMode: vi.fn(async () => {}),
+      setAlias: vi.fn(async () => {}),
+      recheck: vi.fn(async () => {}),
+      refreshCapacity,
+      commandOn: vi.fn() as unknown as HostDirectory["commandOn"],
+      recoverOn: vi.fn(async () => null),
+      executors: () => emptyExecutors,
+      clientForHost: () => undefined,
+      sourceForProject: () => localSource,
+      sourceForWorkspace: () => localSource,
+    };
+    const origGetState = baseStore.getState.bind(baseStore);
+    let lastBase: ReturnType<typeof baseStore.getState> | null = null;
+    let lastWrapped: ReturnType<typeof baseStore.getState> | null = null;
+    const store = {
+      ...baseStore,
+      directory,
+      getState: () => {
+        const cur = origGetState();
+        if (cur === lastBase && lastWrapped) return lastWrapped;
+        lastBase = cur;
+        lastWrapped = { ...cur, hostSources: [localSource, remoteSource], capacityByHost };
+        return lastWrapped;
+      },
+    };
+
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(baseStore.getState().connection).toBe("live"));
+      const sidebar = document.getElementById("destination-sidebar") as HTMLElement;
+
+      // Switch to By Host view so both local and remote Host headers render directly.
+      const byHostBtn = await within(sidebar).findByRole("button", { name: "按 Host" });
+      fireEvent.click(byHostBtn);
+
+      await waitFor(() => {
+        expect(sidebar.querySelectorAll(".sb-host-head").length).toBeGreaterThanOrEqual(2);
+      });
+      const headers = [...sidebar.querySelectorAll<HTMLElement>(".sb-host-head")];
+      expect(headers.some((h) => h.textContent?.includes("This Mac") && h.textContent?.includes("3ms"))).toBe(true);
+      expect(headers.some((h) => h.textContent?.includes("Lab Linux") && h.textContent?.includes("24ms"))).toBe(true);
+      expect(sidebar.querySelector(".sb-host-load")).toBeNull();
+      for (const h of headers) {
+        expect(h.textContent).not.toMatch(/0\/10|2\/8/);
+      }
+      expect(refreshCapacity).not.toHaveBeenCalled();
+
+      const orchCss = readFileSync(resolve(import.meta.dirname, "../styles/orchestration.css"), "utf8");
+      expect(orchCss).not.toMatch(/\.sb-host-load\b/);
+    } finally {
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+});

@@ -1,0 +1,926 @@
+// Settings › System Permissions (macOS Permissions): unified one-stop view to inspect,
+// request, test and refresh OS privacy & notification grants on Desktop.
+import type { ComputerStatus, HostSourceSummary } from "@ramulus/client";
+import type { LocalHostStatus } from "@ramulus/host-service";
+import type { MessageKey } from "@ramulus/i18n";
+import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { formatUserError } from "../errors.ts";
+import { useHostTree } from "../host.tsx";
+import { useT } from "../i18n.tsx";
+import { Icon, type IconName } from "../icons.tsx";
+import type {
+  LocalNetworkTestResult,
+  SystemPermissionEntry,
+  SystemPermissionId,
+  SystemPermissionStatus,
+  SystemPermissionsSnapshot,
+} from "../platform.ts";
+import { useShell } from "../shell/context.ts";
+import { triggerHaptic } from "../shell/environment.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { PageHead, SetSection } from "./controls.tsx";
+
+const PRIVACY_IDS: readonly SystemPermissionId[] = [
+  "microphone",
+  "camera",
+  "screen_recording",
+  "accessibility",
+  "full_disk_access",
+  "automation",
+  "local_network",
+] as const;
+
+const VERIFIABLE_IDS = new Set<SystemPermissionId>([
+  "microphone",
+  "camera",
+  "screen_recording",
+  "accessibility",
+  "full_disk_access",
+]);
+
+const GUIDED_ORDER: readonly SystemPermissionId[] = [
+  "microphone",
+  "camera",
+  "accessibility",
+  "screen_recording",
+  "full_disk_access",
+] as const;
+
+const PERM_ICON: Record<SystemPermissionId, IconName> = {
+  microphone: "mic",
+  camera: "camera",
+  screen_recording: "monitor",
+  accessibility: "hand",
+  full_disk_access: "folder",
+  automation: "puzzle",
+  local_network: "globe",
+  notifications: "bell",
+};
+
+const LOCAL_NET_ERR_KEYS: Readonly<Record<string, MessageKey>> = {
+  non_lan_target: "sysPerm.localNet.err.non_lan_target",
+  loopback_disallowed: "sysPerm.localNet.err.loopback_disallowed",
+  port_required: "sysPerm.localNet.err.port_required",
+  invalid_port: "sysPerm.localNet.err.invalid_port",
+  invalid_target: "sysPerm.localNet.err.invalid_target",
+};
+
+function statusTone(status: SystemPermissionStatus): "ok" | "att" | "err" | "" {
+  switch (status) {
+    case "granted":
+      return "ok";
+    case "not_determined":
+      return "att";
+    case "denied":
+    case "restricted":
+      return "err";
+    case "check_manually":
+    case "managed_by_os":
+    case "unsupported":
+      return "";
+  }
+}
+
+function defaultLanCandidateFromSources(hostSources: readonly HostSourceSummary[] | undefined): string {
+  for (const src of hostSources ?? []) {
+    for (const route of src.routeEndpoints ?? []) {
+      if (route.kind !== "lan" && route.kind !== "tailscale") continue;
+      const parsed = URL.parse(route.origin);
+      if (!parsed?.hostname) continue;
+      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+      return `${parsed.hostname}:${port}`;
+    }
+  }
+  return "";
+}
+
+const SNAPSHOT_CACHE = new WeakMap<
+  NonNullable<ReturnType<typeof useShell>["platform"]["systemPermissions"]>,
+  SystemPermissionsSnapshot
+>();
+
+export function SystemPermissionsPage({
+  target,
+  onConsumeTarget,
+}: {
+  target?: string | undefined;
+  onConsumeTarget?: (() => void) | undefined;
+} = {}) {
+  const api = useShell();
+  const t = useT();
+  const adapter = api.platform.systemPermissions;
+  const hostSources = useHostTree((s) => s.hostSources);
+  const connection = useHostTree((s) => s.connection);
+
+  const [snapshot, setSnapshot] = useState<SystemPermissionsSnapshot | null>(() =>
+    adapter ? (SNAPSHOT_CACHE.get(adapter) ?? null) : null,
+  );
+  const [computerStatus, setComputerStatus] = useState<ComputerStatus | null>(null);
+  const [localHostStatus, setLocalHostStatus] = useState<LocalHostStatus | null>(null);
+  const [loading, setLoading] = useState(() => !snapshot);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<SystemPermissionId | null>(null);
+  const [restartingComputer, setRestartingComputer] = useState(false);
+  const [relaunchSuggested, setRelaunchSuggested] = useState(false);
+
+  // Automation & Local Network inline feedback
+  const [automationFeedback, setAutomationFeedback] = useState<"ok" | "denied" | null>(null);
+  const [localNetTarget, setLocalNetTarget] = useState(() => defaultLanCandidateFromSources(hostSources));
+  const [localNetTesting, setLocalNetTesting] = useState(false);
+  const [localNetLiveResult, setLocalNetLiveResult] = useState<LocalNetworkTestResult | null>(null);
+
+  // Guided one-click sequential setup state
+  const [guidedQueue, setGuidedQueue] = useState<SystemPermissionId[]>([]);
+  const [guidedIdx, setGuidedIdx] = useState(0);
+  const [guidedPhase, setGuidedPhase] = useState<"idle" | "prompting" | "waiting" | "done">("idle");
+
+  const mountedRef = useRef(true);
+  const lastRefreshAtRef = useRef(0);
+  const refreshInFlightRef = useRef(false);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadAll = useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!adapter) {
+        setLoading(false);
+        return;
+      }
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
+      const seq = ++loadSeqRef.current;
+      lastRefreshAtRef.current = Date.now();
+      if (opts?.silent) {
+        setRefreshing(true);
+      } else {
+        setLoading(true);
+      }
+      try {
+        const [nextSnap, nextHost, nextComp] = await Promise.all([
+          adapter.inspect(),
+          api.platform.localHost?.status?.().catch(() => null) ?? Promise.resolve(null),
+          connection === "live" && typeof api.host.client.computer?.status === "function"
+            ? api.host.client.computer.status(undefined, { fresh: true }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        setSnapshot((prev) => {
+          const prevTest = prev?.lastLocalNetworkTest ?? null;
+          const nextTest = nextSnap.lastLocalNetworkTest ?? null;
+          const mergedTest = prevTest && (!nextTest || prevTest.checkedAt > nextTest.checkedAt) ? prevTest : nextTest;
+          const merged: SystemPermissionsSnapshot = { ...nextSnap, lastLocalNetworkTest: mergedTest };
+          SNAPSHOT_CACHE.set(adapter, merged);
+          return merged;
+        });
+        setLocalHostStatus(nextHost);
+        setComputerStatus(nextComp);
+        setError(null);
+        const autoEntry = nextSnap.permissions.find((p) => p.id === "automation");
+        if (autoEntry?.detail === "system_events_ok") {
+          setAutomationFeedback("ok");
+        } else if (autoEntry?.detail === "system_events_denied") {
+          setAutomationFeedback("denied");
+        }
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setError(formatUserError(err, t));
+      } finally {
+        refreshInFlightRef.current = false;
+        if (mountedRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [adapter, api.host.client.computer, api.platform.localHost, connection, t],
+  );
+
+  useEffect(() => {
+    void loadAll({ silent: Boolean(adapter && SNAPSHOT_CACHE.get(adapter)) });
+  }, [adapter, loadAll]);
+
+  // Once async permission rows render, fulfill any pending Settings search jump & highlight.
+  useEffect(() => {
+    if (!target || !snapshot) return;
+    const el = document.querySelector<HTMLElement>(`[data-setting="${CSS.escape(target)}"]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    el.scrollIntoView?.({ block: "center", behavior: "smooth" });
+    el.classList.remove("flash");
+    void el.offsetWidth;
+    el.classList.add("flash");
+    onConsumeTarget?.();
+    const timer = window.setTimeout(() => el.classList.remove("flash"), 1600);
+    return () => {
+      window.clearTimeout(timer);
+      el.classList.remove("flash");
+    };
+  }, [onConsumeTarget, snapshot, target]);
+
+  // Auto-refresh immediately when returning from macOS System Settings.
+  useEffect(() => {
+    if (!adapter) return;
+    const onReturn = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      if (Date.now() - lastRefreshAtRef.current < 350) return;
+      void loadAll({ silent: true });
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [adapter, loadAll]);
+
+  const isMac = snapshot ? snapshot.platform === "darwin" : true;
+  const entriesById = useMemo(() => {
+    const map = new Map<SystemPermissionId, SystemPermissionEntry>();
+    for (const item of snapshot?.permissions ?? []) {
+      map.set(item.id, item);
+    }
+    return map;
+  }, [snapshot]);
+
+  const privacyEntries = useMemo(
+    () => PRIVACY_IDS.map((id) => entriesById.get(id)).filter((item): item is SystemPermissionEntry => Boolean(item)),
+    [entriesById],
+  );
+  const notificationEntry = entriesById.get("notifications") ?? null;
+
+  const verifiableStats = useMemo(() => {
+    const items = (snapshot?.permissions ?? []).filter((p) => VERIFIABLE_IDS.has(p.id));
+    const granted = items.filter((p) => p.status === "granted").length;
+    const missing = GUIDED_ORDER.filter((id) => {
+      const entry = entriesById.get(id);
+      return entry && entry.status !== "granted" && entry.status !== "unsupported";
+    });
+    return { total: items.length, granted, missing };
+  }, [entriesById, snapshot]);
+
+  const computerRestartNeeded = Boolean(
+    computerStatus?.permissions?.restartRequired && typeof api.platform.refreshComputerRuntime === "function",
+  );
+
+  const activeGuidedId = guidedPhase !== "idle" && guidedPhase !== "done" ? (guidedQueue[guidedIdx] ?? null) : null;
+  const activeGuidedEntry = activeGuidedId ? (entriesById.get(activeGuidedId) ?? null) : null;
+  const activeGuidedGranted = activeGuidedEntry?.status === "granted";
+
+  // Keep guided target highlighted & scrolled into view when advancing steps.
+  useEffect(() => {
+    if (!activeGuidedId) return;
+    const el = document.querySelector<HTMLElement>(`[data-setting="sysPerm.${activeGuidedId}"]`);
+    el?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+  }, [activeGuidedId]);
+
+  const runPermissionAction = useCallback(
+    async (id: SystemPermissionId, mode: "request" | "open_settings") => {
+      if (!adapter || busyId) return null;
+      setBusyId(id);
+      setError(null);
+      try {
+        if (mode === "open_settings") {
+          const opened = await adapter.openSettings(id);
+          if (!mountedRef.current) return null;
+          if (id === "full_disk_access" || id === "screen_recording") {
+            setRelaunchSuggested(true);
+          }
+          triggerHaptic(api.platform, api.ui, "selection");
+          return {
+            id,
+            action: "open_settings" as const,
+            triggered: opened,
+            status: entriesById.get(id)?.status ?? "not_determined",
+          };
+        }
+        const res = await adapter.request(id);
+        if (!mountedRef.current) return null;
+        if (id === "full_disk_access" || (id === "screen_recording" && res.action === "open_settings")) {
+          setRelaunchSuggested(true);
+        }
+        if (id === "automation") {
+          if (res.message === "system_events_ok") {
+            setAutomationFeedback("ok");
+            api.overlays.toast(t("sysPerm.item.automation.ok"), { kind: "ok" });
+          } else if (res.message === "system_events_denied") {
+            setAutomationFeedback("denied");
+          }
+        } else if (id === "local_network") {
+          api.overlays.toast(t("sysPerm.localNet.probeSent"), { kind: "ok" });
+        } else if (id === "notifications" && res.triggered) {
+          api.overlays.toast(t("sysPerm.item.notifications.sent"), { kind: "ok" });
+        }
+        triggerHaptic(api.platform, api.ui, "selection");
+        await loadAll({ silent: true });
+        return res;
+      } catch (err) {
+        if (!mountedRef.current) return null;
+        api.overlays.toast(formatUserError(err, t), { kind: "err" });
+        return null;
+      } finally {
+        if (mountedRef.current) setBusyId(null);
+      }
+    },
+    [adapter, api.overlays, api.platform, api.ui, busyId, entriesById, loadAll, t],
+  );
+
+  const runGuidedStep = useCallback(
+    async (queue: SystemPermissionId[], idx: number) => {
+      const targetId = queue[idx];
+      if (!targetId) {
+        setGuidedPhase("done");
+        api.overlays.toast(t("sysPerm.guideDone"), { kind: "ok" });
+        return;
+      }
+      setGuidedIdx(idx);
+      const entry = entriesById.get(targetId);
+      const willPromptDirectly = (targetId === "microphone" || targetId === "camera") && entry?.canRequest === true;
+      setGuidedPhase(willPromptDirectly ? "prompting" : "waiting");
+      const mode: "request" | "open_settings" = targetId === "full_disk_access" ? "open_settings" : "request";
+      const res = await runPermissionAction(targetId, mode);
+      if (!mountedRef.current) return;
+      if (willPromptDirectly && res?.status === "granted") {
+        // Direct native dialog granted immediately — step smoothly into the next permission!
+        if (idx + 1 < queue.length) {
+          await runGuidedStep(queue, idx + 1);
+        } else {
+          setGuidedPhase("done");
+          api.overlays.toast(t("sysPerm.guideDone"), { kind: "ok" });
+        }
+      } else {
+        setGuidedPhase("waiting");
+      }
+    },
+    [api.overlays, entriesById, runPermissionAction, t],
+  );
+
+  const startGuidedSetup = () => {
+    const queue = verifiableStats.missing;
+    if (queue.length === 0) return;
+    setGuidedQueue(queue);
+    void runGuidedStep(queue, 0);
+  };
+
+  const advanceGuidedStep = () => {
+    const nextIdx = guidedIdx + 1;
+    if (nextIdx >= guidedQueue.length) {
+      setGuidedQueue([]);
+      setGuidedIdx(0);
+      setGuidedPhase("idle");
+      api.overlays.toast(t("sysPerm.guideDone"), { kind: "ok" });
+      return;
+    }
+    void runGuidedStep(guidedQueue, nextIdx);
+  };
+
+  const closeGuided = () => {
+    setGuidedQueue([]);
+    setGuidedIdx(0);
+    setGuidedPhase("idle");
+  };
+
+  const handleRestartComputerRuntime = async () => {
+    const restart = api.platform.refreshComputerRuntime;
+    if (!restart || restartingComputer) return;
+    setRestartingComputer(true);
+    try {
+      await restart();
+      if (!mountedRef.current) return;
+      api.overlays.toast(t("sysPerm.computerRestartDone"), { kind: "ok" });
+      await loadAll({ silent: true });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      if (mountedRef.current) setRestartingComputer(false);
+    }
+  };
+
+  const handleRelaunchApp = async () => {
+    if (!adapter?.relaunchApp) return;
+    const ok = await api.overlays.confirm({
+      title: t("sysPerm.relaunchConfirmTitle"),
+      body: t("sysPerm.relaunchConfirmBody"),
+      ok: t("sysPerm.act.relaunch"),
+    });
+    if (!ok) return;
+    await adapter.relaunchApp();
+  };
+
+  const handleRunLocalNetworkTest = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!adapter || localNetTesting) return;
+    setLocalNetTesting(true);
+    try {
+      const res = await adapter.testLocalNetwork(localNetTarget.trim() || null);
+      if (!mountedRef.current) return;
+      setLocalNetLiveResult(res);
+      if (res.ok) {
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const next = { ...prev, lastLocalNetworkTest: res };
+          SNAPSHOT_CACHE.set(adapter, next);
+          return next;
+        });
+        triggerHaptic(api.platform, api.ui, "selection");
+      }
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setLocalNetLiveResult({
+        ok: false,
+        target: localNetTarget.trim() || "mDNS",
+        latencyMs: null,
+        checkedAt: Date.now(),
+        message: formatUserError(err, t),
+      });
+    } finally {
+      if (mountedRef.current) setLocalNetTesting(false);
+    }
+  };
+
+  const formatStatusLabel = (entry: SystemPermissionEntry): string => {
+    if (entry.id === "full_disk_access" && entry.status === "granted") {
+      return t("sysPerm.status.appGranted");
+    }
+    if (entry.status === "managed_by_os") {
+      return t(isMac ? "sysPerm.status.managed_by_os" : "sysPerm.status.managed_by_os_generic");
+    }
+    return t(`sysPerm.status.${entry.status}` as MessageKey);
+  };
+
+  const formatLocalNetError = (res: LocalNetworkTestResult): string => {
+    const key = res.message ? LOCAL_NET_ERR_KEYS[res.message] : undefined;
+    if (key) return t(key);
+    return t("sysPerm.localNet.err", {
+      target: res.target || "LAN",
+      reason: res.message || t("err.generic"),
+    });
+  };
+
+  if (!adapter) {
+    return (
+      <>
+        <PageHead title={t("set.sysPerms")} lead={t("sysPerm.leadGeneric")} />
+        <div className="set-empty-card">{t("sysPerm.status.unsupported")}</div>
+      </>
+    );
+  }
+
+  const lastSavedTest = snapshot?.lastLocalNetworkTest ?? null;
+  const pct = verifiableStats.total > 0 ? Math.round((verifiableStats.granted / verifiableStats.total) * 100) : 100;
+  const showRelaunchBanner = Boolean(
+    isMac &&
+      snapshot?.canRelaunch &&
+      (relaunchSuggested ||
+        (entriesById.get("full_disk_access")?.restartRecommended === true &&
+          entriesById.get("full_disk_access")?.status === "granted")),
+  );
+
+  const renderPermissionRow = (entry: SystemPermissionEntry) => {
+    const tone = statusTone(entry.status);
+    const isBusy = busyId === entry.id;
+    const isGuided = activeGuidedId === entry.id;
+    const titleKey = `sysPerm.item.${entry.id}` as MessageKey;
+    const descKey = `sysPerm.item.${entry.id}.desc` as MessageKey;
+
+    const renderActions = () => {
+      if (entry.id === "local_network") {
+        return (
+          <div className="ctl sysperm-ctl">
+            <button
+              type="button"
+              className={`btn sm${entry.status !== "granted" ? " primary" : ""}`}
+              disabled={busyId !== null}
+              aria-busy={isBusy || undefined}
+              onClick={() => void runPermissionAction("local_network", "request")}
+            >
+              {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="externalLink" cls="xs" />}
+              <span>{t("sysPerm.act.requestAccess")}</span>
+            </button>
+            {entry.canOpenSettings ? (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={busyId !== null}
+                onClick={() => void runPermissionAction("local_network", "open_settings")}
+              >
+                <span>{t("sysPerm.act.openSystemSettings")}</span>
+              </button>
+            ) : null}
+          </div>
+        );
+      }
+
+      if (entry.id === "automation") {
+        return (
+          <div className="ctl sysperm-ctl">
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busyId !== null}
+              aria-busy={isBusy || undefined}
+              onClick={() => void runPermissionAction("automation", "request")}
+            >
+              {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="externalLink" cls="xs" />}
+              <span>{t("sysPerm.act.triggerPrompt")}</span>
+            </button>
+            {entry.canOpenSettings ? (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={busyId !== null}
+                onClick={() => void runPermissionAction("automation", "open_settings")}
+              >
+                <span>{t("sysPerm.act.openSettings")}</span>
+              </button>
+            ) : null}
+          </div>
+        );
+      }
+
+      if (entry.id === "notifications") {
+        return (
+          <div className="ctl sysperm-ctl">
+            {entry.canRequest ? (
+              <button
+                type="button"
+                className="btn sm"
+                disabled={busyId !== null}
+                aria-busy={isBusy || undefined}
+                onClick={() => void runPermissionAction("notifications", "request")}
+              >
+                {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="bell" cls="xs" />}
+                <span>{t("sysPerm.act.sendTest")}</span>
+              </button>
+            ) : null}
+            {entry.canOpenSettings ? (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={busyId !== null}
+                onClick={() => void runPermissionAction("notifications", "open_settings")}
+              >
+                <Icon name="externalLink" cls="xs" />
+                <span>{t("sysPerm.act.openSettings")}</span>
+              </button>
+            ) : null}
+          </div>
+        );
+      }
+
+      if (entry.id === "full_disk_access") {
+        return (
+          <div className="ctl sysperm-ctl">
+            {entry.canOpenSettings ? (
+              <button
+                type="button"
+                className={`btn sm${entry.status !== "granted" ? " primary" : " ghost"}`}
+                disabled={busyId !== null}
+                aria-busy={isBusy || undefined}
+                onClick={() => void runPermissionAction("full_disk_access", "open_settings")}
+              >
+                {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="externalLink" cls="xs" />}
+                <span>{t("sysPerm.act.openSettings")}</span>
+              </button>
+            ) : null}
+          </div>
+        );
+      }
+
+      if (entry.id === "screen_recording") {
+        return (
+          <div className="ctl sysperm-ctl">
+            <button
+              type="button"
+              className={`btn sm${entry.status !== "granted" ? " primary" : " ghost"}`}
+              disabled={busyId !== null}
+              aria-busy={isBusy || undefined}
+              onClick={() =>
+                void runPermissionAction("screen_recording", entry.status === "granted" ? "open_settings" : "request")
+              }
+            >
+              {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="externalLink" cls="xs" />}
+              <span>{t("sysPerm.act.openSettings")}</span>
+            </button>
+          </div>
+        );
+      }
+
+      // Microphone, Camera, Accessibility
+      const isDirectRequest = entry.status !== "granted" && entry.canRequest;
+      const showPrimary = entry.status !== "granted";
+      const label =
+        entry.status === "denied" || entry.status === "restricted"
+          ? t("sysPerm.act.openSettings")
+          : entry.status === "granted" && isMac && !entry.canRequest
+            ? t("sysPerm.act.openSettings")
+            : isDirectRequest || entry.id === "accessibility"
+              ? t("sysPerm.act.request")
+              : t("sysPerm.act.openSettings");
+
+      return (
+        <div className="ctl sysperm-ctl">
+          {entry.canRequest || entry.canOpenSettings ? (
+            <button
+              type="button"
+              className={`btn sm${showPrimary ? " primary" : " ghost"}`}
+              disabled={busyId !== null}
+              aria-busy={isBusy || undefined}
+              onClick={() => void runPermissionAction(entry.id, isDirectRequest ? "request" : "open_settings")}
+            >
+              {isBusy ? <span className="spin" aria-hidden="true" /> : <Icon name="externalLink" cls="xs" />}
+              <span>{label}</span>
+            </button>
+          ) : null}
+        </div>
+      );
+    };
+
+    const showComputerRestartBadge =
+      computerRestartNeeded && (entry.id === "screen_recording" || entry.id === "accessibility");
+
+    return (
+      <div
+        key={entry.id}
+        className="sysperm-item"
+        data-setting={`sysPerm.${entry.id}`}
+        data-perm-id={entry.id}
+        data-status={entry.status}
+        data-guided={isGuided ? "true" : undefined}
+        tabIndex={-1}
+      >
+        <div className="set-row sys-rt-row sysperm-row">
+          <span className="sys-rt-tile" data-tone={tone} aria-hidden="true">
+            <Icon name={PERM_ICON[entry.id]} cls="sm" />
+          </span>
+          <div className="rt">
+            <div className="rt-title">
+              <b>{t(titleKey)}</b>
+              <span className={`set-status ${tone}`}>{formatStatusLabel(entry)}</span>
+              {showComputerRestartBadge ? (
+                <span className="set-status att">{t("sysPerm.status.restartNeeded")}</span>
+              ) : null}
+            </div>
+            <span className="set-sub">{t(descKey)}</span>
+
+            {entry.id === "full_disk_access" && localHostStatus?.instance ? (
+              <div className="sysperm-meta">
+                <span>
+                  {localHostStatus.instance.managed
+                    ? t("sysPerm.item.full_disk_access.hostManaged")
+                    : t("sysPerm.item.full_disk_access.hostExternal")}
+                </span>
+              </div>
+            ) : null}
+
+            {entry.id === "automation" && automationFeedback ? (
+              <div className={`sys-rt-msg ${automationFeedback === "ok" ? "ok" : "err"}`} role="status">
+                {automationFeedback === "ok" ? t("sysPerm.item.automation.ok") : t("sysPerm.item.automation.denied")}
+              </div>
+            ) : null}
+          </div>
+          {renderActions()}
+        </div>
+
+        {entry.id === "local_network" ? (
+          <div className="sysperm-localnet">
+            <Disclosure
+              variant="section"
+              className="set-disc-in-group"
+              summary={t("sysPerm.localNet.toggle")}
+              trailing={
+                <span className="set-sub num">
+                  {lastSavedTest
+                    ? t("sysPerm.localNet.lastSaved", {
+                        target: lastSavedTest.target,
+                        ms: lastSavedTest.latencyMs ?? 1,
+                      })
+                    : t("sysPerm.localNet.noSaved")}
+                </span>
+              }
+            >
+              <form className="sysperm-localnet-body" onSubmit={(e) => void handleRunLocalNetworkTest(e)}>
+                <div className="sysperm-localnet-form">
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={localNetTarget}
+                    placeholder={t("sysPerm.localNet.placeholder")}
+                    aria-label={t("sysPerm.localNet.toggle")}
+                    disabled={localNetTesting}
+                    onChange={(e) => setLocalNetTarget(e.currentTarget.value)}
+                  />
+                  <button
+                    type="submit"
+                    className="btn sm primary"
+                    disabled={localNetTesting}
+                    aria-busy={localNetTesting || undefined}
+                  >
+                    {localNetTesting ? <span className="spin" aria-hidden="true" /> : <Icon name="bolt" cls="xs" />}
+                    <span>{localNetTesting ? t("sysPerm.localNet.testing") : t("sysPerm.localNet.runTest")}</span>
+                  </button>
+                </div>
+                {localNetLiveResult ? (
+                  <div
+                    className={`sys-rt-msg num ${localNetLiveResult.ok ? "ok" : "err"}`}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    {localNetLiveResult.ok
+                      ? t("sysPerm.localNet.ok", {
+                          target: localNetLiveResult.target,
+                          ms: localNetLiveResult.latencyMs ?? 1,
+                        })
+                      : formatLocalNetError(localNetLiveResult)}
+                  </div>
+                ) : null}
+              </form>
+            </Disclosure>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <div className="sysperm-page">
+      <PageHead
+        title={t(isMac ? "set.sysPerms.macTitle" : "set.sysPerms")}
+        lead={t(isMac ? "sysPerm.lead" : "sysPerm.leadGeneric")}
+        actions={
+          <div className="sysperm-head-acts">
+            {verifiableStats.missing.length > 0 && guidedPhase === "idle" ? (
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={loading || busyId !== null}
+                onClick={startGuidedSetup}
+              >
+                <Icon name="sparkles" cls="xs" />
+                <span>{t("sysPerm.setupRemaining", { count: verifiableStats.missing.length })}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn sm"
+              disabled={loading || refreshing}
+              aria-busy={refreshing || undefined}
+              onClick={() => void loadAll({ silent: true })}
+            >
+              {refreshing ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="xs" />}
+              <span>{t("sysPerm.refresh")}</span>
+            </button>
+          </div>
+        }
+      />
+
+      {error ? (
+        <div className="set-note err" role="alert">
+          <Icon name="info" cls="sm" />
+          <span>{error}</span>
+        </div>
+      ) : null}
+
+      {/* Privacy Envelope & Readiness Summary Card */}
+      {snapshot ? (
+        <div className="set-group sysperm-envelope">
+          <div className="sysperm-env-head">
+            <span
+              className="sys-rt-tile"
+              data-tone={verifiableStats.total > 0 && verifiableStats.missing.length === 0 ? "ok" : ""}
+              aria-hidden="true"
+            >
+              <Icon name="checks" cls="sm" />
+            </span>
+            <div className="sysperm-env-copy">
+              <b>{t("sysPerm.envelopeTitle")}</b>
+              <span>{t("sysPerm.envelopeDesc")}</span>
+            </div>
+            {verifiableStats.total > 0 ? (
+              <span
+                className={`set-status num ${verifiableStats.missing.length === 0 ? "ok" : "att"}`}
+                aria-live="polite"
+              >
+                {verifiableStats.missing.length === 0
+                  ? t("sysPerm.allCoreReady")
+                  : t("sysPerm.progressSummary", {
+                      granted: verifiableStats.granted,
+                      total: verifiableStats.total,
+                    })}
+              </span>
+            ) : null}
+          </div>
+
+          {verifiableStats.total > 0 ? (
+            <div className="sysperm-bar-track" aria-hidden="true">
+              <span
+                className="sysperm-bar-fill"
+                data-complete={verifiableStats.missing.length === 0 ? "true" : undefined}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          ) : null}
+
+          {activeGuidedId ? (
+            <div className="sysperm-guide-bar" role="status" aria-live="polite">
+              <div className="sysperm-guide-copy">
+                <span className="sysperm-guide-eyebrow num">
+                  {t("sysPerm.guideTitle", { step: guidedIdx + 1, total: guidedQueue.length })}
+                </span>
+                <span>
+                  {activeGuidedGranted
+                    ? t("sysPerm.guideCurrentGranted", { name: t(`sysPerm.item.${activeGuidedId}` as MessageKey) })
+                    : guidedPhase === "prompting"
+                      ? t("sysPerm.guidePrompting", { name: t(`sysPerm.item.${activeGuidedId}` as MessageKey) })
+                      : t("sysPerm.guideWaiting", { name: t(`sysPerm.item.${activeGuidedId}` as MessageKey) })}
+                </span>
+              </div>
+              <div className="sysperm-guide-acts">
+                <button
+                  type="button"
+                  className={`btn sm${activeGuidedGranted ? " primary" : ""}`}
+                  disabled={busyId !== null}
+                  onClick={advanceGuidedStep}
+                >
+                  <span>
+                    {guidedIdx + 1 >= guidedQueue.length
+                      ? t("sysPerm.guideFinish")
+                      : activeGuidedGranted
+                        ? t("sysPerm.guideNext")
+                        : t("sysPerm.guideSkip")}
+                  </span>
+                </button>
+                <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={closeGuided}>
+                  <Icon name="x" cls="xs" />
+                </button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {computerRestartNeeded ? (
+        <div className="set-note warn sysperm-action-note" role="status">
+          <Icon name="info" cls="sm" />
+          <span className="grow2">{t("sysPerm.computerRestartNote")}</span>
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={restartingComputer}
+            aria-busy={restartingComputer || undefined}
+            onClick={() => void handleRestartComputerRuntime()}
+          >
+            {restartingComputer ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="xs" />}
+            <span>{t("sysPerm.act.restartComputer")}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {showRelaunchBanner ? (
+        <div className="set-note sysperm-action-note" role="status">
+          <Icon name="info" cls="sm" />
+          <span className="grow2">{t("sysPerm.fdaRelaunchNote")}</span>
+          <button type="button" className="btn sm" onClick={() => void handleRelaunchApp()}>
+            <Icon name="reload" cls="xs" />
+            <span>{t("sysPerm.act.relaunch")}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {loading && !snapshot ? (
+        <DelayedSysPermLoading label={t("computer.wizard.permChecking")} />
+      ) : (
+        <>
+          {privacyEntries.length > 0 ? (
+            <SetSection title={t(isMac ? "sysPerm.sectionPrivacy" : "sysPerm.sectionPrivacyGeneric")}>
+              {privacyEntries.map((entry) => renderPermissionRow(entry))}
+            </SetSection>
+          ) : null}
+
+          {notificationEntry ? (
+            <SetSection title={t("sysPerm.sectionNotifications")}>{renderPermissionRow(notificationEntry)}</SetSection>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+function DelayedSysPermLoading({ label }: { label: string }) {
+  const show = useDelayedPending(true, 150);
+  if (!show) return null;
+  return (
+    <div className="set-group sysperm-loading">
+      <span className="spin" aria-hidden="true" />
+      <span>{label}</span>
+    </div>
+  );
+}

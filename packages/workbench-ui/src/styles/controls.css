@@ -1,0 +1,1256 @@
+/* Tactile button system, optical icon craft, duotone active washes, and restrained physical micro-motion.
+   Reuses Ramulus's shared radius, palette, elevation, and motion tokens; strictly honors prefers-reduced-motion. */
+
+:root {
+  --btn-shadow-hover: 0 1px 3px color-mix(in srgb, var(--text) 8%, transparent), var(--elevation-raised);
+  --btn-shadow-primary: 0 1px 2px color-mix(in srgb, #000000 6%, transparent);
+  --btn-shadow-primary-hover: 0 1px 3px color-mix(in srgb, #000000 10%, transparent);
+  --btn-primary-hover: color-mix(in srgb, var(--button) 89%, #000000);
+  --btn-primary-active: color-mix(in srgb, var(--button) 81%, #000000);
+  --btn-danger-hover: color-mix(in srgb, var(--status-error) 89%, #000000);
+  --btn-danger-active: color-mix(in srgb, var(--status-error) 81%, #000000);
+  --ic-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ic-ease-spring: cubic-bezier(0.22, 1.28, 0.36, 1);
+}
+
+:root[data-theme="neutral"][data-appearance="light"]:not([data-accent-custom="true"]):not([data-custom-theme="true"]),
+:root[data-appearance="light"][data-accent-mono="true"] {
+  --btn-primary-hover: color-mix(in srgb, var(--button) 86%, #ffffff);
+  --btn-primary-active: color-mix(in srgb, var(--button) 78%, #ffffff);
+}
+
+:root[data-appearance="dark"] {
+  --btn-shadow-hover: 0 2px 6px -1px #00000048, var(--elevation-raised);
+  --btn-shadow-primary: 0 1px 2px #00000038;
+  --btn-shadow-primary-hover: 0 1px 3px #0000004d;
+  --btn-primary-hover: color-mix(in srgb, var(--button) 89%, var(--button-text));
+  --btn-primary-active: color-mix(in srgb, var(--button) 80%, var(--button-text));
+  --btn-danger-hover: color-mix(in srgb, var(--status-error) 89%, var(--raised));
+  --btn-danger-active: color-mix(in srgb, var(--status-error) 80%, var(--raised));
+}
+
+/* ── 1. Optical Icon Stroke Calibration & Duotone Wash ────────────────────── */
+.i {
+  stroke-width: 1.75;
+  overflow: visible;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform 220ms var(--ic-ease-out);
+}
+
+:where(.hd-row .ibtn, .topbar .ibtn, .hd-right .ibtn, .tabs .tacts .ibtn) .i {
+  stroke-width: 1.82;
+}
+
+.i.sm {
+  stroke-width: 1.9;
+}
+
+.i.xs {
+  stroke-width: 2.1;
+}
+
+.i .ic-wash {
+  fill: currentColor;
+  stroke: none;
+  opacity: var(--ic-wash, 0);
+  transition:
+    opacity 200ms var(--ease-standard),
+    transform 240ms var(--ic-ease-out);
+}
+
+/* Calibrated solid transport glyphs (play, pause, stop) & duotone wash for bolt */
+.i:is([data-ic="play"], [data-ic="pause"], [data-ic="stop"]) .ic-wash {
+  opacity: 1;
+}
+
+:where(.btn, .ibtn, .send-alt, .pet-quiet-btn) .i[data-ic="bolt"] {
+  --ic-wash: 0.18;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :where(.btn, .ibtn, .send-alt, .pet-quiet-btn):not(:disabled):not([aria-disabled="true"]):hover .i[data-ic="bolt"] {
+    --ic-wash: 0.3;
+  }
+}
+
+.send.queue-send .i[data-ic="bolt"] {
+  --ic-wash: 0.96;
+}
+
+/* Subtle duotone glow on hover for navigation & inspector icons */
+@media (hover: hover) and (pointer: fine) {
+  :where(
+      .ritem:not(:disabled):hover,
+      .hd-right .ibtn[data-act="rtab"]:not(:disabled):hover,
+      .rb-tabs .ibtn[data-act="rtab"]:not(:disabled):hover,
+      .rb-peek-tabs .ibtn[data-act="rtab"]:not(:disabled):hover,
+      .set-nav .row:not(:disabled):hover
+    )
+    .i {
+    --ic-wash: 0.08;
+  }
+}
+
+/* Luminous brand-tinted duotone chamber on active navigation & toggled states */
+:where(
+    .ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"]),
+    .ibtn[aria-expanded="true"],
+    .chip[aria-expanded="true"],
+    .radio-card[aria-checked="true"],
+    .mob-ibtn[aria-pressed="true"],
+    .mob-subpill[aria-selected="true"]
+  )
+  .i {
+  --ic-wash: 0.15;
+}
+
+:where(
+    .ritem[aria-current="page"],
+    .mob-btab:not(.mob-btab-create)[aria-current="page"],
+    .hd-right .ibtn[data-act="rtab"][aria-pressed="true"],
+    .rb-tabs .ibtn[data-act="rtab"][aria-pressed="true"],
+    .rb-peek-tabs .ibtn[data-act="rtab"][aria-pressed="true"],
+    .set-nav .row[aria-current="true"]
+  )
+  .i {
+  color: var(--brand-accent);
+  --ic-wash: 0.17;
+}
+
+:root[data-appearance="dark"]
+  :where(
+    .ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"]),
+    .ibtn[aria-expanded="true"],
+    .chip[aria-expanded="true"],
+    .radio-card[aria-checked="true"],
+    .mob-ibtn[aria-pressed="true"],
+    .mob-subpill[aria-selected="true"]
+  )
+  .i {
+  --ic-wash: 0.2;
+}
+
+:root[data-appearance="dark"]
+  :where(
+    .ritem[aria-current="page"],
+    .mob-btab:not(.mob-btab-create)[aria-current="page"],
+    .hd-right .ibtn[data-act="rtab"][aria-pressed="true"],
+    .rb-tabs .ibtn[data-act="rtab"][aria-pressed="true"],
+    .rb-peek-tabs .ibtn[data-act="rtab"][aria-pressed="true"],
+    .set-nav .row[aria-current="true"]
+  )
+  .i {
+  --ic-wash: 0.22;
+}
+
+/* Toggle-left / toggle-right pane fill while open or peeking (flush against outer frame) */
+.ibtn[data-act="toggle-left"]:is([aria-pressed="true"], [data-peeking="true"]) .i .ic-pane-l-wash,
+.ibtn[data-act="toggle-right"]:is([aria-pressed="true"], [data-peeking="true"]) .i .ic-pane-r-wash {
+  opacity: 0.22;
+}
+.ibtn[data-act="toggle-left"][data-peeking="true"] .i .ic-pane-l {
+  transform: translateX(0.9px);
+}
+.ibtn[data-act="toggle-left"][data-peeking="true"] .i .ic-pane-l-wash {
+  transform: scaleX(1.1714);
+}
+.ibtn[data-act="toggle-right"][data-peeking="true"] .i .ic-pane-r {
+  transform: translateX(-0.9px);
+}
+.ibtn[data-act="toggle-right"][data-peeking="true"] .i .ic-pane-r-wash {
+  transform: scaleX(1.1714);
+}
+
+:root[data-appearance="dark"]
+  .ibtn[data-act="toggle-left"]:is([aria-pressed="true"], [data-peeking="true"])
+  .i
+  .ic-pane-l-wash,
+:root[data-appearance="dark"]
+  .ibtn[data-act="toggle-right"]:is([aria-pressed="true"], [data-peeking="true"])
+  .i
+  .ic-pane-r-wash {
+  opacity: 0.28;
+}
+
+/* ── 2. Semantic Icon Micro-Choreography (Scoped to Owning Control Only) ─── */
+.i
+  :is(
+    .ic-plus,
+    .ic-close,
+    .ic-sweep-cw,
+    .ic-sweep-ccw,
+    .ic-gear,
+    .ic-lens,
+    .ic-lid,
+    .ic-lid-lift,
+    .ic-front,
+    .ic-back,
+    .ic-nib,
+    .ic-pin,
+    .ic-shackle,
+    .ic-dart,
+    .ic-hand,
+    .ic-hand-sm,
+    .ic-page,
+    .ic-star,
+    .ic-spark-a,
+    .ic-spark-b,
+    .ic-rays,
+    .ic-tilt,
+    .ic-play,
+    .ic-pause-l,
+    .ic-pause-r,
+    .ic-stop,
+    .ic-bolt,
+    .ic-folder,
+    .ic-pane-l,
+    .ic-pane-l-wash,
+    .ic-pane-r,
+    .ic-pane-r-wash,
+    .ic-split-r,
+    .ic-split-d,
+    .ic-tile-a,
+    .ic-tile-b,
+    .ic-tile-c,
+    .ic-nudge-up,
+    .ic-nudge-down,
+    .ic-nudge-left,
+    .ic-nudge-right,
+    .ic-nudge-diag,
+    .ic-dot-1,
+    .ic-dot-2,
+    .ic-dot-3,
+    .ic-knob-1,
+    .ic-knob-2,
+    .ic-knob-3,
+    .ic-cursor,
+    .ic-node,
+    .ic-eyes,
+    .ic-down
+  ) {
+  transform-box: fill-box;
+  transform-origin: center;
+  transition:
+    transform 240ms var(--ic-ease-out),
+    opacity 180ms var(--ease-standard);
+}
+
+/* Calibrated hinge & pivot origins for physically accurate motion */
+.i .ic-lid {
+  transform-origin: 20% 85%;
+}
+.i .ic-hand {
+  transform-origin: 18% 72%;
+}
+.i .ic-hand-sm {
+  transform-origin: 15% 65%;
+}
+.i .ic-page {
+  transform-origin: 0% 50%;
+}
+.i .ic-nib {
+  transform-origin: 22% 82%;
+}
+.i .ic-pin {
+  transform-origin: 50% 85%;
+}
+.i .ic-pane-l-wash {
+  transform-origin: 0% 50%;
+}
+.i .ic-pane-r-wash {
+  transform-origin: 100% 50%;
+}
+
+/* Interactive owner hover trigger (never bleeds from parent rows into nested action buttons; fine-pointer hover only) */
+@media (hover: hover) and (pointer: fine) {
+  :where(
+    .btn,
+    .ibtn,
+    .ritem,
+    .chip,
+    .pill,
+    .send,
+    .send-alt,
+    .stopb,
+    .jump,
+    .act,
+    .sb-inline-cta,
+    .set-nav .row,
+    .wb-ws-switch,
+    .radio-card,
+    .tab .x,
+    .mi,
+    .nstep-b,
+    .sb-empty-btn,
+    .sb-create-btn,
+    .link-btn,
+    .avatar,
+    .crumb button,
+    .new-orch-reset,
+    .new-target-history,
+    .tpk-foot-btn,
+    .comp-l1-seg button,
+    .comp-fdock-btn,
+    .comp-fdock-icon,
+    .comp-portrait-act
+  ):not(:disabled):not([aria-disabled="true"]):hover {
+    /* Plus turns cleanly 90° */
+    & > .i .ic-plus,
+    & > span > .i .ic-plus {
+      transform: rotate(90deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Close X crisp micro-turn */
+    & > .i .ic-close,
+    & > span > .i .ic-close {
+      transform: rotate(90deg) scale(1.04);
+    }
+    /* Refresh / Reload / Reset / Undo / History sweeps */
+    & > .i .ic-sweep-cw,
+    & > span > .i .ic-sweep-cw {
+      transform: rotate(42deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-sweep-ccw,
+    & > span > .i .ic-sweep-ccw {
+      transform: rotate(-42deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Gear smooth mechanical turn */
+    & > .i .ic-gear,
+    & > span > .i .ic-gear {
+      transform: rotate(45deg);
+      transition-duration: 320ms;
+    }
+    /* Magnifying glass lean-in */
+    & > .i .ic-lens,
+    & > span > .i .ic-lens {
+      transform: rotate(-10deg) scale(1.05);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Trash lid hinges gently open; archive lid lifts */
+    & > .i .ic-lid,
+    & > span > .i .ic-lid {
+      transform: rotate(-14deg) translateY(-1px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-lid-lift,
+    & > span > .i .ic-lid-lift {
+      transform: translateY(-1.2px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Copy & Library sheets separate gently */
+    & > .i .ic-front,
+    & > span > .i .ic-front {
+      transform: translate(0.9px, -0.9px);
+    }
+    & > .i .ic-back,
+    & > span > .i .ic-back {
+      transform: translate(-0.7px, 0.7px);
+    }
+    /* Copy stacks its back sheet top-left, so the sheets part along the other diagonal */
+    & > .i[data-ic="copy"] .ic-front,
+    & > span > .i[data-ic="copy"] .ic-front {
+      transform: translate(0.7px, 0.7px);
+    }
+    & > .i[data-ic="copy"] .ic-back,
+    & > span > .i[data-ic="copy"] .ic-back {
+      transform: translate(-0.7px, -0.7px);
+    }
+    /* Edit / Pen / Design nib touches paper */
+    & > .i .ic-nib,
+    & > span > .i .ic-nib {
+      transform: translate(0.8px, -0.8px) rotate(-7deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Pin tilts neatly */
+    & > .i .ic-pin,
+    & > span > .i .ic-pin {
+      transform: rotate(-14deg) translateY(-0.5px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Lock / Unlock shackle lifts slightly */
+    & > .i .ic-shackle,
+    & > span > .i .ic-shackle {
+      transform: translateY(-1.1px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Goal dart settles toward bullseye */
+    & > .i .ic-dart,
+    & > span > .i .ic-dart {
+      transform: translate(-1.1px, 1.1px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Clock / CalendarClock / History hand advances gently */
+    & > .i .ic-hand,
+    & > span > .i .ic-hand {
+      transform: rotate(24deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-hand-sm,
+    & > span > .i .ic-hand-sm {
+      transform: rotate(28deg);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Book icon right leaf lifts */
+    & > .i .ic-page,
+    & > span > .i .ic-page {
+      transform: skewY(-3deg) scaleX(0.95);
+    }
+    /* Spark / Sparkles twinkle */
+    & > .i .ic-star,
+    & > span > .i .ic-star {
+      transform: rotate(12deg) scale(1.06);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-spark-a,
+    & > span > .i .ic-spark-a {
+      transform: scale(1.22) rotate(-14deg);
+      transition-delay: 25ms;
+    }
+    & > .i .ic-spark-b,
+    & > span > .i .ic-spark-b {
+      transform: scale(1.22) rotate(14deg);
+      transition-delay: 50ms;
+    }
+    /* Sun rays & celestial tilt */
+    & > .i .ic-rays,
+    & > span > .i .ic-rays {
+      transform: rotate(22deg);
+      transition-duration: 300ms;
+    }
+    & > .i .ic-tilt,
+    & > span > .i .ic-tilt {
+      transform: rotate(-9deg) scale(1.04);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Directional arrows & launch nudges */
+    & > .i .ic-nudge-up,
+    & > span > .i .ic-nudge-up {
+      transform: translateY(-1.6px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-nudge-down,
+    & > span > .i .ic-nudge-down {
+      transform: translateY(1.5px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-nudge-left,
+    & > span > .i .ic-nudge-left {
+      transform: translateX(-1.6px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-nudge-right,
+    & > span > .i .ic-nudge-right {
+      transform: translateX(1.6px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-nudge-diag,
+    & > span > .i .ic-nudge-diag {
+      transform: translate(1.3px, -1.3px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    /* Panel & split dividers nudge gently while keeping pane fills flush to the outer edge */
+    & > .i .ic-pane-l,
+    & > span > .i .ic-pane-l {
+      transform: translateX(0.9px);
+    }
+    & > .i .ic-pane-l-wash,
+    & > span > .i .ic-pane-l-wash {
+      transform: scaleX(1.1714);
+    }
+    & > .i .ic-pane-r,
+    & > span > .i .ic-pane-r {
+      transform: translateX(-0.9px);
+    }
+    & > .i .ic-pane-r-wash,
+    & > span > .i .ic-pane-r-wash {
+      transform: scaleX(1.1714);
+    }
+    & > .i .ic-split-r,
+    & > span > .i .ic-split-r {
+      transform: translateX(0.75px);
+    }
+    & > .i .ic-split-d,
+    & > span > .i .ic-split-d {
+      transform: translateY(0.75px);
+    }
+    /* Workbench panels & Agent tree staggered micro-float */
+    & > .i .ic-tile-a,
+    & > span > .i .ic-tile-a {
+      transform: translateY(-0.6px);
+    }
+    & > .i .ic-tile-b,
+    & > span > .i .ic-tile-b {
+      transform: translate(0.5px, -0.7px);
+      transition-delay: 25ms;
+    }
+    & > .i .ic-tile-c,
+    & > span > .i .ic-tile-c {
+      transform: translate(0.5px, 0.5px);
+      transition-delay: 50ms;
+    }
+    /* More three-dot gentle ripple */
+    & > .i .ic-dot-1,
+    & > span > .i .ic-dot-1 {
+      transform: translateX(-0.6px) scale(1.12);
+    }
+    & > .i .ic-dot-2,
+    & > span > .i .ic-dot-2 {
+      transform: scale(1.16);
+      transition-delay: 30ms;
+    }
+    & > .i .ic-dot-3,
+    & > span > .i .ic-dot-3 {
+      transform: translateX(0.6px) scale(1.12);
+      transition-delay: 60ms;
+    }
+    /* Sliders knobs glide along tracks */
+    & > .i .ic-knob-1,
+    & > span > .i .ic-knob-1 {
+      transform: translateY(-1.2px);
+    }
+    & > .i .ic-knob-2,
+    & > span > .i .ic-knob-2 {
+      transform: translateY(1.3px);
+      transition-delay: 30ms;
+    }
+    & > .i .ic-knob-3,
+    & > span > .i .ic-knob-3 {
+      transform: translateY(-1.2px);
+      transition-delay: 60ms;
+    }
+    /* Play / Pause / Stop / Bolt / Folder / Terminal / Node / Agent eyes */
+    & > .i .ic-play,
+    & > span > .i .ic-play {
+      transform: translateX(0.9px) scale(1.06);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-pause-l,
+    & > span > .i .ic-pause-l {
+      transform: translateX(-0.55px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-pause-r,
+    & > span > .i .ic-pause-r {
+      transform: translateX(0.55px);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-stop,
+    & > span > .i .ic-stop {
+      transform: scale(1.06);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-bolt,
+    & > span > .i .ic-bolt {
+      transform: rotate(-7deg) scale(1.06);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-folder,
+    & > span > .i .ic-folder {
+      transform: translateY(-0.7px) scale(1.03);
+    }
+    & > .i .ic-cursor,
+    & > span > .i .ic-cursor {
+      transform: translateX(1px);
+    }
+    & > .i .ic-node,
+    & > span > .i .ic-node {
+      transform: scale(1.12);
+      transition-timing-function: var(--ic-ease-spring);
+    }
+    & > .i .ic-eyes,
+    & > span > .i .ic-eyes {
+      transform: scaleY(0.6);
+    }
+  }
+}
+
+/* Press-down impulse on reload / reset buttons for crisp tactile feedback */
+:is(.btn, .ibtn, .new-orch-reset):not(:disabled):not([aria-disabled="true"]):active > .i .ic-sweep-cw,
+:is(.btn, .ibtn, .new-orch-reset):not(:disabled):not([aria-disabled="true"]):active > span > .i .ic-sweep-cw {
+  transform: rotate(150deg);
+  transition-duration: 160ms;
+}
+:is(.btn, .ibtn, .new-orch-reset):not(:disabled):not([aria-disabled="true"]):active > .i .ic-sweep-ccw,
+:is(.btn, .ibtn, .new-orch-reset):not(:disabled):not([aria-disabled="true"]):active > span > .i .ic-sweep-ccw {
+  transform: rotate(-150deg);
+  transition-duration: 160ms;
+}
+
+/* Dropdown chevron smooth flip when expanded (skips chips with their own rotation) */
+:where(.btn, .pill, .mob-scope-pill)[aria-expanded="true"] > .i[data-ic="down"] .ic-down {
+  transform: rotate(180deg);
+  transition-timing-function: var(--ic-ease-spring);
+}
+
+/* Crisp SVG checkmark stroke draw-in inside success toasts, copy/reload buttons & checked menu items */
+:where(
+    .toast.ok .i[data-ic="check"],
+    .mi[aria-checked="true"] .ck,
+    .cmd-line .ibtn.copied .i[data-ic="check"],
+    .copy-btn[data-copied="true"] .copy-ic.is-check,
+    .fv-name-btn[data-copied="true"] .copy-ic.is-check,
+    .reload-btn[data-reloaded="true"] .reload-ic.is-check
+  )
+  .ic-check {
+  stroke-dasharray: 28;
+  stroke-dashoffset: 0;
+  animation: ic-check-draw 260ms var(--ic-ease-out) both;
+}
+
+/* Reload / refresh icon button: continuous spin while loading + spring checkmark on completion */
+.reload-btn {
+  position: relative;
+}
+.reload-btn .reload-ic {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  transition:
+    opacity 160ms var(--ease-expo),
+    transform 220ms var(--ease-spring);
+}
+.reload-btn .reload-ic.is-check {
+  opacity: 0;
+  transform: scale(0.45) rotate(-24deg);
+  color: var(--status-accepted);
+}
+.reload-btn[data-state="spinning"] {
+  color: var(--text);
+}
+.reload-btn[data-state="spinning"] .reload-ic.is-reload .i,
+.reload-btn.is-spinning .reload-ic.is-reload .i {
+  animation: rb-spin 720ms linear infinite;
+}
+.reload-btn[data-reloaded="true"] .reload-ic.is-reload {
+  opacity: 0;
+  transform: scale(0.45) rotate(90deg);
+}
+.reload-btn[data-reloaded="true"] .reload-ic.is-check {
+  opacity: 1;
+  transform: scale(1) rotate(0deg);
+}
+.reload-btn[data-reloaded="true"],
+.fv-head .copy-btn[data-copied="true"] {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+}
+
+@keyframes ic-check-draw {
+  from {
+    stroke-dashoffset: 28;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* ── 3. Capsule Buttons (.btn) — Quiet Matte Depth & Crisp Press Feel ───── */
+.btn {
+  position: relative;
+  border-color: color-mix(in srgb, var(--border) 94%, var(--text) 6%);
+  box-shadow: var(--elevation-raised);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    box-shadow 160ms var(--ic-ease-out),
+    transform 180ms var(--ic-ease-spring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in srgb, var(--raised) 93%, var(--text));
+    border-color: color-mix(in srgb, var(--text) 16%, var(--border));
+    box-shadow: var(--btn-shadow-hover);
+  }
+}
+
+.btn:active:not(:disabled):not([aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--raised) 87%, var(--text));
+  box-shadow: none;
+  transform: scale(0.975);
+  transition-duration: 75ms;
+  transition-timing-function: var(--ease-standard);
+}
+
+.btn.primary {
+  background: var(--button);
+  color: var(--button-text);
+  border-color: transparent;
+  box-shadow: var(--btn-shadow-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn.primary:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--btn-primary-hover);
+    border-color: transparent;
+    box-shadow: var(--btn-shadow-primary-hover);
+  }
+}
+
+.btn.primary:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--btn-primary-active);
+  box-shadow: none;
+  transform: scale(0.975);
+}
+
+.btn.ghost {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn.ghost:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in srgb, var(--text) 7%, transparent);
+    border-color: transparent;
+    box-shadow: none;
+  }
+}
+
+.btn.ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background: color-mix(in srgb, var(--text) 11%, transparent);
+  box-shadow: none;
+  transform: scale(0.975);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn.danger:not(.solid):hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in srgb, var(--status-error) 9%, var(--raised));
+    border-color: color-mix(in srgb, var(--status-error) 38%, var(--border));
+  }
+
+  .btn.danger.ghost:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: color-mix(in srgb, var(--status-error) 10%, transparent);
+    border-color: transparent;
+  }
+}
+
+.btn.danger.solid {
+  background: var(--status-error);
+  color: var(--raised);
+  border-color: transparent;
+  box-shadow: var(--btn-shadow-primary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .btn.danger.solid:hover:not(:disabled):not([aria-disabled="true"]) {
+    background: var(--btn-danger-hover);
+    border-color: transparent;
+    box-shadow: var(--btn-shadow-primary-hover);
+  }
+}
+
+.btn.danger.solid:active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--btn-danger-active);
+  box-shadow: none;
+  transform: scale(0.975);
+}
+
+/* ── 4. True-Circle Icon Buttons (.ibtn) — Spring Cushioned Halo Plate ───── */
+.ibtn {
+  isolation: isolate;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    transform 190ms var(--ic-ease-spring);
+}
+
+.ibtn::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: var(--hover-strong);
+  opacity: 0;
+  transform: scale(0.76);
+  pointer-events: none;
+  z-index: -1;
+  transition:
+    opacity 140ms var(--ease-standard),
+    transform 210ms var(--ic-ease-spring),
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ibtn:hover:not(:disabled) {
+    background: transparent;
+    color: var(--text);
+  }
+
+  .ibtn:hover:not(:disabled)::before {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.ibtn:active:not(:disabled) {
+  transform: scale(0.91);
+  transition-duration: 75ms;
+  transition-timing-function: var(--ease-standard);
+}
+
+.ibtn:active:not(:disabled)::before {
+  opacity: 1;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  transform: scale(0.96);
+}
+
+.ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"]),
+.ibtn[aria-expanded="true"],
+.tb-cluster > .ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"]),
+.tb-cluster > .ibtn[aria-expanded="true"],
+.topbar > .top-actions > .ibtn[aria-pressed="true"],
+.topbar > .top-actions > .ibtn[aria-expanded="true"] {
+  background: transparent;
+  color: var(--selection-text);
+  box-shadow: none;
+}
+
+.ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"])::before,
+.ibtn[aria-expanded="true"]::before {
+  opacity: 1;
+  transform: scale(1);
+  background: var(--selection);
+  box-shadow: inset 0 1px 0 var(--glass-pill-rim);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ibtn[aria-pressed="true"]:not([data-act="toggle-left"], [data-act="toggle-right"]):hover:not(:disabled)::before,
+  .ibtn[aria-expanded="true"]:hover:not(:disabled)::before {
+    background: color-mix(in srgb, var(--selection) 90%, var(--text));
+  }
+}
+
+:is(.hd-row, .topbar) .ibtn:is([data-act="toggle-left"], [data-act="toggle-right"])[aria-pressed] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+}
+
+.topbar .ibtn:is([data-act="toggle-left"], [data-act="toggle-right"])[data-peeking="true"] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  :is(.hd-row, .topbar) .ibtn:is([data-act="toggle-left"], [data-act="toggle-right"]):hover:not(:disabled) {
+    background: transparent;
+    color: var(--text);
+  }
+}
+
+:where(
+  .ibtn:disabled,
+  .cmd-line .ibtn,
+  .ag-ring .ibtn,
+  .sb .sbb[data-tree] .sh .ibtn,
+  .sbb[data-tree] .row .hov .ibtn
+)::before {
+  display: none;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs [data-act="rtab"][aria-pressed="true"] {
+  background: transparent;
+}
+
+.hd-right .ibtn .n {
+  font-weight: 600;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    transform 200ms var(--ic-ease-spring);
+}
+
+.hd-right .ibtn[aria-pressed="true"] .n {
+  color: var(--brand-accent);
+}
+
+/* ── 5. Destination Rail (.ritem) & Mobile Bottom Bar (.mob-btab) ────────── */
+.ritem {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 190ms var(--ic-ease-spring),
+    min-height var(--motion-surface) var(--ease-standard),
+    padding var(--motion-surface) var(--ease-standard);
+}
+
+.ritem:active {
+  transform: scale(0.94);
+  transition-duration: 75ms;
+  transition-timing-function: var(--ease-standard);
+}
+
+.ritem[aria-current="page"]::before {
+  background: var(--brand-accent);
+  transform-origin: center;
+  animation: ritem-bar-in 240ms var(--ic-ease-spring) both;
+}
+
+.ritem[aria-current="page"] .rlabel {
+  font-weight: 600;
+}
+
+@keyframes ritem-bar-in {
+  from {
+    opacity: 0;
+    transform: scaleY(0.25);
+  }
+  to {
+    opacity: 1;
+    transform: scaleY(1);
+  }
+}
+
+.mob-btab {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 180ms var(--ic-ease-spring);
+}
+
+.mob-btab[aria-current="page"] .mob-btab-ic > .i,
+.mob-btab-create[aria-current="page"] .mob-create-orb > .i {
+  animation: mob-tab-pop 280ms var(--ic-ease-spring);
+}
+
+@keyframes mob-tab-pop {
+  0% {
+    transform: scale(0.84);
+  }
+  65% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+/* ── 6. Composer Primary Send, Stop, Chips, Pills & Floating Jump ────────── */
+.send {
+  box-shadow: var(--btn-shadow-primary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard),
+    box-shadow 160ms var(--ic-ease-out),
+    transform 180ms var(--ic-ease-spring),
+    padding var(--mode-dur, 220ms) var(--mode-ease, var(--ease-standard));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .send:hover:not(:disabled) {
+    background: var(--btn-primary-hover);
+    box-shadow: var(--btn-shadow-primary-hover);
+  }
+  .send-split .send.queue-send:hover:not(:disabled) {
+    background: var(--btn-primary-hover);
+    box-shadow: none;
+  }
+}
+
+.send:active:not(:disabled) {
+  background: var(--btn-primary-active);
+  transform: scale(0.94);
+  box-shadow: none;
+  transition-duration: 75ms;
+}
+
+.send.queue-send:active:not(:disabled) {
+  transform: scale(0.975);
+}
+
+.send:disabled {
+  box-shadow: none;
+  transform: none;
+}
+
+.stopb {
+  box-shadow: var(--elevation-raised);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    box-shadow 160ms var(--ic-ease-out),
+    transform 180ms var(--ic-ease-spring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .stopb:hover:not(:disabled) {
+    background: var(--status-error);
+    border-color: transparent;
+    color: var(--raised);
+    box-shadow: var(--btn-shadow-primary-hover);
+  }
+  .stopb:hover:not(:disabled)::before {
+    opacity: 0;
+  }
+}
+
+.stopb:active:not(:disabled) {
+  background: var(--btn-danger-active);
+  border-color: transparent;
+  color: var(--raised);
+  transform: scale(0.94);
+  box-shadow: none;
+  transition-duration: 75ms;
+}
+
+.stopb:disabled {
+  box-shadow: none;
+  transform: none;
+}
+
+.chip,
+button.pill {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 180ms var(--ic-ease-spring);
+}
+
+.chip:active:not(:disabled),
+button.pill:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: 75ms;
+}
+
+.jump {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow 180ms var(--ic-ease-out),
+    transform 200ms var(--ic-ease-spring);
+}
+
+.jump:active {
+  transform: scale(0.96);
+}
+
+/* Mobile circular icon buttons share the same spring physics */
+.mob-ibtn {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 190ms var(--ic-ease-spring);
+}
+
+.mob-ibtn:active:not(:disabled) {
+  transform: scale(0.91);
+  transition-duration: 75ms;
+}
+
+/* ── 7. Switches, Segmented Controls, Tab Close & Swatch Dots ────────────── */
+.switch {
+  background: color-mix(in srgb, var(--text) 18%, transparent);
+  transition:
+    background 180ms var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .switch:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--text) 24%, transparent);
+  }
+
+  .switch[aria-checked="true"]:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--button) 88%, var(--text));
+  }
+}
+
+.switch::after {
+  transition:
+    transform 240ms var(--ic-ease-spring),
+    width 160ms var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+
+.seg button,
+.src-seg button {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform 170ms var(--ic-ease-spring);
+}
+
+.seg button:active:not(:disabled),
+.src-seg button:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+:root[data-appearance="dark"] .seg button:is([aria-pressed="true"], [aria-selected="true"], .on),
+:root[data-appearance="dark"] .src-seg button[aria-checked="true"] {
+  background: color-mix(in srgb, var(--text) 11%, var(--raised));
+}
+
+.tab .x {
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 180ms var(--ic-ease-spring);
+}
+
+.tab .x:active {
+  transform: scale(0.86);
+}
+
+.dots button {
+  transition:
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform 210ms var(--ic-ease-spring);
+}
+
+.nstep-b {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 150ms var(--ic-ease-spring);
+}
+
+.nstep-b:active:not(:disabled) .i {
+  transform: scale(0.84);
+}
+
+/* ── 8. Living 9-State Status Glyphs (.st) ───────────────────────────────── */
+/* Running: 100% GPU-composited single-layer orbit on the outer HTML `.st` box so Chromium
+   never runs inner SVG `<circle>` child animations or per-frame stroke re-tessellation. */
+.st[data-s="running"] {
+  contain: strict;
+}
+.st[data-s="running"] .arc {
+  stroke-dasharray: 8.6 14.8;
+}
+.st[data-s="running"] .arc.arc-tail {
+  display: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .st[data-s="running"] {
+    animation: st-orbit 1.05s linear infinite;
+    will-change: transform;
+  }
+}
+
+@keyframes st-orbit {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Waiting: crisp static attention halo plus finite 3-ripple arrival cue so idle waiting
+   agents remain unmistakable without keeping macOS vibrancy / GPU compositing awake forever. */
+.st[data-s="waiting"] {
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--status-attention) 36%, transparent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .st[data-s="waiting"]::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    border: 1.5px solid var(--status-attention);
+    opacity: 0;
+    pointer-events: none;
+    animation: st-wait-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) 3;
+    will-change: transform, opacity;
+  }
+}
+
+@keyframes st-wait-pulse {
+  0% {
+    opacity: 0.55;
+    transform: scale(0.85);
+  }
+  70% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.45);
+  }
+}
+
+/* Pending: calm clock glyph with zero infinite inner SVG hand repaints. */
+.st[data-s="pending"] .hand {
+  transform-origin: 5px 5px;
+}
+
+/* Done: crisp check draw-in when badge mounts */
+.st[data-s="done"] .ink.chk {
+  stroke-dasharray: 9;
+  stroke-dashoffset: 0;
+  animation: st-chk-draw 260ms var(--ic-ease-out) both;
+}
+
+@keyframes st-chk-draw {
+  from {
+    stroke-dashoffset: 9;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* ── 9. Reduced Motion Safety ────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .i,
+  .i .ic-wash,
+  .i *,
+  .btn,
+  .ibtn,
+  .ibtn::before,
+  .reload-btn .reload-ic,
+  .reload-btn .reload-ic .i,
+  .fv-path .fv-name-btn,
+  .fv-path .fv-name-ic,
+  .fv-path .fv-name-ic .copy-ic,
+  .ritem,
+  .ritem::before,
+  .mob-btab,
+  .mob-btab-ic > .i,
+  .mob-create-orb,
+  .mob-create-orb > .i,
+  .send,
+  .send-alt,
+  .stopb,
+  .stopb::before,
+  .continue-pill,
+  .continue-secondary-pill,
+  .q-send-btn,
+  .chip,
+  button.pill,
+  .jump,
+  .switch,
+  .switch::after,
+  .seg button,
+  .src-seg button,
+  .tab .x,
+  .dots button,
+  .st,
+  .st svg,
+  .st .arc,
+  .st .hand,
+  .st .ink.chk,
+  .st::after {
+    animation: none;
+    transition: none;
+  }
+  .st[data-s="running"] .arc {
+    stroke-dasharray: 8.5 15;
+  }
+  .st[data-s="running"] .arc.arc-tail {
+    display: none;
+  }
+  .st[data-s="waiting"]::after {
+    display: none;
+  }
+}

@@ -1,0 +1,1489 @@
+/* M4 Orchestration cards, Interactive Graph tab, Worktree Family & Switcher,
+   Adopted Snapshot / Grant Inspector, Library Profiles/Suites/Agent-files, and Plans Capacity strip.
+   Strictly follows DESIGN.md concentric geometry (--radius-card / --radius-nav / --radius-pill)
+   and palette/motion tokens from base.css & palettes.css. */
+
+/* ── Shared orchestration pills & chips ─────────────────────────────────────── */
+@keyframes orch-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+@keyframes orch-quick-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.orch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.orch-pill.is-ok {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+}
+.orch-pill.is-run {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+.orch-pill.is-accent {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 26%, transparent);
+}
+:root[data-appearance="dark"] .orch-pill.is-accent {
+  background: color-mix(in oklab, var(--brand-accent) 16%, transparent);
+  border-color: color-mix(in oklab, var(--brand-accent) 32%, transparent);
+}
+.orch-pill.is-att,
+.orch-pill.is-warn {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+.orch-pill.is-err {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 13%, transparent);
+}
+.orch-pill.is-muted {
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+
+.orch-dot-pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: currentColor;
+  animation: orch-pulse 1.5s ease-in-out infinite;
+}
+@keyframes orch-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.75);
+  }
+}
+
+.orch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+  border: 1px solid var(--hairline);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orch-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.orch-chip.is-btn {
+  cursor: pointer;
+  color: var(--text);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-chip.is-btn:hover {
+    background: var(--hover);
+    border-color: var(--border);
+  }
+}
+.orch-chip-logo {
+  display: inline-grid;
+  place-items: center;
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+.orch-chip-logo .logo {
+  width: 13px;
+  height: 13px;
+  display: grid;
+  place-items: center;
+}
+.orch-chip.is-lib {
+  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  color: var(--text);
+  background: color-mix(in oklab, var(--brand-accent) 8%, transparent);
+}
+.orch-cap {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+}
+.orch-cap.is-more {
+  color: var(--secondary);
+  background: transparent;
+  border: 1px solid var(--hairline);
+}
+
+/* ── Worktree family cross-tree pills & ProjectDetail concentric family cards ──
+   Reuses the Sidebar's native `TreeRails` cubic-Bézier rail geometry (zero horizontal divider, zero ::before hacks).
+   1:1 pixel-center alignment across desktop/tablet worktree nesting:
+     d=1 Root (30px avatar): pad-left 10px + 15px = 25px (--proj-rail-origin)
+     d=2 Child (20px avatar): rail 25px -> Bezier ends 33px -> 2px breath -> pill left 35px + pad 6px + 10px = 51px (+26)
+     d=3 Grandchild: rail 51px -> Bezier ends 59px -> 2px breath -> pill left 61px + pad 6px + 10px = 77px (+26) */
+.proj-ws-family {
+  --proj-rail-origin: 25px;
+  --proj-rail-step: 26px;
+  --proj-rail-offset: 10px;
+  --tree-line: color-mix(in oklab, var(--text) 14%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 11%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
+  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 42%, transparent);
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--border) 76%, transparent);
+  background: color-mix(in oklab, var(--raised) 76%, transparent);
+}
+:root[data-appearance="dark"] .proj-ws-family {
+  --tree-line: color-mix(in oklab, var(--text) 16%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 12%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 9%, transparent);
+  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 48%, transparent);
+}
+.proj-ws-family-kids {
+  display: flex;
+  flex-direction: column;
+}
+.proj-wt-node {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  padding: 1px 0;
+}
+.proj-wt-node > .proj-ws-row.is-in-family {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  border-radius: var(--radius-control);
+  padding: 8px 10px;
+}
+.proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
+  margin-left: calc(
+    var(--proj-rail-origin) +
+    (min(var(--d, 2), 5) - 2) *
+    var(--proj-rail-step) +
+    var(--proj-rail-offset)
+  );
+  gap: 10px;
+  border-radius: var(--radius-nav);
+  padding: 7px 10px 7px 6px;
+}
+.proj-wt-node > .proj-ws-row.is-in-family.is-wt-child .proj-ws-top b {
+  font-weight: 500;
+}
+.proj-ws-family .guide,
+.proj-ws-family .elbow {
+  --tree-rail-x: calc(var(--proj-rail-origin) + (min(var(--g, 2), 5) - 2) * var(--proj-rail-step));
+  --rail-c: var(--tree-line);
+  position: absolute;
+  left: var(--tree-rail-x);
+  pointer-events: none;
+  transition:
+    background-color var(--motion-surface) var(--ease-standard),
+    color var(--motion-surface) var(--ease-standard),
+    opacity var(--motion-surface) var(--ease-standard);
+}
+.proj-ws-family :is(.guide, .elbow)[data-g="3"] {
+  --rail-c: var(--tree-line-sub);
+}
+.proj-ws-family :is(.guide, .elbow)[data-g="4"],
+.proj-ws-family :is(.guide, .elbow)[data-g="5"] {
+  --rail-c: var(--tree-line-deep);
+}
+.proj-ws-family .guide {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  border: 0;
+  background: var(--rail-c);
+}
+.proj-ws-family .guide.up {
+  bottom: calc(50% + 7px);
+}
+.proj-ws-family .guide.up.end {
+  bottom: calc(50% + 9px);
+}
+.proj-ws-family .guide.tail {
+  top: calc(50% - 7px);
+}
+/* Organic stem emerging cleanly right beneath the parent's avatar */
+.proj-ws-family .proj-wt-node[data-d="1"] > .guide.stem {
+  top: calc(50% + 18px);
+}
+.proj-ws-family .proj-wt-node:not([data-d="1"]) > .guide.stem {
+  top: calc(50% + 13px);
+}
+/* Cubic-Bézier SVG branch elbow (1:1 with sidebar.css viewBox="0 0 9 12") */
+.proj-ws-family svg.elbow {
+  top: calc(50% - 9px);
+  width: 9px;
+  height: 12px;
+  border: 0;
+  color: var(--rail-c);
+  overflow: visible;
+  clip-path: inset(0 -2px -2px -2px);
+}
+.proj-ws-family svg.elbow.mid {
+  clip-path: inset(2px -2px -2px -2px);
+}
+.proj-ws-family svg.elbow path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.1;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+@media (hover: hover) and (pointer: fine) {
+  .proj-ws-family .proj-ws-row.is-in-family:hover {
+    background: color-mix(in oklab, var(--text) 5%, transparent);
+  }
+  .proj-ws-family .proj-wt-node:hover > .elbow {
+    --rail-c: var(--tree-line-hover);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .proj-ws-family .guide,
+  .proj-ws-family .elbow {
+    transition: none;
+  }
+}
+.proj-hero-card .proj-hero-acts {
+  grid-column: 1 / -1;
+  justify-content: flex-start;
+}
+:root[data-tier="mobile"] .proj-ws-family {
+  --proj-rail-origin: 23px;
+  --proj-rail-step: 24px;
+  --proj-rail-offset: 9px;
+  --proj-elbow-y: 21px;
+}
+:root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family {
+  padding: 10px 8px;
+}
+:root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
+  margin-left: calc(
+    var(--proj-rail-origin) +
+    (min(var(--d, 2), 5) - 2) *
+    var(--proj-rail-step) +
+    var(--proj-rail-offset)
+  );
+  padding: 10px 8px 10px 5px;
+}
+:root[data-tier="mobile"] .proj-ws-family .guide.up {
+  height: calc(var(--proj-elbow-y) - 7px);
+  bottom: auto;
+}
+:root[data-tier="mobile"] .proj-ws-family .guide.up.end {
+  height: calc(var(--proj-elbow-y) - 9px);
+  bottom: auto;
+}
+:root[data-tier="mobile"] .proj-ws-family .guide.tail {
+  top: calc(var(--proj-elbow-y) - 7px);
+}
+:root[data-tier="mobile"] .proj-ws-family svg.elbow {
+  top: calc(var(--proj-elbow-y) - 9px);
+}
+/* Start mobile parent stems beneath wrapped action pills so rails never cross buttons */
+:root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .guide.stem {
+  top: calc(100% - 7px);
+}
+:root[data-tier="mobile"] .proj-ws-family .proj-ws-acts {
+  flex-wrap: wrap;
+}
+.proj-ws-row .wt-lineage-pill {
+  max-width: 240px;
+}
+.mob-scope-ws-row.is-wt-child[data-wt-depth="2"] {
+  margin-inline-start: 24px;
+}
+.wt-lineage-pill {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  max-width: 132px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-ws-group .wt-lineage-pill {
+  max-width: 78px;
+  font-size: calc(10px * var(--text-scale, 1));
+  padding-inline: 5px;
+}
+.file-preview.wtdiff-view {
+  container-type: inline-size;
+  container-name: wtdiff;
+}
+.file-preview.wtdiff-view .fv-head.wtdiff-head {
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-height: 44px;
+}
+.file-preview.wtdiff-view .fv-wt-pill {
+  max-width: 132px;
+}
+.file-preview.wtdiff-view .fv-wt-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-preview.wtdiff-view .fv-head.wtdiff-head .fv-path {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.wtdiff-head-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-inline-start: auto;
+}
+@container wtdiff (max-width: 720px) {
+  .file-preview.wtdiff-view .fv-head.wtdiff-head .fv-dir {
+    display: none;
+  }
+  .file-preview.wtdiff-view .fv-wt-pill {
+    max-width: 108px;
+  }
+}
+@container wtdiff (max-width: 580px) {
+  .file-preview.wtdiff-view .fv-head.wtdiff-head {
+    flex-wrap: wrap;
+    row-gap: 5px;
+  }
+  .file-preview.wtdiff-view .diff-stat-pill {
+    display: none;
+  }
+  .file-preview.wtdiff-view .fv-wt-pill {
+    max-width: 92px;
+  }
+}
+.wtdiff-mode-seg {
+  width: auto;
+  flex: none;
+  border: 0;
+  margin: 0;
+}
+.scan-group + .scan-group {
+  margin-top: 8px;
+}
+.dlg.wiz .wiz-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.sb-reconcile-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 8px 4px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-caption);
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 30%, var(--border));
+  box-shadow: var(--elevation-raised);
+}
+.wtdiff-pair-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.wtdiff-lineage-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 5px 14px 2px;
+  background: transparent;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.wtdiff-lineage-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.wtdiff-lineage-btn {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  color: var(--secondary);
+  background: transparent;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .wtdiff-lineage-btn:not(:disabled):hover {
+    background: color-mix(in oklab, var(--text) 7%, transparent);
+    color: var(--text);
+  }
+}
+.wtdiff-lineage-btn.is-base {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+.wtdiff-lineage-btn.is-target {
+  color: var(--text);
+  font-weight: 600;
+  background: color-mix(in oklab, var(--text) 8%, transparent);
+}
+.wtdiff-unified-tools {
+  gap: 6px 8px;
+}
+.wtdiff-delivery-group {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.wtdiff-tool-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--hairline);
+  margin-inline: 2px;
+  flex: none;
+}
+.wtdiff-conflict-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  font-size: var(--text-caption);
+}
+.wtdiff-conflict-bar.is-clean {
+  background: color-mix(in oklab, var(--status-accepted) 10%, var(--surface));
+  color: var(--status-accepted);
+}
+.wtdiff-conflict-bar.is-err {
+  background: color-mix(in oklab, var(--status-error) 10%, var(--surface));
+  color: var(--status-error);
+}
+.wtdiff-conflict-copy {
+  font-weight: 500;
+}
+.wt-inline-field {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.wt-inline-field > .input {
+  flex: 1 1 180px;
+}
+.wt-conflict-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.wt-wiz-source-scroll {
+  max-height: 220px;
+  overflow-y: auto;
+  padding-inline-end: 2px;
+}
+.sb-orch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  max-width: 96px;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  flex: 0 1 auto;
+}
+.sb-orch-pill > .i {
+  flex: none;
+  margin: 0;
+  vertical-align: 0;
+}
+.sb-orch-pill > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (hover: hover) and (pointer: fine) {
+  .sb-orch-pill:hover {
+    background: color-mix(in oklab, var(--brand-accent) 20%, transparent);
+  }
+}
+.sb-orch-pill.is-in {
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+.sb-orch-pill.is-done {
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+.sb-orch-pill.is-att {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 13%, transparent);
+}
+.sb-orch-pill.is-run {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+}
+.sb-subagent-pill {
+  display: inline-block;
+  vertical-align: middle;
+  padding: 0 6px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-subagent-pill.is-bg {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+.sbb[data-tree] .row.agent.is-native-subagent .lbl .t {
+  flex: 1 1 auto;
+}
+.sbb[data-tree] .row.agent.is-native-subagent .lbl .s {
+  flex: 0 0 auto;
+  max-width: 46%;
+}
+
+/* ── Right Sidebar Worktree switcher & Adopted Snapshot / Grant cards ──────── */
+.rctx-wt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  border-radius: var(--radius-pill);
+  padding: 1px 7px;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .rctx-wt-btn:hover {
+    background: var(--hover);
+  }
+}
+.rctx-wt-n {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  color: var(--brand-accent);
+}
+.struct-scroll {
+  overflow: auto;
+  flex: 1;
+  min-height: 0;
+  padding-bottom: 16px;
+}
+.struct-graph-bar {
+  padding: 8px 12px 4px;
+}
+.struct-graph-open {
+  width: 100%;
+  justify-content: center;
+}
+.struct-branch {
+  display: inline-block;
+  margin-inline-start: 6px;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+.struct-card {
+  margin: 10px 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
+  display: grid;
+  gap: 8px;
+}
+.struct-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+.struct-card-meta {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-inline-start: auto;
+}
+.struct-router-disclosure {
+  display: grid;
+  gap: 6px;
+}
+.struct-router-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  max-width: 100%;
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+.struct-router-toggle > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.struct-router-chev {
+  flex: none;
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+.struct-router-toggle[aria-expanded="true"] {
+  color: var(--text);
+  border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 8%, transparent);
+}
+.struct-router-toggle[aria-expanded="true"] .struct-router-chev {
+  transform: rotate(90deg);
+}
+@media (hover: hover) and (pointer: fine) {
+  .struct-router-toggle:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: var(--border);
+  }
+}
+.struct-muted {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.5;
+}
+.struct-adoption-body {
+  display: grid;
+  gap: 6px;
+}
+.struct-kv {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-caption);
+}
+.struct-skills {
+  display: grid;
+  gap: 5px;
+  font-size: var(--text-caption);
+}
+.orch-chip-btn {
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-chip-btn:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+    background: var(--selection);
+  }
+}
+.struct-pill-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* ── Responsive & reduced-motion guardrails ────────────────────────────────── */
+@container (max-width: 520px) {
+  .orch-head {
+    flex-wrap: wrap;
+  }
+  .orch-head-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-deleg-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .orch-row-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-row-whisper {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .orch-q-form {
+    flex-wrap: wrap;
+  }
+}
+
+:root[data-tier="mobile"] {
+  .orch-head,
+  .orch-deleg-row,
+  .graph-list-top {
+    flex-wrap: wrap;
+  }
+  .orch-head-acts,
+  .orch-row-acts,
+  .graph-list-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-q-form,
+  .graph-ins-q-form {
+    flex-wrap: wrap;
+  }
+  .graph-tree-col {
+    width: 14px;
+  }
+  .graph-list {
+    padding: 12px 14px calc(16px + var(--inset-bottom, var(--sab)));
+  }
+  .graph-hud-stack {
+    left: 10px;
+    bottom: calc(10px + var(--inset-bottom, var(--sab)));
+  }
+  .graph-inspector.is-sheet {
+    bottom: calc(10px + var(--inset-bottom, var(--sab)));
+  }
+}
+
+@media (pointer: coarse) {
+  .graph-filter-pill,
+  .graph-bar-pill,
+  .plans-cap-pill {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .graph-hud-btn {
+    width: 38px;
+    height: 38px;
+  }
+  .graph-hud-pct {
+    min-height: 38px;
+  }
+}
+:root[data-pointer="coarse"] {
+  .graph-filter-pill,
+  .graph-bar-pill,
+  .plans-cap-pill {
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+  }
+  .graph-hud-btn {
+    width: 38px;
+    height: 38px;
+  }
+  .graph-hud-pct {
+    min-height: 38px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orch-dot-pulse,
+  .orch-corner-dot.is-pulse,
+  .orch-progress-seg.is-run,
+  .orch-card[data-fresh="true"],
+  .graph-edge-pulse,
+  .graph-node-shimmer,
+  .graph-node-shimmer::after,
+  .graph-node,
+  .graph-minimap,
+  .graph-pop,
+  .graph-inspector.is-floating,
+  .graph-inspector.is-sheet {
+    animation: none;
+  }
+  .orch-progress-seg,
+  .graph-canvas.is-animating,
+  .graph-node,
+  .graph-wave,
+  .graph-edge-pill {
+    transition: none;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .graph-node:hover {
+      transform: none;
+    }
+  }
+}
+
+/* ── Capability-Driven Multi-Agent Orchestration (M4) ─────────────────────── */
+
+/* Archetype semantic tokens (RoleArchetype) */
+:root {
+  --orch-arch-planner: var(--brand-accent);
+  --orch-arch-builder: var(--text);
+  --orch-arch-chronicler: var(--secondary);
+}
+/* Under the achromatic neutral palette (or monochrome custom accent), --brand-accent, --text,
+   and --secondary collapse into near-identical grays. Assign calm, perceptually distinct OKLCH hues
+   calibrated against scout (~250° blue), critic (~62° amber), and visual (~154° green). */
+:root:not([data-theme]),
+:root[data-theme="neutral"]:not([data-accent-custom="true"]):not([data-custom-theme="true"]),
+:root[data-accent-mono="true"] {
+  --orch-arch-planner: oklch(0.47 0.13 292);
+  --orch-arch-builder: oklch(0.46 0.095 198);
+  --orch-arch-chronicler: oklch(0.49 0.12 356);
+}
+:root:not([data-theme])[data-appearance="dark"],
+:root[data-theme="neutral"][data-appearance="dark"]:not([data-accent-custom="true"]):not([data-custom-theme="true"]),
+:root[data-appearance="dark"][data-accent-mono="true"] {
+  --orch-arch-planner: oklch(0.77 0.11 292);
+  --orch-arch-builder: oklch(0.76 0.095 198);
+  --orch-arch-chronicler: oklch(0.77 0.105 356);
+}
+[data-archetype="planner"] {
+  --arch-fg: var(--orch-arch-planner);
+  --arch-bg: color-mix(in oklab, var(--orch-arch-planner) 11%, transparent);
+  --arch-border: color-mix(in oklab, var(--orch-arch-planner) 26%, var(--border));
+}
+[data-archetype="scout"] {
+  --arch-fg: var(--status-running, var(--brand-accent));
+  --arch-bg: color-mix(in oklab, var(--status-running, var(--brand-accent)) 10%, transparent);
+  --arch-border: color-mix(in oklab, var(--status-running, var(--brand-accent)) 26%, var(--border));
+}
+[data-archetype="builder"] {
+  --arch-fg: var(--orch-arch-builder);
+  --arch-bg: color-mix(in oklab, var(--orch-arch-builder) 9%, transparent);
+  --arch-border: color-mix(in oklab, var(--orch-arch-builder) 20%, var(--border));
+}
+[data-archetype="critic"] {
+  --arch-fg: var(--status-attention);
+  --arch-bg: color-mix(in oklab, var(--status-attention) 13%, transparent);
+  --arch-border: color-mix(in oklab, var(--status-attention) 28%, var(--border));
+}
+[data-archetype="chronicler"] {
+  --arch-fg: var(--orch-arch-chronicler);
+  --arch-bg: color-mix(in oklab, var(--orch-arch-chronicler) 12%, transparent);
+  --arch-border: color-mix(in oklab, var(--orch-arch-chronicler) 24%, var(--border));
+}
+
+/* Shared archetype badges, tiles & running-state graph filters */
+.orch-arch-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex: none;
+  color: var(--arch-fg, var(--secondary));
+  background: var(--arch-bg, color-mix(in oklab, var(--text) 6%, transparent));
+  border: 1px solid var(--arch-border, var(--hairline));
+}
+.orch-arch-badge .i {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.lib-arch-tile {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-nav);
+  flex: none;
+  color: var(--arch-fg, var(--secondary));
+  background: var(--arch-bg, color-mix(in oklab, var(--text) 5%, var(--surface)));
+  border: 1px solid var(--arch-border, var(--hairline));
+}
+.lib-arch-tile.sm {
+  width: 26px;
+  height: 26px;
+}
+
+.graph-arch-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  flex: none;
+  background: var(--arch-fg, var(--brand-accent));
+  box-shadow: 0 0 0 1.5px var(--raised);
+}
+.graph-node-exec .graph-arch-dot {
+  position: absolute;
+  top: -2px;
+  left: -2px;
+}
+
+.graph-filter-pill[data-archetype].is-active {
+  color: var(--arch-fg, var(--text));
+  background: var(--arch-bg, var(--raised));
+  border-color: var(--arch-border, var(--border));
+}
+
+.suite-cat-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  border: 0;
+  padding: 0;
+  margin: 12px 0;
+  min-width: 0;
+  overscroll-behavior: auto;
+}
+.op-view .suite-cat-bar {
+  margin: 0 0 8px;
+}
+.suite-cat-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior: auto;
+  scrollbar-width: none;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 0;
+}
+.suite-cat-pills::-webkit-scrollbar {
+  display: none;
+}
+.suite-cat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--ctl-h-sm, 28px);
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+.suite-cat-pill[aria-pressed="true"],
+.suite-cat-pill.is-active {
+  background: var(--selection);
+  color: var(--selection-text);
+  border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+}
+.suite-cat-pill:active:not(:disabled) {
+  transform: scale(var(--press-scale-pill, 0.96));
+}
+@media (hover: hover) and (pointer: fine) {
+  .suite-cat-pill:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+.suite-detail-starter-btn,
+.suite-starter-btn {
+  display: flex;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+.suite-detail-starter-btn {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+.suite-detail-starter-btn .i {
+  flex: none;
+  color: var(--brand-accent);
+}
+.suite-detail-starter-btn > span {
+  flex: 1;
+  min-width: 0;
+}
+.suite-starter-btn {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.suite-starter-btn > .i {
+  flex: none;
+  color: var(--brand-accent);
+  opacity: 0.85;
+}
+.suite-starter-btn > .i:last-child {
+  margin-left: auto;
+  color: var(--tertiary);
+  opacity: 0.6;
+}
+.suite-detail-starter-btn:active:not(:disabled),
+.suite-starter-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-row, 0.994));
+}
+@media (hover: hover) and (pointer: fine) {
+  .suite-detail-starter-btn:hover:not(:disabled),
+  .suite-starter-btn:hover:not(:disabled) {
+    background: var(--selection);
+    border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+  }
+}
+
+/* ── Container-Responsive Breakpoints (Library & NewAgent Panes) ─────────── */
+@container pane (max-width: 640px) {
+  .routing-slot-grid,
+  .routing-slot-overrides,
+  .ob-routing-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+:where(:root[data-tier="medium-sheet"]) .suite-gallery {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@container pane (max-width: 580px) {
+  :root .suite-gallery {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 719px) {
+  .pop.orch-pop.orch-studio-pop {
+    width: min(352px, calc(var(--vp-w) - 24px));
+  }
+  .ob-routing-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop.orch-pop.orch-studio-pop,
+  .orch-studio-tab-thumb,
+  .orch-studio-tab,
+  .orch-studio-tab .i,
+  .orch-tab-dot,
+  .orch-studio-pane,
+  .pop.orch-pop.orch-studio-pop .op-list-flow,
+  .suite-cat-thumb,
+  .suite-row-item,
+  .suite-row-expand,
+  .suite-row-expand .chv,
+  .suite-drawer-collapse.collapsible,
+  .suite-drawer-collapse.collapsible > .collapsible-inner,
+  .suite-inline-chip,
+  .orch-studio-pop .op-trail .ck,
+  .orch-foot-icon,
+  .orch-foot-chip,
+  .orch-foot-done,
+  .suite-detail-backdrop,
+  .suite-detail-sheet,
+  .routing-slot-pick,
+  .suite-cat-pill,
+  .suite-card,
+  .suite-topo-node,
+  .suite-topo-edge,
+  .suite-topo-edge-gate,
+  .suite-detail-starter-btn,
+  .suite-starter-btn,
+  .formation-btn,
+  .new-tray-drawer,
+  .conv-worker-strip,
+  .draft-wt-bar,
+  .orch-inline-approval,
+  .scan-item,
+  .staged-folder-row,
+  .pill-filter,
+  .struct-remote-row {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* ── Phase 3: NewAgent Worktree Toggle, Inline Approval & Worker Attention Strip ── */
+.draft-wt-bar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  width: min(560px, 100%);
+}
+.draft-wt-seg {
+  border-radius: var(--radius-pill);
+}
+.draft-wt-fields {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 7px 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 22%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 3.5%, var(--raised));
+  box-shadow: var(--elevation-raised);
+  animation: orch-quick-in 180ms var(--ease-expo) both;
+}
+.draft-wt-ic {
+  color: var(--brand-accent);
+  flex: none;
+}
+.draft-wt-branch {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+.draft-wt-from {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+}
+.draft-wt-carry {
+  border-radius: var(--radius-pill);
+}
+
+.conv-worker-strip {
+  position: sticky;
+  top: 8px;
+  z-index: var(--z-sticky, 10);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px auto 4px;
+  padding: 7px 12px;
+  width: min(var(--reading-width), calc(100% - 24px));
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-pill-bg);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-pill-shadow);
+  font-size: var(--text-caption);
+}
+.conv-worker-strip-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--status-attention);
+  flex: none;
+}
+.conv-worker-strip-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--text);
+}
+
+.orch-inline-approval {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 28%, var(--border));
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+.orch-inline-approval-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 180px;
+  min-width: 0;
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+.orch-inline-approval-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.br.br-btn {
+  appearance: none;
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+  font: inherit;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .br.br-btn:hover {
+    background: var(--hover);
+    border-color: var(--border);
+  }
+}
+
+/* ── Phase 5: Cross-Host CompositeProject Organization & Load Capsules ── */
+.sb-group-mode {
+  padding: 0 0 6px;
+  --seg-h: 24px;
+}
+.sb-group-mode > .seg.lite.sb-seg {
+  margin-top: 0;
+}
+.sb-host-group {
+  position: relative;
+}
+.sb-host-group + .sb-host-group {
+  margin-top: 10px;
+  padding-top: 10px;
+}
+.sb-host-group + .sb-host-group::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 6px;
+  right: 6px;
+  height: 1px;
+  background: color-mix(in oklab, var(--border) 62%, transparent);
+}
+.sb-host-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  min-width: 0;
+  padding: 3px 2px 5px;
+}
+.sb-host-head > .host-chip {
+  min-width: 0;
+  overflow: hidden;
+}
+.sb-comp-hosts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  padding: 0 12px 4px 36px;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+.sb-comp-host-dot {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 112px;
+}
+.sb-comp-members {
+  display: grid;
+  gap: 4px;
+  padding-inline-start: 6px;
+}
+.sb-comp-member {
+  display: grid;
+  gap: 2px;
+}
+
+.proj-host-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 14px 0 4px;
+}
+.pill-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+.pill-filter.is-active {
+  color: var(--text);
+  border-color: color-mix(in oklab, var(--brand-accent) 45%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--surface));
+}
+@media (hover: hover) and (pointer: fine) {
+  .pill-filter:hover:not(.is-active) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+.proj-host-sections {
+  display: grid;
+  gap: 16px;
+}
+.proj-host-section {
+  display: grid;
+  gap: 8px;
+}
+.proj-host-section[data-offline="true"] {
+  opacity: 0.78;
+}
+.proj-host-section-h {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 2px 2px;
+  font-size: var(--text-caption);
+}
+
+.wiz-mode-tabs {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  width: 100%;
+  border: 0;
+  margin: 0;
+  gap: 2px;
+}
+.wiz-mode-tabs button {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  padding: 6px 8px;
+  font-size: var(--text-caption);
+}
+@media (max-width: 440px) {
+  .wiz-mode-tabs {
+    grid-auto-flow: row;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: var(--radius-control);
+  }
+  .wiz-mode-tabs button {
+    border-radius: var(--radius-nav);
+  }
+}
+.wiz-ws-grid-scroll {
+  max-height: 176px;
+}
+.wiz-field-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.struct-remote-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-nav);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-size: var(--text-caption);
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+.struct-remote-row > .ell {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .struct-remote-row:hover {
+    background: var(--hover);
+  }
+}

@@ -1,0 +1,282 @@
+/* Scoped startup surface shown before the shared Workbench mounts.
+   All tokens are --boot-* prefixed and gated on :has(.boot-shell) so zero rules bleed after React mounts. */
+:root,
+:root[data-theme="neutral"][data-appearance="light"] {
+  --boot-bg: #f4f5f7;
+  --boot-surface: #ffffff;
+  --boot-text: #18191d;
+  --boot-muted: #5e626c;
+  --boot-accent: #1b1d22;
+  --boot-error: #b63b40;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-appearance="light"]) {
+    --boot-bg: #131418;
+    --boot-surface: #18191e;
+    --boot-text: #edeff4;
+    --boot-muted: #9fa5b2;
+    --boot-accent: #e4e7ee;
+    --boot-error: #f0898d;
+  }
+}
+
+:root[data-appearance="dark"],
+:root[data-theme="neutral"][data-appearance="dark"] {
+  --boot-bg: #131418;
+  --boot-surface: #18191e;
+  --boot-text: #edeff4;
+  --boot-muted: #9fa5b2;
+  --boot-accent: #e4e7ee;
+  --boot-error: #f0898d;
+}
+
+:root[data-theme="ramulus"][data-appearance="light"] {
+  --boot-bg: #f1f5f1;
+  --boot-surface: #fbfcfa;
+  --boot-text: #1d2722;
+  --boot-muted: #57655e;
+  --boot-accent: #276952;
+}
+
+:root[data-theme="ramulus"][data-appearance="dark"] {
+  --boot-bg: #131815;
+  --boot-surface: #171d1a;
+  --boot-text: #e8efe9;
+  --boot-muted: #9fb0a5;
+  --boot-accent: #84cfa8;
+}
+
+:root[data-theme="paper"][data-appearance="light"] {
+  --boot-bg: #f4efe6;
+  --boot-surface: #fdfbf7;
+  --boot-text: #29231c;
+  --boot-muted: #695d4f;
+  --boot-accent: #8b5328;
+}
+
+:root[data-theme="paper"][data-appearance="dark"] {
+  --boot-bg: #161310;
+  --boot-surface: #1c1814;
+  --boot-text: #f1eadc;
+  --boot-muted: #b5a998;
+  --boot-accent: #e2b77b;
+}
+
+:root[data-theme="rose"][data-appearance="light"] {
+  --boot-bg: #f6eff1;
+  --boot-surface: #fdfafb;
+  --boot-text: #2d1f23;
+  --boot-muted: #6d585e;
+  --boot-accent: #a13d56;
+}
+
+:root[data-theme="rose"][data-appearance="dark"] {
+  --boot-bg: #171216;
+  --boot-surface: #1d171c;
+  --boot-text: #f3eaee;
+  --boot-muted: #b8a3ac;
+  --boot-accent: #eaa5b6;
+}
+
+:root[data-theme="iris"][data-appearance="light"] {
+  --boot-bg: #f1eff8;
+  --boot-surface: #fbfafd;
+  --boot-text: #211e30;
+  --boot-muted: #5f5a75;
+  --boot-accent: #5e4796;
+}
+
+:root[data-theme="iris"][data-appearance="dark"] {
+  --boot-bg: #14131c;
+  --boot-surface: #191722;
+  --boot-text: #eeecf8;
+  --boot-muted: #aba6c4;
+  --boot-accent: #c0adf2;
+}
+
+:root[data-theme="slate"][data-appearance="light"] {
+  --boot-bg: #eff3f8;
+  --boot-surface: #f9fbfd;
+  --boot-text: #1a2535;
+  --boot-muted: #536378;
+  --boot-accent: #2e5c91;
+}
+
+:root[data-theme="slate"][data-appearance="dark"] {
+  --boot-bg: #11161d;
+  --boot-surface: #161c25;
+  --boot-text: #ebf2fb;
+  --boot-muted: #a2b3c9;
+  --boot-accent: #93bef2;
+}
+
+:root[data-native-translucency] {
+  --boot-tl: var(--tl, 0.3);
+  --boot-tl-curve: calc(var(--boot-tl) * (2 - var(--boot-tl)));
+  --boot-bg: color-mix(
+    in srgb,
+    var(--boot-bg-base, var(--boot-surface)) calc(100% - var(--boot-tl-curve) * 54%),
+    transparent
+  );
+}
+
+:root[data-native-translucency][data-appearance="dark"] {
+  --boot-tl: var(--tl, 0.1);
+  --boot-bg: color-mix(
+    in srgb,
+    var(--boot-bg-base, var(--boot-surface)) calc(100% - var(--boot-tl-curve) * 36%),
+    transparent
+  );
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root[data-native-translucency][data-appearance] {
+    --boot-bg: var(--boot-surface);
+  }
+}
+
+html:has(.boot-shell),
+html:has(.boot-shell) body {
+  margin: 0;
+  height: 100%;
+  background: var(--boot-bg);
+  color: var(--boot-text);
+  font-family:
+    -apple-system, BlinkMacSystemFont, system-ui, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Paint the translucent tint once so its density matches the mounted window chrome. */
+html[data-native-translucency]:has(.boot-shell) body {
+  background: transparent;
+}
+
+.boot-shell {
+  box-sizing: border-box;
+  min-height: 100vh;
+  display: grid;
+  grid-template-rows: 1fr auto 1fr;
+  justify-items: center;
+  padding: 44px 24px;
+  text-align: center;
+}
+
+.boot-drag {
+  position: fixed;
+  inset: 0 0 auto;
+  height: 40px;
+  -webkit-app-region: drag;
+}
+
+.boot-brand {
+  grid-row: 2;
+  display: block;
+  fill: var(--boot-accent);
+  animation: boot-breathe var(--motion-activity, 1100ms) ease-in-out infinite alternate;
+}
+
+@media (min-width: 1040px) {
+  .boot-brand {
+    width: 56px;
+    height: 56px;
+  }
+}
+
+.boot-caption {
+  grid-row: 3;
+  align-self: start;
+  width: min(40ch, 100%);
+  padding-top: 16px;
+}
+
+.boot-status {
+  margin: 0;
+  font-size: calc(12px * var(--text-scale, 1));
+  line-height: 1.5;
+  color: var(--boot-muted);
+  text-wrap: balance;
+  transition: opacity var(--motion-surface, 180ms) var(--ease-standard, ease-out);
+}
+
+/* Keep the initial status available to assistive technology. */
+.boot-shell[data-boot-state="loading"] .boot-status {
+  opacity: 0;
+}
+
+.boot-shell[data-boot-state="error"] {
+  grid-template-rows: auto auto;
+  align-content: center;
+}
+
+.boot-shell[data-boot-state="error"] .boot-brand {
+  grid-row: 1;
+  fill: var(--boot-error);
+  animation: none;
+}
+
+.boot-shell[data-boot-state="error"] .boot-caption {
+  grid-row: 2;
+}
+
+.boot-shell[data-boot-state="error"] .boot-status {
+  color: var(--boot-text);
+  font-size: calc(14px * var(--text-scale, 1));
+  font-weight: 500;
+}
+
+.boot-detail {
+  margin: 8px 0 0;
+  font-family: ui-monospace, monospace;
+  font-size: calc(12px * var(--text-scale, 1));
+  line-height: 1.5;
+  color: var(--boot-muted);
+  overflow-wrap: anywhere;
+}
+
+.boot-retry {
+  margin-top: 8px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--boot-accent);
+  font: inherit;
+  font-size: calc(13px * var(--text-scale, 1));
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 0.22em;
+}
+
+.boot-retry:focus-visible {
+  outline: 2px solid var(--boot-accent);
+  outline-offset: 2px;
+}
+
+@media (pointer: coarse) {
+  .boot-retry {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+@keyframes boot-breathe {
+  from {
+    opacity: 0.72;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boot-brand {
+    animation: none;
+  }
+
+  .boot-status {
+    transition: none;
+  }
+}

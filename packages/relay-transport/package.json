@@ -1,0 +1,19 @@
+{
+  "name": "@ramulus/relay-transport",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@libp2p/crypto": "catalog:",
+    "@libp2p/interface": "catalog:",
+    "@libp2p/noise": "catalog:",
+    "@libp2p/peer-id": "catalog:"
+  }
+}

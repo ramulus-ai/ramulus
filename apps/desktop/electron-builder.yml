@@ -1,0 +1,144 @@
+appId: dev.ramulus.desktop
+productName: Ramulus
+
+directories:
+  buildResources: build
+  output: dist
+
+asar: true
+artifactName: Ramulus-${version}-${os}-${arch}.${ext}
+npmRebuild: false
+afterPack: ./scripts/verify-packaged-host.mjs
+
+files:
+  - out/**
+  - package.json
+
+# Map staged resources into the top-level Electron resourcesPath layout expected by
+# Desktop (resourcesPath/bin, resourcesPath/host, resourcesPath/cli,
+# resourcesPath/builtins, resourcesPath/runtimes, resourcesPath/ramulus-*.png).
+extraResources:
+  - from: resources/legal
+    to: legal
+    filter:
+      - "**/*"
+  - from: resources/bin
+    to: bin
+    filter:
+      - "**/*"
+  - from: resources/host
+    to: host
+    filter:
+      - "**/*"
+  # electron-builder skips a node_modules child at the root of every file set.
+  - from: resources/host/node_modules
+    to: host/node_modules
+    filter:
+      - "**/*"
+  - from: resources/cli
+    to: cli
+    filter:
+      - "**/*"
+  - from: resources/builtins
+    to: builtins
+    filter:
+      - "**/*"
+  - from: resources/runtimes
+    to: runtimes
+    filter:
+      - "**/*"
+  - from: resources
+    to: .
+    filter:
+      - "ramulus-*.png"
+
+protocols:
+  - name: Ramulus
+    schemes:
+      - ramulus
+
+mac:
+  icon: ../../design/assets/brand/ramulus.icns
+  category: public.app-category.developer-tools
+  hardenedRuntime: true
+  gatekeeperAssess: false
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  extendInfo:
+    CFBundleLocalizations:
+      - en
+      - zh_CN
+      - zh_TW
+      - ja
+      - ko
+      - es
+      - fr
+      - de
+      - pt_BR
+      - ru
+    NSMicrophoneUsageDescription: Ramulus uses the microphone for local voice input and audio transcription.
+    NSCameraUsageDescription: Ramulus uses the camera to scan pairing QR codes and capture visual context.
+    NSAppleEventsUsageDescription: Ramulus sends Apple Events when automating macOS applications on your behalf.
+    NSScreenCaptureUsageDescription: Ramulus captures your screen for Quick Entry screenshots and Ramulus Computer automation.
+    NSLocalNetworkUsageDescription: Ramulus discovers and connects to local network Hosts, paired devices, and local development services.
+    NSBonjourServices:
+      - _ramulus._tcp
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+
+win:
+  icon: ../../design/assets/brand/ramulus.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+        - arm64
+
+# Assisted per-user installer by default (no UAC prompt), with optional directory change
+# and optional per-machine elevation. electron-builder requires oneClick: false whenever
+# allowToChangeInstallationDirectory is enabled.
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Ramulus
+
+linux:
+  icon: ../../design/assets/brand/ramulus-app-alabaster.png
+  category: Development;Utility;
+  executableName: ramulus
+  desktop:
+    entry:
+      Name: Ramulus
+      StartupWMClass: Ramulus
+  mimeTypes:
+    - x-scheme-handler/ramulus
+  target:
+    - target: AppImage
+      arch:
+        - x64
+        - arm64
+    - target: deb
+      arch:
+        - x64
+        - arm64
+    - target: rpm
+      arch:
+        - x64
+        - arm64
+
+# The release workflow assembles matching platform manifests into a single GitHub release.
+publish:
+  provider: github
+  owner: ramulus-ai
+  repo: ramulus

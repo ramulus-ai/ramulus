@@ -1,0 +1,21 @@
+schemaVersion: 1
+mode: cross-host-hybrid
+entryProfile: coordinator
+worktreePolicy: optional
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [builder]
+    allowedScopes: [cross-host, same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [reviewer]
+    allowedScopes: [cross-host, same-workspace]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: remote-verification-reported
+    description: "Builder reports verified host identity, executed commands, and observed results (or explicit local fallback)."
+    requiredProfile: builder
+    requiredReportStatus: done
+    humanApprovalRequired: false

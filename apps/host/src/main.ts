@@ -1,0 +1,605 @@
+// Entry point: `node apps/host/src/main.ts [--port 4317] [--listen 127.0.0.1]`.
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import { createAgentAdapters } from "@ramulus/agents";
+import {
+  acquireServiceLease,
+  HOST_SHUTDOWN_DEADLINE_MS,
+  localObservationPath,
+  localObservationResponse,
+  MANAGED_HOST_LIVENESS_VERSION,
+  managedHostLivenessReply,
+  managedInstanceId,
+  recordManagedClosure,
+} from "@ramulus/host-service/runtime";
+import { resolveUserShellEnv, sanitizeTempDirEnv } from "@ramulus/host-service/shell-env";
+import { type AgentSocketServer, resolveAgentSocketPath, startAgentSocketServer } from "./agent-socket.ts";
+import { agentSoftwareRoot } from "./agents/software.ts";
+import { createHostComputerDaemonManager } from "./computer/daemon-manager.ts";
+import { loadConfig } from "./config.ts";
+import { configuredDirectRoutes, startConfiguredRelay } from "./connections/relay-runtime.ts";
+import { listLanIps } from "./connections/remote-access.ts";
+import type { DevChildMessage, DevParentMessage } from "./dev/protocol.ts";
+import { createComputerExtension } from "./extensions/computer.ts";
+import { createHost, HOST_VERSION } from "./host.ts";
+import { RuntimeManager } from "./runtime/manager.ts";
+import { formatHostError, HostHealthRegistry, installProcessGuards } from "./runtime/resilience.ts";
+import { attachServerUpgrade, createApp } from "./server.ts";
+import { compactHostDatabase } from "./storage/compaction.ts";
+import { ensureHostCliShim } from "./util/cli-shim.ts";
+
+const rawArgs = process.argv.slice(2);
+if (rawArgs.includes("--compact-db")) {
+  const dryRun = rawArgs.includes("--dry-run");
+  const pruneBackups = rawArgs.includes("--prune-backups");
+  const skipLease = rawArgs.includes("--skip-lease");
+  const json = rawArgs.includes("--json");
+  let dataDirOverride: string | undefined;
+  let dbPathOverride: string | undefined;
+  for (let i = 0; i < rawArgs.length; i += 1) {
+    const arg = rawArgs[i];
+    if (arg === "--data-dir") {
+      const val = rawArgs[++i];
+      if (!val || val.startsWith("--")) {
+        console.error("Missing value for --data-dir");
+        process.exit(1);
+      }
+      dataDirOverride = resolve(val);
+    } else if (arg === "--db") {
+      const val = rawArgs[++i];
+      if (!val || val.startsWith("--")) {
+        console.error("Missing value for --db");
+        process.exit(1);
+      }
+      dbPathOverride = resolve(val);
+    }
+  }
+  try {
+    const cfg = loadConfig(process.env, []);
+    const targetDataDir = dataDirOverride ?? (dbPathOverride ? dirname(dbPathOverride) : cfg.dataDir);
+    const targetDbPath = dbPathOverride ?? join(targetDataDir, "host.db");
+    const result = compactHostDatabase(targetDbPath, {
+      dataDir: targetDataDir,
+      dryRun,
+      pruneBackups,
+      skipLease,
+      env: process.env,
+    });
+    if (json) {
+      console.log(JSON.stringify(result));
+    } else {
+      const mb = (n: number) => `${(n / (1024 * 1024)).toFixed(1)} MiB`;
+      console.log(
+        `${dryRun ? "[dry-run] " : ""}host.db: ${mb(result.bytesBefore)} -> ${mb(result.bytesAfter)} (saved ${mb(result.bytesSaved)}) · rows compacted ${result.rowsCompacted}/${result.rowsScanned} · auto_vacuum ${result.autoVacuumBefore}->${result.autoVacuumAfter} · freelist ${result.freelistBefore}->${result.freelistAfter}${result.backupsPruned ? ` · backups pruned ${result.backupsPruned} (${mb(result.backupsBytesFreed)})` : ""} · ${result.durationMs}ms`,
+      );
+    }
+    process.exit(0);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (json) {
+      console.log(JSON.stringify({ ok: false, error: message }));
+    } else {
+      console.error(message);
+    }
+    process.exit(1);
+  }
+}
+
+const bootStart = performance.now();
+const health = new HostHealthRegistry();
+const config = loadConfig(process.env, rawArgs);
+const managed = managedInstanceId();
+const devIpc = !managed && process.env.RAMULUS_HOST_DEV === "1" && typeof process.send === "function";
+const selfHotSwap = !devIpc && process.env.RAMULUS_HOST_HOT_SWAP === "1";
+const instanceId = managed ?? randomUUID();
+let app: ReturnType<typeof createApp> | undefined;
+let relayApp: ReturnType<typeof createApp> | undefined;
+let agentApp: ReturnType<typeof createApp> | undefined;
+let agentSocket: AgentSocketServer | null = null;
+function configureHttpServerTimeouts(srv: unknown): void {
+  if (srv && typeof srv === "object" && "keepAliveTimeout" in srv) {
+    const httpSrv = srv as { keepAliveTimeout: number; headersTimeout: number };
+    httpSrv.keepAliveTimeout = 65_000;
+    httpSrv.headersTimeout = 66_000;
+  }
+}
+
+const server = serve({
+  fetch(request, context) {
+    if (!app) return new Response("Host is starting", { status: 503 });
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === localObservationPath) {
+      const remote = context.incoming.socket.remoteAddress;
+      if (remote !== "127.0.0.1" && remote !== "::1" && remote !== "::ffff:127.0.0.1") {
+        return new Response(null, { status: 404 });
+      }
+      const activity = host.observeLocalActivity();
+      return localObservationResponse(url.searchParams.get("nonce"), host.token, {
+        hostId: host.hostId,
+        instanceId,
+        version: HOST_VERSION,
+        activeAgents: activity.activeAgents,
+        pendingAgents: activity.pendingAgents,
+        busyJobs: activity.busyJobs,
+        activeAgentSummaries: activity.activeAgentSummaries,
+      });
+    }
+    return app.fetch(request, context);
+  },
+  hostname: config.host,
+  port: config.port,
+});
+// Acquire the listening socket before creating the database or recovering interrupted turns.
+await once(server, "listening");
+server.on("error", (err) => {
+  health.record({ subsystem: "transport", code: "http_server_error", severity: "error", detail: formatHostError(err) });
+});
+configureHttpServerTimeouts(server);
+const release = acquireServiceLease(join(config.dataDir, "instance.lease"), "Host data directory");
+process.once("exit", release);
+const resolvedBaseEnv =
+  process.env.RAMULUS_SKIP_SHELL_ENV === "1" ? sanitizeTempDirEnv(process.env) : await resolveUserShellEnv(process.env);
+for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
+  if (process.env[key] !== undefined && resolvedBaseEnv[key] === undefined) {
+    delete process.env[key];
+  } else if (resolvedBaseEnv[key] !== undefined && process.env[key] !== resolvedBaseEnv[key]) {
+    process.env[key] = resolvedBaseEnv[key];
+  }
+}
+const baseEnv = resolvedBaseEnv;
+const runtimeManager = new RuntimeManager({ runtimesDir: config.runtimesDir, env: baseEnv });
+const env = runtimeManager.resolveEnv(baseEnv);
+const computerDaemon = createHostComputerDaemonManager({
+  home: config.home,
+  env,
+  platform: process.platform,
+});
+const computerEnv: NodeJS.ProcessEnv = {
+  ...env,
+  RAMULUS_COMPUTER_SOCKET: computerDaemon.socketPath,
+  RAMULUS_COMPUTER_MEDIA_SOCKET: computerDaemon.mediaSocketPath,
+  ...(computerDaemon.binaryPath ? { RAMULUS_COMPUTER_BIN: computerDaemon.binaryPath } : {}),
+};
+let cliShimDir: string | undefined;
+try {
+  cliShimDir = ensureHostCliShim(config.dataDir, { env });
+} catch (error) {
+  health.record({
+    subsystem: "startup",
+    code: "cli_shim_failed",
+    severity: "warn",
+    detail: formatHostError(error),
+  });
+}
+const host = createHost(config, {
+  instanceId,
+  health,
+  env: baseEnv,
+  runtimeManager,
+  ...(managed && env.RAMULUS_MANAGED_HOST_ID ? { expectedHostId: env.RAMULUS_MANAGED_HOST_ID } : {}),
+  onDbMigrationProgress(event) {
+    if (event.phase === "backup") {
+      console.log(`[host:db] Backing up host.db before migrating v${event.fromVersion} -> v${event.toVersion}`);
+    } else if (event.phase === "step") {
+      console.log(
+        `[host:db] Applying SQLite migration v${event.currentVersion}/${event.toVersion}${event.stepName ? ` (${event.stepName})` : ""}`,
+      );
+    } else if (event.phase === "done") {
+      console.log(
+        `[host:db] SQLite schema migrated v${event.fromVersion} -> v${event.toVersion}${event.backupPath ? ` (backup: ${event.backupPath})` : ""}`,
+      );
+    }
+    if (managed && process.connected) {
+      process.send?.(
+        {
+          type: "migrating",
+          instanceId: managed,
+          phase: event.phase,
+          fromVersion: event.fromVersion,
+          toVersion: event.toVersion,
+          currentVersion: event.currentVersion,
+          ...(event.stepName ? { stepName: event.stepName } : {}),
+        },
+        () => {},
+      );
+    }
+  },
+  routes: configuredDirectRoutes(env),
+  adapters: createAgentAdapters({
+    env,
+    managedRoot: agentSoftwareRoot(config.dataDir),
+    ...(cliShimDir ? { cliShimDir } : {}),
+  }),
+  agentSoftware: { env, autoCheckOnStart: true },
+  computerSocketPath: computerDaemon.socketPath,
+  computerMediaSocketPath: computerDaemon.mediaSocketPath,
+  ensureComputerDaemon: (signal) => computerDaemon.ensureRunning(signal),
+  computerExtensions: ({ ipcClient }) => [createComputerExtension({ env: computerEnv, ipcClient })],
+});
+void computerDaemon
+  .ensureRunning()
+  .then((ok) => {
+    if (ok) void host.computerIpc.connect().catch(() => {});
+  })
+  .catch(() => {});
+const boundAddress = server.address();
+if (boundAddress && typeof boundAddress !== "string") {
+  host.setBoundPort(boundAddress.port);
+}
+const detachUpgrade = attachServerUpgrade(server as Parameters<typeof attachServerUpgrade>[0], host);
+app = createApp(host);
+const resolvedAgentSocketPath = resolveAgentSocketPath(config.dataDir);
+if (resolvedAgentSocketPath) {
+  agentApp = createApp(host, { agentSocket: true });
+  try {
+    agentSocket = await startAgentSocketServer(resolvedAgentSocketPath, (request, context) =>
+      agentApp ? agentApp.fetch(request, context) : new Response("Host is starting", { status: 503 }),
+    );
+    host.setAgentSocketPath(agentSocket.socketPath);
+  } catch (error) {
+    agentApp = undefined;
+    console.error("[host] Agent Unix socket startup failed (falling back to loopback HTTP):", error);
+  }
+}
+
+const address = server.address();
+let listeningUrl: string | null = null;
+if (address && typeof address !== "string") {
+  const hostname = address.family === "IPv6" ? `[${address.address}]` : address.address;
+  listeningUrl = `http://${hostname}:${address.port}`;
+  console.log(`Ramulus Host ${config.hostName} listening on ${listeningUrl}`);
+}
+console.log(`Data: ${config.dataDir}${config.webDist ? ` · Web/H5: ${config.webDist}` : " · Web/H5 not built"}`);
+if (config.host !== "127.0.0.1" && config.host !== "localhost" && config.host !== "::1") {
+  console.log("Reachable from other devices: pair a browser with `ramulus host pair`.");
+}
+
+let stopSelfHotWatcher: (() => void) | null = null;
+let closing = false;
+const isPrimaryLoopback =
+  config.host === "127.0.0.1" || config.host === "localhost" || config.host === "::1" || config.host === "[::1]";
+const boundPort = boundAddress && typeof boundAddress !== "string" ? boundAddress.port : config.port;
+
+// Dynamic secondary LAN listeners: allow toggling "Allow LAN connections" without restarting
+// or dropping loopback Desktop SSE connections.
+interface LanListenerEntry {
+  server: ReturnType<typeof serve>;
+  detachUpgrade: () => void;
+}
+const lanListeners = new Map<string, LanListenerEntry>();
+let lanSyncChain: Promise<void> = Promise.resolve();
+
+async function closeLanServer(entry: LanListenerEntry): Promise<void> {
+  entry.detachUpgrade();
+  if ("closeAllConnections" in entry.server) entry.server.closeAllConnections();
+  await new Promise<void>((resolve) => {
+    entry.server.close(() => resolve());
+  });
+}
+
+function syncLanListeners(enabled: boolean): Promise<void> {
+  lanSyncChain = lanSyncChain
+    .catch(() => {})
+    .then(async () => {
+      if (closing) return;
+      if (!isPrimaryLoopback) {
+        host.remoteAccess.setLanActive(true);
+        return;
+      }
+      if (!enabled || boundPort <= 0) {
+        const entries = [...lanListeners.values()];
+        lanListeners.clear();
+        await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
+        host.remoteAccess.setLanActive(false);
+        return;
+      }
+      const targetIps = new Set(listLanIps());
+      for (const [ip, entry] of [...lanListeners.entries()]) {
+        if (!targetIps.has(ip)) {
+          lanListeners.delete(ip);
+          await closeLanServer(entry);
+        }
+      }
+      for (const ip of targetIps) {
+        if (lanListeners.has(ip) || closing) continue;
+        const lanServer = serve({
+          fetch(request, context) {
+            if (!app) return new Response("Host is starting", { status: 503 });
+            return app.fetch(request, context);
+          },
+          hostname: ip,
+          port: boundPort,
+        });
+        try {
+          await new Promise<void>((resolve, reject) => {
+            const onListening = () => {
+              lanServer.off("error", onError);
+              resolve();
+            };
+            const onError = (err: Error) => {
+              lanServer.off("listening", onListening);
+              reject(err);
+            };
+            lanServer.once("listening", onListening);
+            lanServer.once("error", onError);
+          });
+          if (closing) {
+            await new Promise<void>((resolve) => lanServer.close(() => resolve()));
+            break;
+          }
+          configureHttpServerTimeouts(lanServer);
+          lanServer.on("error", (err) => {
+            health.record({
+              subsystem: "transport",
+              code: "lan_server_error",
+              severity: "warn",
+              detail: `${ip}:${boundPort} — ${formatHostError(err)}`,
+            });
+          });
+          const lanDetach = attachServerUpgrade(lanServer as Parameters<typeof attachServerUpgrade>[0], host);
+          lanListeners.set(ip, { server: lanServer, detachUpgrade: lanDetach });
+        } catch (err) {
+          console.warn(`[host] Could not bind LAN listener on ${ip}:${boundPort}:`, err);
+          lanServer.close();
+        }
+      }
+      host.remoteAccess.setLanActive(lanListeners.size > 0);
+    });
+  return lanSyncChain;
+}
+
+async function closeAllLanListeners(): Promise<void> {
+  await lanSyncChain.catch(() => {});
+  const entries = [...lanListeners.values()];
+  lanListeners.clear();
+  await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
+}
+
+type RelayHandle = Awaited<ReturnType<typeof startConfiguredRelay>>;
+let relay: RelayHandle = null;
+let activeRelayKey: string | null = null;
+let relaySyncChain: Promise<void> = Promise.resolve();
+
+function desiredRelayConfigKey(): { key: string | null; hasAnyEnv: boolean } {
+  const hasAnyEnv = Boolean(
+    env.RAMULUS_RELAY_URL?.trim() ||
+      env.RAMULUS_RELAY_REGISTRATION_TOKEN?.trim() ||
+      env.RAMULUS_RELAY_ACCESS_TOKEN?.trim(),
+  );
+  const cfg = host.remoteAccess.getRelayRuntimeConfig();
+  if (!cfg) return { key: null, hasAnyEnv };
+  return { key: `${cfg.relayUrl}\0${cfg.registrationToken}\0${cfg.accessToken}`, hasAnyEnv };
+}
+
+function syncRelayRuntime(): Promise<void> {
+  relaySyncChain = relaySyncChain
+    .catch(() => {})
+    .then(async () => {
+      if (closing) return;
+      const { key, hasAnyEnv } = desiredRelayConfigKey();
+      if (key === activeRelayKey && (key !== null || !hasAnyEnv)) return;
+
+      const prev = relay;
+      relay = null;
+      activeRelayKey = null;
+      relayApp = undefined;
+      host.setRelayRoute(null);
+      if (prev) {
+        await prev.close().catch(() => {});
+      }
+      if (closing) return;
+
+      if (!key) {
+        if (hasAnyEnv) {
+          host.remoteAccess.setRelayStatus({
+            state: "error",
+            connected: false,
+            error: "Relay requires a valid WSS/loopback-WS URL and distinct 32–128 char URL-safe tokens",
+            hostPublicKey: null,
+          });
+        } else {
+          const mode = host.remoteAccess.getConfig().relayMode;
+          host.remoteAccess.setRelayStatus({
+            state: mode === "off" ? "off" : "unconfigured",
+            connected: false,
+            error: null,
+            hostPublicKey: null,
+          });
+        }
+        return;
+      }
+
+      try {
+        relayApp = createApp(host, { relay: true });
+        const connector = await startConfiguredRelay(host, env, (request) =>
+          relayApp ? relayApp.fetch(request) : new Response("Host is starting", { status: 503 }),
+        );
+        if (!connector) {
+          relayApp = undefined;
+          host.setRelayRoute(null);
+          return;
+        }
+        if (closing) {
+          await connector.close();
+          relayApp = undefined;
+          host.setRelayRoute(null);
+          return;
+        }
+        relay = connector;
+        activeRelayKey = key;
+      } catch (error) {
+        relayApp = undefined;
+        host.setRelayRoute(null);
+        const msg = error instanceof Error ? error.message : String(error);
+        host.remoteAccess.setRelayStatus({
+          state: "error",
+          connected: false,
+          error: msg,
+          hostPublicKey: null,
+        });
+        console.error("[host] Relay startup failed (local Host remains active):", error);
+      }
+    });
+  return relaySyncChain;
+}
+
+host.remoteAccess.setRuntimeHooks({
+  onLanEnabledChanged: (enabled) => syncLanListeners(enabled),
+  onRelayConfigChanged: () => syncRelayRuntime(),
+});
+
+// Restore persisted LAN listener & Relay runtimes in the background after local HTTP is mounted.
+if (host.remoteAccess.getConfig().lanEnabled && isPrimaryLoopback) {
+  void syncLanListeners(true);
+}
+void syncRelayRuntime();
+
+async function closeRelay(): Promise<void> {
+  await Promise.race([
+    relaySyncChain.catch(() => {}),
+    new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2_000);
+      timer.unref?.();
+    }),
+  ]);
+  const active = relay;
+  relay = null;
+  activeRelayKey = null;
+  if (active) {
+    await active.close();
+  }
+}
+
+async function shutdown(signal: string, fatal = false) {
+  if (closing) return;
+  closing = true;
+  console.log(`Received ${signal}, closing Agent sessions…`);
+  const hardWatchdog = setTimeout(() => {
+    console.error(`[host] Shutdown exceeded ${HOST_SHUTDOWN_DEADLINE_MS}ms hard deadline; forcing exit`);
+    try {
+      release();
+    } catch {
+      // ignore lease release error during forced exit
+    }
+    try {
+      if (managed) recordManagedClosure(config.home, managed, false);
+    } catch {
+      // ignore closure write error during forced exit
+    }
+    process.exit(1);
+  }, HOST_SHUTDOWN_DEADLINE_MS);
+  hardWatchdog.unref?.();
+  stopSelfHotWatcher?.();
+  stopSelfHotWatcher = null;
+  detachUpgrade();
+  app = undefined;
+  relayApp = undefined;
+  agentApp = undefined;
+  host.setAgentSocketPath(null);
+  const agentSocketClosed = agentSocket ? agentSocket.close() : Promise.resolve();
+  agentSocket = null;
+  const listenerClosed = new Promise<void>((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+  if ("closeAllConnections" in server) server.closeAllConnections();
+  try {
+    const results = await Promise.allSettled([listenerClosed, closeAllLanListeners(), agentSocketClosed, closeRelay()]);
+    await host.close();
+    await computerDaemon.stop().catch(() => {});
+    const failures = results.filter((result) => result.status === "rejected");
+    if (failures.length)
+      throw new AggregateError(
+        failures.map((result) => result.reason),
+        "Host transport cleanup failed",
+      );
+    release();
+    clearTimeout(hardWatchdog);
+    if (managed) recordManagedClosure(config.home, managed, true);
+    // Resources closed cleanly, but a fatal runtime fault still needs supervisor recovery.
+    process.exit(fatal ? 1 : 0);
+  } catch (error) {
+    console.error("Host resource cleanup failed:", error);
+    release();
+    clearTimeout(hardWatchdog);
+    if (managed) recordManagedClosure(config.home, managed, false);
+    process.exit(1);
+  }
+}
+// Install runtime process guards only after startup, socket bind, lease acquisition, and Host boot succeed,
+// so fatal startup failures (EADDRINUSE, active lease conflict, corrupt schema) still fail fast with exit code 1.
+installProcessGuards({
+  health,
+  onFatal(reason) {
+    void shutdown(reason, true);
+  },
+});
+process.on("SIGINT", () => void shutdown("SIGINT"));
+process.on("SIGTERM", () => void shutdown("SIGTERM"));
+if (managed) {
+  process.on("disconnect", () => void shutdown("supervisor disconnect"));
+  process.on("message", (message: { type?: unknown; instanceId?: unknown } | null) => {
+    if (message?.type === "shutdown" && message.instanceId === managed) void shutdown("supervisor request");
+    if (closing || !process.connected) return;
+    const reply = managedHostLivenessReply(message, managed);
+    if (reply) process.send?.(reply, () => {});
+  });
+  if (process.connected)
+    process.send?.({ type: "ready", instanceId: managed, livenessVersion: MANAGED_HOST_LIVENESS_VERSION }, (error) => {
+      if (error) void shutdown("supervisor disconnect");
+    });
+  else void shutdown("supervisor disconnect");
+}
+
+if (devIpc || selfHotSwap) {
+  const srcDir = dirname(fileURLToPath(import.meta.url));
+  const { createAppHotSwapper, startSelfHotWatcher } = await import("./dev/hot-swap.ts");
+  const swapper = createAppHotSwapper({
+    srcDir,
+    host,
+    includeRelay: true,
+    includeAgentSocket: Boolean(agentSocket),
+    onSwap({ app: nextApp, relayApp: nextRelayApp, agentApp: nextAgentApp }) {
+      if (closing) return;
+      app = nextApp;
+      if (nextRelayApp && relay) relayApp = nextRelayApp;
+      if (nextAgentApp && agentSocket) agentApp = nextAgentApp;
+    },
+  });
+  if (devIpc) {
+    const reply = (msg: DevChildMessage) => {
+      if (process.connected) process.send?.(msg);
+    };
+    process.on("disconnect", () => void shutdown("dev runner disconnect"));
+    process.on("message", (raw: DevParentMessage | null) => {
+      if (!raw || typeof raw !== "object") return;
+      if (raw.type === "dev.shutdown") {
+        void shutdown("dev reload");
+      } else if (raw.type === "dev.hotSwap") {
+        void swapper.swap().then((result) => {
+          reply({ type: "dev.hotSwapped", requestId: raw.requestId, ...result });
+        });
+      } else if (raw.type === "dev.queryStatus") {
+        const activeTurns = host.repo.activeAgentStatusRows().filter((a) => host.runtime.isActive(a.id)).length;
+        reply({
+          type: "dev.status",
+          requestId: raw.requestId,
+          activeTurns,
+          openTerminals: host.terminals.activeCount(),
+        });
+      }
+    });
+    reply({
+      type: "dev.ready",
+      pid: process.pid,
+      url: listeningUrl,
+      instanceId,
+      hydratedExecutors: host.executors.hasHydrated(),
+      startupMs: Math.round(performance.now() - bootStart),
+    });
+  } else if (selfHotSwap) {
+    stopSelfHotWatcher = startSelfHotWatcher(srcDir, swapper);
+  }
+}

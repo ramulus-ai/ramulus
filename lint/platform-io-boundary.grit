@@ -1,0 +1,39 @@
+// Enforces the platform-io.ts boundary in @ramulus/workbench-ui so Desktop (Electron),
+// Mobile (Capacitor), and Web/H5 share one safe external-link and clipboard path.
+or {
+  `window.open($...)` as $call where {
+    register_diagnostic(
+      span = $call,
+      message = "Do not call window.open() directly in workbench-ui; use openExternalUrl() from platform-io.ts.",
+      severity = "error"
+    )
+  },
+  `navigator.clipboard.writeText($...)` as $call where {
+    register_diagnostic(
+      span = $call,
+      message = "Do not call navigator.clipboard.writeText() directly in workbench-ui; use copyClientText() from platform-io.ts.",
+      severity = "error"
+    )
+  },
+  `navigator.clipboard?.writeText($...)` as $call where {
+    register_diagnostic(
+      span = $call,
+      message = "Do not call navigator.clipboard?.writeText() directly in workbench-ui; use copyClientText() from platform-io.ts.",
+      severity = "error"
+    )
+  },
+  `navigator.clipboard.readText($...)` as $call where {
+    register_diagnostic(
+      span = $call,
+      message = "Do not call navigator.clipboard.readText() directly in workbench-ui; use readClientText() from platform-io.ts.",
+      severity = "error"
+    )
+  },
+  `navigator.clipboard?.readText($...)` as $call where {
+    register_diagnostic(
+      span = $call,
+      message = "Do not call navigator.clipboard?.readText() directly in workbench-ui; use readClientText() from platform-io.ts.",
+      severity = "error"
+    )
+  }
+}

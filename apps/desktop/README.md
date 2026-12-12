@@ -1,0 +1,60 @@
+# @ramulus/desktop
+
+[简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
+
+Desktop ships license and copyright notices in `Resources/legal/` (`resources/legal/` on Windows and Linux). Release installers include uv, uvx and ripgrep. Use an existing Bun or Git installation, or install Bun and Windows MinGit on demand through runtime management. Initial downloads require a network connection.
+
+The embedded browser keeps a weak reference to the selected node in the owned guest's isolated world. The capture dock reads live bounds there, and the Desktop clipboard bridge writes captured text directly from the trusted Workbench renderer without transferring focus.
+
+Ramulus Desktop runs on Electron.
+
+The desktop client uses `@ramulus/workbench-ui`. Only its own renderer's main frame can invoke the preload bridge. Sandboxed GenUI and scripted HTML preview iframes are served over a dedicated main-process `ramulus-sandbox://frame/<token>` custom protocol (`src/main/sandbox-frame.ts`) with unguessable 192-bit tokens, bounded LRU memory, active-token `will-frame-navigate` allowlisting, and a non-bypassable ceiling CSP (`connect-src 'none'; object-src 'none'; frame-src 'none'`) so untrusted preview scripts and `<base href>` work in packaged builds without weakening the main renderer's strict `script-src 'self'; base-uri 'none'` CSP. The bridge provides a local Host connection, narrow local service management operations, the system folder picker, Finder reveal for registered local Workspace directories, HTTP(S) links, allowlisted macOS Privacy & Notification settings panes (`microphone` / `camera` / `screen_recording` / `accessibility` / `full_disk_access` / `automation` / `local_network` / `notifications`) via the `systemPermissions` inspection/request/LAN-probe bridge (`src/main/system-permissions.ts`) plus embedded Computer daemon management and refresh (`refreshComputerRuntime`, `src/main/computer.ts`) and clean app relaunch, bilingual (`en` / `zh-CN`) native chrome across the Application Menu (`src/main/menu.ts`, keeping `⌘W`/`⌘R`/`⌘+`/`⌘-`/`⌘0` under Workbench ownership without hijacking custom bindings), multi-DPI adaptive tray icons (`ramulus-tray*-template.png` / `@2x.png` on macOS, light/dark adaptive icons + Taskbar `setOverlayIcon` / `flashFrame` on Windows, AppIndicator menu on Linux) paired with a left-click Tier-4 frosted glass Tray Popover (`src/main/tray-panel.ts`), right-click localized native context menu (`src/main/tray.ts`), floating Quick Entry companion window (`src/main/quick-entry.ts`), native dialogs, and updater status (pre-resolved in the main process via `app.getPreferredSystemLanguages()` / `app.getLocale()`, synced live with the Workbench locale, and backed by localized macOS permission usage descriptions in `build/en.lproj/InfoPlist.strings` and `build/zh-Hans.lproj/InfoPlist.strings`), native display scaling via `webFrame.setZoomFactor` paired with main-process macOS traffic-light re-centering (`ramulus:set-window-zoom`, pre-applied on boot before mount), persisted multi-display window bounds (`src/main/window-bounds.ts`), native system notifications with tag deduplication, urgent attention bounce/flash, and click-to-focus Agent/Pet/Plans deep-linking, and a hardened embedded Browser controller (`src/main/browser.ts`) that locks down sandboxed `<webview>` guests (`persist:ramulus-browser-*` partitions, stripped guest preloads, no Node access, owned-guest IPC checks, and controlled non-editing shortcut forwarding back to the Workbench) for live page capture, isolated-world element inspection, appearance emulation, cookie/extension management, and local server discovery.
+
+Run `pnpm dev` from the repository root (enables in-process L1 HTTP/command hot-swap on the dev-managed Host). For full L1 + L2 Host auto-reload alongside Desktop, run `pnpm dev:all` (or `pnpm dev:all --takeover` to replace an idle managed Host).
+
+The left-click Tray Popover defaults to palette-matched opaque surfaces at 0% translucency and opts in to native macOS `under-window` vibrancy whenever translucency is raised above 0% (reverting cleanly when reduced transparency is active), syncs all six Workbench palettes and Light/Dark appearance, and renders bundled Workbench executor artwork, living status indicators, relative timestamps, and project context without network access. On macOS, the menu bar icon stays the pure Ramulus silhouette while idle or running and only adds a refined attention dot when items require user action (or dims when offline).
+
+Desktop mounts independently of the local Host. On application startup it can ask the local supervisor to start a managed Host with system Node. Desktop exit leaves the managed Host running. Settings offers review, confirmation, and original operation lookup. A deliberate stop suppresses future automatic startup until an explicit start succeeds. A separately started Host is available to the Workbench as an external instance.
+
+On macOS, Desktop checks the managed supervisor’s login session at startup and on system resume or screen unlock. When the session has expired, Desktop waits for active and queued Agents and background jobs to finish before replacing the supervisor and Host. Wake checks run even when automatic build upgrades are disabled and respect a deliberate Host stop.
+
+With **Keep running in menu bar / tray on close** enabled (the default), closing the main window or choosing **Close Workbench** (`⌘Q` on macOS, `Ctrl+Q` on Windows and Linux) releases the Workbench renderer. The native tray menu stays available to reopen the Workbench, Settings, or Quick Entry. Live activity counts and desktop notifications resume when the Workbench reopens. **Quit Ramulus Desktop** exits the tray and Desktop process. To stop the managed Host, use its service controls in Settings.
+
+For a different port, set `RAMULUS_HOST_URL` to the matching loopback HTTP origin. Set `RAMULUS_HOME` to the same home as the Host when reusing a running instance. Desktop authenticates the loopback listener before requesting Host data with the local operator credential.
+
+The local Host service owns Desktop and CLI pairing records. Desktop reads the shared connections on startup and revalidates them when the window returns to focus. New pairings connect immediately. Replacing a pairing preserves its connection switch, alias, and an available preferred route.
+
+Managed Host listens on loopback by default. Set `RAMULUS_HOST_LISTEN=0.0.0.0` with an IPv4 local origin, or `RAMULUS_HOST_LISTEN=::` with an IPv6 local origin, to listen on local network interfaces. Configure advertised HTTPS LAN or Tailscale origins separately on the Host.
+
+The account menu and Settings › General use the main window's native full-screen control. The shared Workbench follows native enter and leave events, including changes initiated from the system menu.
+
+An installed build must provide the Node-compatible Host entry through `RAMULUS_HOST_ENTRY` when it is not available at the repository-relative location.
+
+The packaged CLI keeps its `cli/main.mjs` entry together with its `cli/chunks/` modules under Desktop resources. The Host-managed shim points to the entry.
+
+## Software updates
+
+Settings › About & Updates offers Stable and Beta, three update modes, and a seven-day pause. Automatic installs a downloaded installer when the app quits. Ask before installing downloads in the background and waits for an explicit restart. Manual checks only run on request. A check started from Settings bypasses the background schedule and pause. The managed Host keeps running when Desktop exits. Its existing idle-gated upgrade handles the Host version shipped in the new installation.
+
+The background check starts at least one minute after launch and runs at most once per 12 hours on Stable or six hours on Beta. Normal downloads surface a reminder after 24 hours. Important downloads surface immediately. Dismissing the reminder is remembered for that release. Settings continues to show the downloaded update and its install action.
+
+Tray actions open About & Updates to show check progress or review a downloaded release. The tray panel respects dismissed reminders. The update card links to the release notes and lets users restart after saving any edited files.
+
+Packaged Host resources include the supervisor and the WAL checkpoint worker. The Host build manifest fingerprints both entries, and the checkpoint worker loads the SQLite addon staged with the Host.
+
+The release workflow stamps `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` into the Desktop, bundled Host and CLI, and the Web About page. It creates one GitHub Release after all installer builds finish, with checksums and both Mac architectures in the Mac manifest. The annotated tag subject supplies a short update summary for Desktop and Web. Prefix the subject with `[important] ` to mark an important update. Tags require signed and notarized macOS artifacts and signed Windows artifacts. Manual workflow runs produce preview artifacts. Linux app updates use AppImage. Use the package manager to upgrade DEB and RPM installations.
+
+For local macOS packaging (`pnpm --filter @ramulus/desktop package:local`), run `pnpm --filter @ramulus/desktop setup:mac-cert` once to create and trust a self-signed `"Ramulus Local"` code-signing certificate in the login keychain. `package:local` automatically discovers `"Ramulus Local"` (override via `APPLE_SIGNING_IDENTITY` or pass `APPLE_SIGNING_IDENTITY=-` to force ad-hoc) and signs nested Mach-O binaries, frameworks, helpers, and the outer `.app` bundle inside-out so macOS TCC permissions (Accessibility, Screen Recording, Local Network, Microphone/Camera) and Keychain ACLs (`Ramulus Safe Storage`) remain stable across rebuilds.
+
+Electron stores its profile and session data in the `desktop` directory under `RAMULUS_HOME` (`~/.ramulus` by default). For an isolated trial, set `RAMULUS_HOME` to a directory owned by that trial (which also isolates user spaces under `<RAMULUS_HOME>/spaces`; pass `RAMULUS_SPACES_DIR` or `RAMULUS_PERSONAL_DIR` only when overriding their location separately).
+
+On macOS, the main window launches opaque (`translucency: false`, `0%`) by default so GPU- or memory-constrained machines incur zero native vibrancy overhead until opted in; raising translucency above `0%` enables native `under-window` vibrancy with `visualEffectState: "followWindow"` via `ramulus:set-translucency`, while returning to `0%` (or enabling macOS Reduce Transparency) calls `setVibrancy(null)` and switches back to a palette-matched opaque window canvas persisted across launches. The main process also publishes window inactivity (`ramulus:window-activity` after a 5-second blur grace period or immediately on hide/minimize) so the Workbench pauses infinite animations and throttles background clocks, and the Desktop Browser Live Bridge (`src/main/browser-bridge.ts`) launches offscreen automation `BrowserWindow`s with `backgroundThrottling: true`, unthrottling only during active commands with a 1.5s trailing cooldown and capping idle pools at 3 windows / 3 minutes.
+
+- Main entry: `src/main/index.ts`
+- Workspace dependencies: `@ramulus/core`, `@ramulus/client`, `@ramulus/host-service`, `@ramulus/workbench-ui`, `@ramulus/i18n`
+
+[Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
+
+## Linux containers and Android UserLAnd
+
+The native Desktop requires a Linux environment that can start Chromium's process sandbox. If startup exits with a zygote error or `SIGTRAP`, run the matching stock Electron executable with `--version` in the same session. If it also fails, the runtime cannot start before Ramulus loads. Keep the sandbox enabled. In this environment, use [the standalone Host and Web Workbench](../host/README.md#run-from-the-repository). The Host can also start [the standalone Linux Computer daemon](../../docs/en/architecture/computer-control.md#runtime-ownership-and-os-permissions) in a graphical session.

@@ -1,0 +1,2845 @@
+/* Left destination sidebars: refined hierarchy, borderless depth-scaled icons, gutter-separated pills,
+   cubic-Bézier lineage rails, fluid disclosures & FLIP motion, sliding tracks and warm empty states.
+   Scoped to `.sb` and `.sbb[data-tree]` so Settings `.set-nav` and right-sidebar `.ftree` remain independent. */
+
+/* ── Top controls: filter, quick actions, sliding segmented track ─────────── */
+/* Sidebar rendered inside a mobile BottomSheet (Spec / History / Extensions) */
+.sb.mob-sb-sheet {
+  position: static;
+  grid-column: auto;
+  grid-row: auto;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+.sb.mob-sb-sheet .sb-top {
+  padding: 2px 2px 8px;
+}
+.sb.mob-sb-sheet .sbb[data-tree] {
+  padding: 2px 0 16px;
+  overflow: visible;
+}
+
+.sb .sb-top {
+  padding: 2px 10px 8px;
+  gap: 6px;
+}
+
+.sb .sb-filter {
+  height: var(--filter-h, 32px);
+  padding: 0 6px 0 11px;
+  gap: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-well);
+  border: 1px solid var(--chrome-border);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+  margin-top: 4px;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+.sb .sb-filter.lead {
+  height: var(--filter-h, 32px);
+  margin: calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2 - 2px) 0 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .sb-filter:hover:not(.is-disabled) {
+    background: var(--chrome-well-hover);
+    border-color: color-mix(in oklab, var(--text) 14%, var(--chrome-border));
+  }
+}
+
+.sb .sb-filter:focus-within {
+  background: var(--chrome-well-focus);
+  border-color: color-mix(in oklab, var(--focus) 58%, var(--border));
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--focus) 14%, transparent);
+}
+
+.sb .sb-filter .i {
+  width: 14px;
+  height: 14px;
+  color: var(--secondary);
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+
+.sb .sb-filter:focus-within > .i {
+  color: var(--brand-accent);
+}
+
+.sb .sb-filter input {
+  font-size: var(--text-nav, 13.5px);
+  color: var(--text);
+}
+
+.sb .sb-filter input::placeholder {
+  color: color-mix(in oklab, var(--secondary) 82%, transparent);
+}
+
+.sb .sb-filter.is-disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+}
+
+.sb-filter-clear {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-spring);
+  animation: sb-pop-in 140ms var(--ease-expo);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb-filter-clear:hover {
+    background: color-mix(in oklab, var(--text) 12%, transparent);
+    color: var(--text);
+  }
+}
+
+.sb-filter-clear:active {
+  transform: scale(0.9);
+}
+
+.sb-filter-clear .i {
+  width: 11px;
+  height: 11px;
+}
+
+/* Quick actions — borderless direct icons aligned on the sidebar's optical spine */
+.sb .sb-create {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sb .act {
+  height: calc(var(--row-action, 34px) - 2px);
+  padding: 0 8px 0 6px;
+  gap: 8px;
+  border-radius: var(--radius-nav);
+  font-size: var(--text-nav, 13.5px);
+  font-weight: var(--weight-regular, 400);
+  color: color-mix(in oklab, var(--text) 88%, var(--secondary));
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform 110ms var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.sb .act.act-primary {
+  font-weight: var(--weight-medium, 500);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .act:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--text) 5.5%, transparent);
+    color: var(--text);
+  }
+  .sb .act.act-primary:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--brand-accent) 7%, transparent);
+  }
+}
+
+.sb .act:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1.5px var(--focus),
+    0 0 0 2px color-mix(in oklab, var(--focus) 14%, transparent);
+}
+
+.sb .act:active:not(:disabled) {
+  transform: scale(0.985);
+}
+
+.sb .act:disabled {
+  opacity: 0.64;
+}
+
+.sb .act-t {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb .act-ic {
+  width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sb .act-ic .i {
+  width: 15.5px;
+  height: 15.5px;
+  stroke-width: 1.78;
+  color: inherit;
+}
+
+.sb .act-ic .i[data-ic="plus"] {
+  stroke-width: 1.9;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .act:hover:not(:disabled) .act-ic {
+    color: var(--text);
+  }
+  .sb .act:hover:not(:disabled) .act-ic .i {
+    --ic-wash: 0.1;
+  }
+}
+
+.sb .act.act-primary .act-ic {
+  color: var(--brand-accent);
+}
+
+.sb .act.act-primary .act-ic .i {
+  --ic-wash: 0.13;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .act.act-primary:hover:not(:disabled) .act-ic {
+    color: var(--brand-accent);
+  }
+  .sb .act.act-primary:hover:not(:disabled) .act-ic .i {
+    --ic-wash: 0.22;
+  }
+}
+
+/* Quiet inline shortcut hints that stay calm alongside borderless action icons */
+.sb .act .kbd {
+  gap: 2px;
+  color: color-mix(in oklab, var(--secondary) 72%, transparent);
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+
+.sb .act .kbd .kbd-k {
+  min-width: auto;
+  height: auto;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium, 500);
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.sb .act .kbd .kbd-k[data-sym] {
+  font-size: var(--text-caption);
+}
+
+.sb .act .kbd .kbd-k[data-wide] {
+  padding: 0;
+  font-size: var(--text-micro);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .act:hover:not(:disabled) .kbd {
+    color: var(--secondary);
+  }
+}
+
+.sb .act:focus-visible .kbd {
+  color: var(--secondary);
+}
+
+/* Sliding segmented control */
+.sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 1px;
+  padding: 2px;
+  margin-top: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-track);
+  box-shadow: inset 0 1px 2px color-mix(in oklab, var(--text) 4%, transparent);
+}
+
+.sb-seg-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--tw, 0px);
+  height: var(--th, 0px);
+  transform: translate3d(var(--tx, 0px), var(--ty, 0px), 0);
+  border-radius: var(--radius-pill);
+  background: var(--chrome-pill);
+  box-shadow: var(--chrome-pill-shadow);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+}
+
+.sb-seg-thumb[data-ready="true"] {
+  opacity: 1;
+}
+
+.sb-seg[data-animated="true"] .sb-seg-thumb {
+  transition:
+    transform 220ms var(--ease-expo),
+    width 220ms var(--ease-expo);
+}
+
+.sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg button {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: var(--seg-h, 28px);
+  min-height: var(--seg-h, 28px);
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: var(--text-caption, 12px);
+  font-weight: 500;
+  color: var(--secondary);
+  background: transparent;
+  box-shadow: none;
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg button:hover {
+    color: var(--text);
+  }
+}
+
+.sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg button[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg:not([data-thumb-ready="true"]) button[aria-pressed="true"] {
+  background: var(--chrome-pill);
+  box-shadow: var(--chrome-pill-shadow);
+}
+
+.sb-seg-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg button .num {
+  margin-left: 0;
+  font-size: var(--text-micro);
+  opacity: 0.72;
+}
+
+.sb-seg-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: var(--radius-round);
+  background: var(--status-attention);
+  flex: none;
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--status-attention) 18%, transparent);
+}
+
+/* ── Sidebar scroll body, section headers & project groups ────────────────── */
+.sb .sbb[data-tree] {
+  padding: 2px 10px 20px;
+}
+
+.sb .sbb[data-tree] .sh {
+  padding: 10px 6px 5px;
+  gap: 4px;
+  font-size: var(--text-caption, 12px);
+  font-weight: 600;
+  letter-spacing: 0.025em;
+  color: color-mix(in oklab, var(--secondary) 86%, transparent);
+}
+
+.sb .sbb[data-tree] > .sh:first-child,
+.sb .sbb[data-tree] > .sb-section:first-child > .sh:first-child {
+  padding-top: 6px;
+}
+
+.sb .sbb[data-tree] .sh-count {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+  color: var(--secondary);
+}
+
+.sb .sbb[data-tree] .sh .ibtn {
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .sbb[data-tree] .sh .ibtn:hover {
+    background: color-mix(in oklab, var(--text) 7%, transparent);
+    color: var(--text);
+  }
+}
+
+.sb-section + .sb-section {
+  margin-top: 8px;
+}
+
+.sb-proj-group {
+  position: relative;
+}
+
+.sb-proj-group + .sb-proj-group {
+  margin-top: 6px;
+}
+
+.sb-proj-group[data-group-sep="true"] {
+  margin-top: 12px;
+  padding-top: 10px;
+}
+
+.sb-proj-group[data-group-sep="true"]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 8px;
+  right: 8px;
+  height: 1px;
+  background: color-mix(in oklab, var(--border) 62%, transparent);
+}
+
+.sb-ws-group {
+  position: relative;
+}
+
+.sb-ws-group + .sb-ws-group {
+  margin-top: 2px;
+}
+
+.sb-ws-group + .sb-ws-group.is-wt-child {
+  margin-top: 0;
+}
+
+/* ── Sidebar drag-and-drop reordering craft ───────────────────────────────── */
+.sb-proj-group[data-dragging="true"],
+.sb-ws-group[data-dragging="true"],
+.sb-agent-node[data-dragging="true"] {
+  opacity: 0.44;
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sb-proj-group[data-dragging="true"] > .row > .row-pill,
+.sb-ws-group[data-dragging="true"] > .row > .row-pill,
+.sb-agent-node[data-dragging="true"] > .row > .row-pill {
+  background: color-mix(in oklab, var(--brand-accent) 7%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 28%, transparent);
+}
+
+.sb-drop-line {
+  position: absolute;
+  left: var(--drop-indent, 0px);
+  right: 4px;
+  height: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-accent);
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand-accent) 18%, transparent);
+  pointer-events: none;
+  z-index: 6;
+  transform-origin: left center;
+  animation: sb-drop-in 120ms var(--ease-expo) both;
+}
+
+.sb-drop-line[data-side="before"] {
+  top: 1.5px;
+}
+
+.sb-drop-line[data-side="after"] {
+  bottom: 1.5px;
+}
+
+.sb-proj-group[data-group-sep="true"] > .sb-drop-line[data-side="before"] {
+  top: 10.5px;
+}
+
+.sb-drop-line::before {
+  content: "";
+  position: absolute;
+  left: -2.5px;
+  top: 50%;
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-round);
+  background: var(--brand-accent);
+  transform: translateY(-50%);
+}
+
+@keyframes sb-drop-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-drop-line {
+    animation: none;
+  }
+}
+
+/* ── Smooth collapse disclosure & FLIP wrapper ────────────────────────────── */
+.sb-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 210ms var(--ease-expo),
+    opacity 160ms var(--ease-expo);
+}
+
+.sb-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.sb-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+  transform: translateY(-3px);
+  transition: transform 210ms var(--ease-expo);
+}
+
+.sb-collapse[data-open="true"] > .sb-collapse-inner {
+  transform: translateY(0);
+}
+
+/* Single-item smooth height reveal for dynamically created/removed child sessions & ghost fork rows */
+.sb-item-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 230ms var(--ease-expo),
+    opacity 170ms var(--ease-expo);
+}
+
+.sb-item-reveal[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.sb-item-reveal[data-exiting="true"] {
+  pointer-events: none;
+}
+
+.sb-item-reveal-in {
+  overflow: hidden;
+  min-height: 0;
+  transform: translateY(-4px);
+  transition: transform 230ms var(--ease-expo);
+}
+
+.sb-item-reveal[data-open="true"] > .sb-item-reveal-in {
+  transform: translateY(0);
+}
+
+.sb-flip,
+.sb-agent-node {
+  display: block;
+}
+
+.sb-agent-node {
+  position: relative;
+  contain: layout style;
+}
+
+/* ── Rebuilt TreeRow surface: gutter-separated `.row-pill` ────────────────── */
+.sbb[data-tree] .row {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  min-height: 0;
+  padding: 1px 0;
+  gap: 0;
+  border-radius: 0;
+  background: transparent;
+  outline: none;
+  position: relative;
+  contain: layout style;
+  --row-bg: transparent;
+}
+
+.sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]) {
+  background: transparent;
+  box-shadow: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover {
+    background: transparent;
+  }
+}
+
+.sbb[data-tree] .row:focus-visible {
+  outline: none;
+}
+
+.sbb[data-tree] .row > .row-pill {
+  --row-pill-gap: 7px;
+  flex: 1;
+  min-width: 0;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: var(--row-pill-gap);
+  min-height: var(--row-sidebar, 32px);
+  padding: 0 8px 0 6px;
+  border-radius: var(--radius-nav);
+  color: var(--text);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 110ms var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover > .row-pill {
+    background: color-mix(in oklab, var(--text) 5%, transparent);
+  }
+}
+
+.sbb[data-tree] .row:active:not(:has(button:active)) > .row-pill {
+  transform: scale(0.988);
+}
+
+.sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]) > .row-pill {
+  background: var(--chrome-selection);
+  color: var(--selection-text);
+  box-shadow: var(--chrome-selection-shadow);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]):hover > .row-pill {
+    background: var(--chrome-selection-hover);
+  }
+}
+
+.sbb[data-tree] .row:focus-visible > .row-pill {
+  box-shadow:
+    inset 0 0 0 1.5px var(--focus),
+    0 0 0 2px color-mix(in oklab, var(--focus) 14%, transparent);
+}
+
+.sbb[data-tree] .row.drop-target {
+  box-shadow: none;
+}
+
+.sbb[data-tree] .row.drop-target > .row-pill {
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.sbb[data-tree] .row.unav > :not(.guide, .elbow) {
+  opacity: 0.62;
+}
+
+/* Crisp depth hierarchy scaled from --row-sidebar: Project → Workspace → Root Agent → Child → Grandchild */
+.sbb[data-tree] .row.proj > .row-pill {
+  min-height: calc(var(--row-sidebar, 32px) - 2px);
+  padding-inline: 5px 6px;
+}
+
+.sbb[data-tree] .row.proj .lbl .t {
+  font-weight: 600;
+  font-size: var(--text-meta, 13px);
+  letter-spacing: -0.005em;
+}
+
+.sbb[data-tree] .row.ws > .row-pill {
+  min-height: var(--row-sidebar, 32px);
+}
+
+.sbb[data-tree] .row.agent > .row-pill {
+  min-height: var(--row-sidebar, 32px);
+  padding: 0 6px 0 3px;
+  gap: 7px;
+  border-radius: var(--radius-nav);
+}
+
+.sbb[data-tree] .row.agent .lbl {
+  align-items: center;
+  gap: 5px;
+}
+
+.sbb[data-tree] .row.agent .lbl .t {
+  font-size: var(--text-nav, 13.5px);
+  font-weight: 400;
+  padding-top: 1px;
+}
+
+.sbb[data-tree] .row.agent .lbl .s {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  line-height: 1;
+}
+
+.sbb[data-tree] .row.agent .lbl .s:empty {
+  display: none;
+}
+
+.sbb[data-tree] .row.agent .lbl .s:not(:has(.apath, .sb-orch-pill, .sb-subagent-pill:not(.is-bg))) {
+  flex: none;
+}
+
+/* Keep agent titles clearly legible alongside compact orchestration / subagent pills */
+.sbb[data-tree] .row.agent .lbl:has(> .s > :is(.sb-orch-pill, .sb-subagent-pill)) .t {
+  flex: 0 100 auto;
+  min-width: clamp(64px, 46%, 116px);
+}
+
+.sbb[data-tree] .row.agent .lbl > .s:has(> .sb-orch-pill) {
+  min-width: 22px;
+}
+
+.sbb[data-tree] .row.agent .lbl .s > .apath {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbb[data-tree] .row.agent.has-kids .lbl .t {
+  font-weight: 500;
+}
+
+.sbb[data-tree] .row.agent[data-branch-active="true"] .lbl .t {
+  font-weight: 500;
+  color: var(--text);
+}
+
+/* Child Agents (d = 3): noticeably tighter pitch, lighter visual weight, crisp nesting hierarchy */
+.sbb[data-tree] .row.agent.is-child > .row-pill {
+  min-height: calc(var(--row-sidebar, 32px) - 3px);
+  border-radius: 9px;
+}
+
+.sbb[data-tree] .row.agent.is-child .lbl .t {
+  font-size: var(--text-meta, 13px);
+  color: color-mix(in oklab, var(--text) 86%, var(--secondary));
+}
+
+/* Grandchild & deeper Agents (d >= 4): nimble nested thread cadence */
+.sbb[data-tree] .row.agent.is-deep > .row-pill {
+  min-height: calc(var(--row-sidebar, 32px) - 5px);
+  border-radius: 8.5px;
+}
+
+.sbb[data-tree] .row.agent.is-deep .lbl .t {
+  font-size: var(--text-caption, 12.5px);
+  color: color-mix(in oklab, var(--text) 78%, var(--secondary));
+}
+
+.sbb[data-tree] .row.agent[aria-current="true"] .lbl .t,
+.sbb[data-tree] .row.agent.is-child[aria-current="true"] .lbl .t,
+.sbb[data-tree] .row.agent.is-deep[aria-current="true"] .lbl .t {
+  color: var(--text);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row.agent:hover .lbl .t,
+  .sbb[data-tree] .row.agent.is-child:hover .lbl .t,
+  .sbb[data-tree] .row.agent.is-deep:hover .lbl .t {
+    color: var(--text);
+  }
+}
+
+.sbb[data-tree] .row.agent.is-unread .lbl .t,
+.sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]) .lbl .t,
+.sbb[data-tree] .row.agent:is([aria-current="true"], [aria-current="page"]) .lbl .t,
+.sbb[data-tree] .row.agent.has-kids:is([aria-current="true"], [aria-current="page"]) .lbl .t {
+  font-weight: 600;
+}
+
+.sbb[data-tree] .row.agent.archived > .row-pill {
+  opacity: 0.65;
+}
+
+/* Clean, borderless direct icons for Projects, Workspaces & flat nav rows (no clunky card boxes) */
+.sb-ic-badge {
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--secondary);
+  background: transparent;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-spring);
+}
+
+.sb-ic-badge .i {
+  width: 14.5px;
+  height: 14.5px;
+  stroke-width: 1.7;
+}
+
+.sbb[data-tree] .row.proj.is-personal .proj-badge {
+  color: var(--brand-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover .sb-ic-badge {
+    color: var(--text);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row.proj.is-personal:hover .proj-badge {
+    color: var(--brand-accent);
+  }
+}
+
+.sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]) .sb-ic-badge {
+  color: var(--brand-accent);
+}
+
+.sbb[data-tree] .row[data-branch-active="true"] .wim,
+.sbb[data-tree] .row[data-branch-active="true"] .ws-badge {
+  color: var(--brand-accent);
+}
+
+/* Inline disclosure chevron anchored at the trailing edge (never shifts when `.hov` slides in) */
+.sbb[data-tree] .row-chev {
+  position: relative;
+  width: max(22px, calc(var(--row-sidebar, 32px) - 8px));
+  height: max(22px, calc(var(--row-sidebar, 32px) - 8px));
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-inline-start: -4px;
+  color: color-mix(in oklab, var(--secondary) 66%, transparent);
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree] .row-chev::after {
+  content: "";
+  position: absolute;
+  inset: -4px -6px -4px -1px;
+}
+
+.sbb[data-tree] .row-chev .i {
+  width: 11px;
+  height: 11px;
+  stroke-width: 1.9;
+  transition: transform 200ms var(--ease-spring);
+}
+
+.sbb[data-tree] .row-chev[data-open="true"] .i {
+  transform: rotate(90deg);
+}
+
+.sbb[data-tree] .row-chev:active {
+  transform: scale(0.9);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover .row-chev {
+    color: var(--secondary);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row-chev:hover {
+    background: color-mix(in oklab, var(--text) 8%, transparent);
+    color: var(--text);
+  }
+}
+
+/* Subtle pill counts, status tags & badges */
+.sbb[data-tree] .row > .row-pill > .meta,
+.sbb[data-tree] .row > .row-pill > .row-meta-slot .meta {
+  font: 500 var(--text-micro) / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--secondary);
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree] .row > .row-pill > .meta {
+  margin-left: auto;
+}
+
+.sbb[data-tree] .row > .row-pill > .row-meta-slot {
+  display: grid;
+  grid-template-columns: 1fr;
+  flex: none;
+  margin-inline-start: 0;
+  opacity: 1;
+  transform: scale(1);
+  transform-origin: center;
+  transition:
+    grid-template-columns 185ms var(--ease-expo) 0ms,
+    margin-inline-start 185ms var(--ease-expo) 0ms,
+    opacity 115ms var(--ease-standard) 0ms,
+    transform 140ms var(--ease-standard) 0ms;
+}
+
+.sbb[data-tree] .row > .row-pill > .row-meta-slot > .row-meta-in {
+  overflow: hidden;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+}
+
+.sbb[data-tree] .row > .row-pill > .row-meta-slot .meta:is(.ws-count, .kid-count) {
+  display: inline-grid;
+}
+
+.sbb[data-tree] .ws-count {
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  display: inline-grid;
+  place-items: center;
+  text-align: center;
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+  color: color-mix(in oklab, var(--secondary) 88%, transparent);
+}
+
+.sbb[data-tree] .kid-count {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4.5px;
+  border-radius: var(--radius-pill);
+  display: inline-grid;
+  place-items: center;
+  font: 500 var(--text-micro) / 1 var(--font-mono);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+  color: var(--secondary);
+}
+
+.sbb[data-tree] .ws-count.is-zero {
+  background: transparent;
+  opacity: 0.45;
+}
+
+.sbb[data-tree] .row:is([aria-current="true"], [aria-current="page"]) .ws-count {
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  color: var(--brand-accent);
+  opacity: 1;
+}
+
+.sbb[data-tree] .row .ws-count.is-att {
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+  color: var(--status-attention);
+  font-weight: 600;
+  opacity: 1;
+}
+
+.sb-pill-badge {
+  flex: none;
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  line-height: 1.25;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+  border: 1px solid color-mix(in oklab, var(--border) 68%, transparent);
+  white-space: nowrap;
+}
+
+.sb-meta-ic {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--secondary);
+  opacity: 0.78;
+}
+
+.sb-meta-ic.is-pin {
+  color: var(--brand-accent);
+  opacity: 0.9;
+}
+
+.sb-draft-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  color: var(--brand-accent);
+  flex: none;
+}
+
+.sb-draft-badge .i {
+  width: 11px;
+  height: 11px;
+}
+
+.sbb[data-tree] .tree-count {
+  min-width: 17px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font: 600 var(--text-micro) / 1 var(--font-mono);
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+/* Worktree owner micro-avatars trailing slot */
+.ws-signals {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+  flex: none;
+}
+
+/* ── Fluid in-flow hover action drawer (zero occlusion of inline buttons/chevrons, zero per-row backdrop-filter) ── */
+.sbb[data-tree] .row > .row-pill > .hov {
+  position: static;
+  inset: auto;
+  transform: none;
+  display: grid;
+  grid-template-columns: 0fr;
+  flex: none;
+  margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  z-index: auto;
+  transition:
+    grid-template-columns 200ms var(--ease-expo) 0ms,
+    margin-inline-start 200ms var(--ease-expo) 0ms,
+    opacity 115ms var(--ease-standard) 0ms,
+    visibility 0s linear 180ms;
+}
+
+.sbb[data-tree] .row > .row-pill > .hov > .hov-in {
+  overflow: hidden;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.sbb[data-tree] .row > .row-pill > .hov > .hov-in > * {
+  opacity: 0;
+  transform: translateX(4px) scale(0.88);
+  transition:
+    opacity 120ms var(--ease-standard) 0ms,
+    transform 180ms var(--ease-spring) 0ms,
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree] .row.menu-open > .row-pill > .hov,
+.sbb[data-tree] .row > .row-pill > .hov:focus-within {
+  grid-template-columns: 1fr;
+  margin-inline-start: -3px;
+  visibility: visible;
+  opacity: 1;
+  pointer-events: auto;
+  transition-delay: 0ms;
+}
+
+.sbb[data-tree] .row.menu-open > .row-pill > .hov > .hov-in > *,
+.sbb[data-tree] .row > .row-pill > .hov:focus-within > .hov-in > * {
+  opacity: 1;
+  transform: none;
+  transition-delay: 0ms;
+}
+
+.sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
+.sbb[data-tree] .row > .row-pill:has(> .hov:focus-within) > .row-meta-slot {
+  grid-template-columns: 0fr;
+  margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+  opacity: 0;
+  transform: scale(0.82);
+  pointer-events: none;
+  transition-delay: 0ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover > .row-pill > .hov {
+    grid-template-columns: 1fr;
+    margin-inline-start: -3px;
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    /* 60ms hover-intent buffer keeps rapid vertical sweeps calm while staying crisp on pause */
+    transition-delay: 60ms, 60ms, 60ms, 60ms;
+  }
+
+  .sbb[data-tree] .row:hover > .row-pill > .hov > .hov-in > * {
+    opacity: 1;
+    transform: translateX(0) scale(1);
+    transition-delay: 75ms, 75ms, 0ms, 0ms;
+  }
+
+  .sbb[data-tree] .row:hover > .row-pill > .hov > .hov-in > :nth-child(2) {
+    transition-delay: 98ms, 98ms, 0ms, 0ms;
+  }
+
+  .sbb[data-tree] .row:hover > .row-pill > .hov > .hov-in > :nth-child(3) {
+    transition-delay: 120ms, 120ms, 0ms, 0ms;
+  }
+
+  .sbb[data-tree] .row:hover > .row-pill > .row-meta-slot {
+    grid-template-columns: 0fr;
+    margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+    opacity: 0;
+    transform: scale(0.82);
+    pointer-events: none;
+    transition-delay: 55ms, 55ms, 50ms, 50ms;
+  }
+}
+
+.sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row > .row-pill > .hov,
+.sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row:is(.menu-open, :focus-within) > .row-pill > .hov {
+  grid-template-columns: 0fr;
+  margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition-delay: 0ms;
+}
+
+.sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row > .row-pill > .row-meta-slot,
+.sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row:is(.menu-open, :focus-within) > .row-pill > .row-meta-slot {
+  grid-template-columns: 1fr;
+  margin-inline-start: 0;
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+  transition-delay: 0ms;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row:hover > .row-pill > .hov {
+    grid-template-columns: 0fr;
+    margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+    transition-delay: 0ms;
+  }
+
+  .sbb[data-tree] .sb-wb-tree[data-reordering="true"] .row:hover > .row-pill > .row-meta-slot {
+    grid-template-columns: 1fr;
+    margin-inline-start: 0;
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+    transition-delay: 0ms;
+  }
+}
+
+/* Prevent legacy `.row:focus-within .hov` rule in shell.css from triggering on plain row focus */
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:focus-within:not(:hover, .menu-open) > .row-pill > .hov:not(:focus-within) {
+    grid-template-columns: 0fr;
+    margin-inline-start: calc(-1 * var(--row-pill-gap, 7px));
+    visibility: hidden;
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+.sbb[data-tree] .row .hov :is(.ibtn, .ic) {
+  width: max(22px, calc(var(--row-sidebar, 32px) - 8px));
+  height: max(22px, calc(var(--row-sidebar, 32px) - 8px));
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row .hov :is(.ibtn, .ic):hover {
+    background: color-mix(in oklab, var(--text) 9%, transparent);
+    color: var(--text);
+  }
+}
+
+.sbb[data-tree] .row > .row-pill > .hov > .hov-in > :is(.ibtn, .ic):active {
+  transform: scale(0.9);
+  transition-delay: 0ms;
+}
+
+/* ── Pure Borderless Agent Executor Icons with True Transparent Cutout ────── */
+.sbb[data-tree] .row > .row-pill > .idtw {
+  width: 16px;
+  height: 16px;
+  margin-right: 0;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: inherit;
+}
+
+.sbb[data-tree] .row > .row-pill > button.idtw {
+  cursor: pointer;
+}
+
+.sbb[data-tree] .row > .row-pill > .idtw > .amark {
+  --amark-size: 16.5px;
+  width: var(--amark-size);
+  height: var(--amark-size);
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  --b: 9.5px;
+  --bx: -2.5px;
+  --by: -2.5px;
+  --gap: 1.35px;
+  --pad: 0px;
+  transition:
+    transform var(--motion-feedback) var(--ease-spring),
+    opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree] .row.agent.is-child > .row-pill > .idtw > .amark {
+  --amark-size: 15px;
+  --b: 8.5px;
+  --bx: -2px;
+  --by: -2px;
+  --gap: 1.2px;
+}
+
+.sbb[data-tree] .row.agent.is-deep > .row-pill > .idtw > .amark {
+  --amark-size: 14px;
+  --b: 8px;
+  --bx: -2px;
+  --by: -2px;
+  --gap: 1.15px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover > .row-pill > .idtw > .amark {
+    transform: scale(1.06);
+  }
+}
+
+.sbb[data-tree] .row > .row-pill > .idtw > .amark .logo {
+  width: var(--amark-size);
+  height: var(--amark-size);
+}
+
+.sbb[data-tree] .row > .row-pill > .idtw > .amark .logo.ramulus :is(img, .brand-mark) {
+  width: calc(var(--amark-size) + 1px);
+  height: calc(var(--amark-size) + 1px);
+}
+
+/* Gently temper pure-black monochrome SVGs so they sit gracefully on warm palettes */
+.sbb[data-tree] .row > .row-pill > .idtw > .amark .logo.mono img {
+  opacity: 0.78;
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree] .row[aria-current="true"] > .row-pill > .idtw > .amark .logo.mono img {
+  opacity: 0.94;
+}
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row:hover > .row-pill > .idtw > .amark .logo.mono img {
+    opacity: 0.94;
+  }
+}
+
+:root[data-appearance="dark"] .sbb[data-tree] .row > .row-pill > .idtw > .amark .logo.mono img {
+  opacity: 0.88;
+}
+
+/* True transparent circular cutout around the state badge — zero white disc or patch */
+.sbb[data-tree] .row > .row-pill > .idtw > .amark[data-badge="true"] .logo {
+  -webkit-mask-image: radial-gradient(
+    circle at calc(100% - var(--bx) - var(--b) / 2) calc(100% - var(--by) - var(--b) / 2),
+    transparent calc(var(--b) / 2 + var(--gap)),
+    #000 calc(var(--b) / 2 + var(--gap) + 0.6px)
+  );
+  mask-image: radial-gradient(
+    circle at calc(100% - var(--bx) - var(--b) / 2) calc(100% - var(--by) - var(--b) / 2),
+    transparent calc(var(--b) / 2 + var(--gap)),
+    #000 calc(var(--b) / 2 + var(--gap) + 0.6px)
+  );
+}
+
+.sbb[data-tree] .row > .row-pill > .idtw > .amark .ov {
+  width: var(--b);
+  height: var(--b);
+  right: var(--bx);
+  bottom: var(--by);
+  border-radius: var(--radius-round);
+  background: none;
+  padding: 0;
+  box-shadow: none;
+}
+
+/* ── Workspace cell (.ws-two) inside Workbench rails tree ─────────────────── */
+.sbb[data-tree="rails"] .ws-two {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sbb[data-tree="rails"] .ws-two .l1 {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.sbb[data-tree="rails"] .ws-two .l1 .n {
+  font-weight: 500;
+  font-size: var(--text-nav, 13.5px);
+  flex: 0 1 auto;
+  min-width: 42px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbb[data-tree="rails"] .ws-two .l1 .tag {
+  display: inline-block;
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-micro);
+  line-height: 15px;
+  padding: 0 5px;
+  margin-left: 0;
+  border-color: color-mix(in oklab, var(--border) 78%, transparent);
+  background: color-mix(in oklab, var(--text) 3.5%, transparent);
+}
+
+.sbb[data-tree="rails"] .wim {
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  color: var(--secondary);
+  background: transparent;
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+
+.sbb[data-tree="rails"] .wim .i {
+  width: 15px;
+  height: 15px;
+  stroke-width: 1.7;
+}
+
+.sbb[data-tree="rails"] .wim.is-home {
+  color: var(--brand-accent);
+}
+
+.sbb[data-tree="rails"] .wim.is-pet {
+  color: var(--executor-ramulus);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .row.ws:hover .wim {
+    color: var(--text);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .row.ws:hover .wim.is-home {
+    color: var(--brand-accent);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .row.ws:hover .wim.is-pet {
+    color: var(--executor-ramulus);
+  }
+}
+
+.sbb[data-tree="rails"] .ws-two .l2 {
+  flex: 0 10 auto;
+  min-width: 0;
+  max-width: 44%;
+  margin-left: 2px;
+  display: inline-flex;
+  align-items: center;
+  font: var(--text-micro) / 1.2 var(--font-mono);
+  color: color-mix(in oklab, var(--secondary) 76%, transparent);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbb[data-tree="rails"] .ws-two .ws-host {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sbb[data-tree="rails"] .ws-two .ws-br {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1.5px 5.5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.sbb[data-tree="rails"] .ws-two .ws-br .i {
+  width: 10px;
+  height: 10px;
+  margin-right: 0;
+  vertical-align: 0;
+  flex: none;
+  opacity: 0.75;
+}
+
+.sbb[data-tree="rails"] .ws-two .ws-br .br {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ── Cubic-Bézier Rails Geometry (`.sbb[data-tree="rails"]`) ────────────────
+   1:1 pixel-center alignment across compact multi-level agent nesting:
+     d=1 Workspace: margin-left 4px + pad-left 4px + 16px icon half (8px) = 16px (--rail-origin)
+     d=2 Root Agent: rail 16px -> Bezier ends 24px -> 2px breath -> pill left 26px + pad 2px + 8px = 36px (+20)
+     d=3 Child Agent: rail 36px -> Bezier ends 44px -> 2px breath -> pill left 46px + pad 2px + 8px = 56px (+20)
+     d=4 Grandchild: rail 56px -> Bezier ends 64px -> 2px breath -> pill left 66px + pad 2px + 8px = 76px (+20) */
+.sbb[data-tree="rails"] {
+  --rail-origin: 16px;
+  --rail-step: 20px;
+  --rail-offset: 10px;
+  --tree-line: color-mix(in oklab, var(--text) 14%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 11%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
+  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 42%, transparent);
+  --tree-path: color-mix(in oklab, var(--brand-accent) 78%, transparent);
+}
+
+:root[data-appearance="dark"] .sbb[data-tree="rails"] {
+  --tree-line: color-mix(in oklab, var(--text) 16%, transparent);
+  --tree-line-sub: color-mix(in oklab, var(--text) 12%, transparent);
+  --tree-line-deep: color-mix(in oklab, var(--text) 9%, transparent);
+  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 48%, transparent);
+  --tree-path: color-mix(in oklab, var(--brand-accent) 82%, transparent);
+}
+
+.sbb[data-tree="rails"] .row[data-d="1"] > .row-pill {
+  margin-left: 4px;
+  padding: 0 6px 0 4px;
+}
+
+.sbb[data-tree="rails"] .row.ws.is-wt-child > .row-pill {
+  padding: 0 6px 0 2px;
+}
+
+.sbb[data-tree="rails"] .row.ws.is-wt-child .ws-two .l1 .n {
+  font-weight: 400;
+}
+
+.sbb[data-tree="rails"] .row:not([data-d="0"], [data-d="1"]) > .row-pill {
+  margin-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+}
+
+.sbb[data-tree="rails"] .guide,
+.sbb[data-tree="rails"] .elbow {
+  --tree-rail-x: calc(var(--rail-origin) + (min(var(--g, 2), 5) - 2) * var(--rail-step));
+  --rail-c: var(--tree-line);
+  position: absolute;
+  left: var(--tree-rail-x);
+  pointer-events: none;
+  transition:
+    background-color var(--motion-surface) var(--ease-standard),
+    color var(--motion-surface) var(--ease-standard),
+    opacity var(--motion-surface) var(--ease-standard);
+}
+
+/* Graduated line subtlety for deeper delegation levels */
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="3"] {
+  --rail-c: var(--tree-line-sub);
+}
+
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="4"],
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"] {
+  --rail-c: var(--tree-line-deep);
+}
+
+/* Living branch illumination: hovering a nested agent subtree softly lights its delegation rails */
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .sb-agent-node[data-kids-open="true"]:hover :is(.guide, .elbow)[data-g="3"],
+  .sbb[data-tree="rails"] .sb-agent-node[data-kids-open="true"]:hover :is(.guide, .elbow)[data-g="4"],
+  .sbb[data-tree="rails"] .sb-agent-node[data-kids-open="true"]:hover :is(.guide, .elbow)[data-g="5"] {
+    --rail-c: var(--tree-line-hover);
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .row:hover > .elbow:not([data-path]) {
+    --rail-c: var(--tree-line-hover);
+  }
+}
+
+.sbb[data-tree="rails"] .guide {
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  border: 0;
+  background: var(--rail-c);
+}
+
+.sbb[data-tree="rails"] .guide.up {
+  bottom: calc(50% + 7px);
+}
+
+.sbb[data-tree="rails"] .guide.up.end {
+  bottom: calc(50% + 9px);
+}
+
+.sbb[data-tree="rails"] .guide.tail {
+  top: calc(50% - 7px);
+}
+
+/* Organic stem emerging cleanly right beneath the bare icon (and clipping outside active/focus pill borders) */
+.sbb[data-tree="rails"] .guide.stem {
+  top: calc(50% + 10.5px);
+}
+
+.sbb[data-tree="rails"] .row.ws > .guide.stem {
+  top: calc(50% + 10px);
+}
+
+.sbb[data-tree="rails"] .row.agent.is-child > .guide.stem {
+  top: calc(50% + 9.5px);
+}
+
+.sbb[data-tree="rails"] .row:is([aria-current="true"], :focus-visible) > .guide.stem,
+.sbb[data-tree="rails"] .row.ws:is([aria-current="true"], :focus-visible) > .guide.stem,
+.sbb[data-tree="rails"] .row.agent.is-child:is([aria-current="true"], :focus-visible) > .guide.stem,
+.sbb[data-tree="rails"]
+  .sb-wb-tree[data-constellation-active="true"]
+  .sb-agent-node[data-constellation="hit"]
+  > .row
+  > .guide.stem,
+.sbb[data-tree="rails"]
+  .sb-wb-tree[data-constellation-active="true"]
+  .sb-ws-group[data-constellation="hit"]
+  > .row
+  > .guide.stem {
+  top: calc(100% - 1px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="rails"] .row:hover > .guide.stem,
+  .sbb[data-tree="rails"] .row.ws:hover > .guide.stem,
+  .sbb[data-tree="rails"] .row.agent.is-child:hover > .guide.stem {
+    top: calc(100% - 1px);
+  }
+}
+
+/* Cubic-Bézier SVG branch elbow (1:1 with viewBox="0 0 9 12") */
+.sbb[data-tree="rails"] svg.elbow {
+  top: calc(50% - 9px);
+  width: 9px;
+  height: 12px;
+  border: 0;
+  color: var(--rail-c);
+  overflow: visible;
+  clip-path: inset(0 -2px -2px -2px);
+}
+
+.sbb[data-tree="rails"] svg.elbow.mid {
+  clip-path: inset(2px -2px -2px -2px);
+}
+
+.sbb[data-tree="rails"] svg.elbow path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.1;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+  transition: stroke-width var(--motion-surface) var(--ease-standard);
+}
+
+/* Illuminated active lineage path from Workspace → Parent → Selected Agent */
+.sbb[data-tree="rails"] .guide[data-path] {
+  background: var(--tree-path);
+  width: 1.4px;
+  transform: translateX(-0.2px);
+  z-index: 1;
+}
+
+.sbb[data-tree="rails"] svg.elbow[data-path] {
+  color: var(--tree-path);
+  z-index: 2;
+}
+
+.sbb[data-tree="rails"] svg.elbow[data-path] path {
+  stroke-width: 1.5;
+}
+
+/* ── Rebuilt Folder Tree Geometry (`.sbb[data-tree="folder"]`) ────────────── */
+.sbb[data-tree="folder"] {
+  --folder-indent: 14px;
+}
+
+.sbb[data-tree="folder"] .row > .row-pill {
+  margin-left: calc(min(var(--d, 0), 5) * var(--folder-indent));
+  padding: 0 8px 0 5px;
+  gap: 7px;
+}
+
+/* Flat top-level destination rows (Library, History, Design, Pet, Extensions) omit empty chevron spacer */
+.sbb[data-tree="folder"] .row[data-d="0"]:not([aria-expanded]) > .row-pill > .tw.sp {
+  display: none;
+}
+
+.sbb[data-tree="folder"] .row[data-d="1"]:not([aria-expanded]) > .row-pill > .tw.sp {
+  width: 8px;
+}
+
+.sbb[data-tree="folder"] .row > .row-pill > .tw {
+  width: 16px;
+  height: 16px;
+  margin-right: -2px;
+  border-radius: var(--radius-round);
+  color: color-mix(in oklab, var(--secondary) 72%, transparent);
+}
+
+.sbb[data-tree="folder"] .row > .row-pill > .tw .i {
+  width: 11px;
+  height: 11px;
+  stroke-width: 1.9;
+  transition: transform 200ms var(--ease-spring);
+}
+
+.sbb[data-tree="folder"] .row > .row-pill > .id {
+  width: 18px;
+  height: 18px;
+}
+
+.sbb[data-tree="folder"] .row.ws > .row-pill > .id .ws-badge.is-home {
+  color: var(--brand-accent);
+}
+
+.sbb[data-tree="folder"] .row.ws > .row-pill > .id .ws-badge.is-pet {
+  color: var(--executor-ramulus);
+}
+
+.sbb[data-tree="folder"] .row.ws.empty > .row-pill {
+  opacity: 0.78;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree="folder"] .row.ws.empty:hover > .row-pill {
+    opacity: 1;
+  }
+}
+
+/* Fix broken `[style="--g:1"]` selector using `data-g`: hide depth-1 orphan guide, align depth >= 2 guides cleanly */
+.sbb[data-tree="folder"] .guide[data-g="1"] {
+  display: none;
+}
+
+.sbb[data-tree="folder"] .guide {
+  left: calc((min(var(--g, 2), 5) - 2) * var(--folder-indent) + 15px);
+  width: 1px;
+  background: color-mix(in oklab, var(--border) 82%, transparent);
+}
+
+/* History source rows subtle styling */
+.sbb[data-tree="folder"] .row.sb-source-row[aria-current="true"] > .row-pill {
+  background: color-mix(in oklab, var(--text) 6.5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--border) 75%, transparent);
+}
+
+/* ── Inline Empty & Error Notes inside Tree ───────────────────────────────── */
+.sbb[data-tree] .src-note.sb-inline-empty {
+  min-height: 32px;
+  margin: 0;
+  padding: 2px 0;
+  display: flex;
+  align-items: center;
+}
+
+.sbb[data-tree="rails"] .src-note.sb-inline-empty[data-d="1"],
+.sbb[data-tree="folder"] .src-note.sb-inline-empty[data-d="1"] {
+  padding-left: 16px;
+}
+
+.sbb[data-tree="rails"] .src-note.sb-inline-empty:not([data-d="0"], [data-d="1"]) {
+  padding-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+}
+
+.sb-inline-card {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px 5px 10px;
+  border-radius: var(--radius-nav);
+  border: 1px dashed color-mix(in oklab, var(--text) 14%, transparent);
+  background: var(--chrome-well-subtle);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.sb-inline-empty.err .sb-inline-card {
+  border-style: solid;
+  border-color: color-mix(in oklab, var(--status-error) 28%, transparent);
+  background: color-mix(in oklab, var(--status-error) 9%, var(--chrome-well-subtle));
+  color: var(--status-error);
+}
+
+.sb-inline-text {
+  display: block;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sb-inline-text > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sb-inline-cta {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 8px 0 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--chrome-accent-border);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--brand-accent);
+  background: var(--chrome-accent-pill);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform 110ms var(--ease-spring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb-inline-cta:hover {
+    background: var(--chrome-accent-pill-hover);
+  }
+}
+
+.sb-inline-cta:active {
+  transform: scale(0.95);
+}
+
+/* ── Crafted Concentric Sidebar Empty-State Cards (`.sb-empty`) ───────────── */
+.sb-empty {
+  margin: 14px 2px 8px;
+  padding: 20px 16px 18px;
+  border-radius: var(--radius-menu);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  background:
+    radial-gradient(120% 85% at 50% 0%, color-mix(in oklab, var(--brand-accent) 6%, transparent) 0%, transparent 72%),
+    var(--chrome-card);
+  border: 1px solid var(--chrome-border);
+  box-shadow:
+    inset 0 1px 0 var(--chrome-rim),
+    0 2px 10px color-mix(in oklab, var(--text) 3.5%, transparent);
+  animation: sb-card-in 240ms var(--ease-expo);
+}
+
+.sb-empty.compact {
+  margin: 8px 2px;
+  padding: 16px 14px 14px;
+  gap: 8px;
+}
+
+:root[data-appearance="dark"] .sb-empty {
+  background:
+    radial-gradient(120% 85% at 50% 0%, color-mix(in oklab, var(--brand-accent) 10%, transparent) 0%, transparent 72%),
+    var(--chrome-card);
+  box-shadow:
+    inset 0 1px 0 var(--chrome-rim),
+    0 4px 14px #00000028;
+}
+
+.sb-empty-art {
+  width: 48px;
+  height: 48px;
+  border-radius: var(--radius-round);
+  display: grid;
+  place-items: center;
+  background: var(--chrome-pill);
+  box-shadow:
+    var(--chrome-pill-shadow),
+    0 4px 12px color-mix(in oklab, var(--brand-accent) 8%, transparent);
+}
+
+.sb-empty.compact .sb-empty-art {
+  width: 42px;
+  height: 42px;
+}
+
+.sb-empty-svg {
+  width: 42px;
+  height: 42px;
+  display: block;
+}
+
+.sb-empty.compact .sb-empty-svg {
+  width: 36px;
+  height: 36px;
+}
+
+.sb-empty-svg .orbit {
+  fill: none;
+  stroke: color-mix(in oklab, var(--border) 90%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 2.5 3.5;
+}
+
+.sb-empty-svg .stroke {
+  fill: none;
+  stroke: color-mix(in oklab, var(--text) 64%, var(--secondary));
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sb-empty-svg .soft {
+  fill: none;
+  stroke: color-mix(in oklab, var(--secondary) 52%, transparent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.sb-empty-svg .accent-stroke {
+  fill: none;
+  stroke: var(--brand-accent);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sb-empty-svg .accent-fill {
+  fill: var(--brand-accent);
+}
+
+/* Static accent dot on sidebar empty illustration (avoids infinite inner-SVG main-thread Skia repaints). */
+.sb-empty-svg .float-dot {
+  fill: var(--brand-accent);
+  opacity: 0.85;
+}
+
+.sb-empty-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 220px;
+}
+
+.sb-empty-title {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--text);
+}
+
+.sb-empty-hint {
+  font-size: var(--text-caption);
+  line-height: 1.55;
+  color: var(--secondary);
+}
+
+.sb-empty-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 18%, transparent);
+}
+
+.sb-empty-acts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.sb-empty-btn {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--text);
+  background: var(--chrome-pill);
+  border: 1px solid var(--chrome-border);
+  box-shadow: var(--chrome-pill-shadow);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform 110ms var(--ease-spring);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb-empty-btn:hover:not(:disabled) {
+    background: var(--chrome-pill-hover);
+    border-color: color-mix(in oklab, var(--text) 14%, var(--chrome-border));
+  }
+}
+
+.sb-empty-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.sb-empty-btn.primary {
+  background: var(--button);
+  color: var(--button-text);
+  border-color: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb-empty-btn.primary:hover:not(:disabled) {
+    background: var(--btn-primary-hover);
+  }
+}
+
+.sb-empty-btn:disabled {
+  opacity: 0.56;
+  cursor: not-allowed;
+  box-shadow: none;
+  background: color-mix(in oklab, var(--text) 4%, transparent);
+}
+
+/* ── Elevated Pet Companion Sidebar Card ──────────────────────────────────── */
+.sb .pet-sidebar-card {
+  display: flex;
+  align-items: center;
+  margin: 6px 2px 10px;
+  padding: 10px 12px;
+  gap: 11px;
+  border-radius: var(--radius-menu);
+  background:
+    radial-gradient(110% 100% at 15% 0%, color-mix(in oklab, var(--brand-accent) 8%, transparent) 0%, transparent 65%),
+    var(--chrome-card);
+  border: 1px solid var(--chrome-border);
+  box-shadow:
+    inset 0 1px 0 var(--chrome-rim),
+    0 2px 8px color-mix(in oklab, var(--text) 4%, transparent);
+  transition:
+    border-color var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb .pet-sidebar-card:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 30%, var(--chrome-border));
+  }
+}
+
+.pet-card-avatar {
+  width: 42px;
+  height: 42px;
+  border-radius: 13px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  background: var(--chrome-accent-pill);
+  box-shadow: inset 0 0 0 1px var(--chrome-accent-border);
+  overflow: hidden;
+}
+
+.pet-card-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pet-card-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pet-card-row b {
+  font-size: var(--text-nav);
+  font-weight: 600;
+}
+
+.pet-card-pill {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pet-sidebar-card[data-state="waiting"] .pet-card-pill {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+.pet-sidebar-card[data-state="failed"] .pet-card-pill {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
+}
+
+.pet-sidebar-card[data-state="running"] .pet-card-pill {
+  color: var(--status-running);
+  background: color-mix(in oklab, var(--status-running) 14%, transparent);
+}
+
+/* ── Keyframes ────────────────────────────────────────────────────────────── */
+@keyframes sb-float {
+  0%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.68;
+  }
+  50% {
+    transform: translateY(-2.5px);
+    opacity: 1;
+  }
+}
+
+@keyframes sb-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+@keyframes sb-card-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sb-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.75);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ── Responsive touch & no-hover adjustments ──────────────────────────────── */
+@media (pointer: coarse) {
+  .sb .act {
+    height: 38px;
+  }
+  .sb .sb-filter {
+    height: 36px;
+  }
+  .sb :is(.sb-top, .sb-group-mode) > .seg.lite.sb-seg button {
+    height: 28px;
+    min-height: 28px;
+  }
+  .sbb[data-tree] .row > .row-pill {
+    min-height: 38px;
+  }
+  .sbb[data-tree] .row.agent > .row-pill {
+    min-height: 40px;
+  }
+  .sbb[data-tree] .row .hov :is(.ibtn, .ic),
+  .sbb[data-tree] .row-chev {
+    width: 30px;
+    height: 30px;
+  }
+  .sbb[data-tree] .row-chev::after {
+    inset: -7px -6px -7px -2px;
+  }
+}
+
+@media (hover: none), (pointer: coarse) {
+  .sbb[data-tree] .row > .row-pill > .hov {
+    position: static;
+    grid-template-columns: 1fr;
+    transform: none;
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    margin-inline-start: -2px;
+    padding: 0;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .sbb[data-tree] .row > .row-pill > .hov > .hov-in > * {
+    opacity: 1;
+    transform: none;
+  }
+  .sbb[data-tree] .row > .row-pill > .hov > .hov-in > :not(:last-child) {
+    display: none;
+  }
+  .sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
+  .sbb[data-tree] .row > .row-pill:has(> .hov:focus-within) > .row-meta-slot {
+    grid-template-columns: 1fr;
+    margin-inline-start: 0;
+    opacity: 1;
+    transform: none;
+    pointer-events: auto;
+  }
+}
+
+/* ── Workspace Live Runtime Sessions & Host Sessions ──────── */
+.sb-sess-subgroup {
+  margin-top: 2px;
+}
+
+.sbb[data-tree] .row.sb-sess-group-row > .row-pill {
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+
+.sb-sess-group-ic {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+
+.sb-sess-mark {
+  --sess-accent: var(--secondary);
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 19px;
+  height: 19px;
+  border-radius: 6.5px;
+  color: color-mix(in oklab, var(--sess-accent) 90%, var(--text));
+  background: color-mix(in oklab, var(--sess-accent) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--sess-accent) 15%, transparent);
+  transition:
+    transform 190ms var(--ease-spring),
+    background-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.sb-sess-mark > .i {
+  width: 12px;
+  height: 12px;
+  stroke-width: 1.75;
+}
+
+.sb-sess-fav {
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.sb-sess-mark[data-kind="browser"][data-tone="running"] {
+  --sess-accent: var(--status-running);
+}
+
+.sb-sess-mark[data-kind="terminal"][data-tone="running"] {
+  --sess-accent: var(--status-running);
+}
+
+.sb-sess-mark[data-kind="computer"][data-tone="running"] {
+  --sess-accent: var(--brand-accent);
+}
+
+.sb-sess-mark[data-tone="acting"] {
+  --sess-accent: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 26%, transparent);
+}
+.sb-sess-mark[data-tone="acting"]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  pointer-events: none;
+  will-change: opacity;
+  animation: sb-sess-breathe 2.2s ease-in-out infinite;
+}
+
+.sb-sess-mark[data-tone="attention"] {
+  --sess-accent: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 15%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--status-attention) 26%, transparent);
+}
+
+.sb-sess-mark[data-tone="error"] {
+  --sess-accent: var(--danger);
+  background: color-mix(in oklab, var(--danger) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--danger) 24%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row.sb-sess-row:hover .sb-sess-mark {
+    transform: scale(1.06);
+    background: color-mix(in oklab, var(--sess-accent) 16%, transparent);
+  }
+}
+
+.sbb[data-tree] .row.sb-sess-row[aria-current="true"] .sb-sess-mark {
+  background: color-mix(in oklab, var(--brand-accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 30%, transparent);
+  color: var(--brand-accent);
+}
+
+.sb-sess-dot {
+  position: absolute;
+  right: -1.5px;
+  bottom: -1.5px;
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: var(--radius-round);
+  box-shadow: 0 0 0 1.5px var(--chrome-dot-ring, var(--sidebar));
+  background: var(--muted);
+}
+
+.sb-sess-mark[data-tone="running"] .sb-sess-dot {
+  background: var(--status-running);
+}
+
+.sb-sess-mark[data-tone="acting"] .sb-sess-dot {
+  background: var(--brand-accent);
+}
+
+.sb-sess-mark[data-tone="acting"] .sb-sess-dot::after,
+.sb-sess-mark[data-tone="attention"] .sb-sess-dot::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: var(--radius-round);
+  border: 1.25px solid currentColor;
+  opacity: 0;
+  animation: sb-sess-sonar 2.1s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+
+.sb-sess-mark[data-tone="acting"] .sb-sess-dot::after {
+  color: var(--brand-accent);
+}
+
+.sb-sess-mark[data-tone="attention"] .sb-sess-dot {
+  background: var(--status-attention);
+}
+
+.sb-sess-mark[data-tone="attention"] .sb-sess-dot::after {
+  color: var(--status-attention);
+}
+
+.sb-sess-mark[data-tone="error"] .sb-sess-dot {
+  background: var(--danger);
+}
+
+.sbb[data-tree] .row.sb-sess-row.is-att > .row-pill > .lbl {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.sbb[data-tree] .row .meta.sb-sess-owner {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+}
+
+.sbb[data-tree] .row .meta.sb-sess-live-pill {
+  padding: 1.5px 6px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-sans);
+  font-size: calc(var(--text-micro) - 0.5px);
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  line-height: 1.2;
+}
+
+.sbb[data-tree] .row .meta.sb-sess-live-pill.is-acting {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+}
+
+.sbb[data-tree] .row .meta.sb-sess-live-pill.is-att {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 15%, transparent);
+}
+
+/* Mounted runtime sessions nested directly beneath their owning Agent */
+.sbb[data-tree] .row.sb-sess-row.is-mounted > .row-pill {
+  min-height: calc(var(--row-sidebar, 32px) - 5px);
+  padding: 0 6px 0 3px;
+  gap: 6.5px;
+  border-radius: 9px;
+  font-size: var(--text-caption);
+  color: color-mix(in oklab, var(--text) 82%, var(--secondary));
+}
+
+.sbb[data-tree] .row.sb-sess-row.is-mounted .lbl .t {
+  font-size: var(--text-caption);
+  letter-spacing: -0.004em;
+}
+
+.sbb[data-tree] .row.sb-sess-row.is-mounted.is-acting > .elbow {
+  --rail-c: color-mix(in oklab, var(--brand-accent) 52%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sbb[data-tree] .row.sb-sess-row.is-mounted:hover > .row-pill {
+    color: var(--text);
+  }
+}
+
+.sbb[data-tree] .row.sb-sess-row.is-mounted[aria-current] > .row-pill,
+.sbb[data-tree] .row.sb-sess-row.is-mounted.is-att > .row-pill {
+  color: var(--text);
+}
+
+/* Graceful creation animation for freshly spawned child/standalone sessions */
+.sbb[data-tree] .row.sb-sess-row.is-fresh > .row-pill {
+  animation:
+    sb-sess-slide-in 260ms var(--ease-expo) both,
+    sb-arrival-glow 920ms var(--ease-expo) both;
+}
+
+.sbb[data-tree] .row.sb-sess-row.is-fresh .sb-sess-mark {
+  animation: sb-sess-mark-pop 320ms var(--ease-spring) both;
+}
+
+.sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > svg.elbow path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+  animation:
+    sb-elbow-draw 290ms var(--ease-expo) both,
+    sb-elbow-flash 850ms var(--ease-expo) both;
+}
+
+.sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > .guide.up {
+  transform-origin: top center;
+  animation: sb-stem-grow 210ms var(--ease-expo) both;
+}
+
+.sbb[data-tree="rails"] .row.agent.has-fresh-child > .guide.stem {
+  transform-origin: top center;
+  animation: sb-stem-grow 210ms var(--ease-expo) both;
+}
+
+.sbb[data-tree] .row.agent.has-fresh-child > .row-pill > .row-chev {
+  animation: sb-sess-mark-pop 260ms var(--ease-spring) both;
+}
+
+.sbb[data-tree] .row.sb-sess-more-row > .row-pill {
+  min-height: calc(var(--row-sidebar, 32px) - 8px);
+  border-radius: 8px;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+/* Compact collapsed-Agent session micro-badges (fixed-width icons + counts, zero text overflow) */
+.sb-agent-sess-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+}
+
+.sb-agent-sess-summary[data-fresh="true"] .sb-agent-sess-badge {
+  animation: sb-badge-pop 340ms var(--ease-spring) both;
+}
+
+.sb-agent-sess-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+}
+
+/* ── Fork in-flight ghost row, source pulse & newly arrived fork highlight ── */
+.sb-fork-ghost-mark {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  color: var(--brand-accent);
+  flex: none;
+}
+
+.sb-fork-ghost-mark > .i {
+  width: 10.5px;
+  height: 10.5px;
+}
+
+.sb-fork-ghost-ring {
+  position: absolute;
+  inset: -1px;
+  border-radius: var(--radius-round);
+  border: 1.5px solid color-mix(in oklab, var(--brand-accent) 16%, transparent);
+  border-top-color: var(--brand-accent);
+  animation: spin 0.9s linear infinite;
+}
+
+.sbb[data-tree] .row.agent.is-forking > .row-pill {
+  background: color-mix(in oklab, var(--brand-accent) 7%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 18%, transparent);
+  pointer-events: none;
+}
+
+.sbb[data-tree] .row.agent.is-forking .lbl .t {
+  color: color-mix(in oklab, var(--text) 78%, var(--secondary));
+  animation: sb-fork-breath 1.5s ease-in-out infinite;
+}
+
+.sbb[data-tree] .row .meta.sb-fork-pill {
+  padding: 1.5px 6.5px;
+  border-radius: var(--radius-pill);
+  font-family: var(--font-sans);
+  font-size: calc(var(--text-micro) - 0.5px);
+  font-weight: 500;
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+}
+
+.sbb[data-tree="rails"] .row.agent.is-forking > svg.elbow {
+  color: color-mix(in oklab, var(--brand-accent) 62%, transparent);
+}
+
+.sbb[data-tree] .row.agent.is-forking-source > .row-pill {
+  position: relative;
+  background: color-mix(in oklab, var(--brand-accent) 5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 28%, transparent);
+}
+.sbb[data-tree] .row.agent.is-forking-source > .row-pill::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: color-mix(in oklab, var(--brand-accent) 8%, transparent);
+  pointer-events: none;
+  will-change: opacity;
+  animation: sb-fork-source-pulse 1.5s ease-in-out infinite;
+}
+
+.sbb[data-tree] .row.agent.is-fresh-fork > .row-pill {
+  animation: sb-arrival-glow 950ms var(--ease-expo) both;
+}
+
+.sbb[data-tree] .row.agent.is-fresh-fork .sb-meta-ic {
+  color: var(--brand-accent);
+  animation: sb-badge-pop 340ms var(--ease-spring) both;
+}
+
+@keyframes sb-sess-slide-in {
+  from {
+    opacity: 0;
+    transform: translate(-4px, -3px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, 0);
+  }
+}
+
+@keyframes sb-sess-mark-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.68);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes sb-arrival-glow {
+  0% {
+    background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 24%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px transparent;
+  }
+}
+
+@keyframes sb-elbow-draw {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes sb-elbow-flash {
+  0% {
+    stroke: var(--brand-accent);
+  }
+  100% {
+    stroke: currentColor;
+  }
+}
+
+@keyframes sb-stem-grow {
+  from {
+    transform: scaleY(0);
+    opacity: 0;
+  }
+  to {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes sb-sess-sonar {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.72;
+  }
+  75%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@keyframes sb-sess-breathe {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes sb-badge-pop {
+  0% {
+    transform: scale(0.76);
+  }
+  65% {
+    transform: scale(1.09);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes sb-fork-breath {
+  0%,
+  100% {
+    opacity: 0.72;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes sb-fork-source-pulse {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.sb-agent-sess-summary.is-att .sb-agent-sess-badge {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+.sb-agent-sess-summary.is-err .sb-agent-sess-badge {
+  color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 14%, transparent);
+}
+
+/* Compact fixed-width Worktree micro-owner avatars (never crowds long Worktree/Agent titles) */
+.ws-wt-owners {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.ws-wt-owner-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: var(--radius-round);
+  background: var(--chrome-dot-ring, var(--sidebar));
+  box-shadow: 0 0 0 1px var(--chrome-dot-ring, var(--sidebar));
+}
+
+.ws-wt-owner-dot + .ws-wt-owner-dot {
+  margin-left: -3px;
+}
+
+.ws-wt-owner-dot > .amark {
+  transform: scale(0.76);
+  transform-origin: center;
+}
+
+.ws-wt-owner-dot > .amark .ov {
+  display: none;
+}
+
+.ws-wt-owner-dot > .amark[data-badge="true"] .logo {
+  -webkit-mask-image: none;
+  mask-image: none;
+}
+
+.ws-wt-owners.is-creator-only .ws-wt-owner-dot {
+  opacity: 0.78;
+}
+
+.ws-wt-owners.is-archived .ws-wt-owner-dot {
+  opacity: 0.48;
+  filter: grayscale(0.4);
+}
+
+.ws-wt-owner-more {
+  margin-left: 3px;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+}
+
+/* Constellation hover spotlight linking Worktrees ↔ owning/resident/supervising Agents.
+   Uses a calm concentric tint + uniform hairline ring (never a flat left-bar inset shadow that distorts capsule radii)
+   while preserving active selection and direct hover distinction. */
+.sb-wb-tree[data-constellation-active="true"] .sb-agent-node > .row,
+.sb-wb-tree[data-constellation-active="true"] .sb-ws-group.is-wt-child > .row {
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.sb-wb-tree[data-constellation-active="true"] .sb-agent-node:not([data-constellation="hit"]) > .row,
+.sb-wb-tree[data-constellation-active="true"] .sb-ws-group.is-wt-child:not([data-constellation="hit"]) > .row {
+  opacity: 0.56;
+}
+
+.sb-wb-tree[data-constellation-active="true"]
+  .sb-agent-node[data-constellation="hit"]
+  > .row:not([aria-current="true"], [aria-current="page"])
+  > .row-pill,
+.sb-wb-tree[data-constellation-active="true"]
+  .sb-ws-group[data-constellation="hit"]
+  > .row:not([aria-current="true"], [aria-current="page"])
+  > .row-pill {
+  background: color-mix(in oklab, var(--brand-accent) 4.5%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+
+:root[data-appearance="dark"]
+  .sb-wb-tree[data-constellation-active="true"]
+  .sb-agent-node[data-constellation="hit"]
+  > .row:not([aria-current="true"], [aria-current="page"])
+  > .row-pill,
+:root[data-appearance="dark"]
+  .sb-wb-tree[data-constellation-active="true"]
+  .sb-ws-group[data-constellation="hit"]
+  > .row:not([aria-current="true"], [aria-current="page"])
+  > .row-pill {
+  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 26%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sb-wb-tree[data-constellation-active="true"]
+    .sb-agent-node[data-constellation="hit"]
+    > .row:not([aria-current="true"], [aria-current="page"]):hover
+    > .row-pill,
+  .sb-wb-tree[data-constellation-active="true"]
+    .sb-ws-group[data-constellation="hit"]
+    > .row:not([aria-current="true"], [aria-current="page"]):hover
+    > .row-pill {
+    background: color-mix(in oklab, var(--brand-accent) 8%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 20%, transparent);
+  }
+
+  :root[data-appearance="dark"]
+    .sb-wb-tree[data-constellation-active="true"]
+    .sb-agent-node[data-constellation="hit"]
+    > .row:not([aria-current="true"], [aria-current="page"]):hover
+    > .row-pill,
+  :root[data-appearance="dark"]
+    .sb-wb-tree[data-constellation-active="true"]
+    .sb-ws-group[data-constellation="hit"]
+    > .row:not([aria-current="true"], [aria-current="page"]):hover
+    > .row-pill {
+    background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 34%, transparent);
+  }
+}
+
+.sb-wb-tree[data-constellation-active="true"]
+  .sb-agent-node[data-constellation="hit"]
+  > .row:is([aria-current="true"], [aria-current="page"])
+  > .row-pill,
+.sb-wb-tree[data-constellation-active="true"]
+  .sb-ws-group[data-constellation="hit"]
+  > .row:is([aria-current="true"], [aria-current="page"])
+  > .row-pill {
+  background: var(--chrome-selection);
+  box-shadow:
+    var(--chrome-selection-shadow),
+    inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 24%, transparent);
+}
+
+.sb-host-sessions-group {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sb-collapse,
+  .sb-collapse-inner,
+  .sb-item-reveal,
+  .sb-item-reveal-in,
+  .sb-seg-thumb,
+  .sb-empty,
+  .sb-empty-svg .float-dot,
+  .ws-sig.run,
+  .sb-sess-mark,
+  .sb-sess-mark .sb-sess-dot,
+  .sb-sess-mark .sb-sess-dot::after,
+  .sbb[data-tree] .row.sb-sess-row.is-fresh > .row-pill,
+  .sbb[data-tree] .row.sb-sess-row.is-fresh .sb-sess-mark,
+  .sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > svg.elbow path,
+  .sbb[data-tree="rails"] .row.sb-sess-row.is-fresh > .guide.up,
+  .sbb[data-tree="rails"] .row.agent.has-fresh-child > .guide.stem,
+  .sbb[data-tree] .row.agent.has-fresh-child > .row-pill > .row-chev,
+  .sb-agent-sess-summary[data-fresh="true"] .sb-agent-sess-badge,
+  .sb-fork-ghost-ring,
+  .sbb[data-tree] .row.agent.is-forking .lbl .t,
+  .sbb[data-tree] .row.agent.is-forking-source > .row-pill,
+  .sbb[data-tree] .row.agent.is-fresh-fork > .row-pill,
+  .sbb[data-tree] .row.agent.is-fresh-fork .sb-meta-ic,
+  .sbb[data-tree] .row > .row-pill > .hov,
+  .sbb[data-tree] .row > .row-pill > .hov > .hov-in > *,
+  .sbb[data-tree] .row > .row-pill > .row-meta-slot,
+  .sbb[data-tree] .row-chev,
+  .sbb[data-tree] .row-chev .i,
+  .sbb[data-tree] .row > .row-pill > .idtw > .amark[data-state="running"] {
+    animation: none;
+    transition: none;
+  }
+}

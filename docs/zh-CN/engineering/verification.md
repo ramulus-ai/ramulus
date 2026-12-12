@@ -1,0 +1,110 @@
+# 验证
+
+[English](../../en/engineering/verification.md) · [文档](../index.md)
+
+面向编码 Agent 的验收执行手册见项目 Skill：[ramulus-acceptance](../../../.agents/skills/ramulus-acceptance/SKILL.md)。
+
+## 代码检查
+
+| 检查 | 命令 |
+| --- | --- |
+| 有改动的包与依赖它们的包 | `pnpm verify:changed` |
+| 全工作区 | `pnpm verify` |
+| 类型 | `pnpm typecheck`，或 `pnpm --filter @ramulus/<name> typecheck` |
+| 单元测试与集成测试 | `pnpm test` 或 `pnpm test --filter @ramulus/<name>` |
+| Lint、格式、架构与棘轮 | `pnpm check`（增量检查可用 `pnpm check:changed` / `pnpm check:staged`） |
+| 跨文件死代码与未使用依赖 | `pnpm lint:deadcode` |
+
+两条验证命令都会执行全工作区的 Biome 检查。增量模式将工作树（包括已暂存、未暂存和未跟踪的文件）与 `origin/main` 或本地 `main` 的合并基点比较。用 `TURBO_SCM_BASE` 指定其他分支或提交，例如 `TURBO_SCM_BASE=HEAD pnpm verify:changed` 检查本地改动。Git 找不到合并基点时，命令会执行全量验证。追加 `--dry=json` 可查看任务选择结果。
+
+Turbo 按包缓存成功的检查结果，并把传递依赖的工作区源码纳入任务输入。共享契约变化时，相关依赖包的结果会重新验证。用 `pnpm verify --force` 强制重新执行已缓存的任务，或用 `--concurrency=2` 在资源有限的设备上降低并行度。
+
+多个工作树共用一台机器时，可在 `~/.config/ramulus-build/serialize` 中写入正整数，设置同一用户的 Workbench 前端构建并发上限。例如，写入 `2` 允许两份构建并行，第三份等待；空文件表示一个名额。使用项目 Vite 配置的 Web（含 fixtures）、移动端和桌面渲染进程构建跨工作树共享名额。构建完成或进程退出时会释放名额。开发服务器和预览独立运行。删除该文件即可对后续构建关闭限制。
+
+在 macOS 上，可在 `serialize` 旁创建空文件 `memory-pressure`，按系统内存压力自动调整并发。压力正常时使用配置的上限；出现警告时，已有前端构建全部结束后才启动下一份；压力严重时暂停启动。无法读取压力时按一个名额处理。等待中的构建每两秒复查一次，已运行的构建继续执行。
+
+有测试套件的包声明 `test` 脚本。单文件验证可用 `pnpm --filter @ramulus/host test src/host.test.ts`。已安装 Agent 的握手检查需要显式开启，用 `RAMULUS_LIVE_AGENTS=1 pnpm --filter @ramulus/agents test src/live.test.ts` 在 Turbo 缓存之外运行。
+
+### Rust 原生驱动（`native/computer/`）
+
+`pnpm verify` 与 `pnpm verify:changed` 只覆盖 `apps/*`、`packages/*` 与 Biome，有意排除 `native/computer/`，避免修改 TypeScript 时误触发 Cargo 编译或测试。由于 `native/computer/Cargo.toml` 是包含 10 个 crate 且未设置 `default-members` 的工作区（约 4,500 条单元测试），且 `[profile.release]` 开启了 `lto = "fat"` 与 `codegen-units = 1`，日常开发与验收必须按改动范围增量执行 Cargo，避免无谓的全量测试与 release 构建：
+
+| 改动范围 | 最小检查 / 构建 | 日常开发避免执行 |
+| --- | --- | --- |
+| 仅改 TS 层 Computer 代码（`apps/host/src/computer/`、`apps/desktop/src/main/computer.ts`、`packages/client/`、`packages/workbench-ui/`，未改动 `native/computer/`） | `pnpm verify:changed` 与对应 TS `computer*.test.ts(x)`；如需 T2/T3 联调直接复用已有二进制（`RAMULUS_COMPUTER_BIN` / `--skip-cargo`） | `pnpm computer:build`、`pnpm computer:check-licenses`、`cargo test` |
+| 仅改 Rust 纯逻辑 / 契约 / 渲染计算（`ramulus-computer-contract`、`ramulus-computer-motion`、`ramulus-computer-overlay`、`ramulus-computer-core` 纯逻辑或 `ramulus-computer-uia` 策略库） | `cargo test --manifest-path native/computer/Cargo.toml -p <crate> [filter]` + `cargo check --manifest-path native/computer/Cargo.toml -p ramulus-computer` | 不带 `-p` 的 `cargo test` / `--workspace`、`cargo build --release`、重型 T3 串流实测 |
+| 改动 Rust 依赖或清单（`native/computer/Cargo.toml`、`crates/*/Cargo.toml`、`Cargo.lock`、`deny.toml`） | `pnpm computer:check-licenses`（叠加上述受影响 crate 检查） | 在纯 TS 改动时跑许可扫描，或无故触发 `--release` |
+| 改动 daemon 入口、IPC/媒体通道、运行时或平台后端（`ramulus-computer`、`ramulus-computer-runtime`、`ramulus-computer-macos`/`windows`/`linux`、`helpers/`） | 本机 OS 下定向跑 `cargo test --manifest-path native/computer/Cargo.toml -p <crate> [filter]` → debug 版 `pnpm computer:build` → T3 实机验证（仅按需加跑命中的 `-- --ignored <name>` 硬件用例） | 跑其他 OS crate 测试、全量 `cargo test --workspace`、`cargo build --release` |
+| 跨 crate 重构、Rust 工具链/工作区共享依赖升级或发版打包 | `cargo test --manifest-path native/computer/Cargo.toml --workspace`（本机平台）与/或 `cargo build --release`、`prepare:bundle`、发版多平台矩阵 | 普通功能或缺陷修复验收 |
+
+## 验收分级
+
+代码检查只是底线，不等于产品验收。验收深度按改动触及的边界分级，**各级别可叠加组合**：
+
+| 级别 | 改动范围 | 最低验收要求 |
+| --- | --- | --- |
+| **T0 · 纯逻辑与契约** | 纯规则、Schema、模型、`i18n`、`native/computer/` 纯逻辑 crate | TS 跑 `pnpm verify:changed`，Rust 跑定向 `cargo test -p <crate>` + `cargo check -p ramulus-computer`，覆盖受影响消费方的边界/回归单测。 |
+| **T1 · 前端样式与 UI** | Workbench CSS、Token、主题、组件、布局、动效 | T0 + 真实渲染的多状态/多视口/多主题截图，逐张视觉核验，发现问题修复后复截。 |
+| **T2 · 全链路功能** | UI / CLI ↔ Client SDK ↔ Host ↔ SQLite / FS / Git / SSE | T0（涉及 UI 时叠加 T1）+ 隔离真机实例端到端实测：真实入口操作、核验 UI/CLI 反馈与 Host 落盘/回执/SSE、刷新/重启持久化，以及至少一条负向或恢复路径。 |
+| **T3 · 原生壳边界** | Electron main/preload/毛玻璃/`<webview>`/本地服务管控、`native/computer` daemon/IPC/平台后端、Capacitor 插件 | 仅在改动确实触及原生壳边界时升级；必须在目标原生运行时实测（隔离 `--mode desktop` 优先由外层 `ramulus computer` 在虚拟显示器驱动，必要时回退 Cua；改动 `native/computer/` 时重编 debug 版 `ramulus-computer` 实测，仅改 TS 层则复用已有二进制；Mobile 使用项目内置 `pnpm accept:mobile` 驱动 Android 模拟器 / iOS 模拟器）；浏览器不能替代。 |
+| **T4 · 外部 Agent 与真实回合** | Agent 适配器、流式回合、权限/提问转发、Fork、Skill+CLI、Worktree、编排、Native Sync | 确定性协议夹具、改动探测/目录时跑 `RAMULUS_LIVE_AGENTS=1` 握手，且在环境具备授权运行时与模型时跑通至少一次受控真实隔离回合。 |
+| **T5 · 恢复、多 Host 与 Relay** | SQLite 事务、命令回执、崩溃恢复、Worktree 围栏、设备配对/撤权、Relay/弱网 | 真实存储/进程切点中断恢复实测；仅在触及多 Host 配对/撤权、路由切换、跨 Host 调度或 Relay 故障恢复时升级使用 `--mode multi-host [--peers N] [--relay]`。 |
+
+## 全链路实测
+
+当改动跨越进程、存储、网络或外部运行时边界时，必须在真实隔离实例上跑通闭环，不能仅依赖 Mock 或合成夹具：
+
+- **默认隔离验收环境（`pnpm accept:env`）**：绝大多数 T1/T2/T4/T5 验收通过 `pnpm accept:env up --name <task> --root <temp-root> --json` 一键拉起独立测试端口 Host + 开发态 H5（Vite HMR、回环鉴权 HTTP/SSE/WebSocket 代理、`/fixtures.html`、仅开发态生效的 `?skipOnboarding=1&appearance=...&locale=...` 验收直达参数、实时弱网/断流故障注入 `pnpm accept:env fault`、一键端到端巡检 `pnpm accept:env smoke`、预置临时 Git 工作区、`<envDir>/bin/inner-ramulus` CLI 封装与自动超时清理看门狗）。**只有非常有必要时**（改动确实触及 Web 生产构建/配对 Cookie、Electron 主进程/毛玻璃/`<webview>`/服务管控、多 Host 路由/Relay 转发或 Capacitor 原生桥）才升级到 `--mode prod-h5 --build`、`--mode desktop`、`--mode multi-host [--peers N] [--relay]` 或项目内置 `pnpm accept:mobile` 模拟器验收（含 Android 调试 WebView CDP `webview-eval`/`webview-console` 与 iOS 模拟器 `ramulus computer` 交互桥接）。
+- **外层驱动与内层被测严格分离**：在 Ramulus 会话（`RAMULUS_AGENT_TOKEN`）中验收时，外层 `"$RAMULUS_CLI_BIN"` 仅用于驱动自动化工具（`browser`、`computer`、`genui`）；所有针对被测 Host 的查询与变更都通过 `<envDir>/bin/inner-ramulus`（或 `pnpm accept:env cli --name <task> -- ...`）执行，避免外层绑定凭据误连主 Host。
+- **确认源码一致性**：确保启动的 Host、CLI、Web/Desktop 构建产物或 `ramulus-computer` 二进制与当前改动源码及独享端口一致。测试刚用 `pnpm computer:build` 编出的 debug 版 `ramulus-computer` 时，需显式传入 `--computer isolated --computer-bin "$PWD/native/computer/target/debug/ramulus-computer"`（或设置 `RAMULUS_COMPUTER_BIN`），因为默认查找顺序优先命中 `target/release`。
+- **彻底隔离状态**：使用任务独享的 `RAMULUS_HOME`（会自动将个人空间、Pet 与托管 Worktree 隔离在 `<RAMULUS_HOME>/spaces` 下；按需可用 `RAMULUS_SPACES_DIR` / `RAMULUS_PERSONAL_DIR` 覆盖）、非默认 `--port`（严禁 `4317`），以及放在仓库之外的临时工作区或隔离原生 Agent 配置目录（如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`）。不得触碰用户真实的 `~/.ramulus`、`~/Ramulus`、常驻托管 Host 或真实工作区。
+- **双向核验与持久化**：从真实用户入口触发流程，同时核验前端/CLI 表现与 Host 权威状态（`inner-ramulus ... --json`、回执、SQLite/文件/Git、SSE/WebSocket 推送），并通过刷新页面或执行 `pnpm accept:env restart-host --name <task> --json` 确认持久化正确且无重复副作用。
+- **覆盖负向边界与运行期卫生**：至少验证一条相关的校验失败、越权拒绝、取消中断或原 `commandId` 回执恢复路径；确认无未捕获 Console 报错、异常失败请求/SSE 重连死循环、未处理 Host 异常或残留子进程，完成后通过 `pnpm accept:env down --name <task> --json` 清理。
+
+各表面的隔离启动与清理配方见 [e2e-recipes.md](../../../.agents/skills/ramulus-acceptance/references/e2e-recipes.md)。
+
+## UI 验证
+
+| 目标 | 在 Ramulus 内首选（自举验收） | 回退方案（非 Ramulus 会话或外层驱动不可用/自测时） |
+| --- | --- | --- |
+| 开发态/生产态 H5（`pnpm accept:env`）、`fixtures.html`、DOM/CSS/布局 | 外层 `"$RAMULUS_CLI_BIN" browser`（`ramulus-browser`） | `agent-browser` |
+| 隔离 Electron 桌面端（`--mode desktop`，仅 T3 必要时）：毛玻璃、`<webview>`、原生焦点/IME/弹窗 | 外层 `"$RAMULUS_CLI_BIN" computer` 搭配 HiDPI 虚拟显示器（`ramulus-computer`） | Cua（`cua-driver`，后台优先） |
+| Capacitor 原生移动能力（`apps/mobile`，仅 T3 必要时） | 项目内置 `pnpm accept:mobile`（Android 模拟器 `adb`/`emulator` 与 iOS 模拟器 `xcrun simctl`，直连 `pnpm accept:env`） | 直接 `adb` / `xcrun simctl` / 真机 |
+
+当外观、布局、响应式、主题或交互体验属于结论的一部分时，必须实际查看渲染截图或实时画面，不能只凭 DOM 或无障碍树断言下结论：
+
+- **覆盖真实改动状态**：进入受影响的页面、向导步骤、弹窗、浮层、抽屉或 Inspector，按需覆盖正常有数据、空态、加载/流式态、长文案/多条滚动溢出态、错误/恢复态、焦点/按压态，以及打开/关闭/中断过渡。
+- **覆盖受影响视口**：局部改动至少覆盖受影响的桌面（`1440 × 900`）、手机（`390 × 844`）及相关的横屏平板；涉及 Shell、导航栏、顶栏、侧栏、Composer、浮层或多栏布局时，需覆盖 Ramulus 全部四档布局并**同时覆盖横屏与竖屏平板**（`wide`：桌面 `1440 × 900` 与横屏平板 PWA `1180 × 820` / `1024 × 768`；`medium-dock`：横屏平板 H5 `1024 × 640` / `860 × 640`；`medium-sheet`：竖屏平板 `820 × 1180`；`mobile`：手机 `390 × 844`），必要时补测宽屏内窄分屏（`≤ 600px`）与手机短横屏（`≤ 900 × ≤ 500`）。横屏平板 H5/PWA 须重点核查粗指针热区（`≥ 44 × 44px`）、受限竖向高度（`600–768px`）下左下角菜单与浮层的完整呈现，以及 `rail=off` / `rail=on` 双态表现——CI 中由 `tablet-landscape-audit.test.tsx` 自动守门，实机可对任意隔离 `accept:env` 一键运行 `pnpm accept:tablet --env <name> --json` 自动断言并截图复核。
+- **覆盖主题、材质与双语**：同时核查浅色与深色模式；修改配色或玻璃 Token 时抽检非默认色板与 `--tl: 0` / `prefers-reduced-transparency` 降级表现；涉及文案、顶栏或固定 `54px` 导航栏时检查 `zh-CN` 与 `en` 下的排版溢出。
+- **区分合成数据与真实页面**：`fixtures.html`（`pnpm --filter @ramulus/web build:fixtures`）适合高效覆盖多状态视觉矩阵，但只要涉及真实数据接线或 Electron 外观，仍须在真实 Host + Web/H5 或 Desktop 上复核。
+- **看图、修复、复截闭环**：对照 [DESIGN.zh-CN.md](../../../DESIGN.zh-CN.md) 与 [visual-checklist.md](../../../.agents/skills/ramulus-acceptance/references/visual-checklist.md) 逐张细看截图；发现视觉瑕疵立即修复并重新截图确认。
+- **直接发出验收截图**：凡视觉验证产出了截图，在验收回复中直接向用户展示关键最终截图（以及修复前后对比），不要只给文字结论。若当前对话环境明确支持内联 HTML 渲染，必须按该环境的 HTML 渲染规范将截图或对比页直接内联发出；否则在支持直接展示图片的环境中直接贴图，仅在纯文本环境中退回提供可读的仓库外文件路径（且不要在汇报前删除被引用的截图）。
+
+### 移动端原生 T3 验收矩阵（`apps/mobile`）
+
+当改动涉及移动端壳布局、主题配色、浮层毛玻璃、系统栏、软键盘、边缘手势或 Capacitor 插件时，除运行 `pnpm verify:changed`（含 `mobile-parity-audit.test.ts` 与 `native-contract.test.ts`）外，还需基于当前工作树重新打包并在 Android 模拟器/真机或 iOS 模拟器上完成以下 8 项核验：
+
+1. **冷启动与启动屏**：浅色与深色系统模式下启动无白屏闪屏、无首屏安全区跳变。
+2. **系统栏与边到边沉浸**：切换全部 6 套色板与浅/深外观时，顶部状态栏和底部导航/手势条的图标极性与底层画布颜色同步一致。
+3. **系统字体抗变形**：系统字体放大至 130% 时，WebView 控件不发生双重放大，顶栏、底栏与胶囊不截断不变形。
+4. **软键盘同构手感**：在 Composer、BottomSheet 与搜索框弹出和收起输入法时，无双重顶起、无 `100dvh` 重排抖动。
+5. **边缘手势不冲突**：详情页与设置页左滑返回不与 Android 系统边缘返回手势撞车。
+6. **视觉质感拉齐**：单 Host 正常连接时卡片、工作区选择与详情顶栏保持清爽（仅多 Host 或连接异常时展示 Host 徽章），浮层毛玻璃质感正常且尊重 `prefers-reduced-transparency`。
+7. **原生桥实测可用**：触感点按（selection）、语音录音、多图相册选择、文件导出分享表与外链 OAuth（`Browser.open`）端到端可用。
+8. **产物版本确认**：**设置 › 关于**中显示的构建 SHA 与当前源码一致。
+
+## 证据边界
+
+不得拿弱证据冒充强结论：
+
+- `typecheck`、`lint` 和单元/`happy-dom` 测试不能证明视觉无误或真实端到端可用。
+- DOM 或无障碍树查询不能证明视觉对齐、同心圆角、对比度、玻璃层次或无裁切。
+- `fixtures.html` 合成数据不能证明真实 Host API、鉴权、SQLite 持久化或 SSE 传输正常。
+- Web/H5 浏览器验证不能证明 Electron 原生壳（`preload`、毛玻璃、`<webview>`、本地服务管控）或 Capacitor 原生插件可用。
+- Fake Agent 适配器与 `RAMULUS_LIVE_AGENTS=1` 握手（不发送 prompt）不能证明真实 Agent 对话执行、流式输出、权限转发或取消生效。
+- Rust 的 `cargo check` 与 `cargo test -p <crate>` 不能证明真实 `ramulus-computer` daemon 的 IPC/媒体串流、系统权限、后台输入投递或 Host/Desktop 集成正常。
+- 在非目标 OS 上编译或测试平台 crate（如在 macOS 上编测 `ramulus-computer-linux` 或 `ramulus-computer-windows`）只验证了 stub，不能代表对应操作系统的原生验收。
+
+## 报告
+
+报告需包含改动面与命中的验收级别、被测源码与隔离环境、实际执行的命令与结果、全链路实测观测、视觉覆盖矩阵（表面 × 视口 × 主题 × 状态）、看图结论与关键最终截图（环境明确支持内联 HTML 渲染时按其规范内联发出，支持直接发图时直接贴图，否则给出可读的仓库外文件路径），以及所有未运行或受阻项。合成夹具、仅浏览器、桌面原生、移动原生与真实 Agent 的证据必须严格分开说明。

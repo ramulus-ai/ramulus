@@ -1,0 +1,355 @@
+// Cloud Hosted Sandbox Host closed-loop reservation & live launcher.
+// Queries `GET /v1/sandboxes/availability` when signed in (or on remote-only web entry);
+// gracefully shows an honest "Coming soon" reservation when the Control Plane has not enabled
+// hosted sandboxes yet, and switches seamlessly to 1-click launch + `pairCloudHost` once live.
+import "./remote-start.css";
+import { type CloudClient, createCloudClient } from "@ramulus/client";
+import { type CloudSandboxAvailability, type CloudSandboxHost, RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
+import { useEffect, useMemo, useState } from "react";
+import { formatUserError } from "../errors.ts";
+import { useLocale, useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import {
+  activeCloudUser,
+  ensureFreshCloudSession,
+  refreshCloudDirectoryAndHeal,
+  useCloudAccountState,
+} from "../model/use-cloud-account.ts";
+import { openExternalUrl } from "../platform-io.ts";
+import { openCloudSignInDialog } from "../settings/host/cloud-signin-lazy.tsx";
+import { useShell } from "../shell/context.ts";
+import { getDefaultDeviceName, triggerHaptic } from "../shell/environment.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
+import { RemoteStartIcon } from "./RemoteStartIcon.tsx";
+
+const AVAILABILITY_CACHE_TTL_MS = 60_000;
+
+interface CachedAvailability {
+  key: string;
+  fetchedAt: number;
+  value: CloudSandboxAvailability;
+}
+
+let availabilityCache: CachedAvailability | null = null;
+
+/** Resets in-memory availability cache (used in tests). */
+export function resetCloudSandboxAvailabilityCache(): void {
+  availabilityCache = null;
+}
+
+const DEFAULT_RESERVATION: CloudSandboxAvailability = {
+  available: false,
+  reason: "coming_soon",
+  waitlistUrl: RAMULUS_URLS.waitlist,
+};
+
+export interface CloudSandboxCardProps {
+  /** Optional injected CloudClient for deterministic tests. */
+  cloudClient?: CloudClient | undefined;
+  /** Compact layout for Settings › Account or Onboarding disclosure. */
+  compact?: boolean;
+  /** Skip live network probe (e.g. offline/tests) and render the clean reservation state unless `initialAvailability` is given. */
+  skipProbe?: boolean;
+  /** Optional pre-seeded availability for deterministic rendering/tests. */
+  initialAvailability?: CloudSandboxAvailability | undefined;
+  /** Called after a live Cloud Sandbox Host is paired into the current Workbench. */
+  onConnected?: (() => void) | undefined;
+}
+
+export function CloudSandboxCard({
+  cloudClient: injectedClient,
+  compact = false,
+  skipProbe = false,
+  initialAvailability,
+  onConnected,
+}: CloudSandboxCardProps) {
+  const api = useShell();
+  const t = useT();
+  const locale = useLocale();
+  const cloudAcct = useCloudAccountState();
+  const cloudUser = activeCloudUser(cloudAcct);
+  const canPairCloud = Boolean(api.platform.remoteHosts?.pairCloudHost);
+  const cloud = useMemo(() => injectedClient ?? createCloudClient(), [injectedClient]);
+
+  const cacheKey = `${cloud.controlPlaneUrl}|${cloudUser?.id ?? "anon"}`;
+  const [availability, setAvailability] = useState<CloudSandboxAvailability>(() => {
+    if (initialAvailability) return initialAvailability;
+    if (
+      availabilityCache &&
+      availabilityCache.key === cacheKey &&
+      Date.now() - availabilityCache.fetchedAt < AVAILABILITY_CACHE_TTL_MS
+    ) {
+      return availabilityCache.value;
+    }
+    return DEFAULT_RESERVATION;
+  });
+  const [launching, setLaunching] = useState(false);
+  const [busySandboxId, setBusySandboxId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialAvailability) {
+      setAvailability(initialAvailability);
+      return;
+    }
+    if (skipProbe) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    // Strictly optional & Local-first: zero outbound probes when signed out on non-ramulus.app origins
+    // or in synthetic/test environments unless a CloudClient was explicitly injected.
+    const isHostedWebOrigin = typeof window !== "undefined" && /(?:^|\.)ramulus\.app$/i.test(window.location.hostname);
+    if (!injectedClient && (api.synthetic || (!cloudUser && !isHostedWebOrigin))) return;
+    if (typeof cloud.getSandboxAvailability !== "function") return;
+    if (
+      availabilityCache &&
+      availabilityCache.key === cacheKey &&
+      Date.now() - availabilityCache.fetchedAt < AVAILABILITY_CACHE_TTL_MS
+    ) {
+      setAvailability(availabilityCache.value);
+      return;
+    }
+    const ctrl = new AbortController();
+    void (async () => {
+      try {
+        const session = cloudUser ? await ensureFreshCloudSession(cloud, ctrl.signal).catch(() => null) : null;
+        const next = await cloud.getSandboxAvailability(session?.accessToken, ctrl.signal);
+        if (ctrl.signal.aborted) return;
+        availabilityCache = { key: cacheKey, fetchedAt: Date.now(), value: next };
+        setAvailability(next);
+      } catch {
+        // Offline or unreachable control plane — stay calmly on the reservation state with zero error noise.
+      }
+    })();
+    return () => {
+      ctrl.abort();
+    };
+  }, [api.synthetic, cacheKey, cloud, cloudUser, initialAvailability, injectedClient, skipProbe]);
+
+  const activeSandboxes = availability.activeSandboxes ?? [];
+  const isAvailable = availability.available;
+
+  const connectSandboxEntry = async (sandbox: CloudSandboxHost, accessToken: string) => {
+    const pairCloudHost = api.platform.remoteHosts?.pairCloudHost;
+    if (!pairCloudHost || !sandbox.hostEntry) {
+      api.overlays.toast(t("cloudSandbox.pendingToast"), { kind: "info" });
+      return;
+    }
+    await pairCloudHost(sandbox.hostEntry, accessToken, getDefaultDeviceName());
+    api.overlays.toast(t("cloudSandbox.launchedToast", { name: sandbox.name }), { kind: "ok" });
+    onConnected?.();
+  };
+
+  const handleLaunch = async () => {
+    if (launching) return;
+    triggerHaptic(api.platform, api.ui, "selection");
+    if (!cloudUser) {
+      openCloudSignInDialog(api);
+      return;
+    }
+    setLaunching(true);
+    try {
+      const fresh = await ensureFreshCloudSession();
+      if (!fresh) {
+        openCloudSignInDialog(api);
+        return;
+      }
+      const created = await cloud.createSandbox(fresh.accessToken, { region: "auto", template: "starter" });
+      setAvailability((prev) => ({
+        ...prev,
+        activeSandboxes: [created, ...(prev.activeSandboxes ?? []).filter((s) => s.sandboxId !== created.sandboxId)],
+      }));
+      if (created.hostEntry && canPairCloud) {
+        await connectSandboxEntry(created, fresh.accessToken);
+      } else {
+        api.overlays.toast(t("cloudSandbox.pendingToast"), { kind: "info" });
+        void refreshCloudDirectoryAndHeal(api.host);
+      }
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      setLaunching(false);
+    }
+  };
+
+  const handleConnectExisting = async (sandbox: CloudSandboxHost) => {
+    if (busySandboxId) return;
+    triggerHaptic(api.platform, api.ui, "selection");
+    setBusySandboxId(sandbox.sandboxId);
+    try {
+      const fresh = await ensureFreshCloudSession();
+      if (!fresh) {
+        openCloudSignInDialog(api);
+        return;
+      }
+      await connectSandboxEntry(sandbox, fresh.accessToken);
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      setBusySandboxId(null);
+    }
+  };
+
+  const handleStopExisting = async (sandbox: CloudSandboxHost) => {
+    if (busySandboxId) return;
+    triggerHaptic(api.platform, api.ui, "selection");
+    setBusySandboxId(sandbox.sandboxId);
+    try {
+      const fresh = await ensureFreshCloudSession();
+      if (!fresh) return;
+      await cloud.stopSandbox(fresh.accessToken, sandbox.sandboxId);
+      setAvailability((prev) => ({
+        ...prev,
+        activeSandboxes: (prev.activeSandboxes ?? []).filter((s) => s.sandboxId !== sandbox.sandboxId),
+      }));
+      api.overlays.toast(t("cloudSandbox.stoppedToast"), { kind: "ok" });
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      setBusySandboxId(null);
+    }
+  };
+
+  const waitlistUrl =
+    availability.waitlistUrl && availability.waitlistUrl !== RAMULUS_URLS.waitlist
+      ? availability.waitlistUrl
+      : ramulusSiteUrl("/pricing/#pricing-waitlist", locale);
+  const cloudDocsUrl = ramulusSiteUrl("/cloud/", locale);
+
+  const actions = (
+    <div className="rs-cloud-acts">
+      {isAvailable ? (
+        <button
+          type="button"
+          className="btn sm primary"
+          data-act="cloud-sandbox-launch"
+          disabled={launching}
+          onClick={() => void handleLaunch()}
+        >
+          {launching ? <span className="spin" aria-hidden="true" /> : <Icon name="bolt" cls="xs" />}
+          <span>
+            {launching
+              ? t("cloudSandbox.launching")
+              : cloudUser
+                ? t("cloudSandbox.launchCta")
+                : t("cloudAccount.signInCta")}
+          </span>
+        </button>
+      ) : (
+        <>
+          <button
+            type="button"
+            className="btn sm"
+            data-act="cloud-sandbox-waitlist"
+            onClick={() => {
+              triggerHaptic(api.platform, api.ui, "selection");
+              openExternalUrl(waitlistUrl, api.platform);
+            }}
+          >
+            <Icon name="sparkles" cls="xs" />
+            <span>{t("cloudSandbox.joinWaitlist")}</span>
+          </button>
+          <button
+            type="button"
+            className="btn sm ghost"
+            data-act="cloud-sandbox-learn"
+            onClick={() => {
+              triggerHaptic(api.platform, api.ui, "selection");
+              openExternalUrl(cloudDocsUrl, api.platform);
+            }}
+          >
+            <Icon name="externalLink" cls="xs" />
+            <span>{t("cloudSandbox.learnMore")}</span>
+          </button>
+        </>
+      )}
+    </div>
+  );
+
+  if (!compact && !isAvailable) {
+    return (
+      <section data-cloud-sandbox="reserved" aria-label={t("cloudSandbox.title")}>
+        <Disclosure
+          className="rs-reservation"
+          summary={
+            <>
+              <span className="rs-tile is-cloud">
+                <RemoteStartIcon name="cloud" />
+              </span>
+              <span className="rs-reservation-title">
+                <span>{t("cloudSandbox.title")}</span>
+                <span className="tag">{t("cloudSandbox.badgeSoon")}</span>
+              </span>
+            </>
+          }
+        >
+          <p className="rs-cloud-sub">{t("cloudSandbox.subSoon")}</p>
+          {actions}
+        </Disclosure>
+      </section>
+    );
+  }
+
+  return (
+    <section
+      className={`rs-cloud-card${compact ? " is-compact" : ""}`}
+      data-cloud-sandbox={isAvailable ? "available" : "reserved"}
+      aria-label={t("cloudSandbox.title")}
+    >
+      <div className="rs-cloud-head">
+        <span className="rs-tile is-cloud" aria-hidden="true">
+          <RemoteStartIcon name="cloud" />
+        </span>
+        <div className="rs-cloud-copy">
+          <div className="rs-cloud-title-row">
+            <b>{t("cloudSandbox.title")}</b>
+            <span className={`tag${isAvailable ? " ok" : ""}`}>
+              {t(
+                isAvailable
+                  ? activeSandboxes.some((s) => s.status === "running")
+                    ? "cloudSandbox.badgeRunning"
+                    : "cloudSandbox.badgeReady"
+                  : "cloudSandbox.badgeSoon",
+              )}
+            </span>
+          </div>
+          <p className="rs-cloud-sub">
+            {t(isAvailable ? (cloudUser ? "cloudSandbox.subReady" : "cloudSandbox.subSignIn") : "cloudSandbox.subSoon")}
+          </p>
+        </div>
+      </div>
+
+      {isAvailable && activeSandboxes.length > 0 ? (
+        <div className="rs-cloud-list">
+          {activeSandboxes.slice(0, 3).map((sb) => (
+            <div key={sb.sandboxId} className="rs-cloud-row" data-sandbox-id={sb.sandboxId}>
+              <span className={`rs-dot${sb.status === "running" ? " is-live" : ""}`} aria-hidden="true" />
+              <span className="rs-cloud-row-name ell">{sb.name}</span>
+              <span className="tag">{sb.template}</span>
+              <div className="rs-cloud-row-acts">
+                {sb.hostEntry && canPairCloud ? (
+                  <button
+                    type="button"
+                    className="btn xs primary"
+                    disabled={busySandboxId !== null}
+                    onClick={() => void handleConnectExisting(sb)}
+                  >
+                    <Icon name="bolt" cls="xs" />
+                    <span>{t("cloudSandbox.connectCta")}</span>
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  disabled={busySandboxId !== null}
+                  onClick={() => void handleStopExisting(sb)}
+                >
+                  <span>{t("cloudSandbox.stopCta")}</span>
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {actions}
+    </section>
+  );
+}

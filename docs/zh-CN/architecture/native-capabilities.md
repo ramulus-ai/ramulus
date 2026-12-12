@@ -1,0 +1,91 @@
+# 原生权限、提问、计划与目标
+
+[English](../../en/architecture/native-capabilities.md) · [文档](../index.md) · [Agent 接入](agent-integration.md)
+
+Ramulus 不会在外部 Agent 之上自创权限或计划行为。这些都是 Agent 自己的原生机制，在 Workbench 中呈现，由用户作答。当某个 Agent 对某项能力没有原生机制时，UI 会将其显示为该 Agent 不可用并说明原因；Ramulus 不会模拟它。
+
+## 原则
+
+1. **Agent 提问，用户作答。** 权限请求或提问来自 Agent 的原生协议，在对话中显示为 `approval` 或 `question` 条目，用户的选择通过同一协议发回。没有任何适配器会自动批准。
+2. **原生范围，如实标注。** 提供的选项就是 Agent 提供的选项（例如“允许一次”“本次会话内允许”“拒绝”）。标签描述 Agent 真实的作用范围；Ramulus 从不显示 Agent 并不执行的范围。
+3. **权限模式映射到原生模式。** 输入框的纯图标权限选择器（只读 / 始终询问 / 自动判断 / 完全访问）选择的是 Agent 自己的模式。Agent 无法表达的选项对该 Agent 禁用，默认权限与偏好记忆也会按原生能力单调向下兼容，不会模拟审批。「设置 › 权限与默认」修改所选 Host 的配置。默认权限、工作区记忆与「完全访问」确认记录由 Host 保存。各客户端读取工作区或 Pet 所属 Host 的策略。定时计划使用「完全访问」时仍需显式确认。
+4. **Host 记录，Agent 执行。** Host 保存每个请求、决定、决定人和时间，并负责传达。执行始终在 Agent 内部进行。
+5. **挂起的请求不依赖客户端。** 请求在 Host 中等待，直到被回答、被取消或轮次结束，因此任何客户端都可以回答它。
+
+## 各 Agent 的映射
+
+表格描述适配器的对接方式。2026-12-12 在本机探测了 Codex 0.177.1、Claude Code 2.1.341、Pi 1.9.1、OpenCode 2.3.2、Gemini CLI 0.73.0、GitHub Copilot CLI 1.0.125、Cline 3.0.76、Grok Build 1.0.106、Qoder 1.1.110、Goose 1.62.0、Oh My Pi 19.4.11、DeepSeek Harness 0.2.2-rc.5、Devin 3000.17.16、Antigravity 1.5.26、Kiro 3.10.2、Kimi Code 2.8.1、CodeBuddy 2.191.0、Hermes Agent 1.0.2。Kiro 需要登录。握手只能确认协议可达，每项操作仍需以当前运行时和会话的实际支持为准。
+
+| 能力 | Ramulus 内置引擎（`ramulus`） | Codex（`app-server`） | Claude Code（`stream-json`） | ACP Agent（OpenCode、Gemini 等） | Pi（`--mode rpc`） |
+| --- | --- | --- | --- | --- | --- |
+| 权限请求 | 内置细粒度工具权限策略（`read-only`/`ask`/`auto`/`full`）与 `ApprovalRiskView` | `item/commandExecution/requestApproval`、`item/fileChange/requestApproval`、`item/permissions/requestApproval` | `control_request` `can_use_tool`，配合 `--permission-prompts host` | `session/request_permission`，带 Agent 提供的选项 | 扩展 UI 确认请求 |
+| 权限模式 | `read-only`、`ask`、`auto`、`full` | `approval_policy`、`sandbox_mode`（`read-only`、`ask`、`auto`、`full`） | `--permission-mode`（`read-only`、`ask`、`auto`、`full`） | `read-only` 以及实时 ACP `session/set_mode`（`gemini`、`goose`、`qoder`、`devin`、`kimi`、`hermes`，以及 `agy`/`kiro`/`codebuddy` 的 `ask`/`auto` 与实时 `full` 回退）、实时 ACP `session/set_config_option`（`copilot` `allow_all`、`cline` 布尔 `auto_approve`）或按档位启动参数/环境变量/会话 `_meta` 并在切换时平滑恢复（`opencode`、`omp`、`deepseek-harness`、`grok` `ask`/`auto`/`full`、`agy`/`kiro`/`codebuddy` `full`） | `read-only`、`auto`（无内置 `ask`/`full` 档位，由自身规则/扩展决定） |
+| 向用户提问 | 内置 `ask_user` 工具 | `item/tool/requestUserInput` 与 MCP 表单征询 | `AskUserQuestion` 工具 | 支持时走 ACP `elicitation/create` + `elicitation/complete` 与 `agy` `interaction_` 多选提问 | 扩展 UI 选择/输入 |
+| 计划 / 待办 | 内置计划输出 | `turn/plan/updated` | `TodoWrite` 与已确认的 `TaskCreate`、`TaskUpdate`、`TaskList` 结果 | `plan` / `plan_update` 会话更新 | — |
+| 会话目标 | — | `thread/goal/*` | `/goal` | 以当前会话命令或已核实的网关能力为准，见[会话目标](#会话目标) | 扩展命令和已确认的分支状态 |
+| 取消 | `AbortController` | `turn/interrupt` | `control_request` 中断 | `session/cancel` | `abort` |
+| 压缩上下文 | 边界安全的非破坏性摘要压缩（支持手动与自动） | `thread/compact/start` | `/compact` | —（除非声明支持） | `compact` |
+| 分叉对话 | JSONL 会话复制 | `thread/fork` | `--resume --fork-session` | 支持时使用 `session/fork`（OpenCode、Qoder、Oh My Pi、Antigravity、Kimi Code、Hermes Agent 等）；全部 19 个内置执行器（+ Custom ACP）与上下文携带降级见 [对话分叉与复制上下文](fork-and-context-carry.md) | `clone` / `fork` |
+| 图片附件 | 内联 Data URL / Base64 内容块 | `localImage` 输入块 | `image` 内容块 | 支持时使用 ACP 图片块 | 图片内容附件 |
+| 极速推理档位 | — | `turn/start` 传入 `serviceTier: "fast"` | — | — | — |
+| 原生会话导入 | 本机 JSONL 会话存储 | `thread/list` + `thread/read` | `~/.claude/projects` JSONL 列表 | 支持时使用 `session/list` | `~/.pi/agent/sessions` 列表 |
+| 原生会话标题 | 追加写 JSONL `session_info` + 按需 `generateTitle` + 在线/离线改名 | `thread.name`、`thread/name/updated`、`thread/name/set` | `session_title_changed`、`control_request` `rename_session` 与 `generate_session_title`、尾部 JSONL `custom-title`/`ai-title`/`summary` | `session_info_update` + 回合后 `session/list` 同步（OpenCode、Agy、Grok Build、Devin、Copilot、Goose、OMP、DSH、Qoder、Kiro、Kimi Code、CodeBuddy、Hermes Agent）；Devin 支持 `_cognition.ai/session/rename`；Gemini 与 Cline 为 `false` | `get_state().sessionName`、`set_session_name`、尾部 JSONL `session_info` |
+| 子 Agent 可见性 | 原生并行 `spawn_subagent`（`subagent.*` 与隔离子流） | `collabAgentToolCall`、`thread/started`、`subAgentActivity`、子线程实时流与 `thread/read` 回填 | `Agent` / `Task` + `parent_tool_use_id` + `system` `task_*` 前台与后台流 | 全部 15 个内置 ACP Agent（+ Custom ACP）的 `subagent_update`、`subagent_spawned`/`subagent_state_update`、OpenCode `opencode/child-session`、Antigravity 转录追踪（`AgySubagentTracker`）与子 Agent `tool_call` 流 | RPC `parentToolCallId` 与子 Agent 工具流 |
+
+“—”表示未找到原生机制；Workbench 将该能力显示为对该 Agent 不可用。
+
+原生运行时提供相应工具时，适配器就能接收这些事件。具体回合可用的工具取决于 Agent 的配置、模式和模型。
+
+## 会话目标
+
+目标属于一个原生会话。原生运行时负责管理目标内容、状态、Token 用量、预算和耗时。计划描述工作步骤。调度任务、编排和自动重试各有独立的生命周期。
+
+| 接入 | 本地探测到的目标入口 | 工作台行为 |
+| --- | --- | --- |
+| Codex | 应用服务器的 `thread/goal/*` | 显示原生状态、用量、预算和操作 |
+| Claude Code、Antigravity、OpenCode、Grok Build、CodeBuddy、Goose、Devin、Qoder | 内置 `/goal` | 保留原生参数，例如 Goose 的 `/goal off` 和 CodeBuddy 的 `/goal clear` |
+| Pi | 扩展提供的 `/goal` | 使用 `@schovest/pi-goal` 时显示当前分支已确认的状态，通过原生命令操作 |
+| Hermes Agent | 1.0.2 网关的 `/goal` | 仅在匹配已验证的网关特征或运行时明确支持时提供查询、暂停、继续和清除 |
+| GitHub Copilot CLI | `/autopilot` | 保留原生命令和额度单位 |
+| Gemini CLI、Kimi Code、Oh My Pi | 本次命令目录中未见目标命令 | 单独处理原生任务和待办 |
+| Kiro | 需要登录 | 原生登录后重试 |
+| Cline、DeepSeek Harness | 等待期内没有命令公告 | 允许重试并处理后续更新 |
+| Ramulus 内置执行器、自定义 ACP | 尚无结构化目标适配 | 按运行时实际声明提供原生命令 |
+
+以上为 2026-12-12 对已安装命令目录的观察。结果受版本、扩展、工作区和登录状态影响，以实时目录为准。命令发现不能证明实际执行和状态回传。
+
+输入框的 **+** 菜单与命令选择器共用当前目录。选择「会话目标」后，输入框只编辑目标正文，底栏显示「目标」标签。点击标签或按 Esc 可退出并保留正文。目标为空时不能发送。直接键入命令可查看快捷操作，点选后会填入对应的原生参数，由用户检查后发送，清除时需要确认。同名的 `goal` 技能仍按技能处理。Pi 可同时提供 `/skill:goal` 和 `/goal`。Pi 自动执行目标需要扩展的目标工具，只读模式下这些工具不可用。Pi 可能在完成后立即清空目标，此时目标栏会收起，历史保留原始命令。
+
+在 Codex 的新会话或已有会话中输入 `/goal <目标内容>`。输入 `/goal` 可刷新，输入 `/goal pause`、`/goal resume` 和 `/goal clear` 可暂停、继续和清除。目标内容恰好与控制词相同时可加 `--`，例如 `/goal -- pause`。展开目标栏可查看原生状态和用量。修改已暂停目标的预算会保留暂停状态。暂停会阻止后续自动继续，当前回合可能仍在运行。清除前需确认。
+
+Host 只提交一次初始目标，后续变更绑定原生会话，跟踪原生自动继续时不会重复发送提示词。适配器恢复会话时会刷新目标，并忽略过期读取结果及其他会话的通知。仅支持命令的接入会在编辑器中突出显示并保留原生命令。工作台不会根据回复文字推测完成状态。
+
+## 计划
+
+Host 在提交回答前检查问题标识、选择数量、必填项和有效选项。输入错误时保留问题，多个并发请求分别处理。ACP 压缩的进度、明确取消或失败均不会触发成功事件。
+
+来自 Agent 的计划更新渲染为 `plan` 条目。除非 Agent 的协议支持，Ramulus 不会把计划写回 Agent。
+
+## 能力声明
+
+每个适配器在其 `capabilities()` 结果中声明以下能力（见 [Agent 接入](agent-integration.md#适配器契约)）：权限请求类型、权限模式、提问、计划、取消、插话引导（steer）、恢复、分叉、模型目录、模型推理档位、上下文压缩（`compact`）、多模态附件（`attachments`）、极速档位（`fastTier`）、原生会话发现（`nativeSessions`）、原生会话标题与改名回写（`nativeTitles`、`renameNativeSession`）、子 Agent 流式可见性（`subagents`）、原生 `/` 斜杠指令发现（`slashCommands`）、目标状态（`goalState`）、目标控制（`goals`）与原生代码审查（`review`）。工作台根据声明和当前会话目录启用控件。
+
+## 原生会话标题
+
+Ramulus 通过各执行器的原生协议统一对接全部 19 个内置执行器（+ Custom ACP）的会话标题同步，并严格保护用户的显式改名：
+
+- **原生标题接收（`session.title`）**：Codex（`thread.name` 与 `thread/name/updated`）、Claude Code（`system/session_title_changed` 与首轮完成后按需 `generate_session_title`）、Pi（启动与回合后/斜杠指令后的 `get_state().sessionName` 刷新）、ACP 执行器（兼容启动前与回放阶段的 `session_info_update`，过滤仅含 `_meta` 与占位标题帧，并在声明 `sessionCapabilities.list` 时执行有界回合后 `session/list` 同步）以及内置 `@ramulus/engine`（持久化 `session_info` 与首轮按需 `generateTitle`）。Gemini CLI 与 Cline 的 ACP 服务未暴露标题推送或 `session/list`，因此如实声明 `nativeTitles: false`。
+- **双向改名回写（`agent.rename` / `/rename`）**：提交时记录 `titleSource: "user"`（防止后续自动/原生标题覆盖用户显式命名），并按协议写回 `thread/name/set`（Codex）、`control_request` `rename_session`（Claude Code）、`set_session_name`（Pi）、`_cognition.ai/session/rename`（Devin 声明 `agentCapabilities._meta["cognition.ai/sessionRename"]` 时）或在线/离线 `EngineSessionStore.setTitle`（`ramulus`）。当支持原生改名的外部会话处于空闲或离线状态时，Host 将 `pendingNativeTitle` 持久化到 SQLite，并在下次恢复会话时自动补写。
+- **会话发现与导入**：本地 JSONL 扫描同时读取头部与尾部记录（Claude Code 按 `custom-title` > `ai-title` > `summary` > `agent-name` 优先级、Pi 与 `@ramulus/engine` 的尾部 `session_info`、Codex `session_index.jsonl` 的 `thread_name` 与 v2 `Thread.name`），确保导入和历史检索保留最新原生标题。
+
+## 原生 `/` 指令与代码审查
+
+所有 Agent 执行器均通过 `AgentAdapter.listCommands(cwd, options)`（配合 Host 侧带 TTL 的单飞探测缓存）以及实时会话事件 `commands.updated`（SSE `agent.commands.updated`）暴露原生 `/` 指令与 Skill：
+
+- **Claude Code**：在 `initialize` 响应中读取 `response.commands`（冷探测时使用 `--no-session-persistence` 并禁用 hooks）。
+- **Codex**：通过 `skills/list` 发现 Skill（监听 `skills/changed` 刷新），发送时仅从会话可信映射解析结构化 `UserInput.skill` 路径，并通过 `agent.review` 命令接入原生 `review/start`（`delivery: "inline"`）。
+- **Pi**：调用 `get_commands` 获取 `extension` / `prompt` / `skill` 指令并保留 `/skill:<slug>` 真实调用文本。
+- **全部 15 个内置 ACP 执行器 + Custom ACP**（`opencode`、`gemini`、`grok`、`copilot`、`kiro`、`kimi`、`codebuddy`、`hermes`、`cline`、`omp`、`goose`、`devin`、`qoder`、`deepseek-harness`、`agy` 与 Custom ACP）：捕获 `available_commands_update`（兼容 `session/new` 响应前提前下发帧）并在支持时清理临时探测会话。
+- **内置 `@ramulus/engine`**：合并基于能力门控的 Host 动作与工作区采纳的 Library Skills，并显式注入激活的 Skill 指令。
+
+Host 通过 `GET /api/workspaces/:id/slash-commands` 统一合并会话级 Host 动作（`/compact`、`/review`、`/fork`、`/clear`、`/rename`）、Composer 联动控件（`/model`、`/effort`、`/fast`、`/permissions`）、已采纳的 Library Skills 与原生 Agent 指令，在返回前剥离内部路径字段，且在执行器不具备对应 Host 能力时绝不强行劫持同名原生指令。

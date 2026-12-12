@@ -1,0 +1,16 @@
+{
+  "name": "@ramulus/extensions",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@ramulus/core": "workspace:*"
+  }
+}

@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "Ramulus 需要存取相機以掃描 Host 配對 QR Code 並在對話中附加照片。";
+"NSFaceIDUsageDescription" = "啟用生物辨識鎖定後，Ramulus 會透過 Face ID 解鎖並存取已配對的遠端 Host。";
+"NSLocalNetworkUsageDescription" = "Ramulus 需要探索並直接連線至區域 Wi-Fi 網路中已配對的 Ramulus Host。";
+"NSMicrophoneUsageDescription" = "Ramulus 使用麥克風聽寫或錄製音訊附件。聽寫時，錄音可能傳送至轉寫 Host 或系統語音服務。";
+"NSPhotoLibraryUsageDescription" = "Ramulus 需要存取照片圖庫，以便在對話中附加圖片或匯入 Host 配對 QR Code。";
+"NSSpeechRecognitionUsageDescription" = "系統語音服務可能將錄音傳送至 Apple，將聽寫內容轉成草稿。";

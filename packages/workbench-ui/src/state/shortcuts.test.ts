@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+import {
+  applyShortcutPreset,
+  captureShortcutEvent,
+  chordKeyTokens,
+  chordSearchKey,
+  countModifiedShortcuts,
+  defaultShortcutPrefs,
+  detectShortcutPreset,
+  effectiveChords,
+  effectiveTerminalAllowIds,
+  eventMatchesChord,
+  findChordOwner,
+  findChordOwners,
+  findShortcutConflicts,
+  formatChordText,
+  isShortcutCleared,
+  isShortcutModified,
+  normalizeChord,
+  parseKbdParts,
+  primaryChord,
+  reservedChordKind,
+  resetAllShortcuts,
+  resetShortcut,
+  resolveShortcutEvent,
+  type ShortcutPrefs,
+  sanitizeShortcutPrefs,
+  scopesOverlap,
+  setShortcutChords,
+  shouldAppHandleInTerminal,
+  swapShortcutChords,
+  toggleTerminalAllowId,
+} from "./shortcuts.ts";
+
+describe("shortcuts model", () => {
+  it("normalizes chords into canonical modifier order and tokenizes them cleanly", () => {
+    expect(normalizeChord("⌘⇧t")).toBe("⇧⌘T");
+    expect(normalizeChord("⌘⌥⌃⇧k")).toBe("⌃⌥⇧⌘K");
+    expect(normalizeChord("⌘,")).toBe("⌘,");
+    expect(normalizeChord("⌘Enter")).toBe("⌘Enter");
+    expect(normalizeChord("")).toBeNull();
+
+    expect(chordKeyTokens("⇧⌘T")).toEqual(["⇧", "⌘", "T"]);
+    expect(chordKeyTokens("⌘,")).toEqual(["⌘", ","]);
+    expect(chordKeyTokens("⌘Enter")).toEqual(["⌘", "↵"]);
+    expect(chordKeyTokens("Esc")).toEqual(["Esc"]);
+  });
+
+  it("parses simple chords, ranges and compound tooltip strings into structured KbdParts", () => {
+    expect(parseKbdParts("⇧⌘T")).toEqual([
+      { kind: "key", text: "⇧", mod: true, symbol: true },
+      { kind: "key", text: "⌘", mod: true, symbol: true },
+      { kind: "key", text: "T" },
+    ]);
+    expect(parseKbdParts("⌘1–⌘9")).toEqual([
+      { kind: "key", text: "⌘", mod: true, symbol: true },
+      { kind: "key", text: "1" },
+      { kind: "sep", text: "–" },
+      { kind: "key", text: "⌘", mod: true, symbol: true },
+      { kind: "key", text: "9" },
+    ]);
+    expect(parseKbdParts("↵ 排队 · ⌘↵ 引导")).toEqual([
+      { kind: "key", text: "↵", symbol: true },
+      { kind: "label", text: "排队" },
+      { kind: "sep", text: "·" },
+      { kind: "key", text: "⌘", mod: true, symbol: true },
+      { kind: "key", text: "↵", symbol: true },
+      { kind: "label", text: "引导" },
+    ]);
+  });
+
+  it("captures macOS Alt/Shift modified keys accurately via KeyboardEvent.code", () => {
+    // macOS Option+Cmd+T reports e.key = "†" with e.code = "KeyT"
+    expect(
+      captureShortcutEvent(
+        { key: "†", code: "KeyT", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false },
+        true,
+      ),
+    ).toEqual({ ok: true, chord: "⌥⌘T" });
+
+    // Shift+Cmd+1 reports e.key = "!" with e.code = "Digit1"
+    expect(
+      captureShortcutEvent(
+        { key: "!", code: "Digit1", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
+        true,
+      ),
+    ).toEqual({ ok: true, chord: "⇧⌘1" });
+
+    // Bare key requires modifier unless F1–F12
+    expect(
+      captureShortcutEvent(
+        { key: "a", code: "KeyA", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        true,
+      ),
+    ).toEqual({ ok: false, reason: "needs-modifier" });
+
+    expect(
+      captureShortcutEvent(
+        { key: "F5", code: "F5", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false },
+        true,
+      ),
+    ).toEqual({ ok: true, chord: "F5" });
+
+    // Escape cancels capture; pure modifiers wait
+    expect(
+      captureShortcutEvent({ key: "Escape", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }, true),
+    ).toEqual({ ok: false, reason: "cancel" });
+    expect(
+      captureShortcutEvent({ key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false }, true),
+    ).toEqual({ ok: false, reason: "modifier-only" });
+  });
+
+  it("matches exact modifiers on macOS and primary Ctrl on non-macOS", () => {
+    const macCmdT = { key: "t", code: "KeyT", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    const macCtrlT = { key: "t", code: "KeyT", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false };
+    const macShiftCmdT = { key: "T", code: "KeyT", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true };
+
+    expect(eventMatchesChord(macCmdT, "⌘T", true)).toBe(true);
+    expect(eventMatchesChord(macCtrlT, "⌘T", true)).toBe(false);
+    expect(eventMatchesChord(macCtrlT, "⌃T", true)).toBe(true);
+    expect(eventMatchesChord(macShiftCmdT, "⌘T", true)).toBe(false);
+    expect(eventMatchesChord(macShiftCmdT, "⇧⌘T", true)).toBe(true);
+
+    // Non-macOS treats Ctrl as canonical primary modifier `⌘`
+    expect(eventMatchesChord(macCtrlT, "⌘T", false)).toBe(true);
+    expect(eventMatchesChord(macCmdT, "⌘T", false)).toBe(true);
+  });
+
+  it("manages overrides, clearing, conflicts, sanitization and reset", () => {
+    let prefs = defaultShortcutPrefs();
+    expect(primaryChord("quick-open", prefs)).toBe("⌘P");
+    expect(isShortcutModified("quick-open", prefs)).toBe(false);
+
+    prefs = setShortcutChords(prefs, "quick-open", ["⇧⌘O"]);
+    expect(primaryChord("quick-open", prefs)).toBe("⇧⌘O");
+    expect(isShortcutModified("quick-open", prefs)).toBe(true);
+    expect(countModifiedShortcuts(prefs)).toBe(1);
+
+    // Resolving reflects the new custom binding and stops matching the old one
+    expect(
+      resolveShortcutEvent(
+        { key: "O", code: "KeyO", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true },
+        prefs,
+        true,
+      ),
+    ).toBe("quick-open");
+    expect(
+      resolveShortcutEvent(
+        { key: "p", code: "KeyP", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false },
+        prefs,
+        true,
+      ),
+    ).toBeNull();
+
+    // Clearing removes the chord cleanly
+    prefs = setShortcutChords(prefs, "new-agent", []);
+    expect(effectiveChords("new-agent", prefs)).toEqual([]);
+    expect(primaryChord("new-agent", prefs)).toBeUndefined();
+    expect(isShortcutCleared("new-agent", prefs)).toBe(true);
+
+    // Conflicts are detected across actions
+    expect(findChordOwner("⌘O", "new-agent", prefs)).toBe("open-folder");
+    prefs = setShortcutChords(prefs, "new-browser", ["⌘O"]);
+    const conflicts = findShortcutConflicts(prefs);
+    expect(conflicts.get("new-browser")).toEqual(["open-folder"]);
+    expect(conflicts.get("open-folder")).toEqual(["new-browser"]);
+
+    // Resetting single action and all actions
+    prefs = resetShortcut(prefs, "new-browser");
+    expect(findShortcutConflicts(prefs).size).toBe(0);
+    prefs = resetAllShortcuts(prefs);
+    expect(countModifiedShortcuts(prefs)).toBe(0);
+
+    // Sanitization drops malformed bindings and unknown ids
+    const sanitized = sanitizeShortcutPrefs({
+      terminalPolicy: "term",
+      bindings: { "quick-open": ["⌘⇧o", "bad", "⇧⌘O"], unknown: ["⌘X"] },
+    });
+    expect(sanitized).toEqual({ terminalPolicy: "term", bindings: { "quick-open": ["⇧⌘O"] } });
+  });
+
+  it("enforces terminal shortcut policy while preserving Ctrl editing keys", () => {
+    const appPrefs = defaultShortcutPrefs();
+    const termPrefs = { ...appPrefs, terminalPolicy: "term" as const };
+    const ctrlK = { key: "k", code: "KeyK", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false };
+    const cmdK = { key: "k", code: "KeyK", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    const cmdD = { key: "d", code: "KeyD", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+
+    // Bare Ctrl+K always stays with the terminal (even on non-Mac)
+    expect(shouldAppHandleInTerminal(ctrlK, appPrefs, true)).toBe(false);
+    expect(shouldAppHandleInTerminal(ctrlK, appPrefs, false)).toBe(false);
+
+    // App-first lets ⌘D and ⌘K run in Ramulus on macOS
+    expect(shouldAppHandleInTerminal(cmdK, appPrefs, true)).toBe(true);
+    expect(shouldAppHandleInTerminal(cmdD, appPrefs, true)).toBe(true);
+
+    // Terminal-first keeps essential ⌘K but yields non-essential ⌘D to terminal
+    expect(shouldAppHandleInTerminal(cmdK, termPrefs, true)).toBe(true);
+    expect(shouldAppHandleInTerminal(cmdD, termPrefs, true)).toBe(false);
+  });
+
+  it("normalizes chord search text across symbol and word aliases", () => {
+    expect(chordSearchKey("Shift+Cmd+T")).toBe("⇧⌘t");
+    expect(chordSearchKey("opt+cmd+o")).toBe("⌥⌘o");
+    expect(chordSearchKey("Ctrl + K")).toBe("⌃k");
+  });
+
+  it("isolates pane-scoped shortcuts from global conflicts and dispatches only within matching scopes", () => {
+    const prefs = defaultShortcutPrefs();
+    expect(scopesOverlap("global", "tabs")).toBe(true);
+    expect(scopesOverlap("global", "browser")).toBe(false);
+    expect(scopesOverlap("browser", "editor")).toBe(false);
+    expect(scopesOverlap("browser", "browser")).toBe(true);
+
+    // Default keymap has zero overlapping-scope conflicts even though Browser uses ⌘[/⌘] alongside nav-back/nav-forward
+    expect(findShortcutConflicts(prefs).size).toBe(0);
+    expect(findChordOwners("⌘[", "browser-back", prefs)).toEqual([]);
+
+    const cmdL = { key: "l", code: "KeyL", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    const cmdR = { key: "r", code: "KeyR", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    // Global resolution keeps ⌘L bound to toggle-right and leaves pane-only ⌘R unhandled
+    expect(resolveShortcutEvent(cmdL, prefs, { mac: true, scopes: ["global", "tabs"] })).toBe("toggle-right");
+    expect(resolveShortcutEvent(cmdR, prefs, { mac: true, scopes: ["global", "tabs"] })).toBeNull();
+    // Browser scope resolves browser-focus-url (⌘L) and browser-reload (⌘R) cleanly
+    expect(resolveShortcutEvent(cmdL, prefs, { mac: true, scopes: ["browser"] })).toBe("browser-focus-url");
+    expect(resolveShortcutEvent(cmdR, prefs, { mac: true, scopes: ["browser"] })).toBe("browser-reload");
+  });
+
+  it("applies and detects keymap presets, swaps conflicting chords, and formats non-macOS keycaps", () => {
+    let prefs = defaultShortcutPrefs();
+    expect(detectShortcutPreset(prefs)).toBe("ramulus");
+
+    prefs = applyShortcutPreset(prefs, "web-safe");
+    expect(detectShortcutPreset(prefs)).toBe("web-safe");
+    expect(primaryChord("close-tab", prefs)).toBe("⌥⌘W");
+    expect(primaryChord("new-agent", prefs)).toBe("⌥⌘T");
+
+    prefs = applyShortcutPreset(prefs, "vscode");
+    expect(detectShortcutPreset(prefs)).toBe("vscode");
+    expect(primaryChord("command-palette", prefs)).toBe("⇧⌘P");
+    expect(primaryChord("split-right", prefs)).toBe("⌘\\");
+
+    // Swap two chords atomically
+    const base = defaultShortcutPrefs();
+    const swapped = swapShortcutChords(base, "quick-open", 0, "⌘K", "command-palette");
+    expect(primaryChord("quick-open", swapped)).toBe("⌘K");
+    expect(primaryChord("command-palette", swapped)).toBe("⌘P");
+
+    // Cross-platform keycap labels
+    expect(chordKeyTokens("⇧⌘T", false)).toEqual(["Ctrl", "Shift", "T"]);
+    expect(formatChordText("⌘Enter", false)).toBe("Ctrl+Enter");
+    expect(parseKbdParts("⌘K", false)).toEqual([
+      { kind: "key", text: "Ctrl", mod: true },
+      { kind: "key", text: "K" },
+    ]);
+
+    // Reserved chord detection
+    expect(reservedChordKind("⌘W", { isWeb: true, mac: true })).toBe("web");
+    expect(reservedChordKind("⌘Q", { isWeb: false, mac: true })).toBe("os");
+    expect(reservedChordKind("⌥W", { isWeb: true, mac: true })).toBeNull();
+  });
+
+  it("supports custom terminal allowlist entries in terminal-first mode", () => {
+    let prefs: ShortcutPrefs = { ...defaultShortcutPrefs(), terminalPolicy: "term" };
+    const cmdD = { key: "d", code: "KeyD", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false };
+    expect(shouldAppHandleInTerminal(cmdD, prefs, true)).toBe(false);
+
+    prefs = toggleTerminalAllowId(prefs, "split-right");
+    expect(effectiveTerminalAllowIds(prefs)).toContain("split-right");
+    expect(shouldAppHandleInTerminal(cmdD, prefs, true)).toBe(true);
+
+    // Toggling off restores default shape (no redundant terminalAllowIds array)
+    prefs = toggleTerminalAllowId(prefs, "split-right");
+    expect(prefs.terminalAllowIds).toBeUndefined();
+    expect(shouldAppHandleInTerminal(cmdD, prefs, true)).toBe(false);
+  });
+});

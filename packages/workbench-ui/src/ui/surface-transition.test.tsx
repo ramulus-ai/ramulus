@@ -1,0 +1,347 @@
+// Regression guards for zero-flash keep-alive panels, delayed pending indicators,
+// exit presence retention, zero-drift sliding thumbs, and SWR keepPreviousData.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createResourceCache, type HostStore } from "@ramulus/client";
+import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
+import { useRef, useState } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { useHostResource } from "../model/use-host-resource.ts";
+import { KeepAlivePanels, usePanelVisible } from "./KeepAlivePanels.tsx";
+import { useDelayedPending } from "./use-delayed-pending.ts";
+import { usePresence } from "./use-presence.ts";
+import { useSlidingThumb } from "./use-sliding-thumb.ts";
+
+const SRC = resolve(import.meta.dirname, "..");
+const read = (rel: string) => readFileSync(resolve(SRC, rel), "utf8");
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe("KeepAlivePanels", () => {
+  it("preserves visited panel state, hides inactive slots with data-panel-active, and evicts LRU beyond maxMounted", () => {
+    const mounts: string[] = [];
+    const unmounts: string[] = [];
+
+    function CounterPanel({ id }: { id: string }) {
+      const visible = usePanelVisible();
+      const [count, setCount] = useState(0);
+      const mountedRef = useRef(false);
+      if (!mountedRef.current) {
+        mountedRef.current = true;
+        mounts.push(id);
+      }
+      return (
+        <div data-testid={`panel-${id}`} data-visible={String(visible)}>
+          <button type="button" onClick={() => setCount((n) => n + 1)}>
+            {id}:{count}
+          </button>
+        </div>
+      );
+    }
+
+    function Harness({ activeKey }: { activeKey: "a" | "b" | "c" }) {
+      return (
+        <KeepAlivePanels
+          activeKey={activeKey}
+          order={["a", "b", "c"]}
+          maxMounted={2}
+          motion="none"
+          entries={[
+            { key: "a", render: () => <CounterPanel id="a" /> },
+            { key: "b", render: () => <CounterPanel id="b" /> },
+            { key: "c", render: () => <CounterPanel id="c" /> },
+          ]}
+        />
+      );
+    }
+
+    const { container, rerender, getByText } = render(<Harness activeKey="a" />);
+    fireEvent.click(getByText("a:0"));
+    expect(getByText("a:1")).toBeTruthy();
+
+    // Switch to b: a stays mounted & preserves state, marked inactive without display:none
+    rerender(<Harness activeKey="b" />);
+    const panelA = container.querySelector('[data-keep-alive-panel="a"]');
+    const panelB = container.querySelector('[data-keep-alive-panel="b"]');
+    expect(panelA?.getAttribute("data-panel-active")).toBe("false");
+    expect(panelA?.getAttribute("aria-hidden")).toBe("true");
+    expect(panelB?.getAttribute("data-panel-active")).toBe("true");
+    expect(container.querySelector('[data-testid="panel-a"]')?.getAttribute("data-visible")).toBe("false");
+    expect(container.querySelector('[data-testid="panel-b"]')?.getAttribute("data-visible")).toBe("true");
+
+    // Touch a again so b becomes LRU, then visit c -> b is evicted while a stays warm with count 1
+    rerender(<Harness activeKey="a" />);
+    expect(getByText("a:1")).toBeTruthy();
+    rerender(<Harness activeKey="c" />);
+    expect(container.querySelector('[data-keep-alive-panel="a"]')).not.toBeNull();
+    expect(container.querySelector('[data-keep-alive-panel="b"]')).toBeNull();
+    expect(container.querySelector('[data-keep-alive-panel="c"]')).not.toBeNull();
+    expect(mounts).toEqual(["a", "b", "c"]);
+    expect(unmounts).toEqual([]);
+  });
+
+  it("runs directional GPU WAAPI reveal and falls back to pure opacity when an iframe is embedded", () => {
+    const animateCalls: Keyframe[][] = [];
+    const origAnimate = Element.prototype.animate;
+    Element.prototype.animate = (keyframes: Keyframe[] | PropertyIndexedKeyframes | null) => {
+      if (Array.isArray(keyframes)) animateCalls.push(keyframes);
+      return { cancel: vi.fn(), finished: Promise.resolve() } as unknown as Animation;
+    };
+
+    try {
+      const { rerender } = render(
+        <KeepAlivePanels
+          activeKey="files"
+          order={["files", "changes", "embed"]}
+          motion="horizontal"
+          entries={[
+            { key: "files", render: () => <div>Files</div> },
+            { key: "changes", render: () => <div>Changes</div> },
+            { key: "embed", render: () => <canvas /> },
+          ]}
+        />,
+      );
+      expect(animateCalls).toHaveLength(0);
+
+      // Forward: files -> changes (+8px)
+      rerender(
+        <KeepAlivePanels
+          activeKey="changes"
+          order={["files", "changes", "embed"]}
+          motion="horizontal"
+          entries={[
+            { key: "files", render: () => <div>Files</div> },
+            { key: "changes", render: () => <div>Changes</div> },
+            { key: "embed", render: () => <canvas /> },
+          ]}
+        />,
+      );
+      expect(animateCalls).toHaveLength(1);
+      expect(animateCalls[0]?.[0]?.transform).toBe("translate3d(8px, 0, 0)");
+
+      // Backward: changes -> files (-8px)
+      rerender(
+        <KeepAlivePanels
+          activeKey="files"
+          order={["files", "changes", "embed"]}
+          motion="horizontal"
+          entries={[
+            { key: "files", render: () => <div>Files</div> },
+            { key: "changes", render: () => <div>Changes</div> },
+            { key: "embed", render: () => <canvas /> },
+          ]}
+        />,
+      );
+      expect(animateCalls).toHaveLength(2);
+      expect(animateCalls[1]?.[0]?.transform).toBe("translate3d(-8px, 0, 0)");
+
+      // Embedded iframe falls back to pure opacity (zero transform containing block)
+      rerender(
+        <KeepAlivePanels
+          activeKey="embed"
+          order={["files", "changes", "embed"]}
+          motion="horizontal"
+          entries={[
+            { key: "files", render: () => <div>Files</div> },
+            { key: "changes", render: () => <div>Changes</div> },
+            { key: "embed", render: () => <canvas /> },
+          ]}
+        />,
+      );
+      expect(animateCalls).toHaveLength(3);
+      expect(animateCalls[2]?.[0]?.transform).toBeUndefined();
+      expect(animateCalls[2]?.[0]?.opacity).toBe(0.74);
+    } finally {
+      Element.prototype.animate = origAnimate;
+    }
+  });
+});
+
+describe("useDelayedPending & usePresence", () => {
+  it("suppresses fast pending states (<150ms) and resets synchronously when pending clears", () => {
+    vi.useFakeTimers();
+    const { result, rerender } = renderHook(({ pending }) => useDelayedPending(pending, 150), {
+      initialProps: { pending: true },
+    });
+    expect(result.current).toBe(false);
+    act(() => {
+      vi.advanceTimersByTime(140);
+    });
+    expect(result.current).toBe(false);
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+    expect(result.current).toBe(true);
+
+    // Clearing pending returns false immediately on render with zero stale frame
+    rerender({ pending: false });
+    expect(result.current).toBe(false);
+  });
+
+  it("retains closing overlays for exitMs and cancels cleanly when reopened mid-exit", () => {
+    vi.useFakeTimers();
+    const { result, rerender } = renderHook(({ open }) => usePresence(open, 160), {
+      initialProps: { open: false },
+    });
+    expect(result.current).toEqual({ mounted: false, state: "closing" });
+
+    rerender({ open: true });
+    expect(result.current).toEqual({ mounted: true, state: "open" });
+
+    rerender({ open: false });
+    expect(result.current).toEqual({ mounted: true, state: "closing" });
+
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(result.current).toEqual({ mounted: true, state: "closing" });
+
+    // Reopen mid-exit cancels unmount
+    rerender({ open: true });
+    expect(result.current).toEqual({ mounted: true, state: "open" });
+
+    rerender({ open: false });
+    act(() => {
+      vi.advanceTimersByTime(170);
+    });
+    expect(result.current).toEqual({ mounted: false, state: "closing" });
+  });
+});
+
+describe("useSlidingThumb", () => {
+  it("animates strictly on activeKey changes and snaps without drift on ResizeObserver updates", () => {
+    const observers: ResizeObserverCallback[] = [];
+    const origRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class implements ResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        observers.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    try {
+      let btnBWidth = 60;
+      function SegHarness({ active }: { active: "a" | "b" }) {
+        const { trackRef, thumbRef, setItemRef } = useSlidingThumb<HTMLDivElement>(active);
+        return (
+          <div
+            ref={(el) => {
+              (trackRef as { current: HTMLDivElement | null }).current = el;
+              if (el) {
+                vi.spyOn(el, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 0, 200, 32));
+              }
+            }}
+            data-testid="track"
+          >
+            <span ref={thumbRef} data-testid="thumb" />
+            <button
+              type="button"
+              ref={(el) => {
+                setItemRef("a")(el);
+                if (el) vi.spyOn(el, "getBoundingClientRect").mockImplementation(() => new DOMRect(4, 2, 50, 28));
+              }}
+            >
+              A
+            </button>
+            <button
+              type="button"
+              ref={(el) => {
+                setItemRef("b")(el);
+                if (el)
+                  vi.spyOn(el, "getBoundingClientRect").mockImplementation(() => new DOMRect(60, 2, btnBWidth, 28));
+              }}
+            >
+              B
+            </button>
+          </div>
+        );
+      }
+
+      const { rerender, getByTestId } = render(<SegHarness active="a" />);
+      const track = getByTestId("track");
+      const thumb = getByTestId("thumb");
+      // Initial mount snaps without animation
+      expect(track.dataset.thumbReady).toBe("true");
+      expect(track.dataset.animated).toBeUndefined();
+      expect(thumb.style.getPropertyValue("--tx")).toBe("4px");
+
+      // Switching active key enables smooth transition
+      rerender(<SegHarness active="b" />);
+      expect(track.dataset.animated).toBe("true");
+      expect(thumb.style.getPropertyValue("--tx")).toBe("60px");
+      expect(thumb.style.getPropertyValue("--tw")).toBe("60px");
+
+      // Async badge pop-in widens button B via ResizeObserver -> snaps immediately without animated drift
+      btnBWidth = 78;
+      act(() => {
+        for (const cb of observers) cb([], {} as ResizeObserver);
+      });
+      expect(track.dataset.animated).toBeUndefined();
+      expect(thumb.style.getPropertyValue("--tw")).toBe("78px");
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
+  });
+});
+
+describe("useHostResource keepPreviousData", () => {
+  it("retains previous key data while the next key fetches instead of flashing null/loading", async () => {
+    const resources = createResourceCache();
+    const host = { resources } as unknown as HostStore;
+    resources.prime("doc:a", { title: "Alpha" }, { staleTimeMs: 60_000 });
+
+    let resolveB!: (v: { title: string }) => void;
+    const fetchB = new Promise<{ title: string }>((r) => {
+      resolveB = r;
+    });
+
+    const { result, rerender } = renderHook(
+      ({ key }) =>
+        useHostResource<{ title: string }>(
+          host,
+          key,
+          () => (key === "doc:b" ? fetchB : Promise.resolve({ title: "Alpha" })),
+          {
+            staleTimeMs: 60_000,
+            keepPreviousData: true,
+          },
+        ),
+      { initialProps: { key: "doc:a" } },
+    );
+
+    expect(result.current.data).toEqual({ title: "Alpha" });
+    expect(result.current.isPreviousData).toBe(false);
+
+    // Switch to cold key doc:b -> keeps Alpha visible with refreshing=true, loading=false
+    rerender({ key: "doc:b" });
+    expect(result.current.data).toEqual({ title: "Alpha" });
+    expect(result.current.isPreviousData).toBe(true);
+    expect(result.current.loading).toBe(false);
+    expect(result.current.refreshing).toBe(true);
+
+    await act(async () => {
+      resolveB({ title: "Beta" });
+      await fetchB;
+    });
+    expect(result.current.data).toEqual({ title: "Beta" });
+    expect(result.current.isPreviousData).toBe(false);
+    expect(result.current.refreshing).toBe(false);
+  });
+});
+
+describe("Zero-flash architectural invariants across Shell and BottomSheet", () => {
+  it("preserves layout-effect destination cross-dissolve and BottomSheet exit retention", () => {
+    const shellTsx = read("shell/Shell.tsx");
+    expect(shellTsx).toContain("SettingsOverlaySlot");
+    expect(shellTsx).toMatch(/useLayoutEffect\(\(\) => \{\s*if \(!visit\.leaving\) return;/);
+
+    const sheetTsx = read("ui/BottomSheet.tsx");
+    expect(sheetTsx).toContain("bodyPresence.mounted");
+  });
+});

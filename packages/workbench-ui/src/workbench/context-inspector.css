@@ -1,0 +1,1418 @@
+/* Split-pane L1 + L2 Agent Context Inspector (`ContextInspector.tsx`)
+   Follows DESIGN.md concentric geometry (--radius-card 22px -> --radius-nav 12px -> --radius-pill 999px),
+   Tier-2 opaque stage readability, semantic palette tokens, and container-query split-pane responsiveness. */
+
+.ctxi-scroll {
+  height: 100%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  container-type: inline-size;
+  container-name: ctxi;
+}
+
+.ctxi-page {
+  max-width: 840px;
+  margin: 0 auto;
+  padding: 20px 20px 44px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+/* ── Top Header & Actions ─────────────────────────────────────────────────── */
+.ctxi-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ctxi-head-id {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.ctxi-head-mark {
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 3.5%, var(--raised));
+  border: 1px solid var(--hairline);
+  box-shadow: inset 0 1px 0 var(--stage-rim, transparent);
+  display: inline-grid;
+  place-items: center;
+}
+
+.ctxi-head-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ctxi-head-title {
+  margin: 0;
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctxi-head-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.35;
+}
+
+.ctxi-head-sep {
+  opacity: 0.45;
+}
+
+.ctxi-head-acts {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+
+.ctxi-head-acts .reload-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--secondary);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-head-acts .reload-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--text) 18%, var(--border));
+    color: var(--text);
+  }
+}
+
+.ctxi-act-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-act-btn.is-primary {
+  background: var(--button);
+  border-color: transparent;
+  color: var(--button-text);
+}
+
+.ctxi-act-btn.is-queued {
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--raised));
+  border-color: color-mix(in oklab, var(--brand-accent) 26%, var(--border));
+  color: var(--brand-accent);
+}
+
+.ctxi-act-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ctxi-act-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-act-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--text) 18%, var(--border));
+  }
+  .ctxi-act-btn.is-primary:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--button) 90%, var(--text));
+    border-color: transparent;
+  }
+}
+
+/* ── Shared Tier-2 Concentric Card ────────────────────────────────────────── */
+.ctxi-card {
+  padding: 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--stage-border, var(--border));
+  background: var(--raised);
+  box-shadow: inset 0 1px 0 var(--stage-rim, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  transition:
+    border-color var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+.ctxi-card.is-pulsed {
+  border-color: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+  box-shadow:
+    inset 0 1px 0 var(--stage-rim, transparent),
+    0 0 0 3px color-mix(in oklab, var(--brand-accent) 14%, transparent);
+}
+
+.ctxi-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.ctxi-card-ic {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-mark);
+  background: color-mix(in oklab, var(--brand-accent) 11%, var(--surface));
+  color: var(--brand-accent);
+  display: inline-grid;
+  place-items: center;
+}
+
+.ctxi-card-title {
+  margin: 0;
+  flex: 1 1 130px;
+  min-width: 0;
+  font-size: var(--text-nav);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctxi-card-meta {
+  flex: 0 1 auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.ctxi-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  white-space: nowrap;
+}
+
+.ctxi-pill.is-accent {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+
+.ctxi-pill.is-ok {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+}
+
+.ctxi-pill.is-warn {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+.ctxi-pill.is-err {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 13%, transparent);
+}
+
+/* ── L1 Executive Hero Card ───────────────────────────────────────────────── */
+.ctxi-hero {
+  gap: 13px;
+}
+
+.ctxi-hero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.ctxi-hero-figure {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ctxi-hero-eyebrow {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--secondary);
+}
+
+.ctxi-hero-readout {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  line-height: 1.15;
+}
+
+.ctxi-hero-num {
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  letter-spacing: -0.02em;
+}
+
+.ctxi-hero-denom {
+  font-size: var(--text-meta);
+  color: var(--secondary);
+}
+
+.ctxi-hero-pct {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+
+.ctxi-hero-pct.is-warn {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 15%, transparent);
+}
+
+.ctxi-hero-pct.is-crit {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
+}
+
+.ctxi-hero-kpis {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Proportional segmented composition bar (scaled to full context window) */
+.ctxi-seg-bar {
+  display: flex;
+  align-items: stretch;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: var(--ctx-track-bg, color-mix(in oklab, var(--text) 6%, transparent));
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--text) 4%, transparent);
+  overflow: hidden;
+}
+
+.ctxi-seg-used {
+  display: flex;
+  align-items: stretch;
+  gap: 1.5px;
+  height: 100%;
+  min-width: 0;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  transition: width var(--motion-surface) var(--ease-expo);
+}
+
+.ctxi-seg {
+  min-width: 2px;
+  height: 100%;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard),
+    flex var(--motion-surface) var(--ease-standard);
+}
+
+.ctxi-seg:first-child {
+  border-radius: var(--radius-pill) 0 0 var(--radius-pill);
+}
+
+.ctxi-seg:last-child {
+  border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
+}
+
+.ctxi-seg:only-child {
+  border-radius: var(--radius-pill);
+}
+
+.ctxi-seg.is-dim {
+  opacity: 0.34;
+}
+
+.ctxi-seg[data-seg="instructions"] {
+  background: var(--ctx-seg-instructions, var(--brand-accent));
+}
+
+.ctxi-seg[data-seg="carried"] {
+  background: var(--ctx-seg-carried, var(--status-attention));
+}
+
+.ctxi-seg[data-seg="conversation"] {
+  background: var(--ctx-seg-conversation, var(--status-running));
+}
+
+.ctxi-seg[data-seg="tools"] {
+  background: var(--ctx-seg-tools, var(--status-accepted));
+}
+
+.ctxi-seg[data-seg="external"] {
+  background: var(--ctx-seg-external);
+}
+
+.ctxi-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+
+.ctxi-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 7px;
+  margin: -3px -7px;
+  border-radius: var(--radius-pill);
+  border: 0;
+  background: transparent;
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-legend-item.is-dim {
+  opacity: 0.45;
+}
+
+.ctxi-legend-item.is-lit {
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-legend-item:hover {
+    background: color-mix(in oklab, var(--text) 5.5%, transparent);
+    color: var(--text);
+  }
+}
+
+.ctxi-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  flex: none;
+}
+
+.ctxi-legend-dot[data-seg="instructions"] {
+  background: var(--ctx-seg-instructions, var(--brand-accent));
+}
+
+.ctxi-legend-dot[data-seg="carried"] {
+  background: var(--ctx-seg-carried, var(--status-attention));
+}
+
+.ctxi-legend-dot[data-seg="conversation"] {
+  background: var(--ctx-seg-conversation, var(--status-running));
+}
+
+.ctxi-legend-dot[data-seg="tools"] {
+  background: var(--ctx-seg-tools, var(--status-accepted));
+}
+
+.ctxi-legend-dot[data-seg="external"] {
+  background: var(--ctx-seg-external-dot, color-mix(in oklab, var(--secondary) 44%, var(--surface)));
+}
+
+.ctxi-legend-val {
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.ctxi-legend-pct {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.ctxi-hero-note {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.ctxi-hero-note.is-warn {
+  color: var(--status-attention);
+}
+
+.ctxi-hero-note.is-crit {
+  color: var(--status-error);
+}
+
+/* ── L2 Adaptive Bento Grid ───────────────────────────────────────────────── */
+.ctxi-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+@container ctxi (min-width: 660px) {
+  .ctxi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ctxi-span-full {
+    grid-column: 1 / -1;
+  }
+}
+
+/* ── Concentric L2 List Rows ──────────────────────────────────────────────── */
+.ctxi-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ctxi-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 38px;
+  padding: 7px 10px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.4%, var(--surface));
+  color: var(--text);
+  font-size: var(--text-caption);
+  text-align: left;
+  min-width: 0;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+button.ctxi-row {
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button.ctxi-row:hover {
+    background: var(--hover);
+    border-color: var(--border);
+  }
+  button.ctxi-row:hover .ctxi-row-chev {
+    opacity: 1;
+    transform: translateX(1.5px);
+  }
+}
+
+.ctxi-row-ic {
+  flex: none;
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ctxi-row-copy {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ctxi-row-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px 6px;
+  min-width: 0;
+}
+
+.ctxi-row-lbl {
+  max-width: 100%;
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ctxi-row-sub {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctxi-row-metric {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.ctxi-row-tok {
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.ctxi-mini-bar {
+  width: 44px;
+  height: 3px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 8%, transparent);
+  overflow: hidden;
+}
+
+.ctxi-mini-fill {
+  display: block;
+  height: 100%;
+  min-width: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-accent);
+}
+
+.ctxi-row-chev {
+  flex: none;
+  color: var(--secondary);
+  opacity: 0.55;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-row.is-dedup {
+  opacity: 0.68;
+}
+
+/* Capabilities subsections */
+.ctxi-subsec {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ctxi-subsec + .ctxi-subsec {
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.ctxi-subsec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  color: var(--secondary);
+}
+
+.ctxi-chip-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ctxi-disc {
+  border-radius: var(--radius-nav);
+}
+
+.ctxi-disc .rm-disc-label {
+  flex: 1;
+  min-width: 0;
+}
+
+.ctxi-disc-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-width: 0;
+}
+
+.ctxi-disc-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ctxi-health-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  flex: none;
+  background: var(--secondary);
+}
+
+.ctxi-health-dot[data-health="ok"] {
+  background: var(--status-accepted);
+}
+
+.ctxi-health-dot[data-health="auth"] {
+  background: var(--status-attention);
+}
+
+.ctxi-health-dot[data-health="error"] {
+  background: var(--status-error);
+}
+
+.ctxi-quiet {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+/* ── Turn Trajectory Sparkline ────────────────────────────────────────────── */
+.ctxi-chart-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.2%, var(--surface));
+}
+
+.ctxi-chart-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.ctxi-chart-focus {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+
+.ctxi-spark-wrap {
+  position: relative;
+  width: 100%;
+  height: 92px;
+}
+
+.ctxi-spark-svg {
+  width: 100%;
+  height: 92px;
+  display: block;
+  overflow: visible;
+}
+
+.ctxi-spark-hit {
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  transform: translate(-50%, -50%);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-round);
+  background: transparent;
+  cursor: pointer;
+}
+
+.ctxi-spark-guide {
+  stroke: color-mix(in oklab, var(--status-attention) 48%, transparent);
+  stroke-width: 1;
+  stroke-dasharray: 4 3;
+}
+
+.ctxi-spark-base {
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.ctxi-spark-line {
+  fill: none;
+  stroke: var(--brand-accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.ctxi-spark-area {
+  fill: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+}
+
+.ctxi-spark-dot {
+  fill: var(--raised);
+  stroke: var(--brand-accent);
+  stroke-width: 2;
+  transition: r var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-spark-dot.is-active {
+  fill: var(--brand-accent);
+}
+
+.ctxi-spark-dot.is-compact {
+  stroke: var(--status-attention);
+}
+
+.ctxi-spark-lbl {
+  fill: var(--secondary);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+}
+
+/* Consumer row with secondary file action */
+.ctxi-consumer-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ctxi-consumer-wrap > .ctxi-row {
+  flex: 1 1 auto;
+}
+
+.ctxi-turn-badge {
+  flex: none;
+  min-width: 28px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  color: var(--brand-accent);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-semibold);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ctxi-file-open-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-file-open-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+/* ── Scope & Guardrails Compact Footer Card ───────────────────────────────── */
+.ctxi-scope-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+
+.ctxi-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
+  color: var(--text);
+  font-size: var(--text-caption);
+  max-width: 100%;
+  min-width: 0;
+}
+
+.ctxi-scope-chip > .i {
+  flex: none;
+  color: var(--secondary);
+}
+
+.ctxi-scope-chip.is-btn {
+  cursor: pointer;
+  color: var(--text);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-scope-chip.is-btn:hover {
+    background: var(--hover);
+    border-color: var(--border);
+  }
+}
+
+/* ── Runtime Overhead Inline Tray (L1 click-to-explain) ───────────────────── */
+.ctxi-runtime-tray {
+  margin-top: 2px;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.6%, var(--surface));
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ctxi-runtime-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ctxi-runtime-formula {
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  color: var(--text);
+}
+
+.ctxi-tray-close {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: var(--radius-round);
+  background: transparent;
+  color: var(--secondary);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-tray-close:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+
+/* ── Unified Concentric Accordion Drawers (Rules / MCP / Hooks) ───────────── */
+.ctxi-acc-item {
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.4%, var(--surface));
+  overflow: hidden;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-acc-item.is-dedup {
+  opacity: 0.72;
+}
+
+.ctxi-acc-item[data-open="true"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background: var(--surface);
+  box-shadow: 0 2px 10px color-mix(in oklab, var(--text) 4%, transparent);
+}
+
+.ctxi-acc-item > .ctxi-row.is-acc {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-acc-item:not([data-open="true"]):hover {
+    border-color: var(--border);
+  }
+  .ctxi-acc-item > .ctxi-row.is-acc:hover {
+    background: color-mix(in oklab, var(--text) 3.5%, transparent);
+  }
+}
+
+.ctxi-acc-chev {
+  flex: none;
+  color: var(--secondary);
+  opacity: 0.6;
+  transition:
+    transform var(--motion-surface) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-acc-item[data-open="true"] .ctxi-acc-chev {
+  transform: rotate(90deg);
+  opacity: 1;
+  color: var(--brand-accent);
+}
+
+.ctxi-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 1.6%, var(--raised));
+}
+
+.ctxi-drawer-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctxi-drawer-path {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.ctxi-drawer-note {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: var(--radius-mark);
+  font-size: var(--text-micro);
+  line-height: 1.45;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+}
+
+.ctxi-drawer-note.is-ok {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 10%, transparent);
+}
+
+.ctxi-drawer-note.is-warn {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 11%, transparent);
+}
+
+.ctxi-preview {
+  margin: 0;
+  padding: 10px 11px;
+  max-height: 196px;
+  overflow: auto;
+  border-radius: var(--radius-mark);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--text-micro);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ctxi-preview.is-compact {
+  max-height: 92px;
+  padding: 8px 10px;
+}
+
+.ctxi-drawer-hint {
+  margin: 0;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  line-height: 1.4;
+}
+
+.ctxi-drawer-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ctxi-mini-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 27px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-mini-btn.is-accent {
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--surface));
+  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  color: var(--brand-accent);
+}
+
+.ctxi-mini-btn:active {
+  transform: scale(0.97);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-mini-btn:hover {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--text) 20%, var(--border));
+  }
+  .ctxi-mini-btn.is-accent:hover {
+    background: color-mix(in oklab, var(--brand-accent) 18%, var(--surface));
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  }
+}
+
+/* Exposed MCP tools chip strip */
+.ctxi-tool-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ctxi-tool-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ctxi-tool-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--text-micro);
+}
+
+/* Consumer filter pills & jumped row feedback */
+.ctxi-filter-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ctxi-filter-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: color-mix(in oklab, var(--text) 4.5%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.ctxi-filter-pill.is-active {
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  border-color: color-mix(in oklab, var(--brand-accent) 26%, transparent);
+  color: var(--brand-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ctxi-filter-pill:not(.is-active):hover {
+    background: color-mix(in oklab, var(--text) 8%, transparent);
+    color: var(--text);
+  }
+}
+
+button.ctxi-row.is-jumped {
+  border-color: color-mix(in oklab, var(--brand-accent) 46%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 9%, var(--surface));
+}
+
+/* ── Glass Inspection Popovers (Skills & Scope Guardrails) ────────────────── */
+.pop .ctxi-pop {
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+.pop .ctxi-pop .ctxi-tool-chip {
+  min-width: 0;
+  min-height: 22px;
+  height: auto;
+}
+
+.pop .ctxi-pop-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pop .ctxi-pop-ic {
+  flex: none;
+  color: var(--brand-accent);
+  display: inline-flex;
+  align-items: center;
+}
+
+.pop .ctxi-pop-title {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pop .ctxi-pop-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.pop .ctxi-pop-body {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.pop .ctxi-pop-hint {
+  margin: 0;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.pop .ctxi-pop-foot {
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.pop .ctxi-pop-btn {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 4%, var(--surface));
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.pop.is-sheet .ctxi-pop-btn {
+  min-height: 44px;
+}
+
+.pop .ctxi-pop-btn:focus {
+  outline: none;
+}
+
+.pop .ctxi-pop-btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 2px;
+}
+
+.pop .ctxi-pop-chev {
+  margin-left: auto;
+  color: var(--secondary);
+  opacity: 0.7;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pop .ctxi-pop-btn:hover {
+    background: var(--hover);
+    border-color: var(--border);
+  }
+  .pop .ctxi-pop-btn:hover .ctxi-pop-chev {
+    opacity: 1;
+    transform: translateX(1.5px);
+  }
+}
+
+/* ── Loading & Error States ───────────────────────────────────────────────── */
+.ctxi-skeleton {
+  height: 112px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 4%, var(--raised));
+  animation: ctxi-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes ctxi-shimmer {
+  0%,
+  100% {
+    opacity: 0.65;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+/* ── Narrow Split Pane & Mobile ───────────────────────────────────────────── */
+@container ctxi (max-width: 480px) {
+  .ctxi-page {
+    padding: 14px 14px 36px;
+    gap: 11px;
+  }
+  .ctxi-card {
+    padding: 13px;
+  }
+  .ctxi-mini-bar {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .ctxi-act-btn,
+  .ctxi-row,
+  .ctxi-mini-btn,
+  .ctxi-scope-chip.is-btn,
+  .ctxi-filter-pill {
+    min-height: 44px;
+  }
+  .ctxi-file-open-btn,
+  .ctxi-spark-hit,
+  .ctxi-head-acts .reload-btn {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] .ctxi-act-btn,
+:root[data-pointer="coarse"] .ctxi-row,
+:root[data-pointer="coarse"] .ctxi-mini-btn,
+:root[data-pointer="coarse"] .ctxi-scope-chip.is-btn,
+:root[data-pointer="coarse"] .ctxi-filter-pill {
+  min-height: 44px;
+}
+
+:root[data-pointer="coarse"] .ctxi-file-open-btn,
+:root[data-pointer="coarse"] .ctxi-spark-hit,
+:root[data-pointer="coarse"] .ctxi-head-acts .reload-btn {
+  width: 44px;
+  height: 44px;
+}
+
+.ctxi-act-btn:focus-visible,
+button.ctxi-row:focus-visible,
+.ctxi-mini-btn:focus-visible,
+.ctxi-file-open-btn:focus-visible,
+.ctxi-scope-chip.is-btn:focus-visible,
+.ctxi-filter-pill:focus-visible,
+.ctxi-tray-close:focus-visible,
+.ctxi-seg:focus-visible,
+.ctxi-legend-item:focus-visible,
+.ctxi-spark-hit:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ctxi-seg-used,
+  .ctxi-seg,
+  .ctxi-skeleton,
+  .ctxi-row,
+  .ctxi-act-btn,
+  .ctxi-mini-btn,
+  .ctxi-acc-chev,
+  .ctxi-card,
+  .ctxi-spark-dot {
+    transition: none;
+    animation: none;
+  }
+}

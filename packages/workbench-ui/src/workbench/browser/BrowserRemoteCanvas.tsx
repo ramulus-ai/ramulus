@@ -1,0 +1,939 @@
+// Live Interactive Remote Browser Canvas for Web/H5, Tablet, and Phone clients.
+// Streams CDP frames over an authenticated WebSocket or a binary Relay response
+// and forwards pointer/touch clicks, drags, scrolls, keyboard, IME, and Voice input directly to the Host Browser.
+import type { BrowserStreamFrame } from "@ramulus/client";
+import type { BrowserRawInputAction, BrowserSession } from "@ramulus/core";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { formatUserError } from "../../errors.ts";
+import { useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import { useShell } from "../../shell/context.ts";
+import { EmptyState } from "../../ui/EmptyState.tsx";
+import { useVoiceDictation } from "../use-voice-dictation.ts";
+import { VoiceDictationBar, VoiceDictationButton } from "../VoiceDictationBar.tsx";
+
+import { remoteInputQueue } from "./remote-input.ts";
+
+function base64ToBlob(dataBase64: string, mime: string): Blob {
+  const bin = atob(dataBase64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+export interface BrowserRemoteCanvasProps {
+  session: BrowserSession;
+  hidden?: boolean;
+  canEscalate?: boolean;
+  onEscalate?: () => void;
+  onOpenComputerSession?: (computerSessionId: string) => void;
+  onWakeSession?: () => void;
+  onOpenExternal?: () => void;
+}
+
+export const BrowserRemoteCanvas = memo(function BrowserRemoteCanvas({
+  session,
+  hidden = false,
+  canEscalate = false,
+  onEscalate,
+  onOpenComputerSession,
+  onWakeSession,
+  onOpenExternal,
+}: BrowserRemoteCanvasProps) {
+  const api = useShell();
+  const t = useT();
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const inputRef = useRef<ReturnType<typeof remoteInputQueue> | null>(null);
+  const reportError = useRef((reason: unknown) => api.overlays.toast(formatUserError(reason, t), { kind: "err" }));
+  reportError.current = (reason) => api.overlays.toast(formatUserError(reason, t), { kind: "err" });
+  const cachedRectRef = useRef<DOMRect | null>(null);
+  const pointerDownRef = useRef<{ x: number; y: number; button: "left" | "right" | "middle"; moved: boolean } | null>(
+    null,
+  );
+  const touchStateRef = useRef<{
+    mode: "none" | "single" | "scroll" | "pinch";
+    lastX: number;
+    lastY: number;
+    startDist: number;
+    startZoom: number;
+    didTransform: boolean;
+  }>({ mode: "none", lastX: 0, lastY: 0, startDist: 0, startZoom: 1, didTransform: false });
+
+  // Double-buffered off-main-thread frame decode queue (0 React re-renders per frame)
+  const pendingFrameRef = useRef<BrowserStreamFrame | null>(null);
+  const decodingRef = useRef(false);
+  const decodeGenRef = useRef(0);
+  const paintRafRef = useRef<number | null>(null);
+  const disposePaintRef = useRef<(() => void) | undefined>(undefined);
+  const imageUrlRef = useRef<string | null>(null);
+  const hasFrameRef = useRef(false);
+  const connectedRef = useRef(false);
+  const streamErrorRef = useRef<string | null>(null);
+  const streamClosedRef = useRef(false);
+
+  // Coalesced high-frequency input queues (rAF-paced)
+  const movePendingRef = useRef<{ nx: number; ny: number } | null>(null);
+  const moveRafRef = useRef<number | null>(null);
+  const wheelPendingRef = useRef<{ nx: number; ny: number; dx: number; dy: number } | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
+  const transformRafRef = useRef<number | null>(null);
+
+  const [hasFrame, setHasFrame] = useState(false);
+  const [connected, setConnected] = useState(false);
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [streamClosed, setStreamClosed] = useState(false);
+  const [reconnectSeq, setReconnectSeq] = useState(0);
+  const [pageHidden, setPageHidden] = useState(() => globalThis.document?.hidden === true);
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoomRef = useRef(1);
+  const panRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [imeOpen, setImeOpen] = useState(false);
+  const [imeText, setImeText] = useState("");
+  const imeComposingRef = useRef(false);
+  const imeInputRef = useRef<HTMLInputElement>(null);
+  const [escalating, setEscalating] = useState(false);
+
+  const isHibernated = session.state === "hibernated" || session.backend === "unavailable";
+
+  const applyCanvasTransform = useCallback((nextPan: { x: number; y: number }, nextZoom: number) => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    canvas.style.transform =
+      nextZoom === 1 && nextPan.x === 0 && nextPan.y === 0
+        ? ""
+        : `translate3d(${nextPan.x}px, ${nextPan.y}px, 0) scale(${nextZoom})`;
+  }, []);
+
+  const scheduleTransformPaint = useCallback(() => {
+    if (typeof requestAnimationFrame !== "function") {
+      applyCanvasTransform(panRef.current, zoomRef.current);
+      return;
+    }
+    if (transformRafRef.current !== null) return;
+    transformRafRef.current = requestAnimationFrame(() => {
+      transformRafRef.current = null;
+      applyCanvasTransform(panRef.current, zoomRef.current);
+    });
+  }, [applyCanvasTransform]);
+
+  const drainNextFrame = useCallback(() => {
+    const next = pendingFrameRef.current;
+    if (!next || (!next.jpeg && !next.dataBase64)) {
+      pendingFrameRef.current = null;
+      decodingRef.current = false;
+      return;
+    }
+    pendingFrameRef.current = null;
+    decodingRef.current = true;
+    const gen = decodeGenRef.current;
+    const mime = next.mime || "image/jpeg";
+    const fallbackW = next.width;
+    const fallbackH = next.height;
+
+    const commitDrawable = (source: CanvasImageSource | null, srcW: number, srcH: number, onPainted?: () => void) => {
+      disposePaintRef.current = onPainted;
+      const paint = () => {
+        paintRafRef.current = null;
+        disposePaintRef.current = undefined;
+        if (decodeGenRef.current !== gen) {
+          onPainted?.();
+          return;
+        }
+        const canvas = canvasRef.current;
+        if (canvas) {
+          const w = Math.max(1, srcW);
+          const h = Math.max(1, srcH);
+          if (canvas.width !== w || canvas.height !== h) {
+            cachedRectRef.current = null;
+            canvas.width = w;
+            canvas.height = h;
+            canvas.style.aspectRatio = `${w} / ${h}`;
+          }
+          if (source) {
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(source, 0, 0, w, h);
+            }
+          }
+        }
+        onPainted?.();
+        if (!hasFrameRef.current) {
+          hasFrameRef.current = true;
+          setHasFrame(true);
+        }
+        decodingRef.current = false;
+        if (pendingFrameRef.current) {
+          drainNextFrame();
+        }
+      };
+      if (typeof requestAnimationFrame === "function") {
+        if (paintRafRef.current !== null) cancelAnimationFrame(paintRafRef.current);
+        paintRafRef.current = requestAnimationFrame(paint);
+      } else {
+        paint();
+      }
+    };
+
+    const finishError = () => {
+      if (decodeGenRef.current !== gen) return;
+      decodingRef.current = false;
+      if (pendingFrameRef.current) drainNextFrame();
+    };
+
+    const decodeWithImage = () => {
+      if (typeof Image === "undefined") {
+        commitDrawable(null, fallbackW, fallbackH);
+        return;
+      }
+      const img = new Image();
+      img.decoding = "async";
+      img.onload = () => {
+        if (decodeGenRef.current !== gen) return;
+        commitDrawable(img, img.naturalWidth || fallbackW, img.naturalHeight || fallbackH);
+      };
+      img.onerror = finishError;
+      if (next.jpeg) {
+        const url = URL.createObjectURL(new Blob([next.jpeg], { type: mime }));
+        imageUrlRef.current = url;
+        const release = () => {
+          URL.revokeObjectURL(url);
+          if (imageUrlRef.current === url) imageUrlRef.current = null;
+        };
+        img.addEventListener("load", release, { once: true });
+        img.addEventListener("error", release, { once: true });
+        img.src = url;
+      } else {
+        img.src = `data:${mime};base64,${next.dataBase64}`;
+      }
+    };
+
+    if (typeof createImageBitmap === "function" && typeof Blob !== "undefined") {
+      try {
+        const blob = next.jpeg ? new Blob([next.jpeg], { type: mime }) : base64ToBlob(next.dataBase64, mime);
+        void createImageBitmap(blob).then(
+          (bitmap) => {
+            if (decodeGenRef.current !== gen) {
+              bitmap.close();
+              return;
+            }
+            commitDrawable(bitmap, bitmap.width || fallbackW, bitmap.height || fallbackH, () => {
+              bitmap.close();
+            });
+          },
+          () => {
+            if (decodeGenRef.current !== gen) return;
+            decodeWithImage();
+          },
+        );
+        return;
+      } catch {
+        // Fall through to Image decode if Blob/base64 fails
+      }
+    }
+    decodeWithImage();
+  }, []);
+
+  const discardFrames = useCallback(() => {
+    decodeGenRef.current += 1;
+    pendingFrameRef.current = null;
+    decodingRef.current = false;
+    if (paintRafRef.current !== null) {
+      cancelAnimationFrame(paintRafRef.current);
+      paintRafRef.current = null;
+    }
+    disposePaintRef.current?.();
+    disposePaintRef.current = undefined;
+    if (imageUrlRef.current) URL.revokeObjectURL(imageUrlRef.current);
+    imageUrlRef.current = null;
+    hasFrameRef.current = false;
+    cachedRectRef.current = null;
+    movePendingRef.current = null;
+    wheelPendingRef.current = null;
+    pointerDownRef.current = null;
+    const canvas = canvasRef.current;
+    if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+    setHasFrame(false);
+  }, []);
+
+  // Reset zoom when switching sessions. Never present a previous subscription's pending decode.
+  const prevSessionIdRef = useRef(session.id);
+  useEffect(() => {
+    if (prevSessionIdRef.current === session.id) return;
+    prevSessionIdRef.current = session.id;
+    discardFrames();
+    connectedRef.current = false;
+    streamErrorRef.current = null;
+    streamClosedRef.current = false;
+    zoomRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
+    applyCanvasTransform(panRef.current, 1);
+    setConnected(false);
+    setStreamError(null);
+    setStreamClosed(false);
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+  }, [applyCanvasTransform, session.id, discardFrames]);
+
+  // Cancel any pending decode / rAF work on unmount
+  useEffect(
+    () => () => {
+      discardFrames();
+      if (moveRafRef.current !== null) cancelAnimationFrame(moveRafRef.current);
+      if (wheelRafRef.current !== null) cancelAnimationFrame(wheelRafRef.current);
+      if (transformRafRef.current !== null) cancelAnimationFrame(transformRafRef.current);
+    },
+    [discardFrames],
+  );
+
+  // Connect live WebSocket / Relay HTTP stream whenever visible & active
+  useEffect(() => {
+    const update = () => setPageHidden(document.hidden);
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
+
+  useEffect(() => {
+    void reconnectSeq;
+    if (hidden || pageHidden || isHibernated || !api.host.client.browser?.connectStream) {
+      return;
+    }
+    streamErrorRef.current = null;
+    streamClosedRef.current = false;
+    setStreamError(null);
+    setStreamClosed(false);
+    const browser = api.host.client.browser;
+    const conn = api.host.client.browser.connectStream(session.id, {
+      onReady: () => {
+        if (!connectedRef.current) {
+          connectedRef.current = true;
+          setConnected(true);
+        }
+        if (streamErrorRef.current !== null) {
+          streamErrorRef.current = null;
+          setStreamError(null);
+        }
+        if (streamClosedRef.current) {
+          streamClosedRef.current = false;
+          setStreamClosed(false);
+        }
+      },
+      onFrame: (next) => {
+        if (!connectedRef.current) {
+          connectedRef.current = true;
+          setConnected(true);
+        }
+        if (streamErrorRef.current !== null) {
+          streamErrorRef.current = null;
+          setStreamError(null);
+        }
+        if (streamClosedRef.current) {
+          streamClosedRef.current = false;
+          setStreamClosed(false);
+        }
+        pendingFrameRef.current = next;
+        if (!decodingRef.current) {
+          drainNextFrame();
+        }
+      },
+      onError: (err) => {
+        connectedRef.current = false;
+        streamErrorRef.current = err.message;
+        setConnected(false);
+        setStreamError(err.message);
+      },
+      onClose: () => {
+        discardFrames();
+        connectedRef.current = false;
+        streamClosedRef.current = true;
+        setConnected(false);
+        setStreamClosed(true);
+      },
+    });
+    const input = remoteInputQueue({
+      take: () => browser.takeControl(session.id),
+      release: (id) => browser.releaseControl(session.id, id),
+      send: (action) => conn.sendInput(action),
+      waiting: (active) => {
+        if (stageRef.current) {
+          stageRef.current.style.cursor = active ? "progress" : "";
+          stageRef.current.setAttribute("aria-busy", String(active));
+        }
+      },
+      error: (reason) => {
+        pointerDownRef.current = null;
+        reportError.current(reason);
+      },
+    });
+    inputRef.current = input;
+    return () => {
+      inputRef.current = null;
+      input.dispose();
+      if (stageRef.current) {
+        stageRef.current.style.cursor = "";
+        stageRef.current.removeAttribute("aria-busy");
+      }
+      discardFrames();
+      conn.close();
+    };
+  }, [
+    api.host.client.browser,
+    drainNextFrame,
+    discardFrames,
+    hidden,
+    pageHidden,
+    isHibernated,
+    reconnectSeq,
+    session.id,
+  ]);
+
+  const sendRawInput = useCallback((action: BrowserRawInputAction) => {
+    if (hasFrameRef.current && !document.hidden) inputRef.current?.send(action);
+  }, []);
+
+  const flushPendingMove = useCallback(() => {
+    if (moveRafRef.current !== null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    const pending = movePendingRef.current;
+    if (!pending) return;
+    movePendingRef.current = null;
+    sendRawInput({ kind: "pointer_move", nx: pending.nx, ny: pending.ny });
+  }, [sendRawInput]);
+
+  const scheduleMoveFlush = useCallback(() => {
+    if (typeof requestAnimationFrame !== "function") {
+      flushPendingMove();
+      return;
+    }
+    if (moveRafRef.current !== null) return;
+    moveRafRef.current = requestAnimationFrame(() => {
+      moveRafRef.current = null;
+      const pending = movePendingRef.current;
+      if (!pending) return;
+      movePendingRef.current = null;
+      sendRawInput({ kind: "pointer_move", nx: pending.nx, ny: pending.ny });
+    });
+  }, [flushPendingMove, sendRawInput]);
+
+  const flushPendingWheel = useCallback(() => {
+    wheelRafRef.current = null;
+    const pending = wheelPendingRef.current;
+    if (!pending) return;
+    wheelPendingRef.current = null;
+    const dx = Math.round(pending.dx);
+    const dy = Math.round(pending.dy);
+    if (dx === 0 && dy === 0) return;
+    sendRawInput({
+      kind: "wheel",
+      nx: pending.nx,
+      ny: pending.ny,
+      deltaX: dx,
+      deltaY: dy,
+    });
+  }, [sendRawInput]);
+
+  const queueWheelDelta = useCallback(
+    (nx: number, ny: number, deltaX: number, deltaY: number) => {
+      const pending = wheelPendingRef.current;
+      if (pending) {
+        pending.nx = nx;
+        pending.ny = ny;
+        pending.dx += deltaX;
+        pending.dy += deltaY;
+      } else {
+        wheelPendingRef.current = { nx, ny, dx: deltaX, dy: deltaY };
+      }
+      if (typeof requestAnimationFrame !== "function") {
+        flushPendingWheel();
+      } else if (wheelRafRef.current === null) {
+        wheelRafRef.current = requestAnimationFrame(flushPendingWheel);
+      }
+    },
+    [flushPendingWheel],
+  );
+
+  const voice = useVoiceDictation({
+    targetKey: `browser-remote:${session.id}`,
+    workspaceId: session.workspaceId ?? undefined,
+    disabled: isHibernated || hidden,
+    onCommitText: (committed) => {
+      const clean = committed.trim();
+      if (!clean) return;
+
+      sendRawInput({ kind: "text", text: clean });
+    },
+  });
+
+  // Map viewport client coords -> normalized [0..1] coordinates inside the rendered browser canvas
+  const toNorm = useCallback(
+    (clientX: number, clientY: number, useCached = false, clamp = false): { nx: number; ny: number } | null => {
+      const canvas = canvasRef.current;
+      if (!canvas || !hasFrameRef.current) return null;
+      const rect = (useCached ? cachedRectRef.current : null) ?? canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      // The transformed canvas may be letterboxed by object-fit: contain.
+      const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+      const w = canvas.width * scale;
+      const h = canvas.height * scale;
+      const x = clientX - rect.left - (rect.width - w) / 2;
+      const y = clientY - rect.top - (rect.height - h) / 2;
+      if (!clamp && (x < 0 || y < 0 || x >= w || y >= h)) return null;
+      const nx = Math.max(0, Math.min(1, x / w));
+      const ny = Math.max(0, Math.min(1, y / h));
+      return { nx, ny };
+    },
+    [],
+  );
+
+  // Attach native non-passive wheel listener so preventDefault actually stops scroll bounce and
+  // trackpad wheel events coalesce into a single rAF-paced frame per refresh.
+  useEffect(() => {
+    if (isHibernated) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (e: WheelEvent) => {
+      const pt = toNorm(e.clientX, e.clientY);
+      if (!pt) return;
+      e.preventDefault();
+      queueWheelDelta(pt.nx, pt.ny, e.deltaX, e.deltaY);
+    };
+    stage.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      stage.removeEventListener("wheel", onWheel);
+    };
+  }, [isHibernated, queueWheelDelta, toNorm]);
+
+  const handlePointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === "touch") return; // Handled by touch gesture handler for pinch/scroll disambiguation
+      const canvas = canvasRef.current;
+      cachedRectRef.current = canvas ? canvas.getBoundingClientRect() : null;
+      const pt = toNorm(e.clientX, e.clientY, true);
+      if (!pt) return;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      stageRef.current?.focus();
+
+      const button: "left" | "right" | "middle" = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
+      pointerDownRef.current = { x: pt.nx, y: pt.ny, button, moved: false };
+      sendRawInput({ kind: "pointer_down", nx: pt.nx, ny: pt.ny, button, clicks: 1 });
+    },
+    [sendRawInput, toNorm],
+  );
+
+  const handlePointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === "touch" || !pointerDownRef.current) return;
+      const pt = toNorm(e.clientX, e.clientY, true, true);
+      if (!pt) return;
+      if (Math.hypot(pt.nx - pointerDownRef.current.x, pt.ny - pointerDownRef.current.y) > 0.004) {
+        pointerDownRef.current.moved = true;
+      }
+      movePendingRef.current = pt;
+      scheduleMoveFlush();
+    },
+    [scheduleMoveFlush, toNorm],
+  );
+
+  const handlePointerUp = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === "touch") return;
+      const down = pointerDownRef.current;
+      pointerDownRef.current = null;
+      flushPendingMove();
+      const pt = toNorm(e.clientX, e.clientY, true, true);
+      cachedRectRef.current = null;
+      if (!pt || !down) return;
+      sendRawInput({ kind: "pointer_up", nx: pt.nx, ny: pt.ny, button: down.button, clicks: 1 });
+    },
+    [flushPendingMove, sendRawInput, toNorm],
+  );
+
+  const handleDoubleClick = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const pt = toNorm(e.clientX, e.clientY);
+      if (!pt) return;
+
+      sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "left", clicks: 2 });
+    },
+    [sendRawInput, toNorm],
+  );
+
+  const handleContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const pt = toNorm(e.clientX, e.clientY);
+      if (!pt) return;
+
+      sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "right", clicks: 1 });
+    },
+    [sendRawInput, toNorm],
+  );
+
+  const handleTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const canvas = canvasRef.current;
+    cachedRectRef.current = canvas ? canvas.getBoundingClientRect() : null;
+    if (e.touches.length === 2) {
+      const a = e.touches[0];
+      const b = e.touches[1];
+      if (!a || !b) return;
+      touchStateRef.current = {
+        mode: "pinch",
+        lastX: (a.clientX + b.clientX) / 2,
+        lastY: (a.clientY + b.clientY) / 2,
+        startDist: Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY) || 1,
+        startZoom: zoomRef.current,
+        didTransform: false,
+      };
+    } else if (e.touches.length === 1) {
+      const a = e.touches[0];
+      if (!a) return;
+      touchStateRef.current = {
+        mode: "single",
+        lastX: a.clientX,
+        lastY: a.clientY,
+        startDist: 0,
+        startZoom: zoomRef.current,
+        didTransform: false,
+      };
+    }
+  }, []);
+
+  const handleTouchMove = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const st = touchStateRef.current;
+      if (st.mode === "pinch" && e.touches.length === 2) {
+        const a = e.touches[0];
+        const b = e.touches[1];
+        if (!a || !b) return;
+        const dist = Math.hypot(b.clientX - a.clientX, b.clientY - a.clientY);
+        const nextZoom = Math.max(1, Math.min(3, st.startZoom * (dist / st.startDist)));
+        const midX = (a.clientX + b.clientX) / 2;
+        const midY = (a.clientY + b.clientY) / 2;
+        const dx = midX - st.lastX;
+        const dy = midY - st.lastY;
+        st.lastX = midX;
+        st.lastY = midY;
+        st.didTransform = true;
+        zoomRef.current = nextZoom;
+        panRef.current = nextZoom <= 1.02 ? { x: 0, y: 0 } : { x: panRef.current.x + dx, y: panRef.current.y + dy };
+        scheduleTransformPaint();
+      } else if ((st.mode === "single" || st.mode === "scroll") && e.touches.length === 1) {
+        const a = e.touches[0];
+        if (!a) return;
+        const dx = a.clientX - st.lastX;
+        const dy = a.clientY - st.lastY;
+        if (Math.hypot(dx, dy) > 8) {
+          st.mode = "scroll";
+          st.lastX = a.clientX;
+          st.lastY = a.clientY;
+          if (zoomRef.current > 1.05) {
+            st.didTransform = true;
+            panRef.current = { x: panRef.current.x + dx, y: panRef.current.y + dy };
+            scheduleTransformPaint();
+          } else {
+            const pt = toNorm(a.clientX, a.clientY, true);
+            if (pt) {
+              queueWheelDelta(pt.nx, pt.ny, -dx * 1.4, -dy * 1.4);
+            }
+          }
+        }
+      }
+    },
+    [queueWheelDelta, scheduleTransformPaint, toNorm],
+  );
+
+  const handleTouchEnd = useCallback(
+    (e: React.TouchEvent<HTMLDivElement>) => {
+      const st = touchStateRef.current;
+      if (e.type === "touchend" && !e.touches.length && st.mode === "single" && e.changedTouches.length === 1) {
+        const a = e.changedTouches[0];
+        if (a && Math.hypot(a.clientX - st.lastX, a.clientY - st.lastY) <= 8) {
+          const pt = toNorm(a.clientX, a.clientY, true);
+          if (pt) {
+            sendRawInput({ kind: "click", nx: pt.nx, ny: pt.ny, button: "left", clicks: 1 });
+          }
+        }
+      }
+      if (e.type === "touchcancel" || e.touches.length === 0) {
+        cachedRectRef.current = null;
+        if (st.didTransform) {
+          if (transformRafRef.current !== null) {
+            cancelAnimationFrame(transformRafRef.current);
+            transformRafRef.current = null;
+          }
+          applyCanvasTransform(panRef.current, zoomRef.current);
+          setZoom(zoomRef.current);
+          setPan({ ...panRef.current });
+        }
+        touchStateRef.current.mode = "none";
+        touchStateRef.current.didTransform = false;
+      }
+    },
+    [applyCanvasTransform, sendRawInput, toNorm],
+  );
+
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+      // Do not steal keystrokes when user is typing inside the floating IME pill
+      if ((e.target as HTMLElement | null)?.closest(".wbb-remote-ime")) return;
+      const modifiers: ("meta" | "ctrl" | "alt" | "shift")[] = [];
+      if (e.metaKey) modifiers.push("meta");
+      if (e.ctrlKey) modifiers.push("ctrl");
+      if (e.altKey) modifiers.push("alt");
+      if (e.shiftKey) modifiers.push("shift");
+      if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+
+        sendRawInput({ kind: "text", text: e.key });
+        return;
+      }
+      e.preventDefault();
+
+      sendRawInput({
+        kind: "key_press",
+        key: e.key,
+        modifiers,
+      });
+    },
+    [sendRawInput],
+  );
+
+  const commitImeText = useCallback(() => {
+    const clean = imeText;
+    if (!clean) return;
+
+    sendRawInput({ kind: "text", text: clean });
+    setImeText("");
+  }, [imeText, sendRawInput]);
+
+  const handleEscalateClick = async () => {
+    if (!onEscalate) return;
+    setEscalating(true);
+    try {
+      await onEscalate();
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
+    } finally {
+      setEscalating(false);
+    }
+  };
+
+  if (isHibernated) {
+    return (
+      <div className="wbb-remote-empty">
+        <EmptyState
+          surface="section"
+          scene="stage"
+          title={t("browser.remote.hibernatedTitle")}
+          body={t("browser.remote.hibernatedBody")}
+          actions={
+            <div className="wbb-remote-empty-acts">
+              {onWakeSession ? (
+                <button type="button" className="btn sm primary" onClick={onWakeSession}>
+                  <Icon name="play" cls="xs" />
+                  <span>{t("browser.remote.wake")}</span>
+                </button>
+              ) : null}
+              {onOpenExternal ? (
+                <button type="button" className="btn sm" onClick={onOpenExternal}>
+                  <Icon name="externalLink" cls="xs" />
+                  <span>{t("browser.openSystem")}</span>
+                </button>
+              ) : null}
+            </div>
+          }
+        />
+      </div>
+    );
+  }
+
+  const backendBadge =
+    session.backend === "virtual_display_cdp"
+      ? t("browser.backend.virtualDisplay")
+      : session.backend === "headless_cdp"
+        ? t("browser.backend.headless")
+        : t("browser.backend.desktop");
+
+  return (
+    <div className="wbb-remote-stage-wrap">
+      {/* Compact Live Stream Status Pill Bar */}
+      <div className="wbb-remote-bar" role="status">
+        <span className={`wbb-remote-pill${connected ? " is-live" : ""}`}>
+          <span className={`wbb-remote-dot is-${connected ? "accent" : "muted"}`} aria-hidden="true" />
+          <span>{connected ? t("browser.remote.live") : t("browser.remote.connecting")}</span>
+          <span className="wbb-remote-sep">·</span>
+          <span>{backendBadge}</span>
+        </span>
+        {streamError ? <span className="wbb-remote-err ell">{streamError}</span> : <span className="grow" />}
+
+        <div className="wbb-remote-bar-acts">
+          {zoom > 1.02 ? (
+            <button
+              type="button"
+              className="btn xs ghost"
+              onClick={() => {
+                zoomRef.current = 1;
+                panRef.current = { x: 0, y: 0 };
+                applyCanvasTransform(panRef.current, 1);
+                setZoom(1);
+                setPan({ x: 0, y: 0 });
+              }}
+            >
+              <span className="num">{Math.round(zoom * 100)}%</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={`ibtn sm${imeOpen ? " is-on" : ""}`}
+            aria-pressed={imeOpen}
+            aria-label={t("browser.remote.keyboard")}
+            data-tip={t("browser.remote.keyboard")}
+            onClick={() => {
+              setImeOpen((v) => !v);
+              requestAnimationFrame(() => imeInputRef.current?.focus());
+            }}
+          >
+            <Icon name="keyboard" cls="xs" />
+          </button>
+          <VoiceDictationButton voice={voice} />
+          {session.computerSessionId && onOpenComputerSession ? (
+            <button
+              type="button"
+              className="btn xs"
+              onClick={() => {
+                if (session.computerSessionId) onOpenComputerSession(session.computerSessionId);
+              }}
+            >
+              <Icon name="monitor" cls="xs" />
+              <span>{t("browser.remote.openDesktop")}</span>
+            </button>
+          ) : canEscalate && onEscalate ? (
+            <button type="button" className="btn xs" disabled={escalating} onClick={() => void handleEscalateClick()}>
+              {escalating ? <span className="spin" /> : <Icon name="deck" cls="xs" />}
+              <span>{t("browser.remote.escalate")}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Live Interactive Viewport Surface */}
+      <div
+        ref={stageRef}
+        className="wbb-remote-stage"
+        data-gesture-lock="all"
+        // biome-ignore lint/a11y/noNoninteractiveTabindex: interactive remote browser viewport receives keyboard events
+        tabIndex={0}
+        role="application"
+        aria-label={session.title || session.url || t("browser.remote.live")}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
+        onDoubleClick={handleDoubleClick}
+        onContextMenu={handleContextMenu}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchEnd}
+        onKeyDown={handleKeyDown}
+      >
+        <canvas
+          ref={canvasRef}
+          aria-label={session.title || session.url || t("browser.remote.live")}
+          className="wbb-remote-frame"
+          data-ready={hasFrame ? "true" : "false"}
+          style={{
+            display: hasFrame ? undefined : "none",
+            transform:
+              zoom === 1 && pan.x === 0 && pan.y === 0
+                ? undefined
+                : `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
+          }}
+        />
+        {!hasFrame ? (
+          streamError || streamClosed ? (
+            <div className="wbb-remote-loading" role="status">
+              <Icon name="info" cls="sm" />
+              <span>{streamError || t("error.network_error")}</span>
+              <button type="button" className="btn xs" onClick={() => setReconnectSeq((n) => n + 1)}>
+                <Icon name="reload" cls="xs" />
+                <span>{t("common.retry")}</span>
+              </button>
+            </div>
+          ) : (
+            <div className="wbb-remote-loading">
+              <span className="spin" />
+              <span>{t("browser.remote.connecting")}</span>
+            </div>
+          )
+        ) : null}
+      </div>
+
+      {/* Floating Voice Status Bar */}
+      {voice.phase !== "idle" ? (
+        <div className="wbb-remote-voice-wrap" data-computer-swipe-lock="true">
+          <VoiceDictationBar voice={voice} compact />
+        </div>
+      ) : null}
+
+      {/* Floating IME / Mobile Keyboard Pill */}
+      {imeOpen ? (
+        <form
+          className="wbb-remote-ime"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (imeText) {
+              commitImeText();
+            } else {
+              sendRawInput({ kind: "key_press", key: "Enter", modifiers: [] });
+            }
+          }}
+        >
+          <input
+            ref={imeInputRef}
+            type="text"
+            className="input wbb-remote-ime-input"
+            placeholder={t("browser.remote.imePlaceholder")}
+            value={imeText}
+            onCompositionStart={() => {
+              imeComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              imeComposingRef.current = false;
+              const val = e.currentTarget.value;
+              if (val) {
+                sendRawInput({ kind: "text", text: val });
+                setImeText("");
+              }
+            }}
+            onChange={(e) => setImeText(e.currentTarget.value)}
+            onKeyDown={(e) => {
+              if (imeComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Backspace" && !imeText) {
+                e.preventDefault();
+                sendRawInput({ kind: "key_press", key: "Backspace", modifiers: [] });
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                setImeOpen(false);
+              }
+            }}
+          />
+          <button type="submit" className="btn xs primary">
+            <Icon name="arrowUp" cls="xs" />
+            <span>{t("common.send")}</span>
+          </button>
+          <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={() => setImeOpen(false)}>
+            <Icon name="x" cls="xs" />
+          </button>
+        </form>
+      ) : null}
+    </div>
+  );
+});

@@ -1,0 +1,521 @@
+/* The stage scrolls independently. Auto margins center the welcome content
+   only while it fits, so the first action stays reachable in short panes. */
+.stage-empty[data-local-host-phase="no_host"] {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  justify-content: flex-start;
+  padding: 0;
+  container: remote-stage / size;
+}
+
+.rs-stage-wrap,
+.mob-nohost-card {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: min(100%, 544px);
+  min-width: 0;
+  margin: auto;
+  padding: 32px 24px;
+  container: remote-start / inline-size;
+  overflow-wrap: anywhere;
+}
+
+.rs-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 8px;
+}
+
+.rs-hero .rs-mark {
+  margin-bottom: 10px;
+}
+
+.rs-hero > :is(h2, h3) {
+  margin: 0;
+  font-size: var(--text-display);
+  font-weight: var(--weight-semibold);
+  letter-spacing: -0.03em;
+  line-height: 1.25;
+  color: var(--text);
+  text-wrap: balance;
+}
+
+.rs-hero > p {
+  margin: 0;
+  font-size: var(--text-control);
+  line-height: 1.5;
+  color: var(--secondary);
+  text-wrap: balance;
+}
+
+.rs-connect {
+  display: flex;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  width: 100%;
+  margin-top: 16px;
+}
+
+.rs-connect .btn,
+.rs-links .btn,
+.rs-cloud-acts .btn,
+.rs-cloud-row-acts .btn {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--ctl-h);
+  padding-block: 7px;
+  line-height: 1.4;
+  white-space: normal;
+  text-wrap: balance;
+}
+
+.rs-connect .btn {
+  padding-inline: 20px;
+  min-height: 42px;
+  gap: 8px;
+  font-size: var(--text-control);
+}
+
+.rs-options {
+  margin-top: 32px;
+  padding: 5px;
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  box-shadow: var(--elevation-raised);
+}
+
+.rs-option,
+.rs-reservation.rm-disc > .rm-disc-sum {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+  padding: 10px 14px 10px 10px;
+  gap: 12px;
+  min-height: 56px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  text-align: start;
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
+  line-height: 1.4;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.rs-option > .i,
+.rs-reservation .rm-disc-chev {
+  flex: none;
+  order: 1;
+  margin-inline-start: auto;
+  width: 16px;
+  height: 16px;
+  color: var(--secondary);
+}
+
+.rs-tile {
+  --tile-ink: var(--status-running);
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--tile-ink) 11%, var(--raised));
+  color: var(--tile-ink);
+  flex: none;
+}
+
+.rs-option[data-act="remote-enter-demo"] .rs-tile {
+  --tile-ink: var(--token-skill);
+}
+
+.rs-tile.is-link {
+  --tile-ink: var(--status-accepted);
+}
+
+.rs-tile.is-cloud {
+  --tile-ink: var(--token-agent);
+}
+
+.rs-reservation .rm-disc-label {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  overflow: visible;
+}
+
+.rs-reservation-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.rs-reservation .rm-disc-body {
+  padding: 4px 12px 12px;
+}
+
+.rs-reservation .rs-cloud-acts {
+  margin-top: 10px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rs-option:hover,
+  .rs-reservation.rm-disc > .rm-disc-sum:hover {
+    background: var(--hover);
+  }
+}
+
+.rs-option:active,
+.rs-reservation > .rm-disc-sum:active {
+  transform: scale(var(--press-scale-row));
+  background: var(--hover);
+}
+
+.rs-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  margin-top: 14px;
+}
+
+.rs-links .btn,
+.rs-links .rs-cli-disc > .rm-disc-sum {
+  margin: 0;
+  padding-inline: 8px;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  min-height: 34px;
+}
+
+.rs-links [data-act="remote-open-repository"] {
+  color: var(--text);
+}
+
+.rs-links .rs-cli-disc[open] {
+  width: 100%;
+  text-align: center;
+}
+
+.rs-links .rs-cli-box {
+  text-align: start;
+}
+
+.rs-card-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+@container remote-start (width < 410px) {
+  .rs-connect {
+    flex-direction: column;
+  }
+
+  .rs-hero .rs-mark {
+    width: 60px;
+    height: 60px;
+  }
+
+  .rs-hero > :is(h2, h3) {
+    font-size: var(--text-heading);
+  }
+
+  .rs-options {
+    margin-top: 22px;
+  }
+
+  .rs-links {
+    gap: 0;
+  }
+
+  .rs-links .btn,
+  .rs-links .rs-cli-disc > .rm-disc-sum {
+    padding-inline: 6px;
+  }
+}
+
+@container remote-stage (height < 590px) {
+  .rs-stage-wrap {
+    padding-block: 16px;
+  }
+
+  .rs-hero .rs-mark {
+    width: 52px;
+    height: 52px;
+    margin-bottom: 0;
+  }
+
+  .rs-connect,
+  .rs-links {
+    margin-top: 8px;
+  }
+
+  .rs-options {
+    margin-top: 18px;
+  }
+}
+
+.mob-nohost-card {
+  padding: 14px 6px;
+}
+
+/* Resizing an empty desktop pane can keep the mobile detail view active.
+   Leave room for the floating connection control above the brand mark. */
+.app[data-tier="mobile"] .rs-stage-wrap {
+  padding-top: 44px;
+}
+
+.app[data-tier="mobile"] .stage-empty[data-local-host-phase="no_host"] {
+  scroll-padding-top: 44px;
+}
+
+.app[data-tier="mobile"] .rs-links .btn,
+.app[data-tier="mobile"] .rs-links .rs-cli-disc > .rm-disc-sum,
+.mob-nohost-card .rs-connect .btn {
+  min-height: 44px;
+}
+
+@media (max-height: 500px) {
+  .mob-nohost-card .rs-mark {
+    width: 48px;
+    height: 48px;
+    margin-bottom: 0;
+  }
+
+  .mob-nohost-card .rs-connect {
+    margin-top: 4px;
+  }
+}
+
+.rs-cli-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  border: 1px solid var(--border-soft, var(--border));
+}
+
+.rs-cli-code {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.55;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.rs-cli-foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Cloud Hosted Sandbox Host reservation card */
+.rs-cloud-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.rs-options .rs-cloud-card {
+  border: 0;
+  padding: 10px;
+}
+
+.rs-cloud-card.is-compact {
+  padding: 14px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+}
+
+.rs-cloud-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+}
+
+.rs-cloud-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rs-cloud-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rs-cloud-title-row > b {
+  font-size: var(--text-nav);
+  font-weight: var(--weight-semibold, 600);
+  color: var(--text);
+}
+
+.rs-cloud-sub {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+
+.rs-cloud-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rs-cloud-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  border: 1px solid var(--border-soft, var(--border));
+}
+
+.rs-cloud-card.is-compact .rs-cloud-row {
+  background: var(--raised);
+}
+
+.rs-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--muted);
+  flex: none;
+}
+
+.rs-dot.is-live {
+  background: var(--status-accepted, var(--brand-accent));
+}
+
+.rs-cloud-row-name {
+  font-size: var(--text-meta);
+  font-weight: var(--weight-medium, 500);
+  color: var(--text);
+  flex: 1;
+  min-width: 0;
+}
+
+.rs-cloud-row-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rs-cloud-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+/* Onboarding inline variant */
+.rs-onboarding-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rs-onboarding-install {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rs-onboarding-install > p {
+  margin: 0;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+  color: var(--secondary);
+}
+
+/* Topbar / Mobile Demo Mode capsule pill (shown when interactive demo mode is active) */
+.demo-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 4px 3px 10px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--raised));
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  font-size: var(--text-caption);
+  color: var(--text);
+  max-width: 100%;
+  flex: none;
+}
+
+.demo-pill-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: var(--weight-medium, 500);
+  color: var(--brand-accent);
+  white-space: nowrap;
+}
+
+.demo-pill .btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: var(--text-caption);
+}
+
+.conn-pop-relay-tip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  border: 1px solid var(--border-soft, var(--border));
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--secondary);
+}
+
+.conn-pop-relay-tip > .i {
+  flex: none;
+  margin-top: 2px;
+  color: var(--brand-accent);
+}
+
+@media (pointer: coarse) {
+  .rs-connect .btn,
+  .rs-card-acts .btn,
+  .rs-cloud-acts .btn,
+  .rs-cloud-row-acts .btn,
+  .rs-cli-foot .btn,
+  .rs-links .btn,
+  .rs-cli-disc.rm-disc > .rm-disc-sum {
+    min-height: 44px;
+  }
+}

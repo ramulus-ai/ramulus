@@ -1,0 +1,958 @@
+// Lazy-loaded Studio Gallery ImageLightbox modal overlay (kept out of initial boot bundle).
+// Full-viewport Studio Gallery ImageLightbox overlay:
+// palette- & appearance-adaptive frosted studio stage, macOS traffic-light clearance & window drag,
+// seamless thumb -> P0 full-res upgrade, pixel-hugging studio mat (auto/checker/light/dark),
+// floating Tier-4 glass chrome, live zoom/pan/clockwise rotate, spring copy feedback,
+// download, reveal file, quote to composer, keyboard shortcuts, and touch swipe / pull-dismiss.
+import {
+  type CSSProperties,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import type { WorkbenchPlatform } from "../../platform.ts";
+import { saveClientFile } from "../../platform-io.ts";
+import { triggerHaptic } from "../../shell/environment.ts";
+import { resolveShortcutEvent } from "../../state/shortcuts.ts";
+import { UiContext } from "../../state/ui-store.ts";
+import { deferredSurface } from "../../ui/lazy-chunk.tsx";
+import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
+import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
+import { CopyActionButton, type PreviewZoom, stepZoom, useCopyFeedback } from "../preview/Controls.tsx";
+import { copyImageBlobToClipboard } from "./image-clipboard.ts";
+import { markUrlDecoded, predecodeImageUrl } from "./image-decode-cache.ts";
+import { formatAspectRatio, formatImageBytes, type ImageBackdrop, type ImageSlideDirection } from "./image-format.ts";
+import { mediaUrlPool } from "./media-pool.ts";
+import { getPreparedImageBlobSync, isSvgBlob, prepareImageBlobForImg } from "./svg-utils.ts";
+
+const LazyImageStage = deferredSurface(() => import("./ImageStage.tsx").then((m) => ({ default: m.ImageStage })));
+
+import type { ImageSelection, LightboxImageItem } from "./ImageLightbox.tsx";
+
+const BG_OPTIONS = [
+  { value: "surface", key: "media.lightbox.bgAuto" },
+  { value: "checker", key: "media.lightbox.bgChecker" },
+  { value: "light", key: "media.lightbox.bgLight" },
+  { value: "dark", key: "media.lightbox.bgDark" },
+] as const satisfies readonly { value: ImageBackdrop; key: string }[];
+
+const BG_CYCLE: readonly ImageBackdrop[] = BG_OPTIONS.map((o) => o.value);
+const CLOSE_ANIMATION_MS = 140;
+const KEY_REPEAT_STEP_MIN_MS = 85;
+
+const KNOWN_FORMAT_EXTS = new Set(["SVG", "PNG", "JPG", "JPEG", "WEBP", "GIF", "AVIF", "ICO", "BMP", "HEIC", "TIFF"]);
+
+function inferImageFormat(name: string, mime?: string | null): string | null {
+  const cleanName = name.split(/[?#]/, 1)[0] ?? "";
+  const dot = cleanName.lastIndexOf(".");
+  if (dot > 0 && dot < cleanName.length - 1) {
+    const ext = cleanName.slice(dot + 1).toUpperCase();
+    if (KNOWN_FORMAT_EXTS.has(ext)) return ext === "JPEG" ? "JPG" : ext;
+  }
+  if (mime) {
+    const lower = mime.toLowerCase();
+    if (lower.includes("svg")) return "SVG";
+    if (lower.includes("png")) return "PNG";
+    if (lower.includes("jpeg") || lower.includes("jpg")) return "JPG";
+    if (lower.includes("webp")) return "WEBP";
+    if (lower.includes("gif")) return "GIF";
+    if (lower.includes("avif")) return "AVIF";
+  }
+  return null;
+}
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function ImageLightboxModal({
+  items,
+  index,
+  hasTrafficLights,
+  draggableTitleBar,
+  platform,
+  onSelect,
+  onClose,
+}: {
+  items: [LightboxImageItem, ...LightboxImageItem[]];
+  index: number;
+  hasTrafficLights: boolean;
+  draggableTitleBar: boolean;
+  platform?: (Pick<WorkbenchPlatform, "device"> & Partial<Pick<WorkbenchPlatform, "haptics" | "browser">>) | undefined;
+  onSelect: (selection: ImageSelection) => void;
+  onClose: () => void;
+}) {
+  const t = useT();
+  const overlays = useOverlays();
+  const ui = useContext(UiContext);
+  const item = items[index] ?? items[0];
+  const [zoom, setZoom] = useState<PreviewZoom>("fit");
+  const [fitPercent, setFitPercent] = useState<number | undefined>(undefined);
+  const [effectivePercent, setEffectivePercent] = useState<number | undefined>(undefined);
+  const [gestureScale, setGestureScale] = useState(1);
+  const [resetToken, setResetToken] = useState(0);
+  const [rotationTurns, setRotationTurns] = useState(0);
+  const [bg, setBg] = useState<ImageBackdrop>("surface");
+  const [pixelated, setPixelated] = useState(false);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(
+    item.width && item.height ? { width: item.width, height: item.height } : null,
+  );
+  const loadedBlobsRef = useRef(new WeakMap<LightboxImageItem, Blob>());
+  const warmLeasesRef = useRef(new Map<string, string>());
+  const [media, setMedia] = useState<{ item: LightboxImageItem; blob?: Blob; url?: string; failed?: boolean } | null>(
+    () => {
+      const warmUrl = mediaUrlPool.peek("lightbox", item.id);
+      if (warmUrl && item.blob) {
+        return { item, blob: item.blob, url: warmUrl };
+      }
+      return null;
+    },
+  );
+  const [retrySeq, setRetrySeq] = useState(0);
+  const [warmThumbSeq, setWarmThumbSeq] = useState(0);
+  const [pullY, setPullY] = useState(0);
+  const [closing, setClosing] = useState(false);
+  const pendingDirRef = useRef<ImageSlideDirection>(0);
+  const [trackedIndex, setTrackedIndex] = useState(index);
+  const [slideDir, setSlideDir] = useState<ImageSlideDirection>(0);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const activeThumbRef = useRef<HTMLButtonElement>(null);
+  const closingRef = useRef(false);
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastKeyRepeatAtRef = useRef(0);
+  const { copied, markCopied } = useCopyFeedback(item.id);
+
+  // Synchronously lock directional transition cue on the exact render `index` changes.
+  if (trackedIndex !== index) {
+    const prevIdx = trackedIndex;
+    setTrackedIndex(index);
+    const explicit = pendingDirRef.current;
+    pendingDirRef.current = 0;
+    const nextDir: ImageSlideDirection = explicit !== 0 ? explicit : index > prevIdx ? 1 : index < prevIdx ? -1 : 0;
+    setSlideDir(nextDir);
+  }
+  const keyedItems = useMemo(() => {
+    const seen = new Map<string, number>();
+    return items.map((entry, pos) => {
+      const count = (seen.get(entry.id) ?? 0) + 1;
+      seen.set(entry.id, count);
+      return { key: count === 1 ? entry.id : `${entry.id}#${count}`, entry, pos };
+    });
+  }, [items]);
+
+  const requestClose = useCallback(() => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    if (prefersReducedMotion()) {
+      onClose();
+      return;
+    }
+    setClosing(true);
+    closeTimerRef.current = setTimeout(() => {
+      closeTimerRef.current = null;
+      onClose();
+    }, CLOSE_ANIMATION_MS);
+  }, [onClose]);
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      for (const leasedUrl of warmLeasesRef.current.values()) {
+        mediaUrlPool.release(leasedUrl);
+      }
+      warmLeasesRef.current.clear();
+    },
+    [],
+  );
+
+  // Focus trap and restore focus on close.
+  useEffect(() => {
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      prevFocus?.focus({ preventScroll: true });
+    };
+  }, []);
+
+  // Mirror open/gallery state onto `document.body` so toasts lift above the lightbox dock
+  // without registering a global `body:has(> .img-lightbox)` Blink invalidation observer.
+  useEffect(() => {
+    const mode = items.length > 1 ? "gallery" : "open";
+    document.body.dataset.imgLightbox = mode;
+    return () => {
+      if (document.body.dataset.imgLightbox === mode) {
+        delete document.body.dataset.imgLightbox;
+      }
+    };
+  }, [items.length]);
+
+  // Keep active gallery thumbnail centered in filmstrip.
+  useEffect(() => {
+    if (items.length <= 1 || index < 0 || index >= items.length) return;
+    activeThumbRef.current?.scrollIntoView?.({
+      block: "nearest",
+      inline: "center",
+      behavior: prefersReducedMotion() ? "instant" : "smooth",
+    });
+  }, [index, items.length]);
+
+  useLayoutEffect(() => {
+    setZoom("fit");
+    setFitPercent(undefined);
+    setEffectivePercent(undefined);
+    setGestureScale(1);
+    setRotationTurns(0);
+    setPullY(0);
+    setNatural(item.width && item.height ? { width: item.width, height: item.height } : null);
+    // Warm pool lookup: flipping back to a recently viewed or prefetched slide renders on Frame 0 with zero flash.
+    const cachedBlob = loadedBlobsRef.current.get(item);
+    const warmUrl = cachedBlob ? mediaUrlPool.peek("lightbox", item.id) : null;
+    if (cachedBlob && warmUrl) {
+      setMedia({ item, blob: cachedBlob, url: warmUrl });
+    } else if (item.blob) {
+      const fastBlob = getPreparedImageBlobSync(item.blob);
+      const pooledForBlob = fastBlob ? mediaUrlPool.peekBlob("lightbox", item.id, fastBlob) : null;
+      if (fastBlob && pooledForBlob) {
+        loadedBlobsRef.current.set(item, fastBlob);
+        setMedia({ item, blob: fastBlob, url: pooledForBlob });
+      } else {
+        setMedia(null);
+      }
+    } else {
+      setMedia(null);
+    }
+  }, [item]);
+
+  // Tie the full-resolution result to its slide, lease via mediaUrlPool (30s grace),
+  // and pre-decode offscreen before swapping so thumbnail -> full-res never flickers.
+  useEffect(() => {
+    if (!item.blob && !item.loadFull) return;
+    if (retrySeq === 0) {
+      const cachedBlob = loadedBlobsRef.current.get(item);
+      if (cachedBlob && mediaUrlPool.peek("lightbox", item.id)) {
+        const warmUrl = mediaUrlPool.acquire("lightbox", item.id, cachedBlob);
+        setMedia({ item, blob: cachedBlob, url: warmUrl });
+        return () => {
+          mediaUrlPool.release(warmUrl);
+        };
+      }
+    }
+    const ac = new AbortController();
+    let acquiredUrl: string | undefined;
+    const load = async () => {
+      try {
+        const blob = item.blob ?? (await item.loadFull?.(ac.signal));
+        if (!blob || ac.signal.aborted) return;
+        const prepared =
+          getPreparedImageBlobSync(blob) ??
+          (isSvgBlob(blob) ? await prepareImageBlobForImg(blob).catch(() => blob) : blob);
+        if (ac.signal.aborted) return;
+        acquiredUrl = mediaUrlPool.acquire("lightbox", item.id, prepared);
+        const pre = new Image();
+        pre.src = acquiredUrl;
+        await pre.decode?.().catch(() => {});
+        if (ac.signal.aborted) return;
+        markUrlDecoded(
+          acquiredUrl,
+          pre.naturalWidth > 0 && pre.naturalHeight > 0 ? { width: pre.naturalWidth, height: pre.naturalHeight } : null,
+        );
+        loadedBlobsRef.current.set(item, prepared);
+        setMedia({ item, blob: prepared, url: acquiredUrl });
+        setWarmThumbSeq((n) => n + 1);
+      } catch {
+        if (!ac.signal.aborted) setMedia({ item, failed: true });
+      }
+    };
+    void load();
+    return () => {
+      ac.abort();
+      if (acquiredUrl) mediaUrlPool.release(acquiredUrl);
+    };
+  }, [item, retrySeq]);
+
+  // Low-priority P2 prefetch + offscreen pre-decode of adjacent gallery slides (skipped on Save-Data networks).
+  useEffect(() => {
+    if (items.length <= 1) return;
+    const nav = globalThis.navigator as (Navigator & { connection?: { saveData?: boolean } }) | undefined;
+    if (nav?.connection?.saveData) return;
+    const ac = new AbortController();
+    const neighborIndices = new Set([(index + 1) % items.length, (index - 1 + items.length) % items.length]);
+    neighborIndices.delete(index);
+
+    const warmNeighborBlob = async (neighbor: LightboxImageItem, rawBlob: Blob) => {
+      if (ac.signal.aborted) return;
+      const prepared =
+        getPreparedImageBlobSync(rawBlob) ??
+        (isSvgBlob(rawBlob) ? await prepareImageBlobForImg(rawBlob).catch(() => rawBlob) : rawBlob);
+      if (ac.signal.aborted) return;
+      const prevLease = warmLeasesRef.current.get(neighbor.id);
+      const nextUrl = mediaUrlPool.acquire("lightbox", neighbor.id, prepared);
+      warmLeasesRef.current.set(neighbor.id, nextUrl);
+      if (prevLease) mediaUrlPool.release(prevLease);
+      loadedBlobsRef.current.set(neighbor, prepared);
+      await predecodeImageUrl(nextUrl, ac.signal);
+      if (!ac.signal.aborted) setWarmThumbSeq((n) => n + 1);
+    };
+
+    for (const ni of neighborIndices) {
+      const neighbor = items[ni];
+      if (!neighbor) continue;
+      if (neighbor.previewUrl) {
+        void predecodeImageUrl(neighbor.previewUrl, ac.signal);
+      }
+      if (loadedBlobsRef.current.has(neighbor) && mediaUrlPool.peek("lightbox", neighbor.id)) {
+        continue;
+      }
+      if (neighbor.blob) {
+        void warmNeighborBlob(neighbor, neighbor.blob);
+      } else if (neighbor.prefetch) {
+        void Promise.resolve(neighbor.prefetch(ac.signal))
+          .then((maybeBlob) => {
+            if (maybeBlob instanceof Blob) {
+              return warmNeighborBlob(neighbor, maybeBlob);
+            }
+            return undefined;
+          })
+          .catch(() => {});
+      }
+    }
+    return () => ac.abort();
+  }, [index, items]);
+
+  const step = useCallback(
+    (dir: -1 | 1) => {
+      if (items.length <= 1 || closingRef.current) return;
+      pendingDirRef.current = dir;
+      onSelect((current) => (current + dir + items.length) % items.length);
+    },
+    [items.length, onSelect],
+  );
+
+  const selectIndex = useCallback(
+    (target: number) => {
+      if (items.length <= 1 || closingRef.current || target === index) return;
+      pendingDirRef.current = target > index ? 1 : -1;
+      onSelect(target);
+    },
+    [index, items.length, onSelect],
+  );
+
+  const resetToFit = useCallback(() => {
+    setZoom("fit");
+    setResetToken((n) => n + 1);
+  }, []);
+
+  const applyPresetZoom = useCallback((next: PreviewZoom) => {
+    setZoom((prev) => {
+      if (prev === next) setResetToken((n) => n + 1);
+      return next;
+    });
+  }, []);
+
+  const currentPct = effectivePercent ?? (zoom === "fit" ? fitPercent : Number(zoom));
+
+  const handleZoomOut = useCallback(() => {
+    applyPresetZoom(stepZoom("fit", -1, currentPct ?? 100));
+  }, [applyPresetZoom, currentPct]);
+
+  const handleZoomIn = useCallback(() => {
+    applyPresetZoom(stepZoom("fit", 1, currentPct ?? 100));
+  }, [applyPresetZoom, currentPct]);
+
+  const baseFitPct = fitPercent ?? 100;
+  const isAtFit =
+    zoom === "fit" &&
+    Math.abs(gestureScale - 1) <= 0.02 &&
+    (effectivePercent === undefined || Math.abs(effectivePercent - baseFitPct) <= 1);
+  const isZoomed = !isAtFit;
+
+  const handleToggleZoom = useCallback(() => {
+    if (isZoomed) {
+      resetToFit();
+      return;
+    }
+    // If the fitted image is already ~100%, jump cleanly to 200% so clicking the zoom pill always gives clear feedback.
+    applyPresetZoom(fitPercent !== undefined && fitPercent >= 95 ? "200" : "100");
+  }, [applyPresetZoom, fitPercent, isZoomed, resetToFit]);
+
+  const prevHold = useHoldRepeat({
+    disabled: items.length <= 1,
+    onStep: () => step(-1),
+    haptic: () => triggerHaptic(platform, ui ?? undefined, "selection"),
+  });
+
+  const nextHold = useHoldRepeat({
+    disabled: items.length <= 1,
+    onStep: () => step(1),
+    haptic: () => triggerHaptic(platform, ui ?? undefined, "selection"),
+  });
+
+  const zoomOutHold = useHoldRepeat({
+    disabled: zoom === "50" && (currentPct ?? 50) <= 50,
+    onStep: handleZoomOut,
+    haptic: () => triggerHaptic(platform, ui ?? undefined, "selection"),
+  });
+
+  const zoomInHold = useHoldRepeat({
+    disabled: zoom === "300" && (currentPct ?? 300) >= 300,
+    onStep: handleZoomIn,
+    haptic: () => triggerHaptic(platform, ui ?? undefined, "selection"),
+  });
+
+  // Global keyboard shortcuts & focus trap while Lightbox is open.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      // Yield to any open overlay menu (e.g. long-press / context menu) so Escape/Arrows control it first.
+      if (overlays.hasOverlay()) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        requestClose();
+        return;
+      }
+      const hasModifier = e.metaKey || e.ctrlKey || e.altKey;
+      if (e.key === "Tab" && !hasModifier && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (first && last) {
+          if (e.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
+            e.preventDefault();
+            last.focus();
+          } else if (!e.shiftKey && document.activeElement === last) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "SELECT" || target.tagName === "INPUT" || target.tagName === "TEXTAREA")) {
+        return;
+      }
+      const action = resolveShortcutEvent(e, ui?.getState().prefs.shortcuts, { scopes: ["tabs"] });
+      if ((!hasModifier && e.key === "ArrowLeft") || action === "prev-tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) {
+          const now = performance.now();
+          if (now - lastKeyRepeatAtRef.current < KEY_REPEAT_STEP_MIN_MS) return;
+          lastKeyRepeatAtRef.current = now;
+        } else {
+          lastKeyRepeatAtRef.current = performance.now();
+        }
+        step(-1);
+        return;
+      }
+      if ((!hasModifier && e.key === "ArrowRight") || action === "next-tab") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.repeat) {
+          const now = performance.now();
+          if (now - lastKeyRepeatAtRef.current < KEY_REPEAT_STEP_MIN_MS) return;
+          lastKeyRepeatAtRef.current = now;
+        } else {
+          lastKeyRepeatAtRef.current = performance.now();
+        }
+        step(1);
+        return;
+      }
+      if (hasModifier) return;
+      if (e.key === "Home" && items.length > 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        selectIndex(0);
+        return;
+      }
+      if (e.key === "End" && items.length > 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        selectIndex(items.length - 1);
+        return;
+      }
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        handleZoomIn();
+      } else if (e.key === "-") {
+        e.preventDefault();
+        handleZoomOut();
+      } else if (e.key === "0") {
+        e.preventDefault();
+        resetToFit();
+      } else if (e.key === "1") {
+        e.preventDefault();
+        applyPresetZoom("100");
+      } else if (e.key.toLowerCase() === "r") {
+        e.preventDefault();
+        setRotationTurns((n) => n + (e.shiftKey ? -1 : 1));
+      } else if (e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setPixelated((v) => !v);
+      } else if (e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setBg((cur) => BG_CYCLE[(BG_CYCLE.indexOf(cur) + 1) % BG_CYCLE.length] ?? cur);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [
+    applyPresetZoom,
+    handleZoomIn,
+    handleZoomOut,
+    items.length,
+    overlays,
+    requestClose,
+    resetToFit,
+    selectIndex,
+    step,
+    ui,
+  ]);
+
+  const currentMedia = media?.item === item ? media : null;
+  const fullBlob = currentMedia?.blob ?? item.blob;
+  const loadingFull = Boolean(!currentMedia && (item.loadFull || item.blob));
+  const displaySrc = currentMedia?.url ?? item.previewUrl ?? "";
+  const effectiveSize = fullBlob?.size ?? item.size ?? null;
+  const formatBadge = useMemo(() => inferImageFormat(item.name, fullBlob?.type), [item.name, fullBlob?.type]);
+  const normalizedDeg = (((rotationTurns % 4) + 4) % 4) * 90;
+  const isGallery = items.length > 1;
+
+  const zoomLabel = isAtFit
+    ? t("media.lightbox.fitShort")
+    : effectivePercent !== undefined
+      ? `${effectivePercent}%`
+      : zoom !== "fit"
+        ? `${zoom}%`
+        : `${Math.round(baseFitPct * gestureScale)}%`;
+
+  const zoomTip = isZoomed
+    ? `${t("media.lightbox.fit")} (0)`
+    : fitPercent !== undefined && fitPercent >= 95
+      ? `${t("media.lightbox.zoomIn")} (200%)`
+      : `${t("media.lightbox.actualSize")} (1)`;
+
+  const dimText = natural ? `${natural.width} × ${natural.height}` : "";
+  const ratioText = natural ? formatAspectRatio(natural.width, natural.height) : "";
+  const sizeText = effectiveSize ? formatImageBytes(effectiveSize) : "";
+  const hasMeta = Boolean(dimText || sizeText);
+
+  const ensureBlob = async (): Promise<Blob | null> => {
+    if (fullBlob) return fullBlob;
+    if (displaySrc) {
+      const res = await fetch(displaySrc);
+      if (res.ok) return res.blob();
+    }
+    return null;
+  };
+
+  const handleCopy = async () => {
+    try {
+      const blobPromise = ensureBlob().then((blob) => {
+        if (!blob) throw new Error("No blob");
+        return blob;
+      });
+      await copyImageBlobToClipboard(fullBlob ?? blobPromise, platform);
+      markCopied();
+      overlays.toast(t("media.lightbox.copied"), { kind: "ok" });
+    } catch {
+      overlays.toast(t("media.lightbox.copyFail"), { kind: "err" });
+    }
+  };
+
+  const handleDownload = async () => {
+    try {
+      const filename = item.name || "image.png";
+      // The native exporter streams URLs. Browsers need a Blob for cross-origin downloads.
+      const blob = platform?.device?.saveFile ? fullBlob : await ensureBlob();
+      if (blob) await saveClientFile({ filename, blob, ...(blob.type && { mimeType: blob.type }) }, platform);
+      else if (displaySrc) await saveClientFile({ filename, url: displaySrc }, platform);
+    } catch {
+      overlays.toast(t("media.loadFailed"), { kind: "err" });
+    }
+  };
+
+  const openLightboxMenu = (pt: { x: number; y: number }) => {
+    const anchor = dialogRef.current;
+    if (!anchor) return;
+    const menuItems: MenuItem[] = [
+      { label: t("media.lightbox.copy"), icon: "copy", run: () => void handleCopy() },
+      { label: t("media.lightbox.download"), icon: "download", run: () => void handleDownload() },
+    ];
+    if (item.onQuote) {
+      menuItems.push({
+        label: t("media.lightbox.quote"),
+        icon: "reply",
+        run: () => {
+          item.onQuote?.();
+          requestClose();
+        },
+      });
+    }
+    if (item.onLocate) {
+      menuItems.push({
+        label: t("media.lightbox.locate"),
+        icon: "file",
+        run: () => {
+          requestClose();
+          item.onLocate?.();
+        },
+      });
+    }
+    if (isGallery) {
+      menuItems.push(
+        { sep: true },
+        { label: t("media.lightbox.prev"), icon: "left", kbd: "←", run: () => step(-1) },
+        { label: t("media.lightbox.next"), icon: "chev", kbd: "→", run: () => step(1) },
+      );
+    }
+    menuItems.push(
+      { sep: true },
+      {
+        label: isZoomed ? t("media.lightbox.fit") : t("media.lightbox.actualSize"),
+        icon: "reset",
+        kbd: isZoomed ? "0" : "1",
+        run: handleToggleZoom,
+      },
+      { label: t("media.lightbox.rotate"), icon: "rotate", kbd: "R", run: () => setRotationTurns((n) => n + 1) },
+      {
+        label: t("preview.pixelated"),
+        icon: "region",
+        kbd: "P",
+        ...(pixelated ? { checked: true } : {}),
+        run: () => setPixelated((v) => !v),
+      },
+    );
+    overlays.menu(anchor, menuItems, { point: pt });
+  };
+
+  const pullAlpha = pullY > 0 ? Math.max(0.28, 1 - pullY / 260) : 1;
+  const rootStyle = pullY > 0 ? ({ "--lb-veil-opacity": pullAlpha } as CSSProperties) : undefined;
+
+  const showFullError = Boolean(currentMedia?.failed);
+
+  return (
+    <div
+      ref={dialogRef}
+      tabIndex={-1}
+      className={`img-lightbox${closing ? " is-closing" : ""}`}
+      data-lights={hasTrafficLights ? "on" : "off"}
+      data-drag={draggableTitleBar ? "on" : "off"}
+      data-gallery={isGallery ? "true" : "false"}
+      data-has-error={showFullError ? "true" : undefined}
+      data-pulling={pullY > 0 ? "true" : undefined}
+      style={rootStyle}
+      role="dialog"
+      aria-modal="true"
+      aria-label={item.name}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && !overlays.hasOverlay()) requestClose();
+      }}
+    >
+      <div className="img-lb-backdrop" aria-hidden="true" />
+
+      <header className="img-lb-header">
+        <div className="img-lb-id" title={item.sourcePath ?? item.name} aria-live={isGallery ? "polite" : undefined}>
+          {formatBadge ? <span className="img-lb-ext mono">{formatBadge}</span> : null}
+          <span className="img-lb-name ell">{item.name}</span>
+          {isGallery ? (
+            <span className="img-lb-count num">
+              {index + 1} / {items.length}
+            </span>
+          ) : null}
+          {loadingFull ? <span className="spin img-lb-spin" aria-hidden="true" /> : null}
+        </div>
+
+        <div className="img-lb-top-r">
+          <div className="img-lb-actions">
+            {item.onQuote ? (
+              <button
+                type="button"
+                className="img-lb-pill-btn"
+                aria-label={t("media.lightbox.quote")}
+                data-tip={t("media.lightbox.quote")}
+                onClick={() => {
+                  item.onQuote?.();
+                  requestClose();
+                }}
+              >
+                <Icon name="reply" cls="sm" />
+                <span className="img-lb-pill-lbl">{t("media.lightbox.quote")}</span>
+              </button>
+            ) : null}
+            {item.onLocate ? (
+              <button
+                type="button"
+                className="img-lb-btn"
+                aria-label={t("media.lightbox.locate")}
+                data-tip={t("media.lightbox.locate")}
+                onClick={() => {
+                  requestClose();
+                  item.onLocate?.();
+                }}
+              >
+                <Icon name="file" cls="sm" />
+              </button>
+            ) : null}
+            <CopyActionButton
+              copied={copied}
+              label={t("media.lightbox.copy")}
+              copiedLabel={t("media.lightbox.copied")}
+              cls="img-lb-btn"
+              onClick={() => void handleCopy()}
+            />
+            <button
+              type="button"
+              className="img-lb-btn"
+              aria-label={t("media.lightbox.download")}
+              data-tip={t("media.lightbox.download")}
+              onClick={() => void handleDownload()}
+            >
+              <Icon name="download" cls="sm" />
+            </button>
+          </div>
+          <button
+            type="button"
+            className="img-lb-close"
+            aria-label={t("media.lightbox.close")}
+            data-tip={`${t("media.lightbox.close")} (Esc)`}
+            onClick={requestClose}
+          >
+            <Icon name="x" cls="sm" />
+          </button>
+        </div>
+      </header>
+
+      {showFullError ? (
+        <div className="img-lb-error-wrap">
+          <div className="img-lb-error" role="status">
+            <Icon name="info" cls="xs" />
+            <span>{t("media.fullLoadFailed")}</span>
+            <button
+              type="button"
+              className="img-lb-retry-btn"
+              onClick={() => {
+                setMedia(null);
+                setRetrySeq((n) => n + 1);
+              }}
+            >
+              {t("media.retry")}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className="img-lb-body">
+        {isGallery ? (
+          <button
+            type="button"
+            className="img-lb-nav is-prev"
+            aria-label={t("media.lightbox.prev")}
+            aria-keyshortcuts="ArrowLeft"
+            data-tip={`${t("media.lightbox.prev")} (←)`}
+            {...prevHold.bind}
+          >
+            <Icon name="left" />
+          </button>
+        ) : null}
+        <LazyImageStage
+          src={displaySrc}
+          fallbackSrc={item.previewUrl}
+          alt={item.name}
+          imageKey={`${item.id}:${index}`}
+          retryToken={retrySeq}
+          failed={showFullError}
+          isVector={formatBadge === "SVG" || (fullBlob ? isSvgBlob(fullBlob) : undefined)}
+          expectedSize={loadingFull && item.width && item.height ? { width: item.width, height: item.height } : null}
+          zoom={zoom}
+          rotation={rotationTurns * 90}
+          bg={bg}
+          pixelated={pixelated}
+          variant="lightbox"
+          resetToken={resetToken}
+          transitionDirection={slideDir}
+          onZoomChange={setZoom}
+          onNaturalSize={setNatural}
+          onFitPercentChange={setFitPercent}
+          onEffectivePercentChange={setEffectivePercent}
+          onGestureScaleChange={setGestureScale}
+          onPullProgress={setPullY}
+          onBackdropClick={requestClose}
+          onError={() => {
+            if (!loadingFull && displaySrc) setMedia({ ...currentMedia, item, failed: true });
+          }}
+          onSwipe={
+            isGallery
+              ? (dir) => {
+                  triggerHaptic(platform, ui ?? undefined, "selection");
+                  step(dir);
+                }
+              : undefined
+          }
+          onPullDismiss={requestClose}
+          onLongPress={openLightboxMenu}
+          onContextMenu={openLightboxMenu}
+          onLongPressHaptic={() => triggerHaptic(platform, ui ?? undefined, "medium")}
+        />
+        {isGallery ? (
+          <button
+            type="button"
+            className="img-lb-nav is-next"
+            aria-label={t("media.lightbox.next")}
+            aria-keyshortcuts="ArrowRight"
+            data-tip={`${t("media.lightbox.next")} (→)`}
+            {...nextHold.bind}
+          >
+            <Icon name="chev" />
+          </button>
+        ) : null}
+      </div>
+
+      <div className="img-lb-dock-wrap">
+        {isGallery ? (
+          <div className="img-lb-strip-wrap">
+            <div
+              className="img-lb-strip"
+              role="tablist"
+              aria-label={t("media.lightbox.thumbnails")}
+              data-warm-seq={warmThumbSeq}
+            >
+              {keyedItems.map(({ key: thumbKey, entry, pos }) => {
+                const thumbUrl = entry.previewUrl ?? mediaUrlPool.peek("lightbox", entry.id);
+                return (
+                  <button
+                    key={thumbKey}
+                    ref={pos === index ? activeThumbRef : undefined}
+                    type="button"
+                    role="tab"
+                    aria-selected={pos === index}
+                    aria-label={entry.name}
+                    className={`img-lb-thumb${pos === index ? " is-on is-active" : ""}`}
+                    onClick={() => selectIndex(pos)}
+                  >
+                    {thumbUrl ? <img src={thumbUrl} alt="" loading="lazy" /> : <span className="num">{pos + 1}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ) : null}
+
+        {hasMeta ? (
+          <div className="img-lb-meta-pill num" aria-hidden="true">
+            {dimText}
+            {dimText && sizeText ? " · " : ""}
+            {sizeText}
+          </div>
+        ) : null}
+
+        <div className="img-lb-dock" role="toolbar" aria-label={t("media.lightbox.controls")}>
+          <div className="img-lb-group">
+            <button
+              type="button"
+              className="img-lb-btn"
+              aria-label={t("media.lightbox.zoomOut")}
+              data-tip={`${t("media.lightbox.zoomOut")} (-)`}
+              disabled={zoom === "50" && (currentPct ?? 50) <= 50}
+              {...zoomOutHold.bind}
+            >
+              <Icon name="minus" cls="sm" />
+            </button>
+            <button
+              type="button"
+              className={`img-lb-zoom-pill num${isZoomed ? " is-zoomed" : ""}`}
+              aria-label={zoomTip}
+              data-tip={zoomTip}
+              onClick={handleToggleZoom}
+            >
+              {zoomLabel}
+            </button>
+            <button
+              type="button"
+              className="img-lb-btn"
+              aria-label={t("media.lightbox.zoomIn")}
+              data-tip={`${t("media.lightbox.zoomIn")} (+)`}
+              disabled={zoom === "300" && (currentPct ?? 300) >= 300}
+              {...zoomInHold.bind}
+            >
+              <Icon name="plus" cls="sm" />
+            </button>
+          </div>
+
+          <span className="img-lb-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`img-lb-btn img-lb-rot-btn${normalizedDeg !== 0 ? " is-active" : ""}`}
+            aria-label={t("media.lightbox.rotate")}
+            data-tip={`${t("media.lightbox.rotate")} (R)`}
+            onClick={() => setRotationTurns((n) => n + 1)}
+          >
+            <Icon name="rotate" cls="sm" />
+            {normalizedDeg !== 0 ? <span className="img-lb-rot-deg num">{normalizedDeg}°</span> : null}
+          </button>
+
+          <button
+            type="button"
+            className={`img-lb-btn img-lb-pixel-btn${pixelated ? " is-active" : ""}`}
+            aria-pressed={pixelated}
+            aria-label={t("preview.pixelated")}
+            aria-keyshortcuts="p"
+            data-tip={`${t("preview.pixelated")} (P)`}
+            onClick={() => setPixelated((v) => !v)}
+          >
+            <svg className="i sm" viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
+              <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2" />
+              <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2" />
+              <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2" />
+            </svg>
+          </button>
+
+          <span className="img-lb-sep" aria-hidden="true" />
+
+          <fieldset className="img-lb-bg-group" aria-label={t("media.lightbox.bg")}>
+            {BG_OPTIONS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className="img-lb-bg-btn"
+                data-swatch={opt.value}
+                aria-pressed={bg === opt.value}
+                aria-label={t(opt.key)}
+                data-tip={`${t(opt.key)} (B)`}
+                onClick={() => setBg(opt.value)}
+              >
+                <span className="img-lb-swatch" aria-hidden="true" />
+              </button>
+            ))}
+          </fieldset>
+
+          {hasMeta ? (
+            <>
+              <span className="img-lb-sep img-lb-meta-sep" aria-hidden="true" />
+              <div className="img-lb-meta num">
+                {dimText ? <span>{dimText}</span> : null}
+                {ratioText ? <span className="img-lb-meta-ratio">· {ratioText}</span> : null}
+                {sizeText ? <span>{dimText ? `· ${sizeText}` : sizeText}</span> : null}
+              </div>
+            </>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+}

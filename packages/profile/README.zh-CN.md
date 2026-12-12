@@ -1,0 +1,63 @@
+# @ramulus/profile
+
+[English](README.md)
+
+自包含的 Skill、Profile（角色包）、Suite（编排模式包）以及离线 L3 帮助主题的加载器、注册表、校验器与 L0–L3 采纳解析器，由仓库根目录统一的 [`builtins/`](../../builtins/README.zh-CN.md) 目录驱动。
+
+## 包模型
+
+- **Skill（`SKILL.md` + `references/*.md`）：** 单个可复用的能力或工作流，包含 YAML frontmatter、确定性的 `sha256` 内容摘要、`domain` 元数据以及 L2 参考文档。
+- **Profile（`PROFILE.md` + `references/` + 随附 `skills/` + 可选 `mcp.json`）：** 自包含的单 Agent 角色包，声明 `access`（`workspace` | `read-only`）、`nativeSubagentEligible` 及能力路由元数据：
+  - `archetype?: RoleArchetype`（`planner | scout | builder | critic | chronicler`）
+  - `executor?: ExecutorId | null`（以及可选的 `model`、`effort`；内置 Profile 均省略或设为 `null`）
+  - `preferHeterogeneousFrom?: PackageSlug[]`（最多 8 个上游 Profile slug，避免与这些角色落在同一执行器上）
+  - `requiredHostTags?: string[]`（最多 8 个 Host 能力/平台标签，如 `"computer:ready"` 或 `"peer:ready"`）
+  - `category?: SuiteCategory`、`whenToUse?: string`、`starters?: SuiteStarter[]`
+- **Suite（`SUITE.md` + `orchestration.yaml` + 可选 `profiles/` + 共享 `skills/` + `references/` + 只读 `templates/`）：** 通用协作范式包，定义委派拓扑、`worktreePolicy`、验收门禁、引用优先的组合元数据（`requiresProfiles`、`requiresSkills`）以及发现元数据：
+  - `category: SuiteCategory`（`delivery | quality | knowledge | multi-host`，默认为 `"delivery"`）
+  - `whenToUse?: string`（展示在 `SuitePopover` 与 `SuiteGallery` 中的精简适用场景提示）
+  - `starters?: SuiteStarter[]`（最多 4 个 `{ label, prompt }` 草稿起步模板）
+  - `requiresProfiles?: PackageSlug[]` 与 `requiresSkills?: PackageSlug[]`（显式可移植依赖；`exportSuitePackage` 支持可选 `{ bundleProfiles, bundleSkills }` / `--bundle` 以实现零依赖离线分享）
+- **帮助主题（`topics/*.md`）：** 驱动 `ramulus help <topic>` 的精选离线 L3 指南。
+
+`@ramulus/profile/topics` 入口可独立于 Skill、Profile 与 Suite 加载器单独加载帮助目录。
+
+## Frontmatter 往返、校验与 `unknown_profile_ref` 警告
+
+- **确定性 YAML 子集（`src/frontmatter.ts`）：** `parseFrontmatter`、`parseYaml` 与 `renderFrontmatter` 在不引入外部 YAML 依赖的前提下解析并序列化标量、数组以及嵌套对象数组（例如 `starters: [{ label, prompt }]`）。
+- **规范摘要往返（`src/loader.ts`）：** `canonicalProfileFiles` 在有定义或非空时写出 `archetype`、`executor`、`model`、`effort`、`preferHeterogeneousFrom`、`requiredHostTags`、`category`（非默认值时）、`whenToUse` 与 `starters`，`canonicalSuiteFiles` 写出 `category`、`whenToUse`、`starters`、`requiresProfiles` 与 `requiresSkills`，使 `exportProfilePackage` / `exportSuitePackage` → `validatePackageDirectory` → `loadProfileDirectory` / `loadSuiteDirectory` 往返后的 `sha256` `digest` 完全一致。
+- **Library 转换（`src/resolver.ts`）：** `libraryProfileToPackage` 与 `librarySuiteToPackage` 完整保留所有 Profile 路由字段（`archetype`、`executor`、`model`、`effort`、`preferHeterogeneousFrom`、`requiredHostTags`）及 Suite 元数据（`category ?? "delivery"`、`whenToUse`、`starters`、`requiresProfiles`、`requiresSkills`）。
+- **动态 Profile 引用校验（`loadSuiteFromMap` 与内置严格模式）：**
+  - 已知独立内置 Profile 从 `builtins/profiles/` 动态发现（`discoverBuiltinStandaloneProfileNames()`，或通过 `options.knownProfileNames` 传入）。
+  - `entryProfile` 按 `suite.profiles`、`knownProfileNames` 或 `requiresProfiles` 解析。未声明且未随包打包的 `entryProfile` 会产生 **`error`**（`missing_entry_profile`）；声明在 `requiresProfiles` 中的外部 `entryProfile` 会产生提示性 **`warning`**（`external_profile_ref`），以便社区共享的 Suite 能够在离线环境下通过校验。
+  - 内置包测试（`src/profile.test.ts`）对全部 5 个独立内置 Profile 和 7 个范式 Suite 强制要求**零错误、零警告**，校验每一处引用的 Profile 均可在 `suite.profiles` + `ProfileCatalog` 中解析，且不包含任何硬编码的 `executor`/`model`/`effort`。
+
+## 统一内置目录（`builtins/`）
+
+`resolveBuiltinsDir()` 按顺序定位统一目录：`RAMULUS_BUILTINS_DIR` 环境变量覆盖 → 打包应用的同级/上级资源目录（`Contents/Resources/builtins`）→ 仓库根目录 `builtins/`：
+
+- **`builtins/skills/` 下的 15 个内置 Skill**：12 个通用内置 Skill（`ramulus-browser`、`ramulus-computer`、`ramulus-core`、`ramulus-genui`、`ramulus-help`、`ramulus-history`、`ramulus-library`、`ramulus-orchestration`、`ramulus-plans`、`ramulus-spec`、`ramulus-workspace-ops`、`ramulus-worktree`）加上 3 个角色互斥的 Pet Skill（`ramulus-pet-main`、`ramulus-pet-worker`、`ramulus-pet-delegate`）。
+- **`builtins/profiles/` 下的 5 个独立内置 Profile**：与全部 5 种 `RoleArchetype` 一一对应，覆盖日常知识工作与软件工程：`coordinator`、`researcher`、`builder`、`reviewer`、`writer`。
+- **`builtins/suites/` 下的 7 个通用范式内置 Suite**（以引用优先方式从 5 个独立 Profile 组合每套 3–4 个角色，零套件私有角色副本）：
+  - `delivery`：`goal-driven`（`hub-spoke`）、`spec-driven`（`pipeline-dag`，`requiresSkills: [ramulus-spec]`）、`parallel-fanout`（`worktree-fanout`）、`pipeline`（`pipeline-dag`）
+  - `knowledge`：`council`（`council`）
+  - `quality`：`bakeoff`（`worktree-fanout`）
+  - `multi-host`：`cross-host`（`cross-host-hybrid`）
+- **`builtins/topics/` 下的 9 个 L3 帮助主题**：`work-model`、`agent-grants`、`worktrees`、`orchestration`、`multi-host`、`recovery`、`exit-codes`、`skills`、`spec`。
+
+## 引导优先采纳、L0 团队摘要与 `ramulus-env`
+
+`resolveAgentAdoption()` 组装一段精简且按场景定制的 **L0 环境引导**头部（`buildL0Bootstrap()`，通过 `estimateTokens` 严格封顶于 `<= 350` tokens，按 `GuidanceScenario` —— `default`、`spec`、`orchestration`、`browser`、`computer` 或 `pet` —— 以及零 I/O 的实时 `RamulusEnvContext` Workspace/仓库/资产事实参数化），并按 `builtinSkillsPolicy`（并保留浏览器、桌面操控和 Spec 专用流程所需的 Skill）将已启用的通用内置 Ramulus Skill 挂载到 `adoption.skills` 中，交由 Host 私有目录内的 `ramulus-env` 系统 Skill 路由器零安装自动暂存（绝不改动用户主目录或用户仓库）。关闭任意内置 Skill 会同时从 `adoption.skills` 与对应的 L0 主动引导行中移除（全部关闭时完全省略 `ramulus-env`）。
+
+当激活了某个 Suite 时，`ResolveAdoptionInput.resolvedRosterSummary`（`{ role, archetype?, executor }[]`）会让 `buildL0Bootstrap()` 追加：
+
+- 一行紧凑的团队摘要（`Team (<suite>): role[archetype]=executor, ...`）；
+- 一条委派指令，引导 Agent 在调用 `"$RAMULUS_CLI_BIN" assignment apply` 或 `agent delegate` 时传入 `--profile <role>` 并省略 `--executor`/`--model`/`--effort`，从而交由 Host 能力路由与用户默认值决定子任务派发；
+- 对于声明了 `requiresSkills: [ramulus-spec]` 的 Suite（如 `spec-driven`），L0 编排引导还会强调 `ramulus-spec`、人工审批前的 Planning Boundary 以及 `ramulus spec task check`。
+
+确定性裁剪链（`withoutCustom` → `withConciseDelegation` → `withoutRoster` → `withoutEnv` → 最小形态）保证即便面对大型角色阵容也能始终满足 `l0Tokens <= 350`。仅用于 Pet 回合内部的 `ramulus-pet-{main,worker,delegate}` Skill 会从非 Pet 会话中排除，并按 `petRole` 严格互斥。用户的 Workspace Library、Profile 与 Suite Skill 会以覆盖优先级合并在内置 Skill 之前；`summary` 会上报 `guidanceScenario` 与 `systemRouter`。
+
+- 入口：`src/index.ts`（以及 `@ramulus/profile/topics` → `src/topics.ts`）
+- Workspace 依赖：`@ramulus/core`
+
+[内置目录](../../builtins/README.zh-CN.md) · [Skill + CLI 架构](../../docs/zh-CN/architecture/skill-cli-system.md) · [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

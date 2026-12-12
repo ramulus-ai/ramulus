@@ -1,0 +1,370 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import { describe, expect, it } from "vitest";
+import {
+  BOOT_PALETTES,
+  DEFAULT_DARK_SURFACE_GLASS,
+  DEFAULT_SURFACE_GLASS,
+  DEFAULT_THEME_PALETTE,
+  generateWorkbenchBootScript,
+  PALETTE_CHROME_COLORS,
+} from "../theme-chrome.ts";
+
+const SRC_ROOT = resolve(import.meta.dirname, "..");
+const STYLES_DIR = import.meta.dirname;
+
+function collectFiles(dir: string, ext: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectFiles(full, ext));
+    } else if (entry.isFile() && ext.some((suffix) => entry.name.endsWith(suffix))) {
+      out.push(full);
+    }
+  }
+  return out.sort();
+}
+
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, " ")).replace(/\/\/[^\n]*/g, "");
+}
+
+describe("Mobile/H5 parity & anti-drift static audit", () => {
+  const baseCss = readFileSync(resolve(STYLES_DIR, "base.css"), "utf8");
+  const palettesCss = readFileSync(resolve(STYLES_DIR, "palettes.css"), "utf8");
+
+  it("keeps PALETTE_CHROME_COLORS SSOT in exact hex sync with styles/palettes.css", () => {
+    for (const palette of BOOT_PALETTES) {
+      for (const appearance of ["light", "dark"] as const) {
+        const header = `:root[data-theme="${palette}"][data-appearance="${appearance}"]`;
+        const start = palettesCss.indexOf(header);
+        expect(start, `Missing block ${header} in palettes.css`).toBeGreaterThanOrEqual(0);
+        const openBrace = palettesCss.indexOf("{", start);
+        const closeBrace = palettesCss.indexOf("}", openBrace);
+        const block = palettesCss.slice(openBrace, closeBrace);
+        const surface = /--surface:\s*(#[0-9a-fA-F]{6})\s*;/.exec(block)?.[1]?.toLowerCase();
+        const sidebar = /--sidebar:\s*(#[0-9a-fA-F]{6})\s*;/.exec(block)?.[1]?.toLowerCase();
+        expect(surface, `${header} --surface`).toBe(PALETTE_CHROME_COLORS[palette][appearance].surface.toLowerCase());
+        expect(sidebar, `${header} --sidebar`).toBe(PALETTE_CHROME_COLORS[palette][appearance].sidebar.toLowerCase());
+      }
+    }
+  });
+
+  it("wires Capacitor SystemBars --safe-area-inset-* into base.css and forbids direct env(safe-area-inset-*) elsewhere", () => {
+    for (const [token, edge] of [
+      ["--sat", "top"],
+      ["--sar", "right"],
+      ["--sab", "bottom"],
+      ["--sal", "left"],
+    ] as const) {
+      const pattern = new RegExp(
+        `${token}:\\s*calc\\(\\s*max\\(env\\(safe-area-inset-${edge},\\s*0px\\),\\s*var\\(--safe-area-inset-${edge},\\s*0px\\),\\s*var\\(${token}-native\\)\\)`,
+      );
+      expect(baseCss, `base.css ${token} must unify env(), Capacitor --safe-area-inset-*, and --sa*-native`).toMatch(
+        pattern,
+      );
+    }
+    expect(baseCss).toContain("--sat-eff: max(var(--sat), var(--sat-corner));");
+    expect(baseCss).toContain("--sab-eff: max(var(--sab), var(--sab-corner));");
+    expect(baseCss).toContain("--sheet-float: calc(var(--sheet-float-raw) / var(--css-zoom));");
+    expect(baseCss).toContain("--sheet-bottom-r: calc(var(--sheet-bottom-r-raw) / var(--css-zoom));");
+
+    const cssFiles = collectFiles(SRC_ROOT, [".css"]);
+    const directEnvLeaks: string[] = [];
+    for (const file of cssFiles) {
+      const rel = relative(SRC_ROOT, file);
+      if (rel === "styles/base.css") continue;
+      const raw = stripComments(readFileSync(file, "utf8"));
+      const lines = raw.split("\n");
+      for (let idx = 0; idx < lines.length; idx++) {
+        if (/env\(safe-area-inset-/.test(lines[idx] ?? "")) {
+          directEnvLeaks.push(`${rel}:${idx + 1}`);
+        }
+      }
+    }
+    expect(directEnvLeaks).toEqual([]);
+  });
+
+  it("forbids naked 100vh outside base.css @supports fallback and enforces mobile text-size-adjust + fine-pointer scrollbars", () => {
+    expect(baseCss).toMatch(/-webkit-text-size-adjust:\s*100%/);
+    expect(baseCss).toMatch(/text-size-adjust:\s*100%/);
+
+    // Global ::-webkit-scrollbar width/height rules in base.css must live inside @media (hover: hover) and (pointer: fine).
+    const scrollbarIdx = baseCss.indexOf("::-webkit-scrollbar {");
+    expect(scrollbarIdx).toBeGreaterThan(0);
+    const fineMediaIdx = baseCss.lastIndexOf("@media (hover: hover) and (pointer: fine)", scrollbarIdx);
+    expect(fineMediaIdx).toBeGreaterThan(0);
+    expect(fineMediaIdx).toBeLessThan(scrollbarIdx);
+
+    // Decoupled in-app frosted glass token collapses to 0 and disables backdrop-filter at 0% / reduced transparency.
+    expect(baseCss).toContain(`--glass-surface: ${DEFAULT_SURFACE_GLASS};`);
+    expect(baseCss).toContain(`--glass-surface: ${DEFAULT_DARK_SURFACE_GLASS};`);
+    // Enforce overlap-safe opacity floors on dense content-over-content overlays while keeping window chrome & nav pills airy.
+    const extractMaxDrop = (css: string, prop: string): number[] =>
+      Array.from(css.matchAll(new RegExp(`${prop}:\\s*color-mix\\([^;]*\\*\\s*(\\d+(?:\\.\\d+)?)%`, "g"))).map((m) =>
+        Number.parseFloat(m[1] ?? "100"),
+      );
+    for (const drop of extractMaxDrop(baseCss, "--glass-dialog")) expect(drop).toBeLessThanOrEqual(20);
+    for (const drop of extractMaxDrop(baseCss, "--glass-sheet")) expect(drop).toBeLessThanOrEqual(26);
+    for (const drop of extractMaxDrop(baseCss, "--glass-pop")) expect(drop).toBeLessThanOrEqual(28);
+    for (const drop of extractMaxDrop(baseCss, "--glass-bnav")) expect(drop).toBeLessThanOrEqual(44);
+    const nativeTlBlock = /html\[data-native-translucency\]\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0] ?? "";
+    const nativeTlDarkBlock =
+      /html\[data-native-translucency\]\[data-appearance="dark"\]\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0] ?? "";
+    // Keep a calm opacity floor over macOS under-window vibrancy so colorful or dark behind-window
+    // apps/videos stay gently frosted without overpowering palette hues or flashing across scenes.
+    const lightNativeDrop = Number.parseFloat(/\*\s*(\d+(?:\.\d+)?)%/.exec(nativeTlBlock)?.[1] ?? "0");
+    expect(lightNativeDrop).toBeGreaterThanOrEqual(48);
+    expect(lightNativeDrop).toBeLessThanOrEqual(60);
+    expect(nativeTlBlock).toContain("--chrome-ambient-a: transparent;");
+    expect(nativeTlBlock).toContain("--chrome-ambient-b: transparent;");
+    const darkNativeDrop = Number.parseFloat(/\*\s*(\d+(?:\.\d+)?)%/.exec(nativeTlDarkBlock)?.[1] ?? "0");
+    expect(darkNativeDrop).toBeGreaterThanOrEqual(30);
+    expect(darkNativeDrop).toBeLessThanOrEqual(42);
+    // Sticky wizard footer & dragging bottom sheet must stay opaque when backdrop-filter is absent.
+    const wizFooterMatch = /\.dlg\.wiz:not\(\.is-mobile-sheet\)\s+\.dlg-f\.wiz-f\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0];
+    expect(wizFooterMatch).toContain("background: var(--raised);");
+    const touchCss = readFileSync(resolve(SRC_ROOT, "styles/touch.css"), "utf8");
+    const rsheetDragMatch = /\.rsheet\[data-dragging="true"\]\s*\{[\s\S]*?\n\}/.exec(touchCss)?.[0];
+    expect(rsheetDragMatch).toContain("background: var(--raised);");
+    const glassOffMatch = /:root\[data-glass="off"\]\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0];
+    expect(glassOffMatch).toBeTruthy();
+    expect(glassOffMatch).toContain("--chrome-glass: 0;");
+    expect(glassOffMatch).toContain("--glass-blur: none;");
+    expect(glassOffMatch).toContain("--glass-veil-blur: none;");
+    expect(glassOffMatch).toContain("--glass-tip-blur: none;");
+    const reducedTpMatch = /@media\s*\(prefers-reduced-transparency:\s*reduce\)\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0];
+    expect(reducedTpMatch).toBeTruthy();
+    expect(reducedTpMatch).toContain("--tl: 0 !important;");
+    expect(reducedTpMatch).toContain("--chrome-glass: 0 !important;");
+    expect(reducedTpMatch).toContain("--glass-surface: 0 !important;");
+    expect(reducedTpMatch).toContain("--stage-tl: 0 !important;");
+    expect(reducedTpMatch).toContain("--stage-fill: var(--surface) !important;");
+    expect(reducedTpMatch).toContain("--glass-blur: none !important;");
+    expect(reducedTpMatch).toContain("--glass-veil-blur: none !important;");
+    expect(reducedTpMatch).toContain("--glass-tip-blur: none !important;");
+    const nativeReducedTpMatch = /:root\[data-native-reduced-transparency="true"\]\s*\{[\s\S]*?\n\}/.exec(baseCss)?.[0];
+    expect(nativeReducedTpMatch).toBeTruthy();
+    expect(nativeReducedTpMatch).toContain("--glass-blur: none !important;");
+    expect(nativeReducedTpMatch).toContain("--stage-fill: var(--surface) !important;");
+    expect(baseCss).toContain("--glass-rail-well: transparent;");
+
+    // No naked 100vh anywhere outside base.css fallback.
+    const cssFiles = collectFiles(SRC_ROOT, [".css"]);
+    const vhLeaks: string[] = [];
+    for (const file of cssFiles) {
+      const rel = relative(SRC_ROOT, file);
+      if (rel === "styles/base.css") continue;
+      const raw = stripComments(readFileSync(file, "utf8"));
+      const lines = raw.split("\n");
+      for (let idx = 0; idx < lines.length; idx++) {
+        if (/\b100vh\b/.test(lines[idx] ?? "")) {
+          vhLeaks.push(`${rel}:${idx + 1}`);
+        }
+      }
+    }
+    expect(vhLeaks).toEqual([]);
+  });
+
+  it("enforces platform-io.ts boundary (zero direct window.open, <a download>, or navigator.clipboard text leaks)", () => {
+    const tsFiles = collectFiles(SRC_ROOT, [".ts", ".tsx"]).filter(
+      (f) => !f.endsWith(".test.ts") && !f.endsWith(".test.tsx"),
+    );
+    const leaks: string[] = [];
+
+    for (const file of tsFiles) {
+      const rel = relative(SRC_ROOT, file);
+      if (rel === "platform-io.ts" || rel === "platform.ts") continue;
+      const raw = stripComments(readFileSync(file, "utf8"));
+      const lines = raw.split("\n");
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx] ?? "";
+        if (/\bwindow\.open\s*\(/.test(line)) {
+          leaks.push(`${rel}:${idx + 1} -> direct window.open (use openExternalUrl)`);
+        }
+        if (/\bnavigator\.clipboard\??\.(writeText|readText)\b/.test(line)) {
+          leaks.push(`${rel}:${idx + 1} -> direct navigator.clipboard text API (use copyClientText/readClientText)`);
+        }
+        if (/\.download\s*=|\sdownload=/.test(line)) {
+          leaks.push(`${rel}:${idx + 1} -> direct anchor download (use saveClientFile)`);
+        }
+      }
+    }
+
+    expect(leaks).toEqual([]);
+  });
+
+  it.each([
+    [75, false, "0.75"],
+    [0, false, "0"],
+    [75, true, "0"],
+  ] as const)("applies saved glass %i with reduced transparency %s before mount", (glass, reduce, expected) => {
+    const root = document.createElement("html");
+    runInNewContext(generateWorkbenchBootScript(), {
+      document: { documentElement: root, querySelector: () => null },
+      window: { matchMedia: () => ({ matches: reduce }) },
+      localStorage: { getItem: () => JSON.stringify({ state: { prefs: { glass } } }) },
+      navigator: { language: "en" },
+    });
+    expect(root.style.getPropertyValue("--glass-surface")).toBe(expected);
+    expect(root.dataset.glass).toBe(expected === "0" ? "off" : undefined);
+    expect(root.style.getPropertyValue("--tl")).toBe("0");
+    expect(root.hasAttribute("data-native-translucency")).toBe(false);
+    expect(root.dataset.backdrop).toBe("palette");
+    expect(root.dataset.backdropActive).toBe(expected === "0" ? undefined : "true");
+  });
+
+  it("hydrates ambient backdrop presets cleanly and disables backdrop-active for solid, native vibrancy, or reduced transparency", () => {
+    const cases = [
+      { prefs: { glass: 30, backdrop: "aurora" }, native: false, reduce: false, preset: "aurora", active: "true" },
+      { prefs: { glass: 30, backdrop: "none" }, native: false, reduce: false, preset: "none", active: undefined },
+      { prefs: { glass: 0, backdrop: "dusk" }, native: false, reduce: false, preset: "dusk", active: undefined },
+      {
+        prefs: { glass: 30, backdrop: "botanical" },
+        native: true,
+        reduce: false,
+        preset: "botanical",
+        active: undefined,
+      },
+      { prefs: { glass: 30, backdrop: "linen" }, native: false, reduce: true, preset: "linen", active: undefined },
+    ];
+    for (const c of cases) {
+      const root = document.createElement("html");
+      if (c.native) root.setAttribute("data-native-translucency", "");
+      runInNewContext(generateWorkbenchBootScript(), {
+        document: { documentElement: root, querySelector: () => null },
+        window: { matchMedia: () => ({ matches: c.reduce }) },
+        localStorage: { getItem: () => JSON.stringify({ state: { prefs: c.prefs } }) },
+        navigator: { language: "en" },
+      });
+      expect(root.dataset.backdrop, JSON.stringify(c)).toBe(c.preset);
+      expect(root.dataset.backdropActive, JSON.stringify(c)).toBe(c.active);
+    }
+  });
+
+  it("defaults both light and dark translucency to 0% (opaque) and preserves explicit opt-in glass/darkGlass preferences", () => {
+    const cases = [
+      { prefs: { appearance: "dark" }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
+      { prefs: { appearance: "dark", glass: 45 }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
+      { prefs: { appearance: "dark", glass: 0 }, expected: "0" },
+      { prefs: { appearance: "dark", glass: 45, darkGlass: 25 }, expected: "0.25" },
+      { prefs: { appearance: "light" }, expected: String(DEFAULT_SURFACE_GLASS) },
+      { prefs: { appearance: "light", glass: 30 }, expected: "0.3" },
+    ];
+    for (const c of cases) {
+      const root = document.createElement("html");
+      runInNewContext(generateWorkbenchBootScript(), {
+        document: { documentElement: root, querySelector: () => null },
+        window: { matchMedia: () => ({ matches: false }) },
+        localStorage: { getItem: () => JSON.stringify({ state: { prefs: c.prefs } }) },
+        navigator: { language: "en" },
+      });
+      expect(root.style.getPropertyValue("--glass-surface"), JSON.stringify(c.prefs)).toBe(c.expected);
+    }
+  });
+
+  it("hydrates center-stage follow/override translucency and stageScale cleanly before first paint", () => {
+    const cases = [
+      // Follow master translucency at gentle ratio (Light 30% -> 10%, Dark 10% -> 5%, 0% -> 0%)
+      {
+        prefs: { appearance: "light", glass: 30 },
+        stageTl: "0.1",
+        stageOff: undefined,
+        stageScale: "1",
+      },
+      {
+        prefs: { appearance: "dark", darkGlass: 10 },
+        stageTl: "0.05",
+        stageOff: undefined,
+        stageScale: "1",
+      },
+      {
+        prefs: { appearance: "light", glass: 0 },
+        stageTl: "0",
+        stageOff: "off",
+        stageScale: "1",
+      },
+      // Explicit stage override: solid paper over translucent chrome, and translucent stage over opaque chrome
+      {
+        prefs: { appearance: "light", glass: 60, stageGlass: 0, stageScale: 1.2 },
+        stageTl: "0",
+        stageOff: "off",
+        stageScale: "1.2",
+      },
+      {
+        prefs: { appearance: "light", glass: 0, stageGlass: 40, stageScale: 0.85 },
+        stageTl: "0.4",
+        stageOff: undefined,
+        stageScale: "0.85",
+      },
+      {
+        prefs: { appearance: "dark", darkGlass: 10, darkStageGlass: 35, stageScale: 2.4 },
+        stageTl: "0.35",
+        stageOff: undefined,
+        stageScale: "1.5",
+      },
+    ];
+    for (const c of cases) {
+      const root = document.createElement("html");
+      runInNewContext(generateWorkbenchBootScript(), {
+        document: { documentElement: root, querySelector: () => null },
+        window: { matchMedia: () => ({ matches: false }) },
+        localStorage: { getItem: () => JSON.stringify({ state: { prefs: c.prefs } }) },
+        navigator: { language: "en" },
+      });
+      expect(root.style.getPropertyValue("--stage-tl"), JSON.stringify(c.prefs)).toBe(c.stageTl);
+      expect(root.dataset.stageGlass, JSON.stringify(c.prefs)).toBe(c.stageOff);
+      expect(root.style.getPropertyValue("--stage-scale"), JSON.stringify(c.prefs)).toBe(c.stageScale);
+    }
+  });
+
+  it("enforces monotonic surface elevation (inset < sidebar < surface <= raised) across all 6 light & dark palettes", () => {
+    const relLum = (hex: string): number => {
+      const ch = [hex.slice(1, 3), hex.slice(3, 5), hex.slice(5, 7)].map((part) => {
+        const c = Number.parseInt(part, 16) / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * (ch[0] ?? 0) + 0.7152 * (ch[1] ?? 0) + 0.0722 * (ch[2] ?? 0);
+    };
+    for (const palette of BOOT_PALETTES) {
+      for (const appearance of ["light", "dark"] as const) {
+        const header = `:root[data-theme="${palette}"][data-appearance="${appearance}"]`;
+        const start = palettesCss.indexOf(header);
+        const block = palettesCss.slice(palettesCss.indexOf("{", start), palettesCss.indexOf("}", start));
+        const pick = (token: string) => {
+          const hex = new RegExp(`${token}:\\s*(#[0-9a-fA-F]{6})\\s*;`).exec(block)?.[1];
+          expect(hex, `${header} missing ${token}`).toBeTruthy();
+          return relLum(hex!);
+        };
+        const inset = pick("--inset");
+        const sidebar = pick("--sidebar");
+        const surface = pick("--surface");
+        const raised = pick("--raised");
+        expect(inset, `${header} inset < sidebar`).toBeLessThan(sidebar);
+        expect(sidebar, `${header} sidebar < surface`).toBeLessThan(surface);
+        if (appearance === "dark") {
+          expect(surface, `${header} surface < raised`).toBeLessThan(raised);
+        } else {
+          expect(surface, `${header} surface <= raised`).toBeLessThanOrEqual(raised);
+        }
+      }
+    }
+  });
+
+  it("generates a unified boot script syncing theme, darkTheme, density, textScale, and surface glass", () => {
+    const script = generateWorkbenchBootScript();
+    expect(script).toContain(DEFAULT_THEME_PALETTE);
+    expect(script).toContain("darkTheme");
+    expect(script).toContain("r.dataset.density");
+    expect(script).toContain("r.dataset.textScale");
+    expect(script).toContain("r.dataset.cornerFit");
+    expect(script).toContain("--text-scale");
+    expect(script).toContain("--glass-surface");
+    expect(script).toContain('r.dataset.glass = "off"');
+    expect(script).toContain(PALETTE_CHROME_COLORS.neutral.dark.surface);
+    expect(script).toContain(PALETTE_CHROME_COLORS.neutral.light.surface);
+    expect(script).toContain("r.style.zoom = String(zoom)");
+  });
+});

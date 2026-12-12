@@ -1,0 +1,338 @@
+import type { Item, ItemOf, Turn } from "@ramulus/core";
+import { describe, expect, it } from "vitest";
+import {
+  activityOf,
+  buildEntries,
+  diffCounts,
+  isHiddenSystemNote,
+  pendingQuestions,
+  shouldShowTurnStatus,
+} from "./entries.ts";
+
+const turn = (
+  id: string,
+  index: number,
+  status: Turn["status"],
+  message: string | null = null,
+  interruptionKind?: Turn["interruptionKind"],
+): Turn => ({
+  id,
+  agentId: "a",
+  index,
+  status,
+  startedAt: 1000,
+  endedAt: status === "running" ? null : 9000,
+  message,
+  ...(interruptionKind !== undefined ? { interruptionKind } : {}),
+});
+let order = 0;
+const base = (turnId: string, at = 1000) => ({ id: `i${++order}`, agentId: "a", turnId, order, createdAt: at });
+const user = (t: string): Item => ({ ...base(t), kind: "user_message", text: "hi", mentions: [] });
+const prose = (t: string, streaming = false, at = 5000): Item => ({
+  ...base(t, at),
+  kind: "agent_message",
+  text: "done",
+  streaming,
+});
+const think = (t: string, at = 1000): Item => ({ ...base(t, at), kind: "reasoning", text: "…", streaming: false });
+const tool = (
+  t: string,
+  status: "running" | "completed" | "failed" = "completed",
+  toolKind: ItemOf<"tool_call">["toolKind"] = "read",
+): Item => ({
+  ...base(t, 2000),
+  kind: "tool_call",
+  callId: `c${order}`,
+  toolKind,
+  title: "x",
+  input: null,
+  output: "line1\nline2\n",
+  status,
+  exitCode: status === "failed" ? 1 : 0,
+  locations: [],
+  diffs: [],
+});
+const approval = (t: string, status: ItemOf<"permission_request">["status"]): Item => ({
+  ...base(t),
+  kind: "permission_request",
+  requestId: `r${order}`,
+  toolCallId: null,
+  title: "rm -rf build",
+  detail: null,
+  options: [{ id: "ok", label: "允许一次", kind: "allow_once" }],
+  status,
+  decision: status === "answered" ? "ok" : null,
+  decidedAt: null,
+});
+const question = (t: string): Item => ({
+  ...base(t),
+  kind: "question",
+  requestId: `q${order}`,
+  questions: [{ id: "q", header: null, prompt: "Which?", options: [], multiSelect: false, allowOther: true }],
+  status: "pending",
+  answers: null,
+});
+
+describe("item → entry mapping", () => {
+  it("reuses immutable history while accepting older corrections, prepends and removals during a live turn", () => {
+    const turns = [turn("new", 2, "running"), turn("old", 1, "completed")];
+    const prompt = user("old");
+    const reply = prose("old");
+    const live = prose("new", true);
+    const before = buildEntries(turns, [prompt, reply, live]);
+    const after = buildEntries(turns, [prompt, reply, live, tool("new")]);
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).toBe(before[1]);
+    for (const items of [
+      [user("old"), prompt, reply, live],
+      [prompt, prose("old"), live],
+      [reply, live],
+      [live, reply, live],
+    ]) {
+      expect(buildEntries(turns, items)).toEqual(buildEntries([...turns], items));
+    }
+  });
+  it("folds a completed turn's process before its answer and puts the foot on the answer", () => {
+    const items = [
+      user("t1"),
+      think("t1"),
+      tool("t1", "completed", "read"),
+      tool("t1", "completed", "execute"),
+      prose("t1"),
+    ];
+    const e = buildEntries([turn("t1", 1, "completed")], items);
+    expect(e.map((x) => x.k)).toEqual(["user", "fold", "prose"]);
+    const fold = e[1];
+    expect(fold?.k === "fold" && fold.stats.stepCount).toBe(2);
+    expect(fold?.k === "fold" && fold.reasoningCount).toBe(1);
+    expect(fold?.k === "fold" && fold.counts).toEqual([
+      { kind: "read", n: 1 },
+      { kind: "execute", n: 1 },
+    ]);
+    const p = e[2];
+    expect(p?.k === "prose" && p.foot).toEqual({ latest: true, status: "completed", message: null });
+  });
+
+  it("groups consecutive tool calls and keeps a running turn unfolded with a live row", () => {
+    const items = [user("t1"), tool("t1"), tool("t1", "running", "execute"), prose("t1", true)];
+    const e = buildEntries([turn("t1", 1, "running")], items);
+    expect(e.map((x) => x.k)).toEqual(["user", "tools", "prose", "live"]);
+    const tools = e[1];
+    expect(tools?.k === "tools" && tools.items.length).toBe(2);
+    expect(tools?.k === "tools" && tools.live).toBe(true);
+    const live = e[3];
+    expect(live?.k === "live" && live.activity.kind).toBe("replying");
+  });
+
+  it("returns to working after a reply stops streaming and gives active work and prompts priority", () => {
+    const reply = prose("t1");
+    const completedTool = tool("t1");
+    const queued: Item = {
+      ...base("t1"),
+      kind: "follow_up",
+      text: "Check another file",
+      mentions: [],
+      position: 0,
+      revision: 0,
+      status: "pending",
+      afterTurnId: "t1",
+      admittedTurnId: null,
+    };
+    expect(activityOf([completedTool, prose("t1", true), queued]).kind).toBe("replying");
+    expect(activityOf([completedTool, reply, queued]).kind).toBe("working");
+    expect(activityOf([tool("t1", "running"), reply]).kind).toBe("tool");
+    expect(activityOf([reply, tool("t1", "running")]).kind).toBe("tool");
+    expect(activityOf([reply, question("t1")]).kind).toBe("question");
+    expect(activityOf([reply, think("t1")]).kind).toBe("working");
+  });
+
+  it("folds a completed turn with a failed tool into a work summary without aggregating failure counts", () => {
+    const e = buildEntries([turn("t1", 1, "completed")], [user("t1"), think("t1"), tool("t1", "failed"), prose("t1")]);
+    expect(e.map((x) => x.k)).toEqual(["user", "fold", "prose"]);
+    const fold = e[1];
+    expect(fold?.k === "fold" && fold.stats.stepCount).toBe(1);
+    expect(fold?.k === "fold" && "failedCount" in fold.stats).toBe(false);
+    expect(fold?.k === "fold" && fold.blocks.map((b) => b.kind)).toEqual(["cluster"]);
+  });
+
+  it("keeps a single pure-reasoning step flat instead of double-wrapping", () => {
+    const e = buildEntries([turn("t1", 1, "completed")], [user("t1"), think("t1"), prose("t1")]);
+    expect(e.map((x) => x.k)).toEqual(["user", "think", "prose"]);
+  });
+
+  it("groups interleaved commentary prose, standalone tools and multi-step clusters inside a fold", () => {
+    const items = [
+      user("t1"),
+      tool("t1", "completed", "execute"),
+      prose("t1", false, 3000),
+      tool("t1", "completed", "read"),
+      tool("t1", "completed", "edit"),
+      think("t1", 4000),
+      prose("t1", false, 8000),
+    ];
+    const e = buildEntries([turn("t1", 1, "completed")], items);
+    expect(e.map((x) => x.k)).toEqual(["user", "fold", "prose"]);
+    const fold = e[1];
+    expect(fold?.k === "fold" && fold.blocks.map((b) => b.kind)).toEqual(["single", "prose", "cluster"]);
+  });
+
+  it("projects an optimistic user bubble and immediate sending live row with preserved start timestamp", () => {
+    const optimisticSend = { commandId: "cmd-1", agentId: "a", text: "hello", mentions: [], startedAt: 5000 };
+    const e = buildEntries([], [], { optimisticSend });
+    expect(e.map((x) => x.k)).toEqual(["user", "live"]);
+    expect(e[0]?.k === "user" && e[0].optimistic).toBe(true);
+    expect(e[1]?.k === "live" && e[1].activity.kind).toBe("sending");
+    expect(e[1]?.k === "live" && e[1].startedAt).toBe(5000);
+    expect(buildEntries([], [], { optimisticSend, showOptimisticLive: false })).toEqual([e[0]]);
+  });
+
+  it("uses optimistic turn start override when earlier than Host turn.startedAt", () => {
+    const overrides = new Map([["t1", 200]]);
+    const e = buildEntries([turn("t1", 1, "running")], [user("t1")], { turnStartOverrides: overrides });
+    const live = e[e.length - 1];
+    expect(live?.k === "live" && live.startedAt).toBe(200);
+  });
+
+  it("marks waiting on a pending approval or question and lists questions for the dock", () => {
+    const items = [user("t1"), approval("t1", "pending"), question("t1")];
+    const e = buildEntries([turn("t1", 1, "running")], items);
+    expect(e.some((x) => x.k === "approval")).toBe(true);
+    const live = e[e.length - 1];
+    expect(live?.k === "live" && live.activity.kind).toBe("question");
+    expect(pendingQuestions(items)).toHaveLength(1);
+  });
+
+  it("omits resolved permission requests from thread entries and folds without splitting tool runs", () => {
+    const running = buildEntries(
+      [turn("t1", 1, "running")],
+      [
+        user("t1"),
+        tool("t1", "completed", "read"),
+        approval("t1", "answered"),
+        approval("t1", "cancelled"),
+        approval("t1", "expired"),
+        tool("t1", "running", "execute"),
+      ],
+    );
+    expect(running.map((x) => x.k)).toEqual(["user", "tools", "live"]);
+    const tools = running[1];
+    expect(tools?.k === "tools" && tools.items).toHaveLength(2);
+
+    const completed = buildEntries([turn("t2", 2, "completed")], [user("t2"), approval("t2", "answered"), prose("t2")]);
+    expect(completed.map((x) => x.k)).toEqual(["user", "prose"]);
+
+    const folded = buildEntries(
+      [turn("t3", 3, "completed")],
+      [user("t3"), tool("t3", "completed", "execute"), approval("t3", "answered"), prose("t3")],
+    );
+    expect(folded.map((x) => x.k)).toEqual(["user", "fold", "prose"]);
+    const fold = folded[1];
+    expect(fold?.k === "fold" && fold.entries.some((x) => x.k === "approval")).toBe(false);
+    expect(fold?.k === "fold" && fold.blocks.map((b) => b.kind)).toEqual(["single"]);
+  });
+
+  it("renders unknown turns and abnormal/failed turn ends while omitting manual stop notices", () => {
+    const e = buildEntries(
+      [
+        turn("t1", 1, "unknown", "Host 重启"),
+        turn("t2", 2, "interrupted", "Stopped", "user_stop"),
+        turn("t3", 3, "interrupted", null),
+        turn("t4", 4, "interrupted", "Host restarted; turn cancelled cleanly", "host_restart"),
+        turn("t5", 5, "failed", "Provider error"),
+      ],
+      [
+        user("t1"),
+        user("t2"),
+        tool("t2"),
+        { ...base("t2"), kind: "note", text: "Stop requested" },
+        user("t3"),
+        tool("t3"),
+        user("t4"),
+        tool("t4"),
+        user("t5"),
+        { ...base("t5"), kind: "note", text: "Context compacted" },
+      ],
+    );
+    expect(e.map((x) => x.k)).toEqual([
+      "user",
+      "unknownTurn",
+      "user",
+      "tools",
+      "user",
+      "tools",
+      "user",
+      "tools",
+      "turnEnd",
+      "user",
+      "note",
+      "turnEnd",
+    ]);
+    expect(isHiddenSystemNote({ text: "Stop requested" })).toBe(true);
+    expect(isHiddenSystemNote({ text: "Context compacted" })).toBe(false);
+    expect(shouldShowTurnStatus(turn("a", 1, "interrupted", "Stopped", "user_stop"))).toBe(false);
+    expect(shouldShowTurnStatus(turn("b", 2, "interrupted", "Stopped before archiving", "archive"))).toBe(false);
+    expect(shouldShowTurnStatus(turn("c", 3, "interrupted", null))).toBe(false);
+    expect(shouldShowTurnStatus(turn("d", 4, "interrupted", "Host restarted", "host_restart"))).toBe(true);
+    expect(shouldShowTurnStatus(turn("e", 5, "interrupted", "Host restarted", "host_crash"))).toBe(true);
+    expect(shouldShowTurnStatus(turn("f", 6, "interrupted", "Connection lost", "transport_lost"))).toBe(true);
+    expect(shouldShowTurnStatus(turn("g", 7, "interrupted", "Timed out", "timeout"))).toBe(true);
+    expect(shouldShowTurnStatus(turn("h", 8, "interrupted", "Confirmed interrupted from native session records"))).toBe(
+      true,
+    );
+    expect(shouldShowTurnStatus(turn("i", 9, "failed", "Boom"))).toBe(true);
+    expect(shouldShowTurnStatus(turn("j", 10, "completed", null))).toBe(false);
+  });
+
+  it("only the last turn's answer is latest", () => {
+    const e = buildEntries(
+      [turn("t1", 1, "completed"), turn("t2", 2, "completed")],
+      [user("t1"), prose("t1"), user("t2"), prose("t2")],
+    );
+    const feet = e.flatMap((x) => (x.k === "prose" && x.foot ? [x.foot.latest] : []));
+    expect(feet).toEqual([false, true]);
+  });
+
+  it("counts diff lines", () => {
+    expect(diffCounts({ path: "a", oldText: "a\nb\nc", newText: "a\nB\nc\nd" })).toEqual({ add: 2, del: 1 });
+    expect(diffCounts({ path: "a", oldText: null, newText: "x\ny" })).toEqual({ add: 2, del: 0 });
+  });
+
+  it("suppresses duplicate turnEnd and prose TurnStatus when a failed turn already has an error card", () => {
+    const errItem: Item = {
+      ...base("t-err"),
+      kind: "error",
+      code: "billing_required",
+      message: "Insufficient balance",
+      retryable: false,
+      recoveryAction: "billing",
+    };
+    const withoutProse = buildEntries([turn("t-err", 1, "failed", "Insufficient balance")], [user("t-err"), errItem]);
+    expect(withoutProse.map((x) => x.k)).toEqual(["user", "fail"]);
+
+    const withProse = buildEntries(
+      [turn("t-err", 1, "failed", "Insufficient balance")],
+      [user("t-err"), prose("t-err"), errItem],
+    );
+    expect(withProse.map((x) => x.k)).toEqual(["user", "prose", "fail"]);
+    const proseEntry = withProse[1];
+    expect(proseEntry?.k === "prose" && proseEntry.foot?.suppressStatus).toBe(true);
+
+    // Legacy failed turn without an error item still displays turnEnd pill.
+    const legacy = buildEntries([turn("t-legacy", 1, "failed", "Legacy failure")], [user("t-legacy")]);
+    expect(legacy.map((x) => x.k)).toEqual(["user", "turnEnd"]);
+  });
+
+  it("projects Turn.retryNotice into live retrying activity while preserving pending approval priority", () => {
+    const retryingTurn: Turn = {
+      ...turn("t-retry", 1, "running"),
+      retryNotice: { message: "Upstream 503", attempt: 2, maxAttempts: 4, retryDelayMs: 3000, at: 2000 },
+    };
+    expect(activityOf([user("t-retry")], retryingTurn)).toEqual({
+      kind: "retrying",
+      message: "Upstream 503",
+      attempt: 2,
+      maxAttempts: 4,
+    });
+    expect(activityOf([user("t-retry"), approval("t-retry", "pending")], retryingTurn).kind).toBe("approval");
+  });
+});

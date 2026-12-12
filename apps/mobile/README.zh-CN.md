@@ -1,0 +1,131 @@
+# @ramulus/mobile
+
+[English](README.md)
+
+基于 Capacitor 8 构建的 Ramulus iOS、iPadOS 与 Android 客户端外壳。
+
+以远程 Host 优先模式通过 `createHostDirectoryStore` 挂载 `@ramulus/workbench-ui`，并经由 `WorkbenchPlatform` 及模块化生命周期桥接接入原生 Capacitor 插件。
+
+## 架构与源码模块
+
+- `src/main.ts`：入口运行时（`startMobileWorkbench`、`createMobilePlatform`、`createMobileDeviceAdapter`、`installMobileLifecycleHooks`、`createMobileBindingsStorage`、`createMobileRemoteHosts`）。
+  - **并行冷启动、精简绑定 与推送预取**：`src/bootstrap.ts` 将 `catalogReady` 传入 `startMobileWorkbench`，使已保存 Host 绑定读取、`store.start()`、上次活跃标签页会话预取以及推送深链目标（`agentId`/`petId`）预取与懒加载 i18n 词典完全并行执行，待词典就绪后挂载 `<Workbench>`。Host 绑定与令牌剥离 `CachedHostTree` 后优先保存在可选的 `SecureStoragePlugin` 中，不可用时回退至 Preferences 或 localStorage。精简树与快照 ETag 由 `HostDirectory` 统一持久化于 IndexedDB（`ramulus-tree-v1`）。
+  - **诚实回退探测**：仅当 `Capacitor.Plugins` 中存在 `CapacitorBarcodeScanner` 或 `BarcodeScanner` 时才挂载 `device.scanQrCode`；仅当存在 `Camera`（`@capacitor/camera`）时才挂载 `device.pickMedia`。缺省时不挂载对应方法，使 `HostConnections.tsx` 能够平滑回退至浏览器相机 / JS 二维码解码器，并让 `Composer.tsx` 回退至 `<input type="file">`。
+- `src/push.ts`：原生推送通知桥接（`installMobilePushBridge`、`extractPushNotificationDeepLink`、`createHostDirectoryPushTargets`）。首次自动权限申请会等待支持接收推送令牌的 Host 建立连接；桥接捕获 APNs/FCM 令牌后通过 `client.registerPushToken?.({ platform, token, deviceLabel })` 注册至各已连接远程 Host，并将通知点击路由至深链路由器。
+- `src/biometrics.ts`：生物识别应用锁（`isBiometricLockEnabled`、`setBiometricLockEnabled`、`probeBiometricCapability`、`verifyBiometricUnlock`、`createBiometricResumeGate`）。将用户开关持久化于 `ramulus.mobile.biometricLock`，安全探测 `NativeBiometric` / `BiometricAuth`，在前台恢复时执行解锁校验，同时绝不锁死缺少生物识别硬件或原生插件的设备。
+- `src/share-intake.ts`：系统入站分享接收（`parseIncomingShareUrl`、`parseSendIntentResult`、`formatIncomingShareText`、`installMobileShareIntake`）。解析来自 iOS Share Extension 的 `ramulus://share#...` URL 与 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Intent，派发 `ramulus:share-intake` 事件并将分享的文本、链接与媒体填入 Workbench 草稿。
+- `src/bootstrap.ts` + `index.html`：通过 `@ramulus/workbench-ui/vite-boot` 与 `@ramulus/web` 共享的首屏枝杈标志与加载失败重载恢复机制。
+- `capacitor.config.ts`：官方 Capacitor 8 `CapacitorConfig` 配置（`appId: "dev.ramulus.mobile"`、`webDir: "dist"`、`SystemBars`、`Keyboard.resize = "none"`、有界原生启动屏回退与 `ios.allowsLinkPreview = false`）。
+- `android/app/src/main/java/dev/ramulus/mobile/RamulusNativeChromePlugin.java`：第一方 Android 原生插件，负责全屏边缘到边缘 `WindowInsets`、帧同步 `WindowInsetsAnimationCompat` 输入法动画追踪（`adjustNothing`）、系统栏与 WebView 画布着色以及 `WebView` 字体缩放/滚动条归一化（`setTextZoom(100)`）。
+- `ios/App/App/RamulusNativeChromePlugin.swift`：第一方 iOS/iPadOS 原生插件（`RamulusBridgeViewController` + `RamulusNativeChrome`），负责 `WKWebView.scrollView` 偏移锁定、携带真实系统时长与 UIKit 弹簧曲线（`easing`）的 `UIKeyboardWillChangeFrameNotification` 重叠高度追踪、实时安全区更新、`UIAccessibility.isReduceTransparencyEnabled` 降低透明度无障碍桥接（`getAccessibilityPreferences` / `accessibilityChanged`，兼容 iOS 15–17.3 WKWebView）以及原生窗口/状态栏着色。
+
+## 原生 Capacitor 8 插件矩阵
+
+二进制导出按 192 KiB 分块流式写入 Filesystem 桥接；关闭系统分享面板后即删除临时文件。在应用启动、恢复或导出完成时，外壳每小时最多检查一次导出缓存，回收超过 24 小时的文件并将旧导出裁剪至 128 MiB 以内，同时保护正在进行的分享并为近期接收方保留至少一小时读取窗口；操作系统自身也会管理缓存目录。
+
+运行时桥接均会安全探测 `Capacitor.Plugins`，确保 Web 预览与 Vitest 单元测试无需原生二进制即可运行。原生 iOS/Android 构建使用 Capacitor `8.6.0`，集成能力如下：
+
+| 能力 | Capacitor 插件包 | 原生插件键名 |
+| --- | --- | --- |
+| 生命周期、返回键与 URL | `@capacitor/app` | `App` |
+| 外部链接 | `@capacitor/browser` | `Browser` |
+| 相机与相册选择 | `@capacitor/camera` | `Camera` |
+| 剪贴板读写 | `@capacitor/clipboard` | `Clipboard` |
+| 文件导出与存储 | `@capacitor/filesystem` + `@capacitor/share` | `Filesystem`、`Share` |
+| 触觉反馈 | `@capacitor/haptics` | `Haptics` |
+| 键盘动画 | `@capacitor/keyboard` + 第一方 `RamulusNativeChrome`（iOS 与 Android） | `Keyboard` / `RamulusNativeChrome` |
+| 本地提醒 | `@capacitor/local-notifications` | `LocalNotifications` |
+| 网络连通性 | `@capacitor/network` | `Network` |
+| 偏好存储 | `@capacitor/preferences` | `Preferences` |
+| APNs / FCM 后台推送 | `@capacitor/push-notifications` | `PushNotifications` |
+| 屏幕方向锁定 | `@capacitor/screen-orientation` | `ScreenOrientation` |
+| 系统出站分享面板 | `@capacitor/share` | `Share` |
+| 启动屏 | `@capacitor/splash-screen` | `SplashScreen` |
+| 系统栏与状态栏 / 全面屏适配 | Capacitor 8 `SystemBars` + `@capacitor/status-bar` + `RamulusNativeChrome` | `RamulusNativeChrome` / `SystemBars` / `StatusBar` |
+| 原生二维码扫描 | `@capacitor/barcode-scanner`（或 `@capacitor-mlkit/barcode-scanning`） | `CapacitorBarcodeScanner` / `BarcodeScanner` |
+| 可选：Keychain / Keystore | 可选社区插件（注册时同步探测） | `SecureStoragePlugin` |
+| 可选：生物识别应用锁 | 可选社区插件（注册时同步探测） | `NativeBiometric` / `BiometricAuth` |
+| 可选：Android `ACTION_SEND` | 可选社区插件（注册时同步探测） | `SendIntent` |
+
+## 本地开发与 Capacitor 同步
+
+```sh
+# 1. 运行单元测试与类型检查
+pnpm --filter @ramulus/mobile test
+pnpm --filter @ramulus/mobile typecheck
+
+# 2. 构建 Web 产出品至 apps/mobile/dist/
+pnpm --filter @ramulus/mobile build
+
+# 3. 将 dist/ 与原生插件同步至 ios/ 和 android/
+pnpm --filter @ramulus/mobile cap:sync
+
+# 4. 可复现地构建 Android Debug/Release APK
+pnpm --filter @ramulus/mobile build:android -- --out-dir <output-dir>
+
+# 5. 打开原生 IDE 工程
+pnpm --filter @ramulus/mobile cap:ios
+pnpm --filter @ramulus/mobile cap:android
+
+# 6. 项目内置模拟器 T3 验收（仅触及原生桥/系统栏/输入法/深链时使用）
+pnpm accept:mobile doctor --json
+pnpm accept:mobile boot --platform android --json
+pnpm accept:mobile connect --platform android --accept-name <task> --root <accept-root> --open --json
+```
+
+iOS 系统启动屏、Capacitor Storyboard 与 Android 启动 Drawable 均与 HTML 入口居中对齐同一枚枝杈标志（iOS 为 48 pt，Android 为 48 dp）。iOS 在文档完成首绘后释放原生遮罩，Android 在入口加载完成后释放 pre-draw 闸门，HTML 启动层在 Workbench 首次提交后淡出；开启「减弱动态效果」时标志保持静止并跳过淡出动画。
+
+原生与 PWA 图标及启动图资产通过 `pnpm --filter @ramulus/mobile generate:icons`（`scripts/generate-icons.ts`）确定性生成。
+
+## 原生工程（`ios/` 与 `android/`）
+
+- **iOS（`ios/App/`）**：
+  - `App/Info.plist`：声明 `ramulus://`（`CFBundleURLTypes`）、允许私网直连 HTTP Host 的 `NSAppTransportSecurity`（`NSAllowsLocalNetworking`）与 `NSLocalNetworkUsageDescription`、相机/相册/麦克风/语音识别/面容 ID 权限用途说明以及 `remote-notification` 后台模式。
+  - `App/*.lproj/InfoPlist.strings` 为相机、面容 ID、本地网络、麦克风、相册与语音识别提供全部十种受支持语言的权限说明。
+  - `App/App.entitlements`：声明 `aps-environment`、与 `ShareExtension` 共享的 App Group `group.dev.ramulus.mobile` 以及 Associated Domains 配置（`applinks:ramulus.app`）。
+  - `App/AppDelegate.swift`：将自定义 URL Scheme、Universal Links 与 APNs 注册回调桥接进 Capacitor。
+  - `App/RamulusNativeChromePlugin.swift` + `App/SceneDelegate.swift`：第一方 `RamulusBridgeViewController` + `RamulusNativeChrome` 桥接，实现 UIKit 同步键盘动画曲线、`WKWebView` 滚动偏移锁定、安全区更新与系统栏着色。
+  - `ShareExtension/Info.plist` + `ShareExtension/ShareViewController.swift`：接收来自 iOS 系统分享面板的文本、URL、图片与文件，并通过 `ramulus://share#...` 转发给主应用。
+- **Android（`android/`）**：
+  - `app/src/main/AndroidManifest.xml`：声明 `INTERNET`、`ACCESS_NETWORK_STATE`、`CAMERA`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`、`POST_NOTIFICATIONS`、`USE_BIOMETRIC`、`android:windowSoftInputMode="adjustNothing"`、自定义 `ramulus://` 深链、App Links 占位配置（`https://ramulus.app/{pair,invite}`）以及 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享接收。
+  - `app/src/main/res/values/styles.xml` 与 `values-night/styles.xml`：与默认浅色（`#FFFFFF`）和深色（`#18191E`）配色背景一致的启动与窗口底色。
+  - `app/src/main/res/values-*/strings.xml` 与 `app/src/main/res/xml/locales_config.xml`：通过 `AndroidManifest.xml` 中的 `android:localeConfig="@xml/locales_config"` 声明原生单应用 10 语种支持（`en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de`、`pt-BR`、`ru`），并与本地化的 iOS `.lproj/InfoPlist.strings`、Android 通知渠道、生物识别弹窗及系统分享导入草稿协同工作。
+  - `app/build.gradle`：配置 `applicationId "dev.ramulus.mobile"`、`minSdk 26`、`targetSdk 36`、Release 构建的 R8 混淆与资源裁剪（及可选 `-PsplitAbi=true`）、按 `google-services.json` 存在与否条件启用 FCM，以及基于环境变量的发布签名与自动未签名回退。仅当当前构建变体包含 Firebase 应用资源时，Android 桥接才对外暴露推送通知能力。
+
+## AI 共享与上架核验
+
+仅原生 iOS 应用询问 AI 共享权限。首次配对可操作的 Host 时，选择「配对并允许」可授权本机配对的所有 Host 将任务内容发送给各自配置的第三方 AI 服务。选择「仅配对」则保持共享关闭。本设备会记住选择，覆盖现有及以后的连接，重启或更换模型后仍然有效。可在「设置 → 我的 Host」更改。未选择时，旧连接和仅通过 Cloud 添加的连接默认关闭共享。关闭共享后，本设备会阻止新的 AI 任务和重试，不弹出授权对话框。仍可查看内容、停止任务和停用定时任务。关闭共享不会撤回已同步的草稿和已上传的文件，也不会停止已运行或已安排的任务。Host 设备授权和 Agent 原生审批保持独立。
+
+提交每个发行版本前，按实际部署记录以下核验结果。
+
+退出账号后检查「设置 → 关于」的隐私政策链接，与登录页和账号设置中的链接对照。公开站点默认使用 [ramulus.dev](https://ramulus.dev/privacy/) 的本地化页面。账号界面可使用 Cloud 部署提供的隐私政策地址。另行核实正式配对域名，两个原生工程仍使用 `ramulus.app` 作为关联链接域名。
+
+1. 主应用和分享扩展分别打包 `PrivacyInfo.xcprivacy`。主应用用 `CA92.1` 声明 [Preferences](https://capacitorjs.com/docs/apis/preferences)，两个目标均用 `C617.1` 声明[文件时间戳](https://capacitorjs.com/docs/apis/filesystem)，扩展用其清理共享目录。检查 Xcode 归档隐私报告和所有 SDK。项目未预填 `ITSAppUsesNonExemptEncryption`，需按实际加密实现和销售地区完成 [Apple 出口合规](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/)核验。
+2. 按实际收集、传输、用途、保留、删除和关联身份情况逐项核对商店披露和公开隐私政策。检查账号、付款、诊断日志、消息、文件、相机与相册、录音及 Host 或系统语音识别、设备标识和推送。设备令牌、设备名称及偏好可注册到各已连接 Host。核对 APNs、FCM、推送网关和 [AI 服务商](https://developer.apple.com/app-store/review/guidelines/#privacy)实际接收的数据。测试拒绝和关闭权限后的行为。
+3. 使用测试账号验证应用内账号设置的隐私政策链接及[删除账号](https://developer.apple.com/help/app-review/guideline-reference/5-1-1-account-deletion)流程，包括输入 `DELETE`、服务端删除、会话失效及保留例外。核实 [Google Play](https://support.google.com/googleplay/android-developer/answer/13327111) 提交的公开网页可在未安装应用时发起删除请求。
+4. 构建生成 `dist/legal/`。在本目录执行 `node scripts/verify-package.mjs <包路径>`，核对 .app、APK 或 AAB 中的许可文件和 iOS 清单。结合 SwiftPM 锁定版本和 Android 工作流产物 `android-release-dependencies.txt`（Gradle `:app:dependencies --configuration releaseRuntimeClasspath`）核对原生组件许可及再分发条款。即使未配置 FCM，插件仍依赖 ML Kit 条码扫描和 Firebase Messaging。按启用的功能和 SDK 版本核对 [ML Kit 条款](https://developers.google.com/ml-kit/terms)、[ML Kit 数据披露](https://developers.google.com/ml-kit/android-data-disclosure)和 [Firebase 数据披露](https://firebase.google.com/docs/android/play-data-disclosure)。
+
+## 签名、APNs / FCM 与发布 CI
+
+发布构建由 [`.github/workflows/release-mobile.yml`](../../.github/workflows/release-mobile.yml) 在 `mobile-v*` / `v*` 标签及 `workflow_dispatch` 时自动执行。
+
+推送标签只构建产物。缺少签名凭据时，CI 会回退到未签名的 Android 发布版 APK 和 iOS 模拟器构建。要求签名时，手动运行并启用 `require_signing`。分发前检查签名后的 APK 和 AAB 或 iOS 归档。iOS 归档的两个目标均使用工作流运行序号作为构建号，需核对商店发行版本和构建号。
+
+仅在手动运行、启用 `upload_testflight` 且选择 `ios` 或 `all` 时，工作流才会导出并上传 IPA。该操作要求 iOS 签名、通过校验的导出产物及 App Store Connect 凭据。上传后的处理结果需另行核实。按所需操作配置以下仓库密钥。
+
+- **Android 签名与 FCM**：
+  - `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`
+  - `ANDROID_GOOGLE_SERVICES_JSON_BASE64`（可选，用于 FCM 的 Firebase `google-services.json`）
+- **iOS 签名与 TestFlight**
+  - `APPLE_TEAM_ID`、`APPLE_CERTIFICATE_BASE64`（Apple Distribution P12），受密码保护的证书还需 `APPLE_CERTIFICATE_PASSWORD`
+  - `APPLE_PROVISIONING_PROFILE_BASE64` 对应 `dev.ramulus.mobile`，`APPLE_SHARE_EXTENSION_PROVISIONING_PROFILE_BASE64` 对应 `dev.ramulus.mobile.ShareExtension`。使用配套的 App Store 描述文件。
+  - 仅上传时需要 `APP_STORE_CONNECT_API_KEY`（Base64 编码的 P8）、`APP_STORE_CONNECT_KEY_ID`、`APP_STORE_CONNECT_ISSUER_ID`
+
+APNs 投递凭据在推送网关单独配置。发布工作流无需访问网关私钥。
+
+## 脚本与依赖
+
+- 脚本：`dev`、`build`、`preview`、`cap:sync`、`cap:ios`、`cap:android`、`build:android`、`generate:icons`、`typecheck`、`test`
+- 工作区依赖：`@ramulus/core`、`@ramulus/client`、`@ramulus/workbench-ui`、`@ramulus/i18n`
+
+[源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

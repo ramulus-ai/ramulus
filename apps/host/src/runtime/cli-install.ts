@@ -1,0 +1,652 @@
+// Operator-controlled installation, inspection, repair, and removal of global `ramulus`
+// and `ramulus-computer` CLI shims in the user's local bin directory (`~/.local/bin` on POSIX,
+// `%LOCALAPPDATA%\Ramulus\bin` on Windows) without ever mutating shell startup files.
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import type {
+  BuiltinCatalogSummary,
+  CliBinaryStatus,
+  CliInstallActionResult,
+  CliInstallInput,
+  CliInstallStatus,
+} from "@ramulus/core";
+import { loadHelpTopics, type ProfileCatalog } from "@ramulus/profile";
+import { defaultBinaryCandidates } from "../extensions/computer.ts";
+import { detectHardcodedNodeShim, isElectronAsNode, renderHostCliShim, resolveCliEntry } from "../util/cli-shim.ts";
+
+export const CLI_SHIM_MARKER = "ramulus-managed-cli-shim";
+
+export interface CliInstallServiceOptions {
+  dataDir: string;
+  home?: string;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  nodeBin?: string;
+  cliEntry?: string;
+  builtinsDir?: string | null;
+  profileCatalog?: ProfileCatalog;
+  /** Override target install directory (defaults to `~/.local/bin` or `%LOCALAPPDATA%\Ramulus\bin`). */
+  installDir?: string;
+  /** Override `ramulus-computer` source binary lookup for tests or packaged setups. */
+  computerCandidates?: readonly string[];
+}
+
+function isExecutable(filePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    accessSync(filePath, platform === "win32" ? constants.F_OK : constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function safeRealpath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return resolve(filePath);
+  }
+}
+
+function normalizeDir(dir: string, home: string, platform: NodeJS.Platform): string {
+  let expanded = dir.trim();
+  if (platform !== "win32" && (expanded === "~" || expanded.startsWith("~/"))) {
+    expanded = join(home, expanded.slice(2));
+  }
+  const resolved = resolve(expanded);
+  return platform === "win32" || platform === "darwin" ? resolved.toLowerCase() : resolved;
+}
+
+function defaultCliInstallDir(
+  platform: NodeJS.Platform = process.platform,
+  home: string = homedir(),
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = env.RAMULUS_CLI_INSTALL_DIR?.trim();
+  if (override) return resolve(override);
+  if (platform === "win32") {
+    const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
+    return join(localAppData, "Ramulus", "bin");
+  }
+  return join(home, ".local", "bin");
+}
+
+function splitPathEnv(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string[] {
+  const raw = env.PATH ?? env.Path ?? "";
+  const sep = platform === "win32" ? ";" : ":";
+  return raw
+    .split(sep)
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+}
+
+function isDirOnPath(dir: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform, home: string): boolean {
+  const target = normalizeDir(dir, home, platform);
+  return splitPathEnv(env, platform).some((segment) => normalizeDir(segment, home, platform) === target);
+}
+
+function findCommandOnPath(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  home: string,
+): string | null {
+  const candidates = platform === "win32" ? [`${command}.cmd`, `${command}.exe`, `${command}.bat`, command] : [command];
+  for (const segment of splitPathEnv(env, platform)) {
+    const expanded =
+      platform !== "win32" && (segment === "~" || segment.startsWith("~/")) ? join(home, segment.slice(2)) : segment;
+    for (const file of candidates) {
+      const full = join(expanded, file);
+      if (existsSync(full) && isExecutable(full, platform)) {
+        return full;
+      }
+    }
+  }
+  return null;
+}
+
+function buildPathHint(installDir: string, platform: NodeJS.Platform, home: string): string {
+  if (platform === "win32") {
+    return `$env:Path = "${installDir};$env:Path"`;
+  }
+  const tildePath = installDir.startsWith(`${home}/`) ? `$HOME/${installDir.slice(home.length + 1)}` : installDir;
+  return `export PATH="${tildePath}:$PATH"`;
+}
+
+function renderManagedRamulusShim(options: {
+  nodeBin?: string;
+  cliEntry: string;
+  platform: NodeJS.Platform;
+  electronAsNode: boolean;
+  builtinsDir?: string | null;
+}): { filename: string; content: string } {
+  const base = renderHostCliShim(options);
+  if (options.platform === "win32") {
+    const lines = base.content.split("\r\n");
+    lines.splice(1, 0, `REM ${CLI_SHIM_MARKER}`);
+    return { filename: base.filename, content: lines.join("\r\n") };
+  }
+  const lines = base.content.split("\n");
+  lines.splice(1, 0, `# ${CLI_SHIM_MARKER}`);
+  return { filename: base.filename, content: lines.join("\n") };
+}
+
+function renderManagedComputerWrapper(
+  sourcePath: string,
+  platform: NodeJS.Platform,
+): { filename: string; content: string } {
+  if (platform === "win32") {
+    return {
+      filename: "ramulus-computer.cmd",
+      content: `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\n"${sourcePath}" %*\r\n`,
+    };
+  }
+  return {
+    filename: "ramulus-computer",
+    content: `#!/bin/sh\n# ${CLI_SHIM_MARKER}\nexec '${sourcePath.replaceAll("'", "'\\''")}' "$@"\n`,
+  };
+}
+
+function isLegacyRamulusWrapper(content: string): boolean {
+  return (
+    content.includes("apps/cli/src/main.ts") ||
+    content.includes("Resources/cli/main.mjs") ||
+    /pnpm\s+--dir\s+[^\n]*ramulus["']?\s+ramulus\b/.test(content)
+  );
+}
+
+function resolveComputerSourceBinary(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  cliEntry: string,
+  extraCandidates?: readonly string[],
+): string | null {
+  const exe = platform === "win32" ? "ramulus-computer.exe" : "ramulus-computer";
+  const candidates: string[] = [];
+  const explicit = env.RAMULUS_COMPUTER_BIN?.trim();
+  if (explicit) candidates.push(explicit);
+  if (extraCandidates) candidates.push(...extraCandidates);
+
+  // Packaged Desktop resources sibling: .../Resources/cli/main.mjs -> .../Resources/bin/ramulus-computer
+  const cliDir = dirname(cliEntry);
+  candidates.push(join(resolve(cliDir, ".."), "bin", exe));
+  if (platform === "darwin") {
+    candidates.push("/Applications/Ramulus.app/Contents/Resources/bin/ramulus-computer");
+  }
+  candidates.push(...defaultBinaryCandidates(platform));
+
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const resolved = resolve(candidate);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    if (existsSync(resolved) && isExecutable(resolved, platform)) {
+      return resolved;
+    }
+  }
+  return null;
+}
+
+const helpTopicCountCache = new Map<string, number>();
+
+function readBuiltinSummary(profileCatalog?: ProfileCatalog, builtinsDir?: string | null): BuiltinCatalogSummary {
+  if (!profileCatalog) {
+    return { skills: 0, profiles: 0, suites: 0, topics: 0, dir: builtinsDir ?? null };
+  }
+  try {
+    const dir = profileCatalog.getBuiltinsDir();
+    const skills = profileCatalog.listSkills().filter((s) => s.source === "builtin").length;
+    const profiles = profileCatalog.listProfiles().filter((p) => p.source === "builtin").length;
+    const suites = profileCatalog.listSuites().filter((s) => s.source === "builtin").length;
+    let topics = helpTopicCountCache.get(dir);
+    if (topics === undefined) {
+      topics = loadHelpTopics(dir).length;
+      if (helpTopicCountCache.size > 16) helpTopicCountCache.clear();
+      helpTopicCountCache.set(dir, topics);
+    }
+    return { skills, profiles, suites, topics, dir };
+  } catch {
+    return { skills: 0, profiles: 0, suites: 0, topics: 0, dir: builtinsDir ?? null };
+  }
+}
+
+function readExistingShimText(filePath: string): string | null {
+  try {
+    const st = lstatSync(filePath);
+    if (st.isDirectory()) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function writeAtomicExecutable(targetPath: string, content: string, platform: NodeJS.Platform): void {
+  mkdirSync(dirname(targetPath), { recursive: true });
+  const tmp = `${targetPath}.${randomUUID().slice(0, 8)}.tmp`;
+  try {
+    writeFileSync(tmp, content, { mode: 0o755 });
+    if (platform !== "win32") chmodSync(tmp, 0o755);
+    renameSync(tmp, targetPath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+function isSamePath(a: string, b: string, platform: NodeJS.Platform): boolean {
+  const ra = safeRealpath(a);
+  const rb = safeRealpath(b);
+  return platform === "win32" || platform === "darwin" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+}
+
+export function inspectCliInstallStatus(options: CliInstallServiceOptions): CliInstallStatus {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const installDir = options.installDir ? resolve(options.installDir) : defaultCliInstallDir(platform, home, env);
+  const installDirOnPath = isDirOnPath(installDir, env, platform, home);
+  const pathHint = installDirOnPath ? null : buildPathHint(installDir, platform, home);
+
+  const cliEntry = options.cliEntry ?? resolveCliEntry(env);
+  const electronAsNode = isElectronAsNode(env);
+  const nodeBin = options.nodeBin ?? (electronAsNode ? process.execPath : undefined);
+  const builtinsDir =
+    options.builtinsDir !== undefined
+      ? options.builtinsDir
+      : (options.profileCatalog?.getBuiltinsDir() ?? env.RAMULUS_BUILTINS_DIR?.trim() ?? null);
+  const expectedShim = renderManagedRamulusShim({
+    ...(nodeBin ? { nodeBin } : {}),
+    cliEntry,
+    platform,
+    electronAsNode,
+    builtinsDir,
+  });
+  const hostShimPath = join(options.dataDir, "bin", expectedShim.filename);
+
+  // 1. Inspect `ramulus`
+  const ramulusTarget = join(installDir, expectedShim.filename);
+  const ramulusResolved = findCommandOnPath("ramulus", env, platform, home);
+  let ramulusStatus: CliBinaryStatus;
+  let ramulusExists = false;
+  let ramulusManaged = false;
+  let ramulusUpToDate = false;
+  let ramulusDetail: string | null = null;
+
+  try {
+    const st = lstatSync(ramulusTarget);
+    ramulusExists = true;
+    if (st.isSymbolicLink()) {
+      const linkDest = resolve(dirname(ramulusTarget), readlinkSync(ramulusTarget));
+      if (isSamePath(linkDest, hostShimPath, platform)) {
+        ramulusManaged = true;
+        ramulusUpToDate = true;
+      }
+    } else if (st.isFile()) {
+      const text = readExistingShimText(ramulusTarget);
+      if (text !== null) {
+        if (text.includes(CLI_SHIM_MARKER)) {
+          ramulusManaged = true;
+          ramulusUpToDate = text === expectedShim.content;
+          if (!ramulusUpToDate) {
+            const hardcoded = detectHardcodedNodeShim(text);
+            if (hardcoded.hardcoded) {
+              const broken = hardcoded.nodePath && !isExecutable(hardcoded.nodePath, platform);
+              ramulusDetail = broken
+                ? `Shim points to missing Node binary (${hardcoded.nodePath}); repair to switch to dynamic Node resolution`
+                : "Shim hardcodes a Node installation path that can break after Node updates; repair to switch to dynamic Node resolution";
+            } else {
+              ramulusDetail = "Shim points to an older Ramulus runtime or entrypoint";
+            }
+          }
+        } else if (isLegacyRamulusWrapper(text)) {
+          ramulusManaged = true;
+          ramulusUpToDate = false;
+          ramulusDetail = "Legacy Ramulus wrapper detected; repair to upgrade to a clean direct shim";
+        } else {
+          ramulusDetail = `Existing non-Ramulus file at ${ramulusTarget}`;
+        }
+      }
+    }
+  } catch {
+    ramulusExists = false;
+  }
+
+  if (!ramulusExists) {
+    if (ramulusResolved) {
+      ramulusStatus = {
+        command: "ramulus",
+        status: "shadowed",
+        targetPath: ramulusTarget,
+        resolvedPath: ramulusResolved,
+        sourcePath: cliEntry,
+        managedByRamulus: false,
+        onPath: installDirOnPath,
+        version: null,
+        detail: `Another ramulus executable resolves on PATH at ${ramulusResolved}`,
+      };
+    } else {
+      ramulusStatus = {
+        command: "ramulus",
+        status: "missing",
+        targetPath: ramulusTarget,
+        resolvedPath: null,
+        sourcePath: cliEntry,
+        managedByRamulus: false,
+        onPath: installDirOnPath,
+        version: null,
+        detail: null,
+      };
+    }
+  } else if (!ramulusManaged) {
+    ramulusStatus = {
+      command: "ramulus",
+      status: "conflict",
+      targetPath: ramulusTarget,
+      resolvedPath: ramulusResolved,
+      sourcePath: cliEntry,
+      managedByRamulus: false,
+      onPath: installDirOnPath,
+      version: null,
+      detail: ramulusDetail,
+    };
+  } else if (!ramulusUpToDate) {
+    ramulusStatus = {
+      command: "ramulus",
+      status: "outdated",
+      targetPath: ramulusTarget,
+      resolvedPath: ramulusResolved,
+      sourcePath: cliEntry,
+      managedByRamulus: true,
+      onPath: installDirOnPath,
+      version: null,
+      detail: ramulusDetail,
+    };
+  } else if (ramulusResolved && !isSamePath(ramulusResolved, ramulusTarget, platform)) {
+    ramulusStatus = {
+      command: "ramulus",
+      status: "shadowed",
+      targetPath: ramulusTarget,
+      resolvedPath: ramulusResolved,
+      sourcePath: cliEntry,
+      managedByRamulus: true,
+      onPath: installDirOnPath,
+      version: null,
+      detail: `Shadowed by ${ramulusResolved} earlier on PATH`,
+    };
+  } else {
+    ramulusStatus = {
+      command: "ramulus",
+      status: "installed",
+      targetPath: ramulusTarget,
+      resolvedPath: ramulusResolved ?? (installDirOnPath ? ramulusTarget : null),
+      sourcePath: cliEntry,
+      managedByRamulus: true,
+      onPath: installDirOnPath,
+      version: null,
+      detail: installDirOnPath ? null : `Installed at ${ramulusTarget}, but ${installDir} is not in PATH`,
+    };
+  }
+
+  // 2. Inspect `ramulus-computer`
+  const computerSource = resolveComputerSourceBinary(env, platform, cliEntry, options.computerCandidates);
+  const computerFilename = platform === "win32" ? "ramulus-computer.cmd" : "ramulus-computer";
+  const computerTarget = join(installDir, computerFilename);
+  const computerResolved = findCommandOnPath("ramulus-computer", env, platform, home);
+  let computerStatus: CliBinaryStatus;
+
+  if (!computerSource) {
+    computerStatus = {
+      command: "ramulus-computer",
+      status: "unavailable",
+      targetPath: computerTarget,
+      resolvedPath: computerResolved,
+      sourcePath: null,
+      managedByRamulus: false,
+      onPath: installDirOnPath,
+      version: null,
+      detail: "Native ramulus-computer driver binary is not bundled in this build",
+    };
+  } else {
+    let compExists = false;
+    let compManaged = false;
+    let compUpToDate = false;
+    let compDetail: string | null = null;
+    try {
+      const st = lstatSync(computerTarget);
+      compExists = true;
+      if (st.isSymbolicLink()) {
+        const linkDest = resolve(dirname(computerTarget), readlinkSync(computerTarget));
+        if (isSamePath(linkDest, computerSource, platform)) {
+          compManaged = true;
+          compUpToDate = true;
+        } else if (linkDest.endsWith("ramulus-computer") || linkDest.endsWith("ramulus-computer.exe")) {
+          compManaged = true;
+          compUpToDate = false;
+          compDetail = `Points to ${linkDest} instead of ${computerSource}`;
+        } else {
+          compDetail = `Existing symlink points to ${linkDest}`;
+        }
+      } else if (st.isFile()) {
+        const text = readExistingShimText(computerTarget);
+        if (text?.includes(CLI_SHIM_MARKER)) {
+          compManaged = true;
+          const expected = renderManagedComputerWrapper(computerSource, platform).content;
+          compUpToDate = text === expected;
+        } else {
+          compDetail = `Existing non-Ramulus file at ${computerTarget}`;
+        }
+      }
+    } catch {
+      compExists = false;
+    }
+
+    if (!compExists) {
+      computerStatus = {
+        command: "ramulus-computer",
+        status: computerResolved ? "shadowed" : "missing",
+        targetPath: computerTarget,
+        resolvedPath: computerResolved,
+        sourcePath: computerSource,
+        managedByRamulus: false,
+        onPath: installDirOnPath,
+        version: null,
+        detail: computerResolved ? `Another ramulus-computer resolves on PATH at ${computerResolved}` : null,
+      };
+    } else if (!compManaged) {
+      computerStatus = {
+        command: "ramulus-computer",
+        status: "conflict",
+        targetPath: computerTarget,
+        resolvedPath: computerResolved,
+        sourcePath: computerSource,
+        managedByRamulus: false,
+        onPath: installDirOnPath,
+        version: null,
+        detail: compDetail,
+      };
+    } else if (!compUpToDate) {
+      computerStatus = {
+        command: "ramulus-computer",
+        status: "outdated",
+        targetPath: computerTarget,
+        resolvedPath: computerResolved,
+        sourcePath: computerSource,
+        managedByRamulus: true,
+        onPath: installDirOnPath,
+        version: null,
+        detail: compDetail,
+      };
+    } else if (computerResolved && !isSamePath(computerResolved, computerTarget, platform)) {
+      computerStatus = {
+        command: "ramulus-computer",
+        status: "shadowed",
+        targetPath: computerTarget,
+        resolvedPath: computerResolved,
+        sourcePath: computerSource,
+        managedByRamulus: true,
+        onPath: installDirOnPath,
+        version: null,
+        detail: `Shadowed by ${computerResolved} earlier on PATH`,
+      };
+    } else {
+      computerStatus = {
+        command: "ramulus-computer",
+        status: "installed",
+        targetPath: computerTarget,
+        resolvedPath: computerResolved ?? (installDirOnPath ? computerTarget : null),
+        sourcePath: computerSource,
+        managedByRamulus: true,
+        onPath: installDirOnPath,
+        version: null,
+        detail: installDirOnPath ? null : `Installed at ${computerTarget}, but ${installDir} is not in PATH`,
+      };
+    }
+  }
+
+  return {
+    installDir,
+    installDirOnPath,
+    pathHint,
+    ramulus: ramulusStatus,
+    computer: computerStatus,
+    builtins: readBuiltinSummary(options.profileCatalog, builtinsDir),
+  };
+}
+
+export function installCliToPath(
+  options: CliInstallServiceOptions,
+  input: CliInstallInput = {},
+): CliInstallActionResult {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const force = Boolean(input.force);
+  const includeComputer = input.includeComputer !== false;
+
+  const before = inspectCliInstallStatus(options);
+  if (before.ramulus.status === "conflict" && !force) {
+    return {
+      ok: false,
+      status: before,
+      message: `Refused to overwrite non-Ramulus file at ${before.ramulus.targetPath}. Pass force to replace it.`,
+    };
+  }
+
+  const cliEntry = options.cliEntry ?? resolveCliEntry(env);
+  const electronAsNode = isElectronAsNode(env);
+  const nodeBin = options.nodeBin ?? (electronAsNode ? process.execPath : undefined);
+  const builtinsDir =
+    options.builtinsDir !== undefined
+      ? options.builtinsDir
+      : (options.profileCatalog?.getBuiltinsDir() ?? env.RAMULUS_BUILTINS_DIR?.trim() ?? null);
+  const shim = renderManagedRamulusShim({
+    ...(nodeBin ? { nodeBin } : {}),
+    cliEntry,
+    platform,
+    electronAsNode,
+    builtinsDir,
+  });
+  mkdirSync(before.installDir, { recursive: true });
+
+  // Remove any symlink before atomic rename so we don't accidentally write through an old link
+  try {
+    const st = lstatSync(before.ramulus.targetPath);
+    if (st.isSymbolicLink()) unlinkSync(before.ramulus.targetPath);
+  } catch {
+    // not present
+  }
+  writeAtomicExecutable(before.ramulus.targetPath, shim.content, platform);
+
+  let computerNote = "";
+  if (includeComputer && before.computer.sourcePath) {
+    if (before.computer.status === "conflict" && !force) {
+      computerNote = ` (kept existing ${before.computer.targetPath})`;
+    } else {
+      try {
+        try {
+          lstatSync(before.computer.targetPath);
+          unlinkSync(before.computer.targetPath);
+        } catch {
+          // absent
+        }
+        if (platform === "win32") {
+          const wrapper = renderManagedComputerWrapper(before.computer.sourcePath, platform);
+          writeAtomicExecutable(before.computer.targetPath, wrapper.content, platform);
+        } else {
+          symlinkSync(before.computer.sourcePath, before.computer.targetPath);
+        }
+        computerNote = " and ramulus-computer";
+      } catch (err) {
+        computerNote = ` (ramulus-computer skipped: ${err instanceof Error ? err.message : String(err)})`;
+      }
+    }
+  }
+
+  const after = inspectCliInstallStatus({ ...options, home, env, platform });
+  const pathNote = after.installDirOnPath ? "" : ` Add ${after.installDir} to your PATH to invoke it directly.`;
+  return {
+    ok: true,
+    status: after,
+    message: `Installed ramulus${computerNote} in ${after.installDir}.${pathNote}`,
+  };
+}
+
+export function uninstallCliFromPath(options: CliInstallServiceOptions): CliInstallActionResult {
+  const before = inspectCliInstallStatus(options);
+  const removed: string[] = [];
+
+  if (before.ramulus.managedByRamulus && existsSync(before.ramulus.targetPath)) {
+    const text = readExistingShimText(before.ramulus.targetPath);
+    const isLink = (() => {
+      try {
+        return lstatSync(before.ramulus.targetPath).isSymbolicLink();
+      } catch {
+        return false;
+      }
+    })();
+    if (isLink || (text !== null && (text.includes(CLI_SHIM_MARKER) || isLegacyRamulusWrapper(text)))) {
+      unlinkSync(before.ramulus.targetPath);
+      removed.push("ramulus");
+    }
+  }
+
+  if (before.computer.managedByRamulus) {
+    try {
+      lstatSync(before.computer.targetPath);
+      unlinkSync(before.computer.targetPath);
+      removed.push("ramulus-computer");
+    } catch {
+      // absent
+    }
+  }
+
+  const after = inspectCliInstallStatus(options);
+  return {
+    ok: true,
+    status: after,
+    message:
+      removed.length > 0
+        ? `Removed ${removed.join(" and ")} from ${after.installDir}.`
+        : `No Ramulus-managed CLI shims found in ${after.installDir}.`,
+  };
+}

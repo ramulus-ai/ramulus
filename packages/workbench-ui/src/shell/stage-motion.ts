@@ -1,0 +1,581 @@
+// GPU-composited motion for Stage splits, panes, tabs, divider resets, and the mobile Create handoff.
+// Uses Web Animations API (`transform` + `opacity` only — zero `grid-template-columns` or layout
+// thrash, zero text-stretching scaleX/scaleY on surviving panes, zero residual inline styles).
+// Automatically disables under `prefers-reduced-motion: reduce`, active drag resize, or non-layout DOMs.
+import type { LayoutNode } from "../state/layout.ts";
+
+const EASE_EXPO = "cubic-bezier(0.16, 1, 0.3, 1)";
+const SPLIT_ENTER_MS = 240;
+const SPLIT_SETTLE_MS = 220;
+const SPLIT_EXIT_MS = 165;
+const SPLIT_SWAP_MS = 240;
+const TAB_FLIP_MS = 190;
+const TAB_REVEAL_MS = 140;
+const MOBILE_DETAIL_ENTER_MS = 220;
+const SIDEBAR_DOCK_ENTER_MS = 240;
+export const SIDEBAR_DOCK_EXIT_MS = 210;
+const STAGE_DOCK_SETTLE_MS = 230;
+const RAIL_ENTER_MS = 220;
+
+export interface PaneRectSnap {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+export interface TabOffsetSnap {
+  left: number;
+  top: number;
+}
+
+const activeAnimations = new WeakMap<HTMLElement, Animation>();
+const dockComposerSelector = ":scope > .dock > .dock-in > .composer";
+const mobileCreateComposerOrigins = new WeakMap<
+  HTMLElement,
+  { agentId: string; bottom: number; width: number; capturedAt: number }
+>();
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== "undefined" && !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
+export function canAnimateStage(): boolean {
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  if (typeof Element === "undefined" || typeof Element.prototype.animate !== "function") return false;
+  if (prefersReducedMotion()) return false;
+  if (document.documentElement.classList.contains("is-shell-resizing")) return false;
+  return true;
+}
+
+function runAnimation(el: HTMLElement, keyframes: Keyframe[], options: KeyframeAnimationOptions): Animation | null {
+  activeAnimations.get(el)?.cancel();
+  try {
+    const anim = el.animate(keyframes, { fill: "none", ...options });
+    // Suppress unhandled AbortError rejections when a newer transition cancels this animation.
+    anim.finished?.catch?.(() => {});
+    activeAnimations.set(el, anim);
+    const clear = () => {
+      if (activeAnimations.get(el) === anim) activeAnimations.delete(el);
+    };
+    anim.onfinish = clear;
+    anim.oncancel = clear;
+    return anim;
+  } catch {
+    return null;
+  }
+}
+
+export function captureMobileCreateComposer(draft: HTMLElement | null, agentId: string): void {
+  if (!draft || !canAnimateStage()) return;
+  const app = draft.closest<HTMLElement>('.app[data-tier="mobile"][data-mobile-view="hub"][data-mobile-tab="create"]');
+  if (!app) return;
+  const rect = draft.querySelector(dockComposerSelector)?.getBoundingClientRect();
+  if (!rect?.height) return;
+  mobileCreateComposerOrigins.set(app, {
+    agentId,
+    bottom: rect.bottom,
+    width: app.clientWidth,
+    capturedAt: performance.now(),
+  });
+}
+
+export function animateMobileCreateComposer(conversation: HTMLElement, agentId: string): Animation | null {
+  const app = conversation.closest<HTMLElement>('.app[data-tier="mobile"][data-mobile-view="detail"]');
+  if (!app) return null;
+  const start = mobileCreateComposerOrigins.get(app);
+  if (start?.agentId !== agentId) return null;
+  mobileCreateComposerOrigins.delete(app);
+  if (!canAnimateStage() || app.clientWidth !== start.width) return null;
+
+  const composer = conversation.querySelector<HTMLElement>(dockComposerSelector);
+  const rect = composer?.getBoundingClientRect();
+  if (!composer || !rect?.height) return null;
+  const style = getComputedStyle(app);
+  const duration = Number.parseFloat(style.getPropertyValue("--motion-overlay"));
+  if (!(duration > 0) || performance.now() - start.capturedAt > duration * 2) return null;
+  const zoom = Number(style.getPropertyValue("--css-zoom")) || 1;
+  const delta = (start.bottom - rect.bottom) / zoom;
+  if (Math.abs(delta) < 1) return null;
+
+  // Keyboard motion owns the parent dock. Move the capsule from its last painted position.
+  return runAnimation(composer, [{ transform: `translate3d(0, ${delta}px, 0)` }, { transform: "none" }], {
+    duration,
+    easing: style.getPropertyValue("--ease-standard").trim(),
+  });
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+function hasEmbeddedSurface(paneEl: HTMLElement): boolean {
+  return Boolean(paneEl.querySelector("webview, iframe, .wbb-webview, .wbb-dt-webview"));
+}
+
+/**
+ * Produces a topology-only signature for a Stage `LayoutNode` tree (split IDs, directions, and pane IDs
+ * in order, intentionally ignoring `ratio`) so dragging dividers never triggers split choreography.
+ */
+export function layoutTopologySignature(node: LayoutNode): string {
+  if (node.kind === "pane") return `p:${node.id}`;
+  return `s:${node.id}:${node.dir}(${layoutTopologySignature(node.a)},${layoutTopologySignature(node.b)})`;
+}
+
+/** Captures visible `.pane[data-pane]` rects relative to `grpEl` (scroll- and zoom-invariant). */
+export function capturePaneRects(grpEl: HTMLElement): Map<string, PaneRectSnap> {
+  const out = new Map<string, PaneRectSnap>();
+  const grpRect = grpEl.getBoundingClientRect();
+  if (grpRect.width <= 0 || grpRect.height <= 0) return out;
+  const nodes = grpEl.querySelectorAll<HTMLElement>(".pane[data-pane]");
+  for (const el of nodes) {
+    const id = el.dataset.pane;
+    if (!id || el.getAttribute("aria-hidden") === "true" || el.style.display === "none") continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 && r.height <= 0) continue;
+    out.set(id, {
+      left: r.left - grpRect.left,
+      top: r.top - grpRect.top,
+      width: r.width,
+      height: r.height,
+    });
+  }
+  return out;
+}
+
+/** Removes any transient exit phantom veils inside `grpEl`. */
+export function clearPaneExitGhosts(grpEl: HTMLElement | null): void {
+  if (!grpEl) return;
+  for (const ghost of grpEl.querySelectorAll(".pane-exit-ghost")) {
+    ghost.remove();
+  }
+}
+
+function findPaneElement(grpEl: HTMLElement, paneId: string): HTMLElement | null {
+  const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(paneId) : paneId;
+  return grpEl.querySelector<HTMLElement>(`.pane[data-pane="${escaped}"]`);
+}
+
+function resolveEnterVector(next: PaneRectSnap, ref: PaneRectSnap | undefined): [number, number] {
+  if (!ref) return [0, 10];
+  if (next.left >= ref.left + ref.width * 0.4) return [-18, 0];
+  if (next.left + next.width <= ref.left + ref.width * 0.6) return [18, 0];
+  if (next.top >= ref.top + ref.height * 0.4) return [0, -16];
+  if (next.top + next.height <= ref.top + ref.height * 0.6) return [0, 16];
+  return [0, 10];
+}
+
+function resolveExitVector(prev: PaneRectSnap, surviving: readonly PaneRectSnap[]): [number, number] {
+  const ref = surviving[0];
+  if (!ref) return [0, 8];
+  const prevCx = prev.left + prev.width / 2;
+  const prevCy = prev.top + prev.height / 2;
+  const refCx = ref.left + ref.width / 2;
+  const refCy = ref.top + ref.height / 2;
+  const dx = prevCx - refCx;
+  const dy = prevCy - refCy;
+  if (Math.abs(dx) >= Math.abs(dy)) return [dx >= 0 ? 12 : -12, 0];
+  return [0, dy >= 0 ? 10 : -10];
+}
+
+/**
+ * Animates Stage split open, split close, and split swap transitions synchronously in `useLayoutEffect`
+ * before browser paint, keeping DOM mounts/unmounts completely synchronous.
+ */
+export function animateStageLayoutChange(
+  grpEl: HTMLElement,
+  prevRects: ReadonlyMap<string, PaneRectSnap>,
+  nextRects: ReadonlyMap<string, PaneRectSnap>,
+): void {
+  if (!canAnimateStage() || prevRects.size === 0 || nextRects.size === 0) return;
+
+  const addedIds: string[] = [];
+  const removedIds: string[] = [];
+  const persistedIds: string[] = [];
+
+  for (const id of nextRects.keys()) {
+    if (prevRects.has(id)) persistedIds.push(id);
+    else addedIds.push(id);
+  }
+  for (const id of prevRects.keys()) {
+    if (!nextRects.has(id)) removedIds.push(id);
+  }
+
+  // 1. Split Open: glide new pane(s) out from the split seam + settle shifted sibling(s) + reveal divider(s).
+  if (addedIds.length > 0) {
+    const firstPersisted = persistedIds[0];
+    const refRect = firstPersisted !== undefined ? nextRects.get(firstPersisted) : undefined;
+    for (const id of addedIds) {
+      const el = findPaneElement(grpEl, id);
+      const next = nextRects.get(id);
+      if (!el || !next) continue;
+      const [enterX, enterY] = resolveEnterVector(next, refRect);
+      if (hasEmbeddedSurface(el)) {
+        runAnimation(el, [{ opacity: 0.01 }, { opacity: 1 }], { duration: SPLIT_ENTER_MS, easing: EASE_EXPO });
+      } else {
+        runAnimation(
+          el,
+          [
+            { opacity: 0.01, transform: `translate3d(${enterX}px, ${enterY}px, 0) scale(0.982)` },
+            { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+          ],
+          { duration: SPLIT_ENTER_MS, easing: EASE_EXPO },
+        );
+      }
+    }
+
+    for (const id of persistedIds) {
+      const el = findPaneElement(grpEl, id);
+      const prev = prevRects.get(id);
+      const next = nextRects.get(id);
+      if (!el || !prev || !next || hasEmbeddedSurface(el)) continue;
+      const dx = prev.left - next.left;
+      const dy = prev.top - next.top;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        runAnimation(
+          el,
+          [
+            { transform: `translate3d(${clamp(dx, -72, 72)}px, ${clamp(dy, -72, 72)}px, 0)` },
+            { transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: SPLIT_SETTLE_MS, easing: EASE_EXPO },
+        );
+      }
+    }
+
+    // Softly reveal visible split dividers along their axis.
+    for (const divider of grpEl.querySelectorAll<HTMLElement>(".divider")) {
+      if (divider.style.display === "none") continue;
+      const isVertical = divider.getAttribute("aria-orientation") !== "horizontal";
+      runAnimation(
+        divider,
+        [
+          { opacity: 0, transform: isVertical ? "scaleY(0.45)" : "scaleX(0.45)" },
+          { opacity: 1, transform: "scale(1)" },
+        ],
+        { duration: 200, easing: EASE_EXPO },
+      );
+    }
+    return;
+  }
+
+  // 2. Split Close: closed `.pane` is already unmounted synchronously; paint a transient aria-hidden
+  // receding veil in its vacated rect while surviving pane(s) glide cleanly into reclaimed space.
+  if (removedIds.length > 0) {
+    clearPaneExitGhosts(grpEl);
+    const survivingRects = persistedIds.map((id) => nextRects.get(id)).filter((r): r is PaneRectSnap => Boolean(r));
+    for (const id of removedIds.slice(0, 2)) {
+      const prev = prevRects.get(id);
+      if (!prev) continue;
+      const [exitX, exitY] = resolveExitVector(prev, survivingRects);
+      const ghost = document.createElement("div");
+      ghost.className = "pane-exit-ghost";
+      ghost.setAttribute("aria-hidden", "true");
+      ghost.style.left = `${Math.round(prev.left)}px`;
+      ghost.style.top = `${Math.round(prev.top)}px`;
+      ghost.style.width = `${Math.round(prev.width)}px`;
+      ghost.style.height = `${Math.round(prev.height)}px`;
+      grpEl.appendChild(ghost);
+      const removeGhost = () => {
+        if (ghost.isConnected) ghost.remove();
+      };
+      const anim = runAnimation(
+        ghost,
+        [
+          { opacity: 0.72, transform: "translate3d(0, 0, 0) scale(1)" },
+          { opacity: 0, transform: `translate3d(${exitX}px, ${exitY}px, 0) scale(0.972)` },
+        ],
+        { duration: SPLIT_EXIT_MS, easing: EASE_EXPO },
+      );
+      if (anim) {
+        anim.onfinish = removeGhost;
+        anim.oncancel = removeGhost;
+        setTimeout(removeGhost, SPLIT_EXIT_MS + 80);
+      } else {
+        removeGhost();
+      }
+    }
+
+    for (const id of persistedIds) {
+      const el = findPaneElement(grpEl, id);
+      const prev = prevRects.get(id);
+      const next = nextRects.get(id);
+      if (!el || !prev || !next || hasEmbeddedSurface(el)) continue;
+      const dx = prev.left - next.left;
+      const dy = prev.top - next.top;
+      if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
+        runAnimation(
+          el,
+          [
+            { transform: `translate3d(${clamp(dx, -72, 72)}px, ${clamp(dy, -72, 72)}px, 0)` },
+            { transform: "translate3d(0, 0, 0)" },
+          ],
+          { duration: SPLIT_SETTLE_MS, easing: EASE_EXPO },
+        );
+      }
+    }
+    return;
+  }
+
+  // 3. Split Swap / Reorder: exact GPU FLIP glide when persisted panes exchange positions.
+  for (const id of persistedIds) {
+    const el = findPaneElement(grpEl, id);
+    const prev = prevRects.get(id);
+    const next = nextRects.get(id);
+    if (!el || !prev || !next || hasEmbeddedSurface(el)) continue;
+    const dx = prev.left - next.left;
+    const dy = prev.top - next.top;
+    if (Math.abs(dx) > 16 || Math.abs(dy) > 16) {
+      runAnimation(
+        el,
+        [
+          { transform: `translate3d(${clamp(dx, -320, 320)}px, ${clamp(dy, -320, 320)}px, 0)` },
+          { transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: SPLIT_SWAP_MS, easing: EASE_EXPO },
+      );
+    }
+  }
+}
+
+/** Smoothly glides the displaced split branch when double-clicking a divider to reset 50/50. */
+export function animateDividerReset(splitEl: HTMLElement | null, prevRatio: number, nextRatio: number): void {
+  if (!splitEl || !canAnimateStage() || Math.abs(prevRatio - nextRatio) < 0.01) return;
+  const isCol = splitEl.classList.contains("split-col");
+  const delta = (prevRatio - nextRatio) * 32;
+  const secondBranch = splitEl.lastElementChild;
+  if (!(secondBranch instanceof HTMLElement)) return;
+  const target = secondBranch.classList.contains("pane")
+    ? secondBranch
+    : secondBranch.querySelector<HTMLElement>(".pane");
+  if (!target || hasEmbeddedSurface(target)) return;
+  const dx = isCol ? 0 : clamp(delta, -28, 28);
+  const dy = isCol ? clamp(delta, -24, 24) : 0;
+  runAnimation(target, [{ transform: `translate3d(${dx}px, ${dy}px, 0)` }, { transform: "translate3d(0, 0, 0)" }], {
+    duration: 200,
+    easing: EASE_EXPO,
+  });
+}
+
+/** Captures current scroll-independent tab offsets without starting any animations. */
+export function measureTabStripOffsets(stripEl: HTMLElement): Map<string, TabOffsetSnap> {
+  const nextOffsets = new Map<string, TabOffsetSnap>();
+  const tabs = stripEl.querySelectorAll<HTMLElement>(".tab[data-key]");
+  for (const el of tabs) {
+    const key = el.dataset.key;
+    if (key) nextOffsets.set(key, { left: el.offsetLeft, top: el.offsetTop });
+  }
+  return nextOffsets;
+}
+
+/**
+ * Performs scroll-independent FLIP sliding for `.tab[data-key]` pills inside a tab strip
+ * whenever tabs are added, closed, or reordered, and gently animates newly inserted tabs in.
+ */
+export function animateTabStripFlip(
+  stripEl: HTMLElement,
+  prevOffsets: ReadonlyMap<string, TabOffsetSnap>,
+  replacedKey?: string | null,
+): Map<string, TabOffsetSnap> {
+  const nextOffsets = new Map<string, TabOffsetSnap>();
+  const tabs = stripEl.querySelectorAll<HTMLElement>(".tab[data-key]");
+  const canAnimate = canAnimateStage() && prevOffsets.size > 0;
+
+  for (const el of tabs) {
+    const key = el.dataset.key;
+    if (!key) continue;
+    const next: TabOffsetSnap = { left: el.offsetLeft, top: el.offsetTop };
+    nextOffsets.set(key, next);
+    if (!canAnimate) continue;
+
+    const prev = prevOffsets.get(key);
+    if (!prev) {
+      if (replacedKey && key === replacedKey) continue;
+      runAnimation(
+        el,
+        [
+          { opacity: 0.01, transform: "translate3d(-8px, 0, 0) scale(0.94)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0) scale(1)" },
+        ],
+        { duration: TAB_FLIP_MS, easing: EASE_EXPO },
+      );
+      continue;
+    }
+
+    const dx = prev.left - next.left;
+    const dy = prev.top - next.top;
+    if (Math.abs(dx) > 1 || Math.abs(dy) > 1) {
+      runAnimation(
+        el,
+        [
+          { transform: `translate3d(${clamp(dx, -260, 260)}px, ${clamp(dy, -120, 120)}px, 0)` },
+          { transform: "translate3d(0, 0, 0)" },
+        ],
+        { duration: TAB_FLIP_MS, easing: EASE_EXPO },
+      );
+    }
+  }
+
+  return nextOffsets;
+}
+
+/**
+ * Whisper-fast, pure-opacity tab reveal when switching between warm tabs in a pane.
+ * Pure opacity avoids creating any transform containing block; skips panels hosting
+ * `<webview>` / `<iframe>` surfaces or columns already running a cold-load crossfade.
+ */
+export function animateTabPanelReveal(panelEl: HTMLElement | null): void {
+  if (!panelEl || !canAnimateStage() || hasEmbeddedSurface(panelEl)) return;
+  if (panelEl.querySelector('.col[data-reveal="fade"]')) return;
+  runAnimation(panelEl, [{ opacity: 0.84 }, { opacity: 1 }], {
+    duration: TAB_REVEAL_MS,
+    easing: EASE_EXPO,
+  });
+}
+
+/**
+ * Mirror push-in entrance for Mobile / Web H5 Hub → Detail transitions, symmetric with
+ * interactive swipe-back. Uses pure GPU `transform` + `opacity` (or pure opacity when hosting
+ * embedded surfaces) with zero residual inline styles.
+ */
+export function animateMobileDetailEnter(stageEl: HTMLElement | null): Animation | null {
+  if (!stageEl || !canAnimateStage()) return null;
+  if (hasEmbeddedSurface(stageEl)) {
+    return runAnimation(stageEl, [{ opacity: 0.72 }, { opacity: 1 }], {
+      duration: 180,
+      easing: EASE_EXPO,
+    });
+  }
+  return runAnimation(
+    stageEl,
+    [
+      { opacity: 0.76, transform: "translate3d(20px, 0, 0)" },
+      { opacity: 1, transform: "translate3d(0, 0, 0)" },
+    ],
+    {
+      duration: MOBILE_DETAIL_ENTER_MS,
+      easing: EASE_EXPO,
+    },
+  );
+}
+
+/** Cancels any in-flight WAAPI motion registered on `el`. */
+export function cancelStageMotion(el: HTMLElement | null): void {
+  if (!el) return;
+  const anim = activeAnimations.get(el);
+  if (!anim) return;
+  activeAnimations.delete(el);
+  anim.cancel();
+}
+
+/**
+ * GPU-composited full-glide dock entrance for Left (`.sb`) and Right (`.rb`) sidebars paired with a
+ * single layout pass on `.app` (zero `grid-template-columns` layout storms).
+ * Left dock pairs `translate3d(-56%)` with a matching `clip-path: inset(... 56%)` seam clip so the
+ * panel glides cleanly out from the Rail / window edge without overlapping `.rail`; Right dock glides
+ * `.rb-in` from `translate3d(56%)` inside `.rb`'s clipped track.
+ * When pinning from hover-peek (`fromPeek: true`), uses a subtle continuous settle without an opacity dip.
+ */
+export function animateSidebarDockEnter(
+  panelEl: HTMLElement | null,
+  side: "left" | "right",
+  opts?: { fromPeek?: boolean; headerEl?: HTMLElement | null },
+): void {
+  if (!panelEl || !canAnimateStage()) return;
+  const dir = side === "left" ? -1 : 1;
+  const fromPeek = Boolean(opts?.fromPeek);
+  const keyframes: Keyframe[] = fromPeek
+    ? [{ transform: `translate3d(${dir * 10}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }]
+    : side === "left"
+      ? [
+          {
+            opacity: 0.25,
+            transform: "translate3d(-56%, 0, 0)",
+            clipPath: "inset(-8px -8px -8px 56%)",
+          },
+          {
+            opacity: 1,
+            transform: "translate3d(0, 0, 0)",
+            clipPath: "inset(-8px -8px -8px 0%)",
+          },
+        ]
+      : [
+          { opacity: 0.25, transform: "translate3d(56%, 0, 0)" },
+          { opacity: 1, transform: "translate3d(0, 0, 0)" },
+        ];
+  runAnimation(panelEl, keyframes, {
+    duration: fromPeek ? 170 : SIDEBAR_DOCK_ENTER_MS,
+    easing: EASE_EXPO,
+  });
+  if (opts?.headerEl) {
+    const headerDx = fromPeek ? dir * 8 : dir * 24;
+    runAnimation(
+      opts.headerEl,
+      fromPeek
+        ? [{ transform: `translate3d(${headerDx}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }]
+        : [
+            { opacity: 0.01, transform: `translate3d(${headerDx}px, 0, 0)` },
+            { opacity: 1, transform: "translate3d(0, 0, 0)" },
+          ],
+      {
+        duration: fromPeek ? 170 : SIDEBAR_DOCK_ENTER_MS,
+        easing: EASE_EXPO,
+      },
+    );
+  }
+}
+
+/**
+ * GPU-composited full-glide dock exit for a retreating docked Left or Right sidebar while `.stage`
+ * reclaims width immediately in one layout pass. Matches translation with edge `clip-path` so the
+ * drawer tucks smoothly behind the Rail / window edge without overlapping adjacent chrome or clipping
+ * its inner-edge elevation shadow.
+ */
+export function animateSidebarDockExit(panelEl: HTMLElement | null, side: "left" | "right"): Animation | null {
+  if (!panelEl || !canAnimateStage()) return null;
+  const keyframes: Keyframe[] =
+    side === "left"
+      ? [
+          { opacity: 1, transform: "translate3d(0, 0, 0)", clipPath: "inset(-24px -24px -24px 0%)" },
+          { opacity: 0.12, transform: "translate3d(-88%, 0, 0)", clipPath: "inset(-24px -24px -24px 88%)" },
+        ]
+      : [
+          { opacity: 1, transform: "translate3d(0, 0, 0)", clipPath: "inset(-24px 0% -24px -24px)" },
+          { opacity: 0.12, transform: "translate3d(88%, 0, 0)", clipPath: "inset(-24px 88% -24px -24px)" },
+        ];
+  return runAnimation(panelEl, keyframes, {
+    duration: SIDEBAR_DOCK_EXIT_MS,
+    easing: EASE_EXPO,
+    fill: "forwards",
+  });
+}
+
+/**
+ * Coordinated GPU directional settle on `.stage` when docked sidebars open or close, keeping text crisp
+ * (no scaleX distortion) and skipping panes that host embedded `<webview>` / `<iframe>` surfaces.
+ */
+export function animateStageDockSettle(stageEl: HTMLElement | null, deltaX: number): void {
+  if (!stageEl || !canAnimateStage() || Math.abs(deltaX) < 1) return;
+  if (hasEmbeddedSurface(stageEl)) return;
+  const clamped = clamp(deltaX, -32, 32);
+  runAnimation(stageEl, [{ transform: `translate3d(${clamped}px, 0, 0)` }, { transform: "translate3d(0, 0, 0)" }], {
+    duration: STAGE_DOCK_SETTLE_MS,
+    easing: EASE_EXPO,
+  });
+}
+
+/** Smooth GPU slide-out reveal when the optional Destination Rail is toggled back on. */
+export function animateRailReveal(railEl: HTMLElement | null): void {
+  if (!railEl || !canAnimateStage()) return;
+  runAnimation(
+    railEl,
+    [
+      { opacity: 0.25, transform: "translate3d(-100%, 0, 0)", clipPath: "inset(0 0 0 100%)" },
+      { opacity: 1, transform: "translate3d(0, 0, 0)", clipPath: "inset(0 0 0 0%)" },
+    ],
+    {
+      duration: RAIL_ENTER_MS,
+      easing: EASE_EXPO,
+    },
+  );
+}

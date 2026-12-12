@@ -1,0 +1,18 @@
+# @ramulus/relay-transport
+
+[简体中文](README.zh-CN.md)
+
+End-to-end HTTP and event-stream transport between a paired device and its Host.
+
+Before Noise encryption, `RelayMux` keeps FIFO order per stream and rotates streams after each record. Up to eight records of 4 KiB or less can pass waiting bulk traffic before its next turn. The 58 KiB payload ceiling and 512 KiB per-stream credit window stay unchanged. Socket backpressure starts with a 128 KiB window, grows on fast drains up to the configured limit, and returns to short bursts on slow drains. Cancelling a request cannot release shared backpressure.
+
+`createRelayFetch` takes a Relay endpoint, the Host ID and the Host's pinned Ed25519 public key. It uses the device's key when supplied and otherwise generates a key for the fetch adapter's lifetime. Using `ramulus-relay-v2`, it opens one persistent Device WebSocket authenticated through libp2p Noise XX and multiplexes concurrent HTTP requests and long-lived SSE streams (`RelayMux`) over that single encrypted session, with single-frame inline packing for small payloads (<= 54 KiB), client-initiated `"ping"` -> `"pong"` keepalives (zero-wake under Cloudflare Durable Objects WebSocket Hibernation), and passive edge RTT telemetry (`getRelayFetchTelemetry`). Cancellation resets only its stream without interrupting sibling streams.
+
+`startRelayHost` maintains one persistent outbound Host WebSocket (`role=host`, zero `role=bridge` sockets) and demultiplexes connected devices by 4-byte `sid` prefixes (`MuxedHostSessionStream`). Each device has its own Noise XX session. The transport forwards response chunks as the producer writes them. The injected handler receives a Fetch API request and the authenticated Noise device public key, applying the same Host permissions as direct routes. When the last request completes or is cancelled, the Device WebSocket remains reusable for up to 10 minutes of inactivity by default. On interruption the Client uses the original command and event recovery workflow.
+
+`generateRelayKey` returns unpadded base64url Ed25519 keys. Store private keys in the owning platform's credential storage. The private form contains 64 raw bytes and the public form contains 32. `relayPublicKey` derives the pin from a stored private key. `signRelayProvisionRequest` and `verifyRelayProvisionRequest` sign and verify Ed25519-authenticated stateless Host provisioning requests (`POST /v1/provision`). `unwrapEd25519Spki`, `wrapEd25519Spki`, `verifyEd25519Spki`, and `generateAndSignEd25519Spki` provide pure-JS RFC 8410 SPKI verification and ephemeral device-proof signing fallbacks for Android/older WebViews or non-secure LAN contexts where `crypto.subtle` lacks Ed25519 support. Relay registration and access tokens are separate from the keys and Host-issued credentials.
+
+- Entry: `src/index.ts`
+- Workspace dependencies: none
+
+[Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)

@@ -1,0 +1,389 @@
+// Local-first voice contracts: auto-managed Sherpa-ONNX offline STT & neural TTS,
+// Edge Neural TTS (zero-key default), and repaired language-aware System TTS fallback.
+import { z } from "zod";
+
+export const LocalSttEngine = z.enum(["sherpa_onnx", "whisper_cpp", "os_dictation"]);
+export type LocalSttEngine = z.infer<typeof LocalSttEngine>;
+
+export const LocalSttModelKind = z.enum(["sense_voice", "whisper", "whisper_ggml"]);
+export type LocalSttModelKind = z.infer<typeof LocalSttModelKind>;
+
+export const LocalSttModelId = z.enum(["sensevoice-small-int8", "whisper-tiny", "whisper-base", "whisper-turbo"]);
+export type LocalSttModelId = z.infer<typeof LocalSttModelId>;
+
+export const LocalSttModelTier = z.enum(["zh_en", "fast", "balanced", "high_accuracy"]);
+export type LocalSttModelTier = z.infer<typeof LocalSttModelTier>;
+
+export const VoiceDownloadMirror = z.enum(["official", "cn_mirror"]);
+export type VoiceDownloadMirror = z.infer<typeof VoiceDownloadMirror>;
+
+export const VoiceSttProvider = z.enum(["auto", "local_model", "os_dictation"]);
+export type VoiceSttProvider = z.infer<typeof VoiceSttProvider>;
+
+export const VoiceTtsProvider = z.enum(["edge_neural", "local_neural", "system"]);
+export type VoiceTtsProvider = z.infer<typeof VoiceTtsProvider>;
+
+export const QWEN_TTS_MODEL_ID = "qwen3-tts-1.7b-customvoice-4bit";
+export const QWEN_PCM_RATE = 24_000;
+/** RFC 2586 mono signed 16-bit PCM in network byte order. */
+export const QWEN_PCM_TYPE = "audio/L16;rate=24000;channels=1";
+export const QWEN_TTS_SPEAKERS = [
+  "Vivian",
+  "Serena",
+  "Uncle_Fu",
+  "Dylan",
+  "Eric",
+  "Ryan",
+  "Aiden",
+  "Ono_Anna",
+  "Sohee",
+] as const;
+
+export const LocalTtsModelKind = z.enum(["kokoro", "vits", "qwen_mlx"]);
+export type LocalTtsModelKind = z.infer<typeof LocalTtsModelKind>;
+
+export const LocalTtsModelId = z.enum([
+  "kokoro-int8-multi-lang-v1_1",
+  "vits-melo-tts-zh_en",
+  "vits-piper-zh-xiaoya-int8",
+  QWEN_TTS_MODEL_ID,
+]);
+export type LocalTtsModelId = z.infer<typeof LocalTtsModelId>;
+
+export const LocalTtsModelTier = z.enum(["bilingual", "natural", "fast"]);
+export type LocalTtsModelTier = z.infer<typeof LocalTtsModelTier>;
+
+export const LocalSttModelSpec = z.object({
+  id: LocalSttModelId,
+  engine: z.enum(["sherpa_onnx", "whisper_cpp"]),
+  modelKind: LocalSttModelKind,
+  tier: LocalSttModelTier,
+  /** Downloaded archive or single file name under modelsDir. */
+  fileName: z.string().min(1),
+  /** Extracted directory name for archive-based models (null for single-file weights). */
+  dirName: z.string().min(1).nullable().default(null),
+  sizeMb: z.number().positive(),
+  languages: z.array(z.string().min(1)).min(1),
+  officialUrl: z.string().url(),
+  cnMirrorUrl: z.string().url(),
+  /** Optional expected SHA-256 hex digest when pinned. */
+  sha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .default(null),
+  recommended: z.boolean().default(false),
+});
+export type LocalSttModelSpec = z.infer<typeof LocalSttModelSpec>;
+
+export const LocalSttModelStatus = LocalSttModelSpec.extend({
+  installed: z.boolean(),
+  active: z.boolean(),
+  downloading: z.boolean(),
+  progressPercent: z.number().min(0).max(100),
+  downloadedBytes: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative().nullable(),
+  localPath: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type LocalSttModelStatus = z.infer<typeof LocalSttModelStatus>;
+
+export const LocalTtsModelSpec = z.object({
+  id: LocalTtsModelId,
+  kind: LocalTtsModelKind,
+  tier: LocalTtsModelTier,
+  fileName: z.string().min(1),
+  dirName: z.string().min(1),
+  sizeMb: z.number().positive(),
+  languages: z.array(z.string().min(1)).min(1),
+  speakerCount: z.number().int().positive(),
+  defaultSpeakerId: z.number().int().nonnegative().default(0),
+  officialUrl: z.string().url(),
+  cnMirrorUrl: z.string().url(),
+  sha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .nullable()
+    .default(null),
+  recommended: z.boolean().default(false),
+});
+export type LocalTtsModelSpec = z.infer<typeof LocalTtsModelSpec>;
+
+export const LocalTtsModelStatus = LocalTtsModelSpec.extend({
+  installed: z.boolean(),
+  active: z.boolean(),
+  downloading: z.boolean(),
+  progressPercent: z.number().min(0).max(100),
+  downloadedBytes: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative().nullable(),
+  localPath: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type LocalTtsModelStatus = z.infer<typeof LocalTtsModelStatus>;
+
+export const SherpaRuntimeStatus = z.object({
+  installed: z.boolean(),
+  installing: z.boolean(),
+  managed: z.boolean(),
+  version: z.string().nullable(),
+  asrPath: z.string().nullable(),
+  ttsPath: z.string().nullable(),
+  progressPercent: z.number().min(0).max(100).default(0),
+  error: z.string().nullable(),
+});
+export type SherpaRuntimeStatus = z.infer<typeof SherpaRuntimeStatus>;
+
+const voiceConfigFields = z.object({
+  sttProvider: VoiceSttProvider,
+  activeModelId: LocalSttModelId.nullable(),
+  language: z.string().trim().min(2).max(16),
+  mirror: VoiceDownloadMirror,
+  ttsEnabled: z.boolean(),
+  ttsProvider: VoiceTtsProvider,
+  ttsRate: z.number().min(0.5).max(2.0),
+  /** Edge Neural voice ID, or `"auto"` for automatic language-matched neural voice selection. */
+  ttsEdgeVoice: z.string().trim().min(1).max(120),
+  /** Active local offline neural TTS model ID when `ttsProvider === "local_neural"`. */
+  ttsLocalModelId: LocalTtsModelId.nullable(),
+  /** Speaker ID (`sid`) for multi-speaker local TTS models such as Kokoro v1.1. */
+  ttsLocalSpeakerId: z.number().int().min(0).max(200),
+  /** Optional delivery direction for Qwen CustomVoice. */
+  ttsQwenStyle: z.string().trim().max(300).optional(),
+  ttsQwenKeepWarm: z.boolean().optional(),
+  /** Optional explicit OS/browser speechSynthesis voice name when `ttsProvider === "system"`. */
+  ttsVoice: z.string().trim().max(160).nullable(),
+});
+
+export const VoiceConfig = voiceConfigFields.extend({
+  sttProvider: voiceConfigFields.shape.sttProvider.default("auto"),
+  activeModelId: voiceConfigFields.shape.activeModelId.default("sensevoice-small-int8"),
+  language: voiceConfigFields.shape.language.default("auto"),
+  mirror: voiceConfigFields.shape.mirror.default("official"),
+  ttsEnabled: voiceConfigFields.shape.ttsEnabled.default(true),
+  ttsProvider: voiceConfigFields.shape.ttsProvider.default("edge_neural"),
+  ttsRate: voiceConfigFields.shape.ttsRate.default(1.0),
+  ttsEdgeVoice: voiceConfigFields.shape.ttsEdgeVoice.default("auto"),
+  ttsLocalModelId: voiceConfigFields.shape.ttsLocalModelId.default("kokoro-int8-multi-lang-v1_1"),
+  ttsLocalSpeakerId: voiceConfigFields.shape.ttsLocalSpeakerId.default(3),
+  ttsVoice: voiceConfigFields.shape.ttsVoice.default(null),
+});
+export type VoiceConfig = z.infer<typeof VoiceConfig>;
+
+// A settings update only contains explicit edits. Stored configuration supplies defaults on read.
+export const VoiceConfigUpdate = voiceConfigFields.partial();
+export type VoiceConfigUpdate = z.infer<typeof VoiceConfigUpdate>;
+
+export const LocalVoiceStatus = z.object({
+  config: VoiceConfig,
+  models: z.array(LocalSttModelStatus),
+  ttsModels: z.array(LocalTtsModelStatus).default([]),
+  sherpaRuntime: SherpaRuntimeStatus,
+  whisperCliAvailable: z.boolean(),
+  whisperCliPath: z.string().nullable(),
+  sherpaAvailable: z.boolean(),
+  sherpaTtsAvailable: z.boolean(),
+  modelsDir: z.string(),
+});
+export type LocalVoiceStatus = z.infer<typeof LocalVoiceStatus>;
+
+export const VoiceTranscribeResult = z.object({
+  text: z.string(),
+  language: z.string().nullable(),
+  durationMs: z.number().int().nonnegative(),
+  engine: LocalSttEngine,
+  modelId: LocalSttModelId.nullable(),
+});
+export type VoiceTranscribeResult = z.infer<typeof VoiceTranscribeResult>;
+
+export const VoiceSynthesizeRequest = z.object({
+  text: z.string().trim().min(1).max(6_000),
+  provider: z.enum(["edge_neural", "local_neural"]).optional(),
+  voice: z.string().trim().min(1).max(120).optional(),
+  rate: z.number().min(0.5).max(2.0).optional(),
+  modelId: LocalTtsModelId.optional(),
+  speakerId: z.number().int().min(0).max(200).optional(),
+  language: z.string().trim().min(2).max(16).optional(),
+});
+export type VoiceSynthesizeRequest = z.infer<typeof VoiceSynthesizeRequest>;
+
+export interface EdgeTtsVoicePreset {
+  readonly id: string;
+  readonly lang: string;
+  readonly gender: "female" | "male" | "auto";
+  readonly recommended?: boolean;
+}
+
+/** Curated Edge Neural TTS voices (zero API key, natural CN/EN mixed pronunciation). */
+export const EDGE_TTS_VOICES: readonly EdgeTtsVoicePreset[] = [
+  { id: "auto", lang: "auto", gender: "auto", recommended: true },
+  { id: "zh-CN-XiaoxiaoNeural", lang: "zh-CN", gender: "female", recommended: true },
+  { id: "zh-CN-YunxiNeural", lang: "zh-CN", gender: "male" },
+  { id: "zh-CN-XiaoyiNeural", lang: "zh-CN", gender: "female" },
+  { id: "zh-CN-YunjianNeural", lang: "zh-CN", gender: "male" },
+  { id: "zh-CN-YunyangNeural", lang: "zh-CN", gender: "male" },
+  { id: "zh-TW-HsiaoChenNeural", lang: "zh-TW", gender: "female" },
+  { id: "zh-HK-HiuGaaiNeural", lang: "zh-HK", gender: "female" },
+  { id: "en-US-AvaMultilingualNeural", lang: "en-US", gender: "female" },
+  { id: "en-US-AndrewMultilingualNeural", lang: "en-US", gender: "male" },
+  { id: "en-US-EmmaMultilingualNeural", lang: "en-US", gender: "female" },
+  { id: "ja-JP-NanamiNeural", lang: "ja-JP", gender: "female" },
+  { id: "ko-KR-SunHiNeural", lang: "ko-KR", gender: "female" },
+];
+
+export interface KokoroSpeakerPreset {
+  readonly sid: number;
+  readonly code: string;
+  readonly lang: "zh-CN" | "en-US";
+  readonly gender: "female" | "male";
+}
+
+/** Curated natural speakers for `kokoro-int8-multi-lang-v1_1` (103 speakers total). */
+export const KOKORO_SPEAKER_PRESETS: readonly KokoroSpeakerPreset[] = [
+  { sid: 3, code: "zf_001", lang: "zh-CN", gender: "female" },
+  { sid: 4, code: "zf_002", lang: "zh-CN", gender: "female" },
+  { sid: 10, code: "zf_008", lang: "zh-CN", gender: "female" },
+  { sid: 50, code: "zm_010", lang: "zh-CN", gender: "male" },
+  { sid: 55, code: "zm_015", lang: "zh-CN", gender: "male" },
+  { sid: 0, code: "af_maple", lang: "en-US", gender: "female" },
+  { sid: 1, code: "af_sol", lang: "en-US", gender: "female" },
+];
+
+const SHERPA_ASR_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models";
+const SHERPA_TTS_BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models";
+const CN_GH_PROXY = "https://gh-proxy.com/";
+
+/** Curated local offline STT model catalog backed by auto-managed Sherpa-ONNX runtime. */
+export const LOCAL_STT_MODELS: readonly LocalSttModelSpec[] = [
+  {
+    id: "sensevoice-small-int8",
+    engine: "sherpa_onnx",
+    modelKind: "sense_voice",
+    tier: "zh_en",
+    fileName: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2",
+    dirName: "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09",
+    sizeMb: 158,
+    languages: ["zh", "en", "yue", "ja", "ko"],
+    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2`,
+    sha256: null,
+    recommended: true,
+  },
+  {
+    id: "whisper-tiny",
+    engine: "sherpa_onnx",
+    modelKind: "whisper",
+    tier: "fast",
+    fileName: "sherpa-onnx-whisper-tiny.tar.bz2",
+    dirName: "sherpa-onnx-whisper-tiny",
+    sizeMb: 111,
+    languages: ["multi", "en", "zh"],
+    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-tiny.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-tiny.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+  {
+    id: "whisper-base",
+    engine: "sherpa_onnx",
+    modelKind: "whisper",
+    tier: "balanced",
+    fileName: "sherpa-onnx-whisper-base.tar.bz2",
+    dirName: "sherpa-onnx-whisper-base",
+    sizeMb: 198,
+    languages: ["multi", "en", "zh", "ja", "ko", "es", "fr", "de"],
+    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-base.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-base.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+  {
+    id: "whisper-turbo",
+    engine: "sherpa_onnx",
+    modelKind: "whisper",
+    tier: "high_accuracy",
+    fileName: "sherpa-onnx-whisper-turbo.tar.bz2",
+    dirName: "sherpa-onnx-whisper-turbo",
+    sizeMb: 538,
+    languages: ["multi", "en", "zh", "ja", "ko", "es", "fr", "de"],
+    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-turbo.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-turbo.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+];
+
+/** Offline TTS models for the managed Sherpa-ONNX and MLX runtimes. */
+export const LOCAL_TTS_MODELS: readonly LocalTtsModelSpec[] = [
+  {
+    id: "kokoro-int8-multi-lang-v1_1",
+    kind: "kokoro",
+    tier: "bilingual",
+    fileName: "kokoro-int8-multi-lang-v1_1.tar.bz2",
+    dirName: "kokoro-int8-multi-lang-v1_1",
+    sizeMb: 140,
+    languages: ["zh", "en"],
+    speakerCount: 103,
+    defaultSpeakerId: 3,
+    officialUrl: `${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_1.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_1.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+  {
+    id: "vits-melo-tts-zh_en",
+    kind: "vits",
+    tier: "natural",
+    fileName: "vits-melo-tts-zh_en.tar.bz2",
+    dirName: "vits-melo-tts-zh_en",
+    sizeMb: 159,
+    languages: ["zh", "en"],
+    speakerCount: 1,
+    defaultSpeakerId: 0,
+    officialUrl: `${SHERPA_TTS_BASE}/vits-melo-tts-zh_en.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_TTS_BASE}/vits-melo-tts-zh_en.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+  {
+    id: "vits-piper-zh-xiaoya-int8",
+    kind: "vits",
+    tier: "fast",
+    fileName: "vits-piper-zh_CN-xiao_ya-medium-int8.tar.bz2",
+    dirName: "vits-piper-zh_CN-xiao_ya-medium-int8",
+    sizeMb: 13,
+    languages: ["zh"],
+    speakerCount: 1,
+    defaultSpeakerId: 0,
+    officialUrl: `${SHERPA_TTS_BASE}/vits-piper-zh_CN-xiao_ya-medium-int8.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_TTS_BASE}/vits-piper-zh_CN-xiao_ya-medium-int8.tar.bz2`,
+    sha256: null,
+    recommended: false,
+  },
+  {
+    id: QWEN_TTS_MODEL_ID,
+    kind: "qwen_mlx",
+    tier: "natural",
+    fileName: QWEN_TTS_MODEL_ID,
+    dirName: QWEN_TTS_MODEL_ID,
+    sizeMb: 2205,
+    languages: ["zh", "en", "ja", "ko", "de", "fr", "ru", "pt", "es", "it"],
+    speakerCount: QWEN_TTS_SPEAKERS.length,
+    defaultSpeakerId: 0,
+    officialUrl: "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit",
+    cnMirrorUrl: "https://hf-mirror.com/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit",
+    sha256: null,
+    recommended: true,
+  },
+];
+
+export const VoiceRoutes = {
+  status: "/api/voice/status",
+  config: "/api/voice/config",
+  installRuntime: "/api/voice/runtime/install",
+  downloadModel: (id: string) => `/api/voice/models/${encodeURIComponent(id)}/download`,
+  deleteModel: (id: string) => `/api/voice/models/${encodeURIComponent(id)}`,
+  downloadTtsModel: (id: string) => `/api/voice/tts-models/${encodeURIComponent(id)}/download`,
+  deleteTtsModel: (id: string) => `/api/voice/tts-models/${encodeURIComponent(id)}`,
+  transcribe: "/api/voice/transcribe",
+  synthesize: "/api/voice/synthesize",
+} as const;

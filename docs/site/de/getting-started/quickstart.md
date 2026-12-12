@@ -1,0 +1,91 @@
+---
+title: Schnellstart
+description: Starten Sie Ramulus aus dem Quellcode, verbinden Sie Ihren ersten externen Coding-Agent, öffnen Sie einen Workspace und führen Sie Ihren ersten Durchlauf mit nativer Freigabe aus.
+section: getting-started
+order: 2
+---
+
+# Schnellstart
+
+[English](../../en/getting-started/quickstart.md)
+
+Installationsdateien und Versionshinweise findest du unter [GitHub Releases](https://github.com/ramulus-ai/ramulus/releases). Wähle die Datei für dein System und deinen Prozessor. Fehlt sie, starte Ramulus wie unten beschrieben aus dem Quellcode.
+
+- macOS · Apple Silicon (arm64) / Intel (x64) · `.dmg`
+- Windows · x64 · `.exe`
+- Linux · x64 · `.AppImage`, `.deb`, `.rpm`
+
+## Voraussetzungen
+
+| Anforderung | Empfohlene Version | Hinweise |
+| --- | --- | --- |
+| **Node.js** | `24.22.2` | Erforderlich für die Host-Laufzeit und die Build-Toolchain |
+| **pnpm** | `10.28.1` | Monorepo-Paketmanager (`corepack enable`) |
+| **Git** | `2.40+` | Erforderlich für mehrstufige Worktree- und Diff-Workflows |
+| **Externe Agent-CLI** | Mindestens 1 | z. B. `claude`, `codex`, `opencode`, `gemini`, `pi` oder jede ACP-v1-CLI |
+| **Rust-Toolchain** *(optional)* | Stable | Nur erforderlich, wenn der native Treiber `ramulus-computer` aus dem Quellcode neu gebaut wird |
+
+## 1. Abhängigkeiten installieren und starten
+
+```sh
+git clone https://github.com/ramulus-ai/ramulus.git
+cd ramulus
+
+# Workspace-Abhängigkeiten installieren
+pnpm install --frozen-lockfile
+
+# Desktop starten und den lokalen Host automatisch mitstarten (mit In-Process-HTTP-Hot-Swap)
+pnpm dev
+```
+
+Übliche Startmodi je nach Umgebung:
+
+| Befehl | Was gestartet wird |
+| --- | --- |
+| `pnpm dev` | Electron Desktop, verbunden mit dem verwalteten lokalen Host. |
+| `pnpm dev:all` | Zweistufiger Hot-Reloading-Host zusammen mit Desktop (ergänzen Sie `--web` für Web/H5 oder `--takeover`, um einen inaktiven verwalteten Host zu übernehmen). |
+| `pnpm host` | Lokaler Host-Dienst im Vordergrund ohne Desktop-Oberfläche (ideal für Headless-Linux-Server). |
+| `pnpm start:web` | Erstellt das Web/H5-PWA-Bundle und startet einen Host, der es ausliefert. Führen Sie `pnpm ramulus host pair` aus, um einen einmaligen Browser-Pairing-Link zu öffnen. |
+| `pnpm ramulus status` | Prüft, ob Ihr lokaler Host erreichbar ist, und gibt die autorisierten Workspaces aus. |
+
+## 2. Ersteinrichtung abschließen
+
+Gib auf [ramulus.app](https://ramulus.app) beim Verbinden die Host-Adresse und den achtstelligen Code ein, den du auf dem Rechner mit Ramulus unter **Einstellungen › Geräte koppeln** erzeugst. Du kannst auch eine Einladung einfügen oder das Gerät später koppeln. Auf dem Smartphone entfällt die Einrichtung der Navigationsleiste.
+
+Prüfe auf dem Rechner beim ersten Start oder später nach Bedarf die folgenden Einstellungen.
+
+- **Erscheinungsbild & Typografie** – Wählen Sie das helle oder dunkle Erscheinungsbild, eine von sechs OKLCH-Farbpaletten (`neutral`, `ramulus`, `paper`, `rose`, `iris`, `slate`) und eine Lesevoreinstellung (`Balanced`, `Modern Studio`, `Editorial Reading`, `Engineering Dense`, `Large Comfort`).
+- **Navigationsleiste & Layout** – Legen Sie fest, ob die `54px`-Navigationsleiste sichtbar bleibt und welche Bereiche (`Workbench`, `Computer`, `History`, `Plans`, `Spec`, `Library`, `Pet`) angeheftet sind.
+- **Agent-Erkennung** – Ramulus durchsucht automatisch Ihren `PATH` und übliche Installationspfade nach unterstützten externen Agent-CLIs, ohne deren Konfigurationsdateien zu verändern.
+- **Berechtigungen (macOS / Linux)** – Prüfen Sie optional die Systemberechtigungen für Bildschirmaufnahme, Bedienungshilfen, Lokales Netzwerk und Mikrofon, falls Sie Ramulus Computer, Spracheingabe oder LAN-Erkennung nutzen möchten.
+
+## 3. Ihren ersten externen Agent verbinden
+
+Wenn Sie Claude Code, Codex, OpenCode, Gemini CLI oder eine andere unterstützte CLI bereits im Terminal verwenden, **ist kein zusätzliches Login erforderlich** – Ramulus übernimmt Ihre native Authentifizierung automatisch.
+
+Sie können Executoren auch per CLI oder unter **Einstellungen › Agents** prüfen, installieren oder anmelden:
+
+```sh
+# Alle erkannten Executoren, Versionen und Anmeldestatus auflisten
+pnpm ramulus agents
+
+# Neueste offizielle Releases prüfen und einen Executor über seinen nativen Kanal installieren
+pnpm ramulus agents check
+pnpm ramulus agents install codex
+
+# Einheitlichen Login-Ablauf starten oder Zugangsdaten aus dem SecretVault verknüpfen
+pnpm ramulus agents login claude
+```
+
+## 4. Ein Project öffnen und den ersten Durchlauf starten
+
+1. Drücken Sie **`⌘O`** (macOS) oder **`Ctrl+O`** (Windows/Linux), um einen Ordner zu importieren, ein übergeordnetes Verzeichnis nach Git-Repositories zu durchsuchen oder direkt von GitHub zu klonen.
+2. Drücken Sie **`⌘T`**, um einen neuen Agent-Entwurf in diesem Workspace zu öffnen. Auf dem Host wird nichts gespeichert, bevor Sie Ihren ersten Prompt absenden.
+3. Wählen Sie **Executor**, **Modell**, **Thinking Effort / Fast Tier** und **Berechtigungsmodus** (`Read-only`, `Always ask`, `Auto` oder `Full access`).
+4. Senden Sie Ihren Prompt. Jede Tool-Berechtigungsanfrage, Rückfrage oder native Planung des externen Agents erscheint direkt im Gesprächsverlauf und leitet Ihre Entscheidung unmittelbar über das native Protokoll des Agents zurück.
+
+## Nächste Schritte
+
+- Erfahren Sie in [Kernkonzepte & Arbeitsmodell](work-model.md), wie Hosts, Projects, Workspaces, Worktrees und Agents zusammenspielen.
+- Entdecken Sie alle 18 integrierten Adapter und Custom ACP in der [Übersicht externer Agents](../agents/overview.md).
+- Koppeln Sie Ihr Smartphone oder einen weiteren Rechner unter [Multi-Host & selbst gehostetes Relay](../guides/multi-host-and-relay.md).

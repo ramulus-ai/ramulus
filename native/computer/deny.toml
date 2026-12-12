@@ -1,0 +1,29 @@
+# Automated license compliance gate for Ramulus Computer (`cargo deny check licenses`).
+# Enforces a strictly permissive OSI-approved dependency tree compatible with MIT distribution.
+# Explicitly excludes AGPL, GPL, LGPL, MPL-2.0, OFL-1.1, FSL, and SSPL.
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

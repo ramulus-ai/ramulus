@@ -1,0 +1,29 @@
+{
+  "name": "@ramulus/web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node ../../scripts/distribution-notices.mjs web dist",
+    "build:fixtures": "vite build --mode fixtures",
+    "preview": "vite preview",
+    "typecheck": "tsrs -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@ramulus/client": "workspace:*",
+    "@ramulus/core": "workspace:*",
+    "@ramulus/i18n": "workspace:*",
+    "@ramulus/workbench-ui": "workspace:*",
+    "react": "catalog:",
+    "react-dom": "catalog:"
+  },
+  "devDependencies": {
+    "@types/react": "catalog:",
+    "@types/react-dom": "catalog:",
+    "@vitejs/plugin-react": "catalog:",
+    "happy-dom": "catalog:",
+    "vite": "catalog:"
+  }
+}

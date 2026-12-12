@@ -1,0 +1,422 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { act, cleanup, render } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { KeyboardState } from "../shell/keyboard.ts";
+import { createKeyboardMotionController } from "../shell/keyboard-motion.ts";
+import { useCompactComposer } from "./use-compact-composer.ts";
+
+interface MockResizeObserverInstance {
+  callback: ResizeObserverCallback;
+  targets: Element[];
+}
+
+const observers: MockResizeObserverInstance[] = [];
+
+class MockResizeObserver implements ResizeObserver {
+  private readonly record: MockResizeObserverInstance;
+
+  constructor(callback: ResizeObserverCallback) {
+    this.record = { callback, targets: [] };
+    observers.push(this.record);
+  }
+
+  observe(target: Element) {
+    this.record.targets.push(target);
+  }
+
+  unobserve(target: Element) {
+    this.record.targets = this.record.targets.filter((t) => t !== target);
+  }
+
+  disconnect() {
+    this.record.targets = [];
+  }
+}
+
+function triggerResize() {
+  act(() => {
+    for (const obs of observers) {
+      obs.callback([], {} as ResizeObserver);
+    }
+  });
+}
+
+function setBoxSize(el: HTMLElement, { width, height }: { width: number; height: number }) {
+  Object.defineProperty(el, "clientWidth", { configurable: true, value: width });
+  Object.defineProperty(el, "clientHeight", { configurable: true, value: height });
+}
+
+function Harness({
+  enabled = true,
+  tier = "wide",
+  alwaysCompact = false,
+  resetKey,
+}: {
+  enabled?: boolean;
+  tier?: string;
+  alwaysCompact?: boolean;
+  resetKey?: string;
+}) {
+  const { box, compact, expanded } = useCompactComposer(enabled, { alwaysCompact, resetKey });
+  return (
+    <div className="app" data-tier={tier}>
+      <div className="pane-body">
+        <div
+          ref={box}
+          className="composer"
+          data-testid="composer"
+          data-compact={compact ? "auto" : "off"}
+          data-expanded={expanded ? "true" : "false"}
+        >
+          <input data-testid="editor" />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+describe("useCompactComposer responsive sizing", () => {
+  const originalResizeObserver = globalThis.ResizeObserver;
+  const originalMatchMedia = window.matchMedia;
+
+  beforeEach(() => {
+    observers.length = 0;
+    globalThis.ResizeObserver = MockResizeObserver;
+    document.documentElement.dataset.pointer = "fine";
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.ResizeObserver = originalResizeObserver;
+    window.matchMedia = originalMatchMedia;
+    delete document.documentElement.dataset.pointer;
+  });
+
+  it("collapses narrow fine-pointer windows even when shell tier is mobile", () => {
+    const { getByTestId } = render(<Harness tier="mobile" />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 456, height: 88 });
+    setBoxSize(pane, { width: 480, height: 540 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("stays in compact capsule mode across wide mobile panes when alwaysCompact is enabled and resets expansion on resetKey change", () => {
+    const { getByTestId, rerender } = render(<Harness tier="mobile" alwaysCompact resetKey="pet-a" />);
+    const composer = getByTestId("composer");
+    const editor = getByTestId("editor");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 640, height: 88 });
+    setBoxSize(pane, { width: 680, height: 800 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("false");
+
+    act(() => {
+      editor.focus();
+    });
+    expect(composer.dataset.expanded).toBe("true");
+
+    rerender(<Harness tier="mobile" alwaysCompact resetKey="pet-b" />);
+    expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("false");
+  });
+
+  it("collapses coarse-pointer phone panes into a sleek single-line Liquid Glass pill at rest", () => {
+    document.documentElement.dataset.pointer = "coarse";
+    const { getByTestId } = render(<Harness tier="mobile" />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 370, height: 88 });
+    setBoxSize(pane, { width: 390, height: 740 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("collapses short coarse-pointer panes (split view or short landscape)", () => {
+    document.documentElement.dataset.pointer = "coarse";
+    const { getByTestId } = render(<Harness tier="mobile" />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 370, height: 88 });
+    setBoxSize(pane, { width: 390, height: 260 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("collapses wide panes when vertical height is short, and stays expanded when generous", () => {
+    const { getByTestId } = render(<Harness tier="wide" />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 720, height: 108 });
+    setBoxSize(pane, { width: 900, height: 760 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("off");
+
+    setBoxSize(pane, { width: 900, height: 340 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("stays compact across pointer modality switches on narrow phone panes", async () => {
+    document.documentElement.dataset.pointer = "coarse";
+    const { getByTestId } = render(<Harness tier="mobile" />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(composer, { width: 440, height: 88 });
+    setBoxSize(pane, { width: 460, height: 600 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+
+    await act(async () => {
+      document.documentElement.dataset.pointer = "fine";
+      await Promise.resolve();
+    });
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("reverses from the visible rim and releases both layers when the capsule is interrupted", () => {
+    vi.useFakeTimers();
+    const animations: { cancel: ReturnType<typeof vi.fn>; onfinish?: () => void }[] = [];
+    const animate = vi.fn(() => {
+      const animation = { cancel: vi.fn() };
+      animations.push(animation);
+      return animation;
+    });
+    const original = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+    Object.defineProperty(Element.prototype, "animate", { configurable: true, value: animate });
+    try {
+      const { getByTestId, rerender } = render(<Harness tier="mobile" alwaysCompact resetKey="one" />);
+      const composer = getByTestId("composer");
+      composer.style.cssText = "--motion-sheet: 300ms; --motion-sheet-exit: 220ms; --ease-standard: ease;";
+      const surface = document.createElement("span");
+      surface.className = "composer-surface";
+      composer.prepend(surface);
+      surface.getBoundingClientRect = () => {
+        const height = composer.dataset.expanded === "true" || composer.dataset.morphing ? 100 : 60;
+        return new DOMRect(0, 800 - height, 360, height);
+      };
+      const editor = getByTestId("editor");
+      act(() => editor.focus());
+      const upper = composer.querySelector<HTMLElement>(".composer-surface-top");
+      expect(upper).toBeTruthy();
+      if (!upper) return;
+      upper.getBoundingClientRect = () => new DOMRect(0, 720, 360, 100);
+      act(() => {
+        editor.blur();
+        vi.advanceTimersByTime(32);
+      });
+      expect(animations[0]?.cancel).toHaveBeenCalled();
+      expect(animate).toHaveBeenNthCalledWith(
+        3,
+        [
+          expect.objectContaining({ transform: "translate3d(0px, 20px, 0)" }),
+          expect.objectContaining({ transform: "translate3d(0px, 40px, 0)" }),
+        ],
+        expect.objectContaining({ duration: 220 * Math.sqrt(0.5) }),
+      );
+      animations[0]?.onfinish?.();
+      expect(composer.querySelectorAll(".composer-surface")).toHaveLength(2);
+      rerender(<Harness tier="mobile" alwaysCompact resetKey="two" />);
+      expect(composer.querySelectorAll(".composer-surface")).toHaveLength(1);
+      expect(composer.style.marginTop).toBe("");
+      expect(composer.dataset.morphing).toBeUndefined();
+    } finally {
+      if (original) Object.defineProperty(Element.prototype, "animate", original);
+      else Reflect.deleteProperty(Element.prototype, "animate");
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers blur collapse while keyboard motion is animating and collapses once settled", async () => {
+    vi.useFakeTimers();
+    try {
+      const { getByTestId } = render(<Harness tier="mobile" />);
+      const composer = getByTestId("composer");
+      const pane = composer.closest<HTMLElement>(".pane-body")!;
+      setBoxSize(composer, { width: 370, height: 88 });
+      setBoxSize(pane, { width: 390, height: 740 });
+      triggerResize();
+      expect(composer.dataset.compact).toBe("auto");
+
+      const textarea = document.createElement("textarea");
+      composer.appendChild(textarea);
+      act(() => {
+        textarea.focus();
+        textarea.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+      });
+      expect(composer.dataset.expanded).toBe("true");
+
+      // Start an active keyboard-motion session on a mock stage dock
+      const stageApp = document.createElement("div");
+      stageApp.className = "app";
+      stageApp.dataset.tier = "mobile";
+      stageApp.innerHTML = `<main class="stage"><div class="conv"><div class="dock" style="padding-bottom: 44px;"></div></div></main>`;
+      document.body.appendChild(stageApp);
+      const dock = stageApp.querySelector<HTMLElement>(".dock")!;
+      Object.defineProperty(dock, "getBoundingClientRect", {
+        configurable: true,
+        value: () => new DOMRect(0, 760, 390, 84),
+      });
+      if (typeof Element.prototype.animate !== "function") {
+        Object.defineProperty(Element.prototype, "animate", {
+          configurable: true,
+          writable: true,
+          value: vi.fn(() => ({ cancel: vi.fn(), finished: Promise.resolve(), onfinish: null, oncancel: null })),
+        });
+      }
+      const ctrl = createKeyboardMotionController({ getAppEl: () => stageApp, commitLayout: () => {} });
+      const baseKb: KeyboardState = {
+        inset: 0,
+        rawHeight: 0,
+        targetHeight: null,
+        open: false,
+        phase: "closed",
+        durationMs: 0,
+        easing: "cubic-bezier(0.2, 0, 0, 1)",
+        viewportOffsetTop: 0,
+        viewportHeight: 844,
+        viewportDurationMs: 0,
+        stableHeight: 844,
+      };
+      try {
+        ctrl.apply(baseKb, 1, false, false);
+        ctrl.apply(
+          { ...baseKb, inset: 120, rawHeight: 120, targetHeight: 336, open: true, phase: "opening" },
+          1,
+          false,
+          true,
+        );
+
+        // Blur while keyboard motion is active -> collapse is deferred so `.dock` doesn't jump mid-air!
+        act(() => {
+          textarea.blur();
+          textarea.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+          vi.advanceTimersByTime(32);
+        });
+        expect(composer.dataset.expanded).toBe("true");
+
+        // Once keyboard motion settles -> deferred collapse runs cleanly!
+        act(() => {
+          ctrl.apply({ ...baseKb, inset: 336, rawHeight: 336, open: true, phase: "open" }, 1, false, false);
+        });
+        expect(composer.dataset.expanded).toBe("false");
+      } finally {
+        ctrl.dispose();
+        stageApp.remove();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("Responsive dialog and composer CSS guardrails", () => {
+  const stylesDir = resolve(import.meta.dirname, "../styles");
+  const baseCss = readFileSync(resolve(stylesDir, "base.css"), "utf8");
+  const touchCss = readFileSync(resolve(stylesDir, "touch.css"), "utf8");
+  const mobileCss = readFileSync(resolve(stylesDir, "mobile.css"), "utf8");
+  const settingsCss = readFileSync(resolve(stylesDir, "settings.css"), "utf8");
+
+  it("scales modal dialogs monotonically via --dlg-max-w and --dlg-scale tokens", () => {
+    expect(baseCss).toContain("--dlg-max-w:");
+    expect(baseCss).toContain("--dlg-scale:");
+    expect(baseCss).toContain("calc(var(--dlg-max-w) * var(--dlg-scale))");
+    expect(touchCss).toContain("@media (max-width: 440px)");
+    expect(touchCss).toMatch(/\.dlg\.is-mobile-sheet\.wiz\s*\{[^}]*min-height:\s*0;/);
+    expect(touchCss).not.toContain("min-height: min(460px");
+  });
+
+  it("keeps Command Palette and Shortcut Cheatsheet scaled cleanly without grid collapse", () => {
+    expect(mobileCss).toMatch(/\.dlg\.pal-mobile\s*\{[^}]*calc\(var\(--dlg-max-w/);
+    expect(mobileCss).not.toMatch(/\.dlg\.pal-mobile\s*\{[^}]*width:\s*100%;\s*max-width:\s*none;/);
+    expect(settingsCss).toMatch(/\.dlg\.cs-dlg\s*\{[^}]*--dlg-max-w:\s*860px;/);
+    expect(settingsCss).not.toMatch(/\.cs-veil\s*\{[^}]*display:\s*grid;/);
+  });
+
+  it("scopes iOS/coarse 16px anti-zoom rule away from fine-pointer narrow desktop windows", () => {
+    expect(mobileCss).toContain(':root:is([data-os="ios"], [data-os="ipados"], [data-pointer="coarse"])');
+    expect(mobileCss).not.toContain(':root:is([data-tier="mobile"], [data-os="ios"], [data-os="ipados"])');
+  });
+
+  it("keeps the composer toolbar on a single row with progressive @container composer compression", () => {
+    const threadCss = readFileSync(resolve(stylesDir, "thread.css"), "utf8");
+    expect(threadCss).toContain("container-name: composer;");
+    expect(threadCss).toContain("@container composer (max-width: 540px)");
+    expect(threadCss).toContain("@container composer (max-width: 420px)");
+    expect(threadCss).toContain("@container composer (max-width: 390px)");
+    expect(threadCss).toContain(":where(.cbar .r) .chip:not(.icon)");
+    expect(threadCss).not.toMatch(/\.cbar\s*\{[^}]*flex-wrap:\s*wrap;/);
+    expect(threadCss).not.toContain('.composer[data-compact="auto"] .cbar > .l {\n    flex-basis: 100%;');
+    expect(touchCss).toContain("@container composer (max-width: 520px)");
+    expect(touchCss).toContain("@container composer (max-width: 400px)");
+  });
+
+  it("keeps mobile composer GPU-composited (zero backdrop-filter blur and zero layout-reflow keyboard transitions)", () => {
+    const shellCss = readFileSync(resolve(stylesDir, "shell.css"), "utf8");
+    const composerRule =
+      /\.app\[data-tier="mobile"\]\s+\.composer:not\(\[data-compact="auto"\]\),\s*\.app\[data-tier="mobile"\]\s+\.composer\[data-compact="auto"\]\s*>\s*\.composer-surface\s*\{[\s\S]*?\}/.exec(
+        mobileCss,
+      )?.[0] ?? "";
+    expect(composerRule).toContain("background: var(--glass-composer);");
+    expect(composerRule).not.toContain("backdrop-filter");
+    // Dock, mobile hub pane-body, dialogs, BottomSheets, tablet sidebars, and keyboard-viewport rely on
+    // single-pass GPU translate3d glides, never per-frame layout transitions on padding-bottom / margin-bottom / bottom / height.
+    expect(mobileCss).not.toMatch(/\.app\[data-tier="mobile"\]\s+\.dock\s*\{[^}]*transition:\s*padding-bottom/);
+    expect(mobileCss).not.toMatch(/\.dock\s*\{[^}]*transition:\s*margin-bottom/);
+    expect(shellCss).not.toMatch(/\.app\[data-keyboard-viewport\]\s*\{[^}]*transition:\s*height/);
+    expect(baseCss).not.toMatch(/\.veil\s*\{[^}]*transition:\s*padding-bottom/);
+    expect(touchCss).not.toMatch(/\.veil\.is-mobile-dlg\s*\{[^}]*transition:\s*padding-bottom/);
+    expect(touchCss).not.toMatch(/\.rsheet\s*\{[^}]*bottom\s+var\(--kb-duration/);
+    expect(shellCss).not.toMatch(/\.app\[data-left-seat="sheet"\]\s+\.sb\s*\{[^}]*padding-bottom\s+var\(--kb-duration/);
+    expect(shellCss).not.toMatch(
+      /\.app\[data-right-seat="sheet"\]\s+\.rb\s*\{[^}]*padding-bottom\s+var\(--kb-duration/,
+    );
+    // Tablet Web/H5 medium-sheet sidebars must stay anchored inside `.app[data-keyboard-viewport]`
+    // spanning the full CSS Grid area (`1 / -1`) so `top`/`bottom` resolve against `.app`, not row 2.
+    expect(shellCss).toContain('.app[data-keyboard-viewport][data-left-seat="sheet"] .sb');
+    expect(shellCss).toContain('.app[data-keyboard-viewport][data-right-seat="sheet"] .rb');
+    expect(shellCss).toMatch(
+      /\.app\[data-keyboard-viewport\]\[data-right-seat="sheet"\]\s+\.rb\s*\{[^}]*position:\s*absolute;[^}]*grid-column:\s*1\s*\/\s*-1;[^}]*grid-row:\s*1\s*\/\s*-1;/,
+    );
+    // Bottom corner clearance must not override inheriting custom properties on :root[data-kb-open="true"].
+    expect(baseCss).not.toMatch(/:root\[data-kb-open="true"\]\s*\{[^}]*--corner-bl-x/);
+  });
+
+  it("drives compact composer and expand surface motion strictly on GPU (zero layout-reflow WAAPI)", () => {
+    const hookSrc = readFileSync(resolve(import.meta.dirname, "use-compact-composer.ts"), "utf8");
+    const modeBarSrc = readFileSync(resolve(import.meta.dirname, "ComposerModeBar.tsx"), "utf8");
+    const onboardingCss = readFileSync(resolve(import.meta.dirname, "../onboarding/onboarding.css"), "utf8");
+
+    expect(hookSrc).toContain("translate3d(");
+    expect(hookSrc).not.toContain("borderRadius:");
+    expect(modeBarSrc).not.toMatch(/height:\s*`\$\{fromH\}px`/);
+    expect(onboardingCss).not.toMatch(/\.ob\s*\{[^}]*transition:\s*padding-bottom/);
+    expect(mobileCss).not.toMatch(/\.mob-bnav-wrap::before\s*\{[^}]*position:\s*fixed;/);
+
+    // Bottom-anchored bloom, data-corner-fit="off" keyboard inset parity, and GPU blur pausing on active motion.
+    const threadCss = readFileSync(resolve(stylesDir, "thread.css"), "utf8");
+    expect(threadCss).toMatch(/\.composer-surface\s*\{[^}]*transform-origin:\s*bottom;/);
+    expect(touchCss).toMatch(
+      /:root\[data-corner-fit="off"\]\s+\.rsheet:is\(\.is-on,\s*\[data-open="true"\]\)\s*\{[^}]*bottom:\s*var\(--kb-inset,\s*0px\);/,
+    );
+    expect(touchCss).toMatch(
+      /:root\[data-corner-fit="off"\]\s+\.veil\.is-mobile-dlg\s*\{[^}]*var\(--kb-inset,\s*0px\)/,
+    );
+    expect(touchCss).toContain('.rsheet[data-sheet-animating="true"]');
+    expect(touchCss).toContain('[data-overlay-exit="true"] :is(.dlg, .rsheet, .pop)');
+    expect(mobileCss).toContain(':root[data-tier="mobile"][data-kb-animating="true"]');
+  });
+});

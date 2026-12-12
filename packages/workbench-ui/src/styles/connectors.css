@@ -1,0 +1,817 @@
+/* Shared styles for ServiceBrandIcon, Composio ConnectorsPanel, Login Wizard, and In-Chat Connect Cards. */
+
+/* ── Shared Service Brand Tile ── */
+.svc-brand-tile {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 3%, var(--surface));
+  color: var(--secondary);
+  box-shadow: inset 0 1px 0 var(--stage-rim);
+}
+.svc-brand-tile.is-brand {
+  background: var(--raised);
+  color: var(--text);
+}
+:root[data-appearance="dark"] .svc-brand-tile.is-brand {
+  background: color-mix(in oklab, var(--text) 6%, var(--raised));
+  border-color: color-mix(in oklab, var(--text) 12%, var(--border));
+  color: var(--text);
+}
+:root[data-appearance="dark"] .svc-brand-tile.is-site-img,
+:root[data-appearance="dark"] .svc-brand-tile:has(> .svc-brand-img) {
+  background: color-mix(in oklab, var(--text) 18%, var(--raised));
+  border-color: color-mix(in oklab, var(--text) 22%, var(--border));
+  box-shadow: inset 0 1px 0 var(--glass-pill-rim, var(--stage-rim));
+}
+.svc-brand-svg {
+  width: 58%;
+  height: 58%;
+  display: block;
+}
+.svc-brand-img {
+  border-radius: calc(var(--radius-nav) - 4px);
+  object-fit: contain;
+  display: block;
+}
+
+/* ── Composio Connectors Panel & Guided OAuth Wizard ── */
+.conn-panel {
+  display: grid;
+  gap: 16px;
+}
+.head-row + .conn-panel {
+  margin-top: 14px;
+}
+.conn-hero {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 16px 20px;
+  padding: 18px 20px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in oklab, var(--brand-accent) 8%, transparent) 0%, transparent 58%),
+    var(--raised);
+  box-shadow:
+    inset 0 1px 0 var(--stage-rim),
+    var(--elevation-raised);
+}
+.conn-hero.is-connected {
+  border-color: color-mix(in oklab, var(--status-accepted) 32%, var(--border));
+  background:
+    radial-gradient(110% 130% at 0% 0%, color-mix(in oklab, var(--status-accepted) 8%, transparent) 0%, transparent 55%),
+    var(--raised);
+}
+.conn-hero-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.conn-hero-icon {
+  border-radius: calc(var(--radius-card) - 8px);
+}
+.conn-hero-copy {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+.conn-hero-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.doc .conn-hero-title-row > h3,
+.conn-hero-title-row > h3 {
+  margin: 0;
+  font-size: var(--text-title, 16px);
+  font-weight: var(--weight-semibold);
+  line-height: 1.25;
+  letter-spacing: -0.015em;
+  color: var(--text);
+}
+.conn-targets-chip {
+  align-self: center;
+}
+.conn-hero-desc {
+  margin: 0;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  line-height: 1.48;
+  text-wrap: pretty;
+}
+.conn-gateway-relation {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--tertiary);
+  line-height: 1.48;
+  text-wrap: pretty;
+}
+.conn-hero-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.conn-view-mcp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 8%, var(--raised));
+  color: var(--text);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-spring);
+}
+@media (hover: hover) and (pointer: fine) {
+  .conn-view-mcp-btn:hover {
+    background: color-mix(in oklab, var(--brand-accent) 14%, var(--raised));
+    border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+  }
+}
+.conn-view-mcp-btn:active {
+  transform: scale(0.96);
+}
+.conn-view-mcp-btn:focus-visible {
+  outline: none;
+  border-color: color-mix(in oklab, var(--focus) 65%, var(--border));
+  box-shadow: var(--focus-glow);
+}
+.conn-hero-preview {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+.conn-mini-tile {
+  border-radius: var(--radius-mark);
+}
+.conn-hero-more {
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5%, var(--surface));
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+}
+.conn-hero-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  flex: none;
+}
+.conn-pet-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.conn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+.conn-pill.is-on {
+  border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  background: var(--selection);
+  color: var(--text);
+}
+.conn-cats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.conn-cat-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .conn-cat-btn:hover:not(.is-active),
+  .conn-pill:hover:not(.is-on) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+.conn-cat-btn.is-active {
+  background: var(--selection);
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+.conn-hero-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.conn-status-pill {
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  line-height: 1;
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+  color: var(--brand-accent);
+  flex: none;
+}
+.conn-status-pill.is-ok {
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+  color: var(--status-accepted);
+}
+.conn-status-pill.is-pending {
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+  color: var(--status-attention);
+}
+.conn-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: currentColor;
+}
+.conn-handoff-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 30%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 6%, var(--raised));
+  box-shadow: var(--elevation-raised);
+}
+.conn-handoff-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 200px;
+  min-width: 0;
+  font-size: var(--text-caption);
+}
+.conn-handoff-copy > strong {
+  font-size: var(--text-nav);
+  color: var(--text);
+}
+.conn-handoff-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.conn-error-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.conn-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+}
+.conn-toolbar .lib-mkt-cats {
+  margin-bottom: 0;
+}
+.conn-search {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 8px 0 12px;
+  min-width: 248px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  color: var(--secondary);
+}
+.conn-search:focus-within {
+  border-color: color-mix(in oklab, var(--focus) 65%, var(--border));
+  box-shadow: var(--focus-glow);
+  color: var(--text);
+}
+.conn-search > input {
+  flex: 1 1 0;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-caption);
+  outline: none;
+}
+.conn-search > input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+.conn-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(268px, 1fr));
+  gap: 12px;
+}
+.conn-app-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow:
+    inset 0 1px 0 var(--stage-rim),
+    var(--elevation-raised);
+  min-width: 0;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-expo),
+    transform var(--motion-surface) var(--ease-spring);
+}
+.conn-app-card.is-linked {
+  border-color: color-mix(in oklab, var(--status-accepted) 30%, var(--border));
+}
+.conn-app-card.is-custom {
+  border-style: dashed;
+}
+@media (hover: hover) and (pointer: fine) {
+  .conn-app-card:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 32%, var(--border));
+    box-shadow:
+      inset 0 1px 0 var(--stage-rim),
+      var(--elevation-floating, var(--elevation-raised));
+    transform: translateY(-1px);
+  }
+}
+.conn-app-top {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+}
+.conn-app-titles {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.conn-app-titles > strong {
+  font-size: var(--text-nav);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.conn-app-cat {
+  font-size: var(--text-micro);
+  color: var(--tertiary);
+}
+.conn-app-desc {
+  margin: 0;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  line-height: 1.46;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-wrap: pretty;
+}
+.conn-app-foot {
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.conn-app-foot-meta {
+  font-size: var(--text-micro);
+}
+.conn-direct-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+.conn-direct-footer-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 240px;
+  min-width: 0;
+  line-height: 1.45;
+  text-wrap: pretty;
+}
+.conn-direct-footer-copy > svg {
+  flex: none;
+  color: var(--tertiary);
+}
+.conn-direct-footer > .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* ── Composio Login Wizard (.dlg.wiz.conn-login-dialog) ── */
+.dlg.conn-login-dialog {
+  --dlg-max-w: 540px;
+}
+.conn-wiz {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.conn-wiz-card {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 26%, var(--border));
+  background:
+    radial-gradient(120% 130% at 0% 0%, color-mix(in oklab, var(--brand-accent) 7%, transparent) 0%, transparent 60%),
+    var(--raised);
+}
+.conn-wiz-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.conn-wiz-card-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+.conn-wiz-card-copy > strong {
+  font-size: var(--text-nav);
+  color: var(--text);
+}
+.conn-wiz-card-copy > span {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+.conn-wiz-highlights {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.conn-wiz-highlights > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.conn-wiz-primary-row {
+  display: flex;
+  justify-content: flex-start;
+}
+.conn-apikey-form {
+  display: grid;
+  gap: 10px;
+}
+.conn-apikey-hint {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+}
+.conn-apikey-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.conn-waiting-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+  padding: 18px 12px 10px;
+}
+.conn-waiting-stage > h4 {
+  margin: 0;
+  font-size: var(--text-title, 16px);
+}
+.conn-waiting-stage > p {
+  margin: 0;
+  max-width: 38ch;
+  font-size: var(--text-meta);
+  line-height: 1.5;
+}
+.conn-waiting-halo {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 78px;
+  height: 78px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--brand-accent) 11%, transparent);
+}
+.conn-waiting-halo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  border: 2px solid color-mix(in oklab, var(--brand-accent) 36%, transparent);
+  pointer-events: none;
+  animation: conn-pulse 2.2s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+@keyframes conn-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.32);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.32);
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .conn-waiting-halo::after {
+    animation: none;
+    opacity: 0;
+    will-change: auto;
+  }
+  .conn-view-mcp-btn {
+    transition-duration: 0.01ms;
+  }
+}
+.conn-waiting-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}
+.conn-done-pills {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── In-Chat Composio Connect Link Card ── */
+.chat-conn-cards {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+.chat-conn-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background:
+    radial-gradient(120% 140% at 0% 0%, color-mix(in oklab, var(--brand-accent) 7%, transparent) 0%, transparent 60%),
+    var(--raised);
+  box-shadow:
+    inset 0 1px 0 var(--stage-rim),
+    var(--elevation-raised);
+}
+.chat-conn-card.is-done {
+  border-color: color-mix(in oklab, var(--status-accepted) 34%, var(--border));
+}
+.chat-conn-card-main {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.chat-conn-card-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.chat-conn-card-copy > strong {
+  font-size: var(--text-nav);
+  color: var(--text);
+}
+.chat-conn-card-copy > span {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.chat-conn-card-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── Pet Settings Connected Apps & Capabilities Card ── */
+.pet-cap-card-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+.pet-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--raised);
+}
+.pet-cap-row-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+.pet-cap-row-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.pet-cap-row-copy > strong {
+  font-size: var(--text-nav);
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pet-cap-row-copy > span {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.pet-cap-row-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.pet-cap-app-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 4px;
+}
+.pet-cap-app-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 4px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--hairline);
+  background: var(--surface);
+  font-size: var(--text-micro);
+  color: var(--text);
+}
+
+@container pane (max-width: 720px) {
+  .conn-hero-right {
+    align-items: flex-start;
+    width: 100%;
+  }
+  .conn-direct-footer {
+    align-items: flex-start;
+  }
+}
+
+:root[data-tier="mobile"] .conn-hero {
+  padding: 14px 15px;
+}
+:root[data-tier="mobile"] .conn-direct-footer {
+  padding: 12px 14px;
+}
+:root[data-tier="mobile"] .conn-hero-right {
+  align-items: flex-start;
+  width: 100%;
+}
+:root[data-tier="mobile"] .conn-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+}
+:root[data-tier="mobile"] .conn-cats {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 0 20px 2px 0;
+  -webkit-mask-image: linear-gradient(90deg, black 0%, black calc(100% - 22px), transparent 100%);
+  mask-image: linear-gradient(90deg, black 0%, black calc(100% - 22px), transparent 100%);
+}
+:root[data-tier="mobile"] .conn-cats::-webkit-scrollbar {
+  display: none;
+}
+:root[data-tier="mobile"] .conn-cat-btn {
+  flex-shrink: 0;
+}
+:root[data-tier="mobile"] .conn-search {
+  width: 100%;
+  min-width: 0;
+}
+:root[data-tier="mobile"] .conn-grid {
+  grid-template-columns: 1fr;
+}
+
+@media (pointer: coarse) {
+  .conn-cat-btn,
+  .conn-pill,
+  .conn-view-mcp-btn {
+    min-height: 44px;
+    padding-inline: 14px;
+  }
+  .conn-search {
+    min-height: 44px;
+  }
+  .conn-search > .lib-search-clear {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .conn-app-foot .btn,
+  .conn-direct-footer > .btn {
+    min-height: 44px;
+    padding-inline: 14px;
+  }
+}
+
+:root[data-pointer="coarse"] .conn-cat-btn,
+:root[data-pointer="coarse"] .conn-pill,
+:root[data-pointer="coarse"] .conn-view-mcp-btn {
+  min-height: 44px;
+  padding-inline: 14px;
+}
+:root[data-pointer="coarse"] .conn-search {
+  min-height: 44px;
+}
+:root[data-pointer="coarse"] .conn-search > .lib-search-clear {
+  min-width: 44px;
+  min-height: 44px;
+}
+:root[data-pointer="coarse"] .conn-app-foot .btn,
+:root[data-pointer="coarse"] .conn-direct-footer > .btn {
+  min-height: 44px;
+  padding-inline: 14px;
+}

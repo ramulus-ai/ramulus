@@ -1,0 +1,1031 @@
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { AgentSession } from "@ramulus/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { claudeArgs, claudeToolKind, createClaudeAdapter, toClaudeModels } from "./claude.ts";
+import { binaryOverrideVar } from "./internal/process.ts";
+import { EventLog, fixtureEnv, startOptions } from "./testing/harness.ts";
+
+const sessions: AgentSession[] = [];
+const tempDirs: string[] = [];
+afterEach(async () => {
+  await Promise.all(sessions.splice(0).map((s) => s.close()));
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+async function open(mode: "ask" | "auto" | "full" = "ask") {
+  const fx = fixtureEnv("claude", "fake-claude.mjs");
+  const adapter = createClaudeAdapter({ env: fx.env });
+  const session = await adapter.start(startOptions(fx.dir, { permissionMode: mode, model: "sonnet", effort: "high" }));
+  sessions.push(session);
+  return { fx, adapter, session, events: new EventLog(session) };
+}
+
+const text = (t: string) => ({ text: t, mentions: [] });
+
+describe("claude adapter", () => {
+  it("updates model and effort in the native flag settings of its existing session", async () => {
+    const { fx, session } = await open();
+    const native = session.nativeRef();
+    expect(await session.configureModel?.({ model: "opus", effort: "high" }, { model: "sonnet", effort: "low" })).toBe(
+      true,
+    );
+    expect(session.nativeRef()).toEqual(native);
+    expect(fx.inbound().at(-1)).toMatchObject({
+      type: "control_request",
+      request: { subtype: "apply_flag_settings", settings: { model: "opus", effortLevel: "high" } },
+    });
+  });
+  it("probes login via `claude auth status --json` and models via initialize", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_VERSION: "2.1.332 (Claude Code)" });
+    const readiness = await createClaudeAdapter({ env: fx.env }).probe();
+    expect(readiness).toMatchObject({ status: "ready", version: "2.1.332", loginCommand: "claude auth login" });
+    expect(readiness.models).toEqual([
+      { id: "default", label: "Default (recommended)", efforts: ["low", "high"], defaultEffort: null, isDefault: true },
+      { id: "haiku", label: "Haiku", efforts: [], defaultEffort: null, effortsKnown: true, isDefault: false },
+    ]);
+    const probeArgs = fx
+      .log()
+      .filter((e) => e.argv)
+      .map((e) => e.argv as string[]);
+    expect(probeArgs.some((a) => a.includes("--no-session-persistence"))).toBe(true);
+    expect((await createClaudeAdapter({ env: { ...fx.env, FAKE_LOGGED_OUT: "1" } }).probe()).status).toBe(
+      "needs-login",
+    );
+  });
+
+  it("resolves the concrete model name for Claude's default alias from description or resolvedModel", () => {
+    expect(
+      toClaudeModels([
+        {
+          value: "default",
+          resolvedModel: "auto/claude-opus-5-5",
+          displayName: "Default (recommended)",
+          description: "Use the default model (currently Opus 5.5) · $4/$20 per Mtok",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+        },
+        {
+          value: "opus",
+          resolvedModel: "auto/claude-opus-5-5",
+          displayName: "Opus 5.5",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "medium", "high", "xhigh", "max"],
+        },
+      ]),
+    ).toEqual([
+      {
+        id: "default",
+        label: "Opus 5.5",
+        resolvedModel: "auto/claude-opus-5-5",
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: null,
+        isDefault: true,
+      },
+      {
+        id: "opus",
+        label: "Opus 5.5",
+        resolvedModel: "auto/claude-opus-5-5",
+        efforts: ["low", "medium", "high", "xhigh", "max"],
+        defaultEffort: null,
+        isDefault: false,
+      },
+    ]);
+
+    expect(
+      toClaudeModels([
+        {
+          value: "default",
+          resolvedModel: "claude-sonnet-4-6",
+          displayName: "Default (recommended)",
+          description: "",
+          supportsEffort: false,
+        },
+        {
+          value: "claude-sonnet-4-6",
+          displayName: "Sonnet 4.6",
+          supportsEffort: false,
+        },
+      ])[0],
+    ).toMatchObject({ id: "default", label: "Sonnet 4.6", resolvedModel: "claude-sonnet-4-6", isDefault: true });
+
+    expect(
+      toClaudeModels([
+        {
+          value: "default",
+          resolvedModel: "group/swe-2",
+          displayName: "Default (recommended)",
+          description: "",
+          supportsEffort: false,
+        },
+      ])[0],
+    ).toMatchObject({ id: "default", label: "group/swe-2", resolvedModel: "group/swe-2", isDefault: true });
+  });
+
+  it("launches with host permission prompts and the mapped native mode, never bypass flags", async () => {
+    const { fx, session } = await open("ask");
+    const argv = fx.argv();
+    const nativeId = session.nativeRef()?.nativeId ?? "";
+    expect(argv).toEqual([
+      "--print",
+      "--input-format",
+      "stream-json",
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+      "--forward-subagent-text",
+      "--permission-prompts",
+      "host",
+      "--permission-prompt-tool",
+      "stdio",
+      "--permission-mode",
+      "manual",
+      "--model",
+      "sonnet",
+      "--effort",
+      "high",
+      "--session-id",
+      nativeId,
+    ]);
+    expect(nativeId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(argv.join(" ")).not.toMatch(/dangerously|bypass/);
+    const full = claudeArgs(startOptions("/w", { permissionMode: "full" }), { id: "x", resume: true });
+    expect(full).toContain("bypassPermissions");
+    expect(full.slice(-2)).toEqual(["--resume", "x"]);
+  });
+
+  it("streams text, reasoning, tool and TodoWrite plan in one turn", async () => {
+    const { fx, session, events } = await open();
+    await session.send(text("hello"));
+    expect(await events.waitFor("turn.done")).toEqual({ type: "turn.done", status: "completed", message: null });
+    expect(events.events.map((e) => e.type)).toEqual([
+      "session.ref",
+      "reasoning.delta",
+      "reasoning.done",
+      "text.delta",
+      "text.delta",
+      "text.done",
+      "tool.started",
+      "plan.updated",
+      "turn.nativeAnchor",
+      "tool.done",
+      "usage",
+      "turn.done",
+    ]);
+    expect(events.of("turn.nativeAnchor")).toEqual([{ type: "turn.nativeAnchor", nativeTurnId: "asst-uuid-1" }]);
+    expect(events.of("text.done")[0]).toEqual({ type: "text.done", key: "msg_1:1", text: "Hi there" });
+    expect(events.of("plan.updated")[0]?.entries).toEqual([
+      { text: "Plan", status: "completed" },
+      { text: "Build", status: "in_progress" },
+    ]);
+    expect(events.of("usage")[0]).toEqual({
+      type: "usage",
+      inputTokens: 10,
+      outputTokens: 4,
+      cacheReadTokens: 7,
+      contextWindow: 200000,
+    });
+    const user = fx.inbound().find((f) => f.type === "user");
+    expect(user).toMatchObject({ message: { role: "user", content: [{ type: "text", text: "hello" }] } });
+  });
+
+  it.each([
+    [
+      "allow",
+      { behavior: "allow", updatedInput: { file_path: "/w/a.ts", old_string: "a", new_string: "b" } },
+      "completed",
+    ],
+    [
+      "allow_always",
+      {
+        behavior: "allow",
+        updatedInput: { file_path: "/w/a.ts", old_string: "a", new_string: "b" },
+        updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }],
+      },
+      "completed",
+    ],
+    ["deny", { behavior: "deny", message: "The user denied this action." }, "failed"],
+  ])("answers can_use_tool with %s", async (optionId, native, toolStatus) => {
+    const { fx, session, events } = await open();
+    await session.send(text("approve"));
+    const request = await events.waitFor("permission.requested");
+    expect(request).toMatchObject({
+      requestId: "perm-1",
+      toolCallId: "tu_edit",
+      detail: "Edit a.ts",
+      riskView: {
+        riskTier: "write",
+        actionKind: "edit_file",
+        targetPaths: ["/w/a.ts"],
+      },
+    });
+    expect(request.riskView?.technicalDetail).toContain('"file_path": "/w/a.ts"');
+    expect(request.options.map((o) => [o.id, o.label, o.kind])).toEqual([
+      ["allow", "Allow once", "allow_once"],
+      ["allow_always", "Allow for session", "allow_always"],
+      ["deny", "Deny", "reject_once"],
+      ["deny_interrupt", "Deny and stop turn", "reject_once"],
+    ]);
+    await session.answer(request.requestId, { kind: "permission", optionId });
+    await events.waitFor("turn.done");
+    expect(fx.inbound().find((f) => f.type === "control_response")).toEqual({
+      type: "control_response",
+      response: { subtype: "success", request_id: "perm-1", response: native },
+    });
+    const done = events.of("tool.done")[0];
+    expect(done?.status).toBe(toolStatus);
+    if (toolStatus === "completed") {
+      expect(done?.diffs).toEqual([
+        { path: "/w/a.ts", external: true, changeKind: "edit", oldText: "a", newText: "b" },
+      ]);
+    }
+  });
+
+  it("enriches Claude permission.requested events with structured riskView across read, execute, and high_risk", async () => {
+    const { session, events } = await open();
+    await session.send(text("approve-tiers"));
+    const views: unknown[] = [];
+    for (let i = 0; i < 3; i++) {
+      await EventLog.until(() => events.of("permission.requested").length === i + 1);
+      const req = events.of("permission.requested")[i];
+      if (!req) throw new Error(`Missing permission.requested event #${i}`);
+      views.push(req.riskView);
+      await session.answer(req.requestId, { kind: "permission", optionId: "allow" });
+    }
+    await events.waitFor("turn.done");
+    expect(views[0]).toMatchObject({
+      riskTier: "read",
+      actionKind: "read_file",
+      targetPaths: ["/w/README.md"],
+    });
+    expect(views[1]).toMatchObject({
+      riskTier: "execute",
+      actionKind: "run_command",
+      command: "pnpm test",
+      cwd: "/w",
+    });
+    expect(views[2]).toMatchObject({
+      riskTier: "high_risk",
+      actionKind: "run_command",
+      command: "rm -rf /tmp/out",
+    });
+  });
+
+  it("uses structured task results to update scoped plans without projecting a goal", async () => {
+    const { session, events } = await open();
+    await session.send(text("tasks"));
+    await events.waitFor("turn.done");
+    expect(events.of("plan.updated").map(({ entries, subagentId }) => [subagentId, entries])).toEqual([
+      [undefined, [{ text: "A", status: "pending" }]],
+      ["child", [{ text: "Child", status: "pending" }]],
+      [undefined, [{ text: "A", status: "in_progress" }]],
+      [undefined, [{ text: "B", status: "in_progress" }]],
+      [undefined, [{ text: "B", status: "completed" }]],
+      [undefined, []],
+    ]);
+    expect(events.of("goal.updated")).toEqual([]);
+  });
+
+  it("preserves /goal and shows its synthetic response once, without inferring state", async () => {
+    const { fx, session, events } = await open();
+    await session.send(text("/goal clear"));
+    await events.waitFor("turn.done");
+    expect(fx.inbound().filter((frame) => frame.type === "user")).toMatchObject([
+      { message: { content: [{ type: "text", text: "/goal clear" }] } },
+    ]);
+    expect(events.of("text.done").map((event) => event.text)).toEqual(["No goal set"]);
+    expect(events.of("goal.updated")).toEqual([]);
+  });
+
+  it("rejects an unrelated question ID without consuming the pending request, then skips it once", async () => {
+    const { fx, session, events } = await open();
+    await session.send(text("question"));
+    const q = await events.waitFor("question.requested");
+    await expect(
+      session.answer(q.requestId, { kind: "question", answers: { unrelated: ["yes"] } }),
+    ).rejects.toMatchObject({ code: "protocol_error" });
+    await session.answer(q.requestId, { kind: "question", answers: {} });
+    await events.waitFor("turn.done");
+    await expect(session.answer(q.requestId, { kind: "question", answers: {} })).rejects.toMatchObject({
+      code: "protocol_error",
+    });
+    expect(fx.inbound().filter((frame) => frame.type === "control_response")).toMatchObject([
+      { response: { request_id: q.requestId, response: { behavior: "deny" } } },
+    ]);
+  });
+
+  it("maps AskUserQuestion to a question and answers through updatedInput", async () => {
+    const { fx, session, events } = await open();
+    await session.send(text("question"));
+    const q = await events.waitFor("question.requested");
+    expect(q.questions).toEqual([
+      {
+        id: "q0",
+        header: "DB",
+        prompt: "Which DB?",
+        options: [
+          { label: "SQLite", description: "local" },
+          { label: "Postgres", description: "server" },
+        ],
+        multiSelect: false,
+        allowOther: true,
+      },
+    ]);
+    await session.answer(q.requestId, { kind: "question", answers: { q0: ["SQLite"] } });
+    await events.waitFor("turn.done");
+    const reply = fx.inbound().find((f) => f.type === "control_response") as { response: { response: unknown } };
+    expect(reply.response.response).toEqual({
+      behavior: "allow",
+      updatedInput: {
+        questions: [
+          {
+            question: "Which DB?",
+            header: "DB",
+            multiSelect: false,
+            options: [
+              { label: "SQLite", description: "local" },
+              { label: "Postgres", description: "server" },
+            ],
+          },
+        ],
+        answers: { "Which DB?": "SQLite" },
+      },
+    });
+  });
+
+  it("interrupts via control_request and withdraws the cancelled prompt", async () => {
+    const { fx, session, events } = await open();
+    await session.send(text("hang"));
+    const request = await events.waitFor("permission.requested");
+    await session.cancel();
+    expect(await events.waitFor("request.cancelled")).toEqual({
+      type: "request.cancelled",
+      requestId: request.requestId,
+    });
+    expect(await events.waitFor("turn.done")).toMatchObject({ status: "interrupted" });
+    expect(
+      fx
+        .inbound()
+        .some((f) => f.type === "control_request" && (f.request as { subtype: string }).subtype === "interrupt"),
+    ).toBe(true);
+  });
+
+  it("resumes by session id and reports an unknown session as session_expired", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs");
+    const adapter = createClaudeAdapter({ env: fx.env });
+    const id = "6f1c7c33-9b0e-4c43-9d8e-1a2b3c4d5e6f";
+    const session = await adapter.resume({ executor: "claude", nativeId: id }, startOptions(fx.dir));
+    sessions.push(session);
+    expect(session.nativeRef()).toEqual({ executor: "claude", nativeId: id });
+    expect(fx.argv().slice(-2)).toEqual(["--resume", id]);
+    await expect(
+      adapter.resume({ executor: "claude", nativeId: "missing" }, startOptions(fx.dir)),
+    ).rejects.toMatchObject({
+      code: "session_expired",
+    });
+  });
+
+  it("turns a process exit mid-turn into one transport_lost error", async () => {
+    const { session, events } = await open();
+    await session.send(text("crash"));
+    expect(await events.waitFor("error")).toMatchObject({ code: "transport_lost" });
+    await events.waitEnd();
+    expect(events.of("error")).toHaveLength(1);
+  });
+
+  it("classifies an auth failure result as auth_required", async () => {
+    const { session, events } = await open();
+    await session.send(text("fail-auth"));
+    expect(await events.waitFor("error")).toMatchObject({ code: "auth_required" });
+  });
+
+  it("switches permission mode with set_permission_mode", async () => {
+    const { fx, session } = await open();
+    await session.setPermissionMode?.("auto");
+    expect(
+      fx
+        .inbound()
+        .find(
+          (f) => f.type === "control_request" && (f.request as { subtype: string }).subtype === "set_permission_mode",
+        )?.request,
+    ).toEqual({
+      subtype: "set_permission_mode",
+      mode: "auto",
+    });
+  });
+
+  it("builds official --resume --fork-session --resume-session-at --session-id flags and defers nativeRef until system:init", async () => {
+    const srcId = "11111111-1111-4111-8111-111111111111";
+    const targetId = "22222222-2222-4222-8222-222222222222";
+    const anchorUuid = "33333333-3333-4333-8333-333333333333";
+
+    const forkFlags = claudeArgs(startOptions("/w", { permissionMode: "auto" }), {
+      id: srcId,
+      resume: true,
+      fork: true,
+      resumeSessionAt: anchorUuid,
+      targetSessionId: targetId,
+    });
+    expect(forkFlags.slice(-7)).toEqual([
+      "--resume",
+      srcId,
+      "--fork-session",
+      "--resume-session-at",
+      anchorUuid,
+      "--session-id",
+      targetId,
+    ]);
+
+    const fx = fixtureEnv("claude", "fake-claude.mjs");
+    const adapter = createClaudeAdapter({ env: fx.env });
+    expect(adapter.capabilities()).toMatchObject({
+      fork: true,
+      forkFromTurn: true,
+      forkMaterialization: "deferred",
+    });
+
+    // Fork opens without prematurely claiming nativeRef (null until first-turn system:init).
+    if (!adapter.fork) throw new Error("claude fork unavailable");
+    const session = await adapter.fork(
+      { executor: "claude", nativeId: srcId },
+      { ...startOptions(fx.dir), fromNativeTurnId: anchorUuid, targetSessionId: targetId },
+    );
+    sessions.push(session);
+    const events = new EventLog(session);
+    expect(session.nativeRef()).toBeNull();
+    expect(fx.argv().slice(-7)).toEqual([
+      "--resume",
+      srcId,
+      "--fork-session",
+      "--resume-session-at",
+      anchorUuid,
+      "--session-id",
+      targetId,
+    ]);
+
+    // First send receives system:init with distinct session_id -> promotes nativeRef and emits session.ref.
+    await session.send(text("hello"));
+    await events.waitFor("turn.done");
+    expect(session.nativeRef()).toEqual({ executor: "claude", nativeId: targetId });
+    expect(events.of("session.ref")).toEqual([
+      { type: "session.ref", ref: { executor: "claude", nativeId: targetId } },
+    ]);
+
+    // Rejects duplicate session_id on system:init and refuses to set nativeRef.
+    const dupFx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_DUPLICATE_FORK_ID: "1" });
+    const dupAdapter = createClaudeAdapter({ env: dupFx.env });
+    if (!dupAdapter.fork) throw new Error("claude fork unavailable");
+    const dupSession = await dupAdapter.fork(
+      { executor: "claude", nativeId: srcId },
+      { ...startOptions(dupFx.dir), targetSessionId: targetId },
+    );
+    sessions.push(dupSession);
+    const dupEvents = new EventLog(dupSession);
+    expect(dupSession.nativeRef()).toBeNull();
+    await dupSession.send(text("hello"));
+    expect(await dupEvents.waitFor("error")).toMatchObject({ code: "protocol_error" });
+    expect(dupSession.nativeRef()).toBeNull();
+    expect(dupEvents.of("session.ref")).toHaveLength(0);
+    expect(dupEvents.of("turn.done")).toHaveLength(0);
+
+    // Rejects missing source session as session_expired.
+    await expect(adapter.fork({ executor: "claude", nativeId: "missing" }, startOptions(fx.dir))).rejects.toMatchObject(
+      { code: "session_expired" },
+    );
+  });
+
+  it("emits turn.nativeAnchor only for main-thread assistant uuids and ignores subagents", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-anchor"));
+    await events.waitFor("turn.done");
+    expect(events.of("turn.nativeAnchor")).toEqual([
+      { type: "turn.nativeAnchor", nativeTurnId: "main-uuid-1" },
+      { type: "turn.nativeAnchor", nativeTurnId: "main-uuid-2" },
+    ]);
+  });
+
+  it("streams enriched native subagent lifecycle (started, child text, task_progress, done)", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-flow"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started")).toContainEqual(
+      expect.objectContaining({
+        subagentId: "tu_agent_1",
+        parentToolCallId: "tu_agent_1",
+        title: "Explore auth module",
+        role: "explore",
+        prompt: "Check auth token expiry",
+        model: "claude-sonnet-4-6",
+      }),
+    );
+    expect(events.of("text.delta")).toContainEqual(
+      expect.objectContaining({ subagentId: "tu_agent_1", delta: "Found expiry in auth.ts" }),
+    );
+    expect(events.of("subagent.updated")).toContainEqual(
+      expect.objectContaining({ subagentId: "tu_agent_1", summary: "Verified token TTL" }),
+    );
+    expect(events.of("subagent.done")).toContainEqual(
+      expect.objectContaining({
+        subagentId: "tu_agent_1",
+        status: "completed",
+        output: "Found expiry in auth.ts (3600s).",
+      }),
+    );
+  });
+
+  it("handles session_title_changed, rename_session, generate_session_title, and tail JSONL titles", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", {
+      FAKE_CLAUDE_INITIAL_TITLE: "Restored Claude Title",
+      FAKE_CLAUDE_GENERATED_TITLE: '"Refine Auth Middleware"',
+    });
+    const adapter = createClaudeAdapter({ env: fx.env });
+    expect(adapter.capabilities()).toMatchObject({ nativeTitles: true, renameNativeSession: true });
+
+    const session = await adapter.start(
+      startOptions(fx.dir, { permissionMode: "ask", model: "sonnet", effort: "high" }),
+    );
+    sessions.push(session);
+    const events = new EventLog(session);
+
+    expect(await events.waitFor("session.title")).toEqual({
+      type: "session.title",
+      title: "Restored Claude Title",
+      source: "user",
+    });
+
+    // Live title update with duplicate frame deduplication + given_by mapping.
+    await session.send(text("title-update"));
+    await events.waitFor("turn.done");
+    expect(events.of("session.title")).toEqual([
+      { type: "session.title", title: "Restored Claude Title", source: "user" },
+      { type: "session.title", title: "Fix Memory Leak", source: "auto" },
+    ]);
+
+    // Bidirectional write-back via control_request rename_session.
+    expect(await session.setTitle?.("Custom Claude Session")).toBe(true);
+    expect(
+      fx
+        .inbound()
+        .find((f) => f.type === "control_request" && (f.request as { subtype?: string })?.subtype === "rename_session"),
+    ).toMatchObject({
+      type: "control_request",
+      request: { subtype: "rename_session", title: "Custom Claude Session", source: "host" },
+    });
+
+    // On-demand native title generation via control_request generate_session_title.
+    expect(await session.generateTitle?.("Fix OAuth token expiry")).toBe("Refine Auth Middleware");
+    expect(
+      fx
+        .inbound()
+        .find(
+          (f) =>
+            f.type === "control_request" && (f.request as { subtype?: string })?.subtype === "generate_session_title",
+        ),
+    ).toMatchObject({
+      type: "control_request",
+      request: { subtype: "generate_session_title", description: "Fix OAuth token expiry", persist: true },
+    });
+
+    // Graceful null return when generate_session_title fails.
+    const errFx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_TITLE_ERROR: "1" });
+    const errSession = await createClaudeAdapter({ env: errFx.env }).start(
+      startOptions(errFx.dir, { permissionMode: "ask", model: "sonnet", effort: "high" }),
+    );
+    sessions.push(errSession);
+    expect(await errSession.generateTitle?.("Anything")).toBeNull();
+
+    // Disk listNativeSessions extracts custom-title > ai-title > summary appended in the file tail.
+    const claudeDir = join(fx.dir, "claude-config");
+    const cwd = join(fx.dir, "project-dir");
+    mkdirSync(cwd, { recursive: true });
+    const encoded = cwd.replaceAll(/[^a-zA-Z0-9-]/g, "-");
+    const projectDir = join(claudeDir, "projects", encoded);
+    mkdirSync(projectDir, { recursive: true });
+    const sessionFile = join(projectDir, "sess-tail-title.jsonl");
+    const lines = [
+      JSON.stringify({
+        type: "user",
+        cwd,
+        sessionId: "sess-tail-title",
+        message: { role: "user", content: "First prompt" },
+      }),
+      ...Array.from({ length: 40 }, (_, i) =>
+        JSON.stringify({
+          type: "assistant",
+          message: { role: "assistant", content: [{ type: "text", text: `filler-${i}-${"x".repeat(2500)}` }] },
+        }),
+      ),
+      JSON.stringify({ type: "summary", summary: "Early summary title" }),
+      JSON.stringify({ type: "ai-title", aiTitle: "Generated AI Title" }),
+      JSON.stringify({ type: "custom-title", customTitle: "Explicit Tail Rename" }),
+    ];
+    writeFileSync(sessionFile, `${lines.join("\n")}\n`, "utf8");
+    const listed = await createClaudeAdapter({
+      env: { PATH: "/nonexistent", CLAUDE_CONFIG_DIR: claudeDir },
+    }).listNativeSessions?.(cwd);
+    expect(listed?.[0]).toMatchObject({
+      executor: "claude",
+      nativeId: "sess-tail-title",
+      title: "Explicit Tail Rename",
+    });
+  });
+
+  it("classifies WebSearch as search and WebFetch as fetch, and forwards deduplicated writableRoots via --add-dir excluding cwd", () => {
+    expect(claudeToolKind("WebSearch")).toBe("search");
+    expect(claudeToolKind("WebFetch")).toBe("fetch");
+
+    const args = claudeArgs(
+      startOptions("/w/project", {
+        permissionMode: "auto",
+        writableRoots: ["/w/project", "/w/project/", "/repo/.git", "/repo/.git/", "", "  ", "/extra/shared"],
+      }),
+      { id: "sess-1", resume: false },
+    );
+    const addDirs: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === "--add-dir" && args[i + 1]) addDirs.push(args[i + 1]!);
+    }
+    expect(addDirs).toEqual(["/repo/.git", "/extra/shared"]);
+    expect(args.slice(-2)).toEqual(["--session-id", "sess-1"]);
+  });
+
+  it("handles cloud auth env truthiness consistently", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_VERSION: "2.1.332 (Claude Code)" });
+
+    const [bedrockTrue, vertexYes, bedrockZero, foundryFalse, loggedInFalseCloud] = await Promise.all([
+      createClaudeAdapter({
+        env: { ...fx.env, FAKE_LOGGED_OUT: "1", CLAUDE_CODE_USE_BEDROCK: "true" },
+      }).probe(),
+      createClaudeAdapter({
+        env: { ...fx.env, FAKE_LOGGED_OUT: "1", CLAUDE_CODE_USE_VERTEX: "YES" },
+      }).probe(),
+      createClaudeAdapter({
+        env: { ...fx.env, FAKE_LOGGED_OUT: "1", CLAUDE_CODE_USE_BEDROCK: "0" },
+      }).probe(),
+      createClaudeAdapter({
+        env: { ...fx.env, FAKE_LOGGED_OUT: "1", CLAUDE_CODE_USE_FOUNDRY: "false" },
+      }).probe(),
+      createClaudeAdapter({
+        env: { ...fx.env, CLAUDE_CODE_USE_BEDROCK: "0", CLAUDE_CODE_USE_VERTEX: "false" },
+      }).probe(),
+    ]);
+
+    expect(bedrockTrue.status).toBe("ready");
+    expect(bedrockTrue.auth?.accounts[0]?.authKind).toBe("cloud_iam");
+    expect(vertexYes.status).toBe("ready");
+    expect(vertexYes.auth?.accounts[0]?.authKind).toBe("cloud_iam");
+    expect(bedrockZero.status).toBe("needs-login");
+    expect(foundryFalse.status).toBe("needs-login");
+    expect(loggedInFalseCloud.status).toBe("ready");
+    expect(loggedInFalseCloud.auth?.accounts[0]?.authKind).toBe("subscription_oauth");
+  }, 15_000);
+
+  it("forwards probeOptions.binaryOverride in probe()", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_VERSION: "2.1.332 (Claude Code)" });
+    const fakeBin = fx.env[binaryOverrideVar("claude")]!;
+    const nodeOnlyBin = mkdtempSync(join(tmpdir(), "ramulus-claude-node-only-"));
+    tempDirs.push(nodeOnlyBin);
+    symlinkSync(process.execPath, join(nodeOnlyBin, "node"));
+    const overrideAdapter = createClaudeAdapter({
+      env: { PATH: nodeOnlyBin, FAKE_VERSION: "2.1.332 (Claude Code)", FAKE_LOG: fx.env.FAKE_LOG },
+    });
+    expect((await overrideAdapter.probe()).status).toBe("not-installed");
+    const overrideReady = await overrideAdapter.probe(undefined, undefined, { binaryOverride: fakeBin });
+    expect(overrideReady).toMatchObject({ status: "ready", version: "2.1.332", binary: fakeBin });
+  }, 15_000);
+
+  it("isolates concurrent parent/subagent stream messageIds, forwards subagentId on control requests, preserves cumulative outputTokens, and includes response.skills in listCommands", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-claude-fixes-"));
+    tempDirs.push(dir);
+    const fakeClaude = join(dir, "fake-claude-fixes.mjs");
+    writeFileSync(
+      fakeClaude,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+let pending = new Map();
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.type === "control_request" && f.request?.subtype === "initialize") {
+    send({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: f.request_id,
+        response: {
+          commands: [{ name: "compact", description: "Compact", builtin: true }],
+          skills: [
+            { name: "workspace-audit", scope: "project", path: "/p/SKILL.md", description: "Audit workspace", enabled: true },
+            { name: "disabled-skill", scope: "user", enabled: false },
+          ],
+        },
+      },
+    });
+    return;
+  }
+  if (f.type === "control_response") {
+    const id = f.response?.request_id;
+    const cb = pending.get(id);
+    pending.delete(id);
+    cb?.(f.response?.response);
+    return;
+  }
+  if (f.type === "user") {
+    const prompt = f.message?.content?.[0]?.text || "";
+    send({ type: "system", subtype: "init", session_id: "claude-fix-s1" });
+    if (prompt === "interleaved") {
+      // Interleave root and subagent message_start before root content_block_start!
+      send({ type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_root" } } });
+      send({ type: "stream_event", parent_tool_use_id: "tu_sub_1", event: { type: "message_start", message: { id: "msg_child" } } });
+      send({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+      send({ type: "stream_event", parent_tool_use_id: "tu_sub_1", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
+      send({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Parent reply" } } });
+      send({ type: "stream_event", parent_tool_use_id: "tu_sub_1", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Child reply" } } });
+      send({ type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } });
+      send({ type: "stream_event", parent_tool_use_id: "tu_sub_1", event: { type: "content_block_stop", index: 0 } });
+      // Multi-step assistant usage: step 1 outputs 400 tokens, step 2 outputs 60 tokens; result reports cumulative 460.
+      send({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          id: "msg_step_1",
+          content: [],
+          usage: { input_tokens: 1000, cache_read_input_tokens: 500, cache_creation_input_tokens: 0, output_tokens: 400 },
+        },
+      });
+      send({
+        type: "assistant",
+        parent_tool_use_id: null,
+        message: {
+          id: "msg_step_2",
+          content: [],
+          usage: { input_tokens: 1200, cache_read_input_tokens: 1800, cache_creation_input_tokens: 200, output_tokens: 60 },
+        },
+      });
+      send({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "ok",
+        session_id: "claude-fix-s1",
+        usage: { input_tokens: 2200, cache_read_input_tokens: 2300, cache_creation_input_tokens: 200, output_tokens: 460 },
+        modelUsage: { "claude-x": { contextWindow: 200000 } },
+      });
+    } else if (prompt === "subagent-controls") {
+      pending.set("sub-perm-1", () => {
+        pending.set("sub-q-1", () => {
+          send({ type: "result", subtype: "success", is_error: false, result: "ok", session_id: "claude-fix-s1" });
+        });
+        send({
+          type: "control_request",
+          request_id: "sub-q-1",
+          request: {
+            subtype: "can_use_tool",
+            tool_name: "AskUserQuestion",
+            parent_tool_use_id: "tu_sub_q",
+            input: { questions: [{ question: "Proceed?", header: "Confirm", multiSelect: false, options: [{ label: "Yes", description: "" }] }] },
+            tool_use_id: "tu_ask_sub",
+          },
+        });
+      });
+      send({
+        type: "control_request",
+        request_id: "sub-perm-1",
+        parent_tool_use_id: "tu_sub_perm",
+        request: {
+          subtype: "can_use_tool",
+          tool_name: "Bash",
+          input: { command: "ls" },
+          tool_use_id: "tu_bash_sub",
+          permission_suggestions: [],
+        },
+      });
+    }
+  }
+});
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    const adapter = createClaudeAdapter({ env: { ...process.env, [binaryOverrideVar("claude")]: fakeClaude } });
+
+    // 1. listCommands includes enabled response.skills and drops disabled ones.
+    const listed = (await adapter.listCommands?.(dir)) ?? [];
+    expect(listed.map((c) => c.name)).toEqual(["compact", "workspace-audit"]);
+    expect(listed[1]).toMatchObject({
+      name: "workspace-audit",
+      source: "agent_skill",
+      scope: "project",
+      nativePath: "/p/SKILL.md",
+      description: "Audit workspace",
+    });
+
+    const session = await adapter.start(startOptions(dir, { permissionMode: "ask" }));
+    sessions.push(session);
+    const events = new EventLog(session);
+
+    // 2. Interleaved parent/subagent stream keeps distinct messageIds + multi-step cumulative outputTokens.
+    await session.send(text("interleaved"));
+    await events.waitFor("turn.done");
+    expect(events.of("text.done")).toEqual([
+      { type: "text.done", key: "msg_root:0", text: "Parent reply" },
+      { type: "text.done", key: "msg_child:0", text: "Child reply", subagentId: "tu_sub_1" },
+    ]);
+    expect(events.of("usage")).toEqual([
+      {
+        type: "usage",
+        inputTokens: 3200,
+        outputTokens: 460,
+        cacheReadTokens: 1800,
+        cacheWriteTokens: 200,
+        contextWindow: 200000,
+      },
+    ]);
+
+    // 3. Control requests carry subagentId from frame.parent_tool_use_id or request.parent_tool_use_id.
+    events.events.length = 0;
+    await session.send(text("subagent-controls"));
+    const perm = await events.waitFor("permission.requested");
+    expect(perm.subagentId).toBe("tu_sub_perm");
+    await session.answer(perm.requestId, { kind: "permission", optionId: "allow" });
+    const q = await events.waitFor("question.requested");
+    expect(q.subagentId).toBe("tu_sub_q");
+    await session.answer(q.requestId, { kind: "question", answers: { q0: ["Yes"] } });
+    await events.waitFor("turn.done");
+  });
+
+  it("counts only real non-sidechain non-tool_result user turns in readClaudeSessionMeta for small and large JSONL files", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-claude-meta-"));
+    tempDirs.push(dir);
+    const claudeDir = join(dir, "claude-config");
+    const cwd = join(dir, "project-dir");
+    mkdirSync(cwd, { recursive: true });
+    const encoded = cwd.replaceAll(/[^a-zA-Z0-9-]/g, "-");
+    const projectDir = join(claudeDir, "projects", encoded);
+    mkdirSync(projectDir, { recursive: true });
+
+    // Small file (<= 96 KiB): 2 real turns, plus sidechain and tool_result user frames.
+    const smallLines = [
+      JSON.stringify({ type: "user", isSidechain: true, message: { role: "user", content: "Sidechain noise" } }),
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_0", content: "tool output" }] },
+      }),
+      JSON.stringify({ type: "user", message: { role: "user", content: "First real prompt" } }),
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_1", content: "more output" }] },
+      }),
+      JSON.stringify({
+        type: "user",
+        message: { role: "user", content: [{ type: "text", text: "Second real prompt" }] },
+      }),
+    ];
+    writeFileSync(join(projectDir, "small-sess.jsonl"), `${smallLines.join("\n")}\n`, "utf8");
+
+    // Large file (> 96 KiB, exercises bounded middle-section streaming): 2 real turns, middle sidechain + tool_result + embedded `"type":"user"`.
+    const largeLines = [
+      JSON.stringify({ type: "user", message: { role: "user", content: "Large turn one" } }),
+      ...Array.from({ length: 30 }, (_, i) =>
+        JSON.stringify({
+          type: "assistant",
+          message: { role: "assistant", content: [{ type: "text", text: `head-${i}-${"a".repeat(2500)}` }] },
+        }),
+      ),
+      // Middle section (> 64 KiB offset): sidechain, tool_result, assistant mentioning `"type":"user"`, and 1 real turn.
+      JSON.stringify({ type: "user", isSidechain: true, message: { role: "user", content: "Middle sidechain" } }),
+      JSON.stringify({
+        type: "user",
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "tu_mid", content: '{"type":"user"}' }],
+        },
+      }),
+      JSON.stringify({
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: 'Quoted {"type":"user"} in assistant text' }] },
+      }),
+      JSON.stringify({ type: "user", message: { role: "user", content: "Large turn two" } }),
+      ...Array.from({ length: 20 }, (_, i) =>
+        JSON.stringify({
+          type: "assistant",
+          message: { role: "assistant", content: [{ type: "text", text: `tail-${i}-${"b".repeat(2500)}` }] },
+        }),
+      ),
+    ];
+    writeFileSync(join(projectDir, "large-sess.jsonl"), `${largeLines.join("\n")}\n`, "utf8");
+
+    const listed =
+      (await createClaudeAdapter({ env: { PATH: "/nonexistent", CLAUDE_CONFIG_DIR: claudeDir } }).listNativeSessions?.(
+        cwd,
+      )) ?? [];
+    const byId = new Map(listed.map((s) => [s.nativeId, s]));
+    expect(byId.get("small-sess")).toMatchObject({ turnCount: 2, preview: "First real prompt" });
+    expect(byId.get("large-sess")).toMatchObject({ turnCount: 2, preview: "Large turn one" });
+  });
+
+  it("awaits Claude compact_boundary + result without leaking phantom text/turn.done, updates usage, and rejects on refusal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-claude-compact-"));
+    tempDirs.push(dir);
+    const fakeClaude = join(dir, "fake-claude-compact.mjs");
+    writeFileSync(
+      fakeClaude,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+let compactCount = 0;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.type === "control_request" && f.request?.subtype === "initialize") {
+    send({ type: "control_response", response: { subtype: "success", request_id: f.request_id, response: { commands: [{ name: "compact", builtin: true }] } } });
+    return;
+  }
+  if (f.type === "user") {
+    const prompt = typeof f.message?.content === "string" ? f.message.content : (f.message?.content?.[0]?.text || "");
+    send({ type: "system", subtype: "init", session_id: "claude-compact-s1" });
+    if (prompt.startsWith("/compact")) {
+      compactCount += 1;
+      if (compactCount === 1) {
+        // Real Claude CLI emits status, compact_boundary, isCompactSummary user frame, and result asynchronously.
+        setTimeout(() => {
+          send({ type: "system", subtype: "status", status: "compacting" });
+          send({
+            type: "system",
+            subtype: "compact_boundary",
+            compact_metadata: { trigger: "manual", pre_tokens: 48200, post_tokens: 11400 },
+          });
+          send({
+            type: "user",
+            isCompactSummary: true,
+            message: { role: "user", content: "Kept architecture decisions for API v2." },
+          });
+          send({ type: "result", subtype: "success", is_error: false, result: "", session_id: "claude-compact-s1" });
+        }, 40);
+      } else {
+        setTimeout(() => {
+          send({ type: "result", subtype: "success", is_error: false, result: "Nothing to compact in this conversation.", session_id: "claude-compact-s1" });
+        }, 20);
+      }
+      return;
+    }
+    send({
+      type: "assistant",
+      message: {
+        id: "msg-1",
+        content: [{ type: "text", text: "Ready." }],
+        usage: { input_tokens: 48200, output_tokens: 120 },
+      },
+    });
+    send({
+      type: "result",
+      subtype: "success",
+      is_error: false,
+      result: "Ready.",
+      session_id: "claude-compact-s1",
+      modelUsage: { "claude-sonnet": { contextWindow: 200000 } },
+    });
+  }
+});
+`,
+    );
+    chmodSync(fakeClaude, 0o755);
+
+    const adapter = createClaudeAdapter({ env: { ...process.env, [binaryOverrideVar("claude")]: fakeClaude } });
+    const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+    sessions.push(session);
+    const events = new EventLog(session);
+
+    await session.send(text("hello"));
+    await events.waitFor("turn.done");
+    events.events.length = 0;
+
+    // 1. Successful manual compaction awaits boundary + result, emits usage + context.compacted, and leaks NO turn.done / text.
+    await session.compact?.("keep architecture decisions");
+    const compactedEv = await events.waitFor("context.compacted");
+    expect(events.of("turn.done")).toHaveLength(0);
+    expect(events.of("text.delta")).toHaveLength(0);
+    expect(events.of("text.done")).toHaveLength(0);
+    expect(events.of("usage")).toEqual([
+      expect.objectContaining({ scope: "context", inputTokens: 11400, outputTokens: 0, contextWindow: 200000 }),
+    ]);
+    expect(compactedEv).toMatchObject({
+      tokensBefore: 48200,
+      tokensAfter: 11400,
+      summary: "Kept architecture decisions for API v2.",
+    });
+
+    // 2. Second compact returns "Nothing to compact" -> rejects honestly without emitting context.compacted.
+    events.events.length = 0;
+    await expect(session.compact?.()).rejects.toThrow(/Nothing to compact/i);
+    expect(events.of("context.compacted")).toHaveLength(0);
+    expect(events.of("turn.done")).toHaveLength(0);
+  });
+});

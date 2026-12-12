@@ -1,0 +1,2079 @@
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
+import { afterEach, describe, expect, it } from "vitest";
+import { createHost } from "../host.ts";
+import {
+  listAppliedMigrations,
+  MIGRATIONS,
+  MIN_MIGRATABLE_VERSION,
+  type MigrationProgressEvent,
+  openDb,
+  SCHEMA_VERSION,
+  type SchemaMigration,
+} from "./db.ts";
+import { validateMigrationChain } from "./migrations.ts";
+
+const tempDirs: string[] = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Create a realistic v17 database exhibiting all pre-v18 schema quirks (missing columns,
+ * legacy FK-constrained `attachments`, un-backfilled `agents.native_executor/native_id`)
+ * plus uncheckpointed WAL frames to verify WAL-consistent backup via VACUUM INTO.
+ */
+function createLegacyV17Fixture(dbPath: string): void {
+  const raw = new Database(dbPath);
+  try {
+    raw.pragma("journal_mode = WAL");
+    raw.pragma("foreign_keys = ON");
+    raw.pragma("wal_autocheckpoint = 0");
+    raw.exec(`
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        personal INTEGER NOT NULL,
+        group_key TEXT,
+        avatar TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE workspaces (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id),
+        host_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        role TEXT,
+        origin_workspace_id TEXT,
+        base_ref TEXT,
+        avatar TEXT,
+        archived INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (host_id, path)
+      );
+      CREATE TABLE agents (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+        executor TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'idle',
+        archived INTEGER NOT NULL DEFAULT 0,
+        archived_at INTEGER,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '',
+        native_executor TEXT,
+        native_id TEXT,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        has_diff INTEGER NOT NULL DEFAULT 0,
+        has_error INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        last_seq INTEGER NOT NULL DEFAULT 0,
+        data TEXT NOT NULL
+      );
+      CREATE TABLE browser_sessions (
+        id_hash TEXT PRIMARY KEY,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE attachments (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+        agent_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+        sha256 TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        lqip TEXT,
+        meta_json TEXT,
+        bound_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    raw.prepare("INSERT INTO projects (id, name, personal, created_at) VALUES (?, ?, ?, ?)").run("p1", "Demo", 0, 100);
+    raw
+      .prepare(
+        "INSERT INTO workspaces (id, project_id, host_id, name, path, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("w1", "p1", "h1", "Main", "/tmp/demo-v17-ws", 0, 100);
+    const agentJson = JSON.stringify({
+      id: "a1",
+      workspaceId: "w1",
+      executor: "codex",
+      state: "idle",
+      title: "Legacy Thread",
+      nativeRef: { executor: "codex", nativeId: "native-thread-42" },
+      createdAt: 100,
+      updatedAt: 200,
+    });
+    raw
+      .prepare(
+        "INSERT INTO agents (id, workspace_id, executor, title, native_executor, native_id, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("a1", "w1", "codex", "Legacy Thread", "codex", "native-thread-42", 100, 200, agentJson);
+    raw
+      .prepare(
+        "INSERT INTO attachments (id, workspace_id, agent_id, sha256, kind, name, mime, size, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("att1", "w1", "a1", "deadbeef", "image", "shot.png", "image/png", 1234, 250);
+    raw.pragma("user_version = 17");
+  } finally {
+    raw.close();
+  }
+}
+
+describe("SQLite automatic forward migrations", () => {
+  it("initializes fresh databases atomically at SCHEMA_VERSION without creating a backup", () => {
+    const dir = makeTempDir("ramulus-mig-fresh-");
+    const dbPath = join(dir, "host.db");
+    const events: MigrationProgressEvent[] = [];
+
+    const db = openDb(dbPath, {
+      onMigrationProgress: (ev) => events.push(ev),
+    });
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(events).toEqual([]);
+      const applied = listAppliedMigrations(db);
+      expect(applied).toHaveLength(1);
+      expect(applied[0]?.version).toBe(SCHEMA_VERSION);
+      expect(applied[0]?.name).toBe("initial_schema");
+      expect(applied[0]?.backupPath).toBeNull();
+      const backups = readdirSync(dir).filter((f) => f.includes(".pre-v"));
+      expect(backups).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates a v17 database to SCHEMA_VERSION with a WAL-consistent rolling backup and preserves all data", () => {
+    const dir = makeTempDir("ramulus-mig-v17-");
+    const dbPath = join(dir, "host.db");
+    createLegacyV17Fixture(dbPath);
+    // Seed an older rolling backup that should be pruned once the new pre-v17 backup succeeds.
+    const staleBackup = join(dir, "host.db.pre-v16.bak");
+    writeFileSync(staleBackup, "stale-old-backup");
+
+    const events: MigrationProgressEvent[] = [];
+    const db = openDb(dbPath, {
+      onMigrationProgress: (ev) => events.push(ev),
+    });
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(events.map((e) => e.phase)).toEqual(["backup", ...MIGRATIONS.map(() => "step"), "done"]);
+      expect(events[1]?.currentVersion).toBe(18);
+      expect(events[1]?.stepName).toBe("consolidate_v17_repairs_and_migration_ledger");
+
+      // Legacy v17 columns and repairs applied.
+      const browserCols = (db.prepare("PRAGMA table_info(browser_sessions)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(browserCols).toContain("label");
+      expect(browserCols).toContain("last_seen_at");
+
+      const projectCols = (db.prepare("PRAGMA table_info(projects)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(projectCols).toContain("worktree_bootstrap");
+
+      const workspaceCols = (db.prepare("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(workspaceCols).toContain("worktree_bootstrap");
+
+      // Attachments FKs removed and rows preserved.
+      expect(db.prepare("PRAGMA foreign_key_list(attachments)").all()).toEqual([]);
+      const att = db.prepare("SELECT id, name, sha256 FROM attachments WHERE id = ?").get("att1") as
+        | { id: string; name: string; sha256: string }
+        | undefined;
+      expect(att).toEqual({ id: "att1", name: "shot.png", sha256: "deadbeef" });
+
+      // agent_native_sessions backfilled from agents.
+      const nativeRow = db
+        .prepare("SELECT agent_id, executor, native_id FROM agent_native_sessions WHERE agent_id = ?")
+        .get("a1") as { agent_id: string; executor: string; native_id: string } | undefined;
+      expect(nativeRow).toEqual({ agent_id: "a1", executor: "codex", native_id: "native-thread-42" });
+
+      // Rolling backup exists, older backup pruned, permissions 0600, and backup is a valid SQLite v17 snapshot.
+      const backups = readdirSync(dir).filter((f) => f.includes(".pre-v") && f.endsWith(".bak"));
+      expect(backups).toEqual(["host.db.pre-v17.bak"]);
+      const backupPath = join(dir, "host.db.pre-v17.bak");
+      if (process.platform !== "win32") {
+        expect(statSync(backupPath).mode & 0o777).toBe(0o600);
+      }
+
+      const backupDb = new Database(backupPath, { readonly: true });
+      try {
+        expect(backupDb.pragma("user_version", { simple: true })).toBe(17);
+        const backedUpAgent = backupDb.prepare("SELECT id, title FROM agents WHERE id = ?").get("a1") as
+          | { id: string; title: string }
+          | undefined;
+        expect(backedUpAgent).toEqual({ id: "a1", title: "Legacy Thread" });
+        const backedUpAtt = backupDb.prepare("SELECT id, name FROM attachments WHERE id = ?").get("att1") as
+          | { id: string; name: string }
+          | undefined;
+        expect(backedUpAtt).toEqual({ id: "att1", name: "shot.png" });
+      } finally {
+        backupDb.close();
+      }
+
+      // Migration ledger recorded backup path across sequential steps.
+      const ledger = listAppliedMigrations(db);
+      expect(ledger.map((m) => m.version)).toEqual(MIGRATIONS.map((m) => m.version));
+      expect(ledger[0]?.backupPath).toBe(backupPath);
+    } finally {
+      db.close();
+    }
+
+    // Reopening an already-migrated DB is a no-op with zero migration events.
+    const reopenEvents: MigrationProgressEvent[] = [];
+    const reopened = openDb(dbPath, {
+      onMigrationProgress: (ev) => reopenEvents.push(ev),
+    });
+    try {
+      expect(reopenEvents).toEqual([]);
+      expect(reopened.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("honors RAMULUS_DB_BACKUP_DIR override for pre-migration backups", () => {
+    const dir = makeTempDir("ramulus-mig-envdir-");
+    const customBackupDir = join(dir, "alt-backups");
+    const dbPath = join(dir, "host.db");
+    createLegacyV17Fixture(dbPath);
+
+    const db = openDb(dbPath, {
+      env: { ...process.env, RAMULUS_DB_BACKUP_DIR: customBackupDir },
+    });
+    try {
+      expect(readdirSync(customBackupDir)).toEqual(["host.db.pre-v17.bak"]);
+      expect(readdirSync(dir).filter((f) => f.includes(".pre-v"))).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("executes multi-step sequential migrations and rolls back failed steps atomically", () => {
+    const dir = makeTempDir("ramulus-mig-multi-");
+    const dbPath = join(dir, "host.db");
+
+    // First create a clean SCHEMA_VERSION DB.
+    const initial = openDb(dbPath);
+    initial.close();
+
+    const nextV1 = SCHEMA_VERSION + 1;
+    const nextV2 = SCHEMA_VERSION + 2;
+
+    // Now attempt SCHEMA_VERSION -> nextV1 (succeeds) -> nextV2 (writes partial state then fails).
+    const events: MigrationProgressEvent[] = [];
+    const multiMigrations: SchemaMigration[] = [
+      ...MIGRATIONS,
+      {
+        version: nextV1,
+        name: "add_test_notes_next1",
+        up(db) {
+          db.exec("CREATE TABLE test_notes_next1 (id TEXT PRIMARY KEY, body TEXT NOT NULL)");
+          db.prepare("INSERT INTO test_notes_next1 (id, body) VALUES (?, ?)").run("n1", "committed-in-next1");
+        },
+      },
+      {
+        version: nextV2,
+        name: "broken_step_next2",
+        up(db) {
+          db.exec("CREATE TABLE test_notes_next2 (id TEXT PRIMARY KEY)");
+          db.prepare("INSERT INTO test_notes_next2 (id) VALUES (?)").run("should-rollback");
+          throw new Error("simulated schema transform failure");
+        },
+      },
+    ];
+
+    expect(() =>
+      openDb(dbPath, {
+        targetVersion: nextV2,
+        migrations: multiMigrations,
+        onMigrationProgress: (ev) => events.push(ev),
+      }),
+    ).toThrow(
+      new RegExp(
+        `v${nextV1} -> v${nextV2} \\(broken_step_next2\\) failed and was rolled back.*simulated schema transform failure`,
+      ),
+    );
+
+    expect(events.map((e) => `${e.phase}:${e.currentVersion}`)).toEqual([
+      `backup:${SCHEMA_VERSION}`,
+      `step:${nextV1}`,
+      `step:${nextV2}`,
+    ]);
+
+    // Verify DB is cleanly at nextV1 with nextV1 committed, nextV2 completely absent, and pre-SCHEMA_VERSION backup intact.
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      expect(inspect.pragma("user_version", { simple: true })).toBe(nextV1);
+      const next1Row = inspect.prepare("SELECT body FROM test_notes_next1 WHERE id = ?").get("n1") as
+        | { body: string }
+        | undefined;
+      expect(next1Row).toEqual({ body: "committed-in-next1" });
+      const next2Table = inspect
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'test_notes_next2'")
+        .get();
+      expect(next2Table).toBeUndefined();
+      expect(listAppliedMigrations(inspect).map((m) => m.version)).toEqual([SCHEMA_VERSION, nextV1]);
+    } finally {
+      inspect.close();
+    }
+    expect(readdirSync(dir)).toContain(`host.db.pre-v${SCHEMA_VERSION}.bak`);
+
+    // Re-running with fixed nextV2 resumes cleanly from nextV1 -> nextV2!
+    const fixedMigrations: SchemaMigration[] = [
+      ...multiMigrations.slice(0, -1),
+      {
+        version: nextV2,
+        name: "fixed_step_next2",
+        up(db) {
+          db.exec("CREATE TABLE test_notes_next2 (id TEXT PRIMARY KEY)");
+          db.prepare("INSERT INTO test_notes_next2 (id) VALUES (?)").run("recovered-ok");
+        },
+      },
+    ];
+    const resumedEvents: MigrationProgressEvent[] = [];
+    const recovered = openDb(dbPath, {
+      targetVersion: nextV2,
+      migrations: fixedMigrations,
+      onMigrationProgress: (ev) => resumedEvents.push(ev),
+    });
+    try {
+      expect(recovered.pragma("user_version", { simple: true })).toBe(nextV2);
+      expect(resumedEvents.map((e) => `${e.phase}:${e.currentVersion}`)).toEqual([
+        `backup:${nextV1}`,
+        `step:${nextV2}`,
+        `done:${nextV2}`,
+      ]);
+      const row = recovered.prepare("SELECT id FROM test_notes_next2").get() as { id: string } | undefined;
+      expect(row).toEqual({ id: "recovered-ok" });
+      // Rolling retention pruned pre-SCHEMA_VERSION and kept only latest pre-nextV1.
+      expect(readdirSync(dir).filter((f) => f.includes(".pre-v"))).toEqual([`host.db.pre-v${nextV1}.bak`]);
+    } finally {
+      recovered.close();
+    }
+  });
+
+  it("migrates v18 to v19: creates runtime_browser_sessions and upgrades agent_grants capabilities", () => {
+    const dir = makeTempDir("ramulus-mig-v18-v19-");
+    const dbPath = join(dir, "host.db");
+    // Create a v18 DB with a legacy agent_grant containing computer.browser & terminal.use.
+    const raw = new Database(dbPath);
+    try {
+      raw.pragma("journal_mode = WAL");
+      raw.exec(`
+        CREATE TABLE agent_grants (
+          agent_id TEXT PRIMARY KEY,
+          data TEXT NOT NULL
+        );
+      `);
+      raw.prepare("INSERT INTO agent_grants (agent_id, data) VALUES (?, ?)").run(
+        "a-legacy",
+        JSON.stringify({
+          grantId: "g-1",
+          agentId: "a-legacy",
+          capabilities: ["workspace.read", "terminal.use", "computer.observe", "computer.browser"],
+        }),
+      );
+      raw.pragma("user_version = 18");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath, { targetVersion: 19 });
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(19);
+      const table = db
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'runtime_browser_sessions'")
+        .get() as { name: string } | undefined;
+      expect(table?.name).toBe("runtime_browser_sessions");
+
+      const row = db.prepare("SELECT data FROM agent_grants WHERE agent_id = ?").get("a-legacy") as { data: string };
+      const grant = JSON.parse(row.data) as { capabilities: string[] };
+      expect(grant.capabilities).not.toContain("computer.browser");
+      expect(grant.capabilities).toContain("browser.observe");
+      expect(grant.capabilities).toContain("browser.act");
+      expect(grant.capabilities).toContain("terminal.observe");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("rejects and rolls back disableForeignKeys migrations that leave foreign key violations", () => {
+    const dir = makeTempDir("ramulus-mig-fk-");
+    const dbPath = join(dir, "host.db");
+    const base = openDb(dbPath);
+    base.close();
+
+    const nextV = SCHEMA_VERSION + 1;
+    const badFkMigrations: SchemaMigration[] = [
+      ...MIGRATIONS,
+      {
+        version: nextV,
+        name: "orphan_fk_rebuild",
+        disableForeignKeys: true,
+        up(db) {
+          db.exec(`
+            CREATE TABLE fk_parent (id TEXT PRIMARY KEY);
+            CREATE TABLE fk_child (id TEXT PRIMARY KEY, parent_id TEXT NOT NULL REFERENCES fk_parent(id));
+            INSERT INTO fk_child (id, parent_id) VALUES ('c1', 'missing-parent');
+          `);
+        },
+      },
+    ];
+
+    expect(() =>
+      openDb(dbPath, {
+        targetVersion: nextV,
+        migrations: badFkMigrations,
+        skipBackup: true,
+      }),
+    ).toThrow(new RegExp(`Foreign key integrity check failed after migration v${nextV}`));
+
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      expect(inspect.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(
+        inspect.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'fk_child'").get(),
+      ).toBeUndefined();
+    } finally {
+      inspect.close();
+    }
+  });
+
+  it("refuses migration before mutating host.db when backup disk space is insufficient", () => {
+    const dir = makeTempDir("ramulus-mig-space-");
+    const dbPath = join(dir, "host.db");
+    createLegacyV17Fixture(dbPath);
+
+    expect(() =>
+      openDb(dbPath, {
+        availableBytes: () => 1024, // 1 KiB free — far below 32 MiB margin
+      }),
+    ).toThrow(/Insufficient disk space.*RAMULUS_DB_BACKUP_DIR/);
+
+    const inspect = new Database(dbPath, { readonly: true });
+    try {
+      expect(inspect.pragma("user_version", { simple: true })).toBe(17);
+    } finally {
+      inspect.close();
+    }
+  });
+
+  it("strictly refuses downgrades and pre-baseline databases without modifying them", () => {
+    const dir = makeTempDir("ramulus-mig-bounds-");
+
+    // Future schema version (> SCHEMA_VERSION)
+    const futurePath = join(dir, "future.db");
+    const futureRaw = new Database(futurePath);
+    futureRaw.exec("CREATE TABLE marker (id TEXT PRIMARY KEY)");
+    futureRaw.pragma(`user_version = ${SCHEMA_VERSION + 5}`);
+    futureRaw.close();
+
+    expect(() => openDb(futurePath)).toThrow(/Downgrading is not supported/);
+    const checkFuture = new Database(futurePath, { readonly: true });
+    expect(checkFuture.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION + 5);
+    checkFuture.close();
+
+    // Ancient pre-baseline version (< MIN_MIGRATABLE_VERSION)
+    const oldPath = join(dir, "old.db");
+    const oldRaw = new Database(oldPath);
+    oldRaw.exec("CREATE TABLE legacy_marker (id TEXT PRIMARY KEY)");
+    oldRaw.pragma(`user_version = ${MIN_MIGRATABLE_VERSION - 1}`);
+    oldRaw.close();
+
+    expect(() => openDb(oldPath)).toThrow(/predates automatic migrations/);
+    const checkOld = new Database(oldPath, { readonly: true });
+    expect(checkOld.pragma("user_version", { simple: true })).toBe(MIN_MIGRATABLE_VERSION - 1);
+    checkOld.close();
+  });
+
+  it("validates contiguous migration chains and catches gaps or duplicates", () => {
+    expect(() => validateMigrationChain([], 17, 18)).toThrow(/Missing SQLite migration step for version 18/);
+    expect(() =>
+      validateMigrationChain(
+        [
+          { version: 18, name: "a", up() {} },
+          { version: 18, name: "b", up() {} },
+        ],
+        17,
+        18,
+      ),
+    ).toThrow(/Duplicate SQLite migration/);
+    expect(() => validateMigrationChain([{ version: 17, name: "bad", up() {} }], 17, 18)).toThrow(
+      /Invalid SQLite migration version 17/,
+    );
+  });
+
+  it("boots a full Host instance cleanly after migrating an existing v17 host.db", async () => {
+    const dir = makeTempDir("ramulus-mig-host-boot-");
+    const dataDir = join(dir, "host");
+    mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const dbPath = join(dataDir, "host.db");
+    createLegacyV17Fixture(dbPath);
+
+    const events: MigrationProgressEvent[] = [];
+    const host = createHost(
+      {
+        home: dir,
+        dataDir,
+        personalDir: join(dir, "personal"),
+        host: "127.0.0.1",
+        port: 0,
+        webDist: null,
+        hostName: "Migration Host",
+      },
+      {
+        adapters: [],
+        probeOnStart: false,
+        nativeUsage: { enabled: false },
+        onDbMigrationProgress: (ev) => events.push(ev),
+      },
+    );
+    try {
+      expect(events.map((e) => e.phase)).toEqual(["backup", ...MIGRATIONS.map(() => "step"), "done"]);
+      expect(readdirSync(dataDir)).toContain("host.db.pre-v17.bak");
+      const snap = host.snapshot();
+      expect(snap.projects.some((p) => p.id === "p1")).toBe(true);
+      expect(snap.workspaces.some((w) => w.id === "w1")).toBe(true);
+      expect(snap.agents.some((a) => a.id === "a1")).toBe(true);
+    } finally {
+      await host.close();
+    }
+    const verifyDb = new Database(dbPath, { readonly: true });
+    try {
+      expect(verifyDb.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(listAppliedMigrations(verifyDb).map((m) => m.version)).toEqual(MIGRATIONS.map((m) => m.version));
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  it("migrates v19 databases to v20 by dropping goals and scrubbing legacy goal events while preserving seq", () => {
+    const dir = makeTempDir("ramulus-mig-v19-v20-");
+    const dbPath = join(dir, "host.db");
+    const raw = new Database(dbPath);
+    try {
+      raw.pragma("journal_mode = WAL");
+      raw.exec(`
+        CREATE TABLE goals (agent_id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);
+      `);
+      raw
+        .prepare("INSERT INTO goals (agent_id, data) VALUES (?, ?)")
+        .run("a1", JSON.stringify({ agentId: "a1", text: "Ship v1", status: "active", updatedAt: 100 }));
+      raw
+        .prepare("INSERT INTO events (data) VALUES (?)")
+        .run(JSON.stringify({ type: "goal.upserted", goal: { agentId: "a1", text: "Ship v1" } }));
+      raw
+        .prepare("INSERT INTO events (data) VALUES (?)")
+        .run(JSON.stringify({ type: "project.deleted", projectId: "p-old" }));
+      raw.prepare("INSERT INTO events (data) VALUES (?)").run(JSON.stringify({ type: "goal.cleared", agentId: "a1" }));
+      raw.pragma("user_version = 19");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      const goalsTable = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'goals'").get() as
+        | { name?: string }
+        | undefined;
+      expect(goalsTable).toBeUndefined();
+      const eventRows = db.prepare("SELECT seq, data FROM events ORDER BY seq ASC").all() as Array<{
+        seq: number;
+        data: string;
+      }>;
+      expect(eventRows).toEqual([
+        { seq: 1, data: '{"type":"host.cursor"}' },
+        { seq: 2, data: JSON.stringify({ type: "project.deleted", projectId: "p-old" }) },
+        { seq: 3, data: '{"type":"host.cursor"}' },
+      ]);
+      expect(readdirSync(dir)).toContain("host.db.pre-v19.bak");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v20 databases to v21 by migrating agent_grants onto agents, cleaning library/preferences, and dropping agent_grants", () => {
+    const dir = makeTempDir("ramulus-mig-v20-v21-");
+    const dbPath = join(dir, "host.db");
+    const raw = new Database(dbPath);
+    try {
+      raw.pragma("journal_mode = WAL");
+      raw.exec(`
+        CREATE TABLE agents (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          executor TEXT NOT NULL DEFAULT '',
+          state TEXT NOT NULL DEFAULT 'idle',
+          archived INTEGER NOT NULL DEFAULT 0,
+          archived_at INTEGER,
+          pinned INTEGER NOT NULL DEFAULT 0,
+          title TEXT NOT NULL DEFAULT '',
+          native_executor TEXT,
+          native_id TEXT,
+          turn_count INTEGER NOT NULL DEFAULT 0,
+          has_diff INTEGER NOT NULL DEFAULT 0,
+          has_error INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL DEFAULT 0,
+          last_seq INTEGER NOT NULL DEFAULT 0,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE agent_grants (agent_id TEXT PRIMARY KEY, root_agent_id TEXT NOT NULL, data TEXT NOT NULL);
+        CREATE TABLE library_entries (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+        CREATE TABLE user_preferences (slot INTEGER PRIMARY KEY CHECK (slot = 1), updated_at INTEGER NOT NULL, data TEXT NOT NULL);
+      `);
+      const saveLegacyAgent = (id: string, permissionMode = "auto") => {
+        raw.prepare("INSERT INTO agents (id, workspace_id, data) VALUES (?, ?, ?)").run(
+          id,
+          "ws-1",
+          JSON.stringify({
+            id,
+            workspaceId: "ws-1",
+            title: id,
+            executor: "codex",
+            model: null,
+            effort: null,
+            permissionMode,
+            parentId: null,
+            forkOf: null,
+            state: "idle",
+            attention: null,
+            unread: false,
+            archived: false,
+            pinned: false,
+            nativeRef: null,
+            createdAt: 100,
+            updatedAt: 100,
+          }),
+        );
+      };
+      saveLegacyAgent("a-ro", "ask");
+      saveLegacyAgent("a-peer", "auto");
+      saveLegacyAgent("a-design", "auto");
+      saveLegacyAgent("a-spec", "ask");
+      saveLegacyAgent("a-wiki", "auto");
+
+      raw.prepare("INSERT INTO agent_grants (agent_id, root_agent_id, data) VALUES (?, ?, ?)").run(
+        "a-ro",
+        "a-ro",
+        JSON.stringify({
+          agentId: "a-ro",
+          capabilities: ["context.read", "workspace.read", "agent.observe"],
+          allowedPeerHostIds: [],
+          designWorkId: null,
+          revokedAt: null,
+        }),
+      );
+      raw.prepare("INSERT INTO agent_grants (agent_id, root_agent_id, data) VALUES (?, ?, ?)").run(
+        "a-peer",
+        "a-peer",
+        JSON.stringify({
+          agentId: "a-peer",
+          capabilities: ["context.read", "workspace.write", "agent.spawn", "cross_host.dispatch"],
+          allowedPeerHostIds: ["h-peer-1"],
+          designWorkId: null,
+          revokedAt: null,
+        }),
+      );
+      raw.prepare("INSERT INTO agent_grants (agent_id, root_agent_id, data) VALUES (?, ?, ?)").run(
+        "a-design",
+        "a-design",
+        JSON.stringify({
+          agentId: "a-design",
+          capabilities: ["context.read", "design.work"],
+          allowedPeerHostIds: [],
+          designWorkId: "dw-42",
+          revokedAt: null,
+        }),
+      );
+      raw.prepare("INSERT INTO agent_grants (agent_id, root_agent_id, data) VALUES (?, ?, ?)").run(
+        "a-spec",
+        "a-spec",
+        JSON.stringify({
+          agentId: "a-spec",
+          capabilities: ["context.read", "spec.read", "spec.write"],
+          allowedPeerHostIds: [],
+          designWorkId: null,
+          specScope: { allowedSourceIds: ["src-1"], allowedRelativePrefixes: ["changes/foo/"], allowCodeWrite: false },
+          specChangeId: "chg-1",
+          revokedAt: null,
+        }),
+      );
+      raw.prepare("INSERT INTO agent_grants (agent_id, root_agent_id, data) VALUES (?, ?, ?)").run(
+        "a-wiki",
+        "a-wiki",
+        JSON.stringify({
+          agentId: "a-wiki",
+          capabilities: ["context.read", "wiki.read", "wiki.write"],
+          allowedPeerHostIds: [],
+          designWorkId: null,
+          wikiScope: { allowedBookIds: ["book-1"], allowCreatePages: true, allowOverwriteGenerated: true },
+          revokedAt: null,
+        }),
+      );
+
+      raw.prepare("INSERT INTO library_entries (id, data) VALUES (?, ?)").run(
+        "lib-prof-ro",
+        JSON.stringify({
+          id: "lib-prof-ro",
+          resource: {
+            kind: "profile",
+            name: "my-auditor",
+            description: "Auditor",
+            text: "# Audit",
+            grantPreset: "readonly",
+            capabilities: ["workspace.read"],
+            bundledSkills: [
+              {
+                kind: "skill",
+                name: "s1",
+                description: "s1",
+                text: "# s1",
+                requiresAnyCapabilities: ["workspace.read"],
+              },
+            ],
+          },
+        }),
+      );
+      raw.prepare("INSERT INTO library_entries (id, data) VALUES (?, ?)").run(
+        "lib-suite",
+        JSON.stringify({
+          id: "lib-suite",
+          resource: {
+            kind: "suite",
+            name: "my-suite",
+            description: "Suite",
+            text: "# Suite",
+            profiles: [
+              {
+                kind: "profile",
+                name: "lead",
+                description: "Lead",
+                text: "# Lead",
+                grantPreset: "coordinator",
+                capabilities: ["agent.spawn"],
+              },
+            ],
+            sharedSkills: [
+              {
+                kind: "skill",
+                name: "shared",
+                description: "shared",
+                text: "# s",
+                requiresAnyCapabilities: ["agent.spawn"],
+              },
+            ],
+          },
+        }),
+      );
+      raw.prepare("INSERT INTO user_preferences (slot, updated_at, data) VALUES (?, ?, ?)").run(
+        1,
+        100,
+        JSON.stringify({
+          version: 1,
+          updatedAt: 100,
+          data: {
+            composer: {
+              version: 1,
+              orchByWorkspace: {
+                "ws-1": { suite: "council", profile: "reviewer", grantOverride: "readonly", updatedAt: 100 },
+              },
+            },
+          },
+        }),
+      );
+      raw.pragma("user_version = 20");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_grants'").get(),
+      ).toBeUndefined();
+
+      const readAgent = (id: string) =>
+        JSON.parse((db.prepare("SELECT data FROM agents WHERE id = ?").get(id) as { data: string }).data) as Record<
+          string,
+          unknown
+        >;
+      expect(readAgent("a-ro").permissionMode).toBe("read-only");
+      expect(readAgent("a-peer").allowedPeerHostIds).toEqual(["h-peer-1"]);
+      // v21 migrates legacy designWorkId -> scopeFence.kind="design", then v25 (retire_design_studio) strips the retired design fence.
+      expect(readAgent("a-design").scopeFence).toBeUndefined();
+      expect(readAgent("a-spec").scopeFence).toEqual({
+        kind: "spec",
+        allowedSourceIds: ["src-1"],
+        allowedRelativePrefixes: ["changes/foo/"],
+        allowCodeWrite: false,
+        changeId: "chg-1",
+      });
+      // v21 migrates legacy wikiScope -> scopeFence.kind="wiki", then v23 (remove_wiki) strips the retired wiki fence.
+      expect(readAgent("a-wiki").scopeFence).toBeUndefined();
+
+      const profEntry = JSON.parse(
+        (db.prepare("SELECT data FROM library_entries WHERE id = ?").get("lib-prof-ro") as { data: string }).data,
+      ) as { resource: Record<string, unknown> };
+      expect(profEntry.resource.access).toBe("read-only");
+      expect(profEntry.resource.grantPreset).toBeUndefined();
+      expect(profEntry.resource.capabilities).toBeUndefined();
+      expect(
+        (profEntry.resource.bundledSkills as Array<Record<string, unknown>>)[0]?.requiresAnyCapabilities,
+      ).toBeUndefined();
+
+      const suiteEntry = JSON.parse(
+        (db.prepare("SELECT data FROM library_entries WHERE id = ?").get("lib-suite") as { data: string }).data,
+      ) as { resource: { profiles: Array<Record<string, unknown>>; sharedSkills: Array<Record<string, unknown>> } };
+      expect(suiteEntry.resource.profiles[0]?.access).toBe("workspace");
+      expect(suiteEntry.resource.profiles[0]?.grantPreset).toBeUndefined();
+      expect(suiteEntry.resource.sharedSkills[0]?.requiresAnyCapabilities).toBeUndefined();
+
+      const prefs = JSON.parse(
+        (db.prepare("SELECT data FROM user_preferences WHERE slot = ?").get(1) as { data: string }).data,
+      ) as {
+        version: number;
+        updatedAt: number;
+        data: { composer: { orchByWorkspace: Record<string, Record<string, unknown>> } };
+      };
+      expect(prefs.data.composer.orchByWorkspace["ws-1"]).toEqual({
+        suite: "council",
+        profile: "reviewer",
+        updatedAt: 100,
+      });
+      expect(readdirSync(dir)).toContain("host.db.pre-v20.bak");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v21 legacy 16-cap DeviceGrants, peer_hosts, and 4-tier Pet grants/connectors cleanly into v22", () => {
+    const dir = makeTempDir("ramulus-mig-v21-v22-");
+    const dbPath = join(dir, "host.db");
+
+    // Seed a real v22 schema first, downgrade user_version to 21, and inject v21-shaped rows.
+    const bootstrap = openDb(dbPath);
+    bootstrap.close();
+
+    const raw = new Database(dbPath);
+    try {
+      raw
+        .prepare("INSERT INTO device_grants (id, token_hash, expires_at, revoked_at, data) VALUES (?, ?, ?, ?, ?)")
+        .run(
+          "dg-legacy-dispatch",
+          "hash-legacy-dispatch",
+          2_000_000_000_000,
+          null,
+          JSON.stringify({
+            id: "dg-legacy-dispatch",
+            name: "Legacy Peer Mac",
+            scope: "selected_workspaces",
+            workspaceIds: ["ws-1"],
+            capabilities: ["read", "run", "answer", "stop", "configure", "worktrees", "computer.view"],
+            agentDispatchWorkspaceIds: ["ws-1"],
+            devicePublicKey: "pk-legacy-1",
+            paths: ["lan"],
+            expiresAt: 2_000_000_000_000,
+            revokedAt: null,
+          }),
+        );
+      raw
+        .prepare("INSERT INTO device_grants (id, token_hash, expires_at, revoked_at, data) VALUES (?, ?, ?, ?, ?)")
+        .run(
+          "dg-legacy-admin",
+          "hash-legacy-admin",
+          2_000_000_000_000,
+          null,
+          JSON.stringify({
+            id: "dg-legacy-admin",
+            name: "Legacy Owner Phone",
+            scope: "full",
+            workspaceIds: [],
+            capabilities: ["read", "pet", "register", "manage_software", "manage_auth", "computer.control"],
+            devicePublicKey: "pk-legacy-2",
+            paths: ["lan", "tailscale"],
+            expiresAt: 2_000_000_000_000,
+            revokedAt: null,
+          }),
+        );
+      raw.prepare("INSERT INTO peer_hosts (host_id, created_at, data) VALUES (?, ?, ?)").run(
+        "h-peer-legacy",
+        100,
+        JSON.stringify({
+          enabled: true,
+          binding: {
+            hostId: "h-peer-legacy",
+            dataEpoch: "ep-1",
+            publicKey: "pk-host",
+            routes: [{ kind: "lan", origin: "http://127.0.0.1:4317" }],
+            name: "Peer",
+            token: "tok-peer-secret-1234567890",
+            mode: "auto",
+            grant: {
+              id: "dg-peer-1",
+              name: "Peer Device",
+              scope: "all_workspaces",
+              workspaceIds: [],
+              capabilities: ["read", "run", "terminal"],
+              agentDispatchWorkspaceIds: ["ws-remote-1"],
+              devicePublicKey: "pk-peer-dev",
+              paths: ["lan"],
+              expiresAt: 2_000_000_000_000,
+              revokedAt: null,
+            },
+          },
+        }),
+      );
+      raw
+        .prepare(
+          "INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "pet-legacy-1",
+          "ramulus",
+          1,
+          "active",
+          "/tmp/pet",
+          100,
+          JSON.stringify({
+            petId: "pet-legacy-1",
+            hostId: "h-local",
+            dataEpoch: "ep-local",
+            slug: "ramulus",
+            isPrimary: true,
+            status: "active",
+            workspacePath: "/tmp/pet",
+            isCustomDirectory: false,
+            workspaceGrants: [
+              { scopeKind: "workspace", scopeId: "ws-ro", access: "readonly", grantedAt: 100, grantedBy: "local" },
+              { scopeKind: "workspace", scopeId: "ws-wr", access: "write", grantedAt: 100, grantedBy: "local" },
+              { scopeKind: "project", scopeId: "pr-ds", access: "dispatch", grantedAt: 100, grantedBy: "local" },
+              { scopeKind: "workspace", scopeId: "ws-fl", access: "full", grantedAt: 100, grantedBy: "local" },
+            ],
+            connectorGrants: [
+              { libraryEntryId: "lib-mcp-1", slug: "github", allowedTools: ["*"], grantedAt: 100 },
+              { libraryEntryId: "lib-mcp-dup", slug: "linear", allowedTools: ["*"], grantedAt: 100 },
+            ],
+            libraryBindings: [{ entryId: "lib-mcp-dup", mode: "enable" }],
+          }),
+        );
+      raw.pragma("user_version = 21");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(readdirSync(dir)).toContain("host.db.pre-v21.bak");
+
+      const dgDispatch = JSON.parse(
+        (db.prepare("SELECT data FROM device_grants WHERE id = ?").get("dg-legacy-dispatch") as { data: string }).data,
+      ) as { capabilities: string[]; agentDispatchWorkspaceIds?: string[] };
+      expect(dgDispatch.capabilities).toEqual(["read", "operate", "computer", "dispatch"]);
+      expect(dgDispatch.agentDispatchWorkspaceIds).toEqual(["ws-1"]);
+
+      const dgAdmin = JSON.parse(
+        (db.prepare("SELECT data FROM device_grants WHERE id = ?").get("dg-legacy-admin") as { data: string }).data,
+      ) as { capabilities: string[] };
+      expect(dgAdmin.capabilities).toEqual(["read", "operate", "computer", "admin"]);
+
+      const peer = JSON.parse(
+        (db.prepare("SELECT data FROM peer_hosts WHERE host_id = ?").get("h-peer-legacy") as { data: string }).data,
+      ) as { binding: { grant: { capabilities: string[] } } };
+      expect(peer.binding.grant.capabilities).toEqual(["read", "operate", "dispatch"]);
+
+      const pet = JSON.parse(
+        (db.prepare("SELECT data FROM pets WHERE pet_id = ?").get("pet-legacy-1") as { data: string }).data,
+      ) as {
+        workspaceGrants: Array<{ scopeId: string; access: string }>;
+        connectorGrants?: unknown;
+        libraryBindings: Array<{ entryId: string; mode: string }>;
+      };
+      expect(pet.workspaceGrants.map((g) => [g.scopeId, g.access])).toEqual([
+        ["ws-ro", "read-only"],
+        ["ws-wr", "workspace"],
+        ["pr-ds", "workspace"],
+        ["ws-fl", "workspace"],
+      ]);
+      expect(pet.connectorGrants).toBeUndefined();
+      expect(pet.libraryBindings).toEqual([
+        { entryId: "lib-mcp-dup", mode: "enable" },
+        { entryId: "lib-mcp-1", mode: "enable" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v22 databases into v23 by removing Wiki tables/rows/refs while preserving Spec data and events.seq", () => {
+    const dir = makeTempDir("ramulus-mig-v22-v23-");
+    const dbPath = join(dir, "host.db");
+
+    const bootstrap = openDb(dbPath);
+    bootstrap.close();
+
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE wiki_books (
+          id TEXT PRIMARY KEY,
+          source_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          workspace_id TEXT,
+          repo_key TEXT,
+          updated_at INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        CREATE TABLE wiki_jobs (
+          id TEXT PRIMARY KEY,
+          book_id TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          data TEXT NOT NULL
+        );
+        ALTER TABLE doc_entries ADD COLUMN lang TEXT NOT NULL DEFAULT 'en';
+        ALTER TABLE doc_entries ADD COLUMN ownership TEXT NOT NULL DEFAULT 'manual';
+        ALTER TABLE doc_entries ADD COLUMN source_commit TEXT;
+        ALTER TABLE doc_entries ADD COLUMN drift_status TEXT NOT NULL DEFAULT 'fresh';
+        CREATE INDEX doc_entries_source_commit ON doc_entries(source_id, source_commit);
+      `);
+
+      // Seed parent rows required by foreign keys
+      raw
+        .prepare("INSERT INTO projects (id, name, personal, created_at) VALUES (?, ?, ?, ?)")
+        .run("p-1", "App", 0, 100);
+      raw
+        .prepare(
+          "INSERT INTO workspaces (id, project_id, host_id, name, path, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("ws-1", "p-1", "h-1", "app", "/tmp/repo", 0, 100);
+      raw
+        .prepare(
+          "INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("pet-1", "main", 1, "active", "/tmp/pet", 100, JSON.stringify({ petId: "pet-1" }));
+
+      // Seed one Spec source (must survive) and one Wiki source (must be deleted)
+      raw
+        .prepare(
+          `INSERT INTO knowledge_sources
+            (id, domain, scope, host_id, project_id, workspace_id, repo_key, root_path, label, created_at, updated_at, data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ks-spec-1",
+          "spec",
+          "project",
+          "h-1",
+          "p-1",
+          "ws-1",
+          null,
+          "/tmp/repo/specs",
+          "Project Spec",
+          100,
+          100,
+          JSON.stringify({ id: "ks-spec-1", domain: "spec", scope: "project", label: "Project Spec" }),
+        );
+      raw
+        .prepare(
+          `INSERT INTO knowledge_sources
+            (id, domain, scope, host_id, project_id, workspace_id, repo_key, root_path, label, created_at, updated_at, data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "ks-wiki-1",
+          "wiki",
+          "global_bound",
+          "h-1",
+          "p-1",
+          "ws-1",
+          null,
+          "/tmp/wiki",
+          "Legacy Wiki",
+          100,
+          100,
+          JSON.stringify({ id: "ks-wiki-1", domain: "wiki", scope: "global_bound", label: "Legacy Wiki" }),
+        );
+      raw
+        .prepare(
+          "INSERT INTO wiki_books (id, source_id, kind, scope, workspace_id, repo_key, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("wb-1", "ks-wiki-1", "codebase_auto", "global_bound", "ws-1", null, 100, JSON.stringify({ id: "wb-1" }));
+      raw
+        .prepare(
+          "INSERT INTO wiki_jobs (id, book_id, kind, status, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("wj-1", "wb-1", "generate", "done", 100, 100, JSON.stringify({ id: "wj-1" }));
+
+      // Spec + Wiki doc_entries and doc_fts
+      raw
+        .prepare(
+          `INSERT INTO doc_entries
+            (id, source_id, rel_path, title, content_sha256, size_bytes, mtime_ms, word_count, indexed_at, data, lang, ownership, source_commit, drift_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "de-spec-1",
+          "ks-spec-1",
+          "changes/auth/proposal.md",
+          "Auth Spec",
+          "sha-spec",
+          120,
+          100,
+          20,
+          100,
+          JSON.stringify({
+            id: "de-spec-1",
+            sourceId: "ks-spec-1",
+            relPath: "changes/auth/proposal.md",
+            title: "Auth Spec",
+            lang: "en",
+            ownership: "manual",
+            sourceGlobs: [],
+            sourceCommit: null,
+            driftStatus: "fresh",
+            drift: null,
+          }),
+          "en",
+          "manual",
+          null,
+          "fresh",
+        );
+      raw
+        .prepare(
+          `INSERT INTO doc_entries
+            (id, source_id, rel_path, title, content_sha256, size_bytes, mtime_ms, word_count, indexed_at, data, lang, ownership, source_commit, drift_status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "de-wiki-1",
+          "ks-wiki-1",
+          "overview.md",
+          "Overview",
+          "sha-wiki",
+          100,
+          100,
+          15,
+          100,
+          JSON.stringify({ id: "de-wiki-1", sourceId: "ks-wiki-1", relPath: "overview.md", title: "Overview" }),
+          "en",
+          "generated",
+          "abc123",
+          "fresh",
+        );
+      raw
+        .prepare(
+          "INSERT INTO doc_fts (entry_id, source_id, domain, rel_path, title, headings, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("de-spec-1", "ks-spec-1", "spec", "changes/auth/proposal.md", "Auth Spec", "", "auth requirement");
+      raw
+        .prepare(
+          "INSERT INTO doc_fts (entry_id, source_id, domain, rel_path, title, headings, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("de-wiki-1", "ks-wiki-1", "wiki", "overview.md", "Overview", "", "legacy wiki text");
+
+      // Spec change with affectedWikiBookIds
+      raw
+        .prepare(
+          "INSERT INTO spec_changes (id, source_id, slug, mode, status, segment, rel_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "spc-1",
+          "ks-spec-1",
+          "auth",
+          "structured",
+          "review",
+          "changes",
+          "changes/auth",
+          100,
+          JSON.stringify({
+            id: "spc-1",
+            sourceId: "ks-spec-1",
+            slug: "auth",
+            affectedWikiBookIds: ["wb-1"],
+          }),
+        );
+
+      // Sequenced events including wiki.* events
+      raw.prepare("INSERT INTO events (seq, data) VALUES (?, ?)").run(1, JSON.stringify({ type: "project.upserted" }));
+      raw
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(2, JSON.stringify({ type: "wiki.book.upserted", book: { id: "wb-1" } }));
+      raw
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(3, JSON.stringify({ type: "wiki.drift.updated", bookId: "wb-1", staleCount: 1, brokenAnchorCount: 0 }));
+
+      // Recent tabs
+      raw
+        .prepare(
+          "INSERT INTO recent_tabs (tab_key, kind, title, workspace_id, device_name, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run("wiki:wb-1", "wiki", "Legacy Wiki", "ws-1", "Mac", 100);
+      raw
+        .prepare(
+          "INSERT INTO recent_tabs (tab_key, kind, title, workspace_id, device_name, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run("spec:spc-1", "spec", "Auth Spec", "ws-1", "Mac", 101);
+
+      // Agent with wiki scopeFence + library_adoptions + user_preferences
+      raw
+        .prepare(
+          `INSERT INTO agents (id, workspace_id, executor, state, archived, pinned, title, created_at, updated_at, last_seq, data)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          "a-wiki-mig",
+          "ws-1",
+          "codex",
+          "idle",
+          0,
+          0,
+          "Wiki Agent",
+          100,
+          100,
+          0,
+          JSON.stringify({
+            id: "a-wiki-mig",
+            workspaceId: "ws-1",
+            scopeFence: {
+              kind: "wiki",
+              allowedBookIds: ["wb-1"],
+              allowCreatePages: true,
+              allowOverwriteGenerated: true,
+            },
+          }),
+        );
+      raw.prepare("INSERT INTO library_adoptions (agent_id, data) VALUES (?, ?)").run(
+        "a-wiki-mig",
+        JSON.stringify({
+          guidanceScenario: "wiki",
+          envContext: { workspaceName: "app", wikiBookCount: 2, activeSpecChangeCount: 1 },
+          skills: [
+            { kind: "skill", name: "ramulus-wiki", source: "builtin" },
+            { kind: "skill", name: "ramulus-spec", source: "builtin" },
+          ],
+        }),
+      );
+      raw.prepare("INSERT INTO user_preferences (slot, updated_at, data) VALUES (?, ?, ?)").run(
+        1,
+        100,
+        JSON.stringify({
+          version: 1,
+          updatedAt: 100,
+          data: {
+            rail: { order: ["home", "spec", "wiki", "library"], hidden: ["wiki"] },
+            shortcuts: { bindings: { "go-wiki": "Mod+7", "go-spec": "Mod+6" } },
+          },
+        }),
+      );
+
+      // Pet message and orchestration assignment with wiki refs
+      raw
+        .prepare("INSERT INTO pet_messages (message_id, pet_id, seq, role, created_at, data) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(
+          "pm-1",
+          "pet-1",
+          1,
+          "assistant",
+          100,
+          JSON.stringify({
+            messageId: "pm-1",
+            refs: [
+              { kind: "wiki", bookId: "wb-1", relPath: "overview.md" },
+              { kind: "spec", sourceId: "ks-spec-1", relPath: "changes/auth/proposal.md" },
+            ],
+          }),
+        );
+      raw.prepare("INSERT INTO assignments (id, coordination_id, created_at, data) VALUES (?, ?, ?, ?)").run(
+        "asg-1",
+        "coord-1",
+        100,
+        JSON.stringify({
+          id: "asg-1",
+          context: {
+            refs: [
+              { kind: "wiki", bookId: "wb-1", pagePath: "overview.md" },
+              { kind: "spec", sourceId: "ks-spec-1", changeId: "spc-1" },
+            ],
+          },
+        }),
+      );
+
+      raw.pragma("user_version = 22");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(readdirSync(dir)).toContain("host.db.pre-v22.bak");
+
+      // Wiki tables dropped
+      expect(
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('wiki_books', 'wiki_jobs')").all(),
+      ).toEqual([]);
+
+      // Spec source preserved; Wiki source deleted
+      const sources = db.prepare("SELECT id, domain FROM knowledge_sources").all() as Array<{
+        id: string;
+        domain: string;
+      }>;
+      expect(sources).toEqual([{ id: "ks-spec-1", domain: "spec" }]);
+
+      // doc_entries rebuilt without wiki columns, preserving Spec entry
+      const entryCols = (db.prepare("PRAGMA table_info(doc_entries)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(entryCols).not.toContain("lang");
+      expect(entryCols).not.toContain("ownership");
+      expect(entryCols).not.toContain("drift_status");
+      const entries = db.prepare("SELECT id, data FROM doc_entries").all() as Array<{ id: string; data: string }>;
+      expect(entries.map((e) => e.id)).toEqual(["de-spec-1"]);
+      const specEntryData = JSON.parse(entries[0]!.data) as Record<string, unknown>;
+      expect(specEntryData.lang).toBeUndefined();
+      expect(specEntryData.driftStatus).toBeUndefined();
+
+      // doc_fts preserves Spec row and drops Wiki row
+      const ftsRows = db.prepare("SELECT entry_id, domain FROM doc_fts").all() as Array<{
+        entry_id: string;
+        domain: string;
+      }>;
+      expect(ftsRows).toEqual([{ entry_id: "de-spec-1", domain: "spec" }]);
+
+      // Events scrubbed to host.cursor while preserving seq
+      const evRows = db.prepare("SELECT seq, data FROM events ORDER BY seq").all() as Array<{
+        seq: number;
+        data: string;
+      }>;
+      expect(evRows.map((e) => [e.seq, JSON.parse(e.data).type])).toEqual([
+        [1, "project.upserted"],
+        [2, "host.cursor"],
+        [3, "host.cursor"],
+      ]);
+
+      // recent_tabs removes wiki, keeps spec
+      const tabs = db.prepare("SELECT tab_key, kind FROM recent_tabs").all() as Array<{
+        tab_key: string;
+        kind: string;
+      }>;
+      expect(tabs).toEqual([{ tab_key: "spec:spc-1", kind: "spec" }]);
+
+      // Agent wiki scopeFence stripped
+      const agent = JSON.parse(
+        (db.prepare("SELECT data FROM agents WHERE id = ?").get("a-wiki-mig") as { data: string }).data,
+      ) as Record<string, unknown>;
+      expect(agent.scopeFence).toBeUndefined();
+
+      // Spec change affectedWikiBookIds stripped
+      const spc = JSON.parse(
+        (db.prepare("SELECT data FROM spec_changes WHERE id = ?").get("spc-1") as { data: string }).data,
+      ) as Record<string, unknown>;
+      expect(spc.affectedWikiBookIds).toBeUndefined();
+
+      // library_adoptions cleaned
+      const adopt = JSON.parse(
+        (db.prepare("SELECT data FROM library_adoptions WHERE agent_id = ?").get("a-wiki-mig") as { data: string })
+          .data,
+      ) as { guidanceScenario: string; envContext: Record<string, unknown>; skills: Array<{ name: string }> };
+      expect(adopt.guidanceScenario).toBe("default");
+      expect(adopt.envContext.wikiBookCount).toBeUndefined();
+      expect(adopt.skills.map((s) => s.name)).toEqual(["ramulus-spec"]);
+
+      // user_preferences scrubbed
+      const prefs = JSON.parse(
+        (db.prepare("SELECT data FROM user_preferences WHERE slot = 1").get() as { data: string }).data,
+      ) as { data: { rail: { order: string[]; hidden: string[] }; shortcuts: { bindings: Record<string, string> } } };
+      expect(prefs.data.rail).toEqual({ order: ["home", "spec", "library"], hidden: [] });
+      expect(prefs.data.shortcuts.bindings).toEqual({ "go-spec": "Mod+6" });
+
+      // pet_messages & assignments wiki refs filtered
+      const petMsg = JSON.parse(
+        (db.prepare("SELECT data FROM pet_messages WHERE message_id = ?").get("pm-1") as { data: string }).data,
+      ) as { refs: Array<{ kind: string }> };
+      expect(petMsg.refs.map((r) => r.kind)).toEqual(["spec"]);
+
+      const asg = JSON.parse(
+        (db.prepare("SELECT data FROM assignments WHERE id = ?").get("asg-1") as { data: string }).data,
+      ) as { context: { refs: Array<{ kind: string }> } };
+      expect(asg.context.refs.map((r) => r.kind)).toEqual(["spec"]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v23 -> v24: drops mcp_bundles, converts connector triggers/turns/events to mcp, and scrubs extensions rail/shortcut prefs", () => {
+    const dir = makeTempDir("v23-to-v24-");
+    const dbPath = join(dir, "host.db");
+
+    const bootstrap = openDb(dbPath);
+    bootstrap.close();
+
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE IF NOT EXISTS mcp_bundles (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          version TEXT NOT NULL,
+          description TEXT NOT NULL,
+          runtime TEXT NOT NULL,
+          library_entry_id TEXT NOT NULL,
+          install_dir TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          configured_keys_json TEXT NOT NULL,
+          vault_credential_id TEXT,
+          installed_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      raw
+        .prepare(
+          `INSERT INTO mcp_bundles
+            (id, name, display_name, version, description, runtime, library_entry_id, install_dir, enabled, configured_keys_json, vault_credential_id, installed_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run("bnd-1", "demo", "Demo Bundle", "1.0.0", "desc", "bun", "lib-1", "/tmp/demo", 1, "[]", null, 100, 100);
+
+      raw
+        .prepare(
+          "INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("pet-1", "ramulus", 1, "active", "/tmp/pet-1", 100, JSON.stringify({ petId: "pet-1", slug: "ramulus" }));
+
+      raw
+        .prepare(
+          "INSERT INTO pet_triggers (trigger_id, pet_id, slug, public_hook_id, enabled, data) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "trig-1",
+          "pet-1",
+          "gh-watch",
+          null,
+          1,
+          JSON.stringify({
+            triggerId: "trig-1",
+            petId: "pet-1",
+            slug: "gh-watch",
+            source: { type: "connector", connectorSlug: "github", eventKind: "tool_called", libraryEntryId: "lib-gh" },
+          }),
+        );
+
+      raw
+        .prepare(
+          "INSERT INTO pet_turns (turn_id, pet_id, priority, status, queued_at, ended_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(
+          "turn-1",
+          "pet-1",
+          "P2",
+          "completed",
+          100,
+          110,
+          JSON.stringify({ turnId: "turn-1", petId: "pet-1", sourceKind: "connector" }),
+        );
+
+      raw.prepare("INSERT INTO events (seq, data) VALUES (?, ?)").run(
+        501,
+        JSON.stringify({
+          seq: 501,
+          type: "pet.trigger.upserted",
+          at: 100,
+          trigger: {
+            triggerId: "trig-1",
+            source: { type: "connector", connectorSlug: "github", eventKind: "tool_called", libraryEntryId: "lib-gh" },
+          },
+        }),
+      );
+      raw.prepare("INSERT INTO events (seq, data) VALUES (?, ?)").run(
+        502,
+        JSON.stringify({
+          seq: 502,
+          type: "pet.turn.upserted",
+          at: 110,
+          turn: { turnId: "turn-1", sourceKind: "connector" },
+        }),
+      );
+
+      raw.prepare("INSERT OR REPLACE INTO user_preferences (slot, updated_at, data) VALUES (?, ?, ?)").run(
+        1,
+        100,
+        JSON.stringify({
+          data: {
+            rail: { order: ["workbench", "library", "extensions"], hidden: ["extensions"] },
+            shortcuts: { bindings: { "go-library": "Mod+7", "go-extensions": "Mod+8" } },
+          },
+        }),
+      );
+
+      raw.prepare("DELETE FROM schema_migrations WHERE version >= 24").run();
+      raw.pragma("user_version = 23");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'mcp_bundles'").get(),
+      ).toBeUndefined();
+
+      const trig = JSON.parse(
+        (db.prepare("SELECT data FROM pet_triggers WHERE trigger_id = ?").get("trig-1") as { data: string }).data,
+      ) as { source: Record<string, unknown> };
+      expect(trig.source).toEqual({
+        type: "mcp",
+        serverName: "github",
+        eventKind: "tool_called",
+        libraryEntryId: "lib-gh",
+      });
+
+      const turn = JSON.parse(
+        (db.prepare("SELECT data FROM pet_turns WHERE turn_id = ?").get("turn-1") as { data: string }).data,
+      ) as { sourceKind: string };
+      expect(turn.sourceKind).toBe("mcp");
+
+      const evTrig = JSON.parse(
+        (db.prepare("SELECT data FROM events WHERE seq = 501").get() as { data: string }).data,
+      ) as { trigger: { source: Record<string, unknown> } };
+      expect(evTrig.trigger.source).toEqual({
+        type: "mcp",
+        serverName: "github",
+        eventKind: "tool_called",
+        libraryEntryId: "lib-gh",
+      });
+
+      const evTurn = JSON.parse(
+        (db.prepare("SELECT data FROM events WHERE seq = 502").get() as { data: string }).data,
+      ) as { turn: { sourceKind: string } };
+      expect(evTurn.turn.sourceKind).toBe("mcp");
+
+      const prefs = JSON.parse(
+        (db.prepare("SELECT data FROM user_preferences WHERE slot = 1").get() as { data: string }).data,
+      ) as { data: { rail: { order: string[]; hidden: string[] }; shortcuts: { bindings: Record<string, string> } } };
+      expect(prefs.data.rail).toEqual({ order: ["workbench", "library"], hidden: [] });
+      expect(prefs.data.shortcuts.bindings).toEqual({ "go-library": "Mod+7" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v24 -> v25 by retiring design_works, design events, recent tabs, scopeFence, refs, adoptions, and user preferences", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-mig-v25-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "host.db");
+
+    const seed = openDb(dbPath);
+    seed.close();
+
+    const raw = new Database(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE IF NOT EXISTS design_works (
+          id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL,
+          agent_id TEXT,
+          data TEXT NOT NULL
+        );
+      `);
+      raw
+        .prepare("INSERT INTO design_works (id, workspace_id, agent_id, data) VALUES (?, ?, ?, ?)")
+        .run("dw-1", "ws-1", "a-design", JSON.stringify({ id: "dw-1", title: "Hero" }));
+
+      raw.prepare("INSERT INTO projects (id, name, personal, created_at) VALUES (?, ?, ?, ?)").run("p-1", "P", 0, 1);
+      raw
+        .prepare(
+          "INSERT INTO workspaces (id, project_id, host_id, name, path, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("ws-1", "p-1", "local", "WS", "/tmp/ws", 0, 1);
+      raw.prepare("INSERT INTO agents (id, workspace_id, archived, data) VALUES (?, ?, ?, ?)").run(
+        "a-design",
+        "ws-1",
+        0,
+        JSON.stringify({
+          id: "a-design",
+          workspaceId: "ws-1",
+          title: "Design agent",
+          scopeFence: { kind: "design", workId: "dw-1" },
+        }),
+      );
+      raw.prepare("INSERT INTO agents (id, workspace_id, archived, data) VALUES (?, ?, ?, ?)").run(
+        "a-spec",
+        "ws-1",
+        0,
+        JSON.stringify({
+          id: "a-spec",
+          workspaceId: "ws-1",
+          title: "Spec agent",
+          scopeFence: { kind: "spec", allowedSourceIds: ["src-1"], allowedRelativePrefixes: [], allowCodeWrite: false },
+        }),
+      );
+      raw
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(601, JSON.stringify({ seq: 601, type: "design.work.upserted", work: { id: "dw-1" } }));
+      raw
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(602, JSON.stringify({ seq: 602, type: "agent.upserted", agent: { id: "a-spec" } }));
+      raw
+        .prepare(
+          "INSERT INTO recent_tabs (tab_key, kind, title, workspace_id, device_name, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run("design:dw-1", "design", "Hero", "ws-1", null, 100);
+      raw
+        .prepare(
+          "INSERT INTO recent_tabs (tab_key, kind, title, workspace_id, device_name, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .run("agent:a-spec", "agent", "Spec", "ws-1", null, 101);
+
+      raw
+        .prepare(
+          "INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run("pet-1", "ramulus", 1, "active", "/tmp/pet-1", 100, JSON.stringify({ petId: "pet-1", slug: "ramulus" }));
+      raw
+        .prepare("INSERT INTO pet_messages (message_id, pet_id, seq, role, created_at, data) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(
+          "pm-1",
+          "pet-1",
+          1,
+          "pet",
+          100,
+          JSON.stringify({
+            messageId: "pm-1",
+            refs: [
+              { kind: "design", workId: "dw-1", title: "Hero" },
+              { kind: "file", workspaceId: "ws-1", path: "README.md" },
+            ],
+          }),
+        );
+      raw.prepare("INSERT INTO library_adoptions (agent_id, data) VALUES (?, ?)").run(
+        "a-design",
+        JSON.stringify({
+          guidanceScenario: "design",
+          envContext: { workspaceName: "WS", designWorkCount: 2 },
+          skills: [
+            { name: "ramulus-design", source: "builtin" },
+            { name: "ramulus-core", source: "builtin" },
+          ],
+        }),
+      );
+      raw.prepare("INSERT OR REPLACE INTO user_preferences (slot, updated_at, data) VALUES (?, ?, ?)").run(
+        1,
+        100,
+        JSON.stringify({
+          data: {
+            rail: { order: ["workbench", "design", "library"], hidden: ["design"] },
+            shortcuts: { bindings: { "go-design": "Mod+3", "go-library": "Mod+6" } },
+            permissions: { surfaceDefaults: { design: "auto", plans: "ask" } },
+          },
+        }),
+      );
+
+      raw.prepare("DELETE FROM schema_migrations WHERE version >= 25").run();
+      raw.pragma("user_version = 24");
+    } finally {
+      raw.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      expect(
+        db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'design_works'").get(),
+      ).toBeUndefined();
+
+      const designAgent = JSON.parse(
+        (db.prepare("SELECT data FROM agents WHERE id = ?").get("a-design") as { data: string }).data,
+      ) as Record<string, unknown>;
+      expect(designAgent.scopeFence).toBeUndefined();
+      const specAgent = JSON.parse(
+        (db.prepare("SELECT data FROM agents WHERE id = ?").get("a-spec") as { data: string }).data,
+      ) as { scopeFence?: { kind: string } };
+      expect(specAgent.scopeFence?.kind).toBe("spec");
+
+      const ev601 = JSON.parse(
+        (db.prepare("SELECT data FROM events WHERE seq = 601").get() as { data: string }).data,
+      ) as { type: string };
+      expect(ev601.type).toBe("host.cursor");
+      const ev602 = JSON.parse(
+        (db.prepare("SELECT data FROM events WHERE seq = 602").get() as { data: string }).data,
+      ) as { type: string };
+      expect(ev602.type).toBe("agent.upserted");
+
+      const tabs = db.prepare("SELECT tab_key FROM recent_tabs").all() as Array<{ tab_key: string }>;
+      expect(tabs.map((t) => t.tab_key)).toEqual(["agent:a-spec"]);
+
+      const pm = JSON.parse(
+        (db.prepare("SELECT data FROM pet_messages WHERE message_id = ?").get("pm-1") as { data: string }).data,
+      ) as { refs: Array<{ kind: string }> };
+      expect(pm.refs).toEqual([{ kind: "file", workspaceId: "ws-1", path: "README.md" }]);
+
+      const adoption = JSON.parse(
+        (db.prepare("SELECT data FROM library_adoptions WHERE agent_id = ?").get("a-design") as { data: string }).data,
+      ) as { guidanceScenario: string; envContext: Record<string, unknown>; skills: Array<{ name: string }> };
+      expect(adoption.guidanceScenario).toBe("default");
+      expect(adoption.envContext).toEqual({ workspaceName: "WS" });
+      expect(adoption.skills.map((s) => s.name)).toEqual(["ramulus-core"]);
+
+      const prefs = JSON.parse(
+        (db.prepare("SELECT data FROM user_preferences WHERE slot = 1").get() as { data: string }).data,
+      ) as {
+        data: {
+          rail: { order: string[]; hidden: string[] };
+          shortcuts: { bindings: Record<string, string> };
+          permissions: { surfaceDefaults: Record<string, string> };
+        };
+      };
+      expect(prefs.data.rail).toEqual({ order: ["workbench", "library"], hidden: [] });
+      expect(prefs.data.shortcuts.bindings).toEqual({ "go-library": "Mod+6" });
+      expect(prefs.data.permissions.surfaceDefaults).toEqual({ plans: "ask" });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v25 to v26: upgrades to slim contentless FTS5 split, adds agents.modified_files & doc_fts_map, sets history_reindex_needed, and prunes bloated events", () => {
+    const dir = makeTempDir("ramulus-mig-v25-v26-");
+    const dbPath = join(dir, "host.db");
+
+    // Create a realistic v25 database using openDb(..., { targetVersion: 25 }) and seed legacy FTS + bloated events.
+    const v25 = openDb(dbPath, { targetVersion: 25 });
+    try {
+      expect(v25.pragma("user_version", { simple: true })).toBe(25);
+      // Recreate v25's legacy conv_fts_docs/conv_fts shape + legacy native cache/FTS tables to test full drop/recreate.
+      v25.exec(`
+        DROP TABLE IF EXISTS conv_fts;
+        DROP TABLE IF EXISTS conv_fts_aux;
+        DROP TABLE IF EXISTS conv_fts_docs;
+        CREATE TABLE conv_fts_docs (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          doc_key TEXT NOT NULL UNIQUE,
+          agent_id TEXT NOT NULL,
+          workspace_id TEXT NOT NULL,
+          turn_id TEXT,
+          turn_idx INTEGER,
+          item_id TEXT,
+          kind TEXT NOT NULL,
+          field_hint TEXT NOT NULL,
+          context_label TEXT,
+          created_at INTEGER NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          meta TEXT NOT NULL DEFAULT '',
+          content TEXT NOT NULL DEFAULT '',
+          aux TEXT NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE conv_fts USING fts5(
+          title, meta, content, aux,
+          content='conv_fts_docs', content_rowid='rowid', tokenize='trigram'
+        );
+        INSERT INTO conv_fts_docs (doc_key, agent_id, workspace_id, kind, field_hint, created_at, title, content, aux)
+        VALUES ('agent:a1', 'a1', 'w1', 'agent_meta', 'title', 100, 'Legacy', 'legacy body', 'legacy aux');
+        INSERT INTO conv_fts(rowid, title, meta, content, aux) VALUES (1, 'Legacy', '', 'legacy body', 'legacy aux');
+
+        CREATE TABLE IF NOT EXISTS native_sessions_cache (
+          cache_key TEXT PRIMARY KEY,
+          executor TEXT NOT NULL,
+          native_id TEXT NOT NULL,
+          updated_at INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR REPLACE INTO native_sessions_cache (cache_key, executor, native_id, updated_at)
+        VALUES ('codex:legacy-1', 'codex', 'legacy-1', 100);
+        CREATE TABLE IF NOT EXISTS native_fts_docs (
+          rowid INTEGER PRIMARY KEY AUTOINCREMENT,
+          doc_key TEXT NOT NULL UNIQUE,
+          cache_key TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE IF NOT EXISTS native_fts USING fts5(title, content='native_fts_docs', content_rowid='rowid', tokenize='trigram');
+
+        INSERT INTO doc_fts (entry_id, source_id, domain, rel_path, title, headings, body)
+        VALUES ('e1', 'src1', 'knowledge', 'docs/guide.md', 'Guide', 'Intro', 'hello');
+        DROP TABLE IF EXISTS doc_fts_map;
+      `);
+      // Seed 600 events (~48 MiB total -> should prune down to <= 32 MiB while keeping >= 500 newest).
+      const bigPayload = JSON.stringify({ type: "agent.item", blob: "x".repeat(80_000) });
+      const insEv = v25.prepare("INSERT INTO events (seq, data) VALUES (?, ?)");
+      v25.transaction(() => {
+        for (let i = 1; i <= 600; i++) {
+          insEv.run(i, bigPayload);
+        }
+      })();
+      v25.prepare("DELETE FROM schema_migrations WHERE version >= 26").run();
+      v25.pragma("user_version = 25");
+    } finally {
+      v25.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+
+      // 1. agents.modified_files promoted column exists.
+      const agentCols = (db.prepare("PRAGMA table_info(agents)").all() as Array<{ name: string }>).map((c) => c.name);
+      expect(agentCols).toContain("modified_files");
+
+      // 2. conv_fts_docs is slim (no content/aux body columns; has text_hash, has_primary, has_aux).
+      const convDocCols = (db.prepare("PRAGMA table_info(conv_fts_docs)").all() as Array<{ name: string }>).map(
+        (c) => c.name,
+      );
+      expect(convDocCols).not.toContain("content");
+      expect(convDocCols).not.toContain("aux");
+      expect(convDocCols).toContain("text_hash");
+      expect(convDocCols).toContain("has_primary");
+      expect(convDocCols).toContain("has_aux");
+
+      // 3. Split contentless Ramulus FTS5 tables exist and pass integrity-check; legacy native history tables are dropped.
+      for (const tbl of ["conv_fts", "conv_fts_aux"] as const) {
+        expect(() => db.exec(`INSERT INTO ${tbl}(${tbl}) VALUES('integrity-check')`)).not.toThrow();
+      }
+      for (const removed of ["native_sessions_cache", "native_fts_docs", "native_fts", "native_fts_aux"] as const) {
+        expect(
+          db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(removed),
+        ).toBeUndefined();
+      }
+
+      // 4. doc_fts_map backfilled from existing doc_fts rows.
+      const docMap = db.prepare("SELECT entry_id, source_id, fts_rowid FROM doc_fts_map WHERE entry_id = 'e1'").get() as
+        | { entry_id: string; source_id: string; fts_rowid: number }
+        | undefined;
+      expect(docMap?.source_id).toBe("src1");
+      expect(typeof docMap?.fts_rowid).toBe("number");
+
+      // 5. host_kv history_reindex_needed flagged for chunked background reindex.
+      const flag = db.prepare("SELECT value FROM host_kv WHERE key = 'history_reindex_needed'").get() as
+        | { value: string }
+        | undefined;
+      expect(flag?.value).toBe("1");
+
+      // 6. Bloated events table pruned while keeping >= 500 newest rows.
+      const evStats = db.prepare("SELECT count(*) AS n, min(seq) AS minSeq, max(seq) AS maxSeq FROM events").get() as {
+        n: number;
+        minSeq: number;
+        maxSeq: number;
+      };
+      expect(evStats.n).toBe(500);
+      expect(evStats.minSeq).toBe(101);
+      expect(evStats.maxSeq).toBe(600);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates a v26 database to v27 adding workspaces.created_by_agent_id while preserving existing rows", () => {
+    const dir = makeTempDir("ramulus-mig-v26-v27-");
+    const dbPath = join(dir, "host.db");
+
+    const seed = openDb(dbPath);
+    seed.close();
+
+    const v26 = new Database(dbPath);
+    try {
+      v26.pragma("foreign_keys = OFF");
+      v26.exec(`
+        CREATE TABLE workspaces_v26 (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL REFERENCES projects(id),
+          host_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          path TEXT NOT NULL,
+          role TEXT,
+          origin_workspace_id TEXT,
+          base_ref TEXT,
+          avatar TEXT,
+          worktree_bootstrap TEXT,
+          archived INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          UNIQUE (host_id, path)
+        );
+        INSERT INTO projects (id, name, personal, created_at) VALUES ('p1', 'Ramulus', 0, 100);
+        INSERT INTO workspaces_v26 (id, project_id, host_id, name, path, role, origin_workspace_id, base_ref, avatar, worktree_bootstrap, archived, created_at)
+        VALUES ('w1', 'p1', 'h1', 'main', '/tmp/main', NULL, NULL, NULL, NULL, NULL, 0, 100);
+        DROP TABLE workspaces;
+        ALTER TABLE workspaces_v26 RENAME TO workspaces;
+        CREATE INDEX IF NOT EXISTS workspaces_project ON workspaces(project_id);
+      `);
+      v26.prepare("DELETE FROM schema_migrations WHERE version >= 27").run();
+      v26.pragma("user_version = 26");
+      v26.pragma("foreign_keys = ON");
+    } finally {
+      v26.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      const cols = (db.prepare("PRAGMA table_info(workspaces)").all() as Array<{ name: string }>).map((c) => c.name);
+      expect(cols).toContain("created_by_agent_id");
+      const row = db.prepare("SELECT id, name, created_by_agent_id FROM workspaces WHERE id = 'w1'").get() as
+        | { id: string; name: string; created_by_agent_id: string | null }
+        | undefined;
+      expect(row).toEqual({ id: "w1", name: "main", created_by_agent_id: null });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("migrates v28 databases to v29 by removing retired visual capability slot and remapping visual archetypes to critic", () => {
+    const dir = makeTempDir("ramulus-v29-");
+    const dbPath = join(dir, "host.db");
+
+    const seed = openDb(dbPath);
+    seed.close();
+
+    const v28 = new Database(dbPath);
+    try {
+      v28.pragma("foreign_keys = OFF");
+      v28.prepare("INSERT OR REPLACE INTO library_settings (id, data) VALUES (1, ?)").run(
+        JSON.stringify({
+          activeInstructionSetId: "default",
+          instructionSets: [{ id: "default", name: "Default" }],
+          capabilityRouting: {
+            enabled: true,
+            preferHeterogeneousReview: true,
+            slots: {
+              builder: { executor: "codex", model: null, effort: null, fallback: "inherit" },
+              visual: { executor: "claude", model: null, effort: null, fallback: "inherit" },
+            },
+            suiteOverrides: {},
+          },
+        }),
+      );
+      v28.prepare("INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?)").run(
+        "lib-prof-1",
+        100,
+        JSON.stringify({
+          id: "lib-prof-1",
+          kind: "profile",
+          name: "custom-qa",
+          revision: 1,
+          createdAt: 100,
+          updatedAt: 100,
+          resource: {
+            kind: "profile",
+            name: "custom-qa",
+            description: "Visual QA role",
+            text: "# QA",
+            archetype: "visual",
+          },
+          targets: [],
+        }),
+      );
+      v28.prepare("INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?)").run(
+        "lib-suite-1",
+        101,
+        JSON.stringify({
+          id: "lib-suite-1",
+          kind: "suite",
+          name: "custom-suite",
+          revision: 1,
+          createdAt: 101,
+          updatedAt: 101,
+          resource: {
+            kind: "suite",
+            name: "custom-suite",
+            description: "Suite with visual profile",
+            text: "# Suite",
+            orchestration: { schemaVersion: 1, mode: "hub-spoke", entryProfile: "lead" },
+            profiles: [{ kind: "profile", name: "lead", description: "Lead", text: "# Lead", archetype: "visual" }],
+          },
+          targets: [],
+        }),
+      );
+      v28.prepare("INSERT INTO library_entry_revisions (entry_id, revision, data) VALUES (?, ?, ?)").run(
+        "lib-prof-1",
+        1,
+        JSON.stringify({
+          kind: "profile",
+          name: "custom-qa",
+          description: "Visual QA role",
+          text: "# QA",
+          archetype: "visual",
+        }),
+      );
+      v28
+        .prepare("INSERT INTO assignments (id, coordination_id, created_at, data) VALUES (?, ?, ?, ?)")
+        .run("asg-v28", "coord-1", 102, JSON.stringify({ id: "asg-v28", archetype: "visual", status: "completed" }));
+      v28
+        .prepare("INSERT INTO items (id, agent_id, turn_id, kind, status, data) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(
+          "itm-v28",
+          "a-1",
+          "t-1",
+          "delegation",
+          "done",
+          JSON.stringify({ id: "itm-v28", kind: "delegation", archetype: "visual" }),
+        );
+      v28
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(1, JSON.stringify({ type: "item.added", item: { id: "itm-v28", archetype: "visual" } }));
+      v28.prepare("DELETE FROM schema_migrations WHERE version >= 29").run();
+      v28.pragma("user_version = 28");
+      v28.pragma("foreign_keys = ON");
+    } finally {
+      v28.close();
+    }
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.pragma("user_version", { simple: true })).toBe(SCHEMA_VERSION);
+      const settingsRow = db.prepare("SELECT data FROM library_settings WHERE id = 1").get() as { data: string };
+      const settings = JSON.parse(settingsRow.data);
+      expect(settings.capabilityRouting.slots.visual).toBeUndefined();
+      expect(settings.capabilityRouting.slots.builder.executor).toBe("codex");
+
+      const profRow = db.prepare("SELECT data FROM library_entries WHERE id = 'lib-prof-1'").get() as { data: string };
+      expect(JSON.parse(profRow.data).resource.archetype).toBe("critic");
+
+      const suiteRow = db.prepare("SELECT data FROM library_entries WHERE id = 'lib-suite-1'").get() as {
+        data: string;
+      };
+      expect(JSON.parse(suiteRow.data).resource.profiles[0].archetype).toBe("critic");
+
+      const revRow = db
+        .prepare("SELECT data FROM library_entry_revisions WHERE entry_id = 'lib-prof-1' AND revision = 1")
+        .get() as { data: string };
+      expect(JSON.parse(revRow.data).archetype).toBe("critic");
+
+      const asgRow = db.prepare("SELECT data FROM assignments WHERE id = 'asg-v28'").get() as { data: string };
+      expect(JSON.parse(asgRow.data).archetype).toBe("critic");
+
+      const itmRow = db.prepare("SELECT data FROM items WHERE id = 'itm-v28'").get() as { data: string };
+      expect(JSON.parse(itmRow.data).archetype).toBe("critic");
+
+      const evtRow = db.prepare("SELECT data FROM events WHERE seq = 1").get() as { data: string };
+      expect(JSON.parse(evtRow.data).item.archetype).toBe("critic");
+    } finally {
+      db.close();
+    }
+  });
+});

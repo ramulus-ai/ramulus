@@ -1,0 +1,4579 @@
+// Conversation entries: user · prose · think · tools · plan · approval · question · fail · note ·
+// unknownTurn · live, plus 3-level collapsible turn execution traces (`Worked for ...` → commentary &
+// step clusters → individual commands, tools, reasoning & inline diffs) with bespoke animated icons.
+import {
+  type Agent,
+  type AttachmentRef,
+  type ContextCarryPreset,
+  classifyApprovalRisk,
+  type FileDiff,
+  type ItemOf,
+  type ToolOutputChunk,
+  type Turn,
+  type TurnCheckpoint,
+} from "@ramulus/core";
+import { formatList, joinLocalizedClauses, type MessageKey } from "@ramulus/i18n/runtime";
+import { elementScroll, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import {
+  createContext,
+  Fragment,
+  forwardRef,
+  memo,
+  type ReactNode,
+  type RefObject,
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { formatUserError } from "../errors.ts";
+import { useStreamingItem } from "../host.tsx";
+import { useLocale, useT } from "../i18n.tsx";
+import { Icon, type IconName } from "../icons.tsx";
+import { type FileOpenTargetOptions, Markdown } from "../markdown.tsx";
+import { stripMarkdownLine } from "../markdown-extensions.ts";
+import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
+import { triggerHaptic } from "../shell/environment.ts";
+import { useUi } from "../state/ui-store.ts";
+import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
+import { Collapsible } from "../ui/Collapsible.tsx";
+import { Disclosure } from "../ui/Disclosure.tsx";
+import { deferredSurface, lazyModule } from "../ui/lazy-chunk.tsx";
+
+const LazyComposioConnectCards = deferredSurface(() =>
+  import("../ui/ComposioConnectCard.tsx").then((m) => ({ default: m.ComposioConnectCards })),
+);
+
+import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
+import { useLongPress } from "../ui/use-long-press.ts";
+import { writeClipboardText } from "./actions.tsx";
+import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
+import { CodemodeRow } from "./CodemodeRow.tsx";
+import { InlineDiff } from "./InlineDiff.tsx";
+import { agentKey } from "./keys.ts";
+import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+import { countKey, formatCompactDuration, formatHumanDuration, verbKey } from "./labels.ts";
+import { approvalGuidanceKey, localizePermissionOption } from "./model/approval-guidance.ts";
+import { isCodemodeToolCall } from "./model/codemode.ts";
+import {
+  buildEntries,
+  diffCounts,
+  type Entry,
+  entryKey,
+  type FoldBlock,
+  formatToolInput,
+  type OptimisticSend,
+  sameEntry,
+  shouldShowTurnStatus,
+  type ToolCallItem,
+  tailLines,
+  textExcerpt,
+  toolInputPreview,
+  type WorkStats,
+} from "./model/entries.ts";
+import { buildErrorCardPresentation } from "./model/error-guidance.ts";
+import {
+  openWorkspaceFile,
+  openWorkspaceFileLink,
+  resolveToolPathTarget,
+  toWorkspaceCandidates,
+} from "./model/file-navigation.ts";
+import { hasRichUserMarkdown, UserMessageContent } from "./UserMessageContent.tsx";
+
+const orchestrationCardsMod = lazyModule(() => import("./OrchestrationCards.tsx"));
+const AgentReportCard = orchestrationCardsMod.pick("AgentReportCard", null);
+const CrossQuestionCard = orchestrationCardsMod.pick("CrossQuestionCard", null);
+const DelegationCard = orchestrationCardsMod.pick("DelegationCard", null);
+const SubagentCard = orchestrationCardsMod.pick("SubagentCard", null);
+const WorktreeOpCard = orchestrationCardsMod.pick("WorktreeOpCard", null);
+
+/** Preloads orchestration card renderers lazily (used in tests or idle warmers without bloating boot JS). */
+export function preloadOrchestrationCards(): Promise<unknown> {
+  return orchestrationCardsMod.preload();
+}
+
+const ComputerLiveCard = deferredSurface(() =>
+  import("../computer/ComputerLiveCard.tsx").then((m) => ({ default: m.ComputerLiveCard })),
+);
+const AttachmentPreviewModal = deferredSurface(() =>
+  import("./rich/AttachmentPreviewModal.tsx").then((m) => ({ default: m.AttachmentPreviewModal })),
+);
+
+function attachmentPreviewKind(att: AttachmentRef): "video" | "audio" | "pdf" | null {
+  const mime = att.mime.toLowerCase();
+  if (mime.startsWith("video/")) return "video";
+  if (mime.startsWith("audio/")) return "audio";
+  if (mime === "application/pdf" || /\.pdf$/i.test(att.name)) return "pdf";
+  return null;
+}
+
+import { formatQuestionAnswerValue } from "./model/question-format.ts";
+import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
+import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
+import { formatImageBytes } from "./rich/image-format.ts";
+import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
+import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
+import { useNow } from "./use-now.ts";
+import { useSettledActivity } from "./use-settled-activity.ts";
+import { type ThreadReadingAnchor, threadScrollScale } from "./use-thread-scroll.ts";
+import {
+  primeVoiceConfig,
+  speakEntryMarkdown,
+  stopSpeechIfActive,
+  useEntrySpeechPhase,
+  useVoiceTtsEnabled,
+} from "./voice-player.ts";
+
+/** Sibling branch switcher state attached to a diverged turn. */
+export interface TurnBranchInfo {
+  current: number;
+  total: number;
+  prevAgentId: string | null;
+  nextAgentId: string | null;
+  branchIds: readonly string[];
+}
+
+/** Stable identity slice of Agent needed by thread entries (excludes volatile state/attention/usage). */
+export type ThreadAgentIdentity = Pick<Agent, "id" | "workspaceId" | "executor" | "title"> & {
+  workspacePath?: string | undefined;
+};
+
+/** Stable action callbacks passed through the thread without changing on every streaming delta. */
+export interface ThreadActions {
+  agent: ThreadAgentIdentity;
+  openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
+  focusPin?: (att: AttachmentRef) => void;
+  openDiff: (path: string, workspaceId?: string) => void;
+  workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
+  answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
+  /** Target higher mode for 1-click "Full access & continue" right on a pending approval card. */
+  upgradeApprovalTarget?: "full" | "auto" | null | undefined;
+  upgradeAndApprovePermission?: ((item: ItemOf<"permission_request">, mode: "full" | "auto") => void) | undefined;
+  canAnswer?: boolean;
+  focusQuestion: () => void;
+  stop: () => void;
+  canStop: boolean;
+  inspectTurn: (turnId: string, output: boolean) => void;
+  openRunReview?: () => void;
+  checkTurn: (turnId: string) => void;
+  restoreInput: (turnId: string) => void;
+  reauthAndRetry?: (turnId: string) => void;
+  resendTurn?: (turnId: string) => void | Promise<void>;
+  editAndResend?: (turnId: string, text: string) => void | Promise<void>;
+  switchBranch?: (agentId: string) => void;
+  openAccountsSettings?: () => void;
+  openAgentsSettings?: () => void;
+  openSystemSettings?: () => void;
+  openAuthSwitcherForRetry?: (anchor: HTMLElement, turnId: string) => void;
+  openModelPicker?: () => void;
+  openLibrary?: () => void;
+  compactContext?: () => void | Promise<void>;
+  billingUrl?: string | null;
+  executorName?: string;
+  resetNativeSession?: () => void | Promise<void>;
+  reconcileUnknown?: (turnId: string) => void | Promise<void>;
+  forkFromTurn?: (turnId: string) => void | Promise<void>;
+  forkSubtitleForTurn?: (turnId: string) => string;
+  copyContextUpToTurn?: (turnId: string) => void | Promise<void>;
+  updateCarriedContext?: (
+    itemId: string,
+    patch: { preset?: ContextCarryPreset; markdown?: string; skipContext?: boolean },
+  ) => Promise<string | null>;
+  revertExecutorSwitch?: () => Promise<string | null>;
+  copy: (text: string) => void;
+  copyRich?: (markdown: string) => void;
+  quoteMessage?: (text: string) => void;
+  onLink: (href: string) => void;
+  openAgent?: (agentId: string) => void;
+  openGraph?: (coordinationId: string) => void;
+  openWorkspace?: (workspaceId: string) => void;
+  compareWorktree?: (baseWorkspaceId: string, targetWorkspaceId: string) => void;
+  openWorktreeDelivery?: (workspaceId: string) => void;
+  answerChildPermission?: (agentId: string, requestId: string, optionId: string) => Promise<void> | void;
+  trustBootstrap?: (workspaceId: string, setupCommand: string, checksum: string) => Promise<void> | void;
+  approveGate?: (assignmentId: string) => void | Promise<void>;
+  cancelAssignment?: (assignmentId: string) => void | Promise<void>;
+  retryAssignment?: (assignmentId: string) => void | Promise<void>;
+  reconcileAssignment?: (assignmentId: string) => void | Promise<void>;
+  replyCrossQuestion?: (questionId: string, reply: string) => Promise<void>;
+  reconcileWorktreeOp?: (operationId: string) => Promise<void>;
+  quoteAttachment?: (att: AttachmentRef) => void;
+  readToolOutput?: (itemId: string, offset: number, limit: number, signal?: AbortSignal) => Promise<ToolOutputChunk>;
+  loadItemDetail?: (itemId: string, signal?: AbortSignal) => Promise<void>;
+  fillComposer?: (text: string, opts?: { append?: boolean }) => void;
+  sendComposer?: (text: string) => void;
+  revertCheckpoint?: (checkpoint: TurnCheckpoint) => void | Promise<void>;
+  knownFiles?: ReadonlySet<string> | null | undefined;
+}
+
+interface ThreadEntryScrollOptions {
+  instant?: boolean;
+  scrollToMatch?: (entry: HTMLElement) => boolean;
+}
+
+/** Imperative handle exposed by ThreadView for virtualized & non-virtualized entry navigation. */
+export interface ThreadViewHandle {
+  scrollToEntry(entryId: string, opts?: ThreadEntryScrollOptions): boolean;
+  offsetForAnchor(anchor: ThreadReadingAnchor): number | undefined;
+}
+
+/** Per-entry dynamic metadata passed only to the specific entries that depend on it. */
+export interface ThreadMeta {
+  unresolvedTurnId: string | null;
+  checkingTurn: string | null;
+  restorableTurnId: string | null;
+  recoveredAuthTurns?: Set<string>;
+  requestErrors: Record<string, string>;
+  pendingRequests: Set<string>;
+  pendingApprovalCount?: number;
+  hasPendingNativeFork?: boolean;
+  forkingTurnId?: string | null;
+  activeFindEntryId?: string | null;
+  findMatchEntryIds?: ReadonlySet<string> | null;
+  findAutoExpandEntryIds?: ReadonlySet<string> | null;
+  checkpointsByTurn?: ReadonlyMap<string, TurnCheckpoint> | null;
+  turnBranches?: ReadonlyMap<string, TurnBranchInfo> | null;
+}
+
+function sameTurnBranch(a: TurnBranchInfo | undefined, b: TurnBranchInfo | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.current === b.current && a.total === b.total && a.prevAgentId === b.prevAgentId && a.nextAgentId === b.nextAgentId
+  );
+}
+
+/** Compact inline `< 1 / 2 >` sibling branch switcher capsule rendered below edited turns. */
+function BranchSwitcher({
+  branch,
+  onSwitch,
+}: {
+  branch: TurnBranchInfo;
+  onSwitch?: ((agentId: string) => void) | undefined;
+}) {
+  const t = useT();
+  if (branch.total < 2) return null;
+  const tip = t("chat.branchTooltip", { current: branch.current, total: branch.total });
+  return (
+    <nav className="branch-switcher" aria-label={tip} data-tip={tip}>
+      <button
+        type="button"
+        className="branch-nav-btn"
+        aria-label={t("chat.branchPrev")}
+        data-tip={t("chat.branchPrev")}
+        disabled={!branch.prevAgentId || !onSwitch}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (branch.prevAgentId) onSwitch?.(branch.prevAgentId);
+        }}
+      >
+        <Icon name="left" cls="xs" />
+      </button>
+      <span className="branch-indicator num">
+        <Icon name="branch" cls="xs" />
+        <span>{t("chat.branchIndicator", { current: branch.current, total: branch.total })}</span>
+      </span>
+      <button
+        type="button"
+        className="branch-nav-btn"
+        aria-label={t("chat.branchNext")}
+        data-tip={t("chat.branchNext")}
+        disabled={!branch.nextAgentId || !onSwitch}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (branch.nextAgentId) onSwitch?.(branch.nextAgentId);
+        }}
+      >
+        <Icon name="chev" cls="xs" />
+      </button>
+    </nav>
+  );
+}
+
+function escapeFindAttr(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value);
+  return value.replace(/["\\]/g, "\\$&");
+}
+
+function entryContainsId(entry: Entry, targetId: string): boolean {
+  if (entry.id === targetId) return true;
+  switch (entry.k) {
+    case "tools":
+      return entry.items.some((it) => it.id === targetId);
+    case "delegation":
+      return entry.items.some((it) => it.id === targetId);
+    case "fold":
+      return entry.entries.some((sub) => entryContainsId(sub, targetId));
+    default:
+      return false;
+  }
+}
+
+function unitContainsId(unit: ThreadUnit, targetId: string): boolean {
+  if (unit.kind === "single") return entryContainsId(unit.entry, targetId);
+  return unit.entries.some((entry) => entryContainsId(entry, targetId));
+}
+
+function itemFindState(id: string, meta: ThreadMeta): "active" | "match" | undefined {
+  if (meta.activeFindEntryId === id) return "active";
+  if (meta.findMatchEntryIds?.has(id)) return "match";
+  return undefined;
+}
+
+function itemAutoExpandKey(id: string, meta: ThreadMeta): string | null {
+  if (meta.activeFindEntryId === id) return id;
+  if (meta.findAutoExpandEntryIds?.has(id)) return id;
+  return null;
+}
+
+function findAutoExpandTargetInEntry(entry: Entry, meta: ThreadMeta): string | null {
+  if (meta.activeFindEntryId && entryContainsId(entry, meta.activeFindEntryId)) {
+    return meta.activeFindEntryId;
+  }
+  if (meta.findAutoExpandEntryIds && meta.findAutoExpandEntryIds.size > 0) {
+    for (const id of meta.findAutoExpandEntryIds) {
+      if (entryContainsId(entry, id)) return id;
+    }
+  }
+  return null;
+}
+
+function findStateOfEntry(entry: Entry, meta: ThreadMeta): "active" | "match" | undefined {
+  if (meta.activeFindEntryId && entryContainsId(entry, meta.activeFindEntryId)) return "active";
+  if (meta.findMatchEntryIds && meta.findMatchEntryIds.size > 0) {
+    if (meta.findMatchEntryIds.has(entry.id)) return "match";
+    if (entry.k === "tools" && entry.items.some((it) => meta.findMatchEntryIds?.has(it.id))) return "match";
+    if (entry.k === "delegation" && entry.items.some((it) => meta.findMatchEntryIds?.has(it.id))) return "match";
+    if (entry.k === "fold" && entry.entries.some((sub) => findStateOfEntry(sub, meta) !== undefined)) return "match";
+  }
+  return undefined;
+}
+
+function findSubSignature(entry: Entry, meta: ThreadMeta): string {
+  if (entry.k !== "tools" && entry.k !== "fold" && entry.k !== "delegation") return "";
+  if (!meta.activeFindEntryId && !meta.findMatchEntryIds?.size && !meta.findAutoExpandEntryIds?.size) return "";
+  const parts: string[] = [];
+  const visit = (cur: Entry) => {
+    if (cur.k === "tools") {
+      for (const it of cur.items) {
+        const st = itemFindState(it.id, meta);
+        const ax = itemAutoExpandKey(it.id, meta);
+        if (st || ax) parts.push(`${it.id}:${st ?? ""}:${ax ?? ""}`);
+      }
+    } else if (cur.k === "delegation") {
+      for (const it of cur.items) {
+        const st = itemFindState(it.id, meta);
+        if (st) parts.push(`${it.id}:${st}`);
+      }
+    } else if (cur.k === "fold") {
+      for (const sub of cur.entries) visit(sub);
+    } else {
+      const st = itemFindState(cur.id, meta);
+      const ax = itemAutoExpandKey(cur.id, meta);
+      if (st || ax) parts.push(`${cur.id}:${st ?? ""}:${ax ?? ""}`);
+    }
+  };
+  visit(entry);
+  return parts.join("|");
+}
+
+/** Leaf elapsed timer starting from `0s` and scaling cleanly to `1m 05s` / `15m 29s` without re-rendering parents. */
+function Elapsed({ since, cls }: { since: number; cls: string }) {
+  const now = useNow(true, 1000);
+  const secs = Math.max(0, Math.floor((now - since) / 1000));
+  return <span className={cls}>{formatCompactDuration(secs)}</span>;
+}
+
+/** Granular disclosure subscription: toggling one item re-renders ONLY that single item. */
+function useThreadOpen(agentId: string, id: string, dflt = false): [boolean, () => void] {
+  const api = useShell();
+  const key = `thread:${agentId}:${id}`;
+  const open = useUi((s) => s.open[key] ?? dflt);
+  const toggle = useCallback(
+    () =>
+      api.ui.getState().set((s) => ({
+        open: { ...s.open, [key]: !(s.open[key] ?? dflt) },
+      })),
+    [api, key, dflt],
+  );
+  return [open, toggle];
+}
+
+/** Disclosure state that synchronously auto-expands when an active find hit lands inside without mutating stored prefs. */
+function useFindAwareOpen(
+  agentId: string,
+  id: string,
+  dflt: boolean,
+  autoExpandKey: string | null | undefined,
+): [boolean, () => void] {
+  const [storedOpen, toggleStored] = useThreadOpen(agentId, id, dflt);
+  const [suppressedKey, setSuppressedKey] = useState<string | null>(null);
+  const effectiveKey = autoExpandKey ?? null;
+  const autoOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
+  const open = storedOpen || autoOpen;
+  const toggle = useCallback(() => {
+    if (autoOpen && !storedOpen) {
+      setSuppressedKey(effectiveKey);
+      return;
+    }
+    if (suppressedKey !== null) setSuppressedKey(null);
+    toggleStored();
+  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, toggleStored]);
+  return [open, toggle];
+}
+
+/** Copy icon button that smoothly morphs into a spring checkmark on click for instant feedback. */
+function CopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (text: string) => void }) {
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  return (
+    <button
+      type="button"
+      className="ibtn copy-btn"
+      data-copied={copied ? "true" : undefined}
+      data-tip={label}
+      aria-label={label}
+      onClick={(e) => {
+        e.stopPropagation();
+        onCopy(text);
+        setCopied(true);
+        if (timerRef.current !== null) clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => {
+          timerRef.current = null;
+          setCopied(false);
+        }, 1500);
+      }}
+    >
+      <span className="copy-ic is-copy" aria-hidden="true">
+        <Icon name="copy" />
+      </span>
+      <span className="copy-ic is-check" aria-hidden="true">
+        <Icon name="check" />
+      </span>
+    </button>
+  );
+}
+
+function clock(t: ReturnType<typeof useT>, ts: number): string {
+  const d = new Date(ts);
+  const now = new Date();
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return d.toDateString() === now.toDateString() ? hm : t("time.dateTime", { m: d.getMonth() + 1, d: d.getDate(), hm });
+}
+
+function splitPath(path: string): { dir: string; base: string } {
+  const idx = path.lastIndexOf("/");
+  if (idx < 0) return { dir: "", base: path };
+  return { dir: path.slice(0, idx + 1), base: path.slice(idx + 1) };
+}
+
+/** Removes a duplicated leading verb from tool titles like `Read docs/a.md` when the verb badge is shown beside it. */
+function stripLeadingVerb(title: string, verb: string): string {
+  const trimmed = title.trim();
+  if (!verb || trimmed.length <= verb.length) return trimmed;
+  if (trimmed.toLowerCase().startsWith(verb.toLowerCase())) {
+    const rest = trimmed.slice(verb.length);
+    if (/^[\s:：·—–-]+/.test(rest)) return rest.replace(/^[\s:：·—–-]+/, "");
+  }
+  return trimmed;
+}
+
+/** Formats concise single-line execution summary text (e.g. `Read 1 file · Edit 1 file · Run 1 command`). */
+function formatWorkCounts(t: ReturnType<typeof useT>, stats: WorkStats): string {
+  return stats.counts.map((c) => t(countKey(c.kind), { n: c.n })).join(" · ");
+}
+
+/** Inline diff summary chips shared by Level-0 work rows and Level-2 step clusters. */
+function WorkBadges({ stats }: { stats: WorkStats }) {
+  const hasDiff = stats.diffStats.add > 0 || stats.diffStats.del > 0;
+  if (!hasDiff) return null;
+  return (
+    <span className="work-badges">
+      <span className="diffn work-diff">
+        {stats.diffStats.add > 0 ? <span className="p">+{stats.diffStats.add}</span> : null}
+        {stats.diffStats.del > 0 ? <span className="m">−{stats.diffStats.del}</span> : null}
+      </span>
+    </span>
+  );
+}
+
+type UserBubbleActions = Pick<
+  ThreadActions,
+  | "openFile"
+  | "openAgent"
+  | "openWorkspace"
+  | "onLink"
+  | "copy"
+  | "editAndResend"
+  | "quoteMessage"
+  | "forkFromTurn"
+  | "forkSubtitleForTurn"
+  | "copyContextUpToTurn"
+  | "restoreInput"
+  | "quoteAttachment"
+  | "focusPin"
+  | "switchBranch"
+  | "workspaces"
+  | "knownFiles"
+> & {
+  agent?: Pick<ThreadAgentIdentity, "workspaceId" | "workspacePath"> | undefined;
+};
+
+export function OpeningPrompt({
+  prompt,
+  workspaceId,
+  sending,
+}: {
+  prompt: OptimisticSend;
+  workspaceId: string;
+  sending: boolean;
+}) {
+  const api = useShell();
+  const actions = useMemo<UserBubbleActions>(() => {
+    const allWorkspaces = api.host.getState().workspaces;
+    const ws = allWorkspaces.find((w) => w.id === workspaceId);
+    return {
+      agent: { workspaceId, workspacePath: ws?.path },
+      workspaces: toWorkspaceCandidates(allWorkspaces),
+      copy: (text) => void writeClipboardText(text),
+      openFile: (path, line, opts) =>
+        openWorkspaceFile(api, { ...(opts ?? {}), workspaceId: opts?.workspaceId ?? workspaceId, path, line }),
+      onLink: (href) =>
+        openWorkspaceFileLink(api, {
+          href,
+          activeWorkspaceId: workspaceId,
+          activeWorkspacePath: ws?.path,
+        }),
+      openAgent: (id) => api.openTab(agentKey(id)),
+      openWorkspace: (id) => api.setWs(id),
+      restoreInput: () => {},
+    };
+  }, [api, workspaceId]);
+  const entries = buildEntries([], [], { optimisticSend: prompt, showOptimisticLive: sending });
+  return (
+    <div className="scroll-stage">
+      <div className="scroll">
+        <div className="col">
+          {entries.map((entry) => {
+            if (entry.k === "user") {
+              return <UserBubble key={entryKey(entry)} e={entry} actions={actions} fresh={false} canRestore={false} />;
+            }
+            return entry.k === "live" ? <Live key={entryKey(entry)} e={entry} /> : null;
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function isImageAttachment(attachment: AttachmentRef): boolean {
+  return (attachment.kind === "image" || attachment.kind === "browser_capture") && attachment.mime.startsWith("image/");
+}
+
+function attachmentImageSources(
+  attachments: readonly AttachmentRef[],
+  quoteAttachment: UserBubbleActions["quoteAttachment"],
+): InlineImageSource[] {
+  return attachments.filter(isImageAttachment).map((ref) => ({
+    kind: "attachment",
+    ref,
+    ...(quoteAttachment ? { onQuote: () => quoteAttachment(ref) } : {}),
+  }));
+}
+
+const ThreadEntriesContext = createContext<RefObject<Entry[]> | null>(null);
+
+function UserBubble({
+  e,
+  actions,
+  fresh,
+  canRestore,
+  findState,
+  branch,
+  showBranch,
+  forkingTurn,
+}: {
+  e: Extract<Entry, { k: "user" }>;
+  actions: UserBubbleActions;
+  fresh: boolean;
+  canRestore: boolean;
+  findState?: "active" | "match" | undefined;
+  branch?: TurnBranchInfo | undefined;
+  showBranch?: boolean | undefined;
+  forkingTurn?: boolean | undefined;
+}) {
+  const api = useShell();
+  const t = useT();
+  const sendKeyPref = useUi((s) => s.prefs.sendKey);
+  const threadEntries = useContext(ThreadEntriesContext);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const editEditorRef = useRef<ComposerEditorHandle>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [capsuleBodyMounted, setCapsuleBodyMounted] = useState(false);
+  if (expanded && !capsuleBodyMounted) setCapsuleBodyMounted(true);
+  useEffect(() => {
+    if (expanded || !capsuleBodyMounted) return;
+    const timer = setTimeout(() => setCapsuleBodyMounted(false), 240);
+    return () => clearTimeout(timer);
+  }, [capsuleBodyMounted, expanded]);
+  const [rawMode, setRawMode] = useState(false);
+  const [actsOpen, setActsOpen] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editText, setEditText] = useState(e.item.text);
+  const [submittingEdit, setSubmittingEdit] = useState(false);
+  const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
+  const hasRichMd = useMemo(() => hasRichUserMarkdown(e.item.text), [e.item.text]);
+
+  useEffect(() => {
+    const el = rowRef.current;
+    if (!el || !hasRichMd) return;
+    const onToggleRaw = () => setRawMode((v) => !v);
+    el.addEventListener("ramulus:toggle-user-raw", onToggleRaw);
+    return () => el.removeEventListener("ramulus:toggle-user-raw", onToggleRaw);
+  }, [hasRichMd]);
+
+  const startEdit = useCallback(() => {
+    setEditText(e.item.text);
+    setEditing(true);
+    requestAnimationFrame(() => {
+      editEditorRef.current?.focus();
+    });
+  }, [e.item.text]);
+
+  const submitEdit = useCallback(async () => {
+    const trimmed = editText.trim();
+    if (!trimmed || submittingEdit || !actions.editAndResend) return;
+    setSubmittingEdit(true);
+    try {
+      await Promise.resolve(actions.editAndResend(e.item.turnId, trimmed));
+      setEditing(false);
+    } finally {
+      setSubmittingEdit(false);
+    }
+  }, [actions, e.item.turnId, editText, submittingEdit]);
+
+  const attachments = e.item.attachments ?? [];
+  const imageSources = useMemo(
+    () => attachmentImageSources(attachments, actions.quoteAttachment),
+    [actions.quoteAttachment, attachments],
+  );
+  const materialChips = useMemo(() => attachments.filter((a) => !isImageAttachment(a)), [attachments]);
+  const getGallery = (clickedIndex: number) => {
+    const sources: InlineImageSource[] = [];
+    let index = -1;
+    // Read the loaded messages at open time, including rows outside the virtualized viewport.
+    for (const entry of threadEntries?.current ?? []) {
+      if (entry.k !== "user") continue;
+      if (entry.id === e.id) {
+        index = sources.length + clickedIndex;
+        sources.push(...imageSources);
+      } else if (entry.item.attachments?.length) {
+        sources.push(...attachmentImageSources(entry.item.attachments, actions.quoteAttachment));
+      }
+    }
+    return index < 0 ? { sources: imageSources, index: clickedIndex } : { sources, index };
+  };
+
+  const longPress = useLongPress({
+    enabled: !editing,
+    haptic: () => triggerHaptic(api.platform, api.ui, "medium"),
+    onLongPress: (ev) => {
+      if (ev.target instanceof HTMLElement && ev.target.closest("button, a, input, textarea")) return;
+      const anchor = bubbleRef.current;
+      if (!anchor) return;
+      const items: MenuItem[] = [];
+      const secondary: MenuItem[] = [];
+      if (e.item.text) {
+        items.push({ label: t("msg.copyText"), icon: "copy", run: () => actions.copy(e.item.text) });
+        if (actions.editAndResend && !e.optimistic) {
+          items.push({ label: t("chat.editResend"), icon: "edit", run: startEdit });
+        }
+        if (actions.quoteMessage) {
+          items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => actions.quoteMessage?.(e.item.text) });
+        }
+        if (hasRichMd) {
+          secondary.push({
+            label: t(rawMode ? "msg.viewRendered" : "msg.viewRaw"),
+            icon: rawMode ? "read" : "code",
+            run: () => {
+              triggerHaptic(api.platform, api.ui, "selection");
+              setRawMode((v) => !v);
+            },
+          });
+        }
+        if (api.platform.device?.share) {
+          secondary.push({
+            label: t("msg.shareText"),
+            icon: "externalLink",
+            run: () => void api.platform.device?.share?.({ text: e.item.text }).catch(() => {}),
+          });
+        }
+      }
+      if (actions.copyContextUpToTurn && !e.optimistic) {
+        secondary.push({
+          label: t("agent.copyContextUpToHere"),
+          icon: "context",
+          run: () => void actions.copyContextUpToTurn?.(e.item.turnId),
+        });
+      }
+      if (canRestore && !e.optimistic) {
+        secondary.push({ label: t("msg.restoreHere"), icon: "reset", run: () => actions.restoreInput(e.item.turnId) });
+      }
+      if (actions.forkFromTurn && !e.optimistic) {
+        const sub = actions.forkSubtitleForTurn?.(e.item.turnId);
+        items.push(
+          { sep: true },
+          {
+            label: t("msg.forkHere"),
+            icon: "branch",
+            ...(sub ? { sub } : {}),
+            run: () => void actions.forkFromTurn?.(e.item.turnId),
+          },
+        );
+      }
+      items.push(...foldSubmenu(t("common.more"), "more", secondary));
+      if (items.length === 0) return;
+      api.overlays.menu(anchor, items, { point: { x: ev.x, y: ev.y } });
+    },
+  });
+
+  const toggleTouchActs = (ev: React.MouseEvent<HTMLDivElement>) => {
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest("button, a, input, textarea, [role='button']")) return;
+    const sel = globalThis.getSelection?.()?.toString();
+    if (sel && sel.trim().length > 0) return;
+    setActsOpen((v) => !v);
+  };
+
+  if (e.turnOrigin === "auto_resume") {
+    return (
+      <div
+        className="m auto-resume-row"
+        data-turn-anchor={e.id}
+        data-msg-turn-id={e.item.turnId}
+        data-msg-entry-id={e.id}
+        data-msg-role="auto_resume"
+        data-find-entry={e.id}
+        data-find-hit={findState}
+        data-fresh={fresh ? "true" : undefined}
+      >
+        <div className="auto-resume-capsule" data-expanded={expanded ? "true" : undefined}>
+          <button
+            type="button"
+            className="auto-resume-capsule-head"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((v) => !v)}
+          >
+            <span className="auto-resume-capsule-ic" aria-hidden="true">
+              <Icon name="reload" cls="xs" />
+            </span>
+            <span className="auto-resume-capsule-title">{t("autoResume.capsule.title")}</span>
+            {e.autoResumeAttempt ? (
+              <span className="auto-resume-capsule-attempt num">
+                {t("autoResume.capsule.attempt", { n: e.autoResumeAttempt })}
+              </span>
+            ) : null}
+            <span className="auto-resume-capsule-toggle">
+              <span>{t(expanded ? "autoResume.capsule.hidePrompt" : "autoResume.capsule.showPrompt")}</span>
+              <Icon name="chev" cls="chv xs" />
+            </span>
+          </button>
+          <div className="auto-resume-capsule-collapse" data-open={expanded ? "true" : undefined}>
+            <div className="auto-resume-capsule-collapse-in" aria-hidden={!expanded}>
+              {capsuleBodyMounted ? <div className="auto-resume-capsule-body">{e.item.text}</div> : null}
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={rowRef}
+      className="m user"
+      data-turn-anchor={e.id}
+      data-msg-turn-id={e.optimistic ? undefined : e.item.turnId}
+      data-msg-entry-id={e.id}
+      data-msg-role="user"
+      data-user-raw={rawMode ? "true" : undefined}
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-fresh={fresh && !e.optimistic && !e.reconciledKey ? "true" : undefined}
+      data-optimistic={e.optimistic ? "true" : undefined}
+      data-editing={editing ? "true" : undefined}
+      data-forking-turn={forkingTurn ? "true" : undefined}
+      data-acts={actsOpen ? "open" : undefined}
+    >
+      {editing ? (
+        <div className="user-edit-box">
+          <ComposerEditor
+            ref={editEditorRef}
+            value={editText}
+            tokens={e.item.mentions}
+            placeholder={t("chat.editResendPlaceholder")}
+            ariaLabel={t("chat.editResend")}
+            disabled={submittingEdit}
+            autoFocus
+            onChange={(nextText) => setEditText(nextText)}
+            onKeyDown={(ev) => {
+              if (ev.key === "Escape" && !submittingEdit) {
+                ev.preventDefault();
+                setEditing(false);
+                return true;
+              }
+              if (ev.key === "Enter") {
+                const mod = ev.metaKey || ev.ctrlKey;
+                if (sendKeyPref === "mod-enter") {
+                  if (!mod) return false;
+                  ev.preventDefault();
+                  void submitEdit();
+                  return true;
+                }
+                if (ev.shiftKey) return false;
+                ev.preventDefault();
+                void submitEdit();
+                return true;
+              }
+              return false;
+            }}
+          />
+          <div className="user-edit-acts">
+            <button type="button" className="btn xs ghost" disabled={submittingEdit} onClick={() => setEditing(false)}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn xs primary"
+              disabled={submittingEdit || !editText.trim()}
+              aria-busy={submittingEdit || undefined}
+              onClick={() => void submitEdit()}
+            >
+              {submittingEdit ? <span className="spin" /> : null}
+              <span>{t("chat.editResendSubmit")}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          {e.item.text ? (
+            /* biome-ignore lint/a11y/useKeyWithClickEvents: reveals touch action bar when hovering is unavailable */
+            /* biome-ignore lint/a11y/noStaticElementInteractions: bubble tap toggles touch action bar without hijacking inner controls */
+            <div
+              ref={bubbleRef}
+              className="bubble"
+              data-rich={hasRichMd && !rawMode ? "true" : undefined}
+              data-pressing={longPress.pressing ? "true" : undefined}
+              onClick={toggleTouchActs}
+              onPointerDown={longPress.onPointerDown}
+              onPointerMove={longPress.onPointerMove}
+              onPointerUp={longPress.onPointerUp}
+              onPointerCancel={longPress.onPointerCancel}
+            >
+              <UserMessageContent
+                text={e.item.text}
+                mentions={e.item.mentions}
+                rawMode={rawMode}
+                forceExpanded={findState === "active" || findState === "match"}
+                workspaceId={actions.agent?.workspaceId}
+                workspacePath={actions.agent?.workspacePath}
+                workspaces={actions.workspaces}
+                knownFiles={actions.knownFiles}
+                onOpenFile={actions.openFile}
+                onOpenAgent={actions.openAgent}
+                onOpenWorkspace={actions.openWorkspace}
+                onLink={actions.onLink}
+                onCopy={actions.copy}
+              />
+            </div>
+          ) : null}
+          {imageSources.length > 0 || materialChips.length > 0 ? (
+            <div className="message-materials">
+              {imageSources.length > 0 ? (
+                <div className="message-images">
+                  <ImageGallery sources={imageSources} getGallery={getGallery} />
+                </div>
+              ) : null}
+              {materialChips.length > 0 ? (
+                <div className="message-material-chips">
+                  {materialChips.map((att) => {
+                    const mediaKind = attachmentPreviewKind(att);
+                    const iconName = att.selector
+                      ? "pin"
+                      : att.kind === "snippet"
+                        ? "code"
+                        : mediaKind === "video"
+                          ? "film"
+                          : mediaKind === "audio"
+                            ? "volume"
+                            : mediaKind === "pdf"
+                              ? "file"
+                              : "clip";
+                    return (
+                      <button
+                        key={att.id}
+                        type="button"
+                        className={`inline-material ${att.selector ? "is-pin" : mediaKind ? `is-media is-${mediaKind}` : "is-file"}`}
+                        title={
+                          att.selector
+                            ? `${att.name} (${att.selector})`
+                            : mediaKind
+                              ? `${t("media.previewAttachment")}: ${att.name}`
+                              : (att.sourcePath ?? att.name)
+                        }
+                        onClick={() => {
+                          if (att.selector && actions.focusPin) actions.focusPin(att);
+                          else if (mediaKind) setPreviewAttachment(att);
+                          else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
+                        }}
+                      >
+                        <Icon name={iconName} />
+                        <span className="ell">
+                          {att.name}
+                          {att.lineStart != null
+                            ? att.lineEnd != null && att.lineEnd !== att.lineStart
+                              ? `:${att.lineStart}-${att.lineEnd}`
+                              : `:${att.lineStart}`
+                            : att.lineCount
+                              ? ` · ${att.lineCount}L`
+                              : mediaKind
+                                ? ` · ${formatImageBytes(att.size)}`
+                                : ""}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {previewAttachment ? (
+            <AttachmentPreviewModal
+              attachment={previewAttachment}
+              onClose={() => setPreviewAttachment(null)}
+              onOpenFile={actions.openFile}
+            />
+          ) : null}
+          <div className="user-foot">
+            {showBranch && branch && branch.total >= 2 ? (
+              <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
+            ) : null}
+            <fieldset className="msg-acts" aria-label={t("msg.actions")}>
+              {hasRichMd ? (
+                <button
+                  type="button"
+                  className={`ibtn${rawMode ? " on" : ""}`}
+                  aria-pressed={rawMode}
+                  data-tip={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
+                  aria-label={t(rawMode ? "msg.viewRendered" : "msg.viewRaw")}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    triggerHaptic(api.platform, api.ui, "selection");
+                    setRawMode((v) => !v);
+                  }}
+                >
+                  <Icon name={rawMode ? "read" : "code"} />
+                </button>
+              ) : null}
+              {!e.optimistic && actions.editAndResend && e.item.text ? (
+                <button
+                  type="button"
+                  className="ibtn"
+                  data-tip={t("chat.editResend")}
+                  aria-label={t("chat.editResend")}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    startEdit();
+                  }}
+                >
+                  <Icon name="edit" />
+                </button>
+              ) : null}
+              <CopyButton text={e.item.text} label={t("msg.copy")} onCopy={actions.copy} />
+            </fieldset>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+/** Group consecutive/MultiEdit diffs referencing the same path into one unified file diff card. */
+function groupDiffsByPath(diffs: readonly FileDiff[]): { path: string; primary: FileDiff; all: FileDiff[] }[] {
+  const byPath = new Map<string, { path: string; primary: FileDiff; all: FileDiff[] }>();
+  const ordered: { path: string; primary: FileDiff; all: FileDiff[] }[] = [];
+  for (const d of diffs) {
+    const existing = byPath.get(d.path);
+    if (existing) existing.all.push(d);
+    else {
+      const entry = { path: d.path, primary: d, all: [d] };
+      byPath.set(d.path, entry);
+      ordered.push(entry);
+    }
+  }
+  return ordered;
+}
+
+function useItemDetailHydration(
+  itemId: string,
+  needsDetail: boolean,
+  loadItemDetail?: (itemId: string, signal?: AbortSignal) => Promise<void>,
+) {
+  const t = useT();
+  const hidden = useTabHidden();
+  const [loading, setLoading] = useState(false);
+  const [settled, setSettled] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [retrySeq, setRetrySeq] = useState(0);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset hydration status when item changes
+  useEffect(() => {
+    setLoading(false);
+    setSettled(false);
+    setError(null);
+  }, [itemId]);
+
+  const hasLoader = Boolean(loadItemDetail);
+  const loadItemDetailRef = useRef(loadItemDetail);
+  loadItemDetailRef.current = loadItemDetail;
+  const tRef = useRef(t);
+  tRef.current = t;
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retrySeq intentionally retriggers on-demand item hydration
+  useEffect(() => {
+    if (!needsDetail || !hasLoader || hidden) {
+      setLoading(false);
+      setSettled(false);
+      setError(null);
+      return;
+    }
+    const loader = loadItemDetailRef.current;
+    if (!loader) return;
+    const controller = new AbortController();
+    setLoading(true);
+    setSettled(false);
+    setError(null);
+    void loader(itemId, controller.signal)
+      .then(() => {
+        if (controller.signal.aborted) return;
+        setLoading(false);
+        setSettled(true);
+      })
+      .catch((err) => {
+        if (controller.signal.aborted) return;
+        const msg = formatUserError(err, tRef.current);
+        setError(msg || tRef.current("error.surface"));
+        setLoading(false);
+        setSettled(true);
+      });
+    return () => controller.abort();
+  }, [hasLoader, hidden, itemId, needsDetail, retrySeq]);
+
+  const retry = useCallback(() => setRetrySeq((n) => n + 1), []);
+  const pending = Boolean(needsDetail && loadItemDetail && !error && (loading || !settled));
+  return { pending, error, retry };
+}
+
+function ItemDetailHydrationBar({
+  pending,
+  error,
+  onRetry,
+}: {
+  pending: boolean;
+  error: string | null;
+  onRetry: () => void;
+}) {
+  const t = useT();
+  if (!pending && !error) return null;
+  return (
+    <div className="tool-out-more" role={error ? "alert" : "status"}>
+      {error ? (
+        <span className="inline-err">
+          <Icon name="info" cls="xs" />
+          <span>{t("thread.loadOutputFailed", { message: error })}</span>
+        </span>
+      ) : null}
+      <button type="button" className="btn xs ghost" disabled={pending} onClick={onRetry}>
+        {pending ? <span className="spin" /> : null}
+        {pending ? t("thread.loadingOutput") : t("common.retry")}
+      </button>
+    </div>
+  );
+}
+
+/** Expandable file edit/write row: single line with `+N −M` badges, expanding to Level-3 InlineDiff. */
+const DiffRow = memo(function DiffRow({
+  itemId,
+  diffIndex,
+  diff,
+  allDiffs,
+  detailOmitted,
+  actions,
+  fresh,
+  autoExpandKey,
+}: {
+  itemId: string;
+  diffIndex: number;
+  diff: FileDiff;
+  allDiffs?: readonly FileDiff[];
+  detailOmitted?: boolean | undefined;
+  actions: ThreadActions;
+  fresh?: boolean | undefined;
+  autoExpandKey?: string | null | undefined;
+}) {
+  const t = useT();
+  const workspaces = actions.workspaces;
+  const [open, toggle] = useFindAwareOpen(
+    actions.agent.id,
+    `diff:${itemId}:${diff.path}:${diffIndex}`,
+    false,
+    autoExpandKey,
+  );
+  const detailHydration = useItemDetailHydration(
+    itemId,
+    Boolean(open && detailOmitted && actions.loadItemDetail),
+    actions.loadItemDetail,
+  );
+  const counts = useMemo(() => {
+    const list = allDiffs && allDiffs.length > 1 ? allDiffs : [diff];
+    let add = 0;
+    let del = 0;
+    for (const d of list) {
+      const c = diffCounts(d);
+      add += c.add;
+      del += c.del;
+    }
+    return { add, del };
+  }, [allDiffs, diff]);
+  const resolvedTarget = useMemo(
+    () => resolveToolPathTarget(diff.path, diff.external, actions.agent.workspaceId, workspaces),
+    [actions.agent.workspaceId, diff.external, diff.path, workspaces],
+  );
+  const displayPath = resolvedTarget?.displayPath ?? diff.path;
+  const { dir, base } = splitPath(displayPath);
+  const isCreate = diff.changeKind === "create" || (!diff.changeKind && diff.oldText === null && !diff.patch);
+
+  return (
+    <div className="tool-wrap" data-fresh={fresh ? "true" : undefined}>
+      <div className="tool-row-shell">
+        <button type="button" className="tool tool-diff" aria-expanded={open} onClick={toggle}>
+          <span className="tool-ico">
+            <ThreadIcon kind={isCreate ? "write" : "edit"} />
+          </span>
+          <span className="v">{t(isCreate ? "tool.verb.write" : "tool.verb.edit")}</span>
+          {resolvedTarget?.crossWorkspace && resolvedTarget.workspaceLabel ? (
+            <span className="wt-loc-badge">
+              <Icon name={resolvedTarget.isSiblingWorktree ? "branch" : "folder"} cls="xs" />
+              <span>{resolvedTarget.workspaceLabel}</span>
+            </span>
+          ) : null}
+          <span className="tg diff-path" title={diff.path}>
+            <span className="diff-base">{base}</span>
+            {dir ? <span className="diff-dir">{dir}</span> : null}
+          </span>
+          <span className="diffn">
+            {counts.add > 0 ? <span className="p">+{counts.add}</span> : null}
+            {counts.del > 0 ? <span className="m">−{counts.del}</span> : null}
+          </span>
+          <Icon name="chev" cls="chv xs" />
+        </button>
+        {resolvedTarget && !resolvedTarget.hostFs ? (
+          <div className="tool-quick">
+            <button
+              type="button"
+              className="ibtn sm"
+              data-tip={t("tool.openDiff")}
+              aria-label={t("tool.openDiff")}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (resolvedTarget.crossWorkspace) actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
+                else actions.openDiff(resolvedTarget.path);
+              }}
+            >
+              <Icon name="splitR" cls="xs" />
+            </button>
+          </div>
+        ) : null}
+      </div>
+      <Collapsible open={open} className="tool-out-collapse">
+        {detailHydration.pending || detailHydration.error ? (
+          <div className="tool-detail">
+            <ItemDetailHydrationBar
+              pending={detailHydration.pending}
+              error={detailHydration.error}
+              onRetry={detailHydration.retry}
+            />
+          </div>
+        ) : (
+          <InlineDiff
+            diff={diff}
+            diffs={allDiffs}
+            onOpenFull={
+              resolvedTarget && !resolvedTarget.hostFs
+                ? () => {
+                    if (resolvedTarget.crossWorkspace)
+                      actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
+                    else actions.openDiff(resolvedTarget.path);
+                  }
+                : undefined
+            }
+            onOpenAtLine={
+              resolvedTarget
+                ? (line) => {
+                    if (resolvedTarget.crossWorkspace) {
+                      actions.openFile(resolvedTarget.path, line, { workspaceId: resolvedTarget.workspaceId });
+                    } else {
+                      actions.openFile(resolvedTarget.path, line);
+                    }
+                  }
+                : undefined
+            }
+          />
+        )}
+      </Collapsible>
+    </div>
+  );
+});
+
+function AnsiOutput({ text }: { text: string }) {
+  const segments = useMemo(() => {
+    if (!hasAnsiCodes(text)) return null;
+    const seen = new Map<string, number>();
+    return parseAnsiSegments(text).map((seg) => {
+      const base = `${seg.cls}\0${seg.text}`;
+      const count = (seen.get(base) ?? 0) + 1;
+      seen.set(base, count);
+      return { key: count === 1 ? base : `${base}#${count}`, cls: seg.cls, text: seg.text };
+    });
+  }, [text]);
+  if (!segments) return <div className="out">{text}</div>;
+  return (
+    <div className="out">
+      {segments.map((seg) =>
+        seg.cls ? (
+          <span key={seg.key} className={seg.cls}>
+            {seg.text}
+          </span>
+        ) : (
+          <Fragment key={seg.key}>{seg.text}</Fragment>
+        ),
+      )}
+    </div>
+  );
+}
+
+function ToolJsonInput({ text }: { text: string }) {
+  const [highlighted, setHighlighted] = useState<{ text: string; html: string } | null>(null);
+  useEffect(() => {
+    let alive = true;
+    void import("./preview/source-highlight.ts")
+      .then((m) => (alive ? m.highlightCodeToHtml(text, "json") : null))
+      .then((html) => {
+        if (alive && html) setHighlighted({ text, html });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [text]);
+  if (highlighted?.text === text) {
+    return (
+      // biome-ignore lint/security/noDangerouslySetInnerHtml: Lezer highlightCodeToHtml escapes all HTML entities
+      <pre className="tool-in" dangerouslySetInnerHTML={{ __html: highlighted.html }} />
+    );
+  }
+  return <pre className="tool-in">{text}</pre>;
+}
+
+type ToolRowProps = {
+  item: ToolCallItem;
+  actions: ThreadActions;
+  live: boolean;
+  fresh?: boolean | undefined;
+  findState?: "active" | "match" | undefined;
+  autoExpandKey?: string | null | undefined;
+};
+
+function LiveToolRow(props: ToolRowProps) {
+  const item = useStreamingItem(props.item, props.item.status === "running");
+  return <ToolRowBody {...props} item={item} />;
+}
+
+const ToolRow = memo(function ToolRow(props: ToolRowProps) {
+  const everLiveRef = useRef(props.item.status === "running");
+  if (props.item.status === "running") everLiveRef.current = true;
+  if (everLiveRef.current) return <LiveToolRow {...props} />;
+  return <ToolRowBody {...props} />;
+});
+
+const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, findState, autoExpandKey }: ToolRowProps) {
+  const t = useT();
+  const workspaces = actions.workspaces;
+  const running = item.status === "running";
+  const failed = item.status === "failed";
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `tool:${item.id}`, false, autoExpandKey);
+  const [fullOut, setFullOut] = useState<{ text: string; offset: number; hasMore: boolean; loading: boolean } | null>(
+    null,
+  );
+  const [loadOutError, setLoadOutError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, []);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reset load error and abort in-flight tool output fetch when item.id changes
+  useEffect(() => {
+    setLoadOutError(null);
+    return () => {
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, [item.id]);
+  const tail = useMemo(
+    () => (running && live && !open ? tailLines(item.output, 3) : []),
+    [item.output, running, live, open],
+  );
+  const lastTailRef = useRef(tail);
+  if (tail.length > 0) lastTailRef.current = tail;
+  const shownTail = tail.length > 0 ? tail : lastTailRef.current;
+  const isCodemode = useMemo(() => isCodemodeToolCall(item), [item]);
+  const argPreview = useMemo(() => (isCodemode ? null : toolInputPreview(item)), [isCodemode, item]);
+  const formattedInput = useMemo(
+    () => (open && !isCodemode ? formatToolInput(item.input) : null),
+    [isCodemode, item.input, open],
+  );
+  const imageArtifactSources = useMemo<InlineImageSource[]>(() => {
+    if (running || item.diffs.length || !item.locations.length) return [];
+    const seen = new Set<string>();
+    const out: InlineImageSource[] = [];
+    for (const loc of item.locations) {
+      if (!loc.path) continue;
+      const target = resolveToolPathTarget(loc.path, loc.external, actions.agent.workspaceId, workspaces);
+      if (!target) continue;
+      if (!/\.(png|jpe?g|webp|gif|avif|svg)$/i.test(target.path)) continue;
+      const key = `${target.workspaceId}:${target.path}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        kind: "workspace",
+        workspaceId: target.workspaceId,
+        path: target.path,
+        onLocate: () =>
+          target.crossWorkspace
+            ? actions.openFile(target.path, undefined, { workspaceId: target.workspaceId })
+            : actions.openFile(target.path),
+      });
+    }
+    return out;
+  }, [actions, item.diffs.length, item.locations, running, workspaces]);
+  const expandable = !!(item.detailOmitted || item.output || item.input != null || item.locations.length > 0);
+  const rendersStandaloneDiffs = !isCodemode && item.diffs.length > 0 && !running;
+  const detailHydration = useItemDetailHydration(
+    item.id,
+    Boolean(open && !running && !rendersStandaloneDiffs && item.detailOmitted && actions.loadItemDetail),
+    actions.loadItemDetail,
+  );
+  const isExec = item.toolKind === "execute";
+  const verb = isExec ? "" : t(verbKey(item.toolKind));
+  const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
+  const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
+  const durationSecs =
+    !running && item.completedAt && item.completedAt > item.createdAt
+      ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
+      : null;
+
+  if (rendersStandaloneDiffs) {
+    const grouped = groupDiffsByPath(item.diffs);
+    return (
+      <div className="tool-diff-group" data-find-entry={item.id} data-find-hit={findState}>
+        {grouped.map((g, idx) => (
+          <DiffRow
+            key={`${item.id}:${g.path}`}
+            itemId={item.id}
+            diffIndex={idx}
+            diff={g.primary}
+            allDiffs={g.all}
+            detailOmitted={Boolean(item.detailOmitted)}
+            actions={actions}
+            fresh={fresh}
+            autoExpandKey={autoExpandKey}
+          />
+        ))}
+      </div>
+    );
+  }
+
+  const loadFullPage = async () => {
+    if (!actions.readToolOutput || fullOut?.loading) return;
+    const nextOffset = fullOut ? fullOut.offset : 0;
+    loadAbortRef.current?.abort();
+    const ac = new AbortController();
+    loadAbortRef.current = ac;
+    setLoadOutError(null);
+    setFullOut((prev) => ({ text: prev?.text ?? "", offset: nextOffset, hasMore: true, loading: true }));
+    try {
+      const chunk = await actions.readToolOutput(item.id, nextOffset, 65_536, ac.signal);
+      if (ac.signal.aborted || !mountedRef.current) return;
+      setFullOut((prev) => ({
+        text: (prev?.text ?? "") + chunk.text,
+        offset: nextOffset + new TextEncoder().encode(chunk.text).length,
+        hasMore: chunk.hasMore,
+        loading: false,
+      }));
+    } catch (err) {
+      if (ac.signal.aborted || !mountedRef.current) return;
+      const msg = formatUserError(err, t);
+      setLoadOutError(msg || t("error.surface"));
+      setFullOut((prev) => (prev ? { ...prev, loading: false } : null));
+    } finally {
+      if (loadAbortRef.current === ac) loadAbortRef.current = null;
+    }
+  };
+
+  const renderedOutput = fullOut?.text ? fullOut.text : item.output;
+  const showLoadMore = Boolean(
+    !running &&
+      !detailHydration.pending &&
+      item.outputTruncated &&
+      actions.readToolOutput &&
+      (fullOut === null || fullOut.hasMore),
+  );
+
+  if (isCodemode) {
+    const groupedDiffs = item.diffs.length > 0 && !running ? groupDiffsByPath(item.diffs) : null;
+    return (
+      <CodemodeRow
+        item={item}
+        actions={actions}
+        live={live}
+        open={open}
+        onToggle={toggle}
+        fresh={fresh}
+        findState={findState}
+        renderedOutput={renderedOutput}
+        showLoadMore={showLoadMore}
+        loadingOutput={Boolean(fullOut?.loading)}
+        loadOutError={loadOutError}
+        onLoadMore={() => void loadFullPage()}
+        detailPending={detailHydration.pending}
+        detailError={detailHydration.error}
+        onRetryDetail={detailHydration.retry}
+        renderDiffs={
+          groupedDiffs
+            ? () => (
+                <div className="tool-diff-group">
+                  {groupedDiffs.map((g, idx) => (
+                    <DiffRow
+                      key={`${item.id}:${g.path}`}
+                      itemId={item.id}
+                      diffIndex={idx}
+                      diff={g.primary}
+                      allDiffs={g.all}
+                      detailOmitted={Boolean(item.detailOmitted)}
+                      actions={actions}
+                      fresh={false}
+                      autoExpandKey={autoExpandKey}
+                    />
+                  ))}
+                </div>
+              )
+            : undefined
+        }
+        renderImages={
+          imageArtifactSources.length > 0
+            ? () => (
+                <div className="tool-artifacts">
+                  <ImageGallery sources={imageArtifactSources} />
+                </div>
+              )
+            : undefined
+        }
+      />
+    );
+  }
+
+  return (
+    <div
+      className="tool-wrap"
+      data-status={item.status}
+      data-find-entry={item.id}
+      data-find-hit={findState}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <button
+        type="button"
+        className="tool"
+        aria-expanded={expandable ? open : undefined}
+        data-status={running ? "running" : failed ? "failed" : undefined}
+        onClick={expandable ? toggle : undefined}
+      >
+        <span className="tool-ico" data-running={running ? "true" : undefined}>
+          <ThreadIcon kind={item.toolKind} live={running} failed={failed} />
+        </span>
+        {showVerb ? <span className={`v${running ? " shine" : ""}`}>{verb}</span> : null}
+        <span className={`tg${isExec ? " is-cmd" : ""}${isExec && running ? " shine" : ""}`} title={item.title}>
+          {displayTitle}
+        </span>
+        {argPreview ? <span className="tool-arg ell">{argPreview}</span> : null}
+        {running ? (
+          <Elapsed since={item.createdAt} cls="tm run" />
+        ) : (
+          <span className={`tm ${failed ? "bad" : ""}`}>
+            {failed
+              ? item.exitCode !== null
+                ? t("tool.exitCompact", { code: item.exitCode })
+                : t("tool.failed")
+              : item.exitCode !== null && isExec
+                ? t("tool.exitCompact", { code: item.exitCode })
+                : durationSecs !== null && durationSecs >= 1
+                  ? formatCompactDuration(durationSecs)
+                  : ""}
+          </span>
+        )}
+        {expandable ? <Icon name="chev" cls="chv xs" /> : null}
+      </button>
+      <Collapsible open={tail.length > 0} className="tail-collapse">
+        {shownTail.length ? (
+          <div className="tool-tail" aria-live="off">
+            {shownTail.map((l) => (
+              <div key={l.offset}>{hasAnsiCodes(l.text) ? stripAnsiCodes(l.text) : l.text}</div>
+            ))}
+          </div>
+        ) : null}
+      </Collapsible>
+      {imageArtifactSources.length > 0 ? (
+        <div className="tool-artifacts">
+          <ImageGallery sources={imageArtifactSources} />
+        </div>
+      ) : null}
+      {expandable ? (
+        <Collapsible open={open} className="tool-out-collapse">
+          <div className="tool-detail">
+            {item.locations.length > 0 ? (
+              <div className="tool-locs">
+                {(() => {
+                  const seenLocs = new Map<string, number>();
+                  return item.locations.map((loc) => {
+                    const target = resolveToolPathTarget(loc.path, loc.external, actions.agent.workspaceId, workspaces);
+                    const display = target ? target.displayPath : loc.path;
+                    const base = `${loc.path}:${loc.line ?? ""}:${loc.external ? "ext" : "ws"}`;
+                    const count = (seenLocs.get(base) ?? 0) + 1;
+                    seenLocs.set(base, count);
+                    const locKey = count === 1 ? base : `${base}#${count}`;
+                    return (
+                      <button
+                        key={locKey}
+                        type="button"
+                        className={`inline-material is-file${target?.crossWorkspace ? " is-cross-ws" : ""}`}
+                        disabled={!target}
+                        title={
+                          target?.crossWorkspace && target.workspaceLabel
+                            ? `${target.workspaceLabel} · ${display}`
+                            : loc.path
+                        }
+                        onClick={() => {
+                          if (!target) return;
+                          if (target.crossWorkspace) {
+                            actions.openFile(target.path, loc.line ?? undefined, { workspaceId: target.workspaceId });
+                          } else {
+                            actions.openFile(target.path, loc.line ?? undefined);
+                          }
+                        }}
+                      >
+                        <Icon name={target?.crossWorkspace && target.isSiblingWorktree ? "branch" : "file"} />
+                        {target?.crossWorkspace && target.workspaceLabel ? (
+                          <span className="wt-loc-chip">{target.workspaceLabel}</span>
+                        ) : null}
+                        <span className="mono">
+                          {display}
+                          {loc.line != null ? `:${loc.line}` : ""}
+                        </span>
+                      </button>
+                    );
+                  });
+                })()}
+              </div>
+            ) : null}
+            {formattedInput && !isExec ? <ToolJsonInput text={formattedInput} /> : null}
+            {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
+            <ItemDetailHydrationBar
+              pending={detailHydration.pending}
+              error={detailHydration.error}
+              onRetry={detailHydration.retry}
+            />
+            {showLoadMore ? (
+              <div className="tool-out-more">
+                {loadOutError ? (
+                  <span className="inline-err">
+                    <Icon name="info" cls="xs" />
+                    <span>{t("thread.loadOutputFailed", { message: loadOutError })}</span>
+                  </span>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  disabled={fullOut?.loading}
+                  onClick={() => void loadFullPage()}
+                >
+                  {fullOut?.loading ? <span className="spin" /> : null}
+                  {fullOut?.loading
+                    ? t("thread.loadingOutput")
+                    : loadOutError
+                      ? t("common.retry")
+                      : t("thread.loadMoreOutput", {
+                          bytes: formatImageBytes(item.outputTotalBytes ?? item.output.length),
+                        })}
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </Collapsible>
+      ) : null}
+    </div>
+  );
+});
+
+function ThinkStreamBody({
+  text,
+  streaming,
+  animateInitial,
+  actions,
+}: {
+  text: string;
+  streaming: boolean;
+  animateInitial?: boolean | undefined;
+  actions: ThreadActions;
+}) {
+  return (
+    <div className="think-text">
+      <Markdown
+        text={text}
+        cls="prose-think"
+        streaming={streaming}
+        animateInitial={animateInitial}
+        workspaceId={actions.agent.workspaceId}
+        workspacePath={actions.agent.workspacePath}
+        workspaces={actions.workspaces}
+        knownFiles={actions.knownFiles}
+        onLink={actions.onLink}
+        onOpenFile={actions.openFile}
+        onCopy={actions.copy}
+      />
+    </div>
+  );
+}
+
+type ThinkProps = {
+  e: Extract<Entry, { k: "think" }>;
+  actions: ThreadActions;
+  fresh: boolean;
+  findState?: "active" | "match" | undefined;
+  autoExpandKey?: string | null | undefined;
+};
+
+function LiveThink(props: ThinkProps) {
+  const item = useStreamingItem(props.e.item, props.e.item.streaming);
+  return <ThinkBody {...props} item={item} />;
+}
+
+const Think = memo(function Think(props: ThinkProps) {
+  const everLiveRef = useRef(props.e.item.streaming);
+  if (props.e.item.streaming) everLiveRef.current = true;
+  if (everLiveRef.current) return <LiveThink {...props} />;
+  return <ThinkBody {...props} item={props.e.item} />;
+});
+
+const ThinkBody = memo(function ThinkBody({
+  e,
+  item,
+  actions,
+  fresh,
+  findState,
+  autoExpandKey,
+}: ThinkProps & { item: Extract<Entry, { k: "think" }>["item"] }) {
+  const t = useT();
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, `think:${e.id}`, false, autoExpandKey);
+  const live = item.streaming;
+  const preview = live ? textExcerpt(item.text) : e.preview;
+  const livePeek = useMemo(() => {
+    if (!live || o) return [];
+    // Walk back through the last few lines and strip Markdown delimiters so thinking peeks
+    // never flash raw `**Title**`, `` `code` ``, or standalone fence markers.
+    const candidates = tailLines(item.text, 6);
+    const cleaned: { offset: number; text: string }[] = [];
+    for (const row of candidates) {
+      const text = stripMarkdownLine(row.text);
+      if (text) cleaned.push({ offset: row.offset, text });
+    }
+    return cleaned.slice(-2);
+  }, [item.text, live, o]);
+  const lastPeekRef = useRef(livePeek);
+  if (livePeek.length > 0) lastPeekRef.current = livePeek;
+  const shownPeek = livePeek.length > 0 ? livePeek : lastPeekRef.current;
+  const heading = live
+    ? t("think.live")
+    : e.seconds !== null
+      ? t("think.doneDur", { dur: formatHumanDuration(t, e.seconds) })
+      : t("think.doneShort");
+  return (
+    <div
+      className="m tight"
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-live={live ? "true" : undefined}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <button type="button" className={`act-line${live ? " is-live" : ""}`} aria-expanded={o} onClick={toggle}>
+        <span className="act-ico">
+          <ThreadIcon kind="think" live={live} />
+        </span>
+        <span className={`act-title${live ? " shine" : ""}`}>{heading}</span>
+        {!o && preview ? <span className="act-preview ell">{preview}</span> : null}
+        <Icon name="chev" cls="chv xs" />
+      </button>
+      <Collapsible open={livePeek.length > 0} className="peek-collapse">
+        {shownPeek.length > 0 ? (
+          <div className="think-peek" aria-live="off">
+            <div className="think-peek-lines">
+              {shownPeek.map((l) => (
+                <div key={l.offset} className="ell">
+                  {l.text}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </Collapsible>
+      <Collapsible open={o} className="act-collapse">
+        <div className="act-body">
+          <ThinkStreamBody text={item.text} streaming={live} animateInitial={fresh && live} actions={actions} />
+        </div>
+      </Collapsible>
+    </div>
+  );
+});
+
+function Tools({
+  e,
+  actions,
+  meta,
+  fresh,
+  findState,
+  autoExpandKey,
+}: {
+  e: Extract<Entry, { k: "tools" }>;
+  actions: ThreadActions;
+  meta: ThreadMeta;
+  fresh: boolean;
+  findState?: "active" | "match" | undefined;
+  autoExpandKey?: string | null | undefined;
+}) {
+  const t = useT();
+  // A sequential tool batch has idle gaps between calls. Choose its default on
+  // first display so a status change never opens or closes the reader's list.
+  const initiallyLive = useRef(e.live).current;
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, `tools:${e.id}`, initiallyLive, autoExpandKey);
+  const summaryText = formatWorkCounts(t, e.stats);
+  const label = e.live ? t("tool.running", { what: summaryText }) : summaryText;
+
+  // Track which tool call IDs existed on first sight of this group so newly spawned calls glide in.
+  const seenToolsRef = useRef<Set<string> | null>(null);
+  if (seenToolsRef.current === null) {
+    seenToolsRef.current = new Set(e.items.map((x) => x.id));
+  }
+  const seenTools = seenToolsRef.current;
+
+  // Single standalone completed tool renders directly on 1 crisp line (avoid redundant wrapper).
+  if (!initiallyLive && e.items.length === 1 && e.items[0]) {
+    const single = e.items[0];
+    return (
+      <div className="m tight" data-fresh={fresh ? "true" : undefined}>
+        <ToolRow
+          item={single}
+          actions={actions}
+          live={e.live}
+          findState={itemFindState(single.id, meta)}
+          autoExpandKey={itemAutoExpandKey(single.id, meta)}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className="m tight"
+      data-find-entry={!o ? e.id : undefined}
+      data-find-hit={!o ? findState : undefined}
+      data-live={e.live ? "true" : undefined}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <button type="button" className={`act-line${e.live ? " is-live" : ""}`} aria-expanded={o} onClick={toggle}>
+        <span className="act-ico">
+          <ThreadIcon kind="cluster" live={e.live} />
+        </span>
+        <span className={`act-title${e.live ? " shine" : ""}`}>{label}</span>
+        <WorkBadges stats={e.stats} />
+        <Icon name="chev" cls="chv xs" />
+      </button>
+      <Collapsible open={o} className="act-collapse">
+        <div className="act-body">
+          {e.items.map((x) => (
+            <ToolRow
+              key={x.id}
+              item={x}
+              actions={actions}
+              live={x.status === "running"}
+              fresh={!seenTools.has(x.id)}
+              findState={itemFindState(x.id, meta)}
+              autoExpandKey={itemAutoExpandKey(x.id, meta)}
+            />
+          ))}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+/** Level-2 collapsible step cluster inside an expanded Level-0 turn work trace. */
+function StepCluster({
+  cluster,
+  actions,
+  meta,
+}: {
+  cluster: Extract<FoldBlock, { kind: "cluster" }>;
+  actions: ThreadActions;
+  meta: ThreadMeta;
+}) {
+  const t = useT();
+  const clusterAutoExpand =
+    cluster.entries.map((sub) => findAutoExpandTargetInEntry(sub, meta)).find((k) => k !== null) ?? null;
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, cluster.id, false, clusterAutoExpand);
+  const summaryText = formatWorkCounts(t, cluster.stats) || t("tool.process");
+  const clusterFindState = !o
+    ? cluster.entries.reduce<"active" | "match" | undefined>((acc, sub) => {
+        const s = findStateOfEntry(sub, meta);
+        if (s === "active") return "active";
+        return acc ?? s;
+      }, undefined)
+    : undefined;
+
+  return (
+    <div className="work-cluster" data-find-hit={clusterFindState}>
+      <button type="button" className="act-line cluster-line" aria-expanded={o} onClick={toggle}>
+        <span className="act-ico">
+          <ThreadIcon kind="cluster" />
+        </span>
+        <span className="act-title">{summaryText}</span>
+        <WorkBadges stats={cluster.stats} />
+        <Icon name="chev" cls="chv xs" />
+      </button>
+      <Collapsible open={o} className="act-collapse">
+        <div className="act-body cluster-body">
+          {cluster.entries.map((entry) =>
+            entry.k === "tools" ? (
+              entry.items.map((it) => (
+                <ToolRow
+                  key={it.id}
+                  item={it}
+                  actions={actions}
+                  live={false}
+                  findState={itemFindState(it.id, meta)}
+                  autoExpandKey={itemAutoExpandKey(it.id, meta)}
+                />
+              ))
+            ) : (
+              <Think
+                key={entry.id}
+                e={entry}
+                actions={actions}
+                fresh={false}
+                findState={itemFindState(entry.id, meta)}
+                autoExpandKey={itemAutoExpandKey(entry.id, meta)}
+              />
+            ),
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function Plan({
+  item,
+  fresh,
+  findState,
+}: {
+  item: ItemOf<"plan">;
+  fresh: boolean;
+  findState?: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const total = item.entries.length;
+  const done = item.entries.filter((x) => x.status === "completed").length;
+  const ratio = total > 0 ? done / total : 0;
+  const prevStatusesRef = useRef<string[] | null>(null);
+  const prevStatuses = prevStatusesRef.current;
+  useEffect(() => {
+    prevStatusesRef.current = item.entries.map((x) => x.status);
+  }, [item.entries]);
+
+  return (
+    <section
+      className="plan"
+      aria-label={t("plan.title")}
+      data-find-entry={item.id}
+      data-find-hit={findState}
+      data-fresh={fresh ? "true" : undefined}
+      data-complete={total > 0 && done === total ? "true" : undefined}
+    >
+      <h5>
+        <span className="act-ico">
+          <ThreadIcon kind="plan" done={total > 0 && done === total} />
+        </span>
+        <span>{t("plan.title")}</span>
+        <span className="plan-count num">
+          {done}/{total}
+        </span>
+        {total > 0 ? (
+          <span className="plan-progress" aria-hidden="true">
+            <span className="plan-progress-fill" style={{ transform: `scaleX(${ratio})` }} />
+          </span>
+        ) : null}
+      </h5>
+      <ul className="todo">
+        {(() => {
+          const seenEntries = new Map<string, number>();
+          return item.entries.map((x, i) => {
+            const justDone = x.status === "completed" && prevStatuses !== null && prevStatuses[i] !== "completed";
+            const count = (seenEntries.get(x.text) ?? 0) + 1;
+            seenEntries.set(x.text, count);
+            const planEntryKey = count === 1 ? x.text : `${x.text}#${count}`;
+            return (
+              <li
+                key={planEntryKey}
+                className={x.status === "completed" ? "done" : x.status === "in_progress" ? "cur" : ""}
+                data-just-done={justDone ? "true" : undefined}
+              >
+                <span className="bx">
+                  {x.status === "completed" ? (
+                    <Icon name="check" />
+                  ) : x.status === "in_progress" ? (
+                    <span className="bx-pulse" aria-hidden="true" />
+                  ) : null}
+                </span>
+                <span className="todo-txt">{x.text}</span>
+              </li>
+            );
+          });
+        })()}
+      </ul>
+    </section>
+  );
+}
+
+function Approval({
+  item,
+  actions,
+  fresh,
+  err,
+  busy,
+  pendingCount,
+  findState,
+}: {
+  item: ItemOf<"permission_request">;
+  actions: ThreadActions;
+  fresh: boolean;
+  err: string | undefined;
+  busy: boolean;
+  pendingCount?: number | undefined;
+  findState?: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const [pickedOptionId, setPickedOptionId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!busy) setPickedOptionId(null);
+  }, [busy]);
+
+  const riskView = useMemo(
+    () => item.riskView ?? classifyApprovalRisk({ title: item.title, detail: item.detail }),
+    [item.detail, item.riskView, item.title],
+  );
+  const summaryText = useMemo(() => {
+    if (riskView.summaryKey) {
+      const translated = t(riskView.summaryKey as MessageKey, riskView.summaryParams);
+      if (translated && translated !== riskView.summaryKey) return translated;
+    }
+    return riskView.summaryFallback || t("approval.request", { title: item.title });
+  }, [item.title, riskView.summaryFallback, riskView.summaryKey, riskView.summaryParams, t]);
+  const technicalDetail = riskView.technicalDetail ?? item.detail;
+
+  if (item.status !== "pending") return null;
+
+  const isHighRisk = riskView.riskTier === "high_risk";
+  const canAnswer = actions.canAnswer !== false;
+  const upgradeTarget = actions.upgradeApprovalTarget ?? null;
+
+  const triggerOption = (optionId: string) => {
+    if (busy || !canAnswer) return;
+    setPickedOptionId(optionId);
+    actions.answerPermission(item, optionId);
+  };
+
+  const presentedOpts = item.options.map((optItem) => ({
+    opt: optItem,
+    presented: localizePermissionOption(optItem, t),
+  }));
+
+  // Curate clear decision order: primary Allow + primary Deny side-by-side first,
+  // followed by session/always scope shortcuts, with extra stop/always-deny options cleanly tucked in `⋯`.
+  const primaryAllow =
+    presentedOpts.find((o) => o.opt.kind === "allow_once") ??
+    presentedOpts.find((o) => !o.opt.kind.startsWith("reject"));
+  const primaryReject =
+    presentedOpts.find((o) => o.opt.kind === "reject_once" && !o.presented.isStopReject) ??
+    presentedOpts.find((o) => o.opt.kind.startsWith("reject"));
+  const scopeAllows = presentedOpts.filter((o) => o !== primaryAllow && !o.opt.kind.startsWith("reject"));
+  const extraRejects = presentedOpts.filter((o) => o !== primaryReject && o.opt.kind.startsWith("reject"));
+
+  const cardActions: ApprovalActionOption[] = [];
+  const overflowActions: MenuItem[] = [];
+
+  const toActionOption = (
+    entry: (typeof presentedOpts)[number],
+    variant: ApprovalActionOption["variant"],
+  ): ApprovalActionOption => ({
+    id: entry.opt.id,
+    label: entry.presented.label,
+    hint: entry.presented.hint,
+    icon: entry.presented.icon,
+    variant,
+    busy: busy && pickedOptionId === entry.opt.id,
+    disabled: busy || !canAnswer,
+    onClick: () => triggerOption(entry.opt.id),
+  });
+
+  if (primaryAllow) cardActions.push(toActionOption(primaryAllow, "primary"));
+  if (primaryReject) cardActions.push(toActionOption(primaryReject, "reject"));
+
+  // Keep the first broader-scope allow (e.g. Allow for session) directly clickable; tuck additional ones.
+  for (let i = 0; i < scopeAllows.length; i++) {
+    const entry = scopeAllows[i];
+    if (!entry) continue;
+    if (i === 0 && !isHighRisk) {
+      cardActions.push(toActionOption(entry, "default"));
+    } else if (i === 0 && isHighRisk && cardActions.length < 3) {
+      cardActions.push(toActionOption(entry, "default"));
+    } else {
+      overflowActions.push({
+        label: entry.presented.label,
+        sub: entry.presented.hint,
+        icon: entry.presented.icon,
+        disabled: busy || !canAnswer,
+        run: () => triggerOption(entry.opt.id),
+      });
+    }
+  }
+
+  if (upgradeTarget && actions.upgradeAndApprovePermission && canAnswer) {
+    const upgradeId = `__upgrade_${upgradeTarget}`;
+    const upgradeLabel = t(upgradeTarget === "full" ? "approval.upgradeFull" : "approval.upgradeAuto");
+    const upgradeHint = t(upgradeTarget === "full" ? "approval.optHint.upgradeFull" : "approval.optHint.upgradeAuto");
+    const upgradeIcon: IconName = upgradeTarget === "full" ? "unlock" : "checks";
+    const runUpgrade = () => {
+      if (busy) return;
+      setPickedOptionId(upgradeId);
+      actions.upgradeAndApprovePermission?.(item, upgradeTarget);
+    };
+    // Guardrail: never expose 1-click "Full access & continue" right beside Approve on a high-risk operation.
+    if (isHighRisk) {
+      overflowActions.push({
+        label: upgradeLabel,
+        sub: upgradeHint,
+        icon: upgradeIcon,
+        disabled: busy,
+        run: runUpgrade,
+      });
+    } else {
+      cardActions.push({
+        id: upgradeId,
+        label: upgradeLabel,
+        hint: upgradeHint,
+        icon: upgradeIcon,
+        variant: "default",
+        busy: busy && pickedOptionId === upgradeId,
+        disabled: busy,
+        onClick: runUpgrade,
+      });
+    }
+  }
+
+  if (extraRejects.length > 0 && overflowActions.length > 0) {
+    overflowActions.push({ sep: true });
+  }
+  for (const entry of extraRejects) {
+    overflowActions.push({
+      label: entry.presented.label,
+      sub: entry.presented.hint,
+      icon: entry.presented.icon,
+      danger: entry.presented.isStopReject || entry.opt.kind === "reject_always",
+      disabled: busy || !canAnswer,
+      run: () => triggerOption(entry.opt.id),
+    });
+  }
+
+  const handleOpenTargetFile = (targetPath: string) => {
+    const resolved = resolveToolPathTarget(targetPath, undefined, actions.agent.workspaceId, actions.workspaces);
+    if (resolved) {
+      if (resolved.crossWorkspace) {
+        actions.openFile(resolved.path, undefined, { workspaceId: resolved.workspaceId });
+      } else {
+        actions.openFile(resolved.path);
+      }
+      return;
+    }
+    actions.openFile(targetPath);
+  };
+
+  return (
+    <ApprovalRequestCard
+      riskTier={riskView.riskTier}
+      summary={summaryText}
+      guide={t(approvalGuidanceKey(riskView.riskTier))}
+      when={clock(t, item.createdAt)}
+      command={riskView.command}
+      targetPaths={riskView.targetPaths}
+      cwd={riskView.cwd}
+      technicalDetail={technicalDetail}
+      technicalDefaultOpen={findState === "active"}
+      disabledReason={!canAnswer ? t("approval.disabledOffline") : undefined}
+      pendingCount={pendingCount}
+      onOpenFile={handleOpenTargetFile}
+      onCopy={actions.copy}
+      findEntryId={item.id}
+      findHit={findState}
+      fresh={fresh}
+      error={err}
+      actions={cardActions}
+      overflowActions={overflowActions.length > 0 ? overflowActions : undefined}
+    />
+  );
+}
+
+function QuestionEntry({
+  item,
+  actions,
+  fresh,
+  findState,
+}: {
+  item: ItemOf<"question">;
+  actions: ThreadActions;
+  fresh: boolean;
+  findState?: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const locale = useLocale();
+  const first = item.questions[0];
+  if (item.status === "pending") {
+    return (
+      <div
+        className="m tight"
+        data-find-entry={item.id}
+        data-find-hit={findState}
+        data-fresh={fresh ? "true" : undefined}
+      >
+        <button type="button" className="q-placeholder" onClick={actions.focusQuestion}>
+          <span className="q-placeholder-ic" aria-hidden="true">
+            <Icon name="comment" cls="xs" />
+          </span>
+          <span className="q-placeholder-text ell">{first?.prompt ?? t("question.title")}</span>
+          {item.questions.length > 1 ? (
+            <span className="q-count num">{t("question.count", { n: item.questions.length })}</span>
+          ) : null}
+          <span className="q-wait">
+            <span>{t("question.answerBelow")}</span>
+          </span>
+        </button>
+      </div>
+    );
+  }
+  const answers = item.answers ?? {};
+  const formatAnswerList = (q: ItemOf<"question">["questions"][number]) =>
+    formatList(
+      (answers[q.id] ?? []).map((v) => formatQuestionAnswerValue(q, v, t)),
+      locale,
+    );
+  if (item.status === "answered" && item.questions.length > 1) {
+    const pairs = item.questions
+      .map((q) => ({
+        id: q.id,
+        prompt: q.prompt,
+        value: formatAnswerList(q),
+      }))
+      .filter((p) => p.value.length > 0);
+    const preview = pairs.map((p) => p.value).join(" · ");
+    return (
+      <details
+        className="q-answered"
+        data-find-entry={item.id}
+        data-find-hit={findState}
+        data-fresh={fresh ? "true" : undefined}
+        open={findState === "active" || undefined}
+      >
+        <summary className="q-answered-sum">
+          <span className="q-answered-ic" aria-hidden="true">
+            <Icon name="check" cls="xs" />
+          </span>
+          <span className="q-answered-title">{t("question.answeredMulti", { n: item.questions.length })}</span>
+          {preview ? <span className="q-answered-preview ell">{preview}</span> : null}
+          <Icon name="chev" cls="chv xs" />
+        </summary>
+        <div className="q-answered-list">
+          {pairs.map((p) => (
+            <div key={p.id} className="q-answered-row">
+              <span className="q-answered-q">{p.prompt}</span>
+              <span className="q-answered-a">{p.value}</span>
+            </div>
+          ))}
+        </div>
+      </details>
+    );
+  }
+  const text = joinLocalizedClauses(
+    item.questions.map((q) => formatAnswerList(q)),
+    locale,
+    "semicolon",
+  );
+  return (
+    <div
+      className="decided"
+      data-find-entry={item.id}
+      data-find-hit={findState}
+      data-outcome={item.status === "answered" ? "allow" : "other"}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <Icon name={item.status === "answered" ? "check" : "info"} />
+      <span>
+        {item.status === "answered"
+          ? t("question.answered", { q: first?.prompt ?? "", a: text })
+          : item.status === "cancelled"
+            ? t("question.cancelled", { q: first?.prompt ?? "" })
+            : t("question.expired", { q: first?.prompt ?? "" })}
+      </span>
+    </div>
+  );
+}
+
+/** Rich single-line live execution strip: settled phase icon & label, active target, progress stats & 0s+ clock. */
+function Live({ e }: { e: Extract<Entry, { k: "live" }> }) {
+  const t = useT();
+  const a = useSettledActivity(e.activity);
+  const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
+  const waiting = a.kind === "approval" || a.kind === "question";
+  const replying = a.kind === "replying";
+
+  let verbLabel: string;
+  let phaseIcon: ThreadIconKind;
+  let detailText: string | null = null;
+  let detailMono = false;
+  switch (a.kind) {
+    case "sending":
+      phaseIcon = "sending";
+      verbLabel = t("live.sending");
+      break;
+    case "thinking":
+      phaseIcon = "think";
+      verbLabel = t("live.thinking");
+      detailText = reasoning ? textExcerpt(reasoning.text, true, 72) : a.preview;
+      break;
+    case "replying":
+      phaseIcon = "reply";
+      verbLabel = t("live.replying");
+      break;
+    case "tool": {
+      phaseIcon = a.toolKind;
+      verbLabel = t(verbKey(a.toolKind));
+      const stripped = stripLeadingVerb(a.title, verbLabel);
+      detailText = stripped.toLowerCase() === verbLabel.toLowerCase() ? null : stripped;
+      detailMono = true;
+      break;
+    }
+    case "approval":
+      phaseIcon = "waiting";
+      verbLabel = t("live.approval");
+      detailText = a.title;
+      break;
+    case "question":
+      phaseIcon = "waiting";
+      verbLabel = t("live.question");
+      detailText = a.prompt;
+      break;
+    case "retrying":
+      phaseIcon = "waiting";
+      verbLabel =
+        a.attempt != null && a.maxAttempts != null
+          ? t("live.retryingAttempt", { attempt: a.attempt, max: a.maxAttempts })
+          : a.attempt != null
+            ? t("live.retryingCount", { attempt: a.attempt })
+            : t("live.retrying");
+      detailText = a.message || null;
+      break;
+    case "working":
+      phaseIcon = "work";
+      verbLabel = t("live.working");
+      break;
+  }
+
+  const ariaLabel = detailText ? `${verbLabel} · ${detailText}` : verbLabel;
+  const activityKey = a.kind === "tool" ? `tool:${a.toolKind}` : a.kind;
+  const hasStats = !replying && e.stats.stepCount > 0;
+  const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
+
+  return (
+    <div
+      className="live"
+      data-s={waiting ? "waiting" : "running"}
+      data-kind={a.kind}
+      data-optimistic={e.optimistic ? "true" : undefined}
+      role="status"
+      aria-label={ariaLabel}
+    >
+      {waiting ? (
+        <span className="live-beacon">
+          <ThreadIcon kind={phaseIcon} live cls="live-ti" />
+        </span>
+      ) : (
+        <span className="live-mark">
+          <span className="live-halo" aria-hidden="true" />
+          <span className="live-ti-swap" key={phaseIcon}>
+            <ThreadIcon kind={phaseIcon} live cls="live-ti" />
+          </span>
+        </span>
+      )}
+      <span className="live-activity" key={activityKey}>
+        <b className={waiting || replying ? undefined : "shine"}>{verbLabel}</b>
+        {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
+      </span>
+      {hasStats ? (
+        <span className="live-digest" aria-hidden="true">
+          <span className="live-digest-sep">·</span>
+          <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
+          {hasDiff ? (
+            <span className="diffn">
+              {e.stats.diffStats.add > 0 ? <span className="p">+{e.stats.diffStats.add}</span> : null}
+              {e.stats.diffStats.del > 0 ? <span className="m">−{e.stats.diffStats.del}</span> : null}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      {replying ? null : <Elapsed since={e.startedAt} cls="el" />}
+    </div>
+  );
+}
+
+/** Level-0 turn work disclosure (`Worked for 15m 29s · summary v`) with multi-level expandable timeline. */
+function Fold({
+  e,
+  actions,
+  meta,
+  fresh,
+  findState,
+  autoExpandKey,
+}: {
+  e: Extract<Entry, { k: "fold" }>;
+  actions: ThreadActions;
+  meta: ThreadMeta;
+  fresh: boolean;
+  findState?: "active" | "match" | undefined;
+  autoExpandKey?: string | null | undefined;
+}) {
+  const t = useT();
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, `fold:${e.turnId}`, false, autoExpandKey);
+  const workedTitle =
+    e.seconds !== null ? t("turn.worked", { dur: formatHumanDuration(t, e.seconds) }) : t("tool.process");
+  const digest = formatWorkCounts(t, e.stats);
+
+  return (
+    <div
+      className="m tight turn-group"
+      data-turn-process=""
+      data-find-entry={e.id}
+      data-find-hit={!o ? findState : undefined}
+      data-open={o ? "true" : undefined}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <button type="button" className="act-line work-head" aria-expanded={o} onClick={toggle}>
+        <span className="act-ico">
+          <ThreadIcon kind="work" done />
+        </span>
+        <span className="work-dur">{workedTitle}</span>
+        {digest ? <span className="work-digest ell">{digest}</span> : null}
+        <WorkBadges stats={e.stats} />
+        <Icon name="chev" cls="chv xs" />
+      </button>
+      <Collapsible open={o} className="act-collapse">
+        <div className="work-body">
+          {e.blocks.map((block) => {
+            switch (block.kind) {
+              case "prose":
+                return (
+                  <div
+                    key={block.entry.id}
+                    className="work-commentary"
+                    data-find-entry={block.entry.id}
+                    data-find-hit={itemFindState(block.entry.id, meta)}
+                  >
+                    <Markdown
+                      text={block.entry.item.text}
+                      cls="prose-a"
+                      renderVisualizations
+                      agentId={actions.agent.id}
+                      workspaceId={actions.agent.workspaceId}
+                      workspacePath={actions.agent.workspacePath}
+                      workspaces={actions.workspaces}
+                      knownFiles={actions.knownFiles}
+                      onLink={actions.onLink}
+                      onOpenFile={actions.openFile}
+                      onOpenDiff={actions.openDiff}
+                      onFillComposer={actions.fillComposer}
+                      onSendComposer={actions.sendComposer}
+                      onCopy={actions.copy}
+                    />
+                  </div>
+                );
+              case "single":
+                return block.entry.k === "tools" ? (
+                  block.entry.items.map((it) => (
+                    <ToolRow
+                      key={it.id}
+                      item={it}
+                      actions={actions}
+                      live={false}
+                      findState={itemFindState(it.id, meta)}
+                      autoExpandKey={itemAutoExpandKey(it.id, meta)}
+                    />
+                  ))
+                ) : (
+                  <Think
+                    key={block.entry.id}
+                    e={block.entry}
+                    actions={actions}
+                    fresh={false}
+                    findState={itemFindState(block.entry.id, meta)}
+                    autoExpandKey={itemAutoExpandKey(block.entry.id, meta)}
+                  />
+                );
+              case "cluster":
+                return <StepCluster key={block.id} cluster={block} actions={actions} meta={meta} />;
+              case "entry":
+                return (
+                  <EntryView
+                    key={block.entry.id}
+                    e={block.entry}
+                    actions={actions}
+                    meta={meta}
+                    fresh={false}
+                    canRestore={false}
+                    checking={false}
+                    unresolvedRun={false}
+                    authRecovered={false}
+                    reqErr={undefined}
+                    reqBusy={false}
+                    hasPendingNativeFork={false}
+                    forkingTurn={false}
+                    findState={findStateOfEntry(block.entry, meta)}
+                    findAutoExpandKey={findAutoExpandTargetInEntry(block.entry, meta)}
+                    findSubSig={findSubSignature(block.entry, meta)}
+                  />
+                );
+              default:
+                return null;
+            }
+          })}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
+function parseRetryAfterSec(message: string): number | null {
+  const m = /(?:retry[- ]?after|try again in|wait)\s*:?\s*(\d+)\s*(?:s|sec|seconds?|\u79d2)?/i.exec(message);
+  if (!m?.[1]) return null;
+  const n = Number.parseInt(m[1], 10);
+  return Number.isFinite(n) && n > 0 && n <= 300 ? n : null;
+}
+
+function RateLimitRetryButton({
+  turnId,
+  message,
+  retryAfterSec,
+  createdAt,
+  busy,
+  onRetry,
+}: {
+  turnId: string;
+  message: string;
+  retryAfterSec?: number | null | undefined;
+  createdAt: number;
+  busy?: boolean | undefined;
+  onRetry: (turnId: string) => void;
+}) {
+  const t = useT();
+  const initialSec = useMemo(
+    () => (retryAfterSec != null && retryAfterSec > 0 ? retryAfterSec : (parseRetryAfterSec(message) ?? 0)),
+    [message, retryAfterSec],
+  );
+  const retryAt = createdAt + initialSec * 1000;
+  const counting = initialSec > 0 && Date.now() < retryAt;
+  const now = useNow(counting);
+  const remaining = counting ? Math.max(0, Math.ceil((retryAt - now) / 1000)) : 0;
+
+  return (
+    <button
+      type="button"
+      className="btn sm primary num"
+      disabled={busy}
+      aria-busy={busy || undefined}
+      onClick={() => onRetry(turnId)}
+    >
+      {busy ? <span className="spin" /> : <Icon name={remaining > 0 ? "clock" : "reset"} cls="xs" />}
+      <span>{remaining > 0 ? t("rateLimit.retryIn", { sec: remaining }) : t("rateLimit.retryNow")}</span>
+    </button>
+  );
+}
+
+function ErrorEntryCard({
+  e,
+  actions,
+  fresh,
+  canRestore,
+  authRecovered,
+  findState,
+}: {
+  e: Extract<Entry, { k: "fail" }>;
+  actions: ThreadActions;
+  fresh: boolean;
+  canRestore: boolean;
+  authRecovered: boolean;
+  findState: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const api = useShell();
+  const item = e.item;
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [copiedDetails, setCopiedDetails] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  const runAsync = (key: string, fn: (() => void | Promise<void>) | undefined) => {
+    if (!fn || busyKey !== null) return;
+    const result = fn();
+    if (result && typeof (result as Promise<unknown>).then === "function") {
+      setBusyKey(key);
+      void Promise.resolve(result).finally(() => setBusyKey(null));
+    }
+  };
+
+  const isReauth = item.recoveryAction === "reauth" || item.code === "auth_required";
+  const isBilling = !isReauth && (item.recoveryAction === "billing" || item.code === "billing_required");
+  const isRateLimited = item.code === "rate_limited";
+
+  if ((isReauth || isRateLimited || isBilling) && authRecovered) {
+    return (
+      <div
+        className="card recovered"
+        data-find-entry={e.id}
+        data-find-hit={findState}
+        data-fresh={fresh ? "true" : undefined}
+      >
+        <div className="err-head">
+          <span className="err-ic is-ok" aria-hidden="true">
+            <Icon name="check" cls="sm" />
+          </span>
+          <div className="err-copy">
+            <div className="err-title-row">
+              <h5>{isReauth ? t("flow.authRecoveredTitle") : t("flow.rateLimitRecoveredTitle")}</h5>
+              <span className="err-status-pill is-ok">{t("error.badge.recovered")}</span>
+              <span className="card-when">{clock(t, item.createdAt)}</span>
+            </div>
+            <p className="err-guide">{isReauth ? t("flow.authRecoveredBody") : t("flow.rateLimitRecoveredBody")}</p>
+          </div>
+        </div>
+        <div className="acts err-recovery-bar">
+          {actions.resendTurn ? (
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={busyKey !== null}
+              aria-busy={busyKey === "resend" || undefined}
+              onClick={() => runAsync("resend", () => actions.resendTurn?.(item.turnId))}
+            >
+              {busyKey === "resend" ? <span className="spin" /> : <Icon name="reset" cls="xs" />}
+              <span>{t("flow.resendLastMessage")}</span>
+            </button>
+          ) : null}
+          {canRestore ? (
+            <button
+              type="button"
+              className="btn sm"
+              disabled={busyKey !== null}
+              onClick={() => actions.restoreInput(item.turnId)}
+            >
+              <Icon name="pen" cls="xs" />
+              <span>{t("recovery.restore")}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  const pres = buildErrorCardPresentation(item, t);
+  const isCompact = item.recoveryAction === "compact" || item.code === "context_overflow";
+  const isResetSession = !isCompact && (item.recoveryAction === "reset_session" || item.code === "session_expired");
+  const isSwitchModel = !isRateLimited && (item.recoveryAction === "switch_model" || item.code === "model_unavailable");
+  const isOpenLibrary = item.recoveryAction === "open_library" || item.code === "library_configuration";
+  const isStartFailed = item.code === "start_failed";
+  const isOverloaded = item.code === "overloaded";
+  const isInvalidRequest = item.code === "invalid_request";
+  const isAttention = pres.tone === "attention";
+  const modelAction = actions.openModelPicker ?? actions.openAccountsSettings;
+
+  const copyDetailPayload = () => {
+    const lines = [
+      pres.nativeCode ? `[${pres.nativeCode}]` : "",
+      item.message,
+      pres.collapsedDetail && pres.collapsedDetail !== item.message.trim() ? pres.collapsedDetail : "",
+    ].filter(Boolean);
+    actions.copy(lines.join("\n"));
+    setCopiedDetails(true);
+    if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopiedDetails(false);
+    }, 1500);
+  };
+
+  type VisibleAction = {
+    key: string;
+    label: string;
+    icon?: IconName;
+    primary?: boolean;
+    onClick: (el: HTMLButtonElement) => void;
+    customNode?: ReactNode;
+  };
+
+  const visible: VisibleAction[] = [];
+  const overflow: MenuItem[] = [];
+  const usedKeys = new Set<string>();
+  const pushVisible = (action: VisibleAction) => {
+    if (visible.length >= 2 || usedKeys.has(action.key)) return false;
+    usedKeys.add(action.key);
+    visible.push(action);
+    return true;
+  };
+
+  // Curate at most 2 calm, high-signal visible actions per error type; secondary tools go to `⋯`.
+  if (pres.missingRuntime) {
+    if (actions.openSystemSettings) {
+      pushVisible({
+        key: "open_system",
+        label: t("error.openEnvironment"),
+        icon: "wrench",
+        primary: true,
+        onClick: () => actions.openSystemSettings?.(),
+      });
+    } else if (actions.openAgentsSettings) {
+      pushVisible({
+        key: "open_agents",
+        label: t("error.openAgentsSettings"),
+        icon: "gear",
+        primary: true,
+        onClick: () => actions.openAgentsSettings?.(),
+      });
+    }
+    if (item.retryable && actions.resendTurn) {
+      pushVisible({
+        key: "retry",
+        label: t("error.retryTurn"),
+        icon: "reset",
+        primary: visible.length === 0,
+        onClick: () => runAsync("retry", () => actions.resendTurn?.(item.turnId)),
+      });
+    } else if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isRateLimited) {
+    if (actions.resendTurn) {
+      const retryFn = actions.resendTurn;
+      pushVisible({
+        key: "retry",
+        label: t("rateLimit.retryNow"),
+        primary: true,
+        onClick: () => runAsync("retry", () => retryFn(item.turnId)),
+        customNode: (
+          <RateLimitRetryButton
+            key="retry"
+            turnId={item.turnId}
+            message={item.message}
+            retryAfterSec={item.retryAfterSec}
+            createdAt={item.createdAt}
+            busy={busyKey === "retry"}
+            onRetry={(tid) => runAsync("retry", () => retryFn(tid))}
+          />
+        ),
+      });
+    }
+    if (actions.openAuthSwitcherForRetry) {
+      pushVisible({
+        key: "switch_account",
+        label: t("error.switchAccount"),
+        icon: "key",
+        primary: visible.length === 0,
+        onClick: (el) => actions.openAuthSwitcherForRetry?.(el, item.turnId),
+      });
+    } else if (modelAction) {
+      pushVisible({
+        key: "switch_model",
+        label: t("error.switchModel"),
+        icon: "sliders",
+        primary: visible.length === 0,
+        onClick: () => modelAction(),
+      });
+    }
+  } else if (isReauth) {
+    if (actions.reauthAndRetry) {
+      pushVisible({
+        key: "reauth",
+        label: t("flow.reloginExec", { name: actions.executorName ?? actions.agent.executor }),
+        icon: "key",
+        primary: true,
+        onClick: () => actions.reauthAndRetry?.(item.turnId),
+      });
+    }
+    if (actions.openAuthSwitcherForRetry) {
+      pushVisible({
+        key: "switch_account",
+        label: t("error.switchAccount"),
+        icon: "key",
+        primary: visible.length === 0,
+        onClick: (el) => actions.openAuthSwitcherForRetry?.(el, item.turnId),
+      });
+    } else if (actions.openAccountsSettings) {
+      pushVisible({
+        key: "accounts",
+        label: t("flow.switchAccountOrVault"),
+        icon: "key",
+        primary: visible.length === 0,
+        onClick: () => actions.openAccountsSettings?.(),
+      });
+    }
+  } else if (isBilling) {
+    if (actions.openAuthSwitcherForRetry) {
+      pushVisible({
+        key: "switch_account",
+        label: t("error.switchAccount"),
+        icon: "key",
+        primary: true,
+        onClick: (el) => actions.openAuthSwitcherForRetry?.(el, item.turnId),
+      });
+    } else if (actions.openAccountsSettings) {
+      pushVisible({
+        key: "accounts",
+        label: t("flow.switchAccountOrVault"),
+        icon: "key",
+        primary: true,
+        onClick: () => actions.openAccountsSettings?.(),
+      });
+    }
+    if (actions.billingUrl) {
+      pushVisible({
+        key: "billing",
+        label: t("conv.authBillingLink"),
+        icon: "externalLink",
+        primary: visible.length === 0,
+        onClick: () => {
+          if (actions.billingUrl) actions.onLink(actions.billingUrl);
+        },
+      });
+    } else if (modelAction) {
+      pushVisible({
+        key: "switch_model",
+        label: t("error.switchModel"),
+        icon: "sliders",
+        primary: visible.length === 0,
+        onClick: () => modelAction(),
+      });
+    }
+  } else if (isCompact) {
+    if (actions.compactContext) {
+      pushVisible({
+        key: "compact",
+        label: t("error.compactContext"),
+        icon: "sparkles",
+        primary: true,
+        onClick: () => runAsync("compact", () => actions.compactContext?.()),
+      });
+    }
+    if (actions.resetNativeSession) {
+      pushVisible({
+        key: "reset_session",
+        label: t("flow.resetSession"),
+        icon: "reset",
+        primary: visible.length === 0,
+        onClick: () => runAsync("reset_session", () => actions.resetNativeSession?.()),
+      });
+    }
+  } else if (isResetSession) {
+    if (actions.resetNativeSession) {
+      pushVisible({
+        key: "reset_session",
+        label: t("flow.resetSession"),
+        icon: "reset",
+        primary: true,
+        onClick: () => runAsync("reset_session", () => actions.resetNativeSession?.()),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isSwitchModel) {
+    if (modelAction) {
+      pushVisible({
+        key: "switch_model",
+        label: t("error.switchModel"),
+        icon: "sliders",
+        primary: true,
+        onClick: () => modelAction(),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isOpenLibrary) {
+    if (actions.openLibrary) {
+      pushVisible({
+        key: "open_library",
+        label: t("error.openLibrary"),
+        icon: "puzzle",
+        primary: true,
+        onClick: () => actions.openLibrary?.(),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isStartFailed) {
+    if (actions.openAgentsSettings) {
+      pushVisible({
+        key: "open_agents",
+        label: t("error.openAgentsSettings"),
+        icon: "gear",
+        primary: true,
+        onClick: () => actions.openAgentsSettings?.(),
+      });
+    }
+    if (item.retryable && actions.resendTurn) {
+      pushVisible({
+        key: "retry",
+        label: t("error.retryTurn"),
+        icon: "reset",
+        primary: visible.length === 0,
+        onClick: () => runAsync("retry", () => actions.resendTurn?.(item.turnId)),
+      });
+    } else if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isOverloaded) {
+    if (actions.resendTurn) {
+      pushVisible({
+        key: "retry",
+        label: t("error.retryTurn"),
+        icon: "reset",
+        primary: true,
+        onClick: () => runAsync("retry", () => actions.resendTurn?.(item.turnId)),
+      });
+    }
+    if (modelAction) {
+      pushVisible({
+        key: "switch_model",
+        label: t("error.switchModel"),
+        icon: "sliders",
+        primary: visible.length === 0,
+        onClick: () => modelAction(),
+      });
+    } else if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  } else if (isInvalidRequest) {
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: true,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+    if (actions.resetNativeSession) {
+      pushVisible({
+        key: "reset_session",
+        label: t("flow.resetSession"),
+        icon: "reset",
+        primary: visible.length === 0,
+        onClick: () => runAsync("reset_session", () => actions.resetNativeSession?.()),
+      });
+    } else if (item.retryable && actions.resendTurn) {
+      pushVisible({
+        key: "retry",
+        label: t("error.retryTurn"),
+        icon: "reset",
+        primary: visible.length === 0,
+        onClick: () => runAsync("retry", () => actions.resendTurn?.(item.turnId)),
+      });
+    }
+  } else {
+    if (item.retryable && actions.resendTurn) {
+      pushVisible({
+        key: "retry",
+        label: t("error.retryTurn"),
+        icon: "reset",
+        primary: true,
+        onClick: () => runAsync("retry", () => actions.resendTurn?.(item.turnId)),
+      });
+    }
+    if (canRestore) {
+      pushVisible({
+        key: "restore",
+        label: t("recovery.restore"),
+        icon: "pen",
+        primary: visible.length === 0,
+        onClick: () => actions.restoreInput(item.turnId),
+      });
+    }
+  }
+
+  // Secondary recovery tools stay cleanly tucked in the `⋯` overflow menu.
+  if (
+    (isRateLimited || isBilling || isOverloaded || item.code === "unsupported") &&
+    modelAction &&
+    !usedKeys.has("switch_model")
+  ) {
+    overflow.push({
+      label: t("error.switchModel"),
+      icon: "sliders",
+      run: () => modelAction(),
+    });
+  }
+  if ((isRateLimited || isReauth || isBilling) && actions.billingUrl && !usedKeys.has("billing")) {
+    overflow.push({
+      label: t("conv.authBillingLink"),
+      icon: "externalLink",
+      run: () => {
+        if (actions.billingUrl) actions.onLink(actions.billingUrl);
+      },
+    });
+  }
+  if ((isStartFailed || item.code === "protocol_error") && actions.openAgentsSettings && !usedKeys.has("open_agents")) {
+    overflow.push({
+      label: t("error.openAgentsSettings"),
+      icon: "gear",
+      run: () => actions.openAgentsSettings?.(),
+    });
+  }
+  if (isStartFailed && actions.openSystemSettings && !usedKeys.has("open_system")) {
+    overflow.push({
+      label: t("error.openEnvironment"),
+      icon: "wrench",
+      run: () => actions.openSystemSettings?.(),
+    });
+  }
+  if (
+    (item.code === "transport_lost" || item.code === "protocol_error" || item.code === "internal") &&
+    actions.resetNativeSession &&
+    !usedKeys.has("reset_session")
+  ) {
+    overflow.push({
+      label: t("flow.resetSession"),
+      icon: "reset",
+      run: () => runAsync("reset_session", () => actions.resetNativeSession?.()),
+    });
+  }
+  if (canRestore && !usedKeys.has("restore")) {
+    overflow.push({
+      label: t("error.editOriginal"),
+      icon: "pen",
+      run: () => actions.restoreInput(item.turnId),
+    });
+  }
+  if (e.hasToolOutput) {
+    if (overflow.length > 0) overflow.push({ sep: true });
+    overflow.push({
+      label: t("error.viewToolRecord"),
+      icon: "term",
+      run: () => actions.inspectTurn(item.turnId, true),
+    });
+  }
+  if (overflow.length > 0) overflow.push({ sep: true });
+  overflow.push({
+    label: t("error.copyDetails"),
+    icon: "copy",
+    run: copyDetailPayload,
+  });
+
+  return (
+    <div
+      className={`card fail ${isAttention ? "is-attention" : "is-error"}`}
+      data-error-code={item.code}
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <div className="err-head">
+        <span className={`err-ic ${isAttention ? "is-attention" : "is-error"}`} aria-hidden="true">
+          <Icon name={pres.icon} cls="sm" />
+        </span>
+        <div className="err-copy">
+          <div className="err-title-row">
+            <h5>{pres.title}</h5>
+            {pres.statusLabel ? (
+              <span className={`err-status-pill ${isAttention ? "is-attention" : "is-error"}`}>{pres.statusLabel}</span>
+            ) : null}
+            {pres.showCompactCodeBadge ? <span className="err-code-pill mono">{pres.nativeCode}</span> : null}
+            <span className="card-when">{clock(t, item.createdAt)}</span>
+          </div>
+          <p className="err-guide">{pres.guide}</p>
+        </div>
+      </div>
+
+      {pres.reasonPreview ? <div className="cs err-msg err-reason">{pres.reasonPreview}</div> : null}
+
+      {pres.hasDetails ? (
+        <Disclosure variant="pill" className="err-details" summary={t("error.details")}>
+          <div className="err-details-head">
+            <div className="err-details-pills">
+              <span className="err-code-pill mono">{item.code}</span>
+              {pres.nativeCode ? (
+                <span className="err-code-pill mono">{t("error.nativeCode", { code: pres.nativeCode })}</span>
+              ) : null}
+            </div>
+            <button type="button" className="btn xs ghost" onClick={copyDetailPayload}>
+              <Icon name={copiedDetails ? "check" : "copy"} cls="xs" />
+              <span>{t("error.copyDetails")}</span>
+            </button>
+          </div>
+          {pres.collapsedDetail ? <pre className="err-details-pre">{pres.collapsedDetail}</pre> : null}
+        </Disclosure>
+      ) : null}
+
+      {visible.length > 0 || overflow.length > 0 ? (
+        <div className="acts err-recovery-bar">
+          {visible.map((act) =>
+            act.customNode ? (
+              act.customNode
+            ) : (
+              <button
+                key={act.key}
+                type="button"
+                className={`btn sm${act.primary ? " primary" : ""}`}
+                disabled={busyKey !== null}
+                aria-busy={busyKey === act.key || undefined}
+                onClick={(ev) => act.onClick(ev.currentTarget)}
+              >
+                {busyKey === act.key ? <span className="spin" /> : act.icon ? <Icon name={act.icon} cls="xs" /> : null}
+                <span>{act.label}</span>
+              </button>
+            ),
+          )}
+          {overflow.length > 0 ? (
+            <button
+              type="button"
+              className="ibtn sm err-more-btn"
+              aria-label={t("error.moreActions")}
+              data-tip={t("error.moreActions")}
+              onClick={(ev) => api.overlays.menu(ev.currentTarget, overflow, { align: "end" })}
+            >
+              <Icon name="more" cls="sm" />
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function UnknownTurnCard({
+  turn,
+  actions,
+  checking,
+  anyChecking,
+  unresolvedRun,
+  fresh,
+}: {
+  turn: Turn;
+  actions: ThreadActions;
+  checking: boolean;
+  anyChecking: boolean;
+  unresolvedRun: boolean;
+  fresh: boolean;
+}) {
+  const t = useT();
+  const [reconciling, setReconciling] = useState(false);
+
+  const handleReconcile = () => {
+    if (reconciling || !actions.reconcileUnknown) return;
+    const res = actions.reconcileUnknown(turn.id);
+    if (res && typeof (res as Promise<unknown>).then === "function") {
+      setReconciling(true);
+      void Promise.resolve(res).finally(() => setReconciling(false));
+    }
+  };
+
+  return (
+    <div className="card unknown-card" data-fresh={fresh ? "true" : undefined} role="status">
+      <div className="err-head">
+        <span className="err-ic is-attention" aria-hidden="true">
+          <Icon name="clock" cls="sm" />
+        </span>
+        <div className="err-copy">
+          <div className="err-title-row">
+            <h5>{t("turn.unknownTitle")}</h5>
+            <span className="err-status-pill is-attention">{t("turn.unknownBadge")}</span>
+            {turn.startedAt ? <span className="card-when">{clock(t, turn.startedAt)}</span> : null}
+          </div>
+          <p className="err-guide">{t("turn.unknownBody", { why: turn.message ?? t("turn.unknownWhy") })}</p>
+        </div>
+      </div>
+      <p className="unknown-step-hint">{t("turn.unknownGuide")}</p>
+      <div className="acts err-recovery-bar">
+        <button
+          type="button"
+          className="btn sm primary"
+          disabled={anyChecking || reconciling}
+          aria-busy={checking || undefined}
+          onClick={() => actions.checkTurn(turn.id)}
+        >
+          {checking ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+          <span>{t(checking ? "recovery.checking" : "recovery.check")}</span>
+        </button>
+        {actions.reconcileUnknown ? (
+          <button
+            type="button"
+            className="btn sm"
+            disabled={anyChecking || reconciling}
+            aria-busy={reconciling || undefined}
+            onClick={handleReconcile}
+          >
+            {reconciling ? <span className="spin" /> : <Icon name="check" cls="xs" />}
+            <span>{t("flow.reconcileUnknown")}</span>
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className="btn sm ghost"
+          disabled={reconciling}
+          onClick={() => actions.inspectTurn(turn.id, false)}
+        >
+          <Icon name="file" cls="xs" />
+          <span>{t("recovery.record")}</span>
+        </button>
+        {unresolvedRun && actions.openRunReview ? (
+          <button type="button" className="btn sm ghost" onClick={actions.openRunReview}>
+            <Icon name="sched" cls="xs" />
+            <span>{t("plans.openRun")}</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+type ProseEntryProps = {
+  e: Extract<Entry, { k: "prose" }>;
+  actions: ThreadActions;
+  checkpoint?: TurnCheckpoint | undefined;
+  branch?: TurnBranchInfo | undefined;
+  fresh: boolean;
+  canRestore: boolean;
+  findState?: "active" | "match" | undefined;
+  forkingTurn?: boolean | undefined;
+};
+
+function LiveProseEntry(props: ProseEntryProps) {
+  const item = useStreamingItem(props.e.item, props.e.item.streaming);
+  const e = item === props.e.item ? props.e : { ...props.e, item };
+  return <ProseEntryBody {...props} e={e} />;
+}
+
+const ProseEntry = memo(function ProseEntry(props: ProseEntryProps) {
+  const everLiveRef = useRef(props.e.item.streaming);
+  if (props.e.item.streaming) everLiveRef.current = true;
+  if (everLiveRef.current) return <LiveProseEntry {...props} />;
+  return <ProseEntryBody {...props} />;
+});
+
+const ProseEntryBody = memo(function ProseEntryBody({
+  e,
+  actions,
+  checkpoint,
+  branch,
+  fresh,
+  canRestore,
+  findState,
+  forkingTurn,
+}: ProseEntryProps) {
+  const api = useShell();
+  const t = useT();
+  const proseRef = useRef<HTMLDivElement>(null);
+  const hadFootOnMountRef = useRef(!!e.foot);
+  const wasStreamingRef = useRef(e.item.streaming);
+  if (e.item.streaming) wasStreamingRef.current = true;
+  const animateFoot = !!e.foot && (fresh || !hadFootOnMountRef.current);
+  const usage = e.foot?.usage;
+  const [localForking, setLocalForking] = useState(false);
+  const forking = localForking || Boolean(forkingTurn);
+  const [reverting, setReverting] = useState(false);
+  const speechPhase = useEntrySpeechPhase(e.id);
+  const ttsEnabled = useVoiceTtsEnabled(api.host?.client);
+  const speaking = speechPhase !== "idle";
+  const speechLoading = speechPhase === "loading";
+
+  useEffect(
+    () => () => {
+      stopSpeechIfActive(e.id);
+    },
+    [e.id],
+  );
+
+  const toggleReadAloud = useCallback(() => {
+    void speakEntryMarkdown({
+      entryId: e.id,
+      markdown: e.item.text,
+      client: api.host?.client,
+      onUnsupported: () => {
+        api.overlays.toast(t("chat.ttsUnsupported"), { kind: "info" });
+      },
+      onError: (error) => api.overlays.toast(formatUserError(error, t), { kind: "err" }),
+      onFallback: () => {
+        api.overlays.toast(t("voice.ttsFallbackNotice"), { kind: "info" });
+      },
+    });
+  }, [api.host?.client, api.overlays, e.id, e.item.text, t]);
+
+  const longPress = useLongPress({
+    enabled: !e.item.streaming,
+    haptic: () => triggerHaptic(api.platform, api.ui, "medium"),
+    onLongPress: (ev) => {
+      if (ev.target instanceof HTMLElement && ev.target.closest("button, a, input, textarea")) return;
+      const anchor = proseRef.current;
+      if (!anchor) return;
+      const items: MenuItem[] = [];
+      const secondary: MenuItem[] = [];
+      if (e.item.text) {
+        items.push({
+          label: t("msg.copyText"),
+          icon: "copy",
+          run: () => (actions.copyRich ?? actions.copy)(e.item.text),
+        });
+        if (ttsEnabled) {
+          items.push({
+            label: t(speaking ? "chat.stopReading" : "chat.readAloud"),
+            icon: speaking ? "stop" : "volume",
+            run: toggleReadAloud,
+          });
+        }
+        if (actions.quoteMessage) {
+          items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => actions.quoteMessage?.(e.item.text) });
+        }
+        if (api.platform.device?.share) {
+          secondary.push({
+            label: t("msg.shareText"),
+            icon: "externalLink",
+            run: () => void api.platform.device?.share?.({ text: e.item.text }).catch(() => {}),
+          });
+        }
+      }
+      if (actions.copyContextUpToTurn && !e.item.streaming) {
+        secondary.push({
+          label: t("agent.copyContextUpToHere"),
+          icon: "context",
+          run: () => void actions.copyContextUpToTurn?.(e.item.turnId),
+        });
+      }
+      if (canRestore) {
+        secondary.push({ label: t("msg.restoreHere"), icon: "reset", run: () => actions.restoreInput(e.item.turnId) });
+      }
+      if (actions.forkFromTurn && !e.item.streaming) {
+        const sub = actions.forkSubtitleForTurn?.(e.item.turnId);
+        items.push(
+          { sep: true },
+          {
+            label: t("msg.forkHere"),
+            icon: "branch",
+            ...(sub ? { sub } : {}),
+            run: () => void actions.forkFromTurn?.(e.item.turnId),
+          },
+        );
+      }
+      items.push(...foldSubmenu(t("common.more"), "more", secondary));
+      if (items.length === 0) return;
+      api.overlays.menu(anchor, items, { point: { x: ev.x, y: ev.y } });
+    },
+  });
+
+  return (
+    <div
+      ref={proseRef}
+      className="m prose"
+      data-msg-turn-id={e.item.turnId}
+      data-msg-entry-id={e.id}
+      data-msg-role="assistant"
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-has-foot={e.foot ? "true" : undefined}
+      data-streaming={e.item.streaming ? "true" : undefined}
+      data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
+      data-forking-turn={forkingTurn ? "true" : undefined}
+      data-pressing={longPress.pressing ? "true" : undefined}
+      onPointerDown={longPress.onPointerDown}
+      onPointerMove={longPress.onPointerMove}
+      onPointerUp={longPress.onPointerUp}
+      onPointerCancel={longPress.onPointerCancel}
+    >
+      <Markdown
+        text={e.item.text}
+        cls="prose-a"
+        renderVisualizations
+        streaming={e.item.streaming}
+        animateInitial={fresh && e.item.streaming}
+        agentId={actions.agent.id}
+        workspaceId={actions.agent.workspaceId}
+        workspacePath={actions.agent.workspacePath}
+        workspaces={actions.workspaces}
+        knownFiles={actions.knownFiles}
+        onLink={actions.onLink}
+        onOpenFile={actions.openFile}
+        onOpenDiff={actions.openDiff}
+        onFillComposer={actions.fillComposer}
+        onSendComposer={actions.sendComposer}
+        onCopy={actions.copy}
+      />
+      {!e.item.streaming && e.item.text.includes("composio.dev") ? (
+        <Suspense fallback={null}>
+          <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
+        </Suspense>
+      ) : null}
+      {e.foot ? (
+        <div
+          className="turn-foot"
+          data-latest={e.foot.latest ? "true" : undefined}
+          data-fresh-foot={animateFoot ? "true" : undefined}
+        >
+          <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
+            <CopyButton text={e.item.text} label={t("msg.copyAnswer")} onCopy={actions.copyRich ?? actions.copy} />
+            {ttsEnabled ? (
+              <button
+                type="button"
+                className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
+                aria-pressed={speaking}
+                aria-busy={speechLoading || undefined}
+                data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+                aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+                onClick={toggleReadAloud}
+              >
+                {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
+              </button>
+            ) : null}
+            {actions.forkFromTurn ? (
+              <button
+                type="button"
+                className="ibtn"
+                data-tip={
+                  actions.forkSubtitleForTurn ? actions.forkSubtitleForTurn(e.item.turnId) : t("flow.forkConversation")
+                }
+                aria-label={t("flow.forkConversation")}
+                disabled={forking}
+                aria-busy={forking || undefined}
+                onClick={() => {
+                  if (forking) return;
+                  setLocalForking(true);
+                  void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
+                }}
+              >
+                {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
+              </button>
+            ) : null}
+            {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
+              checkpoint.revertedAt ? (
+                <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={reverting}
+                  aria-busy={reverting || undefined}
+                  onClick={() => {
+                    if (reverting) return;
+                    setReverting(true);
+                    void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
+                  }}
+                >
+                  <Icon name="reset" cls="xs" />
+                  {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
+                </button>
+              )
+            ) : null}
+          </fieldset>
+          {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
+          {usage ? (
+            <span className="turn-usage-line">
+              <span>{t("chat.usage.in", { count: formatTokens(usage.inputTokens) })}</span>
+              <span>{t("chat.usage.out", { count: formatTokens(usage.outputTokens) })}</span>
+              {"cacheReadTokens" in usage && usage.cacheReadTokens ? (
+                <span>{t("chat.usage.cached", { count: formatTokens(usage.cacheReadTokens) })}</span>
+              ) : null}
+              {"costUsd" in usage && usage.costUsd ? <span>${usage.costUsd.toFixed(4)}</span> : null}
+            </span>
+          ) : null}
+          {!e.foot.suppressStatus ? (
+            <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+function interruptedTurnLabel(
+  message: string | null,
+  interruptionKind: Turn["interruptionKind"],
+  t: ReturnType<typeof useT>,
+): string {
+  if (
+    interruptionKind === "host_restart" ||
+    interruptionKind === "host_crash" ||
+    message?.startsWith("Host restarted")
+  ) {
+    return t("turn.interruptedHostRestart");
+  }
+  if (message?.startsWith("Confirmed interrupted from native session")) return t("turn.interruptedNativeConfirmed");
+  return t("turn.interrupted");
+}
+
+function TurnStatus({
+  status,
+  message,
+  interruptionKind,
+}: {
+  status: Turn["status"];
+  message: string | null;
+  interruptionKind?: Turn["interruptionKind"];
+}) {
+  const t = useT();
+  if (!shouldShowTurnStatus({ status, message, interruptionKind })) return null;
+  return (
+    <span className="turn-status" data-s={status === "failed" ? "x" : "stop"}>
+      <Icon name={status === "failed" ? "info" : "stop"} />
+      <span>
+        {status === "failed"
+          ? t("turn.failed", { message: message ?? "" })
+          : interruptedTurnLabel(message, interruptionKind, t)}
+      </span>
+    </span>
+  );
+}
+
+interface EntryViewProps {
+  e: Entry;
+  actions: ThreadActions;
+  meta: ThreadMeta;
+  fresh: boolean;
+  canRestore: boolean;
+  checking: boolean;
+  unresolvedRun: boolean;
+  authRecovered: boolean;
+  reqErr: string | undefined;
+  reqBusy: boolean;
+  hasPendingNativeFork: boolean;
+  forkingTurn: boolean;
+  findState: "active" | "match" | undefined;
+  findAutoExpandKey: string | null;
+  findSubSig: string;
+  branch?: TurnBranchInfo | undefined;
+  showBranchOnUser?: boolean | undefined;
+}
+
+const EntryView = memo(
+  function EntryView({
+    e,
+    actions,
+    meta,
+    fresh,
+    canRestore,
+    checking,
+    unresolvedRun,
+    authRecovered,
+    reqErr,
+    reqBusy,
+    hasPendingNativeFork,
+    forkingTurn,
+    findState,
+    findAutoExpandKey,
+    branch,
+    showBranchOnUser,
+  }: EntryViewProps) {
+    const t = useT();
+    switch (e.k) {
+      case "user":
+        return (
+          <UserBubble
+            e={e}
+            actions={actions}
+            fresh={fresh}
+            canRestore={canRestore}
+            findState={findState}
+            branch={branch}
+            showBranch={showBranchOnUser}
+            forkingTurn={forkingTurn}
+          />
+        );
+      case "prose":
+        return (
+          <ProseEntry
+            e={e}
+            actions={actions}
+            checkpoint={meta.checkpointsByTurn?.get(e.item.turnId)}
+            branch={branch}
+            fresh={fresh}
+            canRestore={canRestore}
+            findState={findState}
+            forkingTurn={forkingTurn}
+          />
+        );
+      case "think":
+        return <Think e={e} actions={actions} fresh={fresh} findState={findState} autoExpandKey={findAutoExpandKey} />;
+      case "tools":
+        return (
+          <Tools
+            e={e}
+            actions={actions}
+            meta={meta}
+            fresh={fresh}
+            findState={findState}
+            autoExpandKey={findAutoExpandKey}
+          />
+        );
+      case "plan":
+        return <Plan item={e.item} fresh={fresh} findState={findState} />;
+      case "approval":
+        return (
+          <Approval
+            item={e.item}
+            actions={actions}
+            fresh={fresh}
+            err={reqErr}
+            busy={reqBusy}
+            pendingCount={meta.pendingApprovalCount}
+            findState={findState}
+          />
+        );
+      case "question":
+        return <QuestionEntry item={e.item} actions={actions} fresh={fresh} findState={findState} />;
+      case "fail":
+        return (
+          <ErrorEntryCard
+            e={e}
+            actions={actions}
+            fresh={fresh}
+            canRestore={canRestore}
+            authRecovered={authRecovered}
+            findState={findState}
+          />
+        );
+      case "note":
+        return (
+          <div
+            className="decided"
+            data-find-entry={e.id}
+            data-find-hit={findState}
+            data-fresh={fresh ? "true" : undefined}
+          >
+            <Icon name="info" />
+            <span>{e.item.text}</span>
+          </div>
+        );
+      case "delegation": {
+        const activeDelegId =
+          meta.activeFindEntryId && e.items.some((it) => it.id === meta.activeFindEntryId)
+            ? meta.activeFindEntryId
+            : e.id;
+        return (
+          <div className="find-entry-wrap" data-find-entry={activeDelegId} data-find-hit={findState}>
+            <DelegationCard items={e.items} actions={actions} fresh={fresh} />
+          </div>
+        );
+      }
+      case "agentReport":
+        return (
+          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
+            <AgentReportCard item={e.item} actions={actions} fresh={fresh} />
+          </div>
+        );
+      case "crossQuestion":
+        return (
+          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
+            <CrossQuestionCard item={e.item} actions={actions} fresh={fresh} />
+          </div>
+        );
+      case "worktreeOp":
+        return (
+          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
+            <WorktreeOpCard item={e.item} actions={actions} fresh={fresh} />
+          </div>
+        );
+      case "computerActivity":
+        return (
+          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
+            <ComputerLiveCard item={e.item} actions={actions} fresh={fresh} />
+          </div>
+        );
+      case "subagent":
+        return (
+          <div className="find-entry-wrap" data-find-entry={e.id} data-find-hit={findState}>
+            <SubagentCard items={e.items} actions={actions} fresh={fresh} />
+          </div>
+        );
+      case "forkMarker":
+        return <ForkMarker item={e.item} actions={actions} hasPendingNativeFork={hasPendingNativeFork} fresh={fresh} />;
+      case "carriedContext":
+        return <CarriedContextCard item={e.item} actions={actions} fresh={fresh} findState={findState} />;
+      case "turnEnd":
+        return (
+          <div
+            className="decided turn-end-row"
+            data-outcome={e.turn.status === "failed" ? "fail" : "stop"}
+            data-fresh={fresh ? "true" : undefined}
+          >
+            <span className="turn-end-pill">
+              <Icon name={e.turn.status === "failed" ? "info" : "stop"} cls="xs" />
+              <span>
+                {e.turn.status === "failed"
+                  ? t("turn.failed", { message: e.turn.message ?? "" })
+                  : interruptedTurnLabel(e.turn.message, e.turn.interruptionKind, t)}
+              </span>
+            </span>
+          </div>
+        );
+      case "unknownTurn":
+        return (
+          <UnknownTurnCard
+            turn={e.turn}
+            actions={actions}
+            checking={checking}
+            anyChecking={meta.checkingTurn !== null}
+            unresolvedRun={unresolvedRun}
+            fresh={fresh}
+          />
+        );
+      case "live":
+        return <Live e={e} />;
+      case "fold":
+        return (
+          <Fold
+            e={e}
+            actions={actions}
+            meta={meta}
+            fresh={fresh}
+            findState={findState}
+            autoExpandKey={findAutoExpandKey}
+          />
+        );
+    }
+  },
+  (prev, next) =>
+    prev.actions === next.actions &&
+    prev.fresh === next.fresh &&
+    prev.canRestore === next.canRestore &&
+    prev.checking === next.checking &&
+    prev.unresolvedRun === next.unresolvedRun &&
+    prev.authRecovered === next.authRecovered &&
+    prev.reqErr === next.reqErr &&
+    prev.reqBusy === next.reqBusy &&
+    prev.hasPendingNativeFork === next.hasPendingNativeFork &&
+    prev.forkingTurn === next.forkingTurn &&
+    prev.findState === next.findState &&
+    prev.findAutoExpandKey === next.findAutoExpandKey &&
+    prev.findSubSig === next.findSubSig &&
+    prev.showBranchOnUser === next.showBranchOnUser &&
+    sameTurnBranch(prev.branch, next.branch) &&
+    (next.e.k !== "prose" ||
+      prev.meta.checkpointsByTurn?.get(next.e.item.turnId) === next.meta.checkpointsByTurn?.get(next.e.item.turnId)) &&
+    (next.e.k !== "approval" || prev.meta.pendingApprovalCount === next.meta.pendingApprovalCount) &&
+    (next.e.k !== "unknownTurn" || (prev.meta.checkingTurn !== null) === (next.meta.checkingTurn !== null)) &&
+    sameEntry(prev.e, next.e),
+);
+
+function renderEntry(
+  e: Entry,
+  actions: ThreadActions,
+  meta: ThreadMeta,
+  freshIds: Set<string>,
+  turnsWithProseFoot: ReadonlySet<string>,
+) {
+  const stableKey = entryKey(e);
+  const fresh = freshIds.has(stableKey);
+  const canRestore = (e.k === "fail" || e.k === "user" || e.k === "prose") && meta.restorableTurnId === e.item.turnId;
+  const checking = e.k === "unknownTurn" && meta.checkingTurn === e.turn.id;
+  const unresolvedRun = e.k === "unknownTurn" && meta.unresolvedTurnId === e.turn.id;
+  const authRecovered = e.k === "fail" && Boolean(meta.recoveredAuthTurns?.has(e.item.turnId));
+  const reqErr = e.k === "approval" ? meta.requestErrors[e.item.requestId] : undefined;
+  const reqBusy = e.k === "approval" ? meta.pendingRequests.has(e.item.requestId) : false;
+  const hasPendingNativeFork = e.k === "forkMarker" ? Boolean(meta.hasPendingNativeFork) : false;
+  const forkingTurn =
+    (e.k === "prose" || (e.k === "user" && !e.optimistic)) &&
+    Boolean(meta.forkingTurnId && meta.forkingTurnId === e.item.turnId);
+  const findState = findStateOfEntry(e, meta);
+  const findAutoExpandKey = findAutoExpandTargetInEntry(e, meta);
+  const findSubSig = findSubSignature(e, meta);
+  const branch =
+    (e.k === "user" && !e.optimistic) || (e.k === "prose" && e.foot)
+      ? meta.turnBranches?.get(e.item.turnId)
+      : undefined;
+  const showBranchOnUser = e.k === "user" && !e.optimistic && Boolean(branch) && !turnsWithProseFoot.has(e.item.turnId);
+  return (
+    <EntryView
+      key={stableKey}
+      e={e}
+      actions={actions}
+      meta={meta}
+      fresh={fresh}
+      canRestore={canRestore}
+      checking={checking}
+      unresolvedRun={unresolvedRun}
+      authRecovered={authRecovered}
+      reqErr={reqErr}
+      reqBusy={reqBusy}
+      hasPendingNativeFork={hasPendingNativeFork}
+      forkingTurn={forkingTurn}
+      findState={findState}
+      findAutoExpandKey={findAutoExpandKey}
+      findSubSig={findSubSig}
+      branch={branch}
+      showBranchOnUser={showBranchOnUser}
+    />
+  );
+}
+
+type ThreadUnit =
+  | { kind: "single"; key: string; entry: Entry }
+  | { kind: "stack"; key: string; entries: Entry[]; live: boolean };
+
+const VIRTUALIZE_ENTER_THRESHOLD = 36;
+const VIRTUALIZE_FORCE_THRESHOLD = 96;
+const DEFAULT_VIRTUAL_RECT = { width: 780, height: 800 };
+const MAX_THREAD_HEIGHT_CACHE = 4000;
+const THREAD_ROW_HEIGHT_CACHE = new Map<string, number>();
+
+function threadWidthBucket(containerWidth: number): number {
+  const safe = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : DEFAULT_VIRTUAL_RECT.width;
+  return Math.max(240, Math.round(safe / 24) * 24);
+}
+
+function threadHeightCacheKey(agentId: string, widthBucket: number, unitKey: string): string {
+  return `${agentId}|${widthBucket}|${unitKey}`;
+}
+
+function setCachedUnitHeight(key: string, height: number): void {
+  if (!(height > 0)) return;
+  if (THREAD_ROW_HEIGHT_CACHE.has(key)) THREAD_ROW_HEIGHT_CACHE.delete(key);
+  THREAD_ROW_HEIGHT_CACHE.set(key, height);
+  if (THREAD_ROW_HEIGHT_CACHE.size > MAX_THREAD_HEIGHT_CACHE) {
+    const oldest = THREAD_ROW_HEIGHT_CACHE.keys().next().value;
+    if (oldest !== undefined) THREAD_ROW_HEIGHT_CACHE.delete(oldest);
+  }
+}
+
+/** Clears cached per-unit row heights (useful in tests). */
+export function clearThreadHeightCacheForTests(): void {
+  THREAD_ROW_HEIGHT_CACHE.clear();
+}
+
+function resolveThreadContentWidth(containerWidth: number): number {
+  const w = Number.isFinite(containerWidth) && containerWidth > 0 ? containerWidth : DEFAULT_VIRTUAL_RECT.width;
+  if (w <= 480) return Math.max(220, w - 24);
+  if (w <= 590) return Math.max(240, w - 28);
+  if (w <= 760) return Math.max(280, w - 40);
+  return Math.max(320, Math.min(800, w) - 64);
+}
+
+/** Estimates wrapped visual line count accounting for CJK/fullwidth glyph widths and explicit line breaks. */
+function estimateWrappedLines(text: string, lineWidthPx: number, maxLines: number): number {
+  if (!text) return 1;
+  const sampleLen = Math.min(text.length, 240);
+  let cjkCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const code = text.charCodeAt(i);
+    if (
+      (code >= 0x2e80 && code <= 0x9fff) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjkCount++;
+    }
+  }
+  const cjkRatio = sampleLen > 0 ? cjkCount / sampleLen : 0;
+  const avgCharPx = 8.1 + cjkRatio * 7.2;
+  const charsPerLine = Math.max(12, Math.floor(lineWidthPx / avgCharPx));
+
+  let lines = 0;
+  let segStart = 0;
+  const len = text.length;
+  for (let i = 0; i <= len; i++) {
+    if (i === len || text.charCodeAt(i) === 10) {
+      const segLen = i - segStart;
+      lines += segLen <= 0 ? 1 : Math.ceil(segLen / charsPerLine);
+      if (lines >= maxLines) return maxLines;
+      segStart = i + 1;
+    }
+  }
+  return Math.max(1, lines);
+}
+
+function defaultInitialVirtualRect(): { width: number; height: number } {
+  if (typeof window === "undefined") return DEFAULT_VIRTUAL_RECT;
+  const w =
+    window.innerWidth > 0 ? Math.min(DEFAULT_VIRTUAL_RECT.width, window.innerWidth) : DEFAULT_VIRTUAL_RECT.width;
+  const h = window.innerHeight > 0 ? Math.max(360, window.innerHeight - 160) : DEFAULT_VIRTUAL_RECT.height;
+  return { width: w, height: h };
+}
+
+function groupThreadEntries(entries: Entry[]): ThreadUnit[] {
+  const units: ThreadUnit[] = [];
+  for (let i = 0; i < entries.length; ) {
+    const e = entries[i] as Entry;
+    if (e.k !== "think" && e.k !== "tools") {
+      units.push({ kind: "single", key: entryKey(e), entry: e });
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    while (end < entries.length && ["think", "tools"].includes((entries[end] as Entry).k)) end++;
+    const group = entries.slice(i, end);
+    const live = group.some((x) => (x.k === "think" && x.item.streaming) || (x.k === "tools" && x.live));
+    units.push({ kind: "stack", key: `stack-${e.id}`, entries: group, live });
+    i = end;
+  }
+  return units;
+}
+
+function threadRenderWeight(unit: ThreadUnit): number {
+  if (unit.kind === "stack") return unit.entries.length;
+  const entry = unit.entry;
+  if (entry.k === "fold")
+    return Math.max(1, Math.min(8, Math.ceil((entry.stats.stepCount + entry.reasoningCount) / 3)));
+  if (entry.k === "prose" || entry.k === "user") {
+    const text = entry.item.text;
+    let weight = Math.max(1, Math.ceil(text.length / 1_200));
+    if (entry.k === "prose") {
+      if (text.includes("```")) weight += 2;
+      if (text.includes("\n|")) weight += 2;
+    }
+    return weight;
+  }
+  return 1;
+}
+
+export function estimateUnitHeight(unit: ThreadUnit, containerWidth = DEFAULT_VIRTUAL_RECT.width): number {
+  const contentWidth = resolveThreadContentWidth(containerWidth);
+  const narrow = containerWidth <= 480;
+  if (unit.kind === "stack") return Math.max(48, unit.entries.length * (narrow ? 46 : 42));
+  switch (unit.entry.k) {
+    case "user": {
+      const bubbleRatio = narrow ? 0.94 : 0.86;
+      const bubbleWidth = Math.max(180, Math.round(contentWidth * bubbleRatio) - (narrow ? 24 : 34));
+      const wrapLines = estimateWrappedLines(unit.entry.item.text, bubbleWidth, 24);
+      const hasImgs = (unit.entry.item.attachments?.length ?? 0) > 0;
+      return Math.min(640, (narrow ? 36 : 44) + wrapLines * 24 + (hasImgs ? 148 : 0));
+    }
+    case "prose": {
+      const text = unit.entry.item.text;
+      const estLines = estimateWrappedLines(text, contentWidth, 56);
+      let fenceCount = 0;
+      let pos = text.indexOf("```");
+      while (pos >= 0 && fenceCount < 8) {
+        fenceCount++;
+        pos = text.indexOf("```", pos + 3);
+      }
+      const fenceBoost = Math.ceil(fenceCount / 2) * 76;
+      const tableBoost = text.includes("\n|") ? 64 : 0;
+      return Math.min(1400, Math.max(60, 28 + estLines * 25 + fenceBoost + tableBoost + (unit.entry.foot ? 28 : 0)));
+    }
+    case "fold":
+      return 44;
+    case "plan":
+      return Math.min(360, 44 + unit.entry.item.entries.length * (narrow ? 32 : 28));
+    case "approval":
+    case "question":
+      return narrow ? 156 : 132;
+    case "subagent":
+      return unit.entry.items.length > 1 ? 80 + Math.min(unit.entry.items.length, 6) * 58 : 92;
+    case "carriedContext":
+      return narrow ? 208 : 184;
+    case "forkMarker":
+      return 42;
+    default:
+      return 56;
+  }
+}
+
+function unitIsPrepended(unit: ThreadUnit, prependedIds?: ReadonlySet<string>): boolean {
+  if (!prependedIds || prependedIds.size === 0) return false;
+  if (prependedIds.has(unit.key)) return true;
+  if (unit.kind === "single") return prependedIds.has(entryKey(unit.entry));
+  return unit.entries.some((entry) => prependedIds.has(entryKey(entry)));
+}
+
+function renderThreadUnit(
+  unit: ThreadUnit,
+  actions: ThreadActions,
+  meta: ThreadMeta,
+  freshIds: Set<string>,
+  turnsWithProseFoot: ReadonlySet<string>,
+): ReactNode {
+  if (unit.kind === "stack") {
+    return (
+      <div
+        className={unit.entries.length > 1 ? "activity-stack" : undefined}
+        data-live={unit.live ? "true" : undefined}
+        key={unit.key}
+      >
+        {unit.entries.map((x) => renderEntry(x, actions, meta, freshIds, turnsWithProseFoot))}
+      </div>
+    );
+  }
+  return <Fragment key={unit.key}>{renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot)}</Fragment>;
+}
+
+const ThreadUnitContent = memo(function ThreadUnitContent({
+  unit,
+  actions,
+  meta,
+  freshIds,
+  turnsWithProseFoot,
+}: {
+  unit: ThreadUnit;
+  actions: ThreadActions;
+  meta: ThreadMeta;
+  freshIds: Set<string>;
+  turnsWithProseFoot: ReadonlySet<string>;
+}) {
+  return renderThreadUnit(unit, actions, meta, freshIds, turnsWithProseFoot);
+});
+
+function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScrollOptions): void {
+  if (opts?.scrollToMatch?.(targetEl)) return;
+  if (typeof targetEl.scrollIntoView !== "function") return;
+  const reduced =
+    opts?.instant ||
+    (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
+  targetEl.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+}
+
+function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
+  const row = scroller.querySelector<HTMLElement>(`[data-find-entry="${escapeFindAttr(anchor.entryId)}"]`);
+  if (!row) return undefined;
+  const rect = row.getBoundingClientRect();
+  if (rect.height <= 0) return undefined;
+  const viewport = scroller.getBoundingClientRect();
+  const scale = threadScrollScale(scroller, viewport.height);
+  const offset = Math.max(anchor.offset, 1 - rect.height / scale);
+  return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
+}
+
+const VirtualizedThreadUnits = forwardRef<
+  ThreadViewHandle,
+  {
+    units: ThreadUnit[];
+    scrollRef: RefObject<HTMLDivElement | null>;
+    actions: ThreadActions;
+    meta: ThreadMeta;
+    freshIds: Set<string>;
+    prependedIds?: ReadonlySet<string> | undefined;
+    initialPinned?: boolean | undefined;
+    revealTail?: boolean | undefined;
+    turnsWithProseFoot: ReadonlySet<string>;
+  }
+>(function VirtualizedThreadUnits(
+  {
+    units,
+    scrollRef,
+    actions,
+    meta,
+    freshIds,
+    prependedIds,
+    initialPinned = false,
+    revealTail = false,
+    turnsWithProseFoot,
+  },
+  ref,
+) {
+  const tabHidden = useTabHidden();
+  const cssZoom = useCssZoom();
+  const cssZoomRef = useRef(cssZoom);
+  cssZoomRef.current = cssZoom;
+  const listRef = useRef<HTMLDivElement>(null);
+  const [mountedScrollEl, setMountedScrollEl] = useState<HTMLDivElement | null>(() => scrollRef.current);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const lastValidItemsRef = useRef<VirtualItem[]>([]);
+  const lastTotalSizeRef = useRef(0);
+  const refineRafRef = useRef<number | null>(null);
+  const agentIdRef = useRef(actions.agent.id);
+  agentIdRef.current = actions.agent.id;
+  const measuredKeysRef = useRef<{ agentId: string; keys: Set<string | number | bigint> }>({
+    agentId: actions.agent.id,
+    keys: new Set(),
+  });
+  if (measuredKeysRef.current.agentId !== actions.agent.id) {
+    measuredKeysRef.current = { agentId: actions.agent.id, keys: new Set() };
+  }
+
+  useEffect(() => {
+    if (scrollRef.current !== mountedScrollEl) {
+      setMountedScrollEl(scrollRef.current);
+    }
+  }, [mountedScrollEl, scrollRef]);
+
+  // Signal to useThreadScroll that TanStack Virtual owns prepend anchoring & iOS `_holdOffset`.
+  useLayoutEffect(() => {
+    const scroller = mountedScrollEl ?? scrollRef.current;
+    if (!scroller) return;
+    scroller.dataset.threadVirtualized = "true";
+    return () => {
+      if (scroller.dataset.threadVirtualized === "true") {
+        delete scroller.dataset.threadVirtualized;
+      }
+    };
+  }, [mountedScrollEl, scrollRef]);
+
+  useEffect(
+    () => () => {
+      if (refineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(refineRafRef.current);
+        refineRafRef.current = null;
+      }
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    const scroller = mountedScrollEl ?? scrollRef.current;
+    if (!list || !scroller || tabHidden) return;
+    const measureMargin = () => {
+      if (scroller.clientHeight <= 0) return;
+      const visualOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+      const next = Math.max(0, Math.round(visualOffset / cssZoom + scroller.scrollTop));
+      setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
+    };
+    measureMargin();
+    if (typeof ResizeObserver === "undefined") return;
+    // Observe only the scroller and siblings above `list` (never `list.parentElement` `.col`, which grows
+    // on every streaming token and would trigger synchronous getBoundingClientRect layout thrash at 60fps).
+    const ro = new ResizeObserver(measureMargin);
+    const observeSiblings = () => {
+      ro.disconnect();
+      ro.observe(scroller);
+      let sib = list.previousElementSibling;
+      while (sib) {
+        ro.observe(sib);
+        sib = sib.previousElementSibling;
+      }
+    };
+    observeSiblings();
+    // Direct childList changes on `.col` (e.g. `.thread-older-bar` morphing to `.thread-origin-cap`)
+    // keep scrollMargin exact without ever observing streaming subtree mutations.
+    const parent = list.parentElement;
+    const mo =
+      parent && typeof MutationObserver !== "undefined"
+        ? new MutationObserver(() => {
+            observeSiblings();
+            measureMargin();
+          })
+        : null;
+    if (parent && mo) mo.observe(parent, { childList: true });
+    return () => {
+      mo?.disconnect();
+      ro.disconnect();
+    };
+  }, [cssZoom, mountedScrollEl, scrollRef, tabHidden]);
+
+  const initialRect = useMemo(() => {
+    const el = mountedScrollEl ?? scrollRef.current;
+    if (el && el.clientWidth > 0 && el.clientHeight > 0) {
+      return { width: el.clientWidth, height: el.clientHeight };
+    }
+    return defaultInitialVirtualRect();
+  }, [mountedScrollEl, scrollRef]);
+
+  const widthBucketRef = useRef(threadWidthBucket(initialRect.width));
+  const liveWidth = (mountedScrollEl ?? scrollRef.current)?.clientWidth ?? 0;
+  widthBucketRef.current = threadWidthBucket(liveWidth > 0 ? liveWidth : initialRect.width);
+
+  const estimateUnit = useCallback(
+    (index: number) => {
+      const u = units[index];
+      if (!u) return 64;
+      const bucket = widthBucketRef.current;
+      const cached = THREAD_ROW_HEIGHT_CACHE.get(threadHeightCacheKey(agentIdRef.current, bucket, u.key));
+      if (cached !== undefined) return cached;
+      return estimateUnitHeight(u, bucket);
+    },
+    [units],
+  );
+
+  const getItemKey = useCallback((index: number) => units[index]?.key ?? index, [units]);
+  const scrollToFn = useCallback<typeof elementScroll>(
+    (offset, options, instance) => {
+      const scroller = scrollRef.current;
+      if (scroller) scroller.dataset.virtScrollWriteAt = String(Date.now());
+      elementScroll(offset, options, instance);
+    },
+    [scrollRef],
+  );
+  const measureRowElement = useCallback(
+    (
+      el: Element,
+      entry: ResizeObserverEntry | undefined,
+      instance: {
+        indexFromElement: (node: Element) => number;
+        options: { getItemKey: (idx: number) => string | number | bigint };
+        itemSizeCache: Map<string | number | bigint, number>;
+      },
+    ) => {
+      const zoom = cssZoomRef.current || 1;
+      let rawHeight: number;
+      if (entry?.borderBoxSize?.[0]) {
+        rawHeight = entry.borderBoxSize[0].blockSize;
+      } else {
+        if (!entry) {
+          const idx = instance.indexFromElement(el);
+          const key = instance.options.getItemKey(idx);
+          const cached = instance.itemSizeCache.get(key);
+          if (cached !== undefined) return cached;
+        }
+        const rectH = el.getBoundingClientRect().height / zoom;
+        rawHeight = rectH > 0 ? rectH : (el as HTMLElement).offsetHeight;
+      }
+      const rounded = Math.round(rawHeight);
+      const unitKey = (el as HTMLElement).dataset?.unitKey;
+      if (rounded > 0 && unitKey) {
+        setCachedUnitHeight(threadHeightCacheKey(agentIdRef.current, widthBucketRef.current, unitKey), rounded);
+      }
+      return rounded > 0 ? rounded : rawHeight;
+    },
+    [],
+  );
+
+  // When entering a pinned conversation at scrollTop=0, seed both virtualizer initialOffset AND the DOM
+  // scrollTop BEFORE useVirtualizer's mount layout effect runs observeElementOffset (which otherwise reads
+  // scrollTop=0 and unmounts the tail rows for a frame!).
+  const tailSeededAgentRef = useRef<string | null>(null);
+  const computeEstimatedTailOffset = useCallback(() => {
+    if (!initialPinned || units.length === 0) return 0;
+    const el = mountedScrollEl ?? scrollRef.current;
+    const viewportH = el && el.clientHeight > 0 ? el.clientHeight : initialRect.height;
+    let total = 0;
+    for (let i = 0; i < units.length; i++) {
+      total += estimateUnit(i);
+    }
+    return Math.max(0, total - viewportH);
+  }, [estimateUnit, initialPinned, initialRect.height, mountedScrollEl, scrollRef, units.length]);
+
+  useLayoutEffect(() => {
+    const scroller = mountedScrollEl ?? scrollRef.current;
+    if (!scroller || tabHidden || !initialPinned || units.length === 0) return;
+    if (tailSeededAgentRef.current === actions.agent.id) return;
+    tailSeededAgentRef.current = actions.agent.id;
+    if (scroller.scrollTop > 0) return;
+    const target = computeEstimatedTailOffset();
+    if (target > 0) {
+      scroller.dataset.virtScrollWriteAt = String(Date.now());
+      scroller.scrollTop = target;
+    }
+  }, [
+    actions.agent.id,
+    computeEstimatedTailOffset,
+    initialPinned,
+    mountedScrollEl,
+    scrollRef,
+    tabHidden,
+    units.length,
+  ]);
+
+  const computeInitialOffset = useCallback(() => {
+    const el = mountedScrollEl ?? scrollRef.current;
+    const currentTop = el?.scrollTop ?? 0;
+    if (currentTop > 0) return currentTop;
+    return computeEstimatedTailOffset();
+  }, [computeEstimatedTailOffset, mountedScrollEl, scrollRef]);
+
+  const virtualizer = useVirtualizer({
+    count: units.length,
+    enabled: !tabHidden,
+    getScrollElement: () => mountedScrollEl ?? scrollRef.current,
+    estimateSize: estimateUnit,
+    measureElement: measureRowElement,
+    getItemKey,
+    overscan: 6,
+    scrollMargin,
+    initialRect,
+    initialOffset: computeInitialOffset,
+    // Keep visible rows anchored across older-turn prepends synchronously during render so rows
+    // never unmount/remount for one frame; scrollEndThreshold: -1 leaves live-tail following to useThreadScroll.
+    anchorTo: "end",
+    scrollEndThreshold: -1,
+    scrollToFn,
+  });
+
+  virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
+    const scroller = scrollRef.current;
+    if (!scroller || tabHidden || scroller.clientHeight <= 0) return false;
+    // When pinned to latest, useThreadScroll owns bottom-anchoring; avoid two-way scroll fighting.
+    if (scroller.dataset.pin === "latest" || scroller.dataset.restoringAnchor === "true") return false;
+    const scrollOffset = instance.scrollOffset ?? 0;
+    const isFirstMeasure = !measuredKeysRef.current.keys.has(item.key);
+    measuredKeysRef.current.keys.add(item.key);
+    // First measurement of a newly scrolled-into older row above the top edge corrects estimate->actual drift;
+    // subsequent re-measurements (fold toggles, media) only adjust rows strictly above the viewport.
+    const shouldAdjust = isFirstMeasure ? item.start < scrollOffset : item.end <= scrollOffset + 1;
+    if (shouldAdjust) {
+      scroller.dataset.virtScrollWriteAt = String(Date.now());
+    }
+    return shouldAdjust;
+  };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      offsetForAnchor(anchor): number | undefined {
+        const scroller = scrollRef.current;
+        if (!scroller) return undefined;
+        const mounted = mountedEntryOffset(scroller, anchor);
+        if (mounted !== undefined) return mounted;
+        const index = units.findIndex((unit) => unitContainsId(unit, anchor.entryId));
+        if (index < 0) return undefined;
+        const offset = virtualizer.getOffsetForIndex(index, "start")?.[0];
+        return offset === undefined ? undefined : offset - anchor.offset;
+      },
+      scrollToEntry(entryId: string, opts?: ThreadEntryScrollOptions): boolean {
+        const unitIndex = units.findIndex((u) => unitContainsId(u, entryId));
+        if (unitIndex < 0) return false;
+        if (refineRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(refineRafRef.current);
+          refineRafRef.current = null;
+        }
+        virtualizer.scrollToIndex(unitIndex, { align: "center" });
+        const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
+        const refine = (remainingAttempts: number) => {
+          refineRafRef.current = null;
+          const scroller = scrollRef.current;
+          if (!scroller) return;
+          const targetEl = scroller.querySelector<HTMLElement>(selector);
+          if (targetEl) {
+            // The mounted text can now take over from the estimated virtual row.
+            virtualizer.cancelScroll();
+            scrollDomTargetIntoView(targetEl, opts);
+            return;
+          }
+          if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
+            refineRafRef.current = requestAnimationFrame(() => refine(remainingAttempts - 1));
+          }
+        };
+        if (typeof requestAnimationFrame === "function") {
+          refineRafRef.current = requestAnimationFrame(() => refine(1));
+        } else {
+          refine(0);
+        }
+        return true;
+      },
+    }),
+    [scrollRef, units, virtualizer],
+  );
+
+  const liveItems = virtualizer.getVirtualItems();
+  const liveTotalSize = virtualizer.getTotalSize();
+  if (liveItems.length > 0 && !tabHidden) {
+    lastValidItemsRef.current = liveItems;
+    lastTotalSizeRef.current = liveTotalSize;
+  }
+
+  // Keep the same positioned container structure across keep-alive display:none hides so entries
+  // never unmount/remount or replay entrance animations when switching tabs.
+  const vItems = liveItems.length > 0 ? liveItems : lastValidItemsRef.current.filter((vi) => vi.index < units.length);
+  const totalHeight = liveItems.length > 0 ? liveTotalSize : Math.max(liveTotalSize, lastTotalSizeRef.current);
+
+  const tailRevealStart = Math.max(0, units.length - 4);
+  return (
+    <div ref={listRef} style={{ position: "relative", width: "100%", height: `${totalHeight}px` }}>
+      {vItems.map((vi) => {
+        const unit = units[vi.index];
+        if (!unit) return null;
+        const prevUnit = vi.index > 0 ? units[vi.index - 1] : undefined;
+        const prevHasProseFoot =
+          prevUnit?.kind === "single" && prevUnit.entry.k === "prose" && Boolean(prevUnit.entry.foot);
+        const isPrepended = unitIsPrepended(unit, prependedIds);
+        const tailSlot = revealTail && vi.index >= tailRevealStart ? String(vi.index - tailRevealStart) : undefined;
+        return (
+          <div
+            key={unit.key}
+            className="thread-vrow"
+            data-index={vi.index}
+            data-unit-key={unit.key}
+            data-vrow-first={vi.index === 0 ? "true" : undefined}
+            data-after-prose-foot={prevHasProseFoot ? "true" : undefined}
+            data-prepended={isPrepended ? "true" : undefined}
+            data-tail-reveal={tailSlot}
+            ref={virtualizer.measureElement}
+            style={{
+              position: "absolute",
+              top: 0,
+              left: 0,
+              width: "100%",
+              transform: `translateY(${vi.start - virtualizer.options.scrollMargin}px)`,
+            }}
+          >
+            <ThreadUnitContent
+              unit={unit}
+              actions={actions}
+              meta={meta}
+              freshIds={freshIds}
+              turnsWithProseFoot={turnsWithProseFoot}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
+export interface ThreadViewProps {
+  entries: Entry[];
+  actions: ThreadActions;
+  meta: ThreadMeta;
+  freshIds: Set<string>;
+  prependedIds?: ReadonlySet<string> | undefined;
+  initialPinned?: boolean | undefined;
+  hasMore?: boolean | undefined;
+  hasNewer?: boolean | undefined;
+  revealTail?: boolean | undefined;
+  scrollRef?: RefObject<HTMLDivElement | null>;
+}
+
+/** Renders entries, stacking adjacent think/tools rows as one connected activity timeline. */
+function VoiceConfigPrimer({ hasProse }: { hasProse: boolean }) {
+  const { host } = useShell();
+  const hidden = useTabHidden();
+  useEffect(() => {
+    if (!hidden && hasProse) void primeVoiceConfig(host?.client);
+  }, [hasProse, hidden, host?.client]);
+  return null;
+}
+
+export const ThreadView = memo(
+  forwardRef<ThreadViewHandle, ThreadViewProps>(function ThreadView(
+    {
+      entries,
+      actions,
+      meta,
+      freshIds,
+      prependedIds,
+      initialPinned = false,
+      hasMore = false,
+      hasNewer = false,
+      revealTail = false,
+      scrollRef,
+    },
+    ref,
+  ) {
+    const units = useMemo(() => groupThreadEntries(entries), [entries]);
+    const renderWeight = useMemo(() => units.reduce((sum, unit) => sum + threadRenderWeight(unit), 0), [units]);
+    const threadEntries = useRef(entries);
+    useLayoutEffect(() => {
+      threadEntries.current = entries;
+    }, [entries]);
+    const { turnsWithProseFoot, hasProse } = useMemo(() => {
+      const turnsWithProseFoot = new Set<string>();
+      let hasProse = false;
+      for (const entry of entries) {
+        if (entry.k !== "prose") continue;
+        hasProse = true;
+        if (entry.foot) turnsWithProseFoot.add(entry.item.turnId);
+      }
+      return { turnsWithProseFoot, hasProse };
+    }, [entries]);
+    const agentId = actions.agent.id;
+    const virtualHandleRef = useRef<ThreadViewHandle | null>(null);
+    const nonVirtualRafRef = useRef<number | null>(null);
+
+    useEffect(
+      () => () => {
+        if (nonVirtualRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+          cancelAnimationFrame(nonVirtualRafRef.current);
+          nonVirtualRafRef.current = null;
+        }
+      },
+      [],
+    );
+
+    // Once enabled, keep positional measurements through paging, finding, and live turn folds.
+    // Paginated threads (`hasMore` / `hasNewer`) enter virtualized immediately on first non-empty render
+    // so pulling older history never tears down a non-virtualized DOM tree mid-scroll.
+    const modeRef = useRef<{ agentId: string; initialized: boolean; virtualized: boolean }>({
+      agentId,
+      initialized: false,
+      virtualized: false,
+    });
+    if (modeRef.current.agentId !== agentId) {
+      modeRef.current = { agentId, initialized: false, virtualized: false };
+    }
+    const firstForAgent = !modeRef.current.initialized && units.length > 0;
+    if (units.length > 0) {
+      modeRef.current.initialized = true;
+    }
+    if (!scrollRef) {
+      modeRef.current.virtualized = false;
+    } else if (
+      renderWeight >= VIRTUALIZE_FORCE_THRESHOLD ||
+      (firstForAgent && (hasMore || hasNewer || renderWeight >= VIRTUALIZE_ENTER_THRESHOLD))
+    ) {
+      modeRef.current.virtualized = true;
+    }
+
+    const isVirtualized = Boolean(scrollRef && modeRef.current.virtualized);
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        offsetForAnchor(anchor): number | undefined {
+          if (isVirtualized) return virtualHandleRef.current?.offsetForAnchor(anchor);
+          const scroller = scrollRef?.current;
+          return scroller ? mountedEntryOffset(scroller, anchor) : undefined;
+        },
+        scrollToEntry(entryId: string, opts?: ThreadEntryScrollOptions): boolean {
+          if (isVirtualized && virtualHandleRef.current) {
+            return virtualHandleRef.current.scrollToEntry(entryId, opts);
+          }
+          if (nonVirtualRafRef.current !== null && typeof cancelAnimationFrame === "function") {
+            cancelAnimationFrame(nonVirtualRafRef.current);
+            nonVirtualRafRef.current = null;
+          }
+          const selector = `[data-find-entry="${escapeFindAttr(entryId)}"]`;
+          const root = scrollRef?.current ?? (typeof document !== "undefined" ? document : null);
+          const targetEl = root?.querySelector<HTMLElement>(selector) ?? null;
+          if (targetEl) {
+            scrollDomTargetIntoView(targetEl, opts);
+            return true;
+          }
+          const existsInUnits = units.some((u) => unitContainsId(u, entryId));
+          if (!existsInUnits) return false;
+          if (typeof requestAnimationFrame === "function") {
+            nonVirtualRafRef.current = requestAnimationFrame(() => {
+              nonVirtualRafRef.current = null;
+              const retryRoot = scrollRef?.current ?? (typeof document !== "undefined" ? document : null);
+              const el = retryRoot?.querySelector<HTMLElement>(selector);
+              if (el) scrollDomTargetIntoView(el, opts);
+            });
+          }
+          return true;
+        },
+      }),
+      [isVirtualized, scrollRef, units],
+    );
+
+    return (
+      <ThreadEntriesContext.Provider value={threadEntries}>
+        <VoiceConfigPrimer hasProse={hasProse} />
+        {scrollRef && isVirtualized ? (
+          <VirtualizedThreadUnits
+            ref={virtualHandleRef}
+            units={units}
+            scrollRef={scrollRef}
+            actions={actions}
+            meta={meta}
+            freshIds={freshIds}
+            prependedIds={prependedIds}
+            initialPinned={initialPinned}
+            revealTail={revealTail}
+            turnsWithProseFoot={turnsWithProseFoot}
+          />
+        ) : (
+          units.map((u) => renderThreadUnit(u, actions, meta, freshIds, turnsWithProseFoot))
+        )}
+      </ThreadEntriesContext.Provider>
+    );
+  }),
+);

@@ -1,0 +1,103 @@
+/* Inlined into the launch document before the Workbench stylesheet is available. */
+#client-boot {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  display: grid;
+  place-items: center;
+  background: var(--launch-surface, #fff);
+  color: var(--launch-ink, #32343a);
+  font-family: var(--font-ui, system-ui, sans-serif);
+  text-align: center;
+}
+
+.client-boot-content {
+  position: relative;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  display: grid;
+  justify-items: center;
+}
+
+.client-boot-mark {
+  display: block;
+  fill: currentColor;
+  animation: client-boot-breathe var(--motion-activity, 1100ms) ease-in-out infinite alternate;
+}
+
+@keyframes client-boot-breathe {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0.72;
+    transform: scale(0.96);
+  }
+}
+
+.client-boot-caption {
+  position: absolute;
+  top: 100%;
+  margin: 16px 0 0;
+  inline-size: min(38ch, 80vw);
+  font-size: calc(14px * var(--text-scale, 1));
+  line-height: 1.5;
+  text-wrap: balance;
+}
+
+#client-boot:not([data-state]) .client-boot-caption,
+#client-boot[data-state="ready"] .client-boot-caption {
+  opacity: 0;
+}
+
+#client-boot[data-state="error"] {
+  overflow: auto;
+  box-sizing: border-box;
+  padding: max(24px, var(--sat, 0px)) max(24px, var(--sar, 0px)) max(24px, var(--sab, 0px)) max(24px, var(--sal, 0px));
+}
+
+#client-boot[data-state="error"] .client-boot-mark {
+  animation: none;
+}
+
+#client-boot[data-state="error"] .client-boot-caption {
+  position: static;
+  inline-size: auto;
+}
+
+.client-boot-detail {
+  max-inline-size: min(40ch, 100%);
+  margin: 8px 0;
+  font: 0.8125rem / 1.5 var(--font-mono, monospace);
+  overflow-wrap: anywhere;
+}
+
+.client-boot-retry {
+  min-height: 44px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--launch-ink);
+  color: var(--launch-surface);
+  font: inherit;
+  cursor: pointer;
+}
+
+#client-boot[data-state="ready"] {
+  pointer-events: none;
+  animation: client-boot-leave var(--motion-surface, 180ms) var(--ease-standard, ease-out) both;
+}
+
+@keyframes client-boot-leave {
+  to {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #client-boot .client-boot-mark,
+  #client-boot[data-state="ready"] {
+    animation: none;
+  }
+}

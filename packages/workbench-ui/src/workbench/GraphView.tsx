@@ -1,0 +1,1989 @@
+// Interactive standalone Orchestration / Delegation Graph (`graph:<coordinationId>`):
+// Living organic topology canvas with Sugiyama-inspired layered layout, obstacle-avoiding
+// Bézier curves, animated signal flow, causal lineage spotlight, Tier-4 frosted glass HUDs,
+// interactive minimap, rich contextual Node Inspector, and hierarchical Task List fallback.
+import "./graph-view.css";
+import "./orchestration-cards.css";
+import {
+  DEFAULT_PET_APPEARANCE,
+  type GraphDag,
+  type GraphEdge,
+  type GraphNodeSummary,
+  type PetDelegation,
+  type PetMatter,
+  type PetSummary,
+  type PetWorkerSession,
+  type RoleArchetype,
+} from "@ramulus/core";
+import {
+  type CSSProperties,
+  type PointerEvent as RPointerEvent,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
+import { useT } from "../i18n.tsx";
+import { BrandEmblem, ExecLogo, Icon } from "../icons.tsx";
+import { useHostResource } from "../model/use-host-resource.ts";
+import { openPetViewTab } from "../pet/keys.ts";
+import { PetAvatar } from "../pet/PetAvatar.tsx";
+import { rawPetId, toPetRef } from "../pet/use-pet.ts";
+import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
+import { isShellResizing } from "../shell/resize-phase.ts";
+import { Collapsible } from "../ui/Collapsible.tsx";
+import { EmptyState } from "../ui/EmptyState.tsx";
+import { useViewportZoomPan } from "../ui/use-viewport-zoom-pan.ts";
+import { archetypeIcon, ROLE_ARCHETYPES } from "./DraftOrchPickers.tsx";
+import {
+  GraphElapsed,
+  type GraphInspectorActions,
+  GraphInspectorBody,
+  GraphInspectorPanel,
+  GraphNodeActions,
+  graphStatusLabel,
+} from "./GraphInspector.tsx";
+import { agentKey, diffKey, wtDiffKey } from "./keys.ts";
+import {
+  buildEnrichedGraph,
+  buildHierarchicalListOrder,
+  computeFitTransform,
+  computeNodeLineage,
+  type DelegationGraphLayout,
+  type EnrichedGraph,
+  type EnrichedGraphNode,
+  type GraphFilter,
+  type GraphOrientation,
+  layoutDelegationGraph,
+  matchesGraphArchetypeFilter,
+  matchesGraphFilter,
+  type RoutedGraphEdge,
+} from "./model/delegation-graph.ts";
+import { openWorkspaceFile, openWorkspaceFileLink } from "./model/file-navigation.ts";
+
+const MIN_SCALE = 0.42;
+const MAX_SCALE = 2.2;
+const FLOATING_INSPECTOR_MIN_W = 860;
+const AUTO_TB_MAX_W = 760;
+const FLOATING_INSPECTOR_W = 332;
+
+function buildTreeGuideColumns(
+  visualDepth: number,
+  continuingGuides: readonly boolean[],
+): Array<{ depth: number; isOwnBranch: boolean; continues: boolean }> {
+  const cols: Array<{ depth: number; isOwnBranch: boolean; continues: boolean }> = [];
+  for (let d = 0; d < visualDepth; d++) {
+    cols.push({
+      depth: d + 1,
+      isOwnBranch: d === visualDepth - 1,
+      continues: d < continuingGuides.length ? Boolean(continuingGuides[d]) : false,
+    });
+  }
+  return cols;
+}
+
+interface MinimapProps {
+  layout: DelegationGraphLayout;
+  transform: { scale: number; x: number; y: number };
+  viewportW: number;
+  viewportH: number;
+  selectedId: string | null;
+  onPanTo: (worldX: number, worldY: number) => void;
+}
+
+function GraphMinimap({ layout, transform, viewportW, viewportH, selectedId, onPanTo }: MinimapProps) {
+  const mapW = 164;
+  const mapH = 104;
+  const pad = 8;
+  const draggingRef = useRef(false);
+
+  const scale = Math.min((mapW - pad * 2) / Math.max(1, layout.width), (mapH - pad * 2) / Math.max(1, layout.height));
+  const offX = (mapW - layout.width * scale) / 2;
+  const offY = (mapH - layout.height * scale) / 2;
+
+  const vpWorldX = -transform.x / Math.max(0.01, transform.scale);
+  const vpWorldY = -transform.y / Math.max(0.01, transform.scale);
+  const vpWorldW = viewportW / Math.max(0.01, transform.scale);
+  const vpWorldH = viewportH / Math.max(0.01, transform.scale);
+
+  const rectX = Math.max(2, Math.min(mapW - 14, offX + vpWorldX * scale));
+  const rectY = Math.max(2, Math.min(mapH - 14, offY + vpWorldY * scale));
+  const rectW = Math.max(12, Math.min(mapW - 4, vpWorldW * scale));
+  const rectH = Math.max(12, Math.min(mapH - 4, vpWorldH * scale));
+
+  const panFromPointer = (e: RPointerEvent<SVGSVGElement>) => {
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const mx = e.clientX - bounds.left;
+    const my = e.clientY - bounds.top;
+    const worldX = (mx - offX) / Math.max(0.001, scale);
+    const worldY = (my - offY) / Math.max(0.001, scale);
+    onPanTo(worldX, worldY);
+  };
+
+  return (
+    <div className="graph-minimap" aria-hidden="true">
+      <svg
+        width={mapW}
+        height={mapH}
+        data-gesture-lock="all"
+        viewBox={`0 0 ${mapW} ${mapH}`}
+        aria-hidden="true"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          draggingRef.current = true;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore synthetic capture failures
+          }
+          panFromPointer(e);
+        }}
+        onPointerMove={(e) => {
+          if (!draggingRef.current) return;
+          e.stopPropagation();
+          panFromPointer(e);
+        }}
+        onPointerUp={(e) => {
+          draggingRef.current = false;
+          e.stopPropagation();
+        }}
+        onPointerCancel={() => {
+          draggingRef.current = false;
+        }}
+      >
+        <g transform={`translate(${offX}, ${offY}) scale(${scale})`}>
+          {layout.edges.map((re) => (
+            <path
+              key={re.edge.key}
+              d={re.d}
+              className={`graph-mm-edge${re.edge.isCritical ? " is-crit" : ""}`}
+              strokeWidth={Math.max(1.2 / Math.max(0.05, scale), 8)}
+            />
+          ))}
+          {layout.nodes.map((p) => (
+            <rect
+              key={p.item.id}
+              x={p.x}
+              y={p.y}
+              width={p.w}
+              height={p.h}
+              rx={26}
+              className={`graph-mm-node is-${p.item.tone}${selectedId === p.item.id ? " is-selected" : ""}`}
+            />
+          ))}
+        </g>
+        {viewportW > 0 && viewportH > 0 ? (
+          <rect x={rectX} y={rectY} width={rectW} height={rectH} rx={5} className="graph-mm-viewport" />
+        ) : null}
+      </svg>
+    </div>
+  );
+}
+
+const EMPTY_PETS: readonly PetSummary[] = [];
+
+type PetNodeKind = "matter" | "worker" | "delegation";
+
+interface GraphPetNodeMeta {
+  kind: PetNodeKind;
+  pet: PetSummary | null;
+  matter: PetMatter | null;
+  worker: PetWorkerSession | null;
+  delegation: PetDelegation | null;
+}
+
+function petProfileLabelKey(kind: PetNodeKind): "graph.pet.matter" | "graph.pet.worker" | "graph.pet.delegation" {
+  switch (kind) {
+    case "matter":
+      return "graph.pet.matter";
+    case "worker":
+      return "graph.pet.worker";
+    case "delegation":
+      return "graph.pet.delegation";
+  }
+}
+
+export function GraphView({ coordinationId, paneId }: { coordinationId: string; paneId?: string }) {
+  useEnsureDeferredSnapshot(true);
+  const api = useShell();
+  const host = useHostStore();
+  const t = useT();
+  const tier = useFormTier();
+  const markerUid = useId().replace(/:/g, "");
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const tappedNodeIdRef = useRef<string | null>(null);
+  const animTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const didInitialFitRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+
+  const [stageWidth, setStageWidth] = useState(0);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [userViewMode, setUserViewMode] = useState<"canvas" | "list" | null>(null);
+  const [userOrientation, setUserOrientation] = useState<GraphOrientation | null>(null);
+  const [filter, setFilter] = useState<GraphFilter>("all");
+  const [archFilter, setArchFilter] = useState<RoleArchetype | "all">("all");
+  const [hostFilter, setHostFilter] = useState<string>("all");
+  const [openPop, setOpenPop] = useState<"filters" | "gates" | null>(null);
+  const [reconnectingPeerId, setReconnectingPeerId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [criticalSpotlight, setCriticalSpotlight] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [drawerExpanded, setDrawerExpanded] = useState(false);
+  const [expandedListIds, setExpandedListIds] = useState<Set<string>>(() => new Set());
+  const [showMinimap, setShowMinimap] = useState(false);
+  const [cameraAnimating, setCameraAnimating] = useState(false);
+  const [blockerCursor, setBlockerCursor] = useState(0);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+
+  // Subscribe cleanly to live Host tree projections for enrichment & root synthesis
+  const agents = useHostTree((s) => s.agents);
+  const liveAssignments = useHostTree((s) => s.assignments);
+  const reports = useHostTree((s) => s.reports);
+  const crossQuestions = useHostTree((s) => s.crossQuestions);
+  const workspaces = useHostTree((s) => s.workspaces);
+  const hostInfo = useHostTree((s) => s.host);
+  const peers = useHostTree((s) => s.peerHosts);
+  const pets = useHostTree((s) => s.allPets ?? s.pets ?? EMPTY_PETS);
+
+  useEffect(() => {
+    void api.host.directory?.refreshCapacity?.(undefined, undefined, { minIntervalMs: 30_000 }).catch(() => {});
+  }, [api.host.directory]);
+  const petMattersMap = useHostTree((s) => s.petMatters);
+  const petWorkersMap = useHostTree((s) => s.petWorkers);
+  const petDelegationsMap = useHostTree((s) => s.petDelegations);
+
+  const wsId = useMemo(() => {
+    const asgn = liveAssignments?.find((a) => a.coordinationId === coordinationId);
+    return asgn?.rootAgent.workspaceId ?? asgn?.targetWorkspaceId ?? null;
+  }, [coordinationId, liveAssignments]);
+
+  const live = useHostTree(
+    (s) => (wsId ? (host.connectionForWorkspace?.(wsId) ?? s.connection) : s.connection) === "live",
+  );
+
+  const canvasGesture = useViewportZoomPan({
+    minScale: MIN_SCALE,
+    maxScale: MAX_SCALE,
+    baseScale: 1,
+    doubleTapScale: 1.45,
+    allowPanAtBase: true,
+    onSingleTap: () => {
+      const hit = tappedNodeIdRef.current;
+      tappedNodeIdRef.current = null;
+      setOpenPop(null);
+      if (hit) {
+        setSelectedId(hit);
+        setInspectorOpen(true);
+      } else {
+        setSelectedId(null);
+        setHoveredId(null);
+        setInspectorOpen(false);
+        setDrawerExpanded(false);
+      }
+    },
+  });
+
+  useEffect(() => {
+    if (!openPop) return;
+    const onDocDown = (e: PointerEvent) => {
+      if (barRef.current && !barRef.current.contains(e.target as Node)) {
+        setOpenPop(null);
+      }
+    };
+    document.addEventListener("pointerdown", onDocDown, true);
+    return () => document.removeEventListener("pointerdown", onDocDown, true);
+  }, [openPop]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (animTimerRef.current) clearTimeout(animTimerRef.current);
+    };
+  }, []);
+
+  const hidden = useTabHidden();
+  const graphRes = useHostResource<GraphDag>(
+    host,
+    host.client.graphDag ? `graphDag:${coordinationId}` : null,
+    (signal) => {
+      if (!host.client.graphDag) return Promise.reject(new Error("graphDag unavailable"));
+      return host.client.graphDag(coordinationId, signal);
+    },
+    {
+      staleTimeMs: 5_000,
+      enabled: live && !hidden,
+    },
+  );
+  const dag = graphRes.data;
+  const loading = graphRes.loading;
+
+  const { mergedDag, petMetaByNodeId } = useMemo(() => {
+    const petById = new Map<string, PetSummary>();
+    for (const p of pets) {
+      petById.set(p.petId, p);
+      petById.set(rawPetId(p.petId), p);
+    }
+    const matchingMatters: PetMatter[] = [];
+    for (const list of Object.values(petMattersMap ?? {})) {
+      for (const m of list) {
+        if (m.coordinationId === coordinationId) matchingMatters.push(m);
+      }
+    }
+    const matchingWorkers: PetWorkerSession[] = [];
+    for (const list of Object.values(petWorkersMap ?? {})) {
+      for (const w of list) {
+        if (w.coordinationId === coordinationId) matchingWorkers.push(w);
+      }
+    }
+    const matchingDelegations: PetDelegation[] = [];
+    for (const list of Object.values(petDelegationsMap ?? {})) {
+      for (const d of list) {
+        if (d.coordinationId === coordinationId) matchingDelegations.push(d);
+      }
+    }
+
+    const metaMap = new Map<string, GraphPetNodeMeta>();
+    const matterById = new Map(matchingMatters.map((m) => [m.matterId, m]));
+    const workerById = new Map(matchingWorkers.map((w) => [w.workerId, w]));
+    const delegationById = new Map(matchingDelegations.map((d) => [d.delegationId, d]));
+
+    const baseNodes: GraphNodeSummary[] = dag ? [...dag.nodes] : [];
+    const baseEdges: GraphEdge[] = dag ? [...dag.edges] : [];
+    const existingIds = new Set(baseNodes.map((n) => n.id));
+    const existingEdgeKeys = new Set(baseEdges.map((e) => `${e.from}->${e.to}:${e.kind}`));
+
+    for (const n of baseNodes) {
+      if (n.profile === "pet-matter") {
+        const matter = matterById.get(n.id) ?? null;
+        metaMap.set(n.id, {
+          kind: "matter",
+          pet: petById.get(matter?.petId ?? n.workspaceId) ?? null,
+          matter,
+          worker: null,
+          delegation: null,
+        });
+      } else if (n.profile === "pet-worker") {
+        const worker = workerById.get(n.id) ?? (n.assignmentId ? workerById.get(n.assignmentId) : null) ?? null;
+        metaMap.set(n.id, {
+          kind: "worker",
+          pet: petById.get(worker?.petId ?? n.workspaceId) ?? null,
+          matter: worker?.matterId ? (matterById.get(worker.matterId) ?? null) : null,
+          worker,
+          delegation: null,
+        });
+      } else if (n.profile === "pet-delegation") {
+        const delegation =
+          delegationById.get(n.id) ?? (n.assignmentId ? delegationById.get(n.assignmentId) : null) ?? null;
+        metaMap.set(n.id, {
+          kind: "delegation",
+          pet: petById.get(delegation?.fromPet.petId ?? n.workspaceId) ?? null,
+          matter: delegation?.matterId ? (matterById.get(delegation.matterId) ?? null) : null,
+          worker: null,
+          delegation,
+        });
+      }
+    }
+
+    for (const matter of matchingMatters) {
+      const pet = petById.get(matter.petId) ?? null;
+      if (!existingIds.has(matter.matterId)) {
+        existingIds.add(matter.matterId);
+        baseNodes.push({
+          id: matter.matterId,
+          kind: "agent",
+          assignmentId: null,
+          agentId: null,
+          hostId: pet?.hostId ?? hostInfo?.id ?? "local",
+          hostName: hostInfo?.name ?? null,
+          workspaceId: matter.petId,
+          workspaceName: pet ? `Pet: ${pet.name}` : null,
+          branch: matter.slug,
+          title: matter.title,
+          profile: "pet-matter",
+          executor: "claude",
+          depth: 0,
+          scope: null,
+          state: matter.status === "blocked" ? "waiting" : matter.status === "resolved" ? "completed" : "running",
+          attention: matter.status === "blocked" ? "blocked" : null,
+          gate: null,
+          latestReportStatus: null,
+          latestReportSummary: null,
+          elapsedMs: Math.max(0, (matter.updatedAt ?? Date.now()) - matter.createdAt),
+          offline: false,
+        });
+      }
+      if (!metaMap.has(matter.matterId)) {
+        metaMap.set(matter.matterId, { kind: "matter", pet, matter, worker: null, delegation: null });
+      }
+    }
+
+    for (const worker of matchingWorkers) {
+      const pet = petById.get(worker.petId) ?? null;
+      const matter = worker.matterId ? (matterById.get(worker.matterId) ?? null) : null;
+      if (!existingIds.has(worker.workerId)) {
+        existingIds.add(worker.workerId);
+        baseNodes.push({
+          id: worker.workerId,
+          kind: "assignment",
+          assignmentId: worker.workerId,
+          agentId: null,
+          hostId: pet?.hostId ?? hostInfo?.id ?? "local",
+          hostName: hostInfo?.name ?? null,
+          workspaceId: worker.petId,
+          workspaceName: pet ? `Pet: ${pet.name}` : null,
+          branch: worker.scratchRelDir,
+          title: worker.title,
+          profile: "pet-worker",
+          executor: worker.executor,
+          depth: worker.matterId ? 1 : 0,
+          scope: "same-workspace",
+          state: worker.status === "idle" ? "completed" : worker.status,
+          attention: null,
+          gate: null,
+          latestReportStatus: worker.status === "failed" ? "failed" : worker.reportSummary ? "done" : null,
+          latestReportSummary: worker.reportSummary ?? worker.latestProgress ?? null,
+          elapsedMs: Math.max(0, (worker.endedAt ?? Date.now()) - worker.createdAt),
+          offline: false,
+        });
+      }
+      if (worker.matterId && existingIds.has(worker.matterId)) {
+        const edgeKey = `${worker.matterId}->${worker.workerId}:delegates`;
+        if (!existingEdgeKeys.has(edgeKey)) {
+          existingEdgeKeys.add(edgeKey);
+          baseEdges.push({ from: worker.matterId, to: worker.workerId, kind: "delegates" });
+        }
+      }
+      if (!metaMap.has(worker.workerId)) {
+        metaMap.set(worker.workerId, { kind: "worker", pet, matter, worker, delegation: null });
+      }
+    }
+
+    for (const del of matchingDelegations) {
+      const pet = petById.get(del.fromPet.petId) ?? petById.get(del.toPet.petId) ?? null;
+      const matter = del.matterId ? (matterById.get(del.matterId) ?? null) : null;
+      if (!existingIds.has(del.delegationId)) {
+        existingIds.add(del.delegationId);
+        baseNodes.push({
+          id: del.delegationId,
+          kind: "assignment",
+          assignmentId: del.delegationId,
+          agentId: null,
+          hostId: del.toPet.hostId,
+          hostName: null,
+          workspaceId: del.fromPet.petId,
+          workspaceName: pet ? `Pet: ${pet.name}` : null,
+          branch: del.transportMode,
+          title: del.title,
+          profile: "pet-delegation",
+          executor: "claude",
+          depth: del.matterId ? 1 : 0,
+          scope: del.fromPet.hostId === del.toPet.hostId ? "same-workspace" : "cross-host",
+          state:
+            del.status === "needs_input"
+              ? "waiting"
+              : del.status === "pending_delivery" || del.status === "accepted"
+                ? "queued"
+                : del.status,
+          attention: del.status === "needs_input" ? "question" : null,
+          gate: null,
+          latestReportStatus: del.status === "failed" ? "failed" : del.resultSummary ? "done" : null,
+          latestReportSummary: del.resultSummary ?? del.needsInputPrompt ?? null,
+          elapsedMs: Math.max(0, (del.endedAt ?? Date.now()) - del.createdAt),
+          offline: false,
+        });
+      }
+      if (del.matterId && existingIds.has(del.matterId)) {
+        const edgeKey = `${del.matterId}->${del.delegationId}:delegates`;
+        if (!existingEdgeKeys.has(edgeKey)) {
+          existingEdgeKeys.add(edgeKey);
+          baseEdges.push({ from: del.matterId, to: del.delegationId, kind: "delegates" });
+        }
+      }
+      if (!metaMap.has(del.delegationId)) {
+        metaMap.set(del.delegationId, { kind: "delegation", pet, matter, worker: null, delegation: del });
+      }
+    }
+
+    if (baseNodes.length === 0) {
+      return { mergedDag: dag ?? null, petMetaByNodeId: metaMap };
+    }
+
+    const nextDag: GraphDag = dag
+      ? {
+          ...dag,
+          nodes: baseNodes,
+          edges: baseEdges,
+        }
+      : {
+          coordinationId,
+          suiteName: null,
+          orchestration: null,
+          nodes: baseNodes,
+          edges: baseEdges,
+          criticalPathIds: [],
+          blockingNodeIds: baseNodes.filter((n) => n.attention).map((n) => n.id),
+          acceptanceGates: [],
+          summary: {
+            total: baseNodes.length,
+            pending: baseNodes.filter((n) => n.state === "queued").length,
+            running: baseNodes.filter((n) => n.state === "running").length,
+            blocked: baseNodes.filter((n) => Boolean(n.attention)).length,
+            completed: baseNodes.filter((n) => n.state === "completed").length,
+            failed: baseNodes.filter((n) => n.state === "failed").length,
+            cancelled: baseNodes.filter((n) => n.state === "cancelled").length,
+            unknown: baseNodes.filter((n) => n.state === "unknown").length,
+          },
+        };
+    return { mergedDag: nextDag, petMetaByNodeId: metaMap };
+  }, [coordinationId, dag, hostInfo?.id, hostInfo?.name, petDelegationsMap, petMattersMap, petWorkersMap, pets]);
+
+  const hasDag = Boolean(mergedDag && mergedDag.nodes.length);
+
+  const openPetNode = useCallback(
+    (nodeId: string) => {
+      const meta = petMetaByNodeId.get(nodeId);
+      if (!meta) return;
+      api.ui.getState().set((s) => ({
+        ...(meta.pet ? { selectedPetRef: toPetRef(meta.pet) } : {}),
+        ...(meta.kind === "worker" || meta.kind === "delegation" ? { rtab: { ...s.rtab, pet: "activity" } } : {}),
+      }));
+      openPetViewTab(api, "matters", {
+        ...(meta.pet ? { petId: meta.pet.petId } : {}),
+        matterSlug: meta.matter?.slug ?? null,
+      });
+      if (meta.kind === "worker" || meta.kind === "delegation") {
+        api.setRight(true);
+      }
+    },
+    [api, petMetaByNodeId],
+  );
+
+  const refresh = useCallback(() => {
+    void graphRes.refresh(true);
+  }, [graphRes.refresh]);
+
+  const graph: EnrichedGraph | null = useMemo(() => {
+    if (!mergedDag || !mergedDag.nodes.length) return null;
+    return buildEnrichedGraph(mergedDag, {
+      agents,
+      assignments: liveAssignments,
+      reports,
+      crossQuestions,
+      workspaces,
+      hostId: hostInfo?.id ?? null,
+      hostName: hostInfo?.name ?? null,
+    });
+  }, [mergedDag, agents, liveAssignments, reports, crossQuestions, workspaces, hostInfo?.id, hostInfo?.name]);
+
+  // Always default to the visual Graph canvas across desktop, split panes, tablet, and phone.
+  const effectiveMode: "canvas" | "list" = userViewMode ?? "canvas";
+  // Narrow split panes, portrait tablets, and phones flow top-to-bottom naturally;
+  // wide landscape stages flow left-to-right.
+  const isPortraitViewport = viewportSize.w > 0 && viewportSize.h > viewportSize.w * 1.08;
+  const orientation: GraphOrientation =
+    userOrientation ??
+    ((stageWidth > 0 && stageWidth < AUTO_TB_MAX_W) || tier === "mobile" || isPortraitViewport ? "tb" : "lr");
+  const wideInspectorMode = stageWidth >= FLOATING_INSPECTOR_MIN_W;
+  const floatingInspectorVisible = wideInspectorMode && inspectorOpen && selectedId !== null;
+
+  // Single unified ResizeObserver tracking both stage width (narrow list & inspector layout) and canvas viewport bounds.
+  // Measure synchronously before paint to eliminate initial (0, 0) camera jump and narrow-pane Canvas->List flash.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach ResizeObserver when stageRef or canvas viewportRef mounts across hasDag/effectiveMode transitions
+  useLayoutEffect(() => {
+    const stageEl = stageRef.current;
+    const vpEl = viewportRef.current;
+    if ((!stageEl && !vpEl) || typeof ResizeObserver === "undefined") return;
+    if (stageEl && stageEl.clientWidth > 0) setStageWidth(stageEl.clientWidth);
+    if (vpEl && vpEl.clientWidth > 0 && vpEl.clientHeight > 0) {
+      setViewportSize({ w: vpEl.clientWidth, h: vpEl.clientHeight });
+    }
+    const ro = new ResizeObserver((entries) => {
+      if (isShellResizing()) return;
+      for (const entry of entries) {
+        const w = entry.contentRect?.width ?? 0;
+        const h = entry.contentRect?.height ?? 0;
+        if (!entry.target || entry.target === stageEl) {
+          if (w > 0) setStageWidth(w);
+        }
+        if (!entry.target || entry.target === vpEl) {
+          if (w > 0 && h > 0) setViewportSize({ w, h });
+        }
+      }
+    });
+    if (stageEl) ro.observe(stageEl);
+    if (vpEl) ro.observe(vpEl);
+    return () => ro.disconnect();
+  }, [hasDag, effectiveMode]);
+
+  const layout = useMemo(() => (graph ? layoutDelegationGraph(graph, orientation) : null), [graph, orientation]);
+
+  const selected: EnrichedGraphNode | null = useMemo(() => {
+    if (!graph || !selectedId) return null;
+    return graph.nodesById.get(selectedId) ?? null;
+  }, [graph, selectedId]);
+
+  const presentArchetypes = useMemo(() => {
+    if (!graph) return [] as RoleArchetype[];
+    const present = new Set<RoleArchetype>();
+    for (const n of graph.nodes) {
+      if (n.archetype) present.add(n.archetype);
+    }
+    return ROLE_ARCHETYPES.filter((a) => present.has(a));
+  }, [graph]);
+
+  const presentHosts = useMemo(() => {
+    if (!graph) return [] as { id: string; name: string; degraded: boolean }[];
+    const map = new Map<string, { id: string; name: string; degraded: boolean }>();
+    for (const n of graph.nodes) {
+      const hid = n.node.hostId;
+      if (!hid || map.has(hid)) continue;
+      const peer = peers?.find((p) => p.hostId === hid);
+      const degraded = Boolean(peer && peer.connection !== "live");
+      map.set(hid, { id: hid, name: peer?.alias || n.node.hostName || hid, degraded });
+    }
+    return [...map.values()];
+  }, [graph, peers]);
+
+  const degradedPeers = useMemo(() => presentHosts.filter((h) => h.degraded), [presentHosts]);
+
+  const visibleIdSet = useMemo(() => {
+    if (!graph) return new Set<string>();
+    return new Set(
+      graph.nodes
+        .filter(
+          (n) =>
+            matchesGraphFilter(n, filter) &&
+            matchesGraphArchetypeFilter(n, archFilter) &&
+            (hostFilter === "all" || n.node.hostId === hostFilter),
+        )
+        .map((n) => n.id),
+    );
+  }, [graph, filter, archFilter, hostFilter]);
+
+  // Interactive lineage highlight: hovered node traces live causal path; explicit selection softens unrelated branches gently.
+  const lineageFocusId = hoveredId ?? (selectedId && graph?.nodesById.has(selectedId) ? selectedId : null);
+  const lineage = useMemo(() => (graph ? computeNodeLineage(graph, lineageFocusId) : null), [graph, lineageFocusId]);
+  const isHoverTracing = Boolean(hoveredId);
+
+  const hierarchicalList = useMemo(
+    () => (graph ? buildHierarchicalListOrder(graph, visibleIdSet) : []),
+    [graph, visibleIdSet],
+  );
+
+  const canShowMinimap = Boolean(graph && graph.nodes.length >= 6) && stageWidth >= 820 && effectiveMode === "canvas";
+  const minimapEnabled = showMinimap && canShowMinimap;
+
+  const activeFilterCount =
+    (filter !== "all" ? 1 : 0) +
+    (archFilter !== "all" ? 1 : 0) +
+    (hostFilter !== "all" ? 1 : 0) +
+    (criticalSpotlight ? 1 : 0);
+
+  const resetAllFilters = useCallback(() => {
+    setFilter("all");
+    setArchFilter("all");
+    setHostFilter("all");
+    setCriticalSpotlight(false);
+  }, []);
+
+  // Smooth camera glide helper (only active during programmatic transitions; instant during drag/wheel)
+  const triggerCameraGlide = useCallback(
+    (next: { scale: number; x: number; y: number }, animate = true) => {
+      if (animTimerRef.current) clearTimeout(animTimerRef.current);
+      if (animate) {
+        setCameraAnimating(true);
+        animTimerRef.current = setTimeout(() => {
+          if (mountedRef.current) setCameraAnimating(false);
+        }, 360);
+      } else {
+        setCameraAnimating(false);
+      }
+      canvasGesture.setTransform(next);
+    },
+    [canvasGesture.setTransform],
+  );
+
+  const fitToView = useCallback(
+    (animate = true, overrideInspectorVisible?: boolean) => {
+      if (!layout || viewportSize.w <= 0 || viewportSize.h <= 0) return;
+      const insVisible = overrideInspectorVisible ?? floatingInspectorVisible;
+      const rightInset = insVisible ? FLOATING_INSPECTOR_W + 20 : 18;
+      const bottomInset = 56;
+      const next = computeFitTransform(layout, viewportSize.w, viewportSize.h, {
+        left: 18,
+        right: rightInset,
+        top: 18,
+        bottom: bottomInset,
+      });
+      triggerCameraGlide(next, animate);
+    },
+    [layout, viewportSize.w, viewportSize.h, floatingInspectorVisible, triggerCameraGlide],
+  );
+
+  const panToNode = useCallback(
+    (nodeId: string, animate = true) => {
+      if (!layout || viewportSize.w <= 0 || viewportSize.h <= 0) return;
+      const pos = layout.nodesById.get(nodeId);
+      if (!pos) return;
+      const curScale = canvasGesture.transform.scale || 1;
+      const availW = floatingInspectorVisible
+        ? Math.max(240, viewportSize.w - FLOATING_INSPECTOR_W - 20)
+        : viewportSize.w;
+      const cx = pos.x + pos.w / 2;
+      const cy = pos.y + pos.h / 2;
+      triggerCameraGlide(
+        {
+          scale: curScale,
+          x: Math.round(availW / 2 - cx * curScale),
+          y: Math.round(viewportSize.h / 2 - cy * curScale),
+        },
+        animate,
+      );
+    },
+    [
+      layout,
+      viewportSize.w,
+      viewportSize.h,
+      floatingInspectorVisible,
+      canvasGesture.transform.scale,
+      triggerCameraGlide,
+    ],
+  );
+
+  // Auto-fit synchronously before paint on initial DAG load, orientation change, or significant viewport aspect flip
+  useLayoutEffect(() => {
+    if (effectiveMode !== "canvas" || !layout || viewportSize.w <= 0 || viewportSize.h <= 0 || isShellResizing())
+      return;
+    const fitKey = `${coordinationId}:${orientation}:${layout.nodes.length}:${Math.round(viewportSize.w / 80)}:${Math.round(viewportSize.h / 80)}`;
+    if (didInitialFitRef.current !== fitKey) {
+      didInitialFitRef.current = fitKey;
+      fitToView(false);
+    }
+  }, [effectiveMode, layout, viewportSize.w, viewportSize.h, coordinationId, orientation, fitToView]);
+
+  // Native non-passive wheel listener: trackpad pinch (ctrl/meta + wheel) zooms around cursor; 2-finger scroll pans!
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || effectiveMode !== "canvas") return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      setCameraAnimating(false);
+      if (e.ctrlKey || e.metaKey) {
+        const rect = el.getBoundingClientRect();
+        const fx = e.clientX - rect.left;
+        const fy = e.clientY - rect.top;
+        const cur = canvasGesture.transform.scale;
+        const factor = Math.exp(-e.deltaY * 0.0085);
+        canvasGesture.zoomAt(cur * factor, fx, fy);
+      } else {
+        const cur = canvasGesture.transform;
+        canvasGesture.setTransform({
+          scale: cur.scale,
+          x: cur.x - e.deltaX,
+          y: cur.y - e.deltaY,
+        });
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [effectiveMode, canvasGesture.transform, canvasGesture.zoomAt, canvasGesture.setTransform]);
+
+  // Commands
+  const runGraphCmd = useCallback(
+    async (
+      key: string,
+      cmd: "assignment.approve" | "assignment.reconcile" | "assignment.retry" | "assignment.cancel",
+      payload: Record<string, unknown>,
+      okToast: string,
+    ) => {
+      setBusyAction(key);
+      const res = await runCommand(host, cmd as "assignment.approve", payload as { assignmentId: string });
+      if (mountedRef.current) setBusyAction(null);
+      if (res.error) api.overlays.toast(res.error, { kind: "err" });
+      else {
+        api.overlays.toast(okToast, { kind: "ok" });
+        refresh();
+      }
+    },
+    [host, api.overlays, refresh],
+  );
+
+  const approveGate = useCallback(
+    (assignmentId: string) => {
+      void runGraphCmd(`approve:${assignmentId}`, "assignment.approve", { assignmentId }, t("orch.gateApproved"));
+    },
+    [runGraphCmd, t],
+  );
+
+  const reconcileTask = useCallback(
+    (assignmentId: string) => {
+      void runGraphCmd(`reconcile:${assignmentId}`, "assignment.reconcile", { assignmentId }, t("orch.taskReconciled"));
+    },
+    [runGraphCmd, t],
+  );
+
+  const retryTask = useCallback(
+    (assignmentId: string) => {
+      void runGraphCmd(`retry:${assignmentId}`, "assignment.retry", { assignmentId }, t("orch.retried"));
+    },
+    [runGraphCmd, t],
+  );
+
+  const cancelTask = useCallback(
+    (assignmentId: string) => {
+      void runGraphCmd(
+        `cancel:${assignmentId}`,
+        "assignment.cancel",
+        { assignmentId, cascade: false },
+        t("orch.cancelledTask"),
+      );
+    },
+    [runGraphCmd, t],
+  );
+
+  const replyCrossQuestion = useCallback(
+    async (questionId: string, reply: string) => {
+      const res = await runCommand(host, "agent.reply", { questionId, reply });
+      if (res.error) api.overlays.toast(res.error, { kind: "err" });
+      else {
+        api.overlays.toast(t("orch.replied"), { kind: "ok" });
+        refresh();
+      }
+    },
+    [host, api.overlays, t, refresh],
+  );
+
+  const inspectorActions: GraphInspectorActions = useMemo(
+    () => ({
+      busyAction,
+      live,
+      onSelectNode: (id, shouldPan) => {
+        setSelectedId(id);
+        setInspectorOpen(true);
+        if (shouldPan && effectiveMode === "canvas") panToNode(id, true);
+      },
+      onOpenAgent: (agentId) => {
+        const dest = api.ui.getState().dest === "pet" ? "pet" : "workbench";
+        api.openTab(agentKey(agentId), { dest, beside: paneId ? { paneId } : true });
+      },
+      onOpenFile: (targetWs, path, line) => {
+        openWorkspaceFile(api, {
+          workspaceId: targetWs,
+          path,
+          ...(line !== undefined ? { line } : {}),
+          ...(paneId ? { paneId } : {}),
+        });
+      },
+      onOpenDiff: (targetWs, path) => {
+        const dest = api.ui.getState().dest === "pet" ? "pet" : "workbench";
+        api.openTab(diffKey(targetWs, "unstaged", path), { dest, beside: paneId ? { paneId } : true });
+      },
+      onCompareWorktree: host.client.worktreeDiff
+        ? (baseWsId, targetWsId) => {
+            const dest = api.ui.getState().dest === "pet" ? "pet" : "workbench";
+            api.openTab(wtDiffKey(baseWsId, targetWsId), { dest, beside: paneId ? { paneId } : true });
+          }
+        : undefined,
+      onOpenWorkspace: (targetWsId) => {
+        api.ui.getState().set(() => ({ ws: targetWsId }));
+      },
+      onOpenLink: (url) => {
+        openWorkspaceFileLink(api, { href: url, beside: paneId ? { paneId } : true });
+      },
+      onApproveGate: approveGate,
+      onReconcile: reconcileTask,
+      onRetry: retryTask,
+      onCancel: cancelTask,
+      onReplyQuestion: replyCrossQuestion,
+      onAnswerPermission: async (agentId, requestId, optionId) => {
+        const res = await runCommand(host, "agent.answer", {
+          agentId,
+          requestId,
+          answer: { kind: "permission", optionId },
+        });
+        if (res.error) api.overlays.toast(res.error, { kind: "err" });
+        else refresh();
+      },
+      onReconnectPeer: async (hostId) => {
+        setBusyAction(`peer:${hostId}`);
+        try {
+          await api.host.client.peerHosts?.test(hostId);
+          refresh();
+        } finally {
+          setBusyAction(null);
+        }
+      },
+    }),
+    [
+      busyAction,
+      live,
+      effectiveMode,
+      panToNode,
+      api,
+      paneId,
+      host,
+      refresh,
+      approveGate,
+      reconcileTask,
+      retryTask,
+      cancelTask,
+      replyCrossQuestion,
+    ],
+  );
+
+  const jumpNextBlocker = useCallback(() => {
+    if (!graph || graph.blockingNodeIds.length === 0) return;
+    const idx = blockerCursor % graph.blockingNodeIds.length;
+    const targetId = graph.blockingNodeIds[idx];
+    setBlockerCursor((c) => c + 1);
+    if (!targetId) return;
+    const targetNode = graph.nodesById.get(targetId);
+    setOpenPop(null);
+    setSelectedId(targetId);
+    setInspectorOpen(true);
+    setDrawerExpanded(
+      Boolean(targetNode && (targetNode.openQuestions.length > 0 || targetNode.displayStatus === "awaiting_approval")),
+    );
+    if (effectiveMode === "canvas") panToNode(targetId, true);
+  }, [graph, blockerCursor, effectiveMode, panToNode]);
+
+  const zoomBy = useCallback(
+    (factor: number) => {
+      const cx = viewportSize.w > 0 ? viewportSize.w / 2 : 300;
+      const cy = viewportSize.h > 0 ? viewportSize.h / 2 : 240;
+      const cur = canvasGesture.transform;
+      const targetScale = Math.max(MIN_SCALE, Math.min(MAX_SCALE, Math.round(cur.scale * factor * 100) / 100));
+      const safeCur = cur.scale > 0 ? cur.scale : 1;
+      const contentX = (cx - cur.x) / safeCur;
+      const contentY = (cy - cur.y) / safeCur;
+      triggerCameraGlide({
+        scale: targetScale,
+        x: Math.round(cx - contentX * targetScale),
+        y: Math.round(cy - contentY * targetScale),
+      });
+    },
+    [viewportSize.w, viewportSize.h, canvasGesture.transform, triggerCameraGlide],
+  );
+
+  const handleKeyDown = useCallback(
+    (e: KeyboardEvent) => {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target as HTMLElement | null)?.isContentEditable
+      ) {
+        return;
+      }
+      if (effectiveMode === "canvas") {
+        if (e.key === "+" || e.key === "=") {
+          e.preventDefault();
+          zoomBy(1.18);
+          return;
+        }
+        if (e.key === "-") {
+          e.preventDefault();
+          zoomBy(1 / 1.18);
+          return;
+        }
+        if (e.key === "0") {
+          e.preventDefault();
+          fitToView(true);
+          return;
+        }
+      }
+      if (e.key === "Escape") {
+        if (openPop) setOpenPop(null);
+        else if (criticalSpotlight) setCriticalSpotlight(false);
+        else if (drawerExpanded) setDrawerExpanded(false);
+        else if (inspectorOpen) {
+          setInspectorOpen(false);
+          setSelectedId(null);
+        }
+        return;
+      }
+      if (!layout || !selected) return;
+      const curPos = layout.nodesById.get(selected.id);
+      if (!curPos) return;
+      const isLR = orientation === "lr";
+      const nextLayerKey = isLR ? "ArrowRight" : "ArrowDown";
+      const prevLayerKey = isLR ? "ArrowLeft" : "ArrowUp";
+      const nextSibKey = isLR ? "ArrowDown" : "ArrowRight";
+      const prevSibKey = isLR ? "ArrowUp" : "ArrowLeft";
+
+      let candidateId: string | null = null;
+      if (e.key === nextLayerKey || e.key === prevLayerKey) {
+        const delta = e.key === nextLayerKey ? 1 : -1;
+        const targetLayer = layout.nodes.filter((n) => n.layer === curPos.layer + delta);
+        if (targetLayer.length > 0) {
+          targetLayer.sort(
+            (a, b) =>
+              Math.abs((isLR ? a.y : a.x) - (isLR ? curPos.y : curPos.x)) -
+              Math.abs((isLR ? b.y : b.x) - (isLR ? curPos.y : curPos.x)),
+          );
+          candidateId = targetLayer[0]?.item.id ?? null;
+        }
+      } else if (e.key === nextSibKey || e.key === prevSibKey) {
+        const delta = e.key === nextSibKey ? 1 : -1;
+        const sameLayer = layout.nodes.filter((n) => n.layer === curPos.layer).sort((a, b) => a.order - b.order);
+        const idx = sameLayer.findIndex((n) => n.item.id === selected.id);
+        candidateId = sameLayer[idx + delta]?.item.id ?? null;
+      }
+      if (candidateId) {
+        e.preventDefault();
+        setSelectedId(candidateId);
+        if (effectiveMode === "canvas") panToNode(candidateId, true);
+      }
+    },
+    [
+      effectiveMode,
+      zoomBy,
+      fitToView,
+      openPop,
+      criticalSpotlight,
+      drawerExpanded,
+      inspectorOpen,
+      layout,
+      selected,
+      orientation,
+      panToNode,
+    ],
+  );
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: re-attach keydown listener once stageRef mounts when hasDag becomes true
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    el.addEventListener("keydown", handleKeyDown);
+    return () => el.removeEventListener("keydown", handleKeyDown);
+  }, [handleKeyDown, hasDag]);
+
+  // Loading / Error / Empty states
+  if (loading && !mergedDag) {
+    return (
+      <div className="empty-note conv-loading" role="status">
+        <span className="spin" />
+        {t("conv.loading")}
+      </div>
+    );
+  }
+
+  if (graphRes.error && !mergedDag) {
+    return (
+      <div className="stage-empty">
+        <EmptyState
+          surface="stage"
+          scene="error"
+          tone="error"
+          title={t("graph.title")}
+          body={graphRes.error}
+          actions={
+            <button type="button" className="btn sm" disabled={!live} onClick={refresh}>
+              {t("common.retry")}
+            </button>
+          }
+        />
+      </div>
+    );
+  }
+
+  if (!graph || !layout || graph.nodes.length === 0) {
+    return (
+      <div className="stage-empty">
+        <EmptyState surface="stage" scene="agent-tree" title={t("graph.title")} body={t("graph.empty")} />
+      </div>
+    );
+  }
+
+  const rootWorkspaceId = graph.rootId ? (graph.nodesById.get(graph.rootId)?.node.workspaceId ?? null) : null;
+  const blockerCount = graph.blockingNodeIds.length;
+  const gatesSatisfied = graph.acceptanceGates.filter((g) => g.satisfied).length;
+  const { counts } = graph;
+  const remainingMuted = Math.max(0, counts.total - counts.done - counts.running - counts.blocked - counts.failed);
+  const zoomPercent = Math.round(canvasGesture.transform.scale * 100);
+
+  // Ambient botanical origin halo position
+  const rootPos = graph.rootId ? layout.nodesById.get(graph.rootId) : layout.nodes[0];
+  const ambientX = rootPos ? rootPos.x + rootPos.w / 2 : 160;
+  const ambientY = rootPos ? rootPos.y + rootPos.h / 2 : 160;
+
+  // Compute dot-grid sync variables for tactile pan/zoom feedback
+  const gridStep = Math.max(12, Math.round(22 * canvasGesture.transform.scale * 10) / 10);
+  const gridBgStyle = {
+    "--graph-grid-step": `${gridStep}px`,
+    "--graph-grid-x": `${Math.round(canvasGesture.transform.x)}px`,
+    "--graph-grid-y": `${Math.round(canvasGesture.transform.y)}px`,
+  } as CSSProperties;
+
+  // Classify edges into paint z-layers so active/critical/lineage curves always glide cleanly on top
+  const classifyEdge = (re: RoutedGraphEdge) => {
+    const filterDimmed = !visibleIdSet.has(re.edge.from) || !visibleIdSet.has(re.edge.to);
+    const critDimmed = criticalSpotlight && !re.edge.isCritical;
+    const inLineage = Boolean(lineage && lineage.edgeKeys.has(re.edge.key));
+    const lineageDimmed = Boolean(lineage && !inLineage && !criticalSpotlight);
+    const dimmed = filterDimmed || critDimmed || lineageDimmed;
+    const emphasized =
+      !dimmed && (inLineage || (criticalSpotlight && re.edge.isCritical) || (!lineage && re.edge.isCritical));
+    return { dimmed, emphasized, inLineage };
+  };
+
+  const sortedEdges = [...layout.edges].sort((a, b) => {
+    const ca = classifyEdge(a);
+    const cb = classifyEdge(b);
+    const score = (re: RoutedGraphEdge, c: ReturnType<typeof classifyEdge>) =>
+      (c.dimmed ? 0 : 10) + (re.isSkipLayer ? 0 : 4) + (c.emphasized ? 20 : 0) + (re.edge.isCritical ? 6 : 0);
+    return score(a, ca) - score(b, cb);
+  });
+
+  const markerForEdge = (re: RoutedGraphEdge, dimmed: boolean, emphasized: boolean): string => {
+    if (dimmed) return `url(#${markerUid}-dim)`;
+    if (re.edge.isCritical || emphasized) return `url(#${markerUid}-crit)`;
+    if (re.edge.flowState === "blocked") return `url(#${markerUid}-att)`;
+    if (re.edge.flowState === "satisfied") return `url(#${markerUid}-ok)`;
+    if (re.edge.flowState === "active") return `url(#${markerUid}-crit)`;
+    return `url(#${markerUid}-base)`;
+  };
+
+  return (
+    <div ref={stageRef} className="graph-stage" data-mode={effectiveMode} data-orient={orientation} tabIndex={-1}>
+      {graphRes.refreshing ? <div className="swr-bar" aria-hidden="true" /> : null}
+
+      {/* Single-row calm top bar — progress summary + on-demand popovers */}
+      <header ref={barRef} className="graph-bar">
+        <div className="graph-bar-left">
+          <div
+            className="graph-progress-pill"
+            title={
+              graph.suiteName
+                ? `${graph.suiteName}${graph.orchestration ? ` · ${graph.orchestration.mode}` : ""}`
+                : undefined
+            }
+          >
+            {counts.total > 0 ? (
+              <span className="orch-progress-track graph-mini-track" aria-hidden="true">
+                {counts.done > 0 ? (
+                  <span className="orch-progress-seg is-ok" style={{ flexGrow: counts.done }} />
+                ) : null}
+                {counts.running > 0 ? (
+                  <span className="orch-progress-seg is-run" style={{ flexGrow: counts.running }} />
+                ) : null}
+                {counts.blocked > 0 ? (
+                  <span className="orch-progress-seg is-att" style={{ flexGrow: counts.blocked }} />
+                ) : null}
+                {counts.failed > 0 ? (
+                  <span className="orch-progress-seg is-err" style={{ flexGrow: counts.failed }} />
+                ) : null}
+                {remainingMuted > 0 ? (
+                  <span className="orch-progress-seg is-muted" style={{ flexGrow: remainingMuted }} />
+                ) : null}
+              </span>
+            ) : null}
+            <span className="graph-progress-label num">
+              {t("graph.progress", { done: counts.done, total: counts.total })}
+            </span>
+            {graph.suiteName ? <span className="graph-suite-name mono ell">{graph.suiteName}</span> : null}
+          </div>
+
+          {blockerCount > 0 ? (
+            <button
+              type="button"
+              className="orch-pill is-att graph-blocker-jump"
+              data-tip={t("graph.jumpBlocker")}
+              onClick={jumpNextBlocker}
+            >
+              <Icon name="shield" cls="xs" />
+              <span>{t("graph.blockers", { n: blockerCount })}</span>
+            </button>
+          ) : null}
+
+          {graph.acceptanceGates.length > 0 ? (
+            <div className="graph-pop-anchor">
+              <button
+                type="button"
+                className={`graph-bar-pill${gatesSatisfied === graph.acceptanceGates.length ? " is-ok" : " is-att"}${openPop === "gates" ? " is-open" : ""}`}
+                aria-expanded={openPop === "gates"}
+                aria-haspopup="dialog"
+                onClick={() => setOpenPop((cur) => (cur === "gates" ? null : "gates"))}
+              >
+                <Icon name="checks" cls="xs" />
+                <span className="num">
+                  {t("graph.gates", { done: gatesSatisfied, total: graph.acceptanceGates.length })}
+                </span>
+              </button>
+              {openPop === "gates" ? (
+                <div
+                  className="graph-pop is-left"
+                  role="dialog"
+                  aria-label={t("graph.gates", { done: gatesSatisfied, total: graph.acceptanceGates.length })}
+                >
+                  <div className="graph-pop-gates">
+                    {graph.acceptanceGates.map((g) => (
+                      <div key={g.id} className={`graph-pop-gate${g.satisfied ? " is-ok" : " is-att"}`}>
+                        <Icon name={g.satisfied ? "check" : "shield"} cls="xs" />
+                        <div className="graph-pop-gate-copy">
+                          <span>{g.description}</span>
+                          {g.reason ? <small>{g.reason}</small> : null}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="graph-bar-right">
+          <div className="graph-pop-anchor">
+            <button
+              type="button"
+              className={`graph-bar-pill${activeFilterCount > 0 ? " is-filtered" : ""}${openPop === "filters" ? " is-open" : ""}`}
+              aria-expanded={openPop === "filters"}
+              aria-haspopup="dialog"
+              aria-label={t("dest.filter")}
+              data-tip={t("dest.filter")}
+              onClick={() => setOpenPop((cur) => (cur === "filters" ? null : "filters"))}
+            >
+              <Icon name="sliders" cls="xs" />
+              <span className="graph-bar-pill-lbl">{t("dest.filter")}</span>
+              {activeFilterCount > 0 ? <span className="graph-filter-badge num">{activeFilterCount}</span> : null}
+            </button>
+
+            {openPop === "filters" ? (
+              <div className="graph-pop is-right" role="dialog" aria-label={t("dest.filter")}>
+                <div className="graph-pop-sec">
+                  <div className="graph-pop-chips">
+                    {(["all", "running", "blocked", "done"] as const).map((f) => (
+                      <button
+                        key={f}
+                        type="button"
+                        className={`graph-filter-pill${filter === f ? " is-active" : ""}`}
+                        aria-pressed={filter === f}
+                        onClick={() => setFilter(f)}
+                      >
+                        {t(`graph.filter.${f}` as "graph.filter.all")}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {presentArchetypes.length > 1 ? (
+                  <div className="graph-pop-sec">
+                    <span className="graph-pop-k">{t("graph.filter.arch.all")}</span>
+                    <div className="graph-pop-chips">
+                      <button
+                        type="button"
+                        className={`graph-filter-pill${archFilter === "all" ? " is-active" : ""}`}
+                        aria-pressed={archFilter === "all"}
+                        onClick={() => setArchFilter("all")}
+                      >
+                        {t("graph.filter.all")}
+                      </button>
+                      {presentArchetypes.map((arch) => (
+                        <button
+                          key={arch}
+                          type="button"
+                          className={`graph-filter-pill${archFilter === arch ? " is-active" : ""}`}
+                          data-archetype={arch}
+                          aria-pressed={archFilter === arch}
+                          onClick={() => setArchFilter(archFilter === arch ? "all" : arch)}
+                        >
+                          <Icon name={archetypeIcon(arch)} cls="xs" />
+                          <span>{t(`graph.filter.arch.${arch}` as "graph.filter.arch.planner")}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {presentHosts.length > 1 ? (
+                  <div className="graph-pop-sec">
+                    <span className="graph-pop-k">{t("graph.inspector.host")}</span>
+                    <div className="graph-pop-chips">
+                      <button
+                        type="button"
+                        className={`graph-filter-pill${hostFilter === "all" ? " is-active" : ""}`}
+                        aria-pressed={hostFilter === "all"}
+                        onClick={() => setHostFilter("all")}
+                      >
+                        {t("orch.crossHost.filterAllHosts")}
+                      </button>
+                      {presentHosts.map((h) => (
+                        <button
+                          key={h.id}
+                          type="button"
+                          className={`graph-filter-pill${hostFilter === h.id ? " is-active" : ""}`}
+                          aria-pressed={hostFilter === h.id}
+                          onClick={() => setHostFilter(hostFilter === h.id ? "all" : h.id)}
+                        >
+                          <span
+                            className="host-chip-dot"
+                            data-conn={h.degraded ? "offline" : "live"}
+                            aria-hidden="true"
+                          />
+                          <span>{h.name}</span>
+                        </button>
+                      ))}
+                      {degradedPeers.map((dp) => (
+                        <button
+                          key={`reconn:${dp.id}`}
+                          type="button"
+                          className="btn xs ghost"
+                          disabled={reconnectingPeerId === dp.id}
+                          onClick={() => {
+                            setReconnectingPeerId(dp.id);
+                            void api.host.client.peerHosts
+                              ?.test(dp.id)
+                              .catch(() => {})
+                              .finally(() => setReconnectingPeerId((cur) => (cur === dp.id ? null : cur)));
+                          }}
+                        >
+                          {reconnectingPeerId === dp.id ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                          <span>{t("orch.crossHost.reconnectPeer")}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {activeFilterCount > 0 ? (
+                  <div className="graph-pop-foot">
+                    <button
+                      type="button"
+                      className="btn xs ghost"
+                      onClick={() => {
+                        resetAllFilters();
+                        setOpenPop(null);
+                      }}
+                    >
+                      {t("graph.filterReset")}
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          <button
+            type="button"
+            className="ibtn sm"
+            aria-label={effectiveMode === "canvas" ? t("graph.view.list") : t("graph.view.canvas")}
+            data-tip={effectiveMode === "canvas" ? t("graph.view.list") : t("graph.view.canvas")}
+            aria-pressed={effectiveMode === "list"}
+            onClick={() => setUserViewMode(effectiveMode === "canvas" ? "list" : "canvas")}
+          >
+            <Icon name={effectiveMode === "canvas" ? "list" : "diagram"} cls="sm" />
+          </button>
+
+          <button
+            type="button"
+            className="ibtn sm"
+            aria-label={t("right.refresh")}
+            data-tip={t("right.refresh")}
+            disabled={!live}
+            onClick={() => void refresh()}
+          >
+            <Icon name="reload" cls={`sm${graphRes.refreshing ? " spin-ic" : ""}`} />
+          </button>
+        </div>
+      </header>
+
+      {graphRes.error ? (
+        <div className="preview-banner preview-error-bar" role="alert">
+          <Icon name="info" cls="sm" />
+          <span className="preview-banner-text">{graphRes.error}</span>
+          <button type="button" className="btn xs ghost" disabled={!live} onClick={refresh}>
+            {t("common.retry")}
+          </button>
+        </div>
+      ) : null}
+
+      <div className="graph-body">
+        {effectiveMode === "canvas" ? (
+          <div
+            data-gesture-lock="all"
+            ref={viewportRef}
+            className={`graph-canvas-viewport${canvasGesture.dragging ? " is-dragging" : ""}`}
+            style={{ ...gridBgStyle, touchAction: "none" }}
+            onPointerDown={(e) => {
+              const btn = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-graph-node-id]");
+              const hud = (e.target as HTMLElement | null)?.closest<HTMLElement>(
+                ".graph-hud, .graph-minimap, .graph-inspector",
+              );
+              if (hud) return;
+              tappedNodeIdRef.current = btn?.dataset.graphNodeId ?? null;
+              if (e.pointerType === "mouse" && btn) return;
+              setCameraAnimating(false);
+              canvasGesture.onPointerDown(e);
+            }}
+            onPointerMove={canvasGesture.onPointerMove}
+            onPointerUp={canvasGesture.onPointerUp}
+            onPointerCancel={(e) => {
+              tappedNodeIdRef.current = null;
+              canvasGesture.onPointerCancel(e);
+            }}
+          >
+            {/* World layer transformed smoothly via GPU translate3d + scale */}
+            <div
+              className={`graph-canvas${cameraAnimating ? " is-animating" : ""}`}
+              style={{
+                width: layout.width,
+                height: layout.height,
+                transform: `translate3d(${canvasGesture.transform.x}px, ${canvasGesture.transform.y}px, 0) scale(${canvasGesture.transform.scale})`,
+                transformOrigin: "0 0",
+              }}
+            >
+              {/* Soft organic botanical atmosphere aura around root origin */}
+              <div className="graph-origin-aura" aria-hidden="true" style={{ left: ambientX, top: ambientY }} />
+
+              {/* Layered organic SVG Bézier edges with rounded arrowheads and active flow pulses */}
+              <svg
+                className="graph-edges"
+                width={layout.width}
+                height={layout.height}
+                viewBox={`0 0 ${layout.width} ${layout.height}`}
+                aria-hidden="true"
+              >
+                <defs>
+                  {(
+                    [
+                      ["base", "graph-marker-base"],
+                      ["crit", "graph-marker-crit"],
+                      ["ok", "graph-marker-ok"],
+                      ["att", "graph-marker-att"],
+                      ["dim", "graph-marker-dim"],
+                    ] as const
+                  ).map(([suffix, cls]) => (
+                    <marker
+                      key={suffix}
+                      id={`${markerUid}-${suffix}`}
+                      viewBox="0 0 10 10"
+                      refX="9.4"
+                      refY="5"
+                      markerWidth="7"
+                      markerHeight="7"
+                      orient="auto-start-reverse"
+                      markerUnits="userSpaceOnUse"
+                    >
+                      <path
+                        d="M 2 2.2 L 7.2 5 L 2 7.8"
+                        fill="none"
+                        className={cls}
+                        strokeWidth="1.65"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                    </marker>
+                  ))}
+                </defs>
+
+                {sortedEdges.map((re) => {
+                  const { dimmed, emphasized } = classifyEdge(re);
+                  const markerEnd = markerForEdge(re, dimmed, emphasized);
+                  const showFlowPulse =
+                    !dimmed &&
+                    (re.edge.flowState === "active" ||
+                      (re.edge.isCritical && graph.nodesById.get(re.edge.to)?.isRunning));
+                  return (
+                    <g key={re.edge.key}>
+                      <path
+                        d={re.d}
+                        markerEnd={markerEnd}
+                        className={`graph-edge is-${re.edge.kind} is-flow-${re.edge.flowState}${re.edge.isCritical ? " is-crit" : ""}${re.isSkipLayer ? " is-skip" : ""}${emphasized ? " is-emph" : ""}${dimmed ? " is-dim" : ""}`}
+                      />
+                      {showFlowPulse ? (
+                        <path d={re.d} className={`graph-edge-pulse${re.edge.isCritical ? " is-crit" : ""}`} />
+                      ) : null}
+                    </g>
+                  );
+                })}
+              </svg>
+
+              {/* Delicate midpoint pills on dependency edges */}
+              {layout.edges.map((re) => {
+                if (re.edge.kind !== "depends_on") return null;
+                const { dimmed, emphasized } = classifyEdge(re);
+                const targetNode = graph.nodesById.get(re.edge.to);
+                const isGate = targetNode?.displayStatus === "pending_gate" || targetNode?.node.gate === "human";
+                return (
+                  <span
+                    key={`lbl-${re.edge.key}`}
+                    className={`graph-edge-pill${isGate ? " is-gate" : ""}${re.edge.isCritical ? " is-crit" : ""}${emphasized ? " is-emph" : ""}${dimmed ? " is-dim" : ""}`}
+                    style={{ left: re.labelX, top: re.labelY }}
+                    aria-hidden="true"
+                  >
+                    <Icon name={isGate ? "shield" : "link"} cls="xs" />
+                    <span>{isGate ? t("graph.edge.gate") : t("graph.edge.depends")}</span>
+                  </span>
+                );
+              })}
+
+              {/* Sculpted concentric node cards */}
+              {layout.nodes.map((pos) => {
+                const { item } = pos;
+                const { node, tone, isRoot, isRunning, isBlocked, isCritical, displayStatus } = item;
+                const filterDimmed = !visibleIdSet.has(item.id);
+                const critDimmed = criticalSpotlight && !isCritical;
+                const inLineage = Boolean(lineage && lineage.nodeIds.has(item.id));
+                const softRecede = Boolean(lineage && !inLineage && !criticalSpotlight && !isHoverTracing);
+                const hoverDimmed = Boolean(lineage && !inLineage && !criticalSpotlight && isHoverTracing);
+                const dimmed = filterDimmed || critDimmed || hoverDimmed;
+                const isSelected = selected?.id === item.id;
+                const isHovered = hoveredId === item.id;
+                const petMeta = petMetaByNodeId.get(item.id) ?? null;
+
+                const insightCopy =
+                  item.insightKind === "offline"
+                    ? t("graph.offlineHost")
+                    : item.insightKind === "critical"
+                      ? null
+                      : item.insightText;
+
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    data-graph-node-id={item.id}
+                    data-tone={tone}
+                    className={`graph-node${isRoot ? " is-root" : ""}${isSelected ? " is-selected" : ""}${isHovered ? " is-hovered" : ""}${inLineage ? " is-lineage" : ""}${softRecede ? " is-recede" : ""}${isCritical ? " is-crit" : ""}${isBlocked ? " is-blocked" : ""}${isRunning ? " is-running" : ""}${node.offline ? " is-offline" : ""}${dimmed ? " is-dim" : ""}`}
+                    style={
+                      {
+                        left: pos.x,
+                        top: pos.y,
+                        width: pos.w,
+                        height: pos.h,
+                        "--wave-i": pos.layer,
+                      } as CSSProperties
+                    }
+                    onMouseEnter={() => setHoveredId(item.id)}
+                    onMouseLeave={() => setHoveredId((cur) => (cur === item.id ? null : cur))}
+                    onClick={() => {
+                      setOpenPop(null);
+                      setSelectedId(item.id);
+                      setInspectorOpen(true);
+                      setDrawerExpanded(item.openQuestions.length > 0 || displayStatus === "awaiting_approval");
+                    }}
+                    onDoubleClick={() => {
+                      if (node.agentId) {
+                        const dest = api.ui.getState().dest === "pet" ? "pet" : "workbench";
+                        api.openTab(agentKey(node.agentId), {
+                          dest,
+                          beside: paneId ? { paneId } : true,
+                        });
+                      } else if (petMeta) {
+                        openPetNode(item.id);
+                      }
+                    }}
+                  >
+                    {/* Tactile circular connection ports */}
+                    {pos.hasInPort ? <span className={`graph-port is-in is-${tone}`} aria-hidden="true" /> : null}
+                    {pos.hasOutPort ? <span className={`graph-port is-out is-${tone}`} aria-hidden="true" /> : null}
+
+                    {/* Running luminous top rim accent */}
+                    {isRunning && !node.offline ? <span className="graph-node-shimmer" aria-hidden="true" /> : null}
+
+                    {/* Band 1: Executor or Pet identity + title + status */}
+                    <div className="graph-node-top">
+                      <span className={`graph-node-exec is-${tone}`} aria-hidden="true">
+                        {petMeta && petMeta.kind !== "worker" ? (
+                          <PetAvatar
+                            appearance={petMeta.pet?.appearance ?? DEFAULT_PET_APPEARANCE}
+                            state={isBlocked ? "waiting" : isRunning ? "running" : "idle"}
+                            size={24}
+                          />
+                        ) : (
+                          <ExecLogo executor={node.executor} />
+                        )}
+                        <span className={`orch-corner-dot is-${tone}${isRunning ? " is-pulse" : ""}`} />
+                      </span>
+                      <div className="graph-node-title-wrap">
+                        <span className="graph-node-title ell" title={node.title}>
+                          {node.title}
+                        </span>
+                        <div className="graph-node-subline">
+                          <span className={`orch-pill is-${tone}`}>
+                            {isRunning ? <span className="orch-dot-pulse" aria-hidden="true" /> : null}
+                            {graphStatusLabel(t, displayStatus)}
+                          </span>
+                          <GraphElapsed
+                            startedAt={item.startedAt}
+                            endedAt={item.endedAt}
+                            fallbackMs={node.elapsedMs}
+                            running={isRunning}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Band 2: Concise primary context (max 2 quiet tags + attention counts) */}
+                    <div className="graph-node-meta">
+                      {isRoot ? (
+                        <span className="graph-root-tag">
+                          <BrandEmblem size={10} variant="nav" />
+                          <span>{t("graph.rootBadge")}</span>
+                        </span>
+                      ) : petMeta ? (
+                        <span className="orch-chip">
+                          <Icon name="pet" cls="xs" />
+                          <span>{t(petProfileLabelKey(petMeta.kind))}</span>
+                        </span>
+                      ) : node.profile ? (
+                        <span className="orch-chip mono">{node.profile}</span>
+                      ) : null}
+                      {node.scope === "cross-host" && node.hostName ? (
+                        <span className="orch-chip is-remote-host" title={node.hostName}>
+                          <Icon name="server" cls="xs" />
+                          <span>{node.hostName}</span>
+                        </span>
+                      ) : node.scope === "sibling-worktree" && node.branch ? (
+                        <span className="orch-chip mono is-worktree" title={node.branch}>
+                          <Icon name="branch" cls="xs" />
+                          <span>{node.branch}</span>
+                        </span>
+                      ) : null}
+                      {item.openQuestions.length > 0 ? (
+                        <span className="graph-mini-badge is-att" title={t("graph.inspector.openQuestion")}>
+                          <Icon name="comment" cls="xs" />
+                          <span className="num">{item.openQuestions.length}</span>
+                        </span>
+                      ) : null}
+                      {item.findingsCount > 0 ? (
+                        <span
+                          className={`graph-mini-badge${item.severeFindingsCount > 0 ? " is-err" : " is-muted"}`}
+                          title={t("orch.findings", { n: item.findingsCount })}
+                        >
+                          <Icon name="info" cls="xs" />
+                          <span className="num">{item.findingsCount}</span>
+                        </span>
+                      ) : null}
+                    </div>
+
+                    {/* Band 3: Grounded actionable whisper */}
+                    {insightCopy ? (
+                      <div className={`graph-node-foot is-${item.insightKind ?? "muted"}`}>
+                        {item.insightKind === "question" ? (
+                          <Icon name="comment" cls="xs" />
+                        ) : item.insightKind === "blocker" || item.insightKind === "offline" ? (
+                          <Icon name="shield" cls="xs" />
+                        ) : item.insightKind === "report" ? (
+                          <Icon name="check" cls="xs" />
+                        ) : null}
+                        <span className="ell">{insightCopy}</span>
+                      </div>
+                    ) : null}
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Compact Floating Bottom-Left Camera Pill (plus optional Minimap on large graphs) */}
+            <div className="graph-hud-stack">
+              {minimapEnabled ? (
+                <GraphMinimap
+                  layout={layout}
+                  transform={canvasGesture.transform}
+                  viewportW={viewportSize.w}
+                  viewportH={viewportSize.h}
+                  selectedId={selected?.id ?? null}
+                  onPanTo={(worldX, worldY) => {
+                    const s = canvasGesture.transform.scale || 1;
+                    const availW = floatingInspectorVisible
+                      ? Math.max(240, viewportSize.w - FLOATING_INSPECTOR_W - 20)
+                      : viewportSize.w;
+                    triggerCameraGlide(
+                      {
+                        scale: s,
+                        x: Math.round(availW / 2 - worldX * s),
+                        y: Math.round(viewportSize.h / 2 - worldY * s),
+                      },
+                      false,
+                    );
+                  }}
+                />
+              ) : null}
+
+              <div className="graph-hud" role="toolbar" aria-label={t("graph.view.canvas")}>
+                <button
+                  type="button"
+                  className="graph-hud-btn"
+                  aria-label={t("graph.hud.zoomOut")}
+                  data-tip={t("graph.hud.zoomOut")}
+                  onClick={() => zoomBy(1 / 1.18)}
+                >
+                  <Icon name="minus" cls="xs" />
+                </button>
+                <button
+                  type="button"
+                  className="graph-hud-pct num"
+                  aria-label={t("graph.hud.fit")}
+                  data-tip={t("graph.hud.fit")}
+                  onClick={() => fitToView(true)}
+                >
+                  {zoomPercent}%
+                </button>
+                <button
+                  type="button"
+                  className="graph-hud-btn"
+                  aria-label={t("graph.hud.zoomIn")}
+                  data-tip={t("graph.hud.zoomIn")}
+                  onClick={() => zoomBy(1.18)}
+                >
+                  <Icon name="plus" cls="xs" />
+                </button>
+                <span className="graph-hud-sep" aria-hidden="true" />
+                <button
+                  type="button"
+                  className="graph-hud-btn"
+                  aria-label={orientation === "lr" ? t("graph.hud.layoutTb") : t("graph.hud.layoutLr")}
+                  data-tip={orientation === "lr" ? t("graph.hud.layoutTb") : t("graph.hud.layoutLr")}
+                  onClick={() => setUserOrientation(orientation === "lr" ? "tb" : "lr")}
+                >
+                  <Icon name={orientation === "lr" ? "arrowDown" : "arrowR"} cls="xs" />
+                </button>
+                {graph.criticalPathIds.length > 0 ? (
+                  <button
+                    type="button"
+                    className={`graph-hud-btn${criticalSpotlight ? " is-active" : ""}`}
+                    aria-pressed={criticalSpotlight}
+                    aria-label={t("graph.hud.criticalOnly")}
+                    data-tip={t("graph.hud.criticalOnly")}
+                    onClick={() => setCriticalSpotlight((v) => !v)}
+                  >
+                    <Icon name="bolt" cls="xs" />
+                  </button>
+                ) : null}
+                {canShowMinimap ? (
+                  <button
+                    type="button"
+                    className={`graph-hud-btn${minimapEnabled ? " is-active" : ""}`}
+                    aria-pressed={minimapEnabled}
+                    aria-label={t("graph.hud.minimap")}
+                    data-tip={t("graph.hud.minimap")}
+                    onClick={() => setShowMinimap((v) => !v)}
+                  >
+                    <Icon name="pip" cls="xs" />
+                  </button>
+                ) : null}
+              </div>
+            </div>
+
+            {/* Contextual Frosted Glass Node Inspector — appears only when user selects a node */}
+            {inspectorOpen && selected ? (
+              <GraphInspectorPanel
+                item={selected}
+                graph={graph}
+                mode={wideInspectorMode ? "floating" : "sheet"}
+                expanded={wideInspectorMode ? true : drawerExpanded}
+                onToggleExpanded={() => {
+                  if (wideInspectorMode) {
+                    setInspectorOpen(false);
+                    setSelectedId(null);
+                    fitToView(true, false);
+                  } else {
+                    setDrawerExpanded((v) => !v);
+                  }
+                }}
+                onClose={() => {
+                  setInspectorOpen(false);
+                  setDrawerExpanded(false);
+                  setSelectedId(null);
+                  if (wideInspectorMode) fitToView(true, false);
+                }}
+                actions={inspectorActions}
+              />
+            ) : null}
+          </div>
+        ) : (
+          /* Clean Hierarchical Task List with vertical tree guides & inline collapsible details */
+          <div className="graph-list">
+            {hierarchicalList.length === 0 ? (
+              <div className="graph-list-empty">
+                <p>{t("graph.filterEmpty")}</p>
+                <button type="button" className="btn sm" onClick={resetAllFilters}>
+                  {t("graph.filterReset")}
+                </button>
+              </div>
+            ) : (
+              hierarchicalList.map(({ item, visualDepth, continuingGuides, isLastChild }) => {
+                const { node, tone, isRoot, isRunning, isCritical, displayStatus } = item;
+                const isSelected = selected?.id === item.id;
+                const isExpanded = expandedListIds.has(item.id);
+                const depNames = item.dependencyIds
+                  .map((id) => graph.nodesById.get(id))
+                  .filter((d): d is EnrichedGraphNode => Boolean(d));
+
+                const toggleExpand = () => {
+                  setSelectedId(item.id);
+                  setExpandedListIds((prev) => {
+                    const next = new Set(prev);
+                    if (next.has(item.id)) next.delete(item.id);
+                    else next.add(item.id);
+                    return next;
+                  });
+                };
+
+                return (
+                  <div
+                    key={item.id}
+                    className={`graph-list-row${visualDepth > 0 ? " is-nested" : ""}`}
+                    style={{ "--g-depth": visualDepth } as CSSProperties}
+                  >
+                    {visualDepth > 0 ? (
+                      <div className="graph-tree-guides" aria-hidden="true">
+                        {buildTreeGuideColumns(visualDepth, continuingGuides).map((col) => (
+                          <span
+                            key={`${item.id}:col:${col.depth}`}
+                            className={`graph-tree-col${col.isOwnBranch ? (isLastChild ? " is-elbow-last" : " is-elbow") : col.continues ? " is-line" : ""}`}
+                          />
+                        ))}
+                      </div>
+                    ) : null}
+
+                    <article
+                      className={`graph-list-card${isRoot ? " is-root" : ""}${isSelected ? " is-selected" : ""}${node.offline ? " is-offline" : ""}`}
+                      data-tone={tone}
+                    >
+                      <div className="graph-list-top">
+                        <button
+                          type="button"
+                          className="graph-list-main"
+                          aria-expanded={isExpanded}
+                          onClick={toggleExpand}
+                        >
+                          <div className="graph-node-top">
+                            <span className={`graph-node-exec is-${tone}`} aria-hidden="true">
+                              {(() => {
+                                const petMeta = petMetaByNodeId.get(item.id);
+                                return petMeta && petMeta.kind !== "worker" ? (
+                                  <PetAvatar
+                                    appearance={petMeta.pet?.appearance ?? DEFAULT_PET_APPEARANCE}
+                                    state={item.isBlocked ? "waiting" : isRunning ? "running" : "idle"}
+                                    size={24}
+                                  />
+                                ) : (
+                                  <ExecLogo executor={node.executor} />
+                                );
+                              })()}
+                              <span className={`orch-corner-dot is-${tone}${isRunning ? " is-pulse" : ""}`} />
+                            </span>
+                            <strong className="ell">{node.title}</strong>
+                            <span className={`orch-pill is-${tone}`}>
+                              {isRunning ? <span className="orch-dot-pulse" aria-hidden="true" /> : null}
+                              {graphStatusLabel(t, displayStatus)}
+                            </span>
+                            <GraphElapsed
+                              startedAt={item.startedAt}
+                              endedAt={item.endedAt}
+                              fallbackMs={node.elapsedMs}
+                              running={isRunning}
+                            />
+                          </div>
+
+                          <div className="graph-node-meta">
+                            {isRoot ? (
+                              <span className="graph-root-tag">
+                                <BrandEmblem size={10} variant="nav" />
+                                <span>{t("graph.rootBadge")}</span>
+                              </span>
+                            ) : null}
+                            {(() => {
+                              const petMeta = petMetaByNodeId.get(item.id);
+                              if (petMeta) {
+                                return (
+                                  <span className="orch-chip">
+                                    <Icon name="pet" cls="xs" />
+                                    <span>{t(petProfileLabelKey(petMeta.kind))}</span>
+                                  </span>
+                                );
+                              }
+                              return node.profile ? <span className="orch-chip mono">{node.profile}</span> : null;
+                            })()}
+                            {node.branch ? (
+                              <span
+                                className={`orch-chip mono${node.scope === "sibling-worktree" ? " is-worktree" : ""}`}
+                              >
+                                <Icon name="branch" cls="xs" />
+                                <span>{node.branch}</span>
+                              </span>
+                            ) : null}
+                            {node.scope === "cross-host" && node.hostName ? (
+                              <span className="orch-chip is-remote-host">
+                                <Icon name="server" cls="xs" />
+                                <span>{node.hostName}</span>
+                              </span>
+                            ) : null}
+                            {isCritical ? <span className="graph-crit-tag">{t("graph.criticalPath")}</span> : null}
+                            {depNames.map((d) => (
+                              <span key={d.id} className="orch-chip is-dep-tag">
+                                <Icon name="link" cls="xs" />
+                                <span>
+                                  {t("graph.dependsOn")}: {d.node.title}
+                                </span>
+                              </span>
+                            ))}
+                          </div>
+
+                          {node.offline ? (
+                            <p className="graph-node-foot is-offline">{t("graph.offlineHost")}</p>
+                          ) : item.insightText && !isExpanded ? (
+                            <p className={`graph-node-foot is-${item.insightKind ?? "muted"}`}>{item.insightText}</p>
+                          ) : null}
+                        </button>
+
+                        <div className="graph-list-acts">
+                          {(() => {
+                            const petMeta = petMetaByNodeId.get(item.id);
+                            return petMeta && !node.agentId && !item.assignment ? (
+                              <button
+                                type="button"
+                                className="ibtn sm"
+                                aria-label={t(petProfileLabelKey(petMeta.kind))}
+                                data-tip={t(petProfileLabelKey(petMeta.kind))}
+                                onClick={() => openPetNode(item.id)}
+                              >
+                                <Icon name="pet" cls="xs" />
+                              </button>
+                            ) : null;
+                          })()}
+                          <GraphNodeActions
+                            item={item}
+                            rootWorkspaceId={rootWorkspaceId}
+                            actions={inspectorActions}
+                            size="xs"
+                          />
+                          <button
+                            type="button"
+                            className="ibtn sm graph-list-chev"
+                            aria-label={isExpanded ? t("graph.inspector.close") : t("graph.inspector.open")}
+                            aria-expanded={isExpanded}
+                            onClick={toggleExpand}
+                          >
+                            <Icon name="chev" cls={`chv xs${isExpanded ? " open" : ""}`} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <Collapsible open={isExpanded}>
+                        <div className="graph-list-detail">
+                          <GraphInspectorBody item={item} graph={graph} actions={inspectorActions} />
+                        </div>
+                      </Collapsible>
+                    </article>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

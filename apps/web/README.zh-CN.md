@@ -1,0 +1,34 @@
+# @ramulus/web
+
+[English](README.md) · [发版与应用更新](../../docs/zh-CN/engineering/releases.md)
+
+生产构建会在 `dist/legal/` 写入项目许可、品牌条款、第三方声明、依赖和字体授权文本。独立部署保留整个目录，验证 `/legal/dependencies.txt` 返回原始文本。
+
+同源 `/pair#…` 链接先交换会话 Cookie，再启动订阅。配对期间跳过上次目标预取和旧缓存提示。每次从配对链接进入都使用独立的投影与 SSE 命名空间，只有成功后才保存供后续访问复用，键中不含配对码。远程 Relay 和会话视图按需加载。构建清单分别列出首屏模块和离线安装需要的附加依赖。
+
+共享 Workbench 的浏览器 Web/H5 构建产物。
+
+单一构建适配全浏览器：桌面浏览器呈现 Web 形态，手机浏览器呈现 H5 形态，不依赖任何原生特权。详见[客户端](../../docs/zh-CN/architecture/clients.md)。
+
+支持两种自动启动模式：
+- **同源 Host 模式**：由 Host 直接托管（`/` 或 `/pair#<code>`）时，通过同源 HTTP/SSE 连接该 Host。
+- **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对任何 Host 时，远程入口会呈现双路径启动页（连接已有电脑 Host vs. 按系统识别的桌面端下载与源码 CLI 指引、预留的云端托管沙箱 Host 卡片，以及通过按钮或 `?demo=1` 触发的免安装浏览器交互 Demo——按需动态导入 `@ramulus/workbench-ui/fixtures` 并仅驻留内存，不增加 Service Worker 安装期预缓存体积）。
+
+需要热更新开发时，请运行 `pnpm dev:web` 并另行启动 `pnpm host` 或 `pnpm dev:host`（自动化验收可直接运行 `pnpm accept:env up` 一键拉起隔离测试端口全栈）。若 Host 使用了自定义端口或主目录，请在 Web 开发服务器侧设置匹配的 `RAMULUS_HOST_URL` 与 `RAMULUS_HOME`。Vite 开发代理会自动使用本机 Host 令牌为本机同源 HTTP、SSE 与 WebSocket 请求鉴权，并在开发态支持通过 `RAMULUS_ACCEPT_FAULT_FILE` 动态注入弱网/断网/断流故障（`pnpm accept:env fault`）。仅在 Vite 开发态与 `fixtures.html` 中（`import.meta.env.DEV`），支持通过 `?skipOnboarding=1&appearance=light|dark|system&locale=zh-CN|en|system&palette=...` 在首帧前预置外观、语言与引导状态；生产构建会完全忽略这些参数。
+
+打开头像菜单或**设置 › 通用**可切换全屏或安装 Ramulus。全屏控件同步跟随浏览器全屏变更事件；安装流程在浏览器支持时呼出原生安装提示，其他设备则展示浏览器菜单指引。通过明文 HTTP 远程访问时，Ramulus 会弹出每设备仅提示一次的 HTTPS 配置引导弹窗（用户关闭后在该设备永久静默，直至在**设置 › 通用**中手动再次打开），列出已配置或 Tailscale Serve 的 HTTPS 地址及局域网明文 HTTP 回退方案。安装前请先在 HTTPS 源地址完成一次配对。[Host HTTPS 配置](../host/README.zh-CN.md#设备访问)
+
+运行 `pnpm start:web` 可在 Host 上验证生产构建产物与浏览器配对流程。如需构建合成 UI 夹具页，运行 `pnpm --filter @ramulus/web build:fixtures` 生成 `dist-fixtures/`，再将 `RAMULUS_WEB_DIST` 显式设为该目录的绝对路径即可托管访问。
+
+生产版 HTML 预加载核心模块和当前语言包。常规同源访问会提前发起一次快照请求，在支持超时的环境中限时 30 秒。存储的校验器必须同时匹配查询路径和当前配对范围。远程页面、分享、配对、邀请及带片段的链接跳过这次读取。
+
+Service Worker 校验 HTML 中精确的构建标记。安装入口、远程外壳和已有会话的离线依赖时每批处理 6 项，复用上一版中哈希相同的资源。安装失败会丢弃未完成的缓存。根页面导航先返回缓存，再在后台检查更新。关闭省流模式时，激活后可预热当前语言包、编辑器、新建 Agent 模块及其静态依赖。其他懒加载分包在首次使用时缓存。API、配对和邀请请求绕过 Worker。
+
+关闭旧版标签页或选择「刷新」后，新 Worker 才会激活。只有请求激活的标签页会重载。新版 Worker 保留上一代外壳缓存，供其他标签页继续读取已缓存的带哈希 JS 与 CSS 分包。
+
+更新卡片直接从待激活的 Worker 读取版本、可选摘要和重要级别。有版本标签时可打开对应的 GitHub 发布说明，未标版本时可查看发布列表。选择「稍后」会在同源标签页中收起该构建的提示，「设置 › 关于与更新」仍保留刷新入口。页面在可见且联网时每 12 小时检查一次，也可在设置中手动检查。激活等待超过 10 秒后可重试。
+
+- 入口：`src/main.tsx`。挂载前会消费 PWA `manifest.webmanifest` 主屏快捷入口（`/?shortcut=new|pet|attention`）与系统分享目标（`/?share_title|text|url=...`）、启用多标签页共享 SSE（`sharedSseKey` / `sharedSse: true`）、并行启动 `store.start()` 与已保存活跃 Agent 或 Pet 会话预取（经 `readSavedActiveTarget`），同时按启动模式懒加载语言词典（远程 Relay 模式读取 `ramulus.workbench.remote.v1`，同源 Host 模式读取 `ramulus.workbench.v1`，通过 `@ramulus/i18n/runtime` 的 `resolveSavedLocale` + `loadCatalog`），使首屏词典加载与消息拉取并行重叠且零闪烁。在远程 Relay 模式（`src/remote-shell.ts`）下，浏览器 `navigator.connection` 网络提示会同步至 `store.directory.setNetworkType()`；在非回环源与远程 Relay 会话中，切入后台满 25 秒会自动软挂起（`store.suspend()`），切回前台即刻调用 `store.resume()` 以避免手机端半开 SSE 卡顿。模块加载期间页面绘制与当前主题配色匹配的枝杈标志，Workbench 首次提交后平滑淡出，启动失败时提供一键重载。
+- 工作区依赖：`@ramulus/core`、`@ramulus/client`、`@ramulus/workbench-ui`、`@ramulus/i18n`
+
+[源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

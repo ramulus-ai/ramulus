@@ -1,0 +1,242 @@
+import { RAMULUS_URLS } from "@ramulus/core";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import type { DesktopUpdateStatus, WebUpdateStatus } from "../platform.ts";
+import { openExternalUrl } from "../platform-io.ts";
+import { hasAnyDirtyFileSession, useAnyDirtyFileSession } from "../workbench/model/file-sessions.ts";
+import { useShell } from "./context.ts";
+
+const noSubscription = () => () => {};
+const noStatus = () => null;
+
+export function useWebUpdate() {
+  const updates = useShell().platform.webUpdates;
+  return useSyncExternalStore(updates?.subscribe ?? noSubscription, updates?.getState ?? noStatus, noStatus);
+}
+
+export function ReleaseNotes({ version }: { version?: string }) {
+  const api = useShell();
+  const t = useT();
+  const tag = version && /^\d+\.\d+\.\d+(?:-beta\.\d+)?$/.test(version) && !version.startsWith("0.0.0") ? version : "";
+  const url = RAMULUS_URLS.githubReleases + (tag ? `/tag/v${tag}` : "");
+  return (
+    <button type="button" className="release-notes" onClick={() => openExternalUrl(url, api.platform)}>
+      {t("updater.notes")}
+      <Icon name="externalLink" cls="xs" />
+    </button>
+  );
+}
+
+export function UpdateNotice({
+  placement,
+  desktopStatus,
+  slot,
+  hidden = false,
+}: {
+  placement: "floating" | "settings";
+  slot?: HTMLSpanElement | null;
+  hidden?: boolean;
+  desktopStatus?: DesktopUpdateStatus | null;
+}) {
+  const api = useShell();
+  const t = useT();
+  const web = useWebUpdate();
+  const updater = api.platform.desktop?.updater;
+  const [notice, setDesktop] = useState<DesktopUpdateStatus | null>(null);
+  const [installing, setInstalling] = useState(false);
+  const [installFailed, setInstallFailed] = useState(false);
+  const dirty = useAnyDirtyFileSession();
+  const [minimized, minimize] = useState<string | WebUpdateStatus["release"] | null>(null);
+  const card = useRef<HTMLElement>(null);
+  const expand = useRef<HTMLButtonElement>(null);
+  const settings = placement === "settings";
+
+  useEffect(() => {
+    if (!updater || settings) return;
+    let initialPending = true;
+    const unsubscribe = updater.onStatus((next) => {
+      initialPending = false;
+      setDesktop(next);
+      if (next.state !== "downloaded") {
+        setInstalling(false);
+        setInstallFailed(false);
+      }
+    });
+    void updater
+      .status()
+      .then((status) => {
+        if (initialPending) setDesktop(status);
+      })
+      .catch(() => {});
+    return () => {
+      initialPending = false;
+      unsubscribe();
+    };
+  }, [updater, settings]);
+
+  const desktop = settings ? desktopStatus : notice;
+  const ready = desktop?.state === "downloaded" && (settings || desktop.shouldNotify !== false);
+  const visible = ready || (web?.release && (!web.deferred || settings));
+  const version = (web?.release?.version || desktop?.availableVersion || "").replace(/^v/i, "");
+  const important = web?.release?.important || desktop?.urgency === "important";
+  const summary = web?.release?.summary || desktop?.releaseSummary;
+  const busy = installing || web?.state === "applying";
+  const failed = installFailed || web?.state === "applyFailed";
+  const canDefer = web ? !web.deferred : desktop?.shouldNotify !== false;
+  const title = t(important ? "updater.important" : "updater.ready");
+
+  const release = web?.release ?? (ready ? `${desktop.channel}:${version}:${desktop.urgency}` : null);
+  const collapsed = release && release === minimized;
+
+  // A routine reminder can shrink, but never disappear while it is being read or acted on.
+  useEffect(() => {
+    if (!visible || !release || hidden || settings || collapsed || important || busy || failed || dirty) return;
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      clearTimeout(timer);
+      if (document.hidden) return;
+      timer = setTimeout(() => {
+        if (card.current?.matches(":hover, :focus-within")) schedule();
+        else minimize(release);
+      }, 20_000);
+    };
+    schedule();
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [release, important, busy, failed, dirty, settings, hidden, visible, collapsed]);
+
+  if (!visible || hidden) return null;
+  if (collapsed && !settings && slot) {
+    return createPortal(
+      <button
+        ref={expand}
+        type="button"
+        className="btn sm update-entry"
+        aria-label={title}
+        data-tip={title}
+        aria-expanded={false}
+        onClick={() => {
+          minimize(null);
+          requestAnimationFrame(() => card.current?.focus({ preventScroll: true }));
+        }}
+      >
+        <Icon name="sparkles" cls="sm" />
+        <span className="ell">{title}</span>
+      </button>,
+      slot,
+    );
+  }
+
+  const later = async () => {
+    if (web) api.platform.webUpdates?.defer();
+    else if (updater) {
+      try {
+        const next = await updater.dismiss?.();
+        setDesktop(next ?? null);
+      } catch {
+        api.overlays.toast(t("updater.errorGeneric"), { kind: "err" });
+        return;
+      }
+    }
+    if (settings) api.ui.getState().set(() => ({ settings: null, settingsTarget: null }));
+    api.overlays.toast(t("updater.deferred"), {
+      action: { label: t("set.about"), run: () => api.openSettings("about", "set.desktop.updates") },
+    });
+  };
+
+  const apply = async () => {
+    if (busy || hasAnyDirtyFileSession()) return;
+    if (web) {
+      api.platform.webUpdates?.apply(() => !hasAnyDirtyFileSession());
+    } else if (updater) {
+      setInstalling(true);
+      setInstallFailed(false);
+      if (!(await updater.install().catch(() => false))) {
+        setInstalling(false);
+        setInstallFailed(true);
+      }
+    }
+  };
+
+  return (
+    <section
+      ref={card}
+      tabIndex={-1}
+      className={`update-notice is-${placement}`}
+      data-important={important || undefined}
+      data-update-version={version}
+      aria-label={title}
+    >
+      <div className="update-copy">
+        <div className="update-heading">
+          <span className="update-mark" aria-hidden="true">
+            <Icon name="sparkles" cls="sm" />
+          </span>
+          <strong role="status">{title}</strong>
+          {version && !version.startsWith("0.0.0") ? <span className="num">v{version}</span> : null}
+          {!settings ? (
+            <>
+              <button
+                type="button"
+                className="ibtn"
+                aria-label={t("set.about")}
+                data-tip={t("set.about")}
+                disabled={busy}
+                onClick={() => api.openSettings("about", "set.desktop.updates")}
+              >
+                <Icon name="gear" cls="sm" />
+              </button>
+              <button
+                type="button"
+                className="ibtn"
+                aria-label={t("updater.collapse")}
+                data-tip={t("updater.collapse")}
+                disabled={busy}
+                onClick={() => {
+                  minimize(release);
+                  requestAnimationFrame(() => expand.current?.focus({ preventScroll: true }));
+                }}
+              >
+                <Icon name="minus" cls="sm" />
+              </button>
+            </>
+          ) : null}
+        </div>
+        {summary ? <p className="update-summary">{summary}</p> : null}
+        <p>{t(web ? "updater.webEffect" : "updater.desktopEffect")}</p>
+        {dirty || failed ? (
+          <p className="update-warning" role="status">
+            {t(dirty ? "updater.unsaved" : "updater.applyFailed")}
+          </p>
+        ) : null}
+      </div>
+      <div className="update-actions">
+        <ReleaseNotes version={version} />
+        <div className="update-choices">
+          {canDefer ? (
+            <button type="button" className="btn ghost" disabled={busy} onClick={later}>
+              {t("updater.later")}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="btn primary"
+            disabled={busy || dirty}
+            aria-busy={busy || undefined}
+            onClick={apply}
+          >
+            {busy ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="xs" />}
+            {t(
+              busy ? "updater.applying" : failed ? "common.retry" : web ? "updater.refresh" : "updater.restartToUpdate",
+            )}
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}

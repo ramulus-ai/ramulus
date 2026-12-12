@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <external-path name="ramulus_external_images" path="." />
+  <cache-path name="ramulus_cache_files" path="." />
+  <files-path name="ramulus_internal_files" path="." />
+</paths>

@@ -1,0 +1,64 @@
+# @ramulus/core
+
+[English](README.md)
+
+`HostBindingsDocument` 的可选字段 `aiSharing` 记录本设备的共享选择。待完成的注册可暂存首次选择，直到配对成功。该偏好不授予 Host 操作权限。
+
+`AgentAccessSummary.depth` 和 `Assignment.depth` 记录委派层级。Agent 树的深度、直属子 Agent 数和树内总数均无固定上限。
+
+`Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。
+
+`goalState` 允许独立于 `goals` 观察目标。`SlashCommand` 可声明已验证的 `goalActions`，并在启动依赖只读模式排除的工具时标记 `goalRequiresTools`。
+
+`agent.send`、`agent.create` 和 `pet.send` 可携带原草稿版本 `syncedDraftRevision`。首次接受命令时，Host 仅可清除已授权目标上版本完全匹配的草稿。未绑定版本的命令和回执重放都不会修改草稿。主动删除也需要指定版本，`continuity.draft.updated` 携带保存或删除的草稿版本，供客户端忽略过期更新。
+
+`Readiness.probeFailure` 区分原生探测失败和成功返回空目录的情况。精简投影中的 `modelRevision` 标识完整目录。客户端使用 `ExecutorModelsCatalog.revisions` 将补全的列表与各自的投影匹配。
+
+Host 正在复核、探测失败、返回空列表或等待确认缩减时，`Readiness.catalogFallback` 携带原因和上次确认时间，不代表已授权或可以运行。凭据或隔离配置的可选字段 `configRevision` 随启动配置变化，常规验证不改变它。
+
+`AgentEventQueue` 在保证事件顺序的同时，向进程驱动会话与内置工具流提供生产者背压。消费者在观察到会话结束前会先排空队列中的全部记录。
+
+`ContextUsageSummary.compaction` 标记最近一次压缩，`tokensBefore` 记录压缩前的窗口用量。此时若 `contextTokens` 为空，说明仍在等待压缩后的用量。
+
+Pet 设置与 Host 调度共享 `pet.ts` 中的执行器选择规则。Worker 执行会先将 Pet 的主覆盖应用到 Host Worker 默认值上，再应用 Pet 自身的 Worker 覆盖。
+
+语音契约涵盖 Host 本地离线语音转文字模型（`VoiceSttProvider`、`VoiceTranscribeResult`、`VoiceRoutes.transcribe`）以及回复语音合成。
+
+加载配置时由 `VoiceConfig` 提供默认值。`VoiceConfigUpdate` 仅携带发生变更的字段，因此调整播放偏好不会覆盖当前启用的转写模型。
+
+Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen CustomVoice 使用共享预设列表中的具名音色，并支持保存在 Host 语音配置中的可选表达指令。当 Qwen 是当前选中且启用的本地模型时，可选的常驻预热偏好生效。Qwen 流式媒体类型约定为 24 kHz、单声道、有符号 16 位网络字节序采样。
+
+纯领域规则、契约 Schema（zod）、身份标识与归属模型。
+
+`permission-settings.ts` 定义 Host 的 Agent 默认权限、工作区记忆、「完全访问」确认状态与版本化更新。客户端通过快照与事件解码读取这些设置。
+
+定时调度契约描述绑定到 Workspace 的自动化任务、运行记录及其变更操作。日历模块针对给定周期、参考时刻与 IANA 时区确定性地计算触发时间。
+
+`McpHealthReport` 的账号摘要限于该服务器的 MCP OAuth 账号和已配置的请求头账号。
+
+`ProfileProbeResult` 通过 Host API 承载隔离 Agent Profile 的认证状态与账号摘要。
+
+`UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
+
+[浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
+
+Computer 契约包含二进制媒体帧格式，以及用于限制接收窗口的直连 WebSocket 帧确认消息；确认消息可附带查看器的 60 或 90 FPS 播放上限。
+
+Computer 统计信封可连同守护进程的输出帧率一起携带采集与编码器的测量数据。
+
+`probeSeq` 标识新的 RTT 样本。`allowPublicDirect` 与 `allowManagedTurn` 相互独立，默认都关闭。托管分配契约检查两份独立的短期凭据和仅限中继的 ICE 策略。
+
+不包含任何 UI、Host、SQLite 或 Provider 会话逻辑，由客户端与 Host 两侧共享。
+
+归档控制既可查询单个 Agent，也可为完整 Agent 列表构建一份定时任务阻塞索引；两者均取最近一个未归档的定时后代，同级并列按输入顺序决胜。
+
+GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
+
+统一标识符与标记规则（`identifiers.ts`）定义内置执行器 ID、多 Host `<source>~<encoded>` 作用域辅助函数、Ramulus 与原生会话 ID 解析/格式化（支持 `custom:<slug>` 执行器及冒号/斜杠）、带前缀实体分类、规范 `ramulus://` / `artifact:` URI 解析/格式化、通用 `::directive{...}` 解析、代码块围栏安全的协议信封扫描（`<ramulus-*>`、`<carried_context>`、`<system-reminder>`、`<!-- ramulus:human:start -->`），以及单一来源的纯文本/朗读/预览/富文本导出降级规则。参见 [标识符与引用](../../docs/zh-CN/architecture/identifiers-and-references.md)。
+
+容错读模型解码（`text-bounds.ts`、`resilience.ts`）为 Host 投影元数据（`AssignmentBlockerDetail`、`PetStreamPhase`、`ComputerTarget`、`PetPendingPermission`、`PetTurn`、`NotificationRecord`、`BrowserSession`、`Agent.pendingNativeTitle`）提供 UTF-16 代理对安全的有界显示截断，并提供分层故障隔离解码器（`parseSnapshotResilient`、`parseHostEventResilient`、`parseConversationResilient`），在保持对 Tier-A 结构身份/游标字段和调用方写入命令严格校验的前提下，对单个畸形记录进行挽救或隔离。
+
+- 入口：`src/index.ts`
+- Workspace 依赖：无
+
+[源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)

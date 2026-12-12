@@ -1,0 +1,813 @@
+// @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createHostStore } from "@ramulus/client";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { Profiler, StrictMode, useEffect, useRef } from "react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ComputerCanvas } from "../computer/ComputerCanvas.tsx";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { HostProvider } from "../host.tsx";
+import { I18nProvider, type T } from "../i18n.tsx";
+import { webPlatform } from "../platform.ts";
+import { createGroup, panes, splitWith } from "../state/layout.ts";
+import { createUiStore, UiContext } from "../state/ui-store.ts";
+import type { Overlays } from "../ui/overlays.tsx";
+import { createWorkbenchActions } from "../workbench/actions.tsx";
+import { BrowserDevToolsPanel } from "../workbench/browser/BrowserDevToolsPanel.tsx";
+import { BrowserSurface } from "../workbench/browser/BrowserSurface.tsx";
+import HtmlPreview from "../workbench/preview/HtmlPreview.tsx";
+import { createShellApi } from "./api.ts";
+import { ShellContext } from "./context.ts";
+import { beginShellResize, isShellResizing } from "./resize-phase.ts";
+import { Stage } from "./Stage.tsx";
+import { animateTabPanelReveal } from "./stage-motion.ts";
+import { TAB_DRAG_TYPE } from "./TreeRow.tsx";
+import type { DestDef } from "./types.ts";
+
+function stubOverlays(): Overlays {
+  const noop = () => () => {};
+  return {
+    popover: noop,
+    menu: noop,
+    dialog: noop,
+    confirm: async () => false,
+    toast: () => {},
+    closeAll: () => {},
+    hasOverlay: () => false,
+  };
+}
+
+function mockRect(el: Element, rect: { left: number; top: number; width: number; height: number }) {
+  const full = {
+    x: rect.left,
+    y: rect.top,
+    left: rect.left,
+    top: rect.top,
+    width: rect.width,
+    height: rect.height,
+    right: rect.left + rect.width,
+    bottom: rect.top + rect.height,
+    toJSON: () => ({}),
+  };
+  vi.spyOn(el, "getBoundingClientRect").mockReturnValue(full as DOMRect);
+  return full;
+}
+
+describe("Session split-drag performance, webview shielding, cross-pane preservation, and resize freeze", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+    document.documentElement.classList.remove(
+      "tab-dragging",
+      "touch-dragging",
+      "stage-drag-active",
+      "is-shell-resizing",
+    );
+  });
+
+  it("enforces CSS shielding for webview/iframe during drag, removes universal .tab-dragging *, and removes hardcoded browser backdrop-filter blurs", () => {
+    const baseCss = readFileSync(resolve(import.meta.dirname, "../styles/base.css"), "utf8");
+    const shellCss = readFileSync(resolve(import.meta.dirname, "../styles/shell.css"), "utf8");
+    const browserCss = readFileSync(resolve(import.meta.dirname, "../workbench/browser/browser.css"), "utf8");
+
+    // Webviews & iframes must not swallow pointer/drag events during tab drag, touch drag, or HTML5 sidebar drag.
+    expect(shellCss).toContain(":root:is(.tab-dragging, .touch-dragging, .stage-drag-active)");
+    expect(shellCss).toContain(":is(iframe, .wbb-webview, .wbb-dt-webview, .wbb-iframe, [partition])");
+    expect(shellCss).toContain(':root.is-shell-resizing [data-resize-frozen="true"]');
+
+    // Drag states pause expensive GPU blur without universal descendant style invalidation,
+    // and outrank base.css non-native `:root:not(...)[data-appearance]` specificity.
+    expect(shellCss).not.toContain(".tab-dragging *");
+    expect(shellCss).toMatch(/:root\.tab-dragging,\s*\n:root\.stage-drag-active,\s*\n:root\.is-shell-resizing/);
+    expect(baseCss).toMatch(
+      /:root:is\(\.tab-dragging,\s*\.stage-drag-active,\s*\.is-shell-resizing\)\s*\{[\s\S]*?--glass-blur:\s*none !important;/,
+    );
+
+    // Drop zone transitions stay GPU-composited (no left/top/width/height layout transitions).
+    const dropZoneBlock = /\.drop-zone\s*\{[\s\S]*?\n\}/.exec(shellCss)?.[0] ?? "";
+    expect(dropZoneBlock).not.toMatch(/\b(left|top|width|height)\s+var\(/);
+
+    // Remote browser bar & IME pill must use theme blur tokens so resize/drag pause disables them cleanly.
+    expect(browserCss).not.toMatch(/backdrop-filter:\s*blur\(/);
+
+    // Keep-alive inactive Browser panels must keep their layout box (content-visibility: visible) so
+    // switching back to a Browser tab never triggers an OOPIF layout collapse/jump.
+    expect(shellCss).toMatch(
+      /\.pane-body\s*>\s*\[data-tab-panel\^="browser:"\]\[data-inactive="true"\]\s*\{[\s\S]*?content-visibility:\s*visible;/,
+    );
+
+    // Co-Pilot drawer must slide via GPU-composited transform and never animate margin-right across webview frames.
+    expect(browserCss).not.toMatch(
+      /\.wbb-body\s*>\s*:not\(\.wbb-copilot-drawer\)\s*\{[\s\S]*?transition:\s*margin-right/,
+    );
+    expect(browserCss).toMatch(/\.wbb-copilot-drawer\s*\{[\s\S]*?transform:\s*translate3d\(100%,\s*0,\s*0\);/);
+
+    // Tab reveal motion must skip WAAPI opacity animation on embedded Browser webview panels to prevent Viz RenderPass flicker.
+    const hostPanel = document.createElement("div");
+    const fakeWv = document.createElement("webview");
+    fakeWv.className = "wbb-webview";
+    hostPanel.appendChild(fakeWv);
+    const animateSpy = vi.fn();
+    hostPanel.animate = animateSpy as unknown as HTMLElement["animate"];
+    animateTabPanelReveal(hostPanel);
+    expect(animateSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps <webview src> frozen across in-page SPA navigations so React never triggers duplicate Electron loadURL jumps", () => {
+    const i18n = createI18n("en");
+    const nativeMockAdapter = {
+      nativeWebview: true,
+      setGuestVisibility: vi.fn(async () => {}),
+    } as unknown as Parameters<typeof BrowserSurface>[0]["adapter"];
+    const onStateChange = vi.fn();
+
+    const { container, rerender } = render(
+      <I18nProvider i18n={i18n}>
+        <BrowserSurface
+          url="https://example.com/start"
+          profileId="default"
+          zoom={1}
+          appearance="dark"
+          viewportDims={null}
+          viewportKind="responsive"
+          adapter={nativeMockAdapter}
+          onScaleChange={() => {}}
+          onStateChange={onStateChange}
+          onLoadError={() => {}}
+          onOpenExternal={() => {}}
+          onGoStart={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    const wv = container.querySelector(".wbb-webview") as HTMLElement & Record<string, unknown>;
+    expect(wv).toBeTruthy();
+    expect(wv.getAttribute("src")).toBe("https://example.com/start");
+    expect(container.querySelector(".wbb-stage")?.getAttribute("data-appearance")).toBe("dark");
+
+    const setAttrSpy = vi.spyOn(wv, "setAttribute");
+    // Simulate SPA route push (`did-navigate-in-page`) followed by parent passing the new `url` prop back down.
+    const navEv = new Event("did-navigate-in-page") as Event & { url: string; isMainFrame: boolean };
+    navEv.url = "https://example.com/docs#section-2";
+    navEv.isMainFrame = true;
+    wv.canGoBack = () => true;
+    wv.canGoForward = () => false;
+    wv.dispatchEvent(navEv);
+
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <BrowserSurface
+          url="https://example.com/docs#section-2"
+          profileId="default"
+          zoom={1}
+          appearance="dark"
+          viewportDims={null}
+          viewportKind="responsive"
+          adapter={nativeMockAdapter}
+          onScaleChange={() => {}}
+          onStateChange={onStateChange}
+          onLoadError={() => {}}
+          onOpenExternal={() => {}}
+          onGoStart={() => {}}
+        />
+      </I18nProvider>,
+    );
+
+    // React must NEVER mutate the `src` DOM attribute on the mounted <webview>!
+    expect(setAttrSpy.mock.calls.filter(([name]) => name === "src")).toHaveLength(0);
+    expect(wv.getAttribute("src")).toBe("https://example.com/start");
+  });
+
+  it("preserves live Browser, Terminal, and Computer session DOM/React instances across drag-to-split and pane merges while keeping duplicate copies independent", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+    ui.getState().set(() => ({
+      ws: "ws-1",
+      onboarded: true,
+      groups: {
+        "workbench@ws-1": createGroup(["agent:a1", "browser:b1", "term:t1", "computer:c1"], "p1"),
+      },
+    }));
+    const i18n = createI18n("en");
+    const t: T = (key, values) => translate(i18n, key, values);
+
+    const mounts = new Map<string, number>();
+    const unmounts = new Map<string, number>();
+    const seenPaneByKey = new Map<string, string[]>();
+
+    function TrackedTab({ tabKey, paneId }: { tabKey: string; paneId: string }) {
+      const keyRef = useRef(tabKey);
+      useEffect(() => {
+        const k = keyRef.current;
+        mounts.set(k, (mounts.get(k) ?? 0) + 1);
+        return () => {
+          unmounts.set(k, (unmounts.get(k) ?? 0) + 1);
+        };
+      }, []);
+      const list = seenPaneByKey.get(tabKey) ?? [];
+      if (list[list.length - 1] !== paneId) {
+        list.push(paneId);
+        seenPaneByKey.set(tabKey, list);
+      }
+      return (
+        <div className="tracked-session" data-tracked-key={tabKey} data-tracked-pane={paneId}>
+          {tabKey.startsWith("browser:") ? <div className="wbb-webview" /> : null}
+        </div>
+      );
+    }
+
+    const wbDest: DestDef = {
+      id: "workbench",
+      label: "rail.workbench",
+      icon: "panels",
+      Crumb: () => null,
+      tabs: {
+        seed: () => ["agent:a1"],
+        useInfo: (key) => ({ title: key }),
+        Render: ({ tabKey, paneId }) => <TrackedTab tabKey={tabKey} paneId={paneId} />,
+        bodyFlex: () => true,
+      },
+    };
+    const singleDest = (id: DestDef["id"]): DestDef => ({
+      id,
+      label: "rail.workbench",
+      icon: "panels",
+      Crumb: () => null,
+      Single: () => null,
+    });
+    const dests: Record<DestDef["id"], DestDef> = {
+      workbench: wbDest,
+      computer: singleDest("computer"),
+      pet: singleDest("pet"),
+      history: singleDest("history"),
+      plans: singleDest("plans"),
+      spec: singleDest("spec"),
+      library: singleDest("library"),
+    };
+    const api = createShellApi({
+      ui,
+      host,
+      overlays: stubOverlays(),
+      platform: webPlatform(),
+      dests,
+      t,
+      actions: createWorkbenchActions,
+    });
+
+    let stageRenderCount = 0;
+    const origRaf = globalThis.requestAnimationFrame;
+    const origCancelRaf = globalThis.cancelAnimationFrame;
+    const rafQueue: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+    const flushRaf = () => {
+      const items = rafQueue.splice(0, rafQueue.length);
+      for (const cb of items) cb(performance.now());
+    };
+
+    try {
+      render(
+        <I18nProvider i18n={i18n}>
+          <HostProvider store={host}>
+            <UiContext.Provider value={ui}>
+              <ShellContext.Provider value={api}>
+                <Profiler
+                  id="stage"
+                  onRender={() => {
+                    stageRenderCount += 1;
+                  }}
+                >
+                  <Stage dest={wbDest} />
+                </Profiler>
+              </ShellContext.Provider>
+            </UiContext.Provider>
+          </HostProvider>
+        </I18nProvider>,
+      );
+
+      // Select browser:b1, term:t1, computer:c1 so all three live in p1's keep-alive pool.
+      for (const tabKey of ["browser:b1", "term:t1", "computer:c1", "browser:b1"]) {
+        const tabEl = document.querySelector<HTMLElement>(`.tab[data-key="${tabKey}"]`);
+        expect(tabEl).toBeTruthy();
+        fireEvent.click(tabEl!);
+      }
+
+      const origBrowserHost = document.querySelector<HTMLElement>('.pane-body > [data-tab-panel="browser:b1"]')!;
+      const origBrowserNode = origBrowserHost.querySelector<HTMLElement>(".tracked-session")!;
+      const origTermNode = document.querySelector<HTMLElement>('[data-tab-panel="term:t1"] .tracked-session')!;
+      const origCompNode = document.querySelector<HTMLElement>('[data-tab-panel="computer:c1"] .tracked-session')!;
+      expect(origBrowserHost).toBeTruthy();
+      expect(origBrowserNode).toBeTruthy();
+      expect(origTermNode).toBeTruthy();
+      expect(origCompNode).toBeTruthy();
+      expect(mounts.get("browser:b1")).toBe(1);
+      expect(mounts.get("term:t1")).toBe(1);
+      expect(mounts.get("computer:c1")).toBe(1);
+
+      // Mock pane geometry so pointer drag resolves right split zone purely from cached pane rects.
+      const p1El = document.querySelector<HTMLElement>('.pane[data-pane="p1"]')!;
+      mockRect(p1El, { left: 0, top: 0, width: 1000, height: 700 });
+      const stripEl = p1El.querySelector<HTMLElement>(".tabs .strip")!;
+      mockRect(stripEl, { left: 0, top: 0, width: 800, height: 36 });
+
+      const browserTab = document.querySelector<HTMLElement>('.tab[data-key="browser:b1"]')!;
+      const captureSpy = vi.fn();
+      const releaseSpy = vi.fn();
+      browserTab.setPointerCapture = captureSpy;
+      browserTab.hasPointerCapture = () => true;
+      browserTab.releasePointerCapture = releaseSpy;
+
+      // Start dragging browser:b1 tab across multiple frames inside the right split zone.
+      fireEvent.pointerDown(browserTab, { pointerId: 7, pointerType: "mouse", button: 0, clientX: 120, clientY: 18 });
+      act(() => {
+        fireEvent.pointerMove(window, { pointerId: 7, pointerType: "mouse", buttons: 1, clientX: 860, clientY: 320 });
+        flushRaf();
+      });
+
+      expect(document.documentElement.classList.contains("tab-dragging")).toBe(true);
+      expect(captureSpy).toHaveBeenCalledWith(7);
+      const ghostEl = document.querySelector<HTMLElement>(".tab-ghost")!;
+      expect(ghostEl).toBeTruthy();
+      const initialTransform = ghostEl.style.transform;
+
+      // Moving within the same right split zone updates ghost transform imperatively with ZERO Stage re-renders!
+      const rendersAfterZoneEnter = stageRenderCount;
+      act(() => {
+        for (let step = 1; step <= 8; step++) {
+          fireEvent.pointerMove(window, {
+            pointerId: 7,
+            pointerType: "mouse",
+            buttons: 1,
+            clientX: 860 + step * 5,
+            clientY: 320 + step * 4,
+          });
+          flushRaf();
+        }
+      });
+      expect(stageRenderCount).toBe(rendersAfterZoneEnter);
+      expect(ghostEl.style.transform).not.toBe(initialTransform);
+
+      // Drop browser:b1 onto the right edge -> splits into a new pane WITHOUT unmounting browser:b1!
+      act(() => {
+        fireEvent.pointerUp(window, { pointerId: 7, pointerType: "mouse", clientX: 900, clientY: 352 });
+      });
+      expect(document.documentElement.classList.contains("tab-dragging")).toBe(false);
+      expect(releaseSpy).toHaveBeenCalledWith(7);
+
+      const splitPanes = panes(api.group().root);
+      expect(splitPanes).toHaveLength(2);
+      const p2Id = splitPanes[1]!.id;
+      expect(splitPanes[1]!.tabs).toEqual(["browser:b1"]);
+
+      // Browser tab moved to p2 as direct child of `.pane-body` with exact same DOM & zero unmount!
+      const movedHost = document.querySelector<HTMLElement>(
+        `.pane[data-pane="${p2Id}"] .pane-body > [data-tab-panel="browser:b1"]`,
+      )!;
+      expect(movedHost).toBe(origBrowserHost);
+      expect(movedHost.querySelector(".tracked-session")).toBe(origBrowserNode);
+      expect(mounts.get("browser:b1")).toBe(1);
+      expect(unmounts.get("browser:b1") ?? 0).toBe(0);
+      expect(seenPaneByKey.get("browser:b1")).toEqual(["p1", p2Id]);
+
+      // Move term:t1 and computer:c1 into p2 via layout dropKey -> both preserve DOM and zero unmounts!
+      act(() => {
+        api.updateGroup((g) => ({
+          ...splitWith(g, "term:t1", "down", p2Id, (prefix) => `${prefix}-term`, { fromId: "p1" }),
+        }));
+      });
+      const termPane = panes(api.group().root).find((p) => p.tabs.includes("term:t1"))!;
+      expect(
+        document.querySelector(
+          `.pane[data-pane="${termPane.id}"] .pane-body > [data-tab-panel="term:t1"] .tracked-session`,
+        ),
+      ).toBe(origTermNode);
+      expect(mounts.get("term:t1")).toBe(1);
+      expect(unmounts.get("term:t1") ?? 0).toBe(0);
+
+      // Open an explicit second copy of `agent:a1` in another pane -> gets its own independent instance!
+      act(() => {
+        api.openTab("agent:a1", { dest: "workbench", split: "right", paneId: "p1" });
+      });
+      expect(document.querySelectorAll('[data-tab-panel="agent:a1"]')).toHaveLength(2);
+
+      // Verify HTML5 TAB_DRAG_TYPE toggles stage-drag-active cleanly.
+      const fakeDragStart = new Event("dragstart", { bubbles: true }) as DragEvent;
+      Object.defineProperty(fakeDragStart, "dataTransfer", {
+        value: { types: [TAB_DRAG_TYPE] },
+      });
+      window.dispatchEvent(fakeDragStart);
+      expect(document.documentElement.classList.contains("stage-drag-active")).toBe(true);
+      window.dispatchEvent(new Event("dragend"));
+      expect(document.documentElement.classList.contains("stage-drag-active")).toBe(false);
+
+      // Verify split Divider coalesces rapid pointermoves into 1 rAF paint and commits final ratio cleanly.
+      const splitEl = document.querySelector<HTMLElement>(".split")!;
+      const dividerEl = splitEl.querySelector<HTMLElement>(":scope > .divider")!;
+      expect(splitEl).toBeTruthy();
+      expect(dividerEl).toBeTruthy();
+      mockRect(splitEl, { left: 0, top: 0, width: 1000, height: 700 });
+      mockRect(dividerEl, { left: 497, top: 0, width: 6, height: 700 });
+      const setPropSpy = vi.spyOn(splitEl.style, "setProperty");
+
+      fireEvent.pointerDown(dividerEl, { pointerId: 19, pointerType: "mouse", button: 0, clientX: 500, clientY: 300 });
+      expect(isShellResizing()).toBe(true);
+      setPropSpy.mockClear();
+      // Dispatch 5 rapid pointermoves before a single rAF ticks -> 0 synchronous CSS writes!
+      for (const x of [520, 540, 560, 580, 620]) {
+        fireEvent.pointerMove(window, { pointerId: 19, pointerType: "mouse", buttons: 1, clientX: x, clientY: 300 });
+      }
+      expect(setPropSpy).not.toHaveBeenCalled();
+      // Flush 1 animation frame -> paints latest ratio (0.62) in a single coalesced pass!
+      act(() => {
+        flushRaf();
+      });
+      expect(setPropSpy).toHaveBeenCalledWith("--a", "0.62fr");
+      expect(setPropSpy).toHaveBeenCalledWith("--b", `${1 - 0.62}fr`);
+      expect(setPropSpy).toHaveBeenCalledTimes(2);
+
+      // Final pointermove followed immediately by pointerup (without waiting for rAF) commits cleanly!
+      fireEvent.pointerMove(window, { pointerId: 19, pointerType: "mouse", buttons: 1, clientX: 650, clientY: 300 });
+      fireEvent.pointerUp(window, { pointerId: 19, pointerType: "mouse", clientX: 650, clientY: 300 });
+      expect(isShellResizing()).toBe(false);
+      expect(splitEl.style.getPropertyValue("--a")).toBe("0.65fr");
+    } finally {
+      vi.stubGlobal("requestAnimationFrame", origRaf);
+      vi.stubGlobal("cancelAnimationFrame", origCancelRaf);
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("freezes responsive BrowserSurface & HtmlPreview boxes during isShellResizing() and updates fixed viewport scale imperatively until settle", async () => {
+    const i18n = createI18n("en");
+    const onScaleChange = vi.fn();
+
+    // Stub ResizeObserver so we can trigger deterministic resize ticks during drag.
+    const observers: Array<{ cb: ResizeObserverCallback; targets: Set<Element> }> = [];
+    const origRO = globalThis.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private rec: { cb: ResizeObserverCallback; targets: Set<Element> };
+        constructor(cb: ResizeObserverCallback) {
+          this.rec = { cb, targets: new Set() };
+          observers.push(this.rec);
+        }
+        observe(el: Element) {
+          this.rec.targets.add(el);
+        }
+        unobserve(el: Element) {
+          this.rec.targets.delete(el);
+        }
+        disconnect() {
+          this.rec.targets.clear();
+        }
+      },
+    );
+
+    const nativeMockAdapter = { nativeWebview: true } as unknown as Parameters<typeof BrowserSurface>[0]["adapter"];
+    const dtClient = createFixtureClient({ script: false, latencyMs: 0 });
+    const dtHost = createHostStore(dtClient, { reconnectDelayMs: 50 });
+    const dtUi = createUiStore(null);
+    const dtApi = createShellApi({
+      ui: dtUi,
+      host: dtHost,
+      overlays: stubOverlays(),
+      platform: webPlatform(),
+      dests: {
+        workbench: { id: "workbench", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        computer: { id: "computer", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        pet: { id: "pet", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        history: { id: "history", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        plans: { id: "plans", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        spec: { id: "spec", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        library: { id: "library", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+      },
+      t: (key, values) => translate(i18n, key, values),
+      actions: createWorkbenchActions,
+    });
+
+    try {
+      const { rerender } = render(
+        <I18nProvider i18n={i18n}>
+          <ShellContext.Provider value={dtApi}>
+            <BrowserSurface
+              url="https://example.com"
+              profileId="default"
+              zoom={1}
+              appearance="system"
+              viewportDims={null}
+              viewportKind="responsive"
+              adapter={nativeMockAdapter}
+              onScaleChange={onScaleChange}
+              onStateChange={() => {}}
+              onLoadError={() => {}}
+              onOpenExternal={() => {}}
+              onGoStart={() => {}}
+            />
+            <BrowserDevToolsPanel
+              nativeDesktop
+              dock="bottom"
+              mountGen={1}
+              url="https://example.com"
+              title="Example"
+              profileId="default"
+              viewportLabel={null}
+              zoom={1}
+              errorCount={0}
+              warningCount={0}
+              canSendToAgent={false}
+              onDockChange={() => {}}
+              onClose={() => {}}
+              onDevToolsGuestReady={() => {}}
+            />
+            <HtmlPreview html="<h1>Hello</h1>" ws="ws-1" path="demo.html" />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+
+      const frameInner = document.querySelector<HTMLElement>(".wbb-frame-inner")!;
+      const dtWebview = document.querySelector<HTMLElement>(".wbb-dt-webview")!;
+      const htmlFrame = document.querySelector<HTMLElement>(".preview-html-frame")!;
+      Object.defineProperty(frameInner, "offsetWidth", { configurable: true, value: 720 });
+      Object.defineProperty(frameInner, "offsetHeight", { configurable: true, value: 540 });
+      Object.defineProperty(dtWebview, "offsetWidth", { configurable: true, value: 720 });
+      Object.defineProperty(dtWebview, "offsetHeight", { configurable: true, value: 260 });
+      Object.defineProperty(htmlFrame, "offsetWidth", { configurable: true, value: 640 });
+      Object.defineProperty(htmlFrame, "offsetHeight", { configurable: true, value: 480 });
+
+      // Responsive mode should not even register a ResizeObserver on BrowserSurface.
+      const stageEl = document.querySelector<HTMLElement>(".wbb-stage")!;
+      expect(observers.some((o) => o.targets.has(stageEl))).toBe(false);
+
+      // Starting a shell resize freezes page webview, docked DevTools webview, and HTML preview iframe.
+      const endResize = beginShellResize();
+      expect(isShellResizing()).toBe(true);
+      expect(frameInner.dataset.resizeFrozen).toBe("true");
+      expect(frameInner.style.getPropertyValue("--resize-freeze-w")).toBe("720px");
+      expect(frameInner.style.getPropertyValue("--resize-freeze-h")).toBe("540px");
+      expect(dtWebview.dataset.resizeFrozen).toBe("true");
+      expect(dtWebview.style.getPropertyValue("--resize-freeze-w")).toBe("720px");
+      expect(dtWebview.style.getPropertyValue("--resize-freeze-h")).toBe("260px");
+      expect(htmlFrame.dataset.resizeFrozen).toBe("true");
+      expect(htmlFrame.style.getPropertyValue("--resize-freeze-w")).toBe("640px");
+      expect(htmlFrame.style.getPropertyValue("--resize-freeze-h")).toBe("480px");
+
+      // Releasing shell resize unfreezes immediately so each embedded page reflows once.
+      endResize();
+      expect(isShellResizing()).toBe(false);
+      expect(frameInner.dataset.resizeFrozen).toBeUndefined();
+      expect(frameInner.style.getPropertyValue("--resize-freeze-w")).toBe("");
+      expect(dtWebview.dataset.resizeFrozen).toBeUndefined();
+      expect(htmlFrame.dataset.resizeFrozen).toBeUndefined();
+
+      // Switch BrowserSurface into fixed device viewport mode (phone 390x844):
+      // during isShellResizing(), ResizeObserver updates DOM transform imperatively without calling onScaleChange.
+      let stageW = 600;
+      let stageH = 900;
+      Object.defineProperty(stageEl, "clientWidth", { configurable: true, get: () => stageW });
+      Object.defineProperty(stageEl, "clientHeight", { configurable: true, get: () => stageH });
+
+      onScaleChange.mockClear();
+      rerender(
+        <I18nProvider i18n={i18n}>
+          <ShellContext.Provider value={dtApi}>
+            <BrowserSurface
+              url="https://example.com"
+              profileId="default"
+              zoom={1}
+              appearance="system"
+              viewportDims={{ width: 390, height: 844 }}
+              viewportKind="phone"
+              adapter={nativeMockAdapter}
+              onScaleChange={onScaleChange}
+              onStateChange={() => {}}
+              onLoadError={() => {}}
+              onOpenExternal={() => {}}
+              onGoStart={() => {}}
+            />
+            <HtmlPreview html="<h1>Hello</h1>" ws="ws-1" path="demo.html" />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      expect(onScaleChange).toHaveBeenCalledTimes(1);
+      onScaleChange.mockClear();
+
+      const endFixedResize = beginShellResize();
+      // Fixed viewport does NOT freeze inner dims (it scales via transform).
+      expect(frameInner.dataset.resizeFrozen).toBeUndefined();
+      stageW = 320;
+      stageH = 600;
+      for (const o of observers) {
+        if (o.targets.has(stageEl)) o.cb([], {} as ResizeObserver);
+      }
+      // Zero React onScaleChange re-renders during drag!
+      expect(onScaleChange).not.toHaveBeenCalled();
+
+      // Settling flushes exact scale once.
+      act(() => {
+        endFixedResize();
+      });
+      await waitFor(() => expect(onScaleChange).toHaveBeenCalledTimes(1));
+    } finally {
+      dtHost.stop();
+      dtClient.dispose();
+      vi.stubGlobal("ResizeObserver", origRO);
+    }
+  });
+
+  it("defers ComputerCanvas React state & canvas reallocation during isShellResizing() while settling cleanly on release", () => {
+    const i18n = createI18n("en");
+    const observers: Array<{ cb: ResizeObserverCallback; targets: Set<Element> }> = [];
+    const origRO = globalThis.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private rec: { cb: ResizeObserverCallback; targets: Set<Element> };
+        constructor(cb: ResizeObserverCallback) {
+          this.rec = { cb, targets: new Set() };
+          observers.push(this.rec);
+        }
+        observe(el: Element) {
+          this.rec.targets.add(el);
+        }
+        unobserve(el: Element) {
+          this.rec.targets.delete(el);
+        }
+        disconnect() {
+          this.rec.targets.clear();
+        }
+      },
+    );
+
+    let renderCount = 0;
+    try {
+      render(
+        <I18nProvider i18n={i18n}>
+          <Profiler
+            id="computer-canvas"
+            onRender={() => {
+              renderCount += 1;
+            }}
+          >
+            <ComputerCanvas />
+          </Profiler>
+        </I18nProvider>,
+      );
+
+      const stage = document.querySelector<HTMLElement>(".comp-canvas-stage")!;
+      expect(stage).toBeTruthy();
+      let boxW = 800;
+      const boxH = 600;
+      vi.spyOn(stage, "getBoundingClientRect").mockImplementation(
+        () =>
+          ({
+            x: 0,
+            y: 0,
+            left: 0,
+            top: 0,
+            width: boxW,
+            height: boxH,
+            right: boxW,
+            bottom: boxH,
+            toJSON: () => ({}),
+          }) as DOMRect,
+      );
+
+      const baselineRenders = renderCount;
+      const endResize = beginShellResize();
+      for (const nextW of [760, 720, 680, 640, 600]) {
+        boxW = nextW;
+        for (const o of observers) {
+          if (o.targets.has(stage)) o.cb([], {} as ResizeObserver);
+        }
+      }
+      // Zero React re-renders during active shell split drag!
+      expect(renderCount).toBe(baselineRenders);
+
+      // Releasing shell resize commits the final settled viewport size once.
+      act(() => {
+        endResize();
+      });
+      expect(renderCount).toBe(baselineRenders + 1);
+    } finally {
+      vi.stubGlobal("ResizeObserver", origRO);
+    }
+  });
+
+  it("keeps split panes and session tab panels mounted under React StrictMode across divider resize", () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+    const i18n = createI18n("en");
+    const t: T = (key, values) => translate(i18n, key, values);
+
+    const dest: DestDef = {
+      id: "workbench",
+      label: "rail.workbench",
+      icon: "panels",
+      Crumb: () => null,
+      tabs: {
+        seed: () => ["browser:b1", "term:t1"],
+        useInfo: (key) => ({ title: key }),
+        Render: ({ tabKey }) => <div className="strict-session">{tabKey}</div>,
+        bodyFlex: () => true,
+      },
+    };
+    const singleDest = (id: DestDef["id"]): DestDef => ({
+      id,
+      label: "rail.workbench",
+      icon: "panels",
+      Crumb: () => null,
+      Single: () => null,
+    });
+    const dests: Record<DestDef["id"], DestDef> = {
+      workbench: dest,
+      computer: singleDest("computer"),
+      pet: singleDest("pet"),
+      history: singleDest("history"),
+      plans: singleDest("plans"),
+      spec: singleDest("spec"),
+      library: singleDest("library"),
+    };
+    const api = createShellApi({
+      host,
+      ui,
+      dests,
+      platform: webPlatform(),
+      actions: createWorkbenchActions,
+      overlays: stubOverlays(),
+      t,
+    });
+
+    const initialGroup = splitWith(
+      createGroup(["term:t1"], "p1"),
+      "browser:b1",
+      "right",
+      "p1",
+      (prefix) => `${prefix}-s`,
+    );
+    ui.getState().set(() => ({
+      ws: "w-ramulus",
+      onboarded: true,
+      groups: { "workbench@w-ramulus": initialGroup },
+    }));
+
+    try {
+      render(
+        <StrictMode>
+          <I18nProvider i18n={i18n}>
+            <HostProvider store={host}>
+              <UiContext.Provider value={ui}>
+                <ShellContext.Provider value={api}>
+                  <div className="app">
+                    <Stage dest={dest} scope="workbench@w-ramulus" />
+                  </div>
+                </ShellContext.Provider>
+              </UiContext.Provider>
+            </HostProvider>
+          </I18nProvider>
+        </StrictMode>,
+      );
+
+      expect(document.querySelectorAll(".pane")).toHaveLength(2);
+      const origTerm = document.querySelector<HTMLElement>('[data-tab-panel="term:t1"] .strict-session')!;
+      const origBrowser = document.querySelector<HTMLElement>('[data-tab-panel="browser:b1"] .strict-session')!;
+      expect(origTerm).toBeTruthy();
+      expect(origBrowser).toBeTruthy();
+
+      const splitEl = document.querySelector<HTMLElement>(".split")!;
+      const dividerEl = document.querySelector<HTMLElement>('.divider[role="separator"]')!;
+      mockRect(splitEl, { left: 0, top: 0, width: 1000, height: 600 });
+      mockRect(dividerEl, { left: 496, top: 0, width: 8, height: 600 });
+
+      act(() => {
+        fireEvent.pointerDown(dividerEl, {
+          pointerId: 21,
+          pointerType: "mouse",
+          button: 0,
+          clientX: 500,
+          clientY: 200,
+        });
+        fireEvent.pointerMove(window, { pointerId: 21, pointerType: "mouse", buttons: 1, clientX: 380, clientY: 200 });
+        fireEvent.pointerUp(window, { pointerId: 21, pointerType: "mouse", clientX: 380, clientY: 200 });
+      });
+
+      // Both panes and live tab panel DOM nodes must remain connected (never blanked under StrictMode).
+      expect(document.querySelectorAll(".pane")).toHaveLength(2);
+      expect(document.querySelector('[data-tab-panel="term:t1"] .strict-session')).toBe(origTerm);
+      expect(document.querySelector('[data-tab-panel="browser:b1"] .strict-session')).toBe(origBrowser);
+      expect(origTerm.isConnected).toBe(true);
+      expect(origBrowser.isConnected).toBe(true);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+});

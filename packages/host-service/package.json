@@ -1,0 +1,21 @@
+{
+  "name": "@ramulus/host-service",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./client": "./src/client.ts",
+    "./computer-stdio": "./src/computer-stdio.ts",
+    "./node-path": "./src/node-path.ts",
+    "./paths": "./src/paths.ts",
+    "./runtime": "./src/runtime.ts",
+    "./shell-env": "./src/shell-env.ts",
+    "./supervisor": "./src/supervisor.ts"
+  },
+  "scripts": {
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  }
+}

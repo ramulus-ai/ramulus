@@ -1,0 +1,97 @@
+# Ramulus
+
+[English](README.md) · [官网](https://ramulus.dev/zh-CN/) · [文档](https://ramulus.dev/zh-CN/docs/) · [打开 ramulus.app](https://ramulus.app) · [云服务](https://ramulus.dev/zh-CN/cloud/) · [架构](ARCHITECTURE.zh-CN.md) · [设计](DESIGN.zh-CN.md)
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-connected-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-connected-alabaster.webp" alt="一枝新芽把编程 Agent 和终端连到电脑、平板和手机上的 Ramulus。" width="100%" />
+  </picture>
+</p>
+
+**不同的 Agent，不同的设备，同一个工作台。**
+
+在电脑上发起任务，用平板审阅改动，再从手机上批准下一步。Ramulus 是本地优先的工作台，支持 Codex、Claude Code、Gemini CLI 等编程 Agent。
+
+[桌面端发布版本](https://github.com/ramulus-ai/ramulus/releases) · [从源码启动](#本地开发) · [在线体验演示](https://ramulus.app/?demo=1)
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-branches-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-branches-alabaster.webp" alt="一扇 Ramulus 窗口长出两扇小窗口，其中一扇又长出新的分支。" width="100%" />
+  </picture>
+</p>
+
+**一个任务，也能长出许多分支。**
+
+一个 Agent 统筹发版，两个子 Agent 分别跑测试、写发布说明。负责测试的 Agent 还能按平台继续分工。在同一个工作台里，你可以[查看每一层分支](docs/zh-CN/product/work-model.md)。
+
+## 核心特点
+
+- **换台设备，接着做。** 桌面端（macOS、Windows、Linux）、移动端（iOS、Android）、浏览器或 PWA（[ramulus.app](https://ramulus.app)）和命令行都能连接同一台 Host。在电脑、平板和手机上都能查看代码差异、浏览文件、处理审批和操作 GenUI 卡片。[客户端](docs/zh-CN/architecture/clients.md)
+- **原生低侵入接入 18+ 外部 Agent。** 直接走各家 CLI 自带的结构化协议接入 **Codex、Claude Code、Antigravity、Pi、Oh My Pi（omp）、OpenCode、Gemini CLI、Kimi Code、Copilot CLI** 等主流 Agent，并支持自定义 ACP 与官方 ACP Registry——保留原有订阅登录、Prompt Cache 与原生审批，默认绝不改动 `~/.claude` 或 `~/.codex`。[Agent 接入](docs/zh-CN/architecture/agent-integration.md)
+- **递归式多 Agent 编排、自动化与全程可视性。** 围绕 **Project → Workspace / Worktree → Agent** 支持父子递归式 Agent 调度、DAG 依赖拓扑实时可视化（Coordination Graph）、跨 Host 委派、离线定时 **Plans** 与 Webhook 自动化，以及内置 **Browser** 与 MIT Rust 虚拟屏 **Computer** 控制，让每次执行、审批、变更与自动化轨迹都清晰可见。[工作模型](docs/zh-CN/product/work-model.md) · [Skill + CLI 与编排内核](docs/zh-CN/architecture/skill-cli-system.md)
+- **克制细腻的 UI/UX 与 Generative UI（GenUI）探索。** 提供 Alabaster / Obsidian 双外观、6 套 OKLCH 配色、自适应桌面与触控手势体验，并在对话流中内置沙箱 **Generative UI（GenUI）** 交互卡片，让 Agent 直接在电脑、平板和手机上呈现可交互的图表、方案对比与确认表单。[产品设计](DESIGN.zh-CN.md)
+- **当下即可自部署打通多 Client × 多 Host，云端调度持续演进。** 现已支持通过 **局域网（LAN / Bonjour）**、**Tailscale** 与一键 Docker 自部署 **Noise 端到端加密 Relay** 高效安全互联（中继全程零明文）；可选的 [Ramulus Cloud](https://ramulus.dev/zh-CN/cloud/) 将提供免运维全球中继与同步，并正在规划云端调度与常驻托管主机。
+
+## 状态
+
+第一阶段正在持续开发中。权威 Host、Client SDK、CLI、多端共享 Workbench（Desktop、Mobile、Web/H5/PWA）、18 个内置外部 Agent 适配器、自定义 ACP Agent 接入、递归编排与 Coordination Graph、Plans / Spec / Pet / Library、Browser 与 MIT Rust Computer 控制以及沙箱 GenUI 交互卡片均已实现。内置 `ramulus` Agent Harness（`packages/engine`）目前已在产品层面断开，不再对外展示或透出，仅作为仓库内保留包留存以备后续重新启用。各客户端与各 Agent 的原生能力见[第一阶段范围](docs/zh-CN/product/phase-1.md)。
+
+Desktop、Mobile、Web/H5/PWA 与 CLI 可以配对多台 Host，通过局域网、Tailscale 和自托管 Relay 连接。Desktop 可独立管理本机 Host，关闭工作台窗口后服务仍可继续运行。计划和运行记录保存在执行任务的 Host。[Host 连接](docs/zh-CN/architecture/clients.md#desktop-与-cli-的-host-连接) · [任务调度](apps/host/README.zh-CN.md#任务调度)
+
+Ramulus 处于持续活跃的开源演进阶段。内部协议、仓库内 API 与配置会随版本演进；对于持久化的本机 `host.db`（从 `v17` 基线起，当前为 `v27`），Host 升级会自动执行带 WAL 一致性滚动备份的顺序前向迁移。
+
+## 本地开发
+
+使用 Node 24.22.2 和 pnpm 10.28.1。
+
+```sh
+git clone https://github.com/ramulus-ai/ramulus.git
+cd ramulus
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+| 命令 | 用途 |
+| --- | --- |
+| `pnpm dev` | 打开桌面端并连接本机 Host。没有运行中的 Host 时，桌面端会自动启动它（开发态支持进程内 HTTP/命令热替换）。 |
+| `pnpm dev:all` | 同时启动两级热重载 Host 与桌面端（加 `--web` 启动 Web/H5，加 `--takeover` 接管空闲的托管 Host）。 |
+| `pnpm host` | 在前台启动 Host。 |
+| `pnpm dev:host` | 以两级热重载启动 Host（L1 路由/命令进程内热替换 + L2 优雅重启与执行器预热缓存）。 |
+| `pnpm dev:web` | 启动支持热更新的 Web/H5 开发服务器。另开终端启动 Host。 |
+| `pnpm start:web` | 构建 Web/H5 并启动提供页面的 Host。随后运行 `pnpm ramulus host pair`，在浏览器打开一次性配对链接。 |
+| `pnpm build` | 使用本地构建缓存构建 Desktop 和 Web/H5。 |
+| `pnpm ramulus status` | 查看正在运行的 Host。 |
+
+[发版指南](docs/zh-CN/engineering/releases.md) · [公开发布检查](docs/zh-CN/engineering/publication.md) · `pnpm release plan <tag>` 检查发版条件，`pnpm release stage <tag> <目录>` 为官网与 Web 准备同一版本。
+
+默认数据目录与监听选项见 [Host README](apps/host/README.zh-CN.md)。增量检查用 `pnpm verify:changed`，全工作区检查用 `pnpm verify`。包筛选和缓存选项见[验证指南](docs/zh-CN/engineering/verification.md)。
+
+## 仓库结构
+
+| 路径 | 内容 |
+| --- | --- |
+| [apps/](apps) | 可运行的入口：`host`、`cli`、`desktop`、`mobile`、`web`、`relay` |
+| [packages/](packages) | 可复用的工作区包 |
+| [builtins/](builtins) | 内置自包含 Skill、Profile、Suite、主题文档与原生桥接辅助工具 |
+| [native/](native) | MIT 全平台原生驱动（基于 [`trycua/cua`](https://github.com/trycua/cua) 独立 Fork 演化的 Rust `computer` 驱动与平台辅助模块） |
+| [docs/](docs) | 面向官网用户的多语言文档（`site/`）与面向开发者/Agent 的工程架构文档（`en/`、`zh-CN/`） |
+| [design/](design) | 产品视觉、品牌与 Agent 素材 |
+| [scripts/](scripts) | 仓库的构建、检查、打包、测试和验证脚本 |
+| [lint/](lint) | 自定义 Biome GritQL 架构 lint 规则 |
+| [fixtures/](fixtures) | 共享的测试夹具 |
+
+各个包的说明见[源码组织](docs/zh-CN/architecture/source-organization.md)。
+
+## 社区与安全
+
+- [提问与讨论](https://github.com/ramulus-ai/ramulus/discussions) · [报告缺陷](https://github.com/ramulus-ai/ramulus/issues/new/choose)
+- [官方网站（`ramulus.dev`）](https://ramulus.dev/zh-CN/) · [在线用户文档](https://ramulus.dev/zh-CN/docs/) · [即开即用 Web / PWA（`ramulus.app`）](https://ramulus.app) · [Ramulus Cloud](https://ramulus.dev/zh-CN/cloud/)
+- [开发者与架构文档](docs/zh-CN/index.md) · [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md)
+- [安全策略](SECURITY.md) — 请通过私密通道上报安全漏洞，勿在公开 Issue 中披露
+- [品牌政策](TRADEMARKS.md) · [独立发行](docs/zh-CN/engineering/publication.md#独立发行) — 欢迎商用和自托管。独立发行时请使用自己的品牌。
+
+## 许可证
+
+[Apache-2.0](LICENSE) · [`native/computer/`](native/computer) 原生驱动基于 [`trycua/cua`](https://github.com/trycua/cua)（`libs/cua-driver/rust`）独立 Fork 并保持 [MIT](THIRD_PARTY_NOTICES.md) 许可 · [第三方许可声明](THIRD_PARTY_NOTICES.md)

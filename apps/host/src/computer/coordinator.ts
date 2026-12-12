@@ -1,0 +1,4780 @@
+// Sole Host authority for Computer Control V2: session lifecycle, Smart Isolation
+// (background-first + auto CGVirtualDisplay + window restoration), single-writer input leases
+// with human preemption, disconnect & input_unknown revocation, Agent safety fence + auto-handoff,
+// emergency stop, and durable SQLite persistence + audit logging.
+import { createHash, randomUUID } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import {
+  type ComputerAttachBrowserResult,
+  type ComputerAuditEvent,
+  type ComputerControlEnvelope,
+  type ComputerCurtainResult,
+  type ComputerDisplayLaunchResult,
+  type ComputerDisplayWindow,
+  type ComputerFileTransferRecord,
+  type ComputerHandoffKind,
+  type ComputerHandoffState,
+  type ComputerInputAction,
+  type ComputerInputLease,
+  type ComputerInputResult,
+  type ComputerIsolationMode,
+  type ComputerPendingApproval,
+  type ComputerQualityPreset,
+  type ComputerSession,
+  type ComputerSettings,
+  type ComputerTarget,
+  type CursorPoseAction,
+  DEFAULT_SENSITIVE_APP_BLOCKLIST,
+  type DeviceGrant,
+  isPetPrincipalReadOnly,
+  type PetTokenPrincipal,
+  type RuntimeSessionLifecycle,
+  type RuntimeSessionOwnerKind,
+  resolvePetWorkspaceAccess,
+  type VirtualDisplayInfo,
+} from "@ramulus/core";
+import type { AgentPrincipal } from "../application/agents/access.ts";
+import type { CommandStore } from "../application/ports.ts";
+import { computerPermissionsGuidance } from "../extensions/computer.ts";
+import { CachedFetcher } from "../util/cached-fetcher.ts";
+import { newId } from "../util/ids.ts";
+import {
+  type AgentToolContentBlock,
+  type AgentToolResult,
+  type DaemonPermissionsStatus,
+  IpcRpcError,
+  type PersistentIpcClient,
+} from "./ipc-client.ts";
+
+function sameComputerSurface(left: ComputerTarget, right: ComputerTarget): boolean {
+  return (
+    left.id === right.id &&
+    left.pid === right.pid &&
+    left.windowId === right.windowId &&
+    (left.kind === "window" || left.displayId === right.displayId)
+  );
+}
+
+function sameComputerGeometry(left: ComputerTarget, right: ComputerTarget): boolean {
+  return (
+    left.geometryEpoch === right.geometryEpoch &&
+    left.pixelScale === right.pixelScale &&
+    left.bounds.x === right.bounds.x &&
+    left.bounds.y === right.bounds.y &&
+    left.bounds.width === right.bounds.width &&
+    left.bounds.height === right.bounds.height
+  );
+}
+
+export class ComputerError extends Error {
+  readonly status: 400 | 401 | 403 | 404 | 409 | 410 | 429 | 500 | 503;
+  readonly code: string;
+  readonly detail: Record<string, unknown> | undefined;
+  readonly nextAction: Record<string, unknown> | string | undefined;
+
+  constructor(
+    status: ComputerError["status"],
+    code: string,
+    message: string,
+    detail?: Record<string, unknown>,
+    nextAction?: Record<string, unknown> | string,
+  ) {
+    super(message);
+    this.name = "ComputerError";
+    this.status = status;
+    this.code = code;
+    this.detail = detail;
+    this.nextAction = nextAction;
+  }
+}
+
+export function computerCaptureSize(
+  { width, height }: ComputerTarget["bounds"],
+  preset: ComputerQualityPreset,
+  pixelScale = 1,
+) {
+  if (width < 64 || height < 64) return {};
+  // Preserve native HiDPI Retina crispness in `auto`, `smooth`, and `sharp`
+  // (up to 2880x1800 in auto/smooth so 1440x900 @2x maps 1:1 without fractional blur,
+  // and up to 3840x2400 in sharp for 4K/16" Retina displays). Only `saver` caps to 1x.
+  const highResolution = preset !== "saver";
+  const capWidth = preset === "sharp" ? 3840 : preset === "saver" ? 1280 : 2880;
+  const capHeight = preset === "sharp" ? 2400 : preset === "saver" ? 800 : 1800;
+  const scale = Math.min(highResolution ? pixelScale : 1, capWidth / width, capHeight / height);
+  return {
+    maxWidth: Math.max(64, Math.round(width * scale) & ~1),
+    maxHeight: Math.max(64, Math.round(height * scale) & ~1),
+  };
+}
+
+export interface ComputerStreamRate {
+  maxFps: number;
+  maxBitrateBps: number;
+}
+
+export function computerStreamRate(preset: ComputerQualityPreset, settings: ComputerSettings): ComputerStreamRate {
+  const maxBitrateBps = Math.round(settings.advanced.maxBitrateMbps * 1_000_000);
+  switch (preset) {
+    case "smooth":
+      return { maxFps: 120, maxBitrateBps: Math.min(maxBitrateBps, 24_000_000) };
+    case "saver":
+      return { maxFps: 15, maxBitrateBps: Math.min(maxBitrateBps, 1_500_000) };
+    case "sharp":
+      return { maxFps: settings.streaming.maxFps, maxBitrateBps: Math.min(maxBitrateBps, 24_000_000) };
+    default:
+      return { maxFps: settings.streaming.maxFps, maxBitrateBps };
+  }
+}
+
+type StreamLimit = Partial<ComputerStreamRate> & { muteAudio?: boolean };
+
+interface SessionStream {
+  id: string;
+  requiresH264: boolean;
+  rate: ComputerStreamRate;
+  limit: StreamLimit | null;
+  audioEnabled: boolean;
+  pending: Promise<void>;
+  queuedParams: Record<string, unknown> | null;
+  flushing: boolean;
+}
+
+export interface ComputerActor {
+  kind: "local-operator" | "browser" | "device" | "agent" | "pet_turn";
+  actorId: string;
+  deviceGrant?: DeviceGrant | null;
+  agentPrincipal?: AgentPrincipal | null;
+  petPrincipal?: PetTokenPrincipal | null;
+}
+
+function isAutonomousComputerActor(actor: ComputerActor): boolean {
+  return actor.kind === "agent" || actor.kind === "pet_turn";
+}
+
+function autonomousComputerActorId(actor: ComputerActor): string | null {
+  if (actor.kind === "agent") return actor.agentPrincipal?.agentId ?? null;
+  if (actor.kind === "pet_turn") return actor.petPrincipal ? `pet:${actor.petPrincipal.petId}` : null;
+  return null;
+}
+
+export interface ComputerCoordinatorOptions {
+  repo: CommandStore;
+  ipc: PersistentIpcClient;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  now?: () => number;
+  ensureDaemon?: (signal?: AbortSignal) => Promise<boolean>;
+  probeFallback?: (
+    signal: AbortSignal,
+    options?: { fresh?: boolean },
+  ) => Promise<{
+    status: "ready" | "permissions-required" | "not-installed" | "unavailable" | "unsupported";
+    version: string | null;
+    message: string | null;
+  }>;
+  onAgentActivity?: (event: {
+    session: ComputerSession;
+    agentId: string;
+    actionSummary: string;
+    actionDelta: number;
+  }) => void;
+}
+
+const DEFAULT_LEASE_TTL_MS = 60_000;
+const RATE_WINDOW_MS = 60_000;
+const PASSWORD_ROLES = new Set(["axsecuretextfield", "securetextfield", "password", "uia_password"]);
+const SENSITIVE_ERROR_CODES = new Set(["password_field", "sensitive_dialog", "secure_text_field"]);
+const UNKNOWN_INPUT_CODES = new Set(["input_unknown", "outcome_unknown"]);
+
+interface ActiveLease {
+  lease: ComputerInputLease;
+  timer: NodeJS.Timeout;
+  connectionId: string | null;
+}
+
+function parseResolutionPreset(preset: ComputerSettings["isolation"]["virtualDisplayResolution"]): {
+  width: number;
+  height: number;
+} {
+  switch (preset) {
+    case "1920x1080":
+      return { width: 1920, height: 1080 };
+    case "2560x1440":
+      return { width: 2560, height: 1440 };
+    default:
+      return { width: 1440, height: 900 };
+  }
+}
+
+function isSensitiveAppMatch(target: ComputerTarget, appPattern: string): boolean {
+  const needle = appPattern.trim().toLowerCase();
+  if (!needle) return false;
+  const app = (target.appName ?? "").toLowerCase();
+  const label = target.label.toLowerCase();
+  return app === needle || app.includes(needle) || label.includes(needle);
+}
+
+function isPasswordFieldError(err: unknown): boolean {
+  if (err instanceof IpcRpcError) {
+    if (err.rpcCode && SENSITIVE_ERROR_CODES.has(err.rpcCode)) return true;
+    const msg = err.message.toLowerCase();
+    if (msg.includes("password") || msg.includes("securetextfield")) return true;
+  }
+  return false;
+}
+
+function isUnknownInputError(err: unknown): boolean {
+  if (err instanceof IpcRpcError) {
+    if (err.rpcCode && UNKNOWN_INPUT_CODES.has(err.rpcCode)) return true;
+    if (err.message.toLowerCase().includes("input_unknown")) return true;
+  }
+  return false;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function unwrapAgentToolResult(
+  raw: unknown,
+  toolName: string,
+): {
+  structured: Record<string, unknown>;
+  content: AgentToolContentBlock[];
+  text: string;
+} {
+  const envelope = isPlainRecord(raw) ? (raw as AgentToolResult) : {};
+  const content = Array.isArray(envelope.content) ? envelope.content : [];
+  const text = content
+    .filter((b): b is AgentToolContentBlock & { text: string } => b?.type === "text" && typeof b.text === "string")
+    .map((b) => b.text)
+    .join("\n")
+    .trim();
+
+  let structured: Record<string, unknown>;
+  if (isPlainRecord(envelope.structuredContent)) {
+    structured = envelope.structuredContent;
+  } else if (isPlainRecord(raw)) {
+    structured = raw;
+  } else {
+    structured = {};
+  }
+
+  if (envelope.isError === true) {
+    const nestedError = isPlainRecord(structured.error) ? structured.error : undefined;
+    const nestedRefusal = isPlainRecord(structured.refusal) ? structured.refusal : undefined;
+    const code =
+      (typeof structured.code === "string" ? structured.code : undefined) ??
+      (typeof nestedError?.code === "string" ? nestedError.code : undefined) ??
+      (typeof nestedRefusal?.code === "string" ? nestedRefusal.code : undefined);
+    const reason =
+      (typeof structured.reason === "string" ? structured.reason : undefined) ??
+      (typeof nestedError?.reason === "string" ? nestedError.reason : undefined);
+    const suggestion =
+      typeof structured.suggestion === "string" && structured.suggestion.trim().length > 0
+        ? structured.suggestion.trim()
+        : undefined;
+    const message =
+      text ||
+      (typeof structured.detail === "string" ? structured.detail : undefined) ||
+      (typeof structured.message === "string" ? structured.message : undefined) ||
+      `${toolName} tool returned an error`;
+
+    if (
+      (code && SENSITIVE_ERROR_CODES.has(code)) ||
+      message.toLowerCase().includes("password") ||
+      message.toLowerCase().includes("securetextfield")
+    ) {
+      throw new IpcRpcError(-32000, message, { ...structured, code: code ?? "password_field" });
+    }
+    if ((code && UNKNOWN_INPUT_CODES.has(code)) || message.toLowerCase().includes("input_unknown")) {
+      throw new IpcRpcError(-32000, message, { ...structured, code: code ?? "input_unknown" });
+    }
+    if (code === "window_id_not_found" || code === "target_lost" || code === "window_not_found") {
+      throw new ComputerError(410, "target_lost", message, structured);
+    }
+    if (code === "stale_epoch" || code === "stale_frame" || code === "stale_snapshot") {
+      throw new ComputerError(409, "stale_epoch", message, structured);
+    }
+    if (code === "user_busy") {
+      throw new ComputerError(409, "user_busy", message, structured, {
+        summary: suggestion ?? "The user is actively using the mouse or keyboard; wait briefly and retry.",
+      });
+    }
+    if (code === "app_unresponsive" || reason === "app_unresponsive") {
+      throw new ComputerError(503, "app_unresponsive", message, structured, {
+        summary:
+          suggestion ??
+          "The target app stopped answering Accessibility requests; wait briefly or check whether a dialog is blocking it before retrying.",
+      });
+    }
+    if (code === "direct_capture_consent_unreadable") {
+      throw new ComputerError(503, "direct_capture_consent_unreadable", message, structured, {
+        summary:
+          suggestion ??
+          "Reading macOS Screen Recording consent timed out; retry inspect or restart the Computer daemon if capture remains blocked.",
+      });
+    }
+    if (
+      code === "background_unavailable" &&
+      (reason === "popup_menu_would_raise_window" || reason === "context_menu_would_raise_window")
+    ) {
+      throw new ComputerError(409, code, message, structured, {
+        summary:
+          suggestion ??
+          (reason === "popup_menu_would_raise_window"
+            ? "Opening this popup menu in the background would flash over the user's window; prefer set_value, a virtual display, or human handoff."
+            : "Opening a context menu in the background would flash over the user's window; prefer invoke_menu, a keyboard shortcut, a virtual display, or human handoff."),
+      });
+    }
+    throw new ComputerError(400, code ?? "tool_error", message, structured);
+  }
+
+  return { structured, content, text };
+}
+
+type ProbeFallbackResult = {
+  status: "ready" | "permissions-required" | "not-installed" | "unavailable" | "unsupported";
+  version: string | null;
+  message: string | null;
+};
+
+const PROBE_FALLBACK_TTL_MS = 5_000;
+const TARGETS_CACHE_TTL_MS = 800;
+const DISPLAYS_CACHE_TTL_MS = 1_000;
+const PERMISSIONS_CACHE_TTL_MS = 2_000;
+const DEFAULT_COMPUTER_TASK_IDLE_CLOSE_MS = 30 * 60_000;
+const DEFAULT_COMPUTER_UNOWNED_TASK_IDLE_CLOSE_MS = 15 * 60_000;
+
+function matchElementText(item: unknown, needle: string): boolean {
+  if (!needle) return true;
+  if (typeof item === "string") return item.toLowerCase().includes(needle);
+  if (!item || typeof item !== "object") return false;
+  const rec = item as Record<string, unknown>;
+  for (const key of [
+    "title",
+    "label",
+    "name",
+    "value",
+    "role",
+    "subrole",
+    "token",
+    "element_token",
+    "text",
+    "summary",
+  ]) {
+    const v = rec[key];
+    if (typeof v === "string" && v.toLowerCase().includes(needle)) return true;
+  }
+  return false;
+}
+
+function raceCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new ComputerError(409, "cancelled", "Aborted"),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason instanceof Error ? signal.reason : new ComputerError(409, "cancelled", "Aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (v) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(v);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export class ComputerCoordinator {
+  readonly repo: CommandStore;
+  readonly ipc: PersistentIpcClient;
+  private readonly platform: NodeJS.Platform;
+  private readonly arch: string;
+  private readonly now: () => number;
+  private readonly ensureDaemon: ComputerCoordinatorOptions["ensureDaemon"];
+  private readonly probeFallback: ComputerCoordinatorOptions["probeFallback"];
+  private readonly onAgentActivity: ComputerCoordinatorOptions["onAgentActivity"];
+  private readonly probeCache: CachedFetcher<string, ProbeFallbackResult>;
+  private readonly targetsCache: CachedFetcher<string, ComputerTarget[]>;
+  private readonly displaysCache: CachedFetcher<string, VirtualDisplayInfo[]>;
+  private readonly permissionsCache: CachedFetcher<string, DaemonPermissionsStatus>;
+  private cachedSettings: ComputerSettings | null = null;
+  private cachedSensitivePatterns: string[] | null = null;
+  private mediaBroker: { closeSession(sessionId: string): void } | null = null;
+  private readonly unsubscribeRepo: (() => void) | null = null;
+
+  private readonly leases = new Map<string, ActiveLease>();
+  private readonly ownedVirtualDisplays = new Map<string, number>();
+  private readonly pendingOrphanDisplayIds = new Set<number>();
+  private readonly recoveringVirtualDisplays = new Map<string, Promise<ComputerSession | null>>();
+  private readonly inFlightControllers = new Map<string, Set<AbortController>>();
+  private readonly agentActionTimestamps = new Map<string, number[]>();
+  private readonly inspectRevisions = new Map<string, number>();
+  private readonly sensitiveTokensBySession = new Map<string, Set<string>>();
+  private readonly recordingTargets = new Map<string, { outputDir: string; desiredMp4Path: string | null }>();
+  private readonly sessionStreams = new Map<string, SessionStream>();
+  private readonly sessionCache = new Map<string, ComputerSession>();
+  private readonly sessionAuditRing = new Map<string, ComputerAuditEvent[]>();
+  private readonly sessionFiles = new Map<string, ComputerFileTransferRecord[]>();
+  private readonly lastActivityBySession = new Map<string, number>();
+  private readonly closingSessions = new Set<string>();
+  private readonly pendingApprovals = new Map<
+    string,
+    {
+      approval: ComputerPendingApproval;
+      resolve: (decision: "approve" | "deny" | "takeover") => void;
+      timer: NodeJS.Timeout;
+      cleanupAbort: () => void;
+    }
+  >();
+  private readonly pendingHumanAudits: Array<{
+    sessionId: string;
+    actor: ComputerActor;
+    eventType: string;
+    targetId: string | null;
+    detail: Record<string, unknown>;
+    outcome: ComputerAuditEvent["outcome"];
+  }> = [];
+  private humanAuditTimer: NodeJS.Timeout | null = null;
+  private lastBgConnectAt = 0;
+  private closed = false;
+
+  private readonly onTargetsChangedListener = ({
+    targets,
+    geometryEpoch,
+  }: {
+    targets: ComputerTarget[];
+    geometryEpoch: number;
+  }) => {
+    this.targetsCache.clear();
+    this.onTargetsChanged(targets, geometryEpoch);
+  };
+
+  private readonly onPermissionsChangedListener = () => {
+    this.permissionsCache.clear();
+  };
+
+  private readonly onIpcConnectedListener = () => {
+    if (this.closed) return;
+    this.targetsCache.clear();
+    this.displaysCache.clear();
+    this.permissionsCache.clear();
+    void this.reapPendingOrphanDisplays();
+    if (typeof this.ipc.subscribeTargets === "function") {
+      void this.ipc
+        .subscribeTargets(AbortSignal.timeout(3_000))
+        .then((res) => {
+          if (res.targets.length > 0) this.onTargetsChanged(res.targets, res.geometryEpoch);
+        })
+        .catch(() => {});
+    }
+  };
+
+  private readonly onIpcDisconnectedListener = () => {
+    this.targetsCache.clear();
+    this.displaysCache.clear();
+    this.permissionsCache.clear();
+    this.sessionStreams.clear();
+    this.sessionCache.clear();
+    this.recordingTargets.clear();
+    const systemActor: ComputerActor = { kind: "local-operator", actorId: "system" };
+    for (const sessionId of [...this.leases.keys()]) {
+      this.revokeLeaseInternal(sessionId, systemActor, "lease.daemon_disconnected");
+    }
+    if (!this.closed) {
+      const now = this.now();
+      for (const session of this.repo.computerSessions()) {
+        if (session.state !== "closed" && (session.recordingPath !== null || session.transport !== "none")) {
+          this.repo.write(() =>
+            this.repo.saveComputerSession({
+              ...session,
+              recordingPath: null,
+              transport: "none",
+              updatedAt: now,
+            }),
+          );
+        }
+      }
+    }
+  };
+
+  constructor(options: ComputerCoordinatorOptions) {
+    this.repo = options.repo;
+    this.ipc = options.ipc;
+    this.platform = options.platform ?? process.platform;
+    this.arch = options.arch ?? process.arch;
+    this.now = options.now ?? Date.now;
+    this.ensureDaemon = options.ensureDaemon;
+    this.probeFallback = options.probeFallback;
+    this.onAgentActivity = options.onAgentActivity;
+    this.probeCache = new CachedFetcher<string, ProbeFallbackResult>({
+      ttlMs: PROBE_FALLBACK_TTL_MS,
+      maxEntries: 1,
+      now: this.now,
+    });
+    this.targetsCache = new CachedFetcher<string, ComputerTarget[]>({
+      ttlMs: TARGETS_CACHE_TTL_MS,
+      maxEntries: 4,
+      now: this.now,
+    });
+    this.displaysCache = new CachedFetcher<string, VirtualDisplayInfo[]>({
+      ttlMs: DISPLAYS_CACHE_TTL_MS,
+      maxEntries: 1,
+      now: this.now,
+    });
+    this.permissionsCache = new CachedFetcher<string, DaemonPermissionsStatus>({
+      ttlMs: PERMISSIONS_CACHE_TTL_MS,
+      maxEntries: 1,
+      now: this.now,
+    });
+
+    if (typeof this.repo.subscribe === "function") {
+      this.unsubscribeRepo = this.repo.subscribe((ev) => {
+        if (ev.type === "computer.settings.upserted") {
+          this.invalidateSettingsCache();
+        } else if (ev.type === "computer.session.upserted") {
+          this.sessionCache.set(ev.session.id, ev.session);
+        } else if (ev.type === "computer.session.removed") {
+          this.sessionCache.delete(ev.sessionId);
+        }
+      });
+    }
+
+    this.ipc.on("targets.changed", this.onTargetsChangedListener);
+    this.ipc.on("permissions.changed", this.onPermissionsChangedListener);
+    this.ipc.on("connected", this.onIpcConnectedListener);
+    this.ipc.on("disconnected", this.onIpcDisconnectedListener);
+  }
+
+  attachMediaBroker(broker: { closeSession(sessionId: string): void }): void {
+    this.mediaBroker = broker;
+  }
+
+  private invalidateSettingsCache(): void {
+    this.cachedSettings = null;
+    this.cachedSensitivePatterns = null;
+  }
+
+  private getBaseSensitivePatterns(settings: ComputerSettings): readonly string[] {
+    if (this.cachedSensitivePatterns) return this.cachedSensitivePatterns;
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of [...DEFAULT_SENSITIVE_APP_BLOCKLIST, ...settings.safety.sensitiveAppBlocklist]) {
+      const normalized = raw.trim().toLowerCase();
+      if (normalized && !seen.has(normalized)) {
+        seen.add(normalized);
+        out.push(normalized);
+      }
+    }
+    this.cachedSensitivePatterns = out;
+    return out;
+  }
+
+  private touchActivity(sessionId: string): void {
+    this.lastActivityBySession.set(sessionId, this.now());
+  }
+
+  private isDisplayReferencedByOtherSession(displayId: number, excludeSessionId?: string): boolean {
+    for (const [sid, ownedId] of this.ownedVirtualDisplays) {
+      if (sid !== excludeSessionId && ownedId === displayId) return true;
+    }
+    for (const s of this.repo.computerSessions()) {
+      if (s.id === excludeSessionId || s.state === "closed") continue;
+      if (s.ownedVirtualDisplayId === displayId || s.target.displayId === displayId) return true;
+    }
+    return false;
+  }
+
+  private async removeOwnedDisplaySafe(displayId: number, excludeSessionId?: string): Promise<void> {
+    if (this.isDisplayReferencedByOtherSession(displayId, excludeSessionId)) return;
+    this.displaysCache.clear();
+    this.targetsCache.clear();
+    if (!this.ipc.isConnected()) {
+      this.pendingOrphanDisplayIds.add(displayId);
+      return;
+    }
+    try {
+      await this.ipc.removeDisplay({ displayId }, AbortSignal.timeout(2_000));
+    } catch {
+      // Best-effort virtual display removal; daemon may have already removed it.
+    }
+  }
+
+  private async reapPendingOrphanDisplays(): Promise<void> {
+    if (this.closed || !this.ipc.isConnected() || this.pendingOrphanDisplayIds.size === 0) return;
+    const ids = [...this.pendingOrphanDisplayIds];
+    this.pendingOrphanDisplayIds.clear();
+    await Promise.allSettled(
+      ids.map(async (displayId) => {
+        if (this.isDisplayReferencedByOtherSession(displayId)) return;
+        await this.ipc.removeDisplay({ displayId }, AbortSignal.timeout(2_000)).catch(() => {});
+      }),
+    );
+    this.displaysCache.clear();
+    this.targetsCache.clear();
+  }
+
+  private emitAgentActivity(
+    session: ComputerSession,
+    actor: ComputerActor,
+    actionSummary: string,
+    actionDelta = 1,
+  ): void {
+    const agentId = actor.kind === "agent" ? (actor.agentPrincipal?.agentId ?? session.agentId) : session.agentId;
+    if (!agentId) return;
+    try {
+      this.onAgentActivity?.({ session, agentId, actionSummary, actionDelta });
+    } catch {
+      // Best-effort live thread card projection.
+    }
+  }
+
+  /**
+   * Reconciles persisted SQLite `computer_sessions` after a Host restart so stale leases,
+   * transports, recordings, orphaned task sessions, and dead handoffs never survive as zombies.
+   */
+  recover(options: { activeAgentIds?: ReadonlySet<string> } = {}): {
+    recovered: number;
+    pruned: number;
+  } {
+    const now = this.now();
+    const activeAgents = options.activeAgentIds ?? new Set<string>();
+    const sessions = this.repo.computerSessions();
+    let recovered = 0;
+    let pruned = 0;
+    const candidateOrphanDisplayIds = new Set<number>();
+
+    for (const session of sessions) {
+      if (session.state === "closed") {
+        if (session.ownedVirtualDisplayId != null) {
+          candidateOrphanDisplayIds.add(session.ownedVirtualDisplayId);
+        }
+        this.mediaBroker?.closeSession(session.id);
+        this.repo.write(() => this.repo.deleteComputerSession(session.id));
+        pruned += 1;
+        continue;
+      }
+      // Reap ephemeral task sessions whose owning agent is no longer active across restart.
+      if (session.lifecycle === "task" && (!session.agentId || !activeAgents.has(session.agentId))) {
+        if (session.ownedVirtualDisplayId != null) {
+          candidateOrphanDisplayIds.add(session.ownedVirtualDisplayId);
+        }
+        this.mediaBroker?.closeSession(session.id);
+        this.repo.write(() => this.repo.deleteComputerSession(session.id));
+        pruned += 1;
+        continue;
+      }
+
+      // Restore durable virtual-display ownership so close/shutdown & virtualDisplayOnly policy work across restarts.
+      const restoredOwnedDisplayId =
+        session.ownedVirtualDisplayId ??
+        (session.target.kind === "virtual_display" && session.target.displayId !== null
+          ? session.target.displayId
+          : null);
+      if (restoredOwnedDisplayId !== null) {
+        this.ownedVirtualDisplays.set(session.id, restoredOwnedDisplayId);
+      }
+
+      const hadStaleLease = session.controller.kind !== "none" || session.controller.leaseId !== null;
+      const hadStaleTransport = session.transport !== "none";
+      const hadStaleRecording = session.recordingPath !== null;
+      const hadStaleApproval = session.pendingApproval != null;
+      let nextState = session.state;
+      let nextHandoff = session.handoff;
+
+      if (nextState === "agent_acting" || nextState === "human_control") {
+        nextState = "observing";
+      }
+      if (nextState === "handoff_waiting" && (!session.agentId || !activeAgents.has(session.agentId))) {
+        nextState = "observing";
+        if (nextHandoff && (nextHandoff.status === "waiting" || nextHandoff.status === "human_taking_over")) {
+          nextHandoff = {
+            ...nextHandoff,
+            status: "cancelled",
+            resolvedAt: now,
+            resolutionNote: "Host restarted while handoff was pending",
+          };
+        }
+      }
+
+      if (
+        hadStaleLease ||
+        hadStaleTransport ||
+        hadStaleRecording ||
+        hadStaleApproval ||
+        nextState !== session.state ||
+        nextHandoff !== session.handoff
+      ) {
+        this.repo.write(() =>
+          this.repo.saveComputerSession({
+            ...session,
+            state: nextState,
+            controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+            transport: "none",
+            recordingPath: null,
+            pendingApproval: null,
+            handoff: nextHandoff,
+            updatedAt: now,
+          }),
+        );
+        recovered += 1;
+      }
+    }
+
+    for (const displayId of candidateOrphanDisplayIds) {
+      if (!this.isDisplayReferencedByOtherSession(displayId)) {
+        this.pendingOrphanDisplayIds.add(displayId);
+      }
+    }
+    if (this.pendingOrphanDisplayIds.size > 0 && this.ipc.isConnected()) {
+      void this.reapPendingOrphanDisplays();
+    }
+
+    return { recovered, pruned };
+  }
+
+  /** Periodically reaps idle task-lifecycle Computer sessions whose owning Agent/Pet is no longer running. */
+  async sweepIdleSessions(
+    options: { activeAgentIds?: ReadonlySet<string>; taskCloseAfterMs?: number } = {},
+  ): Promise<{ closed: number }> {
+    const now = this.now();
+    const activeAgents = options.activeAgentIds ?? new Set<string>();
+    const taskCloseAfterMs = options.taskCloseAfterMs ?? DEFAULT_COMPUTER_TASK_IDLE_CLOSE_MS;
+    const systemActor: ComputerActor = { kind: "local-operator", actorId: "system" };
+    let closed = 0;
+    for (const s of this.repo.computerSessions()) {
+      if (s.state === "closed" || this.closingSessions.has(s.id)) continue;
+      if (s.lifecycle !== "task") continue;
+      if (s.agentId && activeAgents.has(s.agentId)) continue;
+      if (this.leases.has(s.id) || this.sessionStreams.has(s.id) || this.pendingApprovals.has(s.id)) continue;
+      if (s.recordingPath !== null || s.state === "handoff_waiting") continue;
+      const lastActivity = Math.max(s.lastActivityAt ?? s.updatedAt, this.lastActivityBySession.get(s.id) ?? 0);
+      const threshold =
+        !s.agentId || s.agentId.startsWith("pet:")
+          ? Math.min(taskCloseAfterMs, DEFAULT_COMPUTER_UNOWNED_TASK_IDLE_CLOSE_MS)
+          : taskCloseAfterMs;
+      if (now - lastActivity >= threshold) {
+        await this.closeSession(s.id, systemActor).catch(() => {});
+        closed += 1;
+      }
+    }
+    return { closed };
+  }
+
+  private onTargetsChanged(targets: readonly ComputerTarget[], geometryEpoch: number): void {
+    if (this.closed) return;
+    const byId = new Map(targets.map((t) => [t.id, t]));
+    const existing = this.repo.computerSessions();
+    for (const session of existing) {
+      if (session.state === "closed") continue;
+      const updatedTarget = byId.get(session.targetId);
+      if (
+        updatedTarget &&
+        sameComputerSurface(session.target, updatedTarget) &&
+        !sameComputerGeometry(session.target, updatedTarget)
+      ) {
+        const next: ComputerSession = {
+          ...session,
+          target: { ...updatedTarget, geometryEpoch: updatedTarget.geometryEpoch || geometryEpoch },
+          updatedAt: this.now(),
+        };
+        this.repo.write(() => this.repo.saveComputerSession(next));
+      }
+    }
+  }
+
+  getSettings(): ComputerSettings {
+    if (!this.cachedSettings) {
+      this.cachedSettings = this.repo.computerSettings();
+      this.cachedSensitivePatterns = null;
+    }
+    return this.cachedSettings;
+  }
+
+  updateSettings(settings: ComputerSettings, actor: ComputerActor): ComputerSettings {
+    this.assertHumanOnly(actor, "Computer settings can only be changed by a human operator");
+    if (actor.kind === "device") {
+      throw new ComputerError(403, "forbidden", "Computer settings can only be changed by the local operator");
+    }
+    this.repo.write(() => {
+      this.repo.saveComputerSettings(settings);
+      this.writeAudit({
+        sessionId: "settings",
+        actor,
+        eventType: "settings.update",
+        targetId: null,
+        detail: { mode: settings.isolation.mode, qualityPreset: settings.streaming.qualityPreset },
+        outcome: "ok",
+      });
+    });
+    const saved = this.repo.computerSettings();
+    this.cachedSettings = saved;
+    this.cachedSensitivePatterns = null;
+    if (this.ipc.isConnected()) {
+      void this.ipc.configure(saved).catch(() => {});
+    }
+    return saved;
+  }
+
+  async ensureConnected(signal?: AbortSignal): Promise<boolean> {
+    if (this.closed || signal?.aborted) return false;
+    if (this.ipc.isConnected()) return true;
+    if (this.ipc.socketPath) {
+      if (await this.ipc.connect().catch(() => false)) return true;
+    }
+    if (this.ensureDaemon && !signal?.aborted) {
+      const started = await this.ensureDaemon(signal).catch(() => false);
+      if (started && this.ipc.socketPath && !signal?.aborted) {
+        if (await this.ipc.connect().catch(() => false)) return true;
+      }
+    }
+    return this.ipc.isConnected();
+  }
+
+  /**
+   * Self-heals virtual-display sessions after a daemon crash/restart. Because macOS ties
+   * CGVirtualDisplay lifetime to the daemon process, a restarted daemon loses the old
+   * display ID; recreate an equivalent virtual display and update the session atomically.
+   */
+  async ensureSessionTargetAlive(sessionId: string, signal?: AbortSignal): Promise<ComputerSession | null> {
+    let task = this.recoveringVirtualDisplays.get(sessionId);
+    if (!task) {
+      task = (async (): Promise<ComputerSession | null> => {
+        const session = this.repo.computerSession(sessionId);
+        if (!session || session.state === "closed" || session.target.kind !== "virtual_display") {
+          return session ?? null;
+        }
+        if (!this.ipc.isConnected() || this.ipc.helloInfo()?.capabilities.virtualDisplay === false) {
+          return session;
+        }
+        const internalSignal = AbortSignal.timeout(10_000);
+        let displays: VirtualDisplayInfo[];
+        try {
+          ({ displays } = await this.ipc.listDisplays(internalSignal));
+        } catch {
+          return session;
+        }
+        if (session.target.displayId !== null && displays.some((d) => d.displayId === session.target.displayId)) {
+          return session;
+        }
+        const settings = this.getSettings();
+        const fallback = parseResolutionPreset(settings.isolation.virtualDisplayResolution);
+        const width = Math.max(640, Math.round(session.target.bounds.width) || fallback.width);
+        const height = Math.max(400, Math.round(session.target.bounds.height) || fallback.height);
+        const scale = session.target.pixelScale ?? settings.isolation.virtualDisplayScale;
+        const display = await this.ipc.createDisplay(
+          { width, height, scale, name: `Ramulus Desktop (${session.id.slice(-6)})` },
+          internalSignal,
+        );
+        // Re-check session liveness after awaiting createDisplay so a concurrent close never resurrects a ghost session or leaks the display.
+        const latest = this.repo.computerSession(sessionId);
+        if (!latest || latest.state === "closed" || this.closed || this.closingSessions.has(sessionId)) {
+          await this.removeOwnedDisplaySafe(display.displayId, sessionId);
+          return null;
+        }
+        const next: ComputerSession = {
+          ...latest,
+          targetId: `display:${display.displayId}`,
+          ownedVirtualDisplayId: display.displayId,
+          target: {
+            ...latest.target,
+            id: `display:${display.displayId}`,
+            label: `Virtual Display ${display.displayId} (${display.width}x${display.height})`,
+            detail: `${display.width}×${display.height}`,
+            displayId: display.displayId,
+            bounds: { x: display.x, y: display.y, width: display.width, height: display.height },
+            pixelScale: display.scale,
+            geometryEpoch: latest.target.geometryEpoch + 1,
+          },
+          updatedAt: this.now(),
+        };
+        this.ownedVirtualDisplays.set(sessionId, display.displayId);
+        this.displaysCache.clear();
+        this.targetsCache.clear();
+        this.repo.write(() => this.repo.saveComputerSession(next));
+        return next;
+      })().finally(() => {
+        this.recoveringVirtualDisplays.delete(sessionId);
+      });
+      this.recoveringVirtualDisplays.set(sessionId, task);
+    }
+    return raceCallerAbort(task, signal);
+  }
+
+  async refreshSessionTarget(sessionId: string, signal?: AbortSignal): Promise<ComputerSession> {
+    const session = this.repo.computerSession(sessionId);
+    if (!session || session.state === "closed")
+      throw new ComputerError(404, "session_not_found", "Computer session is closed");
+    const { targets } = await this.ipc.listTargets(
+      session.target.kind !== "window" && session.target.displayId !== null
+        ? { displayId: session.target.displayId }
+        : {},
+      signal,
+    );
+    const current = this.repo.computerSession(sessionId);
+    if (!current || current.state === "closed")
+      throw new ComputerError(404, "session_not_found", "Computer session is closed");
+    const target = targets.find((candidate) => sameComputerSurface(current.target, candidate));
+    if (!target) throw new ComputerError(410, "target_lost", "The selected Computer target is no longer available");
+    if (sameComputerGeometry(current.target, target)) return current;
+    const next = {
+      ...current,
+      target: { ...current.target, bounds: target.bounds, geometryEpoch: target.geometryEpoch },
+      updatedAt: this.now(),
+    };
+    this.repo.write(() => this.repo.saveComputerSession(next));
+    return next;
+  }
+
+  async reconnect(
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<Awaited<ReturnType<ComputerCoordinator["status"]>>> {
+    this.assertHumanOnly(actor, "Reconnecting Ramulus Computer requires a human operator");
+    this.assertCanObserve(actor);
+    this.probeCache.invalidate("fallback");
+    this.permissionsCache.clear();
+    this.targetsCache.clear();
+    this.displaysCache.clear();
+    await this.ensureConnected(signal);
+    return this.status(signal, { fresh: true });
+  }
+
+  async status(
+    signal?: AbortSignal,
+    options?: { fresh?: boolean },
+  ): Promise<{
+    ready: boolean;
+    status: "ready" | "permissions-required" | "not-installed" | "unavailable" | "unsupported";
+    version: string | null;
+    message: string | null;
+    connected: boolean;
+    platform: string;
+    arch: string;
+    encoders: string[];
+    capabilities: { virtualDisplay: boolean; pointerShape: boolean; backgroundInput: boolean };
+    permissions?: { accessibility: boolean; screenRecording: boolean; restartRequired?: boolean };
+    activeSessions: number;
+  }> {
+    const sessions = this.repo.computerSessions().filter((s) => s.state !== "closed");
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    if (this.ipc.isConnected()) {
+      try {
+        const hello = this.ipc.helloInfo() ?? (await this.ipc.hello(signal));
+        let status: "ready" | "permissions-required" | "unavailable" = "ready";
+        let message: string | null = null;
+        let permissions: { accessibility: boolean; screenRecording: boolean; restartRequired?: boolean } | undefined;
+        if (this.platform === "darwin") {
+          try {
+            if (options?.fresh) this.permissionsCache.clear();
+            const perms = await this.permissionsCache.get(
+              "perms",
+              (fetchSignal) => this.ipc.permissionsStatus(fetchSignal),
+              signal,
+            );
+            const restartRequired = Boolean(perms.restartRequired ?? perms.restart_required);
+            permissions = {
+              accessibility: perms.accessibility,
+              screenRecording: perms.screen_recording,
+              ...(restartRequired ? { restartRequired: true } : {}),
+            };
+            if (!perms.accessibility || !perms.screen_recording) {
+              status = "permissions-required";
+              message = computerPermissionsGuidance(this.platform);
+            } else if (restartRequired) {
+              status = "permissions-required";
+              message = "Restart Ramulus Computer to apply newly granted macOS permissions.";
+            }
+          } catch (err) {
+            if (signal?.aborted) throw err;
+            if (!(err instanceof IpcRpcError && err.code === -32601)) {
+              if (!this.ipc.isConnected()) {
+                throw err;
+              }
+              status = "unavailable";
+              message = "Ramulus Computer permissions could not be confirmed.";
+            }
+          }
+        }
+        return {
+          ready: status === "ready",
+          status,
+          version: hello.version,
+          message,
+          connected: true,
+          platform: hello.platform || this.platform,
+          arch: hello.arch || this.arch,
+          encoders: hello.encoders,
+          capabilities: hello.capabilities,
+          ...(permissions ? { permissions } : {}),
+          activeSessions: sessions.length,
+        };
+      } catch (err) {
+        if (signal?.aborted) throw err;
+        // IPC dropped mid-check; fall through to probeFallback / unavailable.
+      }
+    }
+
+    if (this.probeFallback) {
+      const probeFn = this.probeFallback;
+      if (options?.fresh) {
+        this.probeCache.invalidate("fallback");
+      }
+      const probe = await this.probeCache.get(
+        "fallback",
+        (fetchSignal) => probeFn(fetchSignal, { fresh: Boolean(options?.fresh) }),
+        signal,
+      );
+      // Never report ready=true when the Host IPC channel itself is disconnected, or subsequent
+      // target/session calls will immediately fail with 503.
+      const effectiveStatus = probe.status === "ready" ? "unavailable" : probe.status;
+      const effectiveMessage =
+        probe.status === "ready" ? "Ramulus Computer daemon is running, but Host IPC is not connected." : probe.message;
+      return {
+        ready: false,
+        status: effectiveStatus,
+        version: probe.version,
+        message: effectiveMessage,
+        connected: false,
+        platform: this.platform,
+        arch: this.arch,
+        encoders: [],
+        capabilities: {
+          virtualDisplay: this.platform === "darwin",
+          pointerShape: true,
+          backgroundInput: true,
+        },
+        activeSessions: sessions.length,
+      };
+    }
+
+    return {
+      ready: false,
+      status: "unavailable",
+      version: null,
+      message: "Ramulus Computer daemon is not connected.",
+      connected: false,
+      platform: this.platform,
+      arch: this.arch,
+      encoders: [],
+      capabilities: {
+        virtualDisplay: this.platform === "darwin",
+        pointerShape: false,
+        backgroundInput: false,
+      },
+      activeSessions: sessions.length,
+    };
+  }
+
+  private triggerBackgroundReconnect(): void {
+    if (this.closed || !this.ipc.socketPath || this.ipc.isConnected()) return;
+    const now = this.now();
+    if (now - this.lastBgConnectAt < 15_000) return;
+    this.lastBgConnectAt = now;
+    void this.ipc.connect().catch(() => {});
+  }
+
+  capacityTags(): string[] {
+    if (!this.ipc.isConnected()) {
+      this.triggerBackgroundReconnect();
+      return [];
+    }
+    const hello = this.ipc.helloInfo();
+    if (!hello) return [];
+    const tags = ["computer:ready"];
+    if (hello.capabilities.virtualDisplay) tags.push("display:virtual");
+    for (const enc of hello.encoders) {
+      if (enc === "videotoolbox" || enc === "mf" || enc === "vaapi") {
+        tags.push(`encoder:${enc}`);
+      }
+    }
+    return tags;
+  }
+
+  async listTargets(
+    filter: { app?: string; displayId?: number } = {},
+    actor?: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerTarget[]> {
+    if (actor) this.assertCanObserve(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    let targets: ComputerTarget[];
+    try {
+      const cacheKey = filter.displayId !== undefined ? `d:${filter.displayId}` : "all";
+      const fetched = await this.targetsCache.get(
+        cacheKey,
+        async (fetchSignal) => {
+          const res = await this.ipc.listTargets(
+            filter.displayId !== undefined ? { displayId: filter.displayId } : {},
+            fetchSignal,
+          );
+          return res.targets ?? [];
+        },
+        signal,
+      );
+      targets = [...fetched];
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+    if (filter.app) {
+      const q = filter.app.toLowerCase();
+      targets = targets.filter((t) => (t.appName ?? "").toLowerCase().includes(q) || t.label.toLowerCase().includes(q));
+    }
+    if (filter.displayId !== undefined) {
+      targets = targets.filter((t) => t.displayId === filter.displayId);
+    }
+    return targets;
+  }
+
+  async listDisplays(actor?: ComputerActor, signal?: AbortSignal): Promise<VirtualDisplayInfo[]> {
+    if (actor) this.assertCanObserve(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      const displays = await this.displaysCache.get(
+        "displays",
+        async (fetchSignal) => {
+          const res = await this.ipc.listDisplays(fetchSignal);
+          return res.displays ?? [];
+        },
+        signal,
+      );
+      return [...displays];
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async createDisplay(
+    input: { width?: number; height?: number; name?: string; scale?: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<VirtualDisplayInfo> {
+    this.assertCanDisplay(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    const defaultScale = this.getSettings().isolation.virtualDisplayScale;
+    try {
+      const created = await this.ipc.createDisplay({ scale: defaultScale, ...input }, signal);
+      this.displaysCache.clear();
+      this.targetsCache.clear();
+      return created;
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async resizeDisplay(
+    displayId: number,
+    input: { width: number; height: number; scale?: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<VirtualDisplayInfo> {
+    this.assertCanDisplay(actor);
+    try {
+      const info = await this.ipc.resizeDisplay({ displayId, ...input }, signal);
+      this.displaysCache.clear();
+      this.targetsCache.clear();
+      const { targets } = await this.ipc.listTargets({ displayId }, signal);
+      const resizedTarget = targets.find((target) => target.displayId === displayId && target.kind !== "window");
+      const matching = this.repo
+        .computerSessions()
+        .filter((s) => s.state !== "closed" && s.targetId === `display:${displayId}`);
+      if (matching.length > 0) {
+        const now = this.now();
+        this.repo.write(() => {
+          for (const sess of matching) {
+            const nextX = Number.isFinite(info.x) ? info.x : (resizedTarget?.bounds.x ?? sess.target.bounds.x);
+            const nextY = Number.isFinite(info.y) ? info.y : (resizedTarget?.bounds.y ?? sess.target.bounds.y);
+            if (
+              sess.target.bounds.x === nextX &&
+              sess.target.bounds.y === nextY &&
+              sess.target.bounds.width === info.width &&
+              sess.target.bounds.height === info.height &&
+              (sess.target.pixelScale ?? 1) === info.scale
+            ) {
+              continue;
+            }
+            const next: ComputerSession = {
+              ...sess,
+              target: {
+                ...sess.target,
+                detail: `${Math.round(info.width)}×${Math.round(info.height)}`,
+                bounds: {
+                  x: nextX,
+                  y: nextY,
+                  width: info.width,
+                  height: info.height,
+                },
+                pixelScale: info.scale,
+                geometryEpoch: resizedTarget?.geometryEpoch ?? sess.target.geometryEpoch + 1,
+              },
+              updatedAt: now,
+            };
+            this.repo.saveComputerSession(next);
+          }
+        });
+        // Capture sources keep the size they were opened with until reconfigured.
+        // Route through the serialized reconfigure queue so resizes never race ABR or preset changes.
+        await Promise.allSettled(
+          matching.map((session) => {
+            const stream = this.sessionStreams.get(session.id);
+            if (!stream) return undefined;
+            const size = computerCaptureSize(
+              { ...session.target.bounds, width: info.width, height: info.height },
+              session.qualityPreset,
+              info.scale,
+            );
+            return this.reconfigureSessionStream(session.id, stream, size, signal);
+          }),
+        );
+      }
+      return info;
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async removeDisplay(displayId: number, actor: ComputerActor, signal?: AbortSignal): Promise<void> {
+    this.assertCanDisplay(actor);
+    try {
+      await this.ipc.removeDisplay({ displayId }, signal);
+      this.displaysCache.clear();
+      this.targetsCache.clear();
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async listDisplayWindows(
+    displayId: number,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerDisplayWindow[]> {
+    this.assertCanObserve(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      const res = await this.ipc.listDisplayWindows({ displayId }, signal);
+      return Array.isArray(res?.windows) ? res.windows : [];
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async moveWindowToDisplay(
+    displayId: number,
+    input: { pid: number; windowId: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<{ ok: boolean; displayId: number; pid: number; windowId: number; bounds: ComputerTarget["bounds"] }> {
+    this.assertCanDisplay(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      const res = await this.ipc.moveWindowToDisplay({ displayId, pid: input.pid, windowId: input.windowId }, signal);
+      this.targetsCache.clear();
+      return res;
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async launchOnDisplay(
+    displayId: number,
+    input: { app?: string; url?: string },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerDisplayLaunchResult> {
+    this.assertCanDisplay(actor);
+    if (!input.app?.trim() && !input.url?.trim()) {
+      throw new ComputerError(400, "invalid_launch_target", "Specify either an app name/bundle ID or a URL");
+    }
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      const res = await this.ipc.launchOnDisplay(
+        {
+          displayId,
+          ...(input.app?.trim() ? { app: input.app.trim() } : {}),
+          ...(input.url?.trim() ? { url: input.url.trim() } : {}),
+        },
+        signal,
+      );
+      this.targetsCache.clear();
+      return {
+        displayId: res.displayId ?? displayId,
+        launched: res.launched ?? input.app ?? input.url ?? "",
+        pid: res.pid ?? null,
+        windowId: res.windowId ?? null,
+        movedToDisplay: Boolean(res.movedToDisplay),
+      };
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async setDisplayCurtain(
+    displayId: number,
+    active: boolean,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerCurtainResult> {
+    this.assertHumanOnly(actor, "Privacy curtain control requires a human operator");
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      const res = await this.ipc.setDisplayCurtain({ displayId, active }, signal);
+      const matching = this.repo
+        .computerSessions()
+        .filter((s) => s.state !== "closed" && s.target.displayId === displayId);
+      if (matching.length > 0) {
+        const now = this.now();
+        this.repo.write(() => {
+          for (const sess of matching) {
+            this.repo.saveComputerSession({ ...sess, curtainActive: res.active, updatedAt: now });
+          }
+        });
+      }
+      return res;
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  async rescueCursor(actor: ComputerActor, signal?: AbortSignal): Promise<{ rescued: boolean }> {
+    this.assertCanObserve(actor);
+    if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+    try {
+      return await this.ipc.cursorRescue(signal);
+    } catch (err) {
+      throw this.mapIpcError(err);
+    }
+  }
+
+  listSessions(actor?: ComputerActor): ComputerSession[] {
+    const all = this.repo.computerSessions();
+    if (!actor || actor.kind === "local-operator" || actor.kind === "browser") return all;
+    if (actor.kind === "device" && actor.deviceGrant) {
+      const grant = actor.deviceGrant;
+      if (!this.deviceHasView(grant)) return [];
+      return all.filter(
+        (s) =>
+          !s.workspaceId ||
+          grant.scope === "full" ||
+          grant.scope === "all_workspaces" ||
+          grant.workspaceIds.includes(s.workspaceId),
+      );
+    }
+    if (actor.kind === "agent" && actor.agentPrincipal) {
+      const principal = actor.agentPrincipal;
+      if (!this.agentCanObserve(principal)) return [];
+      return all.filter((s) => s.agentId === principal.agentId || this.agentWorkspaceVisible(principal, s.workspaceId));
+    }
+    if (actor.kind === "pet_turn" && actor.petPrincipal) {
+      const principal = actor.petPrincipal;
+      if (!this.petCanUseComputer(principal)) return [];
+      const petActorId = `pet:${principal.petId}`;
+      return all.filter((s) => s.agentId === petActorId || this.petWorkspaceVisible(principal, s.workspaceId));
+    }
+    return [];
+  }
+
+  getSessionFast(sessionId: string): ComputerSession | null {
+    const cached = this.sessionCache.get(sessionId);
+    if (cached) return cached;
+    const loaded = this.repo.computerSession(sessionId);
+    if (loaded) this.sessionCache.set(sessionId, loaded);
+    return loaded;
+  }
+
+  getSession(sessionId: string, actor?: ComputerActor): ComputerSession {
+    const session = this.getSessionFast(sessionId);
+    if (!session) throw new ComputerError(404, "not_found", `Computer session ${sessionId} not found`);
+    if (actor) this.assertSessionVisible(session, actor);
+    return session;
+  }
+
+  async openSession(
+    input: {
+      targetId: string;
+      workspaceId?: string | null;
+      agentId?: string | null;
+      name?: string | null;
+      customTitle?: string | null;
+      lifecycle?: RuntimeSessionLifecycle;
+      reuse?: boolean;
+      qualityPreset?: ComputerQualityPreset;
+      isolationMode?: ComputerIsolationMode;
+      createVirtualDisplay?: { width?: number; height?: number; scale?: number; name?: string } | null;
+    },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerSession> {
+    this.assertCanOpenSession(actor, input.isolationMode);
+
+    const normalizedName = input.name?.trim() ? input.name.trim().slice(0, 80) : null;
+    const normalizedCustomTitle = input.customTitle?.trim() ? input.customTitle.trim().slice(0, 160) : null;
+    const resolvedWorkspaceId = input.workspaceId ?? actor.agentPrincipal?.workspaceId ?? null;
+    const resolvedAgentId = input.agentId ?? autonomousComputerActorId(actor) ?? null;
+
+    if (input.reuse && normalizedName) {
+      const visible = this.listSessions(actor);
+      const match = visible.find(
+        (s) =>
+          s.state !== "closed" &&
+          s.state !== "stopped" &&
+          s.name?.toLowerCase() === normalizedName.toLowerCase() &&
+          (!resolvedWorkspaceId || s.workspaceId === resolvedWorkspaceId),
+      );
+      if (match) return match;
+    }
+
+    const settings = this.getSettings();
+    const wantsNewVirtualDisplay = input.targetId === "virtual_display" || Boolean(input.createVirtualDisplay);
+    let target: ComputerTarget | null = null;
+    if (!wantsNewVirtualDisplay) {
+      const targets = await this.listTargets({}, undefined, signal);
+      target = targets.find((t) => t.id === input.targetId) ?? null;
+    } else if (!this.ipc.isConnected() && !signal?.aborted) {
+      await this.ensureConnected(signal);
+    }
+
+    const effectiveIsolation = this.resolveIsolationMode(settings, actor, input.isolationMode);
+    let createdDisplayId: number | null = null;
+    let newlyCreatedDisplayId: number | null = null;
+    const sessionId = newId("cs");
+
+    try {
+      if (!target && wantsNewVirtualDisplay) {
+        const res = parseResolutionPreset(settings.isolation.virtualDisplayResolution);
+        const reqWidth = input.createVirtualDisplay?.width ?? res.width;
+        const reqHeight = input.createVirtualDisplay?.height ?? res.height;
+        const reqScale = input.createVirtualDisplay?.scale ?? settings.isolation.virtualDisplayScale;
+        const reqName =
+          input.createVirtualDisplay?.name?.trim() ||
+          normalizedCustomTitle ||
+          normalizedName ||
+          `Ramulus ${isAutonomousComputerActor(actor) ? "Agent" : "Desktop"} (${sessionId.slice(-6)})`;
+        let display: VirtualDisplayInfo;
+        try {
+          display = await this.ipc.createDisplay(
+            { width: reqWidth, height: reqHeight, scale: reqScale, name: reqName },
+            signal,
+          );
+        } catch (err) {
+          throw this.mapIpcError(err);
+        }
+        createdDisplayId = display.displayId;
+        newlyCreatedDisplayId = display.displayId;
+        this.displaysCache.clear();
+        this.targetsCache.clear();
+        target = {
+          id: `display:${display.displayId}`,
+          kind: "virtual_display",
+          label: display.name,
+          detail: `${display.width}×${display.height}`,
+          appName: null,
+          pid: null,
+          windowId: null,
+          displayId: display.displayId,
+          bounds: { x: display.x, y: display.y, width: display.width, height: display.height },
+          pixelScale: display.scale,
+          spaceId: null,
+          onCurrentSpace: true,
+          backgroundCapable: true,
+          geometryEpoch: 0,
+        };
+        const listed = await this.ipc.listTargets({ displayId: display.displayId }, signal);
+        const created = listed.targets.find((candidate) => candidate.id === target?.id);
+        if (!created) throw new ComputerError(503, "computer_unavailable", "The new virtual display is not ready");
+        target = { ...created, label: display.name };
+      }
+
+      if (!target) {
+        throw new ComputerError(404, "target_lost", `Target ${input.targetId} not found`);
+      }
+
+      // Track ownership of already-created daemon virtual displays opened via `display:<id>` so closing the session cleans them up.
+      if (createdDisplayId === null && target.kind === "virtual_display" && target.displayId !== null) {
+        const alreadyOwned = [...this.ownedVirtualDisplays.values()].includes(target.displayId);
+        if (!alreadyOwned) {
+          createdDisplayId = target.displayId;
+        }
+      }
+
+      if (isAutonomousComputerActor(actor)) {
+        if (actor.kind === "agent" && actor.agentPrincipal) {
+          this.checkAgentTargetPolicy(target, actor.agentPrincipal, settings, effectiveIsolation, sessionId);
+        } else if (actor.kind === "pet_turn" && actor.petPrincipal) {
+          this.checkPetTargetPolicy(target, actor.petPrincipal, settings, effectiveIsolation, sessionId);
+        }
+        const needsVirtualDisplay =
+          effectiveIsolation === "virtual_display" ||
+          (actor.kind === "pet_turn" && Boolean(actor.petPrincipal?.computerScope?.virtualDisplayOnly)) ||
+          (effectiveIsolation === "smart" && !target.backgroundCapable && target.kind === "window");
+        if (
+          needsVirtualDisplay &&
+          target.kind === "window" &&
+          this.ipc.helloInfo()?.capabilities.virtualDisplay !== false
+        ) {
+          let vd: VirtualDisplayInfo | null = null;
+          try {
+            const res = parseResolutionPreset(settings.isolation.virtualDisplayResolution);
+            vd = await this.ipc.createDisplay(
+              {
+                width: res.width,
+                height: res.height,
+                scale: settings.isolation.virtualDisplayScale,
+                name: `Ramulus Isolation (${sessionId.slice(-6)})`,
+              },
+              signal,
+            );
+            createdDisplayId = vd.displayId;
+            newlyCreatedDisplayId = vd.displayId;
+            this.displaysCache.clear();
+            this.targetsCache.clear();
+            const nextWidth = Math.max(320, Math.min(target.bounds.width || vd.width - 40, vd.width - 40));
+            const nextHeight = Math.max(240, Math.min(target.bounds.height || vd.height - 40, vd.height - 40));
+            const nextX = vd.x + 20;
+            const nextY = vd.y + 20;
+            let placed = false;
+            if (target.pid !== null && target.windowId !== null) {
+              const moveRaw = await this.ipc.agentTool(
+                {
+                  name: "set_window_frame",
+                  session: sessionId,
+                  args: {
+                    pid: target.pid,
+                    window_id: target.windowId,
+                    x: nextX,
+                    y: nextY,
+                    width: nextWidth,
+                    height: nextHeight,
+                  },
+                },
+                signal,
+              );
+              unwrapAgentToolResult(moveRaw, "set_window_frame");
+              placed = true;
+            }
+            target = {
+              ...target,
+              displayId: vd.displayId,
+              geometryEpoch: placed ? target.geometryEpoch + 1 : target.geometryEpoch,
+              ...(placed ? { bounds: { x: nextX, y: nextY, width: nextWidth, height: nextHeight } } : {}),
+            };
+          } catch (err) {
+            if (vd) {
+              await this.removeOwnedDisplaySafe(vd.displayId, sessionId);
+              if (newlyCreatedDisplayId === vd.displayId) newlyCreatedDisplayId = null;
+              if (createdDisplayId === vd.displayId) createdDisplayId = null;
+            }
+            if (effectiveIsolation === "virtual_display") {
+              if (err instanceof ComputerError && err.code === "virtual_display_required") throw err;
+              throw new ComputerError(
+                403,
+                "virtual_display_required",
+                err instanceof Error
+                  ? `Failed to isolate target onto virtual display: ${err.message}`
+                  : "Failed to create required virtual display",
+              );
+            }
+          }
+        }
+      }
+
+      if (signal?.aborted) {
+        throw new ComputerError(409, "cancelled", "Session open aborted");
+      }
+
+      if (createdDisplayId !== null) {
+        this.ownedVirtualDisplays.set(sessionId, createdDisplayId);
+      }
+
+      const resolvedTarget = target;
+      const now = this.now();
+      const ownerKind: RuntimeSessionOwnerKind = isAutonomousComputerActor(actor) ? "agent" : "user";
+      const session: ComputerSession = {
+        id: sessionId,
+        targetId: resolvedTarget.id,
+        target: resolvedTarget,
+        workspaceId: resolvedWorkspaceId,
+        agentId: resolvedAgentId,
+        ownerKind,
+        ...(normalizedName !== null ? { name: normalizedName } : {}),
+        ...(normalizedCustomTitle !== null ? { customTitle: normalizedCustomTitle } : {}),
+        lifecycle: input.lifecycle ?? (ownerKind === "agent" ? "task" : "workspace"),
+        state: "observing",
+        controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+        transport: "none",
+        qualityPreset: input.qualityPreset ?? settings.streaming.qualityPreset,
+        recordingPath: null,
+        handoff: null,
+        ...(createdDisplayId !== null ? { ownedVirtualDisplayId: createdDisplayId } : {}),
+        createdAt: now,
+        updatedAt: now,
+        lastActivityAt: now,
+      };
+      this.lastActivityBySession.set(sessionId, now);
+
+      this.repo.write(() => {
+        this.repo.saveComputerSession(session);
+        this.writeAudit({
+          sessionId: session.id,
+          actor,
+          eventType: "session.open",
+          targetId: resolvedTarget.id,
+          detail: { isolationMode: effectiveIsolation, ownedVirtualDisplayId: createdDisplayId },
+          outcome: "ok",
+        });
+      });
+      if (actor.kind === "agent") {
+        this.emitAgentActivity(session, actor, `Opened ${resolvedTarget.label}`, 0);
+      }
+
+      return session;
+    } catch (err) {
+      this.ownedVirtualDisplays.delete(sessionId);
+      this.lastActivityBySession.delete(sessionId);
+      if (newlyCreatedDisplayId !== null) {
+        await this.removeOwnedDisplaySafe(newlyCreatedDisplayId, sessionId);
+      }
+      throw this.mapIpcError(err);
+    }
+  }
+
+  updateSession(
+    sessionId: string,
+    patch: { workspaceId?: string | null; name?: string | null; customTitle?: string | null },
+    actor: ComputerActor,
+  ): ComputerSession {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanCloseSession(session, actor);
+    const now = this.now();
+    const updated: ComputerSession = {
+      ...session,
+      ...(patch.workspaceId !== undefined ? { workspaceId: patch.workspaceId } : {}),
+      ...(patch.name !== undefined ? { name: patch.name?.trim() ? patch.name.trim().slice(0, 80) : null } : {}),
+      ...(patch.customTitle !== undefined
+        ? { customTitle: patch.customTitle?.trim() ? patch.customTitle.trim().slice(0, 160) : null }
+        : {}),
+      updatedAt: now,
+    };
+    this.repo.write(() => this.repo.saveComputerSession(updated));
+    return updated;
+  }
+
+  resumeSession(sessionId: string, actor: ComputerActor): ComputerSession {
+    this.assertHumanOnly(actor, "Resuming a stopped Computer session requires a human operator");
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    const session = this.getSession(sessionId, actor);
+    if (session.state !== "stopped") return session;
+    const now = this.now();
+    const updated: ComputerSession = {
+      ...session,
+      state: session.handoff?.status === "waiting" ? "handoff_waiting" : "observing",
+      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+      updatedAt: now,
+      lastActivityAt: now,
+    };
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.writeAudit({
+        sessionId: session.id,
+        actor,
+        eventType: "session.resumed",
+        targetId: session.targetId,
+        detail: {},
+        outcome: "ok",
+      });
+    });
+    return updated;
+  }
+
+  async closeAllSessions(
+    reason: string,
+    actor: ComputerActor,
+    _signal?: AbortSignal,
+  ): Promise<{ closedCount: number }> {
+    this.assertHumanOnly(actor, "Closing all Computer sessions requires a human operator");
+    const sessions = this.repo.computerSessions();
+    const settled = await Promise.allSettled(sessions.map((s) => this.closeSession(s.id, actor)));
+    const closedCount = settled.filter((r) => r.status === "fulfilled").length;
+    void reason;
+    return { closedCount };
+  }
+
+  async closeByWorkspace(workspaceId: string): Promise<number> {
+    const actor: ComputerActor = { kind: "local-operator", actorId: "system" };
+    const sessions = this.repo.computerSessions().filter((s) => s.workspaceId === workspaceId);
+    const settled = await Promise.allSettled(sessions.map((s) => this.closeSession(s.id, actor)));
+    return settled.filter((r) => r.status === "fulfilled").length;
+  }
+
+  async closeByAgent(agentId: string, options: { taskOnly?: boolean } = {}): Promise<number> {
+    const actor: ComputerActor = { kind: "local-operator", actorId: "system" };
+    const sessions = this.repo
+      .computerSessions()
+      .filter((s) => s.agentId === agentId && (!options.taskOnly || s.lifecycle === "task"));
+    const settled = await Promise.allSettled(sessions.map((s) => this.closeSession(s.id, actor)));
+    return settled.filter((r) => r.status === "fulfilled").length;
+  }
+
+  /** Releases streams, recordings, approvals, and virtual displays for sessions already cascade-deleted in SQLite. */
+  async cleanupDeletedSessions(sessions: readonly ComputerSession[]): Promise<number> {
+    if (sessions.length === 0) return 0;
+    const systemActor: ComputerActor = { kind: "local-operator", actorId: "system" };
+    await Promise.allSettled(
+      sessions.map(async (session) => {
+        if (this.closingSessions.has(session.id)) return;
+        this.closingSessions.add(session.id);
+        try {
+          await this.cleanupSessionRuntime(session, systemActor);
+        } finally {
+          this.closingSessions.delete(session.id);
+        }
+      }),
+    );
+    return sessions.length;
+  }
+
+  private cancelPendingApproval(sessionId: string, decision: "deny" | "takeover" = "deny"): void {
+    const pending = this.pendingApprovals.get(sessionId);
+    if (!pending) return;
+    this.pendingApprovals.delete(sessionId);
+    clearTimeout(pending.timer);
+    pending.cleanupAbort();
+    pending.resolve(decision);
+  }
+
+  private async cleanupSessionRuntime(session: ComputerSession, actor: ComputerActor): Promise<number | null> {
+    const sessionId = session.id;
+    this.cancelInFlightForSession(sessionId);
+    this.cancelPendingApproval(sessionId, "deny");
+    this.revokeLeaseInternal(sessionId, actor, "lease.session_closed", session);
+    this.mediaBroker?.closeSession(sessionId);
+
+    const ops: Array<Promise<unknown>> = [];
+    const streamId = this.getSessionStreamId(sessionId);
+    if (streamId) {
+      this.unregisterSessionStream(sessionId);
+      if (this.ipc.isConnected()) {
+        ops.push(this.ipc.closeStream({ streamId }, AbortSignal.timeout(2_000)).catch(() => {}));
+      }
+    }
+    if ((session.recordingPath !== null || this.recordingTargets.has(sessionId)) && this.ipc.isConnected()) {
+      ops.push(
+        this.ipc
+          .agentTool({ name: "stop_recording", session: sessionId, args: {} }, AbortSignal.timeout(1_500))
+          .catch(() => {}),
+      );
+    }
+
+    const ownedDisplay = this.ownedVirtualDisplays.get(sessionId) ?? session.ownedVirtualDisplayId ?? null;
+    this.ownedVirtualDisplays.delete(sessionId);
+    if (ownedDisplay !== null) {
+      ops.push(this.removeOwnedDisplaySafe(ownedDisplay, sessionId));
+    }
+    if (ops.length > 0) {
+      await Promise.allSettled(ops);
+    }
+
+    this.inspectRevisions.delete(sessionId);
+    this.sensitiveTokensBySession.delete(sessionId);
+    this.recordingTargets.delete(sessionId);
+    this.sessionAuditRing.delete(sessionId);
+    this.sessionFiles.delete(sessionId);
+    this.lastActivityBySession.delete(sessionId);
+    return ownedDisplay;
+  }
+
+  releaseAgentLeases(agentId: string): void {
+    for (const [sessionId, active] of [...this.leases.entries()]) {
+      if (active.lease.holderKind === "agent" && active.lease.holderId === agentId) {
+        this.revokeLeaseInternal(
+          sessionId,
+          { kind: "local-operator", actorId: "system" },
+          "lease.agent_session_closed",
+        );
+      }
+    }
+  }
+
+  async closeSession(sessionId: string, actor: ComputerActor, _signal?: AbortSignal): Promise<ComputerSession> {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanCloseSession(session, actor);
+    if (this.closingSessions.has(sessionId)) {
+      return {
+        ...session,
+        state: "closed",
+        controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+        updatedAt: this.now(),
+      };
+    }
+    this.closingSessions.add(sessionId);
+    try {
+      const ownedDisplay = await this.cleanupSessionRuntime(session, actor);
+      const closedSession: ComputerSession = {
+        ...session,
+        state: "closed",
+        controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+        updatedAt: this.now(),
+      };
+
+      this.repo.write(() => {
+        this.repo.deleteComputerSession(sessionId);
+        this.writeAudit({
+          sessionId,
+          actor,
+          eventType: "session.close",
+          targetId: session.targetId,
+          detail: { restoredDisplayId: ownedDisplay },
+          outcome: "ok",
+        });
+      });
+
+      return closedSession;
+    } finally {
+      this.closingSessions.delete(sessionId);
+    }
+  }
+
+  /** Reuses an existing valid same-holder lease when >= half TTL remains to avoid redundant SQLite writes. */
+  private ensureControlLease(session: ComputerSession, actor: ComputerActor): ComputerInputLease {
+    const holderKind: "human" | "agent" = isAutonomousComputerActor(actor) ? "agent" : "human";
+    const existing = this.leases.get(session.id);
+    const now = this.now();
+    if (
+      existing &&
+      existing.lease.holderKind === holderKind &&
+      existing.lease.holderId === actor.actorId &&
+      existing.lease.expiresAt - now >= DEFAULT_LEASE_TTL_MS / 2 &&
+      session.state !== "stopped" &&
+      session.state !== "closed" &&
+      !(holderKind === "agent" && session.state === "handoff_waiting")
+    ) {
+      return existing.lease;
+    }
+    return this.takeControl(session.id, actor);
+  }
+
+  takeControl(
+    sessionId: string,
+    actor: ComputerActor,
+    options: { ttlMs?: number; connectionId?: string | null } = {},
+  ): ComputerInputLease {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    if (session.state === "stopped" || session.state === "closed") {
+      throw new ComputerError(409, "session_stopped", "Session is stopped or closed");
+    }
+
+    const holderKind: "human" | "agent" = isAutonomousComputerActor(actor) ? "agent" : "human";
+    if (holderKind === "agent" && session.state === "handoff_waiting") {
+      throw new ComputerError(403, "handoff_waiting", "Session is waiting for human handoff resolution");
+    }
+
+    const existing = this.leases.get(sessionId);
+    if (existing && existing.lease.expiresAt > this.now()) {
+      if (existing.lease.holderKind === "agent" && holderKind === "human") {
+        // Human operator preempts Agent immediately
+        this.cancelInFlightForSession(sessionId);
+        this.revokeLeaseInternal(sessionId, actor, "lease.preempted");
+      } else if (existing.lease.holderKind === "human" && holderKind === "agent") {
+        throw new ComputerError(409, "control_busy", "Human operator holds active control");
+      } else if (existing.lease.holderId !== actor.actorId) {
+        throw new ComputerError(409, "control_busy", "Another controller already holds the input lease");
+      } else {
+        // Same holder refreshing lease
+        clearTimeout(existing.timer);
+      }
+    }
+
+    // Also ensure single-writer across other sessions targeting the same targetId
+    for (const [otherId, otherLease] of this.leases) {
+      if (otherId === sessionId || otherLease.lease.expiresAt <= this.now()) continue;
+      const otherSession = this.repo.computerSession(otherId);
+      if (otherSession && otherSession.targetId === session.targetId) {
+        if (otherLease.lease.holderKind === "agent" && holderKind === "human") {
+          this.cancelInFlightForSession(otherId);
+          this.revokeLeaseInternal(otherId, actor, "lease.preempted");
+        } else {
+          throw new ComputerError(409, "control_busy", "Target already has an active input lease on another session");
+        }
+      }
+    }
+
+    const ttlMs = options.ttlMs ?? DEFAULT_LEASE_TTL_MS;
+    const now = this.now();
+    const lease: ComputerInputLease = {
+      id: newId("cl"),
+      sessionId,
+      holderKind,
+      holderId: actor.actorId,
+      expiresAt: now + ttlMs,
+    };
+
+    const timer = setTimeout(() => {
+      if (this.leases.get(sessionId)?.lease.id === lease.id) {
+        this.revokeLeaseInternal(sessionId, { kind: "local-operator", actorId: "system" }, "lease.expired");
+      }
+    }, ttlMs);
+    timer.unref?.();
+
+    this.leases.set(sessionId, {
+      lease,
+      timer,
+      connectionId: options.connectionId ?? null,
+    });
+
+    const updatedHandoff: ComputerHandoffState | null =
+      holderKind === "human" && session.handoff && session.handoff.status === "waiting"
+        ? { ...session.handoff, status: "human_taking_over" }
+        : session.handoff;
+
+    const updatedSession: ComputerSession = {
+      ...session,
+      state: holderKind === "human" ? "human_control" : "agent_acting",
+      controller: {
+        kind: holderKind,
+        actorId: actor.actorId,
+        leaseId: lease.id,
+        expiresAt: lease.expiresAt,
+      },
+      handoff: updatedHandoff,
+      updatedAt: now,
+    };
+
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updatedSession);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "lease.acquired",
+        targetId: session.targetId,
+        detail: { leaseId: lease.id, holderKind, expiresAt: lease.expiresAt },
+        outcome: "ok",
+      });
+    });
+
+    return lease;
+  }
+
+  renewLease(
+    sessionId: string,
+    leaseId: string,
+    actor: ComputerActor,
+    ttlMs = DEFAULT_LEASE_TTL_MS,
+  ): ComputerInputLease {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const active = this.assertValidLease(sessionId, leaseId, actor);
+    const now = this.now();
+    const nextExpiresAt = now + ttlMs;
+    clearTimeout(active.timer);
+    const timer = setTimeout(() => {
+      if (this.leases.get(sessionId)?.lease.id === active.lease.id) {
+        this.revokeLeaseInternal(sessionId, { kind: "local-operator", actorId: "system" }, "lease.expired");
+      }
+    }, ttlMs);
+    timer.unref?.();
+    active.timer = timer;
+    active.lease = { ...active.lease, expiresAt: nextExpiresAt };
+    this.repo.write(() =>
+      this.repo.saveComputerSession({
+        ...session,
+        controller: {
+          ...session.controller,
+          expiresAt: nextExpiresAt,
+        },
+        updatedAt: now,
+        lastActivityAt: now,
+      }),
+    );
+    return active.lease;
+  }
+
+  releaseControl(sessionId: string, leaseId: string, actor: ComputerActor): void {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const active = this.leases.get(sessionId);
+    if (!active || active.lease.id !== leaseId) return;
+    if (active.lease.holderId !== actor.actorId && actor.kind !== "local-operator" && actor.kind !== "browser") {
+      throw new ComputerError(403, "forbidden", "Cannot release another actor's lease");
+    }
+    this.revokeLeaseInternal(sessionId, actor, "lease.released", session);
+  }
+
+  revokeOnDisconnect(
+    sessionId: string,
+    connectionIdOrActorId?: string,
+    opts?: { connectionId?: string; actorId?: string; remainingActorConnections?: number },
+  ): void {
+    const active = this.leases.get(sessionId);
+    if (!active) return;
+    if (opts) {
+      if (active.connectionId) {
+        if (active.connectionId !== opts.connectionId) return;
+      } else {
+        if (opts.actorId && active.lease.holderId !== opts.actorId) return;
+        if ((opts.remainingActorConnections ?? 0) > 0) return;
+      }
+    } else if (
+      connectionIdOrActorId &&
+      active.connectionId !== connectionIdOrActorId &&
+      active.lease.holderId !== connectionIdOrActorId
+    ) {
+      return;
+    }
+    this.revokeLeaseInternal(
+      sessionId,
+      { kind: active.lease.holderKind === "agent" ? "agent" : "device", actorId: active.lease.holderId },
+      "lease.disconnect_revoked",
+    );
+  }
+
+  private revokeLeaseInternal(
+    sessionId: string,
+    actor: ComputerActor,
+    eventType: string,
+    existingSession?: ComputerSession,
+    outcome: ComputerAuditEvent["outcome"] = "ok",
+  ): void {
+    const active = this.leases.get(sessionId);
+    if (active) {
+      clearTimeout(active.timer);
+      this.leases.delete(sessionId);
+    }
+    const session = existingSession ?? this.repo.computerSession(sessionId);
+    if (!session || session.state === "closed") return;
+    if (!active && session.controller.kind === "none") return;
+
+    const handoffRevertsToWaiting = session.handoff?.status === "human_taking_over";
+    const nextHandoff =
+      handoffRevertsToWaiting && session.handoff ? { ...session.handoff, status: "waiting" as const } : session.handoff;
+    const nextState =
+      session.state === "stopped" ? "stopped" : nextHandoff?.status === "waiting" ? "handoff_waiting" : "observing";
+
+    const updated: ComputerSession = {
+      ...session,
+      state: nextState,
+      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+      handoff: nextHandoff,
+      updatedAt: this.now(),
+    };
+
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType,
+        targetId: session.targetId,
+        detail: { leaseId: active?.lease.id ?? session.controller.leaseId ?? null },
+        outcome,
+      });
+    });
+  }
+
+  private assertValidLease(sessionId: string, leaseId: string | undefined, actor: ComputerActor): ActiveLease {
+    const active = this.leases.get(sessionId);
+    if (!active || active.lease.expiresAt <= this.now()) {
+      if (active) {
+        this.revokeLeaseInternal(sessionId, actor, "lease.expired");
+      }
+      throw new ComputerError(409, "lease_inactive", "Input lease is missing or expired");
+    }
+    if (active.lease.holderId !== actor.actorId) {
+      throw new ComputerError(403, "lease_inactive", "Input lease belongs to another controller");
+    }
+    if (active.lease.id !== leaseId) {
+      throw new ComputerError(409, "lease_inactive", "Input lease ID does not match active lease");
+    }
+    return active;
+  }
+
+  async dispatchControl(
+    sessionId: string,
+    envelope: ComputerControlEnvelope,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerControlEnvelope | ComputerInputResult | { ok: true }> {
+    const session = this.getSession(sessionId, actor);
+
+    if (envelope.type === "stream.ping") return { type: "stream.pong", id: envelope.id };
+
+    if (envelope.type === "emergency_stop") {
+      this.assertHumanOnly(actor, "Emergency stop requires human operator");
+      await this.emergencyStop(sessionId, envelope.reason, actor);
+      return { ok: true };
+    }
+
+    if (envelope.type === "stream.reconfigure") {
+      this.assertCanControl(session, actor);
+      if (signal?.aborted) return { ok: true };
+      const { type: _type, qualityPreset, roi, ...params } = envelope;
+      if (qualityPreset !== undefined && qualityPreset !== session.qualityPreset) {
+        this.repo.write(() => this.repo.saveComputerSession({ ...session, qualityPreset, updatedAt: this.now() }));
+      }
+      const stream = this.sessionStreams.get(sessionId);
+      if (stream && this.ipc.isConnected()) {
+        if (qualityPreset !== undefined) {
+          stream.rate = computerStreamRate(qualityPreset, this.getSettings());
+        } else {
+          const { maxFps, maxBitrateBps } = params;
+          if (maxFps !== undefined) stream.rate.maxFps = maxFps;
+          if (maxBitrateBps !== undefined) stream.rate.maxBitrateBps = maxBitrateBps;
+        }
+        await this.reconfigureSessionStream(
+          sessionId,
+          stream,
+          {
+            ...(qualityPreset !== undefined
+              ? computerCaptureSize(session.target.bounds, qualityPreset, session.target.pixelScale)
+              : params),
+            ...(roi && roi.nw > 0 && roi.nh > 0 ? { roi: [roi.nx, roi.ny, roi.nw, roi.nh] } : {}),
+          },
+          signal,
+        );
+      }
+      return { ok: true };
+    }
+
+    if (envelope.type === "stream.request_idr") {
+      this.assertSessionViewable(session, actor);
+      const streamId = this.getSessionStreamId(sessionId);
+      if (streamId && this.ipc.isConnected()) {
+        await this.ipc.requestIdr({ streamId }, signal).catch(() => {});
+      }
+      return { ok: true };
+    }
+
+    if (envelope.type === "cursor.hit_test") {
+      this.assertSessionViewable(session, actor);
+      let res: {
+        shape: ComputerControlEnvelope extends { type: "cursor.hit_result"; shape: infer S } ? S : never;
+        role: string;
+        elementRect: { nx: number; ny: number; nw: number; nh: number } | null;
+        interactive: boolean;
+      };
+      try {
+        res = (await this.ipc.cursorHitTest(
+          {
+            targetId: session.targetId,
+            nx: envelope.nx,
+            ny: envelope.ny,
+            geometryEpoch: envelope.geometryEpoch,
+          },
+          signal,
+        )) as typeof res;
+      } catch (err) {
+        throw this.mapIpcError(err);
+      }
+      return {
+        type: "cursor.hit_result",
+        reqId: envelope.reqId,
+        shape: res.shape ?? "default",
+        role: res.role ?? "",
+        elementRect: res.elementRect ?? null,
+        interactive: !!res.interactive,
+      };
+    }
+
+    if (envelope.type === "cursor.pose") {
+      this.assertCanControl(session, actor);
+      this.ipc.notify("cursor.pose", { sessionId, ...envelope });
+      return { ok: true };
+    }
+
+    if (envelope.type === "input") {
+      return this.dispatchInput(sessionId, envelope, actor, signal);
+    }
+
+    return { ok: true };
+  }
+
+  async dispatchInput(
+    sessionId: string,
+    body: { leaseId?: string; action: ComputerInputAction; preserveHostPointer?: boolean | undefined },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerInputResult> {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+
+    let leaseId = body.leaseId;
+    if (!leaseId && isAutonomousComputerActor(actor)) {
+      leaseId = this.ensureControlLease(session, actor).id;
+    }
+    this.touchActivity(sessionId);
+    const active = this.assertValidLease(sessionId, leaseId, actor);
+    // Sliding TTL renewal during continuous interaction so active control never drops mid-session.
+    const slideNow = this.now();
+    if (active.lease.expiresAt - slideNow < DEFAULT_LEASE_TTL_MS / 2) {
+      clearTimeout(active.timer);
+      const nextExpiresAt = slideNow + DEFAULT_LEASE_TTL_MS;
+      active.lease = { ...active.lease, expiresAt: nextExpiresAt };
+      const nextTimer = setTimeout(() => {
+        if (this.leases.get(sessionId)?.lease.id === active.lease.id) {
+          this.revokeLeaseInternal(sessionId, { kind: "local-operator", actorId: "system" }, "lease.expired");
+        }
+      }, DEFAULT_LEASE_TTL_MS);
+      nextTimer.unref?.();
+      active.timer = nextTimer;
+    }
+
+    if (isAutonomousComputerActor(actor)) {
+      this.enforceAgentActionRateAndFence(session, actor);
+      // Check pointer hit-test for password field protection
+      const settings = this.getSettings();
+      const shouldBlockPassword =
+        actor.kind === "pet_turn" ? Boolean(actor.petPrincipal?.computerScope?.blockPasswordFields ?? true) : true;
+      if (
+        shouldBlockPassword &&
+        (body.action.kind === "click" || body.action.kind === "pointer_down" || body.action.kind === "text")
+      ) {
+        await this.preflightPasswordCheck(session, body.action, actor, settings, signal);
+      }
+      if (settings.safety.confirmHighRiskActions) {
+        await this.maybeAwaitHighRiskApproval(session, body.action, actor, signal);
+      }
+    }
+
+    const action = body.action;
+    if ("geometryEpoch" in action && action.geometryEpoch !== session.target.geometryEpoch) {
+      // Allow 0 if target epoch is 0; reject mismatched stale epoch and trigger a
+      // background target refresh so a stale session record heals instead of dead-ending.
+      if (action.geometryEpoch !== 0 || session.target.geometryEpoch !== 0) {
+        void this.refreshSessionTarget(sessionId).catch(() => {});
+        throw new ComputerError(
+          409,
+          "stale_epoch",
+          `Stale geometryEpoch ${action.geometryEpoch} (expected ${session.target.geometryEpoch})`,
+        );
+      }
+    }
+
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      try {
+        let rpcResult: unknown;
+        const actorKind: "agent" | "human" = isAutonomousComputerActor(actor) ? "agent" : "human";
+        if (action.kind === "text") {
+          rpcResult = await this.ipc.inputText(
+            { targetId: session.targetId, sessionId, text: action.text, actorKind },
+            bounded,
+          );
+        } else if (
+          action.kind === "key_down" ||
+          action.kind === "key_up" ||
+          action.kind === "key_press" ||
+          action.kind === "hotkey"
+        ) {
+          const op =
+            action.kind === "key_down"
+              ? "down"
+              : action.kind === "key_up"
+                ? "up"
+                : action.kind === "key_press"
+                  ? "press"
+                  : "hotkey";
+          rpcResult = await this.ipc.inputKey(
+            {
+              targetId: session.targetId,
+              sessionId,
+              actorKind,
+              op,
+              ...("key" in action ? { key: action.key } : {}),
+              ...("code" in action && action.code ? { code: action.code } : {}),
+              ...("repeat" in action && action.repeat !== undefined ? { repeat: action.repeat } : {}),
+              ...("keys" in action ? { keys: action.keys } : {}),
+              ...("modifiers" in action && action.modifiers ? { modifiers: action.modifiers } : {}),
+            },
+            bounded,
+          );
+        } else {
+          rpcResult = await this.ipc.inputPointer(
+            {
+              targetId: session.targetId,
+              sessionId,
+              geometryEpoch: action.geometryEpoch,
+              actorId: actor.actorId,
+              actorKind,
+              ...(body.preserveHostPointer === true &&
+                !isAutonomousComputerActor(actor) && { preserveHostPointer: true }),
+              expectedPid: session.target.pid,
+              expectedWidth: session.target.bounds.width,
+              expectedHeight: session.target.bounds.height,
+              action: action.kind,
+              ...("nx" in action ? { nx: action.nx, ny: action.ny } : {}),
+              ...("fromNx" in action
+                ? { nx: action.fromNx, ny: action.fromNy, toNx: action.toNx, toNy: action.toNy }
+                : {}),
+              ...("button" in action && action.button ? { button: action.button } : {}),
+              ...("clickCount" in action && action.clickCount ? { clickCount: action.clickCount } : {}),
+              ...("dx" in action ? { dx: action.dx, dy: action.dy } : {}),
+              ...("smooth" in action && action.smooth !== undefined ? { smooth: action.smooth } : {}),
+              ...("modifiers" in action && action.modifiers ? { modifiers: action.modifiers } : {}),
+            },
+            bounded,
+          );
+        }
+
+        const confirmed =
+          typeof rpcResult === "object" &&
+          rpcResult !== null &&
+          "effect" in rpcResult &&
+          (rpcResult as { effect?: string }).effect === "confirmed";
+
+        // Autonomous Agent/Pet actions commit durable audits synchronously.
+        // Interactive human input skips transient high-rate events and batches
+        // discrete actions in a 150ms flush window so SQLite never stalls live
+        // frame delivery or 60–120Hz input responsiveness.
+        if (isAutonomousComputerActor(actor)) {
+          this.repo.write(() =>
+            this.writeAudit({
+              sessionId,
+              actor,
+              eventType: `input.${action.kind}`,
+              targetId: session.targetId,
+              detail: { leaseId: active.lease.id },
+              outcome: "ok",
+            }),
+          );
+        } else if (
+          action.kind !== "pointer_move" &&
+          action.kind !== "wheel" &&
+          action.kind !== "key_up" &&
+          action.kind !== "pointer_down" &&
+          action.kind !== "pointer_up"
+        ) {
+          this.enqueueHumanAudit({
+            sessionId,
+            actor,
+            eventType: `input.${action.kind}`,
+            targetId: session.targetId,
+            detail: { leaseId: active.lease.id },
+            outcome: "ok",
+          });
+        }
+        return { status: confirmed ? "confirmed" : "sent" };
+      } catch (err) {
+        if (isAutonomousComputerActor(actor) && isPasswordFieldError(err)) {
+          await this.handleSensitiveFieldTrigger(session, actor, "Daemon reported password or sensitive dialog");
+        }
+        if (isUnknownInputError(err)) {
+          this.revokeLeaseInternal(sessionId, actor, "input_unknown", session, "unknown");
+          throw new ComputerError(409, "input_unknown", "Input outcome could not be determined; lease revoked");
+        }
+        const mapped = this.mapIpcError(err);
+        if (mapped.code === "stale_epoch") await this.refreshSessionTarget(sessionId, signal).catch(() => {});
+        throw mapped;
+      }
+    });
+  }
+
+  async inspect(
+    sessionId: string,
+    opts: {
+      since?: number | string;
+      query?: string;
+      screenshot?: "none" | "jpeg" | "png";
+      maxElements?: number;
+      maxDepth?: number;
+    } = {},
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    let session = this.getSession(sessionId, actor);
+    this.assertSessionViewable(session, actor);
+    if (actor.kind === "agent" && actor.agentPrincipal) {
+      this.checkAgentTargetPolicy(
+        session.target,
+        actor.agentPrincipal,
+        this.getSettings(),
+        this.resolveIsolationMode(this.getSettings(), actor),
+        sessionId,
+      );
+    } else if (actor.kind === "pet_turn" && actor.petPrincipal) {
+      this.checkPetTargetPolicy(
+        session.target,
+        actor.petPrincipal,
+        this.getSettings(),
+        this.resolveIsolationMode(this.getSettings(), actor),
+        sessionId,
+      );
+    }
+
+    const settings = this.getSettings();
+    const screenshotFormat =
+      opts.screenshot ?? (isAutonomousComputerActor(actor) ? settings.advanced.agentScreenshotFormat : "none");
+    this.touchActivity(sessionId);
+
+    if (screenshotFormat !== "none" && session.target.kind === "virtual_display") {
+      session = (await this.ensureSessionTargetAlive(sessionId, signal)) ?? session;
+      signal?.throwIfAborted();
+    }
+
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      try {
+        const isWindowTarget = session.target.kind === "window";
+        if (isWindowTarget && (session.target.pid === null || session.target.windowId === null)) {
+          throw new ComputerError(
+            409,
+            "surface_identity_unproven",
+            "The selected window's owner could not be verified",
+          );
+        }
+        // Display/virtual-display targets have no AX tree; skip full PNG capture when screenshot === "none".
+        if (!isWindowTarget && screenshotFormat === "none") {
+          const rev = (this.inspectRevisions.get(sessionId) ?? 0) + 1;
+          this.inspectRevisions.set(sessionId, rev);
+          return {
+            sessionId,
+            targetId: session.targetId,
+            geometryEpoch: session.target.geometryEpoch,
+            revision: rev,
+            ...(opts.since !== undefined ? { unchanged: true } : {}),
+            appName: session.target.appName,
+            elements: [],
+            screenshotBase64: null,
+            screenshotMime: null,
+            width: Math.round(session.target.bounds.width) || null,
+            height: Math.round(session.target.bounds.height) || null,
+          };
+        }
+        const toolName = isWindowTarget ? "get_window_state" : "get_desktop_state";
+        // Linux and Windows' window tool emits PNG and does not accept the macOS encoding options.
+        const daemonPlatform = this.ipc.helloInfo()?.platform;
+        const supportsWindowEncoding =
+          daemonPlatform === undefined ? this.platform === "darwin" : daemonPlatform === "macos";
+        const args: Record<string, unknown> = isWindowTarget
+          ? {
+              pid: session.target.pid,
+              window_id: session.target.windowId,
+              tree_format: "elements",
+              include_accessibility_tree: true,
+              include_screenshot: screenshotFormat !== "none",
+              ...(supportsWindowEncoding && screenshotFormat !== "none" ? { screenshot_format: screenshotFormat } : {}),
+              ...(supportsWindowEncoding && screenshotFormat === "jpeg"
+                ? { screenshot_quality: Math.min(95, Math.max(1, settings.advanced.agentJpegQuality)) }
+                : {}),
+              max_elements: opts.maxElements ?? settings.advanced.axMaxElements,
+              max_depth: opts.maxDepth ?? settings.advanced.axMaxDepth,
+              ...(opts.since !== undefined ? { since: String(opts.since) } : {}),
+              ...(opts.query ? { query: opts.query } : {}),
+            }
+          : {
+              ...(session.target.displayId !== null ? { display_id: session.target.displayId } : {}),
+              screenshot_format: screenshotFormat,
+              ...(screenshotFormat === "jpeg"
+                ? { screenshot_quality: Math.min(95, Math.max(1, settings.advanced.agentJpegQuality)) }
+                : {}),
+            };
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: toolName,
+            session: sessionId,
+            args,
+          },
+          bounded,
+        );
+        const { structured, content } = unwrapAgentToolResult(raw, toolName);
+        const rev = (this.inspectRevisions.get(sessionId) ?? 0) + 1;
+        this.inspectRevisions.set(sessionId, rev);
+        const imageBlock = content.find((b) => b?.type === "image" && typeof b.data === "string");
+        const screenshotBase64 =
+          typeof structured.screenshot_png_b64 === "string"
+            ? structured.screenshot_png_b64
+            : typeof structured.screenshot_b64 === "string"
+              ? structured.screenshot_b64
+              : typeof structured.screenshotBase64 === "string"
+                ? structured.screenshotBase64
+                : (imageBlock?.data ?? null);
+        const structuredMime = structured.screenshot_mime_type;
+        const fallbackMime =
+          screenshotFormat === "jpeg" && (!isWindowTarget || supportsWindowEncoding) ? "image/jpeg" : "image/png";
+        const screenshotMime = screenshotBase64
+          ? (imageBlock?.mimeType ?? (typeof structuredMime === "string" ? structuredMime : fallbackMime))
+          : null;
+        const diff = structured.diff ?? structured.tree_diff;
+        const normalizedElements = Array.isArray(structured.elements)
+          ? this.normalizeInspectElements(sessionId, structured.elements, session.target.bounds)
+          : undefined;
+        return {
+          sessionId,
+          targetId: session.targetId,
+          geometryEpoch:
+            typeof structured.geometryEpoch === "number" ? structured.geometryEpoch : session.target.geometryEpoch,
+          revision: typeof structured.revision === "number" ? structured.revision : rev,
+          ...(typeof structured.unchanged === "boolean" ? { unchanged: structured.unchanged } : {}),
+          ...(typeof structured.snapshot_id === "string" ? { snapshotId: structured.snapshot_id } : {}),
+          appName: session.target.appName,
+          ...(normalizedElements !== undefined ? { elements: normalizedElements } : {}),
+          ...(Array.isArray(structured.observations) ? { observations: structured.observations } : {}),
+          ...(diff !== undefined ? { diff } : {}),
+          screenshotBase64,
+          screenshotMime,
+          width: typeof structured.screenshot_width === "number" ? structured.screenshot_width : null,
+          height: typeof structured.screenshot_height === "number" ? structured.screenshot_height : null,
+        };
+      } catch (err) {
+        throw this.mapIpcError(err);
+      }
+    });
+  }
+
+  private normalizeInspectElements(
+    sessionId: string,
+    rawElements: unknown[],
+    bounds: ComputerTarget["bounds"],
+  ): Array<{
+    token: string;
+    role: string;
+    title: string | null;
+    label: string | null;
+    value: string | null;
+    nx?: number;
+    ny?: number;
+    nw?: number;
+    nh?: number;
+    enabled?: boolean;
+    focused?: boolean;
+    isPassword?: boolean;
+  }> {
+    // Replace sensitive token set per fresh inspect snapshot so stale tokens from prior screens never accumulate.
+    const sensitiveSet = new Set<string>();
+    const out: Array<{
+      token: string;
+      role: string;
+      title: string | null;
+      label: string | null;
+      value: string | null;
+      nx?: number;
+      ny?: number;
+      nw?: number;
+      nh?: number;
+      enabled?: boolean;
+      focused?: boolean;
+      isPassword?: boolean;
+    }> = [];
+    for (const item of rawElements) {
+      if (!item || typeof item !== "object") continue;
+      const el = item as Record<string, unknown>;
+      const token =
+        typeof el.token === "string" ? el.token : typeof el.element_token === "string" ? el.element_token : "";
+      if (!token) continue;
+      const role = typeof el.role === "string" ? el.role : "unknown";
+      const subrole = typeof el.subrole === "string" ? el.subrole : "";
+      const title = typeof el.title === "string" ? el.title : null;
+      const label = typeof el.label === "string" ? el.label : typeof el.name === "string" ? el.name : null;
+      const value =
+        typeof el.value === "string"
+          ? el.value
+          : typeof el.value === "number" || typeof el.value === "boolean"
+            ? String(el.value)
+            : null;
+      const isPassword =
+        el.isPassword === true ||
+        el.is_password === true ||
+        role === "AXSecureTextField" ||
+        subrole === "AXSecureTextField";
+      if (isPassword) sensitiveSet.add(token);
+
+      let nx = typeof el.nx === "number" ? el.nx : undefined;
+      let ny = typeof el.ny === "number" ? el.ny : undefined;
+      let nw = typeof el.nw === "number" ? el.nw : undefined;
+      let nh = typeof el.nh === "number" ? el.nh : undefined;
+      const frame = el.frame && typeof el.frame === "object" ? (el.frame as Record<string, unknown>) : null;
+      if (frame && bounds.width > 0 && bounds.height > 0 && nx === undefined) {
+        const fx = typeof frame.x === "number" ? frame.x : null;
+        const fy = typeof frame.y === "number" ? frame.y : null;
+        const fw = typeof frame.w === "number" ? frame.w : typeof frame.width === "number" ? frame.width : null;
+        const fh = typeof frame.h === "number" ? frame.h : typeof frame.height === "number" ? frame.height : null;
+        if (fx !== null && fy !== null && fw !== null && fh !== null) {
+          nx = Math.min(1, Math.max(0, Number(((fx - bounds.x) / bounds.width).toFixed(4))));
+          ny = Math.min(1, Math.max(0, Number(((fy - bounds.y) / bounds.height).toFixed(4))));
+          nw = Math.min(1, Math.max(0, Number((fw / bounds.width).toFixed(4))));
+          nh = Math.min(1, Math.max(0, Number((fh / bounds.height).toFixed(4))));
+        }
+      }
+
+      out.push({
+        token,
+        role,
+        title,
+        label,
+        value,
+        ...(nx !== undefined ? { nx } : {}),
+        ...(ny !== undefined ? { ny } : {}),
+        ...(nw !== undefined ? { nw } : {}),
+        ...(nh !== undefined ? { nh } : {}),
+        ...(typeof el.enabled === "boolean" ? { enabled: el.enabled } : {}),
+        ...(typeof el.focused === "boolean" ? { focused: el.focused } : {}),
+        ...(isPassword ? { isPassword: true } : {}),
+      });
+    }
+    if (sensitiveSet.size > 0) {
+      this.sensitiveTokensBySession.set(sessionId, sensitiveSet);
+    } else {
+      this.sensitiveTokensBySession.delete(sessionId);
+    }
+    return out;
+  }
+
+  async act(
+    sessionId: string,
+    input: { token: string; op: string; value?: string; menuPath?: string; geometryEpoch?: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    if (input.geometryEpoch !== undefined && input.geometryEpoch !== session.target.geometryEpoch) {
+      throw new ComputerError(
+        409,
+        "stale_epoch",
+        `Stale geometryEpoch ${input.geometryEpoch} (expected ${session.target.geometryEpoch})`,
+      );
+    }
+    if (isAutonomousComputerActor(actor)) {
+      this.enforceAgentActionRateAndFence(session, actor);
+      const shouldBlockPassword =
+        actor.kind === "pet_turn" ? Boolean(actor.petPrincipal?.computerScope?.blockPasswordFields ?? true) : true;
+      if (shouldBlockPassword && this.sensitiveTokensBySession.get(sessionId)?.has(input.token)) {
+        await this.handleSensitiveFieldTrigger(session, actor, "Element is a password field (AXSecureTextField)");
+      }
+    }
+    const lease = this.ensureControlLease(session, actor);
+    this.touchActivity(sessionId);
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      try {
+        const toolName =
+          input.op === "set-value"
+            ? "set_value"
+            : input.op === "menu"
+              ? "invoke_menu"
+              : input.op === "double-click"
+                ? "double_click"
+                : input.op === "right-click"
+                  ? "right_click"
+                  : "click";
+
+        const isolationMode = this.resolveIsolationMode(this.getSettings(), actor);
+        const deliveryMode = isolationMode === "allow_foreground" ? "foreground" : "background";
+
+        let args: Record<string, unknown>;
+        if (toolName === "set_value") {
+          args = {
+            ...(session.target.pid !== null ? { pid: session.target.pid } : {}),
+            element_token: input.token,
+            value: input.value ?? "",
+          };
+        } else if (toolName === "invoke_menu") {
+          const pathSegments = (input.menuPath ?? input.token)
+            .split(/\s*>\s*/)
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (session.target.pid === null || session.target.windowId === null || pathSegments.length === 0) {
+            throw new ComputerError(400, "bad_request", "Menu invocation requires window target and non-empty path");
+          }
+          args = {
+            pid: session.target.pid,
+            window_id: session.target.windowId,
+            path: pathSegments,
+            delivery_mode: deliveryMode,
+          };
+        } else {
+          args = {
+            ...(session.target.pid !== null ? { pid: session.target.pid } : {}),
+            element_token: input.token,
+            delivery_mode: deliveryMode,
+          };
+        }
+
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: toolName,
+            session: sessionId,
+            args,
+          },
+          bounded,
+        );
+        const { structured } = unwrapAgentToolResult(raw, toolName);
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor,
+            eventType: `act.${input.op}`,
+            targetId: session.targetId,
+            detail: { leaseId: lease.id, token: input.token },
+            outcome: "ok",
+          }),
+        );
+        const confirmed = structured.effect === "confirmed" || structured.verified === true;
+        const route =
+          typeof structured.route === "string"
+            ? structured.route
+            : typeof structured.path === "string"
+              ? structured.path
+              : undefined;
+        if (actor.kind === "agent") {
+          const latest = this.repo.computerSession(sessionId) ?? session;
+          this.emitAgentActivity(latest, actor, `Act: ${input.op}`, 1);
+        }
+        return {
+          status: confirmed ? ("confirmed" as const) : ("sent" as const),
+          ...(typeof structured.effect === "string" ? { effect: structured.effect } : {}),
+          ...(route ? { route } : {}),
+          geometryEpoch:
+            typeof structured.geometryEpoch === "number" ? structured.geometryEpoch : session.target.geometryEpoch,
+        };
+      } catch (err) {
+        if (isAutonomousComputerActor(actor) && isPasswordFieldError(err)) {
+          await this.handleSensitiveFieldTrigger(session, actor, "Element is a password field or sensitive dialog");
+        }
+        if (isUnknownInputError(err)) {
+          this.revokeLeaseInternal(sessionId, actor, "input_unknown", session, "unknown");
+          throw new ComputerError(409, "input_unknown", "Action outcome could not be determined; lease revoked");
+        }
+        throw this.mapIpcError(err);
+      }
+    });
+  }
+
+  async batch(
+    sessionId: string,
+    steps: readonly Record<string, unknown>[],
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    if (steps.length > 64) {
+      throw new ComputerError(400, "bad_request", "Batch exceeds maximum of 64 steps");
+    }
+    if (isAutonomousComputerActor(actor)) {
+      this.enforceAgentActionRateAndFence(session, actor, Math.max(1, steps.length));
+    }
+    const isolationMode = this.resolveIsolationMode(this.getSettings(), actor);
+    const disallowForeground = isolationMode !== "allow_foreground";
+    if (disallowForeground) {
+      assertBatchStepsRespectIsolation(steps, session.target.kind === "window");
+    }
+    const lease = this.ensureControlLease(session, actor);
+    this.touchActivity(sessionId);
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      try {
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: "run_steps",
+            session: sessionId,
+            args: {
+              steps,
+              ...(session.target.pid !== null ? { pid: session.target.pid } : {}),
+              ...(session.target.windowId !== null ? { window_id: session.target.windowId } : {}),
+              ...(disallowForeground
+                ? { delivery_mode: "background", foreground_fallback: false, _disallow_foreground: true }
+                : {}),
+            },
+          },
+          bounded,
+          60_000,
+        );
+        const { structured } = unwrapAgentToolResult(raw, "run_steps");
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor,
+            eventType: "batch",
+            targetId: session.targetId,
+            detail: { leaseId: lease.id, stepCount: steps.length },
+            outcome: "ok",
+          }),
+        );
+        const completedSteps =
+          typeof structured.executed === "number"
+            ? structured.executed
+            : typeof structured.completedSteps === "number"
+              ? structured.completedSteps
+              : steps.length;
+        const results = Array.isArray(structured.steps)
+          ? structured.steps
+          : Array.isArray(structured.results)
+            ? structured.results
+            : undefined;
+        const diff = structured.observation ?? structured.diff;
+        if (actor.kind === "agent") {
+          const latest = this.repo.computerSession(sessionId) ?? session;
+          this.emitAgentActivity(latest, actor, `Batch (${completedSteps} steps)`, Math.max(1, completedSteps));
+        }
+        return {
+          sessionId,
+          completedSteps,
+          totalSteps: typeof structured.total === "number" ? structured.total : steps.length,
+          geometryEpoch:
+            typeof structured.geometryEpoch === "number" ? structured.geometryEpoch : session.target.geometryEpoch,
+          ...(diff !== undefined ? { diff } : {}),
+          ...(results ? { results } : {}),
+        };
+      } catch (err) {
+        if (isAutonomousComputerActor(actor) && isPasswordFieldError(err)) {
+          await this.handleSensitiveFieldTrigger(session, actor, "Batch encountered a password or sensitive dialog");
+        }
+        if (isUnknownInputError(err)) {
+          this.revokeLeaseInternal(sessionId, actor, "input_unknown", session, "unknown");
+          throw new ComputerError(409, "input_unknown", "Batch outcome unknown; lease revoked");
+        }
+        throw this.mapIpcError(err);
+      }
+    });
+  }
+
+  async script(
+    sessionId: string,
+    code: string,
+    opts: { timeoutMs?: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanScript(session, actor);
+    const settings = this.getSettings();
+    if (!settings.safety.allowQuickJsScript) {
+      this.repo.write(() =>
+        this.writeAudit({
+          sessionId,
+          actor,
+          eventType: "script",
+          targetId: session.targetId,
+          detail: { reason: "allowQuickJsScript=false" },
+          outcome: "denied",
+        }),
+      );
+      throw new ComputerError(403, "script_disabled", "QuickJS scripting is disabled by Computer safety settings");
+    }
+    if (isAutonomousComputerActor(actor)) {
+      this.enforceAgentActionRateAndFence(session, actor);
+    }
+    const isolationMode = this.resolveIsolationMode(settings, actor);
+    const disallowForeground = isolationMode !== "allow_foreground";
+    const lease = this.ensureControlLease(session, actor);
+    this.touchActivity(sessionId);
+    const scriptIpcTimeoutMs = Math.min(125_000, Math.max(15_000, (opts.timeoutMs ?? 30_000) + 5_000));
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      try {
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: "run_script",
+            session: sessionId,
+            args: {
+              script: code,
+              ...(opts.timeoutMs !== undefined ? { timeout_ms: opts.timeoutMs } : {}),
+              ...(disallowForeground ? { _disallow_foreground: true } : {}),
+            },
+          },
+          bounded,
+          scriptIpcTimeoutMs,
+        );
+        const { structured } = unwrapAgentToolResult(raw, "run_script");
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor,
+            eventType: "script",
+            targetId: session.targetId,
+            detail: { leaseId: lease.id },
+            outcome: "ok",
+          }),
+        );
+        if (actor.kind === "agent") {
+          const latest = this.repo.computerSession(sessionId) ?? session;
+          this.emitAgentActivity(latest, actor, "Executed automation script", 1);
+        }
+        const resultValue = structured.value !== undefined ? structured.value : structured.result;
+        const logsValue = Array.isArray(structured.console)
+          ? (structured.console as string[])
+          : Array.isArray(structured.logs)
+            ? (structured.logs as string[])
+            : undefined;
+        return {
+          sessionId,
+          ok: structured.ok !== false,
+          ...(resultValue !== undefined ? { result: resultValue } : {}),
+          ...(logsValue ? { logs: logsValue } : {}),
+          ...(structured.error !== undefined ? { error: structured.error as string | null } : {}),
+        };
+      } catch (err) {
+        if (isAutonomousComputerActor(actor) && isPasswordFieldError(err)) {
+          await this.handleSensitiveFieldTrigger(session, actor, "Script encountered a password or sensitive dialog");
+        }
+        if (isUnknownInputError(err)) {
+          this.revokeLeaseInternal(sessionId, actor, "input_unknown", session, "unknown");
+          throw new ComputerError(409, "input_unknown", "Script outcome unknown; lease revoked");
+        }
+        throw this.mapIpcError(err);
+      }
+    });
+  }
+
+  private async computeChangeSignature(
+    session: ComputerSession,
+    signal: AbortSignal,
+  ): Promise<{ sig: string; geometryEpoch: number } | null> {
+    try {
+      if (session.target.kind === "window" && session.target.pid !== null && session.target.windowId !== null) {
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: "get_window_state",
+            session: session.id,
+            args: {
+              pid: session.target.pid,
+              window_id: session.target.windowId,
+              tree_format: "elements",
+              include_accessibility_tree: true,
+              include_screenshot: false,
+              max_elements: 80,
+              max_depth: 5,
+            },
+          },
+          signal,
+        );
+        const { structured } = unwrapAgentToolResult(raw, "get_window_state");
+        const epoch =
+          typeof structured.geometryEpoch === "number" ? structured.geometryEpoch : session.target.geometryEpoch;
+        const elements = Array.isArray(structured.elements) ? structured.elements : [];
+        const hash = createHash("sha256");
+        hash.update(`w:${epoch}:${elements.length}:`);
+        for (const item of elements) {
+          if (item && typeof item === "object") {
+            const el = item as Record<string, unknown>;
+            hash.update(`${el.token ?? el.element_token ?? ""}|${el.title ?? ""}|${el.label ?? ""}|${el.value ?? ""};`);
+          }
+        }
+        return { sig: hash.digest("hex"), geometryEpoch: epoch };
+      }
+      // Display / virtual display target: lightweight low-quality JPEG hash detects visual change headlessly.
+      const raw = await this.ipc.agentTool<AgentToolResult>(
+        {
+          name: "get_desktop_state",
+          session: session.id,
+          args: {
+            ...(session.target.displayId !== null ? { display_id: session.target.displayId } : {}),
+            screenshot_format: "jpeg",
+            screenshot_quality: 35,
+          },
+        },
+        signal,
+      );
+      const { structured, content } = unwrapAgentToolResult(raw, "get_desktop_state");
+      const epoch =
+        typeof structured.geometryEpoch === "number" ? structured.geometryEpoch : session.target.geometryEpoch;
+      const imageBlock = content.find((b) => b?.type === "image" && typeof b.data === "string");
+      const b64 =
+        typeof structured.screenshot_b64 === "string"
+          ? structured.screenshot_b64
+          : typeof structured.screenshot_png_b64 === "string"
+            ? structured.screenshot_png_b64
+            : typeof structured.screenshotBase64 === "string"
+              ? structured.screenshotBase64
+              : (imageBlock?.data ?? "");
+      const hash = createHash("sha256").update(`d:${epoch}:${b64}`).digest("hex");
+      return { sig: hash, geometryEpoch: epoch };
+    } catch {
+      return null;
+    }
+  }
+
+  async wait(
+    sessionId: string,
+    opts: { until: "change" | "text" | "element" | "gone"; text?: string; query?: string; timeoutMs?: number },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    const session = this.getSession(sessionId, actor);
+    this.assertSessionViewable(session, actor);
+    this.touchActivity(sessionId);
+    const timeoutMs = Math.min(120_000, Math.max(100, opts.timeoutMs ?? 15_000));
+    const started = this.now();
+
+    return this.runTrackedSessionCall(sessionId, signal, async (bounded) => {
+      if (opts.until === "change") {
+        // When a live stream is active, damage.event delivers zero-latency change notifications;
+        // when running headlessly without a viewer stream, pair damage.event with lightweight signature polling.
+        const needsHeadlessPoll = !this.sessionStreams.has(sessionId);
+        return new Promise<{ matched: boolean; geometryEpoch: number; elapsedMs: number }>((resolve, reject) => {
+          let settled = false;
+          let pollTimer: NodeJS.Timeout | null = null;
+          let baselineSig: string | null = null;
+          let lastEpoch = session.target.geometryEpoch;
+          const finish = (res: { matched: boolean; geometryEpoch: number; elapsedMs: number }) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve(res);
+          };
+          const failWait = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          };
+          const onDamage = (ev: { targetId: string; geometryEpoch: number }) => {
+            if (ev.targetId !== session.targetId) return;
+            finish({ matched: true, geometryEpoch: ev.geometryEpoch, elapsedMs: Math.max(0, this.now() - started) });
+          };
+          const onAbort = () => {
+            failWait(new ComputerError(409, "cancelled", "Wait aborted"));
+          };
+          const timer = setTimeout(() => {
+            finish({ matched: false, geometryEpoch: lastEpoch, elapsedMs: timeoutMs });
+          }, timeoutMs);
+          timer.unref?.();
+          const cleanup = () => {
+            clearTimeout(timer);
+            if (pollTimer) {
+              clearTimeout(pollTimer);
+              pollTimer = null;
+            }
+            this.ipc.off("damage.event", onDamage);
+            bounded.removeEventListener("abort", onAbort);
+          };
+          this.ipc.on("damage.event", onDamage);
+          if (bounded.aborted) {
+            onAbort();
+            return;
+          }
+          bounded.addEventListener("abort", onAbort, { once: true });
+
+          if (needsHeadlessPoll && this.ipc.isConnected()) {
+            const pollIntervalMs = session.target.kind === "window" ? 350 : 500;
+            const runPoll = async () => {
+              if (settled || bounded.aborted) return;
+              const sample = await this.computeChangeSignature(session, bounded);
+              if (settled || bounded.aborted) return;
+              if (sample) {
+                lastEpoch = sample.geometryEpoch;
+                if (baselineSig === null) {
+                  baselineSig = sample.sig;
+                } else if (sample.sig !== baselineSig) {
+                  finish({
+                    matched: true,
+                    geometryEpoch: sample.geometryEpoch,
+                    elapsedMs: Math.max(0, this.now() - started),
+                  });
+                  return;
+                }
+              }
+              if (!settled && !bounded.aborted) {
+                pollTimer = setTimeout(() => void runPoll(), pollIntervalMs);
+                pollTimer.unref?.();
+              }
+            };
+            void runPoll();
+          }
+        });
+      }
+
+      if (session.target.pid === null || session.target.windowId === null) {
+        throw new ComputerError(400, "bad_request", "Wait for text/element/gone requires a window target");
+      }
+
+      const settings = this.getSettings();
+      const needle = (opts.query ?? opts.text ?? "").trim().toLowerCase();
+      const deadline = started + timeoutMs;
+      let lastEpoch = session.target.geometryEpoch;
+      let pollCount = 0;
+
+      while (true) {
+        if (bounded.aborted) {
+          throw new ComputerError(409, "cancelled", "Wait aborted");
+        }
+        const raw = await this.ipc.agentTool<AgentToolResult>(
+          {
+            name: "get_window_state",
+            session: sessionId,
+            args: {
+              pid: session.target.pid,
+              window_id: session.target.windowId,
+              tree_format: "elements",
+              include_accessibility_tree: true,
+              include_screenshot: false,
+              max_elements: Math.min(200, settings.advanced.axMaxElements),
+              max_depth: Math.min(8, settings.advanced.axMaxDepth),
+              ...(needle ? { query: opts.query ?? opts.text } : {}),
+            },
+          },
+          bounded,
+        );
+        const { structured, text } = unwrapAgentToolResult(raw, "get_window_state");
+        if (typeof structured.geometryEpoch === "number") {
+          lastEpoch = structured.geometryEpoch;
+        }
+
+        const elements = Array.isArray(structured.elements) ? structured.elements : [];
+        const treeMarkdown = typeof structured.tree_markdown === "string" ? structured.tree_markdown : text;
+        const observations = Array.isArray(structured.observations) ? structured.observations : [];
+
+        let present: boolean;
+        if (opts.until === "element") {
+          present = elements.length > 0 && (!needle || elements.some((el) => matchElementText(el, needle)));
+        } else {
+          // "text" or "gone"
+          present =
+            !needle ||
+            treeMarkdown.toLowerCase().includes(needle) ||
+            elements.some((el) => matchElementText(el, needle)) ||
+            observations.some((obs) => matchElementText(obs, needle));
+        }
+
+        const matched = opts.until === "gone" ? !present : present;
+        const elapsedMs = Math.max(0, this.now() - started);
+        if (matched) {
+          return { matched: true, geometryEpoch: lastEpoch, elapsedMs };
+        }
+        if (this.now() >= deadline) {
+          return { matched: false, geometryEpoch: lastEpoch, elapsedMs: Math.min(timeoutMs, elapsedMs) };
+        }
+
+        pollCount += 1;
+        const stepMs = pollCount <= 5 ? 200 : pollCount <= 15 ? 350 : 500;
+        const remaining = Math.max(10, deadline - this.now());
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            reject(new ComputerError(409, "cancelled", "Wait aborted"));
+          };
+          const timer = setTimeout(
+            () => {
+              bounded.removeEventListener("abort", onAbort);
+              resolve();
+            },
+            Math.min(stepMs, remaining),
+          );
+          timer.unref?.();
+          bounded.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+    });
+  }
+
+  requestHandoff(
+    sessionId: string,
+    input: { reason: string; kind?: ComputerHandoffKind },
+    actor: ComputerActor,
+  ): ComputerHandoffState {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+
+    const active = this.leases.get(sessionId);
+    if (active) {
+      clearTimeout(active.timer);
+      this.leases.delete(sessionId);
+    }
+
+    const handoff: ComputerHandoffState = {
+      handoffId: newId("ho"),
+      agentId: autonomousComputerActorId(actor) ?? session.agentId ?? actor.actorId,
+      reason: input.reason,
+      kind: input.kind ?? "custom",
+      status: "waiting",
+      requestedAt: this.now(),
+      resolvedAt: null,
+      resolutionNote: null,
+    };
+
+    const updated: ComputerSession = {
+      ...session,
+      state: "handoff_waiting",
+      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+      handoff,
+      updatedAt: this.now(),
+    };
+
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.repo.computerHandoffRequested(sessionId, handoff);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "handoff.requested",
+        targetId: session.targetId,
+        detail: { handoffId: handoff.handoffId, kind: handoff.kind, reason: handoff.reason },
+        outcome: "handoff",
+      });
+    });
+    this.emitAgentActivity(updated, actor, `Handoff requested: ${handoff.reason}`, 0);
+
+    return handoff;
+  }
+
+  cancelHandoff(
+    sessionId: string,
+    input: { handoffId?: string; note?: string | null },
+    actor: ComputerActor,
+  ): ComputerSession {
+    const session = this.getSession(sessionId, actor);
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (isAutonomousComputerActor(actor) && session.agentId !== autonomousComputerActorId(actor)) {
+      throw new ComputerError(403, "forbidden", "Only the owning Agent/Pet or a human operator can cancel a handoff");
+    }
+    if (!session.handoff) {
+      throw new ComputerError(409, "no_handoff", "Session has no active handoff");
+    }
+    if (input.handoffId && session.handoff.handoffId !== input.handoffId) {
+      throw new ComputerError(409, "handoff_mismatch", "Handoff ID does not match active handoff");
+    }
+
+    const active = this.leases.get(sessionId);
+    if (active && active.lease.holderKind === "human") {
+      clearTimeout(active.timer);
+      this.leases.delete(sessionId);
+    }
+
+    const now = this.now();
+    const cancelled: ComputerHandoffState = {
+      ...session.handoff,
+      status: "cancelled",
+      resolvedAt: now,
+      resolutionNote: input.note ?? null,
+    };
+    const updated: ComputerSession = {
+      ...session,
+      state: "observing",
+      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+      handoff: cancelled,
+      updatedAt: now,
+    };
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "handoff.cancelled",
+        targetId: session.targetId,
+        detail: { handoffId: cancelled.handoffId, note: cancelled.resolutionNote },
+        outcome: "ok",
+      });
+    });
+    return updated;
+  }
+
+  resumeHandoff(
+    sessionId: string,
+    input: { handoffId?: string; note?: string | null },
+    actor: ComputerActor,
+  ): ComputerSession {
+    this.assertHumanOnly(actor, "Resuming a handoff requires human operator confirmation");
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    const session = this.getSession(sessionId, actor);
+    if (!session.handoff) {
+      throw new ComputerError(409, "no_handoff", "Session has no active handoff");
+    }
+    if (input.handoffId && session.handoff.handoffId !== input.handoffId) {
+      throw new ComputerError(409, "handoff_mismatch", "Handoff ID does not match active handoff");
+    }
+
+    const active = this.leases.get(sessionId);
+    if (active && active.lease.holderKind === "human") {
+      clearTimeout(active.timer);
+      this.leases.delete(sessionId);
+    }
+
+    const now = this.now();
+    const resolved: ComputerHandoffState = {
+      ...session.handoff,
+      status: "resumed",
+      resolvedAt: now,
+      resolutionNote: input.note ?? null,
+    };
+    const updated: ComputerSession = {
+      ...session,
+      state: "observing",
+      controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+      handoff: resolved,
+      updatedAt: now,
+    };
+
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "handoff.resumed",
+        targetId: session.targetId,
+        detail: { handoffId: resolved.handoffId, note: resolved.resolutionNote },
+        outcome: "ok",
+      });
+    });
+
+    return updated;
+  }
+
+  async emergencyStop(
+    sessionIdOrAll: string | "all",
+    reason: string | undefined,
+    actor: ComputerActor,
+  ): Promise<{ stoppedCount: number }> {
+    this.assertHumanOnly(actor, "Emergency stop requires a human operator");
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+
+    const targets =
+      sessionIdOrAll === "all"
+        ? this.repo.computerSessions().filter((s) => s.state !== "closed")
+        : [this.getSession(sessionIdOrAll, actor)];
+
+    for (const session of targets) {
+      this.cancelInFlightForSession(session.id);
+      this.cancelPendingApproval(session.id, "deny");
+      const active = this.leases.get(session.id);
+      if (active) {
+        clearTimeout(active.timer);
+        this.leases.delete(session.id);
+      }
+      const updated: ComputerSession = {
+        ...session,
+        state: "stopped",
+        controller: { kind: "none", actorId: null, leaseId: null, expiresAt: null },
+        pendingApproval: null,
+        updatedAt: this.now(),
+      };
+      this.repo.write(() => {
+        this.repo.saveComputerSession(updated);
+        this.writeAudit({
+          sessionId: session.id,
+          actor,
+          eventType: "emergency_stop",
+          targetId: session.targetId,
+          detail: { reason: reason ?? "emergency_stop" },
+          outcome: "ok",
+        });
+      });
+    }
+
+    return { stoppedCount: targets.length };
+  }
+
+  async record(
+    sessionId: string,
+    input: { action: "start" | "stop"; outputPath?: string },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ) {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const tool = input.action === "start" ? "start_recording" : "stop_recording";
+    let outputDir = join(tmpdir(), "ramulus-recordings", sessionId);
+    let desiredMp4Path: string | null = null;
+    if (input.action === "start") {
+      if (input.outputPath && /\.mp4$/i.test(input.outputPath)) {
+        desiredMp4Path = input.outputPath;
+        mkdirSync(dirname(desiredMp4Path), { recursive: true });
+        outputDir = join(dirname(desiredMp4Path), `.ramulus-rec-${sessionId}-${this.now()}`);
+      } else if (input.outputPath) {
+        outputDir = input.outputPath;
+      }
+      this.recordingTargets.set(sessionId, { outputDir, desiredMp4Path });
+    }
+    this.touchActivity(sessionId);
+    let raw: AgentToolResult;
+    try {
+      raw = await this.ipc.agentTool<AgentToolResult>(
+        {
+          name: tool,
+          session: sessionId,
+          args: input.action === "start" ? { output_dir: outputDir, record_video: true } : {},
+        },
+        signal,
+        30_000,
+      );
+    } catch (err) {
+      if (input.action === "start") {
+        this.recordingTargets.delete(sessionId);
+      }
+      throw this.mapIpcError(err);
+    }
+    const { structured } = unwrapAgentToolResult(raw, tool);
+    let path =
+      typeof structured.last_video_path === "string"
+        ? structured.last_video_path
+        : typeof structured.output_dir === "string"
+          ? structured.output_dir
+          : typeof structured.path === "string"
+            ? structured.path
+            : input.action === "start"
+              ? (desiredMp4Path ?? outputDir)
+              : (session.recordingPath ?? null);
+
+    let sizeBytes = typeof structured.sizeBytes === "number" ? structured.sizeBytes : undefined;
+    if (input.action === "stop") {
+      const target = this.recordingTargets.get(sessionId);
+      this.recordingTargets.delete(sessionId);
+      const candidateMp4 =
+        typeof structured.last_video_path === "string" && existsSync(structured.last_video_path)
+          ? structured.last_video_path
+          : target && existsSync(join(target.outputDir, "recording.mp4"))
+            ? join(target.outputDir, "recording.mp4")
+            : path && existsSync(join(path, "recording.mp4"))
+              ? join(path, "recording.mp4")
+              : null;
+      if (candidateMp4 && target?.desiredMp4Path && candidateMp4 !== target.desiredMp4Path) {
+        try {
+          renameSync(candidateMp4, target.desiredMp4Path);
+        } catch {
+          copyFileSync(candidateMp4, target.desiredMp4Path);
+        }
+        path = target.desiredMp4Path;
+      } else if (candidateMp4) {
+        path = candidateMp4;
+      }
+      if (sizeBytes === undefined && path && existsSync(path)) {
+        try {
+          const st = statSync(path);
+          if (st.isFile()) sizeBytes = st.size;
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const updated: ComputerSession = {
+      ...session,
+      recordingPath: input.action === "start" ? path : null,
+      updatedAt: this.now(),
+    };
+    this.repo.write(() => this.repo.saveComputerSession(updated));
+    return {
+      sessionId,
+      recording: input.action === "start",
+      path,
+      ...(typeof structured.durationMs === "number" ? { durationMs: structured.durationMs } : {}),
+      ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+    };
+  }
+
+  async readClipboard(
+    sessionId: string,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<{
+    supported: boolean;
+    text: string | null;
+    imageBase64?: string | null;
+    imageMime?: string | null;
+    concealed: boolean;
+    types: string[];
+  }> {
+    this.assertHumanOnly(actor, "Remote clipboard sync requires a human operator");
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    let supported = true;
+    let types: string[] = [];
+    let rawText: string | null = null;
+    let rawImageBase64: string | null = null;
+    let rawImageMime: string | null = null;
+    try {
+      const rich = await this.ipc.readClipboardRich({ includeImage: true }, signal);
+      if (rich.supported === undefined && rich.text === undefined && rich.imageBase64 === undefined && !rich.types) {
+        throw new Error("clipboard.read not implemented");
+      }
+      supported = rich.supported !== false;
+      types = Array.isArray(rich.types) ? rich.types.filter((x): x is string => typeof x === "string") : [];
+      rawText = typeof rich.text === "string" ? rich.text : null;
+      rawImageBase64 = typeof rich.imageBase64 === "string" ? rich.imageBase64 : null;
+      rawImageMime = typeof rich.imageMime === "string" ? rich.imageMime : null;
+    } catch {
+      // Fallback to legacy agentTool("clipboard_read") on older daemons or non-macOS backends.
+      let raw: AgentToolResult;
+      try {
+        raw = await this.ipc.agentTool(
+          { name: "clipboard_read", session: sessionId, args: { include_text: true } },
+          signal,
+        );
+      } catch (err) {
+        throw this.mapIpcError(err);
+      }
+      const { structured } = unwrapAgentToolResult(raw, "clipboard_read");
+      supported = structured.supported !== false;
+      types = Array.isArray(structured.types) ? structured.types.filter((x): x is string => typeof x === "string") : [];
+      rawText = typeof structured.text === "string" ? structured.text : null;
+    }
+    const concealed = types.some((mime) => {
+      const lower = mime.toLowerCase();
+      return (
+        lower.includes("concealedtype") ||
+        lower.includes("transienttype") ||
+        lower.includes("autogeneratedtype") ||
+        lower.includes("onepassword") ||
+        lower.includes("excludeclipboardcontentfrommonitorprocessing") ||
+        lower.includes("passwordmanager")
+      );
+    });
+    const text = concealed ? null : rawText;
+    const imageBase64 = concealed ? null : rawImageBase64;
+    const imageMime = concealed || !imageBase64 ? null : (rawImageMime ?? "image/png");
+    this.repo.write(() =>
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "clipboard.read",
+        targetId: session.targetId,
+        detail: {
+          supported,
+          concealed,
+          hasText: text !== null,
+          hasImage: imageBase64 !== null,
+          charLength: text?.length ?? 0,
+        },
+        outcome: "ok",
+      }),
+    );
+    return { supported, text, imageBase64, imageMime, concealed, types };
+  }
+
+  async writeClipboard(
+    sessionId: string,
+    payload: string | { text?: string; imageBase64?: string; filePath?: string },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<{ supported: boolean; writtenType: string; types: string[] }> {
+    this.assertHumanOnly(actor, "Remote clipboard sync requires a human operator");
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const input = typeof payload === "string" ? { text: payload } : payload;
+    let supported = true;
+    let writtenType = "text";
+    let types: string[] = [];
+    try {
+      const rich = await this.ipc.writeClipboardRich(input, signal);
+      if (rich.supported === undefined && rich.writtenType === undefined && !rich.types) {
+        throw new Error("clipboard.write not implemented");
+      }
+      supported = rich.supported !== false;
+      writtenType = rich.writtenType ?? "text";
+      types = Array.isArray(rich.types) ? rich.types : [];
+    } catch {
+      if (!input.text) {
+        throw new ComputerError(
+          503,
+          "clipboard_image_unsupported",
+          "Image clipboard sync requires an updated native daemon",
+        );
+      }
+      let raw: AgentToolResult;
+      try {
+        raw = await this.ipc.agentTool(
+          { name: "clipboard_write", session: sessionId, args: { text: input.text } },
+          signal,
+        );
+      } catch (err) {
+        throw this.mapIpcError(err);
+      }
+      const { structured } = unwrapAgentToolResult(raw, "clipboard_write");
+      supported = structured.supported !== false;
+      writtenType = typeof structured.written_type === "string" ? structured.written_type : "text";
+      types = Array.isArray(structured.types) ? structured.types.filter((x): x is string => typeof x === "string") : [];
+    }
+    this.repo.write(() =>
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "clipboard.write",
+        targetId: session.targetId,
+        detail: {
+          supported,
+          writtenType,
+          charLength: input.text?.length ?? 0,
+          hasImage: Boolean(input.imageBase64),
+        },
+        outcome: "ok",
+      }),
+    );
+    return { supported, writtenType, types };
+  }
+
+  async uploadSessionFile(
+    sessionId: string,
+    input: { name: string; dataBase64: string; mime?: string; copyToClipboard?: boolean },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<ComputerFileTransferRecord> {
+    this.assertHumanOnly(actor, "Remote file transfer requires a human operator");
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const buf = Buffer.from(input.dataBase64, "base64");
+    if (buf.byteLength === 0 || buf.byteLength > 24 * 1024 * 1024) {
+      throw new ComputerError(400, "invalid_file_size", "Transferred file must be between 1 byte and 24 MiB");
+    }
+    const cleanName =
+      basename(input.name)
+        .replace(/[^\w.\- ()\u4e00-\u9fff]+/g, "_")
+        .slice(0, 120) || "transfer.bin";
+    const ws = session.workspaceId ? this.repo.workspace(session.workspaceId) : null;
+    const baseDir = ws?.path ? join(ws.path, ".ramulus-transfers") : join(homedir(), "Downloads", "Ramulus Transfers");
+    mkdirSync(baseDir, { recursive: true });
+    let dest = join(baseDir, cleanName);
+    if (existsSync(dest)) {
+      const dot = cleanName.lastIndexOf(".");
+      const stem = dot > 0 ? cleanName.slice(0, dot) : cleanName;
+      const ext = dot > 0 ? cleanName.slice(dot) : "";
+      dest = join(baseDir, `${stem}-${Date.now().toString(36)}${ext}`);
+    }
+    writeFileSync(dest, buf);
+    let copiedToClipboard = false;
+    if (input.copyToClipboard !== false && this.ipc.isConnected()) {
+      try {
+        await this.ipc.writeClipboardRich({ filePath: dest }, signal);
+        copiedToClipboard = true;
+      } catch {
+        // non-fatal on non-macOS daemons
+      }
+    }
+    const record: ComputerFileTransferRecord = {
+      id: newId("cf"),
+      name: basename(dest),
+      path: dest,
+      sizeBytes: buf.byteLength,
+      mime: input.mime || "application/octet-stream",
+      copiedToClipboard,
+      createdAt: this.now(),
+    };
+    const list = this.sessionFiles.get(sessionId) ?? [];
+    list.unshift(record);
+    if (list.length > 30) list.length = 30;
+    this.sessionFiles.set(sessionId, list);
+    this.repo.write(() =>
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: "file.transfer",
+        targetId: session.targetId,
+        detail: { name: record.name, sizeBytes: record.sizeBytes, copiedToClipboard },
+        outcome: "ok",
+      }),
+    );
+    return record;
+  }
+
+  listRecentFiles(sessionId: string, actor: ComputerActor): ComputerFileTransferRecord[] {
+    this.getSession(sessionId, actor);
+    return [...(this.sessionFiles.get(sessionId) ?? [])];
+  }
+
+  listAuditEvents(sessionId: string, actor: ComputerActor, limit = 100): ComputerAuditEvent[] {
+    this.getSession(sessionId, actor);
+    const items = this.sessionAuditRing.get(sessionId) ?? [];
+    return items.slice(-Math.max(1, Math.min(limit, 200)));
+  }
+
+  respondApproval(
+    sessionId: string,
+    input: { approvalId: string; decision: "approve" | "deny" | "takeover" },
+    actor: ComputerActor,
+  ): ComputerSession {
+    this.assertHumanOnly(actor, "Approving high-risk computer actions requires a human operator");
+    const session = this.getSession(sessionId, actor);
+    const pending = this.pendingApprovals.get(sessionId);
+    if (!pending || pending.approval.approvalId !== input.approvalId) {
+      throw new ComputerError(404, "approval_not_found", "No matching pending approval for this session");
+    }
+    clearTimeout(pending.timer);
+    pending.cleanupAbort();
+    this.pendingApprovals.delete(sessionId);
+    const updated: ComputerSession = { ...session, pendingApproval: null, updatedAt: this.now() };
+    this.repo.write(() => {
+      this.repo.saveComputerSession(updated);
+      this.writeAudit({
+        sessionId,
+        actor,
+        eventType: `approval.${input.decision}`,
+        targetId: session.targetId,
+        detail: { approvalId: input.approvalId, actionKind: pending.approval.actionKind },
+        outcome: input.decision === "approve" ? "ok" : "denied",
+      });
+    });
+    if (input.decision === "takeover") {
+      this.takeControl(sessionId, actor);
+    }
+    pending.resolve(input.decision);
+    return this.repo.computerSession(sessionId) ?? updated;
+  }
+
+  attachBrowser(sessionId: string, browserSessionId: string | null, actor: ComputerActor): ComputerAttachBrowserResult {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    const allBrowsers = this.repo.browserSessions?.() ?? [];
+    const matched = browserSessionId
+      ? allBrowsers.find((b) => b.id === browserSessionId)
+      : allBrowsers.find(
+          (b) =>
+            b.computerSessionId === sessionId ||
+            (session.target.displayId != null && b.virtualDisplayId === session.target.displayId) ||
+            (session.workspaceId && b.workspaceId === session.workspaceId && b.state !== "hibernated"),
+        );
+    if (!matched) {
+      throw new ComputerError(
+        404,
+        "browser_session_not_found",
+        "No matching Browser session available to attach",
+        undefined,
+        { command: `ramulus browser open --workspace ${session.workspaceId ?? ""} --json`.trim() },
+      );
+    }
+    const updated: ComputerSession = {
+      ...session,
+      attachedBrowserSessionId: matched.id,
+      updatedAt: this.now(),
+    };
+    this.repo.write(() => this.repo.saveComputerSession(updated));
+    return {
+      computerSessionId: sessionId,
+      browserSessionId: matched.id,
+      url: matched.url,
+      title: matched.title,
+      backend: matched.backend,
+    };
+  }
+
+  registerSessionStream(
+    sessionId: string,
+    streamId: string,
+    rate: ComputerStreamRate,
+    openedPreset: ComputerQualityPreset,
+    openedCaptureSize?: { maxWidth?: number; maxHeight?: number },
+    requiresH264 = false,
+    initialLimit: StreamLimit | null = null,
+  ): void {
+    const stream: SessionStream = {
+      id: streamId,
+      requiresH264,
+      rate: { ...rate },
+      limit: initialLimit,
+      audioEnabled: this.getSettings().streaming.audioEnabled,
+      pending: Promise.resolve(),
+      queuedParams: null,
+      flushing: false,
+    };
+    this.sessionStreams.set(sessionId, stream);
+    const session = this.repo.computerSession(sessionId);
+    if (!session) return;
+    const desiredSize = computerCaptureSize(session.target.bounds, session.qualityPreset, session.target.pixelScale);
+    const presetChanged = session.qualityPreset !== openedPreset;
+    const sizeChanged =
+      openedCaptureSize !== undefined &&
+      (desiredSize.maxWidth !== openedCaptureSize.maxWidth || desiredSize.maxHeight !== openedCaptureSize.maxHeight);
+    // A preset change or display resize can commit while the daemon is still opening this stream.
+    if (presetChanged || sizeChanged) {
+      if (presetChanged) {
+        stream.rate = computerStreamRate(session.qualityPreset, this.getSettings());
+      }
+      void this.reconfigureSessionStream(sessionId, stream, desiredSize);
+    }
+  }
+
+  unregisterSessionStream(sessionId: string): void {
+    this.sessionStreams.delete(sessionId);
+  }
+
+  getSessionStreamId(sessionId: string): string | null {
+    return this.sessionStreams.get(sessionId)?.id ?? null;
+  }
+
+  getSessionStreamTargetRate(sessionId: string): Readonly<ComputerStreamRate> | undefined {
+    return this.sessionStreams.get(sessionId)?.rate;
+  }
+
+  setSessionStreamRateLimit(sessionId: string, limit: StreamLimit | null): void {
+    const stream = this.sessionStreams.get(sessionId);
+    if (!stream) return;
+    const muteChanged = Boolean(stream.limit?.muteAudio) !== Boolean(limit?.muteAudio);
+    if (!muteChanged && limit?.maxFps === stream.limit?.maxFps && limit?.maxBitrateBps === stream.limit?.maxBitrateBps)
+      return;
+    stream.limit = limit;
+    void this.reconfigureSessionStream(sessionId, stream, muteChanged ? { audioEnabled: stream.audioEnabled } : {});
+  }
+
+  requireSessionStreamH264(sessionId: string, required: boolean): void {
+    const stream = this.sessionStreams.get(sessionId);
+    if (!stream || stream.requiresH264 === required) return;
+    stream.requiresH264 = required;
+    const codec = required ? "h264" : this.getSettings().streaming.encoderPreference;
+    void this.reconfigureSessionStream(sessionId, stream, { codec });
+  }
+
+  private reconfigureSessionStream(
+    sessionId: string,
+    stream: SessionStream,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (typeof params.audioEnabled === "boolean") stream.audioEnabled = params.audioEnabled;
+    // Latest-wins coalescing: rapid resize or ABR bursts collapse into one trailing IPC call.
+    stream.queuedParams = { ...(stream.queuedParams ?? {}), ...params };
+    if (stream.flushing) {
+      return stream.pending;
+    }
+    stream.flushing = true;
+    const run = (async () => {
+      try {
+        while (stream.queuedParams !== null) {
+          if (this.sessionStreams.get(sessionId) !== stream || !this.ipc.isConnected()) break;
+          const nextParams = stream.queuedParams;
+          stream.queuedParams = null;
+          const { rate, limit } = stream;
+          const update = {
+            ...nextParams,
+            ...(limit?.muteAudio ? { audioEnabled: false } : {}),
+            ...(stream.requiresH264 ? { codec: "h264" } : {}),
+            streamId: stream.id,
+            maxFps: Math.min(rate.maxFps, limit?.maxFps ?? rate.maxFps),
+            maxBitrateBps: Math.min(rate.maxBitrateBps, limit?.maxBitrateBps ?? rate.maxBitrateBps),
+          };
+          await this.ipc.reconfigureStream(update, signal).catch(() => {});
+        }
+      } finally {
+        stream.flushing = false;
+      }
+    })();
+    stream.pending = run;
+    return run;
+  }
+
+  updateSessionTransport(sessionId: string, transport: ComputerSession["transport"]): void {
+    const session = this.repo.computerSession(sessionId);
+    if (!session || session.transport === transport) return;
+    this.repo.write(() =>
+      this.repo.saveComputerSession({
+        ...session,
+        transport,
+        updatedAt: this.now(),
+      }),
+    );
+  }
+
+  notifyPose(
+    sessionId: string,
+    pose: { actorIndex?: number; nx: number; ny: number; rotationRad: number; action: CursorPoseAction; seq: number },
+    actor: ComputerActor,
+  ): void {
+    const session = this.getSession(sessionId, actor);
+    this.assertCanControl(session, actor);
+    this.ipc.notify("cursor.pose", {
+      sessionId,
+      actorId: actor.actorId,
+      actorKind: isAutonomousComputerActor(actor) ? "agent" : "human",
+      ...pose,
+    });
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.ipc.off("targets.changed", this.onTargetsChangedListener);
+    this.ipc.off("permissions.changed", this.onPermissionsChangedListener);
+    this.ipc.off("connected", this.onIpcConnectedListener);
+    this.ipc.off("disconnected", this.onIpcDisconnectedListener);
+    this.unsubscribeRepo?.();
+    this.flushHumanAudits();
+    this.probeCache.clear();
+    this.targetsCache.clear();
+    this.displaysCache.clear();
+    this.permissionsCache.clear();
+    for (const [sessionId, active] of this.leases) {
+      clearTimeout(active.timer);
+      this.leases.delete(sessionId);
+    }
+    for (const sessionId of [...this.pendingApprovals.keys()]) {
+      this.cancelPendingApproval(sessionId, "deny");
+    }
+    for (const sessionId of [...this.inFlightControllers.keys()]) {
+      this.cancelInFlightForSession(sessionId);
+    }
+    const displayIds = new Set<number>([...this.ownedVirtualDisplays.values(), ...this.pendingOrphanDisplayIds]);
+    this.ownedVirtualDisplays.clear();
+    this.pendingOrphanDisplayIds.clear();
+    if (this.ipc.isConnected() && displayIds.size > 0) {
+      await Promise.allSettled(
+        [...displayIds].map((displayId) =>
+          this.ipc.removeDisplay({ displayId }, AbortSignal.timeout(1_500)).catch(() => {}),
+        ),
+      );
+    }
+    this.sessionStreams.clear();
+    this.sessionCache.clear();
+    this.recordingTargets.clear();
+    this.inspectRevisions.clear();
+    this.sensitiveTokensBySession.clear();
+    this.agentActionTimestamps.clear();
+    this.sessionAuditRing.clear();
+    this.sessionFiles.clear();
+    this.lastActivityBySession.clear();
+    await this.ipc.close();
+  }
+
+  // ── Internal Authorization, Safety Fence & Helpers ──
+
+  private deviceHasView(grant: DeviceGrant): boolean {
+    return grant.capabilities.includes("computer");
+  }
+
+  private deviceHasControl(grant: DeviceGrant): boolean {
+    return grant.capabilities.includes("computer");
+  }
+
+  private isDomainFenced(p: AgentPrincipal): boolean {
+    if (!p.scopeFence) return false;
+    if (p.scopeFence.kind === "spec" && p.scopeFence.allowCodeWrite) return false;
+    return true;
+  }
+
+  private agentCanObserve(p: AgentPrincipal): boolean {
+    return !this.isDomainFenced(p);
+  }
+
+  private agentCanAct(p: AgentPrincipal): boolean {
+    return !p.readOnly && !this.isDomainFenced(p);
+  }
+
+  private petCanUseComputer(p: PetTokenPrincipal | null | undefined): boolean {
+    return Boolean(p && p.role === "main" && !isPetPrincipalReadOnly(p) && p.computerScope);
+  }
+
+  private petWorkspaceVisible(p: PetTokenPrincipal, workspaceId: string | null | undefined): boolean {
+    if (!workspaceId || p.role === "delegate") return false;
+    const ws = this.repo.workspace(workspaceId);
+    if (!ws) return false;
+    const defaultPolicy = this.repo.petDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
+    return (
+      resolvePetWorkspaceAccess(p.workspaceGrants, { workspaceId: ws.id, projectId: ws.projectId }, defaultPolicy) !==
+      "none"
+    );
+  }
+
+  private assertHumanOnly(actor: ComputerActor, message: string): void {
+    if (isAutonomousComputerActor(actor)) {
+      throw new ComputerError(403, "human_only", message);
+    }
+  }
+
+  private assertCanObserve(actor: ComputerActor): void {
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasView(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent" && (!actor.agentPrincipal || !this.agentCanObserve(actor.agentPrincipal))) {
+      throw new ComputerError(
+        403,
+        "agent_scope_forbidden",
+        "Computer access is not available in this domain-fenced session",
+      );
+    }
+    if (actor.kind === "pet_turn" && !this.petCanUseComputer(actor.petPrincipal)) {
+      throw new ComputerError(
+        403,
+        "pet_scope_forbidden",
+        "Computer access requires a writable Pet Main turn with Computer scope enabled",
+      );
+    }
+  }
+
+  private assertCanDisplay(actor: ComputerActor): void {
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent" && (!actor.agentPrincipal || !this.agentCanAct(actor.agentPrincipal))) {
+      throw new ComputerError(
+        403,
+        "agent_scope_forbidden",
+        "Virtual display control is blocked in read-only or fenced mode",
+      );
+    }
+    if (actor.kind === "pet_turn" && !this.petCanUseComputer(actor.petPrincipal)) {
+      throw new ComputerError(
+        403,
+        "pet_scope_forbidden",
+        "Virtual display control requires a writable Pet Main turn with Computer scope enabled",
+      );
+    }
+  }
+
+  private assertCanOpenSession(actor: ComputerActor, isolationMode?: ComputerIsolationMode): void {
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent") {
+      if (!actor.agentPrincipal || !this.agentCanAct(actor.agentPrincipal)) {
+        throw new ComputerError(
+          403,
+          "agent_scope_forbidden",
+          "Opening Computer sessions is blocked in read-only or fenced mode",
+        );
+      }
+    }
+    if (actor.kind === "pet_turn") {
+      const principal = actor.petPrincipal;
+      const scope = principal?.computerScope ?? null;
+      if (!principal || !scope || !this.petCanUseComputer(principal)) {
+        throw new ComputerError(
+          403,
+          "pet_scope_forbidden",
+          "Opening Computer sessions requires a writable Pet Main turn with Computer scope enabled",
+        );
+      }
+      if (
+        isolationMode === "allow_foreground" &&
+        (scope.virtualDisplayOnly || scope.isolationMode !== "allow_foreground")
+      ) {
+        throw new ComputerError(
+          403,
+          "pet_scope_forbidden",
+          "Foreground mode is not permitted by this Pet's Computer scope",
+        );
+      }
+    }
+  }
+
+  private assertCanCloseSession(session: ComputerSession, actor: ComputerActor): void {
+    this.assertSessionVisible(session, actor);
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent") {
+      if (!actor.agentPrincipal || !this.agentCanAct(actor.agentPrincipal)) {
+        throw new ComputerError(
+          403,
+          "agent_scope_forbidden",
+          "Modifying Computer sessions is blocked in read-only or fenced mode",
+        );
+      }
+      const ownsSession = session.agentId === actor.agentPrincipal.agentId;
+      if (!ownsSession && session.ownerKind !== "agent") {
+        throw new ComputerError(403, "not_owner", "Agents can only close or modify their own Computer sessions");
+      }
+    }
+    if (actor.kind === "pet_turn") {
+      const principal = actor.petPrincipal;
+      if (!principal || !this.petCanUseComputer(principal)) {
+        throw new ComputerError(
+          403,
+          "pet_scope_forbidden",
+          "Modifying Computer sessions requires a writable Pet Main turn with Computer scope enabled",
+        );
+      }
+      const petActorId = `pet:${principal.petId}`;
+      const ownsSession = session.agentId === petActorId;
+      if (!ownsSession && session.ownerKind !== "agent") {
+        throw new ComputerError(403, "not_owner", "Pets can only close or modify their own Computer sessions");
+      }
+    }
+  }
+
+  private agentWorkspaceVisible(p: AgentPrincipal, workspaceId: string | null | undefined): boolean {
+    if (!workspaceId) return false;
+    if (workspaceId === p.workspaceId) return true;
+    if (this.isDomainFenced(p)) return false;
+    const ws = this.repo.workspace(workspaceId);
+    if (!ws) return false;
+    const ownWs = this.repo.workspace(p.workspaceId);
+    if (ownWs?.git?.gitCommonDir && ws.git?.gitCommonDir && ownWs.git.gitCommonDir === ws.git.gitCommonDir) {
+      return true;
+    }
+    if (!ws.archived && ws.projectId === p.projectId) {
+      const project = this.repo.project(ws.projectId);
+      if (project && !project.personal) return true;
+    }
+    return false;
+  }
+
+  private assertSessionVisible(session: ComputerSession, actor: ComputerActor): void {
+    this.assertCanObserve(actor);
+    if (actor.kind === "device" && actor.deviceGrant) {
+      if (
+        session.workspaceId &&
+        actor.deviceGrant.scope === "selected_workspaces" &&
+        !actor.deviceGrant.workspaceIds.includes(session.workspaceId)
+      ) {
+        throw new ComputerError(403, "forbidden", "Session workspace outside device grant");
+      }
+    }
+    if (actor.kind === "agent" && actor.agentPrincipal) {
+      if (
+        session.agentId !== actor.agentPrincipal.agentId &&
+        !this.agentWorkspaceVisible(actor.agentPrincipal, session.workspaceId)
+      ) {
+        throw new ComputerError(403, "agent_scope_forbidden", "Session outside Agent scope");
+      }
+    }
+    if (actor.kind === "pet_turn" && actor.petPrincipal) {
+      const petActorId = `pet:${actor.petPrincipal.petId}`;
+      if (session.agentId !== petActorId && !this.petWorkspaceVisible(actor.petPrincipal, session.workspaceId)) {
+        throw new ComputerError(403, "pet_scope_forbidden", "Session outside Pet scope");
+      }
+    }
+  }
+
+  assertSessionViewable(session: ComputerSession, actor: ComputerActor): void {
+    this.assertSessionVisible(session, actor);
+  }
+
+  private assertCanControl(session: ComputerSession, actor: ComputerActor): void {
+    this.assertSessionVisible(session, actor);
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent" && (!actor.agentPrincipal || !this.agentCanAct(actor.agentPrincipal))) {
+      throw new ComputerError(403, "agent_scope_forbidden", "Computer control is blocked in read-only or fenced mode");
+    }
+    if (actor.kind === "pet_turn" && !this.petCanUseComputer(actor.petPrincipal)) {
+      throw new ComputerError(403, "pet_scope_forbidden", "Computer control is blocked for this Pet turn");
+    }
+  }
+
+  private assertCanScript(session: ComputerSession, actor: ComputerActor): void {
+    this.assertSessionVisible(session, actor);
+    if (actor.kind === "device" && (!actor.deviceGrant || !this.deviceHasControl(actor.deviceGrant))) {
+      throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
+    }
+    if (actor.kind === "agent" && (!actor.agentPrincipal || !this.agentCanAct(actor.agentPrincipal))) {
+      throw new ComputerError(
+        403,
+        "agent_scope_forbidden",
+        "Computer scripting is blocked in read-only or fenced mode",
+      );
+    }
+    if (actor.kind === "pet_turn" && !this.petCanUseComputer(actor.petPrincipal)) {
+      throw new ComputerError(403, "pet_scope_forbidden", "Computer scripting is blocked for this Pet turn");
+    }
+  }
+
+  private resolveIsolationMode(
+    settings: ComputerSettings,
+    actor: ComputerActor,
+    requested?: ComputerIsolationMode,
+  ): ComputerIsolationMode {
+    if (actor.kind === "pet_turn" && actor.petPrincipal?.computerScope) {
+      const scope = actor.petPrincipal.computerScope;
+      if (scope.virtualDisplayOnly) return "virtual_display";
+      return requested ?? scope.isolationMode ?? settings.isolation.mode;
+    }
+    return requested ?? settings.isolation.mode;
+  }
+
+  private checkAgentTargetPolicy(
+    target: ComputerTarget,
+    principal: AgentPrincipal,
+    settings: ComputerSettings,
+    isolationMode: ComputerIsolationMode,
+    sessionId: string,
+  ): void {
+    const blocked = this.getBaseSensitivePatterns(settings);
+    for (const pattern of blocked) {
+      if (isSensitiveAppMatch(target, pattern)) {
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor: { kind: "agent", actorId: principal.agentId, agentPrincipal: principal },
+            eventType: "safety.blocked_app",
+            targetId: target.id,
+            detail: { appName: target.appName, matchedPattern: pattern },
+            outcome: "denied",
+          }),
+        );
+        throw new ComputerError(
+          403,
+          "sensitive_app_blocked",
+          `Target application '${target.appName ?? target.label}' is blocked by sensitive app safety fence`,
+        );
+      }
+    }
+
+    if (settings.safety.scopeMode === "allowlist_only") {
+      this.repo.write(() =>
+        this.writeAudit({
+          sessionId,
+          actor: { kind: "agent", actorId: principal.agentId, agentPrincipal: principal },
+          eventType: "safety.app_not_allowed",
+          targetId: target.id,
+          detail: { appName: target.appName, allowedApps: [], reason: "empty_allowlist" },
+          outcome: "denied",
+        }),
+      );
+      throw new ComputerError(
+        403,
+        "app_not_allowed",
+        `Target application '${target.appName ?? target.label}' is blocked because allowlist-only mode permits no applications`,
+      );
+    }
+
+    if (settings.safety.scopeMode === "virtual_display_only" && target.kind === "display") {
+      this.repo.write(() =>
+        this.writeAudit({
+          sessionId,
+          actor: { kind: "agent", actorId: principal.agentId, agentPrincipal: principal },
+          eventType: "safety.virtual_display_required",
+          targetId: target.id,
+          detail: { targetKind: target.kind },
+          outcome: "denied",
+        }),
+      );
+      throw new ComputerError(
+        403,
+        "virtual_display_required",
+        "Physical display access is blocked when virtualDisplayOnly is active",
+      );
+    }
+
+    if (isolationMode === "allow_foreground" && !this.agentCanAct(principal)) {
+      throw new ComputerError(403, "agent_scope_forbidden", "Foreground mode is not permitted for this Agent");
+    }
+  }
+
+  private checkPetTargetPolicy(
+    target: ComputerTarget,
+    principal: PetTokenPrincipal,
+    settings: ComputerSettings,
+    isolationMode: ComputerIsolationMode,
+    sessionId: string,
+  ): void {
+    const scope = principal.computerScope;
+    if (!scope || !this.petCanUseComputer(principal)) {
+      throw new ComputerError(403, "pet_scope_forbidden", "Computer access is not enabled for this Pet turn");
+    }
+    const petActor: ComputerActor = { kind: "pet_turn", actorId: `pet:${principal.petId}`, petPrincipal: principal };
+    const baseBlocked = this.getBaseSensitivePatterns(settings);
+    const blocked = scope.blockedApps.length > 0 ? new Set([...baseBlocked, ...scope.blockedApps]) : baseBlocked;
+    for (const pattern of blocked) {
+      if (isSensitiveAppMatch(target, pattern)) {
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor: petActor,
+            eventType: "safety.blocked_app",
+            targetId: target.id,
+            detail: { appName: target.appName, matchedPattern: pattern },
+            outcome: "denied",
+          }),
+        );
+        throw new ComputerError(
+          403,
+          "sensitive_app_blocked",
+          `Target application '${target.appName ?? target.label}' is blocked by Computer safety fence`,
+        );
+      }
+    }
+
+    if (scope.allowedAppsRestricted || settings.safety.scopeMode === "allowlist_only") {
+      const allowedList = scope.allowedApps;
+      const matchesAllowed =
+        target.kind === "virtual_display" ||
+        (allowedList.length > 0 && allowedList.some((pattern) => isSensitiveAppMatch(target, pattern)));
+      if (!matchesAllowed) {
+        this.repo.write(() =>
+          this.writeAudit({
+            sessionId,
+            actor: petActor,
+            eventType: "safety.app_not_allowed",
+            targetId: target.id,
+            detail: { appName: target.appName, allowedApps: allowedList },
+            outcome: "denied",
+          }),
+        );
+        throw new ComputerError(
+          403,
+          "app_not_allowed",
+          `Target application '${target.appName ?? target.label}' is outside this Pet's allowed Computer apps`,
+        );
+      }
+    }
+
+    if (
+      (scope.virtualDisplayOnly || settings.safety.scopeMode === "virtual_display_only") &&
+      target.kind === "display"
+    ) {
+      this.repo.write(() =>
+        this.writeAudit({
+          sessionId,
+          actor: petActor,
+          eventType: "safety.virtual_display_required",
+          targetId: target.id,
+          detail: { targetKind: target.kind },
+          outcome: "denied",
+        }),
+      );
+      throw new ComputerError(
+        403,
+        "virtual_display_required",
+        "Physical display access is blocked when virtualDisplayOnly is active",
+      );
+    }
+
+    if (
+      isolationMode === "allow_foreground" &&
+      (scope.virtualDisplayOnly || scope.isolationMode !== "allow_foreground")
+    ) {
+      throw new ComputerError(
+        403,
+        "pet_scope_forbidden",
+        "Foreground mode is not permitted by this Pet's Computer scope",
+      );
+    }
+  }
+
+  private enforceAgentActionRateAndFence(session: ComputerSession, actor: ComputerActor, cost = 1): void {
+    const settings = this.getSettings();
+    let actorKey: string;
+    let limit = settings.safety.maxActionsPerMinute;
+    let requireVirtualDisplay = settings.safety.scopeMode === "virtual_display_only";
+
+    if (actor.kind === "agent" && actor.agentPrincipal) {
+      const principal = actor.agentPrincipal;
+      if (!this.agentCanAct(principal)) {
+        throw new ComputerError(
+          403,
+          "agent_scope_forbidden",
+          "Computer actions are blocked in read-only or fenced mode",
+        );
+      }
+      this.checkAgentTargetPolicy(
+        session.target,
+        principal,
+        settings,
+        this.resolveIsolationMode(settings, actor),
+        session.id,
+      );
+      actorKey = principal.agentId;
+    } else if (actor.kind === "pet_turn" && actor.petPrincipal) {
+      const principal = actor.petPrincipal;
+      const scope = principal.computerScope;
+      if (!scope || !this.petCanUseComputer(principal)) {
+        throw new ComputerError(403, "pet_scope_forbidden", "Computer actions are blocked for this Pet turn");
+      }
+      this.checkPetTargetPolicy(
+        session.target,
+        principal,
+        settings,
+        this.resolveIsolationMode(settings, actor),
+        session.id,
+      );
+      actorKey = `pet:${principal.petId}`;
+      limit = Math.min(limit, scope.maxActionsPerMinute);
+      requireVirtualDisplay = requireVirtualDisplay || scope.virtualDisplayOnly;
+    } else {
+      return;
+    }
+
+    if (
+      requireVirtualDisplay &&
+      session.target.kind !== "virtual_display" &&
+      !this.ownedVirtualDisplays.has(session.id)
+    ) {
+      throw new ComputerError(403, "virtual_display_required", "Session must run in a virtual display");
+    }
+
+    const now = this.now();
+    const cutoff = now - RATE_WINDOW_MS;
+    if (this.agentActionTimestamps.size > 256) {
+      for (const [k, tsList] of this.agentActionTimestamps) {
+        const lastTs = tsList.at(-1);
+        if (lastTs === undefined || lastTs <= cutoff) {
+          this.agentActionTimestamps.delete(k);
+        }
+      }
+    }
+    const history = (this.agentActionTimestamps.get(actorKey) ?? []).filter((ts) => ts > cutoff);
+    if (history.length + cost > limit) {
+      if (history.length > 0) this.agentActionTimestamps.set(actorKey, history);
+      else this.agentActionTimestamps.delete(actorKey);
+      this.repo.write(() =>
+        this.writeAudit({
+          sessionId: session.id,
+          actor,
+          eventType: "safety.rate_limit",
+          targetId: session.targetId,
+          detail: { count: history.length, cost, limit },
+          outcome: "denied",
+        }),
+      );
+      throw new ComputerError(403, "rate_limit_exceeded", `Exceeded computer rate limit (${limit} actions/min)`);
+    }
+    for (let i = 0; i < cost; i++) history.push(now);
+    this.agentActionTimestamps.set(actorKey, history);
+  }
+
+  private async preflightPasswordCheck(
+    session: ComputerSession,
+    action: ComputerInputAction,
+    actor: ComputerActor,
+    settings: ComputerSettings,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (!this.ipc.isConnected()) return;
+    if (action.kind !== "click" && action.kind !== "pointer_down") return;
+    try {
+      const hit = (await this.ipc.cursorHitTest(
+        {
+          targetId: session.targetId,
+          nx: action.nx,
+          ny: action.ny,
+          geometryEpoch: action.geometryEpoch,
+        },
+        signal,
+      )) as { role?: string; isPassword?: boolean } | null;
+      const role = (hit?.role ?? "").toLowerCase();
+      if (hit?.isPassword || PASSWORD_ROLES.has(role)) {
+        await this.handleSensitiveFieldTrigger(
+          session,
+          actor,
+          `Target element (${hit?.role ?? "password"}) is a protected password field`,
+          settings,
+        );
+      }
+    } catch (err) {
+      if (err instanceof ComputerError) throw err;
+      // Ignore unsupported hit_test probe errors during preflight
+    }
+  }
+
+  private async handleSensitiveFieldTrigger(
+    session: ComputerSession,
+    actor: ComputerActor,
+    reason: string,
+    settings = this.getSettings(),
+  ): Promise<never> {
+    if (settings.safety.autoHandoffOnSensitive) {
+      this.requestHandoff(session.id, { reason, kind: "sensitive_prompt" }, actor);
+      throw new ComputerError(403, "sensitive_handoff_triggered", reason);
+    }
+    this.repo.write(() =>
+      this.writeAudit({
+        sessionId: session.id,
+        actor,
+        eventType: "safety.password_field_blocked",
+        targetId: session.targetId,
+        detail: { reason },
+        outcome: "denied",
+      }),
+    );
+    throw new ComputerError(403, "password_field_blocked", reason);
+  }
+
+  private async runTrackedSessionCall<T>(
+    sessionId: string,
+    callerSignal: AbortSignal | undefined,
+    fn: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    const controller = new AbortController();
+    let set = this.inFlightControllers.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.inFlightControllers.set(sessionId, set);
+    }
+    set.add(controller);
+    const bounded = callerSignal ? AbortSignal.any([callerSignal, controller.signal]) : controller.signal;
+    try {
+      return await fn(bounded);
+    } finally {
+      set.delete(controller);
+      if (set.size === 0) this.inFlightControllers.delete(sessionId);
+    }
+  }
+
+  private cancelInFlightForSession(sessionId: string): void {
+    const set = this.inFlightControllers.get(sessionId);
+    if (!set) return;
+    for (const ctrl of set) {
+      ctrl.abort(new ComputerError(409, "cancelled", "Cancelled by emergency stop or preemption"));
+    }
+    this.inFlightControllers.delete(sessionId);
+  }
+
+  private mapIpcError(err: unknown): ComputerError {
+    if (err instanceof ComputerError) return err;
+    if (err instanceof IpcRpcError) {
+      const code = err.rpcCode ?? "ipc_error";
+      const data = err.data && typeof err.data === "object" ? (err.data as Record<string, unknown>) : undefined;
+      if (code === "target_lost" || code === "window_not_found") {
+        return new ComputerError(410, "target_lost", err.message, data, {
+          command: "ramulus computer targets --json",
+          summary: "Refresh targets or open a fresh session on a live window/display.",
+        });
+      }
+      if (code === "stale_epoch" || code === "stale_frame" || code === "stale_geometry_epoch") {
+        const expected =
+          typeof data?.expectedEpoch === "number"
+            ? data.expectedEpoch
+            : typeof data?.expectedGeometryEpoch === "number"
+              ? data.expectedGeometryEpoch
+              : undefined;
+        return new ComputerError(
+          409,
+          "stale_epoch",
+          err.message,
+          expected !== undefined ? { ...data, expectedGeometryEpoch: expected } : data,
+          {
+            command: "ramulus computer inspect <session> --screenshot none --json",
+            summary:
+              expected !== undefined
+                ? `Re-run with --epoch ${expected} or refresh layout via inspect.`
+                : "Re-run inspect to obtain the latest geometryEpoch.",
+            ...(expected !== undefined ? { expectedGeometryEpoch: expected } : {}),
+          },
+        );
+      }
+      if (code === "password_field" || code === "password_field_blocked") {
+        return new ComputerError(403, "password_field_blocked", err.message, data, {
+          command: 'ramulus computer handoff <session> --kind login --reason "Complete password entry" --wait --json',
+          summary: "Request a human handoff instead of typing into password fields.",
+        });
+      }
+      if (code === "refused") {
+        return new ComputerError(403, "refused", err.message, data);
+      }
+      return new ComputerError(503, code, err.message, data);
+    }
+    if (err instanceof Error && err.name === "AbortError") {
+      return new ComputerError(409, "cancelled", err.message);
+    }
+    return new ComputerError(
+      503,
+      "computer_unavailable",
+      err instanceof Error ? err.message : "Computer daemon unavailable",
+    );
+  }
+
+  private enqueueHumanAudit(entry: {
+    sessionId: string;
+    actor: ComputerActor;
+    eventType: string;
+    targetId: string | null;
+    detail: Record<string, unknown>;
+    outcome: ComputerAuditEvent["outcome"];
+  }): void {
+    this.pendingHumanAudits.push(entry);
+    if (this.pendingHumanAudits.length >= 32) {
+      this.flushHumanAudits();
+      return;
+    }
+    if (!this.humanAuditTimer) {
+      this.humanAuditTimer = setTimeout(() => {
+        this.humanAuditTimer = null;
+        this.flushHumanAudits();
+      }, 150);
+      this.humanAuditTimer.unref?.();
+    }
+  }
+
+  private flushHumanAudits(): void {
+    if (this.humanAuditTimer) {
+      clearTimeout(this.humanAuditTimer);
+      this.humanAuditTimer = null;
+    }
+    if (this.pendingHumanAudits.length === 0) return;
+    const batch = this.pendingHumanAudits.splice(0);
+    try {
+      this.repo.write(() => {
+        for (const item of batch) this.writeAudit(item);
+      });
+    } catch {
+      // Best-effort flush if DB is already closing during shutdown.
+    }
+  }
+
+  private async maybeAwaitHighRiskApproval(
+    session: ComputerSession,
+    action: ComputerInputAction,
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    let summary: string | null = null;
+    if (action.kind === "hotkey") {
+      const normalized = action.keys
+        .map((k) => k.toLowerCase())
+        .sort()
+        .join("+");
+      if (
+        normalized.includes("backspace") ||
+        normalized.includes("delete") ||
+        normalized === "meta+q" ||
+        normalized === "alt+f4" ||
+        normalized === "meta+return" ||
+        normalized === "ctrl+return"
+      ) {
+        summary = `Hotkey ${action.keys.join("+")}`;
+      }
+    }
+    if (!summary) return;
+    if (this.pendingApprovals.has(session.id)) {
+      throw new ComputerError(409, "approval_pending", "Another high-risk approval is already pending on this session");
+    }
+    const approval: ComputerPendingApproval = {
+      approvalId: newId("cap"),
+      agentId: actor.actorId,
+      actionKind: action.kind,
+      summary,
+      riskLevel: "high",
+      targetRect: null,
+      requestedAt: this.now(),
+    };
+    const next: ComputerSession = { ...session, pendingApproval: approval, updatedAt: this.now() };
+    this.repo.write(() => this.repo.saveComputerSession(next));
+
+    const decision = await new Promise<"approve" | "deny" | "takeover">((resolve) => {
+      const clearApprovalState = () => {
+        const latest = this.repo.computerSession(session.id);
+        if (latest?.pendingApproval?.approvalId === approval.approvalId) {
+          this.repo.write(() =>
+            this.repo.saveComputerSession({ ...latest, pendingApproval: null, updatedAt: this.now() }),
+          );
+        }
+      };
+      const onAbort = () => {
+        if (this.pendingApprovals.delete(session.id)) {
+          clearTimeout(timer);
+          clearApprovalState();
+          resolve("deny");
+        }
+      };
+      const cleanupAbort = () => {
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const timer = setTimeout(() => {
+        if (this.pendingApprovals.delete(session.id)) {
+          cleanupAbort();
+          clearApprovalState();
+          resolve("deny");
+        }
+      }, 120_000);
+      timer.unref?.();
+      this.pendingApprovals.set(session.id, { approval, resolve, timer, cleanupAbort });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    if (decision !== "approve") {
+      throw new ComputerError(
+        403,
+        decision === "takeover" ? "human_preempted" : "approval_denied",
+        decision === "takeover"
+          ? "Human operator took control instead of approving action"
+          : "High-risk action denied by human operator",
+      );
+    }
+  }
+
+  private writeAudit(entry: {
+    sessionId: string;
+    actor: ComputerActor;
+    eventType: string;
+    targetId: string | null;
+    detail: Record<string, unknown>;
+    outcome: ComputerAuditEvent["outcome"];
+  }): void {
+    const record: ComputerAuditEvent = {
+      id: randomUUID(),
+      sessionId: entry.sessionId,
+      actorKind: isAutonomousComputerActor(entry.actor)
+        ? "agent"
+        : entry.actor.actorId === "system"
+          ? "system"
+          : "human",
+      actorId: entry.actor.actorId,
+      eventType: entry.eventType,
+      targetId: entry.targetId,
+      detail: entry.detail,
+      outcome: entry.outcome,
+      createdAt: this.now(),
+    };
+    const ring = this.sessionAuditRing.get(entry.sessionId) ?? [];
+    ring.push(record);
+    if (ring.length > 200) ring.splice(0, ring.length - 200);
+    this.sessionAuditRing.set(entry.sessionId, ring);
+    this.repo.saveComputerAuditEvent(record);
+  }
+}
+
+/**
+ * Reject batch steps that attempt to escalate to foreground delivery or escape
+ * a window-bound session via `scope: "desktop"` when isolation policy forbids
+ * foreground mode.
+ */
+function assertBatchStepsRespectIsolation(steps: readonly Record<string, unknown>[], windowBound: boolean): void {
+  const inspectBag = (bag: Record<string, unknown>, stepIndex: number): void => {
+    const mode = bag.delivery_mode;
+    if (typeof mode === "string" && mode.toLowerCase() === "foreground") {
+      throw new ComputerError(
+        403,
+        "isolation_denied",
+        `Batch step ${stepIndex + 1} requests delivery_mode:"foreground", which is disallowed by Computer isolation policy`,
+      );
+    }
+    if (bag.foreground_fallback === true) {
+      throw new ComputerError(
+        403,
+        "isolation_denied",
+        `Batch step ${stepIndex + 1} requests foreground_fallback:true, which is disallowed by Computer isolation policy`,
+      );
+    }
+    if (windowBound && typeof bag.scope === "string" && bag.scope.toLowerCase() === "desktop") {
+      throw new ComputerError(
+        403,
+        "isolation_denied",
+        `Batch step ${stepIndex + 1} requests scope:"desktop", which is disallowed in a window-bound isolated session`,
+      );
+    }
+  };
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!step || typeof step !== "object") continue;
+    inspectBag(step, i);
+    const args = step.args;
+    if (args && typeof args === "object" && !Array.isArray(args)) {
+      inspectBag(args as Record<string, unknown>, i);
+    }
+    // Shorthand `{ click: { delivery_mode: "foreground", ... } }` form
+    for (const [key, value] of Object.entries(step)) {
+      if (
+        key === "args" ||
+        key === "wait_for" ||
+        key === "expect" ||
+        !value ||
+        typeof value !== "object" ||
+        Array.isArray(value)
+      ) {
+        continue;
+      }
+      inspectBag(value as Record<string, unknown>, i);
+    }
+  }
+}

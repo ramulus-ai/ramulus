@@ -1,0 +1,676 @@
+/* Deferred Thread orchestration cards CSS — colocated with lazy OrchestrationCards / Graph / Library views. */
+
+/* ── Thread first-class concentric orchestration cards ─────────────────────── */
+/* Outer radius (--radius-card: 22px) = inner (--radius-nav: 12px) + inset (10px). */
+.orch-card {
+  display: grid;
+  gap: 10px;
+  margin: 12px 0;
+  padding: 10px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  container-type: inline-size;
+  transition:
+    border-color var(--motion-surface) var(--ease-standard),
+    background var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+.orch-card[data-fresh="true"] {
+  animation: orch-card-in var(--motion-surface) var(--ease-expo) both;
+}
+.orch-card[data-tone="run"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 3%, var(--raised));
+}
+.orch-card[data-tone="att"],
+.orch-card.is-open,
+.orch-card.is-unknown {
+  border-color: color-mix(in oklab, var(--status-attention) 30%, var(--border));
+  background: var(--raised);
+}
+.orch-card[data-tone="err"] {
+  border-color: color-mix(in oklab, var(--status-error) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 3.5%, var(--raised));
+}
+.orch-card[data-tone="ok"] {
+  border-color: color-mix(in oklab, var(--status-accepted) 24%, var(--border));
+}
+
+.orch-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  padding: 2px 2px 0;
+}
+.orch-tile,
+.orch-exec-tile {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 34px;
+  height: 34px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 5%, var(--surface));
+  border: 1px solid var(--hairline);
+  color: var(--secondary);
+}
+.orch-exec-tile .logo {
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+}
+.orch-tile.is-ok,
+.orch-exec-tile.is-ok {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-accepted) 22%, var(--hairline));
+}
+.orch-tile.is-run,
+.orch-exec-tile.is-run {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--surface));
+  border-color: color-mix(in oklab, var(--brand-accent) 24%, var(--hairline));
+}
+.orch-tile.is-att,
+.orch-exec-tile.is-att {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 12%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
+}
+.orch-tile.is-err,
+.orch-exec-tile.is-err {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 11%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-error) 26%, var(--hairline));
+}
+
+.orch-corner-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-round);
+  background: var(--secondary);
+  box-shadow: 0 0 0 2px var(--raised);
+}
+.orch-corner-dot.is-ok {
+  background: var(--status-accepted);
+}
+.orch-corner-dot.is-run {
+  background: var(--brand-accent);
+}
+.orch-corner-dot.is-att {
+  background: var(--status-attention);
+}
+.orch-corner-dot.is-err {
+  background: var(--status-error);
+}
+.orch-corner-dot.is-pulse {
+  animation: orch-pulse var(--motion-activity) ease-in-out infinite;
+}
+
+.orch-head-copy {
+  display: grid;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+}
+.orch-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.orch-title-row strong,
+.orch-title-link {
+  font-size: var(--text-nav);
+  font-weight: 600;
+  color: var(--text);
+  text-align: start;
+  line-height: 1.35;
+}
+.orch-title-link {
+  padding: 0;
+  cursor: pointer;
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-title-link:hover {
+    color: var(--brand-accent);
+  }
+}
+.orch-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.orch-elapsed {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.orch-summary {
+  margin: 0;
+  font-size: var(--text-nav);
+  line-height: 1.58;
+  color: var(--text);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+}
+.orch-head-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+  flex: none;
+}
+.orch-graph-btn {
+  flex: none;
+}
+
+/* Segmented concentric progress rail for parallel delegation batches */
+.orch-progress-track {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  height: 4px;
+  width: 100%;
+  max-width: 320px;
+  border-radius: var(--radius-pill);
+  overflow: hidden;
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+.orch-progress-seg {
+  min-width: 6px;
+  border-radius: var(--radius-pill);
+  transition: flex-grow 260ms var(--ease-expo);
+}
+.orch-progress-seg.is-ok {
+  background: var(--status-accepted);
+}
+.orch-progress-seg.is-run {
+  background: var(--brand-accent);
+  animation: orch-seg-pulse 1.8s ease-in-out infinite;
+}
+.orch-progress-seg.is-att {
+  background: var(--status-attention);
+}
+.orch-progress-seg.is-err {
+  background: var(--status-error);
+}
+.orch-progress-seg.is-muted {
+  background: color-mix(in oklab, var(--text) 16%, transparent);
+}
+@keyframes orch-seg-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.52;
+  }
+}
+
+/* Inset whisper strip for single-task error/attention/report summary */
+.orch-whisper {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: var(--radius-nav);
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 3.5%, var(--surface));
+  border: 1px solid var(--hairline);
+}
+.orch-whisper .i {
+  margin-top: 2px;
+  flex: none;
+}
+.orch-whisper span {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.orch-whisper.is-att {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 3.5%, var(--raised));
+  border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
+}
+.orch-whisper.is-att .i {
+  color: var(--status-attention);
+}
+.orch-whisper.is-err {
+  color: var(--text);
+  background: color-mix(in oklab, var(--status-error) 9%, var(--surface));
+  border-color: color-mix(in oklab, var(--status-error) 24%, var(--hairline));
+}
+.orch-whisper.is-err .i {
+  color: var(--status-error);
+}
+.orch-whisper.is-ok .i {
+  color: var(--status-accepted);
+}
+
+.orch-single-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 2px 2px 0;
+}
+.orch-single-foot:empty,
+.orch-single-foot:has(.orch-row-acts:empty) {
+  display: none;
+}
+
+.orch-deleg-list {
+  display: grid;
+  gap: 6px;
+}
+.orch-deleg-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: var(--radius-nav);
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  min-width: 0;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+.orch-deleg-row[data-tone="att"] {
+  border-color: color-mix(in oklab, var(--status-attention) 26%, var(--hairline));
+  background: var(--raised);
+}
+.orch-deleg-row[data-tone="err"] {
+  border-color: color-mix(in oklab, var(--status-error) 28%, var(--hairline));
+  background: color-mix(in oklab, var(--status-error) 4%, var(--surface));
+}
+.orch-deleg-row[data-tone="run"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 22%, var(--hairline));
+}
+.orch-exec-dot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 0 0 28px;
+  height: 28px;
+  border-radius: var(--radius-round);
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+}
+.orch-exec-dot .logo {
+  width: 15px;
+  height: 15px;
+  display: grid;
+  place-items: center;
+}
+.orch-exec-dot .orch-corner-dot {
+  width: 8px;
+  height: 8px;
+  box-shadow: 0 0 0 2px var(--surface);
+}
+.orch-deleg-main {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  gap: 3px;
+}
+.orch-deleg-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  min-width: 0;
+}
+.orch-deleg-title {
+  font-size: var(--text-meta);
+  font-weight: 600;
+  color: var(--text);
+  text-align: start;
+  line-height: 1.35;
+}
+.orch-deleg-title.is-link {
+  padding: 0;
+  cursor: pointer;
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-deleg-title.is-link:hover {
+    color: var(--brand-accent);
+  }
+}
+.orch-row-whisper {
+  margin: 0;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orch-row-whisper.is-att {
+  color: var(--status-attention);
+}
+.orch-row-whisper.is-err {
+  color: var(--status-error);
+}
+.orch-row-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  flex: none;
+}
+.orch-cancel-btn {
+  color: var(--secondary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-cancel-btn:hover:not(:disabled) {
+    color: var(--status-error);
+  }
+}
+.orch-more-btn {
+  margin-top: -2px;
+}
+
+.orch-subagent.is-single {
+  padding: 10px 12px;
+}
+.orch-subagent.is-single .orch-head {
+  align-items: center;
+  padding: 0;
+  gap: 10px;
+}
+.orch-subagent.is-single .orch-tile {
+  flex: 0 0 30px;
+  height: 30px;
+}
+.orch-subagent-open {
+  flex: none;
+  margin-inline-start: auto;
+}
+.orch-subagent-act-code {
+  margin-left: 5px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font: var(--text-micro) / 1.35 var(--font-mono);
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+  max-width: min(100%, 340px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.orch-summary.is-live-activity,
+.orch-row-whisper.is-live-activity {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  max-width: 100%;
+  color: var(--secondary);
+}
+
+.orch-findings-wrap {
+  display: grid;
+  gap: 6px;
+}
+.orch-fold-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-fold-btn:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+}
+.orch-fold-btn .chv.open {
+  transform: rotate(90deg);
+}
+.orch-findings {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 6px;
+}
+.orch-finding {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--text) 3%, var(--surface));
+  border: 1px solid var(--hairline);
+}
+.orch-sev {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+  flex: none;
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+  color: var(--secondary);
+}
+.orch-sev.is-warn {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+.orch-sev.is-error,
+.orch-sev.is-blocker {
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
+}
+.orch-finding-copy {
+  display: grid;
+  gap: 2px;
+  font-size: var(--text-caption);
+  min-width: 0;
+}
+.orch-finding-copy b {
+  color: var(--text);
+  font-weight: 600;
+}
+.orch-finding-copy span {
+  color: var(--secondary);
+}
+.orch-loc {
+  width: fit-content;
+  font-size: var(--text-caption);
+  color: var(--brand-accent);
+  padding: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-loc:hover {
+    text-decoration: underline;
+  }
+}
+
+.orch-artifacts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.orch-artifact-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 4.5%, var(--surface));
+  border: 1px solid var(--border);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .orch-artifact-pill:hover {
+    background: var(--hover);
+  }
+}
+.orch-artifact-pill.is-err {
+  border-color: color-mix(in oklab, var(--status-error) 40%, var(--border));
+  color: var(--status-error);
+}
+
+.orch-next {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: var(--text-caption);
+  line-height: 1.5;
+  color: var(--secondary);
+  padding: 8px 4px 2px;
+  border-top: 1px solid var(--hairline);
+}
+.orch-next > svg {
+  margin-top: 3px;
+  flex: none;
+  color: var(--tertiary);
+}
+.orch-next b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.orch-q-reply {
+  display: grid;
+  gap: 8px;
+}
+.orch-q-opts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.orch-q-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.orch-q-input {
+  flex: 1;
+  min-width: 0;
+  border-radius: var(--radius-pill);
+}
+.orch-q-answer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-nav);
+  background: color-mix(in oklab, var(--status-accepted) 8%, var(--surface));
+  font-size: var(--text-meta);
+  color: var(--text);
+}
+
+.orch-wt-subline {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 2px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  min-width: 0;
+}
+.orch-wt-path {
+  max-width: 100%;
+  color: var(--secondary);
+}
+.orch-wt-detail {
+  color: color-mix(in oklab, var(--ok, var(--brand-accent)) 72%, var(--secondary));
+}
+.orch-wt-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 6px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  padding: 5px 9px;
+  border-radius: var(--radius-nav);
+  background: var(--code-surface);
+  overflow-wrap: anywhere;
+}
+.orch-wt-acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── Responsive & reduced-motion guardrails for orchestration cards ─────────── */
+@container (max-width: 520px) {
+  .orch-head {
+    flex-wrap: wrap;
+  }
+  .orch-head-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-deleg-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .orch-row-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-row-whisper {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+  .orch-q-form {
+    flex-wrap: wrap;
+  }
+}
+
+:root[data-tier="mobile"] {
+  .orch-head,
+  .orch-deleg-row {
+    flex-wrap: wrap;
+  }
+  .orch-head-acts,
+  .orch-row-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .orch-q-form {
+    flex-wrap: wrap;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .orch-corner-dot.is-pulse,
+  .orch-progress-seg.is-run,
+  .orch-card[data-fresh="true"] {
+    animation: none;
+  }
+  .orch-progress-seg {
+    transition: none;
+  }
+}

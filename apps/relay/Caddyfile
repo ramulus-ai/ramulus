@@ -1,0 +1,17 @@
+{$RELAY_DOMAIN} {
+	encode zstd gzip
+
+	# Exclude WebSocket subprotocol headers (carrying Relay tokens) from access logs.
+	log {
+		format filter {
+			fields {
+				request>headers>Sec-WebSocket-Protocol delete
+				request>headers>Authorization delete
+			}
+		}
+	}
+
+	reverse_proxy relay:4318 {
+		flush_interval -1
+	}
+}

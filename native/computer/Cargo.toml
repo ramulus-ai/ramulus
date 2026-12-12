@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ramulus-computer",
+    "crates/ramulus-computer-contract",
+    "crates/ramulus-computer-core",
+    "crates/ramulus-computer-runtime",
+    "crates/ramulus-computer-macos",
+    "crates/ramulus-computer-windows",
+    "crates/ramulus-computer-linux",
+    "crates/ramulus-computer-uia",
+    "crates/ramulus-computer-overlay",
+    "crates/ramulus-computer-motion",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Ramulus contributors"]
+license = "MIT"
+repository = "https://github.com/ramulus-ai/ramulus"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+# Keep fresh resolution on the last zune-core compatible with zune-jpeg 0.5.15.
+zune-core = "=0.5.1"
+postcard = { version = "1", features = ["alloc"] }
+sha2 = "0.10"
+libloading = "0.8"
+zstd = "0.13"
+chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
+hkdf = "0.12"
+zeroize = { version = "1", features = ["derive"] }
+coset = "0.4.2"
+ciborium = "0.2.2"
+time = { version = "0.3", features = ["formatting", "parsing"] }
+getrandom = "0.4"
+fs2 = "0.4"
+hmac = "0.12"
+
+[profile.release]
+strip = "symbols"
+lto = "fat"
+codegen-units = 1
+
+[profile.release.build-override]
+strip = "none"

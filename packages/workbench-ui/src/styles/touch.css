@@ -1,0 +1,2831 @@
+/* Touch physics, 4-tier tactile press feedback, 44px coarse-pointer hit targets,
+   hybrid hover-reveal overrides, and shared mobile/tablet gesture primitives.
+   MUST be imported LAST in styles/index.css so touch ergonomics and hit-target
+   rules win the cascade without disturbing fine-pointer desktop proportions. */
+
+/* ── 1. Tactile Press & Platform Keyboard Curve Tokens ──────────────────────── */
+:root {
+  --press-scale-icon: 0.91;
+  --press-scale-pill: 0.96;
+  --press-scale-card: 0.985;
+  --press-scale-row: 0.994;
+  --press-wash: color-mix(in srgb, var(--text) 9%, transparent);
+  --press-wash-strong: color-mix(in srgb, var(--text) 13%, transparent);
+  --press-card-wash: color-mix(in srgb, var(--text) 5%, var(--raised));
+}
+
+:root[data-os="android"] {
+  --kb-duration: 240ms;
+  --kb-ease: cubic-bezier(0.2, 0, 0, 1);
+}
+
+/* ── 2. 4-Tier Tactile Press Feedback (:active + Long-Press Anticipation) ─── */
+
+/* Zero-specificity spring return baseline for controls lacking a transform transition */
+:where(
+  .img-lb-nav,
+  .img-lb-btn,
+  .img-lb-close,
+  .img-lb-bg-btn,
+  .img-lb-zoom-pill,
+  .img-lb-pill-btn,
+  .wbb-dock-close,
+  .wbb-dock-icon-btn,
+  .wbb-dock-step-btn,
+  .wbb-dock-unlock,
+  .wbb-draw-act,
+  .wbb-tile-dismiss,
+  .set-search-clear,
+  .pet-head-face,
+  .pet-right-face-btn,
+  .mob-chip,
+  .mob-subpill,
+  .mob-scope-pill,
+  .mob-ws-chip,
+  .mob-scope-manage-btn,
+  .mob-scope-mini-btn,
+  .mob-scope-all,
+  .mob-scope-ws-main,
+  .mob-ws-ctx-av,
+  .proj-ws-act,
+  .mob-rtab,
+  .mob-sort-trigger,
+  .mob-create-qbtn,
+  .mob-plan-tile,
+  .pet-pose-pill,
+  .pet-accessory-chip,
+  .graph-filter-pill,
+  .orch-fold-btn,
+  .orch-artifact-pill,
+  .orch-chip.is-btn,
+  .sb-orch-pill,
+  .new-orch-chip,
+  .new-orch-reset,
+  .plans-cap-pill,
+  .rich-seg > button,
+  .genui-act-btn,
+  .genui-expand-btn,
+  .ccomm-head,
+  .preview-sheet-tab,
+  .preview-sel-agent,
+  .sel-handoff-main,
+  .sel-handoff-caret,
+  .sel-handoff-act,
+  .sel-ask-target-btn,
+  .set-tabs button,
+  .ob-seg button,
+  .ob-swatch,
+  .tp-chip,
+  .effort-stop,
+  .effort-reset,
+  .send-alt,
+  .ap-chip,
+  .ap-more,
+  .wbb-draw-tool,
+  .wbb-status-chip,
+  .composer-fmt-btn,
+  .draft-material-open,
+  .draft-material-remove,
+  .user-fold-btn,
+  .pet-species-card,
+  .pet-matter-chip-card,
+  .pet-stat-box.is-btn,
+  .pet-sanctuary-avatar,
+  .pet-quick-animal-btn,
+  .pet-colorway-btn,
+  .ob-species-card,
+  .ob-opt,
+  .ob-row-btn,
+  .inline-img-tile,
+  .starter,
+  .new-target-seg,
+  .new-target-history,
+  .tpk-filter-pill,
+  .graph-node,
+  .msg-quote
+) {
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform 190ms var(--ease-spring);
+}
+
+/* Tier 1 · Circular & compact icon buttons */
+:is(
+  .ibtn,
+  .mob-ibtn,
+  .img-lb-nav,
+  .img-lb-btn,
+  .img-lb-close,
+  .img-lb-bg-btn,
+  .wbb-dock-close,
+  .wbb-dock-icon-btn,
+  .wbb-dock-step-btn,
+  .wbb-draw-act,
+  .wbb-tile-dismiss,
+  .set-search-clear,
+  .pet-head-face,
+  .pet-right-face-btn,
+  .avatar,
+  .rail-guide,
+  .composer-fmt-btn,
+  .draft-material-remove,
+  .new-orch-reset
+):active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(var(--press-scale-icon));
+  transition-duration: 65ms;
+  transition-timing-function: ease-out;
+}
+
+:is(
+  .img-lb-nav,
+  .wbb-dock-close,
+  .wbb-dock-icon-btn,
+  .wbb-dock-step-btn,
+  .wbb-draw-act,
+  .wbb-tile-dismiss,
+  .set-search-clear,
+  .rail-guide,
+  .new-orch-reset
+):active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--press-wash-strong);
+}
+
+/* Tier 2 · Pills, chips, segmented buttons & tabs */
+:is(
+  .mob-chip,
+  .img-lb-zoom-pill,
+  .img-lb-pill-btn,
+  .mob-subpill,
+  .mob-scope-pill,
+  .mob-ws-chip,
+  .mob-scope-manage-btn,
+  .mob-scope-mini-btn,
+  .proj-ws-act,
+  .mob-rtab,
+  .mob-sort-trigger,
+  .mob-btab,
+  .pet-pose-pill,
+  .pet-accessory-chip,
+  .graph-filter-pill,
+  .orch-fold-btn,
+  .orch-artifact-pill,
+  .orch-chip.is-btn,
+  .sb-orch-pill,
+  .new-orch-chip,
+  .new-target-seg,
+  .new-target-history,
+  .tpk-filter-pill,
+  .plans-cap-pill,
+  .rich-seg > button,
+  .genui-act-btn,
+  .genui-expand-btn,
+  .ccomm-head,
+  .preview-sheet-tab,
+  .preview-sel-agent,
+  .sel-handoff-main,
+  .sel-handoff-caret,
+  .sel-handoff-act,
+  .sel-ask-target-btn,
+  .set-tabs button,
+  .ob-seg button,
+  .ob-swatch,
+  .tp-chip,
+  .effort-stop,
+  .effort-reset,
+  .send-alt,
+  .ap-chip,
+  .ap-more,
+  .wbb-draw-tool,
+  .wbb-dock-unlock,
+  .wbb-status-chip,
+  .draft-material-open,
+  .user-fold-btn
+):active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(var(--press-scale-pill));
+  transition-duration: 65ms;
+  transition-timing-function: ease-out;
+}
+
+:is(
+  .mob-chip,
+  .img-lb-zoom-pill,
+  .img-lb-pill-btn,
+  .mob-subpill,
+  .mob-scope-pill,
+  .mob-ws-chip,
+  .mob-scope-manage-btn,
+  .mob-scope-mini-btn,
+  .proj-ws-act,
+  .mob-rtab,
+  .mob-sort-trigger,
+  .mob-create-qbtn,
+  .mob-plan-tile,
+  .pet-pose-pill,
+  .pet-accessory-chip,
+  .graph-filter-pill,
+  .orch-fold-btn,
+  .orch-artifact-pill,
+  .orch-chip.is-btn,
+  .sb-orch-pill,
+  .new-orch-chip,
+  .new-target-seg,
+  .new-target-history,
+  .tpk-filter-pill,
+  .plans-cap-pill,
+  .rich-seg > button,
+  .genui-act-btn,
+  .genui-expand-btn,
+  .ccomm-head,
+  .preview-sheet-tab,
+  .preview-sel-agent,
+  .sel-handoff-main,
+  .sel-handoff-caret,
+  .sel-handoff-act,
+  .sel-ask-target-btn,
+  .set-tabs button,
+  .ob-seg button,
+  .tp-chip,
+  .effort-stop,
+  .effort-reset,
+  .send-alt,
+  .ap-chip,
+  .ap-more,
+  .wbb-draw-tool,
+  .wbb-dock-unlock,
+  .wbb-status-chip,
+  .draft-material-open,
+  .user-fold-btn
+):active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--press-wash);
+}
+
+/* Tier 3 · Interactive cards & tiles */
+:is(
+  .pet-species-card,
+  .pet-matter-chip-card,
+  .pet-stat-box.is-btn,
+  .pet-sanctuary-avatar,
+  .pet-quick-animal-btn,
+  .pet-colorway-btn,
+  .ob-species-card,
+  .ob-opt,
+  .ob-row-btn,
+  .inline-img-tile,
+  .starter,
+  .graph-node,
+  .msg-quote,
+  .mob-agent-card,
+  .mob-dest-tile,
+  .mob-guide-card,
+  .mob-scope-all,
+  .mob-scope-ws-main,
+  .wiz-opt,
+  .qdock-opt,
+  .theme-card
+):active:not(:disabled):not([aria-disabled="true"]) {
+  transform: scale(var(--press-scale-card));
+  transition-duration: 75ms;
+  transition-timing-function: ease-out;
+}
+
+:is(
+  .pet-species-card,
+  .pet-matter-chip-card,
+  .pet-stat-box.is-btn,
+  .pet-quick-animal-btn,
+  .pet-colorway-btn,
+  .ob-species-card,
+  .ob-opt,
+  .ob-row-btn,
+  .starter,
+  .msg-quote,
+  .mob-agent-card,
+  .mob-dest-tile,
+  .mob-guide-card,
+  .wiz-opt,
+  .qdock-opt
+):active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--press-card-wash);
+}
+
+/* Tier 4 · Full-width rows & list items (background wash only, no jarring horizontal shift) */
+:is(
+  .mob-tab-main,
+  .set-root-row,
+  button.set-row.hit,
+  .kb-row,
+  .kb-cap,
+  .tab,
+  .crumb button,
+  .wb-ws-switch,
+  .rs-item,
+  button.rs-row,
+  .rctx .ref,
+  .ftree .row,
+  .pet-note-row,
+  .doc-toc li button,
+  .json-row,
+  .ctree .cdir,
+  .drow,
+  .dcard .chk,
+  .disc > button,
+  .li-open,
+  .conn-pop-row,
+  .wbb-suggest-row,
+  .wbb-server-row,
+  .wbb-history-row,
+  .tp-row,
+  .pick-r,
+  .hp-hit,
+  .hp-toc-i,
+  .ob-node button
+):active:not(:disabled):not([aria-disabled="true"]) {
+  background: var(--press-wash);
+  transition-duration: 60ms;
+}
+
+.dpage .li:has(.li-open:active),
+.drow:has(.drow-open:active) {
+  background: var(--press-wash);
+}
+
+/* Long-press anticipation state (120ms → 420ms dwell before context sheet fires) */
+[data-pressing="true"] {
+  transform: scale(0.97);
+  box-shadow: var(--elevation-overlay);
+  will-change: transform;
+  transition:
+    transform 280ms var(--ease-standard),
+    box-shadow 280ms var(--ease-standard);
+}
+
+/* ── 3. Global Touch Ergonomics ──────────────────────────────────────────── */
+
+/* Remove native grey/blue tap flash on every interactive element */
+:is(
+  button,
+  a,
+  summary,
+  label,
+  input,
+  select,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="menuitemradio"],
+  [role="option"],
+  [role="treeitem"],
+  [role="switch"],
+  [role="checkbox"],
+  [role="radio"],
+  .drow,
+  .json-row,
+  .qrow,
+  .mob-agent-card,
+  .mob-dest-tile,
+  .mob-guide-card,
+  .pet-species-card,
+  .ob-species-card,
+  .ob-opt,
+  .wiz-opt,
+  .qdock-opt,
+  .set-root-row,
+  .kb-row,
+  .ftree .row,
+  .sbb .row
+) {
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* Eliminate 300ms double-tap zoom delay on interactive controls */
+:is(
+  button,
+  a,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="switch"],
+  [role="menuitem"],
+  [role="option"],
+  .btn,
+  .ibtn,
+  .mob-ibtn,
+  .mob-btab,
+  .mob-chip,
+  .mob-subpill,
+  .mob-scope-pill,
+  .mob-rtab,
+  .mob-sort-trigger,
+  .mob-create-qbtn,
+  .mob-plan-tile,
+  .switch,
+  .nstep-b,
+  .chip,
+  .pill,
+  .tab,
+  .ritem,
+  .set-tabs button,
+  .seg button,
+  .src-seg button,
+  .rich-seg > button,
+  .ob-seg button
+) {
+  touch-action: manipulation;
+}
+
+/* Suppress iOS long-press system callout menu on app chrome, buttons, cards & media tiles */
+:is(
+  .mob-top,
+  .mob-title-btn,
+  .mob-tab-row,
+  .mob-subagent-row,
+  .mob-bnav,
+  .mob-bnav-wrap,
+  .rail,
+  .tabs,
+  .tab,
+  .topbar,
+  .hd-left,
+  .hd-right,
+  .mob-agent-card,
+  .mob-dest-tile,
+  .preview-image,
+  .inline-img-tile,
+  .pet-avatar,
+  .btn,
+  .ibtn,
+  .mob-ibtn,
+  .ritem,
+  .mob-btab
+) {
+  -webkit-touch-callout: none;
+}
+
+/* Preserve natural text selection & OS editing callouts inside reading & editor surfaces */
+:is(.prose, pre, code, .cm-content, input, textarea, .composer-editor) {
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-touch-callout: default;
+}
+
+/* Custom pointer-drag & pinch surfaces own their touch stream */
+:is(.resizer, .preview-scroll.preview-image, .wbb-hit-surface, .wbb-dock-grip, .effort-range) {
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Hide desktop shortcut keycaps whenever the user is operating in virtual keyboard mode */
+:root[data-kbd-mode="virtual"] :is(.kbd, .gr-kbd, .set-search-kbd) {
+  display: none;
+}
+
+/* ── 4. Hybrid Touch Hover-Reveal Fix ────────────────────────────────────── */
+@media (hover: none), (pointer: coarse) {
+  :is(
+    .sbb .row .hov,
+    .ftree .row .frow-acts,
+    .kb-x,
+    .kb-add,
+    .turn-foot .msg-acts,
+    .act-line .chv,
+    .tool .chv,
+    .tool-quick,
+    .q-acts,
+    .q-util-acts,
+    .wbb-refresh-btn,
+    .wbb-tile-dismiss,
+    .pet-rule-row .pet-rule-acts,
+    .json-row .json-acts,
+    .rich-math .rich-math-copy
+  ) {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .turn-foot .msg-acts {
+    transform: translateY(0);
+  }
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"])
+  :is(
+    .sbb .row .hov,
+    .ftree .row .frow-acts,
+    .kb-x,
+    .kb-add,
+    .turn-foot .msg-acts,
+    .act-line .chv,
+    .tool .chv,
+    .tool-quick,
+    .q-acts,
+    .q-util-acts,
+    .wbb-refresh-btn,
+    .wbb-tile-dismiss,
+    .pet-rule-row .pet-rule-acts,
+    .json-row .json-acts,
+    .rich-math .rich-math-copy
+  ) {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .turn-foot .msg-acts {
+  transform: translateY(0);
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .sbb[data-tree] .row > .row-pill > .hov {
+  position: static;
+  grid-template-columns: 1fr;
+  transform: none;
+  margin-inline-start: -2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .sbb[data-tree] .row > .row-pill > .hov > .hov-in > * {
+  opacity: 1;
+  transform: none;
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"])
+  .sbb[data-tree]
+  .row
+  > .row-pill
+  > .hov
+  > .hov-in
+  > :not(:last-child) {
+  display: none;
+}
+
+:root:is([data-hover="none"], [data-pointer="coarse"]) .sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
+:root:is([data-hover="none"], [data-pointer="coarse"])
+  .sbb[data-tree]
+  .row
+  > .row-pill:has(> .hov:focus-within)
+  > .row-meta-slot {
+  grid-template-columns: 1fr;
+  margin-inline-start: 0;
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+
+/* ── 5. 44×44px Touch Hit Target Enforcement (Cascade Winner) ────────────── */
+@media (pointer: coarse) {
+  .glrow .sl-ctl,
+  .ob-slider-card .sl-ctl,
+  [data-setting="appearance.glass"] .sl-ctl,
+  [data-setting="appearance.stageGlass"] .sl-ctl {
+    min-height: 44px;
+  }
+
+  /* Composer primary action controls: keep >=44px vertical touch target via invisible hit pads while tightening visual chrome on narrow composers */
+  .composer[data-compact="auto"] {
+    --composer-rest-control: 36px;
+  }
+  .user-fold-btn {
+    position: relative;
+    min-height: 34px;
+    padding: 0 12px;
+  }
+  .user-fold-btn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
+  }
+  .fv-path .fv-name-btn {
+    position: relative;
+    min-height: 32px;
+  }
+  .fv-path .fv-name-btn::after {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
+  }
+  .composer-fmt-btn {
+    width: 34px;
+    height: 34px;
+  }
+  .composer-fmt-btn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -2px;
+  }
+  .draft-material-open {
+    position: relative;
+    min-height: 32px;
+  }
+  .draft-material-open::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+  .draft-material:not(.is-image) > .draft-material-remove {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .draft-material-remove::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+  .user-edit-acts .btn {
+    min-height: 38px;
+    padding: 0 14px;
+  }
+  .cbar :is(.ring, .send, .stopb) {
+    position: relative;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .cbar .chip.icon {
+    position: relative;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  .cbar :is(.ring, .send, .stopb)::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .cbar .chip.icon:not([data-composer-add])::after,
+  .cbar .chip.icon[data-composer-add]::before {
+    content: "";
+    position: absolute;
+    inset: -5px -2px;
+  }
+  @container composer (max-width: 520px) {
+    .cbar .chip {
+      min-height: 34px;
+    }
+    .cbar :is(.chip.icon, .ring) {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .cbar :is(.send, .stopb) {
+      min-width: 34px;
+      min-height: 34px;
+    }
+    .cbar :is(.chip.icon:not([data-composer-add]), .ring)::after,
+    .cbar .chip.icon[data-composer-add]::before {
+      inset: -6px -1px;
+    }
+    .cbar :is(.send, .stopb)::after {
+      inset: -5px;
+    }
+  }
+  @container composer (max-width: 400px) {
+    .cbar .chip {
+      min-height: 32px;
+    }
+    .cbar :is(.chip.icon, .ring) {
+      min-width: 30px;
+      min-height: 30px;
+    }
+    .cbar :is(.send, .stopb) {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .cbar :is(.chip.icon:not([data-composer-add]), .ring)::after,
+    .cbar .chip.icon[data-composer-add]::before {
+      inset: -7px -1px;
+    }
+    .cbar :is(.send, .stopb)::after {
+      inset: -6px;
+    }
+  }
+  .composer[data-compact="auto"]:not([data-expanded="true"], [data-has-blocked="true"], [data-has-materials="true"])
+    .cbar
+    :is([data-composer-add], .voice-btn, .send, .stopb) {
+    min-width: var(--composer-rest-control);
+    min-height: var(--composer-rest-control);
+  }
+
+  /* Thread message actions (sleek 32px visual circle + invisible -6px pad = 44px hit) */
+  .msg-acts .ibtn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .msg-acts .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+
+  /* Tablet topbar / right-bar / tab-strip icon buttons */
+  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn {
+    position: relative;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
+
+  /* Tablet docked left header (rail=off): keep compact visual width for 232px SB_FLOOR while ensuring >=44px vertical touch target */
+  .app[data-rail="off"] .hd-row .ibtn,
+  .app[data-rail="off"] .hd-row > .ibtn[data-act="toggle-left"] {
+    position: relative;
+    width: 30px;
+    height: 34px;
+    min-width: 30px;
+    min-height: 34px;
+  }
+  .app[data-rail="off"] .hd-row .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
+  }
+  .dest-switcher {
+    position: relative;
+    height: 36px;
+  }
+  .dest-switcher::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+
+  /* Tool-row quick actions keep their 22px visual circle; an invisible pad brings the tap target to 36px */
+  .tool-quick .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+
+  /* Rail guide & account avatar (dock avatar already uses 44x44px directly so no overlapping ::after pad) */
+  .rail-guide,
+  .avatar:not(.is-dock) {
+    position: relative;
+    width: 38px;
+    height: 38px;
+  }
+  .rail-guide::after,
+  .avatar:not(.is-dock)::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+
+  /* Tab strip & tab close button */
+  .tab {
+    min-height: 38px;
+  }
+  .tab .x {
+    position: relative;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  .tab .x::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+
+  /* Switch: preserve crisp 34×20 visual knob (::after) while expanding hit area via ::before */
+  .switch {
+    position: relative;
+  }
+  .switch::before {
+    content: "";
+    position: absolute;
+    inset: -12px -6px;
+  }
+
+  /* Extra-small icon buttons (code copy, inline tool actions, rich card headers) */
+  .ibtn.xs {
+    position: relative;
+  }
+  .ibtn.xs::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+
+  /* Mobile capsule strips (sleek visual height + invisible vertical pad = ≥44px hit) */
+  :is(.mob-subpill, .mob-rtab, .mob-dest-pill) {
+    position: relative;
+    min-height: 36px;
+  }
+  :is(.mob-subpill, .mob-rtab, .mob-dest-pill)::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .mob-chip {
+    position: relative;
+    min-height: 34px;
+  }
+  .mob-chip::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  .mob-scope-pill {
+    position: relative;
+    min-height: 40px;
+  }
+  .mob-scope-pill::after {
+    content: "";
+    position: absolute;
+    inset: -2px 0;
+  }
+  .right-auth-pill {
+    position: relative;
+    min-height: 30px;
+  }
+  .right-auth-pill::after {
+    content: "";
+    position: absolute;
+    inset: -7px 0;
+  }
+  /* Inline interactive sort trigger in Workbench Hub section header (≥44px coarse hit pad) */
+  .mob-sort-trigger {
+    position: relative;
+    min-height: 28px;
+  }
+  .mob-sort-trigger::after {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+
+  /* NewAgent target location capsule, orchestration chips & reset button (44px hit targets) */
+  .new-target-location {
+    height: auto;
+    min-height: 40px;
+    padding: 3px;
+  }
+  .new-target-seg {
+    min-height: 34px;
+    height: auto;
+    padding: 0 10px 0 6px;
+  }
+  .new-target-seg::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  .new-target-wt,
+  .new-target-history {
+    min-height: 36px;
+    height: auto;
+    padding: 0 12px 0 11px;
+  }
+  .new-target-wt::after,
+  .new-target-history::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-chip {
+    min-height: 36px;
+    padding: 0 10px 0 4.5px;
+  }
+  .new-orch-chip::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-aux {
+    min-height: 36px;
+    height: auto;
+    padding: 0 12px 0 10px;
+  }
+  .new-orch-aux::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-reset {
+    width: 36px;
+    height: 36px;
+  }
+  .new-orch-reset::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+
+  /* Computer HUD & FloatingGestureDock */
+  :is(.comp-fdock-btn, .comp-fdock-icon, .comp-key-chip) {
+    position: relative;
+    min-width: 40px;
+    min-height: 40px;
+  }
+  :is(.comp-fdock-btn, .comp-fdock-icon, .comp-key-chip)::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+  }
+  .comp-mob-pill-mode {
+    position: relative;
+    min-height: 38px;
+  }
+  .comp-mob-pill-mode::after {
+    content: "";
+    position: absolute;
+    inset: -4px -2px;
+  }
+  .comp-annot-pin {
+    position: relative;
+  }
+  .comp-annot-pin::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+
+  /* Settings keybinding delete & search clear */
+  .kb-x {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .kb-x::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+  .set-search-clear {
+    position: absolute;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .set-search-clear::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+
+  /* Onboarding dots & swatches */
+  .ob-dot-btn {
+    position: relative;
+  }
+  .ob-dot-btn::after {
+    content: "";
+    position: absolute;
+    inset: -14px -10px;
+  }
+  .ob-swatch {
+    position: relative;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  .ob-swatch::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+
+  /* Browser start-page tile dismiss */
+  .wbb-tile-dismiss {
+    position: relative;
+    min-width: 30px;
+    min-height: 30px;
+  }
+  .wbb-tile-dismiss::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+
+  /* Sidebar resizer wider unclipped touch grab zone (indicator stays centered automatically) */
+  .resizer {
+    --resizer-hit-w: 24px;
+  }
+  .sbb[data-tree] .row-chev {
+    width: 30px;
+    height: 30px;
+  }
+  .sbb[data-tree] .row-chev::after {
+    inset: -7px -6px -7px -2px;
+  }
+}
+
+/* Mirror coarse-pointer hit-target sizing under :root[data-pointer="coarse"] for runtime modality switches */
+:root[data-pointer="coarse"] {
+  .composer[data-compact="auto"] {
+    --composer-rest-control: 36px;
+  }
+  .user-fold-btn {
+    position: relative;
+    min-height: 34px;
+    padding: 0 12px;
+  }
+  .user-fold-btn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
+  }
+  .fv-path .fv-name-btn {
+    position: relative;
+    min-height: 32px;
+  }
+  .fv-path .fv-name-btn::after {
+    content: "";
+    position: absolute;
+    inset: -6px -4px;
+  }
+  .composer-fmt-btn {
+    width: 34px;
+    height: 34px;
+  }
+  .composer-fmt-btn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -2px;
+  }
+  .draft-material-open {
+    position: relative;
+    min-height: 32px;
+  }
+  .draft-material-open::after {
+    content: "";
+    position: absolute;
+    inset: -6px 0;
+  }
+  .draft-material:not(.is-image) > .draft-material-remove {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .draft-material-remove::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+  .user-edit-acts .btn {
+    min-height: 38px;
+    padding: 0 14px;
+  }
+  .cbar :is(.ring, .send, .stopb) {
+    position: relative;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .cbar .chip.icon {
+    position: relative;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  .cbar :is(.ring, .send, .stopb)::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .cbar .chip.icon:not([data-composer-add])::after,
+  .cbar .chip.icon[data-composer-add]::before {
+    content: "";
+    position: absolute;
+    inset: -5px -2px;
+  }
+  @container composer (max-width: 520px) {
+    .cbar .chip {
+      min-height: 34px;
+    }
+    .cbar :is(.chip.icon, .ring) {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .cbar :is(.send, .stopb) {
+      min-width: 34px;
+      min-height: 34px;
+    }
+    .cbar :is(.chip.icon:not([data-composer-add]), .ring)::after,
+    .cbar .chip.icon[data-composer-add]::before {
+      inset: -6px -1px;
+    }
+    .cbar :is(.send, .stopb)::after {
+      inset: -5px;
+    }
+  }
+  @container composer (max-width: 400px) {
+    .cbar .chip {
+      min-height: 32px;
+    }
+    .cbar :is(.chip.icon, .ring) {
+      min-width: 30px;
+      min-height: 30px;
+    }
+    .cbar :is(.send, .stopb) {
+      min-width: 32px;
+      min-height: 32px;
+    }
+    .cbar :is(.chip.icon:not([data-composer-add]), .ring)::after,
+    .cbar .chip.icon[data-composer-add]::before {
+      inset: -7px -1px;
+    }
+    .cbar :is(.send, .stopb)::after {
+      inset: -6px;
+    }
+  }
+  .composer[data-compact="auto"]:not([data-expanded="true"], [data-has-blocked="true"], [data-has-materials="true"])
+    .cbar
+    :is([data-composer-add], .voice-btn, .send, .stopb) {
+    min-width: var(--composer-rest-control);
+    min-height: var(--composer-rest-control);
+  }
+  .msg-acts .ibtn {
+    position: relative;
+    width: 32px;
+    height: 32px;
+    min-width: 32px;
+    min-height: 32px;
+  }
+  .msg-acts .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn {
+    position: relative;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
+  .app[data-rail="off"] .hd-row .ibtn,
+  .app[data-rail="off"] .hd-row > .ibtn[data-act="toggle-left"] {
+    position: relative;
+    width: 30px;
+    height: 34px;
+    min-width: 30px;
+    min-height: 34px;
+  }
+  .app[data-rail="off"] .hd-row .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -5px -4px;
+  }
+  .dest-switcher {
+    position: relative;
+    height: 36px;
+  }
+  .dest-switcher::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+
+  /* Tool-row quick actions keep their 22px visual circle; an invisible pad brings the tap target to 36px */
+  .tool-quick .ibtn::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+
+  .rail-guide,
+  .avatar:not(.is-dock) {
+    position: relative;
+    width: 38px;
+    height: 38px;
+  }
+  .rail-guide::after,
+  .avatar:not(.is-dock)::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .tab {
+    min-height: 38px;
+  }
+  .tab .x {
+    position: relative;
+    min-width: 34px;
+    min-height: 34px;
+  }
+  .tab .x::after {
+    content: "";
+    position: absolute;
+    inset: -6px;
+  }
+  .switch {
+    position: relative;
+  }
+  .switch::before {
+    content: "";
+    position: absolute;
+    inset: -12px -6px;
+  }
+  .ibtn.xs {
+    position: relative;
+  }
+  .ibtn.xs::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+  :is(.mob-subpill, .mob-rtab, .mob-dest-pill) {
+    position: relative;
+    min-height: 36px;
+  }
+  :is(.mob-subpill, .mob-rtab, .mob-dest-pill)::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .mob-chip {
+    position: relative;
+    min-height: 34px;
+  }
+  .mob-chip::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  .mob-scope-pill {
+    position: relative;
+    min-height: 40px;
+  }
+  .mob-scope-pill::after {
+    content: "";
+    position: absolute;
+    inset: -2px 0;
+  }
+  .right-auth-pill {
+    position: relative;
+    min-height: 30px;
+  }
+  .right-auth-pill::after {
+    content: "";
+    position: absolute;
+    inset: -7px 0;
+  }
+  .mob-sort-trigger {
+    position: relative;
+    min-height: 28px;
+  }
+  .mob-sort-trigger::after {
+    content: "";
+    position: absolute;
+    inset: -8px -4px;
+  }
+  .new-target-location {
+    height: auto;
+    min-height: 40px;
+    padding: 3px;
+  }
+  .new-target-seg {
+    min-height: 34px;
+    height: auto;
+    padding: 0 10px 0 6px;
+  }
+  .new-target-seg::after {
+    content: "";
+    position: absolute;
+    inset: -5px 0;
+  }
+  .new-target-wt,
+  .new-target-history {
+    min-height: 36px;
+    height: auto;
+    padding: 0 12px 0 11px;
+  }
+  .new-target-wt::after,
+  .new-target-history::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-chip {
+    min-height: 36px;
+    padding: 0 10px 0 4.5px;
+  }
+  .new-orch-chip::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-aux {
+    min-height: 36px;
+    height: auto;
+    padding: 0 12px 0 10px;
+  }
+  .new-orch-aux::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .new-orch-reset {
+    width: 36px;
+    height: 36px;
+  }
+  .new-orch-reset::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  :is(.comp-fdock-btn, .comp-fdock-icon, .comp-key-chip) {
+    position: relative;
+    min-width: 40px;
+    min-height: 40px;
+  }
+  :is(.comp-fdock-btn, .comp-fdock-icon, .comp-key-chip)::after {
+    content: "";
+    position: absolute;
+    inset: -2px;
+  }
+  .comp-mob-pill-mode {
+    position: relative;
+    min-height: 38px;
+  }
+  .comp-mob-pill-mode::after {
+    content: "";
+    position: absolute;
+    inset: -4px -2px;
+  }
+  .comp-annot-pin {
+    position: relative;
+  }
+  .comp-annot-pin::after {
+    content: "";
+    position: absolute;
+    inset: -10px;
+  }
+  .set-search-clear {
+    position: absolute;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .set-search-clear::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .kb-x {
+    position: relative;
+    min-width: 28px;
+    min-height: 28px;
+  }
+  .kb-x::after {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+  .ob-dot-btn {
+    position: relative;
+  }
+  .ob-dot-btn::after {
+    content: "";
+    position: absolute;
+    inset: -14px -10px;
+  }
+  .ob-swatch {
+    position: relative;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  .ob-swatch::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+  }
+  .wbb-tile-dismiss {
+    position: relative;
+    min-width: 30px;
+    min-height: 30px;
+  }
+  .wbb-tile-dismiss::after {
+    content: "";
+    position: absolute;
+    inset: -7px;
+  }
+  .resizer {
+    --resizer-hit-w: 24px;
+  }
+  .sbb[data-tree] .row-chev {
+    width: 30px;
+    height: 30px;
+  }
+  .sbb[data-tree] .row-chev::after {
+    inset: -7px -6px -7px -2px;
+  }
+}
+
+/* ── 6. Unified BottomSheet Primitive (.rsheet) ──────────────────────────── */
+.rsheet-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-sheet-scrim, 70);
+  background: var(--overlay-backdrop);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-overlay) var(--ease-standard);
+}
+
+:root:not([data-glass="off"]):not([data-native-reduced-transparency="true"]) .rsheet-scrim {
+  background: rgba(0, 0, 0, 0.22);
+}
+:root:not([data-glass="off"]):not([data-native-reduced-transparency="true"])[data-appearance="dark"] .rsheet-scrim {
+  background: rgba(0, 0, 0, 0.38);
+}
+
+.rsheet-scrim.is-on,
+.rsheet-scrim[data-open="true"] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.rsheet-scrim[data-dragging="true"] {
+  transition: none;
+}
+
+.rsheet-scrim[data-layer="modal"] {
+  z-index: var(--z-modal, 80);
+}
+
+.rsheet-scrim[data-layer="popover"] {
+  z-index: var(--z-pop-scrim, 89);
+}
+
+.rsheet {
+  position: fixed;
+  left: calc(var(--sal) + var(--sheet-float, 0px));
+  right: calc(var(--sar) + var(--sheet-float, 0px));
+  bottom: var(--sheet-float, 0px);
+  z-index: var(--z-sheet, 75);
+  display: flex;
+  flex-direction: column;
+  width: auto;
+  --rsheet-h: min(calc(var(--vp-h) * 0.9), calc(var(--vp-h) - var(--sat-eff) - var(--sheet-float, 0px) * 2 - 10px));
+  max-height: calc(var(--vp-h) - var(--sat-eff) - var(--sheet-float, 0px) * 2 - 10px);
+  padding-bottom: max(0px, calc(var(--sab) - var(--sheet-float, 0px)));
+  border-radius: var(--radius-dialog) var(--radius-dialog) var(--sheet-bottom-r, 0px) var(--sheet-bottom-r, 0px);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-sheen-sheet), var(--glass-dialog);
+  -webkit-backdrop-filter: var(--glass-blur-sheet);
+  backdrop-filter: var(--glass-blur-sheet);
+  box-shadow: var(--elevation-sheet), var(--glass-highlight);
+  overflow: hidden;
+  contain: layout style;
+  pointer-events: none;
+  visibility: hidden;
+  transform: translate3d(0, var(--rsheet-y, calc(100% + var(--sheet-float, 0px) + 32px)), 0);
+  transition:
+    transform var(--motion-sheet-exit, 220ms) var(--ease-standard),
+    visibility 0s linear var(--motion-sheet-exit, 220ms);
+}
+
+.rsheet.is-multi-detent {
+  height: var(--rsheet-h);
+}
+
+.rsheet.is-on,
+.rsheet[data-open="true"] {
+  bottom: calc(var(--sheet-float, 0px) + var(--kb-inset, 0px));
+  --rsheet-h: min(
+    calc(var(--vp-h) * 0.9),
+    calc(
+      var(--vp-h) -
+      var(--sat-eff) -
+      calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+      var(--kb-inset, 0px) -
+      var(--sheet-float, 0px) *
+      2 -
+      10px
+    )
+  );
+  max-height: calc(
+    var(--vp-h) -
+    var(--sat-eff) -
+    calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+    var(--kb-inset, 0px) -
+    var(--sheet-float, 0px) *
+    2 -
+    10px
+  );
+  pointer-events: auto;
+  visibility: visible;
+  transform: translate3d(0, var(--rsheet-y, 0px), 0);
+  transition:
+    transform var(--motion-sheet, 300ms) var(--ease-sheet, cubic-bezier(0.32, 0.72, 0, 1)),
+    visibility 0s linear 0s;
+}
+
+.rsheet[data-kb-glide="true"],
+.rsheet[data-sheet-animating="true"] {
+  transition: none;
+  will-change: transform;
+  background: var(--raised);
+  --glass-blur: none;
+  --glass-blur-sheet: none;
+  --glass-tip-blur: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+:root[data-kb-open="true"]:not([data-corner-fit="off"]) .rsheet:is(.is-on, [data-open="true"]) {
+  padding-bottom: 0px;
+  border-radius: var(--radius-dialog);
+}
+
+:root[data-corner-fit="off"] .rsheet {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  --rsheet-h: min(calc(var(--vp-h) * 0.92), calc(var(--vp-h) - var(--sat) - 12px));
+  max-height: calc(var(--vp-h) - var(--sat) - 12px);
+  padding-bottom: var(--sab);
+  border-radius: var(--radius-dialog) var(--radius-dialog) 0 0;
+  border-bottom: 0;
+}
+
+:root[data-corner-fit="off"] .rsheet:is(.is-on, [data-open="true"]) {
+  bottom: var(--kb-inset, 0px);
+  --rsheet-h: min(
+    calc(var(--vp-h) * 0.92),
+    calc(var(--vp-h) - var(--sat) - calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) - var(--kb-inset, 0px) - 12px)
+  );
+  max-height: calc(
+    var(--vp-h) -
+    var(--sat) -
+    calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+    var(--kb-inset, 0px) -
+    12px
+  );
+  padding-bottom: var(--sab);
+}
+
+:root[data-kb-open="true"][data-corner-fit="off"] .rsheet:is(.is-on, [data-open="true"]) {
+  padding-bottom: 0px;
+}
+
+@media (max-height: 500px) and (min-width: 560px) {
+  .rsheet {
+    max-width: min(560px, calc(var(--vp-w) - var(--sal) - var(--sar) - var(--sheet-float, 8px) * 2));
+    margin-inline: auto;
+    border-radius: var(--radius-dialog);
+  }
+}
+
+.rsheet[data-dragging="true"] {
+  will-change: transform;
+  transition: none;
+  -webkit-user-select: none;
+  user-select: none;
+  background: var(--raised);
+  --glass-blur: none;
+  --glass-blur-sheet: none;
+  --glass-tip-blur: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.rsheet[data-layer="modal"] {
+  z-index: var(--z-modal, 80);
+}
+
+.rsheet[data-layer="popover"] {
+  z-index: var(--z-popover, 90);
+}
+
+.rsheet-grab {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 8px 0 4px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.rsheet-grab:active {
+  cursor: grabbing;
+}
+
+.rsheet-pill,
+.rsheet-grab-pill {
+  position: relative;
+  width: 40px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 22%, transparent);
+  transition:
+    width var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+
+.rsheet-grab-pill::after {
+  content: "";
+  position: absolute;
+  inset: -14px -24px;
+}
+
+.rsheet[data-dragging="true"] .rsheet-pill,
+.rsheet[data-dragging="true"] .rsheet-grab-pill {
+  width: 48px;
+  background: color-mix(in oklab, var(--text) 34%, transparent);
+}
+
+.rsheet-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 16px 12px 18px;
+  border-bottom: 1px solid var(--hairline);
+  touch-action: none;
+}
+
+.rsheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px calc(max(16px, var(--sheet-bottom-r, 28px) * 0.45) + var(--rsheet-hidden-y, 0px)) 14px;
+}
+
+.rsheet.pop-rsheet .rsheet-body {
+  padding: 4px 12px max(16px, calc(var(--sheet-bottom-r, 28px) * 0.48)) 12px;
+}
+
+/* Pass the sheet's available height to pickers so only the list scrolls.
+   In very short viewports keep one row reachable via the sheet's outer scroll. */
+.pop-rsheet .rsheet-body:has(> .pop:is(.model-pop, .agent-picker, .perm-picker, .target-picker)) {
+  display: flex;
+  flex-direction: column;
+}
+.pop-rsheet .rsheet-body > .pop:is(.model-pop, .agent-picker, .perm-picker, .target-picker) {
+  min-height: 0;
+}
+.pop-rsheet .pop.is-sheet :is(.mv-list, .ap-list, .pp-list, .tpk-list) {
+  min-height: 64px;
+}
+
+:root[data-corner-fit="off"] .rsheet-head {
+  padding: 4px calc(16px + var(--sar)) 12px calc(18px + var(--sal));
+}
+
+:root[data-corner-fit="off"] .rsheet-body {
+  padding: 12px calc(14px + var(--sar)) calc(16px + var(--rsheet-hidden-y, 0px)) calc(14px + var(--sal));
+}
+
+/* ── 7. Mobile Sheet-Adapted Dialogs, Wizards & Confirmations ────────────── */
+.veil.is-mobile-dlg {
+  align-items: flex-end;
+  justify-content: center;
+  padding: calc(var(--sat-eff) + 12px) calc(var(--sar) + var(--sheet-float, 10px))
+    calc(var(--sheet-float, 10px) + var(--kb-inset, 0px)) calc(var(--sal) + var(--sheet-float, 10px));
+  overflow: hidden;
+}
+
+.dlg.is-mobile-sheet,
+.veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+  --dlg-sheet-px: 16px;
+  width: min(
+    max(320px, calc(var(--dlg-max-w, 560px) * var(--dlg-scale, 0.78))),
+    calc(var(--vp-w) - var(--sal) - var(--sar) - var(--sheet-float, 10px) * 2)
+  );
+  max-width: 100%;
+  max-height: min(
+    calc(var(--vp-h) * 0.86),
+    calc(
+      var(--vp-h) -
+      var(--sat-eff) -
+      calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+      var(--kb-inset, 0px) -
+      var(--sheet-float, 10px) *
+      2 -
+      12px
+    )
+  );
+  margin: 0;
+  border-radius: var(--radius-dialog) var(--radius-dialog) var(--sheet-bottom-r, var(--radius-dialog))
+    var(--sheet-bottom-r, var(--radius-dialog));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-sheet), var(--glass-highlight);
+  overflow: hidden;
+  animation: mob-sheet-up var(--motion-sheet, 300ms) var(--ease-sheet, cubic-bezier(0.32, 0.72, 0, 1));
+}
+
+.dlg:is([data-kb-glide="true"], [data-dragging="true"], [data-sheet-animating="true"]),
+[data-overlay-exit="true"] :is(.dlg, .rsheet, .pop) {
+  animation: none;
+  transition: none;
+  will-change: transform;
+  background: var(--raised);
+  --glass-blur: none;
+  --glass-blur-sheet: none;
+  --glass-tip-blur: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+[data-overlay-exit="true"] * {
+  animation: none;
+}
+
+.dlg[data-dragging="true"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.dlg[data-dragging="true"] .dlg-grab-zone .pop-grab {
+  width: 48px;
+  background: color-mix(in oklab, var(--text) 34%, transparent);
+}
+
+:root[data-kb-open="true"]:not([data-corner-fit="off"]) .dlg.is-mobile-sheet,
+:root[data-kb-open="true"]:not([data-corner-fit="off"]) .veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+  border-radius: var(--radius-dialog);
+}
+
+:root[data-corner-fit="off"] .veil.is-mobile-dlg {
+  padding: calc(var(--sat) + 12px) calc(12px + var(--sar)) var(--kb-inset, 0px) calc(12px + var(--sal));
+}
+
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet,
+:root[data-corner-fit="off"] .veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+  max-height: min(
+    calc(var(--vp-h) * 0.86),
+    calc(var(--vp-h) - var(--sat) - calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) - var(--kb-inset, 0px) - 12px)
+  );
+  border-radius: var(--radius-dialog) var(--radius-dialog) 0 0;
+  border-bottom: 0;
+}
+
+/* Narrow phone widths fill cleanly inside the concentric floating halo (flush only when corner-fit is off). */
+@media (max-width: 440px) {
+  .dlg.is-mobile-sheet,
+  .veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+    width: 100%;
+    max-width: none;
+    max-height: calc(
+      var(--vp-h) -
+      var(--sat-eff) -
+      calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+      var(--kb-inset, 0px) -
+      var(--sheet-float, 10px) *
+      2 -
+      12px
+    );
+  }
+  :root[data-corner-fit="off"] .veil.is-mobile-dlg {
+    padding: calc(var(--sat) + 12px) 0 var(--kb-inset, 0px);
+  }
+  :root[data-corner-fit="off"] .dlg.is-mobile-sheet,
+  :root[data-corner-fit="off"] .veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+    max-height: calc(
+      var(--vp-h) -
+      var(--sat) -
+      calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+      var(--kb-inset, 0px) -
+      12px
+    );
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+  }
+}
+
+@media (max-height: 500px) and (min-width: 560px) {
+  .veil.is-mobile-dlg {
+    padding: calc(var(--sat-eff) + 6px) calc(var(--sar) + max(12px, var(--sheet-float, 8px)))
+      calc(var(--sheet-float, 8px) + var(--kb-inset, 0px)) calc(var(--sal) + max(12px, var(--sheet-float, 8px)));
+  }
+  .veil.is-mobile-dlg > .dlg.is-mobile-sheet {
+    max-height: calc(
+      var(--vp-h) -
+      var(--sat-eff) -
+      calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+      var(--kb-inset, 0px) -
+      var(--sheet-float, 8px) *
+      2 -
+      6px
+    );
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-dialog);
+  }
+  .dlg.is-mobile-sheet.wiz {
+    min-height: 0;
+  }
+  .dlg.is-mobile-sheet .dlg-h {
+    padding: 6px 16px;
+  }
+  .dlg.is-mobile-sheet .dlg-f,
+  .dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+  .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+  .dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+  .dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+    padding: 8px 16px max(10px, calc(var(--sab) - var(--sheet-float, 8px) + 6px));
+  }
+}
+
+.dlg-grab-zone {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 7px 0 2px;
+  cursor: grab;
+  touch-action: none;
+}
+
+.dlg-grab-zone:active {
+  cursor: grabbing;
+}
+
+.dlg-grab-zone .pop-grab {
+  margin: 0;
+}
+
+.dlg.is-mobile-sheet .dlg-h {
+  flex: none;
+  padding: 6px var(--dlg-sheet-px, 16px);
+  touch-action: none;
+}
+
+.dlg.is-mobile-sheet .dlg-b {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 8px var(--dlg-sheet-px, 16px) 0;
+}
+
+.dlg.is-mobile-sheet .wiz-form,
+.dlg.is-mobile-sheet .dlg-b > form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 100%;
+}
+
+.dlg.is-mobile-sheet .wiz-body {
+  padding-bottom: 12px;
+}
+
+.dlg.is-mobile-sheet .dlg-f,
+.dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+.dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+.dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+.dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  flex: none;
+  margin-top: auto;
+  margin-inline: calc(-1 * var(--dlg-sheet-px, 16px));
+  margin-bottom: 0;
+  padding: 10px var(--dlg-sheet-px, 16px) max(14px, calc(var(--sab) - var(--sheet-float, 10px) + 8px));
+  /* Avoid nested backdrop-filter inside .dlg (which already blurs via --glass-blur-sheet); keep sticky footer opaque. */
+  background: var(--raised);
+  border-top: 1px solid var(--hairline);
+}
+
+:root[data-kb-open="true"] .dlg.is-mobile-sheet .dlg-f,
+:root[data-kb-open="true"] .dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+:root[data-kb-open="true"] .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+:root[data-kb-open="true"] .dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+:root[data-kb-open="true"] .dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  padding-bottom: 12px;
+}
+
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-h {
+  padding: 6px calc(var(--dlg-sheet-px, 16px) + var(--sar)) 6px calc(var(--dlg-sheet-px, 16px) + var(--sal));
+}
+
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-b {
+  padding: 8px calc(var(--dlg-sheet-px, 16px) + var(--sar)) 0 calc(var(--dlg-sheet-px, 16px) + var(--sal));
+}
+
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-f,
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  margin-inline: calc(-1 * var(--dlg-sheet-px, 16px) - var(--sal)) calc(-1 * var(--dlg-sheet-px, 16px) - var(--sar));
+  padding: 10px calc(var(--dlg-sheet-px, 16px) + var(--sar)) calc(12px + var(--sab))
+    calc(var(--dlg-sheet-px, 16px) + var(--sal));
+}
+
+:root[data-kb-open="true"][data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-f,
+:root[data-kb-open="true"][data-corner-fit="off"] .dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+:root[data-kb-open="true"][data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+:root[data-kb-open="true"][data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+:root[data-kb-open="true"][data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  padding-bottom: 12px;
+}
+
+:root[data-glass="off"] .dlg.is-mobile-sheet .dlg-f,
+:root[data-glass="off"] .dlg.is-mobile-sheet .dlg-b > form > .dlg-f,
+:root[data-glass="off"] .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
+:root[data-glass="off"] .dlg.is-mobile-sheet.wiz .dlg-b > form > .dlg-f.wiz-f,
+:root[data-glass="off"] .dlg.is-mobile-sheet.wiz .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  background: var(--raised);
+}
+
+.dlg.is-mobile-sheet > .dlg-f {
+  margin-inline: 0;
+}
+
+.dlg.is-mobile-sheet.wiz {
+  height: auto;
+  min-height: 0;
+  max-height: calc(
+    var(--vp-h) -
+    var(--sat-eff) -
+    calc(var(--vv-offset-top, 0px) / var(--css-zoom, 1)) -
+    var(--kb-inset, 0px) -
+    var(--sheet-float, 10px) *
+    2 -
+    12px
+  );
+}
+
+.dlg.is-mobile-sheet.confirm .dlg-f {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.dlg.is-mobile-sheet.confirm .dlg-f > .sp {
+  display: none;
+}
+
+.dlg.is-mobile-sheet.confirm .dlg-f .btn {
+  width: 100%;
+  min-height: 36px;
+  justify-content: center;
+}
+
+@media (pointer: coarse) {
+  .dlg.is-mobile-sheet.confirm .dlg-f .btn {
+    min-height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] .dlg.is-mobile-sheet.confirm .dlg-f .btn {
+  min-height: 44px;
+}
+
+/* ── 8. SwipeableRow Primitive ───────────────────────────────────────────── */
+.swipe-row {
+  position: relative;
+  overflow: hidden;
+  border-radius: var(--swipe-radius, var(--radius-card));
+  touch-action: pan-y;
+}
+
+.swipe-row.is-compact {
+  --swipe-radius: 0px;
+}
+
+.swipe-row-track,
+.swipe-content {
+  position: relative;
+  z-index: 1;
+  transition: transform var(--motion-surface) var(--ease-expo);
+}
+
+.swipe-row:is([data-swiping="true"], [data-dragging="true"])
+  :is(.swipe-row-track, .swipe-content, .swipe-row-actions, .swipe-actions) {
+  transition: none;
+}
+
+.swipe-row-actions,
+.swipe-actions {
+  position: absolute;
+  inset-block: 0;
+  z-index: 0;
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px;
+  transition:
+    clip-path var(--motion-surface) var(--ease-expo),
+    opacity 120ms var(--ease-standard),
+    visibility 0s linear 0s;
+}
+
+.swipe-row-actions[aria-hidden="true"],
+.swipe-actions[aria-hidden="true"] {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    clip-path var(--motion-surface) var(--ease-expo),
+    opacity var(--motion-surface) var(--ease-standard),
+    visibility 0s linear var(--motion-surface);
+}
+
+.swipe-row-actions.is-left,
+.swipe-actions.is-left {
+  left: 0;
+}
+
+.swipe-row-actions.is-right,
+.swipe-actions.is-right {
+  right: 0;
+}
+
+.swipe-row-btn,
+.swipe-act {
+  flex: 1 1 0;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 68px;
+  min-height: 44px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: 600;
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform 150ms var(--ease-spring);
+}
+
+.swipe-row.is-compact :is(.swipe-row-actions, .swipe-actions) {
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+}
+
+.swipe-row.is-compact :is(.swipe-row-btn, .swipe-act) {
+  flex-direction: row;
+  gap: 4px;
+  min-width: 0;
+  min-height: 30px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  line-height: 1;
+}
+
+@media (pointer: coarse) {
+  .swipe-row.is-compact :is(.swipe-row-btn, .swipe-act) {
+    min-height: 40px;
+    height: 40px;
+  }
+}
+
+:root[data-pointer="coarse"] .swipe-row.is-compact :is(.swipe-row-btn, .swipe-act) {
+  min-height: 40px;
+  height: 40px;
+}
+
+.swipe-row-btn.is-primary,
+.swipe-act.is-primary {
+  background: var(--button);
+  color: var(--button-text);
+}
+
+.swipe-row-btn.is-accent,
+.swipe-act.is-accent {
+  background: var(--selection);
+  color: var(--selection-text);
+}
+
+.swipe-row-btn.is-danger,
+.swipe-act.is-danger {
+  background: var(--status-error);
+  color: var(--raised);
+}
+
+.swipe-row-btn:active,
+.swipe-act:active {
+  transform: scale(var(--press-scale-pill));
+  transition-duration: 60ms;
+}
+
+.swipe-row-btn[aria-disabled="true"],
+.swipe-act[aria-disabled="true"] {
+  opacity: 0.44;
+}
+
+/* Full-swipe armed cue (>55% travel): emphasize the outermost action that will commit on release. */
+.swipe-row[data-swipe-armed="right"]
+  :is(.swipe-row-actions, .swipe-actions).is-right
+  > :is(.swipe-row-btn, .swipe-act):last-child,
+.swipe-row[data-swipe-armed="left"]
+  :is(.swipe-row-actions, .swipe-actions).is-left
+  > :is(.swipe-row-btn, .swipe-act):first-child {
+  flex-grow: 2.2;
+  transform: scale(1.03);
+  filter: brightness(1.04);
+}
+
+.swipe-row[data-swipe-armed="right"]
+  :is(.swipe-row-actions, .swipe-actions).is-right
+  > :is(.swipe-row-btn, .swipe-act):not(:last-child),
+.swipe-row[data-swipe-armed="left"]
+  :is(.swipe-row-actions, .swipe-actions).is-left
+  > :is(.swipe-row-btn, .swipe-act):not(:first-child) {
+  flex-grow: 0.55;
+  opacity: 0.52;
+}
+
+/* ── 9. PullToRefresh Primitive ──────────────────────────────────────────── */
+.ptr-wrap,
+.ptr-root {
+  position: relative;
+  overscroll-behavior-y: contain;
+}
+
+.ptr-content {
+  transition: transform var(--motion-surface) var(--ease-expo);
+}
+
+.ptr-root[data-ptr-state="pulling"] .ptr-content,
+.ptr-root[data-ptr-state="armed"] .ptr-content,
+.ptr-root[data-ptr-state="refreshing"] .ptr-content {
+  will-change: transform;
+}
+
+.ptr-indicator {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  margin-inline: auto;
+  z-index: var(--z-sticky, 10);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  border-radius: var(--radius-round);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  border: 1px solid var(--glass-border);
+  color: var(--brand-accent);
+  box-shadow: var(--elevation-raised), var(--glass-highlight);
+  pointer-events: none;
+  opacity: var(--ptr-opacity, 0);
+  transform: translate3d(0, var(--ptr-y, -44px), 0) scale(var(--ptr-scale, 0.8));
+  transition:
+    transform var(--motion-surface) var(--ease-spring),
+    opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.ptr-wrap[data-pulling="true"] .ptr-indicator,
+.ptr-wrap[data-refreshing="true"] .ptr-indicator,
+.ptr-root:is([data-ptr-state="pulling"], [data-ptr-state="armed"], [data-ptr-state="refreshing"]) .ptr-indicator,
+.ptr-indicator.is-refreshing {
+  -webkit-backdrop-filter: var(--glass-tip-blur);
+  backdrop-filter: var(--glass-tip-blur);
+}
+
+.ptr-root:is([data-ptr-state="pulling"], [data-ptr-state="armed"]) .ptr-content,
+.ptr-wrap[data-pulling="true"] .ptr-indicator,
+.ptr-root[data-ptr-state="pulling"] .ptr-indicator,
+.ptr-root[data-ptr-state="armed"] .ptr-indicator {
+  transition: none;
+}
+
+.ptr-ring {
+  width: 20px;
+  height: 20px;
+  color: var(--brand-accent);
+}
+
+.ptr-ring:not(svg) {
+  border-radius: var(--radius-round);
+  border: 2px solid color-mix(in oklab, var(--brand-accent) 22%, transparent);
+  border-top-color: var(--brand-accent);
+  transform: rotate(var(--ptr-rot, 0deg));
+}
+
+.ptr-wrap[data-refreshing="true"] .ptr-ring,
+.ptr-root[data-ptr-state="refreshing"] .ptr-ring,
+.ptr-indicator.is-refreshing .ptr-ring {
+  animation: ptr-spin 850ms linear infinite;
+}
+
+@keyframes ptr-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ── 10. Just-in-Time CoachHint Primitive ────────────────────────────────── */
+.coach-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px 9px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--brand-accent) 26%, var(--border));
+  background: color-mix(in srgb, var(--brand-accent) 7%, var(--raised));
+  box-shadow: var(--elevation-raised);
+  color: var(--text);
+  animation: rise var(--motion-surface) var(--ease-standard);
+}
+
+.coach-hint-ic {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: var(--radius-round);
+  background: color-mix(in srgb, var(--brand-accent) 14%, transparent);
+  color: var(--brand-accent);
+}
+
+.coach-hint-copy,
+.coach-hint-text {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-meta);
+  line-height: 1.45;
+  color: var(--text);
+}
+
+.coach-hint-close {
+  position: relative;
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 160ms var(--ease-spring);
+}
+
+.coach-hint-close::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.coach-hint-close:active {
+  background: var(--press-wash);
+  color: var(--text);
+  transform: scale(var(--press-scale-icon));
+  transition-duration: 60ms;
+}
+
+/* ── 11. TerminalAccessoryBar (Virtual Keys Above Soft Keyboard) ─────────── */
+.term-kb-bar {
+  position: relative;
+  flex: none;
+  z-index: var(--z-chrome, 30);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px calc(var(--sar) + max(8px, var(--corner-br-x))) calc(6px + var(--sab-eff))
+    calc(var(--sal) + max(8px, var(--corner-bl-x)));
+  background: var(--glass-sheen-sheet), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur-sheet);
+  backdrop-filter: var(--glass-blur-sheet);
+  border-top: 1px solid var(--glass-border);
+  box-shadow: var(--glass-highlight);
+  contain: layout style;
+  transition: padding-bottom var(--kb-duration, 210ms) var(--kb-ease, var(--ease-standard));
+}
+
+.term-kb-bar::-webkit-scrollbar {
+  display: none;
+}
+
+:root[data-kb-open="true"] .term-kb-bar {
+  padding-inline: calc(var(--sal) + 8px) calc(var(--sar) + 8px);
+  padding-bottom: 6px;
+}
+
+.term-kb-scroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.term-kb-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.term-kb-key {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font: 600 var(--text-meta) / 1 var(--font-mono);
+  box-shadow: var(--elevation-raised);
+  white-space: nowrap;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform 150ms var(--ease-spring);
+}
+
+.term-kb-key.is-accent {
+  border-color: color-mix(in oklab, var(--status-error) 34%, var(--border));
+  color: var(--status-error);
+}
+
+.term-kb-key:active {
+  transform: scale(var(--press-scale-pill));
+  background: var(--press-wash-strong);
+  transition-duration: 60ms;
+}
+
+.term-kb-key[aria-pressed="true"],
+.term-kb-key.is-mod-on {
+  background: var(--button);
+  border-color: transparent;
+  color: var(--button-text);
+  box-shadow:
+    var(--elevation-raised),
+    inset 0 1px 0 var(--glass-pill-rim);
+}
+
+.term-kb-key[data-mod-state="locked"] {
+  box-shadow:
+    0 0 0 2px color-mix(in oklab, var(--brand-accent) 42%, transparent),
+    var(--elevation-raised),
+    inset 0 1px 0 var(--glass-pill-rim);
+}
+
+/* ── 12. MobileDestToolbar & Library Narrow-Screen Wrapping ──────────────── */
+.mob-dest-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px calc(14px + var(--sar)) 8px calc(14px + var(--sal));
+  border-bottom: 0;
+  background: var(--surface);
+  flex: none;
+}
+
+.mob-dest-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px 26px 2px 0;
+  -webkit-mask-image: linear-gradient(90deg, black 0, black calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, black 0, black calc(100% - 26px), transparent 100%);
+}
+
+.app[data-tier="mobile"] .msg-acts .ibtn {
+  position: relative;
+}
+
+.app[data-tier="mobile"] .msg-acts .ibtn::after {
+  content: "";
+  position: absolute;
+  inset: -8px;
+}
+
+.mob-dest-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.mob-dest-pill {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 36px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--border) 82%, transparent);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  touch-action: manipulation;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform 160ms var(--ease-spring);
+}
+
+@media (pointer: coarse) {
+  .mob-dest-pill {
+    min-height: 38px;
+    padding: 0 13px;
+  }
+  .term-kb-key {
+    min-height: 44px;
+    height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] .mob-dest-pill {
+  min-height: 38px;
+  padding: 0 13px;
+}
+
+:root[data-pointer="coarse"] .term-kb-key {
+  min-height: 44px;
+  height: 44px;
+}
+
+.mob-dest-pill[aria-pressed="true"],
+.mob-dest-pill[aria-selected="true"] {
+  background: var(--selection);
+  border-color: color-mix(in oklab, var(--brand-accent) 32%, var(--border));
+  color: var(--selection-text);
+}
+
+.mob-dest-pill:active {
+  transform: scale(var(--press-scale-pill));
+  transition-duration: 60ms;
+}
+
+/* Library rows wrap cleanly without horizontal overflow below 520px */
+@container (max-width: 520px) {
+  .lib-flat-row,
+  .lib-expandable-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .lib-flat-row > .lib-row-lead,
+  .lib-expandable-row > .lib-row-lead {
+    flex: 1 1 100%;
+  }
+  .lib-flat-row > .lib-row-actions,
+  .lib-expandable-row > .lib-row-actions {
+    width: 100%;
+    margin-inline-start: 0;
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 520px) {
+  .lib-flat-row,
+  .lib-expandable-row {
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+  .lib-flat-row > .lib-row-lead,
+  .lib-expandable-row > .lib-row-lead {
+    flex: 1 1 100%;
+  }
+  .lib-flat-row > .lib-row-actions,
+  .lib-expandable-row > .lib-row-actions {
+    width: 100%;
+    margin-inline-start: 0;
+    flex-wrap: wrap;
+  }
+}
+
+/* ── 13. Interactive Parallax Swipe-Back ─────────────────────────────────── */
+.app.is-swiping-back {
+  overflow: hidden;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.app.is-swiping-back .stage {
+  will-change: transform;
+  transform: translate3d(var(--swipe-back-x, 0px), 0, 0);
+  transition: none;
+}
+
+.app.is-swiping-back .mob-hub {
+  display: flex;
+  pointer-events: none;
+  will-change: transform;
+  transform: translate3d(var(--swipe-back-hub-x, calc(-24% + var(--swipe-back-x, 0px) * 0.24)), 0, 0);
+  transition: none;
+}
+
+.mob-swipe-shadow {
+  position: fixed;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 22px;
+  pointer-events: none;
+  z-index: var(--z-chrome, 30);
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, #000000 18%, transparent));
+  opacity: var(--swipe-back-shadow-opacity, 0);
+  transform: translate3d(calc(var(--swipe-back-x, 0px) - 22px), 0, 0);
+  will-change: transform, opacity;
+}
+
+/* ── 13b. Remote Host Directory Browser, QR Card & Welcome Banner ────────── */
+.rdir {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.rdir-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rdir-nav,
+.rdir-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.rdir-path {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rdir-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.rdir-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-nav);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-spring);
+}
+.rdir-row.on {
+  background: var(--selection);
+  color: var(--brand-accent);
+}
+.rdir-row:active {
+  background: var(--press-wash);
+  transform: scale(var(--press-scale-row));
+}
+@media (hover: hover) and (pointer: fine) {
+  .rdir-row:hover {
+    background: var(--hover);
+  }
+}
+.rdir-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rdir-git {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--selection);
+  color: var(--brand-accent);
+}
+.rdir-chv {
+  color: var(--secondary);
+  flex-shrink: 0;
+}
+.rdir-empty,
+.rdir-note,
+.rdir-err {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  padding: 10px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.rdir-err {
+  color: var(--status-error);
+}
+.rdir-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+.rdir-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.rdir-bar .input {
+  flex: 1;
+  min-width: 0;
+}
+
+.qr-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  background: #ffffff;
+  color: #161816;
+  border: 1px solid var(--border);
+  box-shadow: var(--elevation-raised);
+}
+.qr-svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+}
+.qr-caption {
+  font-size: var(--text-caption);
+  color: #4a524d;
+  text-align: center;
+}
+
+.mob-welcome-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--selection) 68%, var(--raised));
+  border: 1px solid color-mix(in srgb, var(--brand-accent) 24%, var(--border));
+  box-shadow: var(--elevation-raised);
+}
+.mob-welcome-banner-copy {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  color: var(--text);
+}
+.mob-welcome-banner-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* ── 14. Reduced Motion & Reduced Transparency Safety ────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --kb-duration: 0ms;
+  }
+  .rsheet,
+  .rsheet-scrim,
+  .rsheet-pill,
+  .rsheet-grab-pill,
+  .dlg.is-mobile-sheet,
+  .dlg.is-mobile-sheet .dlg-f,
+  .dlg-grab-zone .pop-grab,
+  .swipe-row-track,
+  .swipe-content,
+  .swipe-row-actions,
+  .swipe-actions,
+  .swipe-row-btn,
+  .swipe-act,
+  .ptr-content,
+  .ptr-indicator,
+  .ptr-ring,
+  .coach-hint,
+  .coach-hint-close,
+  .term-kb-bar,
+  .term-kb-key,
+  .mob-dest-pill,
+  [data-pressing="true"] {
+    animation: none;
+    transition: none;
+  }
+}
+
+:root[data-native-reduced-transparency="true"] .rsheet,
+:root[data-native-reduced-transparency="true"] .dlg.is-mobile-sheet .dlg-f,
+:root[data-native-reduced-transparency="true"] .ptr-indicator,
+:root[data-native-reduced-transparency="true"] .term-kb-bar {
+  background: var(--raised);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .rsheet,
+  .dlg.is-mobile-sheet .dlg-f,
+  .ptr-indicator,
+  .term-kb-bar {
+    background: var(--raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+/* Feedback during horizontal navigation without moving the dock grid. */
+.shell-swipe-hint {
+  position: fixed;
+  z-index: var(--z-drawer, 72);
+  top: var(--swipe-y);
+  left: max(12px, var(--sal));
+  display: none;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-sheet);
+  color: var(--text);
+  box-shadow: var(--elevation-overlay);
+  pointer-events: none;
+  opacity: calc(0.38 + 0.62 * var(--swipe-progress));
+  transform: translateY(-50%) scale(calc(0.74 + 0.26 * var(--swipe-progress)));
+}
+.shell-swipe-hint[data-action] {
+  display: grid;
+}
+.shell-swipe-hint:is([data-action="open-right"], [data-action="close-right"]) {
+  left: auto;
+  right: max(12px, var(--sar));
+}
+.shell-swipe-hint > * {
+  display: none;
+}
+.shell-swipe-hint:is([data-action="open-left"], [data-action="close-left"]) > :first-child,
+.shell-swipe-hint:is([data-action="open-right"], [data-action="close-right"]) > :nth-child(2),
+.shell-swipe-hint[data-action$="-back"] > :last-child {
+  display: block;
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell-swipe-hint {
+    transform: translateY(-50%);
+  }
+}
+
+/* Keep the Hub's list and scroll position while the Stage receives the drop. */
+.app[data-touch-dragging="true"][data-mobile-view="detail"] .mob-hub[inert] {
+  visibility: hidden;
+  pointer-events: none;
+}

@@ -1,0 +1,374 @@
+import { describe, expect, it } from "vitest";
+import {
+  COMPUTER_CURSOR_POSE_BYTES,
+  COMPUTER_CURSOR_POSE_MAGIC,
+  COMPUTER_FRAME_FLAG_CONFIG_CHANGE,
+  COMPUTER_FRAME_FLAG_KEYFRAME,
+  COMPUTER_FRAME_FLAG_LOSSLESS_REFRESH,
+  COMPUTER_FRAME_FLAG_ROI_REFRESH,
+  COMPUTER_FRAME_HEADER_BYTES,
+  COMPUTER_FRAME_MAGIC,
+  COMPUTER_FRAME_MAX_BYTES,
+  COMPUTER_FRAME_MAX_DIMENSION,
+  COMPUTER_STREAM_PACKET_CONTROL,
+  COMPUTER_STREAM_PACKET_CURSOR_POSE,
+  COMPUTER_STREAM_PACKET_MEDIA,
+  ComputerAuditEvent,
+  ComputerControlEnvelope,
+  ComputerInputAction,
+  ComputerRoutes,
+  ComputerSession,
+  ComputerSettings,
+  ComputerTarget,
+  ComputerViewerTicket,
+  DEFAULT_COMPUTER_SETTINGS,
+  decodeComputerFrameHeader,
+  decodeComputerStreamPacket,
+  decodeCursorPoseBinary,
+  encodeComputerFrameHeader,
+  encodeComputerStreamPacket,
+  encodeCursorPoseBinary,
+  VirtualDisplayInfo,
+} from "./computer.ts";
+
+describe("computer binary protocols", () => {
+  it("encodes and decodes exact 32-byte RMC2 frame headers in little-endian", () => {
+    const meta = {
+      codec: "h264_annexb" as const,
+      flags:
+        COMPUTER_FRAME_FLAG_KEYFRAME |
+        COMPUTER_FRAME_FLAG_LOSSLESS_REFRESH |
+        COMPUTER_FRAME_FLAG_ROI_REFRESH |
+        COMPUTER_FRAME_FLAG_CONFIG_CHANGE,
+      frameSeq: 42_949_672,
+      geometryEpoch: 17,
+      width: 2560,
+      height: 1440,
+      payloadLen: 131_072,
+      captureTsUs: 1_760_000_000_123_456,
+    };
+
+    const encoded = encodeComputerFrameHeader(meta);
+    expect(encoded.byteLength).toBe(COMPUTER_FRAME_HEADER_BYTES);
+    // 0x524d4332 ("RMC2") stored little-endian: 0x32, 0x43, 0x4d, 0x52
+    expect(Array.from(encoded.subarray(0, 4))).toEqual([0x32, 0x43, 0x4d, 0x52]);
+    expect(encoded[4]).toBe(1);
+    expect(encoded[5]).toBe(0);
+    expect(encoded[6]).toBe(0x0f);
+    expect(encoded[7]).toBe(0);
+
+    const decoded = decodeComputerFrameHeader(encoded);
+    expect(decoded).toEqual({ version: 1, ...meta });
+
+    // Supports all 5 codecs and 4K / 8 MiB bounds
+    for (const codec of ["h264_annexb", "hevc_annexb", "webp_lossless", "png_lossless", "jpeg"] as const) {
+      const round = decodeComputerFrameHeader(
+        encodeComputerFrameHeader({
+          codec,
+          flags: 0,
+          frameSeq: 1,
+          geometryEpoch: 0,
+          width: COMPUTER_FRAME_MAX_DIMENSION,
+          height: COMPUTER_FRAME_MAX_DIMENSION,
+          payloadLen: COMPUTER_FRAME_MAX_BYTES,
+          captureTsUs: 0,
+        }),
+      );
+      expect(round?.codec).toBe(codec);
+      expect(round?.width).toBe(4096);
+      expect(round?.payloadLen).toBe(COMPUTER_FRAME_MAX_BYTES);
+    }
+  });
+
+  it("rejects malformed or out-of-range 32-byte frame headers", () => {
+    const valid = encodeComputerFrameHeader({
+      codec: "webp_lossless",
+      flags: COMPUTER_FRAME_FLAG_LOSSLESS_REFRESH,
+      frameSeq: 1,
+      geometryEpoch: 1,
+      width: 1440,
+      height: 900,
+      payloadLen: 4096,
+      captureTsUs: 1000,
+    });
+
+    expect(decodeComputerFrameHeader(valid.subarray(0, 31))).toBeNull();
+
+    const badMagic = valid.slice();
+    badMagic[0] = 0x00;
+    expect(decodeComputerFrameHeader(badMagic)).toBeNull();
+    expect(COMPUTER_FRAME_MAGIC).toBe(0x524d4332);
+
+    const badVersion = valid.slice();
+    badVersion[4] = 2;
+    expect(decodeComputerFrameHeader(badVersion)).toBeNull();
+
+    const badCodec = valid.slice();
+    badCodec[5] = 99;
+    expect(decodeComputerFrameHeader(badCodec)).toBeNull();
+
+    const oversizedPayload = valid.slice();
+    new DataView(oversizedPayload.buffer).setUint32(20, COMPUTER_FRAME_MAX_BYTES + 1, true);
+    expect(decodeComputerFrameHeader(oversizedPayload)).toBeNull();
+
+    const oversizedWidth = valid.slice();
+    new DataView(oversizedWidth.buffer).setUint16(16, COMPUTER_FRAME_MAX_DIMENSION + 1, true);
+    expect(decodeComputerFrameHeader(oversizedWidth)).toBeNull();
+  });
+
+  it("rejects out-of-range uint32 and unsafe captureTsUs values when encoding frame headers", () => {
+    const baseMeta = {
+      codec: "h264_annexb" as const,
+      flags: COMPUTER_FRAME_FLAG_KEYFRAME,
+      frameSeq: 1,
+      geometryEpoch: 1,
+      width: 1440,
+      height: 900,
+      payloadLen: 1024,
+      captureTsUs: 1000,
+    };
+
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, captureTsUs: 2 ** 53 })).toThrow(RangeError);
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, captureTsUs: -1 })).toThrow(RangeError);
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, frameSeq: -1 })).toThrow(RangeError);
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, frameSeq: 0x1_0000_0000 })).toThrow(RangeError);
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, geometryEpoch: -1 })).toThrow(RangeError);
+    expect(() => encodeComputerFrameHeader({ ...baseMeta, geometryEpoch: 0x1_0000_0000 })).toThrow(RangeError);
+
+    const maxSafe = decodeComputerFrameHeader(
+      encodeComputerFrameHeader({
+        ...baseMeta,
+        frameSeq: 0xffffffff,
+        geometryEpoch: 0xffffffff,
+        captureTsUs: Number.MAX_SAFE_INTEGER,
+      }),
+    );
+    expect(maxSafe?.frameSeq).toBe(0xffffffff);
+    expect(maxSafe?.geometryEpoch).toBe(0xffffffff);
+    expect(maxSafe?.captureTsUs).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it("encodes and decodes compact 20-byte cursor.pose binary frames", () => {
+    const pose = {
+      actorIndex: 3,
+      nx: 0.25,
+      ny: 0.75,
+      rotationRad: -0.5,
+      action: "drag" as const,
+      seq: 9001,
+    };
+
+    const buf = encodeCursorPoseBinary(pose);
+    expect(buf.byteLength).toBe(COMPUTER_CURSOR_POSE_BYTES);
+    expect(buf[0]).toBe(COMPUTER_CURSOR_POSE_MAGIC);
+    expect(buf[1]).toBe(1);
+    expect(buf[3]).toBe(3);
+
+    const decoded = decodeCursorPoseBinary(buf);
+    expect(decoded).not.toBeNull();
+    expect(decoded?.actorIndex).toBe(3);
+    expect(decoded?.action).toBe("drag");
+    expect(decoded?.seq).toBe(9001);
+    expect(decoded?.nx).toBeCloseTo(0.25, 5);
+    expect(decoded?.ny).toBeCloseTo(0.75, 5);
+    expect(decoded?.rotationRad).toBeCloseTo(-0.5, 5);
+
+    for (const action of ["idle", "move", "click", "drag", "type", "observe"] as const) {
+      const round = decodeCursorPoseBinary(encodeCursorPoseBinary({ ...pose, action }));
+      expect(round?.action).toBe(action);
+    }
+
+    expect(decodeCursorPoseBinary(buf.subarray(0, 19))).toBeNull();
+    const badMagic = buf.slice();
+    badMagic[0] = 0x51;
+    expect(decodeCursorPoseBinary(badMagic)).toBeNull();
+
+    const nanPose = encodeCursorPoseBinary({ ...pose, nx: Number.NaN });
+    expect(decodeCursorPoseBinary(nanPose)).toBeNull();
+  });
+
+  it("frames and decodes shared stream packets for media, control JSON, and cursor pose", () => {
+    const mediaPayload = new Uint8Array([1, 2, 3, 4]);
+    const mediaPkt = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_MEDIA, mediaPayload);
+    const decodedMedia = decodeComputerStreamPacket(mediaPkt);
+    expect(decodedMedia?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    expect(Array.from(decodedMedia?.payload ?? [])).toEqual([1, 2, 3, 4]);
+    expect(decodedMedia?.byteLength).toBe(9);
+
+    const ctrlBytes = new TextEncoder().encode(JSON.stringify({ type: "stream.request_idr", reason: "loss" }));
+    const ctrlPkt = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_CONTROL, ctrlBytes);
+    expect(decodeComputerStreamPacket(ctrlPkt)?.packetType).toBe(COMPUTER_STREAM_PACKET_CONTROL);
+
+    const poseBytes = encodeCursorPoseBinary({
+      actorIndex: 0,
+      nx: 0.5,
+      ny: 0.5,
+      rotationRad: 0,
+      action: "move",
+      seq: 1,
+    });
+    const posePkt = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_CURSOR_POSE, poseBytes);
+    expect(decodeComputerStreamPacket(posePkt)?.packetType).toBe(COMPUTER_STREAM_PACKET_CURSOR_POSE);
+
+    // Partial buffer returns null
+    expect(decodeComputerStreamPacket(mediaPkt.subarray(0, 7))).toBeNull();
+    // Invalid packet type returns null
+    const badType = mediaPkt.slice();
+    badType[0] = 0x7f;
+    expect(decodeComputerStreamPacket(badType)).toBeNull();
+  });
+});
+
+describe("computer input, CJK/IME, schemas, and 3-tier settings", () => {
+  it("validates full Unicode CJK/IME text and rejects unsafe control characters", () => {
+    expect(ComputerInputAction.parse({ kind: "text", text: "你好，Ramulus！\nTab\t测试 🚀 𠮷" })).toEqual({
+      kind: "text",
+      text: "你好，Ramulus！\nTab\t测试 🚀 𠮷",
+    });
+
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "" })).toThrow();
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "a".repeat(1025) })).toThrow();
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "hello\x00world" })).toThrow();
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "hello\x1b[31m" })).toThrow();
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "line\r\n" })).toThrow();
+    expect(() => ComputerInputAction.parse({ kind: "text", text: "del\x7f" })).toThrow();
+  });
+
+  it("validates pointer/keyboard actions, control envelopes, targets, sessions, routes, and audit events", () => {
+    expect(
+      ComputerControlEnvelope.parse({
+        type: "input",
+        seq: 12,
+        leaseId: "lease-1",
+        action: { kind: "click", nx: 0.5, ny: 0.25, button: "left", clickCount: 2, geometryEpoch: 3 },
+      }),
+    ).toMatchObject({ type: "input", seq: 12 });
+
+    expect(
+      ComputerControlEnvelope.parse({
+        type: "cursor.hit_result",
+        reqId: 4,
+        shape: "pointer",
+        role: "AXButton",
+        elementRect: { nx: 0.1, ny: 0.2, nw: 0.3, nh: 0.05 },
+        interactive: true,
+      }),
+    ).toMatchObject({ shape: "pointer", interactive: true });
+
+    expect(() => ComputerInputAction.parse({ kind: "pointer_move", nx: 1.2, ny: 0.5, geometryEpoch: 1 })).toThrow();
+
+    const target = ComputerTarget.parse({
+      id: "win:101:202",
+      kind: "window",
+      label: "Xcode",
+      detail: "MyApp",
+      appName: "Xcode",
+      pid: 101,
+      windowId: 202,
+      displayId: null,
+      bounds: { x: 0, y: 0, width: 1440, height: 900 },
+      spaceId: 1,
+      onCurrentSpace: true,
+      backgroundCapable: true,
+      geometryEpoch: 1,
+    });
+
+    const display = VirtualDisplayInfo.parse({
+      displayId: 77,
+      name: "Ramulus Agent Display",
+      width: 1440,
+      height: 900,
+      x: 1920,
+      y: 0,
+      scale: 2,
+      ownerSessionId: "cs_1",
+    });
+    expect(display.displayId).toBe(77);
+
+    const session = ComputerSession.parse({
+      id: "cs_1",
+      targetId: target.id,
+      target,
+      workspaceId: "w_1",
+      agentId: "a_1",
+      state: "agent_acting",
+      controller: { kind: "agent", actorId: "a_1", leaseId: "l_1", expiresAt: 1_760_000_060_000 },
+      transport: "local_ws",
+      qualityPreset: "auto",
+      recordingPath: null,
+      handoff: {
+        handoffId: "hf_1",
+        agentId: "a_1",
+        reason: "2FA prompt",
+        kind: "verification",
+        status: "waiting",
+        requestedAt: 1_760_000_000_000,
+        resolvedAt: null,
+        resolutionNote: null,
+      },
+      createdAt: 1_760_000_000_000,
+      updatedAt: 1_760_000_000_000,
+    });
+    expect(session.handoff?.status).toBe("waiting");
+
+    const ticket = ComputerViewerTicket.parse({
+      id: "vt_1",
+      sessionId: "cs_1",
+      extensionId: "computer",
+      target,
+      expiresAt: 1_760_000_030_000,
+      wsPath: ComputerRoutes.stream("cs_1"),
+      webrtcOfferPath: ComputerRoutes.webrtcOffer("cs_1"),
+    });
+    expect(ticket.wsPath).toBe("/api/computer/sessions/cs_1/stream");
+    expect(ComputerRoutes.streamTicket("cs_1")).toBe("/api/computer/sessions/cs_1/stream-ticket");
+    expect(ComputerRoutes.streamHttp("cs_1")).toBe("/api/computer/sessions/cs_1/stream-http");
+    expect(ComputerRoutes.control("cs_1")).toBe("/api/computer/sessions/cs_1/control");
+    expect(ComputerRoutes.webrtcIce("cs_1")).toBe("/api/computer/sessions/cs_1/webrtc/ice");
+
+    const audit = ComputerAuditEvent.parse({
+      id: "ca_1",
+      sessionId: "cs_1",
+      actorKind: "agent",
+      actorId: "a_1",
+      eventType: "input.click",
+      targetId: target.id,
+      detail: { blocked: false },
+      outcome: "ok",
+      createdAt: 1_760_000_000_000,
+    });
+    expect(audit.outcome).toBe("ok");
+  });
+
+  it("provides Smart Auto defaults for 3-tier ComputerSettings and preserves partial overrides", () => {
+    const defaults = ComputerSettings.parse({});
+    expect(defaults).toEqual(DEFAULT_COMPUTER_SETTINGS);
+    expect(defaults.isolation.mode).toBe("smart");
+    expect(defaults.isolation.virtualDisplayResolution).toBe("match_pane");
+    expect(defaults.streaming.qualityPreset).toBe("auto");
+    expect(defaults.streaming.maxFps).toBe(60);
+    expect(defaults.streaming.losslessDelayMs).toBe(650);
+    expect(defaults.mobile.defaultMode).toBe("direct");
+    expect(defaults.mobile.haptics).toBe("medium");
+    expect(defaults.safety.scopeMode).toBe("smart");
+    expect(defaults.safety.sensitiveAppBlocklist).toContain("Keychain Access");
+    expect(defaults.safety.maxActionsPerMinute).toBe(120);
+    expect(defaults.cursor.colorMode).toBe("theme_adaptive");
+    expect(defaults.cursor.motionStyle).toBe("signature_arc");
+    expect(defaults.cursor.captureExclusion).toBe(true);
+    expect(defaults.advanced.transportLock).toBe("auto");
+    expect(defaults.advanced.queueDepth).toBe(2);
+    expect(defaults.advanced.idleEncoderReleaseS).toBe(30);
+
+    const partial = ComputerSettings.parse({
+      streaming: { maxFps: 120, encoderPreference: "hevc" },
+      advanced: { fastPath: "on" },
+    });
+    expect(partial.streaming.maxFps).toBe(120);
+    expect(partial.streaming.encoderPreference).toBe("hevc");
+    expect(partial.streaming.losslessDelayMs).toBe(650);
+    expect(partial.advanced.fastPath).toBe("on");
+    expect(partial.advanced.queueDepth).toBe(2);
+    expect(partial.isolation.mode).toBe("smart");
+  });
+});

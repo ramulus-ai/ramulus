@@ -1,0 +1,312 @@
+import { type CloudClient, createHostStore, type HostState, type HostStore } from "@ramulus/client";
+import type {
+  CloudHostDirectoryEntry,
+  CloudSandboxAvailability,
+  CloudSandboxHost,
+  CloudSessionTokens,
+} from "@ramulus/core";
+import { createI18n } from "@ramulus/i18n";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/fixture-client.ts";
+import { I18nProvider } from "../i18n.tsx";
+import { broadcastCloudAuthUpdated } from "../model/use-cloud-account.ts";
+import type { WorkbenchPlatform } from "../platform.ts";
+import { ShellContext } from "../shell/context.ts";
+import { createUiStore } from "../state/ui-store.ts";
+import { Workbench } from "../Workbench.tsx";
+import { CloudSandboxCard, resetCloudSandboxAvailabilityCache } from "./CloudSandboxCard.tsx";
+
+function setViewport(width: number, height: number): void {
+  Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
+  Object.defineProperty(window, "innerHeight", { value: height, configurable: true, writable: true });
+  window.dispatchEvent(new Event("resize"));
+}
+
+function wrapNoHostStore(baseStore: HostStore): HostStore {
+  let lastBase: HostState | null = null;
+  let lastWrapped: HostState | null = null;
+  return {
+    ...baseStore,
+    getState: () => {
+      const cur = baseStore.getState();
+      if (cur === lastBase && lastWrapped) return lastWrapped;
+      lastBase = cur;
+      lastWrapped = {
+        ...cur,
+        host: null,
+        hostSources: [],
+        projects: [],
+        workspaces: [],
+        agents: [],
+        connection: "reconnecting",
+        connectionError: null,
+      };
+      return lastWrapped;
+    },
+  };
+}
+
+function createRemotePlatform(overrides?: Partial<WorkbenchPlatform>): WorkbenchPlatform {
+  return {
+    kind: "web",
+    openExternal: vi.fn(),
+    remoteHosts: {
+      inspect: vi.fn(),
+      pair: vi.fn(),
+      pairCloudHost: vi.fn(async () => "sb-host-1"),
+      pending: () => null,
+      pendingRotation: () => null,
+      resume: vi.fn(),
+      discardPending: vi.fn(),
+      rotate: vi.fn(),
+    },
+    demoMode: {
+      active: false,
+      enter: vi.fn(),
+      exit: vi.fn(),
+    },
+    ...overrides,
+  };
+}
+
+function sampleCloudSession(): CloudSessionTokens {
+  const now = Date.now();
+  return {
+    accessToken: "rm_test_access_token",
+    refreshToken: "rm_test_refresh_token",
+    expiresAt: now + 3_600_000,
+    user: {
+      id: "u_sandbox_test",
+      email: "dev@ramulus.dev",
+      emailVerified: true,
+      displayName: "Dev",
+      avatarUrl: null,
+      plan: "pro",
+      createdAt: now,
+    },
+    entitlements: {
+      accountId: "u_sandbox_test",
+      plan: "pro",
+      relayTier: "pro",
+      relayDailyFrameLimit: 200_000,
+      maxOnlineHosts: 5,
+      computerLiveRelay: true,
+      largeMediaRelay: true,
+      cloudSync: true,
+      hostedSandbox: true,
+      maxCloudSandboxes: 2,
+      issuedAt: now,
+      expiresAt: now + 86_400_000,
+      offlineGraceMs: 7 * 86_400_000,
+    },
+    entitlementsJwt: "eyJ0eXAiOiJKV1QiLCJhbGciOiJFZERTQSJ9.payload.sig",
+  };
+}
+
+function sampleSandboxHost(): CloudSandboxHost {
+  const now = Date.now();
+  const hostEntry: CloudHostDirectoryEntry = {
+    hostId: "host-sb-1",
+    hostPublicKey: "K".repeat(43),
+    dataEpoch: "epoch-sb-1",
+    name: "Cloud Sandbox · Starter",
+    platform: "linux",
+    version: "1.0.0",
+    routes: [{ kind: "relay", origin: "wss://relay.ramulus.app", hostPublicKey: "K".repeat(43) }],
+    relayEdge: "us-west",
+    online: true,
+    managedKind: "cloud_sandbox",
+    lastSeenAt: now,
+    boundAt: now,
+  };
+  return {
+    sandboxId: "sb_1",
+    hostId: "host-sb-1",
+    name: "Cloud Sandbox · Starter",
+    status: "running",
+    region: "us",
+    template: "starter",
+    createdAt: now,
+    expiresAt: now + 3_600_000,
+    hostEntry,
+  };
+}
+
+afterEach(() => {
+  cleanup();
+  resetCloudSandboxAvailabilityCache();
+  broadcastCloudAuthUpdated({ session: null });
+  vi.restoreAllMocks();
+});
+
+describe("RemoteStartSurface & CloudSandboxCard", () => {
+  it("renders dual-path landing, copyable CLI disclosure, Demo CTA, and Cloud Sandbox reservation on desktop ramulus.app", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const store = wrapNoHostStore(baseStore);
+    const enterDemo = vi.fn();
+    const openExternal = vi.fn();
+    const platform = createRemotePlatform({
+      openExternal,
+      demoMode: { active: false, enter: enterDemo, exit: vi.fn() },
+    });
+
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={platform} storageKey={null} autoOnboard={false} />);
+
+      const i18n = createI18n("zh-CN");
+      expect(await screen.findByRole("heading", { level: 3, name: i18n.t("remoteStart.heroTitle") })).toBeTruthy();
+      expect(screen.getByRole("button", { name: i18n.t("cloudAccount.signInCta") })).toBeTruthy();
+      expect(screen.getByRole("button", { name: i18n.t("remoteStart.pairComputer") })).toBeTruthy();
+      expect(document.body.textContent).not.toContain("本机 Host");
+
+      const repository = screen.getByRole("button", { name: i18n.t("about.githubOpen") });
+      expect(repository.closest("details")).toBeNull();
+      fireEvent.click(repository);
+      expect(openExternal).toHaveBeenLastCalledWith("https://github.com/ramulus-ai/ramulus");
+
+      const cloud = screen.getByRole("region", { name: i18n.t("cloudSandbox.title") });
+      const reservation = cloud.querySelector("details")!;
+      expect(reservation.open).toBe(false);
+      fireEvent.click(reservation.querySelector("summary")!);
+      expect(reservation.open).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("cloudSandbox.joinWaitlist") }));
+      expect(openExternal).toHaveBeenLastCalledWith("https://ramulus.dev/zh-CN/pricing/#pricing-waitlist");
+      const download = document.querySelector<HTMLButtonElement>('[data-act="stage-get-desktop"]');
+      expect(download).toBeTruthy();
+      fireEvent.click(download!);
+      expect(openExternal).toHaveBeenLastCalledWith("https://github.com/ramulus-ai/ramulus/releases");
+
+      // Expand CLI quickstart disclosure
+      const cliTrigger = screen.getByText(i18n.t("remoteStart.cliToggle"));
+      fireEvent.click(cliTrigger);
+      const command = await screen.findByText(/git clone https:\/\/github\.com\/ramulus-ai\/ramulus\.git/);
+      expect(command.textContent).toContain("pnpm install --frozen-lockfile && pnpm dev");
+
+      // Trigger interactive browser demo
+      const demoBtn = screen.getByRole("button", { name: i18n.t("remoteStart.sampleProject") });
+      fireEvent.click(demoBtn);
+      expect(enterDemo).toHaveBeenCalledTimes(1);
+    } finally {
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("supports Cloud Sandbox reservation fallback and live 1-click launch + pairCloudHost + stop", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const ui = createUiStore(null);
+    const toastSpy = vi.fn();
+    const overlays = {
+      toast: toastSpy,
+      openDialog: vi.fn(),
+      closeDialog: vi.fn(),
+      openPopover: vi.fn(),
+      closePopover: vi.fn(),
+    };
+    const pairCloudHost = vi.fn(async () => "host-sb-1");
+    const platform = createRemotePlatform({
+      remoteHosts: {
+        inspect: vi.fn(),
+        pair: vi.fn(),
+        pairCloudHost,
+        pending: () => null,
+        pendingRotation: () => null,
+        resume: vi.fn(),
+        discardPending: vi.fn(),
+        rotate: vi.fn(),
+      },
+    });
+    const fakeShell = {
+      host: store,
+      ui,
+      platform,
+      overlays,
+      synthetic: false,
+      openSettings: vi.fn(),
+      openOnboarding: vi.fn(),
+      closeOnboarding: vi.fn(),
+    } as unknown as Parameters<typeof ShellContext.Provider>[0]["value"];
+
+    const createdSandbox = sampleSandboxHost();
+    const createSandbox = vi.fn(async () => createdSandbox);
+    const stopSandbox = vi.fn(async () => ({ ok: true as const, sandboxId: "sb_1" }));
+    const liveAvailability: CloudSandboxAvailability = {
+      available: true,
+      regions: ["auto", "us"],
+      templates: ["starter", "node"],
+      activeSandboxes: [],
+    };
+    const mockCloudClient = {
+      controlPlaneUrl: "https://api.ramulus.app",
+      getSandboxAvailability: vi.fn(async () => liveAvailability),
+      createSandbox,
+      stopSandbox,
+    } as unknown as CloudClient;
+
+    try {
+      const i18n = createI18n("zh-CN");
+      // 1. Reservation state renders cleanly with zero error toasts
+      const firstRender = render(
+        <I18nProvider i18n={i18n}>
+          <ShellContext.Provider value={fakeShell}>
+            <CloudSandboxCard
+              cloudClient={
+                {
+                  controlPlaneUrl: "https://api.ramulus.app",
+                  getSandboxAvailability: vi.fn(async () => ({ available: false, reason: "coming_soon" as const })),
+                } as unknown as CloudClient
+              }
+            />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      expect(await screen.findByText("云端托管沙箱 Host")).toBeTruthy();
+      expect(document.querySelector('[data-cloud-sandbox="reserved"]')).toBeTruthy();
+      expect(toastSpy).not.toHaveBeenCalled();
+      firstRender.unmount();
+      resetCloudSandboxAvailabilityCache();
+
+      // 2. Live availability when signed in -> 1-click launch -> auto pairCloudHost -> stop
+      broadcastCloudAuthUpdated({ session: sampleCloudSession() });
+      const onConnected = vi.fn();
+      render(
+        <I18nProvider i18n={i18n}>
+          <ShellContext.Provider value={fakeShell}>
+            <CloudSandboxCard cloudClient={mockCloudClient} onConnected={onConnected} />
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+
+      const launchBtn = await waitFor(() => {
+        const el = document.querySelector<HTMLButtonElement>('[data-act="cloud-sandbox-launch"]');
+        expect(el).toBeTruthy();
+        return el!;
+      });
+      fireEvent.click(launchBtn);
+
+      await waitFor(() => {
+        expect(createSandbox).toHaveBeenCalledWith("rm_test_access_token", { region: "auto", template: "starter" });
+        expect(pairCloudHost).toHaveBeenCalledTimes(1);
+        expect(onConnected).toHaveBeenCalledTimes(1);
+      });
+
+      // Running sandbox row appears; clicking stop invokes stopSandbox and removes row
+      const stopBtn = await screen.findByRole("button", { name: "停止" });
+      fireEvent.click(stopBtn);
+      await waitFor(() => {
+        expect(stopSandbox).toHaveBeenCalledWith("rm_test_access_token", "sb_1");
+        expect(document.querySelector('[data-sandbox-id="sb_1"]')).toBeNull();
+      });
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+});

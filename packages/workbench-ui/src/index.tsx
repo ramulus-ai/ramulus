@@ -1,0 +1,132 @@
+// Public entry for @ramulus/workbench-ui. Responsibilities and boundaries: ../README.md
+export { completePairing, pairCodeFromLocation } from "./connection-helpers.ts";
+export {
+  type BrowserAppearanceOverride,
+  type BrowserCaptureResult,
+  type BrowserCookieImportResult,
+  type BrowserDevToolsDock,
+  type BrowserDevToolsOptions,
+  type BrowserDiscoveredServer,
+  type BrowserElementRect,
+  type BrowserExtensionInfo,
+  type BrowserFoundInPage,
+  type BrowserHoverHit,
+  type BrowserInspectedElement,
+  type BrowserInspectionTarget,
+  type BrowserLocalImportRequest,
+  type BrowserLocalImportResult,
+  createWebHaptics,
+  type DesktopDeepLinkPayload,
+  type DesktopDiagnosticsExportResult,
+  type DesktopKeepAwakeMode,
+  type DesktopMenuAction,
+  type DesktopNotificationClickPayload,
+  type DesktopOpenFilePayload,
+  type DesktopQuickEntryPayload,
+  type DesktopScreenCaptureResult,
+  type DesktopShellPreferences,
+  type DesktopTrayAction,
+  type DesktopTrayItem,
+  type DesktopTrayPalette,
+  type DesktopTrayState,
+  type DesktopUpdateStatus,
+  type DetectedBrowserBrand,
+  type DetectedBrowserProfile,
+  type DetectedLocalBrowser,
+  type ForwardedShortcutEvent,
+  type FullscreenControl,
+  type LocalNetworkTestResult,
+  type PlatformKind,
+  type ResolvedWindowAppearance,
+  type SaveClientFileInput,
+  type SystemChromeOptions,
+  type SystemPermissionActionResult,
+  type SystemPermissionEntry,
+  type SystemPermissionId,
+  type SystemPermissionStatus,
+  type SystemPermissionsSnapshot,
+  type SystemPrivacyPane,
+  type WebAppInstallation,
+  type WebAppInstallState,
+  type WebUpdateStatus,
+  type WebUpdates,
+  type WindowAppearance,
+  type WindowHints,
+  type WorkbenchBrowserAdapter,
+  type WorkbenchDesktopEventsAdapter,
+  type WorkbenchDesktopShellAdapter,
+  type WorkbenchDeviceAdapter,
+  type WorkbenchHaptics,
+  type WorkbenchNotificationPayload,
+  type WorkbenchNotificationsAdapter,
+  type WorkbenchPlatform,
+  type WorkbenchPushPreferenceSync,
+  type WorkbenchSandboxFrameAdapter,
+  type WorkbenchSystemPermissionsAdapter,
+  webPlatform,
+} from "./platform.ts";
+export {
+  canReadClientClipboard,
+  copyClientText,
+  openExternalUrl,
+  readClientText,
+  saveClientFile,
+} from "./platform-io.ts";
+export {
+  applyCornerClearance,
+  type ClientOS,
+  type CornerClearance,
+  type CornerClearanceInput,
+  type DeviceEnvironment,
+  type DisplayCorners,
+  type FormFactor,
+  getDefaultDeviceName,
+  getNativeDisplayCorners,
+  type InputModality,
+  type RuntimeHost,
+  readSafeAreaInsets,
+  resolveCornerClearance,
+  type SafeAreaInsets,
+  setNativeDisplayCorners,
+  setNativeSafeAreaInsets,
+} from "./shell/environment.ts";
+export {
+  dispatchNativeKeyboardEvent,
+  getKeyboardState,
+  type KeyboardPhase,
+  type KeyboardState,
+} from "./shell/keyboard.ts";
+export { beginShellResize } from "./shell/resize-phase.ts";
+export { CORNER_FITS, type CornerFit, isCornerFit } from "./state/ui-store.ts";
+export {
+  BOOT_PALETTES,
+  type BootAppearance,
+  type BootPalette,
+  DEFAULT_DARK_SURFACE_GLASS,
+  DEFAULT_SURFACE_GLASS,
+  DEFAULT_THEME_PALETTE,
+  defaultGlassForAppearance,
+  GLASS_DARK_DEFAULT,
+  GLASS_DEFAULT,
+  generateWorkbenchBootScript,
+  type PaletteChromeColorSet,
+  resolveEffectiveGlass,
+} from "./theme-chrome.ts";
+export {
+  PALETTE_CHROME_COLORS,
+  popSystemChromeOverride,
+  pushSystemChromeOverride,
+  syncSystemChromeColor,
+} from "./theme-transition.ts";
+export {
+  installWebChunkRecovery,
+  isChunkLoadError,
+  type WebChunkRecoveryOptions,
+} from "./ui/lazy-chunk.tsx";
+export { preloadConversation } from "./workbench/lazy-surfaces.ts";
+export { setWindowInactive } from "./workbench/use-now.ts";
+export async function decodeQrFromFile(file: File | Blob): Promise<import("./ui/qr-decode.ts").QrDecodeResult> {
+  const { decodeQrFromFile: decode } = await import("./ui/qr-decode.ts");
+  return decode(file);
+}
+export { mountWorkbench, Workbench, type WorkbenchProps } from "./Workbench.tsx";

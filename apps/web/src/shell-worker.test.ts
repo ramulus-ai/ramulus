@@ -1,0 +1,87 @@
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { expect, it, vi } from "vitest";
+
+const source = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+const shared = "/assets/vendor-abcdefgh.js";
+const added = "/assets/app-abcdefgh.js";
+const view = "/assets/conversation-abcdefgh.js";
+const manifest = { id: "next", assets: [shared, added, view], entry: [shared, added], offline: [view] };
+const html = (id: string) => `<meta name="ramulus-shell" content="${id}"><script src="${shared}"></script>`;
+function response(type: string, body = "") {
+  return {
+    ok: true,
+    type: "basic",
+    headers: new Headers({ "content-type": type }),
+    clone: () => response(type, body),
+    text: async () => body,
+  };
+}
+
+function harness(buildId = "next", invalid = "") {
+  const previous = { match: vi.fn(async (p) => (p === shared ? response("text/javascript") : undefined)) };
+  const next = { put: vi.fn(), add: vi.fn() };
+  const caches = {
+    keys: async () => ["unrelated", "ramulus-shell-old", "ramulus-shell-next"],
+    open: vi.fn(async (key) => (key === "ramulus-shell-old" ? previous : next)),
+    delete: vi.fn(),
+  };
+  const fetch = vi.fn(async (path) => {
+    if (path === "/") return response("text/html", html(buildId));
+    if (path === invalid) return response("text/html");
+    return response("text/javascript");
+  });
+  let install!: (event: { waitUntil: (work: Promise<void>) => void }) => void;
+  const self = {
+    addEventListener: (name: string, listener: typeof install) => {
+      if (name === "install") install = listener;
+    },
+  };
+  runInNewContext(source.replace("/* BUILD_MANIFEST */ null", JSON.stringify(manifest)), { self, fetch, caches });
+  const run = () => new Promise<void>((resolve) => install({ waitUntil: resolve }));
+  return { run, fetch, next, caches };
+}
+
+it("reuses unchanged assets from the previous shell and fetches the complete offline graph", async () => {
+  const { run, fetch, next, caches } = harness();
+  await run();
+  expect(fetch.mock.calls.map(([p]) => p)).toEqual(["/", added, view]);
+  expect(next.put.mock.calls.map(([p]) => p).sort()).toEqual(["/", ...manifest.assets].sort());
+  expect(caches.delete).not.toHaveBeenCalled();
+});
+
+it("rejects a different shell even when its vendor asset matches", async () => {
+  const { run, next } = harness("newer");
+  await expect(run()).rejects.toThrow("Web entry changed");
+  expect(next.put).not.toHaveBeenCalled();
+});
+
+it("keeps the previous shell if the server returns an SPA fallback for a required chunk", async () => {
+  const { run, caches } = harness("next", view);
+  await expect(run()).rejects.toThrow("Invalid Web asset");
+  expect(caches.delete).toHaveBeenCalledExactlyOnceWith("ramulus-shell-next");
+});
+
+it("allows direct navigation to the license files without replacing them with the app shell", () => {
+  const origin = "https://ramulus.example";
+  const respondWith = vi.fn();
+  let onFetch!: (event: { request: object; respondWith: typeof respondWith }) => void;
+  const self = {
+    location: { origin },
+    addEventListener(name: string, listener: typeof onFetch) {
+      if (name === "fetch") onFetch = listener;
+    },
+  };
+  runInNewContext(source, { self, URL });
+  for (const file of [
+    "LICENSE",
+    "computer-LICENSE.md",
+    "THIRD_PARTY_NOTICES.md",
+    "TRADEMARKS.md",
+    "dependencies.txt",
+  ]) {
+    const request = { method: "GET", mode: "navigate", url: `${origin}/legal/${file}`, headers: new Headers() };
+    onFetch({ request, respondWith });
+  }
+  expect(respondWith).not.toHaveBeenCalled();
+});

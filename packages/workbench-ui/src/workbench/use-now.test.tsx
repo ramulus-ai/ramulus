@@ -1,0 +1,71 @@
+import { act, cleanup, render } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { TabVisibilityContext } from "../shell/context.ts";
+import { setWindowInactive, useNow, WINDOW_INACTIVE_TICK_FLOOR_MS } from "./use-now.ts";
+
+afterEach(() => {
+  setWindowInactive(false);
+  cleanup();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+function Reading() {
+  return <output>{useNow(true)}</output>;
+}
+
+function Readings({ hidden }: { hidden: boolean }) {
+  return (
+    <TabVisibilityContext.Provider value={hidden}>
+      <Reading />
+      <Reading />
+    </TabVisibilityContext.Provider>
+  );
+}
+
+it("shares one clock and stops ticking when all its views are hidden", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(10_000);
+  const start = vi.spyOn(globalThis, "setInterval");
+  const stop = vi.spyOn(globalThis, "clearInterval");
+  const { container, rerender } = render(<Readings hidden={false} />);
+  const read = () => Array.from(container.querySelectorAll("output"), (value) => Number(value.textContent));
+
+  expect(start).toHaveBeenCalledTimes(1);
+  act(() => vi.advanceTimersByTime(1000));
+  expect(read()).toEqual([11_000, 11_000]);
+
+  rerender(<Readings hidden />);
+  expect(stop).toHaveBeenCalledTimes(1);
+  act(() => vi.advanceTimersByTime(3000));
+  expect(read()).toEqual([11_000, 11_000]);
+
+  rerender(<Readings hidden={false} />);
+  expect(start).toHaveBeenCalledTimes(2);
+  expect(read()).toEqual([14_000, 14_000]);
+});
+
+it("syncs data-window-inactive and throttles sub-15s clocks while window is inactive", () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(20_000);
+  const { container } = render(<Readings hidden={false} />);
+  const read = () => Array.from(container.querySelectorAll("output"), (value) => Number(value.textContent));
+
+  expect(document.documentElement.dataset.windowInactive).toBeUndefined();
+  act(() => vi.advanceTimersByTime(1000));
+  expect(read()).toEqual([21_000, 21_000]);
+
+  act(() => setWindowInactive(true));
+  expect(document.documentElement.dataset.windowInactive).toBe("true");
+  act(() => vi.advanceTimersByTime(5_000));
+  // Should not have ticked after 5s because inactive clocks throttle to 15s floor.
+  expect(read()).toEqual([21_000, 21_000]);
+
+  act(() => vi.advanceTimersByTime(WINDOW_INACTIVE_TICK_FLOOR_MS - 5_000));
+  expect(read()).toEqual([36_000, 36_000]);
+
+  act(() => setWindowInactive(false));
+  expect(document.documentElement.dataset.windowInactive).toBeUndefined();
+  act(() => vi.advanceTimersByTime(1000));
+  expect(read()).toEqual([37_000, 37_000]);
+});

@@ -1,0 +1,1861 @@
+import { once } from "node:events";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer as createHttpServer } from "node:http";
+import { createServer as createNetServer, type Socket } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRequestListener } from "@hono/node-server";
+import {
+  COMPUTER_FRAME_FLAG_KEYFRAME,
+  COMPUTER_FRAME_HEADER_BYTES,
+  COMPUTER_STREAM_PACKET_CONTROL,
+  COMPUTER_STREAM_PACKET_CURSOR_POSE,
+  COMPUTER_STREAM_PACKET_MEDIA,
+  COMPUTER_WS_FLOW_PROTOCOL,
+  Command,
+  type ComputerSession,
+  ComputerSettings,
+  type ComputerTarget,
+  type DeviceGrant,
+  decodeComputerFrameHeader,
+  decodeComputerStreamPacket,
+  decodeCursorPoseBinary,
+  deviceProofPayload,
+  encodeComputerFrameHeader,
+  encodeComputerStreamPacket,
+  type RedeemInvite,
+} from "@ramulus/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { executeCommand } from "../application/commands.ts";
+import type { HostConfig } from "../config.ts";
+import { createHost, type HostInstance } from "../host.ts";
+import { attachServerUpgrade, createApp } from "../server.ts";
+import { encodeControlRpcFrame, PersistentIpcClient } from "./ipc-client.ts";
+
+const cleanup: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  vi.restoreAllMocks();
+  for (const fn of cleanup.splice(0).reverse()) await fn();
+});
+
+const SAMPLE_TARGET: ComputerTarget = {
+  id: "win:100:200",
+  kind: "window",
+  label: "Notes",
+  detail: "Notes App",
+  appName: "Notes",
+  pid: 100,
+  windowId: 200,
+  displayId: null,
+  bounds: { x: 0, y: 0, width: 1280, height: 800 },
+  spaceId: 1,
+  onCurrentSpace: true,
+  backgroundCapable: true,
+  geometryEpoch: 1,
+};
+
+const SENSITIVE_TARGET: ComputerTarget = {
+  ...SAMPLE_TARGET,
+  id: "win:101:201",
+  label: "1Password Vault",
+  appName: "1Password",
+  pid: 101,
+  windowId: 201,
+};
+
+const FOREGROUND_ONLY_TARGET: ComputerTarget = {
+  ...SAMPLE_TARGET,
+  id: "win:102:202",
+  label: "Foreground App",
+  appName: "Notes",
+  pid: 102,
+  windowId: 202,
+  backgroundCapable: false,
+};
+
+function buildRmc2Frame(
+  seq: number,
+  flags = COMPUTER_FRAME_FLAG_KEYFRAME,
+  payload = Buffer.from([0, 0, 0, 1, 0x65]),
+): Buffer {
+  const hdr = Buffer.from(
+    encodeComputerFrameHeader({
+      codec: "h264_annexb",
+      flags,
+      frameSeq: seq,
+      geometryEpoch: 1,
+      width: 1280,
+      height: 800,
+      payloadLen: payload.byteLength,
+      captureTsUs: 10_000 + seq * 16_666,
+    }),
+  );
+  return Buffer.concat([hdr, payload]);
+}
+
+async function startFakeDaemon(
+  options: {
+    targets?: ComputerTarget[];
+    onRpc?: (
+      method: string,
+      params: Record<string, unknown>,
+      id: number | undefined,
+      socket: Socket,
+    ) => unknown | Promise<unknown>;
+    delayMethods?: ReadonlySet<string>;
+  } = {},
+) {
+  // Unix socket paths on macOS have a 103-byte limit, including the caller’s TMPDIR.
+  const dir = mkdtempSync(join(tmpdir(), "ipc-"));
+  const controlPath = join(dir, "c.sock");
+  const mediaPath = join(dir, "m.sock");
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+
+  const rpcCalls: Array<{ method: string; params: Record<string, unknown>; id: number | undefined }> = [];
+  const controlSockets = new Set<Socket>();
+  const mediaSockets = new Map<string, Set<Socket>>();
+  let targets = options.targets ?? [SAMPLE_TARGET, SENSITIVE_TARGET, FOREGROUND_ONLY_TARGET];
+  let createdDisplaySeq = 500;
+
+  const controlServer = createNetServer((sock) => {
+    controlSockets.add(sock);
+    sock.on("error", () => {});
+    let rx: Buffer = Buffer.alloc(0);
+    sock.on("data", (chunk: Buffer) => {
+      rx = rx.length === 0 ? chunk : Buffer.concat([rx, chunk]);
+      while (rx.length >= 4) {
+        const len = rx.readUInt32BE(0);
+        if (rx.length < 4 + len) break;
+        const msg = JSON.parse(rx.subarray(4, 4 + len).toString("utf8")) as {
+          id?: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        rx = rx.subarray(4 + len);
+        rpcCalls.push({ method: msg.method, params: msg.params ?? {}, id: msg.id });
+
+        if (msg.id === undefined) {
+          if (options.onRpc) void options.onRpc(msg.method, msg.params ?? {}, undefined, sock);
+          continue;
+        }
+
+        const reqId = msg.id;
+        const respond = async () => {
+          try {
+            if (options.delayMethods?.has(msg.method)) {
+              await new Promise((resolve) => setTimeout(resolve, 500));
+            }
+            let result: unknown;
+            if (options.onRpc) {
+              const custom = await options.onRpc(msg.method, msg.params ?? {}, reqId, sock);
+              if (custom !== undefined) {
+                if (!sock.destroyed) sock.write(encodeControlRpcFrame({ jsonrpc: "2.0", id: reqId, result: custom }));
+                return;
+              }
+            }
+            switch (msg.method) {
+              case "daemon.hello":
+                result = {
+                  version: "0.2.0",
+                  protocolVersion: 2,
+                  platform: "macos",
+                  arch: "arm64",
+                  encoders: ["videotoolbox", "h264", "hevc", "lossless"],
+                  capabilities: { virtualDisplay: true, pointerShape: true, backgroundInput: true },
+                };
+                break;
+              case "daemon.configure":
+              case "stream.reconfigure":
+              case "stream.request_idr":
+              case "stream.close":
+                result = { ok: true };
+                break;
+              case "permissions.status":
+                result = { daemonRunning: true, accessibility: true, screenRecording: true };
+                break;
+              case "targets.list":
+                result = targets;
+                break;
+              case "display.list":
+                result = [];
+                break;
+              case "display.create": {
+                const id = ++createdDisplaySeq;
+                const width = Number(msg.params?.width ?? 1440);
+                const height = Number(msg.params?.height ?? 900);
+                const scale = Number(msg.params?.scale ?? 2);
+                const name = String(msg.params?.name ?? "Virtual Display");
+                result = {
+                  displayId: id,
+                  name,
+                  width,
+                  height,
+                  x: 1920,
+                  y: 0,
+                  scale,
+                  ownerSessionId: null,
+                };
+                targets.push({
+                  id: `display:${id}`,
+                  kind: "virtual_display",
+                  label: name,
+                  detail: `${width}×${height}`,
+                  appName: null,
+                  pid: null,
+                  windowId: null,
+                  displayId: id,
+                  bounds: { x: 1920, y: 0, width, height },
+                  pixelScale: scale,
+                  spaceId: null,
+                  onCurrentSpace: true,
+                  backgroundCapable: true,
+                  geometryEpoch: 1,
+                });
+                break;
+              }
+              case "display.remove": {
+                const removeId = Number(msg.params?.displayId);
+                const idx = targets.findIndex((t) => t.displayId === removeId && t.kind === "virtual_display");
+                if (idx >= 0) targets.splice(idx, 1);
+                result = { ok: true };
+                break;
+              }
+              case "stream.open":
+                result = { streamId: "stream-1", width: 1280, height: 800, codec: "h264_annexb", geometryEpoch: 1 };
+                break;
+              case "cursor.hit_test":
+                result = { shape: "default", role: "AXButton", elementRect: null, interactive: true };
+                break;
+              case "input.pointer":
+              case "input.key":
+              case "input.text":
+                result = { effect: "confirmed" };
+                break;
+              case "agent.tool": {
+                const toolName = String(msg.params?.name ?? "");
+                const toolArgs = (msg.params?.args ?? {}) as Record<string, unknown>;
+                const forbidden = ["targetId", "geometryEpoch", "display_id", "code", "output_path"].filter(
+                  (k) => k in toolArgs,
+                );
+                if (forbidden.length > 0) {
+                  result = {
+                    isError: true,
+                    content: [{ type: "text", text: `unknown arguments: ${forbidden.join(", ")}` }],
+                    structuredContent: { code: "invalid_arguments" },
+                  };
+                  break;
+                }
+                if (toolName === "get_window_state") {
+                  result = {
+                    isError: false,
+                    content: [{ type: "text", text: "ok" }],
+                    structuredContent: {
+                      window_id: toolArgs.window_id,
+                      pid: toolArgs.pid,
+                      snapshot_id: "s00000001",
+                      elements: [{ element_token: "s00000001:0", role: "AXButton", label: "OK" }],
+                      tree_markdown: '[0] AXButton "OK"',
+                    },
+                  };
+                } else if (toolName === "run_steps") {
+                  const steps = Array.isArray(toolArgs.steps) ? toolArgs.steps : [];
+                  result = {
+                    isError: false,
+                    content: [{ type: "text", text: `run_steps: ${steps.length}/${steps.length} steps ok` }],
+                    structuredContent: {
+                      ok: true,
+                      total: steps.length,
+                      executed: steps.length,
+                      failed_step: null,
+                      steps: steps.map(() => ({ ok: true })),
+                    },
+                  };
+                } else if (toolName === "run_script") {
+                  if (typeof toolArgs.script !== "string" || !toolArgs.script.trim()) {
+                    result = {
+                      isError: true,
+                      content: [{ type: "text", text: "`script` must be a non-empty string" }],
+                      structuredContent: { ok: false, code: "invalid_script" },
+                    };
+                  } else {
+                    result = {
+                      isError: false,
+                      content: [{ type: "text", text: "run_script: ok" }],
+                      structuredContent: {
+                        ok: true,
+                        value: { computed: 42 },
+                        console: ["hi"],
+                      },
+                    };
+                  }
+                } else if (toolName === "start_recording" || toolName === "stop_recording") {
+                  result = {
+                    isError: false,
+                    content: [{ type: "text", text: "ok" }],
+                    structuredContent: {
+                      recording: toolName === "start_recording",
+                      output_dir: toolArgs.output_dir ?? "/tmp/rec",
+                      last_video_path: "/tmp/rec/recording.mp4",
+                    },
+                  };
+                } else {
+                  result = {
+                    isError: false,
+                    content: [{ type: "text", text: "ok" }],
+                    structuredContent: { effect: "confirmed", path: "ax" },
+                  };
+                }
+                break;
+              }
+              default:
+                result = { ok: true };
+            }
+            if (!sock.destroyed) sock.write(encodeControlRpcFrame({ jsonrpc: "2.0", id: reqId, result }));
+          } catch (err) {
+            const e = err as { code?: number; rpcCode?: string; message?: string };
+            if (!sock.destroyed) {
+              sock.write(
+                encodeControlRpcFrame({
+                  jsonrpc: "2.0",
+                  id: reqId,
+                  error: {
+                    code: e.code ?? -32000,
+                    message: e.message ?? "Error",
+                    ...(e.rpcCode ? { data: { code: e.rpcCode } } : {}),
+                  },
+                }),
+              );
+            }
+          }
+        };
+        void respond();
+      }
+    });
+    sock.once("close", () => controlSockets.delete(sock));
+  });
+
+  const mediaServer = createNetServer((sock) => {
+    let rx: Buffer = Buffer.alloc(0);
+    let streamId: string | null = null;
+    sock.on("data", (chunk: Buffer) => {
+      rx = rx.length === 0 ? chunk : Buffer.concat([rx, chunk]);
+      if (!streamId && rx.length >= 4) {
+        const len = rx.readUInt32LE(0);
+        if (rx.length >= 4 + len) {
+          streamId = rx.subarray(4, 4 + len).toString("utf8");
+          let set = mediaSockets.get(streamId);
+          if (!set) {
+            set = new Set();
+            mediaSockets.set(streamId, set);
+          }
+          set.add(sock);
+          sock.once("close", () => set?.delete(sock));
+        }
+      }
+    });
+  });
+
+  const stop = async () => {
+    for (const s of controlSockets) s.destroy();
+    for (const set of mediaSockets.values()) for (const s of set) s.destroy();
+    await Promise.all([
+      new Promise<void>((r) => controlServer.close(() => r())),
+      new Promise<void>((r) => mediaServer.close(() => r())),
+    ]);
+  };
+  cleanup.push(stop);
+
+  controlServer.listen(controlPath);
+  mediaServer.listen(mediaPath);
+  await Promise.all([once(controlServer, "listening"), once(mediaServer, "listening")]);
+
+  return {
+    controlPath,
+    mediaPath,
+    rpcCalls,
+    setTargets(next: ComputerTarget[]) {
+      targets = next;
+    },
+    pushNotify(method: string, params: unknown) {
+      const frame = encodeControlRpcFrame({ jsonrpc: "2.0", method, params });
+      for (const s of controlSockets) s.write(frame);
+    },
+    pushMedia(streamId: string, rmc2Frame: Buffer) {
+      const set = mediaSockets.get(streamId);
+      if (!set) return;
+      for (const s of set) s.write(rmc2Frame);
+    },
+    dropControlConnections() {
+      for (const s of controlSockets) s.destroy();
+    },
+    close: stop,
+    mediaSockets,
+  };
+}
+
+async function startHostServer(daemon: Awaited<ReturnType<typeof startFakeDaemon>>, options: { dir?: string } = {}) {
+  const home = options.dir ?? mkdtempSync(join(tmpdir(), "ramulus-cua-host-"));
+  if (!options.dir) cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+  const config: HostConfig = {
+    home,
+    dataDir: join(home, "host"),
+    personalDir: join(home, "personal"),
+    host: "127.0.0.1",
+    port: 0,
+    webDist: null,
+    hostName: "Computer Test Host",
+  };
+  const ipc = new PersistentIpcClient({
+    socketPath: daemon.controlPath,
+    mediaSocketPath: daemon.mediaPath,
+    autoConnect: false,
+  });
+  await ipc.connect();
+  const host = createHost(config, {
+    adapters: [],
+    probeOnStart: false,
+    computerIpc: ipc,
+    routes: [{ kind: "lan", origin: "https://lan.example" }],
+  });
+  const app = createApp(host);
+  const http = createHttpServer(getRequestListener(app.fetch, { overrideGlobalObjects: false }));
+  const detachUpgrade = attachServerUpgrade(http, host);
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const addr = http.address();
+  if (!addr || typeof addr === "string") throw new Error("Expected TCP address");
+  const origin = `http://127.0.0.1:${addr.port}`;
+
+  const stop = async () => {
+    detachUpgrade();
+    http.close();
+    http.closeAllConnections();
+    await once(http, "close");
+    await host.close();
+  };
+  cleanup.push(stop);
+
+  return { home, config, host, ipc, origin, stop };
+}
+
+function createAgentSession(host: HostInstance, opts?: { permissionMode?: "read-only" | "ask" | "auto" | "full" }) {
+  const wsDir = join(host.config.home, `ws-${Math.random().toString(36).slice(2, 8)}`);
+  mkdirSync(wsDir, { recursive: true });
+  const project = { id: "p-cua", name: "CUA Project", personal: false, createdAt: Date.now() };
+  const workspace = {
+    id: `w-${Math.random().toString(36).slice(2, 8)}`,
+    projectId: project.id,
+    hostId: host.hostId,
+    name: "CUA WS",
+    path: wsDir,
+    branch: null,
+    primary: false,
+    worktree: false,
+    role: null,
+    unavailable: null,
+    archived: false,
+    createdAt: Date.now(),
+  };
+  const agent = {
+    id: `a-${Math.random().toString(36).slice(2, 8)}`,
+    workspaceId: workspace.id,
+    title: "CUA Agent",
+    executor: "codex",
+    model: null,
+    effort: null,
+    permissionMode: opts?.permissionMode ?? ("auto" as const),
+    parentId: null,
+    forkOf: null,
+    state: "idle" as const,
+    attention: null,
+    unread: false,
+    archived: false,
+    pinned: false,
+    nativeRef: null,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  host.repo.write(() => {
+    if (!host.repo.project(project.id)) host.repo.saveProject(project);
+    host.repo.saveWorkspace(workspace);
+    host.repo.saveAgent(agent);
+  });
+  const principal = host.agentAccess.principalForAgent(agent.id)!;
+  const token = host.agentAccess.issueSessionToken(agent.id)!;
+  return { agent, workspace, principal, token };
+}
+
+async function redeemDevice(host: HostInstance, capabilities: DeviceGrant["capabilities"]) {
+  const invite = host.devices.issue({ scope: "all_workspaces", workspaceIds: [], capabilities })!;
+  const key = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  if (!("publicKey" in key)) throw new Error("Expected keypair");
+  const input: RedeemInvite = {
+    id: invite.id,
+    code: invite.code,
+    name: "Test Phone",
+    deviceToken: Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"),
+    devicePublicKey: Buffer.from(await crypto.subtle.exportKey("spki", key.publicKey)).toString("base64url"),
+    proof: "",
+  };
+  input.proof = Buffer.from(
+    await crypto.subtle.sign("Ed25519", key.privateKey, deviceProofPayload(invite.hostId, input)),
+  ).toString("base64url");
+  const grant = host.devices.redeem(input, false)!;
+  const headers = {
+    authorization: `Ramulus-Device ${input.deviceToken}`,
+    "x-ramulus-host": invite.hostId,
+    "x-ramulus-epoch": invite.dataEpoch,
+    "content-type": "application/json",
+  };
+  return { grant, headers };
+}
+
+describe("PersistentIpcClient", () => {
+  it("pushes daemon.hello + daemon.configure, handles $/cancel on AbortSignal, receives media frames, and reconnects", async () => {
+    const daemon = await startFakeDaemon({ delayMethods: new Set(["agent.tool"]) });
+    const ipc = new PersistentIpcClient({
+      socketPath: daemon.controlPath,
+      mediaSocketPath: daemon.mediaPath,
+      getSettings: () => ComputerSettings.parse({ streaming: { maxFps: 120 } }),
+    });
+    cleanup.push(() => ipc.close());
+
+    expect(await ipc.connect()).toBe(true);
+    expect(ipc.isConnected()).toBe(true);
+    expect(ipc.helloInfo()?.encoders).toEqual(["videotoolbox", "h264", "hevc", "lossless"]);
+    expect(daemon.rpcCalls.map((c) => c.method)).toEqual(["daemon.hello", "daemon.configure"]);
+    expect(daemon.rpcCalls[1]?.params).toMatchObject({ maxFps: 120 });
+
+    // AbortSignal forwards $/cancel
+    const ac = new AbortController();
+    const pending = ipc.agentTool({ name: "slow", args: {} }, ac.signal);
+    await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "agent.tool")).toBe(true));
+    ac.abort(new Error("user_aborted"));
+    await expect(pending).rejects.toThrow("user_aborted");
+    await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "$/cancel")).toBe(true));
+
+    // Media Binary Pipe receives 32B RMC2 frames
+    const receivedFrames: { seq: number; payload: Uint8Array }[] = [];
+    const unsub = ipc.subscribeMedia("stream-1", (f) =>
+      receivedFrames.push({ seq: f.meta.frameSeq, payload: f.payload }),
+    );
+    await vi.waitFor(() => expect(daemon.mediaSockets.get("stream-1")?.size).toBe(1));
+    const largePayload = Buffer.alloc(80 * 1024, 47);
+    const split = buildRmc2Frame(8, 0, largePayload);
+    daemon.pushMedia("stream-1", Buffer.concat([buildRmc2Frame(7), split.subarray(0, 11)]));
+    await vi.waitFor(() => expect(receivedFrames.map((f) => f.seq)).toEqual([7]));
+    daemon.pushMedia("stream-1", split.subarray(11, 47));
+    daemon.pushMedia("stream-1", Buffer.concat([split.subarray(47), buildRmc2Frame(9)]));
+    await vi.waitFor(() => expect(receivedFrames.map((f) => f.seq)).toEqual([7, 8, 9]));
+    expect(Buffer.from(receivedFrames[1]?.payload ?? [])).toEqual(largePayload);
+    unsub();
+
+    // Reconnects with backoff when control socket drops
+    const reconnected = new Promise<void>((resolve) => ipc.once("connected", () => resolve()));
+    daemon.dropControlConnections();
+    await reconnected;
+    expect(ipc.isConnected()).toBe(true);
+  });
+});
+
+describe("ComputerCoordinator, MediaBroker & HTTP/WS/WebRTC", () => {
+  it.each([
+    { platform: "linux", mime: "image/png" },
+    { platform: "macos", mime: "image/jpeg" },
+  ])("uses the $platform window screenshot schema and reports $mime", async ({ platform, mime }) => {
+    const daemon = await startFakeDaemon({
+      onRpc(method, params) {
+        if (method === "daemon.hello") {
+          return {
+            version: "0.2.0",
+            protocolVersion: 2,
+            platform,
+            arch: "aarch64",
+            encoders: ["lossless"],
+            capabilities: { virtualDisplay: false, pointerShape: true, backgroundInput: true },
+          };
+        }
+        if (method === "agent.tool" && params.name === "get_window_state") {
+          expect(params.args).toMatchObject({
+            pid: SAMPLE_TARGET.pid,
+            window_id: SAMPLE_TARGET.windowId,
+            include_screenshot: true,
+          });
+          if (platform === "macos") {
+            expect(params.args).toMatchObject({ screenshot_format: "jpeg", screenshot_quality: expect.any(Number) });
+          } else {
+            expect(params.args).not.toHaveProperty("screenshot_format");
+            expect(params.args).not.toHaveProperty("screenshot_quality");
+          }
+          return {
+            structuredContent: {
+              screenshot_b64: "mock-image-bytes",
+              screenshot_mime_type: mime,
+              screenshot_width: SAMPLE_TARGET.bounds.width,
+              screenshot_height: SAMPLE_TARGET.bounds.height,
+            },
+          };
+        }
+      },
+    });
+    const { host } = await startHostServer(daemon);
+    const actor = { kind: "local-operator", actorId: "local-operator" } as const;
+    const session = await host.computer.openSession({ targetId: SAMPLE_TARGET.id }, actor);
+
+    await expect(host.computer.inspect(session.id, { screenshot: "jpeg" }, actor)).resolves.toMatchObject({
+      screenshotBase64: "mock-image-bytes",
+      screenshotMime: mime,
+      width: SAMPLE_TARGET.bounds.width,
+      height: SAMPLE_TARGET.bounds.height,
+    });
+  });
+
+  it("never substitutes the display when a window's owner cannot be verified", async () => {
+    const unattributedWindow = { ...SAMPLE_TARGET, pid: null };
+    const daemon = await startFakeDaemon({ targets: [unattributedWindow] });
+    const { host } = await startHostServer(daemon);
+    const actor = { kind: "local-operator", actorId: "local-operator" } as const;
+    const session = await host.computer.openSession({ targetId: unattributedWindow.id }, actor);
+
+    await expect(host.computer.inspect(session.id, { screenshot: "png" }, actor)).rejects.toMatchObject({
+      code: "surface_identity_unproven",
+    });
+    expect(daemon.rpcCalls).not.toContainEqual(expect.objectContaining({ method: "agent.tool" }));
+  });
+
+  it("retires only the upgraded viewers on a closing HTTP listener", async () => {
+    const daemon = await startFakeDaemon();
+    const { host, origin } = await startHostServer(daemon);
+    const actor = { kind: "local-operator", actorId: "local-operator" } as const;
+    const session = await host.computer.openSession({ targetId: SAMPLE_TARGET.id }, actor);
+    const listener = createHttpServer();
+    const detach = attachServerUpgrade(listener, host);
+    cleanup.push(() => {
+      detach();
+      if (listener.listening) listener.close();
+    });
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const address = listener.address();
+    if (!address || typeof address === "string") throw new Error("Expected TCP address");
+
+    const connect = async (base: string) => {
+      const { ticket, wsPath } = host.mediaBroker.issueStreamTicket(session.id, actor);
+      const socket = new WebSocket(base + wsPath, ["ramulus-computer-v2", `ramulus-stream-ticket.${ticket}`]);
+      cleanup.push(() => socket.terminate());
+      await once(socket, "open");
+      return socket;
+    };
+    const retained = await connect(origin.replace("http://", "ws://"));
+    const retired = await connect(`ws://127.0.0.1:${address.port}`);
+    const listenerClosed = once(listener, "close");
+    const viewerClosed = once(retired, "close");
+    detach();
+    listener.close();
+    await Promise.all([listenerClosed, viewerClosed]);
+
+    expect(retained.readyState).toBe(WebSocket.OPEN);
+    await vi.waitFor(() => expect(daemon.mediaSockets.get("stream-1")?.size).toBe(1));
+    const nextFrame = once(retained, "message");
+    daemon.pushMedia("stream-1", buildRmc2Frame(42));
+    const [packet] = await nextFrame;
+    expect(decodeComputerStreamPacket(new Uint8Array(packet))?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+  });
+
+  it("authenticates Path A Binary WS via single-use 30s stream-ticket, checks Origin, streams binary packets, and revokes lease on disconnect", async () => {
+    const daemon = await startFakeDaemon();
+    const h = await startHostServer(daemon);
+    const authHeaders = { authorization: `Bearer ${h.host.token}`, "content-type": "application/json" };
+
+    // Open session
+    const openRes = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ targetId: SAMPLE_TARGET.id }),
+    });
+    expect(openRes.status).toBe(201);
+    const session = (await openRes.json()) as ComputerSession;
+
+    // Issue single-use stream ticket
+    const ticketRes = await fetch(`${h.origin}/api/computer/sessions/${session.id}/stream-ticket`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(ticketRes.status).toBe(201);
+    const { ticket, wsPath } = (await ticketRes.json()) as { ticket: string; wsPath: string };
+    const wsUrl = h.origin.replace("http://", "ws://") + wsPath;
+
+    // Untrusted Origin must be rejected
+    await expect(
+      new Promise((_, reject) => {
+        const evil = new WebSocket(wsUrl, ["ramulus-computer-v2", `ramulus-stream-ticket.${ticket}`], {
+          origin: "https://evil.example",
+        });
+        evil.on("unexpected-response", (_req, res) => reject(res.statusCode));
+        evil.on("error", () => {});
+      }),
+    ).rejects.toBe(403);
+
+    // Valid loopback origin consumes ticket
+    const ws = new WebSocket(
+      wsUrl,
+      [COMPUTER_WS_FLOW_PROTOCOL, "ramulus-computer-v2", `ramulus-stream-ticket.${ticket}`],
+      {
+        origin: "http://127.0.0.1:5173",
+      },
+    );
+    await once(ws, "open");
+    expect(ws.protocol).toBe(COMPUTER_WS_FLOW_PROTOCOL);
+    await vi.waitFor(() => expect(daemon.mediaSockets.get("stream-1")?.size).toBe(1));
+
+    // Replaying the same single-use ticket must fail
+    await expect(
+      new Promise((_, reject) => {
+        const replay = new WebSocket(wsUrl, ["ramulus-computer-v2", `ramulus-stream-ticket.${ticket}`]);
+        replay.on("unexpected-response", (_req, res) => reject(res.statusCode));
+        replay.on("error", () => {});
+      }),
+    ).rejects.toBe(401);
+
+    // Verify 0x01 Media RMC2, 0x03 20B cursor.pose, and 0x02 stream.stats binary packets (zero Base64)
+    const packets: Array<{ type: number; payload: Uint8Array }> = [];
+    ws.on("message", (data: Buffer) => {
+      const pkt = decodeComputerStreamPacket(data);
+      if (pkt) packets.push({ type: pkt.packetType, payload: pkt.payload });
+    });
+
+    daemon.pushMedia("stream-1", buildRmc2Frame(11));
+    daemon.pushNotify("cursor.pose", {
+      sessionId: session.id,
+      actorId: "agent-1",
+      actorKind: "agent",
+      nx: 0.4,
+      ny: 0.6,
+      rotationRad: 0.2,
+      action: "move",
+      seq: 55,
+    });
+    daemon.pushNotify("stream.stats", {
+      streamId: "stream-1",
+      fps: 60,
+      encodeUs: 900,
+      bitrateBps: 8_000_000,
+      geometryEpoch: 1,
+      droppedFrames: 0,
+      idlePaused: false,
+    });
+
+    await vi.waitFor(() => expect(packets.length).toBeGreaterThanOrEqual(3));
+    const mediaPkt = packets.find((p) => p.type === COMPUTER_STREAM_PACKET_MEDIA)!;
+    expect(decodeComputerFrameHeader(mediaPkt.payload)?.frameSeq).toBe(11);
+    expect(mediaPkt.payload.byteLength).toBe(COMPUTER_FRAME_HEADER_BYTES + 5);
+
+    const posePkt = packets.find((p) => p.type === COMPUTER_STREAM_PACKET_CURSOR_POSE)!;
+    expect(posePkt.payload.byteLength).toBe(20);
+    expect(decodeCursorPoseBinary(posePkt.payload)?.seq).toBe(55);
+
+    const statsPkt = packets.find(
+      (p) =>
+        p.type === COMPUTER_STREAM_PACKET_CONTROL &&
+        JSON.parse(new TextDecoder().decode(p.payload)).type === "stream.stats",
+    )!;
+    expect(JSON.parse(new TextDecoder().decode(statsPkt.payload)).fps).toBe(60);
+
+    const mediaSequences = () =>
+      packets
+        .filter((packet) => packet.type === COMPUTER_STREAM_PACKET_MEDIA)
+        .map((packet) => decodeComputerFrameHeader(packet.payload)?.frameSeq);
+    daemon.pushMedia("stream-1", Buffer.concat(Array.from({ length: 54 }, (_, i) => buildRmc2Frame(12 + i, 0))));
+    await vi.waitFor(() => expect(mediaSequences()).toHaveLength(48));
+    expect(mediaSequences().at(-1)).toBe(58);
+    ws.send(
+      encodeComputerStreamPacket(
+        COMPUTER_STREAM_PACKET_CONTROL,
+        new TextEncoder().encode(JSON.stringify({ type: "stream.frame_ack", frameSeq: 58 })),
+      ),
+    );
+    await vi.waitFor(() => expect(daemon.rpcCalls.some((c) => c.method === "stream.request_idr")).toBe(true));
+    daemon.pushMedia("stream-1", Buffer.concat([buildRmc2Frame(66, 0), buildRmc2Frame(67)]));
+    await vi.waitFor(() => expect(mediaSequences().at(-1)).toBe(67));
+    expect(mediaSequences()).toHaveLength(49);
+    expect(mediaSequences()).not.toContain(66);
+
+    // Take human control lease, then close WS -> lease revoked immediately on disconnect
+    const leaseRes = await fetch(`${h.origin}/api/computer/sessions/${session.id}/lease`, {
+      method: "POST",
+      headers: authHeaders,
+    });
+    expect(leaseRes.status).toBe(201);
+    expect(h.host.computer.getSession(session.id).state).toBe("human_control");
+
+    ws.close();
+    await once(ws, "close");
+    await vi.waitFor(() => expect(h.host.computer.getSession(session.id).controller.kind).toBe("none"));
+    expect(h.host.computer.getSession(session.id).state).toBe("observing");
+  });
+
+  it("enforces single-writer lease, human preemption, and deterministic revocation on input_unknown", async () => {
+    let forceUnknown = false;
+    const daemon = await startFakeDaemon({
+      delayMethods: new Set(["agent.tool"]),
+      onRpc: (method) => {
+        if (method === "input.pointer" && forceUnknown) {
+          throw { code: -32001, rpcCode: "input_unknown", message: "Input outcome unknown" };
+        }
+        return undefined;
+      },
+    });
+    const h = await startHostServer(daemon);
+    const { agent, principal, token } = createAgentSession(h.host);
+    const agentActor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+    const humanActor = { kind: "local-operator" as const, actorId: "local-operator" };
+
+    const session = await h.host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: agent.id }, agentActor);
+    const agentLease = h.host.computer.takeControl(session.id, agentActor);
+    expect(h.host.computer.getSession(session.id).state).toBe("agent_acting");
+
+    // Start an in-flight agent batch call and preempt with human takeControl
+    const inFlightBatch = h.host.computer.batch(session.id, [{ op: "click", token: "btn" }], agentActor);
+    const humanLease = h.host.computer.takeControl(session.id, humanActor);
+    expect(humanLease.holderKind).toBe("human");
+    expect(h.host.computer.getSession(session.id).controller.leaseId).toBe(humanLease.id);
+    await expect(inFlightBatch).rejects.toMatchObject({ code: "cancelled" });
+
+    // Agent cannot preempt human lease
+    expect(() => h.host.computer.takeControl(session.id, agentActor)).toThrow(/Human operator holds active control/);
+
+    // Raw input must present the current lease and come from its holder.
+    const action = { kind: "click", nx: 0.5, ny: 0.5, geometryEpoch: 1 } as const;
+    const rawInputCalls = () => daemon.rpcCalls.filter((entry) => entry.method === "input.pointer").length;
+    const beforeDeniedInput = rawInputCalls();
+    await expect(h.host.computer.dispatchInput(session.id, { action }, humanActor)).rejects.toMatchObject({
+      status: 409,
+      code: "lease_inactive",
+    });
+    await expect(
+      h.host.computer.dispatchInput(
+        session.id,
+        { leaseId: humanLease.id, action },
+        { ...humanActor, actorId: "another-operator" },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: "lease_inactive" });
+    expect(rawInputCalls()).toBe(beforeDeniedInput);
+
+    // Deterministic lease revocation on input_unknown + audit log
+    forceUnknown = true;
+    await expect(
+      h.host.computer.dispatchInput(
+        session.id,
+        { leaseId: humanLease.id, action: { kind: "click", nx: 0.5, ny: 0.5, geometryEpoch: 1 } },
+        humanActor,
+      ),
+    ).rejects.toMatchObject({ code: "input_unknown" });
+
+    expect(h.host.computer.getSession(session.id).controller.kind).toBe("none");
+    const audits = h.host.repo.computerAuditEvents(session.id);
+    expect(audits.some((a) => a.eventType === "input_unknown" && a.outcome === "unknown")).toBe(true);
+    expect(audits.some((a) => a.eventType === "lease.preempted")).toBe(true);
+
+    // Ensure old agent lease is inactive
+    expect(agentLease.id).not.toBe(humanLease.id);
+    expect(token).toBeTruthy();
+  });
+
+  it("enforces Agent safety fence (blocklist, allowlist, rate limit -> 403) and auto-handoff on password field", async () => {
+    let hitRole = "AXButton";
+    const daemon = await startFakeDaemon({
+      onRpc: (method) => {
+        if (method === "cursor.hit_test") {
+          return { shape: "text", role: hitRole, elementRect: null, interactive: true };
+        }
+        return undefined;
+      },
+    });
+    const h = await startHostServer(daemon);
+    h.host.computer.updateSettings(ComputerSettings.parse({ safety: { maxActionsPerMinute: 2 } }), {
+      kind: "local-operator",
+      actorId: "local-operator",
+    });
+    const { agent, token } = createAgentSession(h.host);
+    const agentHeaders = { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" };
+
+    // 1. Blocked app -> 403
+    const blockedRes = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({ targetId: SENSITIVE_TARGET.id }),
+    });
+    expect(blockedRes.status).toBe(403);
+    expect((await blockedRes.json()).error.code).toBe("sensitive_app_blocked");
+
+    // 2. Open allowed app, trigger sliding-window rate limit after 2 actions -> 403
+    const openRes = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: agentHeaders,
+      body: JSON.stringify({ targetId: SAMPLE_TARGET.id, agentId: agent.id }),
+    });
+    expect(openRes.status).toBe(201);
+    const session = (await openRes.json()) as ComputerSession;
+
+    const actOnce = () =>
+      fetch(`${h.origin}/api/computer/sessions/${session.id}/act`, {
+        method: "POST",
+        headers: agentHeaders,
+        body: JSON.stringify({ token: "el-1", op: "click" }),
+      });
+    expect((await actOnce()).status).toBe(200);
+    expect((await actOnce()).status).toBe(200);
+    const rateLimited = await actOnce();
+    expect(rateLimited.status).toBe(403);
+    expect((await rateLimited.json()).error.code).toBe("rate_limit_exceeded");
+
+    // 3. Password field triggers auto-handoff + computer.handoff.requested event
+    // Close first session so single-writer target lease is free for s2
+    await fetch(`${h.origin}/api/computer/sessions/${session.id}`, {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${h.host.token}` },
+    });
+    const events: string[] = [];
+    const unsub = h.host.repo.subscribe((ev) => {
+      if ("seq" in ev) events.push(ev.type);
+    });
+    cleanup.push(unsub);
+
+    const { agent: a2, token: t2 } = createAgentSession(h.host);
+    const s2 = (await (
+      await fetch(`${h.origin}/api/computer/sessions`, {
+        method: "POST",
+        headers: { authorization: `Ramulus-Agent ${t2}`, "content-type": "application/json" },
+        body: JSON.stringify({ targetId: SAMPLE_TARGET.id, agentId: a2.id }),
+      })
+    ).json()) as ComputerSession;
+
+    hitRole = "AXSecureTextField";
+    const pwdInput = await fetch(`${h.origin}/api/computer/sessions/${s2.id}/input`, {
+      method: "POST",
+      headers: { authorization: `Ramulus-Agent ${t2}`, "content-type": "application/json" },
+      body: JSON.stringify({ action: { kind: "click", nx: 0.5, ny: 0.5, geometryEpoch: 1 } }),
+    });
+    expect(pwdInput.status).toBe(403);
+    expect((await pwdInput.json()).error.code).toBe("sensitive_handoff_triggered");
+    expect(h.host.computer.getSession(s2.id).state).toBe("handoff_waiting");
+    expect(events).toContain("computer.handoff.requested");
+
+    // 4. Human-only routes & commands refuse Ramulus-Agent with 403
+    const resumeAttempt = await fetch(`${h.origin}/api/computer/sessions/${s2.id}/handoff/resume`, {
+      method: "POST",
+      headers: { authorization: `Ramulus-Agent ${t2}`, "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(resumeAttempt.status).toBe(403);
+
+    const cmdAttempt = await fetch(`${h.origin}/api/commands`, {
+      method: "POST",
+      headers: { authorization: `Ramulus-Agent ${t2}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        type: "computer.emergencyStop",
+        commandId: "c-agent-estop-1",
+      }),
+    });
+    expect(cmdAttempt.status).toBe(403);
+  });
+
+  it("supports Smart Isolation virtual display creation/cleanup, emergencyStop, SQLite persistence across restarts, and capacity tags", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-cua-persist-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const daemon = await startFakeDaemon({ delayMethods: new Set(["run_script"]) });
+    const h1 = await startHostServer(daemon, { dir });
+
+    expect(h1.host.peers.localCapacity().platform.tags).toEqual(
+      expect.arrayContaining(["computer:ready", "display:virtual", "encoder:videotoolbox"]),
+    );
+
+    const { agent, principal } = createAgentSession(h1.host);
+    const actor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+
+    // Opening a non-background-capable window in "smart" mode auto-creates a virtual display
+    const session = await h1.host.computer.openSession(
+      { targetId: FOREGROUND_ONLY_TARGET.id, agentId: agent.id, lifecycle: "workspace" },
+      actor,
+    );
+    expect(daemon.rpcCalls.some((c) => c.method === "display.create")).toBe(true);
+
+    // Emergency stop command revokes lease, cancels in-flight RPC, sets state to stopped, and audits
+    h1.host.computer.takeControl(session.id, actor);
+    const estopReceipt = await executeCommand(h1.host, {
+      type: "computer.emergencyStop",
+      commandId: "c-estop-human-1",
+      sessionId: session.id,
+      reason: "test_stop",
+    } as Command);
+    expect(estopReceipt.status).toBe("accepted");
+    expect(h1.host.computer.getSession(session.id).state).toBe("stopped");
+    expect(h1.host.computer.getSession(session.id).controller.kind).toBe("none");
+
+    // Persist updated settings
+    const nextSettings = ComputerSettings.parse({ streaming: { qualityPreset: "smooth", maxFps: 120 } });
+    const settingsReceipt = await executeCommand(h1.host, {
+      type: "computer.settings.update",
+      commandId: "c-settings-1",
+      settings: nextSettings,
+    } as Command);
+    expect(settingsReceipt.status).toBe("accepted");
+
+    await h1.stop();
+
+    // Restart Host on the same data directory and confirm SQLite state survived
+    const h2 = await startHostServer(daemon, { dir });
+    expect(h2.host.computer.getSession(session.id).state).toBe("stopped");
+    expect(h2.host.computer.getSettings().streaming.qualityPreset).toBe("smooth");
+    expect(h2.host.repo.computerAuditEvents(session.id).some((e) => e.eventType === "emergency_stop")).toBe(true);
+  });
+
+  it("enforces DeviceGrant computer capability, serves Path C Relay HTTP stream, and negotiates Path B WebRTC", async () => {
+    const daemon = await startFakeDaemon();
+    const h = await startHostServer(daemon);
+
+    const noCompDevice = await redeemDevice(h.host, ["read", "operate"]);
+    const ctrlDevice = await redeemDevice(h.host, ["read", "computer"]);
+
+    // Device without computer capability cannot open session
+    const openDenied = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: noCompDevice.headers,
+      body: JSON.stringify({ targetId: SAMPLE_TARGET.id }),
+    });
+    expect(openDenied.status).toBe(403);
+
+    // Computer-authorized device can open session via /api/commands
+    const openCmdRes = await fetch(`${h.origin}/api/commands`, {
+      method: "POST",
+      headers: ctrlDevice.headers,
+      body: JSON.stringify({
+        type: "computer.session.open",
+        commandId: "c-dev-open-1",
+        targetId: SAMPLE_TARGET.id,
+      }),
+    });
+    expect(openCmdRes.status).toBe(200);
+    const openReceipt = (await openCmdRes.json()) as { status: string; result?: { sessionId: string } };
+    expect(openReceipt.status).toBe("accepted");
+    const sessionId = openReceipt.result!.sessionId;
+
+    const probeUrl = `${h.origin}/api/computer/sessions/${sessionId}/control`;
+    const probeBody = JSON.stringify({ type: "stream.ping", id: 4 });
+    expect((await fetch(probeUrl, { method: "POST", headers: noCompDevice.headers, body: probeBody })).status).toBe(
+      403,
+    );
+    const probe = await fetch(probeUrl, { method: "POST", headers: ctrlDevice.headers, body: probeBody });
+    expect(probe.status).toBe(200);
+    expect(await probe.json()).toEqual({ type: "stream.pong", id: 4 });
+    expect((await fetch(probeUrl, { method: "POST", body: probeBody })).status).toBe(401);
+
+    // Device without computer capability is denied Path C Relay HTTP stream; computer device can open it
+    expect(
+      (await fetch(`${h.origin}/api/computer/sessions/${sessionId}/stream-http`, { headers: noCompDevice.headers }))
+        .status,
+    ).toBe(403);
+    const httpAc = new AbortController();
+    cleanup.push(() => httpAc.abort());
+    const streamRes = await fetch(`${h.origin}/api/computer/sessions/${sessionId}/stream-http`, {
+      headers: ctrlDevice.headers,
+      signal: httpAc.signal,
+    });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.headers.get("content-type")).toBe("application/octet-stream");
+
+    await vi.waitFor(() => expect(daemon.mediaSockets.get("stream-1")?.size).toBe(1));
+    daemon.pushMedia("stream-1", buildRmc2Frame(21));
+
+    const reader = streamRes.body!.getReader();
+    const { value } = await reader.read();
+    expect(value).toBeDefined();
+    const pkt = decodeComputerStreamPacket(value!);
+    expect(pkt?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    expect(decodeComputerFrameHeader(pkt!.payload)?.frameSeq).toBe(21);
+    httpAc.abort();
+
+    // Path B WebRTC offer negotiation (werift)
+    const werift = await import("werift");
+    const offerPc = new werift.RTCPeerConnection({
+      codecs: {
+        video: [
+          werift.useH264({ payloadType: 96, rtcpFeedback: [werift.usePLI(), werift.useNACK(), werift.useTWCC()] }),
+        ],
+      },
+      iceUseDefaultStunServer: false,
+    });
+    cleanup.push(() => offerPc.close());
+    offerPc.addTransceiver("video", { direction: "recvonly" });
+    offerPc.createDataChannel("control", { ordered: true });
+    offerPc.createDataChannel("telemetry", { ordered: false, maxRetransmits: 0 });
+    const offer = await offerPc.createOffer();
+    await offerPc.setLocalDescription(offer);
+
+    const previousOpenCount = daemon.rpcCalls.filter((call) => call.method === "stream.open").length;
+    const webrtcRes = await fetch(`${h.origin}/api/computer/sessions/${sessionId}/webrtc/offer`, {
+      method: "POST",
+      headers: ctrlDevice.headers,
+      body: JSON.stringify({ type: "offer", sdp: offerPc.localDescription?.sdp ?? offer.sdp }),
+    });
+    expect(webrtcRes.status).toBe(200);
+    const answer = (await webrtcRes.json()) as { peerId: string; type: "answer"; sdp: string };
+    expect(answer.type).toBe("answer");
+    expect(answer.sdp).toContain("H264");
+    expect(daemon.rpcCalls.filter((call) => call.method === "stream.open")).toHaveLength(previousOpenCount);
+    expect(h.host.computer.getSession(sessionId).transport).not.toBe("webrtc");
+
+    await offerPc.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
+    await vi.waitFor(() => expect(h.host.computer.getSession(sessionId).transport).toBe("webrtc"), {
+      timeout: 4_000,
+    });
+
+    // Acquire lease for ctrlDevice, then verify closing WebRTC peer revokes its lease
+    h.host.computer.takeControl(sessionId, {
+      kind: "device",
+      actorId: ctrlDevice.grant.id,
+      deviceGrant: ctrlDevice.grant,
+    });
+    expect(h.host.computer.getSession(sessionId).controller.kind).toBe("human");
+    (h.host.mediaBroker as unknown as { closeWebRtcPeer(id: string): void }).closeWebRtcPeer(answer.peerId);
+    expect(h.host.computer.getSession(sessionId).controller.kind).toBe("none");
+  });
+
+  it("enforces Gate 1/2 security & daemon contract guarantees (view-only blocks, observer WS multi-tab, fail-closed allowlist, isError surfacing, Smart Isolation set_window_frame)", async () => {
+    let returnScriptError = false;
+    const daemon = await startFakeDaemon({
+      onRpc: (method, params) => {
+        if (method === "agent.tool" && params.name === "run_script" && returnScriptError) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: "ReferenceError: boom is not defined" }],
+            structuredContent: { ok: false, code: "script_error" },
+          };
+        }
+        return undefined;
+      },
+    });
+    const h = await startHostServer(daemon);
+    const authHeaders = { authorization: `Bearer ${h.host.token}`, "content-type": "application/json" };
+    const viewDevice = await redeemDevice(h.host, ["read", "operate"]);
+    const viewActor = { kind: "device" as const, actorId: viewDevice.grant.id, deviceGrant: viewDevice.grant };
+
+    // 1. Smart Isolation invokes set_window_frame onto created virtual display & updates geometryEpoch
+    const { agent: isoAgent, principal: isoPrincipal } = createAgentSession(h.host);
+    const isoActor = { kind: "agent" as const, actorId: isoAgent.id, agentPrincipal: isoPrincipal };
+    const isoSession = await h.host.computer.openSession(
+      { targetId: FOREGROUND_ONLY_TARGET.id, agentId: isoAgent.id },
+      isoActor,
+    );
+    expect(isoSession.target.geometryEpoch).toBe(FOREGROUND_ONLY_TARGET.geometryEpoch + 1);
+    const frameCall = daemon.rpcCalls.find((c) => c.method === "agent.tool" && c.params.name === "set_window_frame");
+    expect(frameCall?.params.args).toMatchObject({
+      pid: FOREGROUND_ONLY_TARGET.pid,
+      window_id: FOREGROUND_ONLY_TARGET.windowId,
+    });
+
+    // 2. Device without computer capability cannot releaseControl, requestHandoff, stream.reconfigure, cursor.pose, or notifyPose
+    const humanActor = { kind: "local-operator" as const, actorId: "local-operator" };
+    const sharedSession = await h.host.computer.openSession({ targetId: SAMPLE_TARGET.id }, humanActor);
+    const lease = h.host.computer.takeControl(sharedSession.id, humanActor);
+    expect(() => h.host.computer.releaseControl(sharedSession.id, lease.id, viewActor)).toThrow(/computer/);
+    expect(() => h.host.computer.requestHandoff(sharedSession.id, { reason: "hijack" }, viewActor)).toThrow(/computer/);
+    await expect(
+      h.host.computer.dispatchControl(sharedSession.id, { type: "stream.reconfigure", maxFps: 15 }, viewActor),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      h.host.computer.dispatchControl(
+        sharedSession.id,
+        {
+          type: "cursor.pose",
+          actorId: "x",
+          actorKind: "human",
+          nx: 0.5,
+          ny: 0.5,
+          rotationRad: 0,
+          action: "move",
+          seq: 1,
+        },
+        viewActor,
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(() =>
+      h.host.computer.notifyPose(
+        sharedSession.id,
+        { nx: 0.5, ny: 0.5, rotationRad: 0, action: "move", seq: 1 },
+        viewActor,
+      ),
+    ).toThrow(/computer/);
+
+    // 3. Two local-operator WS tabs: closing observer tab keeps lease alive; closing last tab revokes it
+    const t1 = (await (
+      await fetch(`${h.origin}/api/computer/sessions/${sharedSession.id}/stream-ticket`, {
+        method: "POST",
+        headers: authHeaders,
+      })
+    ).json()) as { ticket: string; wsPath: string };
+    const t2 = (await (
+      await fetch(`${h.origin}/api/computer/sessions/${sharedSession.id}/stream-ticket`, {
+        method: "POST",
+        headers: authHeaders,
+      })
+    ).json()) as { ticket: string; wsPath: string };
+    const wsUrl = h.origin.replace("http://", "ws://") + t1.wsPath;
+    const ws1 = new WebSocket(wsUrl, ["ramulus-computer-v2", `ramulus-stream-ticket.${t1.ticket}`], {
+      origin: "http://127.0.0.1:5173",
+    });
+    const ws2 = new WebSocket(wsUrl, ["ramulus-computer-v2", `ramulus-stream-ticket.${t2.ticket}`], {
+      origin: "http://127.0.0.1:5173",
+    });
+    await Promise.all([once(ws1, "open"), once(ws2, "open")]);
+
+    ws2.close();
+    await once(ws2, "close");
+    await new Promise((r) => setTimeout(r, 40));
+    expect(h.host.computer.getSession(sharedSession.id).controller.leaseId).toBe(lease.id);
+
+    ws1.close();
+    await once(ws1, "close");
+    await vi.waitFor(() => expect(h.host.computer.getSession(sharedSession.id).controller.kind).toBe("none"));
+    await h.host.computer.closeSession(sharedSession.id, humanActor);
+
+    // 4. Read-only mode blocks session open & settings scopeMode="allowlist_only" fails closed
+    const { agent: roAgent, principal: roPrincipal } = createAgentSession(h.host, { permissionMode: "read-only" });
+    const roActor = { kind: "agent" as const, actorId: roAgent.id, agentPrincipal: roPrincipal };
+    await expect(
+      h.host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: roAgent.id }, roActor),
+    ).rejects.toMatchObject({ status: 403, code: "agent_scope_forbidden" });
+
+    h.host.computer.updateSettings(
+      ComputerSettings.parse({ safety: { scopeMode: "allowlist_only", allowQuickJsScript: true } }),
+      humanActor,
+    );
+    const { agent: noScopeAgent, principal: noScopePrincipal } = createAgentSession(h.host);
+    const noScopeActor = {
+      kind: "agent" as const,
+      actorId: noScopeAgent.id,
+      agentPrincipal: noScopePrincipal,
+    };
+    await expect(
+      h.host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: noScopeAgent.id }, noScopeActor),
+    ).rejects.toMatchObject({ status: 403, code: "app_not_allowed" });
+
+    // Restore default settings, test script structuredContent & isError surfacing
+    h.host.computer.updateSettings(ComputerSettings.parse({ safety: { allowQuickJsScript: true } }), humanActor);
+    const inspectOut = await h.host.computer.inspect(isoSession.id, { screenshot: "none" }, humanActor);
+    expect(inspectOut.elements).toHaveLength(1);
+    const scriptOut = await h.host.computer.script(isoSession.id, "return 42;", {}, isoActor);
+    expect(scriptOut.result).toEqual({ computed: 42 });
+    expect(scriptOut.logs).toEqual(["hi"]);
+
+    returnScriptError = true;
+    await expect(h.host.computer.script(isoSession.id, "boom()", {}, isoActor)).rejects.toMatchObject({
+      code: "script_error",
+    });
+  });
+
+  it.skipIf(process.platform !== "darwin")(
+    "exposes per-permission accessibility and screenRecording booleans from /api/computer/status",
+    async () => {
+      const daemon = await startFakeDaemon({
+        onRpc(method) {
+          if (method === "permissions.status") {
+            return { daemonRunning: true, accessibility: true, screen_recording: false };
+          }
+          return undefined;
+        },
+      });
+      const h = await startHostServer(daemon);
+      const res = await fetch(`${h.origin}/api/computer/status`, {
+        headers: { authorization: `Bearer ${h.host.token}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ready: boolean;
+        status: string;
+        permissions?: { accessibility: boolean; screenRecording: boolean };
+      };
+      expect(body.ready).toBe(false);
+      expect(body.status).toBe("permissions-required");
+      expect(body.permissions).toEqual({ accessibility: true, screenRecording: false });
+    },
+  );
+
+  it.skipIf(process.platform !== "darwin")(
+    "surfaces restartRequired when fresh macOS permissions are granted while daemon cache is stale",
+    async () => {
+      const daemon = await startFakeDaemon({
+        onRpc(method) {
+          if (method === "permissions.status") {
+            return { daemonRunning: true, accessibility: true, screen_recording: true, restartRequired: true };
+          }
+          return undefined;
+        },
+      });
+      const h = await startHostServer(daemon);
+      const res = await fetch(`${h.origin}/api/computer/status?fresh=1`, {
+        headers: { authorization: `Bearer ${h.host.token}` },
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ready: boolean;
+        status: string;
+        permissions?: { accessibility: boolean; screenRecording: boolean; restartRequired?: boolean };
+      };
+      expect(body.ready).toBe(false);
+      expect(body.status).toBe("permissions-required");
+      expect(body.permissions).toEqual({ accessibility: true, screenRecording: true, restartRequired: true });
+    },
+  );
+
+  it("supports bidirectional remote clipboard sync with concealed password-manager redaction and control gating", async () => {
+    let clipboardText = "initial remote clipboard";
+    let clipboardTypes = ["text/plain"];
+    const daemon = await startFakeDaemon({
+      onRpc(method, params) {
+        if (method === "agent.tool" && params.name === "clipboard_read") {
+          return {
+            structuredContent: {
+              supported: true,
+              types: clipboardTypes,
+              text: clipboardText,
+              privacy_sensitive: true,
+            },
+          };
+        }
+        if (method === "agent.tool" && params.name === "clipboard_write") {
+          const args = (params.args ?? {}) as { text?: string };
+          clipboardText = args.text ?? "";
+          clipboardTypes = ["text/plain"];
+          return {
+            structuredContent: {
+              supported: true,
+              written_type: "text",
+              types: clipboardTypes,
+              privacy_sensitive: true,
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+    const h = await startHostServer(daemon);
+    const authHeaders = { authorization: `Bearer ${h.host.token}`, "content-type": "application/json" };
+    const humanActor = { kind: "local-operator" as const, actorId: "local-operator" };
+    const sess = await h.host.computer.openSession({ targetId: SAMPLE_TARGET.id }, humanActor);
+
+    // 1. Human writes & reads remote clipboard
+    const writeRes = await fetch(`${h.origin}/api/computer/sessions/${sess.id}/clipboard`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ text: "hello from remote Mac" }),
+    });
+    expect(writeRes.status).toBe(200);
+    const readRes = await fetch(`${h.origin}/api/computer/sessions/${sess.id}/clipboard`, {
+      headers: authHeaders,
+    });
+    expect(readRes.status).toBe(200);
+    expect(await readRes.json()).toMatchObject({
+      supported: true,
+      text: "hello from remote Mac",
+      concealed: false,
+    });
+
+    // 2. Password manager ConcealedType is redacted and never leaks text
+    clipboardText = "super-secret-password";
+    clipboardTypes = ["text/plain", "org.nspasteboard.ConcealedType"];
+    const concealedRes = await fetch(`${h.origin}/api/computer/sessions/${sess.id}/clipboard`, {
+      headers: authHeaders,
+    });
+    expect(concealedRes.status).toBe(200);
+    expect(await concealedRes.json()).toMatchObject({
+      supported: true,
+      text: null,
+      concealed: true,
+    });
+
+    // 3. Paired device without computer capability is denied remote clipboard read & write (403)
+    const viewDevice = await redeemDevice(h.host, ["read", "operate"]);
+    const viewRead = await fetch(`${h.origin}/api/computer/sessions/${sess.id}/clipboard`, {
+      headers: viewDevice.headers,
+    });
+    expect(viewRead.status).toBe(403);
+    const viewWrite = await fetch(`${h.origin}/api/computer/sessions/${sess.id}/clipboard`, {
+      method: "POST",
+      headers: viewDevice.headers,
+      body: JSON.stringify({ text: "hijack" }),
+    });
+    expect(viewWrite.status).toBe(403);
+  });
+
+  it("maps disconnected daemon errors in /targets and /displays to 503 and recovers cleanly via POST /reconnect", async () => {
+    const daemon = await startFakeDaemon();
+    const h = await startHostServer(daemon);
+    const authHeaders = { authorization: `Bearer ${h.host.token}`, "content-type": "application/json" };
+
+    // Close daemon IPC so daemon is disconnected.
+    await daemon.close();
+    await vi.waitFor(() => expect(h.host.computerIpc.isConnected()).toBe(false));
+
+    // /targets and /displays must return structured 503 (never unhandled 500).
+    const targetsRes = await fetch(`${h.origin}/api/computer/targets`, { headers: authHeaders });
+    expect(targetsRes.status).toBe(503);
+    expect(await targetsRes.json()).toMatchObject({ error: { code: "computer_unavailable" } });
+
+    const displaysRes = await fetch(`${h.origin}/api/computer/displays`, { headers: authHeaders });
+    expect(displaysRes.status).toBe(503);
+    expect(await displaysRes.json()).toMatchObject({ error: { code: "computer_unavailable" } });
+
+    // POST /reconnect returns honest unavailable status while daemon is still down.
+    const downReconnect = await fetch(`${h.origin}/api/computer/reconnect`, {
+      method: "POST",
+      headers: authHeaders,
+      body: "{}",
+    });
+    expect(downReconnect.status).toBe(200);
+    expect(await downReconnect.json()).toMatchObject({ ready: false, connected: false, status: "unavailable" });
+  });
+
+  it("enforces pet_turn ComputerScope (allowlist, blocklist, virtualDisplayOnly, rate limit, visibility, human-only blocks)", async () => {
+    const blockedCustomTarget: ComputerTarget = {
+      ...SAMPLE_TARGET,
+      id: "win:103:203",
+      label: "Private Mail",
+      appName: "Mail",
+      pid: 103,
+      windowId: 203,
+    };
+    const unlistedTarget: ComputerTarget = {
+      ...SAMPLE_TARGET,
+      id: "win:104:204",
+      label: "Safari",
+      appName: "Safari",
+      pid: 104,
+      windowId: 204,
+    };
+    const daemon = await startFakeDaemon({
+      targets: [SAMPLE_TARGET, SENSITIVE_TARGET, blockedCustomTarget, unlistedTarget, FOREGROUND_ONLY_TARGET],
+    });
+    const h = await startHostServer(daemon);
+    const { workspace } = createAgentSession(h.host);
+    const computerScope = {
+      isolationMode: "virtual_display" as const,
+      allowedAppsRestricted: true,
+      allowedApps: ["Notes"],
+      blockedApps: ["Mail"],
+      virtualDisplayOnly: true,
+      maxActionsPerMinute: 2,
+      blockPasswordFields: true,
+    };
+    const createdPet = await executeCommand(
+      h.host,
+      Command.parse({
+        commandId: "c-pet-cua-1",
+        type: "pet.create",
+        name: "CUA Pet",
+      }),
+    );
+    expect(createdPet.status).toBe("accepted");
+    const petId = String(createdPet.result?.petId ?? "");
+    expect(petId).toBeTruthy();
+    await executeCommand(
+      h.host,
+      Command.parse({
+        commandId: "c-pet-cua-grant",
+        type: "pet.grant.workspace",
+        petId,
+        scopeKind: "workspace",
+        scopeId: workspace.id,
+        access: "workspace",
+      }),
+    );
+    await executeCommand(
+      h.host,
+      Command.parse({
+        commandId: "c-pet-cua-cfg",
+        type: "pet.configure",
+        petId,
+        patch: { computerScope },
+      }),
+    );
+
+    const { token } = h.host.agentAccess.issuePetToken({
+      petId,
+      turnId: "pturn-comp-test",
+      role: "main",
+      workspaceGrants: [{ scopeKind: "workspace", scopeId: workspace.id, access: "workspace" }],
+      computerScope,
+    });
+    const petHeaders = { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" };
+
+    // 1. Pet blockedApps & global blocklist & allowlist enforcement
+    const blockedMail = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ targetId: blockedCustomTarget.id, workspaceId: workspace.id }),
+    });
+    expect(blockedMail.status).toBe(403);
+    expect((await blockedMail.json()).error.code).toBe("sensitive_app_blocked");
+
+    const blockedGlobal = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ targetId: SENSITIVE_TARGET.id, workspaceId: workspace.id }),
+    });
+    expect(blockedGlobal.status).toBe(403);
+    expect((await blockedGlobal.json()).error.code).toBe("sensitive_app_blocked");
+
+    const notAllowed = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ targetId: unlistedTarget.id, workspaceId: workspace.id }),
+    });
+    expect(notAllowed.status).toBe(403);
+    expect((await notAllowed.json()).error.code).toBe("app_not_allowed");
+
+    // 2. virtualDisplayOnly rejects allow_foreground
+    const fgBlocked = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({
+        targetId: SAMPLE_TARGET.id,
+        workspaceId: workspace.id,
+        isolationMode: "allow_foreground",
+      }),
+    });
+    expect(fgBlocked.status).toBe(403);
+
+    // 3. Open allowed Notes target -> visible in listSessions -> inspect & act succeed -> 3rd act hits Pet rate limit
+    const openRes = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ targetId: SAMPLE_TARGET.id, workspaceId: workspace.id }),
+    });
+    expect(openRes.status).toBe(201);
+    const session = (await openRes.json()) as ComputerSession;
+    expect(session.agentId).toBe(`pet:${petId}`);
+
+    const listRes = await fetch(`${h.origin}/api/computer/sessions`, { headers: petHeaders });
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as ComputerSession[];
+    expect(listed.some((s) => s.id === session.id)).toBe(true);
+
+    const inspectRes = await fetch(`${h.origin}/api/computer/sessions/${session.id}/inspect`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ screenshot: "none" }),
+    });
+    expect(inspectRes.status).toBe(200);
+
+    const actOnce = () =>
+      fetch(`${h.origin}/api/computer/sessions/${session.id}/act`, {
+        method: "POST",
+        headers: petHeaders,
+        body: JSON.stringify({ token: "s00000001:0", op: "click" }),
+      });
+    expect((await actOnce()).status).toBe(200);
+    expect((await actOnce()).status).toBe(200);
+    const third = await actOnce();
+    expect(third.status).toBe(403);
+    expect((await third.json()).error.code).toBe("rate_limit_exceeded");
+
+    // 4. Handoff request succeeds, but human-only resume & emergencyStop & clipboard write are 403
+    const handoffReq = await fetch(`${h.origin}/api/computer/sessions/${session.id}/handoff`, {
+      method: "POST",
+      headers: petHeaders,
+      body: JSON.stringify({ reason: "Need login" }),
+    });
+    expect(handoffReq.status).toBe(201);
+    expect(
+      (
+        await fetch(`${h.origin}/api/computer/sessions/${session.id}/handoff/resume`, {
+          method: "POST",
+          headers: petHeaders,
+          body: JSON.stringify({}),
+        })
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${h.origin}/api/computer/sessions/${session.id}/clipboard`, {
+          method: "POST",
+          headers: petHeaders,
+          body: JSON.stringify({ text: "nope" }),
+        })
+      ).status,
+    ).toBe(403);
+
+    // 5. Pet without computerScope cannot see or control the session
+    const { token: noCompToken } = h.host.agentAccess.issuePetToken({
+      petId,
+      turnId: "pturn-comp-none",
+      role: "main",
+      workspaceGrants: [{ scopeKind: "workspace", scopeId: workspace.id, access: "workspace" }],
+      computerScope: null,
+    });
+    const noCompHeaders = { authorization: `Ramulus-Agent ${noCompToken}`, "content-type": "application/json" };
+    const noCompOpen = await fetch(`${h.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: noCompHeaders,
+      body: JSON.stringify({ targetId: SAMPLE_TARGET.id, workspaceId: workspace.id }),
+    });
+    expect(noCompOpen.status).toBe(403);
+
+    // Cleanly close session
+    expect(
+      (await fetch(`${h.origin}/api/computer/sessions/${session.id}`, { method: "DELETE", headers: petHeaders }))
+        .status,
+    ).toBe(204);
+  });
+
+  it("capacityTags() triggers debounced background IPC connect when disconnected so computerReady self-heals", async () => {
+    const daemon = await startFakeDaemon();
+    const ipc = new PersistentIpcClient({
+      socketPath: daemon.controlPath,
+      mediaSocketPath: daemon.mediaPath,
+      autoConnect: false,
+    });
+    const home = mkdtempSync(join(tmpdir(), "ramulus-comp-cap-"));
+    cleanup.push(() => rmSync(home, { recursive: true, force: true }));
+    const host = createHost(
+      {
+        host: "127.0.0.1",
+        port: 0,
+        home,
+        dataDir: join(home, "host"),
+        personalDir: join(home, "personal"),
+        hostName: "Cap Test Host",
+        webDist: null,
+      },
+      { adapters: [], probeOnStart: false, computerIpc: ipc },
+    );
+    cleanup.push(() => host.close());
+
+    // Initially disconnected: returns [] immediately (non-blocking) and kicks off async connect.
+    expect(ipc.isConnected()).toBe(false);
+    expect(host.computer.capacityTags()).toEqual([]);
+
+    // Wait briefly for the background connect + daemon.hello handshake to settle.
+    for (let i = 0; i < 40 && !ipc.isConnected(); i += 1) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(ipc.isConnected()).toBe(true);
+    expect(host.computer.capacityTags()).toContain("computer:ready");
+  });
+
+  it("persists ownedVirtualDisplayId across restarts, removes displays even with autoRestoreWindows=false, forwards scale, cleans up on policy failure, and supports headless wait --until change", async () => {
+    const nowMs = 1_700_000_000_000;
+    let desktopShotCount = 0;
+    const daemon = await startFakeDaemon({
+      onRpc: (method, params) => {
+        if (method === "agent.tool" && params.name === "get_desktop_state") {
+          desktopShotCount += 1;
+          return {
+            isError: false,
+            content: [],
+            structuredContent: {
+              geometryEpoch: desktopShotCount >= 2 ? 2 : 1,
+              screenshot_b64: desktopShotCount >= 2 ? "CHANGED_FRAME_BYTES" : "INITIAL_FRAME_BYTES",
+            },
+          };
+        }
+        return undefined;
+      },
+    });
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-cua-vd-lifecycle-"));
+    cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+    const h1 = await startHostServer(daemon, { dir });
+
+    // 1. POST /api/computer/sessions forwards createVirtualDisplay.scale and persists ownedVirtualDisplayId
+    const openRes = await fetch(`${h1.origin}/api/computer/sessions`, {
+      method: "POST",
+      headers: {
+        authorization: `Ramulus-Host ${h1.host.token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        targetId: "virtual_display",
+        lifecycle: "workspace",
+        createVirtualDisplay: { width: 1440, height: 900, scale: 2, name: "ScaleCheck" },
+      }),
+    });
+    expect(openRes.status).toBe(201);
+    const vdSession = (await openRes.json()) as { id: string; ownedVirtualDisplayId?: number | null };
+    expect(typeof vdSession.ownedVirtualDisplayId).toBe("number");
+    const createCall = daemon.rpcCalls.find((c) => c.method === "display.create");
+    expect(createCall?.params).toMatchObject({ width: 1440, height: 900, scale: 2, name: "ScaleCheck" });
+
+    // 2. Headless wait({ until: "change" }) resolves via signature polling without a live viewer stream
+    const waitRes = await h1.host.computer.wait(
+      vdSession.id,
+      { until: "change", timeoutMs: 3_000 },
+      { kind: "local-operator", actorId: "local-operator" },
+    );
+    expect(waitRes.matched).toBe(true);
+    expect(desktopShotCount).toBeGreaterThanOrEqual(2);
+
+    // 3. Turn off autoRestoreWindows, restart Host, and verify recovered session still removes its owned display on close
+    const operator = { kind: "local-operator" as const, actorId: "local-operator" };
+    const noRestore = ComputerSettings.parse({ isolation: { autoRestoreWindows: false } });
+    h1.host.computer.updateSettings(noRestore, operator);
+
+    // Also open an agent task session (default lifecycle: "task") to verify restart pruning + orphan display reaping
+    const { agent, principal } = createAgentSession(h1.host);
+    const agentActor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+    const agentTaskVd = await h1.host.computer.openSession(
+      { targetId: "virtual_display", agentId: agent.id, createVirtualDisplay: { width: 1280, height: 720, scale: 2 } },
+      agentActor,
+    );
+    expect(agentTaskVd.lifecycle).toBe("task");
+    expect(typeof agentTaskVd.ownedVirtualDisplayId).toBe("number");
+
+    await h1.stop();
+    const removedBeforeRestart = daemon.rpcCalls.filter((c) => c.method === "display.remove").length;
+
+    const h2 = await startHostServer(daemon, { dir });
+    // Orphaned task session was pruned on recover() and its display queued/reaped on daemon connect
+    expect(() => h2.host.computer.getSession(agentTaskVd.id)).toThrow(/not found/i);
+    await vi.waitFor(() => {
+      const removedDisplayIds = daemon.rpcCalls
+        .slice(removedBeforeRestart)
+        .filter((c) => c.method === "display.remove")
+        .map((c) => c.params.displayId);
+      expect(removedDisplayIds).toContain(agentTaskVd.ownedVirtualDisplayId);
+    });
+
+    // Surviving workspace session recovered its ownedVirtualDisplayId and cleans up its display on closeSession()
+    const recoveredVd = h2.host.computer.getSession(vdSession.id);
+    expect(recoveredVd.ownedVirtualDisplayId).toBe(vdSession.ownedVirtualDisplayId);
+    await h2.host.computer.closeSession(vdSession.id, operator);
+    const allRemoved = daemon.rpcCalls.filter((c) => c.method === "display.remove").map((c) => c.params.displayId);
+    expect(allRemoved).toContain(vdSession.ownedVirtualDisplayId);
+
+    // 4. Policy rejection after creating a virtual display must clean up the newly created display (no leak)
+    h2.host.computer.updateSettings(ComputerSettings.parse({ safety: { scopeMode: "allowlist_only" } }), operator);
+    const removesBeforeDenied = daemon.rpcCalls.filter((c) => c.method === "display.remove").length;
+    await expect(
+      h2.host.computer.openSession(
+        { targetId: "virtual_display", agentId: agent.id, createVirtualDisplay: { width: 1024, height: 768 } },
+        agentActor,
+      ),
+    ).rejects.toThrow(/allowlist-only/i);
+    expect(daemon.rpcCalls.filter((c) => c.method === "display.remove").length).toBe(removesBeforeDenied + 1);
+
+    // 5. Reusing valid same-holder lease across consecutive act() calls avoids duplicate lease.acquired audits
+    h2.host.computer.updateSettings(ComputerSettings.parse({}), operator);
+    const winSess = await h2.host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: agent.id }, agentActor);
+    await h2.host.computer.act(winSess.id, { token: "el_1", op: "click" }, agentActor);
+    await h2.host.computer.act(winSess.id, { token: "el_1", op: "click" }, agentActor);
+    const leaseAudits = h2.host.repo.computerAuditEvents(winSess.id).filter((e) => e.eventType === "lease.acquired");
+    expect(leaseAudits).toHaveLength(1);
+    void nowMs;
+  });
+
+  it("enforces isolationMode in batch() and script() and forwards actorKind on keyboard/text input", async () => {
+    const daemon = await startFakeDaemon();
+    const { host, stop } = await startHostServer(daemon);
+    cleanup.push(stop);
+
+    const { agent, principal } = createAgentSession(host);
+    const agentActor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+
+    // Default isolationMode is "smart" (not "allow_foreground")
+    const session = await host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: agent.id }, agentActor);
+
+    // 1. batch() rejects foreground escalation and desktop escape up front
+    await expect(
+      host.computer.batch(
+        session.id,
+        [{ tool: "click", args: { x: 10, y: 10, delivery_mode: "foreground" } }],
+        agentActor,
+      ),
+    ).rejects.toThrow(/isolation policy/i);
+    await expect(
+      host.computer.batch(session.id, [{ click: { x: 10, y: 10, foreground_fallback: true } }], agentActor),
+    ).rejects.toThrow(/isolation policy/i);
+    await expect(
+      host.computer.batch(session.id, [{ tool: "press_key", args: { scope: "desktop", key: "return" } }], agentActor),
+    ).rejects.toThrow(/window-bound isolated session/i);
+
+    // 2. Valid background batch injects _disallow_foreground + delivery_mode: "background" + foreground_fallback: false
+    await host.computer.batch(session.id, [{ tool: "click", args: { element_token: "el_1" } }], agentActor);
+    const batchCall = [...daemon.rpcCalls]
+      .reverse()
+      .find((c) => c.method === "agent.tool" && c.params.name === "run_steps");
+    expect(batchCall?.params.args).toMatchObject({
+      delivery_mode: "background",
+      foreground_fallback: false,
+      _disallow_foreground: true,
+    });
+
+    // 3. script() injects _disallow_foreground when isolationMode !== "allow_foreground"
+    await host.computer.script(session.id, "return 'ok';", {}, agentActor);
+    const scriptCall = [...daemon.rpcCalls]
+      .reverse()
+      .find((c) => c.method === "agent.tool" && c.params.name === "run_script");
+    expect(scriptCall?.params.args).toMatchObject({
+      _disallow_foreground: true,
+    });
+
+    // 4. inputText and inputKey forward actorKind ("agent" vs "human")
+    await host.computer.dispatchInput(session.id, { action: { kind: "text", text: "hi" } }, agentActor);
+    const textCall = [...daemon.rpcCalls].reverse().find((c) => c.method === "input.text");
+    expect(textCall?.params).toMatchObject({ actorKind: "agent", text: "hi" });
+
+    await host.computer.dispatchInput(
+      session.id,
+      { action: { kind: "key_press", key: "Enter", modifiers: [] } },
+      agentActor,
+    );
+    const keyCall = [...daemon.rpcCalls].reverse().find((c) => c.method === "input.key");
+    expect(keyCall?.params).toMatchObject({ actorKind: "agent", key: "Enter" });
+  });
+
+  it("maps upstream structured refusals (user_busy, app_unresponsive, popup_menu_would_raise_window, direct_capture_consent_unreadable)", async () => {
+    let nextRefusal: Record<string, unknown> = { code: "user_busy", retryable: true };
+    const daemon = await startFakeDaemon({
+      onRpc: (method, params) => {
+        if (method === "agent.tool" && (params.name === "click" || params.name === "get_window_state")) {
+          return {
+            isError: true,
+            content: [{ type: "text", text: `refused:${String(nextRefusal.code)}` }],
+            structuredContent: nextRefusal,
+          };
+        }
+        return undefined;
+      },
+    });
+    const { host, stop } = await startHostServer(daemon);
+    cleanup.push(stop);
+
+    const { agent, principal } = createAgentSession(host);
+    const agentActor = { kind: "agent" as const, actorId: agent.id, agentPrincipal: principal };
+    const session = await host.computer.openSession({ targetId: SAMPLE_TARGET.id, agentId: agent.id }, agentActor);
+
+    nextRefusal = { code: "user_busy", retryable: true, suggestion: "Retry after user pauses." };
+    await expect(host.computer.act(session.id, { token: "el_1", op: "click" }, agentActor)).rejects.toMatchObject({
+      status: 409,
+      code: "user_busy",
+      nextAction: { summary: "Retry after user pauses." },
+    });
+
+    nextRefusal = { code: "app_unresponsive" };
+    await expect(host.computer.act(session.id, { token: "el_1", op: "click" }, agentActor)).rejects.toMatchObject({
+      status: 503,
+      code: "app_unresponsive",
+    });
+
+    nextRefusal = { code: "background_unavailable", reason: "popup_menu_would_raise_window" };
+    await expect(host.computer.act(session.id, { token: "el_1", op: "click" }, agentActor)).rejects.toMatchObject({
+      status: 409,
+      code: "background_unavailable",
+    });
+
+    nextRefusal = { code: "direct_capture_consent_unreadable" };
+    await expect(host.computer.inspect(session.id, { screenshot: "none" }, agentActor)).rejects.toMatchObject({
+      status: 503,
+      code: "direct_capture_consent_unreadable",
+    });
+  });
+});

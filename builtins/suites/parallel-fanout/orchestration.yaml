@@ -1,0 +1,26 @@
+schemaVersion: 1
+mode: worktree-fanout
+entryProfile: coordinator
+worktreePolicy: parallel-writes-require-worktree
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [researcher, reviewer]
+    allowedScopes: [same-workspace, sibling-worktree, cross-host]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [builder]
+    allowedScopes: [sibling-worktree, same-workspace, cross-host]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: tracks-delivered
+    description: "Parallel execution tracks complete their scoped deliverables with targeted verification."
+    requiredProfile: builder
+    requiredReportStatus: done
+    humanApprovalRequired: false
+  - id: review-signoff
+    description: "Independent reviewer signs off on quality, correctness, and merge readiness."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: false

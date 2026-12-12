@@ -1,0 +1,1288 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { createHostStore } from "@ramulus/client";
+import type { ExecutorInfo } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createFixtureClient } from "../fixtures/index.ts";
+import type { T } from "../i18n.tsx";
+import { resolvePreferencesSyncTarget } from "../model/use-prefs-sync.ts";
+import { webPlatform } from "../platform.ts";
+import { OUTBOX_STORAGE_KEY, outboxStore, setOutboxStorageKey } from "../state/outbox-store.ts";
+import { defaultShortcutPrefs, formatChordText } from "../state/shortcuts.ts";
+import {
+  ACCENT_SWATCHES,
+  applyRailPreset,
+  applySyncedPrefs,
+  createUiStore,
+  defaultBrowserSettings,
+  defaultBrowserTab,
+  defaultPrefs,
+  detectRailPreset,
+  exportPreferencesBundle,
+  extractSyncedPrefs,
+  parsePreferencesBundle,
+  sanitizeRailPrefs,
+  syncedPrefsEqual,
+} from "../state/ui-store.ts";
+import { isAchromaticHex, preloadSettings, Workbench } from "../Workbench.tsx";
+import { getContinuityDeviceId } from "../workbench/model/draft-continuity.ts";
+import { SETTING_GROUPS, SETTING_PAGE_BY_ID, searchSettings, visibleSettingPages } from "./registry.ts";
+// These interaction tests exercise the rendered settings pages. Compile the four
+// destinations with the suite so Vite's first transform is outside each interaction.
+import "./EditorTerminalPage.tsx";
+import "./KeysPage.tsx";
+import "./PreferencePages.tsx";
+import "./Settings.tsx";
+import "./TypographyPage.tsx";
+
+beforeAll(() => preloadSettings(), 30_000);
+
+afterEach(() => {
+  cleanup();
+  document.documentElement.removeAttribute("data-theme");
+  document.documentElement.removeAttribute("data-appearance");
+  document.documentElement.removeAttribute("data-accent-custom");
+  document.documentElement.removeAttribute("data-accent-mono");
+  document.documentElement.removeAttribute("data-custom-theme");
+  document.documentElement.removeAttribute("data-custom-theme-rev");
+  document.documentElement.removeAttribute("data-density");
+  document.documentElement.removeAttribute("data-reading-width");
+  document.getElementById("ramulus-custom-theme")?.remove();
+  localStorage.clear();
+});
+
+function makeExecutor(id: string, name: string, models: ExecutorInfo["readiness"]["models"]): ExecutorInfo {
+  return {
+    id,
+    name,
+    kind: "external",
+    protocol: "acp",
+    readiness: {
+      status: "ready",
+      version: "1.0.0",
+      binary: `/usr/local/bin/${id}`,
+      message: null,
+      loginCommand: null,
+      models,
+    },
+    capabilities: {
+      permissionRequests: true,
+      permissionModes: ["ask", "auto", "full"],
+      questions: true,
+      plans: true,
+      cancel: true,
+      steer: true,
+      resume: true,
+      fork: true,
+      modelCatalog: true,
+      compact: true,
+      nativeSessions: true,
+      imageInput: true,
+      fileAttachment: true,
+      subagents: true,
+      slashCommands: true,
+    },
+  };
+}
+
+function mountWorkbench(storageKey: string | null = null) {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const store = createHostStore(client, { reconnectDelayMs: 50 });
+  const rendered = render(<Workbench store={store} platform={webPlatform()} storageKey={storageKey} />);
+  return {
+    ...rendered,
+    store,
+    client,
+    dispose() {
+      rendered.unmount();
+      store.stop();
+      client.dispose();
+    },
+  };
+}
+
+async function openGeneralSettings() {
+  fireEvent.click(screen.getByRole("button", { name: "账户与设置" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^设置/ }));
+  return screen.findByRole("dialog", { name: "设置" });
+}
+
+async function openAppearanceSettings() {
+  const dialog = await openGeneralSettings();
+  fireEvent.click(within(dialog).getByRole("button", { name: "外观" }));
+  await within(dialog).findByRole("heading", { name: "外观" });
+  return dialog;
+}
+
+describe("Setting Registry, Sync & Cross-Tab Storage", () => {
+  it("organizes Settings into four clear balanced groups across Preferences, AI, Devices, and Data & system", () => {
+    expect(SETTING_GROUPS).toEqual([
+      {
+        g: "set.group.prefs",
+        pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
+      },
+      { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
+      { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
+      { g: "set.group.system", pages: ["data", "system", "about"] },
+    ]);
+
+    const flattened = SETTING_GROUPS.flatMap((group) => group.pages);
+    const allVisible = visibleSettingPages(false, { remoteOnly: false, hasSystemPermissions: true });
+    expect(allVisible.map((p) => p.id)).toEqual(flattened);
+
+    for (const group of SETTING_GROUPS) {
+      for (const pageId of group.pages) {
+        expect(SETTING_PAGE_BY_ID[pageId].group).toBe(group.g);
+      }
+    }
+
+    const en = createI18n("en");
+    const zh = createI18n("zh-CN");
+    expect(SETTING_GROUPS.map((g) => translate(en, g.g))).toEqual([
+      "Preferences",
+      "AI & capabilities",
+      "Devices & hosts",
+      "Data & system",
+    ]);
+    expect(SETTING_GROUPS.map((g) => translate(zh, g.g))).toEqual([
+      "偏好与界面",
+      "AI 与能力",
+      "设备与连接",
+      "数据与系统",
+    ]);
+  });
+
+  it("indexes previously missing settings and deduplicates multi-Host executors", () => {
+    const i18n = createI18n("zh-CN");
+    const t: T = (key, values) => translate(i18n, key, values);
+    const executors = [
+      makeExecutor("codex", "Codex", []),
+      makeExecutor("remote-host~codex", "Codex", []),
+      makeExecutor("claude", "Claude Code", []),
+    ];
+    const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
+
+    expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
+    expect(searchSettings("宠物", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
+    expect(searchSettings("宠物", baseCtx).some((h) => h.target?.startsWith("set.pet."))).toBe(false);
+    expect(searchSettings("vault", baseCtx).some((h) => h.page === "providers")).toBe(true);
+    expect(searchSettings("黑名单", baseCtx).some((h) => h.target === "computer.settings.safety")).toBe(true);
+    expect(searchSettings("终端", baseCtx).some((h) => h.page === "editor")).toBe(true);
+    expect(
+      searchSettings("界面密度", baseCtx).some(
+        (h) => h.page === "typography" && h.target === "set.appearance.density" && h.scope === "device",
+      ),
+    ).toBe(true);
+    expect(
+      searchSettings("对话阅读列宽", baseCtx).some(
+        (h) => h.page === "typography" && h.target === "set.appearance.readingWidth" && h.scope === "device",
+      ),
+    ).toBe(true);
+    expect(
+      searchSettings("编程连字", baseCtx).some(
+        (h) => h.page === "typography" && h.target === "set.typo.ligatures" && h.scope === "synced",
+      ),
+    ).toBe(true);
+    expect(
+      searchSettings("免打扰", baseCtx).some((h) => h.id === "row:general.notifyDnd" && h.scope === "device"),
+    ).toBe(true);
+    expect(
+      searchSettings("简体中文", baseCtx).some((h) => h.id === "row:general.language" && h.scope === "device"),
+    ).toBe(true);
+    expect(searchSettings("快捷键", baseCtx).some((h) => h.page === "keys" && h.scope === "synced")).toBe(false);
+    expect(searchSettings("断联", baseCtx).some((h) => h.id === "row:host.autoResume" && h.scope === "host")).toBe(
+      true,
+    );
+    expect(searchSettings("默认模型", baseCtx)).toHaveLength(0);
+
+    const codexHits = searchSettings("codex", baseCtx).filter((h) => h.id.startsWith("agent:"));
+    expect(codexHits).toHaveLength(1);
+    expect(codexHits[0]?.target).toBe("agents.codex");
+  });
+
+  it("defaults sendBusy to steer, preference sync to off, and draft sync to on", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.sendBusy).toBe("steer");
+    expect(prefs.syncEnabled).toBe(false);
+    expect(prefs.draftSyncEnabled).toBe(true);
+  });
+
+  it("extracts/applies strictly portable preferences while keeping device-local appearance, locale, notifications, layout, and input settings isolated", () => {
+    const local = {
+      ...defaultPrefs(),
+      appearance: "dark" as const,
+      locale: "zh-CN" as const,
+      zoom: 1.5,
+      stageScale: 1.2,
+      glass: 65,
+      darkGlass: 15,
+      stageGlass: 40,
+      darkStageGlass: 0,
+      openMode: "split" as const,
+      sendKey: "mod-enter" as const,
+      theme: "ramulus" as const,
+      notifications: {
+        ...defaultPrefs().notifications,
+        enabled: false,
+        dndUntil: 99_999_999,
+        quietHours: { enabled: true, start: "22:00", end: "07:00", allowUrgent: true },
+      },
+      typography: {
+        ...defaultPrefs().typography,
+        density: "comfortable" as const,
+        readingWidth: "narrow" as const,
+        proseSize: 16,
+      },
+      rail: {
+        ...defaultPrefs().rail,
+        visible: true,
+        showGuide: false,
+      },
+      editor: {
+        ...defaultPrefs().editor,
+        fontSize: 15,
+        diffLayout: "unified" as const,
+      },
+      terminal: {
+        ...defaultPrefs().terminal,
+        fontSize: 16,
+        macOptionIsMeta: true,
+        scrollback: 10000,
+      },
+    };
+    const remoteSource = {
+      ...defaultPrefs(),
+      appearance: "light" as const,
+      locale: "en" as const,
+      theme: "iris" as const,
+      darkTheme: "slate" as const,
+      accentColor: "#5b5bd6",
+      openMode: "tab" as const,
+      sendKey: "enter" as const,
+      notifications: {
+        ...defaultPrefs().notifications,
+        enabled: true,
+        dndUntil: null,
+        quietHours: { enabled: false, start: "23:00", end: "08:00", allowUrgent: false },
+      },
+      typography: {
+        ...defaultPrefs().typography,
+        uiFont: "inter" as const,
+        proseFont: "editorial-serif" as const,
+        codeFont: "jetbrains-mono" as const,
+        codeLigatures: false,
+        density: "compact" as const,
+        readingWidth: "wide" as const,
+        proseSize: 12,
+      },
+      rail: {
+        ...defaultPrefs().rail,
+        visible: false,
+        showGuide: true,
+        showPet: false,
+        hidden: ["spec"] as ("spec" | "plans" | "library" | "computer")[],
+      },
+      editor: {
+        ...defaultPrefs().editor,
+        indent: "tab" as const,
+        wordWrap: true,
+        fontSize: 11,
+        diffLayout: "split" as const,
+      },
+      terminal: {
+        ...defaultPrefs().terminal,
+        cursorStyle: "block" as const,
+        cursorBlink: false,
+        fontSize: 11,
+        macOptionIsMeta: false,
+        scrollback: 2000,
+      },
+      zoom: 0.9,
+      stageScale: 0.85,
+      glass: 10,
+      darkGlass: 45,
+      stageGlass: 25,
+      darkStageGlass: 30,
+      prefsUpdatedAt: 2000,
+    };
+
+    const doc = extractSyncedPrefs(remoteSource, 2000);
+    // Non-portable top-level keys must never enter synced payload
+    for (const key of [
+      "appearance",
+      "locale",
+      "notifications",
+      "shortcuts",
+      "openMode",
+      "sendKey",
+      "zoom",
+      "stageScale",
+      "glass",
+      "darkGlass",
+      "stageGlass",
+      "darkStageGlass",
+      "textScale",
+      "cornerFit",
+      "fontSmoothing",
+      "hapticsEnabled",
+      "scrollDismissKeyboard",
+      "showConnectionTips",
+      "tabRows",
+      "permissions",
+      "legacyPermissions",
+    ]) {
+      expect(doc.data).not.toHaveProperty(key);
+    }
+
+    const merged = applySyncedPrefs(local, doc);
+    // Portable keys apply cleanly
+    expect(merged.theme).toBe("iris");
+    expect(merged.darkTheme).toBe("slate");
+    expect(merged.accentColor).toBe("#5b5bd6");
+    expect(merged.typography.uiFont).toBe("inter");
+    expect(merged.typography.proseFont).toBe("editorial-serif");
+    expect(merged.typography.codeFont).toBe("jetbrains-mono");
+    expect(merged.typography.codeLigatures).toBe(false);
+    expect(merged.rail.showPet).toBe(false);
+    expect(merged.rail.hidden).toEqual(["spec"]);
+    expect(merged.editor.indent).toBe("tab");
+    expect(merged.editor.wordWrap).toBe(true);
+    expect(merged.terminal.cursorStyle).toBe("block");
+    expect(merged.terminal.cursorBlink).toBe(false);
+
+    // Device-local keys remain untouched (owner-confirmed isolation boundaries)
+    expect(merged.appearance).toBe("dark");
+    expect(merged.locale).toBe("zh-CN");
+    expect(merged.notifications.enabled).toBe(false);
+    expect(merged.notifications.dndUntil).toBe(99_999_999);
+    expect(merged.notifications.quietHours).toEqual({ enabled: true, start: "22:00", end: "07:00", allowUrgent: true });
+    expect(merged.openMode).toBe("split");
+    expect(merged.sendKey).toBe("mod-enter");
+    expect(merged.zoom).toBe(1.5);
+    expect(merged.stageScale).toBe(1.2);
+    expect(merged.glass).toBe(65);
+    expect(merged.darkGlass).toBe(15);
+    expect(merged.stageGlass).toBe(40);
+    expect(merged.darkStageGlass).toBe(0);
+    expect(merged.typography.density).toBe("comfortable");
+    expect(merged.typography.readingWidth).toBe("narrow");
+    expect(merged.typography.proseSize).toBe(16);
+    expect(merged.rail.visible).toBe(true);
+    expect(merged.rail.showGuide).toBe(false);
+    expect(merged.editor.fontSize).toBe(15);
+    expect(merged.editor.diffLayout).toBe("unified");
+    expect(merged.terminal.fontSize).toBe(16);
+    expect(merged.terminal.macOptionIsMeta).toBe(true);
+    expect(merged.terminal.scrollback).toBe(10000);
+
+    // Mutating device-local fields must NOT mark synced prefs dirty or bump prefsUpdatedAt
+    expect(
+      syncedPrefsEqual(local, {
+        ...local,
+        appearance: "light",
+        locale: "en",
+        zoom: 1.1,
+        notifications: { ...local.notifications, dndUntil: null },
+        typography: { ...local.typography, density: "compact", readingWidth: "wide" },
+      }),
+    ).toBe(true);
+
+    const bundle = exportPreferencesBundle(remoteSource, {
+      ...defaultBrowserSettings(),
+      searchEngine: "duckduckgo",
+      discoverLocalServers: false,
+      defaultZoom: 1.25,
+      defaultAppearance: "dark",
+    });
+    const parsed = parsePreferencesBundle(JSON.stringify(bundle), local);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.prefs.theme).toBe("iris");
+    expect(parsed?.prefs.darkTheme).toBe("slate");
+    expect(parsed?.browserSettings?.searchEngine).toBe("duckduckgo");
+    expect(parsed?.browserSettings?.defaultZoom).toBe(1.25);
+    expect(parsed?.browserSettings?.defaultAppearance).toBe("dark");
+    expect(parsed?.prefs.zoom).toBe(1.5);
+
+    const inheritedTab = defaultBrowserTab("default", parsed?.browserSettings ?? undefined);
+    expect(inheritedTab.zoom).toBe(1.25);
+    expect(inheritedTab.appearance).toBe("dark");
+  });
+
+  it("normalizes multi-Host scoped IDs on push/pull and preserves foreign Hosts' local entries", () => {
+    const prefs = {
+      ...defaultPrefs(),
+      composer: {
+        ...defaultPrefs().composer,
+        byWorkspace: {
+          "mac~ws-alpha": {
+            executor: "codex",
+            byExecutor: { codex: { model: "gpt-5", effort: null, fast: false, updatedAt: 10 } },
+            updatedAt: 10,
+          },
+          "linux~ws-beta": {
+            executor: "claude",
+            byExecutor: { claude: { model: "sonnet", effort: null, fast: false, updatedAt: 20 } },
+            updatedAt: 20,
+          },
+        },
+        orchByWorkspace: {
+          "mac~ws-alpha": { suite: "coding", profile: null, updatedAt: 10 },
+          "linux~ws-beta": { suite: "review", profile: null, updatedAt: 20 },
+        },
+      },
+      sidebarOrder: {
+        projects: ["mac~proj-1", "linux~proj-9"],
+        workspaces: {
+          "mac~proj-1": ["mac~ws-alpha"],
+          "linux~proj-9": ["linux~ws-beta"],
+        },
+        agents: {
+          "w:mac~ws-alpha": ["mac~a-1"],
+          "w:linux~ws-beta": ["linux~a-9"],
+        },
+      },
+    };
+
+    // Push scoped to `mac` strips `mac~` prefix and excludes `linux~` entries entirely
+    const pushed = extractSyncedPrefs(prefs, 5000, { hostPrefix: "mac" });
+    expect(pushed.data).not.toHaveProperty("permissions");
+    expect(pushed.data.composer).toMatchObject({
+      byWorkspace: {
+        "ws-alpha": {
+          executor: "codex",
+          byExecutor: { codex: { model: "gpt-5", effort: null, fast: false, updatedAt: 10 } },
+          updatedAt: 10,
+        },
+      },
+      orchByWorkspace: { "ws-alpha": { suite: "coding", profile: null, updatedAt: 10 } },
+    });
+    expect(pushed.data.sidebarOrder).toEqual({
+      projects: ["proj-1"],
+      workspaces: { "proj-1": ["ws-alpha"] },
+      agents: { "w:ws-alpha": ["a-1"] },
+    });
+
+    // Pulling a doc from `mac` re-qualifies `mac~` entries while preserving local `linux~` entries untouched
+    const incomingFromMac = {
+      version: 1 as const,
+      revision: 3,
+      updatedAt: 6000,
+      data: {
+        permissions: {
+          defaultMode: "auto",
+          byWorkspace: {
+            "ws-alpha": { mode: "full", updatedAt: 50 },
+            "ws/slash": { mode: "ask", updatedAt: 60 },
+          },
+        },
+        composer: {
+          byWorkspace: {
+            "ws-alpha": { executor: "claude", byExecutor: { claude: { model: "opus", updatedAt: 50 } }, updatedAt: 50 },
+          },
+          orchByWorkspace: {
+            "ws-alpha": { suite: "architect", profile: null, updatedAt: 50 },
+          },
+        },
+        sidebarOrder: {
+          projects: ["proj-1", "proj-2"],
+          workspaces: { "proj-1": ["ws-alpha"] },
+          agents: { "w:ws-alpha": ["a-1", "a-2"] },
+        },
+      },
+    };
+    const merged = applySyncedPrefs(prefs, incomingFromMac, { hostPrefix: "mac" });
+    expect(merged).not.toHaveProperty("permissions");
+    expect(merged.composer.byWorkspace["linux~ws-beta"]?.executor).toBe("claude");
+    expect(merged.composer.byWorkspace["mac~ws-alpha"]?.executor).toBe("claude");
+    expect(merged.composer.byWorkspace["mac~ws-alpha"]?.byExecutor?.claude?.model).toBe("opus");
+    expect(merged.composer.orchByWorkspace["linux~ws-beta"]?.suite).toBe("review");
+    expect(merged.composer.orchByWorkspace["mac~ws-alpha"]?.suite).toBe("architect");
+    expect(merged.sidebarOrder.projects).toContain("linux~proj-9");
+    expect(merged.sidebarOrder.projects).toContain("mac~proj-2");
+    expect(merged.sidebarOrder.workspaces["linux~proj-9"]).toEqual(["linux~ws-beta"]);
+    expect(merged.sidebarOrder.workspaces["mac~proj-1"]).toEqual(["mac~ws-alpha"]);
+    expect(merged.sidebarOrder.agents["w:linux~ws-beta"]).toEqual(["linux~a-9"]);
+    expect(merged.sidebarOrder.agents["w:mac~ws-alpha"]).toEqual(["mac~a-1", "mac~a-2"]);
+  });
+
+  it("pins preference sync to one Host and pauses instead of failing over to another Host when offline", () => {
+    const macSource = {
+      key: "remote:mac",
+      reference: "mac",
+      name: "Mac Studio",
+      local: false,
+      enabled: true,
+      connection: "offline" as const,
+      host: { id: "host-mac", name: "Mac Studio" } as never,
+    };
+    const linuxSource = {
+      key: "remote:linux",
+      reference: "linux",
+      name: "Linux Box",
+      local: false,
+      enabled: true,
+      connection: "live" as const,
+      host: { id: "host-linux", name: "Linux Box" } as never,
+    };
+
+    const pinnedOffline = resolvePreferencesSyncTarget(
+      {
+        connection: "live",
+        host: linuxSource.host,
+        hostSources: [macSource, linuxSource] as never,
+        userPreferences: { version: 1, revision: 9, updatedAt: 9000, data: { theme: "rose" } },
+        userPreferencesByHost: {
+          "host-linux": { version: 1, revision: 9, updatedAt: 9000, data: { theme: "rose" } },
+        },
+      },
+      "host-mac",
+    );
+    expect(pinnedOffline.hostId).toBe("host-mac");
+    expect(pinnedOffline.live).toBe(false);
+    expect(pinnedOffline.scope.hostPrefix).toBe("mac");
+    expect(pinnedOffline.remotePrefs).toBeNull();
+
+    // When a local Host is present, sync always anchors to local Host regardless of syncHostId
+    const localSource = {
+      key: "local",
+      reference: null,
+      name: "This Mac",
+      local: true,
+      enabled: true,
+      connection: "live" as const,
+      host: { id: "host-local", name: "This Mac" } as never,
+    };
+    const localAnchored = resolvePreferencesSyncTarget(
+      {
+        connection: "live",
+        host: localSource.host,
+        hostSources: [localSource, linuxSource] as never,
+        userPreferences: { version: 1, revision: 2, updatedAt: 2000, data: { theme: "iris" } },
+        userPreferencesByHost: {
+          "host-local": { version: 1, revision: 2, updatedAt: 2000, data: { theme: "iris" } },
+          "host-linux": { version: 1, revision: 9, updatedAt: 9000, data: { theme: "rose" } },
+        },
+      },
+      "host-linux",
+    );
+    expect(localAnchored.hostId).toBe("host-local");
+    expect(localAnchored.live).toBe(true);
+    expect(localAnchored.scope.hostPrefix).toBeNull();
+    expect(localAnchored.remotePrefs?.data.theme).toBe("iris");
+  });
+
+  it("merges dirty keys per tab on flush and isolates per-window layout/zoom across storage events", () => {
+    const key = "ramulus.test.sync";
+    const tabA = createUiStore(key);
+    const tabB = createUiStore(key);
+    try {
+      // Tab A changes sidebar width and flushes to localStorage
+      tabA.getState().set(() => ({ sbw: 440 }));
+      tabA.dispose();
+
+      // Tab B (loaded earlier with sbw=296) mutates ONLY `open` and flushes -> must NOT clobber Tab A's sbw=440
+      tabB.getState().set((s) => ({ open: { ...s.open, "proj-1": true } }));
+      tabB.dispose();
+
+      const saved = JSON.parse(localStorage.getItem(key) ?? "{}") as {
+        state?: { sbw?: number; open?: Record<string, boolean> };
+      };
+      expect(saved.state?.sbw).toBe(440);
+      expect(saved.state?.open?.["proj-1"]).toBe(true);
+
+      // Re-open Tab A and verify cross-tab storage event propagates theme while isolating zoom/rail.visible/sbw
+      const store = createUiStore(key);
+      try {
+        store.getState().set((s) => ({
+          sbw: 410,
+          prefs: {
+            ...s.prefs,
+            zoom: 1.25,
+            openMode: "split",
+            rail: { ...s.prefs.rail, visible: true },
+          },
+        }));
+        const externalPayload = JSON.stringify({
+          version: 1,
+          state: {
+            sbw: 260,
+            prefs: {
+              ...defaultPrefs(),
+              theme: "rose",
+              zoom: 0.85,
+              openMode: "tab",
+              rail: { ...defaultPrefs().rail, visible: false },
+              typography: { ...defaultPrefs().typography, density: "compact" },
+            },
+          },
+        });
+        window.dispatchEvent(new StorageEvent("storage", { key, newValue: externalPayload }));
+        expect(store.getState().prefs.theme).toBe("rose");
+        expect(store.getState().prefs.typography.density).toBe("compact");
+        // Per-window properties stay strictly isolated
+        expect(store.getState().sbw).toBe(410);
+        expect(store.getState().prefs.zoom).toBe(1.25);
+        expect(store.getState().prefs.openMode).toBe("split");
+        expect(store.getState().prefs.rail.visible).toBe(true);
+      } finally {
+        store.dispose();
+      }
+    } finally {
+      tabA.dispose();
+      tabB.dispose();
+    }
+  });
+
+  it("assigns distinct per-tab continuity device IDs and scopes offline outbox storage per environment", () => {
+    sessionStorage.clear();
+    const firstTabId = getContinuityDeviceId();
+    expect(firstTabId).toContain(":");
+    expect(getContinuityDeviceId()).toBe(firstTabId);
+
+    // Simulating a second browser tab (fresh sessionStorage) keeps install prefix but gets a unique tab suffix
+    sessionStorage.clear();
+    const secondTabId = getContinuityDeviceId();
+    expect(secondTabId.split(":")[0]).toBe(firstTabId.split(":")[0]);
+    expect(secondTabId).not.toBe(firstTabId);
+
+    // Memory-only outbox key (fixtures/tests) must never write into shared localStorage key
+    localStorage.removeItem(OUTBOX_STORAGE_KEY);
+    setOutboxStorageKey(null);
+    try {
+      outboxStore.getState().enqueue({ agentId: "a-fixture", text: "isolated msg", mentions: [] });
+      expect(localStorage.getItem(OUTBOX_STORAGE_KEY)).toBeNull();
+    } finally {
+      outboxStore.getState().clearAll();
+      setOutboxStorageKey(OUTBOX_STORAGE_KEY);
+    }
+  });
+});
+
+describe("Settings, Customization & Shortcuts UI Integration", () => {
+  it("opens Shortcut Cheatsheet on ⌘/ and dismisses cleanly on Escape", async () => {
+    const app = mountWorkbench();
+    try {
+      await waitFor(() => expect(app.store.getState().connection).toBe("live"));
+      // Wait for an active conversation tab so ShortcutCheatsheet renders the context-scoped section.
+      await waitFor(() => expect(document.querySelector('[data-tab-panel^="agent:"]')).toBeTruthy());
+      fireEvent.keyDown(window, { key: "/", code: "Slash", metaKey: true });
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+      const sheet = await screen.findByRole("dialog", { name: "快捷键速查" });
+      expect(sheet).toBeTruthy();
+      expect(within(sheet).getByText("当前上下文可用")).toBeTruthy();
+
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "快捷键速查" })).toBeNull());
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("switches the busy send behavior and its explanation", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openGeneralSettings();
+
+      // General page defaults "运行中发送消息" to 引导 (steer) and updates copy when toggled to 追加
+      const busySeg = await within(dlg).findByRole("group", { name: "运行中发送消息" });
+      expect(within(busySeg).getByRole("button", { name: "引导" }).getAttribute("aria-pressed")).toBe("true");
+      expect(within(busySeg).getByRole("button", { name: "追加" }).getAttribute("aria-pressed")).toBe("false");
+      expect(within(dlg).getByText("Enter 在 Agent 支持时引导当前回合，否则追加。⌘Enter 始终追加。")).toBeTruthy();
+      fireEvent.click(within(busySeg).getByRole("button", { name: "追加" }));
+      expect(within(busySeg).getByRole("button", { name: "追加" }).getAttribute("aria-pressed")).toBe("true");
+      expect(within(dlg).getByText("Enter 追加：当前回合结束后按序发送。⌘Enter 在 Agent 支持时引导。")).toBeTruthy();
+      fireEvent.click(within(busySeg).getByRole("button", { name: "引导" }));
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("keeps cross-device preference sync off by default while keeping draft sync on, and reveals Sync now only when opted in", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    await client.updatePreferences!({
+      version: 1,
+      updatedAt: Date.now() + 5000,
+      data: { theme: "iris" },
+    });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const rendered = render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      // Default syncEnabled=false must NOT pull remote theme automatically
+      expect(document.documentElement.dataset.theme).toBe("neutral");
+
+      const dlg = await openGeneralSettings();
+      // Header shows 3-level breadcrumb with parent group and active page
+      expect(dlg.querySelector(".set-hd .crumb")?.textContent).toContain("偏好与界面");
+      expect(dlg.querySelector(".set-hd .crumb")?.textContent).toContain("通用");
+
+      // Sync & data has its own dedicated page under Data & system
+      const nav = dlg.querySelector<HTMLElement>(".set-nav")!;
+      fireEvent.click(within(nav).getByRole("button", { name: "同步与数据" }));
+      await within(dlg).findByRole("heading", { name: "同步与数据" }, { timeout: 4_000 });
+
+      const prefSwitch = await within(dlg).findByRole("switch", { name: "随 Host 同步个人偏好" });
+      const draftSwitch = within(dlg).getByRole("switch", { name: "跨设备同步未发送草稿" });
+      expect(prefSwitch.getAttribute("aria-checked")).toBe("false");
+      expect(draftSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(within(dlg).queryByRole("button", { name: "立即同步" })).toBeNull();
+      expect(within(dlg).queryByText(/已连接 Host，更改自动同步/)).toBeNull();
+
+      // Turning preference sync ON reveals "立即同步" and pulls the newer Host theme
+      fireEvent.click(prefSwitch);
+      expect(prefSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(within(dlg).getByRole("button", { name: "立即同步" })).toBeTruthy();
+      await waitFor(() => expect(document.documentElement.dataset.theme).toBe("iris"));
+
+      // Dedicated Notifications page exposes alert events directly and surfaces DND status in the sidebar
+      fireEvent.click(within(nav).getByRole("button", { name: "通知" }));
+      await within(dlg).findByRole("heading", { name: "通知" }, { timeout: 4_000 });
+      expect(within(dlg).getByText("提醒事件")).toBeTruthy();
+      expect(within(dlg).getByText("角标与菜单栏")).toBeTruthy();
+      expect(within(dlg).getByText("后台推送与邮件")).toBeTruthy();
+      const dndGroup = within(dlg).getByRole("group", { name: "免打扰模式" });
+      fireEvent.click(within(dndGroup).getByRole("button", { name: "1 小时" }));
+      expect(within(nav).getByText("免打扰")).toBeTruthy();
+
+      // Instant search returns matching items cleanly without noisy scope badges
+      const searchInput = within(nav).getByRole("textbox", { name: "搜索设置" });
+      fireEvent.change(searchInput, { target: { value: "免打扰" } });
+      const hits = dlg.querySelectorAll<HTMLButtonElement>(".set-main .set-row.hit");
+      expect(hits.length).toBeGreaterThan(0);
+      expect(hits[0]?.querySelector(".set-scope-badge")).toBeNull();
+    } finally {
+      rendered.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("persists Host auto-resume policy directly to Host independent of client preference sync", async () => {
+    const app = mountWorkbench();
+    try {
+      await waitFor(() => expect(app.store.getState().connection).toBe("live"));
+      const dlg = await openGeneralSettings();
+      fireEvent.click(within(dlg).getByRole("button", { name: "权限与默认" }));
+      await within(dlg).findByRole("heading", { name: "权限与默认" }, { timeout: 4_000 });
+
+      expect(dlg.querySelector(".set-scope")).toBeNull();
+      expect(dlg.querySelector(".set-scope-badge")).toBeNull();
+      const modeGroup = within(dlg).getByRole("group", { name: "恢复策略" });
+      fireEvent.click(within(modeGroup).getByRole("button", { name: "关闭" }));
+
+      await waitFor(() => {
+        expect(app.store.getState().autoResumeSettings?.mode).toBe("off");
+      });
+      // Must NOT create or pollute userPreferences
+      expect(app.store.getState().userPreferences).toBeNull();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("switches dual palettes and custom accent colors live", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+
+      // Enable Dual Palette and switch to Dark appearance
+      fireEvent.click(within(dlg).getByRole("switch", { name: "浅色与深色分别配色" }));
+      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      await waitFor(() => expect(document.documentElement.dataset.appearance).toBe("dark"));
+
+      // Pick chromatic accent swatch -> custom accent without monochrome underline flag
+      fireEvent.click(within(dlg).getByRole("button", { name: "iris" }));
+      await waitFor(() => expect(document.documentElement.dataset.accentCustom).toBe("true"));
+      expect(document.documentElement.dataset.accentMono).toBeUndefined();
+
+      // Pick monochrome custom accent color -> sets data-accent-mono so links stay distinguishable
+      const colorInput = within(dlg).getByLabelText("自定义色");
+      fireEvent.change(colorInput, { target: { value: "#32343a" } });
+      await waitFor(() => expect(document.documentElement.dataset.accentMono).toBe("true"));
+
+      // Reset to palette default clears both custom accent flags
+      fireEvent.click(within(dlg).getByRole("button", { name: "随色板默认" }));
+      await waitFor(() => expect(document.documentElement.dataset.accentCustom).toBeUndefined());
+      expect(document.documentElement.dataset.accentMono).toBeUndefined();
+
+      // Typography & density moved to Editor & Terminal, no longer rendered on Appearance
+      expect(within(dlg).queryByText("排版与密度")).toBeNull();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("defaults translucency to 0% for both light and dark and persists each appearance independently when opted in", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      const slider = within(dlg).getByRole("slider", { name: "透明度" }) as HTMLInputElement;
+      const resetBtn = within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }) as HTMLButtonElement;
+
+      // Light mode defaults to 0% opaque for smooth performance on resource-constrained hosts
+      expect(slider.value).toBe("0");
+      expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0");
+      expect(resetBtn.disabled).toBe(true);
+
+      // Opt Light translucency into 30%
+      fireEvent.change(slider, { target: { value: "30" } });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0.3"));
+      expect(resetBtn.disabled).toBe(false);
+
+      // Switch to Dark mode -> still defaults independently to 0%
+      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      await waitFor(() => expect(document.documentElement.dataset.appearance).toBe("dark"));
+      await waitFor(() => expect(slider.value).toBe("0"));
+      expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0");
+      expect(resetBtn.disabled).toBe(true);
+
+      // Adjust Dark translucency to 20% and confirm Reset restores 0% without affecting Light (30%)
+      fireEvent.change(slider, { target: { value: "20" } });
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0.2"));
+      expect(resetBtn.disabled).toBe(false);
+      fireEvent.click(resetBtn);
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0"));
+
+      // Switching back to Light restores Light's independent 30% value
+      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
+      await waitFor(() => expect(document.documentElement.dataset.appearance).toBe("light"));
+      await waitFor(() => expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe("0.3"));
+      expect(slider.value).toBe("30");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("applies rail presets, toggles individual items and restores defaults", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      // Configure Navigation rail: Focused preset -> Pet toggle -> Hide rail -> Reset
+      expect(document.querySelector(".rail")).toBeNull();
+      fireEvent.click(within(dlg).getByRole("radio", { name: /完整导航/ }));
+      expect(document.querySelector(".rail .ritem[data-dest='spec']")).toBeTruthy();
+      fireEvent.click(within(dlg).getByRole("radio", { name: /精简常用/ }));
+      await waitFor(() => expect(document.querySelector(".rail .ritem[data-dest='spec']")).toBeNull());
+      expect(document.querySelector(".rail .ritem[data-dest='plans']")).toBeTruthy();
+
+      // Hide Pet from rail independently
+      fireEvent.click(within(dlg).getByRole("switch", { name: /桌面伙伴/ }));
+      await waitFor(() => expect(document.querySelector(".rail .ritem.pet")).toBeNull());
+
+      // Turn entire rail OFF -> rail unmounts & notice displays in Settings
+      fireEvent.click(within(dlg).getByRole("switch", { name: "显示左侧导航栏" }));
+      await waitFor(() => expect(document.querySelector(".rail")).toBeNull());
+      expect(within(dlg).getByText(/当前已隐藏左侧导航栏/)).toBeTruthy();
+
+      // Reset hides the rail and restores its default entries for the next opt-in.
+      fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认" }));
+      expect(document.querySelector(".rail")).toBeNull();
+      fireEvent.click(within(dlg).getByRole("switch", { name: "显示左侧导航栏" }));
+      await waitFor(() => expect(document.querySelector(".rail .ritem[data-dest='spec']")).toBeTruthy());
+      expect(document.querySelector(".rail .ritem.pet")).toBeTruthy();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("applies a browser-safe shortcut preset and a terminal-first key policy", async () => {
+    const app = mountWorkbench();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "账户与设置" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "快捷键" }));
+      const dlg = await screen.findByRole("dialog", { name: "设置" });
+
+      // Apply Web-safe preset from the Keymap preset segmented control inside the behavior disclosure
+      await within(dlg).findByRole("heading", { name: "快捷键" }, { timeout: 4_000 });
+      fireEvent.click(within(dlg).getByRole("button", { name: "浏览器安全" }));
+      expect(
+        within(dlg).getByRole("button", { name: `修改「关闭标签」的快捷键 ${formatChordText("⌥⌘W")}` }),
+      ).toBeTruthy();
+
+      // Switch to Terminal-first policy and toggle an allowlist chip
+      fireEvent.click(within(dlg).getByRole("button", { name: "终端优先" }));
+      expect(within(dlg).getByText("终端优先时仍由应用接管的快捷键")).toBeTruthy();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("reflects typography density and reading width on the root and restores them", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openGeneralSettings();
+      fireEvent.click(within(dlg).getByRole("button", { name: "字体与排版" }));
+      await within(dlg).findByRole("heading", { name: "字体与排版" }, { timeout: 4_000 });
+      const densityGroup = within(dlg).getByRole("group", { name: "界面密度" });
+      fireEvent.click(within(densityGroup).getByRole("button", { name: "紧凑" }));
+      expect(document.documentElement.dataset.density).toBe("compact");
+      fireEvent.click(within(dlg).getByRole("button", { name: "宽幅 (980px)" }));
+      expect(document.documentElement.dataset.readingWidth).toBe("wide");
+      fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认" }));
+      expect(document.documentElement.dataset.density).toBe("standard");
+      expect(document.documentElement.dataset.readingWidth).toBe("standard");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("renders and updates editor, terminal and browser settings cleanly from Settings", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openGeneralSettings();
+      fireEvent.click(within(dlg).getByRole("button", { name: "代码与工具" }));
+      await within(dlg).findByRole("heading", { name: "代码与工具" }, { timeout: 4_000 });
+      const main = dlg.querySelector<HTMLElement>(".set-main") ?? dlg;
+      expect(main.querySelector(".set-scope")).toBeNull();
+      expect(main.querySelector(".set-related")).toBeNull();
+      expect(within(dlg).getByText("代码与差异视图")).toBeTruthy();
+      expect(within(dlg).queryByRole("button", { name: "默认模型" })).toBeNull();
+      expect(within(dlg).queryByRole("button", { name: "Pet" })).toBeNull();
+
+      // Code editor controls persist cleanly
+      const tabBtn = within(dlg).getByRole("button", { name: "Tab" });
+      fireEvent.click(tabBtn);
+      expect(tabBtn.getAttribute("aria-pressed")).toBe("true");
+      const wrapSwitch = within(dlg).getByRole("switch", { name: "默认自动换行" });
+      fireEvent.click(wrapSwitch);
+      expect(wrapSwitch.getAttribute("aria-checked")).toBe("true");
+      const unifiedBtn = within(dlg).getByRole("button", { name: "单栏合并" });
+      fireEvent.click(unifiedBtn);
+      expect(unifiedBtn.getAttribute("aria-pressed")).toBe("true");
+
+      // Terminal controls persist cleanly
+      const blockBtn = within(dlg).getByRole("button", { name: "方块" });
+      fireEvent.click(blockBtn);
+      expect(blockBtn.getAttribute("aria-pressed")).toBe("true");
+
+      // Embedded browser controls persist cleanly
+      const ddgBtn = within(dlg).getByRole("button", { name: "DuckDuckGo" });
+      fireEvent.click(ddgBtn);
+      expect(ddgBtn.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.click(within(dlg).getByRole("button", { name: "放大" }));
+      expect(within(dlg).getByText("110%")).toBeTruthy();
+      const darkBtn = within(dlg).getByRole("button", { name: "深色" });
+      fireEvent.click(darkBtn);
+      expect(darkBtn.getAttribute("aria-pressed")).toBe("true");
+
+      // Page-level reset restores defaults cleanly
+      fireEvent.click(within(main).getAllByRole("button", { name: "恢复默认" })[0]!);
+      expect(within(dlg).getByRole("button", { name: "Google" }).getAttribute("aria-pressed")).toBe("true");
+      expect(within(dlg).getByText("100%")).toBeTruthy();
+      expect(within(dlg).getByRole("button", { name: "跟随系统" }).getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("sanitizes legacy rail preferences, preserves custom items across none preset, and detects rail backup summary", () => {
+    const legacy = sanitizeRailPrefs({ hidden: ["spec", "design", "workbench"], order: ["library", "plans"] });
+    expect(legacy.visible).toBe(false);
+    expect(sanitizeRailPrefs({ visible: true }).visible).toBe(true);
+    expect(legacy.showPet).toBe(true);
+    expect(legacy.showGuide).toBe(true);
+    expect(legacy.hidden).toEqual(["spec"]);
+    expect(legacy.order[0]).toBe("workbench");
+    expect(legacy.order[1]).toBe("library");
+
+    const custom = { ...legacy, showPet: false };
+    const hiddenRail = applyRailPreset("none", custom);
+    expect(hiddenRail.visible).toBe(false);
+    expect(hiddenRail.showPet).toBe(false);
+    expect(hiddenRail.hidden).toEqual(["spec"]);
+    expect(detectRailPreset(hiddenRail)).toBe("none");
+
+    const focused = applyRailPreset("focused", hiddenRail);
+    expect(detectRailPreset(focused)).toBe("focused");
+
+    const exported = exportPreferencesBundle({ ...defaultPrefs(), rail: hiddenRail });
+    const parsed = parsePreferencesBundle(JSON.stringify(exported), defaultPrefs());
+    expect(parsed?.summary.hasRailCustomization).toBe(true);
+    expect(parsed?.prefs.rail.visible).toBe(false);
+    expect(parsed?.prefs.rail.showPet).toBe(false);
+  });
+
+  it("creates, tunes, imports via share code, syncs and clears custom themes end-to-end in Settings", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      // Start from a 1-click starter template
+      fireEvent.click(within(dlg).getByRole("button", { name: "松玉" }));
+
+      await waitFor(() => {
+        expect(document.documentElement.dataset.customTheme).toBe("true");
+        expect(document.getElementById("ramulus-custom-theme")?.textContent).toContain("--surface:");
+      });
+
+      // Rename the theme & tweak contrast slider
+      const nameInput = within(dlg).getByLabelText("主题名称") as HTMLInputElement;
+      fireEvent.change(nameInput, { target: { value: "深林定制" } });
+      expect(nameInput.value).toBe("深林定制");
+
+      const contrastSlider = within(dlg).getByLabelText("对比度与层次") as HTMLInputElement;
+      fireEvent.change(contrastSlider, { target: { value: "72" } });
+      expect(contrastSlider.value).toBe("72");
+
+      // Expand collapsible advanced slot overrides (using shared Disclosure)
+      fireEvent.click(within(dlg).getByText(/高级槽位微调/));
+      const surfaceHex = within(dlg).getByLabelText("主画布 十六进制色值") as HTMLInputElement;
+      fireEvent.change(surfaceHex, { target: { value: "#f5faf7" } });
+      await waitFor(() => {
+        expect(document.getElementById("ramulus-custom-theme")?.textContent).toContain("--surface:#f5faf7");
+      });
+
+      // Close editor and verify switching back to a built-in palette clears custom theme cleanly
+      fireEvent.click(within(dlg).getByRole("button", { name: "完成" }));
+      fireEvent.click(within(dlg).getByRole("radio", { name: /纸感/ }));
+      await waitFor(() => {
+        expect(document.documentElement.dataset.customTheme).toBeUndefined();
+        expect(document.documentElement.dataset.theme).toBe("paper");
+      });
+
+      // Import a second theme via inline share-code importer
+      fireEvent.click(within(dlg).getByRole("button", { name: "导入分享码" }));
+      const importInput = within(dlg).getByLabelText("导入自定义主题") as HTMLInputElement;
+      fireEvent.change(importInput, {
+        target: {
+          value: JSON.stringify({
+            name: "极夜导入",
+            light: { base: "#f2f6fc", accent: "#27599c", contrast: 55 },
+            dark: { base: "#131926", accent: "#84b7ff", contrast: 58 },
+          }),
+        },
+      });
+      fireEvent.click(within(dlg).getByRole("button", { name: "导入并启用" }));
+      await waitFor(() => {
+        expect(document.documentElement.dataset.customTheme).toBe("true");
+        expect(within(dlg).getByText("极夜导入")).toBeTruthy();
+      });
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("syncs and exports/imports custom themes through portable preferences while pruning dangling active IDs", () => {
+    const local = defaultPrefs();
+    const custom = {
+      id: "ct-midnight",
+      name: "Midnight Studio",
+      light: { base: "#f2f6fc", accent: "#27599c", contrast: 55 },
+      dark: { base: "#131926", accent: "#84b7ff", contrast: 58, overrides: { sidebar: "#0f141f" } },
+      updatedAt: 1000,
+    };
+    const remoteSource = {
+      ...defaultPrefs(),
+      customThemes: [custom],
+      customThemeId: custom.id,
+      darkCustomThemeId: custom.id,
+      prefsUpdatedAt: 3000,
+    };
+    const doc = extractSyncedPrefs(remoteSource, 3000);
+    const merged = applySyncedPrefs(local, doc);
+    expect(merged.customThemes).toHaveLength(1);
+    expect(merged.customThemeId).toBe(custom.id);
+    expect(merged.customThemes[0]?.dark.overrides?.sidebar).toBe("#0f141f");
+
+    const bundle = exportPreferencesBundle(remoteSource);
+    const parsed = parsePreferencesBundle(JSON.stringify(bundle), local);
+    expect(parsed?.summary.customThemesCount).toBe(1);
+    expect(parsed?.prefs.customThemeId).toBe(custom.id);
+
+    // Dangling customThemeId (not found in customThemes) is cleanly pruned to null.
+    const sanitized = applySyncedPrefs(local, {
+      version: 1,
+      updatedAt: 4000,
+      data: { customThemes: [], customThemeId: "ct-deleted", darkCustomThemeId: "ct-deleted" },
+    });
+    expect(sanitized.customThemeId).toBeNull();
+    expect(sanitized.darkCustomThemeId).toBeNull();
+  });
+
+  it("classifies achromatic vs chromatic custom accent colors accurately", () => {
+    for (const hex of ["#000000", "#1d1e21", "#32343a", "#686a71", "#d5d9e2", "#ffffff"]) {
+      expect(isAchromaticHex(hex), hex).toBe(true);
+    }
+    for (const swatch of ACCENT_SWATCHES) {
+      if (swatch.hex) {
+        expect(isAchromaticHex(swatch.hex), swatch.id).toBe(false);
+      }
+    }
+  });
+
+  it("exposes live display preview, stage translucency follow/override, and stage content size in Settings & Account menu", async () => {
+    const app = mountWorkbench();
+    try {
+      // The account menu groups both controls in its Display & scale submenu.
+      fireEvent.click(screen.getByRole("button", { name: "账户与设置" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "显示与缩放" }));
+      await waitFor(() => {
+        expect(document.querySelector(".stage-scale-ctl")).toBeTruthy();
+      });
+      const menuStagePlus = document.querySelector<HTMLButtonElement>(
+        '.stage-scale-ctl button[aria-label="放大主区内容"]',
+      );
+      expect(menuStagePlus).toBeTruthy();
+      fireEvent.click(menuStagePlus!);
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--stage-scale")).toBe("1.05");
+      });
+
+      // Open Settings › Appearance and verify live preview + follow/override stage translucency + stage scale.
+      fireEvent.click(screen.getByRole("menuitem", { name: "更多外观设置" }));
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
+      const dlg = await screen.findByRole("dialog", { name: "设置" });
+      await within(dlg).findByRole("heading", { name: "外观" });
+      expect(dlg.querySelector(".disp-prev-desk")).toBeTruthy();
+      expect(within(dlg).getByText("自动跟随")).toBeTruthy();
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0");
+
+      // Opt master translucency into 30% so automatic stage follow becomes 10%.
+      const masterSlider = within(dlg).getByRole("slider", { name: "透明度" }) as HTMLInputElement;
+      fireEvent.change(masterSlider, { target: { value: "30" } });
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.1");
+      });
+
+      // Dragging the Stage translucency slider overrides follow mode and shows Restore Follow button.
+      const stageSlider = within(dlg).getByLabelText("主区透明度") as HTMLInputElement;
+      fireEvent.change(stageSlider, { target: { value: "45" } });
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.45");
+        expect(within(dlg).getByRole("button", { name: /恢复跟随/ })).toBeTruthy();
+      });
+
+      // Setting Stage translucency to 0% makes the stage solid opaque while keeping master translucency intact.
+      fireEvent.change(stageSlider, { target: { value: "0" } });
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0");
+        expect(document.documentElement.dataset.stageGlass).toBe("off");
+        expect(document.documentElement.dataset.glass).toBeUndefined();
+      });
+
+      // Restoring follow returns to gentle follow (30% master -> 10% stage).
+      fireEvent.click(within(dlg).getByRole("button", { name: /恢复跟随/ }));
+      await waitFor(() => {
+        expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.1");
+        expect(document.documentElement.dataset.stageGlass).toBeUndefined();
+        expect(within(dlg).getByText("自动跟随")).toBeTruthy();
+      });
+
+      // Toggling overlay check in the live preview adds/removes the mock popover.
+      expect(dlg.querySelector(".disp-prev-pop")).toBeTruthy();
+      fireEvent.click(within(dlg).getByRole("button", { name: "浮层预览" }));
+      expect(dlg.querySelector(".disp-prev-pop")).toBeNull();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("occludes underlying shell panels and suppresses visibility/pointer bleed-through while Settings or Onboarding is open", async () => {
+    const settingsCss = readFileSync(resolve(import.meta.dirname, "../styles/settings.css"), "utf8");
+    const shellCss = readFileSync(resolve(import.meta.dirname, "../styles/shell.css"), "utf8");
+
+    expect(settingsCss).toMatch(
+      /\.app\[data-settings="on"\]\s*>\s*:is\([^)]*\.sb[^)]*\)[\s\S]*?opacity:\s*0\s*!important;[\s\S]*?visibility:\s*hidden\s*!important;[\s\S]*?pointer-events:\s*none\s*!important;/,
+    );
+    expect(settingsCss).toMatch(
+      /\.app\[data-settings="on"\]\s*>\s*:is\([^)]*\.sb[^)]*\)\s*\*[\s\S]*?visibility:\s*hidden\s*!important;[\s\S]*?pointer-events:\s*none\s*!important;/,
+    );
+    expect(shellCss).toMatch(
+      /\.app\[data-onboarding="on"\]\s*\{[\s\S]*?opacity:\s*0\s*!important;[\s\S]*?visibility:\s*hidden\s*!important;[\s\S]*?pointer-events:\s*none\s*!important;/,
+    );
+    expect(shellCss).toMatch(
+      /\.app\[data-onboarding="on"\]\s*\*\s*\{[\s\S]*?visibility:\s*hidden\s*!important;[\s\S]*?pointer-events:\s*none\s*!important;/,
+    );
+
+    const app = mountWorkbench();
+    try {
+      await waitFor(() => expect(app.store.getState().connection).toBe("live"));
+      const sb = document.querySelector<HTMLElement>(".sb");
+      const stage = document.querySelector<HTMLElement>(".stage");
+      const topbar = document.querySelector<HTMLElement>(".topbar");
+      expect(sb).toBeTruthy();
+      expect(stage).toBeTruthy();
+      expect(topbar).toBeTruthy();
+      expect(sb?.hasAttribute("inert")).toBe(false);
+      expect(stage?.hasAttribute("inert")).toBe(false);
+      expect(topbar?.hasAttribute("inert")).toBe(false);
+
+      const dlg = await openGeneralSettings();
+      expect(document.querySelector<HTMLElement>(".app")?.dataset.settings).toBe("on");
+      expect(sb?.hasAttribute("inert")).toBe(true);
+      expect(sb?.getAttribute("aria-hidden")).toBe("true");
+      expect(stage?.hasAttribute("inert")).toBe(true);
+      expect(stage?.getAttribute("aria-hidden")).toBe("true");
+      expect(topbar?.hasAttribute("inert")).toBe(true);
+      expect(topbar?.getAttribute("aria-hidden")).toBe("true");
+
+      fireEvent.click(within(dlg).getByRole("button", { name: "关闭设置" }));
+      await waitFor(() => expect(document.querySelector<HTMLElement>(".app")?.dataset.settings).toBeUndefined());
+      expect(sb?.hasAttribute("inert")).toBe(false);
+      expect(sb?.getAttribute("aria-hidden")).toBeNull();
+      expect(stage?.hasAttribute("inert")).toBe(false);
+      expect(stage?.getAttribute("aria-hidden")).toBeNull();
+      expect(topbar?.hasAttribute("inert")).toBe(false);
+      expect(topbar?.getAttribute("aria-hidden")).toBeNull();
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("keeps mobile Settings root sticky search unpadded on the scroller, resets scroll on search focus, and preserves absolute clear button positioning", async () => {
+    const settingsCss = readFileSync(resolve(import.meta.dirname, "../styles/settings.css"), "utf8");
+    const touchCss = readFileSync(resolve(import.meta.dirname, "../styles/touch.css"), "utf8");
+
+    expect(settingsCss).toMatch(/\.set-root\s*\{[\s\S]*?padding:\s*0;/);
+    expect(settingsCss).toMatch(
+      /:root\[data-tier="mobile"\]\s+\.set-veil\[data-seat="push"\]\s+\.set-root\s*\{\s*padding:\s*0;\s*\}/,
+    );
+    expect(settingsCss).toMatch(
+      /:root\[data-tier="mobile"\]\s+\.set-veil\[data-seat="push"\]\s+\.set-root-in\s*\{[\s\S]*?--kb-inset/,
+    );
+    expect(touchCss).not.toMatch(/\.set-search-clear\s*\{[^}]*position:\s*relative;/);
+
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: 390 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: 844 });
+    window.dispatchEvent(new Event("resize"));
+
+    const app = mountWorkbench();
+    try {
+      await waitFor(() => expect(app.store.getState().connection).toBe("live"));
+      const moreBtn = screen.getByRole("button", { name: "更多" });
+      fireEvent.click(moreBtn);
+      const settingsBtn = await screen.findByRole("button", { name: /设置/ });
+      fireEvent.click(settingsBtn);
+      const dlg = await screen.findByRole("dialog", { name: "设置" });
+
+      const rootEl = dlg.querySelector<HTMLElement>(".set-root");
+      const innerEl = rootEl?.querySelector<HTMLElement>(":scope > .set-root-in");
+      const searchInput = innerEl?.querySelector<HTMLInputElement>(".set-root-search .set-search input");
+      expect(rootEl).toBeTruthy();
+      expect(innerEl).toBeTruthy();
+      expect(searchInput).toBeTruthy();
+
+      rootEl!.scrollTop = 240;
+      fireEvent.scroll(rootEl!);
+      await waitFor(() => expect(dlg.dataset.titled).toBe("true"));
+
+      fireEvent.focus(searchInput!);
+      await waitFor(() => {
+        expect(rootEl!.scrollTop).toBe(0);
+        expect(dlg.dataset.titled).toBe("false");
+      });
+    } finally {
+      app.dispose();
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: prevW });
+      Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: prevH });
+      window.dispatchEvent(new Event("resize"));
+    }
+  });
+});

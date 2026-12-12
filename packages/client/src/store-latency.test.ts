@@ -1,0 +1,831 @@
+import {
+  type Conversation,
+  type HostEvent,
+  type Item,
+  NotificationRecord,
+  type Snapshot,
+  type SnapshotDeferredSlices,
+} from "@ramulus/core";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { createHostClient, type HostClient } from "./host-client.ts";
+import { type CachedTreeRecord, createClientCacheStorage } from "./local-cache.ts";
+import { createHostStore, type HostStore, type HostStoreOptions } from "./store.ts";
+
+const snapshot: Snapshot = {
+  seq: 3,
+  host: { id: "h", kind: "local", status: "online", name: "Host", version: "0.0.0", dataEpoch: "epoch" },
+  agents: [],
+  projects: [],
+  workspaces: [],
+  library: [],
+  executors: [],
+};
+const project = { id: "p", name: "Project", personal: false, createdAt: 1 };
+const emptySlices: SnapshotDeferredSlices = {
+  library: [],
+  reports: [],
+  runs: [],
+  vaultCredentials: [],
+  agentProfiles: [],
+  executorBindings: [],
+  knowledgeSources: [],
+  specChanges: [],
+  notifications: [],
+};
+const notification = NotificationRecord.parse({
+  id: "n1",
+  kind: "host.alert",
+  priority: "normal",
+  title: "Saved",
+  hostId: "h",
+  createdAt: 1,
+  updatedAt: 1,
+});
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { resolve, promise };
+}
+const stores: HostStore[] = [];
+const caches: ReturnType<typeof createClientCacheStorage>[] = [];
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  for (const store of stores.splice(0)) store.dispose?.();
+  for (const cache of caches.splice(0)) cache.close();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+const advance = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+async function start(overrides: Partial<HostClient> = {}, options: HostStoreOptions = {}) {
+  const cache = createClientCacheStorage({ disableIdb: true });
+  caches.push(cache);
+  const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
+  vi.stubGlobal("document", doc);
+  const next = deferred<HostEvent>();
+  const client: HostClient = {
+    ...createHostClient({
+      baseUrl: "http://127.0.0.1",
+      fetch: async () => {
+        throw Error("Unexpected request");
+      },
+    }),
+    snapshot: async () => snapshot,
+    async *observe(_since, signal, open) {
+      open?.();
+      yield await next.promise;
+      if (!signal.aborted)
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+    },
+    ...overrides,
+  };
+  const store = createHostStore(client, { cache, ...options });
+  stores.push(store);
+  store.start();
+  await advance();
+  const resume = async () => {
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await advance(5500);
+    doc.visibilityState = "visible";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    await advance();
+  };
+  return {
+    store,
+    cache,
+    resume,
+    send: async (event: HostEvent) => {
+      next.resolve(event);
+      await advance(10);
+    },
+  };
+}
+
+it("keeps healthy loopback streams quiet when the directory supplies a local profile", async () => {
+  const read = vi.fn(async () => snapshot);
+  const { resume } = await start({ snapshot: read }, { getProfile: () => "local" });
+  await resume();
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it("rejects a stale foreground snapshot before replacing the tree or its persisted validator", async () => {
+  const response = deferred<Snapshot>();
+  let reads = 0;
+  const { store, resume, send, cache } = await start(
+    {
+      snapshot: async (_signal, options) => {
+        options?.onEtag?.(++reads === 1 ? "initial" : "outdated", "/snapshot");
+        return reads === 1 ? snapshot : response.promise;
+      },
+    },
+    { getProfile: () => "lan", treeCacheKey: "k" },
+  );
+  await resume();
+  expect(reads).toBe(2);
+  await send({ type: "project.upserted", seq: 4, project });
+  response.resolve(snapshot);
+  await advance(1000);
+  expect(store.getState()).toMatchObject({ seq: 4, connection: "live", projects: [project] });
+  expect(cache.peekTreeRecord?.("k")).toMatchObject({ etag: "initial", tree: { tree: { projects: [project] } } });
+});
+
+it("keeps notifications received while a deferred snapshot is in flight and retries once", async () => {
+  const response = deferred<Response>();
+  let reads = 0;
+  const client = createHostClient({
+    baseUrl: "https://host.test",
+    fetch: async () => {
+      reads++;
+      return reads === 1
+        ? response.promise
+        : Response.json({ ...emptySlices, notifications: [notification] }, { headers: { "x-ramulus-seq": "4" } });
+    },
+  });
+  const { store, send } = await start(
+    { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: client.snapshotDeferred! },
+    { getProfile: () => "lan" },
+  );
+  const hydration = store.ensureDeferredSnapshot?.();
+  await send({ seq: 4, type: "notification.upserted", notification });
+  let lost = false;
+  store.subscribe(() => {
+    if (!store.getState().notifications?.length) lost = true;
+  });
+  response.resolve(Response.json(emptySlices, { headers: { "x-ramulus-seq": "3" } }));
+  await hydration;
+  expect(lost).toBe(false);
+  expect(reads).toBe(2);
+  expect(store.getState()).toMatchObject({ seq: 4, notifications: [notification], deferredSlicesHydrated: true });
+});
+
+it("keeps a deferred read valid through unrelated cursor advancement", async () => {
+  const response = deferred<SnapshotDeferredSlices>();
+  const read = vi.fn(() => response.promise);
+  const { store, send } = await start(
+    { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: read },
+    { getProfile: () => "lan" },
+  );
+  const hydration = store.ensureDeferredSnapshot?.();
+  await send({ type: "host.cursor", seq: 20 });
+  response.resolve({ ...emptySlices, notifications: [notification] });
+  await hydration;
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(store.getState()).toMatchObject({ seq: 20, notifications: [notification], deferredSlicesHydrated: true });
+});
+
+it("ignores outstanding deferred slices after authorization is lost", async () => {
+  const response = deferred<SnapshotDeferredSlices>();
+  const { store } = await start(
+    { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: () => response.promise },
+    { getProfile: () => "lan" },
+  );
+  const hydration = store.ensureDeferredSnapshot?.();
+  store.invalidate?.("revoked");
+  response.resolve({ ...emptySlices, notifications: [notification] });
+  await hydration;
+  expect(store.getState()).toMatchObject({ connection: "unauthorized", notifications: [] });
+});
+
+it.each(["offline", "online", "grant", "purged"])("guards late tree hydration while %s", async (scenario) => {
+  const cache = createClientCacheStorage({ disableIdb: true });
+  caches.push(cache);
+  const slow = deferred<CachedTreeRecord>();
+  cache.getTreeRecord = () => slow.promise;
+  const read = vi.fn(async () => {
+    if (scenario !== "online") throw Error("offline");
+    return snapshot;
+  });
+  const { store } = await start({ snapshot: read }, { cache, treeCacheKey: "k" });
+  await advance(65);
+  expect(read).toHaveBeenCalledTimes(1);
+  if (scenario === "purged") await cache.purgeAll();
+  slow.resolve({
+    tree: {
+      tree: { host: snapshot.host, executors: [], workspaces: [], agents: [], projects: [project] },
+      observedAt: Date.now(),
+      grantId: scenario === "grant" ? "other" : "local",
+    },
+  });
+  await advance(55);
+  expect(store.getState().projects).toEqual(scenario === "offline" ? [project] : []);
+  expect(store.getState().seq).toBe(scenario === "online" ? 3 : 0);
+});
+
+it("deduplicates unchanged tree writes including the same validator and sequence", async () => {
+  const { cache, resume } = await start(
+    {
+      snapshot: async (_sig, options) => {
+        options?.onEtag?.("v1", "/snapshot");
+        return { ...snapshot, projects: [project] };
+      },
+    },
+    { getProfile: () => "lan" },
+  );
+  const writes = vi.spyOn(cache, "putTree");
+  await advance(600);
+  await resume();
+  await advance(600);
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("promotes an idle-gated prefetch immediately without issuing another GET", async () => {
+  const stalled = deferred<Conversation>();
+  const read = vi.fn(async (agentId: string) =>
+    agentId === "other" ? stalled.promise : { agentId, items: [], turns: [] },
+  );
+  const { store } = await start({ conversation: read });
+  const other = store.loadConversation("other");
+  await advance(10);
+  const prefetched = store.loadConversation("chosen", { prefetch: true });
+  await advance(10);
+  expect(read.mock.calls.map(([id]) => id)).toEqual(["other"]);
+  expect(store.loadConversation("chosen")).toBe(prefetched);
+  await advance(1);
+  expect(read.mock.calls.map(([id]) => id)).toEqual(["other", "chosen"]);
+  stalled.resolve({ agentId: "other", items: [], turns: [] });
+  await Promise.all([prefetched, other]);
+});
+
+it("bounds waiting for local conversation reads without replacing the network result", async () => {
+  const { store, cache } = await start({
+    conversation: async (agentId) => ({ agentId, items: [], turns: [], seq: 9 }),
+  });
+  const read = deferred<Awaited<ReturnType<typeof cache.getConversation>>>();
+  cache.getConversation = () => read.promise;
+  const job = store.loadConversation("a");
+  await advance(50);
+  expect(store.getConversation?.("a")).toMatchObject({ status: "ready", seq: 9, cached: false });
+  read.resolve({
+    scope: "h|epoch|local",
+    agentId: "a",
+    cachedAt: Date.now(),
+    items: [],
+    turns: [],
+    oldestTurnIndex: null,
+    hasMore: false,
+    seq: 2,
+  });
+  await job;
+  await advance();
+  expect(store.getConversation?.("a")).toMatchObject({ seq: 9, cached: false });
+});
+
+it.each(["offline", "purge", "wrong agent", "wrong grant", "new pairing", "stopped", "superseded", "disposed"])(
+  "handles a slow conversation cache after the offline network deadline (%s)",
+  async (scenario) => {
+    let paired = true;
+    const conversation = vi.fn(async (agentId: string) => ({ agentId, items: [], turns: [] }));
+    const { store, cache } = await start(
+      {
+        conversation,
+        async *observe(_since, _signal, open) {
+          open?.();
+          yield* [];
+        },
+      },
+      { isCurrentCacheScope: () => paired },
+    );
+    expect(store.getState().connection).toBe("reconnecting");
+    const read = deferred<Awaited<ReturnType<typeof cache.getConversation>>>();
+    cache.getConversation = () => read.promise;
+    const open = store.loadConversation("a", { silent: true });
+    await advance(90);
+    await open;
+    expect(conversation).not.toHaveBeenCalled();
+    if (scenario === "purge") await cache.purgeAll();
+    if (scenario === "new pairing") paired = false;
+    if (scenario === "stopped") store.stop();
+    if (scenario === "superseded") {
+      cache.getConversation = async () => null;
+      await store.loadConversation("a", { silent: true });
+    }
+    if (scenario === "disposed") store.dispose?.();
+    read.resolve({
+      scope: scenario === "wrong grant" ? "h|epoch|elsewhere" : "h|epoch|local",
+      agentId: scenario === "wrong agent" ? "b" : "a",
+      cachedAt: Date.now(),
+      items: [],
+      turns: [],
+      oldestTurnIndex: null,
+      hasMore: false,
+      seq: 2,
+    });
+    await advance(10);
+    if (scenario === "offline") {
+      expect(store.getConversation?.("a")).toMatchObject({ status: "ready", seq: 2, cached: true });
+    } else {
+      expect(store.getConversation?.("a")?.status).not.toBe("ready");
+    }
+  },
+);
+
+it("backs off and shows a single continuous outage when every stream ends immediately", async () => {
+  let opens = 0;
+  const { store } = await start({
+    async *observe(_since, _signal, open) {
+      opens++;
+      open?.();
+      yield* [];
+    },
+  });
+  await advance(2050);
+  expect(opens).toBeLessThanOrEqual(5);
+  expect(store.getState()).toMatchObject({
+    connection: "reconnecting",
+    disconnectNoticeVisible: true,
+    silentReconnectGrace: false,
+  });
+});
+it("uses the relay heartbeat budget when rechecking a quiet connection", async () => {
+  const signals: AbortSignal[] = [];
+  const { store } = await start({
+    getRouteKind: () => "relay",
+    async *observe(_since, signal, open) {
+      signals.push(signal);
+      open?.();
+      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+    },
+  });
+  await advance(60_000);
+  await store.recheck?.({ resetBackoff: false });
+  expect(signals[0]?.aborted).toBe(false);
+  await advance(70_000);
+  await store.recheck?.({ resetBackoff: false });
+  expect(signals[0]?.aborted).toBe(true);
+});
+
+it("starts a paired identity without a previous scope, tree or early response and saves the new validator immediately", async () => {
+  const cache = createClientCacheStorage({ disableIdb: true });
+  caches.push(cache);
+  const old = { ...snapshot, projects: [project] };
+  const tree = { host: old.host, executors: [], projects: old.projects, agents: [], workspaces: [] };
+  const path = "/api/snapshot?compact=1&archivedLimit=200";
+  await cache.putTree(
+    "pair",
+    { observedAt: Date.now(), grantId: "local", tree },
+    { snapshot: old, etag: "old", snapshotPath: path },
+  );
+  vi.stubGlobal("localStorage", {
+    getItem: () => JSON.stringify({ hostId: "old", dataEpoch: "old" }),
+    setItem: vi.fn(),
+  });
+  vi.stubGlobal("__ramulusEarlySnapshot", {
+    path,
+    promise: Promise.resolve(Response.json(old, { headers: { etag: "old" } })),
+  });
+  const pending = deferred<Response>();
+  const headers: (string | null)[] = [];
+  const client = createHostClient({
+    baseUrl: "",
+    fetch: async (_url, init) => {
+      headers.push(new Headers(init?.headers).get("if-none-match"));
+      return pending.promise;
+    },
+  });
+  const { store } = await start(
+    { snapshot: client.snapshot },
+    { cache, treeCacheKey: "pair", cachedTree: tree, skipInitialCache: true, getProfile: () => "local" },
+  );
+  expect(headers).toEqual([null]);
+  expect(store.getState().host).toBeNull();
+  expect(store.scopeForResource?.()).toBeNull();
+  pending.resolve(Response.json(snapshot, { headers: { etag: "fresh" } }));
+  await advance();
+  expect(store.getState()).toMatchObject({ connection: "live", projects: [] });
+  expect(cache.peekTreeRecord?.("pair")).toMatchObject({
+    etag: "fresh",
+    snapshotPath: path,
+    snapshot: { seq: 3, projects: [] },
+  });
+});
+
+it("refuses a 304 validator issued by a different Host process", async () => {
+  const seen: (string | null)[] = [];
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async (_url, init) => {
+      seen.push(new Headers(init?.headers).get("if-none-match"));
+      if (seen.length === 1) return new Response(null, { status: 304, headers: { "x-ramulus-instance-id": "new" } });
+      return Response.json({ ...snapshot, host: { ...snapshot.host, instanceId: "new" } });
+    },
+  });
+  const next = await client.snapshot(undefined, {
+    initialValue: { ...snapshot, host: { ...snapshot.host, instanceId: "old" } },
+    initialEtag: '"old"',
+  });
+  expect(seen).toEqual(['"old"', null]);
+  expect(next.host.instanceId).toBe("new");
+});
+
+it("discards a deferred slice from a different instance and reopens from a fresh snapshot", async () => {
+  let snapshots = 0;
+  const client = createHostClient({
+    baseUrl: "https://host.test",
+    fetch: async () =>
+      Response.json(
+        { ...emptySlices, notifications: [notification] },
+        { headers: { "x-ramulus-instance-id": "new", "x-ramulus-seq": "3" } },
+      ),
+  });
+  const { store } = await start(
+    {
+      snapshot: async () => ({
+        ...snapshot,
+        host: { ...snapshot.host, instanceId: ++snapshots === 1 ? "old" : "new" },
+        deferredSlices: true,
+      }),
+      snapshotDeferred: client.snapshotDeferred!,
+      async *observe(_since, signal, open) {
+        open?.();
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    },
+    { getProfile: () => "lan" },
+  );
+  await store.ensureDeferredSnapshot?.();
+  await advance();
+  expect(snapshots).toBe(2);
+  expect(store.getState()).toMatchObject({
+    connection: "live",
+    host: { instanceId: "new" },
+    notifications: [],
+    deferredSlicesHydrated: false,
+  });
+});
+
+it("drops stale prefetch work under rapid hover and preserves the foreground request", async () => {
+  const stall = deferred<Conversation>();
+  const calls: string[] = [];
+  const { store } = await start({
+    conversation: async (agentId) => {
+      calls.push(agentId);
+      return agentId === "busy" ? stall.promise : { agentId, turns: [], items: [] };
+    },
+  });
+  const busy = store.loadConversation("busy");
+  await advance();
+  const hover = Array.from({ length: 20 }, (_, i) => store.loadConversation(String(i), { prefetch: true }));
+  const clicked = store.loadConversation("19");
+  expect(clicked).toBe(hover[19]);
+  await advance();
+  expect(calls).toEqual(["busy", "19"]);
+  expect(Object.keys(store.getState().conversations).sort()).toEqual(["18", "19", "busy"]);
+  stall.resolve({ agentId: "busy", turns: [], items: [] });
+  await Promise.all([busy, ...hover]);
+  expect(calls).toEqual(["busy", "19", "18"]);
+});
+
+const paginated: HostClient["conversation"] = async (agentId, options) => {
+  const opts = options && !("aborted" in options) ? options : {};
+  const total = 430;
+  const count = opts.limit ?? 30;
+  const start = opts.afterTurn !== undefined ? opts.afterTurn + 1 : Math.max(1, (opts.beforeTurn ?? total + 1) - count);
+  const end = opts.beforeTurn !== undefined ? opts.beforeTurn - 1 : Math.min(total, start + count - 1);
+  const turns = Array.from({ length: end - start + 1 }, (_, i) => {
+    const index = start + i;
+    return { id: `t${index}`, index, agentId, status: "completed" as const, startedAt: 1, endedAt: 2, message: null };
+  });
+  return {
+    agentId,
+    turns,
+    hasMore: start > 1,
+    hasNewer: end < total,
+    oldestTurnIndex: start,
+    newestTurnIndex: end,
+    seq: 3,
+    items: turns.map(({ id, index }) => ({
+      kind: "agent_message" as const,
+      turnId: id,
+      agentId,
+      id: `i${index}`,
+      order: 1,
+      createdAt: 1,
+      streaming: false,
+      text: String(index).repeat(1000),
+    })),
+  };
+};
+
+it("trims distant history, retains the cached tail and refills both directions without gaps", async () => {
+  const { store, cache } = await start({ conversation: paginated }, { maxRamConversationBytes: 200_000 });
+  await store.loadConversation("a");
+  const tail = cache.peekConversation({ hostId: "h", dataEpoch: "epoch" }, "a");
+  for (let i = 0; i < 10; i++) await store.loadOlderTurns?.("a");
+  const first = store.getConversation?.("a");
+  expect(first).toMatchObject({ oldestTurnIndex: 1, hasMore: false, hasNewer: true });
+  expect(first?.turns.length).toBeLessThanOrEqual(100);
+  expect(cache.peekConversation({ hostId: "h", dataEpoch: "epoch" }, "a")).toBe(tail);
+  const assertWindow = () => {
+    const window = store.getConversation?.("a");
+    expect(window?.items.length).toBe(window?.turns.length);
+    for (const [i, turn] of (window?.turns ?? []).entries()) {
+      expect(turn.index).toBe((window?.oldestTurnIndex ?? 0) + i);
+      expect(window?.items[i]?.turnId).toBe(turn.id);
+    }
+  };
+  assertWindow();
+  for (let i = 0; i < 10 && store.getConversation?.("a")?.hasNewer; i++) {
+    await store.loadNewerTurns?.("a");
+    assertWindow();
+  }
+  expect(store.getConversation?.("a")).toMatchObject({ newestTurnIndex: 430, hasMore: true, hasNewer: false });
+  await store.loadOlderTurns?.("a");
+  await store.loadOlderTurns?.("a");
+  expect(store.getConversation?.("a")?.hasNewer).toBe(true);
+  await store.returnToLatestTurns?.("a");
+  expect(store.getConversation?.("a")).toMatchObject({
+    oldestTurnIndex: 401,
+    newestTurnIndex: 430,
+    hasMore: true,
+    hasNewer: false,
+  });
+});
+
+it("protects each reader's selection, the anchor and streaming turns from history eviction", async () => {
+  const { store, send } = await start({ conversation: paginated }, { maxRamConversationBytes: 1 });
+  await store.loadConversation("a");
+  store.setConversationSelection?.("a", true);
+  store.setConversationSelection?.("a", true);
+  store.setConversationSelection?.("a", false);
+  for (let i = 0; i < 3; i++) await store.loadOlderTurns?.("a");
+  expect(store.getConversation?.("a")?.turns).toHaveLength(150);
+  store.setConversationSelection?.("a", false);
+  store.setConversationReadAnchor?.("a", 410);
+  await store.loadOlderTurns?.("a");
+  expect(store.getConversation?.("a")?.turns).toHaveLength(190);
+  store.setConversationReadAnchor?.("a", null);
+  await send({
+    type: "turn.upserted",
+    seq: 4,
+    turn: { agentId: "a", index: 431, id: "t431", status: "running", startedAt: 3, endedAt: null, message: null },
+  });
+  await store.loadOlderTurns?.("a");
+  expect(store.getConversation?.("a")).toMatchObject({ newestTurnIndex: 431, hasNewer: false });
+});
+
+it("promotes an idle-gated older page without waiting for an unrelated conversation", async () => {
+  const busy = deferred<Conversation>();
+  const { store } = await start({
+    conversation: async (id, opts) => (id === "busy" ? busy.promise : paginated(id, opts)),
+  });
+  await store.loadConversation("a");
+  const other = store.loadConversation("busy");
+  await advance();
+  store.prefetchOlderTurns?.("a");
+  const page = store.loadOlderTurns?.("a");
+  await advance();
+  expect(store.getConversation?.("a")).toMatchObject({ oldestTurnIndex: 361, loadingOlder: false });
+  busy.resolve({ agentId: "busy", turns: [], items: [] });
+  await Promise.all([page, other]);
+});
+
+it("bounds speculative history pages and expires unused responses without cancelling a promoted page", async () => {
+  const signals = new Map<string, AbortSignal>();
+  const promoted = deferred<Conversation>();
+  const { store } = await start({
+    conversation: async (id, options) => {
+      if (options && "beforeTurn" in options && options.signal) {
+        signals.set(id, options.signal);
+        if (id === "a") return promoted.promise;
+      }
+      return paginated(id, options);
+    },
+  });
+  for (const id of ["a", "b", "c", "d"]) await store.loadConversation(id);
+  store.prefetchOlderTurns?.("a");
+  await advance();
+  const read = store.loadOlderTurns?.("a");
+  for (const id of ["b", "c", "d"]) store.prefetchOlderTurns?.(id);
+  await advance();
+  expect([...signals.keys()]).toEqual(["a", "c", "d"]);
+  await advance(30_001);
+  expect(signals.get("a")?.aborted).toBe(false);
+  expect(signals.get("c")?.aborted).toBe(true);
+  expect(signals.get("d")?.aborted).toBe(true);
+  promoted.resolve(await paginated("a", { beforeTurn: 401, limit: 40 }));
+  await read;
+  expect(store.getConversation?.("a")?.oldestTurnIndex).toBe(361);
+});
+
+it("skips history speculation on metered routes while allowing an explicit page request", async () => {
+  const conversation = vi.fn(paginated);
+  const { store } = await start({ conversation, isRelayMetered: () => true });
+  await store.loadConversation("a");
+  store.prefetchOlderTurns?.("a");
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(1);
+  await store.loadOlderTurns?.("a");
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(store.getConversation?.("a")?.oldestTurnIndex).toBe(361);
+});
+
+it("cancels queued history and conversation prefetches when the stream disconnects", async () => {
+  const disconnected = deferred<void>();
+  const busy = deferred<Conversation>();
+  const conversation = vi.fn<HostClient["conversation"]>((id, opts) =>
+    id === "busy" ? busy.promise : paginated(id, opts),
+  );
+  const { store } = await start({
+    conversation,
+    async *observe(_since, _signal, open) {
+      open?.();
+      await disconnected.promise;
+      yield* [];
+    },
+  });
+  await store.loadConversation("a");
+  const request = store.loadConversation("busy");
+  await advance();
+  store.prefetchOlderTurns?.("a");
+  const speculative = store.loadConversation("other", { prefetch: true });
+  await advance();
+  disconnected.resolve();
+  await advance();
+  expect(store.getState().connection).toBe("reconnecting");
+  busy.resolve({ agentId: "busy", turns: [], items: [] });
+  await Promise.all([request, speculative]);
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(store.getConversation?.("other")).toBeUndefined();
+});
+
+it("isolates focus, speculative work and the cursor from a slow previous stream teardown", async () => {
+  const close = deferred<void>();
+  const pages = deferred<Conversation>();
+  const signals: AbortSignal[] = [];
+  const cursors: Array<string | null | undefined> = [];
+  const focus = vi.fn<NonNullable<HostClient["updateEventFocus"]>>(async () => {});
+  const { store } = await start({
+    updateEventFocus: focus,
+    conversation: (id, opts) => (opts && "beforeTurn" in opts ? pages.promise : paginated(id, opts)),
+    async *observe(_since, signal, open, opts) {
+      signals.push(signal);
+      cursors.push(opts?.lastEventId);
+      open?.();
+      if (signals.length === 1) {
+        await close.promise;
+        opts?.onEventId?.("9999");
+      } else {
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      }
+    },
+  });
+  await store.loadConversation("a");
+  store.setObservedAgents?.(["a"]);
+  await advance();
+  store.suspend?.();
+  store.resume?.();
+  await advance();
+  expect(signals).toHaveLength(2);
+  store.prefetchOlderTurns?.("a");
+  await advance();
+  close.resolve();
+  await advance();
+  focus.mockClear();
+  store.setObservedAgents?.(["b"]);
+  await advance();
+  expect(focus).toHaveBeenCalledTimes(1);
+  expect(focus.mock.calls[0]?.[3]).toBe(signals[1]);
+  pages.resolve(await paginated("a", { beforeTurn: 401, limit: 40 }));
+  await advance();
+  const read = store.loadOlderTurns?.("a");
+  expect(store.getConversation?.("a")?.loadingOlder).toBe(false);
+  await read;
+  store.suspend?.();
+  store.resume?.();
+  await advance();
+  expect(cursors[2]).not.toBe("9999");
+});
+
+it("releases paging indicators and retries an interrupted initial read on resume", async () => {
+  const page = deferred<Conversation>();
+  const first = deferred<Conversation>();
+  let opens = 0;
+  const { store } = await start({
+    conversation: (id, opts) => {
+      if (id === "b" && opens++ === 0) return first.promise;
+      return opts && "beforeTurn" in opts ? page.promise : paginated(id, opts);
+    },
+  });
+  store.setObservedAgents?.(["a", "b"]);
+  await store.loadConversation("a");
+  const older = store.loadOlderTurns?.("a");
+  const pending = store.loadConversation("b", { silent: true });
+  await advance();
+  expect(store.getConversation?.("a")?.loadingOlder).toBe(true);
+  store.suspend?.();
+  store.resume?.();
+  await advance();
+  page.resolve(await paginated("a", { beforeTurn: 401, limit: 40 }));
+  first.resolve({ agentId: "b", turns: [], items: [] });
+  await Promise.all([older, pending]);
+  expect(store.getConversation?.("a")).toMatchObject({ loadingOlder: false, oldestTurnIndex: 401 });
+  expect(store.getConversation?.("b")).toMatchObject({ status: "ready", oldestTurnIndex: 401 });
+  expect(opens).toBe(2);
+});
+
+it("shares deferred slices between cancellable readers and cancels the last transport on suspend", async () => {
+  const response = deferred<SnapshotDeferredSlices>();
+  const read = vi.fn((_signal?: AbortSignal) => response.promise);
+  const { store } = await start({
+    snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+    snapshotDeferred: read,
+  });
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = store.ensureDeferredSnapshot?.(first.signal);
+  const b = store.ensureDeferredSnapshot?.(second.signal);
+  first.abort();
+  await advance();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read.mock.calls[0]?.[0]?.aborted).toBe(false);
+  store.suspend?.();
+  expect(read.mock.calls[0]?.[0]?.aborted).toBe(true);
+  response.resolve(emptySlices);
+  await Promise.all([a, b]);
+  expect(store.getState().deferredSlicesHydrated).not.toBe(true);
+});
+
+const preview = {
+  kind: "tool_call",
+  id: "tool",
+  agentId: "a",
+  turnId: "t",
+  order: 1,
+  createdAt: 1,
+  callId: "call",
+  title: "Test",
+  toolKind: "execute",
+  status: "completed",
+  input: null,
+  output: "short",
+  exitCode: 0,
+  locations: [],
+  diffs: [],
+  detailOmitted: true,
+} satisfies Item;
+const fullTool = { ...preview, detailOmitted: undefined, output: "long" };
+
+it("keeps a shared tool detail until the last reader leaves, then retries without stale data", async () => {
+  const response = deferred<Item>();
+  const read = vi.fn((_id: string, _itemId: string, _signal?: AbortSignal) => response.promise);
+  const { store } = await start({
+    conversation: async () => ({ agentId: "a", turns: [], items: [preview] }),
+    conversationItem: read,
+  });
+  await store.loadConversation("a");
+  const left = new AbortController();
+  const right = new AbortController();
+  const a = store.loadConversationItem?.("a", "tool", left.signal);
+  const b = store.loadConversationItem?.("a", "tool", right.signal);
+  left.abort();
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read.mock.calls[0]?.[2]?.aborted).toBe(false);
+  right.abort();
+  expect(read.mock.calls[0]?.[2]?.aborted).toBe(true);
+  await expect(Promise.all([a, b])).resolves.toEqual([null, null]);
+  response.resolve(fullTool);
+  await advance();
+  expect(store.getConversation?.("a")?.items[0]).toBe(preview);
+  await store.loadConversationItem?.("a", "tool");
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(store.getConversation?.("a")?.items[0]).toBe(fullTool);
+});
+
+it("retries once for all readers if a new compact row replaces the pending detail", async () => {
+  const response = deferred<Item>();
+  const load = vi.fn(async (): Promise<Item> => fullTool).mockImplementationOnce(() => response.promise);
+  const { store, send } = await start({
+    conversation: async () => ({ agentId: "a", turns: [], items: [preview] }),
+    conversationItem: load,
+  });
+  await store.loadConversation("a");
+  const reads = [store.loadConversationItem?.("a", "tool"), store.loadConversationItem?.("a", "tool")];
+  await send({ type: "item.upserted", seq: 4, item: { ...preview, title: "Updated" } });
+  response.resolve({ ...fullTool, output: "stale" });
+  await expect(Promise.all(reads)).resolves.toEqual([fullTool, fullTool]);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(store.getConversation?.("a")?.items[0]).toBe(fullTool);
+});
+
+it("does not overwrite a more recent streamed tool result with delayed details", async () => {
+  const response = deferred<Item>();
+  const { store, send } = await start({
+    conversation: async () => ({ agentId: "a", turns: [], items: [preview] }),
+    conversationItem: () => response.promise,
+  });
+  await store.loadConversation("a");
+  const read = store.loadConversationItem?.("a", "tool");
+  const newer = { ...fullTool, output: "newer" };
+  await send({ type: "item.upserted", seq: 4, item: newer });
+  response.resolve(fullTool);
+  await read;
+  expect(store.getConversation?.("a")?.items[0]?.kind).toBe("tool_call");
+  expect(store.getConversation?.("a")?.items[0]).toMatchObject({ output: "newer" });
+});

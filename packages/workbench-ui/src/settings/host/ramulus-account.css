@@ -1,0 +1,671 @@
+/* Optional Ramulus Account card (Settings › Host & connections).
+   Follows Ramulus concentric geometry: --radius-card (22px), --radius-control (16px),
+   --radius-pill (999px), --radius-round (50%), calm warm surfaces & soft elevation. */
+
+.rm-acct-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 18px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+
+.rm-acct-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-ident {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.rm-acct-avatar {
+  width: 40px;
+  height: 40px;
+  border-radius: var(--radius-round);
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 28%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
+  color: var(--brand-accent);
+  font-weight: 600;
+  font-size: var(--text-body);
+}
+
+.rm-acct-avatar.is-sm {
+  width: 30px;
+  height: 30px;
+  font-size: var(--text-caption);
+}
+
+.rm-acct-avatar.is-xs {
+  width: 22px;
+  height: 22px;
+  font-size: var(--text-micro);
+}
+
+.rm-acct-avatar img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.rm-acct-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rm-acct-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-title {
+  margin: 0;
+  font-size: var(--text-body);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.rm-acct-sub {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.rm-acct-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.rm-acct-badge.is-pro {
+  border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 14%, var(--raised));
+  color: var(--brand-accent);
+}
+
+.rm-acct-badge.is-live {
+  border-color: color-mix(in oklab, var(--status-accepted) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 12%, var(--raised));
+  color: var(--status-accepted);
+}
+
+.rm-acct-badge.is-warn {
+  border-color: color-mix(in oklab, var(--status-attention) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 12%, var(--raised));
+  color: var(--status-attention);
+}
+
+.rm-acct-providers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.rm-acct-provider-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex: 1 1 190px;
+  min-height: 44px;
+  padding: 9px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
+}
+
+.rm-acct-provider-btn.has-tag {
+  flex: 1 1 240px;
+  justify-content: space-between;
+}
+
+.rm-acct-provider-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.rm-acct-provider-btn.is-active {
+  border-color: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--surface));
+}
+
+.rm-acct-provider-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rm-acct-provider-btn:hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--brand-accent) 46%, var(--border));
+    background: color-mix(in oklab, var(--brand-accent) 6%, var(--surface));
+  }
+}
+
+.rm-acct-provider-tag {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.rm-acct-email-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+
+.rm-acct-form-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-form-row .input {
+  flex: 1 1 200px;
+  min-height: 38px;
+}
+
+.rm-acct-otp-input {
+  letter-spacing: 0.28em;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  text-align: center;
+  max-width: 190px;
+}
+
+.rm-acct-host-bind {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+
+.rm-acct-host-bind-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rm-acct-host-bind-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rm-acct-host-bind-sub {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.rm-acct-acts {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-hosts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-acct-section-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.rm-acct-host-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rm-acct-host-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 11px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.rm-acct-host-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 180px;
+}
+
+.rm-acct-host-name-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rm-acct-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  background: var(--secondary);
+  opacity: 0.55;
+  flex: 0 0 auto;
+}
+
+.rm-acct-dot.is-online {
+  background: var(--status-accepted);
+  opacity: 1;
+}
+
+.rm-acct-route-tags {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-route-pill {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+
+.rm-acct-device-code {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 32%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 8%, var(--inset));
+}
+
+.rm-acct-device-code code {
+  font-size: var(--text-title);
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--text);
+}
+
+.rm-acct-alert {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-error) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 9%, var(--surface));
+  color: var(--status-error);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+.rm-acct-notice {
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-accepted) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 9%, var(--surface));
+  color: var(--status-accepted);
+  font-size: var(--text-caption);
+  line-height: 1.4;
+}
+
+.rm-acct-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.rm-acct-legal {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.rm-acct-legal a {
+  color: var(--secondary);
+  text-decoration: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rm-acct-legal a:hover {
+    color: var(--text);
+    text-decoration: underline;
+  }
+}
+
+.rm-acct-delete-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-error) 38%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 7%, var(--surface));
+}
+
+.rm-acct-delete-box p {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+/* ── Sign-in dialog, perks, official pills, quick-nav grid & fleet banner ── */
+.rm-signin-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.rm-signin-perks {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--inset);
+}
+
+.rm-signin-perk {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: var(--text-caption);
+  color: var(--text);
+  line-height: 1.4;
+}
+
+.rm-signin-perk > .i {
+  color: var(--brand-accent);
+  flex: none;
+}
+
+.rm-acct-legal-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.rm-official-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 2px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--secondary);
+  font: inherit;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  text-decoration: none;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rm-official-pill:hover {
+    color: var(--text);
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+  }
+}
+
+.rm-acct-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 480px) {
+  .rm-acct-quick-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rm-acct-quick-tile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rm-acct-quick-tile:hover {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--brand-accent) 38%, var(--border));
+  }
+}
+
+.rm-acct-quick-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--brand-accent) 11%, var(--inset));
+  color: var(--brand-accent);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.rm-acct-quick-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rm-acct-quick-copy b {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rm-acct-quick-copy small {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rm-acct-security-inline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* Compact Cloud Host Fleet Banner (Settings › Hosts) */
+.rm-fleet-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+
+.rm-fleet-banner.is-signed-out {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.rm-fleet-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rm-fleet-banner-lead {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.rm-fleet-banner-acts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rm-fleet-user-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 12px 4px 6px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  touch-action: manipulation;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rm-fleet-user-chip:hover {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  }
+}
+
+.rm-fleet-reach-tip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 13px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 34%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 8%, var(--inset));
+}
+
+@media (pointer: coarse) {
+  .rm-official-pill,
+  .rm-acct-quick-tile,
+  .rm-fleet-user-chip {
+    min-height: 44px;
+  }
+}

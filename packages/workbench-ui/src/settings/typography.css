@@ -1,0 +1,780 @@
+/* Settings › Typography Studio & Tier-3 Font Picker Sheet.
+   Uses strictly shared Workbench radius, palette, typography, and motion tokens. */
+
+.typo-page {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── Live Multi-Scene Typography Studio Preview ────────────────────────────── */
+.typo-studio {
+  margin: 14px 0 6px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  overflow: hidden;
+}
+
+.typo-studio[data-studio-surface="dark"] .typo-studio-stage {
+  --surface: color-mix(in oklab, var(--text) 90%, #000000);
+  --raised: color-mix(in oklab, var(--text) 84%, #000000);
+  --inset: color-mix(in oklab, var(--text) 80%, #000000);
+  --code-surface: color-mix(in oklab, var(--text) 82%, #000000);
+  --text: #f3f4f6;
+  --secondary: color-mix(in oklab, #f3f4f6 68%, transparent);
+  --hairline: color-mix(in oklab, #ffffff 12%, transparent);
+  --border: color-mix(in oklab, #ffffff 16%, transparent);
+  background: var(--surface);
+  color: var(--text);
+}
+:root[data-appearance="dark"] .typo-studio[data-studio-surface="dark"] .typo-studio-stage {
+  --surface: initial;
+  --raised: initial;
+  --inset: initial;
+  --code-surface: initial;
+  --text: initial;
+  --secondary: initial;
+  --hairline: initial;
+  --border: initial;
+  background: var(--surface);
+  color: var(--text);
+}
+.typo-studio[data-studio-surface="light"] .typo-studio-stage {
+  background: var(--surface);
+  color: var(--text);
+}
+:root[data-appearance="dark"] .typo-studio[data-studio-surface="light"] .typo-studio-stage {
+  --surface: #fafaf9;
+  --raised: #ffffff;
+  --inset: #f2f2f0;
+  --code-surface: #f4f4f2;
+  --text: #1c1d20;
+  --brand-accent: color-mix(in oklab, #1c1d20 72%, var(--accent));
+  --secondary: color-mix(in oklab, #1c1d20 62%, transparent);
+  --hairline: color-mix(in oklab, #1c1d20 10%, transparent);
+  --border: color-mix(in oklab, #1c1d20 14%, transparent);
+  background: var(--surface);
+  color: var(--text);
+}
+.typo-studio[data-density-preview="compact"] .et-typo-rows {
+  gap: 1px;
+}
+.typo-studio[data-density-preview="comfortable"] .et-typo-rows {
+  gap: 4px;
+}
+.typo-studio[data-density-preview="compact"] .et-typo-row {
+  height: 24px;
+  font-size: var(--text-caption);
+}
+.typo-studio[data-density-preview="comfortable"] .et-typo-row {
+  height: 36px;
+  font-size: var(--text-meta);
+}
+
+.typo-studio-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--inset) 55%, var(--raised));
+}
+
+.typo-studio-tabs button {
+  gap: 5px;
+}
+
+.typo-studio-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.typo-studio-spec {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.typo-studio-stage {
+  padding: 16px 18px;
+  background: var(--surface);
+  transition:
+    background var(--motion-surface) var(--ease-standard),
+    color var(--motion-surface) var(--ease-standard);
+}
+
+.typo-studio-prose-measure {
+  margin: 0 auto;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-inline: 1px dashed transparent;
+  transition: border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.typo-studio-prose-measure[data-width-preview="narrow"] {
+  max-width: 68%;
+  padding-inline: 12px;
+  border-inline-color: color-mix(in oklab, var(--border) 78%, transparent);
+}
+.typo-studio-prose-measure[data-width-preview="standard"] {
+  max-width: 82%;
+  padding-inline: 10px;
+  border-inline-color: color-mix(in oklab, var(--border) 62%, transparent);
+}
+.typo-studio-prose-measure[data-width-preview="wide"] {
+  max-width: 94%;
+  padding-inline: 0;
+}
+.typo-studio-prose-measure[data-width-preview="full"] {
+  max-width: 100%;
+  padding-inline: 0;
+}
+
+.typo-studio-h2 {
+  margin: 0;
+  font-weight: var(--weight-semibold);
+  line-height: 1.3;
+  letter-spacing: -0.015em;
+}
+
+.typo-studio-p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.typo-studio-inline-code {
+  margin-inline-start: 4px;
+  font-size: 0.88em;
+}
+
+.typo-studio-code {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: var(--inset);
+  color: var(--text);
+  line-height: 1.58;
+  overflow-x: auto;
+}
+
+.typo-studio-code code {
+  background: none;
+  padding: 0;
+  border-radius: 0;
+  font-size: inherit;
+  font-family: inherit;
+}
+
+.typo-tok-cmt {
+  color: var(--secondary);
+}
+
+.typo-studio-meta-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.typo-studio-meta-bar b {
+  font-weight: var(--weight-semibold);
+  color: inherit;
+}
+
+.typo-studio-code-grid,
+.typo-studio-term-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.typo-studio-editor,
+.typo-studio-diff,
+.typo-studio-term {
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  overflow: hidden;
+}
+
+.typo-studio-ui-rows {
+  padding: 6px;
+  border-radius: var(--radius-nav);
+  border: 1px solid var(--hairline);
+  background: var(--inset);
+}
+
+/* ── Curated Style Presets Grid ────────────────────────────────────────────── */
+.typo-style-presets {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+  gap: 10px;
+  padding: 12px;
+}
+
+.typo-style-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.typo-style-card input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .typo-style-card:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+    background: color-mix(in oklab, var(--raised) 88%, var(--brand-accent));
+  }
+}
+
+.typo-style-card:active {
+  transform: scale(var(--press-scale-card, 0.99));
+}
+
+.typo-style-card:has(input:focus-visible) {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.typo-style-card.is-active {
+  border-color: var(--brand-accent);
+  background: color-mix(in oklab, var(--selection) 48%, var(--surface));
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--brand-accent) 30%, transparent);
+}
+
+.typo-style-specimen {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  border: 1px solid var(--hairline);
+}
+
+.typo-style-glyph {
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  line-height: 1.15;
+}
+
+.typo-style-code-chip {
+  font-size: var(--text-micro);
+  color: var(--brand-accent);
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+}
+
+.typo-style-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-wrap: pretty;
+}
+
+.typo-style-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.typo-style-head b {
+  font-size: var(--text-control);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+
+.typo-style-copy small {
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--secondary);
+}
+
+/* ── Font Role Trigger Rows & Shared Badges ────────────────────────────────── */
+.typo-role-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 280px;
+  height: var(--ctl-h, 34px);
+  padding: 0 10px 0 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--text-nav);
+  box-shadow: var(--elevation-raised);
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .typo-role-trigger:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+    background: color-mix(in oklab, var(--raised) 92%, var(--text));
+  }
+}
+
+.typo-role-trigger:active {
+  transform: scale(var(--press-scale-pill, 0.98));
+}
+
+.typo-role-val {
+  font-weight: var(--weight-medium);
+}
+
+.typo-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+  flex: none;
+}
+
+.typo-pill.is-accent {
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  color: var(--brand-accent);
+}
+
+.typo-pill.is-warn {
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+  color: var(--status-attention);
+}
+
+.typo-font-check {
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-round);
+  background: var(--brand-accent);
+  color: var(--button-text);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  opacity: 0;
+  transform: scale(0.78);
+  pointer-events: none;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-surface) var(--ease-standard);
+}
+.typo-font-check.is-on {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.typo-slider-with-chips {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.typo-quick-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.typo-chip {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .typo-chip:hover {
+    color: var(--text);
+    border-color: color-mix(in oklab, var(--brand-accent) 40%, var(--border));
+  }
+}
+
+.typo-chip.is-active {
+  background: var(--selection);
+  border-color: color-mix(in oklab, var(--brand-accent) 44%, transparent);
+  color: var(--selection-text);
+}
+
+/* ── Tier-3 Font Picker Slide-Over Sheet (.set-sheet.typo-picker-sheet) ────── */
+.typo-picker-sheet {
+  display: flex;
+  flex-direction: column;
+  outline: none;
+}
+
+.typo-sheet-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px 12px;
+  border-bottom: 1px solid var(--hairline);
+  flex: none;
+}
+
+.typo-sheet-title h2 {
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  margin: 0;
+}
+
+.typo-sheet-title p {
+  margin: 3px 0 0;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+}
+
+.typo-sheet-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .typo-sheet-body,
+  .typo-local-list {
+    scrollbar-gutter: stable;
+  }
+}
+
+.typo-sheet-specimen {
+  padding: 14px 16px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.typo-sheet-specimen-lg {
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.typo-sheet-specimen-sm {
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  line-height: 1.5;
+}
+
+.typo-sheet-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.typo-sheet-sec-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  color: var(--secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.typo-preset-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.typo-font-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.typo-font-card input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.typo-font-card:has(input:focus-visible) {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: var(--focus-ring-offset);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .typo-font-card:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 44%, var(--border));
+    background: var(--raised);
+  }
+}
+
+.typo-font-card:active {
+  transform: scale(var(--press-scale-card, 0.99));
+}
+
+.typo-font-card.is-active {
+  border-color: var(--brand-accent);
+  background: color-mix(in oklab, var(--selection) 48%, var(--surface));
+}
+
+.typo-font-card-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.typo-font-card-name {
+  font-size: var(--text-control);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+  margin-inline-end: auto;
+}
+
+.typo-font-card-sample {
+  font-size: var(--text-meta);
+  color: var(--text);
+  opacity: 0.88;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.typo-font-card-desc {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.typo-custom-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.typo-custom-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.typo-probe-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-nav);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+}
+
+.typo-probe-note.is-ok {
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+  color: var(--status-accepted);
+}
+
+.typo-probe-note.is-warn {
+  background: color-mix(in oklab, var(--status-attention) 12%, transparent);
+  color: var(--status-attention);
+}
+
+.typo-local-hint {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.typo-local-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.typo-local-search {
+  flex: 1 1 180px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: var(--filter-h, 32px);
+  padding: 0 8px 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--secondary);
+}
+
+.typo-local-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: var(--text-nav);
+  color: var(--text);
+}
+
+.typo-local-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 300px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.typo-local-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--row-action, 34px);
+  padding: 6px 10px;
+  border-radius: var(--radius-nav);
+  color: var(--text);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .typo-local-row:hover {
+    background: var(--hover);
+  }
+}
+
+.typo-local-row.is-active {
+  background: var(--selection);
+  color: var(--selection-text);
+}
+
+.typo-local-name {
+  flex: 1;
+  font-size: var(--text-nav);
+  font-weight: var(--weight-medium);
+}
+
+.typo-local-sample {
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.typo-local-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.typo-local-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+}
+
+@container settings (max-width: 600px) {
+  .typo-studio-prose-measure[data-width-preview="narrow"],
+  .typo-studio-prose-measure[data-width-preview="standard"],
+  .typo-studio-prose-measure[data-width-preview="wide"] {
+    max-width: 100%;
+    padding-inline: 0;
+    border-inline: 0;
+  }
+  .typo-style-presets {
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  }
+  .typo-role-trigger {
+    max-width: 100%;
+  }
+  .typo-slider-with-chips {
+    align-items: stretch;
+    width: 100%;
+  }
+}
+
+@media (pointer: coarse) {
+  .typo-chip,
+  .typo-role-trigger,
+  .typo-local-search,
+  .typo-local-row {
+    min-height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] :is(.typo-chip, .typo-role-trigger, .typo-local-search, .typo-local-row) {
+  min-height: 44px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .typo-studio-stage,
+  .typo-studio-prose-measure,
+  .typo-style-card,
+  .typo-font-card,
+  .typo-font-check,
+  .typo-role-trigger,
+  .typo-chip,
+  .typo-local-row {
+    transition: none;
+  }
+}

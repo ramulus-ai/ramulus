@@ -1,0 +1,31 @@
+schemaVersion: 1
+mode: pipeline-dag
+entryProfile: coordinator
+worktreePolicy: optional
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [researcher]
+    allowedScopes: [same-workspace]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [builder]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: builder
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: verification-passed
+    description: "Independent reviewer confirms acceptance criteria, citations, or test evidence."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: false

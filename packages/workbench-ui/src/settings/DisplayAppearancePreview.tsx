@@ -1,0 +1,192 @@
+import { type CSSProperties, useState } from "react";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import { useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { useFormTier, useShell } from "../shell/context.ts";
+import { useWorkbenchCustomBackdropUrl } from "../state/ambient-backdrop.ts";
+import { useUi } from "../state/ui-store.ts";
+import { resolveEffectiveGlass, resolveEffectiveStageGlass } from "../theme-chrome.ts";
+
+/**
+ * Live interactive diorama inside Settings › Appearance › Display.
+ * Mirrors the active palette, light/dark appearance, outer chrome translucency,
+ * center stage translucency (follow or override), independent stage content scale,
+ * and Tier-4 floating overlay legibility in real time without altering outer chrome size.
+ */
+export function DisplayAppearancePreview() {
+  const api = useShell();
+  const t = useT();
+  const tier = useFormTier();
+  const isMobileTier = tier === "mobile";
+  const { appearance } = useResolvedTheme();
+  const isDark = appearance === "dark";
+  const hasNativeTl = Boolean(api.platform.window?.translucency);
+
+  const glass = useUi((s) => s.prefs.glass);
+  const darkGlass = useUi((s) => s.prefs.darkGlass);
+  const stageGlass = useUi((s) => s.prefs.stageGlass);
+  const darkStageGlass = useUi((s) => s.prefs.darkStageGlass);
+  const backdrop = useUi((s) => s.prefs.backdrop);
+  const zoom = useUi((s) => s.prefs.zoom);
+  const stageScale = useUi((s) => s.prefs.stageScale);
+  const customBackdropUrl = useWorkbenchCustomBackdropUrl(!hasNativeTl && backdrop === "custom");
+
+  const [showOverlay, setShowOverlay] = useState(true);
+
+  const effectiveGlass = resolveEffectiveGlass(glass, darkGlass, appearance);
+  const stageOverride = isDark ? darkStageGlass : stageGlass;
+  const effectiveStageGlass = resolveEffectiveStageGlass(glass, darkGlass, stageGlass, darkStageGlass, appearance);
+  const isStageOverridden = stageOverride !== null;
+  const hasAmbientBackdrop = !hasNativeTl && backdrop !== "none" && (effectiveGlass > 0 || effectiveStageGlass > 0);
+
+  const tl = effectiveGlass / 100;
+  const tlCurve = tl * (2 - tl);
+  const darkInappCurve = Math.min(1, tlCurve * 1.4);
+  const stageTl = effectiveStageGlass / 100;
+  const stageCurve = stageTl * (2 - stageTl);
+
+  // Match base.css exact optical formulas so the live diorama reflects the real window material.
+  const chromeOpacityPct = hasNativeTl
+    ? Math.round(100 - tlCurve * (isDark ? 36 : 54))
+    : hasAmbientBackdrop
+      ? Math.round(100 - (isDark ? darkInappCurve * 52 : tlCurve * 62))
+      : 100;
+  const stageOpacityPct = hasNativeTl
+    ? Math.round(100 - stageCurve * (isDark ? 28 : 44))
+    : hasAmbientBackdrop
+      ? Math.round(100 - stageCurve * (isDark ? 32 : 44))
+      : 100;
+  const phoneCanvasOpacityPct = hasAmbientBackdrop
+    ? Math.round(100 - (isDark ? darkInappCurve * 30 : tlCurve * 34))
+    : 100;
+  const previewStyle = {
+    "--dp-chrome-op": `${chromeOpacityPct}%`,
+    "--dp-stage-op": `${stageOpacityPct}%`,
+    "--dp-phone-op": `${phoneCanvasOpacityPct}%`,
+    "--dp-stage-scale": String(isMobileTier ? 1 : stageScale),
+    ...(customBackdropUrl
+      ? { backgroundImage: `url(${customBackdropUrl})`, backgroundSize: "cover", backgroundPosition: "center" }
+      : {}),
+  } as CSSProperties;
+  const deskPreset = hasNativeTl ? "native" : hasAmbientBackdrop ? backdrop : "none";
+
+  return (
+    <div className="disp-prev-wrap" data-appearance={appearance} data-mobile={isMobileTier ? "true" : undefined}>
+      <div className="disp-prev-head">
+        <div className="disp-prev-badges" aria-live="polite">
+          <span className="disp-prev-badge num">
+            {isMobileTier
+              ? t("set.appearance.previewGlass", { pct: effectiveGlass })
+              : t("set.appearance.previewChrome", { pct: effectiveGlass })}
+          </span>
+          {!isMobileTier ? (
+            <span className={`disp-prev-badge num${isStageOverridden ? " is-accent" : ""}`}>
+              {isStageOverridden
+                ? t("set.appearance.previewStageCustom", { pct: effectiveStageGlass })
+                : t("set.appearance.previewStageFollow", { pct: effectiveStageGlass })}
+            </span>
+          ) : null}
+          {!isMobileTier ? (
+            <span className={`disp-prev-badge num${stageScale !== 1 ? " is-accent" : ""}`}>
+              {t("set.appearance.previewScale", {
+                zoom: Math.round(zoom * 100),
+                stage: Math.round(stageScale * 100),
+              })}
+            </span>
+          ) : (
+            <span className="disp-prev-badge num">{`${Math.round(zoom * 100)}%`}</span>
+          )}
+        </div>
+        <button
+          type="button"
+          className={`disp-prev-toggle${showOverlay ? " is-on" : ""}`}
+          aria-pressed={showOverlay}
+          onClick={() => setShowOverlay((v) => !v)}
+        >
+          <Icon name="panels" cls="xs" />
+          <span>{t("set.appearance.previewOverlayToggle")}</span>
+        </button>
+      </div>
+
+      <div
+        className="disp-prev-desk"
+        data-backdrop-preview={deskPreset}
+        style={previewStyle}
+        role="img"
+        aria-label={t("set.appearance.previewAria")}
+      >
+        {isMobileTier ? (
+          <div className="disp-prev-phone" aria-hidden="true">
+            <div className="disp-prev-phone-top">
+              <span className="disp-prev-phone-orb" />
+              <span className="disp-prev-phone-title">{t("set.appearance.previewTabActive")}</span>
+              <span className="disp-prev-phone-cluster">
+                <i />
+                <i />
+              </span>
+            </div>
+            <div className="disp-prev-phone-body">
+              <div className="disp-prev-msg-user">{t("set.appearance.previewSampleUser")}</div>
+              <div className="disp-prev-msg-agent">{t("set.appearance.previewSampleAgent")}</div>
+            </div>
+            {showOverlay ? (
+              <div className="disp-prev-pop is-phone">
+                <span className="disp-prev-pop-row is-active">{t("set.appearance.previewMenuA")}</span>
+                <span className="disp-prev-pop-row">{t("set.appearance.previewMenuB")}</span>
+              </div>
+            ) : null}
+            <div className="disp-prev-bnav">
+              <i className="is-on" />
+              <i />
+              <i className="is-plus" />
+              <i />
+              <i />
+            </div>
+          </div>
+        ) : (
+          <div className="disp-prev-win" aria-hidden="true">
+            <div className="disp-prev-top">
+              <span className="disp-prev-lights">
+                <i className="is-r" />
+                <i className="is-y" />
+                <i className="is-g" />
+              </span>
+              <span className="disp-prev-crumb">Ramulus</span>
+              <span className="disp-prev-crumb-sep">/</span>
+              <span className="disp-prev-crumb-muted">{t("set.appearance.previewWorkspace")}</span>
+            </div>
+            <div className="disp-prev-sb">
+              <span className="disp-prev-sb-search" />
+              <span className="disp-prev-sb-row is-on">{t("set.appearance.previewTabActive")}</span>
+              <span className="disp-prev-sb-row">{t("set.appearance.previewTabOther")}</span>
+              <span className="disp-prev-sb-row" />
+            </div>
+            <div className="disp-prev-stage">
+              <div className="disp-prev-pane">
+                <div className="disp-prev-tabs">
+                  <span className="disp-prev-tab">{t("set.appearance.previewTabOther")}</span>
+                  <span className="disp-prev-tab is-on">{t("set.appearance.previewTabActive")}</span>
+                </div>
+                <div className="disp-prev-stream">
+                  <div className="disp-prev-msg-user">{t("set.appearance.previewSampleUser")}</div>
+                  <div className="disp-prev-msg-agent">{t("set.appearance.previewSampleAgent")}</div>
+                </div>
+                <div className="disp-prev-comp">
+                  <span className="disp-prev-comp-ph">{t("set.appearance.previewComposerPh")}</span>
+                  <span className="disp-prev-comp-send" />
+                </div>
+              </div>
+              {showOverlay ? (
+                <div className="disp-prev-pop">
+                  <span className="disp-prev-pop-row is-active">{t("set.appearance.previewMenuA")}</span>
+                  <span className="disp-prev-pop-row">{t("set.appearance.previewMenuB")}</span>
+                  <span className="disp-prev-pop-row">{t("set.appearance.previewMenuC")}</span>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

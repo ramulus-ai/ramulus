@@ -1,0 +1,131 @@
+# @ramulus/mobile
+
+[简体中文](README.zh-CN.md)
+
+Capacitor 8 iOS, iPadOS, and Android shell for Ramulus.
+
+Mounts `@ramulus/workbench-ui` in remote-Host-first mode over `createHostDirectoryStore`, bridging native Capacitor plugins through `WorkbenchPlatform` and modular lifecycle bridges.
+
+## Architecture & Source Modules
+
+- `src/main.ts`: Entry runtime (`startMobileWorkbench`, `createMobilePlatform`, `createMobileDeviceAdapter`, `installMobileLifecycleHooks`, `createMobileBindingsStorage`, `createMobileRemoteHosts`).
+  - **Parallel cold boot, compact bindings & push prefetch**: `src/bootstrap.ts` passes `catalogReady` into `startMobileWorkbench` so saved binding load, `store.start()`, active saved tab prefetch, and push deep-link target prefetch (`agentId`/`petId`) run in parallel with lazy i18n catalog loading before `<Workbench>` mounts. Host bindings and tokens omit `CachedHostTree` and use the optional `SecureStoragePlugin` when available, falling back to Preferences or localStorage. `HostDirectory` persists compact trees and Snapshot ETags in IndexedDB (`ramulus-tree-v1`).
+  - **Honest fallback probing**: `device.scanQrCode` is attached only when `CapacitorBarcodeScanner` or `BarcodeScanner` is present in `Capacitor.Plugins`; `device.pickMedia` is attached only when `Camera` (`@capacitor/camera`) is present. Omitting unavailable methods lets `HostConnections.tsx` fall back cleanly to the browser camera / JS QR decoder and `Composer.tsx` fall back to `<input type="file">`.
+- `src/push.ts`: Native Push Notifications bridge (`installMobilePushBridge`, `extractPushNotificationDeepLink`, `createHostDirectoryPushTargets`). The first automatic permission request waits for a connected Host that accepts push tokens. The bridge captures the APNs/FCM token, registers it with each connected remote Host via `client.registerPushToken?.({ platform, token, deviceLabel })`, and routes notification taps into the deep-link router.
+- `src/biometrics.ts`: Biometric App Lock (`isBiometricLockEnabled`, `setBiometricLockEnabled`, `probeBiometricCapability`, `verifyBiometricUnlock`, `createBiometricResumeGate`). Persists opt-in state under `ramulus.mobile.biometricLock`, probes `NativeBiometric` / `BiometricAuth` gracefully, and gates foreground resume without ever locking out devices that lack biometric hardware or a native plugin.
+- `src/share-intake.ts`: Inbound OS share intake (`parseIncomingShareUrl`, `parseSendIntentResult`, `formatIncomingShareText`, `installMobileShareIntake`). Parses `ramulus://share#...` URLs from the iOS Share Extension and Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` intents, emits `ramulus:share-intake`, and routes shared text, links, and media into the Workbench draft.
+- `src/bootstrap.ts` + `index.html`: First-paint branch emblem and reload recovery shared with `@ramulus/web` via `@ramulus/workbench-ui/vite-boot`.
+- `capacitor.config.ts`: Official Capacitor 8 `CapacitorConfig` (`appId: "dev.ramulus.mobile"`, `webDir: "dist"`, `SystemBars`, `Keyboard.resize = "none"`, `bounded native splash fallback`, `ios.allowsLinkPreview = false`).
+- `android/app/src/main/java/dev/ramulus/mobile/RamulusNativeChromePlugin.java`: First-party Android native plugin owning edge-to-edge `WindowInsets`, frame-synced `WindowInsetsAnimationCompat` IME tracking (`adjustNothing`), system bar + WebView canvas tinting, and `WebView` typography/scrollbar normalization (`setTextZoom(100)`).
+- `ios/App/App/RamulusNativeChromePlugin.swift`: First-party iOS/iPadOS native plugin (`RamulusBridgeViewController` + `RamulusNativeChrome`) owning `WKWebView.scrollView` offset lock, `UIKeyboardWillChangeFrameNotification` overlap tracking with real OS duration & UIKit spring curve (`easing`), live safe-area updates, `UIAccessibility.isReduceTransparencyEnabled` accessibility bridging (`getAccessibilityPreferences` / `accessibilityChanged` for iOS 15–17.3 WKWebView), and native window/status-bar chrome tinting.
+
+## Native Capacitor 8 Plugin Matrix
+
+Binary exports stream through the Filesystem bridge in 192 KiB blocks. Dismissing the share sheet removes the temporary file. On startup, resume or export completion, the shell checks its export cache at most once per hour. It reclaims files older than 24 hours and trims older exports toward 128 MiB, protecting ongoing shares and giving recent recipients at least an hour to read their files. The OS also manages its cache directory.
+
+Runtime bridges probe `Capacitor.Plugins` safely so web previews and Vitest runs work without native binaries. Native iOS/Android builds use Capacitor `8.6.0` with:
+
+| Capability                          | Capacitor Plugin Package                                                   | Native Plugin Key                                  |
+| ----------------------------------- | -------------------------------------------------------------------------- | -------------------------------------------------- |
+| Lifecycle, back button & URLs       | `@capacitor/app`                                                           | `App`                                              |
+| External links                      | `@capacitor/browser`                                                       | `Browser`                                          |
+| Camera & photo picker               | `@capacitor/camera`                                                        | `Camera`                                           |
+| Clipboard read & write              | `@capacitor/clipboard`                                                     | `Clipboard`                                        |
+| File export & storage               | `@capacitor/filesystem` + `@capacitor/share`                               | `Filesystem`, `Share`                              |
+| Haptic feedback                     | `@capacitor/haptics`                                                       | `Haptics`                                          |
+| Keyboard animations                 | `@capacitor/keyboard` + first-party `RamulusNativeChrome` (iOS & Android)  | `Keyboard` / `RamulusNativeChrome`                 |
+| Local alerts                        | `@capacitor/local-notifications`                                           | `LocalNotifications`                               |
+| Reachability                        | `@capacitor/network`                                                       | `Network`                                          |
+| Preferences storage                 | `@capacitor/preferences`                                                   | `Preferences`                                      |
+| APNs / FCM background push          | `@capacitor/push-notifications`                                            | `PushNotifications`                                |
+| Orientation lock                    | `@capacitor/screen-orientation`                                            | `ScreenOrientation`                                |
+| Outbound OS share sheet             | `@capacitor/share`                                                         | `Share`                                            |
+| Splash screen                       | `@capacitor/splash-screen`                                                 | `SplashScreen`                                     |
+| System & status bars / edge-to-edge | Capacitor 8 `SystemBars` + `@capacitor/status-bar` + `RamulusNativeChrome` | `RamulusNativeChrome` / `SystemBars` / `StatusBar` |
+| Native QR scanning                  | `@capacitor/barcode-scanner` (or `@capacitor-mlkit/barcode-scanning`)      | `CapacitorBarcodeScanner` / `BarcodeScanner`       |
+| Optional: Keychain / Keystore       | Optional community plugin (probed synchronously if registered)             | `SecureStoragePlugin`                              |
+| Optional: Biometric App Lock        | Optional community plugin (probed synchronously if registered)             | `NativeBiometric` / `BiometricAuth`                |
+| Optional: Android `ACTION_SEND`     | Optional community plugin (probed synchronously if registered)             | `SendIntent`                                       |
+
+## Local Development & Capacitor Sync
+
+```sh
+# 1. Run unit tests and typecheck
+pnpm --filter @ramulus/mobile test
+pnpm --filter @ramulus/mobile typecheck
+
+# 2. Build the web bundle into apps/mobile/dist/
+pnpm --filter @ramulus/mobile build
+
+# 3. Sync dist/ and native plugins into ios/ and android/
+pnpm --filter @ramulus/mobile cap:sync
+
+# 4. Build an Android Debug/Release APK reproducibly
+pnpm --filter @ramulus/mobile build:android -- --out-dir <output-dir>
+
+# 5. Open native IDE projects
+pnpm --filter @ramulus/mobile cap:ios
+pnpm --filter @ramulus/mobile cap:android
+
+# 6. Project-native simulator/emulator T3 acceptance (ONLY when touching native bridges/chrome/IME/deep links)
+pnpm accept:mobile doctor --json
+pnpm accept:mobile boot --platform android --json
+pnpm accept:mobile connect --platform android --accept-name <task> --root <accept-root> --open --json
+```
+
+The iOS system launch screen, Capacitor storyboard and Android launch drawable center the same branch as the HTML entry (48 pt on iOS, 48 dp on Android). iOS releases the native cover after the document paints. Android releases its pre-draw gate when the entry loads. The HTML surface fades on the first Workbench commit. Reduced motion keeps the mark still and skips the fade.
+
+Native & PWA icons and splash assets are deterministically generated via `pnpm --filter @ramulus/mobile generate:icons` (`scripts/generate-icons.ts`).
+
+## Native Projects (`ios/` & `android/`)
+
+- **iOS (`ios/App/`)**:
+  - `App/Info.plist`: Declares `ramulus://` (`CFBundleURLTypes`), `NSAppTransportSecurity` (`NSAllowsLocalNetworking`) and `NSLocalNetworkUsageDescription` for direct private-network HTTP Host connections, Camera, Photos, Microphone, Speech Recognition, Face ID usage strings, and `remote-notification` background mode.
+  - `App/*.lproj/InfoPlist.strings` supplies permission descriptions for Camera, Face ID, Local Network, Microphone, Photo Library and Speech Recognition in all ten supported locales.
+  - `App/App.entitlements`: Declares `aps-environment`, App Group `group.dev.ramulus.mobile` (shared with `ShareExtension`), and Associated Domains (`applinks:ramulus.app`).
+  - `App/AppDelegate.swift`: Bridges custom URL schemes, Universal Links, and APNs registration callbacks into Capacitor.
+  - `App/RamulusNativeChromePlugin.swift` + `App/SceneDelegate.swift`: First-party `RamulusBridgeViewController` + `RamulusNativeChrome` bridge for UIKit-synchronized keyboard animation curves, WKWebView scroll-offset lock, safe-area updates, and system chrome tinting.
+  - `ShareExtension/Info.plist` + `ShareExtension/ShareViewController.swift`: Accepts text, URLs, images, and files from the iOS Share Sheet and forwards them to the host app via `ramulus://share#...`.
+- **Android (`android/`)**:
+  - `app/src/main/AndroidManifest.xml`: Declares `INTERNET`, `ACCESS_NETWORK_STATE`, `CAMERA`, `RECORD_AUDIO`, `MODIFY_AUDIO_SETTINGS`, `POST_NOTIFICATIONS`, `USE_BIOMETRIC`, `android:windowSoftInputMode="adjustNothing"`, custom `ramulus://` deep links, App Links placeholder (`https://ramulus.app/{pair,invite}`), and `ACTION_SEND` / `ACTION_SEND_MULTIPLE` share intake.
+  - `app/src/main/res/values/styles.xml` & `values-night/styles.xml`: Match the default Light (`#FFFFFF`) and Dark (`#18191E`) palette surfaces for splash and window background.
+  - `app/src/main/res/values-*/strings.xml` & `app/src/main/res/xml/locales_config.xml`: Referenced by `android:localeConfig="@xml/locales_config"` in `AndroidManifest.xml` to declare native per-app 10-locale support (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`, `es`, `fr`, `de`, `pt-BR`, `ru`), paired with localized iOS `.lproj/InfoPlist.strings`, Android notification channels, biometric prompts, and share-intake drafts in the shell.
+  - `app/build.gradle`: Configures `applicationId "dev.ramulus.mobile"`, `minSdk 26`, `targetSdk 36`, R8 minification & resource shrinking for release builds (plus optional `-PsplitAbi=true`), conditional `google-services.json` FCM activation, and environment-driven release signing with automatic unsigned fallback. The Android bridge exposes push notifications only when the Firebase app resource is present for the build variant.
+
+## AI sharing and store review
+
+Only the native iOS app requests AI sharing permission. When registering a device with more than read access, choose **Pair & allow** to let all Hosts paired on this device send task content to their configured third-party AI services, or **Pair only** to keep sharing off. The choice covers current and future connections, survives restarts and model changes, and can be changed under **Settings → My Hosts**. Existing or Cloud-only connections start with sharing off until you opt in. With sharing off, this device blocks new AI tasks and retries without prompting. Reading, stopping work and disabling schedules remain available. This does not recall synced drafts or uploaded files, or stop running or previously scheduled tasks. Host grants and native Agent permissions remain independent.
+
+Record the following checks for each release and deployment before submission.
+
+Check the privacy link in **Settings → About** while signed out and compare it with the account sign-in and settings links. The public site defaults to [ramulus.dev](https://ramulus.dev/privacy/) with a localized path. The account UI may use the Cloud deployment's privacy URL. Verify the production pairing domain separately. Both native projects still reference `ramulus.app` for associated links.
+
+1. The app and share extension each bundle `PrivacyInfo.xcprivacy`. The app declares `CA92.1` for [Preferences](https://capacitorjs.com/docs/apis/preferences). Both targets declare `C617.1` for [file timestamps](https://capacitorjs.com/docs/apis/filesystem), including shared directory cleanup by the extension. Review the Xcode archive privacy report and all SDKs. The project leaves `ITSAppUsesNonExemptEncryption` unset. Complete [Apple export compliance](https://developer.apple.com/help/app-store-connect/manage-app-information/overview-of-export-compliance/) for the actual encryption and sales regions.
+2. Reconcile store disclosures and the public privacy policy with actual collection, sharing, purposes, retention, deletion and identity linkage. Check accounts, payments, diagnostic logs, messages, files, camera and photos, recordings and Host or system transcription, identifiers and push. Device tokens, labels and preferences can be registered with each connected Host. Verify what APNs, FCM, the push gateway and [AI providers](https://developer.apple.com/app-store/review/guidelines/#privacy) receive. Test declined and revoked permissions.
+3. With a test account, verify the in-app account settings privacy link and [account deletion](https://developer.apple.com/help/app-review/guideline-reference/5-1-1-account-deletion), including the `DELETE` confirmation, backend erasure, session invalidation and retention exceptions. Verify the public deletion URL supplied to [Google Play](https://support.google.com/googleplay/android-developer/answer/13327111) accepts requests without the app installed.
+4. The build generates `dist/legal/`. Run `node scripts/verify-package.mjs <package-path>` here to check notices in .app, APK or AAB packages and the iOS manifests. Review native licenses and redistribution terms using the pinned SwiftPM versions and the Android workflow artifact `android-release-dependencies.txt` (Gradle `:app:dependencies --configuration releaseRuntimeClasspath`). Even without FCM setup, the plugins depend on ML Kit barcode scanning and Firebase Messaging. Check [ML Kit terms](https://developers.google.com/ml-kit/terms), [ML Kit data disclosures](https://developers.google.com/ml-kit/android-data-disclosure) and [Firebase disclosures](https://firebase.google.com/docs/android/play-data-disclosure) for the enabled features and SDK versions.
+
+## Signing, APNs / FCM & Release CI
+
+Release builds are automated in [`.github/workflows/release-mobile.yml`](../../.github/workflows/release-mobile.yml) on `mobile-v*` / `v*` tags and `workflow_dispatch`.
+
+Tag pushes build artifacts only. Without signing credentials CI falls back to an unsigned Android release APK and iOS Simulator build. To require signatures, manually dispatch with `require_signing`. Review the signed APK and AAB or the iOS archive before distribution. The iOS archive uses the workflow run number for both targets. Check the marketing version and build number against the intended store release.
+
+Only a manual dispatch with `upload_testflight` and platform `ios` or `all` exports and uploads an IPA. That request requires iOS signing, a verified export and App Store Connect credentials. Verify processing separately. Configure these repository secrets for the selected operations.
+
+- **Android signing & FCM**:
+  - `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`
+  - `ANDROID_GOOGLE_SERVICES_JSON_BASE64` (optional Firebase `google-services.json` for FCM)
+- **iOS signing and TestFlight**
+  - `APPLE_TEAM_ID`, `APPLE_CERTIFICATE_BASE64` (Apple Distribution P12) and `APPLE_CERTIFICATE_PASSWORD` for a protected certificate
+  - `APPLE_PROVISIONING_PROFILE_BASE64` for `dev.ramulus.mobile` and `APPLE_SHARE_EXTENSION_PROVISIONING_PROFILE_BASE64` for `dev.ramulus.mobile.ShareExtension`. Use matching App Store profiles.
+  - Upload only — `APP_STORE_CONNECT_API_KEY` (base64 P8), `APP_STORE_CONNECT_KEY_ID`, `APP_STORE_CONNECT_ISSUER_ID`
+
+Configure APNs delivery credentials separately at the push gateway. The release workflow does not need the gateway's private key.
+
+## Scripts & Dependencies
+
+- Scripts: `dev`, `build`, `preview`, `cap:sync`, `cap:ios`, `cap:android`, `build:android`, `generate:icons`, `typecheck`, `test`
+- Workspace dependencies: `@ramulus/core`, `@ramulus/client`, `@ramulus/workbench-ui`, `@ramulus/i18n`
+
+[Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)

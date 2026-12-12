@@ -1,0 +1,76 @@
+{
+  "$schema": "https://turborepo.com/schema.json",
+  "ui": "stream",
+  "concurrency": "50%",
+  "remoteCache": {
+    "enabled": false
+  },
+  "globalPassThroughEnv": ["TMPDIR"],
+  "globalDependencies": [".node-version", ".npmrc", "pnpm-workspace.yaml", "tsconfig.json"],
+  "tasks": {
+    "transit": {
+      "dependsOn": ["^transit"],
+      "inputs": ["$TURBO_DEFAULT$", "!**/*.test.*", "!README*"]
+    },
+    "build": {
+      "dependsOn": ["transit", "^build"],
+      "outputs": ["dist/**", "out/**"],
+      "inputs": ["$TURBO_DEFAULT$", "!**/*.test.*", "!README*"]
+    },
+    "typecheck": {
+      "dependsOn": ["transit"],
+      "inputs": ["$TURBO_DEFAULT$", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/fixtures/**", "!$TURBO_ROOT$/fixtures/README*", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "@ramulus/profile#build": {
+      "dependsOn": ["transit", "^build"],
+      "outputs": ["dist/**", "out/**"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "!**/*.test.*", "!README*"]
+    },
+    "@ramulus/profile#test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "$TURBO_ROOT$/fixtures/**", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "@ramulus/host#test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "$TURBO_ROOT$/fixtures/**", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "@ramulus/desktop#build": {
+      "dependsOn": ["transit", "^build"],
+      "outputs": ["dist/**", "out/**"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "!**/*.test.*", "!README*"]
+    },
+    "@ramulus/desktop#test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "$TURBO_ROOT$/fixtures/**", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "@ramulus/cli#test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "$TURBO_ROOT$/fixtures/**", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "@ramulus/agents#test": {
+      "dependsOn": ["transit"],
+      "passThroughEnv": ["VITEST_MAX_WORKERS"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/builtins/**", "$TURBO_ROOT$/fixtures/**", "!README*"],
+      "outputLogs": "new-only"
+    },
+    "//#check": {
+      "cache": false,
+      "outputLogs": "errors-only"
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreBinaries": ["iconutil", "secret-tool"],
+  "workspaces": {
+    ".": {
+      "entry": ["scripts/*.ts"],
+      "project": ["scripts/*.ts"]
+    },
+    "apps/cli": {
+      "project": ["src/**/*.ts"]
+    },
+    "apps/desktop": {
+      "entry": ["src/renderer/bootstrap.ts", "scripts/*.ts"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/*.ts"],
+      "ignoreDependencies": ["react", "react-dom"]
+    },
+    "apps/host": {
+      "entry": ["src/application/library/mcp-code-worker.ts"],
+      "project": ["src/**/*.ts"],
+      "ignoreDependencies": ["esbuild"]
+    },
+    "apps/mobile": {
+      "entry": ["src/main.ts", "scripts/*.ts"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/*.ts"]
+    },
+    "apps/relay": {
+      "project": ["src/**/*.ts"]
+    },
+    "apps/web": {
+      "project": ["src/**/*.{ts,tsx}"]
+    },
+    "packages/*": {
+      "project": ["src/**/*.{ts,tsx}"]
+    }
+  }
+}

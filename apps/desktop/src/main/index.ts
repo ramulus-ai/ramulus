@@ -1,0 +1,2219 @@
+// Electron main process: window, navigation lockdown, narrow IPC capabilities, local Host,
+// system tray residency, Quick Entry companion, deep links, screen snap, updater, and diagnostics.
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { lstat, realpath, rename, stat, writeFile } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { createDesktopHostClient } from "@ramulus/client/desktop-main";
+import { RAMULUS_URLS } from "@ramulus/core";
+import type { LocalHostOperation, LocalHostStatus } from "@ramulus/host-service";
+import { createLocalHostControl } from "@ramulus/host-service/client";
+import { resolveRamulusPaths } from "@ramulus/host-service/paths";
+import { isLocale, type Locale, negotiateLocale } from "@ramulus/i18n/locales";
+import type {
+  DesktopDeepLinkPayload,
+  DesktopMenuAction,
+  DesktopNotificationClickPayload,
+  DesktopOpenFilePayload,
+  DesktopQuickEntryPayload,
+  DesktopTrayAction,
+  DesktopTrayState,
+} from "@ramulus/workbench-ui";
+import {
+  app,
+  BrowserWindow,
+  crashReporter,
+  desktopCapturer,
+  dialog,
+  globalShortcut,
+  ipcMain,
+  Menu,
+  Notification,
+  nativeTheme,
+  powerMonitor,
+  powerSaveBlocker,
+  protocol,
+  screen,
+  shell,
+  systemPreferences,
+  type WebContents,
+} from "electron";
+import { createDesktopBrowserController } from "./browser.ts";
+import { type DesktopBrowserBridgeHandle, startDesktopBrowserBridge } from "./browser-bridge.ts";
+import { createEmbeddedComputerController } from "./computer.ts";
+import { createDesktopDeepLinkManager, extractDeepLinksAndFilesFromArgv } from "./deep-links.ts";
+import { loadHostBindings, saveHostBindings } from "./host-bindings.ts";
+import { resolveBundledBuiltinsDir, resolveBundledRuntimesDir, resolveLocalHostEntry } from "./host-entry.ts";
+import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
+import { attachRendererLifecycle } from "./lifecycle.ts";
+import { buildDesktopMenuTemplate } from "./menu.ts";
+import {
+  loadDesktopShellPreferences,
+  loadDesktopUpdateHistory,
+  mergeDesktopShellPreferences,
+  saveDesktopShellPreferences,
+  saveDesktopUpdateHistory,
+  validateQuickEntryShortcut,
+} from "./preferences.ts";
+import type { QuickEntryController } from "./quick-entry.ts";
+import { developmentRendererUrl, matchesRenderer, webLink } from "./renderer-url.ts";
+import { createDesktopRuntimePowerController } from "./runtime-power.ts";
+import { createSandboxFrameStore, SANDBOX_FRAME_SCHEME } from "./sandbox-frame.ts";
+import { captureDesktopScreen } from "./screen-snap.ts";
+import {
+  createSystemPermissionsController,
+  isSystemPermissionId,
+  MACOS_SYSTEM_PRIVACY_URLS,
+} from "./system-permissions.ts";
+import { createDesktopTrayController, type DesktopTrayController, type DesktopTrayLocalHostNotice } from "./tray.ts";
+import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts";
+import { createDesktopUpdaterController } from "./updater.ts";
+import { loadSavedWindowBounds, saveWindowBounds } from "./window-bounds.ts";
+
+// Use the current product home for Chromium state independently of the OS application name.
+const DESKTOP_APP_ID = "dev.ramulus.desktop";
+const { home: ramulusHome, desktopDir: desktopData } = resolveRamulusPaths(process.env);
+mkdirSync(desktopData, { recursive: true, mode: 0o700 });
+app.setName("Ramulus");
+if (typeof app.setAboutPanelOptions === "function") {
+  app.setAboutPanelOptions({
+    applicationName: "Ramulus",
+    ...(typeof app.getVersion === "function" ? { applicationVersion: app.getVersion() } : {}),
+    copyright: "Copyright © 2026 Ramulus",
+    website: RAMULUS_URLS.website,
+  });
+}
+if (process.platform === "win32" && typeof app.setAppUserModelId === "function") {
+  app.setAppUserModelId(DESKTOP_APP_ID);
+}
+app.setPath("userData", desktopData);
+app.setPath("sessionData", desktopData);
+// Cap Chromium's HTTP and media disk caches: local Host blobs are already cached in IndexedDB,
+// so letting Chromium grow its disk cache to hundreds of megabytes double-caches assets on disk.
+if (typeof app.commandLine?.appendSwitch === "function") {
+  app.commandLine.appendSwitch("disk-cache-size", String(64 * 1024 * 1024));
+  app.commandLine.appendSwitch("media-cache-size", String(32 * 1024 * 1024));
+}
+if (typeof crashReporter?.start === "function") {
+  try {
+    crashReporter.start({
+      companyName: "Ramulus",
+      productName: "Ramulus",
+      submitURL: "https://127.0.0.1.invalid/crash",
+      uploadToServer: false,
+      compress: true,
+    });
+  } catch {
+    // Ignore crash reporter initialization errors in headless or test environments.
+  }
+}
+
+const gotSingleInstanceLock =
+  typeof app.requestSingleInstanceLock === "function" ? app.requestSingleInstanceLock() : true;
+if (!gotSingleInstanceLock) {
+  app.quit?.();
+}
+
+if (typeof protocol?.registerSchemesAsPrivileged === "function") {
+  try {
+    protocol.registerSchemesAsPrivileged([
+      {
+        scheme: SANDBOX_FRAME_SCHEME,
+        privileges: {
+          standard: true,
+          secure: true,
+          supportFetchAPI: false,
+          corsEnabled: false,
+        },
+      },
+    ]);
+  } catch {
+    // Ignore scheme registration errors in test harnesses or after app ready.
+  }
+}
+const sandboxFrames = createSandboxFrameStore();
+
+if (gotSingleInstanceLock && typeof app.setAsDefaultProtocolClient === "function") {
+  try {
+    if (process.defaultApp && process.argv.length >= 2 && process.argv[1]) {
+      const entry = resolve(process.argv[1]);
+      const alreadyDefault =
+        typeof app.isDefaultProtocolClient === "function" &&
+        app.isDefaultProtocolClient("ramulus", process.execPath, [entry]);
+      if (!alreadyDefault) {
+        app.setAsDefaultProtocolClient("ramulus", process.execPath, [entry]);
+      }
+    } else {
+      const alreadyDefault =
+        typeof app.isDefaultProtocolClient === "function" && app.isDefaultProtocolClient("ramulus");
+      if (!alreadyDefault) {
+        app.setAsDefaultProtocolClient("ramulus");
+      }
+    }
+  } catch {
+    // Ignore protocol registration errors in restricted or headless environments.
+  }
+}
+
+const DEV_URL = app.isPackaged ? null : developmentRendererUrl(process.env.ELECTRON_RENDERER_URL);
+const RENDERER_FILE = join(import.meta.dirname, "../renderer/index.html");
+const RENDERER_URL = DEV_URL ?? pathToFileURL(RENDERER_FILE);
+const PRELOAD_PATH = join(import.meta.dirname, "../preload/index.cjs");
+
+function resolveAppIconPath(): string | undefined {
+  const candidates = [
+    ...(process.resourcesPath ? [join(process.resourcesPath, "ramulus-app-alabaster.png")] : []),
+    resolve(app.getAppPath(), "../../design/assets/brand/ramulus-app-alabaster.png"),
+    resolve(import.meta.dirname, "../../../../design/assets/brand/ramulus-app-alabaster.png"),
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
+const APP_ICON_PATH = resolveAppIconPath();
+const renderers = new WeakSet<WebContents>();
+const shutdown = new AbortController();
+const embeddedComputer = createEmbeddedComputerController({
+  desktopData,
+  appPath: app.getAppPath(),
+  resourcesPath: process.resourcesPath,
+  isPackaged: app.isPackaged,
+});
+const bundledRuntimesDir = resolveBundledRuntimesDir({
+  isPackaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+});
+const bundledBuiltinsDir = resolveBundledBuiltinsDir({
+  isPackaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+});
+const localHostEnv: NodeJS.ProcessEnv = {
+  ...process.env,
+  ...(bundledRuntimesDir ? { RAMULUS_BUNDLED_RUNTIMES_DIR: bundledRuntimesDir } : {}),
+  ...(bundledBuiltinsDir ? { RAMULUS_BUILTINS_DIR: bundledBuiltinsDir } : {}),
+  ...(DEV_URL ? { RAMULUS_HOST_HOT_SWAP: process.env.RAMULUS_HOST_HOT_SWAP ?? "1" } : {}),
+};
+let embeddedComputerEnvSynced = false;
+function syncEmbeddedComputerHostEnv(): void {
+  if (embeddedComputerEnvSynced) return;
+  embeddedComputerEnvSynced = true;
+  Object.assign(localHostEnv, embeddedComputer.hostEnv());
+}
+let shellPrefs = loadDesktopShellPreferences(desktopData);
+const autoUpgradeEligible = () =>
+  (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") && shellPrefs.autoUpgradeLocalHost !== false;
+const localHostEntry = resolveLocalHostEntry({
+  isPackaged: app.isPackaged,
+  appPath: app.getAppPath(),
+  resourcesPath: process.resourcesPath,
+});
+const localHost = createLocalHostControl(localHostEntry, localHostEnv, {
+  autoUpgradeWatch: autoUpgradeEligible(),
+});
+
+let quitting = false;
+let computerStopped = false;
+let mainWin: BrowserWindow | null = null;
+let desktopBrowserBridge: DesktopBrowserBridgeHandle | null = null;
+let trayController: DesktopTrayController | null = null;
+let lastLocalHostTrayNotice: DesktopTrayLocalHostNotice | null = null;
+let deferredUpgradeWatchTimer: ReturnType<typeof setInterval> | null = null;
+let trayPanelController: TrayPanelController | null = null;
+let trayPanelLoading: Promise<TrayPanelController | null> | null = null;
+let quickEntryImpl: QuickEntryController | null = null;
+let quickEntryLoading: Promise<QuickEntryController | null> | null = null;
+let registeredQuickEntryAccelerator: string | null = null;
+let lastHostLiveAt = 0;
+let lastPowerResumeAt = 0;
+const POWER_RESUME_COALESCE_MS = 1_500;
+const HOST_ACTIVATE_FRESH_MS = 60_000;
+const MAX_ACTIVE_NOTIFICATIONS = 64;
+const runtimePower = createDesktopRuntimePowerController(powerSaveBlocker);
+runtimePower.setMode(shellPrefs.keepAwakeMode);
+function detectDesktopSystemLocale(): Locale {
+  try {
+    const langs =
+      typeof app.getPreferredSystemLanguages === "function"
+        ? app.getPreferredSystemLanguages()
+        : typeof app.getLocale === "function"
+          ? [app.getLocale()]
+          : [];
+    if (langs.length > 0) return negotiateLocale(langs, "en");
+  } catch {
+    // Ignore early pre-ready Electron calls.
+  }
+  return "en";
+}
+
+let currentLocale: Locale = detectDesktopSystemLocale();
+function emptyTrayState(): DesktopTrayState {
+  return {
+    locale: currentLocale,
+    connection: "connecting",
+    runningCount: 0,
+    attentionCount: 0,
+    unreadCount: 0,
+    badgeCount: 0,
+    dndUntil: null,
+    dndActive: false,
+    quickEntryShortcut: shellPrefs.quickEntryShortcut,
+    items: [],
+  };
+}
+let lastTrayState = emptyTrayState();
+const activeNotificationsByTag = new Map<string, Notification>();
+
+async function ensureTrayPanel(): Promise<TrayPanelController | null> {
+  if (quitting || (process.platform !== "darwin" && process.platform !== "win32")) return null;
+  if (trayPanelController) return trayPanelController;
+  trayPanelLoading ??= import("./tray-panel.ts")
+    .then(({ createTrayPanelController }) => {
+      if (quitting || !getMainWindow()) return null;
+      const ctrl = createTrayPanelController({
+        preloadPath: PRELOAD_PATH,
+        initialLocale: currentLocale,
+        isQuitting: () => quitting,
+        onCommand: handleTrayPanelCommand,
+      });
+      ctrl.updateState(lastTrayState, updaterController.status());
+      trayPanelController = ctrl;
+      return ctrl;
+    })
+    .finally(() => {
+      trayPanelLoading = null;
+    });
+  return trayPanelLoading;
+}
+
+async function ensureQuickEntry(): Promise<QuickEntryController | null> {
+  if (quitting) return null;
+  if (quickEntryImpl) return quickEntryImpl;
+  quickEntryLoading ??= import("./quick-entry.ts")
+    .then(({ createQuickEntryController }) => {
+      if (quitting) return null;
+      const ctrl = createQuickEntryController({
+        preloadPath: PRELOAD_PATH,
+        initialLocale: currentLocale,
+        isQuitting: () => quitting,
+        captureScreen: () => captureDesktopScreen("screen"),
+        onSubmit: (payload: DesktopQuickEntryPayload) => {
+          sendWorkbenchEvent(focusMainWindow(), "ramulus:quick-entry-submit", payload);
+        },
+      });
+      ctrl.setLocale(currentLocale);
+      quickEntryImpl = ctrl;
+      return ctrl;
+    })
+    .finally(() => {
+      quickEntryLoading = null;
+    });
+  return quickEntryLoading;
+}
+
+function unregisterQuickEntryShortcut(): void {
+  if (!registeredQuickEntryAccelerator) return;
+  const prev = registeredQuickEntryAccelerator;
+  registeredQuickEntryAccelerator = null;
+  try {
+    globalShortcut?.unregister?.(prev);
+  } catch {
+    // Ignore unregister errors during shutdown or test mocks.
+  }
+}
+
+function registerQuickEntryShortcut(accelerator: string): { registered: boolean; error: string | null } {
+  const validated = validateQuickEntryShortcut(accelerator, currentLocale);
+  if (!validated.ok) return { registered: false, error: validated.error };
+  if (registeredQuickEntryAccelerator === validated.accelerator) return { registered: true, error: null };
+  unregisterQuickEntryShortcut();
+  const copy = DESKTOP_MISC_COPY[currentLocale];
+  if (typeof globalShortcut?.register !== "function") {
+    return {
+      registered: false,
+      error: copy.shortcutGlobalUnavailable,
+    };
+  }
+  try {
+    const ok = globalShortcut.register(validated.accelerator, () => {
+      if (!quitting) void ensureQuickEntry().then((ctrl) => ctrl?.toggle());
+    });
+    if (!ok) {
+      return {
+        registered: false,
+        error: copy.shortcutInUse(validated.accelerator),
+      };
+    }
+    registeredQuickEntryAccelerator = validated.accelerator;
+    return { registered: true, error: null };
+  } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    return {
+      registered: false,
+      error: msg || copy.shortcutRegisterFailed(validated.accelerator),
+    };
+  }
+}
+
+const quickEntryController = {
+  registerShortcut: registerQuickEntryShortcut,
+  unregisterShortcut: unregisterQuickEntryShortcut,
+  setLocale(locale: Locale) {
+    quickEntryImpl?.setLocale(locale);
+  },
+  open() {
+    return ensureQuickEntry().then((ctrl) => {
+      ctrl?.open();
+    });
+  },
+  hide() {
+    quickEntryImpl?.hide();
+  },
+  toggle() {
+    return ensureQuickEntry().then((ctrl) => {
+      ctrl?.toggle();
+    });
+  },
+  dispose() {
+    unregisterQuickEntryShortcut();
+    quickEntryImpl?.dispose();
+    quickEntryImpl = null;
+  },
+};
+
+function getMainWindow(): BrowserWindow | null {
+  if (mainWin && !mainWin.isDestroyed?.() && renderers.has(mainWin.webContents)) {
+    return mainWin;
+  }
+  for (const candidate of BrowserWindow.getAllWindows?.() ?? []) {
+    if (candidate && !candidate.isDestroyed?.() && renderers.has(candidate.webContents)) {
+      mainWin = candidate;
+      return candidate;
+    }
+  }
+  return null;
+}
+
+function focusMainWindow(): BrowserWindow | null {
+  if (quitting) return null;
+  const win = getMainWindow();
+  if (!win) return createWindow();
+  if (win.isMinimized?.()) win.restore?.();
+  win.show?.();
+  win.focus?.();
+  return win;
+}
+
+function broadcastToMainRenderers(channel: string, ...args: unknown[]): void {
+  if (quitting) return;
+  for (const win of BrowserWindow.getAllWindows?.() ?? []) {
+    if (!win.isDestroyed?.() && renderers.has(win.webContents)) {
+      win.webContents.send(channel, ...args);
+    }
+  }
+}
+
+const deepLinks = createDesktopDeepLinkManager({
+  onDeepLink: (payload: DesktopDeepLinkPayload) => {
+    const win = focusMainWindow();
+    if (!win || !renderers.has(win.webContents) || !deepLinks.isReady()) return false;
+    win.webContents.send("ramulus:deep-link", payload);
+    return true;
+  },
+  onOpenFile: (payload: DesktopOpenFilePayload) => {
+    const win = focusMainWindow();
+    if (!win || !renderers.has(win.webContents) || !deepLinks.isReady()) return false;
+    win.webContents.send("ramulus:open-file", payload);
+    return true;
+  },
+});
+
+type WorkbenchEvent =
+  | ["ramulus:menu-action", DesktopMenuAction]
+  | ["ramulus:tray-action", DesktopTrayAction]
+  | ["ramulus:notification-click", DesktopNotificationClickPayload]
+  | ["ramulus:quick-entry-submit", DesktopQuickEntryPayload];
+
+// Tray and notification actions can open a new renderer. Drain them with the deep-link bootstrap handshake.
+const pendingWorkbenchEvents: WorkbenchEvent[] = [];
+function sendWorkbenchEvent(win: BrowserWindow | null, ...event: WorkbenchEvent): void {
+  if (quitting || !win || win.isDestroyed() || !renderers.has(win.webContents)) return;
+  if (deepLinks.isReady()) {
+    const [channel, payload] = event;
+    win.webContents.send(channel, payload);
+  } else {
+    if (pendingWorkbenchEvents.length >= 8) pendingWorkbenchEvents.shift();
+    pendingWorkbenchEvents.push(event);
+  }
+}
+
+let updateQuitTimer: ReturnType<typeof setTimeout> | undefined;
+const updaterController = createDesktopUpdaterController({
+  isPackaged: Boolean(app.isPackaged),
+  hasUpdateFeed: Boolean(
+    process.resourcesPath &&
+      existsSync(join(process.resourcesPath, "app-update.yml")) &&
+      (process.platform !== "linux" || isAbsolute(process.env.APPIMAGE ?? "")),
+  ),
+  currentVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.0.0",
+  initialPolicy: shellPrefs,
+  history: loadDesktopUpdateHistory(desktopData),
+  saveHistory: (history) => saveDesktopUpdateHistory(desktopData, history),
+  getLocale: () => currentLocale,
+  onStatusChange: (status) => {
+    broadcastToMainRenderers("ramulus:update-status", status);
+    trayController?.updateUpdateStatus(status);
+    trayPanelController?.updateState(lastTrayState, status);
+  },
+  onBeforeInstall: () => {
+    quitting = true;
+  },
+  onInstallFailed: () => {
+    if (!shutdown.signal.aborted) quitting = false;
+    if (updateQuitTimer !== undefined) {
+      clearTimeout(updateQuitTimer);
+      updateQuitTimer = undefined;
+      setImmediate(() => app.quit());
+    }
+  },
+});
+
+function rebuildAppMenu(): void {
+  if (typeof Menu?.buildFromTemplate !== "function" || typeof Menu?.setApplicationMenu !== "function") return;
+  const template = buildDesktopMenuTemplate({
+    isDev: Boolean(DEV_URL),
+    locale: currentLocale,
+    ...(shellPrefs.closeToTray && trayController?.active
+      ? { windowActions: { closeWorkbench: () => getMainWindow()?.close(), quitDesktop: () => app.quit() } }
+      : {}),
+    onAction: (action, targetWin) => {
+      const candidate =
+        targetWin && "webContents" in targetWin && renderers.has((targetWin as BrowserWindow).webContents)
+          ? (targetWin as BrowserWindow)
+          : focusMainWindow();
+      sendWorkbenchEvent(candidate, "ramulus:menu-action", action);
+    },
+    onOpenExternal: (url) => {
+      void shell.openExternal(url).catch(console.error);
+    },
+  });
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+function dispatchTrayActionToRenderer(action: DesktopTrayAction): void {
+  const focusNeeded = action.kind !== "set-dnd" && action.kind !== "mark-all-read";
+  const win = focusNeeded ? focusMainWindow() : getMainWindow();
+  sendWorkbenchEvent(win, "ramulus:tray-action", action);
+}
+
+function showUpdates(): void {
+  sendWorkbenchEvent(focusMainWindow(), "ramulus:menu-action", "open-updates");
+}
+
+function handleTrayPanelCommand(cmd: TrayPanelHostCommand): void {
+  switch (cmd.kind) {
+    case "quick-entry":
+      void quickEntryController.open();
+      return;
+    case "open-main":
+      focusMainWindow();
+      return;
+    case "open-settings":
+      sendWorkbenchEvent(focusMainWindow(), "ramulus:menu-action", "open-settings");
+      return;
+    case "open-updates":
+      showUpdates();
+      return;
+    case "quit":
+      quitting = true;
+      app.quit?.();
+      return;
+    default:
+      dispatchTrayActionToRenderer(cmd);
+  }
+}
+
+function initializeTray(): DesktopTrayController {
+  if (trayController) return trayController;
+  trayController = createDesktopTrayController({
+    appPath: app.getAppPath(),
+    resourcesPath: process.resourcesPath,
+    ...(APP_ICON_PATH ? { fallbackIconPath: APP_ICON_PATH } : {}),
+    showTrayCount: shellPrefs.showTrayCount !== false,
+    getMainWindow,
+    ...(process.platform === "darwin" || process.platform === "win32"
+      ? {
+          onTogglePanel: (anchor) => {
+            void ensureTrayPanel().then((ctrl) => {
+              if (getMainWindow()) ctrl?.toggle(anchor);
+            });
+          },
+        }
+      : {}),
+    onTrayAction: dispatchTrayActionToRenderer,
+    onQuickEntry: () => void quickEntryController.open(),
+    onOpenMainWindow: focusMainWindow,
+    onOpenSettings: () => sendWorkbenchEvent(focusMainWindow(), "ramulus:menu-action", "open-settings"),
+    onCheckForUpdates: () => {
+      showUpdates();
+      void updaterController.check();
+    },
+    onViewUpdate: showUpdates,
+    onQuit: () => app.quit(),
+  });
+  trayController.updateState(lastTrayState);
+  trayController.updateUpdateStatus(updaterController.status());
+  if (lastLocalHostTrayNotice) trayController.updateLocalHostNotice(lastLocalHostTrayNotice);
+  return trayController;
+}
+
+function enqueueFilePath(filePath: string): void {
+  void stat(filePath)
+    .then((info) => {
+      if (!quitting && (info.isDirectory() || info.isFile())) {
+        deepLinks.enqueueOpenFile(filePath, info.isDirectory());
+        if (app.isReady() && !getMainWindow()) focusMainWindow();
+      }
+    })
+    .catch(() => {});
+}
+
+function enqueueArgvItems(argv: readonly string[], skipScriptArg: boolean, includeFiles: boolean): void {
+  const extracted = extractDeepLinksAndFilesFromArgv(argv, { skipScriptArg });
+  for (const item of extracted.deepLinks) {
+    deepLinks.enqueueParsedDeepLink(item);
+  }
+  if (includeFiles) {
+    for (const filePath of extracted.filePaths) {
+      enqueueFilePath(filePath);
+    }
+  }
+}
+
+if (gotSingleInstanceLock) {
+  enqueueArgvItems(process.argv, !app.isPackaged || Boolean(process.defaultApp), Boolean(process.versions.electron));
+
+  app.on?.("second-instance", (_event, argv) => {
+    if (quitting) return;
+    focusMainWindow();
+    enqueueArgvItems(argv, !app.isPackaged || Boolean(process.defaultApp), true);
+  });
+
+  app.on?.("open-url", (event, url) => {
+    event?.preventDefault?.();
+    if (quitting) return;
+    if (deepLinks.enqueueDeepLink(url) && app.isReady() && !getMainWindow()) focusMainWindow();
+  });
+
+  app.on?.("open-file", (event, filePath) => {
+    event?.preventDefault?.();
+    if (quitting) return;
+    enqueueFilePath(filePath);
+  });
+}
+
+const browserController = createDesktopBrowserController({
+  desktopData,
+  handle,
+  isQuitting: () => quitting,
+  getLocale: () => currentLocale,
+});
+
+const systemPermissionsController = createSystemPermissionsController({
+  desktopData,
+  getLocale: () => currentLocale,
+  canRelaunch: typeof app.relaunch === "function",
+  systemPreferences,
+  desktopCapturer,
+  shell,
+  notification: {
+    isSupported: () => typeof Notification?.isSupported === "function" && Notification.isSupported(),
+    showTest: (title, body) => {
+      try {
+        const n = new Notification({
+          title,
+          body,
+          silent: false,
+          ...(process.platform !== "darwin" && APP_ICON_PATH ? { icon: APP_ICON_PATH } : {}),
+        });
+        n.show();
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  },
+});
+
+function handle<A extends unknown[], R>(channel: string, fn: (win: BrowserWindow, ...args: A) => R) {
+  ipcMain.handle(channel, (e, ...args) => {
+    const win = BrowserWindow.fromWebContents(e.sender);
+    const frame = e.senderFrame;
+    if (
+      quitting ||
+      !win ||
+      win.isDestroyed() ||
+      !renderers.has(e.sender) ||
+      !frame ||
+      frame !== e.sender.mainFrame ||
+      !matchesRenderer(frame.url, RENDERER_URL)
+    ) {
+      throw new Error("untrusted sender");
+    }
+    return fn(win, ...(args as A));
+  });
+}
+
+handle("ramulus:host", async (_win, authenticate: unknown) => {
+  const conn = await localHost.connection(authenticate === true);
+  if (conn?.token) lastHostLiveAt = Date.now();
+  return conn;
+});
+handle("ramulus:local-host-status", async () => {
+  const status = await localHost.status();
+  syncLocalHostTrayNotice(status);
+  return status;
+});
+handle("ramulus:local-host-diagnose", async () => {
+  const status = await localHost.diagnose();
+  syncLocalHostTrayNotice(status);
+  return status;
+});
+handle("ramulus:local-host-recover", async (_win, rawRequest: unknown) => {
+  if (!rawRequest || typeof rawRequest !== "object" || Array.isArray(rawRequest)) {
+    throw new Error("Invalid local Host recovery request");
+  }
+  const rec = rawRequest as Record<string, unknown>;
+  const strategy = rec.strategy;
+  if (strategy !== "switch_port" && strategy !== "takeover_port" && strategy !== "reset_and_start") {
+    throw new Error("Invalid local Host recovery strategy");
+  }
+  let port: number | undefined;
+  if (rec.port !== undefined) {
+    if (typeof rec.port !== "number" || !Number.isSafeInteger(rec.port) || rec.port < 1024 || rec.port > 65535) {
+      throw new Error("Invalid local Host recovery port");
+    }
+    port = rec.port;
+  }
+  let expectedPid: number | undefined;
+  if (rec.expectedPid !== undefined) {
+    if (typeof rec.expectedPid !== "number" || !Number.isSafeInteger(rec.expectedPid) || rec.expectedPid < 1) {
+      throw new Error("Invalid local Host recovery PID");
+    }
+    expectedPid = rec.expectedPid;
+  }
+  const result = await localHost.recover({
+    strategy,
+    ...(port !== undefined ? { port } : {}),
+    ...(expectedPid !== undefined ? { expectedPid } : {}),
+  });
+  if (result.ok || result.baseUrl !== result.previousBaseUrl) {
+    notifyPowerResume();
+  }
+  return result;
+});
+handle("ramulus:local-host-reveal-log", (win) => {
+  const serviceRoot = join(ramulusHome, "host-service");
+  const candidates = [join(serviceRoot, "host.log"), join(serviceRoot, "supervisor.log"), serviceRoot];
+  const target = candidates.find((p) => existsSync(p));
+  if (!target || quitting || win.isDestroyed() || !matchesRenderer(win.webContents.mainFrame.url, RENDERER_URL)) {
+    return false;
+  }
+  shell.showItemInFolder(target);
+  return true;
+});
+handle("ramulus:local-host-review", (_win, action: unknown) => {
+  if (action !== "start" && action !== "stop" && action !== "restart") throw new Error("Invalid local Host action");
+  return localHost.review(action);
+});
+handle("ramulus:local-host-apply", (_win, id: string) => localHost.apply({ id }));
+handle("ramulus:local-host-defer-restart", async (_win, rawRequest: unknown) => {
+  let reason: "build_outdated" | "operator" | undefined;
+  if (rawRequest !== undefined && rawRequest !== null) {
+    if (typeof rawRequest !== "object" || Array.isArray(rawRequest)) {
+      throw new Error("Invalid local Host defer-restart request");
+    }
+    const rec = rawRequest as Record<string, unknown>;
+    if (rec.reason !== undefined) {
+      if (rec.reason !== "build_outdated" && rec.reason !== "operator") {
+        throw new Error("Invalid local Host defer-restart reason");
+      }
+      reason = rec.reason;
+    }
+  }
+  const result = await localHost.deferRestart(reason ? { reason } : undefined);
+  syncLocalHostTrayNotice(result.status);
+  if (result.mode === "deferred" && result.status.instance?.id) {
+    watchDeferredLocalHostUpgrade(result.status.instance.id, {
+      clientHandoff: isClientHandoffDeferred(result.deferred?.id),
+    });
+  }
+  return result;
+});
+handle("ramulus:local-host-cancel-deferred-restart", async () => {
+  const status = await localHost.cancelDeferredRestart();
+  stopDeferredUpgradeWatch();
+  syncLocalHostTrayNotice(status);
+  return status;
+});
+handle("ramulus:local-host-operation", (_win, id: string) => localHost.operation(id));
+handle("ramulus:load-host-bindings", () => loadHostBindings(desktopData));
+handle("ramulus:save-host-bindings", (_win, value: unknown) => saveHostBindings(desktopData, value));
+
+handle("ramulus:pick-folder", async (win) => {
+  const opts = { properties: ["openDirectory", "createDirectory"] as ("openDirectory" | "createDirectory")[] };
+  const r = await dialog.showOpenDialog(win, opts);
+  return r.canceled ? null : (r.filePaths[0] ?? null);
+});
+
+handle("ramulus:pick-folders", async (win, rawOpts?: unknown) => {
+  const defaultPath =
+    rawOpts && typeof rawOpts === "object" && "defaultPath" in rawOpts && typeof rawOpts.defaultPath === "string"
+      ? rawOpts.defaultPath
+      : undefined;
+  const opts = {
+    properties: ["openDirectory", "createDirectory", "multiSelections"] as (
+      | "openDirectory"
+      | "createDirectory"
+      | "multiSelections"
+    )[],
+    ...(defaultPath ? { defaultPath } : {}),
+  };
+  const r = await dialog.showOpenDialog(win, opts);
+  return r.canceled ? [] : r.filePaths;
+});
+
+handle("ramulus:open-external", (_win, url: unknown) => {
+  const link = webLink(url);
+  if (link) return shell.openExternal(link);
+});
+
+handle("ramulus:sandbox-frame-register", (_win, html: unknown) => {
+  if (typeof html !== "string") throw new Error("Invalid sandbox frame HTML");
+  return sandboxFrames.register(html);
+});
+handle("ramulus:sandbox-frame-release", (_win, id: unknown) => {
+  if (typeof id === "string") sandboxFrames.release(id);
+});
+
+handle("ramulus:open-system-privacy", async (_win, pane: unknown) => {
+  if (!isSystemPermissionId(pane)) {
+    throw new Error("Invalid system privacy pane");
+  }
+  if (process.platform !== "darwin") {
+    return systemPermissionsController.openSettings(pane);
+  }
+  if (pane === "accessibility") {
+    try {
+      if (!systemPreferences?.isTrustedAccessibilityClient?.(false)) {
+        systemPreferences?.isTrustedAccessibilityClient?.(true);
+      }
+    } catch {
+      // Ignore TCC prompt failures and still open System Settings below.
+    }
+  } else if (pane === "screen_recording") {
+    try {
+      if (systemPreferences?.getMediaAccessStatus?.("screen") !== "granted") {
+        void Promise.resolve(
+          desktopCapturer?.getSources?.({ types: ["screen"], thumbnailSize: { width: 1, height: 1 } }),
+        ).catch(() => {});
+      }
+    } catch {
+      // Ignore TCC registration probe failures and still open System Settings below.
+    }
+  }
+  await shell.openExternal(MACOS_SYSTEM_PRIVACY_URLS[pane]);
+  return true;
+});
+
+handle("ramulus:system-permissions-inspect", () => systemPermissionsController.inspect());
+handle("ramulus:system-permissions-request", (_win, id: unknown) => {
+  if (!isSystemPermissionId(id)) {
+    throw new Error("Invalid system permission id");
+  }
+  return systemPermissionsController.request(id);
+});
+handle("ramulus:system-permissions-open-settings", (_win, id: unknown) => {
+  if (!isSystemPermissionId(id)) {
+    throw new Error("Invalid system privacy pane");
+  }
+  return systemPermissionsController.openSettings(id);
+});
+handle("ramulus:system-permissions-test-local-network", (_win, target?: unknown) => {
+  if (target !== undefined && target !== null && typeof target !== "string") {
+    throw new Error("Invalid local network test target");
+  }
+  return systemPermissionsController.testLocalNetwork(target ?? null);
+});
+handle("ramulus:desktop-relaunch", () => {
+  if (typeof app.relaunch !== "function") return false;
+  app.relaunch();
+  app.quit?.();
+  return true;
+});
+
+handle("ramulus:refresh-computer-runtime", async () => {
+  if (!embeddedComputer.binaryPath) return false;
+  return embeddedComputer.restart();
+});
+
+handle("ramulus:reveal-path", async (win, path: unknown) => {
+  if (typeof path !== "string" || !isAbsolute(path)) return;
+  const [connection, status] = await Promise.all([localHost.connection(), localHost.status()]);
+  if (!connection.token) return;
+  if (status.connection !== "connected" || !status.instance) return;
+  const client = createDesktopHostClient(connection);
+  const snapshot = await client.snapshot(AbortSignal.any([shutdown.signal, AbortSignal.timeout(3000)]));
+  if (snapshot.host.id !== status.instance.hostId || snapshot.host.instanceId !== status.instance.id) return;
+
+  const isWorkspace = (snapshot.workspaces ?? []).some(
+    (workspace) => workspace.hostId === snapshot.host.id && workspace.path === path,
+  );
+  const isProfileDir = (snapshot.agentProfiles ?? []).some((profile) => profile.directory === path);
+  const isAgentConfigPath = (snapshot.executors ?? []).some((exec) =>
+    (exec.environment?.configFiles ?? []).some((cfg) => cfg.path === path),
+  );
+  if (!isWorkspace && !isProfileDir && !isAgentConfigPath) return;
+
+  const canonical = await realpath(path).catch(() => null);
+  const info = canonical ? await lstat(canonical).catch(() => null) : null;
+  if (!canonical || !info || canonical !== path) return;
+  if (isWorkspace || isProfileDir) {
+    if (!info.isDirectory()) return;
+  } else if (!info.isDirectory() && !info.isFile()) {
+    return;
+  }
+  if (quitting || win.isDestroyed() || !matchesRenderer(win.webContents.mainFrame.url, RENDERER_URL)) return;
+  shell.showItemInFolder(canonical);
+});
+
+const WINDOW_CHROME_FILE = join(desktopData, "window-chrome.json");
+// Use Apple's full-window backdrop material (`NSVisualEffectMaterialUnderWindowBackground`)
+// rather than `hud`: `under-window` applies wide, desaturated luminance-normalized blur so
+// colorful or dark windows behind Ramulus never bleed garish patches or charcoal smudges
+// through the sidebars and titlebar.
+const MAC_WINDOW_VIBRANCY = "under-window" as const;
+interface WindowChromePrefs {
+  appearance: "system" | "light" | "dark";
+  bgColor: string;
+  translucency: boolean;
+  locale?: Locale;
+}
+let windowChromeLoaded = false;
+let savedWindowChrome: WindowChromePrefs | null = null;
+let mainWindowVibrancy: boolean | null = null;
+let mainWindowOpaqueBg: string | null = null;
+const lastWindowButtonY = new WeakMap<BrowserWindow, number>();
+const lastWindowBgColor = new WeakMap<BrowserWindow, string>();
+
+function defaultWindowBgColor(dark = nativeTheme.shouldUseDarkColors): string {
+  return dark ? "#131418" : "#f4f5f7";
+}
+
+function validHexColor(value: unknown): string | null {
+  return typeof value === "string" && /^#[0-9a-fA-F]{6}$/.test(value) ? value : null;
+}
+
+function readWindowChrome(): WindowChromePrefs | null {
+  try {
+    const raw = readFileSync(WINDOW_CHROME_FILE, "utf8");
+    const parsed = JSON.parse(raw) as {
+      appearance?: unknown;
+      bgColor?: unknown;
+      translucency?: unknown;
+      locale?: unknown;
+    } | null;
+    const bgColor = validHexColor(parsed?.bgColor);
+    if (
+      parsed &&
+      (parsed.appearance === "system" || parsed.appearance === "light" || parsed.appearance === "dark") &&
+      bgColor
+    ) {
+      const locale = isLocale(parsed.locale) ? parsed.locale : undefined;
+      return {
+        appearance: parsed.appearance,
+        bgColor,
+        translucency: typeof parsed.translucency === "boolean" ? parsed.translucency : true,
+        ...(locale ? { locale } : {}),
+      };
+    }
+  } catch {
+    // No saved chrome prefs yet or unreadable.
+  }
+  return null;
+}
+
+let windowChromeWriteInFlight = false;
+let windowChromeWriteDirty = false;
+
+function persistWindowChrome(next: WindowChromePrefs): void {
+  savedWindowChrome = next;
+  if (windowChromeWriteInFlight) {
+    windowChromeWriteDirty = true;
+    return;
+  }
+  windowChromeWriteInFlight = true;
+  const flush = () => {
+    const payload = JSON.stringify(savedWindowChrome);
+    const tmp = `${WINDOW_CHROME_FILE}.${process.pid}.tmp`;
+    void writeFile(tmp, payload, { mode: 0o600 })
+      .then(() => rename(tmp, WINDOW_CHROME_FILE))
+      .catch(() => writeFile(WINDOW_CHROME_FILE, payload, { mode: 0o600 }).catch(() => {}))
+      .finally(() => {
+        if (windowChromeWriteDirty) {
+          windowChromeWriteDirty = false;
+          flush();
+        } else {
+          windowChromeWriteInFlight = false;
+        }
+      });
+  };
+  flush();
+}
+
+function applyMacWindowTranslucency(win: BrowserWindow, enabled: boolean, opaqueBg: string): void {
+  if (process.platform !== "darwin" || win.isDestroyed?.()) return;
+  if (enabled) {
+    if (mainWindowVibrancy !== true) {
+      // Attach the vibrancy view before clearing the opaque canvas so the window never
+      // paints an unbacked transparent frame during the transition.
+      win.setVibrancy?.(MAC_WINDOW_VIBRANCY);
+      win.setBackgroundColor?.("#00000000");
+      mainWindowVibrancy = true;
+      mainWindowOpaqueBg = null;
+    }
+    return;
+  }
+  if (mainWindowVibrancy !== false) {
+    // Restore the opaque palette canvas before removing vibrancy to prevent a 1-frame flash.
+    win.setBackgroundColor?.(opaqueBg);
+    win.setVibrancy?.(null);
+    mainWindowVibrancy = false;
+    mainWindowOpaqueBg = opaqueBg;
+  } else if (mainWindowOpaqueBg !== opaqueBg) {
+    win.setBackgroundColor?.(opaqueBg);
+    mainWindowOpaqueBg = opaqueBg;
+  }
+}
+
+handle("ramulus:set-appearance", (win, mode: unknown, bgColor?: unknown) => {
+  if (mode !== "system" && mode !== "light" && mode !== "dark") throw new Error("Invalid window appearance");
+  if (nativeTheme.themeSource !== mode) {
+    nativeTheme.themeSource = mode;
+  }
+  const resolved = nativeTheme.shouldUseDarkColors ? "dark" : "light";
+  const nextBg = validHexColor(bgColor) ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor(resolved === "dark");
+  const translucency = savedWindowChrome?.translucency ?? false;
+  if (process.platform !== "darwin") {
+    if (lastWindowBgColor.get(win) !== nextBg) {
+      lastWindowBgColor.set(win, nextBg);
+      win.setBackgroundColor?.(nextBg);
+    }
+  } else if (mainWindowVibrancy === false) {
+    applyMacWindowTranslucency(win, false, nextBg);
+  }
+  if (
+    !savedWindowChrome ||
+    savedWindowChrome.appearance !== mode ||
+    savedWindowChrome.bgColor !== nextBg ||
+    savedWindowChrome.translucency !== translucency
+  ) {
+    persistWindowChrome({
+      appearance: mode,
+      bgColor: nextBg,
+      translucency,
+      ...(savedWindowChrome?.locale ? { locale: savedWindowChrome.locale } : {}),
+    });
+  }
+  return resolved;
+});
+
+handle("ramulus:window-fullscreen", (win) => win.isFullScreen());
+handle("ramulus:toggle-window-fullscreen", (win) => {
+  win.setFullScreen(!win.isFullScreen());
+});
+
+handle("ramulus:set-translucency", (win, enabled: unknown, bgColor?: unknown) => {
+  if (typeof enabled !== "boolean") throw new Error("Invalid window translucency");
+  if (bgColor !== undefined && !validHexColor(bgColor)) throw new Error("Invalid window background color");
+  const nextBg =
+    validHexColor(bgColor) ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
+  const appearance = savedWindowChrome?.appearance ?? nativeTheme.themeSource ?? "system";
+  applyMacWindowTranslucency(win, enabled, nextBg);
+  if (
+    !savedWindowChrome ||
+    savedWindowChrome.appearance !== appearance ||
+    savedWindowChrome.bgColor !== nextBg ||
+    savedWindowChrome.translucency !== enabled
+  ) {
+    persistWindowChrome({
+      appearance,
+      bgColor: nextBg,
+      translucency: enabled,
+      ...(savedWindowChrome?.locale ? { locale: savedWindowChrome.locale } : {}),
+    });
+  }
+  return enabled;
+});
+
+handle("ramulus:set-window-zoom", (win, factor: unknown, headerHeight?: unknown) => {
+  if (typeof factor !== "number" || !Number.isFinite(factor)) throw new Error("Invalid window zoom factor");
+  const clamped = Math.max(0.5, Math.min(2.5, factor));
+  const hdr =
+    typeof headerHeight === "number" && Number.isFinite(headerHeight)
+      ? Math.max(32, Math.min(72, Math.round(headerHeight)))
+      : 44;
+  if (process.platform === "darwin" && !win.isDestroyed()) {
+    const y = Math.max(8, Math.min(28, Math.round((hdr * clamped - 12) / 2)));
+    if (lastWindowButtonY.get(win) !== y) {
+      lastWindowButtonY.set(win, y);
+      win.setWindowButtonPosition?.({ x: 14, y });
+    }
+  }
+  return clamped;
+});
+
+handle("ramulus:notify", (_win, payload: unknown) => {
+  if (!payload || typeof payload !== "object") return false;
+  const rec = payload as Record<string, unknown>;
+  const title = typeof rec.title === "string" ? rec.title.trim().slice(0, 140) : "";
+  const body = typeof rec.body === "string" ? rec.body.trim().slice(0, 400) : "";
+  const tag = typeof rec.tag === "string" && rec.tag.length <= 160 ? rec.tag : undefined;
+  const priority = rec.priority === "urgent" || rec.priority === "low" ? rec.priority : "normal";
+  const agentId = typeof rec.agentId === "string" && rec.agentId.length <= 128 ? rec.agentId : undefined;
+  const hostId = typeof rec.hostId === "string" && rec.hostId.length <= 128 ? rec.hostId : undefined;
+  const petId = typeof rec.petId === "string" && rec.petId.length <= 128 ? rec.petId : undefined;
+  const scheduleId = typeof rec.scheduleId === "string" && rec.scheduleId.length <= 128 ? rec.scheduleId : undefined;
+  const notificationId =
+    typeof rec.notificationId === "string" && rec.notificationId.length <= 128 ? rec.notificationId : undefined;
+  const deepLink =
+    typeof rec.deepLink === "string" && rec.deepLink.length <= 256 && /^ramulus:\/\//i.test(rec.deepLink)
+      ? rec.deepLink
+      : undefined;
+  if (!title || typeof Notification?.isSupported !== "function" || !Notification.isSupported()) return false;
+  try {
+    if (tag) {
+      const prev = activeNotificationsByTag.get(tag);
+      if (prev) {
+        try {
+          prev.close();
+        } catch {
+          // Ignore close errors on already-dismissed OS notifications.
+        }
+        activeNotificationsByTag.delete(tag);
+      }
+    }
+    const n = new Notification({
+      title,
+      body,
+      silent: rec.silent === true,
+      ...(process.platform !== "darwin" && APP_ICON_PATH ? { icon: APP_ICON_PATH } : {}),
+      ...(process.platform === "linux" ? { urgency: priority === "urgent" ? "critical" : "normal" } : {}),
+    });
+    if (tag) {
+      if (activeNotificationsByTag.size >= MAX_ACTIVE_NOTIFICATIONS && !activeNotificationsByTag.has(tag)) {
+        const oldestKey = activeNotificationsByTag.keys().next().value;
+        if (oldestKey !== undefined) activeNotificationsByTag.delete(oldestKey);
+      }
+      activeNotificationsByTag.set(tag, n);
+    }
+    n.on("close", () => {
+      if (tag && activeNotificationsByTag.get(tag) === n) {
+        activeNotificationsByTag.delete(tag);
+      }
+    });
+    n.on("click", () => {
+      if (tag && activeNotificationsByTag.get(tag) === n) {
+        activeNotificationsByTag.delete(tag);
+      }
+      sendWorkbenchEvent(focusMainWindow(), "ramulus:notification-click", {
+        ...(agentId ? { agentId } : {}),
+        ...(hostId ? { hostId } : {}),
+        ...(petId ? { petId } : {}),
+        ...(scheduleId ? { scheduleId } : {}),
+        ...(notificationId ? { notificationId } : {}),
+        ...(deepLink ? { url: deepLink } : {}),
+      });
+    });
+    n.show();
+    if (priority === "urgent") {
+      trayController?.requestUrgentAttention();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+handle("ramulus:notify-dismiss", (_win, tag: unknown) => {
+  if (typeof tag !== "string" || !tag) return;
+  const existing = activeNotificationsByTag.get(tag);
+  if (!existing) return;
+  activeNotificationsByTag.delete(tag);
+  try {
+    existing.close();
+  } catch {
+    // Ignore close errors.
+  }
+});
+
+// Desktop OS built-ins IPC handlers
+handle("ramulus:desktop-get-prefs", () => ({ ...shellPrefs }));
+
+handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
+  const prev = shellPrefs;
+  const merged = mergeDesktopShellPreferences(prev, patch);
+  const next = merged.prefs;
+  let shortcutRegistered: boolean | undefined;
+  let shortcutError: string | null | undefined = merged.shortcutError;
+
+  const shortcutTouched = Boolean(
+    patch && typeof patch === "object" && "quickEntryShortcut" in (patch as Record<string, unknown>),
+  );
+
+  if (shortcutError) {
+    shortcutRegistered = false;
+  } else if (shortcutTouched) {
+    const reg = quickEntryController.registerShortcut(next.quickEntryShortcut);
+    shortcutRegistered = reg.registered;
+    shortcutError = reg.error;
+    if (!reg.registered && next.quickEntryShortcut !== prev.quickEntryShortcut) {
+      // Restore previous shortcut cleanly if registration conflicted.
+      next.quickEntryShortcut = prev.quickEntryShortcut;
+      quickEntryController.registerShortcut(prev.quickEntryShortcut);
+    }
+  }
+
+  if (next.launchAtLogin !== prev.launchAtLogin && typeof app.setLoginItemSettings === "function") {
+    try {
+      app.setLoginItemSettings({ openAtLogin: next.launchAtLogin });
+    } catch {
+      // Ignore login-item failures on unsupported or headless environments.
+    }
+  }
+
+  if (
+    next.updateChannel !== prev.updateChannel ||
+    next.updateMode !== prev.updateMode ||
+    next.updatePausedUntil !== prev.updatePausedUntil
+  ) {
+    updaterController.setPolicy(next);
+  }
+  if (next.showTrayCount !== prev.showTrayCount) {
+    trayController?.setShowTrayCount(next.showTrayCount !== false);
+  }
+  if (next.keepAwakeMode !== prev.keepAwakeMode) {
+    runtimePower.setMode(next.keepAwakeMode);
+  }
+  if (next.autoUpgradeLocalHost !== prev.autoUpgradeLocalHost) {
+    shellPrefs = next;
+    void localHost.setAutoUpgradeWatch?.(autoUpgradeEligible()).catch(() => {});
+    if (autoUpgradeEligible()) kickLocalHostBootstrap();
+  }
+  if (next.quickEntryShortcut !== prev.quickEntryShortcut) {
+    lastTrayState = { ...lastTrayState, quickEntryShortcut: next.quickEntryShortcut };
+    trayController?.updateState(lastTrayState);
+    trayPanelController?.updateState(lastTrayState, updaterController.status());
+  }
+
+  shellPrefs = next;
+  if (next.closeToTray !== prev.closeToTray) rebuildAppMenu();
+  await saveDesktopShellPreferences(desktopData, shellPrefs);
+  return {
+    prefs: { ...shellPrefs },
+    ...(shortcutRegistered !== undefined ? { shortcutRegistered } : {}),
+    ...(shortcutError !== undefined ? { shortcutError } : {}),
+  };
+});
+
+handle("ramulus:desktop-set-badge", (_win, count: unknown, opts?: unknown) => {
+  const numeric = typeof count === "number" && Number.isFinite(count) ? count : 0;
+  const urgent = Boolean(opts && typeof opts === "object" && (opts as { urgent?: unknown }).urgent === true);
+  trayController?.updateBadge(numeric, { urgent });
+});
+
+const VALID_TRAY_PALETTES = new Set<NonNullable<DesktopTrayState["theme"]>>([
+  "ramulus",
+  "paper",
+  "rose",
+  "iris",
+  "slate",
+  "neutral",
+]);
+
+function parseTrayPalette(value: unknown): DesktopTrayState["theme"] | undefined {
+  return typeof value === "string" && VALID_TRAY_PALETTES.has(value as NonNullable<DesktopTrayState["theme"]>)
+    ? (value as NonNullable<DesktopTrayState["theme"]>)
+    : undefined;
+}
+
+function persistWindowLocale(locale: Locale): void {
+  if (savedWindowChrome?.locale === locale) return;
+  const appearance = savedWindowChrome?.appearance ?? nativeTheme.themeSource ?? "system";
+  const resolvedDark = appearance === "dark" || (appearance === "system" && nativeTheme.shouldUseDarkColors);
+  persistWindowChrome({
+    appearance,
+    bgColor: savedWindowChrome?.bgColor ?? defaultWindowBgColor(resolvedDark),
+    translucency: savedWindowChrome?.translucency ?? false,
+    locale,
+  });
+}
+
+handle("ramulus:desktop-tray-state", (_win, raw: unknown) => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const rec = raw as Partial<DesktopTrayState>;
+  const locale: Locale = isLocale(rec.locale) ? rec.locale : currentLocale;
+  if (locale !== currentLocale) {
+    currentLocale = locale;
+    quickEntryController.setLocale(locale);
+    rebuildAppMenu();
+    persistWindowLocale(locale);
+  }
+  const conn =
+    rec.connection === "live" ||
+    rec.connection === "connecting" ||
+    rec.connection === "reconnecting" ||
+    rec.connection === "offline" ||
+    rec.connection === "unauthorized"
+      ? rec.connection
+      : lastTrayState.connection;
+  const items = Array.isArray(rec.items)
+    ? rec.items
+        .filter((it): it is DesktopTrayState["items"][number] =>
+          Boolean(it && typeof it === "object" && typeof it.title === "string"),
+        )
+        .slice(0, 8)
+    : [];
+  const parseCustomTrayVariant = (
+    raw: unknown,
+  ): NonNullable<DesktopTrayState["customPalette"]>["light"] | undefined => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const v = raw as Record<string, unknown>;
+    const hex = (k: string) =>
+      typeof v[k] === "string" && /^#[0-9a-fA-F]{6}$/.test(v[k] as string) ? (v[k] as string) : null;
+    const surface = hex("surface");
+    const raised = hex("raised");
+    const inset = hex("inset");
+    const text = hex("text");
+    const secondary = hex("secondary");
+    const muted = hex("muted");
+    const border = hex("border");
+    const selection = hex("selection");
+    const accent = hex("accent");
+    const button = hex("button");
+    const buttonText = hex("buttonText");
+    if (
+      !surface ||
+      !raised ||
+      !inset ||
+      !text ||
+      !secondary ||
+      !muted ||
+      !border ||
+      !selection ||
+      !accent ||
+      !button ||
+      !buttonText
+    ) {
+      return undefined;
+    }
+    return { surface, raised, inset, text, secondary, muted, border, selection, accent, button, buttonText };
+  };
+  const customPalette = (() => {
+    if (rec.customPalette === undefined) return undefined;
+    if (!rec.customPalette || typeof rec.customPalette !== "object" || Array.isArray(rec.customPalette)) {
+      return undefined;
+    }
+    const cp = rec.customPalette as Record<string, unknown>;
+    const light = parseCustomTrayVariant(cp.light);
+    const dark = parseCustomTrayVariant(cp.dark);
+    if (!light && !dark) return undefined;
+    return { ...(light ? { light } : {}), ...(dark ? { dark } : {}) };
+  })();
+  const theme = parseTrayPalette(rec.theme) ?? lastTrayState.theme;
+  const darkTheme =
+    parseTrayPalette(rec.darkTheme) ?? (rec.darkTheme === undefined ? lastTrayState.darkTheme : undefined);
+  const glass =
+    typeof rec.glass === "number" && Number.isFinite(rec.glass)
+      ? Math.max(0, Math.min(100, Math.round(rec.glass)))
+      : lastTrayState.glass;
+  const darkGlass =
+    typeof rec.darkGlass === "number" && Number.isFinite(rec.darkGlass)
+      ? Math.max(0, Math.min(100, Math.round(rec.darkGlass)))
+      : lastTrayState.darkGlass;
+  lastTrayState = {
+    locale,
+    connection: conn,
+    ...(typeof rec.hostName === "string" && rec.hostName.trim() ? { hostName: rec.hostName.trim().slice(0, 80) } : {}),
+    ...(typeof rec.onlineHosts === "number" ? { onlineHosts: Math.max(0, Math.trunc(rec.onlineHosts)) } : {}),
+    ...(typeof rec.totalHosts === "number" ? { totalHosts: Math.max(0, Math.trunc(rec.totalHosts)) } : {}),
+    runningCount:
+      typeof rec.runningCount === "number" && Number.isFinite(rec.runningCount)
+        ? Math.max(0, Math.trunc(rec.runningCount))
+        : 0,
+    attentionCount:
+      typeof rec.attentionCount === "number" && Number.isFinite(rec.attentionCount)
+        ? Math.max(0, Math.trunc(rec.attentionCount))
+        : 0,
+    unreadCount:
+      typeof rec.unreadCount === "number" && Number.isFinite(rec.unreadCount)
+        ? Math.max(0, Math.trunc(rec.unreadCount))
+        : 0,
+    badgeCount:
+      typeof rec.badgeCount === "number" && Number.isFinite(rec.badgeCount)
+        ? Math.max(0, Math.trunc(rec.badgeCount))
+        : 0,
+    dndUntil: typeof rec.dndUntil === "number" && Number.isFinite(rec.dndUntil) ? Math.trunc(rec.dndUntil) : null,
+    dndActive: Boolean(rec.dndActive),
+    quickEntryShortcut: shellPrefs.quickEntryShortcut,
+    ...(theme ? { theme } : {}),
+    ...(darkTheme ? { darkTheme } : {}),
+    ...(customPalette ? { customPalette } : {}),
+    ...(glass !== undefined ? { glass } : {}),
+    ...(darkGlass !== undefined ? { darkGlass } : {}),
+    items,
+  };
+  trayController?.updateState(lastTrayState);
+  trayPanelController?.updateState(lastTrayState, updaterController.status());
+});
+
+handle("ramulus:desktop-set-locale", (_win, locale: unknown) => {
+  const next: Locale = normalizeDesktopLocale(locale, currentLocale);
+  if (next === currentLocale) return;
+  currentLocale = next;
+  quickEntryController.setLocale(next);
+  rebuildAppMenu();
+  persistWindowLocale(next);
+  lastTrayState = { ...lastTrayState, locale: next };
+  trayController?.updateState(lastTrayState);
+  trayPanelController?.updateState(lastTrayState, updaterController.status());
+});
+
+handle("ramulus:desktop-capture-screen", (_win, mode: unknown) => {
+  if (mode !== "screen" && mode !== "window") throw new Error("Invalid screen capture mode");
+  return captureDesktopScreen(mode);
+});
+
+handle("ramulus:desktop-open-quick-entry", () => quickEntryController.open());
+
+handle("ramulus:desktop-export-diagnostics", async (win) => {
+  const { exportDiagnosticsBundle } = await import("./diagnostics.ts");
+  return exportDiagnosticsBundle(win, {
+    desktopData,
+    ramulusHome,
+    locale: currentLocale,
+    getLocalHostDoctor: async () => {
+      const [connection, status] = await Promise.all([localHost.connection(), localHost.status()]);
+      if (!connection.token || status.connection !== "connected") return null;
+      const client = createDesktopHostClient(connection);
+      return client.getSystemDoctor(AbortSignal.any([shutdown.signal, AbortSignal.timeout(10_000)]));
+    },
+  });
+});
+
+handle("ramulus:desktop-updater-status", () => updaterController.status());
+handle("ramulus:desktop-updater-check", () => updaterController.check());
+handle("ramulus:desktop-updater-install", () => updaterController.install());
+handle("ramulus:desktop-updater-dismiss", () => updaterController.dismiss());
+
+handle("ramulus:consume-pending-deep-links", (win) => {
+  const pendingLinks = deepLinks.consumePendingDeepLinks();
+  const pendingFiles = deepLinks.consumePendingOpenFiles();
+  for (const item of pendingFiles) {
+    if (!win.isDestroyed?.() && renderers.has(win.webContents)) {
+      win.webContents.send("ramulus:open-file", item);
+    }
+  }
+  for (const event of pendingWorkbenchEvents.splice(0)) sendWorkbenchEvent(win, ...event);
+  return pendingLinks;
+});
+
+browserController.registerHandlers();
+
+function createWindow(): BrowserWindow {
+  if (!windowChromeLoaded) {
+    windowChromeLoaded = true;
+    savedWindowChrome = readWindowChrome();
+    if (savedWindowChrome?.locale) {
+      currentLocale = savedWindowChrome.locale;
+      lastTrayState = { ...lastTrayState, locale: savedWindowChrome.locale };
+    }
+  }
+  if (savedWindowChrome) {
+    nativeTheme.themeSource = savedWindowChrome.appearance;
+  }
+  const displays = (screen?.getAllDisplays?.() ?? []).map((d) => d.workArea);
+  const savedBounds = loadSavedWindowBounds(desktopData, displays);
+  const initialBg = savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
+  const initialTranslucency = savedWindowChrome?.translucency ?? false;
+  const isMac = process.platform === "darwin";
+  const isWin = process.platform === "win32";
+  const baseWindowOptions: Electron.BrowserWindowConstructorOptions = {
+    width: savedBounds.width,
+    height: savedBounds.height,
+    ...(savedBounds.x !== undefined && savedBounds.y !== undefined ? { x: savedBounds.x, y: savedBounds.y } : {}),
+    minWidth: 390,
+    minHeight: 560,
+    show: false,
+    titleBarStyle: isMac ? "hiddenInset" : "default",
+    trafficLightPosition: { x: 14, y: 16 },
+    ...(isMac
+      ? initialTranslucency
+        ? { backgroundColor: "#00000000", vibrancy: MAC_WINDOW_VIBRANCY, visualEffectState: "followWindow" }
+        : { backgroundColor: initialBg }
+      : { backgroundColor: initialBg, ...(APP_ICON_PATH ? { icon: APP_ICON_PATH } : {}) }),
+    webPreferences: {
+      preload: PRELOAD_PATH,
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      webviewTag: true,
+      spellcheck: false,
+    },
+  };
+  let win: BrowserWindow;
+  if (isWin) {
+    try {
+      win = new BrowserWindow({ ...baseWindowOptions, backgroundMaterial: "mica" });
+    } catch {
+      win = new BrowserWindow(baseWindowOptions);
+    }
+  } else {
+    win = new BrowserWindow(baseWindowOptions);
+  }
+  mainWin = win;
+  if (isMac) {
+    mainWindowVibrancy = initialTranslucency;
+    mainWindowOpaqueBg = initialTranslucency ? null : initialBg;
+  }
+  if (savedBounds.maximized) {
+    win.maximize?.();
+  }
+  let boundsTimer: ReturnType<typeof setTimeout> | null = null;
+  let resizePhaseTimer: ReturnType<typeof setTimeout> | null = null;
+  let resizePhaseActive = false;
+  let lastWindowResizeAt = 0;
+  const WINDOW_INACTIVE_BLUR_GRACE_MS = 5_000;
+  let windowInactive = false;
+  let windowBlurTimer: ReturnType<typeof setTimeout> | null = null;
+  const cancelWindowBlurTimer = () => {
+    if (windowBlurTimer) {
+      clearTimeout(windowBlurTimer);
+      windowBlurTimer = null;
+    }
+  };
+  const sendWindowActivity = (inactive: boolean) => {
+    if (windowInactive === inactive) return;
+    windowInactive = inactive;
+    if (!win.isDestroyed?.() && !win.webContents.isDestroyed?.()) {
+      win.webContents.send("ramulus:window-activity", inactive);
+    }
+  };
+  const sendResizePhase = (active: boolean) => {
+    if (resizePhaseActive === active) return;
+    resizePhaseActive = active;
+    if (!win.isDestroyed?.() && !win.webContents.isDestroyed?.()) {
+      win.webContents.send("ramulus:window-resize-phase", active);
+    }
+  };
+  const clearResizePhaseImmediately = () => {
+    lastWindowResizeAt = 0;
+    if (resizePhaseTimer) {
+      clearTimeout(resizePhaseTimer);
+      resizePhaseTimer = null;
+    }
+    sendResizePhase(false);
+  };
+  const onWindowResize = () => {
+    scheduleBoundsSave();
+    const now = Date.now();
+    // Only engage layout-box freeze during continuous interactive OS border drags (2+ resize ticks
+    // within 90ms). Single discrete resizes (window snap, maximize, fullscreen) reflow immediately
+    // in one frame without a 100-140ms delayed jump.
+    const isContinuousDrag = resizePhaseActive || now - lastWindowResizeAt < 90;
+    lastWindowResizeAt = now;
+    if (!isContinuousDrag) return;
+    sendResizePhase(true);
+    if (resizePhaseTimer) clearTimeout(resizePhaseTimer);
+    resizePhaseTimer = setTimeout(() => {
+      resizePhaseTimer = null;
+      lastWindowResizeAt = 0;
+      sendResizePhase(false);
+    }, 100);
+  };
+  const persistBounds = () => {
+    if (win.isDestroyed?.() || typeof win.getBounds !== "function") return;
+    const maximized = Boolean(win.isMaximized?.());
+    const b = maximized && typeof win.getNormalBounds === "function" ? win.getNormalBounds() : win.getBounds();
+    void saveWindowBounds(desktopData, {
+      x: b.x,
+      y: b.y,
+      width: b.width,
+      height: b.height,
+      ...(maximized ? { maximized: true } : {}),
+    });
+  };
+  const scheduleBoundsSave = () => {
+    if (boundsTimer) clearTimeout(boundsTimer);
+    boundsTimer = setTimeout(() => {
+      boundsTimer = null;
+      persistBounds();
+    }, 300);
+  };
+  win.on?.("resize", onWindowResize);
+  win.on?.("move", scheduleBoundsSave);
+  win.on?.("maximize", () => {
+    clearResizePhaseImmediately();
+    scheduleBoundsSave();
+  });
+  win.on?.("unmaximize", () => {
+    clearResizePhaseImmediately();
+    scheduleBoundsSave();
+  });
+  win.on?.("focus", () => {
+    cancelWindowBlurTimer();
+    sendWindowActivity(false);
+    try {
+      win.flashFrame?.(false);
+    } catch {
+      // Ignore flashFrame clear errors.
+    }
+  });
+  win.on?.("blur", () => {
+    cancelWindowBlurTimer();
+    windowBlurTimer = setTimeout(() => {
+      windowBlurTimer = null;
+      if (!win.isDestroyed?.() && !win.isFocused?.()) {
+        sendWindowActivity(true);
+      }
+    }, WINDOW_INACTIVE_BLUR_GRACE_MS);
+  });
+  win.on?.("hide", () => {
+    cancelWindowBlurTimer();
+    sendWindowActivity(true);
+  });
+  win.on?.("minimize", () => {
+    cancelWindowBlurTimer();
+    sendWindowActivity(true);
+  });
+  win.on?.("show", () => {
+    cancelWindowBlurTimer();
+    sendWindowActivity(false);
+  });
+  win.on?.("restore", () => {
+    cancelWindowBlurTimer();
+    sendWindowActivity(false);
+  });
+  win.on?.("close", () => {
+    if (boundsTimer) {
+      clearTimeout(boundsTimer);
+      boundsTimer = null;
+    }
+    if (resizePhaseTimer) {
+      clearTimeout(resizePhaseTimer);
+      resizePhaseTimer = null;
+    }
+    sendResizePhase(false);
+    persistBounds();
+  });
+  win.on?.("closed", () => {
+    if (boundsTimer) {
+      clearTimeout(boundsTimer);
+      boundsTimer = null;
+    }
+    if (resizePhaseTimer) {
+      clearTimeout(resizePhaseTimer);
+      resizePhaseTimer = null;
+    }
+    cancelWindowBlurTimer();
+    resizePhaseActive = false;
+    windowInactive = false;
+    if (mainWin === win) {
+      mainWin = null;
+      mainWindowVibrancy = null;
+      mainWindowOpaqueBg = null;
+      sandboxFrames.clear();
+      deepLinks.markNotReady();
+      pendingWorkbenchEvents.length = 0;
+      if (!quitting) {
+        const tray = shellPrefs.closeToTray ? initializeTray() : null;
+        if (tray?.active) {
+          trayPanelController?.dispose();
+          trayPanelController = null;
+          lastTrayState = emptyTrayState();
+          tray.updateState(lastTrayState, true);
+        } else {
+          app.quit();
+        }
+      }
+    }
+  });
+  renderers.add(win.webContents);
+  const publishFullscreen = () => {
+    clearResizePhaseImmediately();
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send("ramulus:window-fullscreen-changed", win.isFullScreen());
+    }
+  };
+  win.on("enter-full-screen", publishFullscreen);
+  win.on("leave-full-screen", publishFullscreen);
+  browserController.attachWindow(win);
+  const lifecycle = attachRendererLifecycle(win, {
+    devUrl: DEV_URL,
+    rendererFile: RENDERER_FILE,
+    isQuitting: () => quitting,
+  });
+  // The explicit bridge is the only route from renderer content to the system browser.
+  // Sandboxed Design/GenUI/HTML preview iframes render via `about:srcdoc` or active `ramulus-sandbox://frame/<token>` URLs
+  // without preload/IPC access; all other subframe navigations remain blocked.
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) deepLinks.markNotReady();
+  });
+  win.webContents.on("render-process-gone", () => deepLinks.markNotReady());
+  win.webContents.on("will-frame-navigate", (e) => {
+    if (
+      e.isMainFrame
+        ? !matchesRenderer(e.url, RENDERER_URL)
+        : e.url !== "about:srcdoc" && !sandboxFrames.isAllowedNavigationUrl(e.url)
+    ) {
+      e.preventDefault();
+    }
+  });
+  win.webContents.on("will-redirect", (e) => {
+    if (!e.isMainFrame || !matchesRenderer(e.url, RENDERER_URL)) e.preventDefault();
+  });
+  // Allow microphone/media and sanitized clipboard writes ONLY for the trusted main Workbench renderer main frame;
+  // deny all other permissions (including clipboard-read), subframes (`about:srcdoc`), foreign WebContents,
+  // and `<webview>` guests (which use isolated partitions).
+  const matchesRendererRequestingUrl = (value: string): boolean => {
+    if (matchesRenderer(value, RENDERER_URL)) return true;
+    const parsed = URL.parse(value);
+    if (!parsed) return false;
+    // Chromium permission checks sometimes pass only the origin (e.g. `http://127.0.0.1:5173/` or `file:///`).
+    if (RENDERER_URL.protocol === "file:") {
+      return parsed.protocol === "file:" && (parsed.pathname === "/" || parsed.pathname === "");
+    }
+    return parsed.origin === RENDERER_URL.origin;
+  };
+  const isTrustedMainRendererFrame = (
+    wc: WebContents | null | undefined,
+    details?: { isMainFrame?: boolean; requestingUrl?: string },
+  ): boolean => {
+    if (!wc || !mainWin || mainWin.isDestroyed?.()) return false;
+    if (wc !== mainWin.webContents || !renderers.has(wc)) return false;
+    if (details?.isMainFrame === false) return false;
+    if (!matchesRenderer(wc.mainFrame.url, RENDERER_URL)) return false;
+    if (details?.requestingUrl && !matchesRendererRequestingUrl(details.requestingUrl)) return false;
+    return true;
+  };
+  const isMediaPermission = (permission: string): boolean =>
+    permission === "media" ||
+    permission === "microphone" ||
+    permission === "audioCapture" ||
+    permission === "camera" ||
+    permission === "videoCapture";
+  const requestedMacMediaKinds = (
+    permission: string,
+    details?: { mediaTypes?: readonly string[] },
+  ): ("microphone" | "camera")[] => {
+    const kinds: ("microphone" | "camera")[] = [];
+    const mediaTypes = Array.isArray(details?.mediaTypes) ? details.mediaTypes : [];
+    if (permission === "microphone" || permission === "audioCapture" || mediaTypes.includes("audio")) {
+      kinds.push("microphone");
+    }
+    if (permission === "camera" || permission === "videoCapture" || mediaTypes.includes("video")) {
+      kinds.push("camera");
+    }
+    if (kinds.length === 0 && permission === "media") {
+      kinds.push("microphone");
+    }
+    return kinds;
+  };
+  const isClipboardWritePermission = (permission: string): boolean => permission === "clipboard-sanitized-write";
+  const isLocalFontsPermission = (permission: string): boolean => permission === "local-fonts";
+  win.webContents.session.setPermissionRequestHandler((wc, permission, cb, details) => {
+    if (!isTrustedMainRendererFrame(wc, details)) {
+      cb(false);
+      return;
+    }
+    if (isClipboardWritePermission(permission) || isLocalFontsPermission(permission)) {
+      cb(true);
+      return;
+    }
+    if (!isMediaPermission(permission)) {
+      cb(false);
+      return;
+    }
+    if (process.platform === "darwin" && typeof systemPreferences?.getMediaAccessStatus === "function") {
+      try {
+        const kinds = requestedMacMediaKinds(permission, details as { mediaTypes?: readonly string[] } | undefined);
+        const toAsk: ("microphone" | "camera")[] = [];
+        for (const kind of kinds) {
+          const status = systemPreferences.getMediaAccessStatus(kind);
+          if (status === "denied" || status === "restricted") {
+            cb(false);
+            return;
+          }
+          if (status === "not-determined" && typeof systemPreferences.askForMediaAccess === "function") {
+            toAsk.push(kind);
+          }
+        }
+        if (toAsk.length > 0) {
+          void (async () => {
+            for (const kind of toAsk) {
+              const granted = await systemPreferences.askForMediaAccess(kind);
+              if (!granted) {
+                cb(false);
+                return;
+              }
+            }
+            cb(true);
+          })().catch(() => cb(false));
+          return;
+        }
+      } catch {
+        // Fall through if the OS API is unavailable in a given environment.
+      }
+    }
+    cb(true);
+  });
+  win.webContents.session.setPermissionCheckHandler(
+    (wc, permission, _requestingOrigin, details) =>
+      isTrustedMainRendererFrame(wc, details) &&
+      (isMediaPermission(permission) || isClipboardWritePermission(permission) || isLocalFontsPermission(permission)),
+  );
+  lifecycle.load();
+  return win;
+}
+
+function notifyPowerResume(force = false) {
+  const now = Date.now();
+  const runHostWake = force || now - lastPowerResumeAt >= POWER_RESUME_COALESCE_MS;
+  if (runHostWake) {
+    lastPowerResumeAt = now;
+    if (!quitting) {
+      embeddedComputer.ensureRunning();
+      // Notify the local Host so any live transport_lost / backoff auto-resume timers wake immediately.
+      void Promise.resolve(localHost.connection(true))
+        .then((conn) => {
+          if (quitting || !conn?.baseUrl || !conn.token) return;
+          lastHostLiveAt = Date.now();
+          const client = createDesktopHostClient(conn);
+          return client.notifyPowerResume(AbortSignal.any([shutdown.signal, AbortSignal.timeout(3000)]));
+        })
+        .catch(() => {
+          // Best-effort wake signal; local Host may be intentionally stopped or starting.
+        });
+    }
+  }
+  broadcastToMainRenderers("ramulus:power-resume");
+}
+
+let lastPowerSuspendAt = 0;
+function notifyPowerSuspend() {
+  const now = Date.now();
+  if (quitting || now - lastPowerSuspendAt < 5_000) return;
+  lastPowerSuspendAt = now;
+  void Promise.resolve(localHost.connection(true))
+    .then((conn) => {
+      if (quitting || !conn?.baseUrl || !conn.token) return;
+      const client = createDesktopHostClient(conn);
+      return client.notifyPowerSuspend?.(AbortSignal.any([shutdown.signal, AbortSignal.timeout(700)]));
+    })
+    .catch(() => {
+      // Best-effort sleep signal; never delay OS suspend.
+    });
+}
+
+function deriveLocalHostTrayNotice(status: LocalHostStatus | null): DesktopTrayLocalHostNotice | null {
+  if (!status) return null;
+  const issue = status.diagnostics?.issue;
+  const hostCrashed =
+    status.state === "cleanup_failed" ||
+    (status.state !== "running" &&
+      status.state !== "starting" &&
+      (status.operation?.outcome === "failed" ||
+        (issue !== undefined && issue !== "none" && issue !== "build_outdated") ||
+        (status.state === "closed" && status.startup !== "suppressed")));
+  if (hostCrashed) {
+    return { kind: "host_crashed", busyCount: 0 };
+  }
+  if (status.deferredRestart?.reason === "build_outdated") {
+    const busyCount =
+      status.deferredRestart.activeAgents +
+      status.deferredRestart.pendingAgents +
+      (status.deferredRestart.busyJobs ?? 0);
+    return { kind: "deferred_upgrade", busyCount };
+  }
+  if (status.diagnostics?.buildOutdated && status.autoUpgrade?.failedRevision) {
+    return { kind: "upgrade_failed", busyCount: 0 };
+  }
+  return null;
+}
+
+function syncLocalHostTrayNotice(status: LocalHostStatus | null): void {
+  const next = deriveLocalHostTrayNotice(status);
+  lastLocalHostTrayNotice = next;
+  trayController?.updateLocalHostNotice(next);
+}
+
+function stopDeferredUpgradeWatch(): void {
+  if (deferredUpgradeWatchTimer) {
+    clearInterval(deferredUpgradeWatchTimer);
+    deferredUpgradeWatchTimer = null;
+  }
+}
+
+const recoveredFailedRestartOpIds = new Set<string>();
+
+function shouldAutoRecoverFailedRestart(status: LocalHostStatus | null): status is LocalHostStatus {
+  const op = status?.operation;
+  return Boolean(
+    status &&
+      (status.state === "closed" || status.state === "absent") &&
+      status.startup !== "suppressed" &&
+      status.actions.includes("start") &&
+      op?.action === "restart" &&
+      op.settled &&
+      op.outcome === "failed" &&
+      !recoveredFailedRestartOpIds.has(op.id),
+  );
+}
+
+async function awaitLocalHostOperation(initialOp: LocalHostOperation): Promise<LocalHostOperation> {
+  const pollStart = Date.now();
+  let deadline = pollStart + 35_000;
+  let current = initialOp;
+  const isMigrating = (op: LocalHostOperation) =>
+    op.steps.some((step) => step.state === "starting" && Boolean(step.message && /migrat|backup/i.test(step.message)));
+  if (isMigrating(current)) deadline = Math.max(deadline, pollStart + 310_000);
+  while (!current.settled && !quitting && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 200));
+    const next = await localHost.operation(initialOp.id).catch(() => null);
+    if (next) {
+      current = next;
+      if (isMigrating(current)) deadline = Math.max(deadline, pollStart + 310_000);
+    }
+  }
+  return current;
+}
+
+function isClientHandoffDeferred(deferredId: string | undefined): boolean {
+  return Boolean(deferredId && (deferredId.startsWith("legacy-handoff-") || deferredId.startsWith("session-handoff-")));
+}
+
+function watchDeferredLocalHostUpgrade(
+  previousInstanceId: string | null,
+  opts?: { clientHandoff?: boolean; sessionOnly?: boolean },
+): void {
+  if (quitting || deferredUpgradeWatchTimer) return;
+  let inFlight = false;
+  const clientHandoff = Boolean(opts?.clientHandoff);
+  const sessionOnly = Boolean(opts?.sessionOnly);
+  deferredUpgradeWatchTimer = setInterval(() => {
+    if (quitting || inFlight) return;
+    inFlight = true;
+    const step = async () => {
+      if (clientHandoff) {
+        const reconciled = await localHost
+          .reconcileBuild?.(sessionOnly ? { sessionOnly: true } : undefined)
+          .catch(() => null);
+        if (quitting) return;
+        if (!reconciled) {
+          const status = await localHost.status();
+          if (quitting) return;
+          syncLocalHostTrayNotice(status);
+          stopDeferredUpgradeWatch();
+          const swapped = Boolean(
+            previousInstanceId &&
+              status.state === "running" &&
+              status.connection === "connected" &&
+              status.instance?.id &&
+              status.instance.id !== previousInstanceId,
+          );
+          if (swapped) {
+            localHost.invalidateConnection();
+            lastHostLiveAt = Date.now();
+            notifyPowerResume(true);
+          }
+          return;
+        }
+        syncLocalHostTrayNotice(reconciled.status);
+        if (reconciled.mode === "deferred") return;
+        stopDeferredUpgradeWatch();
+        if (reconciled.mode === "immediate" && reconciled.operation) {
+          localHost.invalidateConnection();
+          const settled = await awaitLocalHostOperation(reconciled.operation);
+          if (quitting) return;
+          const finalStatus = await localHost.status().catch(() => null);
+          syncLocalHostTrayNotice(finalStatus);
+          if (settled.outcome === "complete") {
+            lastHostLiveAt = Date.now();
+            notifyPowerResume(true);
+          }
+        }
+        return;
+      }
+
+      const status = await localHost.status();
+      if (quitting) return;
+      syncLocalHostTrayNotice(status);
+      const swapped = Boolean(
+        previousInstanceId &&
+          status.state === "running" &&
+          status.connection === "connected" &&
+          status.instance?.id &&
+          status.instance.id !== previousInstanceId,
+      );
+      if (swapped) {
+        stopDeferredUpgradeWatch();
+        localHost.invalidateConnection();
+        lastHostLiveAt = Date.now();
+        notifyPowerResume(true);
+        return;
+      }
+      if (!status.deferredRestart && status.operation?.settled !== false) {
+        stopDeferredUpgradeWatch();
+        if (shouldAutoRecoverFailedRestart(status) && status.operation) {
+          recoveredFailedRestartOpIds.add(status.operation.id);
+          kickLocalHostBootstrap();
+        }
+      }
+    };
+    void step()
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+      });
+  }, 3_000);
+  deferredUpgradeWatchTimer.unref?.();
+}
+
+let bootstrapInFlight: Promise<void> | null = null;
+
+function kickLocalHostBootstrap(mode: "startup" | "session" = "startup") {
+  if (quitting || bootstrapInFlight) return;
+  bootstrapInFlight = (async () => {
+    try {
+      const before = await Promise.resolve(localHost.connection(false)).catch(() => null);
+      if (before?.token) lastHostLiveAt = Date.now();
+      let activeOp = mode === "startup" ? await localHost.bootstrap() : null;
+      if (!activeOp && !quitting) {
+        const allowAutoUpgrade = mode === "startup" && autoUpgradeEligible();
+        if (allowAutoUpgrade) {
+          await localHost.setAutoUpgradeWatch?.(true).catch(() => {});
+        }
+        const reconciled = await localHost
+          .reconcileBuild?.(allowAutoUpgrade ? undefined : { sessionOnly: true })
+          .catch(() => null);
+        if (reconciled) {
+          syncLocalHostTrayNotice(reconciled.status);
+          if (reconciled.mode === "immediate" && reconciled.operation) {
+            activeOp = reconciled.operation;
+          } else if (reconciled.mode === "deferred") {
+            watchDeferredLocalHostUpgrade(reconciled.status.instance?.id ?? null, {
+              clientHandoff: isClientHandoffDeferred(reconciled.deferred?.id),
+              sessionOnly: !allowAutoUpgrade,
+            });
+          }
+        }
+      }
+      const after = await Promise.resolve(localHost.connection(false)).catch(() => null);
+      if (after?.token) lastHostLiveAt = Date.now();
+      const baseUrlChanged = Boolean(before?.baseUrl && after?.baseUrl && before.baseUrl !== after.baseUrl);
+      if (!activeOp || quitting) {
+        if (baseUrlChanged && !quitting) notifyPowerResume(true);
+        return;
+      }
+      let current = await awaitLocalHostOperation(activeOp);
+      if (!quitting) {
+        let finalStatus = await localHost.status().catch(() => null);
+        if (shouldAutoRecoverFailedRestart(finalStatus) && finalStatus.operation) {
+          recoveredFailedRestartOpIds.add(finalStatus.operation.id);
+          const recoveryOp = await localHost.bootstrap().catch(() => null);
+          if (recoveryOp && !quitting) {
+            current = await awaitLocalHostOperation(recoveryOp);
+            finalStatus = await localHost.status().catch(() => null);
+          }
+        }
+        syncLocalHostTrayNotice(finalStatus);
+      }
+      if (!quitting && (current.outcome === "complete" || baseUrlChanged)) {
+        lastHostLiveAt = Date.now();
+        notifyPowerResume(true);
+      }
+    } catch (error) {
+      console.error("Local Host startup could not be confirmed:", error);
+    } finally {
+      bootstrapInFlight = null;
+    }
+  })();
+}
+
+if (gotSingleInstanceLock) {
+  app.whenReady().then(() => {
+    if (quitting) return;
+    if (typeof protocol?.handle === "function") {
+      try {
+        protocol.handle(SANDBOX_FRAME_SCHEME, (request) => sandboxFrames.handleRequest(request));
+      } catch {
+        // Ignore duplicate handler registration in test harnesses.
+      }
+    }
+    // Create the main window first so Chromium starts loading the renderer immediately; defer heavy
+    // OS/disk/subprocess startup onto the next tick so boot IPCs (`ramulus:host`, chrome) stay uncontended.
+    const initialWin = getMainWindow() ?? createWindow();
+    updaterController.start();
+    powerMonitor?.on("suspend", () => notifyPowerSuspend());
+    const onWake = () => {
+      // A reachable HTTP listener can outlive its login session. Only OS events
+      // trigger this check, never the resume signal sent after a successful swap.
+      if (process.platform === "darwin" && !deferredUpgradeWatchTimer) kickLocalHostBootstrap("session");
+      notifyPowerResume(false);
+    };
+    powerMonitor?.on("resume", onWake);
+    powerMonitor?.on("unlock-screen", onWake);
+    app.on("activate", () => {
+      if (!quitting) embeddedComputer.ensureRunning();
+      const hadWindow = Boolean(getMainWindow());
+      focusMainWindow();
+      if (!hadWindow || Date.now() - lastHostLiveAt >= HOST_ACTIVATE_FRESH_MS) {
+        kickLocalHostBootstrap();
+      }
+    });
+
+    // Defer non-first-paint OS shell setup (embedded Computer bridge, native menu, tray icon,
+    // global shortcuts, login item check) until after the initial window paints (`ready-to-show`),
+    // with a bounded fallback so hidden/headless launches still finish initialization.
+    let deferredChromeInitialized = false;
+    let deferredChromeTimer: ReturnType<typeof setTimeout> | null = null;
+    const initDeferredDesktopChrome = () => {
+      if (deferredChromeInitialized || quitting) return;
+      deferredChromeInitialized = true;
+      if (deferredChromeTimer) {
+        clearTimeout(deferredChromeTimer);
+        deferredChromeTimer = null;
+      }
+      embeddedComputer.start();
+      if (!app.isPackaged && process.platform === "darwin" && APP_ICON_PATH) {
+        app.dock?.setIcon?.(APP_ICON_PATH);
+      }
+      initializeTray();
+      rebuildAppMenu();
+      if (shellPrefs.quickEntryShortcut) {
+        quickEntryController.registerShortcut(shellPrefs.quickEntryShortcut);
+      }
+      if (app.isPackaged && shellPrefs.launchAtLogin && typeof app.setLoginItemSettings === "function") {
+        try {
+          const alreadyEnabled =
+            typeof app.getLoginItemSettings === "function" && app.getLoginItemSettings().openAtLogin === true;
+          if (!alreadyEnabled) {
+            app.setLoginItemSettings({ openAtLogin: true });
+          }
+        } catch {
+          // Ignore login-item errors on restricted environments.
+        }
+      }
+    };
+    initialWin.once?.("ready-to-show", () => setImmediate(initDeferredDesktopChrome));
+    deferredChromeTimer = setTimeout(initDeferredDesktopChrome, 1500);
+    deferredChromeTimer.unref?.();
+
+    setImmediate(() => {
+      if (quitting) return;
+      syncEmbeddedComputerHostEnv();
+      // Pre-warm single-flight local Host token verification in parallel while Chromium parses
+      // the renderer bootstrap bundle so the first `client.snapshot()` hits the warm 30s cache.
+      void Promise.resolve(localHost.connection(true)).catch(() => {});
+      const browserBridgeReady = startDesktopBrowserBridge({
+        markerDir: desktopData,
+        getBoundGuest: browserController.getBoundGuest,
+      })
+        .then((bridge) => {
+          desktopBrowserBridge = bridge;
+          browserController.setSessionAttachListener((sid, wc) => bridge.onLiveGuestAttached(sid, wc));
+          if (quitting) {
+            desktopBrowserBridge = null;
+            browserController.setSessionAttachListener(null);
+            void bridge.close().catch(() => {});
+            return;
+          }
+          // Host discovers live Desktop bridge endpoints via `<desktopData>/browser-bridge.json`
+          // (already published before `startDesktopBrowserBridge` resolves), so avoid baking this
+          // process's ephemeral port/token into the detached supervisor environment.
+        })
+        .catch((error) => {
+          console.warn("[browser-bridge] failed to start:", error);
+        });
+      void Promise.allSettled([browserBridgeReady]).finally(() => {
+        if (!quitting) kickLocalHostBootstrap();
+      });
+    });
+  });
+
+  // Main-window closure decides whether to quit. Closing an auxiliary window must not remove the tray.
+  app.on("window-all-closed", () => {});
+
+  app.on("before-quit", (event) => {
+    quitting = true;
+    shutdown.abort();
+    updaterController.stop();
+    quickEntryController.dispose();
+    stopDeferredUpgradeWatch();
+    runtimePower.dispose();
+    trayPanelController?.dispose();
+    trayPanelController = null;
+    trayController?.destroy();
+    trayController = null;
+    for (const n of activeNotificationsByTag.values()) {
+      try {
+        n.close();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
+    activeNotificationsByTag.clear();
+    sandboxFrames.clear();
+    const activeBrowserBridge = desktopBrowserBridge;
+    desktopBrowserBridge = null;
+    browserController.setSessionAttachListener(null);
+    if (computerStopped || !embeddedComputer.isRunning()) {
+      computerStopped = true;
+      void embeddedComputer.stop(0);
+      if (activeBrowserBridge) void activeBrowserBridge.close().catch(() => {});
+      clearTimeout(updateQuitTimer);
+      updateQuitTimer = undefined;
+      if (updaterController.installOnQuit()) {
+        event.preventDefault();
+        updateQuitTimer = setTimeout(() => app.quit(), 10_000);
+      }
+      return;
+    }
+    event.preventDefault();
+    const forceQuitTimer = setTimeout(() => {
+      computerStopped = true;
+      setImmediate(() => app.quit());
+    }, 3_800);
+    forceQuitTimer.unref();
+    // Close active Computer sessions (virtual displays & streams) strictly before stopping
+    // the embedded daemon so Host cleanup RPCs never race with daemon teardown.
+    void Promise.allSettled([
+      activeBrowserBridge ? activeBrowserBridge.close().catch(() => {}) : Promise.resolve(),
+      localHost
+        .connection()
+        .then(async (conn) => {
+          if (!conn.token) return;
+          const client = createDesktopHostClient(conn);
+          await client.computer.closeSession("all", AbortSignal.timeout(1_200));
+        })
+        .catch(() => {}),
+    ])
+      .then(() => embeddedComputer.stop(2_200))
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(forceQuitTimer);
+        computerStopped = true;
+        setImmediate(() => app.quit());
+      });
+  });
+}

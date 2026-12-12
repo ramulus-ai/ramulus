@@ -1,0 +1,36 @@
+schemaVersion: 1
+mode: pipeline-dag
+entryProfile: coordinator
+worktreePolicy: parallel-writes-require-worktree
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [researcher]
+    allowedScopes: [same-workspace]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [builder]
+    allowedScopes: [sibling-worktree, same-workspace]
+    defaultGate: human
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: builder
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: spec-approved
+    description: "Spec change is grounded by researcher, passes ramulus spec validate with open comments addressed, and receives explicit human approval before production edits."
+    requiredProfile: researcher
+    requiredReportStatus: done
+    humanApprovalRequired: true
+  - id: spec-verified
+    description: "Independent reviewer verifies every Spec acceptance criterion and confirms verified tasks are checked off via ramulus spec task check."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: false

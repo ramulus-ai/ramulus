@@ -1,0 +1,1264 @@
+.plans-tree-group {
+  display: contents;
+}
+
+.plans-page .head-row {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.plans-page .head-row h1 {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.plans-actions {
+  flex-wrap: wrap;
+}
+
+.plans-page .dtrail time,
+.plans-page .dtrail {
+  white-space: normal;
+  text-align: end;
+}
+
+.plans-page .dtrail {
+  max-width: 40%;
+}
+
+.plans-page .empty-note {
+  margin: 0;
+}
+
+.plans-pending {
+  display: grid;
+  gap: 6px;
+  margin-block: 8px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+
+.plans-pending > b {
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.plans-facts {
+  grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr));
+}
+
+.plans-run-data {
+  grid-template-columns: repeat(auto-fit, minmax(min(185px, 100%), 1fr));
+}
+
+.plans-run-data dd {
+  overflow-wrap: anywhere;
+}
+
+.plans-instructions {
+  margin-block: 16px;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+
+.plans-instructions p,
+.plans-instructions pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.plans-instructions pre {
+  padding: 10px 12px;
+  border-radius: var(--radius-nav);
+  background: var(--code-surface);
+  font: var(--text-caption) / 1.55 var(--font-mono);
+}
+
+.plans-right-runs .drow {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.plans-right-runs .dtrail {
+  flex: 0 0 100%;
+  padding-inline-start: 42px;
+}
+
+.plans-run-row {
+  flex-wrap: wrap;
+}
+
+.plans-run-row .dmain {
+  flex: 1 1 200px;
+}
+
+.plans-run-row .dtrail {
+  max-width: none;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px 8px;
+}
+
+.plans-run-row .plans-run-act,
+.plans-run-row .plans-raw-link {
+  white-space: nowrap;
+}
+
+.plans-run-row .dtile > .logo > .i {
+  width: 16px;
+  height: 16px;
+}
+
+/* ── Plan Creation / Edit Wizard (.dlg.wiz.plans-dialog) ─────────────────── */
+.dlg.wiz.plans-dialog {
+  --dlg-max-w: 648px;
+}
+
+.plans-editor {
+  container-type: inline-size;
+  container-name: plansed;
+}
+
+.plans-editor .wiz-rail {
+  margin-bottom: 14px;
+}
+
+.plans-editor .wiz-h {
+  margin-bottom: 12px;
+}
+
+.plans-editor .wiz-body {
+  gap: 12px;
+}
+
+.plans-editor .wiz-sec {
+  padding: 11px 13px;
+  gap: 10px;
+}
+
+.dlg.wiz.plans-dialog:not(.is-mobile-sheet) .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  margin-top: 14px;
+  padding: 12px var(--dlg-px, 24px) 16px;
+}
+
+:root[data-vh-band="tight"] .plans-editor .wiz-rail {
+  margin-bottom: 8px;
+}
+:root[data-vh-band="tight"] .plans-editor .wiz-h {
+  margin-bottom: 8px;
+}
+:root[data-vh-band="tight"] .plans-editor .wiz-body {
+  gap: 9px;
+}
+:root[data-vh-band="tight"] .dlg.wiz.plans-dialog:not(.is-mobile-sheet) .dlg-b > .wiz-form > .dlg-f.wiz-f {
+  margin-top: 10px;
+  padding: 10px var(--dlg-px, 24px) 12px;
+}
+
+.plans-editor .field {
+  min-width: 0;
+}
+
+.plans-editor fieldset {
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+
+.plans-editor legend {
+  margin-block-end: 6px;
+  padding: 0;
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.plans-editor .wiz-sec legend,
+.plans-editor .wiz-sec .plans-field-head .lbl {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.plans-editor .wiz-opt-desc {
+  text-wrap: pretty;
+}
+
+.plans-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 18px;
+}
+
+.plans-field-meta {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  max-width: 55%;
+}
+
+.plans-id-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.plans-title-input,
+.plans-time-input {
+  height: 40px;
+  box-shadow: var(--elevation-raised);
+}
+
+/* Shared 40px capsule trigger grammar across Workspace, Agent, Executor, and Model/Effort */
+.plans-picker-btn {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  height: 40px;
+  padding: 0 11px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  color: var(--text);
+  font-size: var(--text-meta);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.plans-picker-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .plans-picker-btn:hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+    background: color-mix(in oklab, var(--raised) 96%, var(--text));
+  }
+}
+
+.plans-picker-btn:active:not(:disabled) {
+  transform: scale(0.99);
+}
+
+.plans-picker-btn:focus-visible {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: var(--focus-glow);
+}
+
+.plans-picker-btn[aria-expanded="true"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+}
+
+.plans-trigger-chev {
+  flex: none;
+  margin-left: auto;
+  color: var(--secondary);
+  transition:
+    transform var(--motion-surface) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.plans-picker-btn[aria-expanded="true"] .plans-trigger-chev {
+  transform: rotate(180deg);
+  color: var(--brand-accent);
+}
+
+.plans-ws-fallback {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-round);
+  background: var(--inset);
+  color: var(--secondary);
+  flex: none;
+}
+
+.plans-ws-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.plans-ws-name {
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plans-ws-sep {
+  flex: none;
+  font-size: var(--text-caption);
+  color: var(--muted, var(--secondary));
+  opacity: 0.65;
+}
+
+.plans-ws-proj {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 10;
+}
+
+/* Execution section header pill */
+.plans-sec-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: 500;
+}
+
+.plans-sec-pill.has-ready {
+  background: color-mix(in oklab, var(--status-accepted) 12%, transparent);
+  color: color-mix(in oklab, var(--status-accepted) 82%, var(--text));
+}
+
+.plans-sec-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: var(--status-accepted);
+  flex: none;
+}
+
+/* Execution studio inside WizardSection: reused ExecChip + ModelChip + crisp Permission bar */
+.plans-exec-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.plans-exec-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.16fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.chip.prof.plans-exec-trigger,
+.chip.model.plans-model-trigger {
+  width: 100%;
+  height: 40px;
+  max-width: none;
+  min-width: 0;
+  padding: 0 11px 0 11px;
+  gap: 8px;
+  justify-content: space-between;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  font-size: var(--text-meta);
+  color: var(--text);
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.chip.model.plans-model-trigger {
+  padding-left: 13px;
+}
+
+.chip.prof.plans-exec-trigger .amark {
+  width: 20px;
+  height: 20px;
+}
+
+.chip.prof.plans-exec-trigger .amark .logo {
+  width: 17px;
+  height: 17px;
+}
+
+.chip.prof.plans-exec-trigger .amark .logo.ramulus :is(img, .brand-mark) {
+  width: 17px;
+  height: 17px;
+}
+
+.chip.prof.plans-exec-trigger .lbl-opt,
+.chip.model.plans-model-trigger .mn {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip.prof.plans-exec-trigger .i.xs,
+.chip.model.plans-model-trigger .i.xs {
+  flex: none;
+  color: var(--secondary);
+  transition:
+    transform var(--motion-surface) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .chip.prof.plans-exec-trigger:hover:not(:disabled),
+  .chip.model.plans-model-trigger:hover:not(:disabled) {
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+    background: color-mix(in oklab, var(--raised) 96%, var(--text));
+    color: var(--text);
+  }
+}
+
+.chip.prof.plans-exec-trigger:focus-visible,
+.chip.model.plans-model-trigger:focus-visible {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: var(--focus-glow);
+}
+
+.chip.prof.plans-exec-trigger[aria-expanded="true"],
+.chip.model.plans-model-trigger[aria-expanded="true"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 52%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 6%, var(--raised));
+  color: var(--text);
+}
+
+.chip.prof.plans-exec-trigger[aria-expanded="true"] .i.xs,
+.chip.model.plans-model-trigger[aria-expanded="true"] .i.xs {
+  transform: rotate(180deg);
+  color: var(--brand-accent);
+}
+
+.plans-model-empty {
+  display: flex;
+  align-items: center;
+  height: 40px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--border);
+  background: color-mix(in oklab, var(--text) 3%, var(--raised));
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+
+.plans-exec-warn {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  border-radius: var(--radius-nav);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 34%, transparent);
+  background: color-mix(in oklab, var(--status-attention) 9%, var(--raised));
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+}
+
+.plans-exec-warn > .i {
+  color: var(--status-attention);
+  flex: none;
+}
+
+/* Single-row tonal permission control */
+.plans-perm-field {
+  display: flex;
+  flex-direction: column;
+}
+
+.plans-perm-seg {
+  display: flex;
+  flex-wrap: nowrap;
+  width: 100%;
+  --seg-h: 34px;
+  padding: 3px;
+}
+
+.plans-perm-seg button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 10px;
+  font-size: var(--text-caption);
+}
+
+.plans-perm-seg button > .i {
+  flex: none;
+  opacity: 0.72;
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-feedback) var(--ease-standard);
+}
+
+.plans-perm-seg button[aria-pressed="true"] > .i {
+  opacity: 1;
+}
+
+.plans-perm-seg button[data-tone="readonly"][aria-pressed="true"] > .i {
+  color: var(--text);
+}
+
+.plans-perm-seg button[data-tone="calm"][aria-pressed="true"] > .i {
+  color: color-mix(in oklab, var(--status-running) 84%, var(--text));
+}
+
+.plans-perm-seg button[data-tone="accent"][aria-pressed="true"] > .i {
+  color: var(--brand-accent);
+}
+
+.plans-perm-seg button[data-tone="elevated"][aria-pressed="true"] {
+  background: color-mix(in oklab, var(--status-attention) 15%, var(--raised));
+  color: color-mix(in oklab, var(--status-attention) 82%, var(--text));
+  box-shadow:
+    var(--elevation-raised),
+    inset 0 0 0 1px color-mix(in oklab, var(--status-attention) 32%, transparent);
+}
+
+.plans-perm-seg button[data-tone="elevated"][aria-pressed="true"] > .i {
+  color: var(--status-attention);
+}
+
+.plans-perm-seg button:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.plans-perm-hint {
+  margin: 6px 2px 0;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--secondary);
+  text-wrap: pretty;
+}
+
+.plans-perm-hint[data-tone="elevated"] {
+  color: color-mix(in oklab, var(--status-attention) 80%, var(--text));
+}
+
+/* Existing Agent selector + empty fallback */
+.plans-agent-trigger .amark {
+  width: 20px;
+  height: 20px;
+}
+
+.plans-agent-main {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.plans-agent-exec {
+  flex: none;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+  color: var(--secondary);
+}
+
+.plans-empty-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: var(--radius-nav);
+  background: var(--inset);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+}
+
+.plans-empty-inline > .i {
+  flex: none;
+  color: var(--secondary);
+}
+
+.plans-instructions-input {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  box-shadow: var(--elevation-raised);
+}
+
+/* ── Step 2 · Schedule Timing & Forecast ─────────────────────────────────── */
+.plans-step-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 240px;
+  min-width: 0;
+}
+
+.plans-step-badge .amark {
+  width: 15px;
+  height: 15px;
+}
+
+.plans-step-badge .amark .logo {
+  width: 14px;
+  height: 14px;
+}
+
+.plans-cadence-seg {
+  display: flex;
+  flex-wrap: nowrap;
+  width: 100%;
+  --seg-h: 34px;
+  padding: 3px;
+}
+
+.plans-cadence-seg button {
+  min-width: 0;
+  padding: 0 8px;
+}
+
+.plans-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.plans-weekday-btn {
+  display: grid;
+  place-items: center;
+  height: 36px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .plans-weekday-btn:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+    color: var(--text);
+  }
+}
+
+.plans-weekday-btn:active {
+  transform: scale(0.96);
+}
+
+.plans-weekday-btn[aria-pressed="true"] {
+  border-color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, var(--raised));
+  color: var(--brand-accent);
+  box-shadow:
+    0 0 0 1px color-mix(in oklab, var(--brand-accent) 26%, transparent),
+    var(--elevation-raised);
+}
+
+:root[data-appearance="dark"] .plans-weekday-btn[aria-pressed="true"] {
+  color: color-mix(in oklab, var(--brand-accent) 72%, var(--text));
+}
+
+.plans-when-row {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: 10px;
+  align-items: start;
+}
+
+.plans-minute-wrap,
+.plans-tz-wrap {
+  height: 40px;
+  box-shadow: var(--elevation-raised);
+}
+
+.plans-minute-wrap {
+  padding: 0 12px 0 14px;
+}
+
+.plans-minute-prefix,
+.plans-minute-unit {
+  flex: none;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.plans-tz-wrap {
+  padding: 0 5px 0 12px;
+  gap: 7px;
+}
+
+.plans-tz-wrap > .i {
+  flex: none;
+  color: var(--secondary);
+}
+
+.plans-tz-pick {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  color: var(--secondary);
+  flex: none;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .plans-tz-pick:hover {
+    background: color-mix(in oklab, var(--text) 7%, transparent);
+    color: var(--text);
+  }
+}
+
+/* Structured Forecast Card */
+.plans-forecast {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+
+.plans-forecast-h {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--text-caption);
+}
+
+.plans-forecast-h > .i {
+  flex: none;
+  color: var(--brand-accent);
+}
+
+.plans-forecast-h > b {
+  font-weight: 600;
+  color: var(--text);
+  flex: none;
+}
+
+.plans-forecast-tz {
+  margin-left: auto;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  color: var(--secondary);
+}
+
+.plans-forecast-spin {
+  width: 12px;
+  height: 12px;
+  flex: none;
+}
+
+.plans-forecast-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.plans-forecast-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px 4px 5px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  border: 1px solid var(--hairline);
+  font-size: var(--text-caption);
+  color: var(--text);
+}
+
+.plans-forecast-idx {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+  color: var(--brand-accent);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  flex: none;
+}
+
+.plans-quota-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 2px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.plans-quota-note > .i {
+  flex: none;
+  opacity: 0.8;
+}
+
+/* ── Tier-4 Frosted Glass Pickers (.pop.plans-pop) ───────────────────────── */
+.pop.plans-pop {
+  width: min(320px, calc(var(--vp-w) - 24px));
+  padding: 8px;
+  border-radius: 20px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transform-origin: center top;
+  animation: model-pop-in 190ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.plans-pop-view {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  flex: 1 1 auto;
+  outline: none;
+}
+
+.plans-pop-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 4px 8px;
+}
+
+.plans-pop-head h3 {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plans-pop-count {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 5.5%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  flex: none;
+}
+
+.plans-pop-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(268px, max(140px, calc(var(--vp-h) * 0.42 - var(--kb-inset, 0px))));
+  overflow: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  padding: 1px 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .plans-pop-list {
+    scrollbar-gutter: stable;
+  }
+}
+
+.plans-pop .mi.opt.plans-pop-row {
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px 7px 8px;
+  border-radius: var(--radius-nav);
+  min-height: 44px;
+  text-align: left;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.plans-pop .mi.opt.plans-pop-row.is-compact {
+  min-height: 36px;
+  padding: 6px 10px;
+}
+
+.plans-pop .mi.opt.plans-pop-row[data-active="true"]:not([aria-checked="true"]) {
+  background: var(--hover);
+}
+
+.plans-pop .mi.opt.plans-pop-row[aria-checked="true"] {
+  background: var(--selection);
+  color: var(--selection-text);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 26%, transparent);
+}
+
+.plans-pop-agent-tile {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--raised);
+  border: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
+  flex: none;
+}
+
+.plans-pop-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+
+.plans-pop-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.plans-pop-top b {
+  font-size: var(--text-meta);
+  font-weight: 500;
+  color: var(--text);
+}
+
+.plans-pop-sub {
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.plans-pop-tag {
+  flex: none;
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 6.5%, transparent);
+  color: var(--secondary);
+}
+
+.plans-pop-tag.is-accent {
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  color: var(--brand-accent);
+}
+
+.plans-pop-offset {
+  flex: none;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.plans-pop-empty {
+  padding: 18px 12px;
+  text-align: center;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+/* Mobile sheet adaptation */
+.pop.is-sheet.plans-pop {
+  width: 100%;
+  border-radius: 0;
+  padding: 4px 12px 14px;
+  animation: none;
+}
+
+.pop.is-sheet.plans-pop .plans-pop-list {
+  max-height: none;
+}
+
+.pop.is-sheet.plans-pop .mi.opt.plans-pop-row {
+  min-height: 48px;
+}
+
+@container plansed (max-width: 520px) {
+  .plans-id-grid,
+  .plans-exec-pair,
+  .plans-when-row {
+    grid-template-columns: 1fr;
+  }
+
+  .plans-perm-seg {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .plans-step-badge {
+    max-width: 150px;
+  }
+
+  .plans-weekday-btn {
+    height: 40px;
+  }
+}
+
+@media (max-width: 540px) {
+  .plans-id-grid,
+  .plans-exec-pair,
+  .plans-when-row {
+    grid-template-columns: 1fr;
+  }
+
+  .plans-step-badge {
+    max-width: 150px;
+  }
+
+  .plans-perm-seg button {
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .plans-weekday-btn {
+    height: 40px;
+  }
+}
+
+/* Coarse-pointer touch targets (mirrored under :root[data-pointer="coarse"] for hybrid tablets) */
+@media (pointer: coarse) {
+  .plans-pop .mi.opt.plans-pop-row.is-compact {
+    min-height: 44px;
+  }
+  .plans-tz-pick {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  .plans-tz-pick::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
+  .plans-cap-pill {
+    position: relative;
+    min-height: 36px;
+  }
+  .plans-cap-pill::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .plans-weekday-btn {
+    min-height: 44px;
+    height: auto;
+  }
+  .plans-editor :is(input, .plans-picker-btn) {
+    min-height: 44px;
+  }
+}
+:root[data-pointer="coarse"] {
+  .plans-pop .mi.opt.plans-pop-row.is-compact {
+    min-height: 44px;
+  }
+  .plans-tz-pick {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    min-height: 38px;
+  }
+  .plans-tz-pick::after {
+    content: "";
+    position: absolute;
+    inset: -3px;
+  }
+  .plans-cap-pill {
+    position: relative;
+    min-height: 36px;
+  }
+  .plans-cap-pill::after {
+    content: "";
+    position: absolute;
+    inset: -4px 0;
+  }
+  .plans-weekday-btn {
+    min-height: 44px;
+    height: auto;
+  }
+  .plans-editor :is(input, .plans-picker-btn) {
+    min-height: 44px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pop.plans-pop {
+    animation: none;
+  }
+}
+
+@container (max-width: 520px) {
+  .plans-page .drow {
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    min-height: 64px;
+  }
+
+  .plans-page .dtrail {
+    flex-basis: 100%;
+    max-width: none;
+    padding-inline-start: 42px;
+    justify-content: flex-start;
+    text-align: start;
+  }
+
+  .plans-run-row .dtrail time {
+    margin-inline-start: auto;
+  }
+}
+
+.plans-source-bar {
+  display: flex;
+  align-items: center;
+}
+
+.plans-source-bar > .plans-segment {
+  width: fit-content;
+  min-width: 280px;
+}
+
+/* Mobile Plans Hub: trim redundant title/lead bloat so Plan cards rise cleanly above the fold */
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] {
+  padding-top: 8px;
+}
+
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] > .head-row,
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] > .lead {
+  display: none;
+}
+
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] .plans-source-bar {
+  margin-bottom: 8px;
+}
+
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] .plans-segment {
+  --seg-h: 30px;
+  width: 100%;
+  min-width: 0;
+}
+
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] .plans-capacity-strip {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin-bottom: 10px;
+}
+
+:root[data-tier="mobile"] .plans-page[data-mob-overview="true"] .plans-capacity-strip::-webkit-scrollbar {
+  display: none;
+}
+
+/* ── Plans Multi-Host Capacity Strip ───────────────────────────────────────── */
+.plans-capacity-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+  min-height: 30px;
+  gap: 8px;
+  margin: 14px 0 6px;
+  padding: 2px 26px 2px 0;
+  -webkit-mask-image: linear-gradient(90deg, black 0, black calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(90deg, black 0, black calc(100% - 26px), transparent 100%);
+}
+.plans-capacity-strip::-webkit-scrollbar {
+  display: none;
+}
+@container pane (max-width: 600px) {
+  .plans-capacity-strip {
+    margin: 8px 0 4px;
+  }
+}
+:root[data-tier="mobile"] .plans-capacity-strip {
+  margin: 8px 0 4px;
+}
+.plans-cap-pill {
+  flex: none;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--border);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plans-cap-pill:hover {
+    background: var(--hover);
+  }
+}
+.plans-cap-pill.is-active {
+  background: var(--selection);
+  border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+}
+.plans-cap-pill.is-off {
+  opacity: 0.72;
+}
+.plans-cap-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--status-accepted);
+}
+.plans-cap-dot.is-off {
+  background: var(--secondary);
+}

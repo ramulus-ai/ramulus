@@ -1,0 +1,316 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import { createHostStore } from "@ramulus/client";
+import { cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import { createFixtureClient } from "../fixtures/index.ts";
+import { webPlatform } from "../platform.ts";
+import { computeSeats, resolveFormTier } from "../shell/context.ts";
+import { resolveCornerClearance, resolveFormFactor } from "../shell/environment.ts";
+import { BOOT_PALETTES, generateWorkbenchBootScript, PALETTE_CHROME_COLORS } from "../theme-chrome.ts";
+import { Workbench } from "../Workbench.tsx";
+
+const SRC_ROOT = resolve(import.meta.dirname, "..");
+const REPO_ROOT = resolve(SRC_ROOT, "../../..");
+
+afterEach(cleanup);
+
+function setViewport(width: number, height: number): void {
+  Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value: width });
+  Object.defineProperty(window, "innerHeight", { configurable: true, writable: true, value: height });
+  window.dispatchEvent(new Event("resize"));
+}
+
+/**
+ * Permanent regression & anti-drift guardrail for Landscape Tablet H5/PWA (`1180×820`, `1024×640`, `860×640`)
+ * and Portrait Tablet (`820×1180`). Ensures bottom-left AvatarMenu compactness, lazy-CSS isolation,
+ * coarse-pointer touch ergonomics, safe-area hygiene, PWA boot chrome, and verification docs never regress.
+ */
+describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
+  const baseCss = readFileSync(resolve(SRC_ROOT, "styles/base.css"), "utf8");
+  const shellCss = readFileSync(resolve(SRC_ROOT, "styles/shell.css"), "utf8");
+  const touchCss = readFileSync(resolve(SRC_ROOT, "styles/touch.css"), "utf8");
+  const settingsCss = readFileSync(resolve(SRC_ROOT, "styles/settings.css"), "utf8");
+  const overlaysTsx = readFileSync(resolve(SRC_ROOT, "ui/overlays.tsx"), "utf8");
+  const envTs = readFileSync(resolve(SRC_ROOT, "shell/environment.ts"), "utf8");
+
+  it("maps canonical landscape & portrait tablet viewports monotonically and resists soft-keyboard tier flips", () => {
+    // Representative tablet matrix (CSS px)
+    const matrix = [
+      { name: "iPad Air landscape PWA", w: 1180, h: 820, tier: "wide" },
+      { name: "iPad classic landscape PWA", w: 1024, h: 768, tier: "medium-dock" },
+      { name: "Android landscape tablet H5", w: 1024, h: 640, tier: "medium-dock" },
+      { name: "Compact landscape tablet H5", w: 860, h: 640, tier: "medium-dock" },
+      { name: "Portrait tablet", w: 820, h: 1180, tier: "medium-sheet" },
+    ] as const;
+
+    for (const vp of matrix) {
+      expect(resolveFormTier(vp.w, vp.h), vp.name).toBe(vp.tier);
+      const seats = computeSeats(vp.w, vp.h, { sbw: 288, rbw: 308, left: true, right: false, railVisible: false });
+      expect(seats.tier, vp.name).toBe(vp.tier);
+      expect(seats.compact, vp.name).toBe(false);
+    }
+
+    // Soft keyboard shrinking landscape H5 height below 500px must NOT flip tablet into mobile tier
+    expect(resolveFormTier(1024, 380, "medium-dock", { keyboardOpen: true, stableHeight: 640 })).toBe("medium-dock");
+    expect(resolveFormTier(860, 340, "medium-dock", { keyboardOpen: true, stableHeight: 640 })).toBe("medium-dock");
+    expect(resolveFormTier(1180, 440, "wide", { keyboardOpen: true, stableHeight: 820 })).toBe("wide");
+  });
+
+  it("keeps .pstep/.display-zoom out of lazy settings.css and preserves tight landscape AvatarMenu & footer wrap CSS", () => {
+    // Shared stepper styles must live in eager base.css so AvatarMenu never shifts layout after Settings preloads
+    expect(baseCss).toContain(".pstep {");
+    expect(baseCss).toContain(".display-zoom .nstep-v {");
+    expect(settingsCss).not.toMatch(/^\.pstep\s*\{/m);
+    expect(settingsCss).not.toMatch(/^\.display-zoom\s*\{/m);
+
+    // Compact landscape H5 vertical rhythm and non-truncating English footer wrap
+    expect(baseCss).toContain(':root[data-vh-band="tight"] .pop.avatar-menu');
+    expect(baseCss).toContain("@media (max-height: 660px)");
+    const footBlock = /\.avatar-foot\s*\{[^}]*\}/.exec(baseCss)?.[0] ?? "";
+    expect(footBlock).toContain("flex-wrap: wrap;");
+    expect(baseCss).toContain(".avatar-web-acts {");
+  });
+
+  it("enforces tablet safe-area corner clearance, zero double --sal padding, and coarse-pointer header/dock targets", () => {
+    // .sb-dock and .rail must clear physical rounded tablet corners via --sab-eff / --corner-bl-x
+    const dockBlock = /\.sb-dock\s*\{[^}]*\}/.exec(shellCss)?.[0] ?? "";
+    expect(dockBlock).toContain("var(--sab-eff)");
+    expect(dockBlock).toContain("var(--corner-bl-x)");
+    expect(shellCss).toContain("padding: 4px 0 calc(12px + var(--sab-eff)) var(--sal);");
+
+    // Column 1 already owns var(--sal); docked .sb and .stage must never double-pad --sal when rail=off
+    expect(shellCss).not.toMatch(
+      /\.app\[data-rail="off"\]\[data-left-seat="dock"\]\s+\.sb:not\(\[data-peek\]\)\s*\{\s*padding-left:\s*var\(--sal\);/,
+    );
+    expect(shellCss).not.toMatch(
+      /\.app\[data-left-seat="dock"\]\[data-rail="off"\]\s+\.sb\[data-dock-exiting="true"\]\s*\{\s*padding-left:\s*var\(--sal\);/,
+    );
+    expect(shellCss).not.toMatch(
+      /\[data-has-sidebar="false"\]\s*\)\s*\.stage\s*\{\s*padding-left:\s*calc\(10px \+ var\(--sal\)\);/,
+    );
+
+    // Coarse-pointer targets for rail=off header buttons, destination switcher, and non-overlapping dock avatar
+    expect(touchCss).toContain('.app[data-rail="off"] .hd-row .ibtn');
+    expect(touchCss).toContain(".dest-switcher::after");
+    expect(touchCss).toContain(".avatar:not(.is-dock)::after");
+    expect(shellCss).toContain("@media (pointer: coarse)");
+    expect(shellCss).toContain(".avatar.is-dock .i");
+  });
+
+  it("preserves overlay re-anchoring, toggle-on-reclick, visualViewport clamping, and tablet PWA detection/boot chrome", () => {
+    expect(overlaysTsx).toContain("ramulus:reanchor");
+    expect(overlaysTsx).toContain("resolveAnchor?:");
+    expect(overlaysTsx).toContain("toggle?: boolean");
+    expect(overlaysTsx).toContain("vv.offsetTop");
+    expect(overlaysTsx).toContain('vv?.addEventListener("scroll"');
+
+    // Wide Android Desktop-site tablet + PWA standalone display modes + corner clearance
+    expect(envTs).toContain("(display-mode: minimal-ui)");
+    expect(envTs).toContain("(display-mode: window-controls-overlay)");
+    expect(resolveFormFactor("wide", "web", "linux", "coarse", false)).toBe("tablet");
+    for (const os of ["ipados", "android", "linux"] as const) {
+      const clearance = resolveCornerClearance({
+        cornerFit: "auto",
+        tier: "wide",
+        runtime: "pwa-standalone",
+        os,
+        primaryPointer: "coarse",
+        fullscreen: false,
+        insets: { top: 0, right: 0, bottom: 0, left: 0 },
+        viewport: { w: 1180, h: 820 },
+        nativeCorners: null,
+      });
+      expect(clearance.bottomFloor, `${os} tablet PWA bottomFloor`).toBeGreaterThan(0);
+      expect(clearance.bottomLeftX, `${os} tablet PWA bottomLeftX`).toBeGreaterThan(0);
+    }
+
+    // Boot script sets sidebar theme-color on every tablet viewport and surface color on phone across all 6 palettes
+    const script = generateWorkbenchBootScript();
+    for (const palette of BOOT_PALETTES) {
+      for (const appearance of ["light", "dark"] as const) {
+        const checkMeta = (w: number, h: number) => {
+          const root = document.createElement("html");
+          const meta = { content: "" };
+          runInNewContext(script, {
+            document: {
+              documentElement: root,
+              head: { appendChild: () => {} },
+              getElementById: () => null,
+              createElement: () => ({}),
+              querySelector: (sel: string) => (sel === 'meta[name="theme-color"]' ? meta : null),
+            },
+            window: { innerWidth: w, innerHeight: h, matchMedia: () => ({ matches: appearance === "dark" }) },
+            localStorage: {
+              getItem: (key: string) =>
+                key === "ramulus.custom-theme.boot.v1"
+                  ? null
+                  : JSON.stringify({ state: { prefs: { theme: palette, appearance } } }),
+            },
+            navigator: { language: "zh-CN", languages: ["zh-CN"] },
+          });
+          return meta.content;
+        };
+        expect(checkMeta(1180, 820), `${palette}/${appearance} 1180x820`).toBe(
+          PALETTE_CHROME_COLORS[palette][appearance].sidebar,
+        );
+        expect(checkMeta(1024, 640), `${palette}/${appearance} 1024x640`).toBe(
+          PALETTE_CHROME_COLORS[palette][appearance].sidebar,
+        );
+        expect(checkMeta(390, 844), `${palette}/${appearance} 390x844`).toBe(
+          PALETTE_CHROME_COLORS[palette][appearance].surface,
+        );
+      }
+    }
+  });
+
+  it("prevents AvatarMenu root bloat regressions across 860×640, 1024×640, and 1180×820", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      for (const [w, h, expectedBand] of [
+        [860, 640, "tight"],
+        [1024, 640, "tight"],
+        [1180, 820, "tall"],
+      ] as const) {
+        cleanup();
+        setViewport(w, h);
+        render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        expect(document.documentElement.dataset.vhBand).toBe(expectedBand);
+
+        const dockAvatar = document.querySelector<HTMLButtonElement>(".sb-dock .avatar.is-dock");
+        expect(dockAvatar).toBeTruthy();
+        fireEvent.click(dockAvatar as HTMLButtonElement);
+
+        const pop = document.querySelector<HTMLElement>(".pop.avatar-menu");
+        expect(pop).toBeTruthy();
+        // Scale steppers, text scale, and glass slider must stay inside the Display drill-in subview, never bloating root
+        expect(pop?.querySelector(".display-zoom")).toBeNull();
+        expect(pop?.querySelector(".stage-scale-ctl")).toBeNull();
+        expect(pop?.querySelector(".glrow")).toBeNull();
+        expect(pop?.querySelector(".avatar-text-scale")).toBeNull();
+        // Root must keep compact drill-in triggers for Language and Display & scale
+        expect(within(pop as HTMLElement).getByRole("menuitem", { name: "语言" })).toBeTruthy();
+        expect(within(pop as HTMLElement).getByRole("menuitem", { name: "显示与缩放" })).toBeTruthy();
+        // Re-clicking avatar must dismiss cleanly
+        fireEvent.click(dockAvatar as HTMLButtonElement);
+        expect(document.querySelector(".pop.avatar-menu")).toBeNull();
+      }
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("enforces full-surface tablet layout, overlay, lazy-CSS, and split-stacking invariants", () => {
+    const shellTsx = readFileSync(resolve(SRC_ROOT, "shell/Shell.tsx"), "utf8");
+    const paletteTsx = readFileSync(resolve(SRC_ROOT, "shell/Palette.tsx"), "utf8");
+    const mobileCss = readFileSync(resolve(SRC_ROOT, "styles/mobile.css"), "utf8");
+    const threadCss = readFileSync(resolve(SRC_ROOT, "styles/thread.css"), "utf8");
+    const workbenchCss = readFileSync(resolve(SRC_ROOT, "styles/workbench.css"), "utf8");
+    const historyPreviewTsx = readFileSync(resolve(SRC_ROOT, "destinations/history/HistoryPreview.tsx"), "utf8");
+    const historyCss = readFileSync(resolve(SRC_ROOT, "destinations/history/history.css"), "utf8");
+    const browserCss = readFileSync(resolve(SRC_ROOT, "workbench/browser/browser.css"), "utf8");
+    const browserCanvasTsx = readFileSync(resolve(SRC_ROOT, "workbench/browser/BrowserRemoteCanvas.tsx"), "utf8");
+    const computerCss = readFileSync(resolve(SRC_ROOT, "computer/computer.css"), "utf8");
+    const computerStageTsx = readFileSync(resolve(SRC_ROOT, "computer/ComputerStageView.tsx"), "utf8");
+    const libraryCss = readFileSync(resolve(SRC_ROOT, "destinations/library.css"), "utf8");
+    const libraryOrchCss = readFileSync(resolve(SRC_ROOT, "destinations/library-orchestration.css"), "utf8");
+    const plansCss = readFileSync(resolve(SRC_ROOT, "destinations/plans.css"), "utf8");
+    const knowledgeCss = readFileSync(resolve(SRC_ROOT, "destinations/knowledge/knowledge.css"), "utf8");
+    const specViewsTsx = readFileSync(resolve(SRC_ROOT, "destinations/SpecViews.tsx"), "utf8");
+    const onboardingCss = readFileSync(resolve(SRC_ROOT, "onboarding/onboarding.css"), "utf8");
+    const petPanelCss = readFileSync(resolve(SRC_ROOT, "pet/pet-panel.css"), "utf8");
+    const petStreamCss = readFileSync(resolve(SRC_ROOT, "pet/pet-stream.css"), "utf8");
+
+    // 1. Keyboard-viewport shells must preserve --sab-eff rounded-corner clearance (never zeroed to raw --sab)
+    const kbVpBlock = /\.app\[data-keyboard-viewport\]\s*\{[^}]*\}/.exec(shellCss)?.[0] ?? "";
+    expect(kbVpBlock).toContain("--inset-bottom: var(--sab-eff);");
+    // Landscape tablet (640px height) row splits must NOT collapse vertically into tiny slits
+    expect(shellCss).toContain("@container stage (max-width: 600px) and (min-height: 740px)");
+    expect(shellCss).not.toContain("@container stage (max-width: 600px) and (min-height: 460px)");
+    // Right Inspector sheet track must avoid <fieldset> Chromium overflow bug and Settings must hide dest HeaderAction
+    expect(shellTsx).toContain('role="toolbar" className="rtab-track"');
+    expect(shellTsx).toContain("!settingsOpen && dest.HeaderAction");
+    // Tab strip actions must stay full-opacity on touch (fixing [data-act="new-tab"] typo -> tab-new)
+    expect(shellCss).toContain('[data-act="tab-new"]');
+    expect(shellCss).not.toContain('[data-act="new-tab"]');
+
+    // 2. Command Palette must not override tight-height CSS with inline 12dvh padding
+    expect(paletteTsx).not.toContain('paddingTop: "12dvh"');
+    expect(baseCss).toContain(".veil.pal:not(.is-mobile)");
+
+    // 3. Settings header spacer must not steal flex: 1 from Settings breadcrumb, and medium-dock narrows sidebar
+    const setSpacerBlock = /\.set-hd-spacer\s*\{[^}]*\}/.exec(settingsCss)?.[0] ?? "";
+    expect(setSpacerBlock).not.toContain("flex: 1;");
+    expect(settingsCss).toContain('.app[data-tier="medium-dock"] .set-veil');
+    expect(settingsCss).not.toContain("var(--sab) + var(--kb-inset");
+
+    // 4. ModelPicker & PermPicker must stay flex-column scroll containers (never hard-clipping bottom controls)
+    expect(threadCss).toMatch(/^\.pop\.model-pop\s*\{[^}]*display:\s*flex;/m);
+    const ppListBlock = /\.pp-list\s*\{[^}]*\}/.exec(threadCss)?.[0] ?? "";
+    expect(ppListBlock).toContain("overflow-y: auto;");
+    expect(workbenchCss).toContain("flex-wrap: wrap;");
+
+    // 5. Lazy-CSS isolation: History sheet & Browser remote dot must never depend on lazy Settings / Computer CSS
+    expect(historyPreviewTsx).not.toContain("set-sheet-backdrop");
+    expect(historyPreviewTsx).not.toContain("set-sheet wide");
+    expect(historyCss).toContain("background: var(--glass-sheen-sheet), var(--glass-sheet);");
+    expect(browserCanvasTsx).not.toContain("comp-status-dot");
+    expect(browserCss).toContain(".wbb-remote-dot");
+
+    // 6. Computer & Browser Co-Pilot drawers overlay on tablet panes rather than crushing canvases to <300px
+    expect(computerCss).toContain("@container comp-pane (max-width: 820px)");
+    expect(browserCss).toContain("@container (max-width: 820px)");
+    expect(computerStageTsx).toContain("data-touch-input={enableTouchInput");
+    expect(computerCss).toContain('data-touch-input="true"');
+
+    // 7. Destinations & Onboarding responsive tablet hygiene
+    expect(libraryCss).toContain("container-name: librev;");
+    expect(libraryOrchCss).toContain("var(--sat-eff)");
+    expect(libraryOrchCss).toContain("var(--sab-eff)");
+    expect(plansCss).toContain("container-name: plansed;");
+    expect(knowledgeCss).toContain(':root[data-vh-band="tight"]:not([data-tier="mobile"]) .kn-header');
+    expect(specViewsTsx).not.toContain('<div className="dlg-b"');
+    expect(onboardingCss).toContain("var(--vv-offset-top, 0px)");
+
+    // 8. Hybrid tablet :root[data-pointer="coarse"] parity & zoom-compensated iPadOS input font guard
+    expect(mobileCss).toContain("16px / min(1, var(--css-zoom, 1))");
+    for (const [label, css] of [
+      ["base.css", baseCss],
+      ["settings.css", settingsCss],
+      ["plans.css", plansCss],
+      ["computer.css", computerCss],
+      ["browser.css", browserCss],
+      ["history.css", historyCss],
+      ["knowledge.css", knowledgeCss],
+      ["pet-panel.css", petPanelCss],
+      ["pet-stream.css", petStreamCss],
+    ] as const) {
+      expect(css, `${label} must mirror coarse-pointer rules under :root[data-pointer="coarse"]`).toContain(
+        ':root[data-pointer="coarse"]',
+      );
+    }
+  });
+
+  it("keeps landscape tablet viewports documented across AGENTS.md, verification docs, and acceptance skill", () => {
+    const requiredDocs = [
+      "AGENTS.md",
+      "docs/en/engineering/verification.md",
+      "docs/zh-CN/engineering/verification.md",
+      ".agents/skills/ramulus-acceptance/SKILL.md",
+      ".agents/skills/ramulus-acceptance/references/visual-checklist.md",
+    ];
+    for (const rel of requiredDocs) {
+      const content = readFileSync(resolve(REPO_ROOT, rel), "utf8");
+      expect(content, `${rel} must document landscape tablet PWA (1180×820)`).toMatch(/1180\s*×\s*820/);
+      expect(content, `${rel} must document landscape tablet H5 (1024×640 / 860×640)`).toMatch(/1024\s*×\s*640/);
+      expect(content, `${rel} must document compact landscape tablet H5 (860×640)`).toMatch(/860\s*×\s*640/);
+    }
+  });
+});

@@ -1,0 +1,1192 @@
+// Shared Composio Managed Connectors surface reused by Library → Connectors and Pet → Market → Connectors.
+// Default path: zero-API-key 1-click MCP OAuth 2.1 + PKCE + DCR via https://connect.composio.dev/mcp
+// Advanced path: collapsible Vault-encrypted BYO Composio API Key
+// Per-app Connect Link: 1-click Gmail / Google Calendar / Drive / Slack / GitHub / Notion / Linear / 1,000+ apps
+import "../../styles/connectors.css";
+import type {
+  ComposioStatus,
+  ComposioToolkitCategory,
+  ComposioToolkitItem,
+  ExecutorId,
+  LibraryTarget,
+} from "@ramulus/core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { runCommand, useHostStore, useHostTree } from "../../host.tsx";
+import { useLocale, useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import { useHostResource } from "../../model/use-host-resource.ts";
+import { copyClientText, openExternalUrl } from "../../platform-io.ts";
+import { useShell } from "../../shell/context.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
+import { EmptyState } from "../../ui/EmptyState.tsx";
+import { useOverlays } from "../../ui/overlays.tsx";
+import { ServiceBrandIcon } from "../../ui/ServiceBrandIcon.tsx";
+import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
+import { WizardDone, WizardHead, WizardStep } from "../../ui/Wizard.tsx";
+
+export type ConnectorsScope =
+  | {
+      kind: "library";
+      targetExecutors: readonly ExecutorId[];
+    }
+  | {
+      kind: "pet";
+      petId: string;
+      petName: string;
+      petTarget: "host_shared" | "pet_scoped";
+      onChangePetTarget?: ((next: "host_shared" | "pet_scoped") => void) | undefined;
+    };
+
+const APP_CATEGORIES: ReadonlyArray<ComposioToolkitCategory | "all"> = [
+  "all",
+  "google",
+  "communication",
+  "productivity",
+  "dev",
+  "design",
+  "crm",
+];
+
+const HERO_PREVIEW_BRANDS = ["gmail", "google-calendar", "google-drive", "slack", "notion", "github"] as const;
+
+function sanitizeSlugInput(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "");
+}
+
+export function ComposioLoginWizard({
+  scope,
+  pendingApp,
+  initialShowApiKey,
+  autoStartOAuth = false,
+  onConnected,
+  close,
+}: {
+  scope: ConnectorsScope;
+  pendingApp?: { slug: string; name: string } | null | undefined;
+  initialShowApiKey?: boolean | undefined;
+  autoStartOAuth?: boolean | undefined;
+  onConnected: (status: ComposioStatus, triggerToolkit?: string | null) => void;
+  close: () => void;
+}) {
+  const t = useT();
+  const api = useShell();
+  const host = useHostStore();
+  const oauthSeq = useHostTree((s) => s.mcpOAuthSeq ?? 0);
+  const oauthEvent = useHostTree((s) => s.mcpOAuthEvent);
+  const startSeqRef = useRef(oauthSeq);
+  const autoStartedRef = useRef(false);
+  const finishedRef = useRef(false);
+
+  const [step, setStep] = useState<"ready" | "waiting" | "done">(
+    autoStartOAuth && !initialShowApiKey ? "waiting" : "ready",
+  );
+  const [showApiKey, setShowApiKey] = useState(Boolean(initialShowApiKey));
+  const [busy, setBusy] = useState(Boolean(autoStartOAuth && !initialShowApiKey));
+  const [error, setError] = useState<string | null>(null);
+  const [authUrl, setAuthUrl] = useState<string | null>(null);
+  const [entryId, setEntryId] = useState<string | null>(null);
+  const [apiKey, setApiKey] = useState("");
+  const [userId, setUserId] = useState("");
+  const [doneStatus, setDoneStatus] = useState<ComposioStatus | null>(null);
+
+  const buildConnectPayload = useCallback(() => {
+    if (scope.kind === "pet") {
+      return {
+        petId: scope.petId,
+        petTarget: scope.petTarget,
+      };
+    }
+    const targets: LibraryTarget[] = scope.targetExecutors.map((executor) => ({
+      workspaceId: null,
+      executor,
+      mode: "enable" as const,
+    }));
+    // Library connect leaves petTarget omitted so Host auto-binds host_shared for all Pets too
+    return targets.length > 0 ? { targets } : {};
+  }, [scope]);
+
+  const finishWithStatus = useCallback(
+    (status: ComposioStatus) => {
+      if (finishedRef.current) return;
+      finishedRef.current = true;
+      setDoneStatus(status);
+      setError(null);
+      if (pendingApp) {
+        // Zero extra clicks: immediately close login modal and chain straight into the requested app!
+        api.overlays.toast(t("library.connectors.chainingAppToast", { app: pendingApp.name }), { kind: "ok" });
+        close();
+        onConnectedRef.current(status, pendingApp.slug);
+        return;
+      }
+      setStep("done");
+      onConnectedRef.current(status, null);
+    },
+    [api.overlays, close, pendingApp, t],
+  );
+  const onConnectedRef = useRef(onConnected);
+  onConnectedRef.current = onConnected;
+  const finishWithStatusRef = useRef(finishWithStatus);
+  finishWithStatusRef.current = finishWithStatus;
+
+  // Instant completion via Host SSE `mcp.oauth.updated` event
+  useEffect(() => {
+    if (step !== "waiting") return;
+    if (oauthSeq <= startSeqRef.current || !oauthEvent) return;
+    const matchesEntry = (entryId && oauthEvent.entryId === entryId) || oauthEvent.name.toLowerCase() === "composio";
+    if (!matchesEntry) return;
+    if (oauthEvent.status === "error") {
+      setError(oauthEvent.error || t("library.connectors.oauthFailed"));
+      return;
+    }
+    if (oauthEvent.status === "connected" && host.client.libraryComposioStatus) {
+      let active = true;
+      void host.client
+        .libraryComposioStatus({ refresh: false })
+        .then((st) => {
+          if (active && st.connected) finishWithStatusRef.current(st);
+        })
+        .catch(() => undefined);
+      return () => {
+        active = false;
+      };
+    }
+  }, [entryId, host.client, oauthEvent, oauthSeq, step, t]);
+
+  // Safe fallback poll while waiting (handles remote browser or SSE hiccup)
+  useEffect(() => {
+    if (step !== "waiting" || !host.client.libraryComposioStatus) return;
+    let active = true;
+    let inFlight = false;
+    const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const st = await host.client.libraryComposioStatus?.({ refresh: false });
+        if (active && st?.connected) finishWithStatusRef.current(st);
+      } catch {
+        // retry next interval
+      } finally {
+        inFlight = false;
+      }
+    };
+    const timer = setInterval(() => void poll(), 3000);
+    const onFocus = () => void poll();
+    window.addEventListener("focus", onFocus);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [host.client, step]);
+
+  const startOAuth = useCallback(async () => {
+    if (!host.client.libraryComposioConnectOAuth) return;
+    setBusy(true);
+    setError(null);
+    startSeqRef.current = oauthSeq;
+    try {
+      const flow = await host.client.libraryComposioConnectOAuth(buildConnectPayload());
+      setAuthUrl(flow.authUrl);
+      setEntryId(flow.entryId);
+      setStep("waiting");
+      openExternalUrl(flow.authUrl, api.platform);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setStep("ready");
+    } finally {
+      setBusy(false);
+    }
+  }, [api.platform, buildConnectPayload, host.client, oauthSeq]);
+
+  // True 1-click OAuth: immediately start flow & open browser on mount when requested
+  useEffect(() => {
+    if (!autoStartOAuth || initialShowApiKey || autoStartedRef.current) return;
+    autoStartedRef.current = true;
+    void startOAuth();
+  }, [autoStartOAuth, initialShowApiKey, startOAuth]);
+
+  const connectWithApiKey = async () => {
+    if (!host.client.libraryComposioConnectApiKey || !apiKey.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const st = await host.client.libraryComposioConnectApiKey({
+        apiKey: apiKey.trim(),
+        ...(userId.trim() ? { userId: userId.trim() } : {}),
+        ...buildConnectPayload(),
+      });
+      finishWithStatus(st);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const checkNow = async () => {
+    if (!host.client.libraryComposioStatus) return;
+    setBusy(true);
+    try {
+      const st = await host.client.libraryComposioStatus({ refresh: true });
+      if (st.connected) {
+        finishWithStatus(st);
+      } else {
+        api.overlays.toast(t("library.connectors.stillWaiting"), { kind: "info" });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="wiz-form conn-wiz">
+      {step === "ready" ? (
+        <>
+          <WizardStep stepKey="ready">
+            <WizardHead
+              title={t("library.connectors.wizardTitle")}
+              sub={
+                pendingApp
+                  ? t("library.connectors.wizardSubForApp", { app: pendingApp.name })
+                  : scope.kind === "pet"
+                    ? t("library.connectors.wizardSubPet", { pet: scope.petName })
+                    : t("library.connectors.wizardSub")
+              }
+            />
+
+            <div className="conn-wiz-card">
+              <div className="conn-wiz-card-top">
+                <ServiceBrandIcon name="composio" size={44} />
+                <div className="conn-wiz-card-copy">
+                  <strong>{t("library.connectors.zeroConfigTitle")}</strong>
+                  <span>{t("library.connectors.zeroConfigDesc")}</span>
+                </div>
+                <span className="orch-pill is-run">{t("library.connectors.recommended")}</span>
+              </div>
+
+              <div className="conn-wiz-highlights">
+                <span>
+                  <Icon name="shield" cls="xs" />
+                  {t("library.connectors.oauthHighlight1")}
+                </span>
+                <span>
+                  <Icon name="spark" cls="xs" />
+                  {t("library.connectors.oauthHighlight2")}
+                </span>
+              </div>
+
+              {error ? <div className="notice err">{error}</div> : null}
+
+              <div className="conn-wiz-primary-row">
+                <button type="button" className="btn primary" disabled={busy} onClick={() => void startOAuth()}>
+                  {busy ? <span className="spin" /> : <Icon name="externalLink" cls="xs" />}
+                  <span>{t("library.connectors.continueInBrowser")}</span>
+                </button>
+              </div>
+            </div>
+
+            <Disclosure
+              variant="card"
+              open={showApiKey}
+              onToggle={setShowApiKey}
+              summary={t("library.connectors.useApiKey")}
+              trailing={<span className="dim">{t("library.connectors.advanced")}</span>}
+            >
+              <form
+                className="conn-apikey-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void connectWithApiKey();
+                }}
+              >
+                <p className="dim conn-apikey-hint">{t("library.connectors.apiKeyHint")}</p>
+                <label className="field">
+                  <span className="lbl">{t("library.connectors.apiKeyLabel")}</span>
+                  <input
+                    type="password"
+                    autoComplete="off"
+                    className="input mono"
+                    value={apiKey}
+                    onChange={(e) => setApiKey(e.target.value)}
+                    placeholder="ak_..."
+                  />
+                </label>
+                <label className="field">
+                  <span className="lbl">{t("library.connectors.userIdLabel")}</span>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={userId}
+                    onChange={(e) => setUserId(e.target.value)}
+                    placeholder={t("library.connectors.userIdPlaceholder")}
+                  />
+                </label>
+                <div className="conn-apikey-foot">
+                  <button
+                    type="button"
+                    className="btn xs ghost"
+                    onClick={() => openExternalUrl("https://app.composio.dev/settings", api.platform)}
+                  >
+                    <Icon name="externalLink" cls="xs" />
+                    <span>{t("library.connectors.getApiKey")}</span>
+                  </button>
+                  <button type="submit" className="btn sm primary" disabled={busy || !apiKey.trim()}>
+                    {busy ? <span className="spin" /> : <Icon name="shield" cls="xs" />}
+                    <span>{t("library.connectors.saveApiKey")}</span>
+                  </button>
+                </div>
+              </form>
+            </Disclosure>
+          </WizardStep>
+
+          <div className="dlg-f wiz-f">
+            <span className="sp" />
+            <button type="button" className="btn ghost" onClick={close}>
+              {t("common.cancel")}
+            </button>
+          </div>
+        </>
+      ) : step === "waiting" ? (
+        <>
+          <WizardStep stepKey="waiting">
+            <div className="conn-waiting-stage">
+              <div className="conn-waiting-halo" aria-hidden="true">
+                <ServiceBrandIcon name={pendingApp?.slug ?? "composio"} size={52} />
+              </div>
+              <h4>
+                {busy && !authUrl ? t("library.connectors.openingBrowser") : t("library.connectors.waitingTitle")}
+              </h4>
+              <p className="dim">
+                {pendingApp
+                  ? t("library.connectors.waitingDescForApp", { app: pendingApp.name })
+                  : t("library.connectors.waitingDesc")}
+              </p>
+              {error ? <div className="notice err">{error}</div> : null}
+              <div className="conn-waiting-actions">
+                {authUrl ? (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => openExternalUrl(authUrl, api.platform)}
+                  >
+                    <Icon name="externalLink" cls="xs" />
+                    <span>{t("library.connectors.openAgain")}</span>
+                  </button>
+                ) : null}
+                {authUrl ? (
+                  <button
+                    type="button"
+                    className="btn sm"
+                    onClick={async () => {
+                      await copyClientText(authUrl, api.platform);
+                      api.overlays.toast(t("library.connectors.linkCopied"), { kind: "ok" });
+                    }}
+                  >
+                    <Icon name="copy" cls="xs" />
+                    <span>{t("library.connectors.copyLink")}</span>
+                  </button>
+                ) : null}
+                <button type="button" className="btn sm ghost" disabled={busy} onClick={() => void checkNow()}>
+                  {busy ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                  <span>{t("library.connectors.checkStatus")}</span>
+                </button>
+              </div>
+            </div>
+          </WizardStep>
+
+          <div className="dlg-f wiz-f">
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                setShowApiKey(true);
+                setStep("ready");
+              }}
+            >
+              <span>{t("library.connectors.switchToApiKey")}</span>
+            </button>
+            <span className="sp" />
+            <button type="button" className="btn ghost" onClick={close}>
+              {t("common.close")}
+            </button>
+          </div>
+        </>
+      ) : (
+        <WizardStep stepKey="done">
+          <WizardDone
+            icon="check"
+            title={t("library.connectors.connectedTitle")}
+            sub={
+              doneStatus?.accountEmail || doneStatus?.accountLabel
+                ? t("library.connectors.connectedAs", {
+                    account: doneStatus.accountEmail || doneStatus.accountLabel || "Composio",
+                  })
+                : t("library.connectors.connectedSub")
+            }
+            detail={
+              <div className="conn-done-pills">
+                <span className="orch-pill is-run">
+                  {doneStatus?.mode === "api_key" ? t("library.connectors.modeApiKey") : "OAuth 2.1"}
+                </span>
+                <span className="orch-pill is-muted">
+                  {scope.kind === "pet" && scope.petTarget === "pet_scoped"
+                    ? t("library.connectors.syncedAgentsAndPet", { pet: scope.petName })
+                    : t("library.connectors.syncedEverywhere")}
+                </span>
+                {doneStatus && doneStatus.toolCount > 0 ? (
+                  <span className="orch-pill is-muted num">
+                    {t("library.connectors.toolsReady", { count: doneStatus.toolCount })}
+                  </span>
+                ) : null}
+              </div>
+            }
+            actions={
+              <button type="button" className="btn primary" onClick={close}>
+                <span>{t("library.connectors.browseApps")}</span>
+              </button>
+            }
+          />
+        </WizardStep>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Reusable Composio Connectors panel for both Library and Pet Marketplace.
+ */
+export function ConnectorsPanel({
+  scope,
+  compact = false,
+  onChanged,
+  onOpenTalk,
+}: {
+  scope: ConnectorsScope;
+  compact?: boolean | undefined;
+  onChanged?: (() => void) | undefined;
+  onOpenTalk?: (() => void) | undefined;
+}) {
+  const t = useT();
+  const locale = useLocale();
+  const api = useShell();
+  const host = useHostStore();
+  const overlays = useOverlays();
+  const oauthSeq = useHostTree((s) => s.mcpOAuthSeq ?? 0);
+  const petDefaults = useHostTree((s) => s.petDefaults);
+  const petConfigs = useHostTree((s) => s.petConfigs);
+
+  const statusRes = useHostResource<ComposioStatus>(
+    host,
+    host.client.libraryComposioStatus ? "library:composioStatus" : null,
+    (signal) =>
+      host.client.libraryComposioStatus
+        ? host.client.libraryComposioStatus({ refresh: false, signal })
+        : Promise.reject(new Error("libraryComposioStatus unavailable")),
+    { staleTimeMs: 30_000, tags: ["library:composioStatus", "library:native"] },
+  );
+  const [statusOverride, setStatusOverride] = useState<ComposioStatus | null>(null);
+  const [manualLoadError, setManualLoadError] = useState<string | null>(null);
+  const status = statusOverride ?? statusRes.data;
+  const setStatus = useCallback(
+    (next: ComposioStatus) => {
+      setStatusOverride(next);
+      setManualLoadError(null);
+      host.resources?.prime("library:composioStatus", next, { staleTimeMs: 30_000, tags: ["library:composioStatus"] });
+    },
+    [host.resources],
+  );
+  const loadError = manualLoadError ?? statusRes.error ?? null;
+  const loading = Boolean(host.client.libraryComposioStatus && !status && statusRes.loading);
+  const showSkeletons = useDelayedPending(loading, 150);
+  const [refreshing, setRefreshing] = useState(false);
+  const [connectingSlug, setConnectingSlug] = useState<string | null>(null);
+  const [bindingToPet, setBindingToPet] = useState(false);
+  const [category, setCategory] = useState<ComposioToolkitCategory | "all" | "connected">("all");
+  const [search, setSearch] = useState("");
+  const [activeConnectLink, setActiveConnectLink] = useState<{
+    slug: string;
+    name: string;
+    url: string;
+  } | null>(null);
+
+  const loadStatus = useCallback(
+    async (refresh = false) => {
+      if (!host.client.libraryComposioStatus) return;
+      if (refresh) setRefreshing(true);
+      setManualLoadError(null);
+      try {
+        const next = await host.client.libraryComposioStatus({ refresh });
+        setStatus(next);
+        if (refresh) host.resources?.invalidate("library:composioStatus", { exact: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setManualLoadError(msg);
+        if (refresh) {
+          api.overlays.toast(msg, { kind: "err" });
+        }
+      } finally {
+        setRefreshing(false);
+      }
+    },
+    [api.overlays, host.client, host.resources, setStatus],
+  );
+
+  const prevOauthSeqRef = useRef(oauthSeq);
+  useEffect(() => {
+    if (prevOauthSeqRef.current === oauthSeq) return;
+    prevOauthSeqRef.current = oauthSeq;
+    void loadStatus(true);
+  }, [loadStatus, oauthSeq]);
+
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+  // Auto-refresh pending Connect Link when the user returns to the window after authorizing
+  useEffect(() => {
+    if (!activeConnectLink || !host.client.libraryComposioAppRefresh) return;
+    let active = true;
+    let inFlight = false;
+    const onFocus = () => {
+      if (inFlight) return;
+      inFlight = true;
+      void host.client
+        .libraryComposioAppRefresh?.({ toolkits: [activeConnectLink.slug] })
+        .then((next) => {
+          if (!active) return;
+          setStatus(next);
+          host.resources?.invalidate("library:composioStatus", { exact: true });
+          const item = next.toolkits.find((tk) => tk.slug === activeConnectLink.slug);
+          if (item?.status === "connected") {
+            setActiveConnectLink(null);
+            api.overlays.toast(t("library.connectors.appConnectedToast", { app: activeConnectLink.name }), {
+              kind: "ok",
+            });
+            onChangedRef.current?.();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          inFlight = false;
+        });
+    };
+    window.addEventListener("focus", onFocus);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [activeConnectLink, api.overlays, host.client, host.resources, setStatus, t]);
+
+  // Check if Composio is already bound to the active Pet (when in Pet scope)
+  const isBoundForPet = useMemo(() => {
+    if (scope.kind !== "pet" || !status?.entryId) return true;
+    const shared = petDefaults?.libraryBindings ?? [];
+    const scoped = petConfigs?.[scope.petId]?.libraryBindings ?? [];
+    const merged = new Map<string, "enable" | "disable">();
+    for (const b of shared) merged.set(b.entryId, b.mode);
+    for (const b of scoped) merged.set(b.entryId, b.mode);
+    return merged.get(status.entryId) === "enable";
+  }, [petConfigs, petDefaults?.libraryBindings, scope, status?.entryId]);
+
+  const enableForPetNow = async () => {
+    if (scope.kind !== "pet" || bindingToPet) return;
+    setBindingToPet(true);
+    try {
+      await runCommand(host, "pet.market.install", {
+        packId: "mkt_conn_composio_hub",
+        target: scope.petTarget,
+        ...(scope.petTarget === "pet_scoped" ? { petId: scope.petId } : {}),
+      });
+      api.overlays.toast(
+        scope.petTarget === "host_shared"
+          ? t("library.connectors.enabledAllPets")
+          : t("library.connectors.enabledForPet", { pet: scope.petName }),
+        { kind: "ok" },
+      );
+      onChanged?.();
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } finally {
+      setBindingToPet(false);
+    }
+  };
+
+  const handleConnectApp = useCallback(
+    async (slug: string, displayName: string) => {
+      if (!host.client.libraryComposioAppConnect) return;
+      setConnectingSlug(slug);
+      try {
+        // If user is in Pet scope and Composio wasn't bound to this Pet yet, auto-bind silently so it just works!
+        if (scope.kind === "pet" && !isBoundForPet) {
+          await runCommand(host, "pet.market.install", {
+            packId: "mkt_conn_composio_hub",
+            target: scope.petTarget,
+            ...(scope.petTarget === "pet_scoped" ? { petId: scope.petId } : {}),
+          }).catch(() => undefined);
+        }
+        const res = await host.client.libraryComposioAppConnect({ toolkit: slug });
+        if (res.status === "connected") {
+          api.overlays.toast(t("library.connectors.appConnectedToast", { app: displayName }), { kind: "ok" });
+          await loadStatus(false);
+          host.resources?.invalidate("library:composioStatus", { exact: true });
+          onChanged?.();
+          return;
+        }
+        if (res.redirectUrl) {
+          setActiveConnectLink({ slug, name: displayName, url: res.redirectUrl });
+          openExternalUrl(res.redirectUrl, api.platform);
+          await loadStatus(false);
+        } else {
+          api.overlays.toast(res.message || t("library.connectors.openComposioHint"), { kind: "info" });
+        }
+      } catch (err) {
+        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      } finally {
+        setConnectingSlug(null);
+      }
+    },
+    [api.overlays, api.platform, host, isBoundForPet, loadStatus, onChanged, scope, t],
+  );
+
+  const openLoginWizard = useCallback(
+    (opts?: { pendingApp?: { slug: string; name: string } | null; showApiKey?: boolean; autoStart?: boolean }) => {
+      const autoStart = opts?.autoStart ?? !opts?.showApiKey;
+      overlays.dialog(
+        (close) => (
+          <ComposioLoginWizard
+            scope={scope}
+            pendingApp={opts?.pendingApp}
+            initialShowApiKey={opts?.showApiKey}
+            autoStartOAuth={autoStart}
+            onConnected={(nextStatus, triggerToolkit) => {
+              setStatus(nextStatus);
+              host.resources?.invalidate("library:composioStatus", { exact: true });
+              onChanged?.();
+              if (triggerToolkit) {
+                const name = opts?.pendingApp?.name || triggerToolkit;
+                void handleConnectApp(triggerToolkit, name);
+              }
+            }}
+            close={close}
+          />
+        ),
+        {
+          title: t("library.connectors.composioTitle"),
+          cls: "wiz conn-login-dialog",
+        },
+      );
+    },
+    [handleConnectApp, host.resources, onChanged, overlays, scope, setStatus, t],
+  );
+
+  const handleDisconnect = async () => {
+    if (!host.client.libraryComposioDisconnect) return;
+    const confirmed = await overlays.confirm({
+      title: t("library.connectors.disconnectTitle"),
+      body: t("library.connectors.disconnectConfirm"),
+      ok: t("library.connectors.disconnect"),
+      danger: true,
+    });
+    if (!confirmed) return;
+    try {
+      const next = await host.client.libraryComposioDisconnect({});
+      setStatus(next);
+      host.resources?.invalidate("library:composioStatus", { exact: true });
+      setActiveConnectLink(null);
+      api.overlays.toast(t("library.connectors.disconnectedToast"), { kind: "ok" });
+      onChanged?.();
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    }
+  };
+
+  const handleRefreshApps = async (toolkits?: string[]) => {
+    if (!host.client.libraryComposioAppRefresh) {
+      await loadStatus(true);
+      return;
+    }
+    setRefreshing(true);
+    try {
+      const next = await host.client.libraryComposioAppRefresh(toolkits?.length ? { toolkits } : {});
+      setStatus(next);
+      host.resources?.invalidate("library:composioStatus", { exact: true });
+      if (activeConnectLink) {
+        const matched = next.toolkits.find((tk) => tk.slug === activeConnectLink.slug);
+        if (matched?.status === "connected") {
+          setActiveConnectLink(null);
+          api.overlays.toast(t("library.connectors.appConnectedToast", { app: activeConnectLink.name }), {
+            kind: "ok",
+          });
+        }
+      }
+      onChanged?.();
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const toolkits = status?.toolkits ?? [];
+  const connectedCount = status?.connectedCount ?? 0;
+  const filteredToolkits = useMemo<ComposioToolkitItem[]>(() => {
+    const q = search.trim().toLowerCase();
+    const list = toolkits.filter((tk) => {
+      if (!q) {
+        if (category === "connected") return tk.status === "connected" || tk.status === "pending";
+        if (category !== "all" && tk.category !== category) return false;
+        return true;
+      }
+      return `${tk.name} ${tk.slug} ${tk.description} ${tk.descriptionZh}`.toLowerCase().includes(q);
+    });
+    if (category === "all" && !q) {
+      const rank = (s: ComposioToolkitItem["status"]) => (s === "connected" ? 0 : s === "pending" ? 1 : 2);
+      return [...list].sort((a, b) => rank(a.status) - rank(b.status));
+    }
+    return list;
+  }, [category, search, toolkits]);
+
+  const customSlug = useMemo(() => {
+    const clean = sanitizeSlugInput(search);
+    if (clean.length < 2) return null;
+    if (toolkits.some((tk) => tk.slug === clean)) return null;
+    return clean;
+  }, [search, toolkits]);
+
+  const connected = Boolean(status?.connected);
+  const showEmptySearch = !loading && !loadError && filteredToolkits.length === 0 && !customSlug;
+  const openMcpTools = useCallback(() => {
+    api.ui.getState().set((s) => ({ filter: { ...s.filter, "library:sec": "mcp" } }));
+  }, [api.ui]);
+  const openMcpMarket = useCallback(() => {
+    api.ui.getState().set((s) => ({
+      filter: { ...s.filter, "library:sec": "market", "library:marketKind": "mcp" },
+    }));
+  }, [api.ui]);
+
+  return (
+    <div className={`conn-panel${compact ? " is-compact" : ""}`}>
+      {/* Concentric Composio Hub Hero */}
+      <section
+        className={`conn-hero${connected ? " is-connected" : ""}`}
+        aria-label={t("library.connectors.composioTitle")}
+      >
+        <div className="conn-hero-main">
+          <ServiceBrandIcon name="composio" size={48} className="conn-hero-icon" />
+          <div className="conn-hero-copy">
+            <div className="conn-hero-title-row">
+              <h3>{t("library.connectors.composioTitle")}</h3>
+              {scope.kind === "library" ? (
+                <span className="orch-pill is-accent">{t("library.connectors.gatewayBadge")}</span>
+              ) : null}
+              {connected ? (
+                <span className="conn-status-pill is-ok">
+                  <span className="conn-status-dot" aria-hidden="true" />
+                  <span>{t("library.connectors.connected")}</span>
+                </span>
+              ) : (
+                <span className="conn-status-pill">{t("library.connectors.zeroKeyBadge")}</span>
+              )}
+              {scope.kind === "library" && scope.targetExecutors.length > 0 ? (
+                <span className="orch-chip num conn-targets-chip">
+                  {t("library.connectors.targetsSummary", { count: scope.targetExecutors.length })}
+                </span>
+              ) : null}
+            </div>
+            <p className="conn-hero-desc">
+              {connected
+                ? status?.accountEmail || status?.accountLabel || t("library.connectors.connectedSub")
+                : scope.kind === "pet"
+                  ? t("library.connectors.heroDescPet", { pet: scope.petName })
+                  : t("library.connectors.heroDesc")}
+            </p>
+            {scope.kind === "library" ? (
+              <p className="conn-gateway-relation">{t("library.connectors.gatewayRelation")}</p>
+            ) : null}
+            {connected ? (
+              <div className="conn-hero-meta">
+                <span className="orch-chip">
+                  {status?.mode === "api_key" ? t("library.connectors.modeApiKey") : "OAuth 2.1"}
+                </span>
+                <span className="orch-chip">
+                  {scope.kind === "pet" && scope.petTarget === "pet_scoped"
+                    ? t("library.connectors.syncedAgentsAndPet", { pet: scope.petName })
+                    : t("library.connectors.syncedEverywhere")}
+                </span>
+                {status && status.toolCount > 0 ? (
+                  <span className="orch-chip num">
+                    {t("library.connectors.toolsReady", { count: status.toolCount })}
+                  </span>
+                ) : null}
+                {status && status.connectedCount > 0 ? (
+                  <span className="orch-chip num">
+                    {t("library.connectors.appsLinked", { count: status.connectedCount })}
+                  </span>
+                ) : null}
+                {scope.kind === "library" ? (
+                  <button type="button" className="conn-view-mcp-btn" onClick={openMcpTools}>
+                    <Icon name="server" cls="xs" />
+                    <span>{t("library.connectors.viewInMcp")} →</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : (
+              <div className="conn-hero-preview" aria-hidden="true">
+                {HERO_PREVIEW_BRANDS.map((brand) => (
+                  <ServiceBrandIcon key={brand} name={brand} size={24} className="conn-mini-tile" />
+                ))}
+                <span className="conn-hero-more">+1,000</span>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div className="conn-hero-right">
+          {scope.kind === "pet" && scope.onChangePetTarget ? (
+            <fieldset className="conn-pet-scope" aria-label={t("pet.market.installScope")}>
+              <button
+                type="button"
+                aria-pressed={scope.petTarget === "pet_scoped"}
+                className={`conn-pill${scope.petTarget === "pet_scoped" ? " is-on" : ""}`}
+                onClick={() => scope.onChangePetTarget?.("pet_scoped")}
+              >
+                {t("pet.market.targetThisPet", { name: scope.petName })}
+              </button>
+              <button
+                type="button"
+                aria-pressed={scope.petTarget === "host_shared"}
+                className={`conn-pill${scope.petTarget === "host_shared" ? " is-on" : ""}`}
+                onClick={() => scope.onChangePetTarget?.("host_shared")}
+              >
+                {t("pet.market.targetAllPets")}
+              </button>
+            </fieldset>
+          ) : null}
+
+          <div className="conn-hero-acts">
+            {!connected ? (
+              <>
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={loading}
+                  onClick={() => openLoginWizard({ autoStart: true })}
+                >
+                  <Icon name="link" cls="xs" />
+                  <span>{t("library.connectors.connectCta")}</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={loading}
+                  onClick={() => openLoginWizard({ showApiKey: true, autoStart: false })}
+                >
+                  <span>{t("library.connectors.apiKeyShort")}</span>
+                </button>
+              </>
+            ) : (
+              <>
+                {scope.kind === "pet" && !isBoundForPet ? (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={bindingToPet}
+                    onClick={() => void enableForPetNow()}
+                  >
+                    {bindingToPet ? <span className="spin" /> : <Icon name="plus" cls="xs" />}
+                    <span>
+                      {scope.petTarget === "host_shared"
+                        ? t("library.connectors.enableAllPets")
+                        : t("library.connectors.enableForPet", { pet: scope.petName })}
+                    </span>
+                  </button>
+                ) : scope.kind === "pet" && onOpenTalk && connectedCount > 0 ? (
+                  <button type="button" className="btn sm primary" onClick={onOpenTalk}>
+                    <Icon name="pet" cls="xs" />
+                    <span>{t("pet.market.chatWithPet", { pet: scope.petName })}</span>
+                  </button>
+                ) : null}
+                <button type="button" className="btn sm" disabled={refreshing} onClick={() => void handleRefreshApps()}>
+                  {refreshing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                  <span>{t("library.connectors.refresh")}</span>
+                </button>
+                <button type="button" className="btn sm ghost" onClick={() => openLoginWizard({ autoStart: false })}>
+                  <span>{t("library.connectors.reconnect")}</span>
+                </button>
+                <button type="button" className="btn sm ghost" onClick={() => void handleDisconnect()}>
+                  <span>{t("library.connectors.disconnect")}</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* Active Per-App Connect Link Handoff Strip */}
+      {activeConnectLink ? (
+        <div className="conn-handoff-bar" role="status">
+          <ServiceBrandIcon name={activeConnectLink.slug} size={32} />
+          <div className="conn-handoff-copy">
+            <strong>{t("library.connectors.handoffTitle", { app: activeConnectLink.name })}</strong>
+            <span className="dim">{t("library.connectors.handoffSub")}</span>
+          </div>
+          <div className="conn-handoff-acts">
+            <button
+              type="button"
+              className="btn xs primary"
+              onClick={() => openExternalUrl(activeConnectLink.url, api.platform)}
+            >
+              <Icon name="externalLink" cls="xs" />
+              <span>{t("library.connectors.openAgain")}</span>
+            </button>
+            <button
+              type="button"
+              className="btn xs"
+              onClick={async () => {
+                await copyClientText(activeConnectLink.url, api.platform);
+                api.overlays.toast(t("library.connectors.linkCopied"), { kind: "ok" });
+              }}
+            >
+              <Icon name="copy" cls="xs" />
+              <span>{t("library.connectors.copyLink")}</span>
+            </button>
+            <button
+              type="button"
+              className="btn xs"
+              disabled={refreshing}
+              onClick={() => void handleRefreshApps([activeConnectLink.slug])}
+            >
+              {refreshing ? <span className="spin" /> : <Icon name="check" cls="xs" />}
+              <span>{t("library.connectors.doneRefresh")}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Inline load error banner when status already loaded */}
+      {loadError && toolkits.length > 0 ? (
+        <div className="notice err conn-error-bar" role="alert">
+          <span>{t("library.connectors.loadError")}</span>
+          <button type="button" className="btn xs" disabled={refreshing} onClick={() => void loadStatus(true)}>
+            {refreshing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+            <span>{t("library.market.retry")}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* App Directory Controls */}
+      <div className="conn-toolbar">
+        <div className="conn-cats" role="tablist" aria-label={t("library.connectors.appsLabel")}>
+          {connectedCount > 0 ? (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={category === "connected"}
+              className={`conn-cat-btn${category === "connected" ? " is-active" : ""}`}
+              onClick={() => setCategory("connected")}
+            >
+              {t("library.connectors.connected")} ({connectedCount})
+            </button>
+          ) : null}
+          {APP_CATEGORIES.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              role="tab"
+              aria-selected={category === cat}
+              className={`conn-cat-btn${category === cat ? " is-active" : ""}`}
+              onClick={() => setCategory(cat)}
+            >
+              {t(`library.connectors.cat.${cat}` as "library.connectors.cat.all")}
+            </button>
+          ))}
+        </div>
+
+        <div className="conn-search">
+          <Icon name="search" cls="xs" />
+          <input
+            type="search"
+            aria-label={t("library.connectors.searchPlaceholder")}
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder={t("library.connectors.searchPlaceholder")}
+          />
+          {search ? (
+            <button
+              type="button"
+              className="lib-search-clear"
+              aria-label={t("right.clearFilter")}
+              onClick={() => setSearch("")}
+            >
+              <Icon name="x" cls="xs" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* SaaS App Cards Grid / Error / Empty */}
+      {loadError && toolkits.length === 0 ? (
+        <EmptyState
+          surface="section"
+          scene="error"
+          tone="error"
+          role="alert"
+          title={t("library.connectors.loadError")}
+          body={loadError}
+          actions={
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={refreshing}
+              onClick={() => void loadStatus(true)}
+            >
+              {refreshing ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+              <span>{t("library.market.retry")}</span>
+            </button>
+          }
+        />
+      ) : showEmptySearch ? (
+        <EmptyState
+          surface="section"
+          scene="search"
+          title={t("library.connectors.emptyTitle")}
+          actions={
+            search || category !== "all" ? (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  setSearch("");
+                  setCategory("all");
+                }}
+              >
+                {t("right.clearFilter")}
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="conn-grid">
+          {loading && toolkits.length === 0
+            ? showSkeletons
+              ? ["c1", "c2", "c3", "c4", "c5", "c6"].map((k) => <div key={k} className="lib-mkt-card is-skeleton" />)
+              : null
+            : filteredToolkits.map((app) => {
+                const busy = connectingSlug === app.slug;
+                const isLinked = app.status === "connected";
+                const isPending = app.status === "pending";
+                const desc = locale === "zh-CN" && app.descriptionZh ? app.descriptionZh : app.description;
+                return (
+                  <article key={app.slug} className={`conn-app-card${isLinked ? " is-linked" : ""}`}>
+                    <div className="conn-app-top">
+                      <ServiceBrandIcon name={app.iconRef || app.slug} size={40} />
+                      <div className="conn-app-titles">
+                        <strong className="ell">{app.name}</strong>
+                        <span className="conn-app-cat">
+                          {t(`library.connectors.cat.${app.category}` as "library.connectors.cat.all")}
+                        </span>
+                      </div>
+                      {isLinked ? (
+                        <span className="conn-status-pill is-ok">
+                          <Icon name="check" cls="xs" />
+                          <span>{t("library.connectors.connected")}</span>
+                        </span>
+                      ) : isPending ? (
+                        <span className="conn-status-pill is-pending">{t("library.connectors.pending")}</span>
+                      ) : null}
+                    </div>
+                    <p className="conn-app-desc">{desc}</p>
+                    <div className="conn-app-foot">
+                      <span className="conn-app-foot-meta dim">
+                        {isLinked
+                          ? t("library.connectors.connected")
+                          : isPending
+                            ? t("library.connectors.pending")
+                            : ""}
+                      </span>
+                      {isLinked ? (
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          disabled={busy}
+                          onClick={() => void handleConnectApp(app.slug, app.name)}
+                        >
+                          {busy ? <span className="spin" /> : null}
+                          <span>{t("library.connectors.manageApp")}</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={`btn xs${isPending ? "" : " lib-soft-btn"}`}
+                          disabled={busy}
+                          onClick={() => {
+                            if (!connected) {
+                              openLoginWizard({ pendingApp: { slug: app.slug, name: app.name } });
+                            } else {
+                              void handleConnectApp(app.slug, app.name);
+                            }
+                          }}
+                        >
+                          {busy ? <span className="spin" /> : <Icon name="link" cls="xs" />}
+                          <span>
+                            {isPending ? t("library.connectors.retryConnect") : t("library.connectors.connectApp")}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+
+          {/* Custom 1,000+ app slug fallback when searching */}
+          {customSlug ? (
+            <article className="conn-app-card is-custom">
+              <div className="conn-app-top">
+                <ServiceBrandIcon name={customSlug} fallbackIcon="globe" size={40} />
+                <div className="conn-app-titles">
+                  <strong className="mono ell">{customSlug}</strong>
+                  <span className="conn-app-cat">{t("library.connectors.customApp")}</span>
+                </div>
+              </div>
+              <p className="conn-app-desc">{t("library.connectors.customAppDesc", { slug: customSlug })}</p>
+              <div className="conn-app-foot">
+                <span className="dim">composio.dev</span>
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  disabled={connectingSlug === customSlug}
+                  onClick={() => {
+                    if (!connected) {
+                      openLoginWizard({ pendingApp: { slug: customSlug, name: customSlug } });
+                    } else {
+                      void handleConnectApp(customSlug, customSlug);
+                    }
+                  }}
+                >
+                  {connectingSlug === customSlug ? <span className="spin" /> : <Icon name="link" cls="xs" />}
+                  <span>{t("library.connectors.connectApp")}</span>
+                </button>
+              </div>
+            </article>
+          ) : null}
+        </div>
+      )}
+
+      {scope.kind === "library" ? (
+        <footer className="conn-direct-footer">
+          <div className="conn-direct-footer-copy">
+            <Icon name="server" cls="xs" />
+            <span>{t("library.connectors.directMcpHint")}</span>
+          </div>
+          <button type="button" className="btn xs" onClick={openMcpMarket}>
+            <Icon name="globe" cls="xs" />
+            <span>{t("library.market.browseCta")} →</span>
+          </button>
+        </footer>
+      ) : null}
+    </div>
+  );
+}

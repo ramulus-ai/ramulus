@@ -1,0 +1,352 @@
+/* Right Inspector Sidebar: gliding capsule header track, width-locked non-squishing open/close glide,
+   concentric workspace context card, full-width capsule search & action bar, gutter-separated `.row-pill`
+   file/changes/structure trees, living depth guides, floating frosted-pill actions, and smooth disclosures. */
+
+/* ── 1. Single-Pass Dock Layout & GPU-Composited Entrance (Docked & Sheet) ── */
+.app[data-right-seat="dock"] .hd-right {
+  display: flex;
+  padding: var(--sat) 0 0;
+  overflow: hidden;
+  min-width: 0;
+  contain: layout style;
+}
+
+.app[data-right-seat="dock"][data-right="off"] .hd-right {
+  display: flex;
+  pointer-events: none;
+}
+
+.hd-right-in {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: var(--rbw-drag, var(--rbw-target, 316px));
+  flex: none;
+  height: 100%;
+  padding: 0 calc(10px + var(--sar)) 0 10px;
+  min-width: 0;
+  container-type: inline-size;
+  container-name: rbhead;
+  contain: layout style;
+}
+
+.app[data-right-seat="dock"][data-right="off"] .hd-right-in {
+  opacity: 0;
+  visibility: hidden;
+  content-visibility: hidden;
+  pointer-events: none;
+}
+
+.rb-in {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  contain: layout style;
+}
+
+.app[data-right-seat="dock"] .rb:not([data-peek]) .rb-in {
+  width: var(--rbw-drag, var(--rbw-target, 316px));
+  flex: none;
+}
+
+.app[data-right-seat="dock"][data-right="off"] .rb:not([data-peek]):not([data-dock-exiting="true"]) .rb-in {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.app[data-right-seat="dock"] .rb[data-dock-exiting="true"] {
+  position: fixed;
+  top: calc(var(--chrome-header-h, 44px) + var(--sat));
+  bottom: 0;
+  right: var(--sar);
+  width: var(--rbw-target, 316px);
+  z-index: calc(var(--z-chrome, 30) + 2);
+  background: var(--glass-sheet);
+  border-left: 1px solid var(--hairline);
+  box-shadow: var(--elevation-peek-right, var(--elevation-side));
+  pointer-events: none;
+  visibility: visible;
+  contain: layout style paint;
+  will-change: transform, opacity, clip-path;
+}
+
+.app[data-right-seat="dock"] .rb[data-dock-exiting="true"] > * {
+  visibility: visible;
+}
+
+.rb[data-right-idle="true"] .rb-in {
+  content-visibility: hidden;
+}
+
+/* ── 2. Gliding Capsule Inspector Header Track ───────────────────────────── */
+.rtab-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  margin: 0;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-track);
+  box-shadow: inset 0 1px 2px color-mix(in oklab, var(--text) 4%, transparent);
+  flex: none;
+  min-width: 0;
+}
+
+.rtab-thumb {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: var(--tw, 0px);
+  height: var(--th, 0px);
+  transform: translate3d(var(--tx, 0px), var(--ty, 0px), 0);
+  border-radius: var(--radius-pill);
+  background: var(--chrome-pill);
+  box-shadow: var(--chrome-pill-shadow);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+}
+
+.rtab-thumb[data-ready="true"] {
+  opacity: 1;
+}
+
+.rtab-track[data-animated="true"] .rtab-thumb {
+  transition:
+    transform 220ms var(--ease-expo),
+    width 220ms var(--ease-expo);
+}
+
+.rtab-track .ibtn.rtab-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: auto;
+  min-width: 32px;
+  height: var(--seg-h, 28px);
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+  transition:
+    color var(--motion-feedback) var(--ease-standard),
+    transform 160ms var(--ic-ease-spring);
+}
+
+.rtab-track .ibtn.rtab-btn::before {
+  display: none;
+}
+
+.rtab-track .ibtn.rtab-btn .i {
+  width: 15px;
+  height: 15px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .rtab-track .ibtn.rtab-btn:hover:not(:disabled) {
+    background: transparent;
+    color: var(--text);
+  }
+}
+
+.rtab-track .ibtn.rtab-btn[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+}
+
+.rtab-track:not([data-thumb-ready="true"]) .ibtn.rtab-btn[aria-pressed="true"] {
+  background: var(--chrome-pill);
+  box-shadow: var(--chrome-pill-shadow);
+}
+
+.rtab-track .ibtn.rtab-btn .n {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  font: 600 var(--text-micro) / 1 var(--font-mono);
+  background: color-mix(in oklab, var(--text) 7.5%, transparent);
+  color: var(--secondary);
+}
+
+.rtab-track .ibtn.rtab-btn[aria-pressed="true"] .n {
+  background: color-mix(in oklab, var(--brand-accent) 15%, transparent);
+  color: var(--brand-accent);
+  font-weight: 600;
+}
+
+:is(.hd-right-in, .rb-peek-tabs) .rtitle {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-caption, 12.5px);
+  font-weight: 500;
+  color: var(--secondary);
+  padding-right: 2px;
+  animation: rb-fade-in 150ms var(--ease-standard);
+}
+
+.rhead-single {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: var(--text-nav, 13.5px);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.rhead-single .i {
+  width: 15px;
+  height: 15px;
+  color: var(--brand-accent);
+  --ic-wash: 0.16;
+}
+
+.rhead-single-t {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rclose {
+  flex: none;
+}
+
+.hd-right-in > .rhead-single + .rclose,
+.rb-tabs > .rhead-single + .rclose {
+  margin-left: auto;
+}
+
+@container rbhead (max-width: 245px) {
+  :is(.hd-right-in, .rb-peek-tabs) .rtitle {
+    display: none;
+  }
+  :is(.hd-right-in, .rb-peek-tabs) .rclose {
+    margin-left: auto;
+  }
+}
+
+/* Tablet slide-over sheet header: gliding track expands to show icon + label + count */
+.app[data-right-seat="sheet"] .rb-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  height: auto;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.app[data-right-seat="sheet"] .rb-tabs .rclose {
+  flex: none;
+  margin-left: 2px;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track::-webkit-scrollbar {
+  display: none;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-btn {
+  flex: 1 0 auto;
+  height: var(--tb-btn-size, 32px);
+  min-height: var(--tb-btn-size, 32px);
+  padding: 0 8px;
+  gap: 4px;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-btn > .i {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-track:has(.rtab-btn:nth-of-type(4)) .rtab-btn > .i {
+  display: none;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-label {
+  display: inline;
+  font-size: var(--text-caption);
+  font-weight: 500;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtab-btn[aria-pressed="true"] .rtab-label {
+  font-weight: 500;
+}
+
+.app[data-right-seat="sheet"] .rb-tabs .rtitle {
+  display: none;
+}
+
+/* ── 8. Keyframes, Reduced Motion & Reduced Transparency ─────────────────── */
+@keyframes rb-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(-1px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rb-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes rb-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app,
+  .hd-right-in,
+  .rb-in,
+  .rtab-thumb,
+  .rb-pane.is-active,
+  .hd-right-in .rtitle,
+  .rb-wb .ftree .row.frow > .row-pill,
+  .rb-wb .ftree .row.frow .tw .i,
+  .rb-wb .ftree .row.frow .frow-acts,
+  .rb-wb .struct-status-pill[data-tone="running"] .struct-status-dot,
+  .rb-wb .struct-inspect-btn,
+  .rb-wb .struct-inspect-chev,
+  .rb-wb .struct-adoption-cta {
+    transition: none;
+    animation: none;
+  }
+}

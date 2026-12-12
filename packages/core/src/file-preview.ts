@@ -1,0 +1,75 @@
+import { z } from "zod";
+
+export type BinaryPreviewKind = "image" | "audio" | "video" | "pdf" | "docx" | "xlsx" | "pptx";
+
+const formats: Record<string, readonly [BinaryPreviewKind, string]> = {
+  png: ["image", "image/png"],
+  jpg: ["image", "image/jpeg"],
+  jpeg: ["image", "image/jpeg"],
+  gif: ["image", "image/gif"],
+  webp: ["image", "image/webp"],
+  avif: ["image", "image/avif"],
+  bmp: ["image", "image/bmp"],
+  ico: ["image", "image/x-icon"],
+  svg: ["image", "image/svg+xml"],
+  mp3: ["audio", "audio/mpeg"],
+  m4a: ["audio", "audio/mp4"],
+  aac: ["audio", "audio/aac"],
+  wav: ["audio", "audio/wav"],
+  flac: ["audio", "audio/flac"],
+  ogg: ["audio", "audio/ogg"],
+  opus: ["audio", "audio/ogg"],
+  weba: ["audio", "audio/webm"],
+  mp4: ["video", "video/mp4"],
+  m4v: ["video", "video/mp4"],
+  mov: ["video", "video/quicktime"],
+  webm: ["video", "video/webm"],
+  ogv: ["video", "video/ogg"],
+  pdf: ["pdf", "application/pdf"],
+  docx: ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
+  xlsx: ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
+  pptx: ["pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+};
+
+const maxMiB: Record<BinaryPreviewKind, number> = {
+  image: 32,
+  audio: 64,
+  video: 128,
+  pdf: 48,
+  docx: 24,
+  xlsx: 24,
+  pptx: 24,
+};
+
+const streamMaxBytes: Record<BinaryPreviewKind, number> = {
+  video: 4 * 1024 * 1024 * 1024,
+  audio: 512 * 1024 * 1024,
+  pdf: 256 * 1024 * 1024,
+  image: 64 * 1024 * 1024,
+  docx: 48 * 1024 * 1024,
+  xlsx: 48 * 1024 * 1024,
+  pptx: 48 * 1024 * 1024,
+};
+
+export function binaryFilePreview(path: string): { kind: BinaryPreviewKind; mime: string; maxBytes: number } | null {
+  const extension = /\.([a-z0-9]+)$/i.exec(path)?.[1]?.toLowerCase();
+  if (!extension || !Object.hasOwn(formats, extension)) return null;
+  const format = formats[extension];
+  if (!format) return null;
+  const [kind, mime] = format;
+  return { kind, mime, maxBytes: maxMiB[kind] * 1024 * 1024 };
+}
+
+export function binaryFileStreamMaxBytes(kind: BinaryPreviewKind): number {
+  return streamMaxBytes[kind];
+}
+
+export const MediaStreamTicket = z.object({
+  ticket: z.string(),
+  path: z.string(),
+  size: z.number().int().nonnegative(),
+  mime: z.string(),
+  etag: z.string(),
+  expiresAt: z.number().int().positive(),
+});
+export type MediaStreamTicket = z.infer<typeof MediaStreamTicket>;

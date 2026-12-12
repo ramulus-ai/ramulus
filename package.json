@@ -1,0 +1,58 @@
+{
+  "name": "ramulus",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "homepage": "https://ramulus.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ramulus-ai/ramulus.git"
+  },
+  "bugs": {
+    "url": "https://github.com/ramulus-ai/ramulus/issues"
+  },
+  "packageManager": "pnpm@10.28.1",
+  "engines": {
+    "node": ">=24.22.2 <25"
+  },
+  "scripts": {
+    "dev": "pnpm --filter @ramulus/desktop dev",
+    "dev:all": "node scripts/dev.ts",
+    "dev:host": "pnpm --filter @ramulus/host dev",
+    "dev:web": "pnpm --filter @ramulus/web dev",
+    "host": "pnpm --filter @ramulus/host start",
+    "start:web": "pnpm run build --filter @ramulus/web && pnpm host",
+    "ramulus": "node apps/cli/src/main.ts",
+    "build": "turbo run build",
+    "release": "node scripts/release.mjs",
+    "typecheck": "turbo run typecheck",
+    "test": "turbo run test",
+    "verify": "node scripts/verify.ts",
+    "verify:changed": "node scripts/verify.ts --changed",
+    "accept:env": "node scripts/accept-env.ts",
+    "accept:tablet": "node scripts/accept-tablet.ts",
+    "accept:mobile": "node scripts/accept-mobile.ts",
+    "lint": "biome lint .",
+    "lint:arch": "node scripts/check-architecture.ts",
+    "lint:ratchet": "node scripts/check-lint-ratchet.ts",
+    "lint:deadcode": "knip",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "check": "biome check --error-on-warnings . && pnpm lint:arch && pnpm lint:ratchet",
+    "check:ci": "biome check --reporter=github --error-on-warnings . && pnpm lint:arch && pnpm lint:ratchet && pnpm check:licenses",
+    "check:licenses": "node scripts/check-licenses.ts && node scripts/integration-icons.ts",
+    "check:changed": "biome check --changed --error-on-warnings .",
+    "check:staged": "biome check --staged --error-on-warnings .",
+    "computer:build": "cargo build --manifest-path native/computer/Cargo.toml --bin ramulus-computer",
+    "computer:check-licenses": "node native/computer/scripts/check-licenses.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "catalog:",
+    "@types/node": "catalog:",
+    "knip": "catalog:",
+    "tsrs": "catalog:",
+    "turbo": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:"
+  }
+}

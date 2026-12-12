@@ -1,0 +1,1182 @@
+import { generateKeyPairSync, randomBytes, sign } from "node:crypto";
+import { EventEmitter, once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  COMPUTER_FRAME_FLAG_KEYFRAME,
+  COMPUTER_FRAME_HEADER_BYTES,
+  COMPUTER_STREAM_PACKET_CONTROL,
+  COMPUTER_STREAM_PACKET_CURSOR_POSE,
+  COMPUTER_STREAM_PACKET_MEDIA,
+  COMPUTER_WS_FLOW_PROTOCOL,
+  ComputerControlEnvelope,
+  type ComputerTarget,
+  decodeComputerFrameHeader,
+  decodeComputerStreamPacket,
+  decodeCursorPoseBinary,
+  deviceProofPayload,
+  encodeComputerFrameHeader,
+} from "@ramulus/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RTCPeerConnection } from "werift";
+import { WebSocket } from "ws";
+import { DeviceAccess } from "../connections/devices.ts";
+import { createHostIdentity } from "../connections/identity.ts";
+import { openDb } from "../storage/db.ts";
+import { Repo } from "../storage/repo.ts";
+import { readWorkspaceDetails } from "../workspace/directory.ts";
+import { ComputerCoordinator, computerCaptureSize } from "./coordinator.ts";
+import type { MediaPipeFrame, PersistentIpcClient } from "./ipc-client.ts";
+import { MediaBroker } from "./media-broker.ts";
+
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const fn of cleanups.splice(0).reverse()) await fn();
+});
+
+const TARGET: ComputerTarget = {
+  id: "win-1",
+  kind: "window",
+  label: "Notes",
+  detail: "Notes",
+  appName: "Notes",
+  pid: 1001,
+  windowId: 101,
+  displayId: 1,
+  bounds: { x: 0, y: 0, width: 1280, height: 800 },
+  spaceId: 1,
+  onCurrentSpace: true,
+  backgroundCapable: true,
+  geometryEpoch: 1,
+};
+
+function makeMediaFrame(seq: number, keyframe: boolean, payloadBytes = 64): MediaPipeFrame {
+  const payload = new Uint8Array(payloadBytes).fill(seq & 0xff);
+  const meta = {
+    version: 1 as const,
+    codec: "h264_annexb" as const,
+    flags: keyframe ? COMPUTER_FRAME_FLAG_KEYFRAME : 0,
+    frameSeq: seq,
+    geometryEpoch: 1,
+    width: 1280,
+    height: 800,
+    payloadLen: payloadBytes,
+    captureTsUs: seq * 33_333,
+  };
+  const header = encodeComputerFrameHeader(meta);
+  const rawFrame = new Uint8Array(COMPUTER_FRAME_HEADER_BYTES + payloadBytes);
+  rawFrame.set(header, 0);
+  rawFrame.set(payload, COMPUTER_FRAME_HEADER_BYTES);
+  return { meta, rawFrame, payload };
+}
+
+class FakeIpc extends EventEmitter {
+  encoders = ["h264", "lossless"];
+  openCalls: Array<Record<string, unknown>> = [];
+  reconfigureCalls: Array<Record<string, unknown>> = [];
+  requestIdrCalls: Array<{ streamId: string }> = [];
+  private mediaListeners = new Map<string, Set<(frame: MediaPipeFrame) => void>>();
+
+  isConnected() {
+    return true;
+  }
+  helloInfo() {
+    return { encoders: this.encoders };
+  }
+  async listTargets() {
+    return { targets: [TARGET] };
+  }
+  async configure() {}
+  async close() {}
+  async openStream(params: Record<string, unknown>) {
+    this.openCalls.push(params);
+    return { streamId: "stream-1", width: 1280, height: 800, codec: "h264_annexb", geometryEpoch: 1 };
+  }
+  async closeStream() {
+    return {};
+  }
+  async reconfigureStream(params: Record<string, unknown>) {
+    this.reconfigureCalls.push(params);
+    return {};
+  }
+  async requestIdr(params: { streamId: string }) {
+    this.requestIdrCalls.push(params);
+    return {};
+  }
+  subscribeMedia(streamId: string, onFrame: (frame: MediaPipeFrame) => void) {
+    let set = this.mediaListeners.get(streamId);
+    if (!set) {
+      set = new Set();
+      this.mediaListeners.set(streamId, set);
+    }
+    set.add(onFrame);
+    return () => {
+      set?.delete(onFrame);
+    };
+  }
+  emitMedia(streamId: string, frame: MediaPipeFrame) {
+    for (const listener of this.mediaListeners.get(streamId) ?? []) listener(frame);
+  }
+}
+
+async function setupBroker(options?: {
+  httpKeepaliveIntervalMs?: number;
+  httpPoseIntervalMs?: number;
+  abrStepDownCooldownMs?: number;
+  abrStepUpWindowMs?: number;
+  now?: () => number;
+}) {
+  const dir = mkdtempSync(join(tmpdir(), "ramulus-mb-"));
+  const db = openDb(join(dir, "host.db"));
+  const repo = new Repo(db, readWorkspaceDetails);
+  const identity = createHostIdentity(db);
+  const devices = new DeviceAccess(db, identity.identity, "MBHost", () => [
+    {
+      kind: "relay",
+      origin: "wss://relay.example.test",
+      hostPublicKey: "K".repeat(43),
+      accessToken: "A".repeat(43),
+    },
+  ]);
+  const ipc = new FakeIpc();
+  const coordinator = new ComputerCoordinator({
+    repo,
+    ipc: ipc as unknown as PersistentIpcClient,
+    ...(options?.now ? { now: options.now } : {}),
+  });
+  const broker = new MediaBroker({
+    coordinator,
+    ipc: ipc as unknown as PersistentIpcClient,
+    devices,
+    ...options,
+  });
+  cleanups.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => db.close(),
+    () => coordinator.shutdown(),
+    () => broker.shutdown(),
+  );
+  const actor = { kind: "local-operator" as const, actorId: "local-operator" };
+  const session = await coordinator.openSession({ targetId: TARGET.id }, actor);
+  return { ipc, coordinator, broker, actor, session, devices };
+}
+
+async function listenForViewers({
+  broker,
+  actor,
+  session,
+}: Pick<Awaited<ReturnType<typeof setupBroker>>, "broker" | "actor" | "session">) {
+  const server = createServer().on("upgrade", (req, socket, head) => broker.handleUpgrade(req, socket, head));
+  cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const listening = once(server, "listening");
+  server.listen(0, "127.0.0.1");
+  await listening;
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Missing stream listener");
+
+  return async () => {
+    const issued = broker.issueStreamTicket(session.id, actor);
+    const ws = new WebSocket(`ws://127.0.0.1:${address.port}${issued.wsPath}`, [
+      COMPUTER_WS_FLOW_PROTOCOL,
+      `ramulus-stream-ticket.${issued.ticket}`,
+    ]);
+    cleanups.push(() => ws.terminate());
+    await once(ws, "open");
+    return ws;
+  };
+}
+
+function pairedViewer(devices: DeviceAccess, relay = true) {
+  const invite = devices.issue({
+    scope: "all_workspaces",
+    workspaceIds: [],
+    capabilities: ["computer"],
+    lanOrigin: "https://viewer.example.test",
+    relay,
+  });
+  if (!invite) throw Error("No invitation");
+  const key = generateKeyPairSync("ed25519");
+  const input = {
+    id: invite.id,
+    code: invite.code,
+    name: "Test Viewer",
+    deviceToken: randomBytes(32).toString("base64url"),
+    devicePublicKey: key.publicKey.export({ type: "spki", format: "der" }).toString("base64url"),
+    proof: "",
+  };
+  input.proof = sign(null, deviceProofPayload(invite.hostId, input), key.privateKey).toString("base64url");
+  const deviceGrant = devices.redeem(input, false);
+  if (!deviceGrant) throw Error("No grant");
+  return { kind: "device" as const, actorId: deviceGrant.id, deviceGrant };
+}
+
+describe("MediaBroker public direct consent", () => {
+  it("separates TURN from direct access and discards outstanding allocations on revocation", async () => {
+    const { broker, actor, coordinator, devices, session } = await setupBroker();
+    const viewer = pairedViewer(devices);
+    const settings = coordinator.getSettings();
+    const enable = (allowManagedTurn: boolean) =>
+      coordinator.updateSettings(
+        { ...settings, streaming: { ...settings.streaming, remoteAccess: "relay", allowManagedTurn } },
+        actor,
+      );
+    const signal = new AbortController().signal;
+    const urls = ["turn:turn.cloudflare.com:3478?transport=udp" as const];
+    const allocate = vi.fn(async () => ({
+      iceTransportPolicy: "relay" as const,
+      expiresAt: Date.now() + 300000,
+      host: { urls, username: "host", credential: "host-only" },
+      device: { urls, username: "device", credential: "device-only" },
+    }));
+    const issue = () => broker.prepareManagedMedia(session.id, viewer, allocate, signal);
+    await expect(issue()).rejects.toMatchObject({ code: "forbidden" });
+    expect(allocate).not.toHaveBeenCalled();
+    enable(true);
+    expect(() => broker.prepareDirectMedia(session.id, viewer)).toThrow();
+    const ticket = await issue();
+    expect(ticket.device.credential).toBe("device-only");
+    expect(ticket).not.toHaveProperty("host");
+    const pending = issue();
+    enable(false);
+    enable(true);
+    await expect(pending).rejects.toMatchObject({ code: "forbidden" });
+    await expect(
+      broker.handleWebRtcOffer(session.id, { type: "offer", sdp: "", directTicket: ticket.directTicket }, viewer),
+    ).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("requires Host consent and a paired viewer even if Relay access is enabled", async () => {
+    const { broker, actor, coordinator, devices, session } = await setupBroker();
+    const viewer = pairedViewer(devices);
+    const settings = coordinator.getSettings();
+    const enable = (allowPublicDirect: boolean) =>
+      coordinator.updateSettings(
+        { ...settings, streaming: { ...settings.streaming, remoteAccess: "relay", allowPublicDirect } },
+        actor,
+      );
+    expect(settings.streaming.allowPublicDirect).toBe(false);
+    expect(() => broker.prepareDirectMedia(session.id, viewer)).toThrow(expect.objectContaining({ code: "forbidden" }));
+    enable(false);
+    expect(() => broker.prepareDirectMedia(session.id, viewer)).toThrow(expect.objectContaining({ code: "forbidden" }));
+    enable(true);
+    const lanOnly = pairedViewer(devices, false);
+    expect(() => broker.prepareDirectMedia(session.id, lanOnly)).toThrow(
+      expect.objectContaining({ code: "forbidden" }),
+    );
+    expect(() => broker.prepareDirectMedia(session.id, actor)).toThrow(expect.objectContaining({ code: "forbidden" }));
+    const ticket = broker.prepareDirectMedia(session.id, viewer);
+    enable(false);
+    enable(true);
+    await expect(
+      broker.handleWebRtcOffer(session.id, { type: "offer", sdp: "", ...ticket }, viewer),
+    ).rejects.toMatchObject({ code: "forbidden" });
+  });
+
+  it("binds a single-use ticket to its viewer and rejects expiry, invalid tickets and revoked grants before ICE", async () => {
+    let clock = 10_000;
+    const { broker, actor, coordinator, devices, session } = await setupBroker({ now: () => clock });
+    const viewer = pairedViewer(devices);
+    const other = pairedViewer(devices);
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings(
+      { ...settings, streaming: { ...settings.streaming, remoteAccess: "relay", allowPublicDirect: true } },
+      actor,
+    );
+    // End the authorized attempt before creating an answer or gathering candidates.
+    const remote = vi
+      .spyOn(RTCPeerConnection.prototype, "setRemoteDescription")
+      .mockRejectedValue(new Error("stop before ICE"));
+    cleanups.push(() => remote.mockRestore());
+    const offer = (directTicket: string, device = viewer) =>
+      broker.handleWebRtcOffer(session.id, { type: "offer", sdp: "", directTicket }, device);
+    const issue = () => broker.prepareDirectMedia(session.id, viewer).directTicket;
+    const first = issue();
+    await expect(offer("invalid")).rejects.toMatchObject({ code: "forbidden" });
+    await expect(offer(first, other)).rejects.toMatchObject({ code: "forbidden" });
+    expect(remote).not.toHaveBeenCalled();
+    await expect(offer(first)).rejects.toThrow("stop before ICE");
+    await expect(offer(first)).rejects.toMatchObject({ code: "forbidden" });
+    const expired = issue();
+    clock += 15_000;
+    await expect(offer(expired)).rejects.toMatchObject({ code: "forbidden" });
+    const revoked = issue();
+    expect(devices.revoke(viewer.deviceGrant.id)).toBe(true);
+    await expect(offer(revoked)).rejects.toMatchObject({ code: "forbidden" });
+    expect(() => issue()).toThrow(expect.objectContaining({ code: "forbidden" }));
+    expect(remote).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("MediaBroker stream quality", () => {
+  it("keeps stable high-RTT video sharp, sheds decode pressure independently, and recovers under a display cap", async () => {
+    let clock = 10_000;
+    const ctx = await setupBroker({ now: () => clock, abrStepUpWindowMs: 2_000 });
+    const { ipc, coordinator, actor, session } = ctx;
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, streaming: { ...settings.streaming, maxFps: 120 } }, actor);
+    const connect = await listenForViewers(ctx);
+    const ws = await connect();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    let seq = 0;
+    const report = async (decodeMs: number, draw = true) => {
+      clock += 1_000;
+      if (draw) {
+        ipc.emitMedia("stream-1", makeMediaFrame(++seq, true));
+        ws.send(JSON.stringify({ type: "stream.frame_ack", frameSeq: seq, playbackFpsLimit: 60 }));
+      }
+      ws.send(
+        JSON.stringify({
+          type: "stream.telemetry",
+          probeSeq: Math.floor(seq / 3),
+          rttMs: 220,
+          renderFps: 60,
+          decodeMs,
+          droppedFrames: 0,
+        }),
+      );
+      const pong = once(ws, "pong");
+      ws.ping();
+      await pong;
+    };
+    for (let i = 0; i < 14; i++) await report(4);
+    const baseBps = ipc.openCalls[0]?.maxBitrateBps;
+    expect(ipc.reconfigureCalls).toEqual([expect.objectContaining({ maxFps: 60, maxBitrateBps: baseBps })]);
+    await report(40);
+    await report(40, false);
+    expect(ipc.reconfigureCalls).toHaveLength(1);
+    await report(40);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 50, maxBitrateBps: baseBps });
+    await report(4);
+    await report(4);
+    expect(ipc.reconfigureCalls).toHaveLength(2);
+    await report(4);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 60, maxBitrateBps: baseBps });
+    const second = await connect();
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(120));
+    await report(40);
+    await report(40);
+    expect(ipc.reconfigureCalls).toHaveLength(4);
+    const closed = once(second, "close");
+    second.close();
+    await closed;
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 60, maxBitrateBps: baseBps }));
+  });
+
+  it("requires new queue-delay evidence before lowering bitrate and disregards a stale report after idle", async () => {
+    let clock = 10_000;
+    const ctx = await setupBroker({ now: () => clock });
+    const { ipc, coordinator, session } = ctx;
+    const connect = await listenForViewers(ctx);
+    const ws = await connect();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    let seq = 0;
+    const report = async (probeSeq: number, rttMs: number, bufferFrames: number) => {
+      clock += 1_000;
+      ipc.emitMedia("stream-1", makeMediaFrame(++seq, true));
+      ws.send(JSON.stringify({ type: "stream.frame_ack", frameSeq: seq }));
+      ws.send(JSON.stringify({ type: "stream.telemetry", probeSeq, rttMs, bufferFrames }));
+      const pong = once(ws, "pong");
+      ws.ping();
+      await pong;
+    };
+    await report(1, 220, 0);
+    await report(2, 360, 0);
+    expect(ipc.reconfigureCalls).toHaveLength(0);
+    await report(3, 390, 7);
+    const reduced = Math.round(Number(ipc.openCalls[0]?.maxBitrateBps) * 0.72);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 50, maxBitrateBps: reduced });
+    await report(3, 390, 7);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 40, maxBitrateBps: reduced });
+    await report(4, 220, 0);
+    clock += 35_000;
+    await report(5, 390, 0);
+    expect(ipc.reconfigureCalls).toHaveLength(2);
+    await report(6, 390, 7);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 30, maxBitrateBps: reduced });
+  });
+
+  it("applies a WebSocket viewer's display cap only while it is the sole subscriber", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker();
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, streaming: { ...settings.streaming, maxFps: 120 } }, actor);
+    const connect = await listenForViewers({ broker, actor, session });
+    const slow = await connect();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    const acknowledge = (frameSeq: number, playbackFpsLimit?: 60 | 90) =>
+      slow.send(JSON.stringify({ type: "stream.frame_ack", frameSeq, playbackFpsLimit }));
+
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true));
+    acknowledge(1, 60);
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(60));
+    const fast = await connect();
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(120));
+
+    ipc.emitMedia("stream-1", makeMediaFrame(2, true));
+    acknowledge(2, 90);
+    const pong = once(slow, "pong");
+    slow.ping();
+    await pong;
+    expect(ipc.reconfigureCalls.map(({ maxFps }) => maxFps)).toEqual([60, 120]);
+    const closeFast = once(fast, "close");
+    fast.close();
+    await closeFast;
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(90));
+    expect(ipc.reconfigureCalls.map(({ maxFps }) => maxFps)).toEqual([60, 120, 90]);
+    expect(new Set(ipc.reconfigureCalls.map(({ maxBitrateBps }) => maxBitrateBps)).size).toBe(1);
+
+    ipc.emitMedia("stream-1", makeMediaFrame(3, true));
+    acknowledge(3);
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(120));
+  });
+
+  it("lets Auto fall back before allocating WebRTC for a lossless-only daemon", async () => {
+    const { ipc, broker, actor, session } = await setupBroker();
+    ipc.encoders = ["lossless"];
+
+    await expect(broker.handleWebRtcOffer(session.id, { type: "offer", sdp: "" }, actor)).rejects.toMatchObject({
+      code: "webrtc_codec_unsupported",
+    });
+    expect(ipc.openCalls).toHaveLength(0);
+  });
+
+  it("requests a fresh frame when another viewer joins an open stream", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker();
+    const viewers = new AbortController();
+    cleanups.push(() => viewers.abort());
+    broker.openHttpStream(session.id, actor, viewers.signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    expect(ipc.requestIdrCalls).toHaveLength(0);
+
+    broker.openHttpStream(session.id, actor, viewers.signal);
+    expect(ipc.openCalls).toHaveLength(1);
+    expect(ipc.requestIdrCalls).toEqual([{ streamId: "stream-1" }]);
+  });
+
+  it("preserves Retina pixels in Auto and Smooth, with a smaller Saver frame", () => {
+    const bounds = { ...TARGET.bounds, width: 1600, height: 900 };
+    expect(computerCaptureSize(bounds, "smooth", 2)).toEqual({ maxWidth: 2880, maxHeight: 1620 });
+    expect(computerCaptureSize(bounds, "auto", 2)).toEqual({ maxWidth: 2880, maxHeight: 1620 });
+    expect(computerCaptureSize(bounds, "sharp", 2)).toEqual({ maxWidth: 3200, maxHeight: 1800 });
+    expect(computerCaptureSize(bounds, "saver", 2)).toEqual({ maxWidth: 1280, maxHeight: 720 });
+  });
+
+  it("forwards the viewer's normalized lossless region to the daemon", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker();
+    const viewer = new AbortController();
+    cleanups.push(() => viewer.abort());
+    broker.openHttpStream(session.id, actor, viewer.signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+
+    await coordinator.dispatchControl(
+      session.id,
+      { type: "stream.reconfigure", roi: { nx: 0.25, ny: 0.2, nw: 0.5, nh: 0.6 } },
+      actor,
+    );
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ streamId: "stream-1", roi: [0.25, 0.2, 0.5, 0.6] });
+  });
+
+  it("keeps an open shared capture on H.264 while WebRTC needs it", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker();
+    const viewer = new AbortController();
+    cleanups.push(() => viewer.abort());
+    broker.openHttpStream(session.id, actor, viewer.signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+
+    coordinator.requireSessionStreamH264(session.id, true);
+    await coordinator.dispatchControl(session.id, { type: "stream.reconfigure", codec: "hevc" }, actor);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ streamId: "stream-1", codec: "h264" });
+
+    coordinator.requireSessionStreamH264(session.id, false);
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({
+        streamId: "stream-1",
+        codec: coordinator.getSettings().streaming.encoderPreference,
+      }),
+    );
+  });
+
+  it("keeps the session's 120 FPS target when the last viewer disconnects and returns", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker();
+    const firstViewer = new AbortController();
+    cleanups.push(() => firstViewer.abort());
+    broker.openHttpStream(session.id, actor, firstViewer.signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    expect(ipc.openCalls[0]).toMatchObject({ maxFps: 60 });
+
+    await coordinator.dispatchControl(session.id, { type: "stream.reconfigure", qualityPreset: "smooth" }, actor);
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 120 });
+    expect(coordinator.getSession(session.id, actor).qualityPreset).toBe("smooth");
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 128 * 1024));
+    ipc.emitMedia("stream-1", makeMediaFrame(2, false));
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(115));
+
+    firstViewer.abort();
+    expect(coordinator.getSessionStreamId(session.id)).toBeNull();
+
+    const secondViewer = new AbortController();
+    cleanups.push(() => secondViewer.abort());
+    broker.openHttpStream(session.id, actor, secondViewer.signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    expect(ipc.openCalls[1]).toMatchObject({ maxFps: 120 });
+  });
+});
+
+describe("MediaBroker Path C weak-network resilience", () => {
+  it("scales HTTP from the selected bitrate and releases temporary ceilings after recovery", async () => {
+    let clock = 10_000;
+    const { broker, coordinator, actor, session, ipc } = await setupBroker({
+      now: () => clock,
+      abrStepUpWindowMs: 1_000,
+    });
+    const reader = broker.openHttpStream(session.id, actor, new AbortController().signal).getReader();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    await coordinator.dispatchControl(
+      session.id,
+      { type: "stream.reconfigure", maxBitrateBps: 12_000_000, maxFps: 42 },
+      actor,
+    );
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 128 * 1024));
+    ipc.emitMedia("stream-1", makeMediaFrame(2, false));
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 37, maxBitrateBps: 7_800_000 }));
+    await reader.read();
+    for (let seq = 3; seq <= 5; seq++) {
+      clock += 1_100;
+      ipc.emitMedia("stream-1", makeMediaFrame(seq, true));
+      await reader.read();
+    }
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 42, maxBitrateBps: 12_000_000 }),
+    );
+    await coordinator.dispatchControl(
+      session.id,
+      { type: "stream.reconfigure", maxFps: 60, maxBitrateBps: 18_000_000 },
+      actor,
+    );
+    expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 60, maxBitrateBps: 18_000_000 });
+    await reader.cancel();
+  });
+
+  it("reconciles Lite and full subscribers that change while capture opens, keeping the full rate and audio preference", async () => {
+    const { broker, coordinator, actor, session, ipc } = await setupBroker();
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, streaming: { ...settings.streaming, audioEnabled: true } }, actor);
+    let release!: () => void;
+    const opening = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const original = ipc.openStream.bind(ipc);
+    vi.spyOn(ipc, "openStream").mockImplementation(async (params) => {
+      const opened = await original(params);
+      await opening;
+      return opened;
+    });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    broker.openHttpStream(session.id, actor, ac.signal, { relayLite: true });
+    await vi.waitFor(() => expect(ipc.openCalls).toHaveLength(1));
+    expect(ipc.openCalls[0]).toMatchObject({ maxFps: 1, maxBitrateBps: 250_000, audioEnabled: false });
+    const full = broker.openHttpStream(session.id, actor, ac.signal);
+    release();
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 60, maxBitrateBps: 20_000_000, audioEnabled: true }),
+    );
+    await coordinator.dispatchControl(
+      session.id,
+      { type: "stream.reconfigure", maxFps: 42, maxBitrateBps: 8_000_000 },
+      actor,
+    );
+    broker.openHttpStream(session.id, actor, ac.signal, { relayLite: true });
+    await full.cancel();
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 1, maxBitrateBps: 250_000, audioEnabled: false }),
+    );
+    broker.openHttpStream(session.id, actor, ac.signal);
+    await vi.waitFor(() =>
+      expect(ipc.reconfigureCalls.at(-1)).toMatchObject({ maxFps: 42, maxBitrateBps: 8_000_000, audioEnabled: true }),
+    );
+  });
+
+  it("emits lightweight idle keepalive frames understood and safely ignored by computer-client", async () => {
+    const { broker, actor, session } = await setupBroker({ httpKeepaliveIntervalMs: 40 });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+
+    // No video frames are pushed; keepalive should arrive after ~40ms of idle.
+    const first = await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Keepalive did not arrive")), 500)),
+    ]);
+    expect(first.done).toBe(false);
+    const pkt = decodeComputerStreamPacket(first.value!);
+    expect(pkt?.packetType).toBe(COMPUTER_STREAM_PACKET_CONTROL);
+    const parsedJson = JSON.parse(new TextDecoder().decode(pkt!.payload)) as { type: string };
+    expect(parsedJson.type).toBe("ping");
+    // Must not match a user-facing control envelope so computer-client ignores it cleanly without callbacks.
+    expect(ComputerControlEnvelope.safeParse(parsedJson).success).toBe(false);
+    await reader.cancel();
+  });
+
+  it("coalesces 60Hz cursor.pose events to latest-wins at 12-15Hz on HTTP/Relay streams", async () => {
+    const { ipc, broker, actor, session } = await setupBroker({
+      httpKeepaliveIntervalMs: 60_000,
+      httpPoseIntervalMs: 65,
+    });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+    const receivedSeqs: number[] = [];
+
+    const readLoop = (async () => {
+      while (!ac.signal.aborted) {
+        const res = await reader.read();
+        if (res.done) break;
+        const pkt = decodeComputerStreamPacket(res.value);
+        if (pkt?.packetType === COMPUTER_STREAM_PACKET_CURSOR_POSE) {
+          const pose = decodeCursorPoseBinary(pkt.payload);
+          if (pose) receivedSeqs.push(pose.seq);
+        }
+      }
+    })();
+
+    // Blast 20 pose updates within ~10ms (simulating 60Hz burst).
+    for (let seq = 1; seq <= 20; seq++) {
+      ipc.emit("cursor.pose", {
+        sessionId: session.id,
+        actorId: "agent-1",
+        actorKind: "agent",
+        nx: seq / 20,
+        ny: 0.5,
+        rotationRad: 0,
+        action: "move",
+        seq,
+      });
+    }
+
+    await vi.waitFor(() => expect(receivedSeqs.at(-1)).toBe(20));
+    // Leading edge (seq 1) + coalesced latest edge (seq 20) — far fewer than 20 packets!
+    expect(receivedSeqs.length).toBeLessThanOrEqual(3);
+    expect(receivedSeqs.at(-1)).toBe(20);
+
+    ac.abort();
+    await readLoop.catch(() => {});
+  });
+
+  it("steps ABR down to 5fps floor with bitrate scaling, drops stale keyframes, and uses hysteresis on recovery", async () => {
+    let clock = 10_000;
+    const { ipc, broker, coordinator, actor, session } = await setupBroker({
+      httpKeepaliveIntervalMs: 60_000,
+      abrStepDownCooldownMs: 100,
+      abrStepUpWindowMs: 1_000,
+      now: () => clock,
+    });
+    const settings = coordinator.getSettings();
+    coordinator.updateSettings({ ...settings, streaming: { ...settings.streaming, maxFps: 30 } }, actor);
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    await vi.waitFor(() => expect(ipc.reconfigureCalls).toBeDefined());
+    // Allow openStream microtask to finish registering streamId on coordinator.
+    await new Promise((r) => setTimeout(r, 15));
+
+    // One large frame fills the byte budget immediately.
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 128 * 1024));
+
+    // Consumer does NOT read while severe congestion happens over 6 step-down intervals.
+    for (let i = 0; i < 6; i++) {
+      clock += 150;
+      ipc.emitMedia("stream-1", makeMediaFrame(10 + i * 2, false)); // delta dropped
+      ipc.emitMedia("stream-1", makeMediaFrame(11 + i * 2, true)); // newer keyframe evicts older stale keyframe
+    }
+
+    // Verify ABR stepped all the way down to 5fps floor and scaled maxBitrateBps down.
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(5));
+    const fpsHistory = ipc.reconfigureCalls.map((c) => c.maxFps as number);
+    const bitrateHistory = ipc.reconfigureCalls.map((c) => c.maxBitrateBps as number);
+    expect(Math.min(...fpsHistory)).toBe(5);
+    expect(bitrateHistory.at(-1)!).toBeLessThan(bitrateHistory[0]!);
+    const reconfigCountBeforeDrain = ipc.reconfigureCalls.length;
+
+    // Now consumer starts reading: gets frame 1 (already buffered), then jumps straight to latest keyframe (seq 21)!
+    const reader = stream.getReader();
+    const read1 = await reader.read();
+    const pkt1 = decodeComputerStreamPacket(read1.value!);
+    expect(pkt1?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    expect(decodeComputerFrameHeader(pkt1!.payload)?.frameSeq).toBe(1);
+
+    const read2 = await reader.read();
+    const pkt2 = decodeComputerStreamPacket(read2.value!);
+    expect(pkt2?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    // Stale keyframes 11, 13, 15, 17, 19 were evicted; consumer receives ONLY latest keyframe 21!
+    expect(decodeComputerFrameHeader(pkt2!.payload)?.frameSeq).toBe(21);
+
+    // Hysteresis: immediate drain within < abrStepUpWindowMs (1000ms) must NOT step FPS back up yet.
+    clock += 200;
+    ipc.emitMedia("stream-1", makeMediaFrame(22, false));
+    await reader.read();
+    expect(ipc.reconfigureCalls.length).toBe(reconfigCountBeforeDrain);
+
+    // After sustained clear window >= abrStepUpWindowMs (1000ms), ABR gradually steps back up (5 -> 10 fps + higher bitrate).
+    clock += 1_100;
+    ipc.emitMedia("stream-1", makeMediaFrame(23, false));
+    await reader.read();
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.length).toBe(reconfigCountBeforeDrain + 1));
+    const steppedUp = ipc.reconfigureCalls.at(-1)!;
+    expect(steppedUp.maxFps).toBe(10);
+    expect(steppedUp.maxBitrateBps as number).toBeGreaterThan(bitrateHistory.at(-1)!);
+
+    await reader.cancel();
+  });
+
+  it("restores the selected rate when a second viewer joins a throttled capture and isolates further backpressure", async () => {
+    let clock = 10_000;
+    const { ipc, broker, coordinator, actor, session } = await setupBroker({
+      abrStepDownCooldownMs: 100,
+      now: () => clock,
+    });
+    const slow = broker.openHttpStream(session.id, actor, new AbortController().signal);
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+    await coordinator.dispatchControl(session.id, { type: "stream.reconfigure", maxFps: 42 }, actor);
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 128 * 1024));
+    ipc.emitMedia("stream-1", makeMediaFrame(2, false));
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(37));
+
+    const fast = broker.openHttpStream(session.id, actor, new AbortController().signal).getReader();
+    await vi.waitFor(() => expect(ipc.reconfigureCalls.at(-1)?.maxFps).toBe(42));
+    const callCount = ipc.reconfigureCalls.length;
+
+    for (let seq = 3; seq <= 9; seq++) {
+      clock += 150;
+      const frameRead = fast.read();
+      ipc.emitMedia("stream-1", makeMediaFrame(seq, true));
+      const { value } = await frameRead;
+      expect(decodeComputerFrameHeader(decodeComputerStreamPacket(value!)!.payload)?.frameSeq).toBe(seq);
+    }
+    await slow.cancel();
+    expect(ipc.reconfigureCalls).toHaveLength(callCount);
+    await fast.cancel();
+  });
+
+  it("waits for a fresh video keyframe after a buffered keyframe loses its dependent frames", async () => {
+    const { ipc, broker, coordinator, actor, session } = await setupBroker();
+    const abort = new AbortController();
+    cleanups.push(() => abort.abort());
+    const reader = broker.openHttpStream(session.id, actor, abort.signal).getReader();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 128 * 1024));
+    ipc.emitMedia("stream-1", makeMediaFrame(2, true));
+    ipc.emitMedia("stream-1", makeMediaFrame(3, false));
+    const readSequence = async () => {
+      const { value } = await reader.read();
+      const packet = value && decodeComputerStreamPacket(value);
+      return packet && decodeComputerFrameHeader(packet.payload)?.frameSeq;
+    };
+    expect(await readSequence()).toBe(1);
+    expect(await readSequence()).toBe(2);
+    await vi.waitFor(() => expect(ipc.requestIdrCalls).toEqual([{ streamId: "stream-1" }]));
+
+    ipc.emitMedia("stream-1", makeMediaFrame(4, false));
+    ipc.emitMedia("stream-1", makeMediaFrame(5, true));
+    ipc.emitMedia("stream-1", makeMediaFrame(6, false));
+    expect(await readSequence()).toBe(5);
+    expect(await readSequence()).toBe(6);
+    expect(ipc.requestIdrCalls).toHaveLength(1);
+    await reader.cancel();
+  });
+
+  it("closes active HTTP streams cleanly when daemon IPC disconnects or openStream fails", async () => {
+    const { ipc, broker, actor, session } = await setupBroker({ httpKeepaliveIntervalMs: 60_000 });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Emit IPC disconnect -> subscriber stream must terminate cleanly instead of hanging forever.
+    ipc.emit("disconnected", new Error("daemon exited"));
+    const ended = await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Stream did not close on disconnect")), 500)),
+    ]);
+    expect(ended.done).toBe(true);
+  });
+
+  it("fails stream subscribers immediately instead of hanging when openStream rejects", async () => {
+    const { ipc, broker, actor, session } = await setupBroker({ httpKeepaliveIntervalMs: 60_000 });
+    ipc.openStream = async () => {
+      throw new Error("ScreenCaptureKit target unavailable");
+    };
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+    const ended = await Promise.race([
+      reader.read(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Stream hung after openStream failure")), 500),
+      ),
+    ]);
+    expect(ended.done).toBe(true);
+  });
+
+  it("accepts Capacitor mobile and Electron file:// origins on WebSocket upgrade and rejects untrusted third-party origins", async () => {
+    const { broker, session } = await setupBroker();
+    const makeSocket = () => {
+      const writes: string[] = [];
+      let destroyed = false;
+      return {
+        writes,
+        get destroyed() {
+          return destroyed;
+        },
+        write(chunk: string) {
+          writes.push(chunk);
+          return true;
+        },
+        destroy() {
+          destroyed = true;
+        },
+      };
+    };
+
+    const evilSock = makeSocket();
+    const handledEvil = broker.handleUpgrade(
+      {
+        url: `/api/computer/sessions/${session.id}/stream`,
+        headers: { origin: "https://evil.example", host: "192.168.1.20:4317" },
+      } as never,
+      evilSock as never,
+      Buffer.alloc(0),
+    );
+    expect(handledEvil).toBe(true);
+    expect(evilSock.writes.join("")).toContain("403 Forbidden");
+
+    // Packaged Electron `file://` and Capacitor mobile origins pass Origin check (only fail later on invalid ticket 401).
+    for (const origin of ["file://", "capacitor://localhost"]) {
+      const sock = makeSocket();
+      const handled = broker.handleUpgrade(
+        {
+          url: `/api/computer/sessions/${session.id}/stream`,
+          headers: {
+            origin,
+            host: "127.0.0.1:4317",
+            "sec-websocket-protocol": "ramulus-computer-v2, ramulus-stream-ticket.invalid-ticket-value",
+          },
+        } as never,
+        sock as never,
+        Buffer.alloc(0),
+      );
+      expect(handled).toBe(true);
+      expect(sock.writes.join("")).toContain("401 Unauthorized");
+      expect(sock.writes.join("")).not.toContain("403");
+    }
+  });
+
+  it("normalizes screen-space Agent cursor poses against target bounds, announces metadata, and skips human poses", async () => {
+    const { ipc, broker, coordinator, actor, session } = await setupBroker({
+      httpKeepaliveIntervalMs: 60_000,
+    });
+    // Place the session on a negative-X virtual display (`x: -1280, y: 0, width: 1280, height: 800`).
+    const vdSession = {
+      ...session,
+      target: {
+        ...session.target,
+        id: "display:55",
+        kind: "virtual_display" as const,
+        bounds: { x: -1280, y: 0, width: 1280, height: 800 },
+      },
+    };
+    const origGet = coordinator.repo.computerSession.bind(coordinator.repo);
+    coordinator.repo.computerSession = (id: string) => (id === session.id ? vdSession : origGet(id));
+
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+
+    const controls: Array<Record<string, unknown>> = [];
+    const binaries: Array<{ actorIndex: number; nx: number; ny: number; action: string }> = [];
+    const readLoop = (async () => {
+      while (!ac.signal.aborted) {
+        const res = await reader.read();
+        if (res.done) break;
+        const pkt = decodeComputerStreamPacket(res.value);
+        if (!pkt) continue;
+        if (pkt.packetType === COMPUTER_STREAM_PACKET_CONTROL) {
+          controls.push(JSON.parse(new TextDecoder().decode(pkt.payload)));
+        } else if (pkt.packetType === COMPUTER_STREAM_PACKET_CURSOR_POSE) {
+          const decoded = decodeCursorPoseBinary(pkt.payload);
+          if (decoded) {
+            binaries.push({
+              actorIndex: decoded.actorIndex,
+              nx: decoded.nx,
+              ny: decoded.ny,
+              action: decoded.action,
+            });
+          }
+        }
+      }
+    })();
+
+    // Human pose must NEVER be broadcast as an Agent cursor.
+    ipc.emit("cursor.pose", {
+      sessionId: session.id,
+      actorId: "human-1",
+      actorKind: "human",
+      nx: 0.1,
+      ny: 0.1,
+      rotationRad: 0,
+      action: "move",
+      seq: 1,
+    });
+
+    // Agent pose in global macOS screen points: center of virtual display (-640, 400) -> (0.5, 0.5).
+    ipc.emit("cursor.pose", {
+      sessionId: session.id,
+      actorId: "agent-codex",
+      actorKind: "agent",
+      label: "Codex",
+      nx: 0.99,
+      ny: 0.99,
+      screenX: -640,
+      screenY: 400,
+      rotationRad: 0.12,
+      action: "click",
+      seq: 2,
+    });
+
+    await vi.waitFor(() => {
+      expect(controls.length).toBeGreaterThanOrEqual(1);
+      expect(binaries.length).toBeGreaterThanOrEqual(1);
+    });
+
+    const meta = controls.find((c) => c.type === "cursor.pose");
+    expect(meta).toMatchObject({
+      type: "cursor.pose",
+      actorId: "agent-codex",
+      actorKind: "agent",
+      label: "Codex",
+      action: "click",
+    });
+    expect(Number(meta?.nx)).toBeCloseTo(0.5, 2);
+    expect(Number(meta?.ny)).toBeCloseTo(0.5, 2);
+    expect(binaries).toHaveLength(1);
+    expect(binaries[0]!.actorIndex).toBeGreaterThanOrEqual(1);
+    expect(binaries[0]!.nx).toBeCloseTo(0.5, 2);
+    expect(binaries[0]!.ny).toBeCloseTo(0.5, 2);
+    expect(binaries[0]!.action).toBe("click");
+
+    ac.abort();
+    await readLoop.catch(() => {});
+  });
+
+  it("closes subscribers on computer.session.removed and performs zero SQLite queries on 60Hz cursor.pose", async () => {
+    const { ipc, coordinator, broker, actor, session } = await setupBroker({ httpKeepaliveIntervalMs: 500 });
+    coordinator.attachMediaBroker(broker);
+    const repo = coordinator.repo;
+
+    const ac = new AbortController();
+    const stream = broker.openHttpStream(session.id, actor, ac.signal);
+    const reader = stream.getReader();
+
+    await vi.waitFor(() => {
+      expect(ipc.openCalls).toHaveLength(1);
+    });
+
+    // Spy on repo.computerSession and repo.agent during 30 cursor.pose events -> must do 0 SQLite lookups!
+    const sessionSpy = vi.spyOn(repo, "computerSession");
+    const agentSpy = vi.spyOn(repo, "agent");
+    // Prime agent cache once on first pose if label omitted, then verify subsequent poses do 0 queries.
+    ipc.emit("cursor.pose", {
+      sessionId: session.id,
+      actorId: "agent-hot",
+      actorKind: "agent",
+      nx: 0.25,
+      ny: 0.5,
+      screenX: 320,
+      screenY: 400,
+      rotationRad: 0,
+      action: "move",
+      seq: 1,
+    });
+    sessionSpy.mockClear();
+    agentSpy.mockClear();
+    for (let i = 2; i <= 30; i++) {
+      ipc.emit("cursor.pose", {
+        sessionId: session.id,
+        actorId: "agent-hot",
+        actorKind: "agent",
+        nx: 0.3,
+        ny: 0.4,
+        screenX: 400,
+        screenY: 320,
+        rotationRad: 0,
+        action: "move",
+        seq: i,
+      });
+    }
+    expect(sessionSpy).toHaveBeenCalledTimes(0);
+    expect(agentSpy).toHaveBeenCalledTimes(0);
+
+    // Closing the session immediately closes the HTTP stream cleanly (EOF, no zombie keepalives)
+    await coordinator.closeSession(session.id, actor);
+    let reachedDone = false;
+    for (let i = 0; i < 20; i++) {
+      const next = await reader.read();
+      if (next.done) {
+        reachedDone = true;
+        break;
+      }
+    }
+    expect(reachedDone).toBe(true);
+    ac.abort();
+  });
+
+  it("preserves video sequence numbers across independently queued audio", async () => {
+    const { ipc, broker, coordinator, actor, session } = await setupBroker({
+      httpKeepaliveIntervalMs: 60_000,
+    });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+    const reader = broker.openHttpStream(session.id, actor, ac.signal).getReader();
+    await vi.waitFor(() => expect(coordinator.getSessionStreamId(session.id)).toBe("stream-1"));
+
+    const makeAudioFrame = (seq: number) => {
+      const payload = new Uint8Array(64);
+      const header = encodeComputerFrameHeader({
+        codec: "audio_pcm16",
+        flags: 0,
+        frameSeq: seq,
+        geometryEpoch: 1,
+        width: 48,
+        height: 2,
+        payloadLen: payload.byteLength,
+        captureTsUs: seq * 20_000,
+      });
+      const rawFrame = new Uint8Array(header.byteLength + payload.byteLength);
+      rawFrame.set(header, 0);
+      rawFrame.set(payload, header.byteLength);
+      return {
+        meta: {
+          version: 1 as const,
+          codec: "audio_pcm16" as const,
+          flags: 0,
+          frameSeq: seq,
+          geometryEpoch: 1,
+          width: 48,
+          height: 2,
+          payloadLen: payload.byteLength,
+          captureTsUs: seq * 20_000,
+        },
+        payload,
+        rawFrame,
+      };
+    };
+
+    // Audio arrives with its own sequence and can skip packets without affecting video.
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 120));
+    ipc.emitMedia("stream-1", makeAudioFrame(31));
+    ipc.emitMedia("stream-1", makeMediaFrame(2, false, 120));
+    ipc.emitMedia("stream-1", makeAudioFrame(35));
+    ipc.emitMedia("stream-1", makeMediaFrame(3, false, 120));
+
+    const videoSeqs: number[] = [];
+    let audioPackets = 0;
+    for (let i = 0; i < 5; i++) {
+      const { value } = await reader.read();
+      const pkt = value && decodeComputerStreamPacket(value);
+      if (pkt?.packetType === COMPUTER_STREAM_PACKET_MEDIA) {
+        videoSeqs.push(decodeComputerFrameHeader(pkt.payload)!.frameSeq);
+      } else if (pkt && pkt.packetType === 0x04) {
+        audioPackets++;
+      }
+    }
+    expect(audioPackets).toBe(2);
+    // Stripped audio frames must not create gaps in media frameSeq (would otherwise trigger continuous IDR stalls).
+    expect(videoSeqs).toEqual([1, 2, 3]);
+    await reader.cancel();
+  });
+
+  it("enforces Free Relay Lite guardrails (0.5 FPS keyframes, muted audio, 1 FPS capture cap) on openHttpStream", async () => {
+    let nowMs = 10_000;
+    const { ipc, broker, actor, session } = await setupBroker({ now: () => nowMs });
+    const ac = new AbortController();
+    cleanups.push(() => ac.abort());
+
+    const stream = broker.openHttpStream(session.id, actor, ac.signal, { relayLite: true });
+    const reader = stream.getReader();
+    await vi.waitFor(() => expect(ipc.openCalls).toHaveLength(1));
+
+    // Single viewer on Free Relay Lite opens the daemon capture stream directly at 1 FPS / 250 kbps with audio disabled.
+    expect(ipc.openCalls[0]).toMatchObject({ maxFps: 1, maxBitrateBps: 250_000, audioEnabled: false });
+
+    // First packet must be the `stream.relay_lite` control notice.
+    const first = await reader.read();
+    const noticePkt = first.value && decodeComputerStreamPacket(first.value);
+    expect(noticePkt?.packetType).toBe(COMPUTER_STREAM_PACKET_CONTROL);
+    expect(JSON.parse(new TextDecoder().decode(noticePkt!.payload))).toEqual({
+      type: "stream.relay_lite",
+      active: true,
+      maxFps: 0.5,
+      audioMuted: true,
+    });
+
+    // Audio packets are dropped completely, P-frames are dropped, and keyframes are spaced >= 2000ms.
+    const audioPayload = new Uint8Array(64);
+    const audioHeader = encodeComputerFrameHeader({
+      codec: "audio_pcm16",
+      flags: 0,
+      frameSeq: 23,
+      geometryEpoch: 1,
+      width: 48,
+      height: 2,
+      payloadLen: audioPayload.byteLength,
+      captureTsUs: 40_000,
+    });
+    const rawAudio = new Uint8Array(audioHeader.byteLength + audioPayload.byteLength);
+    rawAudio.set(audioHeader, 0);
+    rawAudio.set(audioPayload, audioHeader.byteLength);
+
+    ipc.emitMedia("stream-1", makeMediaFrame(1, true, 120)); // emitted at t=10_000
+    ipc.emitMedia("stream-1", {
+      meta: {
+        version: 1,
+        codec: "audio_pcm16",
+        flags: 0,
+        frameSeq: 23,
+        geometryEpoch: 1,
+        width: 48,
+        height: 2,
+        payloadLen: audioPayload.byteLength,
+        captureTsUs: 40_000,
+      },
+      payload: audioPayload,
+      rawFrame: rawAudio,
+    }); // muted
+    nowMs = 10_500;
+    ipc.emitMedia("stream-1", makeMediaFrame(3, true, 120)); // < 2000ms -> dropped
+    ipc.emitMedia("stream-1", makeMediaFrame(4, false, 120)); // P-frame -> dropped
+    nowMs = 12_100;
+    ipc.emitMedia("stream-1", makeMediaFrame(5, true, 120)); // >= 2000ms -> emitted
+
+    const r1 = await reader.read();
+    const r2 = await reader.read();
+    const p1 = r1.value && decodeComputerStreamPacket(r1.value);
+    const p2 = r2.value && decodeComputerStreamPacket(r2.value);
+    expect(p1?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    expect(p2?.packetType).toBe(COMPUTER_STREAM_PACKET_MEDIA);
+    expect(decodeComputerFrameHeader(p1!.payload)!.frameSeq).toBe(1);
+    expect(decodeComputerFrameHeader(p2!.payload)!.frameSeq).toBe(5);
+    await reader.cancel();
+  });
+});

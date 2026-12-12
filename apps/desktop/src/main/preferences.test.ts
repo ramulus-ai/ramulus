@@ -1,0 +1,171 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import {
+  defaultDesktopShellPreferences,
+  loadDesktopShellPreferences,
+  mergeDesktopShellPreferences,
+  SHELL_PREFS_FILENAME,
+  saveDesktopShellPreferences,
+  validateQuickEntryShortcut,
+} from "./preferences.ts";
+
+describe("Desktop shell preferences and shortcut validation", () => {
+  const tempDirs: string[] = [];
+
+  afterEach(async () => {
+    for (const dir of tempDirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("provides platform-appropriate defaults and recovers from missing or malformed files", async () => {
+    expect(defaultDesktopShellPreferences("darwin")).toEqual({
+      closeToTray: true,
+      launchAtLogin: false,
+      quickEntryShortcut: "Option+Space",
+      updateChannel: "stable",
+      updateMode: "auto",
+      updatePausedUntil: 0,
+      showTrayCount: true,
+      keepAwakeMode: "off",
+      autoUpgradeLocalHost: true,
+    });
+    expect(defaultDesktopShellPreferences("win32")).toEqual({
+      closeToTray: true,
+      launchAtLogin: false,
+      quickEntryShortcut: "Alt+Space",
+      updateChannel: "stable",
+      updateMode: "auto",
+      updatePausedUntil: 0,
+      showTrayCount: true,
+      keepAwakeMode: "off",
+      autoUpgradeLocalHost: true,
+    });
+    expect(defaultDesktopShellPreferences("linux").quickEntryShortcut).toBe("Alt+Space");
+
+    const dir = await mkdtemp(join(tmpdir(), "ramulus-prefs-"));
+    tempDirs.push(dir);
+
+    expect(loadDesktopShellPreferences(dir, "darwin")).toEqual(defaultDesktopShellPreferences("darwin"));
+
+    await writeFile(join(dir, SHELL_PREFS_FILENAME), "{corrupt json", "utf8");
+    expect(loadDesktopShellPreferences(dir, "linux")).toEqual(defaultDesktopShellPreferences("linux"));
+  });
+
+  it("persists preferences atomically with 0o600 permissions and reloads them", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ramulus-prefs-save-"));
+    tempDirs.push(dir);
+
+    await saveDesktopShellPreferences(dir, {
+      closeToTray: false,
+      launchAtLogin: true,
+      quickEntryShortcut: "CmdOrCtrl+Shift+Space",
+      updateChannel: "beta",
+    });
+
+    const prefsPath = join(dir, SHELL_PREFS_FILENAME);
+    const info = await stat(prefsPath);
+    if (process.platform !== "win32") {
+      expect(info.mode & 0o777).toBe(0o600);
+    }
+
+    const raw = JSON.parse(await readFile(prefsPath, "utf8")) as Record<string, unknown>;
+    expect(raw).toEqual({
+      closeToTray: false,
+      launchAtLogin: true,
+      quickEntryShortcut: "CmdOrCtrl+Shift+Space",
+      updateChannel: "beta",
+      updateMode: "auto",
+      updatePausedUntil: 0,
+      showTrayCount: true,
+      keepAwakeMode: "off",
+      autoUpgradeLocalHost: true,
+    });
+    expect(loadDesktopShellPreferences(dir, "darwin")).toEqual(raw);
+
+    const toggled = mergeDesktopShellPreferences(loadDesktopShellPreferences(dir, "darwin"), {
+      autoUpgradeLocalHost: false,
+    });
+    expect(toggled.prefs.autoUpgradeLocalHost).toBe(false);
+  });
+
+  it("validates safe shortcuts and rejects malformed, unsafe, overly long, or OS-reserved accelerators", () => {
+    expect(validateQuickEntryShortcut("Option+Space")).toEqual({ ok: true, accelerator: "Option+Space" });
+    expect(validateQuickEntryShortcut("alt+space")).toEqual({ ok: true, accelerator: "Alt+Space" });
+    expect(validateQuickEntryShortcut("CmdOrCtrl+Shift+k")).toEqual({
+      ok: true,
+      accelerator: "CmdOrCtrl+Shift+K",
+    });
+    expect(validateQuickEntryShortcut("Ctrl+Alt+F2")).toEqual({ ok: true, accelerator: "Ctrl+Alt+F2" });
+    expect(validateQuickEntryShortcut("Shift+F12")).toEqual({ ok: true, accelerator: "Shift+F12" });
+
+    const badShortcuts: unknown[] = [
+      "",
+      "   ",
+      123,
+      "Space", // no modifier
+      "A", // single key
+      "Shift+A", // Shift-only typing hijack
+      "Alt+", // trailing plus
+      "+Space", // leading plus
+      "Alt+Ctrl", // modifiers only
+      "Alt+Alt+Space", // duplicate modifier
+      "Alt+Option+Space", // duplicate modifier alias
+      "Alt+Space+K", // multiple keys
+      "Foo+Space", // invalid modifier
+      "Alt+UnknownKey", // invalid key
+      "Alt+Space\nInjected", // control char
+      "Command+Q", // OS-reserved quit
+      "Alt+F4", // OS-reserved close
+      "Alt+Tab", // OS-reserved switcher
+      "CmdOrCtrl+C", // OS-reserved copy
+      `CmdOrCtrl+Shift+Alt+${"A".repeat(30)}`, // > 40 chars
+    ];
+    for (const candidate of badShortcuts) {
+      expect(validateQuickEntryShortcut(candidate).ok, `expected "${String(candidate)}" to fail`).toBe(false);
+    }
+  });
+
+  it("merges partial preference patches while keeping the prior valid shortcut on invalid input", () => {
+    const current = defaultDesktopShellPreferences("darwin");
+    const validMerge = mergeDesktopShellPreferences(
+      current,
+      { closeToTray: false, updateChannel: "beta", quickEntryShortcut: "Ctrl+Shift+Space" },
+      "darwin",
+    );
+    expect(validMerge).toEqual({
+      prefs: {
+        closeToTray: false,
+        launchAtLogin: false,
+        quickEntryShortcut: "Ctrl+Shift+Space",
+        updateChannel: "beta",
+        updateMode: "auto",
+        updatePausedUntil: 0,
+        showTrayCount: true,
+        keepAwakeMode: "off",
+        autoUpgradeLocalHost: true,
+      },
+      shortcutError: null,
+    });
+
+    const invalidMerge = mergeDesktopShellPreferences(
+      validMerge.prefs,
+      { launchAtLogin: true, quickEntryShortcut: "Space", showTrayCount: false },
+      "darwin",
+    );
+    expect(invalidMerge.shortcutError).toBeTruthy();
+    expect(invalidMerge.prefs).toEqual({
+      closeToTray: false,
+      launchAtLogin: true,
+      quickEntryShortcut: "Ctrl+Shift+Space",
+      updateChannel: "beta",
+      updateMode: "auto",
+      updatePausedUntil: 0,
+      showTrayCount: false,
+      keepAwakeMode: "off",
+      autoUpgradeLocalHost: true,
+    });
+  });
+});

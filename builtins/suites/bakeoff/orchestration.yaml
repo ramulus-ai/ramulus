@@ -1,0 +1,21 @@
+schemaVersion: 1
+mode: worktree-fanout
+entryProfile: coordinator
+worktreePolicy: parallel-writes-require-worktree
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [builder, writer]
+    allowedScopes: [sibling-worktree, same-workspace]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: benchmark-verdict
+    description: "Independent reviewer scores all competing options and a human approves the winner before adoption."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: true

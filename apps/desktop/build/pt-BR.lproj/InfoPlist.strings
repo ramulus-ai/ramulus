@@ -1,0 +1,5 @@
+"NSMicrophoneUsageDescription" = "O Ramulus usa o microfone para entrada de voz local e transcrição de áudio.";
+"NSCameraUsageDescription" = "O Ramulus usa a câmera para ler códigos QR de pareamento e capturar contexto visual.";
+"NSAppleEventsUsageDescription" = "O Ramulus envia Apple Events ao automatizar aplicativos do macOS em seu nome.";
+"NSScreenCaptureUsageDescription" = "O Ramulus captura sua tela para capturas da entrada rápida e automação do Ramulus Computer.";
+"NSLocalNetworkUsageDescription" = "O Ramulus descobre e se conecta a Hosts, dispositivos pareados e serviços locais na sua rede.";

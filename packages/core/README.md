@@ -1,0 +1,64 @@
+# @ramulus/core
+
+[简体中文](README.zh-CN.md)
+
+The optional `aiSharing` flag in `HostBindingsDocument` records a device-wide sharing choice. A pending redemption can carry the initial decision until pairing succeeds. This preference grants no Host capabilities.
+
+`AgentAccessSummary.depth` and `Assignment.depth` record delegation depth. The Host imposes no fixed limit on depth, direct children or total tree size.
+
+`Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract.
+
+`goalState` allows observation independently of `goals`. A `SlashCommand` may supply verified `goalActions` and mark `goalRequiresTools` when activation depends on tools excluded in read-only mode.
+
+`agent.send`, `agent.create` and `pet.send` can carry the original `syncedDraftRevision`. On first acceptance, the Host may consume that exact revision on the authorized target. An unbound command or a replayed receipt leaves drafts untouched. Explicit deletion requires a revision, and `continuity.draft.updated` carries the saved or removed revision so clients can ignore stale updates.
+
+`Readiness.probeFailure` distinguishes a failed native check from a successfully read empty catalog. `modelRevision` identifies the full catalog even on compact projections. `ExecutorModelsCatalog.revisions` lets a client match each hydrated list to its projection.
+
+`Readiness.catalogFallback` carries a reason and the last verified timestamp when the Host rechecks a list, encounters a failure or empty result, or awaits confirmation of a shorter list. It conveys no authorization or runtime readiness. The optional `configRevision` on a credential or profile changes with its launch configuration and survives routine verification.
+
+`AgentEventQueue` preserves event order while exposing producer backpressure to process-backed sessions and built-in tool streams. Consumers drain queued records before observing the end of a session.
+
+`ContextUsageSummary.compaction` marks the latest compaction. Its `tokensBefore` records the previous window size. A null `contextTokens` at this boundary means the new size is pending.
+
+Pet settings and Host dispatch share the executor selection rules in `pet.ts`. Worker execution applies the Pet’s main override to the Host worker defaults before applying the Pet’s worker override.
+
+Voice contracts cover Host models for local offline speech-to-text (`VoiceSttProvider`, `VoiceTranscribeResult`, `VoiceRoutes.transcribe`) and reply synthesis.
+
+`VoiceConfig` supplies defaults when loading settings. `VoiceConfigUpdate` carries only the fields being changed, so adjusting a playback preference preserves the active transcription model.
+
+The Host advertises supported offline TTS models in `LocalVoiceStatus.ttsModels`. Qwen CustomVoice uses a named speaker from the shared preset list and an optional delivery instruction saved in the Host voice configuration. The opt-in keep-warm preference applies while Qwen is the selected, enabled local model. The Qwen streaming media type specifies mono signed 16-bit network-order samples at 24 kHz.
+
+Pure domain rules, contract schemas (zod), identity and ownership model.
+
+`permission-settings.ts` defines Host Agent permission defaults, workspace memory, Full access confirmation state, and revisioned updates. The snapshot and event decoders carry those settings to consumers.
+
+Scheduling contracts describe Workspace-bound automations, run records and their mutations. The calendar module computes deterministic occurrences for a cadence, reference instant and IANA time zone.
+
+Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts and configured header accounts.
+
+`ProfileProbeResult` carries an isolated Agent profile's authentication state and account summary over the Host API.
+
+`UsageExecutorQuota` describes a single account, profile or gateway entry. The quota list and usage summary share this contract.
+
+[Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
+
+Computer contracts include binary media framing and the direct WebSocket frame acknowledgment used to bound the receive window. An acknowledgment can carry the viewer's 60 or 90 FPS playback limit.
+
+The Computer statistics envelope can carry capture and encoder measurements alongside the daemon's outgoing frame rate.
+
+`probeSeq` identifies fresh RTT observations. `allowPublicDirect` and `allowManagedTurn` default to false independently. The managed allocation validates distinct short-lived credentials and relay-only ICE.
+
+No UI, Host, SQLite or provider sessions. Shared by both client and Host sides.
+
+Archive controls can query a single Agent or build one schedule-blocker index for a complete Agent list. Both use the nearest unarchived scheduled descendant, with sibling ties resolved in input order.
+
+GenUI contracts (`genui.ts`, `genui-stream.ts`) define Host-owned inline visual surface metadata, limits (`512 KiB`, max 8 surfaces per message), offline library IDs (`chart`, `d3`, `katex`, `marked`, `react`, `three`), `::genui{...}` directive formatting and parsing, linear streaming HTML/CSS/SVG stabilization (`stabilizeStreamingHtml`, `stabilizeStreamingSvg`, `extractCompleteCssPrefix`), and structural completeness validation (`checkGenuiCompleteness`).
+
+Unified identifier and markup rules (`identifiers.ts`) define built-in executor IDs, multi-Host `<source>~<encoded>` scoping helpers, Ramulus & Native Session ID parsing/formatting (including `custom:<slug>` executors and colons/slashes), prefixed entity classification, canonical `ramulus://` / `artifact:` URI parsing/formatting, generic `::directive{...}` parsing, fence-safe protocol envelope scanning (`<ramulus-*>`, `<carried_context>`, `<system-reminder>`, `<!-- ramulus:human:start -->`), and single-source plain-text/speech/preview/rich-export degradation. See [Identifiers and references](../../docs/en/architecture/identifiers-and-references.md).
+
+Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-16 surrogate-safe bounded display clamping for Host-projected metadata (`AssignmentBlockerDetail`, `PetStreamPhase`, `ComputerTarget`, `PetPendingPermission`, `PetTurn`, `NotificationRecord`, `BrowserSession`, `Agent.pendingNativeTitle`) and layered fault-isolated decoders (`parseSnapshotResilient`, `parseHostEventResilient`, `parseConversationResilient`) that salvage or quarantine individual malformed records while keeping strict validation on Tier-A structural identity/cursor fields and caller write commands.
+
+- Entry: `src/index.ts`
+- Workspace dependencies: none
+
+[Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)

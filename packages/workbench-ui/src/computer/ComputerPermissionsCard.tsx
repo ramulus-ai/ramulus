@@ -1,0 +1,337 @@
+// Shared OS Computer Permissions readiness card & hook (reused by Pet sidebar, Computer Hub, etc.).
+// Inspects macOS Accessibility + Screen Recording grants and Host Computer runtime status,
+// auto-rechecks on window focus, hides quietly when healthy (`hideWhenReady`), and guides setup step-by-step.
+import type { ComputerStatus } from "@ramulus/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useHostTree } from "../host.tsx";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
+import type { SystemPermissionEntry, SystemPermissionId, SystemPermissionsSnapshot } from "../platform.ts";
+import { useShell } from "../shell/context.ts";
+import { triggerHaptic } from "../shell/environment.ts";
+
+export interface ComputerPermissionsCardProps {
+  compact?: boolean | undefined;
+  /** When true, renders nothing once permissions are granted and runtime needs no attention. */
+  hideWhenReady?: boolean | undefined;
+}
+
+export interface ComputerReadinessState {
+  available: boolean;
+  loading: boolean;
+  ready: boolean;
+  hasPermsData: boolean;
+  accGranted: boolean;
+  scrGranted: boolean;
+  grantedCount: number;
+  allGranted: boolean;
+  restartRequired: boolean;
+  driverUnavailable: boolean;
+  needsAttention: boolean;
+  snapshot: SystemPermissionsSnapshot | null;
+  computerStatus: ComputerStatus | null;
+  entryFor: (id: SystemPermissionId) => SystemPermissionEntry | null;
+  recheck: (opts?: { manual?: boolean }) => Promise<void>;
+}
+
+const COMPUTER_PERM_ITEMS = [
+  {
+    id: "accessibility" as const satisfies SystemPermissionId,
+    icon: "hand" as const,
+    labelKey: "pet.computer.perm.accessibility" as const,
+    descKey: "pet.computer.perm.accessibilityDesc" as const,
+  },
+  {
+    id: "screen_recording" as const satisfies SystemPermissionId,
+    icon: "monitor" as const,
+    labelKey: "pet.computer.perm.screenRecording" as const,
+    descKey: "pet.computer.perm.screenRecordingDesc" as const,
+  },
+] as const;
+
+export function useComputerReadiness(): ComputerReadinessState {
+  const api = useShell();
+  const connection = useHostTree((s) => s.connection);
+  const sysPerm = api.platform.systemPermissions;
+  const computerClient = api.host.client.computer;
+
+  const [snapshot, setSnapshot] = useState<SystemPermissionsSnapshot | null>(null);
+  const [computerStatus, setComputerStatus] = useState<ComputerStatus | null>(null);
+  const [loading, setLoading] = useState(false);
+  const revRef = useRef(0);
+
+  const recheck = useCallback(
+    async (opts?: { manual?: boolean }) => {
+      if (!sysPerm && (!computerClient || connection !== "live")) return;
+      const rev = ++revRef.current;
+      if (opts?.manual) setLoading(true);
+      try {
+        const [nextSnap, nextComp] = await Promise.all([
+          sysPerm ? sysPerm.inspect().catch(() => null) : Promise.resolve(null),
+          computerClient && connection === "live"
+            ? computerClient.status(undefined, { fresh: true }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (revRef.current !== rev) return;
+        if (nextSnap) setSnapshot(nextSnap);
+        if (nextComp) setComputerStatus(nextComp);
+      } finally {
+        if (revRef.current === rev) setLoading(false);
+      }
+    },
+    [computerClient, connection, sysPerm],
+  );
+
+  useEffect(() => {
+    void recheck();
+    const onFocus = () => void recheck();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void recheck();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      revRef.current += 1;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, [recheck]);
+
+  const entryFor = useCallback(
+    (id: SystemPermissionId): SystemPermissionEntry | null => snapshot?.permissions.find((p) => p.id === id) ?? null,
+    [snapshot],
+  );
+
+  const accEntry = entryFor("accessibility");
+  const scrEntry = entryFor("screen_recording");
+  const hasPermsData = Boolean(accEntry || scrEntry || computerStatus?.permissions);
+  const accGranted = accEntry ? accEntry.status === "granted" : Boolean(computerStatus?.permissions?.accessibility);
+  const scrGranted = scrEntry ? scrEntry.status === "granted" : Boolean(computerStatus?.permissions?.screenRecording);
+  const grantedCount = Number(accGranted) + Number(scrGranted);
+  const allGranted = hasPermsData ? grantedCount === 2 : Boolean(computerStatus?.ready);
+  const restartRequired = Boolean(computerStatus?.permissions?.restartRequired);
+  const driverUnavailable =
+    computerStatus !== null &&
+    (computerStatus.status === "not-installed" ||
+      computerStatus.status === "unavailable" ||
+      computerStatus.status === "unsupported");
+  const available = Boolean(sysPerm || computerStatus);
+  const ready = available && allGranted && !restartRequired && !driverUnavailable;
+  const needsAttention = available && (!allGranted || restartRequired || driverUnavailable);
+
+  return {
+    available,
+    loading,
+    ready,
+    hasPermsData,
+    accGranted,
+    scrGranted,
+    grantedCount,
+    allGranted,
+    restartRequired,
+    driverUnavailable,
+    needsAttention,
+    snapshot,
+    computerStatus,
+    entryFor,
+    recheck,
+  };
+}
+
+export function ComputerPermissionsCard({ compact = false, hideWhenReady = false }: ComputerPermissionsCardProps) {
+  const api = useShell();
+  const t = useT();
+  const sysPerm = api.platform.systemPermissions;
+  const state = useComputerReadiness();
+
+  const [pendingId, setPendingId] = useState<SystemPermissionId | null>(null);
+  const [refreshingRuntime, setRefreshingRuntime] = useState(false);
+
+  if (!state.available) return null;
+  if (hideWhenReady && state.ready) return null;
+
+  const nextStepId: SystemPermissionId | null = !state.accGranted
+    ? "accessibility"
+    : !state.scrGranted
+      ? "screen_recording"
+      : null;
+
+  const handleGrant = async (id: SystemPermissionId) => {
+    if (!sysPerm || pendingId) return;
+    triggerHaptic(api.platform, api.ui, "selection");
+    setPendingId(id);
+    try {
+      const entry = state.entryFor(id);
+      if (entry?.canRequest) {
+        await sysPerm.request(id);
+      } else {
+        await sysPerm.openSettings(id);
+      }
+      await state.recheck();
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } finally {
+      setPendingId(null);
+    }
+  };
+
+  const handleRefreshRuntime = async () => {
+    if (refreshingRuntime) return;
+    setRefreshingRuntime(true);
+    try {
+      if (typeof api.platform.refreshComputerRuntime === "function") {
+        await api.platform.refreshComputerRuntime();
+        api.overlays.toast(t("pet.computer.perm.runtimeRefreshed"), { kind: "ok" });
+      } else if (typeof sysPerm?.relaunchApp === "function") {
+        await sysPerm.relaunchApp();
+      }
+      await state.recheck({ manual: true });
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } finally {
+      setRefreshingRuntime(false);
+    }
+  };
+
+  return (
+    <section
+      className={`pet-comp-perm-card${compact ? " is-compact" : ""}${state.ready ? " is-ready" : ""}`}
+      aria-label={t("pet.computer.perm.title")}
+    >
+      <div className="pet-comp-perm-head">
+        <div className="pet-comp-perm-title-group">
+          <span className={`pet-comp-perm-badge${state.ready ? " is-ok" : " is-att"}`} aria-hidden="true">
+            <Icon name={state.ready ? "check" : "shield"} cls="xs" />
+          </span>
+          <div className="pet-comp-perm-titles">
+            <b>{t("pet.computer.perm.title")}</b>
+            {state.computerStatus?.platform ? (
+              <span className="pet-comp-perm-sub">
+                {state.computerStatus.platform}
+                {state.computerStatus.capabilities.virtualDisplay ? ` · ${t("pet.computer.perm.virtualDisplay")}` : ""}
+              </span>
+            ) : null}
+          </div>
+        </div>
+        <div className="pet-comp-perm-head-right">
+          {state.hasPermsData ? (
+            <span className={`pill${state.allGranted ? " ok" : " att"} num`}>{state.grantedCount}/2</span>
+          ) : state.computerStatus ? (
+            <span className={`pill${state.computerStatus.ready ? " ok" : " att"}`}>
+              {t(state.computerStatus.ready ? "pet.computer.perm.readyBadge" : "pet.computer.perm.needsSetup")}
+            </span>
+          ) : null}
+          <button
+            type="button"
+            className="ibtn sm"
+            disabled={state.loading}
+            aria-label={t("pet.computer.perm.recheck")}
+            data-tip={t("pet.computer.perm.recheck")}
+            onClick={() => void state.recheck({ manual: true })}
+          >
+            {state.loading ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+          </button>
+        </div>
+      </div>
+
+      {state.hasPermsData ? (
+        <>
+          <div className="pet-comp-perm-segments" aria-hidden="true">
+            <span
+              className="pet-comp-perm-seg"
+              data-filled={state.grantedCount >= 1 ? "true" : undefined}
+              data-done={state.allGranted ? "true" : undefined}
+            />
+            <span
+              className="pet-comp-perm-seg"
+              data-filled={state.grantedCount >= 2 ? "true" : undefined}
+              data-done={state.allGranted ? "true" : undefined}
+            />
+          </div>
+
+          <ol className="pet-comp-perm-list">
+            {COMPUTER_PERM_ITEMS.map((item, idx) => {
+              const granted = item.id === "accessibility" ? state.accGranted : state.scrGranted;
+              const isCurrent = !granted && nextStepId === item.id;
+              const entry = state.entryFor(item.id);
+              const isBusy = pendingId === item.id;
+              const canAct = Boolean(sysPerm && (entry?.canRequest || entry?.canOpenSettings || !entry));
+              return (
+                <li
+                  key={item.id}
+                  className="pet-comp-perm-row"
+                  data-state={granted ? "done" : isCurrent ? "current" : "upcoming"}
+                  data-granted={granted ? "true" : undefined}
+                >
+                  <span className="pet-comp-perm-step-node num" aria-hidden="true">
+                    {granted ? <Icon name="check" cls="xs" /> : idx + 1}
+                  </span>
+                  <div className="pet-comp-perm-row-copy">
+                    <b>{t(item.labelKey)}</b>
+                    {!compact || isCurrent ? <span>{t(item.descKey)}</span> : null}
+                  </div>
+                  <div className="pet-comp-perm-row-act">
+                    {granted ? (
+                      <span className="pill ok">
+                        <Icon name="check" cls="xs" />
+                        <span>{t("pet.computer.perm.granted")}</span>
+                      </span>
+                    ) : canAct ? (
+                      <button
+                        type="button"
+                        className={`btn xs${isCurrent ? " primary" : ""}`}
+                        disabled={Boolean(pendingId)}
+                        onClick={() => void handleGrant(item.id)}
+                      >
+                        {isBusy ? <span className="spin" /> : <Icon name="chev" cls="xs" />}
+                        <span>
+                          {t(entry?.canRequest ? "pet.computer.perm.grant" : "pet.computer.perm.openSettings")}
+                        </span>
+                      </button>
+                    ) : (
+                      <span className="pill att">{t("pet.computer.perm.missing")}</span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </>
+      ) : null}
+
+      {state.driverUnavailable && state.computerStatus?.message ? (
+        <div className="pet-comp-perm-note" data-tone="att" role="status">
+          <Icon name="info" cls="xs" />
+          <span>{state.computerStatus.message}</span>
+        </div>
+      ) : null}
+
+      {state.restartRequired ? (
+        <div className="pet-comp-perm-note" data-tone="att" role="status">
+          <Icon name="reload" cls="xs" />
+          <span>{t("pet.computer.perm.restartHint")}</span>
+          {typeof api.platform.refreshComputerRuntime === "function" || typeof sysPerm?.relaunchApp === "function" ? (
+            <button
+              type="button"
+              className="btn xs primary"
+              disabled={refreshingRuntime}
+              onClick={() => void handleRefreshRuntime()}
+            >
+              {refreshingRuntime ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+              <span>{t("pet.computer.perm.refreshRuntime")}</span>
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {!state.allGranted && sysPerm ? (
+        <div className="pet-comp-perm-foot">
+          <button type="button" className="btn xs ghost" onClick={() => api.openSettings("systemPermissions")}>
+            <Icon name="shield" cls="xs" />
+            <span>{t("pet.computer.perm.openAllPermissions")}</span>
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}

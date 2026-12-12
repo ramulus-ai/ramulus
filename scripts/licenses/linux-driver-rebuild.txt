@@ -1,0 +1,29 @@
+Linux Computer driver source
+
+The included crate contains Plasma protocol definitions, including
+plasma-window-management.xml by Pier Luigi Fiorini (LGPL-2.1-or-later).
+The Rust bindings crate itself uses the MIT license. The original XML and
+license texts are inside the crate archive. You may modify the library and
+rebuild the driver, including for debugging those modifications.
+
+Use stable Rust and Cargo on Linux with the development headers for X11,
+Xi, Xtst, xkbcommon, Wayland, D-Bus and libsecret, plus pkg-config and a C
+compiler. Run these commands in the extracted Ramulus-computer-source folder.
+The initial Cargo fetch needs network access or a populated Cargo cache.
+
+  sha256sum -c SHA256SUMS
+  tar -xzf wayland-protocols-plasma-0.3.12.crate
+  cargo fetch --locked --manifest-path native/computer/Cargo.toml
+
+Edit the extracted crate as needed. For example its protocol definitions are
+in wayland-protocols-plasma-0.3.12/plasma-wayland-protocols/src/protocols.
+The following local override lets Cargo update its lock entry for the edited
+crate and build against that copy.
+
+  cargo build --offline --release --manifest-path native/computer/Cargo.toml \
+    --config 'patch.crates-io.wayland-protocols-plasma.path="./wayland-protocols-plasma-0.3.12"' \
+    --bin ramulus-computer
+
+Set RAMULUS_COMPUTER_BIN to the absolute path of the rebuilt executable
+(native/computer/target/release/ramulus-computer by default) before starting
+Ramulus Desktop. The original checkout revision is in revision.txt.

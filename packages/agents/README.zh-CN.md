@@ -1,0 +1,238 @@
+# @ramulus/agents
+
+[English](README.md)
+
+外部 Agent 适配器、协议与原生会话集成，涵盖 18 个内置外部 Agent 适配器以及 Custom ACP。
+
+每个适配器都会运行用户已安装的 Agent CLI，并直接通过该 CLI 已提供的结构化协议通信。Ramulus 不会修改 Agent 的原生配置，Agent 也保留自己的会话与历史记录。参见 [Agent 接入](../../docs/zh-CN/architecture/agent-integration.md) 与 [原生能力](../../docs/zh-CN/architecture/native-capabilities.md)。
+
+- 入口：`src/index.ts`
+- Workspace 依赖：`@ramulus/core`（契约：`src/agent-protocol.ts`）
+- 外部依赖：`@agentclientprotocol/sdk`（ACP v1）
+
+## 公共 API
+
+```ts
+import { createAgentAdapters, createFakeAdapter, fakeText } from "@ramulus/agents";
+
+// 按执行器选择器顺序返回已安装外部 CLI 的注册项。
+const adapters: AgentAdapter[] = createAgentAdapters({ env: process.env });
+
+// 用于 Host 测试的确定性进程内适配器。
+const fake = createFakeAdapter({ turns: [fakeText("t1", "hello")] });
+```
+
+同时导出：`createAcpAdapter(config, { env })` 及 `opencodeConfig`/`geminiConfig`（每个 ACP Agent 对应一项配置）、`AgentError`（带类型化的 `code`/`retryable`），以及 `binaryOverrideVar(id)`。
+
+`env` 是用于发现及每次派生 CLI 进程时的完整环境变量表；默认值为 `process.env`。
+
+| id         | 名称        | 协议                | 命令行                                                                                                                                                                                                                                                         |
+| ---------- | ----------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `codex`    | Codex       | app-server JSON-RPC | `codex app-server`                                                                                                                                                                                                                                             |
+| `claude`   | Claude Code | stream-json         | `claude --print --input-format stream-json --output-format stream-json --verbose --include-partial-messages --forward-subagent-text --permission-prompts host --permission-prompt-tool stdio --permission-mode <mode> [--model m] [--effort e] (--session-id <uuid> \| --resume <id>)` |
+| `opencode` | OpenCode    | ACP                 | `opencode acp`                                                                                                                                                                                                                                                 |
+| `gemini`   | Gemini CLI  | ACP                 | `gemini --acp`                                                                                                                                                                                                                                                 |
+| `pi`       | Pi          | RPC                 | `pi --mode rpc [--session <id>]`                                                                                                                                                                                                                               |
+
+**二进制路径覆盖。** `RAMULUS_AGENT_<ID>_BIN`（例如 `RAMULUS_AGENT_CODEX_BIN=/opt/codex`）用于替换单个执行器的 PATH 查找。夹具测试（fixture tests）即通过它来运行模拟 CLI。
+
+### 其他 ACP Agent
+
+以下注册项使用已安装的 CLI，并共享 ACP 会话、取消、权限请求、权限模式与恢复处理逻辑。
+
+| 执行器             | Agent              | 命令                           | 原生权限模式 |
+| ------------------ | ------------------ | ------------------------------ | ------------ |
+| `copilot`          | GitHub Copilot CLI | `copilot --acp --stdio`        | `ask`、`auto`、`full`（ACP `configOption` `allow_all`：`off` / `auto` / `on`；通过隔离发现提供 `modelCatalog`） |
+| `cline`            | Cline              | `cline --acp`                  | `ask`、`full`（ACP 布尔 `configOption` `auto_approve`：`false` / `true`；通过隔离发现提供 `modelCatalog`） |
+| `grok`             | Grok Build         | `grok agent --no-leader stdio` | `ask`、`auto`、`full`（在 `session/new`/`resume`/`load` 时通过 ACP 会话 `_meta` 的 `autoMode` / `yoloMode` 传递） |
+| `qoder`            | Qoder              | `qodercli --acp`               | `ask`、`auto`、`full`（ACP `session/set_mode`：`default` / `auto`·`acceptEdits` / `yolo`；支持 `modelEffortOptions` 与隔离的 `--config-dir` 发现） |
+| `goose`            | Goose              | `goose acp`                    | `ask`、`auto`、`full`（ACP `session/set_mode`：`approve` / `smart_approve` / `auto`；支持 `modelEffortOptions` 与隔离 XDG 发现） |
+| `omp`              | Oh My Pi           | `omp acp`                      | `ask`、`auto`、`full`（启动参数 `--approval-mode=always-ask\|write\|yolo`；支持 `modelEffortOptions`） |
+| `deepseek-harness` | DeepSeek Harness   | `dsh --profile acp`            | `ask`、`auto`、`full`（启动环境变量 `DSH_PERMISSION_MODE=read-only\|workspace-write\|danger-full-access`） |
+| `devin`            | Devin              | `devin acp`                    | `auto`、`full`（ACP `session/set_mode`：`smart`·`accept-edits` / `bypass`；Devin 中的 `ask` 为只读问答；支持 `modelEffortOptions` 与隔离 XDG 发现） |
+| `agy`              | Antigravity        | `agy acp --disable-telemetry`  | `ask`、`auto`、`full`（ACP `session/set_mode` `default`/`auto` + 启动参数 `--dangerously-skip-permissions` 或在线 `yolo`） |
+| `kiro`             | Kiro               | `kiro-cli acp`                 | `ask`、`auto`、`full`（ACP `session/set_mode` `default`/`auto` + 启动参数 `--trust-all-tools`，支持在线回退 `trust-all`/`yolo`/`bypass`） |
+| `kimi`             | Kimi Code          | `kimi acp`                     | `ask`、`auto`、`full`（ACP `session/set_mode` `default`/`auto`/`yolo`；支持 `modelEffortOptions` 及声明时启用原生 `fork`） |
+| `codebuddy`        | CodeBuddy          | `codebuddy --acp`              | `read-only`、`ask`、`auto`、`full`（ACP `session/set_mode` `plan`/`default`/`acceptEdits` + 启动参数 `--dangerously-skip-permissions`，支持在线回退 `bypassPermissions`/`bypass_permissions`/`fullAccess`/`yolo`；ACP 自定义网关启动时在内存中回填 `models.json` 的 API Key） |
+| `hermes`           | Hermes Agent       | `hermes acp`                   | `ask`、`auto`、`full`（ACP `session/set_mode` `default` / `accept_edits` / `dont_ask`；会话级 `thought_level` 及声明时启用原生 `fork`） |
+
+### Custom ACP Agent 与官方 ACP Registry
+
+- `src/custom-acp.ts` 根据用户注册的 `CustomAcpAgent` 记录（本地二进制、`npx`、`uvx` 或经校验的二进制文件）动态构建 `AcpAgentConfig`、`AgentManifestEntry` 与 `AgentAdapter` 实例，并提供 `testCustomAcpConnection()` 用于无提示词的 ACP `initialize` 握手校验（`shell: false`）。
+- `src/acp-registry.ts` 拉取官方 ACP Registry 目录（`https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json`），强制执行仅 HTTPS、有界重定向、体积限制与私网 IP SSRF 防护，将官方 ID 映射到 Ramulus 一等内置 Agent，并在解压经校验的二进制归档时执行默认拒绝（fail-closed）的 SHA-256 校验以及 zip-slip/realpath 路径约束检查。
+
+全部 13 个额外内置 ACP Agent（`copilot`、`cline`、`grok`、`qoder`、`goose`、`omp`、`deepseek-harness`、`devin`、`agy`、`kiro`、`kimi`、`codebuddy`、`hermes`）以及 Custom ACP Agent 均通过隔离的私有发现目录发布其原生 ACP 会话声明的模型列表（省略用户 MCP 服务器与 Hook、不复制明文凭据、也不修改用户配置）。所有适配器都将推理深度与 Fast 档位统一规范映射到 Ramulus 的正交标准语言（`efforts` 按升序使用 `off / auto / minimal / low / medium / on / high / xhigh / max / ultra`，Fast 档位统一使用 `capabilities.fastTier` / `ModelOption.supportsFast` / `ModelSelection.fast`），并在应用时双向还原为各 Agent 的原生线协议：合并在 `thought_level` 中的 `*-fast` 档位（如 OpenCode Codex 模型）会拆解为基础 `efforts` + `supportsFast`，独立的 ACP 速度配置项（如 Devin 的 `speed`：`standard` / `fast`·`ultrafast`）直接绑定到 `fast`，非标准位置或布尔型的思考配置项会自动识别，成对的 `<base>-thinking` / `<base>-fast`·`<base>-highspeed` 兄弟模型（如 Devin Claude 4.6 思考变体、OpenCode Anthropic Fast 模型、Kimi K3.1 Pro Highspeed 与 Cline GLM Fast）会自动折叠回基础模型。各模型的推理深度与 Fast 支持均提前预热，避免点击模型时再冷启动 CLI 等待：Antigravity 从 `models.availableModels` 直接推导族内档位，Grok Build 读取 `_meta.reasoningEfforts`，Devin 并行执行 `devin models list --format json` 一次性推导全族档位与 Fast 支持，Hermes 将会话级 `reasoning_effort` 绑定到当前已配置模型且不强制触发不支持的 ACP 切模型，快速切换型 ACP Agent（`kimi`、`goose`、`deepseek-harness`、`codebuddy`）在系统负载允许时通过同一探测会话逐个读取模型档位，而大目录或慢切换型 ACP Agent（`opencode`、`omp`、`qoder`、`kiro` 以及动态 Custom ACP）提供单会话后台 `prewarmModelEfforts()`，由 Host `Executors` 在有界并发下后台预热并持久化到 `executor-cache.json`（跨刷新与重启保留；仅对尚未预热的模型按需回退到 `modelEffortOptions()`）。只要声明了 `sessionCapabilities.fork`，就会动态启用原生 `fork`（包括 OpenCode、Qoder、Oh My Pi、Antigravity、Kimi Code 与 Hermes Agent）。当 Agent 支持时，适配器会关闭或删除每次探测会话，等待进程（以及如 Hermes 网关之类的脱离守护进程）退出，并清理探测目录。Grok Build 在 `session/new` 时通过 `_meta.rules` 原生注入 Library 指令与暂存的 Skill 清单。Antigravity 禁用后台 CLI 自动更新（`AGY_CLI_DISABLE_AUTO_UPDATE=true`），通过 `_meta.antigravity.systemPrompt.append` 原生注入 Library 指令，完整支持三种权限模式（`ask` → `default`、`auto` → `auto`/`accept-edits`、`full` → `--dangerously-skip-permissions` 或在线 `yolo`），并在绑定到 Host SecretVault 的 Gemini API Key 时暂存隔离的 `modelProvider: "gemini"` 主目录。Pi（`pi --mode rpc`）根据 `thinkingLevelMap` 精确推导每个模型的推理深度，通过 `--tools read,grep,find,ls` 真实强制 `read-only` 模式，流式转发工具增量输出与 `exitCode`，以 `scope: "turn"` 累加多步轮次 `usage`，并按 Pi 的 Streamable HTTP、`timeout`（秒）与 `toolExposure` 规范注册 Library MCP 服务器。
+
+## Library 资源
+
+Host 会为 Ramulus Agent 提供其采纳的指令文本、多文件 Skill（`SKILL.md` 及 `references/*.md`）、可选子代理定义、MCP 服务器和经批准的 Hook。这些资源限定在 Host 暂存目录内的本次原生启动作用域中，并在会话恢复时重新提供。项目和用户的原生配置继续生效，且永远不会被修改。
+
+每个适配器都会如实上报其 `skillInjectionMode`（`native-root`、`native-flag`、`isolated-home`、`native-config`、`prompt-fallback` 或 `builtin`），以便 Workbench 与 CLI 准确呈现 Skill 的注入方式。当 Host 提供 `cliShimDir` 与 `Ramulus-Agent` 环境变量时，适配器会将 `cliShimDir` 前置到派生子进程的 `PATH` 中，使 `ramulus` 在不改动用户 Shell 或全局 PATH 的前提下被确定性解析。
+
+| Agent       | 指令与 Skill 来源                                                                                                                                                                            | MCP 注册方式                                            |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| Codex       | app-server 开发者指令、进程级 Skill 根目录（`ramulus-env` + 含 `SKILL.md` 与 `references/*.md` 的用户 Skill）以及暂存的 `agents/*.toml` 子代理                                                | app-server thread 配置                                  |
+| Claude Code | 追加提示词文件、包含原生 Skill 的附加目录（`ramulus-env` + 含 `SKILL.md` 与 `references/*.md` 的用户 Skill）以及暂存的 `.claude/agents/*.md` 子代理                                           | 附加 MCP 配置（配合 `--settings` 工具拒绝规则）         |
+| OpenCode    | 进程配置（`OPENCODE_CONFIG_CONTENT`），包含指令文件、Skill 根目录（`ramulus-env` + 含 `SKILL.md` 与 `references/*.md` 的用户 Skill）及内联 `agent` 子代理                                      | ACP 会话 MCP 服务器                                     |
+| Gemini CLI  | Agent 私有 Gemini 主目录视图中的扩展（`ramulus-env` + 含 `SKILL.md` 与 `references/*.md` 的用户 Skill）以及 `.gemini/agents/*.md` 子代理                                                      | ACP 会话 MCP 服务器                                     |
+| Pi          | 追加提示词文件与显式 Skill 文件（单个 `--skill <ramulus-env>` 参数覆盖全部内置 Skill，外加用户路由器/直连/桩参数）                                                                             | 使用内置 MCP 注册 API 的 Pi 会话扩展                    |
+| Generic ACP | 暂存目录（`ramulus-env` + 用户 Skill），通过 `_meta.antigravity.systemPrompt.append`（Antigravity）、`session/new` 的 `_meta.rules`（Grok Build），或首轮 `<ramulus-library-context>` + 压缩后提醒（`prompt-fallback`）传递 | ACP 会话 MCP 服务器                                     |
+
+MCP 支持 stdio、Streamable HTTP 与旧版 SSE（支持可选自定义请求头、`startupTimeoutSec` 与 `disabledTools`）。Library 仅保存环境变量名或 Vault 凭据 ID，由 Agent 在启动时解析或接收对应值。
+
+**双路由器 Skill 暂存（`src/internal/skill-router.ts`、`src/internal/library.ts`）：** `stageLibrary()` 会将 `library.skills` 严格划分为内置系统 Skill（`source === "builtin"`）与用户 Library/Profile/Suite Skill（`source !== "builtin"`）：
+
+- **始终开启的零安装系统 Skill 路由器（`SYSTEM_SKILL_ROUTER_NAME = "ramulus-env"`）：** `stageSystemSkillRouter` 始终将内置 Ramulus Skill 暂存在 `<skillsRoot>/ramulus-env/.skills/<name>/{SKILL.md, references/*, manifest.json}` 下，并统一挂在单个顶层 `<skillsRoot>/ramulus-env/SKILL.md` 索引之后（描述 `<= 1024` UTF-8 字节、`O(1)` 恒定顶层提示词开销、零顶层 `/` 斜杠桩）。
+- **可选的用户 Library Skill 路由器（`SKILL_ROUTER_NAME = "ramulus-skills"`）：** 由 `library.skillRouter?.enabled` 独立控制，`stageSkillsWithRouter` 会将可路由的用户 Skill 折叠到 `<skillsRoot>/ramulus-skills/`（采用 `.skills/<slug>` 存储，并可为 Claude Code、Codex `agents/openai.yaml`、Pi 与 DeepSeek Harness 生成 `disable-model-invocation: true` 斜杠桩），从而确保内置能力绝不会在 Codex 的 1024 字节描述限额中挤占用户 Skill 的空间。
+- **Generic ACP 压缩后提醒（`src/acp.ts`）：** 不具备原生系统提示词追加能力的 Generic ACP 执行器会在第 1 轮收到 `<ramulus-library-context>`，以紧凑单行方式列出 `ramulus-env` 及用户 Skill；每当会话发出 `compaction_update` 时，适配器会为下一轮提示词重新装填一条精简的 L0 + `ramulus-env` 提醒（`buildGenericAcpCompactionReminder`），确保长对话压缩后仍保有 Ramulus 环境感知。
+
+`src/native-sync-spec.ts` 与 `src/internal/subagents.ts` 为全部 18 个外部 Agent 声明了原生配置目标与子代理格式，供 Host 的可选 Native Sync 引擎使用。
+
+| Agent            | 原生命令 Hook 事件                                                                                                                                                     | 注册方式                                                    |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| Codex            | `PreToolUse`、`PostToolUse`、`UserPromptSubmit`、`Stop`、`SessionStart`、`PermissionRequest`                                                                           | app-server 启动定义以及匹配处理程序指纹的按线程信任授权     |
+| Claude Code      | `PreToolUse`、`PostToolUse`、`UserPromptSubmit`、`Stop`、`SessionStart`                                                                                                | 按 Agent 生成的 `--settings` 文件                           |
+| Gemini CLI       | `AfterAgent`                                                                                                                                                           | Agent 私有 Gemini 主目录视图中的扩展 `hooks/hooks.json`     |
+| Grok Build / Agy | `PreToolUse`、`PostToolUse`、`UserPromptSubmit`、`Stop`、`SessionStart`（`grok`）/ `PreToolUse`、`PostToolUse`、`PreInvocation`、`Stop`、`SessionStart`（`agy`）       | 可选开启的 Host Native Sync Hook 配置                       |
+| OpenCode、Pi     | 不可用                                                                                                                                                                 | 其插件接口暴露的是编程式回调                                |
+
+Gemini CLI 的 ACP 路径会派发 `AfterAgent` 并使用自身的工具执行路径。Workbench 会按各 Agent 集成实际支持的能力展示可用事件。工具匹配器接受精确名称，其中 `Shell` 会映射到执行器的原生 Shell 工具。适配器会将秒级超时转换为目标运行时的单位。Hook 命令接收对应运行时的原生负载，并遵循其输出与权限规则。Gemini CLI 读取命令时会应用自身的扩展变量替换。
+
+## 声明式注册表与原生全局优先软件管理
+
+`src/registry.ts` 按规范展示顺序（`codex`、`claude`、`agy`、`pi`、`opencode`、`gemini`、`grok`、`copilot`、`kiro`、`kimi`、`codebuddy`、`hermes`、`cline`、`omp`、`goose`、`devin`、`qoder`、`deepseek-harness`，与 `packages/core/src/agent-manifest.ts` 中的 `EXECUTOR_DISPLAY_ORDER` 一致；`packages/engine` 中的内置 `ramulus` Harness 当前已从产品表面断开）为全部 18 个内置外部 Agent 适配器定义声明式 `AgentManifest` 条目：分类、原生配置文件、登录方式、配置隔离环境变量（`KIRO_HOME`、`KIMI_CODE_HOME`、`CODEBUDDY_CONFIG_DIR`、`HERMES_HOME` 等），以及原生安装/升级配方。允许执行的认证 PTY 命令白名单位于 `apps/host/src/application/agents/auth-service.ts`。
+
+`src/software/` 实现了来源探测（`provenance.ts`）、声明式安装/升级/卸载/版本检查配方（`recipes.ts`）以及白名单进程运行器（`runner.ts`，`shell: false`、脱敏日志尾部、中止与进程组回收）。安装默认走官方全局渠道（`native_default`：Homebrew / 全局 npm / 官方安装器）；升级沿已探测的来源原地执行。沙箱化的 `ramulus_managed` 发行版（`src/managed-binary.ts`）仍保留用于原子切换与版本回滚。二进制解析器按以下顺序查找：显式覆盖（`RAMULUS_AGENT_<ID>_BIN`）、托管版本选择、PATH 与用户的 `.local/bin`。参见 [CLI 命令](../../apps/cli/README.zh-CN.md)。
+
+## 会话行为
+
+Codex 手动与自动压缩均从 `thread/tokenUsage/updated` 读取重新计算的窗口用量。输入和输出均为零时，`last.totalTokens` 给出窗口用量，累计值可能保持不变。适配器将生成摘要的请求消耗与压缩后的窗口用量分开处理。
+
+当 Host 事件队列达到高水位线时，原生适配器会暂停 stdout 或 ACP 输入流，并在队列排空后恢复。Codex 在子代理没有实时事件时会使用分页子回合读取，并在同一父会话的所有子代理之间共享两个读取槽位。Antigravity（`agy`）异步启动 `invoke_subagent` 且不会通过 ACP 流式推送子步骤；`AgySubagentTracker`（`src/internal/agy-subagents.ts`）通过父会话的 `transcript_full.jsonl` / `transcript.jsonl` 将父级 `invoke_subagent` 启动关联到子 `conversationId`，并增量追踪每个子对话记录（推理、工具调用、差异、计划、嵌套子代理、后台任务以及发回父级的 `send_message` 报告），同时具备有界的回合结束前排空与清理机制。
+
+- Codex 的联网活动依据已完成的条目定型：搜索保留最终查询词以及可用的结果标题、链接和摘要；打开网页归类为 fetch，而在页内查找文本归类为 search。
+- **单会话单进程。** 每个会话独占一个长生命周期 CLI 进程（五种协议都在单一连接上承载多轮对话）。对于 Claude Code，这能在多轮之间保持原生会话、提示词缓存和会话级权限规则处于热态；若按回合重启进程，每次都需重新加载会话并丢失“本次会话允许”的授权。
+- **进程组管理。** 在 Unix 上 CLI 运行于独立进程组。`close()` 会发送 SIGTERM，若 2 秒后进程仍存活则发送 SIGKILL。CLI 退出时，适配器会终止其进程组中的其余成员，使继承的管道得以关闭。Host 的 `exit` 钩子也会清理仍在追踪中的进程组。协议探测复用相同的清理逻辑。
+- **原生 ID。** 一旦 `start()`/`resume()` 完成，`nativeRef()` 即返回原生 ID（Codex thread ID、Claude session UUID、ACP `sessionId`、Pi `sessionId`）；当该 ID 首次确定或变化时会发出 `session.ref`。
+- **回合契约。** 每个回合都以且仅以一个 `turn.done` 或一个 `error` 结束（失败回合始终发出结构化 `error` 事件，包含 `code`、已脱敏的清晰 `message`、`retryable`，以及可选的 `detail`、`nativeCode` 与 `retryAfterSec`）。回合中非致命的重试提示与运行时警告通过 `status.notice`（`level: "retry" | "warning" | "info"`）发出。回合进行中若进程退出或 ACP 连接断开，会产生一个 `transport_lost` 错误并结束事件流；若发生在空闲时则直接结束事件流。所有未决请求都会通过 `request.cancelled` 撤回。
+- **类型化错误。** 启动（`start()`/`resume()`）与回合执行阶段均通过 `@ramulus/core` 的统一错误分类器将失败归类为规范的 `AgentErrorCode` 值：`auth_required`、`billing_required`、`rate_limited`、`overloaded`、`context_overflow`、`model_unavailable`、`session_expired`、`content_filtered`、`invalid_request`、`network_error`、`library_configuration`、`start_failed`、`transport_lost`、`protocol_error`、`unsupported` 与 `internal`。适配器会解包嵌套的 JSON/RPC 错误信封（包括 ACP 对象型 `RequestError.data`）、剥离 ANSI 转义序列，并对 `message` 与 `detail` 进行凭据脱敏。
+- **文本键。** `text.*`/`reasoning.*` 的键在单个流式条目内保持稳定：Codex 使用 item ID，Claude 使用 `<message id>:<content index>`，ACP 使用 `messageId` 或按段生成的键，Pi 使用 `<turn>:<message>:<content index>`。
+- **输入处理。** 适配器会将 `TurnInput.text` 与非图片附件摘要组合（`composeTurnText`），以原生方式发送多模态图片附件（Codex 使用 `localImage`，Claude Code 使用 `image` 块，支持时 ACP 使用图片内容块，Pi 使用图片附件），并为 Codex 斜杠调用的 Skill 发送结构化的 `UserInput.skill` 输入。文件引用表现为 `@path` 或带引号的 `@"path with spaces"`；Host 也会保留其结构化元数据供 Workbench 文件查看器使用。
+- **模型选择。** Codex 在 `turn/start` 时应用模型与推理深度；Claude Code 应用会话局部标志配置；Pi 使用 `set_model` 与 `set_thinking_level`；OpenCode 使用 ACP 配置项，Gemini CLI 使用其原生 ACP 模型切换。若某项变更需要重新传递启动参数，适配器会在下一轮前恢复同一原生会话。
+
+## 权限模式
+
+输入框中的权限选择器（始终询问 `ask` / 自动判断 `auto` / 完全访问 `full`）用于选择 Agent 自身的模式。`capabilities().permissionModes` 仅列出该 Agent 原生可表达的模式；`start()` 对其他模式会以 `unsupported` 拒绝。只有当用户显式选择了 `full` 时才会传递绕过确认的设置。
+
+| Ramulus         | Codex（审批预设）                                               | Claude Code（`--permission-mode`） | Gemini CLI（`session/set_mode`） | OpenCode（`OPENCODE_CONFIG_CONTENT`） | Pi                   |
+| --------------- | --------------------------------------------------------------- | ---------------------------------- | -------------------------------- | ------------------------------------- | -------------------- |
+| `ask` 始终询问  | "Read Only"：`approvalPolicy: on-request`、`sandbox: read-only` | `manual`（控制面：`default`）      | `default`                        | `permission: "ask"`                   | —                    |
+| `auto` 自动判断 | "Default"：`on-request`、`workspace-write`                      | `auto`                             | `autoEdit`                       | 原生配置（不覆盖）                    | 遵循其自身规则与扩展 |
+| `full` 完全访问 | "Full Access"：`never`、`danger-full-access`                    | `bypassPermissions`                | `yolo`                           | `permission: "allow"`                 | —                    |
+
+- Codex：在 `thread/start`/`thread/resume` 时应用；`setPermissionMode` 会在下一次 `turn/start` 时发送对应的 `approvalPolicy`/`sandboxPolicy` 覆盖（Codex 会将其作用于该回合及后续回合）。
+- Claude Code：通过启动标志传递；`setPermissionMode` 发送 `control_request` `set_permission_mode`。
+- ACP `session/set_mode`（`gemini`、`goose`、`qoder`、`devin`、`kimi`、`hermes`，以及 `agy`/`kiro`/`codebuddy` 的 `ask`/`auto` 与在线 `full` 回退）：若当前模式不一致，则在 `session/new`/`resume`/`load` 之后应用，并通过 `setPermissionMode` 在线切换。若 Agent 未声明该模式则以 `unsupported` 失败。
+  - 注意：Goose 的 `auto` 表示“自动批准工具调用”（对应 `full`），`smart_approve` 映射到 `auto`，`approve` 映射到 `ask`。Devin 的 `ask` 是只读问答（而非权限询问），因此 Devin 如实只暴露 `auto`（`smart`/`accept-edits`）与 `full`（`bypass`）。
+- ACP `session/set_config_option`（`copilot`、`cline`）：Copilot 通过 `allow_all`（`off` / `auto` / `on`）在线应用，Cline 通过布尔项 `auto_approve`（`false` → `ask`、`true` → `full`，`type: "boolean"`）在线应用。
+- ACP 启动期覆盖（`opencode`、`omp`、`deepseek-harness`、`grok` 的 `ask`/`auto`/`full` 会话 `_meta`，以及 `agy`/`kiro`/`codebuddy` 的 `full`）：通过进程启动标志、环境变量覆盖或会话 `_meta` 应用（`OPENCODE_CONFIG_CONTENT.permission`、`--approval-mode`、`DSH_PERMISSION_MODE`、`grok` 的 `_meta.autoMode`/`_meta.yoloMode`、`agy`/`codebuddy` 的 `--dangerously-skip-permissions`、`kiro` 的 `--trust-all-tools`）。当 `agy`（`yolo`）、`kiro`（`trust-all`/`yolo`/`bypass`）或 `codebuddy`（`bypassPermissions`/`bypass_permissions`/`yolo`）声明了匹配的在线模式时，`setPermissionMode` 会直接在线切换；否则在跨启动配置切换时返回 `false`，由 Host 回收空闲进程并干净地恢复同一原生会话。
+- Pi 自身没有权限系统；扩展可通过扩展 UI 的 `confirm` 发起确认。因此只提供 `auto`。
+
+## 能力矩阵
+
+Codex 将 `thread/goal/get`、`set`、`clear` 和两种变更通知映射为[会话目标](../../docs/zh-CN/architecture/native-capabilities.md#会话目标)。Claude Code、Pi 和 ACP 发现的目标命令沿原生提示词通道发送。各运行时自行定义可用操作和扩展。
+
+Pi 从 `get_entries` 的当前分支读取 `@schovest/pi-goal` 状态，并在 Pi 保存新会话文件后才发布会话引用。Claude Code 将已确认的任务工具结果投影为计划。ACP 区分明确的空目录、认证失败与超时。Hermes 1.0.2 网关的编辑器菜单缺少 `/goal` 时，适配器会按已验证的特征补录该入口。
+
+|                     | codex                                                  | claude                                               | opencode                                                               | gemini                                    | pi                              |
+| ------------------- | ------------------------------------------------------ | ---------------------------------------------------- | ---------------------------------------------------------------------- | ----------------------------------------- | ------------------------------- |
+| permissionRequests  | ✓                                                      | ✓                                                    | ✓                                                                      | ✓                                         | ✓（扩展 confirm）               |
+| permissionModes     | ask, auto, full                                        | ask, auto, full                                      | ask, auto, full                                                        | ask, auto, full                           | auto                            |
+| questions           | ✓ `item/tool/requestUserInput` + MCP 表单采集          | ✓ `AskUserQuestion`                                  | ✓ ACP `elicitation/create`（声明时）；`agy` `interaction_`             | ✓ ACP `elicitation/create`（声明时）      | ✓ 扩展 select/input/editor      |
+| plans               | ✓ `turn/plan/updated`                                  | ✓ `TodoWrite` 输入                                   | ✓ `plan` 更新                                                          | ✓ `plan` 更新                             | —                               |
+| cancel              | `turn/interrupt`                                       | `control_request` `interrupt`                        | `session/cancel`                                                       | `session/cancel`                          | `abort`                         |
+| steer               | ✓ `turn/steer`                                         | —                                                    | —                                                                      | —                                         | ✓ `steer`                       |
+| resume              | ✓ `thread/resume`                                      | ✓ `--resume`                                         | ✓ `session/resume`（或 `load`）                                        | ✓ `session/load`                          | ✓ `--session`                   |
+| fork                | ✓ `thread/fork`                                        | ✓ `--resume --fork-session`                          | ✓ `unstable_forkSession`（支持时）                                     | ✓（支持时）                               | ✓ `fork`                        |
+| compact             | ✓ `thread/compact/start`（等待完成）                   | ✓ `/compact`（等待压缩边界完成）                     | ✓ `/compact`（`opencode`、`agy`、`copilot` 等声明支持时）              | —                                         | ✓ `compact`（等待完成并更新用量） |
+| attachments         | ✓ `localImage`                                         | ✓ `image` 块                                         | ✓ ACP 图片块（支持时）                                                 | ✓ ACP 图片块                              | ✓ 图片附件                      |
+| fastTier            | ✓ `serviceTier: "fast"`                                | —                                                    | —                                                                      | —                                         | —                               |
+| nativeSessions      | ✓ `thread/list` + `read`                               | ✓ `~/.claude/projects` JSONL                         | ✓ `session/list`（支持时）                                             | ✓ `session/list`                          | ✓ `~/.pi/agent/sessions`        |
+| nativeTitles        | ✓ `thread.name` + `thread/name/updated`                | ✓ `session_title_changed` + `generate_session_title` | ✓ `session_info_update` / `session/list`（除 Gemini/Cline 外的全部 ACP）| —                                         | ✓ `get_state().sessionName`     |
+| renameNativeSession | ✓ `thread/name/set`                                    | ✓ `control_request` `rename_session`                 | ✓ 仅 Devin `_cognition.ai/session/rename`；其余为 `false`              | —                                         | ✓ `set_session_name`            |
+| subagents           | ✓ `collabAgentToolCall` / 子线程                       | ✓ `Task` / `Agent` + `task_*` 流                     | ✓ `opencode/child-session` + ACP 流                                    | ✓ ACP / 工具调用                          | ✓ RPC `parentToolCallId` + 工具 |
+| modelCatalog        | ✓ `model/list`                                         | ✓ `initialize` 控制响应                              | ✓ ACP 配置选项                                                         | ✓ ACP 模型状态                            | ✓ `get_available_models`        |
+
+### 原生请求映射
+
+| Agent  | 原生请求 → 事件                                                                                     | 选项（id → 原生回复）                                                                                                                                                                     |
+| ------ | --------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex  | `item/commandExecution/requestApproval` → `permission.requested`                                    | `accept`、`acceptForSession`、`acceptWithExecpolicyAmendment`（提供时）、`decline`、`cancel` → `{decision}`                                                                               |
+| Codex  | `item/fileChange/requestApproval`                                                                   | `accept`、`acceptForSession`、`decline`、`cancel` → `{decision}`                                                                                                                          |
+| Codex  | `item/permissions/requestApproval`                                                                  | `turn`、`session` → `{permissions: requested, scope}`；`decline` → `{permissions: {}, scope: "turn"}`                                                                                     |
+| Codex  | `mcpServer/elicitation/request` → `question.requested`（表单字段）或 `permission.requested`（URL / 无字段表单） | 将必填/选填表单字段解析为 `question.requested`（`{action, content}`）；URL 或无字段表单提供 `accept`（无必填字段）、`decline`、`cancel` → `{action, content, _meta}`                     |
+| Codex  | `item/tool/requestUserInput` → `question.requested`                                                 | `{answers: {[id]: {answers: [...]}}}`                                                                                                                                                     |
+| Codex  | 针对仍未关闭请求的 `serverRequest/resolved` → `request.cancelled`                                   |                                                                                                                                                                                           |
+| Claude | `control_request` `can_use_tool` → `permission.requested`                                           | `allow` → `{behavior:"allow", updatedInput}`；`allow_always`（仅在存在 `permission_suggestions` 时）→ `+updatedPermissions`；`deny` → `{behavior:"deny", message}`；`deny_interrupt` → `+interrupt: true` |
+| Claude | 针对 `AskUserQuestion` 的 `can_use_tool` → `question.requested`                                     | `{behavior:"allow", updatedInput: {...input, answers: {[question]: "label, label"}}}`                                                                                                     |
+| Claude | `control_cancel_request` → `request.cancelled`                                                      |                                                                                                                                                                                           |
+| ACP    | `session/request_permission` → 携带 Agent 选项的 `permission.requested`                             | `{outcome: {outcome: "selected", optionId}}`。停止时回复 `{outcome: {outcome: "cancelled"}}`。`$/cancel_request` → `request.cancelled`                                                     |
+| ACP    | `elicitation/create`（表单/URL）与 `agy` `interaction_` 请求 → `question.requested`                 | 表单/URL 响应（`{action, content}`）或所选 `optionId`（`agy`）；`elicitation/complete` / `$/cancel_request` → `request.cancelled`                                                           |
+| Pi     | `extension_ui_request` `confirm` → `permission.requested`                                           | `confirm`/`reject` → `{confirmed}`                                                                                                                                                        |
+| Pi     | `select` / `input` / `editor` → `question.requested`（问题 id 为 `value`）                          | `{value}` 或 `{cancelled: true}`。适配器会撤回超时请求。停止时先发送 `abort`，再以 `{cancelled: true}` 回复所有未决对话框，使 Pi 回到空闲态。                                              |
+
+未知的服务端请求一律回复 JSON-RPC “method not found” 错误，绝不自动批准。
+
+## 发现探测（`probe()`）
+
+每次探测都有时限并返回就绪报告。登录状态取自 Agent 自身汇报。Kimi Code、Oh My Pi 和 Hermes Agent 从 ACP 握手读取 CLI 版本，避免重复启动进程。握手未提供版本时，才在剩余时间内运行 `--version`。握手失败时保留原始诊断。
+
+登录握手失败时，探测结果记录失败环节。登录和初始化成功但模型目录读取失败时，适配器报告部分就绪并保留已确认的账号。Hermes 探测在切换到临时主目录之前，将 `HERMES_RUNTIME_DIR` 解析为持久化工具目录的实际路径，避免已安装的启动器保存临时解释器路径。模型目录探测仅将模型元数据放入独立缓存，并跳过用户插件。清理时先核对独立网关的主目录、进程标识和空闲退出参数，再停止网关。
+
+Codex 就绪检查通过同一条 app-server 连接读取账号与模型目录。隔离 Profile 检查仅调用账号与额度 RPC，跳过模型目录拉取。
+
+ACP 模型发现使用空工作目录且不发送任何提示词。命令发现使用所请求的 Workspace，以便 Agent 扫描项目级命令。OpenCode 会在发现后删除临时会话。Gemini、Copilot、Cline、Grok Build、Qoder、Goose、Devin、Antigravity、DeepSeek Harness、Kiro、Kimi Code、CodeBuddy 与 Hermes Agent 使用临时 Agent 数据目录（Qoder 会生成一份剥离 `mcpServers`/`hooks` 且脱敏 Provider API Key 的私有 `settings.json` 副本，确保持久化模型切换绝不触碰 `~/.qoder/settings.json`）。Oh My Pi 保留所选 Profile，并通过 `--session-dir` 重定向会话文件。ACP 推理深度选项对应当前选中的原生模型。
+
+OpenCode、Qoder、Goose、Oh My Pi、Devin、Antigravity、DeepSeek Harness、Kiro、Kimi Code、CodeBuddy、Hermes Agent 以及支持 `thought_level` 的 Custom ACP Agent 还可以针对指定模型解析推理深度选项（`modelEffortOptions`）。该查询会在所选 Workspace 下打开一个短暂的隔离会话、激活该模型、读取其 `thought_level` 选项，然后清理探测会话。
+
+| Agent    | 版本               | 登录状态                                                                                               | 模型目录                                                                                                                                                                                                                                            |
+| -------- | ------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| codex    | `codex --version`  | `codex login status`                                                                                   | `codex app-server`：`initialize` + `model/list`（剔除隐藏模型）                                                                                                                                                                                     |
+| claude   | `claude --version` | `claude auth status --json`（`loggedIn`）                                                              | 使用 `--no-session-persistence` 与 `--settings {"disableAllHooks":true}` 发起 stream-json `initialize` 控制请求（短暂以用户配置启动 Claude Code，使模型列表与真实会话一致，但不会触发任何 Hook；已在 2.1.332 上通过 SessionStart 标记 Hook 验证） |
+| opencode | `--version`        | ACP 会话创建会直接上报认证错误                                                                         | 通过发现会话读取 ACP 模型选项后将其删除                                                                                                                                                                                                             |
+| gemini   | `--version`        | ACP 会话创建会直接上报认证错误                                                                         | 在一次性 Gemini 主目录中通过发现会话读取 ACP 模型状态                                                                                                                                                                                               |
+| pi       | `pi --version`     | `pi --mode rpc --no-session` `get_state`，随后 `pi auth check --provider <p> --model <id> --no-refresh` | `get_available_models`，ID 格式为 `provider/id`                                                                                                                                                                                                     |
+
+## `createFakeAdapter(script)`
+
+`FakeScript` 字段：`id`、`name`、`protocol`、`readiness`（部分 `Readiness`）、`capabilities`（部分字段；默认支持权限请求、全部三种模式、提问、计划、取消与恢复）、`turns`、`startError`（`{code, message}` 使 start/resume 拒绝）。
+
+`turns[i]` 用于编排第 i 次 `send()`，类型为 `FakeStep[]` 或 `(input, index) => FakeStep[]`。若没有任何步骤提前终止回合，则在步骤执行完毕后自动完成回合。步骤类型如下：
+
+| 步骤                                                       | 行为                                                                                                                                     |
+| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `{kind: "event", event}`                                   | 发出事件。`turn.done` 或 `error` 会结束当前回合。                                                                                        |
+| `{kind: "permission", title, options?, onAllow?, onDeny?}` | 发出 `permission.requested`（默认选项 `allow`/`deny`），等待 `answer()`；若所选为 `allow_*` 类型则继续执行 `onAllow`，否则执行 `onDeny`。 |
+| `{kind: "question", questions, then?}`                     | 发出 `question.requested`，等待 `answer()`，随后执行 `then`。                                                                            |
+| `{kind: "sleep", ms}` / `{kind: "hang"}`                   | 可中断等待 / 一直等待直至 `cancel()`。                                                                                                   |
+| `{kind: "crash"}`                                          | 发出一个 `transport_lost` 错误，随后结束事件流。                                                                                         |
+
+`cancel()` 会撤回所有未决请求（`request.cancelled`）并将回合标记为 `interrupted`。会话记录保存在 `adapter.sessions` 上，包含 `sent`、`steered`、`answers`、`modes`、`cancelCount` 与 `closed`。`fakeText(key, text)` 可构造逐词的 `text.delta` 步骤及最终的 `text.done`。
+
+## 测试
+
+```sh
+pnpm --filter @ramulus/agents test        # 夹具测试（位于 fixtures/ 的模拟 CLI）
+RAMULUS_LIVE_AGENTS=1 pnpm --filter @ramulus/agents test   # 附加已安装 CLI 的仅握手检查
+```
+
+夹具 CLI（`fixtures/fake-{codex,claude,acp,pi}.mjs`）按各协议的帧结构通信，并记录收到的每一帧。实时检查仅读取版本、登录汇报与模型目录并执行 ACP 初始化，不会发送任何提示词。
+
+## 已知限制
+
+- 本包测试不覆盖真实对话回合、真实权限往返与真实中断；夹具基于已安装版本的源码与类型定义建模（Codex 0.172.0 生成绑定、Claude Code 2.1.332 控制 Schema、ACP SDK 2.0.1、Pi 1.6.0 `rpc-types`）。
+- 当启用 Library Skill、Hook、Host socket Profile 或 `fork` 选项时，Codex 会以 `experimentalApi: true` 初始化（其他情况为 `experimentalApi: false`）。Codex 返回的文件差异为放在 `FileDiff.patch` 中的统一差异，此时 `oldText: null` 且 `newText: ""`。
+- Claude Code 会传递 `--forward-subagent-text`，连同子代理权限提示一起流式输出子代理的 `text.*`、`reasoning.*` 与 `tool.*` 事件（带 `subagentId`）。Claude Code 不支持中途引导（steer）。
+- ACP Agent：Phase 1 不提供客户端 `fs/*` 或 `terminal/*` 能力（由 Agent 使用其自身工具）；当 Agent 提供时，模型与推理深度通过 ACP 配置项（`model`、`thought_level`）或 Gemini 的 `session/set_model` 应用，否则 `start()` 会以 `model_unavailable`/`unsupported` 失败。ACP 的 `tool_call_update` 内容会覆盖先前内容，因此工具输出在 `tool.done` 时落定。ACP 通过 `elicitation/create` + `elicitation/complete`（表单与 URL 模式）以及 Antigravity（`agy`）的 `interaction_` 多选请求支持结构化用户提问。
+- Pi 的扩展 `notify`/`setStatus`/`setWidget`/`setTitle` 请求会被忽略。
+- 原生 `fork` 已面向 Codex（支持 `excludeTurns`、`deferGoalContinuation`、可选 `lastTurnId` 的 `thread/fork`）、Claude Code（延迟执行的 `--resume --fork-session --resume-session-at --session-id`）、Pi（`clone` / `fork(entryId)`）以及声明了 `sessionCapabilities.fork` 的 ACP Agent（`session/fork`）实现，并在 `probe()` 阶段动态探测 ACP 能力。

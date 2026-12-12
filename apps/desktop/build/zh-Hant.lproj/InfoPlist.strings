@@ -1,0 +1,5 @@
+"NSMicrophoneUsageDescription" = "Ramulus 需要存取麥克風以用於本機語音輸入與音訊轉錄。";
+"NSCameraUsageDescription" = "Ramulus 需要存取相機以掃描配對 QR Code 與擷取視覺脈絡。";
+"NSAppleEventsUsageDescription" = "Ramulus 在代為自動化 macOS 應用程式時會傳送 Apple Events。";
+"NSScreenCaptureUsageDescription" = "Ramulus 需要擷取螢幕畫面以提供快捷入口截圖與 Ramulus Computer 自動化。";
+"NSLocalNetworkUsageDescription" = "Ramulus 需要探索並連線至區域網路中的 Host、已配對裝置與本機開發服務。";

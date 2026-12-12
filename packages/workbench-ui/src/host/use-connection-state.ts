@@ -1,0 +1,886 @@
+// Unified reactive connection state, bounded retry-spinner tracker, and platform-aware guidance
+// shared by ConnectionTag, ConnectionPopover, MobileShell, Settings › Host, Pet and NewAgent.
+import type { ConnectionStatus, HostSourceSummary, HostStore, HostSyncWarning } from "@ramulus/client";
+import type { RouteKind } from "@ramulus/core";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { getHostSourceForSession } from "../computer/host-helpers.ts";
+import { useComputerDestStore } from "../destinations/computer/store.ts";
+import { classifyUserError, formatUserError } from "../errors.ts";
+import { useHostTree } from "../host.tsx";
+import { type T, useT } from "../i18n.tsx";
+import { petIdOfTabKey } from "../pet/keys.ts";
+import type { PlatformKind } from "../platform.ts";
+import { isRemoteOnlyPlatform } from "../platform.ts";
+import { useShell } from "../shell/context.ts";
+import { activeKey as groupActiveKey } from "../state/layout.ts";
+import { useUi } from "../state/ui-store.ts";
+import { type LocalHostControlView, useLocalHostControl } from "./use-local-host.ts";
+
+const CONNECT_TAG_GRACE_MS = 450;
+export const RECONNECT_TAG_GRACE_MS = 650;
+export const ACTIVE_RETRY_WINDOW_MS = 12_000;
+const MANUAL_RETRY_WINDOW_MS = 10_000;
+const EMPTY_SYNC_WARNINGS: readonly HostSyncWarning[] = [];
+
+export type HostDotState = ConnectionStatus | "offline";
+
+export type ConnectionPhase =
+  | "live"
+  | "no_host"
+  | "all_paused"
+  | "local_stopped"
+  | "local_starting"
+  | "local_failed"
+  | "local_blocked"
+  | "device_offline"
+  | "unauthorized"
+  | "connecting"
+  | "reconnecting"
+  | "unreachable";
+
+// ── Shared reactive navigator.onLine store ───────────────────────────────────
+
+const onlineListeners = new Set<() => void>();
+let onlineAttached = false;
+let onlineCached = typeof navigator === "undefined" ? true : navigator.onLine !== false;
+
+function readOnline(): boolean {
+  if (typeof navigator === "undefined") return true;
+  return navigator.onLine !== false;
+}
+
+function subscribeOnline(listener: () => void): () => void {
+  onlineListeners.add(listener);
+  onlineCached = readOnline();
+  if (!onlineAttached && typeof window !== "undefined") {
+    onlineAttached = true;
+    const onOnline = () => {
+      onlineCached = true;
+      for (const l of onlineListeners) l();
+    };
+    const onOffline = () => {
+      onlineCached = false;
+      for (const l of onlineListeners) l();
+    };
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
+  }
+  return () => {
+    onlineListeners.delete(listener);
+  };
+}
+
+function useOnlineStatus(): boolean {
+  return useSyncExternalStore(
+    subscribeOnline,
+    () => {
+      const current = readOnline();
+      if (current !== onlineCached) onlineCached = current;
+      return onlineCached;
+    },
+    () => true,
+  );
+}
+
+// ── Per-HostStore continuous degraded-episode & manual-retry tracker ─────────
+// Keeping degraded timing on the store (instead of component-local state) ensures
+// switching tabs/views or toggling between `connecting` <-> `reconnecting` never
+// unmounts the pill or restarts the 12s active-retry spinner.
+
+interface ConnectionTracker {
+  degradedSince: number | null;
+  firstKind: "connecting" | "reconnecting" | null;
+  graceElapsed: boolean;
+  stalled: boolean;
+  manualRetryUntil: number;
+  graceTimer: ReturnType<typeof setTimeout> | null;
+  stallTimer: ReturnType<typeof setTimeout> | null;
+  retryTimer: ReturnType<typeof setTimeout> | null;
+  snapshot: ConnectionTrackerSnapshot;
+  listeners: Set<() => void>;
+}
+
+interface ConnectionTrackerSnapshot {
+  degradedSince: number | null;
+  graceElapsed: boolean;
+  stalled: boolean;
+  manualRetrying: boolean;
+}
+
+const trackers = new WeakMap<HostStore, ConnectionTracker>();
+
+function buildTrackerSnapshot(tr: ConnectionTracker): ConnectionTrackerSnapshot {
+  return {
+    degradedSince: tr.degradedSince,
+    graceElapsed: tr.graceElapsed,
+    stalled: tr.stalled,
+    manualRetrying: tr.manualRetryUntil > Date.now(),
+  };
+}
+
+function emitTracker(tr: ConnectionTracker): void {
+  tr.snapshot = buildTrackerSnapshot(tr);
+  for (const listener of tr.listeners) listener();
+}
+
+function clearTrackerTimers(tr: ConnectionTracker): void {
+  if (tr.graceTimer !== null) {
+    clearTimeout(tr.graceTimer);
+    tr.graceTimer = null;
+  }
+  if (tr.stallTimer !== null) {
+    clearTimeout(tr.stallTimer);
+    tr.stallTimer = null;
+  }
+  if (tr.retryTimer !== null) {
+    clearTimeout(tr.retryTimer);
+    tr.retryTimer = null;
+  }
+}
+
+function getTracker(store: HostStore): ConnectionTracker {
+  let tr = trackers.get(store);
+  if (!tr) {
+    tr = {
+      degradedSince: null,
+      firstKind: null,
+      graceElapsed: false,
+      stalled: false,
+      manualRetryUntil: 0,
+      graceTimer: null,
+      stallTimer: null,
+      retryTimer: null,
+      snapshot: { degradedSince: null, graceElapsed: false, stalled: false, manualRetrying: false },
+      listeners: new Set(),
+    };
+    trackers.set(store, tr);
+  }
+  return tr;
+}
+
+function syncTrackerDegraded(store: HostStore, tryingKind: "connecting" | "reconnecting" | null): void {
+  const tr = getTracker(store);
+  if (tryingKind === null) {
+    if (tr.degradedSince !== null || tr.graceElapsed || tr.stalled || tr.manualRetryUntil > 0) {
+      clearTrackerTimers(tr);
+      tr.degradedSince = null;
+      tr.firstKind = null;
+      tr.graceElapsed = false;
+      tr.stalled = false;
+      tr.manualRetryUntil = 0;
+      emitTracker(tr);
+    }
+    return;
+  }
+
+  // Already inside an active degraded episode: do NOT reset grace or stall timers when
+  // `connecting` <-> `reconnecting` toggles — this eliminates pill flicker/jumping.
+  if (tr.degradedSince !== null) return;
+
+  tr.degradedSince = Date.now();
+  tr.firstKind = tryingKind;
+  tr.graceElapsed = false;
+  tr.stalled = false;
+  clearTrackerTimers(tr);
+
+  const graceDelay = tryingKind === "connecting" ? CONNECT_TAG_GRACE_MS : RECONNECT_TAG_GRACE_MS;
+  tr.graceTimer = setTimeout(() => {
+    tr.graceTimer = null;
+    if (tr.degradedSince === null) return;
+    tr.graceElapsed = true;
+    emitTracker(tr);
+  }, graceDelay);
+
+  tr.stallTimer = setTimeout(() => {
+    tr.stallTimer = null;
+    if (tr.degradedSince === null) return;
+    tr.stalled = true;
+    emitTracker(tr);
+  }, ACTIVE_RETRY_WINDOW_MS);
+
+  emitTracker(tr);
+}
+
+/** Starts a fresh bounded active-retry spinner window (e.g. after user taps Retry or network returns). */
+function markConnectionRetryStarted(store: HostStore, durationMs = MANUAL_RETRY_WINDOW_MS): void {
+  const tr = getTracker(store);
+  const now = Date.now();
+  tr.manualRetryUntil = now + durationMs;
+  if (tr.retryTimer !== null) clearTimeout(tr.retryTimer);
+  tr.retryTimer = setTimeout(() => {
+    tr.retryTimer = null;
+    tr.manualRetryUntil = 0;
+    if (tr.degradedSince !== null) tr.stalled = true;
+    emitTracker(tr);
+  }, durationMs);
+  emitTracker(tr);
+}
+
+/** Marks an explicit manual retry as finished cleanly (e.g. once recheck resolves still offline). */
+function finishConnectionRetryEarly(store: HostStore, stillDegraded: boolean): void {
+  const tr = getTracker(store);
+  if (stillDegraded && tr.degradedSince !== null && Date.now() - tr.degradedSince >= ACTIVE_RETRY_WINDOW_MS) {
+    if (tr.retryTimer !== null) {
+      clearTimeout(tr.retryTimer);
+      tr.retryTimer = null;
+    }
+    tr.manualRetryUntil = 0;
+    tr.stalled = true;
+    emitTracker(tr);
+  }
+}
+
+function useConnectionTracker(
+  store: HostStore,
+  tryingKind: "connecting" | "reconnecting" | null,
+): ConnectionTrackerSnapshot {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      const tr = getTracker(store);
+      tr.listeners.add(listener);
+      return () => {
+        tr.listeners.delete(listener);
+      };
+    },
+    [store],
+  );
+
+  const snapshot = useSyncExternalStore(
+    subscribe,
+    () => getTracker(store).snapshot,
+    () => getTracker(store).snapshot,
+  );
+
+  useEffect(() => {
+    syncTrackerDegraded(store, tryingKind);
+  }, [store, tryingKind]);
+
+  return snapshot;
+}
+
+// ── Pure helpers & classification ────────────────────────────────────────────
+
+export function routeLabelKey(path: RouteKind): "host.path.lan" | "host.path.tailscale" | "host.path.relay" {
+  return path === "lan" ? "host.path.lan" : path === "tailscale" ? "host.path.tailscale" : "host.path.relay";
+}
+
+export function rttQuality(rttMs: number): "good" | "slow" | "poor" {
+  return rttMs > 300 ? "poor" : rttMs > 120 ? "slow" : "good";
+}
+
+export interface HostFleetSummary {
+  total: number;
+  online: number;
+  degraded: number;
+  paused: number;
+  unauthorized: number;
+}
+
+export function sourceDisplayName(source: HostSourceSummary | undefined): string {
+  if (!source) return "";
+  return source.alias?.trim() || source.name || "";
+}
+
+export function computeHostFleetSummary(
+  hostSources: readonly HostSourceSummary[] | undefined,
+  fallbackConnection: ConnectionStatus,
+): HostFleetSummary {
+  if (hostSources) {
+    let online = 0;
+    let degraded = 0;
+    let paused = 0;
+    let unauthorized = 0;
+    for (const s of hostSources) {
+      if (!s.enabled) paused++;
+      else if (s.connection === "live") online++;
+      else if (s.connection === "unauthorized") unauthorized++;
+      else degraded++;
+    }
+    return { total: hostSources.length, online, degraded, paused, unauthorized };
+  }
+  return {
+    total: 1,
+    online: fallbackConnection === "live" ? 1 : 0,
+    degraded: fallbackConnection !== "live" && fallbackConnection !== "unauthorized" ? 1 : 0,
+    paused: 0,
+    unauthorized: fallbackConnection === "unauthorized" ? 1 : 0,
+  };
+}
+
+export function sourceDotState(source: HostSourceSummary | undefined, fallback: ConnectionStatus): HostDotState {
+  if (!source) return fallback;
+  if (!source.enabled) return "offline";
+  return source.connection;
+}
+
+export function isLoopbackUrl(url: string | undefined): boolean {
+  if (!url) {
+    if (typeof location === "undefined") return false;
+    return /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(location.hostname);
+  }
+  try {
+    const parsed = new URL(url);
+    return /^(localhost|127\.0\.0\.1|\[::1\])$/i.test(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
+
+export interface ClassifyConnectionInput {
+  platformKind: PlatformKind;
+  isRemoteOnly?: boolean;
+  hostSources: HostSourceSummary[] | undefined;
+  displaySource: HostSourceSummary | undefined;
+  displayConn: HostDotState;
+  isRemoteDisplay: boolean;
+  online: boolean;
+  isLoopbackHost: boolean;
+  localSupported: boolean;
+  localStarting: boolean;
+  localBlocked?: boolean;
+  localFailed?: boolean;
+  localStoppedCleanly: boolean;
+  stalled: boolean;
+  manualRetrying: boolean;
+}
+
+export function classifyConnectionPhase(input: ClassifyConnectionInput): ConnectionPhase {
+  const {
+    platformKind,
+    isRemoteOnly,
+    hostSources,
+    displaySource,
+    displayConn,
+    isRemoteDisplay,
+    online,
+    isLoopbackHost,
+    localSupported,
+    localStarting,
+    localBlocked = false,
+    localFailed = false,
+    localStoppedCleanly,
+    stalled,
+    manualRetrying,
+  } = input;
+
+  if ((isRemoteOnly ?? platformKind === "mobile") && Array.isArray(hostSources) && hostSources.length === 0) {
+    return "no_host";
+  }
+
+  if (hostSources && hostSources.length > 0 && hostSources.every((s) => !s.enabled)) {
+    return "all_paused";
+  }
+
+  if (displaySource && !displaySource.enabled) {
+    return "all_paused";
+  }
+
+  if (displayConn !== "live" && !isRemoteDisplay && localSupported) {
+    if (localStarting) return "local_starting";
+    if (localBlocked) return "local_blocked";
+    if (localFailed) return "local_failed";
+    if (localStoppedCleanly) return "local_stopped";
+  }
+
+  if (displayConn === "unauthorized") {
+    return "unauthorized";
+  }
+
+  if (!online && (isRemoteDisplay || !isLoopbackHost)) {
+    return "device_offline";
+  }
+
+  if (displayConn === "live") {
+    return "live";
+  }
+
+  if (displayConn === "offline") {
+    return "all_paused";
+  }
+
+  if (stalled && !manualRetrying && (displayConn === "reconnecting" || displayConn === "connecting")) {
+    return "unreachable";
+  }
+
+  if (displayConn === "connecting") {
+    return "connecting";
+  }
+
+  return "reconnecting";
+}
+
+export interface ConnectionGuidance {
+  title: string;
+  body: string;
+  note?: string;
+  primaryAction: "pair" | "connect_paused" | "start_local" | "retry" | "open_settings" | null;
+  showGuideLink: boolean;
+}
+
+export function buildConnectionGuidance(
+  overview: Pick<
+    ConnectionOverview,
+    "phase" | "displayName" | "displaySource" | "isRemoteDisplay" | "localCtrl" | "hasCachedContent"
+  > & { isRemoteOnly?: boolean; rawError?: string | null },
+  platformKind: PlatformKind,
+  canPairRemote: boolean,
+  t: T,
+): ConnectionGuidance | null {
+  const { phase, displayName, displaySource, isRemoteDisplay, localCtrl, hasCachedContent, rawError } = overview;
+  const cachedNote = hasCachedContent ? t("conn.guide.cachedNote") : undefined;
+
+  if (
+    rawError &&
+    (phase === "unreachable" || phase === "reconnecting" || phase === "connecting") &&
+    classifyUserError(rawError, t).kind === "protocol_mismatch"
+  ) {
+    return {
+      title: t("conn.guide.protocolMismatchTitle", { name: displayName }),
+      body: t("conn.guide.protocolMismatchBody"),
+      ...(cachedNote ? { note: cachedNote } : {}),
+      primaryAction: "retry",
+      showGuideLink: false,
+    };
+  }
+
+  switch (phase) {
+    case "no_host":
+      return {
+        title: t("conn.guide.noHostTitle"),
+        body: t("conn.guide.noHostBody"),
+        primaryAction: canPairRemote ? "pair" : "open_settings",
+        showGuideLink: true,
+      };
+    case "all_paused":
+      return {
+        title: t("conn.guide.pausedTitle"),
+        body: t("conn.guide.pausedBody"),
+        ...(cachedNote ? { note: cachedNote } : {}),
+        primaryAction: "connect_paused",
+        showGuideLink: false,
+      };
+    case "device_offline":
+      return {
+        title: t("conn.guide.offlineTitle"),
+        body: t("conn.guide.offlineBody"),
+        ...(cachedNote ? { note: cachedNote } : {}),
+        primaryAction: "retry",
+        showGuideLink: false,
+      };
+    case "unauthorized":
+      return {
+        title: t("conn.guide.unauthorizedTitle"),
+        body: canPairRemote ? t("conn.guide.unauthorizedBody") : t("conn.guide.unauthorizedWebBody"),
+        primaryAction: canPairRemote ? "pair" : "open_settings",
+        showGuideLink: Boolean(overview.isRemoteOnly) || platformKind === "mobile",
+      };
+    case "unreachable": {
+      let body: string;
+      if (isRemoteDisplay || platformKind === "mobile") {
+        const paths = displaySource?.paths ?? [];
+        const hasOnlyLan = paths.length === 1 && paths[0] === "lan";
+        const hasTailscaleOnly = paths.includes("tailscale") && !paths.includes("relay");
+        body = hasOnlyLan
+          ? t("conn.guide.unreachableLanOnly")
+          : hasTailscaleOnly
+            ? t("conn.guide.unreachableTailscale")
+            : t("conn.guide.unreachableRemote");
+      } else {
+        body = t("conn.guide.unreachableWeb");
+      }
+      return {
+        title: t("conn.guide.unreachableTitle", { name: displayName }),
+        body,
+        ...(cachedNote ? { note: cachedNote } : {}),
+        primaryAction: "retry",
+        showGuideLink: false,
+      };
+    }
+    case "local_stopped":
+      return {
+        title: displayName,
+        body: localCtrl.describeStatus(null),
+        ...(cachedNote ? { note: cachedNote } : {}),
+        primaryAction: localCtrl.canStart ? "start_local" : "open_settings",
+        showGuideLink: false,
+      };
+    case "local_failed": {
+      const occupantLine = localCtrl.describeOccupant();
+      return {
+        title: localCtrl.isRuntimeMissing
+          ? t("host.diag.stageRuntimeMissingTitle")
+          : localCtrl.status?.operation?.outcome === "failed"
+            ? t("host.diag.stageFailedTitle")
+            : t("host.diag.stageCrashedTitle"),
+        body: localCtrl.describeStatus(rawError),
+        ...(occupantLine ? { note: occupantLine } : cachedNote ? { note: cachedNote } : {}),
+        primaryAction: localCtrl.canStart ? "start_local" : "open_settings",
+        showGuideLink: false,
+      };
+    }
+    case "local_blocked": {
+      const occupantLine = localCtrl.describeOccupant();
+      return {
+        title: displayName,
+        body: localCtrl.describeStatus(null),
+        ...(occupantLine ? { note: occupantLine } : cachedNote ? { note: cachedNote } : {}),
+        primaryAction: "open_settings",
+        showGuideLink: false,
+      };
+    }
+    default:
+      return null;
+  }
+}
+
+// ── Main Workbench hooks ─────────────────────────────────────────────────────
+
+function useActiveHostSource(): {
+  activeSource: HostSourceSummary | undefined;
+  hostSources: HostSourceSummary[] | undefined;
+  connection: ConnectionStatus;
+  connectionError: string | null;
+  hostName: string;
+} {
+  const api = useShell();
+  const destId = useUi((s) => s.dest);
+  const ws = useUi((s) => s.ws);
+  const selectedPetId = useUi((s) => (s.dest === "pet" ? (s.selectedPetRef?.petId ?? null) : null));
+  const key = useUi((s) => (api.dests[s.dest].Single ? null : groupActiveKey(api.group(s))));
+  const compSessionId = useComputerDestStore((s) =>
+    destId === "computer" && s.route.view === "session" ? s.route.sessionId : null,
+  );
+  const connection = useHostTree((s) => s.connection);
+  const connectionError = useHostTree((s) => s.connectionError);
+  const hostName = useHostTree((s) => s.host?.name ?? "");
+  const hostSources = useHostTree((s) => s.hostSources);
+  const activeWsId = useHostTree((s) => {
+    const dest = api.dests[destId];
+    return (key && dest.tabs?.wsOf?.(key, s, api.ui.getState())) || ws;
+  });
+  const compSession = useHostTree((s) =>
+    compSessionId ? (s.computerSessions?.find((x) => x.id === compSessionId) ?? null) : null,
+  );
+  const activePetHostId = useHostTree((s) => {
+    if (destId !== "pet") return null;
+    const tabPetId = key ? petIdOfTabKey(key) : null;
+    const pets = s.allPets ?? s.pets ?? [];
+    const targetId = tabPetId ?? selectedPetId ?? s.primaryPetId ?? null;
+    const pet = (targetId ? pets.find((p) => p.petId === targetId) : undefined) ?? pets[0];
+    return pet?.hostId ?? null;
+  });
+
+  const activeSource = useMemo(() => {
+    if (destId === "computer" && compSessionId) {
+      const matched = getHostSourceForSession(api.host, compSession, compSessionId);
+      if (matched) return matched;
+    }
+    if (destId === "pet" && activePetHostId) {
+      const matched = hostSources?.find((s) => s.host?.id === activePetHostId);
+      if (matched) return matched;
+    }
+    if (destId === "workbench" && key?.startsWith("project:")) {
+      const matched = api.host.directory?.sourceForProject(key.slice(8));
+      if (matched) return matched;
+    }
+    if (activeWsId) {
+      const matched = api.host.directory?.sourceForWorkspace(activeWsId);
+      if (matched) return matched;
+    }
+    return hostSources?.find((s) => s.local) ?? hostSources?.find((s) => s.enabled) ?? hostSources?.[0];
+  }, [activePetHostId, activeWsId, api.host, compSession, compSessionId, destId, hostSources, key]);
+
+  return { activeSource, hostSources, connection, connectionError, hostName };
+}
+
+export interface ConnectionOverview {
+  phase: ConnectionPhase;
+  dotState: HostDotState;
+  activeSource: HostSourceSummary | undefined;
+  displaySource: HostSourceSummary | undefined;
+  hostSources: HostSourceSummary[] | undefined;
+  isMultiHost: boolean;
+  isRemoteOnly: boolean;
+  isRemoteActive: boolean;
+  isRemoteDisplay: boolean;
+  isBusy: boolean;
+  isDegraded: boolean;
+  otherDegradedCount: number;
+  otherDegradedHasAuthError: boolean;
+  graceElapsed: boolean;
+  stalled: boolean;
+  manualRetrying: boolean;
+  online: boolean;
+  displayName: string;
+  statusText: string;
+  tipText: string;
+  rawError: string | null;
+  syncWarnings: readonly HostSyncWarning[];
+  rttMs: number | null;
+  fleetSummary: HostFleetSummary;
+  hasCachedContent: boolean;
+  localCtrl: LocalHostControlView;
+  retry: (hostKey?: string) => Promise<void>;
+  connectPausedHosts: () => Promise<void>;
+}
+
+export function useConnectionOverview(): ConnectionOverview {
+  const api = useShell();
+  const t = useT();
+  const online = useOnlineStatus();
+  const { activeSource, hostSources, connection, connectionError, hostName } = useActiveHostSource();
+  const storeSyncWarnings = useHostTree((s) => s.syncWarnings);
+  const hasCachedContent = useHostTree((s) => s.workspaces.length > 0 || s.agents.length > 0);
+  const isRemoteOnly = isRemoteOnlyPlatform(api.platform);
+
+  const enabledHostCount = useMemo(() => hostSources?.filter((s) => s.enabled).length ?? 0, [hostSources]);
+  const isMultiHost = enabledHostCount > 1;
+  const activeConn = sourceDotState(activeSource, connection);
+  const isRemoteActive = !!activeSource && !activeSource.local;
+  const degradedRemote = useMemo(() => hostSources?.find((s) => s.enabled && s.connection !== "live"), [hostSources]);
+  const displaySource =
+    activeConn !== "live"
+      ? activeSource
+      : isRemoteActive
+        ? activeSource
+        : (degradedRemote ?? (isMultiHost ? activeSource : undefined));
+  const otherDegradedHosts = useMemo(
+    () => hostSources?.filter((s) => s.enabled && s.key !== displaySource?.key && s.connection !== "live") ?? [],
+    [displaySource?.key, hostSources],
+  );
+  const otherDegradedCount = otherDegradedHosts.length;
+  const otherDegradedHasAuthError = otherDegradedHosts.some((s) => s.connection === "unauthorized");
+  const displayConn = displaySource ? sourceDotState(displaySource, connection) : activeConn;
+  const isRemoteDisplay = isRemoteOnly || (!!displaySource && !displaySource.local);
+
+  const localStoppedOrDown = !isRemoteDisplay && displayConn !== "live" && (!displaySource || displaySource.local);
+  const localCtrl = useLocalHostControl({ enabled: localStoppedOrDown });
+  const localBlocked = Boolean(localStoppedOrDown && localCtrl.supported && localCtrl.isBlocked);
+  const localFailed = Boolean(
+    localStoppedOrDown && localCtrl.supported && !localCtrl.starting && !localBlocked && localCtrl.hasFailure,
+  );
+  const localStoppedCleanly = Boolean(
+    localStoppedOrDown &&
+      localCtrl.supported &&
+      !localCtrl.starting &&
+      !localBlocked &&
+      !localFailed &&
+      localCtrl.status &&
+      (localCtrl.status.state === "closed" || localCtrl.status.state === "absent"),
+  );
+
+  // Only count as an active reconnect episode when a real Host is actually being retried.
+  const isNoHost = isRemoteOnly && Array.isArray(hostSources) && hostSources.length === 0;
+  const isAllPaused = Boolean(
+    (hostSources && hostSources.length > 0 && hostSources.every((s) => !s.enabled)) ||
+      (displaySource && !displaySource.enabled),
+  );
+  const isLoopbackHost = !isRemoteDisplay && isLoopbackUrl(api.host.client.baseUrl);
+  const isDeviceOffline = !online && (isRemoteDisplay || !isLoopbackHost);
+  const tryingKind: "connecting" | "reconnecting" | null =
+    !isNoHost &&
+    !isAllPaused &&
+    !isDeviceOffline &&
+    !localStoppedCleanly &&
+    !localFailed &&
+    !localBlocked &&
+    !localCtrl.starting &&
+    !localCtrl.recovering &&
+    (displayConn === "connecting" || displayConn === "reconnecting")
+      ? displayConn
+      : null;
+
+  const tracker = useConnectionTracker(api.host, tryingKind);
+
+  // Only start a fresh active-retry window when network actually recovers (offline -> online).
+  const prevOnlineRef = useRef(online);
+  useEffect(() => {
+    const recovered = !prevOnlineRef.current && online;
+    prevOnlineRef.current = online;
+    if (recovered && tryingKind !== null) {
+      markConnectionRetryStarted(api.host, MANUAL_RETRY_WINDOW_MS);
+    }
+  }, [api.host, online, tryingKind]);
+
+  const phase = classifyConnectionPhase({
+    platformKind: api.platform.kind,
+    isRemoteOnly,
+    hostSources,
+    displaySource,
+    displayConn,
+    isRemoteDisplay,
+    online,
+    isLoopbackHost,
+    localSupported: localCtrl.supported,
+    localStarting: localCtrl.starting || localCtrl.recovering,
+    localBlocked,
+    localFailed,
+    localStoppedCleanly,
+    stalled: tracker.stalled,
+    manualRetrying: tracker.manualRetrying,
+  });
+
+  const isBusy = phase === "local_starting" || phase === "connecting" || phase === "reconnecting";
+  const isDegraded = phase !== "live";
+
+  const displayName =
+    phase === "no_host"
+      ? t("conn.noHost")
+      : sourceDisplayName(displaySource) ||
+        (displaySource?.local === false ? displaySource.key : hostName || t("host.localService"));
+
+  const fleetSummary = useMemo(() => computeHostFleetSummary(hostSources, connection), [connection, hostSources]);
+
+  const statusText = (() => {
+    switch (phase) {
+      case "live":
+        return t("conn.live");
+      case "no_host":
+        return t("conn.noHost");
+      case "all_paused":
+        return t("conn.paused");
+      case "local_starting":
+        return localCtrl.recovering ? t("host.diag.recovering") : t("host.chipStarting");
+      case "local_blocked": {
+        const diag = localCtrl.diagnostics;
+        if (diag && (diag.issue === "port_conflict_ramulus" || diag.issue === "port_conflict_foreign")) {
+          return t("host.chipPortBusy", { port: diag.port });
+        }
+        return t("host.chipBlocked");
+      }
+      case "local_failed":
+        return localCtrl.isRuntimeMissing
+          ? t("host.chipRuntimeMissing")
+          : localCtrl.status?.operation?.outcome === "failed"
+            ? t("host.chipStartFailed")
+            : t("host.chipCrashed");
+      case "local_stopped":
+        return t("host.chipStopped");
+      case "device_offline":
+        return t("conn.deviceOffline");
+      case "unauthorized":
+        return t("conn.authExpired");
+      case "unreachable":
+        return t("conn.unreachable");
+      case "connecting":
+        return t("conn.connecting");
+      case "reconnecting":
+        return t("conn.reconnecting");
+    }
+  })();
+
+  const dotState: HostDotState = (() => {
+    switch (phase) {
+      case "live":
+        return "live";
+      case "no_host":
+      case "all_paused":
+      case "device_offline":
+        return "offline";
+      case "unauthorized":
+        return "unauthorized";
+      case "connecting":
+      case "local_starting":
+        return "connecting";
+      case "reconnecting":
+      case "unreachable":
+      case "local_stopped":
+      case "local_failed":
+      case "local_blocked":
+        return "reconnecting";
+    }
+  })();
+
+  const rttMs =
+    !displaySource?.local && (phase === "live" || displayConn === "live" || typeof displaySource?.rttMs === "number")
+      ? typeof displaySource?.rttMs === "number" && Number.isFinite(displaySource.rttMs)
+        ? Math.round(displaySource.rttMs)
+        : null
+      : null;
+
+  const syncWarnings: readonly HostSyncWarning[] = useMemo(() => {
+    if (displaySource?.syncWarnings && displaySource.syncWarnings.length > 0) {
+      return displaySource.syncWarnings;
+    }
+    if (hostSources && hostSources.length > 0) {
+      const merged = hostSources.flatMap((s) => (s.enabled && s.syncWarnings ? s.syncWarnings : []));
+      if (merged.length > 0) return merged;
+    }
+    return storeSyncWarnings ?? EMPTY_SYNC_WARNINGS;
+  }, [displaySource?.syncWarnings, hostSources, storeSyncWarnings]);
+
+  const rawError = phase === "no_host" || phase === "all_paused" ? null : (displaySource?.error ?? connectionError);
+  const tipText =
+    phase === "no_host"
+      ? t("conn.guide.noHostTitle")
+      : localStoppedOrDown && localCtrl.supported
+        ? `${displayName} · ${localCtrl.describeStatus(rawError)}`
+        : phase === "device_offline"
+          ? t("conn.guide.offlineTitle")
+          : rawError
+            ? `${displayName} · ${formatUserError(rawError, t)}`
+            : `${displayName} · ${statusText}`;
+
+  const retry = useCallback(
+    async (hostKey?: string) => {
+      markConnectionRetryStarted(api.host, MANUAL_RETRY_WINDOW_MS);
+      try {
+        if (api.host.directory) {
+          await api.host.directory.recheck(hostKey, { reason: "manual" });
+        } else {
+          await api.host.recheck?.({ resetBackoff: true, force: true, waitForAttempt: true });
+        }
+        if (localCtrl.supported && (!hostKey || hostKey === "local")) {
+          localCtrl.refreshStatus(true);
+        }
+      } finally {
+        const nextState = api.host.getState();
+        const stillDown = hostKey
+          ? (nextState.hostSources?.find((s) => s.key === hostKey)?.connection ?? nextState.connection) !== "live"
+          : nextState.connection !== "live";
+        finishConnectionRetryEarly(api.host, stillDown);
+      }
+    },
+    [api.host, localCtrl],
+  );
+
+  const connectPausedHosts = useCallback(async () => {
+    const dir = api.host.directory;
+    if (!dir) return;
+    const paused = (api.host.getState().hostSources ?? []).filter((s) => !s.local && !s.enabled);
+    if (!paused.length) return;
+    markConnectionRetryStarted(api.host, MANUAL_RETRY_WINDOW_MS);
+    await Promise.all(paused.map((s) => dir.connect(s.key, true)));
+  }, [api.host]);
+
+  return {
+    phase,
+    dotState,
+    activeSource,
+    displaySource,
+    hostSources,
+    isMultiHost,
+    isRemoteOnly,
+    isRemoteActive,
+    isRemoteDisplay,
+    isBusy,
+    isDegraded,
+    otherDegradedCount,
+    otherDegradedHasAuthError,
+    graceElapsed: tracker.graceElapsed,
+    stalled: tracker.stalled,
+    manualRetrying: tracker.manualRetrying,
+    online,
+    displayName,
+    statusText,
+    tipText,
+    rawError,
+    syncWarnings,
+    rttMs,
+    fleetSummary,
+    hasCachedContent,
+    localCtrl,
+    retry,
+    connectPausedHosts,
+  };
+}

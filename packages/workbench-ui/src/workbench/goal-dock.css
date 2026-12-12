@@ -1,0 +1,246 @@
+.goal-dock {
+  --goal-ink: var(--status-running);
+  container: goal / inline-size;
+  color: var(--text);
+  background: color-mix(in oklab, var(--goal-ink) 5%, var(--raised));
+  border: 1px solid color-mix(in oklab, var(--goal-ink) 21%, var(--hairline));
+  border-radius: var(--radius-card);
+  margin-bottom: 8px;
+  font-size: var(--text-control);
+  transition:
+    background var(--motion-surface) var(--ease-standard),
+    border-color var(--motion-surface) var(--ease-standard);
+}
+.cbar .chip.goal-mode {
+  color: var(--status-running);
+  background: color-mix(in oklab, currentColor 9%, transparent);
+  flex: none;
+  gap: 5px;
+  border-radius: var(--radius-pill);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+.cbar .chip.goal-mode .i.xs {
+  width: 12px;
+  height: 12px;
+}
+/* Give the goal a stable label before compressing the optional toolbar labels. */
+@container composer (max-width: 800px) {
+  .cbar:not([data-mobile]):has(.goal-mode) > .l {
+    flex: none;
+    max-width: 54%;
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick .orch-chip-lbl {
+    display: none;
+  }
+  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick {
+    flex: none;
+  }
+}
+@container composer (max-width: 695px) {
+  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick {
+    width: 30px;
+    padding: 0;
+    justify-content: center;
+  }
+  .cbar:not([data-mobile]):has(.goal-mode) .chip.orch-pick .i.xs,
+  .cbar:not([data-mobile]):has(.goal-mode):has(.orch-pick) .chip.prof .lbl-opt {
+    display: none;
+  }
+}
+@container composer (max-width: 570px) {
+  .cbar .chip.goal-mode {
+    padding-inline: 7px;
+  }
+}
+@container composer (max-width: 490px) {
+  .cbar:not([data-mobile]) .chip.goal-mode span {
+    display: none;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .cbar .chip.goal-mode:hover {
+    background: color-mix(in oklab, currentColor 15%, transparent);
+  }
+}
+.goal-shortcuts {
+  margin: 0 0 4px;
+}
+.goal-shortcuts .goal-actions {
+  justify-content: flex-start;
+}
+.goal-preview {
+  overflow: auto;
+  max-height: min(28dvh, 184px);
+}
+.goal-preview > .goal-row {
+  padding: 6px 10px;
+}
+.goal-guide {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.goal-hint {
+  color: var(--secondary);
+  margin-top: 3px;
+  line-height: 1.4;
+}
+.goal-preview > .goal-actions {
+  padding: 0 8px 6px;
+  justify-content: flex-start;
+}
+.user-goal-command {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--secondary);
+  font-weight: 600;
+  font-size: var(--text-control);
+  margin-block-end: 5px;
+}
+.goal-guide code,
+.user-goal-command code {
+  font-weight: 500;
+  color: var(--text);
+}
+.goal-dock[data-state="paused"] {
+  --goal-ink: var(--secondary);
+}
+.goal-dock[data-state="complete"] {
+  --goal-ink: var(--status-ok);
+}
+.goal-dock:is([data-state="blocked"], [data-state="budgetLimited"], [data-state="usageLimited"]) {
+  --goal-ink: var(--status-attention);
+}
+.goal-row,
+.goal-summary,
+.goal-details,
+.goal-actions,
+.goal-details > span {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+}
+.goal-row {
+  padding: 4px 8px 4px 5px;
+}
+.goal-summary {
+  flex: 1;
+  padding: 2px 5px 2px 2px;
+  min-height: 34px;
+  color: inherit;
+  text-align: start;
+  border-radius: var(--radius-pill);
+}
+.goal-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  color: var(--goal-ink);
+  background: color-mix(in oklab, var(--goal-ink) 11%, transparent);
+}
+.goal-label {
+  font-weight: 600;
+}
+.goal-status {
+  font-weight: 600;
+  color: color-mix(in oklab, var(--goal-ink) 76%, var(--text));
+}
+.goal-summary > .i {
+  flex: none;
+  color: var(--secondary);
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+.goal-summary[aria-expanded="true"] > .i {
+  transform: rotate(90deg);
+}
+.goal-title {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.goal-toggle {
+  flex: none;
+}
+.goal-info {
+  margin: 0 14px;
+  padding: 8px 0;
+  border-top: 1px solid var(--hairline);
+  max-height: min(30dvh, 240px);
+  overflow: auto;
+}
+.goal-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  font-size: var(--text-body);
+}
+.goal-count,
+.goal-details {
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
+}
+.goal-details {
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 6px;
+}
+.goal-details > span {
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+.goal-actions {
+  flex-wrap: wrap;
+  margin-inline-start: auto;
+  gap: 4px;
+}
+@container goal (max-width: 500px) {
+  .goal-count {
+    display: none;
+  }
+  .goal-row,
+  .goal-summary {
+    gap: 5px;
+  }
+  .goal-status {
+    max-width: 34cqi;
+    overflow-wrap: anywhere;
+  }
+  .goal-toggle.btn {
+    padding-inline: 10px;
+  }
+  .goal-details {
+    gap: 6px 10px;
+  }
+  .goal-actions {
+    flex-basis: 100%;
+    justify-content: flex-end;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .goal-summary:hover {
+    background: var(--hover);
+  }
+}
+@media (pointer: coarse) {
+  .goal-summary,
+  .goal-shortcuts .btn,
+  .goal-dock .btn {
+    min-height: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cbar .chip.goal-mode,
+  .goal-dock,
+  .goal-summary > .i {
+    transition: none;
+  }
+}

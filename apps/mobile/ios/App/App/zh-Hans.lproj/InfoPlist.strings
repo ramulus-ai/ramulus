@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "Ramulus 使用相机扫描 Host 配对二维码或在对话中拍摄附加照片。";
+"NSFaceIDUsageDescription" = "开启生物识别锁后，Ramulus 使用面容 ID 解锁对已配对远程 Host 的访问。";
+"NSLocalNetworkUsageDescription" = "Ramulus 使用本地网络在局域网内发现并直连已配对的 Ramulus Host。";
+"NSMicrophoneUsageDescription" = "Ramulus 使用麦克风听写或录制音频附件。听写时，录音可能发送至转写 Host 或系统语音服务。";
+"NSPhotoLibraryUsageDescription" = "Ramulus 访问相册以便在对话中附加图片或导入 Host 配对二维码。";
+"NSSpeechRecognitionUsageDescription" = "系统语音服务可能将录音发送至 Apple，把听写内容转成草稿。";

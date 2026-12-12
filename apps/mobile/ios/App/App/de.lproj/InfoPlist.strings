@@ -1,0 +1,6 @@
+"NSCameraUsageDescription" = "Ramulus verwendet die Kamera zum Scannen von Host-Kopplungs-QR-Codes und zum Anhängen von Fotos an Unterhaltungen.";
+"NSFaceIDUsageDescription" = "Ramulus verwendet Face ID zum Entsperren deiner gekoppelten Remote-Hosts, wenn die biometrische Sperre aktiviert ist.";
+"NSLocalNetworkUsageDescription" = "Ramulus erkennt und verbindet sich direkt mit deinen gekoppelten Ramulus-Hosts im lokalen WLAN.";
+"NSMicrophoneUsageDescription" = "Ramulus nimmt Diktate und Audioanhänge auf. Diktate können an deinen Transkriptions-Host oder den Sprachdienst des Systems gesendet werden.";
+"NSPhotoLibraryUsageDescription" = "Ramulus greift auf deine Fotomediathek zu, um Bilder an Unterhaltungen anzuhängen oder Host-QR-Codes zu importieren.";
+"NSSpeechRecognitionUsageDescription" = "Der Sprachdienst des Systems kann Audio an Apple senden, um dein Diktat in einen Entwurf umzuwandeln.";

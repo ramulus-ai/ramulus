@@ -1,0 +1,592 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createAgentAdapters, createFakeAdapter } from "@ramulus/agents";
+import type { Command, CommandInput, CommandType } from "@ramulus/core";
+import { afterEach, describe, expect, it } from "vitest";
+import { executeCommand } from "./application/commands.ts";
+import type { HostConfig } from "./config.ts";
+import { createHost, type HostInstance } from "./host.ts";
+import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const f of cleanup.splice(0).reverse()) await f();
+});
+
+function setupHost(dir = mkdtempSync(join(tmpdir(), "ramulus-subagent-host-")), adapter = createControlledAdapter()) {
+  const config: HostConfig = {
+    home: dir,
+    dataDir: join(dir, "host"),
+    spacesDir: join(dir, "spaces"),
+    personalDir: join(dir, "spaces", "Personal"),
+    worktreesDir: join(dir, "spaces", "Worktrees"),
+    host: "127.0.0.1",
+    port: 0,
+    webDist: null,
+    hostName: "Subagent Test Host",
+  };
+  const host = createHost(config, {
+    adapters: [adapter],
+    probeOnStart: false,
+    runtime: { flushMs: 5, stopTimeoutMs: 50 },
+  });
+  cleanup.push(
+    () => rmSync(dir, { recursive: true, force: true }),
+    () => host.close(),
+  );
+  let seq = 0;
+  const cmd = <T extends CommandType>(type: T, input: CommandInput<T>, commandId = `sub-${++seq}-cmd`) =>
+    executeCommand(host, { ...input, type, commandId } as unknown as Command);
+  return { dir, config, host, adapter, cmd };
+}
+
+const until = async (cond: () => boolean, ms = 2500) => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting for condition");
+    await new Promise((r) => setTimeout(r, 5));
+  }
+};
+
+async function createParentAgent(h: ReturnType<typeof setupHost>) {
+  await h.host.executors.refresh();
+  const project = await h.cmd("project.create", { name: "Demo" });
+  const repoDir = join(h.dir, "repo");
+  mkdirSync(repoDir, { recursive: true });
+  writeFileSync(join(repoDir, "README.md"), "# Demo\n");
+  const ws = await h.cmd("workspace.add", {
+    projectId: project.result?.projectId ?? "",
+    path: repoDir,
+    name: null,
+  });
+  const created = await h.cmd("agent.create", {
+    workspaceId: ws.result?.workspaceId ?? "",
+    parentId: null,
+    executor: h.adapter.id,
+    model: null,
+    effort: null,
+    permissionMode: "auto",
+    text: "Run parallel subagents",
+    mentions: [],
+  });
+  const parentId = created.result?.agentId ?? "";
+  await until(() => h.adapter.sessions.length === 1 && h.adapter.sessions[0]!.sent.length === 1);
+  return { workspaceId: ws.result?.workspaceId ?? "", parentId, session: h.adapter.sessions[0]! };
+}
+
+describe("Host native subagent child-Agent projection", () => {
+  it("projects multi-level native subagents into child Agents, isolates streaming, and enforces command guards + context-carry fork", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+
+    // 1. Spawn primary native subagent and stream reasoning + tool + text + plan into it.
+    session.emit({
+      type: "subagent.started",
+      subagentId: "native-sub-1",
+      parentToolCallId: "tc-sub-1",
+      title: "Audit auth routes",
+      role: "reviewer",
+      prompt: "Inspect auth middleware for expiry checks",
+      model: "claude-sonnet-4-6",
+    });
+
+    await until(() => h.host.repo.agents().some((a) => a.nativeSubagent?.nativeId === "native-sub-1"));
+    const sub1 = h.host.repo.agents().find((a) => a.nativeSubagent?.nativeId === "native-sub-1")!;
+    expect(sub1.parentId).toBe(parentId);
+    expect(sub1.nativeSubagent).toMatchObject({
+      nativeId: "native-sub-1",
+      ownerAgentId: parentId,
+      parentToolCallId: "tc-sub-1",
+      role: "reviewer",
+    });
+    expect(sub1.state).toBe("running");
+
+    // Parent conversation has a linked `subagent` item pointing to `sub1.id`.
+    const parentSubCard = h.host.runtime.items(parentId).find((i) => i.kind === "subagent");
+    expect(parentSubCard).toMatchObject({
+      kind: "subagent",
+      subagentId: "native-sub-1",
+      childAgentId: sub1.id,
+      role: "reviewer",
+      model: "claude-sonnet-4-6",
+      status: "running",
+    });
+
+    // Stream child activity (must land in `sub1`, NEVER pollute `parentId`).
+    session.emit({ type: "reasoning.delta", key: "r1", delta: "Checking middleware", subagentId: "native-sub-1" });
+    session.emit({ type: "reasoning.done", key: "r1", text: "Checking middleware", subagentId: "native-sub-1" });
+    session.emit({
+      type: "tool.started",
+      callId: "child-call-1",
+      toolKind: "read",
+      title: "Read auth.ts",
+      input: { path: "src/auth.ts" },
+      locations: [],
+      subagentId: "native-sub-1",
+    });
+    session.emit({
+      type: "tool.done",
+      callId: "child-call-1",
+      status: "completed",
+      output: "export function verify() {}",
+      exitCode: 0,
+      diffs: null,
+      subagentId: "native-sub-1",
+    });
+    session.emit({
+      type: "plan.updated",
+      entries: [{ text: "Check JWT", status: "completed" }],
+      subagentId: "native-sub-1",
+    });
+    session.emit({ type: "text.delta", key: "m1", delta: "Token expiry verified.", subagentId: "native-sub-1" });
+    session.emit({ type: "text.done", key: "m1", text: "Token expiry verified.", subagentId: "native-sub-1" });
+
+    // 2. Spawn nested level-2 sub-subagent under native-sub-1 (non-streaming output-only).
+    session.emit({
+      type: "subagent.started",
+      subagentId: "native-sub-2",
+      parentSubagentId: "native-sub-1",
+      parentToolCallId: "tc-sub-2",
+      title: "Check JWT skew",
+      role: "explore",
+    });
+    session.emit({
+      type: "subagent.done",
+      subagentId: "native-sub-2",
+      status: "completed",
+      summary: "Clock skew tolerance is 30s",
+      output: "Clock skew tolerance is configured to 30 seconds in jwt.ts.",
+    });
+
+    // Complete level-1 subagent and parent turn.
+    session.emit({
+      type: "subagent.done",
+      subagentId: "native-sub-1",
+      status: "completed",
+      summary: "All auth checks pass",
+    });
+    session.emit({ type: "text.done", key: "p1", text: "Parent summary done." });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+
+    await until(() => h.host.repo.agent(parentId)?.state === "idle");
+
+    // Verify nested child tree & isolated transcripts.
+    const sub2 = h.host.repo.agents().find((a) => a.nativeSubagent?.nativeId === "native-sub-2")!;
+    expect(sub2.parentId).toBe(sub1.id);
+    expect(sub2.nativeSubagent?.ownerAgentId).toBe(parentId);
+    expect(sub2.state).toBe("done");
+    expect(h.host.repo.agent(sub1.id)?.state).toBe("done");
+
+    const parentItems = h.host.runtime.items(parentId);
+    expect(parentItems.some((i) => i.kind === "tool_call" && i.callId === "child-call-1")).toBe(false);
+    expect(parentItems.some((i) => i.kind === "agent_message" && i.text.includes("Token expiry verified"))).toBe(false);
+    expect(parentItems.find((i) => i.kind === "subagent")).toMatchObject({
+      childAgentId: sub1.id,
+      status: "completed",
+      summary: "All auth checks pass",
+    });
+
+    const sub1Items = h.host.runtime.items(sub1.id);
+    expect(sub1Items.map((i) => i.kind)).toEqual(
+      expect.arrayContaining(["user_message", "reasoning", "tool_call", "plan", "agent_message", "subagent"]),
+    );
+    expect(sub1Items.find((i) => i.kind === "user_message")).toMatchObject({
+      text: "Inspect auth middleware for expiry checks",
+    });
+    expect(sub1Items.find((i) => i.kind === "subagent")).toMatchObject({
+      childAgentId: sub2.id,
+      status: "completed",
+    });
+
+    // Output-only sub-subagent synthesized an `agent_message` from `output`.
+    const sub2Items = h.host.runtime.items(sub2.id);
+    expect(sub2Items.find((i) => i.kind === "agent_message")).toMatchObject({
+      text: "Clock skew tolerance is configured to 30 seconds in jwt.ts.",
+    });
+
+    // 3. Managed-by-parent command guards reject independent mutations & attaching child Agents.
+    for (const bad of [
+      h.cmd("agent.send", { agentId: sub1.id, text: "hi", mentions: [], mode: "steer" }),
+      h.cmd("agent.stop", { agentId: sub1.id }),
+      h.cmd("agent.configure", { agentId: sub1.id, model: "other", effort: null, permissionMode: "auto" }),
+      h.cmd("agent.compact", { agentId: sub1.id }),
+      h.cmd("agent.resetNativeSession", { agentId: sub1.id }),
+      h.cmd("agent.carriedContext.update", { agentId: sub1.id, itemId: "i-fake", markdown: "no" }),
+      h.cmd("agent.create", {
+        workspaceId: sub1.workspaceId,
+        parentId: sub1.id,
+        executor: h.adapter.id,
+        model: null,
+        effort: null,
+        permissionMode: "auto",
+        text: "child under native subagent",
+        mentions: [],
+      }),
+    ]) {
+      const receipt = await bad;
+      expect(receipt.status).toBe("rejected");
+      expect(receipt.error?.code).toBe("unsupported");
+    }
+
+    // 3b. User rename persists and is not overwritten by subsequent runtime updates.
+    const renamed = await h.cmd("agent.rename", { agentId: sub1.id, title: "Pinned Auth Name" });
+    expect(renamed.status).toBe("accepted");
+    session.emit({ type: "subagent.updated", subagentId: "sub-1", title: "Runtime Overwrite Attempt" });
+    await until(() => h.host.repo.agent(sub1.id)?.title === "Pinned Auth Name");
+    expect(h.host.repo.agent(sub1.id)?.title).toBe("Pinned Auth Name");
+
+    // 4. Forking a native subagent rejects `native` mode and uses `context_carry` to create a standalone interactive Agent.
+    const nativeFork = await h.cmd("agent.fork", { agentId: sub1.id, mode: "native" });
+    expect(nativeFork.status).toBe("rejected");
+    expect(nativeFork.error?.code).toBe("unsupported");
+
+    const autoFork = await h.cmd("agent.fork", { agentId: sub1.id, title: "Continue auth audit" });
+    expect(autoFork.status).toBe("accepted");
+    expect(autoFork.result?.forkMode).toBe("context_carry");
+    const forkedAgent = h.host.repo.agent(autoFork.result?.agentId ?? "")!;
+    expect(forkedAgent.nativeSubagent).toBeNull();
+    expect(forkedAgent.parentId).toBeNull();
+    expect(forkedAgent.forkOf).toBe(sub1.id);
+  });
+
+  it("keeps background native subagents alive past parent turn.done and recovers cleanly as interrupted after Host restart", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+
+    session.emit({
+      type: "subagent.started",
+      subagentId: "bg-sub-1",
+      parentToolCallId: "tc-bg-1",
+      title: "Background indexer",
+      role: "explore",
+      background: true,
+    });
+    session.emit({ type: "text.done", key: "p1", text: "Launched background task." });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+
+    await until(() => h.host.repo.agent(parentId)?.state === "idle");
+
+    const bgSub = h.host.repo.agents().find((a) => a.nativeSubagent?.nativeId === "bg-sub-1")!;
+    expect(bgSub.state).toBe("running");
+    expect(h.host.runtime.isActive(bgSub.id)).toBe(true);
+
+    // Background subagent streams text after parent turn ended.
+    session.emit({ type: "text.delta", key: "bg-m1", delta: "Indexed 42 files", subagentId: "bg-sub-1" });
+    await until(() =>
+      h.host.runtime.items(bgSub.id).some((i) => i.kind === "agent_message" && i.text.includes("Indexed 42 files")),
+    );
+
+    // Flush & simulate abrupt Host restart: recovery must mark native subagent `interrupted` (NOT `unknown`).
+    h.host.runtime.flushLiveState();
+    await h.host.close();
+
+    const restarted: HostInstance = createHost(h.config, {
+      adapters: [createControlledAdapter()],
+      probeOnStart: false,
+      runtime: { flushMs: 5, stopTimeoutMs: 50 },
+    });
+    cleanup.push(() => restarted.close());
+
+    const recovered = restarted.repo.agent(bgSub.id)!;
+    expect(recovered.state).toBe("interrupted");
+    expect(recovered.nativeSubagent?.nativeId).toBe("bg-sub-1");
+    expect(restarted.repo.items(bgSub.id).some((i) => i.kind === "agent_message")).toBe(true);
+  });
+
+  it("projects Antigravity async invoke_subagent transcripts end-to-end through createAcpAdapter and survives Host restart", async () => {
+    const fakeAcpBin = resolve(import.meta.dirname, "../../../packages/agents/fixtures/fake-acp.mjs");
+    const agyAppData = mkdtempSync(join(tmpdir(), "ramulus-host-agy-sub-"));
+    cleanup.push(() => rmSync(agyAppData, { recursive: true, force: true }));
+
+    // Headless Linux has no desktop credential store. Keep the fixture independent of local accounts.
+    writeFileSync(join(agyAppData, "antigravity-oauth-token"), "fixture");
+    const agyAdapter = createAgentAdapters({
+      env: {
+        ...process.env,
+        HOME: agyAppData,
+        RAMULUS_AGENT_AGY_BIN: fakeAcpBin,
+        FAKE_ACP_AGY_STYLE: "1",
+        FAKE_ACP_SESSION_ID: "agy-host-e2e-parent-0001",
+        ANTIGRAVITY_APP_DATA_DIR: agyAppData,
+      },
+    }).find((a) => a.id === "agy");
+    expect(agyAdapter).toBeDefined();
+
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-subagent-agy-host-"));
+    const config: HostConfig = {
+      home: dir,
+      dataDir: join(dir, "host"),
+      spacesDir: join(dir, "spaces"),
+      personalDir: join(dir, "spaces", "Personal"),
+      worktreesDir: join(dir, "spaces", "Worktrees"),
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: "AGY Subagent E2E Host",
+    };
+    const host = createHost(config, {
+      adapters: [agyAdapter!],
+      probeOnStart: false,
+      runtime: { flushMs: 5, stopTimeoutMs: 50 },
+    });
+    cleanup.push(
+      () => rmSync(dir, { recursive: true, force: true }),
+      () => host.close(),
+    );
+    let seq = 0;
+    const cmd = <T extends CommandType>(type: T, input: CommandInput<T>) =>
+      executeCommand(host, { ...input, type, commandId: `agy-e2e-${++seq}` } as unknown as Command);
+
+    await host.executors.refresh();
+    const project = await cmd("project.create", { name: "AGY Demo" });
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n");
+    const ws = await cmd("workspace.add", {
+      projectId: project.result?.projectId ?? "",
+      path: repoDir,
+      name: null,
+    });
+    const created = await cmd("agent.create", {
+      workspaceId: ws.result?.workspaceId ?? "",
+      parentId: null,
+      executor: "agy",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      text: "agy-subagent-async",
+      mentions: [],
+    });
+    const parentId = created.result?.agentId ?? "";
+    expect(parentId, JSON.stringify(created.error)).toBeTruthy();
+
+    await until(() => host.repo.agent(parentId)?.state === "idle", 10_000);
+
+    const sub = host.repo.agents().find((a) => a.nativeSubagent?.ownerAgentId === parentId);
+    expect(sub).toBeDefined();
+    expect(sub!.title).toBe("Project Import Auditor");
+    expect(sub!.state).toBe("done");
+    expect(sub!.nativeSubagent?.background).toBe(true);
+
+    const subItems = host.runtime.items(sub!.id);
+    expect(subItems.map((i) => i.kind)).toEqual(
+      expect.arrayContaining(["user_message", "reasoning", "plan", "tool_call", "agent_message"]),
+    );
+    expect(subItems.find((i) => i.kind === "agent_message")).toMatchObject({
+      text: "# Import Flow Audit\n\nVerified multi-folder workspace registration and nested path guards.",
+    });
+
+    const parentSubCard = host.runtime.items(parentId).find((i) => i.kind === "subagent");
+    expect(parentSubCard).toMatchObject({
+      kind: "subagent",
+      childAgentId: sub!.id,
+      status: "completed",
+      summary: "# Import Flow Audit Verified multi-folder workspace registration and nested path guards.",
+    });
+
+    // Restart Host and verify persisted subagent transcript survives reload from SQLite.
+    host.runtime.flushLiveState();
+    await host.close();
+    const restarted = createHost(config, {
+      adapters: [agyAdapter!],
+      probeOnStart: false,
+      runtime: { flushMs: 5, stopTimeoutMs: 50 },
+    });
+    cleanup.push(() => restarted.close());
+    const reloadedItems = restarted.repo.items(sub!.id);
+    expect(reloadedItems.map((i) => i.kind)).toEqual(
+      expect.arrayContaining(["user_message", "reasoning", "plan", "tool_call", "agent_message"]),
+    );
+  }, 15_000);
+
+  it("persists codemode nestedCalls across Host restart without spawning child subagents and cancels running nested calls on stop", async () => {
+    const adapter = createFakeAdapter({
+      id: "pi",
+      name: "Pi",
+      protocol: "RPC",
+      capabilities: { permissionModes: ["auto"], subagents: true },
+      turns: [
+        [
+          {
+            kind: "event",
+            event: {
+              type: "tool.started",
+              callId: "cm-1",
+              toolKind: "execute",
+              title: "codemode",
+              input: { code: "return await tools.read({ path: 'README.md' });" },
+              locations: [],
+            },
+          },
+          {
+            kind: "event",
+            event: {
+              type: "tool.updated",
+              callId: "cm-1",
+              title: null,
+              outputDelta: null,
+              diffs: null,
+              locations: [{ path: "README.md", line: 1 }],
+              nestedCalls: [
+                {
+                  id: "cm-1/1",
+                  name: "read",
+                  toolKind: "read",
+                  summary: "README.md",
+                  status: "running",
+                  locations: [{ path: "README.md", line: 1 }],
+                },
+              ],
+            },
+          },
+          {
+            kind: "event",
+            event: {
+              type: "tool.done",
+              callId: "cm-1",
+              status: "completed",
+              output: "Script completed\nWall time 0.2 seconds\nOutput:\n# Demo",
+              exitCode: null,
+              diffs: null,
+              locations: [{ path: "README.md", line: 1 }],
+              nestedCalls: [
+                {
+                  id: "cm-1/1",
+                  name: "read",
+                  toolKind: "read",
+                  summary: "README.md",
+                  status: "completed",
+                  durationMs: 14,
+                  locations: [{ path: "README.md", line: 1 }],
+                },
+              ],
+            },
+          },
+          { kind: "event", event: { type: "text.done", key: "m1", text: "Done." } },
+        ],
+        [
+          {
+            kind: "event",
+            event: {
+              type: "tool.started",
+              callId: "cm-2",
+              toolKind: "execute",
+              title: "codemode",
+              input: { code: "await tools.bash({ command: 'sleep 30' });" },
+              locations: [],
+            },
+          },
+          {
+            kind: "event",
+            event: {
+              type: "tool.updated",
+              callId: "cm-2",
+              title: null,
+              outputDelta: null,
+              diffs: null,
+              nestedCalls: [
+                { id: "cm-2/1", name: "bash", toolKind: "execute", summary: "sleep 30", status: "running" },
+              ],
+            },
+          },
+          { kind: "hang" },
+        ],
+      ],
+    });
+
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-codemode-host-"));
+    const config: HostConfig = {
+      home: dir,
+      dataDir: join(dir, "host"),
+      spacesDir: join(dir, "spaces"),
+      personalDir: join(dir, "spaces", "Personal"),
+      worktreesDir: join(dir, "spaces", "Worktrees"),
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: "Codemode Host",
+    };
+    const host = createHost(config, {
+      adapters: [adapter],
+      probeOnStart: false,
+      runtime: { flushMs: 5, stopTimeoutMs: 50 },
+    });
+    cleanup.push(
+      () => rmSync(dir, { recursive: true, force: true }),
+      () => host.close(),
+    );
+    let seq = 0;
+    const cmd = <T extends CommandType>(type: T, input: CommandInput<T>) =>
+      executeCommand(host, { ...input, type, commandId: `cm-e2e-${++seq}` } as unknown as Command);
+
+    await host.executors.refresh();
+    const project = await cmd("project.create", { name: "Pi Codemode" });
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    writeFileSync(join(repoDir, "README.md"), "# Demo\n");
+    const ws = await cmd("workspace.add", {
+      projectId: project.result?.projectId ?? "",
+      path: repoDir,
+      name: null,
+    });
+    const created = await cmd("agent.create", {
+      workspaceId: ws.result?.workspaceId ?? "",
+      parentId: null,
+      executor: "pi",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      text: "Run codemode",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+
+    await until(() => host.repo.agent(agentId)?.state === "idle", 5_000);
+    expect(host.repo.agents().filter((a) => a.nativeSubagent?.ownerAgentId === agentId)).toHaveLength(0);
+    const tc1 = host.runtime.items(agentId).find((i) => i.kind === "tool_call" && i.callId === "cm-1");
+    expect(tc1).toMatchObject({
+      kind: "tool_call",
+      status: "completed",
+      nestedCalls: [
+        { id: "cm-1/1", name: "read", toolKind: "read", summary: "README.md", status: "completed", durationMs: 14 },
+      ],
+    });
+
+    // Turn 2: interrupt mid-codemode -> running nestedCalls settle to "cancelled".
+    await cmd("agent.send", { agentId, text: "Run hanging codemode", mentions: [], mode: "queue" });
+    await until(
+      () =>
+        host.runtime
+          .items(agentId)
+          .some((i) => i.kind === "tool_call" && i.callId === "cm-2" && (i.nestedCalls?.length ?? 0) === 1),
+      5_000,
+    );
+    await cmd("agent.stop", { agentId });
+    await until(() => host.repo.agent(agentId)?.state === "interrupted", 5_000);
+    const tc2 = host.runtime.items(agentId).find((i) => i.kind === "tool_call" && i.callId === "cm-2");
+    expect(tc2?.kind === "tool_call" && tc2.nestedCalls?.[0]?.status).toBe("cancelled");
+
+    // Restart Host and verify nestedCalls persisted cleanly in SQLite.
+    host.runtime.flushLiveState();
+    await host.close();
+    const restarted = createHost(config, {
+      adapters: [adapter],
+      probeOnStart: false,
+      runtime: { flushMs: 5, stopTimeoutMs: 50 },
+    });
+    cleanup.push(() => restarted.close());
+    const reloaded = restarted.repo.items(agentId).find((i) => i.kind === "tool_call" && i.callId === "cm-1");
+    expect(reloaded?.kind === "tool_call" && reloaded.nestedCalls).toEqual([
+      {
+        id: "cm-1/1",
+        name: "read",
+        toolKind: "read",
+        summary: "README.md",
+        status: "completed",
+        durationMs: 14,
+        locations: [{ path: "README.md", line: 1 }],
+      },
+    ]);
+  });
+});

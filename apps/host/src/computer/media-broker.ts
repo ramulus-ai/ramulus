@@ -1,0 +1,2079 @@
+// MediaBroker: bridges the native daemon's 32-byte RMC2 media pipe & 60Hz cursor.pose / stream.stats
+// to 3 adaptive client transport paths using shared `[u8 packetType][u32_le payloadLen][payload]` framing:
+//   Path A: Loopback Binary WebSocket (`ws`) via single-use 30s SHA-256 stream-ticket + Origin check
+//   Path B: LAN / Tailscale WebRTC (`werift`) H.264 RTP + TWCC/PLI + dual DataChannels ("control" & "telemetry")
+//   Path C: Relay ABR HTTP chunked streaming (`GET stream-http` + `POST control`) with bounded buffering
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import {
+  COMPUTER_DIRECT_STUN_URL,
+  COMPUTER_FRAME_FLAG_KEYFRAME,
+  COMPUTER_FRAME_FLAG_LOSSLESS_REFRESH,
+  COMPUTER_FRAME_FLAG_ROI_REFRESH,
+  COMPUTER_STREAM_PACKET_AUDIO,
+  COMPUTER_STREAM_PACKET_CONTROL,
+  COMPUTER_STREAM_PACKET_CURSOR_POSE,
+  COMPUTER_STREAM_PACKET_HEADER_BYTES,
+  COMPUTER_STREAM_PACKET_MEDIA,
+  COMPUTER_WS_FLOW_PROTOCOL,
+  type ComputerBinaryFrameMeta,
+  ComputerControlEnvelope,
+  ComputerRoutes,
+  ComputerStreamFrameAck,
+  type ComputerTurnAllocation,
+  type ComputerTurnCredentials,
+  type CursorPoseAction,
+  decodeComputerStreamPacket,
+  decodeCursorPoseBinary,
+  encodeComputerStreamPacket,
+  encodeCursorPoseBinary,
+} from "@ramulus/core";
+import { RELAY_BUFFER_BYTES } from "@ramulus/relay-transport";
+import {
+  H264Packetizer,
+  MediaStreamTrack,
+  RTCPeerConnection,
+  useH264,
+  useNACK,
+  usePLI,
+  useSdesMid,
+  useTransportWideCC,
+  useTWCC,
+} from "werift";
+import { type RawData, WebSocket, WebSocketServer } from "ws";
+import type { DeviceAccess } from "../connections/devices.ts";
+import {
+  type ComputerActor,
+  type ComputerCoordinator,
+  ComputerError,
+  computerCaptureSize,
+  computerStreamRate,
+} from "./coordinator.ts";
+import type {
+  DaemonCursorPoseNotify,
+  DaemonStreamStatsNotify,
+  MediaPipeFrame,
+  PersistentIpcClient,
+} from "./ipc-client.ts";
+import { DirectViewerRate } from "./viewer-rate.ts";
+
+const STREAM_TICKET_TTL_MS = 30_000;
+const MAX_STREAM_TICKETS = 512;
+const WS_AUTH_DEADLINE_MS = 2_000;
+const WEBRTC_HANDSHAKE_TIMEOUT_MS = 10_000;
+const WEBRTC_STUN_GATHER_SECONDS = 0.35;
+const COMPUTER_WS_PROTOCOL = "ramulus-computer-v2";
+const STREAM_TICKET_PROTOCOL_PREFIX = "ramulus-stream-ticket.";
+const DEFAULT_HTTP_KEEPALIVE_MS = 15_000;
+const DEFAULT_HTTP_POSE_INTERVAL_MS = 75; // ~13.3 Hz latest-wins cursor pose coalescing
+const DEFAULT_ABR_STEP_DOWN_COOLDOWN_MS = 500;
+const DEFAULT_ABR_STEP_UP_WINDOW_MS = 5_000;
+const ABR_FLOOR_FPS = 5;
+const ABR_FLOOR_BITRATE_BPS = 300_000;
+// Free-tier Official Relay guardrails: cap live screen to lightweight snapshot cadence,
+// mute continuous 50fps PCM audio, throttle cursor poses, and relax keepalives so Cloudflare
+// Free Tier Durable Object frame/duration quotas stay well within ceiling.
+const RELAY_LITE_MAX_FPS = 1;
+const RELAY_LITE_MIN_FRAME_INTERVAL_MS = 2_000;
+const RELAY_LITE_MAX_BITRATE_BPS = 250_000;
+const RELAY_LITE_RATE = {
+  maxFps: RELAY_LITE_MAX_FPS,
+  maxBitrateBps: RELAY_LITE_MAX_BITRATE_BPS,
+};
+const RELAY_LITE_LIMIT = { ...RELAY_LITE_RATE, muteAudio: true };
+const RELAY_LITE_KEEPALIVE_MS = 60_000;
+const RELAY_LITE_POSE_INTERVAL_MS = 600;
+const MAX_PENDING_CONTROL_PACKETS = 8;
+const HTTP_QUEUE_BYTES = 128 * 1024;
+const HTTP_OVERSIZED_ALLOWANCE_BYTES = 2 * 1024;
+// Generous WS queue & receive window for high-resolution 60–120 FPS video so
+// bursts and optional lossless refreshes never trigger 250–500ms IDR stall loops.
+const WS_QUEUE_BYTES = 2 * 1024 * 1024;
+const WS_RECEIVE_WINDOW_BYTES = 4 * 1024 * 1024;
+const WS_RECEIVE_WINDOW_FRAMES = 48;
+const WS_LOSSLESS_SKIP_BUFFERED_BYTES = 256 * 1024;
+const WS_LOSSLESS_SKIP_INFLIGHT_BYTES = 1024 * 1024;
+const WS_RECOVERY_BUFFERED_THRESHOLD_BYTES = 16 * 1024;
+const RECOVERY_IDR_INTERVAL_MS = 250;
+const WEBRTC_DISCONNECT_GRACE_MS = 4_000;
+const RMC2_FRAME_SEQ_OFFSET = 8;
+
+function patchWireMediaPacketSeqInPlace(packet: Uint8Array, adjustedSeq: number): Uint8Array {
+  const view = new DataView(packet.buffer, packet.byteOffset, packet.byteLength);
+  view.setUint32(COMPUTER_STREAM_PACKET_HEADER_BYTES + RMC2_FRAME_SEQ_OFFSET, adjustedSeq >>> 0, true);
+  return packet;
+}
+
+function wireMediaPacketWithAdjustedSeq(packet: Uint8Array, adjustedSeq: number): Uint8Array {
+  return patchWireMediaPacketSeqInPlace(new Uint8Array(packet), adjustedSeq);
+}
+
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder("utf-8", { fatal: false });
+// Valid 0x02 control packet with lightweight JSON payload; computer-client consumes it to reset its
+// 35s read timeout and ignores unknown envelope types cleanly without firing callbacks.
+const HTTP_KEEPALIVE_PACKET = encodeComputerStreamPacket(
+  COMPUTER_STREAM_PACKET_CONTROL,
+  textEncoder.encode('{"type":"ping"}'),
+);
+const RELAY_LITE_NOTICE_PACKET = encodeComputerStreamPacket(
+  COMPUTER_STREAM_PACKET_CONTROL,
+  textEncoder.encode(JSON.stringify({ type: "stream.relay_lite", active: true, maxFps: 0.5, audioMuted: true })),
+);
+const hashTicket = (token: string) => createHash("sha256").update(token).digest("hex");
+
+interface StreamTicketEntry {
+  hash: string;
+  sessionId: string;
+  actor: ComputerActor;
+  deviceGrantId: string | null;
+  expiresAt: number;
+}
+
+interface SessionSubscriber {
+  id: string;
+  transport?: "local_ws" | "webrtc" | "relay_abr";
+  relayLite?: boolean;
+  directRate?: DirectViewerRate;
+  onMedia(frame: MediaPipeFrame, wirePacket: () => Uint8Array, exclusiveWireOwner?: boolean): void;
+  onPacket(packet: Uint8Array): void;
+  resetRateAdaptation?(): void;
+  close(code?: number, reason?: string): void;
+}
+
+interface AnnouncedAgentCursor {
+  actorIndex: number;
+  actorId: string;
+  label: string;
+  nx: number;
+  ny: number;
+  rotationRad: number;
+  action: CursorPoseAction;
+  seq: number;
+  lastPoseAt: number;
+  lastControlPacket: Uint8Array | null;
+}
+
+interface SessionFanout {
+  sessionId: string;
+  streamId: string | null;
+  opening: Promise<void> | null;
+  unsubscribeMedia: (() => void) | null;
+  subscribers: Set<SessionSubscriber>;
+  announcedActors: Map<number, AnnouncedAgentCursor>;
+  lastRecoveryIdrAt: number;
+  recoveryIdrTimer: NodeJS.Timeout | null;
+  bounds: { x: number; y: number; width: number; height: number } | null;
+  controllerKind: "none" | "human" | "agent";
+  controllerActorId: string | null;
+  agentId: string | null;
+}
+
+interface WebRtcPeerEntry {
+  deviceGrantId: string | null;
+  publicDirect: boolean;
+  managed?: boolean;
+  turnTimeout?: NodeJS.Timeout;
+  peerId: string;
+  connectionId: string;
+  actorId: string;
+  sessionId: string;
+  pc: RTCPeerConnection;
+  track: MediaStreamTrack<"video">;
+  packetizer: H264Packetizer;
+  startTsUs: number | null;
+  subscriber: SessionSubscriber;
+  unwatchDevice: (() => void) | undefined;
+  handshakeTimer: NodeJS.Timeout | undefined;
+  disconnectTimer: NodeJS.Timeout | undefined;
+  subscribed: boolean;
+  closed: boolean;
+}
+
+export interface MediaBrokerOptions {
+  coordinator: ComputerCoordinator;
+  ipc: PersistentIpcClient;
+  devices: DeviceAccess;
+  allowedOrigins?: () => readonly string[];
+  now?: () => number;
+  httpKeepaliveIntervalMs?: number;
+  httpPoseIntervalMs?: number;
+  abrStepDownCooldownMs?: number;
+  abrStepUpWindowMs?: number;
+}
+
+function isTrustedOrigin(
+  originHeader: string | undefined,
+  hostHeader: string | undefined,
+  extraOrigins: readonly string[],
+): boolean {
+  if (!originHeader) return true; // Non-browser clients (CLI, Node)
+  if (originHeader === "null" || originHeader === "file://") return true; // Packaged Electron Desktop (`file://`)
+  if (originHeader === "capacitor://localhost" || originHeader === "ionic://localhost") return true; // Capacitor iOS/Android
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (["127.0.0.1", "localhost", "[::1]", "::1"].includes(parsed.hostname)) return true;
+  if (hostHeader && parsed.host === hostHeader) return true;
+  if (extraOrigins.includes(parsed.origin)) return true;
+  return false;
+}
+
+function parseProtocols(header: string | string[] | undefined): string[] {
+  const raw = Array.isArray(header) ? header.join(",") : (header ?? "");
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function rejectUpgrade(socket: Duplex, status: number, message: string): void {
+  try {
+    socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\n\r\n`);
+  } catch {
+    // ignore
+  }
+  socket.destroy();
+}
+
+function rawDataToUint8Array(data: RawData): Uint8Array {
+  if (Buffer.isBuffer(data)) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (Array.isArray(data)) return Buffer.concat(data);
+  return new Uint8Array(data as ArrayBufferLike);
+}
+
+function isVideoFrame(meta: ComputerBinaryFrameMeta): boolean {
+  return meta.codec === "h264_annexb" || meta.codec === "hevc_annexb";
+}
+
+export class MediaBroker {
+  private readonly coordinator: ComputerCoordinator;
+  private readonly ipc: PersistentIpcClient;
+  private readonly devices: DeviceAccess;
+  private readonly allowedOrigins: () => readonly string[];
+  private readonly now: () => number;
+  private readonly httpKeepaliveIntervalMs: number;
+  private readonly httpPoseIntervalMs: number;
+  private readonly abrStepDownCooldownMs: number;
+  private readonly abrStepUpWindowMs: number;
+
+  private readonly tickets = new Map<string, StreamTicketEntry>();
+  private readonly fanouts = new Map<string, SessionFanout>();
+  private readonly directTickets = new Map<
+    string,
+    {
+      sessionId: string;
+      grantId: string;
+      expiresAt: number;
+      turn?: ComputerTurnCredentials;
+      managed: boolean;
+      turnExpiry?: number;
+    }
+  >();
+  private readonly webrtcPeers = new Map<string, WebRtcPeerEntry>();
+  private readonly actorConnections = new Map<string, Set<string>>();
+  private readonly wss = new WebSocketServer({
+    noServer: true,
+    handleProtocols: (protocols) => {
+      if (protocols.has(COMPUTER_WS_FLOW_PROTOCOL)) return COMPUTER_WS_FLOW_PROTOCOL;
+      return protocols.has(COMPUTER_WS_PROTOCOL) ? COMPUTER_WS_PROTOCOL : false;
+    },
+  });
+  private readonly actorIndexMap = new Map<string, number>();
+  private readonly agentTitleCache = new Map<string, string | null>();
+  private readonly unsubscribeRepo: (() => void) | null = null;
+  private nextActorIndex = 1;
+  private closed = false;
+
+  private getAgentTitleCached(agentId: string): string | undefined {
+    const cached = this.agentTitleCache.get(agentId);
+    if (cached !== undefined) return cached ?? undefined;
+    const title =
+      typeof this.coordinator.repo.agent === "function"
+        ? (this.coordinator.repo.agent(agentId)?.title?.trim() ?? null)
+        : null;
+    if (this.agentTitleCache.size >= 256) {
+      const oldest = this.agentTitleCache.keys().next().value;
+      if (oldest !== undefined) this.agentTitleCache.delete(oldest);
+    }
+    this.agentTitleCache.set(agentId, title);
+    return title ?? undefined;
+  }
+
+  private readonly onCursorPose = (pose: DaemonCursorPoseNotify) => {
+    // Only broadcast Agent cursor poses to viewers; human viewers render their own zero-latency local cursor.
+    if (pose.actorKind !== "agent") return;
+
+    const screenX = typeof pose.screenX === "number" && Number.isFinite(pose.screenX) ? pose.screenX : null;
+    const screenY = typeof pose.screenY === "number" && Number.isFinite(pose.screenY) ? pose.screenY : null;
+
+    const targets: SessionFanout[] = [];
+    const direct = this.fanouts.get(pose.sessionId);
+    if (direct && direct.subscribers.size > 0) {
+      targets.push(direct);
+    }
+    if (screenX !== null && screenY !== null) {
+      for (const candidate of this.fanouts.values()) {
+        if (candidate === direct || candidate.subscribers.size === 0) continue;
+        const b = candidate.bounds;
+        if (!b || b.width <= 0 || b.height <= 0) continue;
+        if (screenX >= b.x && screenX <= b.x + b.width && screenY >= b.y && screenY <= b.y + b.height) {
+          targets.push(candidate);
+        }
+      }
+    }
+    if (targets.length === 0) return;
+
+    const now = this.now();
+    for (const fanout of targets) {
+      const b = fanout.bounds;
+      const nx =
+        screenX !== null && screenY !== null && b && b.width > 0
+          ? Math.max(0, Math.min(1, (screenX - b.x) / b.width))
+          : Math.max(0, Math.min(1, pose.nx));
+      const ny =
+        screenX !== null && screenY !== null && b && b.height > 0
+          ? Math.max(0, Math.min(1, (screenY - b.y) / b.height))
+          : Math.max(0, Math.min(1, pose.ny));
+
+      const resolvedActorId =
+        pose.actorId && pose.actorId !== pose.sessionId
+          ? pose.actorId
+          : fanout.controllerKind === "agent" && fanout.controllerActorId
+            ? fanout.controllerActorId
+            : (fanout.agentId ?? pose.actorId ?? "agent");
+
+      const agentTitle = pose.label?.trim() ? undefined : this.getAgentTitleCached(resolvedActorId);
+      const resolvedLabel = (pose.label?.trim() || agentTitle || "Agent").slice(0, 28);
+
+      let actorIndex = this.actorIndexMap.get(resolvedActorId);
+      if (actorIndex === undefined) {
+        if (this.actorIndexMap.size >= 254) {
+          const oldest = this.actorIndexMap.keys().next().value;
+          if (oldest !== undefined) this.actorIndexMap.delete(oldest);
+        }
+        actorIndex = this.nextActorIndex;
+        this.nextActorIndex = this.nextActorIndex >= 254 ? 1 : this.nextActorIndex + 1;
+        this.actorIndexMap.set(resolvedActorId, actorIndex);
+      }
+
+      const prevAnnounced = fanout.announcedActors.get(actorIndex);
+      const needsAnnounce =
+        !prevAnnounced || prevAnnounced.actorId !== resolvedActorId || prevAnnounced.label !== resolvedLabel;
+      let controlPacket: Uint8Array | null = null;
+      if (needsAnnounce) {
+        const controlEnvelope: ComputerControlEnvelope = {
+          type: "cursor.pose",
+          actorIndex,
+          actorId: resolvedActorId,
+          actorKind: "agent",
+          label: resolvedLabel,
+          nx,
+          ny,
+          rotationRad: pose.rotationRad,
+          action: pose.action,
+          seq: pose.seq,
+        };
+        controlPacket = encodeComputerStreamPacket(
+          COMPUTER_STREAM_PACKET_CONTROL,
+          textEncoder.encode(JSON.stringify(controlEnvelope)),
+        );
+      }
+      fanout.announcedActors.set(actorIndex, {
+        actorIndex,
+        actorId: resolvedActorId,
+        label: resolvedLabel,
+        nx,
+        ny,
+        rotationRad: pose.rotationRad,
+        action: pose.action,
+        seq: pose.seq,
+        lastPoseAt: now,
+        lastControlPacket: controlPacket,
+      });
+
+      const binaryPose = encodeCursorPoseBinary({
+        actorIndex,
+        nx,
+        ny,
+        rotationRad: pose.rotationRad,
+        action: pose.action,
+        seq: pose.seq,
+      });
+      const binaryPacket = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_CURSOR_POSE, binaryPose);
+      for (const sub of fanout.subscribers) {
+        if (controlPacket) sub.onPacket(controlPacket);
+        sub.onPacket(binaryPacket);
+      }
+    }
+  };
+
+  private readonly onStreamStats = (stats: DaemonStreamStatsNotify) => {
+    for (const fanout of this.fanouts.values()) {
+      if (fanout.streamId !== stats.streamId || fanout.subscribers.size === 0) continue;
+      const envelope: ComputerControlEnvelope = {
+        type: "stream.stats",
+        fps: stats.fps,
+        encodeUs: stats.encodeUs,
+        bitrateBps: stats.bitrateBps,
+        geometryEpoch: stats.geometryEpoch,
+        droppedFrames: stats.droppedFrames,
+        idlePaused: stats.idlePaused,
+        ...(stats.pipeline && { pipeline: stats.pipeline }),
+      };
+      const packet = encodeComputerStreamPacket(
+        COMPUTER_STREAM_PACKET_CONTROL,
+        textEncoder.encode(JSON.stringify(envelope)),
+      );
+      for (const sub of fanout.subscribers) sub.onPacket(packet);
+    }
+  };
+
+  private readonly onIpcDisconnected = () => {
+    for (const fanout of [...this.fanouts.values()]) {
+      if (fanout.recoveryIdrTimer) {
+        clearTimeout(fanout.recoveryIdrTimer);
+        fanout.recoveryIdrTimer = null;
+      }
+      fanout.unsubscribeMedia?.();
+      fanout.unsubscribeMedia = null;
+      fanout.streamId = null;
+      this.coordinator.unregisterSessionStream(fanout.sessionId);
+      for (const sub of [...fanout.subscribers]) {
+        this.detachSubscriber(fanout.sessionId, sub);
+        sub.close(1012, "Ramulus Computer daemon disconnected");
+      }
+    }
+  };
+
+  constructor(options: MediaBrokerOptions) {
+    this.coordinator = options.coordinator;
+    this.ipc = options.ipc;
+    this.devices = options.devices;
+    this.allowedOrigins = options.allowedOrigins ?? (() => []);
+    this.now = options.now ?? Date.now;
+    this.httpKeepaliveIntervalMs = Math.max(10, options.httpKeepaliveIntervalMs ?? DEFAULT_HTTP_KEEPALIVE_MS);
+    this.httpPoseIntervalMs = Math.max(1, options.httpPoseIntervalMs ?? DEFAULT_HTTP_POSE_INTERVAL_MS);
+    this.abrStepDownCooldownMs = Math.max(0, options.abrStepDownCooldownMs ?? DEFAULT_ABR_STEP_DOWN_COOLDOWN_MS);
+    this.abrStepUpWindowMs = Math.max(0, options.abrStepUpWindowMs ?? DEFAULT_ABR_STEP_UP_WINDOW_MS);
+
+    this.wss.on("error", (err) => {
+      console.error("[computer:media-broker] WebSocketServer error:", err);
+    });
+    this.ipc.on("cursor.pose", this.onCursorPose);
+    this.ipc.on("stream.stats", this.onStreamStats);
+    this.ipc.on("disconnected", this.onIpcDisconnected);
+    if (typeof this.coordinator.repo.subscribe === "function") {
+      this.unsubscribeRepo = this.coordinator.repo.subscribe((ev) => {
+        if (
+          ev.type === "computer.settings.upserted" &&
+          (!ev.settings.streaming.allowPublicDirect ||
+            !ev.settings.streaming.allowManagedTurn ||
+            ev.settings.streaming.remoteAccess !== "relay")
+        ) {
+          const revoked = (managed: boolean) =>
+            ev.settings.streaming.remoteAccess !== "relay" ||
+            !(managed ? ev.settings.streaming.allowManagedTurn : ev.settings.streaming.allowPublicDirect);
+          for (const [id, ticket] of this.directTickets) if (revoked(ticket.managed)) this.directTickets.delete(id);
+          for (const peer of this.webrtcPeers.values()) {
+            if (peer.publicDirect && revoked(!!peer.managed)) this.closeWebRtcPeer(peer.peerId);
+          }
+        }
+        if (ev.type === "computer.session.removed") {
+          this.closeSession(ev.sessionId);
+        } else if (ev.type === "computer.session.upserted") {
+          const fanout = this.fanouts.get(ev.session.id);
+          if (fanout) {
+            fanout.bounds = ev.session.target.bounds;
+            fanout.controllerKind = ev.session.controller.kind;
+            fanout.controllerActorId = ev.session.controller.actorId;
+            fanout.agentId = ev.session.agentId;
+          }
+        } else if (ev.type === "agent.upserted") {
+          this.agentTitleCache.set(ev.agent.id, ev.agent.title?.trim() ?? null);
+        }
+      });
+    }
+  }
+
+  /** Tears down all viewers, WebRTC peers, media pipes, and stream tickets for a closed session. */
+  closeSession(sessionId: string): void {
+    for (const [id, grant] of this.directTickets) {
+      if (grant.sessionId === sessionId) this.directTickets.delete(id);
+    }
+    for (const [hash, entry] of this.tickets) {
+      if (entry.sessionId === sessionId) this.tickets.delete(hash);
+    }
+    for (const [peerId, entry] of [...this.webrtcPeers.entries()]) {
+      if (entry.sessionId === sessionId) {
+        this.closeWebRtcPeer(peerId);
+      }
+    }
+    const fanout = this.fanouts.get(sessionId);
+    if (!fanout) return;
+    this.fanouts.delete(sessionId);
+    if (fanout.recoveryIdrTimer) {
+      clearTimeout(fanout.recoveryIdrTimer);
+      fanout.recoveryIdrTimer = null;
+    }
+    fanout.unsubscribeMedia?.();
+    fanout.unsubscribeMedia = null;
+    const streamId = fanout.streamId;
+    fanout.streamId = null;
+    this.coordinator.unregisterSessionStream(sessionId);
+    for (const sub of [...fanout.subscribers]) {
+      fanout.subscribers.delete(sub);
+      sub.close(1001, "Computer session closed");
+    }
+    if (streamId && this.ipc.isConnected()) {
+      void this.ipc.closeStream({ streamId }, AbortSignal.timeout(1_500)).catch(() => {});
+    }
+  }
+
+  // ── Single-use 30s Stream Tickets ──
+
+  issueStreamTicket(
+    sessionId: string,
+    actor: ComputerActor,
+  ): {
+    ticket: string;
+    expiresAt: number;
+    wsPath: string;
+  } {
+    const session = this.coordinator.getSession(sessionId, actor);
+    this.coordinator.assertSessionViewable(session, actor);
+
+    const now = this.now();
+    for (const [hash, entry] of this.tickets) {
+      if (entry.expiresAt <= now) this.tickets.delete(hash);
+    }
+    while (this.tickets.size >= MAX_STREAM_TICKETS) {
+      const oldest = this.tickets.keys().next().value;
+      if (!oldest) break;
+      this.tickets.delete(oldest);
+    }
+
+    const token = randomBytes(32).toString("base64url");
+    const hash = hashTicket(token);
+    const expiresAt = now + STREAM_TICKET_TTL_MS;
+    this.tickets.set(hash, {
+      hash,
+      sessionId,
+      actor,
+      deviceGrantId: actor.deviceGrant?.id ?? null,
+      expiresAt,
+    });
+
+    return {
+      ticket: token,
+      expiresAt,
+      wsPath: ComputerRoutes.stream(sessionId),
+    };
+  }
+
+  consumeStreamTicket(sessionId: string, token: string, opts?: { requireDeviceGrant?: boolean }): ComputerActor | null {
+    if (!token || token.length < 16 || token.length > 256) return null;
+    const hash = hashTicket(token);
+    const entry = this.tickets.get(hash);
+    if (!entry) return null;
+    if (opts?.requireDeviceGrant && !entry.deviceGrantId) {
+      // Do not consume a local operator's single-use ticket on a rejected cross-origin probe.
+      return null;
+    }
+    this.tickets.delete(hash); // Single-use: consume immediately
+    if (entry.expiresAt <= this.now() || entry.sessionId !== sessionId) return null;
+    if (entry.deviceGrantId) {
+      const live = this.devices.liveGrant(entry.deviceGrantId);
+      if (!live) return null;
+      return { ...entry.actor, deviceGrant: live };
+    }
+    return entry.actor;
+  }
+
+  // ── Path A: Loopback Binary WS ──
+
+  matchStreamSessionId(urlPath: string | undefined): string | null {
+    if (!urlPath) return null;
+    let pathname: string;
+    try {
+      pathname = new URL(urlPath, "http://127.0.0.1").pathname;
+    } catch {
+      return null;
+    }
+    const m = /^\/api\/computer\/sessions\/([^/]+)\/stream$/.exec(pathname);
+    if (!m?.[1]) return null;
+    try {
+      return decodeURIComponent(m[1]);
+    } catch {
+      return null;
+    }
+  }
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
+    const sessionId = this.matchStreamSessionId(req.url);
+    if (!sessionId) return false;
+    if (this.closed) {
+      rejectUpgrade(socket, 503, "Service Unavailable");
+      return true;
+    }
+
+    const trustedOrigin = isTrustedOrigin(req.headers.origin, req.headers.host, this.allowedOrigins());
+    const protocols = parseProtocols(req.headers["sec-websocket-protocol"]);
+    const ticketProto = protocols.find((p) => p.startsWith(STREAM_TICKET_PROTOCOL_PREFIX));
+    let preAuthActor: ComputerActor | null = null;
+    if (ticketProto) {
+      const token = ticketProto.slice(STREAM_TICKET_PROTOCOL_PREFIX.length);
+      // Cross-origin direct WS (e.g. Host A Web UI -> paired Host B LAN/Tailscale IP) is allowed
+      // strictly for bearer-authenticated paired device grants without consuming local operator tickets.
+      preAuthActor = this.consumeStreamTicket(sessionId, token, { requireDeviceGrant: !trustedOrigin });
+      if (!preAuthActor) {
+        rejectUpgrade(socket, trustedOrigin ? 401 : 403, trustedOrigin ? "Unauthorized" : "Forbidden");
+        return true;
+      }
+    } else if (!trustedOrigin) {
+      rejectUpgrade(socket, 403, "Forbidden");
+      return true;
+    }
+
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.attachWebSocket(ws, sessionId, preAuthActor);
+    });
+    return true;
+  }
+
+  private attachWebSocket(ws: WebSocket, sessionId: string, preAuthActor: ComputerActor | null): void {
+    const connectionId = randomUUID();
+    let actor: ComputerActor | null = preAuthActor;
+    let unwatchDevice: (() => void) | undefined;
+    let subscribed = false;
+    let authDeadline: NodeJS.Timeout | null = null;
+    let waitingForVideoKeyframe = false;
+    let skippedOptionalLossless = 0;
+    const useReceiveWindow = ws.protocol === COMPUTER_WS_FLOW_PROTOCOL;
+    const inFlight: { seq: number; bytes: number }[] = [];
+    let inFlightBytes = 0;
+    const directRate = this.createDirectRate();
+
+    const onMediaSent = (error?: Error) => {
+      if (
+        !error &&
+        subscribed &&
+        waitingForVideoKeyframe &&
+        ws.bufferedAmount <= WS_RECOVERY_BUFFERED_THRESHOLD_BYTES &&
+        inFlight.length <= WS_RECEIVE_WINDOW_FRAMES / 2 &&
+        inFlightBytes <= WS_RECEIVE_WINDOW_BYTES / 2
+      ) {
+        this.requestRecoveryIdr(sessionId);
+      }
+    };
+    const acknowledgeFrame = (ack: ComputerStreamFrameAck) => {
+      const acknowledged = inFlight.findIndex((frame) => frame.seq === ack.frameSeq);
+      if (acknowledged < 0) return;
+      for (const frame of inFlight.splice(0, acknowledged + 1)) inFlightBytes -= frame.bytes;
+      directRate.setDisplayLimit(ack.playbackFpsLimit);
+      this.applyDirectLimit(sessionId, subscriber);
+      onMediaSent();
+    };
+    const onControl = (json: string, verifiedActor: ComputerActor) => {
+      this.handleIncomingControlJson(
+        json,
+        sessionId,
+        verifiedActor,
+        subscriber,
+        ws,
+        useReceiveWindow ? acknowledgeFrame : undefined,
+      );
+    };
+
+    const subscriber: SessionSubscriber = {
+      id: connectionId,
+      transport: "local_ws",
+      directRate,
+      onMedia: ({ meta, rawFrame }, wirePacket, exclusiveWireOwner) => {
+        if (ws.readyState !== WebSocket.OPEN) return;
+        const video = isVideoFrame(meta);
+        const videoKeyframe = video && (meta.flags & COMPUTER_FRAME_FLAG_KEYFRAME) !== 0;
+        const queued = ws.bufferedAmount;
+        const bytes = rawFrame.byteLength + COMPUTER_STREAM_PACKET_HEADER_BYTES;
+        if (!video) {
+          // Optional lossless static refresh must never starve active video motion
+          // or exhaust the receive window and force an IDR recovery stall.
+          if (queued > WS_LOSSLESS_SKIP_BUFFERED_BYTES || inFlightBytes > WS_LOSSLESS_SKIP_INFLIGHT_BYTES) {
+            skippedOptionalLossless++;
+            return;
+          }
+          const basePkt = wirePacket();
+          const wireSeq = (meta.frameSeq - skippedOptionalLossless) >>> 0;
+          const outPkt =
+            skippedOptionalLossless > 0
+              ? exclusiveWireOwner
+                ? patchWireMediaPacketSeqInPlace(basePkt, wireSeq)
+                : wireMediaPacketWithAdjustedSeq(basePkt, wireSeq)
+              : basePkt;
+          if (useReceiveWindow) {
+            inFlight.push({ seq: wireSeq, bytes: Math.min(bytes, 128 * 1024) });
+            inFlightBytes += Math.min(bytes, 128 * 1024);
+          }
+          ws.send(outPkt, onMediaSent);
+          return;
+        }
+        if (
+          (queued > 0 && queued + bytes > WS_QUEUE_BYTES) ||
+          inFlight.length >= WS_RECEIVE_WINDOW_FRAMES ||
+          (inFlightBytes > 0 && inFlightBytes + bytes > WS_RECEIVE_WINDOW_BYTES)
+        ) {
+          // One response per broken prediction chain. Subsequent deltas may
+          // all be blocked by the same outstanding frame.
+          if (!waitingForVideoKeyframe) {
+            waitingForVideoKeyframe = true;
+            this.applyDirectLimit(sessionId, subscriber, "backpressure");
+          }
+          return;
+        }
+        if (video && !videoKeyframe && waitingForVideoKeyframe) {
+          onMediaSent();
+          return;
+        }
+        if (videoKeyframe) waitingForVideoKeyframe = false;
+        directRate.noteVideo();
+        const basePkt = wirePacket();
+        const wireSeq = (meta.frameSeq - skippedOptionalLossless) >>> 0;
+        const outPkt =
+          skippedOptionalLossless > 0
+            ? exclusiveWireOwner
+              ? patchWireMediaPacketSeqInPlace(basePkt, wireSeq)
+              : wireMediaPacketWithAdjustedSeq(basePkt, wireSeq)
+            : basePkt;
+        if (useReceiveWindow) {
+          inFlight.push({ seq: wireSeq, bytes });
+          inFlightBytes += bytes;
+        }
+        ws.send(outPkt, onMediaSent);
+      },
+      onPacket: (packet) => {
+        if (ws.readyState === WebSocket.OPEN) {
+          if (
+            (packet[0] === COMPUTER_STREAM_PACKET_CURSOR_POSE || packet[0] === COMPUTER_STREAM_PACKET_AUDIO) &&
+            ws.bufferedAmount >= WS_QUEUE_BYTES
+          ) {
+            return;
+          }
+          ws.send(packet);
+        }
+      },
+      close: (code = 1001, reason = "Session closed") => {
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close(code, reason.slice(0, 120));
+        }
+      },
+    };
+
+    const activate = (verifiedActor: ComputerActor) => {
+      actor = verifiedActor;
+      if (authDeadline) {
+        clearTimeout(authDeadline);
+        authDeadline = null;
+      }
+      if (verifiedActor.deviceGrant) {
+        unwatchDevice = this.devices.watch(verifiedActor.deviceGrant, () => {
+          ws.close(4003, "Device grant revoked");
+        });
+      }
+      subscribed = true;
+      this.registerActorConnection(sessionId, verifiedActor.actorId, connectionId);
+      this.coordinator.updateSessionTransport(sessionId, "local_ws");
+      this.attachSubscriber(sessionId, subscriber);
+    };
+
+    if (actor) {
+      activate(actor);
+    } else {
+      authDeadline = setTimeout(() => {
+        if (!actor && ws.readyState === WebSocket.OPEN) {
+          ws.close(4001, "Stream ticket auth timeout");
+        }
+      }, WS_AUTH_DEADLINE_MS);
+      authDeadline.unref?.();
+    }
+
+    ws.on("message", (raw, isBinary) => {
+      const bytes = rawDataToUint8Array(raw);
+      if (!actor) {
+        if (isBinary) {
+          ws.close(4001, "Expected JSON ticket auth frame");
+          return;
+        }
+        try {
+          const msg = JSON.parse(textDecoder.decode(bytes)) as { type?: string; ticket?: string };
+          if (msg.type !== "auth" || typeof msg.ticket !== "string") {
+            ws.close(4001, "Invalid auth frame");
+            return;
+          }
+          const verified = this.consumeStreamTicket(sessionId, msg.ticket);
+          if (!verified) {
+            ws.close(4001, "Invalid or expired stream ticket");
+            return;
+          }
+          activate(verified);
+        } catch {
+          ws.close(4001, "Malformed auth frame");
+        }
+        return;
+      }
+
+      if (isBinary) {
+        const packet = decodeComputerStreamPacket(bytes);
+        if (packet) {
+          if (packet.packetType === COMPUTER_STREAM_PACKET_CURSOR_POSE) {
+            const pose = decodeCursorPoseBinary(packet.payload);
+            if (pose) {
+              try {
+                this.coordinator.notifyPose(sessionId, pose, actor);
+              } catch {
+                // ignore unauthorized pose frames
+              }
+            }
+            return;
+          }
+          if (packet.packetType === COMPUTER_STREAM_PACKET_CONTROL) {
+            onControl(textDecoder.decode(packet.payload), actor);
+            return;
+          }
+        }
+        const rawPose = decodeCursorPoseBinary(bytes);
+        if (rawPose) {
+          try {
+            this.coordinator.notifyPose(sessionId, rawPose, actor);
+          } catch {
+            // ignore unauthorized pose frames
+          }
+        }
+        return;
+      }
+
+      onControl(textDecoder.decode(bytes), actor);
+    });
+
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (authDeadline) {
+        clearTimeout(authDeadline);
+        authDeadline = null;
+      }
+      unwatchDevice?.();
+      unwatchDevice = undefined;
+      if (subscribed) {
+        subscribed = false;
+        this.detachSubscriber(sessionId, subscriber);
+      }
+      if (actor) {
+        const remaining = this.unregisterActorConnection(sessionId, actor.actorId, connectionId);
+        this.coordinator.revokeOnDisconnect(sessionId, connectionId, {
+          connectionId,
+          actorId: actor.actorId,
+          remainingActorConnections: remaining,
+        });
+      }
+    };
+
+    ws.once("close", cleanup);
+    ws.on("error", cleanup);
+  }
+
+  private handleIncomingControlJson(
+    raw: string,
+    sessionId: string,
+    actor: ComputerActor,
+    subscriber: SessionSubscriber,
+    ws: WebSocket,
+    onFrameAck?: (ack: ComputerStreamFrameAck) => void,
+  ): void {
+    let parsed: ReturnType<typeof ComputerControlEnvelope.safeParse>;
+    try {
+      const envelope = JSON.parse(raw);
+      if (onFrameAck && envelope?.type === "stream.frame_ack") {
+        const ack = ComputerStreamFrameAck.safeParse(envelope);
+        if (ack.success) onFrameAck(ack.data);
+        return;
+      }
+      parsed = ComputerControlEnvelope.safeParse(envelope);
+    } catch {
+      return;
+    }
+    if (!parsed.success) return;
+    void this.dispatchStreamControl(sessionId, parsed.data, actor, subscriber, (reply) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(
+        encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_CONTROL, textEncoder.encode(JSON.stringify(reply))),
+        () => {},
+      );
+    });
+  }
+
+  private readonly controlInputChains = new Map<string, Promise<void>>();
+
+  private dispatchStreamControl(
+    sessionId: string,
+    envelope: ComputerControlEnvelope,
+    actor: ComputerActor,
+    subscriber: SessionSubscriber,
+    send: (reply: ComputerControlEnvelope) => void,
+  ): Promise<void> {
+    if (envelope.type === "stream.telemetry") {
+      this.applyDirectLimit(sessionId, subscriber, envelope);
+      return Promise.resolve();
+    }
+    const run = async () => {
+      let reply: ComputerControlEnvelope | undefined;
+      try {
+        const result = await this.coordinator.dispatchControl(sessionId, envelope, actor);
+        if (envelope.type === "input") {
+          reply = { type: "input.result", seq: envelope.seq, outcome: { ok: true } };
+        } else {
+          const parsed = ComputerControlEnvelope.safeParse(result);
+          if (parsed.success) reply = parsed.data;
+        }
+      } catch (error) {
+        if (envelope.type === "input") {
+          const code = error instanceof ComputerError ? error.code : "input_failed";
+          const message = error instanceof ComputerError ? error.message : "Computer input failed";
+          reply = { type: "input.result", seq: envelope.seq, outcome: { ok: false, code, message } };
+        }
+      }
+      if (reply) send(reply);
+    };
+    if (envelope.type !== "input") {
+      return run();
+    }
+    // Preserve strict per-session FIFO order for pipelined input envelopes while keeping
+    // non-input control messages (ping, hit_test, telemetry, request_idr) fully concurrent.
+    const prev = this.controlInputChains.get(sessionId) ?? Promise.resolve();
+    const next = prev.then(run, run);
+    this.controlInputChains.set(sessionId, next);
+    void next.finally(() => {
+      if (this.controlInputChains.get(sessionId) === next) {
+        this.controlInputChains.delete(sessionId);
+      }
+    });
+    return next;
+  }
+
+  // ── Path B: LAN / Tailscale WebRTC (werift) ──
+
+  private directMediaGrant(sessionId: string, actor: ComputerActor, managed = false): string {
+    const { streaming } = this.coordinator.getSettings();
+    const grant = actor.deviceGrant && this.devices.liveGrant(actor.deviceGrant.id);
+    if (
+      this.closed ||
+      actor.kind !== "device" ||
+      !grant ||
+      !grant.paths.includes("relay") ||
+      !(managed ? streaming.allowManagedTurn : streaming.allowPublicDirect) ||
+      streaming.remoteAccess !== "relay"
+    ) {
+      throw new ComputerError(403, "forbidden", "Public direct media is disabled for this device");
+    }
+    const current = { ...actor, deviceGrant: grant };
+    this.coordinator.assertSessionViewable(this.coordinator.getSession(sessionId, current), current);
+    return grant.id;
+  }
+
+  async prepareManagedMedia(
+    sessionId: string,
+    actor: ComputerActor,
+    allocate: () => Promise<ComputerTurnAllocation>,
+    signal: AbortSignal,
+  ) {
+    this.directMediaGrant(sessionId, actor, true);
+    signal.throwIfAborted();
+    // Reserve before issuance so revocation, session closure and capacity limits cover the await.
+    const { directTicket } = this.prepareDirectMedia(sessionId, actor, true);
+    try {
+      const pair = await allocate();
+      signal.throwIfAborted();
+      const ticket = this.directTickets.get(directTicket);
+      if (
+        !ticket ||
+        ticket.expiresAt <= this.now() ||
+        ticket.grantId !== this.directMediaGrant(sessionId, actor, true) ||
+        pair.expiresAt <= this.now() + 15_000
+      )
+        throw new ComputerError(403, "forbidden", "Managed media is unavailable");
+      ticket.turn = pair.host;
+      ticket.turnExpiry = pair.expiresAt;
+      return {
+        directTicket,
+        device: pair.device,
+        expiresAt: pair.expiresAt,
+        iceTransportPolicy: pair.iceTransportPolicy,
+      };
+    } catch (error) {
+      this.directTickets.delete(directTicket);
+      throw error;
+    }
+  }
+
+  prepareDirectMedia(sessionId: string, actor: ComputerActor, managed = false): { directTicket: string } {
+    const session = this.coordinator.getSession(sessionId, actor);
+    this.coordinator.assertSessionViewable(session, actor);
+    const grantId = this.directMediaGrant(sessionId, actor, managed);
+    const now = this.now();
+    for (const [id, ticket] of this.directTickets) {
+      if (ticket.expiresAt <= now) this.directTickets.delete(id);
+    }
+    if (this.directTickets.size >= 128) throw new ComputerError(429, "busy", "Too many media negotiations");
+    const directTicket = randomUUID();
+    this.directTickets.set(directTicket, { sessionId, grantId, managed, expiresAt: now + 15_000 });
+    return { directTicket };
+  }
+
+  async handleWebRtcOffer(
+    sessionId: string,
+    input: { sdp: string; type: "offer"; directTicket?: string | undefined },
+    actor: ComputerActor,
+    signal?: AbortSignal,
+  ): Promise<{
+    peerId: string;
+    type: "answer";
+    sdp: string;
+    candidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }>;
+  }> {
+    const session = this.coordinator.getSession(sessionId, actor);
+    this.coordinator.assertSessionViewable(session, actor);
+    if (this.coordinator.getSettings().streaming.encoderPreference === "hevc") {
+      throw new ComputerError(409, "webrtc_codec_unsupported", "The WebRTC stream requires H.264");
+    }
+    if (!this.ipc.isConnected() && !(await this.coordinator.ensureConnected(signal))) {
+      throw new ComputerError(503, "computer_unavailable", "Ramulus Computer daemon is not connected");
+    }
+    const hello = this.ipc.helloInfo() ?? (await this.ipc.hello(signal));
+    if (!hello.encoders.includes("h264")) {
+      throw new ComputerError(409, "webrtc_codec_unsupported", "This Host cannot encode an H.264 stream");
+    }
+    signal?.throwIfAborted();
+    if (this.closed) throw new ComputerError(503, "computer_unavailable", "Computer media is shutting down");
+
+    // Consume immediately before allocation, after asynchronous daemon preparation.
+    let turn: ComputerTurnCredentials | undefined;
+    let turnExpiry: number | undefined;
+    if (input.directTicket !== undefined) {
+      const ticket = this.directTickets.get(input.directTicket);
+      if (
+        !ticket ||
+        ticket.sessionId !== sessionId ||
+        (ticket.managed && !ticket.turn) ||
+        ticket.grantId !== this.directMediaGrant(sessionId, actor, ticket.managed) ||
+        ticket.expiresAt <= this.now()
+      ) {
+        throw new ComputerError(403, "forbidden", "Direct media authorization expired");
+      }
+      turn = ticket.turn;
+      turnExpiry = ticket.turnExpiry;
+      this.directTickets.delete(input.directTicket);
+    }
+    const publicDirect = input.directTicket !== undefined;
+    const peerId = randomUUID();
+    const pc = new RTCPeerConnection({
+      iceTransportPolicy: turn ? "relay" : "all",
+      iceServers: turn ? [turn] : publicDirect ? [{ urls: COMPUTER_DIRECT_STUN_URL }] : [],
+      iceUseDefaultStunServer: false,
+      iceStunGatherTimeout: WEBRTC_STUN_GATHER_SECONDS,
+      codecs: {
+        video: [
+          useH264({
+            payloadType: 96,
+            rtcpFeedback: [usePLI(), useNACK(), useTWCC()],
+          }),
+        ],
+      },
+      headerExtensions: {
+        video: [useTransportWideCC(), useSdesMid()],
+      },
+    });
+
+    const track = new MediaStreamTrack({ kind: "video" });
+    const transceiver = pc.addTransceiver(track, { direction: "sendonly" });
+    const packetizer = new H264Packetizer({
+      inputFormat: "annexb",
+      payloadType: 96,
+      ssrc: transceiver.sender.ssrc,
+    });
+
+    const gatheredCandidates: Array<{ candidate: string; sdpMid: string | null; sdpMLineIndex: number | null }> = [];
+    pc.onIceCandidate.subscribe((cand) => {
+      if (!cand) return;
+      gatheredCandidates.push({
+        candidate: cand.candidate,
+        sdpMid: cand.sdpMid ?? null,
+        sdpMLineIndex: cand.sdpMLineIndex ?? null,
+      });
+    });
+
+    const sendPacketToDc = (
+      dc: { readyState: string; send(data: string | Buffer): void },
+      payload: string | Buffer,
+    ) => {
+      if (dc.readyState === "open") {
+        try {
+          dc.send(payload);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const controlChannels = new Set<{ readyState: string; send(data: string | Buffer): void }>();
+    const telemetryChannels = new Set<{ readyState: string; send(data: string | Buffer): void }>();
+
+    const replayAnnouncedToDc = (dc: { readyState: string; send(data: string | Buffer): void }) => {
+      const fanout = this.fanouts.get(sessionId);
+      if (!fanout) return;
+      const now = this.now();
+      for (const announced of fanout.announcedActors.values()) {
+        if (now - announced.lastPoseAt > 5_000) continue;
+        const pkt = this.buildAnnouncedControlPacket(announced);
+        const decoded = decodeComputerStreamPacket(pkt);
+        if (decoded && decoded.packetType === COMPUTER_STREAM_PACKET_CONTROL) {
+          sendPacketToDc(dc, textDecoder.decode(decoded.payload));
+        }
+      }
+    };
+
+    const wireDataChannel = (dc: ReturnType<RTCPeerConnection["createDataChannel"]>) => {
+      if (dc.label === "control") {
+        controlChannels.add(dc);
+        if (dc.readyState === "open") replayAnnouncedToDc(dc);
+      }
+      if (dc.label === "telemetry") telemetryChannels.add(dc);
+      dc.stateChanged.subscribe((state) => {
+        if (state === "open" && dc.label === "control") {
+          replayAnnouncedToDc(dc);
+        } else if (state === "closed" || state === "closing") {
+          controlChannels.delete(dc);
+          telemetryChannels.delete(dc);
+        }
+      });
+      dc.onMessage.subscribe((msg) => {
+        if (typeof msg === "string") {
+          try {
+            const env = ComputerControlEnvelope.safeParse(JSON.parse(msg));
+            if (env.success) {
+              void this.dispatchStreamControl(sessionId, env.data, actor, entry.subscriber, (reply) => {
+                sendPacketToDc(dc, JSON.stringify(reply));
+              });
+            }
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        const bytes = new Uint8Array(msg);
+        const pose = decodeCursorPoseBinary(bytes);
+        if (pose) {
+          try {
+            this.coordinator.notifyPose(sessionId, pose, actor);
+          } catch {
+            // ignore unauthorized pose frames
+          }
+        }
+      });
+    };
+
+    pc.onDataChannel.subscribe(wireDataChannel);
+
+    const connectionId = peerId;
+    const directRate = this.createDirectRate();
+    const entry: WebRtcPeerEntry = {
+      deviceGrantId: actor.deviceGrant?.id ?? null,
+      publicDirect,
+      managed: !!turn,
+      peerId,
+      connectionId,
+      actorId: actor.actorId,
+      sessionId,
+      pc,
+      track,
+      packetizer,
+      startTsUs: null,
+      unwatchDevice: actor.deviceGrant
+        ? this.devices.watch(actor.deviceGrant, () => this.closeWebRtcPeer(peerId))
+        : undefined,
+      handshakeTimer: undefined,
+      disconnectTimer: undefined,
+      subscribed: false,
+      closed: false,
+      subscriber: {
+        id: peerId,
+        transport: "webrtc",
+        directRate,
+        onMedia: (frame) => {
+          if (entry.closed || frame.meta.codec !== "h264_annexb") return;
+          const isKeyframe = (frame.meta.flags & COMPUTER_FRAME_FLAG_KEYFRAME) !== 0;
+          if (entry.startTsUs === null) {
+            if (!isKeyframe) return;
+            entry.startTsUs = frame.meta.captureTsUs;
+          }
+          const deltaUs = Math.max(0, frame.meta.captureTsUs - entry.startTsUs);
+          const rtpTimestamp = Math.trunc((deltaUs * 90_000) / 1_000_000) >>> 0;
+          const payloadBuf = Buffer.from(frame.payload.buffer, frame.payload.byteOffset, frame.payload.byteLength);
+          const packets = entry.packetizer.packetize(payloadBuf, rtpTimestamp, { isKeyframe });
+          if (packets.length > 0) directRate.noteVideo();
+          for (const pkt of packets) {
+            entry.track.writeRtp(pkt);
+          }
+        },
+        onPacket: (packet) => {
+          if (entry.closed) return;
+          const decoded = decodeComputerStreamPacket(packet);
+          if (!decoded) return;
+          if (decoded.packetType === COMPUTER_STREAM_PACKET_CURSOR_POSE) {
+            const buf = Buffer.from(decoded.payload.buffer, decoded.payload.byteOffset, decoded.payload.byteLength);
+            for (const dc of telemetryChannels) sendPacketToDc(dc, buf);
+          } else if (decoded.packetType === COMPUTER_STREAM_PACKET_AUDIO) {
+            const buf = Buffer.from(packet.buffer, packet.byteOffset, packet.byteLength);
+            const target = telemetryChannels.size > 0 ? telemetryChannels : controlChannels;
+            for (const dc of target) sendPacketToDc(dc, buf);
+          } else if (decoded.packetType === COMPUTER_STREAM_PACKET_CONTROL) {
+            const json = textDecoder.decode(decoded.payload);
+            for (const dc of controlChannels) sendPacketToDc(dc, json);
+          }
+        },
+        close: () => {
+          this.closeWebRtcPeer(peerId);
+        },
+      },
+    };
+
+    this.webrtcPeers.set(peerId, entry);
+    const closePeer = () => this.closeWebRtcPeer(peerId);
+    if (turnExpiry) entry.turnTimeout = setTimeout(closePeer, Math.max(0, turnExpiry - this.now())).unref();
+    entry.handshakeTimer = setTimeout(closePeer, WEBRTC_HANDSHAKE_TIMEOUT_MS).unref();
+    transceiver.sender.onPictureLossIndication.subscribe(() => {
+      if (entry.subscribed && !entry.closed) this.requestRecoveryIdr(sessionId);
+    });
+
+    pc.connectionStateChange.subscribe((state) => {
+      if (state === "failed" || state === "closed") {
+        closePeer();
+      } else if (state === "disconnected") {
+        // ICE "disconnected" is often transient (roaming/Wi-Fi hiccup); allow brief recovery before revoking.
+        if (!entry.disconnectTimer && !entry.closed) {
+          entry.disconnectTimer = setTimeout(() => {
+            entry.disconnectTimer = undefined;
+            if (!entry.closed && pc.connectionState !== "connected") closePeer();
+          }, WEBRTC_DISCONNECT_GRACE_MS).unref();
+        }
+      } else if (state === "connected" && !entry.closed) {
+        if (entry.disconnectTimer) {
+          clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = undefined;
+        }
+        if (!entry.subscribed) {
+          try {
+            if (entry.publicDirect) this.directMediaGrant(sessionId, actor, entry.managed);
+            this.coordinator.assertSessionViewable(this.coordinator.getSession(sessionId, actor), actor);
+          } catch {
+            closePeer();
+            return;
+          }
+          clearTimeout(entry.handshakeTimer);
+          entry.handshakeTimer = undefined;
+          entry.subscribed = true;
+          this.registerActorConnection(sessionId, actor.actorId, connectionId);
+          this.coordinator.updateSessionTransport(sessionId, "webrtc");
+          this.attachSubscriber(sessionId, entry.subscriber);
+        }
+      }
+    });
+
+    signal?.addEventListener("abort", closePeer, { once: true });
+    try {
+      await pc.setRemoteDescription({ type: "offer", sdp: input.sdp });
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      if (entry.closed)
+        throw new ComputerError(503, "webrtc_disconnected", "WebRTC negotiation ended before the answer");
+      return {
+        peerId,
+        type: "answer",
+        sdp: pc.localDescription?.sdp ?? answer.sdp,
+        candidates: gatheredCandidates,
+      };
+    } catch (error) {
+      closePeer();
+      throw error;
+    } finally {
+      signal?.removeEventListener("abort", closePeer);
+    }
+  }
+
+  async handleWebRtcIce(
+    sessionId: string,
+    input: {
+      peerId: string;
+      candidate: { candidate: string; sdpMid?: string | null | undefined; sdpMLineIndex?: number | null | undefined };
+    },
+    actor: ComputerActor,
+  ): Promise<void> {
+    const session = this.coordinator.getSession(sessionId, actor);
+    this.coordinator.assertSessionViewable(session, actor);
+    const entry = this.webrtcPeers.get(input.peerId);
+    if (
+      !entry ||
+      entry.sessionId !== sessionId ||
+      entry.actorId !== actor.actorId ||
+      entry.deviceGrantId !== (actor.deviceGrant?.id ?? null)
+    ) {
+      throw new ComputerError(404, "not_found", "WebRTC peer not found");
+    }
+    if (entry.publicDirect) this.directMediaGrant(sessionId, actor, entry.managed);
+    await entry.pc.addIceCandidate({
+      candidate: input.candidate.candidate,
+      ...(input.candidate.sdpMid !== undefined ? { sdpMid: input.candidate.sdpMid } : {}),
+      ...(input.candidate.sdpMLineIndex !== undefined ? { sdpMLineIndex: input.candidate.sdpMLineIndex } : {}),
+    });
+  }
+
+  private closeWebRtcPeer(peerId: string): void {
+    const entry = this.webrtcPeers.get(peerId);
+    if (!entry || entry.closed) return;
+    entry.closed = true;
+    clearTimeout(entry.turnTimeout);
+    this.webrtcPeers.delete(peerId);
+    clearTimeout(entry.handshakeTimer);
+    clearTimeout(entry.disconnectTimer);
+    entry.disconnectTimer = undefined;
+    entry.unwatchDevice?.();
+    if (entry.subscribed) {
+      this.detachSubscriber(entry.sessionId, entry.subscriber);
+      const remaining = this.unregisterActorConnection(entry.sessionId, entry.actorId, entry.connectionId);
+      this.coordinator.revokeOnDisconnect(entry.sessionId, entry.connectionId, {
+        connectionId: entry.connectionId,
+        actorId: entry.actorId,
+        remainingActorConnections: remaining,
+      });
+    }
+    try {
+      entry.track.stop();
+      void entry.pc.close().catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+
+  // ── Path C: Relay ABR HTTP Stream ──
+
+  private requestRecoveryIdr(sessionId: string): void {
+    const fanout = this.fanouts.get(sessionId);
+    if (!fanout?.streamId || !this.ipc.isConnected()) return;
+    const now = this.now();
+    const elapsed = now - fanout.lastRecoveryIdrAt;
+    if (elapsed < RECOVERY_IDR_INTERVAL_MS) {
+      if (!fanout.recoveryIdrTimer) {
+        const delay = Math.max(1, RECOVERY_IDR_INTERVAL_MS - elapsed);
+        fanout.recoveryIdrTimer = setTimeout(() => {
+          fanout.recoveryIdrTimer = null;
+          if (!this.closed) this.requestRecoveryIdr(sessionId);
+        }, delay);
+        fanout.recoveryIdrTimer.unref?.();
+      }
+      return;
+    }
+    if (fanout.recoveryIdrTimer) {
+      clearTimeout(fanout.recoveryIdrTimer);
+      fanout.recoveryIdrTimer = null;
+    }
+    fanout.lastRecoveryIdrAt = now;
+    void this.ipc.requestIdr({ streamId: fanout.streamId }).catch(() => {});
+  }
+
+  openHttpStream(
+    sessionId: string,
+    actor: ComputerActor,
+    signal: AbortSignal,
+    options?: { relayLite?: boolean },
+  ): ReadableStream<Uint8Array> {
+    const session = this.coordinator.getSession(sessionId, actor);
+    this.coordinator.assertSessionViewable(session, actor);
+
+    const relayLite = Boolean(options?.relayLite);
+    const settings = this.coordinator.getSettings();
+    const effectiveKeepaliveMs = relayLite
+      ? Math.max(this.httpKeepaliveIntervalMs, RELAY_LITE_KEEPALIVE_MS)
+      : this.httpKeepaliveIntervalMs;
+    const effectivePoseIntervalMs = relayLite
+      ? Math.max(this.httpPoseIntervalMs, RELAY_LITE_POSE_INTERVAL_MS)
+      : this.httpPoseIntervalMs;
+    const floorBitrateBps = relayLite
+      ? 120_000
+      : Math.max(ABR_FLOOR_BITRATE_BPS, Math.round(settings.advanced.minBitrateMbps * 1_000_000));
+    const subscriberId = randomUUID();
+    let rateLimit: { maxFps: number; maxBitrateBps: number } | null = null;
+    let backpressured = false;
+    let waitingForVideoKeyframe = false;
+    let lastStepDownAt = -Infinity;
+    let clearSince: number | null = null;
+    let lastSentAt = this.now();
+    let lastMediaSentAt = -Infinity;
+    let lastPoseSentAt = -Infinity;
+    let latestKeyframe: { packet: Uint8Array; video: boolean; continuous: boolean } | null = null;
+    const pendingControl: Uint8Array[] = [];
+    const pendingPoses = new Map<number, Uint8Array>();
+    let poseTimer: ReturnType<typeof setTimeout> | null = null;
+    let keepaliveTimer: ReturnType<typeof setTimeout> | null = null;
+    let streamClosed = false;
+    let unwatchDevice: (() => void) | undefined;
+    let subscriber: SessionSubscriber | null = null;
+    let onAbortListener: (() => void) | null = null;
+    if (signal.aborted || this.closed) {
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      });
+    }
+    this.registerActorConnection(sessionId, actor.actorId, subscriberId);
+
+    const cleanup = () => {
+      if (streamClosed) return;
+      streamClosed = true;
+      if (onAbortListener) {
+        signal.removeEventListener("abort", onAbortListener);
+        onAbortListener = null;
+      }
+      if (poseTimer !== null) {
+        clearTimeout(poseTimer);
+        poseTimer = null;
+      }
+      if (keepaliveTimer !== null) {
+        clearTimeout(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      latestKeyframe = null;
+      pendingControl.length = 0;
+      pendingPoses.clear();
+      unwatchDevice?.();
+      unwatchDevice = undefined;
+      if (subscriber) {
+        this.detachSubscriber(sessionId, subscriber);
+        subscriber = null;
+      }
+      const remaining = this.unregisterActorConnection(sessionId, actor.actorId, subscriberId);
+      this.coordinator.revokeOnDisconnect(sessionId, subscriberId, {
+        connectionId: subscriberId,
+        actorId: actor.actorId,
+        remainingActorConnections: remaining,
+      });
+    };
+
+    const targetRate = () => {
+      const viewers = this.fanouts.get(sessionId)?.subscribers;
+      if (!subscriber || viewers?.size !== 1 || !viewers.has(subscriber)) return;
+      return relayLite ? RELAY_LITE_RATE : this.coordinator.getSessionStreamTargetRate(sessionId);
+    };
+
+    const reconfigureAbr = (maxFps: number, maxBitrateBps: number) => {
+      const base = targetRate();
+      if (!base) return;
+      rateLimit = maxFps >= base.maxFps && maxBitrateBps >= base.maxBitrateBps ? null : { maxFps, maxBitrateBps };
+      this.coordinator.setSessionStreamRateLimit(
+        sessionId,
+        relayLite ? { ...(rateLimit ?? RELAY_LITE_RATE), muteAudio: true } : rateLimit,
+      );
+    };
+
+    const applyAbrStepDown = () => {
+      const now = this.now();
+      backpressured = true;
+      clearSince = null;
+      const base = targetRate();
+      if (!base || now - lastStepDownAt < this.abrStepDownCooldownMs) return;
+      lastStepDownAt = now;
+      const current = rateLimit ?? base;
+      const floorFps = relayLite ? RELAY_LITE_MAX_FPS : ABR_FLOOR_FPS;
+      reconfigureAbr(
+        Math.min(base.maxFps, Math.max(floorFps, Math.min(current.maxFps, base.maxFps) - 5)),
+        Math.min(
+          base.maxBitrateBps,
+          Math.max(floorBitrateBps, Math.round(Math.min(current.maxBitrateBps, base.maxBitrateBps) * 0.65)),
+        ),
+      );
+    };
+
+    const maybeAbrStepUp = () => {
+      if (!rateLimit) return;
+      const base = targetRate();
+      if (!base) return;
+      const now = this.now();
+      clearSince ??= now;
+      if (now - clearSince < this.abrStepUpWindowMs) return;
+      clearSince = now;
+      reconfigureAbr(
+        Math.min(base.maxFps, rateLimit.maxFps + 5),
+        Math.min(base.maxBitrateBps, Math.round(rateLimit.maxBitrateBps * 1.25)),
+      );
+    };
+
+    const hasCapacity = (controller: ReadableStreamDefaultController<Uint8Array>, bytes = 1): boolean => {
+      const desired = controller.desiredSize;
+      if (desired === null) return false;
+      if (desired >= bytes) return true;
+      // A single large keyframe/refresh can pass through an almost-empty queue
+      // (so tiny control/pose packets never trigger false ABR step-downs).
+      return bytes > HTTP_QUEUE_BYTES && desired >= HTTP_QUEUE_BYTES - HTTP_OVERSIZED_ALLOWANCE_BYTES;
+    };
+
+    const pushToController = (controller: ReadableStreamDefaultController<Uint8Array>, packet: Uint8Array): boolean => {
+      if (streamClosed) return false;
+      try {
+        controller.enqueue(packet);
+        lastSentAt = this.now();
+        return true;
+      } catch {
+        cleanup();
+        return false;
+      }
+    };
+
+    const scheduleKeepalive = (controller: ReadableStreamDefaultController<Uint8Array>, minimumDelayMs = 1) => {
+      if (streamClosed || keepaliveTimer !== null) return;
+      const elapsed = Math.max(0, this.now() - lastSentAt);
+      const waitMs = Math.max(minimumDelayMs, effectiveKeepaliveMs - elapsed);
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = null;
+        if (streamClosed) return;
+        if (this.now() - lastSentAt >= effectiveKeepaliveMs) {
+          if (hasCapacity(controller) && latestKeyframe === null && pendingControl.length === 0) {
+            pushToController(controller, HTTP_KEEPALIVE_PACKET);
+          } else {
+            scheduleKeepalive(controller, effectiveKeepaliveMs);
+            return;
+          }
+        }
+        scheduleKeepalive(controller);
+      }, waitMs);
+      keepaliveTimer.unref?.();
+    };
+
+    const flushPendingPoses = (controller: ReadableStreamDefaultController<Uint8Array>) => {
+      if (streamClosed || pendingPoses.size === 0) return;
+      if (!hasCapacity(controller) || latestKeyframe !== null) return;
+      lastPoseSentAt = this.now();
+      for (const [actorIndex, pkt] of pendingPoses) {
+        if (!hasCapacity(controller, pkt.byteLength)) break;
+        pendingPoses.delete(actorIndex);
+        if (!pushToController(controller, pkt)) return;
+      }
+    };
+
+    const enqueueMedia = (
+      controller: ReadableStreamDefaultController<Uint8Array>,
+      { meta, rawFrame }: MediaPipeFrame,
+      wirePacket: () => Uint8Array,
+    ) => {
+      if (streamClosed) return;
+      const video = isVideoFrame(meta);
+      const videoKeyframe = video && (meta.flags & COMPUTER_FRAME_FLAG_KEYFRAME) !== 0;
+      const regionRefresh = (meta.flags & COMPUTER_FRAME_FLAG_ROI_REFRESH) !== 0;
+      const imageRefresh = !video && !regionRefresh && (meta.flags & COMPUTER_FRAME_FLAG_LOSSLESS_REFRESH) !== 0;
+      const wireBytes = rawFrame.byteLength + COMPUTER_STREAM_PACKET_HEADER_BYTES;
+
+      if (relayLite) {
+        if (regionRefresh) return;
+        const elapsed = this.now() - lastMediaSentAt;
+        // Free Relay Lite only forwards self-contained keyframes / snapshot refreshes at <= 0.5 FPS
+        // so H.264 decode stays crisp while cutting Relay frame burn by ~98%.
+        if (video && !videoKeyframe) {
+          if (elapsed >= RELAY_LITE_MIN_FRAME_INTERVAL_MS) {
+            this.requestRecoveryIdr(sessionId);
+          }
+          return;
+        }
+        if (elapsed < RELAY_LITE_MIN_FRAME_INTERVAL_MS) {
+          return;
+        }
+      }
+
+      if (hasCapacity(controller, wireBytes) && latestKeyframe === null) {
+        if (video && !videoKeyframe && waitingForVideoKeyframe) {
+          this.requestRecoveryIdr(sessionId);
+          return;
+        }
+        if (videoKeyframe) waitingForVideoKeyframe = false;
+        if (pushToController(controller, wirePacket())) {
+          lastMediaSentAt = this.now();
+          if (!backpressured) maybeAbrStepUp();
+        }
+        return;
+      }
+
+      // Retain at most one refresh. A later lost video frame invalidates that
+      // refresh as a starting point for future dependent frames.
+      applyAbrStepDown();
+      if (video) {
+        waitingForVideoKeyframe = true;
+        if (latestKeyframe?.video) latestKeyframe.continuous = false;
+      }
+      if ((videoKeyframe || (imageRefresh && !latestKeyframe?.video)) && wireBytes <= RELAY_BUFFER_BYTES) {
+        latestKeyframe = { packet: wirePacket(), video: videoKeyframe, continuous: videoKeyframe };
+      }
+    };
+
+    const enqueuePacket = (controller: ReadableStreamDefaultController<Uint8Array>, packet: Uint8Array) => {
+      if (streamClosed) return;
+      if (packet[0] === COMPUTER_STREAM_PACKET_CURSOR_POSE) {
+        const actorIndex =
+          packet.byteLength >= COMPUTER_STREAM_PACKET_HEADER_BYTES + 4
+            ? (packet[COMPUTER_STREAM_PACKET_HEADER_BYTES + 3] ?? 0)
+            : 0;
+        const now = this.now();
+        const elapsed = now - lastPoseSentAt;
+        if (
+          poseTimer === null &&
+          pendingPoses.size === 0 &&
+          elapsed >= effectivePoseIntervalMs &&
+          hasCapacity(controller, packet.byteLength) &&
+          latestKeyframe === null
+        ) {
+          lastPoseSentAt = now;
+          pushToController(controller, packet);
+          return;
+        }
+        // Latest-wins per actor so 60Hz cursor updates never starve video frames (throttled further on Relay Lite).
+        pendingPoses.set(actorIndex, packet);
+        if (poseTimer === null) {
+          const delayMs = Math.max(1, effectivePoseIntervalMs - Math.max(0, elapsed));
+          poseTimer = setTimeout(() => {
+            poseTimer = null;
+            flushPendingPoses(controller);
+          }, delayMs);
+          poseTimer.unref?.();
+        }
+        return;
+      }
+
+      if (packet[0] === COMPUTER_STREAM_PACKET_AUDIO) {
+        if (relayLite) return;
+        if (hasCapacity(controller, packet.byteLength) && latestKeyframe === null && pendingControl.length === 0) {
+          pushToController(controller, packet);
+        }
+        return;
+      }
+
+      if (hasCapacity(controller, packet.byteLength) && latestKeyframe === null && pendingControl.length === 0) {
+        pushToController(controller, packet);
+        return;
+      }
+      if (pendingControl.length >= MAX_PENDING_CONTROL_PACKETS) {
+        pendingControl.shift();
+      }
+      pendingControl.push(packet);
+    };
+
+    return new ReadableStream<Uint8Array>(
+      {
+        start: (controller) => {
+          this.coordinator.updateSessionTransport(sessionId, "relay_abr");
+          if (actor.deviceGrant) {
+            unwatchDevice = this.devices.watch(actor.deviceGrant, () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+            });
+          }
+          onAbortListener = () => {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // ignore
+            }
+          };
+          if (signal.aborted) {
+            onAbortListener();
+            return;
+          }
+          signal.addEventListener("abort", onAbortListener, { once: true });
+
+          subscriber = {
+            id: subscriberId,
+            relayLite,
+            resetRateAdaptation: () => {
+              rateLimit = null;
+              lastStepDownAt = -Infinity;
+              clearSince = null;
+            },
+            onMedia: (frame, wirePacket) => enqueueMedia(controller, frame, wirePacket),
+            onPacket: (packet) => {
+              enqueuePacket(controller, packet);
+            },
+            close: () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+            },
+          };
+
+          this.attachSubscriber(sessionId, subscriber);
+          if (relayLite) {
+            pushToController(controller, RELAY_LITE_NOTICE_PACKET);
+          }
+          scheduleKeepalive(controller);
+        },
+        pull: (controller) => {
+          if (streamClosed) return;
+          if (latestKeyframe !== null) {
+            if (!hasCapacity(controller, latestKeyframe.packet.byteLength)) return;
+            const kf = latestKeyframe;
+            latestKeyframe = null;
+            if (pushToController(controller, kf.packet)) {
+              lastMediaSentAt = this.now();
+              if (kf.continuous) waitingForVideoKeyframe = false;
+            }
+            if (!hasCapacity(controller)) return;
+          }
+          while (pendingControl.length > 0) {
+            const ctrl = pendingControl[0];
+            if (!ctrl || !hasCapacity(controller, ctrl.byteLength)) break;
+            pendingControl.shift();
+            if (!pushToController(controller, ctrl)) return;
+          }
+          if (
+            pendingPoses.size > 0 &&
+            hasCapacity(controller) &&
+            this.now() - lastPoseSentAt >= effectivePoseIntervalMs
+          ) {
+            flushPendingPoses(controller);
+          }
+          if (latestKeyframe === null && hasCapacity(controller)) {
+            if (backpressured) backpressured = false;
+            maybeAbrStepUp();
+            if (waitingForVideoKeyframe) this.requestRecoveryIdr(sessionId);
+          }
+        },
+        cancel: () => {
+          cleanup();
+        },
+      },
+      { highWaterMark: HTTP_QUEUE_BYTES, size: (packet) => packet.byteLength },
+    );
+  }
+
+  private actorConnKey(sessionId: string, actorId: string): string {
+    return `${sessionId}\0${actorId}`;
+  }
+
+  private registerActorConnection(sessionId: string, actorId: string, connectionId: string): void {
+    const key = this.actorConnKey(sessionId, actorId);
+    let set = this.actorConnections.get(key);
+    if (!set) {
+      set = new Set();
+      this.actorConnections.set(key, set);
+    }
+    set.add(connectionId);
+  }
+
+  private unregisterActorConnection(sessionId: string, actorId: string, connectionId: string): number {
+    const key = this.actorConnKey(sessionId, actorId);
+    const set = this.actorConnections.get(key);
+    if (!set) return 0;
+    set.delete(connectionId);
+    const remaining = set.size;
+    if (remaining === 0) this.actorConnections.delete(key);
+    return remaining;
+  }
+
+  // ── Shared Ref-Counted Stream Fan-Out ──
+
+  private createDirectRate(): DirectViewerRate {
+    return new DirectViewerRate({
+      stepDownCooldownMs: this.abrStepDownCooldownMs,
+      stepUpWindowMs: this.abrStepUpWindowMs,
+      minBitrateBps: Math.round(this.coordinator.getSettings().advanced.minBitrateMbps * 1_000_000),
+    });
+  }
+
+  private applyDirectLimit(
+    sessionId: string,
+    subscriber: SessionSubscriber,
+    signal?: Extract<ComputerControlEnvelope, { type: "stream.telemetry" }> | "backpressure",
+  ): void {
+    const rate = subscriber.directRate;
+    const viewers = this.fanouts.get(sessionId)?.subscribers;
+    if (!rate || viewers?.size !== 1 || !viewers.has(subscriber)) return;
+    const base = this.coordinator.getSessionStreamTargetRate(sessionId);
+    if (!base) return;
+    if (signal === "backpressure") rate.pressure(base, this.now(), true);
+    else if (signal) rate.observe(signal, base, this.now());
+    this.coordinator.setSessionStreamRateLimit(sessionId, rate.limit());
+  }
+
+  private buildAnnouncedControlPacket(entry: AnnouncedAgentCursor): Uint8Array {
+    if (entry.lastControlPacket) return entry.lastControlPacket;
+    const controlEnvelope: ComputerControlEnvelope = {
+      type: "cursor.pose",
+      actorIndex: entry.actorIndex,
+      actorId: entry.actorId,
+      actorKind: "agent",
+      label: entry.label,
+      nx: entry.nx,
+      ny: entry.ny,
+      rotationRad: entry.rotationRad,
+      action: entry.action,
+      seq: entry.seq,
+    };
+    const packet = encodeComputerStreamPacket(
+      COMPUTER_STREAM_PACKET_CONTROL,
+      textEncoder.encode(JSON.stringify(controlEnvelope)),
+    );
+    entry.lastControlPacket = packet;
+    return packet;
+  }
+
+  pushFrame(sessionId: string, frame: MediaPipeFrame): void {
+    const fanout = this.fanouts.get(sessionId);
+    if (!fanout) return;
+    if (frame.meta.codec === "audio_pcm16") {
+      const audioPacket = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_AUDIO, frame.payload);
+      for (const sub of fanout.subscribers) sub.onPacket(audioPacket);
+      return;
+    }
+    if (
+      isVideoFrame(frame.meta) &&
+      (frame.meta.flags & COMPUTER_FRAME_FLAG_KEYFRAME) !== 0 &&
+      fanout.recoveryIdrTimer
+    ) {
+      // A fresh keyframe already arrived; cancel any pending deferred recovery IDR timer.
+      clearTimeout(fanout.recoveryIdrTimer);
+      fanout.recoveryIdrTimer = null;
+    }
+    const exclusiveWireOwner = fanout.subscribers.size === 1;
+    let packet: Uint8Array | undefined;
+    const wirePacket = () => {
+      if (!packet) {
+        packet = encodeComputerStreamPacket(COMPUTER_STREAM_PACKET_MEDIA, frame.rawFrame);
+      }
+      return packet;
+    };
+    for (const sub of fanout.subscribers) sub.onMedia(frame, wirePacket, exclusiveWireOwner);
+  }
+
+  private attachSubscriber(sessionId: string, subscriber: SessionSubscriber): void {
+    let fanout = this.fanouts.get(sessionId);
+    if (!fanout) {
+      const sess = this.coordinator.getSessionFast(sessionId);
+      fanout = {
+        sessionId,
+        streamId: null,
+        opening: null,
+        unsubscribeMedia: null,
+        subscribers: new Set(),
+        announcedActors: new Map(),
+        lastRecoveryIdrAt: -Infinity,
+        recoveryIdrTimer: null,
+        bounds: sess?.target.bounds ?? null,
+        controllerKind: sess?.controller.kind ?? "none",
+        controllerActorId: sess?.controller.actorId ?? null,
+        agentId: sess?.agentId ?? null,
+      };
+      this.fanouts.set(sessionId, fanout);
+    }
+    fanout.subscribers.add(subscriber);
+    if (fanout.subscribers.size > 1) this.syncViewerLimits(fanout);
+    // Replay recently active Agent cursor identities so late-joining viewers immediately show name badges.
+    const now = this.now();
+    for (const entry of fanout.announcedActors.values()) {
+      if (now - entry.lastPoseAt <= 5_000) {
+        subscriber.onPacket(this.buildAnnouncedControlPacket(entry));
+      }
+    }
+    if (fanout.streamId) {
+      this.coordinator.requireSessionStreamH264(sessionId, this.fanoutNeedsH264(fanout));
+      // A late viewer cannot use frames sent before it joined, even on an idle desktop.
+      void this.ipc.requestIdr({ streamId: fanout.streamId }).catch(() => {});
+    } else if (fanout.subscribers.size === 1 && !fanout.opening) {
+      this.startFanoutStream(fanout);
+    }
+  }
+
+  private failFanoutSubscribers(fanout: SessionFanout, code: number, reason: string): void {
+    const subs = [...fanout.subscribers];
+    for (const sub of subs) {
+      this.detachSubscriber(fanout.sessionId, sub);
+      sub.close(code, reason);
+    }
+  }
+
+  private startFanoutStream(fanout: SessionFanout): void {
+    const session = this.coordinator.getSessionFast(fanout.sessionId);
+    if (!session) {
+      this.failFanoutSubscribers(fanout, 4404, "Computer session not found");
+      return;
+    }
+    const settings = this.coordinator.getSettings();
+    fanout.opening = (async () => {
+      if (!this.ipc.isConnected()) {
+        const connected = await this.coordinator.ensureConnected().catch(() => false);
+        if (!connected || !this.ipc.isConnected()) {
+          if (fanout.subscribers.size > 0 && !this.closed) {
+            this.failFanoutSubscribers(fanout, 4503, "Ramulus Computer daemon is not connected");
+          }
+          return;
+        }
+      }
+      if (fanout.subscribers.size === 0 || this.closed) return;
+      await this.coordinator.ensureSessionTargetAlive(fanout.sessionId);
+      const liveSession = await this.coordinator.refreshSessionTarget(fanout.sessionId);
+      if (fanout.subscribers.size === 0 || this.closed) return;
+      const allRelayLite = fanout.subscribers.size > 0 && [...fanout.subscribers].every((s) => s.relayLite);
+      const rate = computerStreamRate(liveSession.qualityPreset, settings);
+      const captureSize = computerCaptureSize(
+        liveSession.target.bounds,
+        liveSession.qualityPreset,
+        liveSession.target.pixelScale,
+      );
+      const needsH264 = this.fanoutNeedsH264(fanout);
+      const opened = await this.ipc.openStream({
+        targetId: liveSession.targetId,
+        codec: needsH264 ? "h264" : settings.streaming.encoderPreference,
+        ...captureSize,
+        ...(allRelayLite ? RELAY_LITE_RATE : rate),
+        losslessDelayMs: settings.streaming.losslessRefreshEnabled ? settings.streaming.losslessDelayMs : 0,
+        chromaMode: settings.streaming.sharpTextMode ? "444" : "420",
+        audioEnabled: allRelayLite ? false : settings.streaming.audioEnabled,
+      });
+      if (fanout.subscribers.size === 0 || this.closed) {
+        void this.ipc.closeStream({ streamId: opened.streamId }).catch(() => {});
+        return;
+      }
+      fanout.streamId = opened.streamId;
+      this.coordinator.registerSessionStream(
+        fanout.sessionId,
+        opened.streamId,
+        rate,
+        liveSession.qualityPreset,
+        captureSize,
+        needsH264,
+        allRelayLite ? RELAY_LITE_LIMIT : null,
+      );
+      // Viewers can arrive or leave during the asynchronous native open.
+      this.syncViewerLimits(fanout);
+      fanout.unsubscribeMedia = this.ipc.subscribeMedia(opened.streamId, (frame) =>
+        this.pushFrame(fanout.sessionId, frame),
+      );
+      this.coordinator.requireSessionStreamH264(fanout.sessionId, this.fanoutNeedsH264(fanout));
+    })()
+      .catch((err) => {
+        const reason = err instanceof Error && err.message ? err.message : "Failed to open computer stream";
+        if (fanout.subscribers.size > 0 && !this.closed) {
+          this.failFanoutSubscribers(fanout, 4500, reason);
+        }
+      })
+      .finally(() => {
+        fanout.opening = null;
+      });
+  }
+
+  private syncViewerLimits(fanout: SessionFanout): void {
+    if (!fanout.streamId) return;
+    let allLite = true;
+    let direct: DirectViewerRate | undefined;
+    for (const viewer of fanout.subscribers) {
+      if (!viewer.relayLite) allLite = false;
+      viewer.directRate?.reset();
+      viewer.resetRateAdaptation?.();
+      direct = viewer.directRate;
+    }
+    // Limits are temporary. Keep the selected preset and audio preference intact.
+    const limit = allLite ? RELAY_LITE_LIMIT : fanout.subscribers.size === 1 ? (direct?.limit() ?? null) : null;
+    this.coordinator.setSessionStreamRateLimit(fanout.sessionId, limit);
+  }
+
+  private fanoutNeedsH264(fanout: SessionFanout): boolean {
+    // WebRTC uses an H.264 packetizer, including when it joins an open stream.
+    for (const subscriber of fanout.subscribers) {
+      if (subscriber.transport === "webrtc") return true;
+    }
+    return false;
+  }
+
+  private detachSubscriber(sessionId: string, subscriber: SessionSubscriber): void {
+    const fanout = this.fanouts.get(sessionId);
+    if (!fanout?.subscribers.delete(subscriber)) return;
+    if (fanout.streamId && fanout.subscribers.size > 0) {
+      this.coordinator.requireSessionStreamH264(sessionId, this.fanoutNeedsH264(fanout));
+    }
+    if (fanout.subscribers.size > 0) this.syncViewerLimits(fanout);
+    if (fanout.subscribers.size === 0) {
+      this.fanouts.delete(sessionId);
+      if (fanout.recoveryIdrTimer) {
+        clearTimeout(fanout.recoveryIdrTimer);
+        fanout.recoveryIdrTimer = null;
+      }
+      fanout.unsubscribeMedia?.();
+      fanout.unsubscribeMedia = null;
+      const streamId = fanout.streamId;
+      fanout.streamId = null;
+      this.coordinator.unregisterSessionStream(sessionId);
+      this.coordinator.updateSessionTransport(sessionId, "none");
+      if (streamId && this.ipc.isConnected()) {
+        void this.ipc.closeStream({ streamId }).catch(() => {});
+      }
+    }
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.ipc.off("cursor.pose", this.onCursorPose);
+    this.ipc.off("stream.stats", this.onStreamStats);
+    this.ipc.off("disconnected", this.onIpcDisconnected);
+    this.unsubscribeRepo?.();
+    this.directTickets.clear();
+    const closeStreamPromises: Array<Promise<unknown>> = [];
+    for (const peerId of [...this.webrtcPeers.keys()]) {
+      this.closeWebRtcPeer(peerId);
+    }
+    for (const fanout of [...this.fanouts.values()]) {
+      this.fanouts.delete(fanout.sessionId);
+      if (fanout.recoveryIdrTimer) {
+        clearTimeout(fanout.recoveryIdrTimer);
+        fanout.recoveryIdrTimer = null;
+      }
+      fanout.unsubscribeMedia?.();
+      fanout.unsubscribeMedia = null;
+      const streamId = fanout.streamId;
+      fanout.streamId = null;
+      this.coordinator.unregisterSessionStream(fanout.sessionId);
+      for (const sub of [...fanout.subscribers]) {
+        fanout.subscribers.delete(sub);
+        sub.close(1001, "Host shutting down");
+      }
+      if (streamId && this.ipc.isConnected()) {
+        closeStreamPromises.push(this.ipc.closeStream({ streamId }, AbortSignal.timeout(1_500)).catch(() => {}));
+      }
+    }
+    this.tickets.clear();
+    this.actorConnections.clear();
+    this.actorIndexMap.clear();
+    this.agentTitleCache.clear();
+    if (closeStreamPromises.length > 0) {
+      await Promise.allSettled(closeStreamPromises);
+    }
+    await new Promise<void>((resolve) => this.wss.close(() => resolve()));
+  }
+}

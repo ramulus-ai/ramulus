@@ -1,0 +1,440 @@
+// Preload: the only bridge between the renderer and the main process. Exposes narrow, typed calls.
+
+import type {
+  LocalHostAction,
+  LocalHostConnection,
+  LocalHostDeferRestartRequest,
+  LocalHostDeferRestartResult,
+  LocalHostOperation,
+  LocalHostRecoveryRequest,
+  LocalHostRecoveryResult,
+  LocalHostReview,
+  LocalHostStatus,
+} from "@ramulus/host-service";
+import { isLocale, type Locale } from "@ramulus/i18n/locales";
+import type {
+  BrowserAppearanceOverride,
+  BrowserCaptureResult,
+  BrowserCookieImportResult,
+  BrowserDevToolsOptions,
+  BrowserDiscoveredServer,
+  BrowserElementRect,
+  BrowserExtensionInfo,
+  BrowserFoundInPage,
+  BrowserHoverHit,
+  BrowserInspectedElement,
+  BrowserInspectionTarget,
+  BrowserLocalImportRequest,
+  BrowserLocalImportResult,
+  DesktopDeepLinkPayload,
+  DesktopMenuAction,
+  DesktopNotificationClickPayload,
+  DesktopOpenFilePayload,
+  DesktopQuickEntryPayload,
+  DesktopScreenCaptureResult,
+  DesktopTrayAction,
+  DesktopTrayState,
+  DesktopUpdateStatus,
+  DetectedLocalBrowser,
+  ForwardedShortcutEvent,
+  LocalNetworkTestResult,
+  ResolvedWindowAppearance,
+  SystemPermissionActionResult,
+  SystemPermissionId,
+  SystemPermissionsSnapshot,
+  SystemPrivacyPane,
+  WindowAppearance,
+  WorkbenchDesktopShellAdapter,
+  WorkbenchNotificationPayload,
+  WorkbenchSystemPermissionsAdapter,
+} from "@ramulus/workbench-ui";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
+
+export interface RamulusDesktopBrowserBridge {
+  discoverServers(workspacePath?: string | null): Promise<BrowserDiscoveredServer[]>;
+  capturePage(guestId: number, rect?: BrowserElementRect): Promise<BrowserCaptureResult>;
+  copyImage(dataUrl: string): Promise<void>;
+  copyText(text: string): Promise<void>;
+  saveImage(dataUrl: string, defaultName: string): Promise<string | null>;
+  inspectAt(guestId: number, target: BrowserInspectionTarget): Promise<BrowserInspectedElement | null>;
+  inspectHover(guestId: number, x: number, y: number): Promise<BrowserHoverHit | null>;
+  warmInspector(guestId: number): Promise<void>;
+  measureLocked(guestId: number, depth: number): Promise<BrowserElementRect | null>;
+  sendWheel(guestId: number, x: number, y: number, deltaX: number, deltaY: number): Promise<void>;
+  setAppearance(guestId: number, appearance: BrowserAppearanceOverride): Promise<void>;
+  devTools(guestId: number, action: "toggle" | "open" | "close", options?: BrowserDevToolsOptions): Promise<boolean>;
+  findInPage(
+    guestId: number,
+    text: string,
+    options?: { forward?: boolean; findNext?: boolean; matchCase?: boolean },
+  ): Promise<void>;
+  stopFindInPage(guestId: number): Promise<void>;
+  importCookies(profileId: string, rawText: string, defaultUrl?: string): Promise<BrowserCookieImportResult>;
+  detectLocalBrowsers(): Promise<DetectedLocalBrowser[]>;
+  importFromLocalBrowser(request: BrowserLocalImportRequest): Promise<BrowserLocalImportResult>;
+  pickImportFile(kind: "cookies" | "bookmarks"): Promise<{ name: string; content: string } | null>;
+  clearProfileData(profileId: string, kinds: ("cookies" | "cache" | "storage")[]): Promise<void>;
+  deleteProfile(profileId: string): Promise<void>;
+  bindSession(guestId: number, sessionId: string | null): Promise<void>;
+  setGuestVisibility(guestId: number, visible: boolean): Promise<void>;
+  listExtensions(profileId: string): Promise<BrowserExtensionInfo[]>;
+  loadExtension(profileId: string): Promise<BrowserExtensionInfo | null>;
+  removeExtension(profileId: string, extensionId: string): Promise<void>;
+  onOpenTab(listener: (payload: { guestId: number; url: string }) => void): () => void;
+  onFoundInPage(listener: (payload: BrowserFoundInPage) => void): () => void;
+  onDevToolsChanged(listener: (payload: { guestId: number; open: boolean }) => void): () => void;
+  onErrorCountChanged(listener: (payload: { guestId: number; errors: number; warnings: number }) => void): () => void;
+  onGuestCrashed(listener: (payload: { guestId: number; reason: string }) => void): () => void;
+  onMediaChanged(listener: (payload: { guestId: number; audible: boolean }) => void): () => void;
+}
+
+export interface RamulusQuickEntryBridge {
+  submit(payload: DesktopQuickEntryPayload): Promise<boolean>;
+  close(): Promise<void>;
+  snapScreen(): Promise<DesktopScreenCaptureResult | null>;
+  onThemeChange(listener: (dark: boolean) => void): () => void;
+  onLocaleChange(listener: (locale: Locale) => void): () => void;
+  onShow(listener: () => void): () => void;
+}
+
+export interface RamulusTrayPanelBridge {
+  getState(): Promise<unknown>;
+  dispatch(cmd: unknown): Promise<boolean>;
+  resize(height: number): Promise<void>;
+  close(): Promise<void>;
+  onState(listener: (payload: unknown) => void): () => void;
+  onThemeChange(listener: (dark: boolean) => void): () => void;
+}
+
+export interface RamulusDesktopBridge {
+  host(authenticate?: boolean): Promise<LocalHostConnection>;
+  localHostStatus(): Promise<LocalHostStatus>;
+  diagnoseLocalHost(): Promise<LocalHostStatus>;
+  recoverLocalHost(request: LocalHostRecoveryRequest): Promise<LocalHostRecoveryResult>;
+  revealLocalHostLog(): Promise<boolean>;
+  reviewLocalHost(action: LocalHostAction): Promise<LocalHostReview>;
+  applyLocalHost(review: LocalHostReview): Promise<LocalHostOperation>;
+  deferRestartLocalHost(request?: LocalHostDeferRestartRequest): Promise<LocalHostDeferRestartResult>;
+  cancelDeferredRestartLocalHost(): Promise<LocalHostStatus>;
+  localHostOperation(id: string): Promise<LocalHostOperation | null>;
+  loadHostBindings(): Promise<string | null>;
+  saveHostBindings(json: string): Promise<void>;
+  pickFolder(): Promise<string | null>;
+  pickFolders(opts?: { defaultPath?: string }): Promise<string[]>;
+  openExternal(url: string): Promise<void>;
+  openSystemPrivacySettings(pane: SystemPrivacyPane): Promise<boolean>;
+  systemPermissions: WorkbenchSystemPermissionsAdapter;
+  refreshComputerRuntime(): Promise<boolean>;
+  revealPath(path: string): Promise<void>;
+  setWindowAppearance(appearance: WindowAppearance, bgColor?: string): Promise<ResolvedWindowAppearance>;
+  setWindowTranslucency(enabled: boolean, bgColor?: string): Promise<boolean>;
+  setWindowZoomFactor(factor: number, headerHeight?: number): void;
+  getWindowFullscreen(): Promise<boolean>;
+  toggleWindowFullscreen(): Promise<void>;
+  onWindowFullscreenChanged(listener: (active: boolean) => void): () => void;
+  onWindowResizePhase?(listener: (active: boolean) => void): () => void;
+  onWindowActivity?(listener: (inactive: boolean) => void): () => void;
+  notify(payload: WorkbenchNotificationPayload): Promise<boolean>;
+  dismissNotification(tag: string): Promise<void>;
+  consumePendingDeepLinks(): Promise<DesktopDeepLinkPayload[]>;
+  onPowerResume(listener: () => void): () => void;
+  onMenuAction(listener: (action: DesktopMenuAction) => void): () => void;
+  onWebviewShortcut(listener: (event: ForwardedShortcutEvent) => void): () => void;
+  onNotificationClick(listener: (payload: DesktopNotificationClickPayload) => void): () => void;
+  onTrayAction(listener: (action: DesktopTrayAction) => void): () => void;
+  onDeepLink(listener: (payload: DesktopDeepLinkPayload) => void): () => void;
+  onOpenFile(listener: (payload: DesktopOpenFilePayload) => void): () => void;
+  onQuickEntrySubmit(listener: (payload: DesktopQuickEntryPayload) => void): () => void;
+  desktop: WorkbenchDesktopShellAdapter;
+  browser: RamulusDesktopBrowserBridge;
+  sandboxFrame: {
+    register(html: string): Promise<{ id: string; url: string }>;
+    release(id: string): Promise<void>;
+  };
+  platform: string;
+}
+
+const isMainFrame = Boolean(process.isMainFrame);
+const isQuickEntryWindow = Array.isArray(process.argv) && process.argv.includes("--ramulus-quick-entry");
+const isTrayPanelWindow = Array.isArray(process.argv) && process.argv.includes("--ramulus-tray-panel");
+
+const quickEntryBridge: RamulusQuickEntryBridge = {
+  submit: (payload) => ipcRenderer.invoke("ramulus:quick-entry-submit", payload),
+  close: () => ipcRenderer.invoke("ramulus:quick-entry-close"),
+  snapScreen: () => ipcRenderer.invoke("ramulus:quick-entry-snap"),
+  onThemeChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, dark: unknown) => {
+      if (typeof dark === "boolean") listener(dark);
+    };
+    ipcRenderer.on("ramulus:quick-entry-theme", handler);
+    return () => ipcRenderer.removeListener("ramulus:quick-entry-theme", handler);
+  },
+  onLocaleChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, locale: unknown) => {
+      if (isLocale(locale)) listener(locale);
+    };
+    ipcRenderer.on("ramulus:quick-entry-locale", handler);
+    return () => ipcRenderer.removeListener("ramulus:quick-entry-locale", handler);
+  },
+  onShow: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("ramulus:quick-entry-show", handler);
+    return () => ipcRenderer.removeListener("ramulus:quick-entry-show", handler);
+  },
+};
+
+const trayPanelBridge: RamulusTrayPanelBridge = {
+  getState: () => ipcRenderer.invoke("ramulus:tray-panel-get-state"),
+  dispatch: (cmd) => ipcRenderer.invoke("ramulus:tray-panel-action", cmd),
+  resize: (height) => ipcRenderer.invoke("ramulus:tray-panel-resize", height),
+  close: () => ipcRenderer.invoke("ramulus:tray-panel-close"),
+  onState: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+      if (payload && typeof payload === "object") listener(payload);
+    };
+    ipcRenderer.on("ramulus:tray-panel-state", handler);
+    return () => ipcRenderer.removeListener("ramulus:tray-panel-state", handler);
+  },
+  onThemeChange: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, dark: unknown) => {
+      if (typeof dark === "boolean") listener(dark);
+    };
+    ipcRenderer.on("ramulus:tray-panel-theme", handler);
+    return () => ipcRenderer.removeListener("ramulus:tray-panel-theme", handler);
+  },
+};
+
+const bridge: RamulusDesktopBridge = {
+  host: (authenticate = true) => ipcRenderer.invoke("ramulus:host", authenticate),
+  localHostStatus: () => ipcRenderer.invoke("ramulus:local-host-status"),
+  diagnoseLocalHost: () => ipcRenderer.invoke("ramulus:local-host-diagnose"),
+  recoverLocalHost: (request) => ipcRenderer.invoke("ramulus:local-host-recover", request),
+  revealLocalHostLog: () => ipcRenderer.invoke("ramulus:local-host-reveal-log"),
+  reviewLocalHost: (action) => ipcRenderer.invoke("ramulus:local-host-review", action),
+  applyLocalHost: (review) => ipcRenderer.invoke("ramulus:local-host-apply", review.id),
+  deferRestartLocalHost: (request) => ipcRenderer.invoke("ramulus:local-host-defer-restart", request),
+  cancelDeferredRestartLocalHost: () => ipcRenderer.invoke("ramulus:local-host-cancel-deferred-restart"),
+  localHostOperation: (id) => ipcRenderer.invoke("ramulus:local-host-operation", id),
+  loadHostBindings: () => ipcRenderer.invoke("ramulus:load-host-bindings"),
+  saveHostBindings: (json) => ipcRenderer.invoke("ramulus:save-host-bindings", json),
+  pickFolder: () => ipcRenderer.invoke("ramulus:pick-folder"),
+  pickFolders: (opts) => ipcRenderer.invoke("ramulus:pick-folders", opts),
+  openExternal: (url) => ipcRenderer.invoke("ramulus:open-external", url),
+  openSystemPrivacySettings: (pane) => ipcRenderer.invoke("ramulus:open-system-privacy", pane),
+  systemPermissions: {
+    inspect: (): Promise<SystemPermissionsSnapshot> => ipcRenderer.invoke("ramulus:system-permissions-inspect"),
+    request: (id: SystemPermissionId): Promise<SystemPermissionActionResult> =>
+      ipcRenderer.invoke("ramulus:system-permissions-request", id),
+    openSettings: (id: SystemPermissionId): Promise<boolean> =>
+      ipcRenderer.invoke("ramulus:system-permissions-open-settings", id),
+    testLocalNetwork: (target?: string | null): Promise<LocalNetworkTestResult> =>
+      ipcRenderer.invoke("ramulus:system-permissions-test-local-network", target ?? null),
+    relaunchApp: (): Promise<boolean> => ipcRenderer.invoke("ramulus:desktop-relaunch"),
+  },
+  refreshComputerRuntime: () => ipcRenderer.invoke("ramulus:refresh-computer-runtime"),
+  revealPath: (path) => ipcRenderer.invoke("ramulus:reveal-path", path),
+  setWindowAppearance: (appearance, bgColor) => ipcRenderer.invoke("ramulus:set-appearance", appearance, bgColor),
+  getWindowFullscreen: () => ipcRenderer.invoke("ramulus:window-fullscreen"),
+  toggleWindowFullscreen: () => ipcRenderer.invoke("ramulus:toggle-window-fullscreen"),
+  onWindowFullscreenChanged: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, active: boolean) => listener(active);
+    ipcRenderer.on("ramulus:window-fullscreen-changed", handler);
+    return () => ipcRenderer.removeListener("ramulus:window-fullscreen-changed", handler);
+  },
+  onWindowResizePhase: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, active: unknown) => {
+      if (typeof active === "boolean") listener(active);
+    };
+    ipcRenderer.on("ramulus:window-resize-phase", handler);
+    return () => ipcRenderer.removeListener("ramulus:window-resize-phase", handler);
+  },
+  onWindowActivity: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, inactive: unknown) => {
+      if (typeof inactive === "boolean") listener(inactive);
+    };
+    ipcRenderer.on("ramulus:window-activity", handler);
+    return () => ipcRenderer.removeListener("ramulus:window-activity", handler);
+  },
+  setWindowTranslucency: (enabled, bgColor) => ipcRenderer.invoke("ramulus:set-translucency", enabled, bgColor),
+  setWindowZoomFactor: (factor, headerHeight) => {
+    const clamped = typeof factor === "number" && Number.isFinite(factor) ? Math.max(0.5, Math.min(2.5, factor)) : 1;
+    if (isMainFrame) {
+      webFrame.setZoomFactor(clamped);
+    }
+    const hdr =
+      typeof headerHeight === "number" && Number.isFinite(headerHeight)
+        ? Math.max(32, Math.min(72, Math.round(headerHeight)))
+        : undefined;
+    void ipcRenderer.invoke("ramulus:set-window-zoom", clamped, hdr).catch(() => {});
+  },
+  notify: (payload) => ipcRenderer.invoke("ramulus:notify", payload),
+  dismissNotification: (tag) => ipcRenderer.invoke("ramulus:notify-dismiss", tag),
+  consumePendingDeepLinks: () => ipcRenderer.invoke("ramulus:consume-pending-deep-links"),
+  onPowerResume: (listener) => {
+    const handler = () => listener();
+    ipcRenderer.on("ramulus:power-resume", handler);
+    return () => ipcRenderer.removeListener("ramulus:power-resume", handler);
+  },
+  onMenuAction: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: DesktopMenuAction) => {
+      if (typeof action === "string") listener(action);
+    };
+    ipcRenderer.on("ramulus:menu-action", handler);
+    return () => ipcRenderer.removeListener("ramulus:menu-action", handler);
+  },
+  onWebviewShortcut: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: ForwardedShortcutEvent) => {
+      if (payload && typeof payload.key === "string") listener(payload);
+    };
+    ipcRenderer.on("ramulus:webview-shortcut", handler);
+    return () => ipcRenderer.removeListener("ramulus:webview-shortcut", handler);
+  },
+  onNotificationClick: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: DesktopNotificationClickPayload) => {
+      if (payload && typeof payload === "object") listener(payload);
+    };
+    ipcRenderer.on("ramulus:notification-click", handler);
+    return () => ipcRenderer.removeListener("ramulus:notification-click", handler);
+  },
+  onTrayAction: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, action: DesktopTrayAction) => {
+      if (action && typeof action === "object" && typeof action.kind === "string") listener(action);
+    };
+    ipcRenderer.on("ramulus:tray-action", handler);
+    return () => ipcRenderer.removeListener("ramulus:tray-action", handler);
+  },
+  onDeepLink: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: DesktopDeepLinkPayload) => {
+      if (payload && typeof payload === "object" && typeof payload.url === "string") listener(payload);
+    };
+    ipcRenderer.on("ramulus:deep-link", handler);
+    return () => ipcRenderer.removeListener("ramulus:deep-link", handler);
+  },
+  onOpenFile: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: DesktopOpenFilePayload) => {
+      if (payload && typeof payload === "object" && typeof payload.path === "string") listener(payload);
+    };
+    ipcRenderer.on("ramulus:open-file", handler);
+    return () => ipcRenderer.removeListener("ramulus:open-file", handler);
+  },
+  onQuickEntrySubmit: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: DesktopQuickEntryPayload) => {
+      if (payload && typeof payload === "object" && typeof payload.text === "string") listener(payload);
+    };
+    ipcRenderer.on("ramulus:quick-entry-submit", handler);
+    return () => ipcRenderer.removeListener("ramulus:quick-entry-submit", handler);
+  },
+  desktop: {
+    getPreferences: () => ipcRenderer.invoke("ramulus:desktop-get-prefs"),
+    setPreferences: (patch) => ipcRenderer.invoke("ramulus:desktop-set-prefs", patch),
+    setBadgeCount: (count, opts) => ipcRenderer.invoke("ramulus:desktop-set-badge", count, opts),
+    updateTrayState: (state: DesktopTrayState) => ipcRenderer.invoke("ramulus:desktop-tray-state", state),
+    setLocale: (locale: Locale) => ipcRenderer.invoke("ramulus:desktop-set-locale", locale),
+    captureScreen: (mode) => ipcRenderer.invoke("ramulus:desktop-capture-screen", mode),
+    openQuickEntry: () => ipcRenderer.invoke("ramulus:desktop-open-quick-entry"),
+    exportDiagnostics: () => ipcRenderer.invoke("ramulus:desktop-export-diagnostics"),
+    updater: {
+      status: () => ipcRenderer.invoke("ramulus:desktop-updater-status"),
+      check: () => ipcRenderer.invoke("ramulus:desktop-updater-check"),
+      install: () => ipcRenderer.invoke("ramulus:desktop-updater-install"),
+      dismiss: () => ipcRenderer.invoke("ramulus:desktop-updater-dismiss"),
+      onStatus: (listener) => {
+        const handler = (_event: Electron.IpcRendererEvent, status: DesktopUpdateStatus) => {
+          if (status && typeof status === "object" && typeof status.state === "string") listener(status);
+        };
+        ipcRenderer.on("ramulus:update-status", handler);
+        return () => ipcRenderer.removeListener("ramulus:update-status", handler);
+      },
+    },
+  },
+  browser: {
+    discoverServers: (workspacePath) => ipcRenderer.invoke("ramulus:browser-discover-servers", workspacePath),
+    capturePage: (guestId, rect) => ipcRenderer.invoke("ramulus:browser-capture", guestId, rect),
+    copyImage: (dataUrl) => ipcRenderer.invoke("ramulus:browser-copy-image", dataUrl),
+    copyText: (text) => ipcRenderer.invoke("ramulus:browser-copy-text", text),
+    saveImage: (dataUrl, defaultName) => ipcRenderer.invoke("ramulus:browser-save-image", dataUrl, defaultName),
+    inspectAt: (guestId, target) => ipcRenderer.invoke("ramulus:browser-inspect-at", guestId, target),
+    inspectHover: (guestId, x, y) => ipcRenderer.invoke("ramulus:browser-inspect-hover", guestId, x, y),
+    warmInspector: (guestId) => ipcRenderer.invoke("ramulus:browser-warm-inspector", guestId),
+    measureLocked: (guestId, depth) => ipcRenderer.invoke("ramulus:browser-measure-locked", guestId, depth),
+    sendWheel: (guestId, x, y, deltaX, deltaY) =>
+      ipcRenderer.invoke("ramulus:browser-wheel", guestId, x, y, deltaX, deltaY),
+    setAppearance: (guestId, appearance) => ipcRenderer.invoke("ramulus:browser-set-appearance", guestId, appearance),
+    devTools: (guestId, action, options) => ipcRenderer.invoke("ramulus:browser-devtools", guestId, action, options),
+    findInPage: (guestId, text, options) => ipcRenderer.invoke("ramulus:browser-find", guestId, text, options),
+    stopFindInPage: (guestId) => ipcRenderer.invoke("ramulus:browser-stop-find", guestId),
+    importCookies: (profileId, rawText, defaultUrl) =>
+      ipcRenderer.invoke("ramulus:browser-import-cookies", profileId, rawText, defaultUrl),
+    detectLocalBrowsers: () => ipcRenderer.invoke("ramulus:browser-detect-local"),
+    importFromLocalBrowser: (request) => ipcRenderer.invoke("ramulus:browser-import-local", request),
+    pickImportFile: (kind) => ipcRenderer.invoke("ramulus:browser-pick-import-file", kind),
+    clearProfileData: (profileId, kinds) => ipcRenderer.invoke("ramulus:browser-clear-profile", profileId, kinds),
+    deleteProfile: (profileId) => ipcRenderer.invoke("ramulus:browser-delete-profile", profileId),
+    bindSession: (guestId, sessionId) => ipcRenderer.invoke("ramulus:browser-bind-session", guestId, sessionId),
+    setGuestVisibility: (guestId, visible) => ipcRenderer.invoke("ramulus:browser-set-visibility", guestId, visible),
+    listExtensions: (profileId) => ipcRenderer.invoke("ramulus:browser-extensions-list", profileId),
+    loadExtension: (profileId) => ipcRenderer.invoke("ramulus:browser-extensions-load", profileId),
+    removeExtension: (profileId, extensionId) =>
+      ipcRenderer.invoke("ramulus:browser-extensions-remove", profileId, extensionId),
+    onOpenTab: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { guestId: number; url: string }) => {
+        if (payload && typeof payload.guestId === "number" && typeof payload.url === "string") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-open-tab", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-open-tab", handler);
+    },
+    onFoundInPage: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: BrowserFoundInPage) => {
+        if (payload && typeof payload.guestId === "number") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-found-in-page", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-found-in-page", handler);
+    },
+    onDevToolsChanged: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { guestId: number; open: boolean }) => {
+        if (payload && typeof payload.guestId === "number" && typeof payload.open === "boolean") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-devtools-changed", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-devtools-changed", handler);
+    },
+    onErrorCountChanged: (listener) => {
+      const handler = (
+        _event: Electron.IpcRendererEvent,
+        payload: { guestId: number; errors: number; warnings: number },
+      ) => {
+        if (payload && typeof payload.guestId === "number" && typeof payload.errors === "number") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-error-count", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-error-count", handler);
+    },
+    onGuestCrashed: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { guestId: number; reason: string }) => {
+        if (payload && typeof payload.guestId === "number" && typeof payload.reason === "string") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-guest-crashed", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-guest-crashed", handler);
+    },
+    onMediaChanged: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, payload: { guestId: number; audible: boolean }) => {
+        if (payload && typeof payload.guestId === "number" && typeof payload.audible === "boolean") listener(payload);
+      };
+      ipcRenderer.on("ramulus:browser-media-changed", handler);
+      return () => ipcRenderer.removeListener("ramulus:browser-media-changed", handler);
+    },
+  },
+  sandboxFrame: {
+    register: (html: string) => ipcRenderer.invoke("ramulus:sandbox-frame-register", html),
+    release: (id: string) => ipcRenderer.invoke("ramulus:sandbox-frame-release", id),
+  },
+  platform: process.platform,
+};
+
+if (isMainFrame) {
+  if (isQuickEntryWindow) {
+    contextBridge.exposeInMainWorld("ramulusQuickEntry", quickEntryBridge);
+  } else if (isTrayPanelWindow) {
+    contextBridge.exposeInMainWorld("ramulusTrayPanel", trayPanelBridge);
+  } else {
+    contextBridge.exposeInMainWorld("ramulusDesktop", bridge);
+  }
+}

@@ -1,0 +1,5 @@
+"NSMicrophoneUsageDescription" = "Ramulus 使用麦克风进行本地语音输入与音频转写。";
+"NSCameraUsageDescription" = "Ramulus 使用相机扫描配对二维码并采集视觉上下文。";
+"NSAppleEventsUsageDescription" = "Ramulus 在代您自动操作 macOS 应用时发送 Apple Events。";
+"NSScreenCaptureUsageDescription" = "Ramulus 捕获屏幕用于快捷入口截屏与 Ramulus Computer 自动化。";
+"NSLocalNetworkUsageDescription" = "Ramulus 使用本地网络发现并连接局域网内的 Host、已配对设备及本地开发服务。";

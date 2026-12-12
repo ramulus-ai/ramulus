@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Crisp pure-white fallback matching ic_launcher_background.xml (never dark obsidian under dark foreground). -->
+    <color name="ic_launcher_background">#FFFFFF</color>
+</resources>

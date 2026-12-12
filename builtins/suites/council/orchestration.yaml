@@ -1,0 +1,21 @@
+schemaVersion: 1
+mode: council
+entryProfile: coordinator
+worktreePolicy: none
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [researcher, reviewer]
+    allowedScopes: [same-workspace, cross-host]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: coordinator
+    toProfiles: [writer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: human
+    requireExplicitReport: true
+acceptanceGates:
+  - id: council-verified
+    description: "Independent reviewer verifies primary-source evidence and resolves disputed findings."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: false

@@ -1,0 +1,900 @@
+/* Right Inspector "Sessions / 运行" panel — structured zones, warm concentric cards & tactile rows */
+.sess-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 10px 10px 18px;
+  min-height: 0;
+  height: 100%;
+  overflow: auto;
+  container-type: inline-size;
+}
+
+.sess-launch-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sess-launch-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: center;
+  border-radius: var(--radius-pill);
+  gap: 5px;
+  white-space: nowrap;
+  background: var(--chrome-pill);
+  border-color: var(--chrome-border);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sess-launch-btn:hover:not(:disabled) {
+    background: var(--chrome-pill-hover);
+  }
+}
+
+/* ── Top-level semantic zones (Active sessions vs. Local services) ── */
+.sess-zone {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sess-zone-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 2px 4px 0;
+}
+
+.sess-zone-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-micro);
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--secondary);
+}
+
+.sess-zone-ic {
+  color: var(--brand-accent);
+  opacity: 0.85;
+}
+
+.sess-zone-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sess-refresh-btn.is-spinning .i {
+  animation: spin 0.85s linear infinite;
+}
+
+.sess-group-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px;
+  border-radius: var(--radius-card);
+  background: var(--chrome-card);
+  border: 1px solid var(--chrome-border);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+}
+
+.sess-group-card.is-empty {
+  padding: 10px 12px;
+}
+
+.sess-group-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 4px 6px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.sess-group-head.is-sub {
+  padding: 1px 4px 5px;
+  color: var(--secondary);
+}
+
+.sess-group-head strong {
+  font-weight: 600;
+  color: var(--text);
+  font-size: var(--text-caption);
+  flex: 1;
+  min-width: 0;
+}
+
+.sess-count-pill {
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-track);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+  text-transform: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sess-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sess-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: var(--radius-nav);
+  background: transparent;
+  border: 1px solid transparent;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.sess-item-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sess-item-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 4px;
+  padding-left: 37px;
+  border-top: 1px solid color-mix(in oklab, var(--hairline) 75%, transparent);
+}
+
+.sess-item-foot-label {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--status-attention);
+}
+
+.sess-item.is-active {
+  background: var(--chrome-selection);
+  border-color: var(--chrome-selection-border);
+}
+
+.sess-item.is-attention {
+  background: color-mix(in oklab, var(--status-attention) 11%, transparent);
+  border-color: color-mix(in oklab, var(--status-attention) 26%, transparent);
+}
+
+.sess-item.is-fresh {
+  animation:
+    sess-item-enter 260ms var(--ease-expo) both,
+    sess-item-glow 920ms var(--ease-expo) both;
+}
+
+.sess-item.is-fresh .sess-item-ic {
+  animation: sess-ic-pop 320ms var(--ease-spring) both;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-item:hover {
+    background: var(--hover);
+  }
+  .sess-item.is-active:hover {
+    background: var(--chrome-selection-hover);
+  }
+}
+
+.sess-item-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+}
+
+.sess-item-ic {
+  position: relative;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-track);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+
+.sess-item-ic[data-tone="running"] {
+  color: var(--text);
+}
+
+.sess-item-ic[data-tone="acting"] {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 14%, transparent);
+}
+
+.sess-item-ic[data-tone="attention"] {
+  color: var(--status-attention);
+  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
+}
+
+.sess-item-ic[data-tone="error"] {
+  color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 14%, transparent);
+}
+
+.sess-item-fav {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.sess-item-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  box-shadow: 0 0 0 2px var(--chrome-dot-ring);
+  background: var(--muted);
+}
+
+.sess-item-ic[data-tone="running"] .sess-item-dot {
+  background: var(--status-running);
+}
+
+.sess-item-ic[data-tone="acting"] .sess-item-dot {
+  background: var(--brand-accent);
+}
+
+.sess-item-ic[data-tone="acting"] .sess-item-dot::after,
+.sess-item-ic[data-tone="attention"] .sess-item-dot::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
+  border-radius: var(--radius-round);
+  border: 1.25px solid currentColor;
+  opacity: 0;
+  animation: sess-dot-sonar 2.1s cubic-bezier(0.2, 0.7, 0.3, 1) infinite;
+}
+
+.sess-item-ic[data-tone="acting"] .sess-item-dot::after {
+  color: var(--brand-accent);
+}
+
+.sess-item-ic[data-tone="attention"] .sess-item-dot {
+  background: var(--status-attention);
+}
+
+.sess-item-ic[data-tone="attention"] .sess-item-dot::after {
+  color: var(--status-attention);
+}
+
+.sess-item-ic[data-tone="error"] .sess-item-dot {
+  background: var(--danger);
+}
+
+.sess-item-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sess-item-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sess-item-title {
+  font-size: var(--text-body-sm, 13px);
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess-owner-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+}
+
+.sess-mode-bar {
+  display: flex;
+  align-items: center;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.sess-mode-seg {
+  display: inline-grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.sess-mode-seg > button {
+  justify-content: center;
+  padding: 3px 9px;
+  font-size: var(--text-micro);
+  white-space: nowrap;
+}
+
+@container (max-width: 245px) {
+  .sess-mode-bar {
+    width: 100%;
+  }
+  .sess-mode-seg {
+    width: 100%;
+  }
+}
+
+.sess-agent-head {
+  padding-top: 0;
+  padding-bottom: 4px;
+}
+
+.sess-agent-head-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 6px 3px 2px;
+  margin: -2px 0 -2px -2px;
+  border: 0;
+  border-radius: var(--radius-nav);
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-agent-head-btn:hover {
+    background: var(--hover);
+  }
+}
+
+.sess-agent-head-btn strong {
+  flex: 1;
+  min-width: 0;
+}
+
+.sess-agent-head-mark {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sess-branch-pill {
+  flex: none;
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  background: var(--chrome-track);
+}
+
+.sess-owner-row {
+  display: flex;
+  align-items: center;
+  padding-left: 37px;
+  min-width: 0;
+}
+
+.sess-owner-chip {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 5px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in oklab, var(--border) 70%, transparent);
+  background: var(--chrome-pill);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-owner-chip:hover {
+    background: var(--chrome-pill-hover);
+    color: var(--text);
+    border-color: var(--border);
+  }
+}
+
+.sess-owner-chip-mark {
+  flex: none;
+  display: inline-flex;
+  transform: scale(0.76);
+  transform-origin: center;
+}
+
+.sess-owner-chip-lbl {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess-owner-chip-go {
+  flex: none;
+  opacity: 0.6;
+}
+
+.sess-item-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  min-width: 0;
+}
+
+.sess-item-sub-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess-err-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-family: var(--font-mono);
+  color: var(--danger);
+  background: color-mix(in oklab, var(--danger) 12%, transparent);
+}
+
+.sess-item-acts {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.sess-item-cta {
+  border-radius: var(--radius-pill);
+}
+
+/* ── Structured Dev Server Rows & Tiers ── */
+.sess-dev-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px 5px 7px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-well-subtle);
+  border: 1px solid transparent;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.sess-dev-item.is-open {
+  background: color-mix(in oklab, var(--brand-accent) 8%, var(--chrome-well-subtle));
+  border-color: color-mix(in oklab, var(--brand-accent) 22%, transparent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-dev-item:hover {
+    background: var(--hover);
+    border-color: color-mix(in oklab, var(--border) 65%, transparent);
+  }
+  .sess-dev-item.is-open:hover {
+    background: color-mix(in oklab, var(--brand-accent) 12%, var(--hover));
+    border-color: color-mix(in oklab, var(--brand-accent) 30%, transparent);
+  }
+}
+
+.sess-dev-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-mark);
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sess-dev-main:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 2px;
+}
+
+.sess-dev-ic {
+  position: relative;
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-track);
+  border: 1px solid color-mix(in oklab, var(--hairline) 85%, transparent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+
+.sess-dev-ic[data-kind="api"] {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--chrome-track));
+}
+
+.sess-dev-fav {
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  object-fit: contain;
+}
+
+.sess-dev-mono {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+  line-height: 1;
+}
+
+.sess-dev-dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--status-accepted);
+  box-shadow: 0 0 0 2px var(--chrome-dot-ring);
+}
+
+.sess-dev-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sess-dev-title-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sess-dev-title {
+  font-size: var(--text-body-sm, 13px);
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sess-dev-badge {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 7%, transparent);
+}
+
+.sess-dev-badge.is-api {
+  color: var(--brand-accent);
+  background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+  font-family: var(--font-mono);
+}
+
+.sess-dev-open-pill {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--status-accepted);
+  background: color-mix(in oklab, var(--status-accepted) 14%, transparent);
+}
+
+.sess-dev-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.sess-dev-port {
+  flex: none;
+  font-family: var(--font-mono);
+  font-weight: 500;
+  color: var(--text);
+  opacity: 0.78;
+}
+
+.sess-dev-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--secondary);
+}
+
+.sess-dev-go {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: var(--radius-round);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+  opacity: 0.6;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-dev-item:hover .sess-dev-go {
+    opacity: 1;
+    color: var(--brand-accent);
+    background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
+    transform: translate3d(1px, -1px, 0);
+  }
+}
+
+.sess-dev-copy-btn {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  opacity: 0.52;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.sess-dev-copy-btn:focus-visible,
+.sess-dev-copy-btn.is-copied {
+  opacity: 1;
+}
+
+.sess-dev-copy-btn.is-copied {
+  color: var(--status-accepted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sess-dev-item:hover .sess-dev-copy-btn {
+    opacity: 0.92;
+  }
+}
+
+.sess-dev-ws-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: var(--chrome-well-subtle);
+  border: 1px dashed color-mix(in oklab, var(--border) 80%, transparent);
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+.sess-dev-other.rm-disc.is-card {
+  border-radius: var(--radius-card);
+  border-color: var(--chrome-border);
+  background: var(--chrome-card);
+  box-shadow: inset 0 1px 0 var(--chrome-rim);
+}
+
+.sess-dev-other.rm-disc.is-card > .rm-disc-sum {
+  padding: 10px 10px 10px 12px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--secondary);
+}
+
+.sess-dev-other.rm-disc.is-card > .rm-disc-body {
+  padding: 6px 10px 10px;
+  border-top-color: color-mix(in oklab, var(--hairline) 75%, transparent);
+}
+
+.sess-dev-other-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sess-dev-empty-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 2px;
+}
+
+.sess-dev-empty-ic {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-track);
+  color: var(--secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sess-dev-empty {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+
+@media (pointer: coarse) {
+  .sess-dev-item {
+    min-height: 50px;
+    padding: 6px 8px;
+  }
+  .sess-dev-main {
+    min-height: 44px;
+  }
+  .sess-dev-copy-btn {
+    min-width: 44px;
+    min-height: 44px;
+    opacity: 0.85;
+  }
+}
+
+.struct-sess-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-nav);
+  background: var(--chrome-well-subtle);
+  border: 1px solid transparent;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .struct-sess-row:hover {
+    background: var(--chrome-well-hover);
+  }
+}
+
+.struct-sess-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: none;
+  border: 0;
+  padding: 0;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+  font-size: var(--text-caption);
+}
+
+.struct-sess-state {
+  flex: none;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+@keyframes sess-item-enter {
+  from {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes sess-item-glow {
+  0% {
+    background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
+    border-color: color-mix(in oklab, var(--brand-accent) 26%, transparent);
+  }
+  100% {
+    background: transparent;
+    border-color: transparent;
+  }
+}
+
+@keyframes sess-ic-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.72);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes sess-dot-sonar {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.72;
+  }
+  75%,
+  100% {
+    transform: scale(2.15);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sess-item.is-fresh,
+  .sess-item.is-fresh .sess-item-ic,
+  .sess-item-ic .sess-item-dot::after {
+    animation: none;
+  }
+}

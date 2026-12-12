@@ -1,0 +1,31 @@
+# scripts
+
+[English](README.md)
+
+`distribution-notices.mjs` 根据各端实际安装的生产依赖生成发布包的 `legal/` 目录。应完整保留该目录，包括 `computer-LICENSE.md`。`linux-source` 目标在驱动源码归档中保留 `native/computer/LICENSE.md` 的原有路径。包内 Markdown 链接到本地许可证，品牌目录和发布指南则指向产品源码对应的提交。源码归档缺少 Git 元数据或指南尚未提交时使用 `main`。对上游发布包缺少的授权文件，按版本保留补充声明。详见[发版清单](../docs/zh-CN/engineering/releases.md)。
+
+仓库级构建、检查、打包、测试与验证脚本。当根目录 `package.json` 中的脚本逻辑超出单行命令时，应沉淀到此目录。
+
+[发版指南](../docs/zh-CN/engineering/releases.md) · `pnpm release plan <tag>` 检查发版条件，`pnpm release stage <tag> <目录>` 为官网与 Web 准备同一版本。
+
+`verify.ts` 通过 Turbo 执行根目录检查（`biome check --error-on-warnings`、架构边界校验与 lint 棘轮）及工作区验证任务；在变更模式（`--changed`）下自动解析 Git merge-base，仅将受影响包及其依赖方传给 Turbo。
+
+`check-architecture.ts`（`pnpm lint:arch`）校验 pnpm catalog 与 `workspace:*` 依赖规范、保证工作区依赖图无环、强制执行跨包分层规则（[分层架构](../docs/zh-CN/architecture/layering.md)），并对 Host `application/` 层向基础设施模块的运行时导入执行棘轮管控。
+
+`check-lint-ratchet.ts`（`pnpm lint:ratchet`）锁定历史遗留 lint 债务计数（`useExhaustiveDependencies`、`noArrayIndexKey` 与生产代码中的 `noNonNullAssertion`），在保证 `pnpm check` 零告警的同时杜绝新增违规。
+
+`check-licenses.ts`（`pnpm check:licenses`）校验所有工作区清单均声明 `Apache-2.0`，并按仓库的 SPDX 许可证策略审计 `node_modules/.pnpm` 中的全部已解析依赖（已接入 `pnpm check:ci`）。
+
+同一命令还会离线运行 `integration-icons.ts`，检查两套文件类型图标、每份 Agent 和供应商 SVG 的 SHA-256（换行符统一为 LF）、[来源清单](integration-icons.tsv)与[署名](../THIRD_PARTY_NOTICES.md#file-icons-and-integration-artwork)。如需复核上游图形，可运行 `node scripts/integration-icons.ts <目录>`。在该目录中，将解压自 `material-icon-theme@5.41.0`、`@lobehub/icons-static-svg@1.107.0` 和 `@lobehub/icons-static-svg@1.80.0` 的 `icons/` 目录依次命名为 `material/`、`lobe/` 和 `lobe-qwen/`，将[指定版本的 ACP Registry 源码](https://github.com/agentclientprotocol/registry/tree/04610330fb6ad51d21f1ada2366ba0ef7bc9f9c7)放入 `acp/`。
+
+另将[指定版本的 Paseo 源码](https://github.com/getpaseo/paseo/tree/06cd31178e1c36ac8ec71663a2bbc9d765df5a86)放入 `paseo/`，将 [Pi 浅色背景原图](https://pi.dev/logo-on-light.svg)保存到 `pi/logo-on-light.svg`。只需准备清单列出的文件。Pi 的网址不含版本号，脚本会核对固定的 SHA-256，再将原图网格映射至本地 24 单位画布，比对三条路径和颜色（`rescaled`）。
+
+其余比对类型包括规范化后标记一致（`svg`）、路径一致（`paths`）、使用部分上游路径（`subset`）和证据不足（`unverified`）。10 个来源待查的工作台供应商图标在主分支首个提交中就已存在。按图形顺序比对 SVG 坐标，未在 Simple Icons 16.40.0、Lobe Icons 1.50.0、1.80.0、1.100.0、1.107.0 及上述 ACP Registry 版本中找到完全匹配项。这无法证明作者身份。工作台中的 Groq 和 OpenRouter 图标也与设计目录中的同名文件不同。取得原始素材或作者的创作说明后再更新清单。另行核对[品牌使用授权](../docs/zh-CN/engineering/publication.md#公开源码)。
+
+`dev.ts`（`pnpm dev:all`）联动启动两级热重载 Host 与 Desktop（加 `--web` 同时启动 Web/H5），支持可选的 `--defer-busy` 与 `--takeover` 参数。
+
+`accept-env.ts`（`pnpm accept:env up|status|cli|restart-host|fault|smoke|down`）一键拉起、巡检并清理隔离的测试端口验收环境（默认 `dev-h5` 热更新开发态 H5 + 隔离测试端口 Host，按需支持 `prod-h5`、`host-only`，以及仅在触及 T3/T5 边界时才启用的 `desktop` 与 `multi-host` 多 Host / `--peers` / 本地隔离 `--relay`），内置仓库外 `RAMULUS_HOME`、外层 Ramulus 会话令牌剥离、`inner-ramulus` CLI 封装、临时 Git 工作区预置、开发态 H5 代理实时弱网/断流故障注入（`fault`）、一键端到端巡检（`smoke`）、定向重启 Host/Peer/Relay 校验以及空闲 TTL 自动回收看门狗。
+
+`accept-tablet.ts`（`pnpm accept:tablet --env <name> | --url <webUrl> --out <dir> [--json]`）通过外层 `ramulus browser` 对隔离 `accept:env` Web/H5 实例执行标准横屏与竖屏平板矩阵巡检（`860 × 640`、`1024 × 640`、`1180 × 820`、`820 × 1180`），覆盖粗指针触控、浅色/深色、玉绿色板与 `zh-CN`/`en` 双语，自动硬断言左下角菜单零纵向溢出、不撞顶栏、英文底栏零截断、语言/显示原地钻取、切换左侧导航栏无感重锚、再点关闭、`medium-sheet` 顶栏 `inert` 与零控制台报错，并输出 PNG 截图供人工看图复核。
+
+`accept-mobile.ts`（`pnpm accept:mobile doctor|devices|boot|build|install|launch|connect|open-url|screenshot|ui-tree|tap|swipe|type|key|webview-eval|webview-console|appearance|font-scale|logs|shutdown`）直接基于系统 Android SDK（`adb` / `emulator` + `adb forward` 调试 WebView CDP）与 Xcode（`xcrun simctl` / `xcodebuild`，打开 Simulator.app 时通过外层 `ramulus computer` 桥接 `ui-tree`/`tap`/`swipe`/`type`/`key`）驱动原生移动端模拟器，零外部编排依赖；通过 `adb reverse`（Android）或共享回环（iOS）配合一次性 `ramulus://invite#...` 深链直连 `pnpm accept:env` 隔离 Host。仅在触及 T3 `@ramulus/mobile` 原生桥/系统栏/输入法/深链边界时使用。

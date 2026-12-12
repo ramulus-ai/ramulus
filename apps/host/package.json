@@ -1,0 +1,45 @@
+{
+  "name": "@ramulus/host",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "scripts": {
+    "dev": "node src/dev.ts",
+    "start": "node src/main.ts",
+    "typecheck": "tsrs -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "catalog:",
+    "@ramulus/agents": "workspace:*",
+    "@ramulus/client": "workspace:*",
+    "@ramulus/core": "workspace:*",
+    "@ramulus/documents": "workspace:*",
+    "@ramulus/extensions": "workspace:*",
+    "@ramulus/host-service": "workspace:*",
+    "@ramulus/i18n": "workspace:*",
+    "@ramulus/mcp-client": "workspace:*",
+    "@ramulus/pet": "workspace:*",
+    "@ramulus/profile": "workspace:*",
+    "@ramulus/relay-transport": "workspace:*",
+    "@ramulus/spec": "workspace:*",
+    "better-sqlite3": "catalog:",
+    "fflate": "catalog:",
+    "hono": "catalog:",
+    "mammoth": "catalog:",
+    "msedge-tts": "catalog:",
+    "node-pty": "catalog:",
+    "papaparse": "catalog:",
+    "pdfjs-dist": "catalog:",
+    "read-excel-file": "catalog:",
+    "werift": "catalog:",
+    "ws": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "catalog:",
+    "@types/ws": "catalog:",
+    "esbuild": "catalog:"
+  }
+}

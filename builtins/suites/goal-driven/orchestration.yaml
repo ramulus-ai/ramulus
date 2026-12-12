@@ -1,0 +1,21 @@
+schemaVersion: 1
+mode: hub-spoke
+entryProfile: coordinator
+worktreePolicy: optional
+delegationRules:
+  - fromProfile: coordinator
+    toProfiles: [researcher, builder, reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+  - fromProfile: builder
+    toProfiles: [reviewer]
+    allowedScopes: [same-workspace, sibling-worktree]
+    defaultGate: auto
+    requireExplicitReport: true
+acceptanceGates:
+  - id: goal-achieved
+    description: "Independent reviewer confirms every explicit goal criterion passes with concrete observed evidence."
+    requiredProfile: reviewer
+    requiredReportStatus: done
+    humanApprovalRequired: false

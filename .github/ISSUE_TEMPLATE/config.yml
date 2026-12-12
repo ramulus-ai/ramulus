@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Report)
+    url: https://github.com/ramulus-ai/ramulus/security/advisories/new
+    about: Report privately here or email security@ramulus.dev.
+  - name: Questions and ideas
+    url: https://github.com/ramulus-ai/ramulus/discussions
+    about: Ask the community for help or discuss a proposal.
+  - name: Documentation
+    url: https://ramulus.dev/docs/
+    about: Browse architecture guides, setup instructions, and FAQs.

@@ -1,0 +1,2307 @@
+import {
+  type CloudHostDirectoryEntry,
+  cloudClaimProofPayload,
+  DeviceGrant,
+  deviceProofPayload,
+  HostAccessRoutes,
+  type HostBindingsDocument,
+  HostInvitation,
+  HostProof,
+  HostRoute,
+  hostProofPayload,
+  InvitePreview,
+  isPrivateOrLocalHostname,
+  isTailscaleIpv4Hostname,
+  normalizeShortInviteCode,
+  parseCloudHostRoutes,
+  QWEN_PCM_TYPE,
+  type RedeemInvite,
+  type RemoteHostBinding,
+  type RouteKind,
+} from "@ramulus/core";
+import { createHostClient, HostRequestError } from "./host-client.ts";
+import { SseTimeoutError } from "./sse.ts";
+
+type BoundIdentity = Pick<HostInvitation, "hostId" | "dataEpoch" | "publicKey">;
+export type RouteFetch = (route: HostRoute, hostId: string) => typeof fetch;
+export type { RemoteHostBinding } from "@ramulus/core";
+
+const VIRTUAL_ORIGIN = "https://ramulus-host.invalid";
+const ROUTE_GRACE_MS = 120;
+const ROUTE_COOLDOWN_STEPS_MS = [15_000, 60_000, 300_000] as const;
+const ROUTE_PROBE_FRESH_MS = 60_000;
+const PREFERRED_ROUTE_CONFIRM_MIN_MS = 1_500;
+const LATENCY_QUICK_REFRESH_MS = 1_500;
+const LATENCY_SPIKE_CONFIRM_MS = 3_500;
+const LATENCY_DEGRADED_REFRESH_MS = 10_000;
+const LATENCY_FOREGROUND_SETTLE_MS = 3_000;
+const LATENCY_REFRESH_MS = 30_000;
+const RELAY_LATENCY_REFRESH_MS = 180_000;
+const LATENCY_SAMPLE_MAX_AGE_MS = 65_000;
+const RELAY_LATENCY_SAMPLE_MAX_AGE_MS = 240_000;
+const LATENCY_AUTH_REVALIDATE_MS = 5 * 60_000;
+const LATENCY_WINDOW_SIZE = 5;
+const LATENCY_CONFIRM_MIN_CHANGE_MS = 100;
+const LATENCY_DEGRADED_THRESHOLD_MS = 300;
+const LATENCY_DEADBAND_MIN_MS = 8;
+const LATENCY_DEADBAND_RATIO = 0.18;
+const LIVE_SSE_ERROR_PROTECT_WINDOW_MS = 12_000;
+
+/**
+ * True only for local-network addresses (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `.local`, loopback).
+ * Public HTTPS origins (such as custom reverse-proxy HTTPS domains)
+ * share `kind: "lan"` in the schema but are WAN-reachable over cellular and need WAN timeouts.
+ */
+function isPrivateLanRoute(route: HostRoute): boolean {
+  if (route.kind !== "lan") return false;
+  try {
+    return isPrivateOrLocalHostname(new URL(route.origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function routeTimeoutMs(route: HostRoute): number {
+  if (route.kind === "relay") return 8_000;
+  if (route.kind === "tailscale") return 5_000;
+  return isPrivateLanRoute(route) ? 2_500 : 6_000;
+}
+
+function routeRank(route: HostRoute, onCellular = false): number {
+  if (onCellular) {
+    if (route.kind === "tailscale") return 0;
+    if (route.kind === "lan") return isPrivateLanRoute(route) ? 3 : 1;
+    return 2; // relay
+  }
+  if (route.kind === "lan") return isPrivateLanRoute(route) ? 0 : 2;
+  if (route.kind === "tailscale") return 1;
+  return 3; // relay
+}
+
+function routeStaggerMs(route: HostRoute, onCellular = false, hasTailscale = true): number {
+  if (onCellular) {
+    if (route.kind === "tailscale") return 0;
+    if (route.kind === "lan") return isPrivateLanRoute(route) ? 700 : 150;
+    return hasTailscale ? 280 : 150; // relay (fast cellular handoff while giving healthy Tailscale grace)
+  }
+  if (route.kind === "lan") return isPrivateLanRoute(route) ? 0 : 200;
+  if (route.kind === "tailscale") return 150;
+  // When Tailscale is present, wait 350ms so healthy Tailscale (150ms + 120ms grace) settles without waking Relay DO.
+  // Without Tailscale (common LAN + Relay pair), use RFC 8305 250ms Happy Eyeballs stagger.
+  return hasTailscale ? 350 : 250;
+}
+
+function detectBrowserCellular(): boolean {
+  const nav = globalThis.navigator as (Navigator & { connection?: { type?: string } }) | undefined;
+  return nav?.connection?.type === "cellular";
+}
+const isLargeLatencyChange = (left: number, right: number) =>
+  Math.abs(left - right) >= Math.max(LATENCY_CONFIRM_MIN_CHANGE_MS, Math.min(left, right));
+const rttQualityBucket = (ms: number): 0 | 1 | 2 => (ms > 300 ? 2 : ms > 120 ? 1 : 0);
+function stabilizeDisplayRtt(prevDisplayed: number | undefined, candidate: number): number {
+  if (prevDisplayed === undefined) return candidate;
+  if (rttQualityBucket(prevDisplayed) !== rttQualityBucket(candidate)) return candidate;
+  const threshold = Math.max(
+    LATENCY_DEADBAND_MIN_MS,
+    Math.round(Math.min(prevDisplayed, candidate) * LATENCY_DEADBAND_RATIO),
+  );
+  return Math.abs(candidate - prevDisplayed) >= threshold ? candidate : prevDisplayed;
+}
+function computeFilteredLatency(
+  prior: { ms: number; at: number; warmSamples: number[] } | null,
+  sample: number,
+): { ms: number; warmSamples: number[] } {
+  const prevSamples = prior?.warmSamples ?? [];
+  const prevDisplayed = prior?.ms;
+  // Confirmed sustained degradation: two consecutive spaced slow probes (e.g. 3.5s apart) indicate
+  // real link/Host slowdown rather than a single transient burst. Report the lower of the two spikes
+  // and reset the window so recovery is equally responsive once the slowdown clears.
+  if (
+    prevDisplayed !== undefined &&
+    sample > prevDisplayed &&
+    isLargeLatencyChange(sample, prevDisplayed) &&
+    prevSamples.length >= 1
+  ) {
+    const lastPrev = prevSamples.at(-1);
+    if (lastPrev !== undefined && lastPrev > prevDisplayed && isLargeLatencyChange(lastPrev, prevDisplayed)) {
+      const degradedSamples = [lastPrev, sample];
+      return { ms: Math.min(lastPrev, sample), warmSamples: degradedSamples };
+    }
+  }
+  // Fast recovery: once a degraded direct route produces two consecutive healthy samples,
+  // drop straight to the healthy reading instead of waiting for old spikes to age out of the window.
+  if (
+    prevDisplayed !== undefined &&
+    prevDisplayed >= LATENCY_DEGRADED_THRESHOLD_MS &&
+    sample < prevDisplayed * 0.5 &&
+    prevSamples.length >= 1
+  ) {
+    const lastPrev = prevSamples.at(-1);
+    if (lastPrev !== undefined && lastPrev < prevDisplayed * 0.5) {
+      const fastSamples = [lastPrev, sample];
+      return { ms: Math.round((lastPrev + sample) / 2), warmSamples: fastSamples };
+    }
+  }
+  const warmSamples = [...prevSamples.slice(-(LATENCY_WINDOW_SIZE - 1)), sample];
+  let candidate = sample;
+  if (warmSamples.length === 1) {
+    // Replace a slow cold proof immediately with a fast warm sample, but confirm a sharp upward spike.
+    if (prevDisplayed !== undefined && sample > prevDisplayed && isLargeLatencyChange(sample, prevDisplayed)) {
+      candidate = prevDisplayed;
+    }
+  } else if (warmSamples.length === 2) {
+    const first = warmSamples[0];
+    if (first !== undefined && sample > first && isLargeLatencyChange(sample, first)) {
+      candidate = first;
+    } else if (prevDisplayed !== undefined && sample < prevDisplayed && isLargeLatencyChange(sample, prevDisplayed)) {
+      // Wait for confirmation of a dramatic drop after sustained degradation (two healthy samples trigger fast recovery above).
+      candidate = prevDisplayed;
+    } else if (first !== undefined) {
+      candidate = Math.round((first + sample) / 2);
+    }
+  } else {
+    const sorted = [...warmSamples].sort((a, b) => a - b);
+    // For 3..5 samples, lower-median / median rejects up to 2 one-sided Host CPU/GC stalls cleanly.
+    candidate = sorted[Math.floor((sorted.length - 1) / 2)] ?? sample;
+  }
+  // Replace a slow cold proof immediately when the first warm sample drops sharply; otherwise apply display deadband.
+  const isColdDrop =
+    warmSamples.length === 1 &&
+    prevDisplayed !== undefined &&
+    sample < prevDisplayed &&
+    isLargeLatencyChange(sample, prevDisplayed);
+  const ms = isColdDrop ? candidate : stabilizeDisplayRtt(prevDisplayed, candidate);
+  return { ms, warmSamples };
+}
+const encode = (value: Uint8Array) =>
+  btoa(Array.from(value, (byte) => String.fromCharCode(byte)).join(""))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+const decode = (value: string): Uint8Array<ArrayBuffer> =>
+  Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+const secret = () => encode(crypto.getRandomValues(new Uint8Array(32)));
+const originOf = (route: HostRoute) => (route.kind === "relay" ? VIRTUAL_ORIGIN : route.origin);
+const deviceHeaders = (binding: RemoteHostBinding, token = binding.token) => ({
+  authorization: `Ramulus-Device ${token}`,
+  "x-ramulus-host": binding.hostId,
+  "x-ramulus-epoch": binding.dataEpoch,
+});
+
+export function prepareHostTokenRotation(
+  binding: RemoteHostBinding,
+): NonNullable<HostBindingsDocument["pendingRotation"]> {
+  return { hostId: binding.hostId, grantId: binding.grant.id, token: secret() };
+}
+
+export type ParsedHostInviteInput =
+  | { kind: "invitation"; invitation: HostInvitation; source: "token" | "deeplink" | "json" | "embedded" }
+  | { kind: "browser_pair_link"; code: string; url?: string }
+  | { kind: "bare_url"; url: string }
+  | { kind: "empty" }
+  | { kind: "invalid"; reason: string };
+
+const INVITE_PREFIX = "ramulus-invite:";
+const INVITE_PAYLOAD_RE = /^[A-Za-z0-9_-]{1,12000}$/;
+const INVITE_TOKEN_RE = /^ramulus-invite:[A-Za-z0-9_-]{1,12000}$/;
+const EMBEDDED_INVITE_TOKEN_RE = /ramulus-invite:([A-Za-z0-9_-]{1,12000})/g;
+const EMBEDDED_INVITE_LINK_RE =
+  /(?:ramulus:\/\/invite|https?:\/\/[^\s#?]+\/invite)\/?(?:#|[?&](?:invite|token)=)([^\s&#]+)/gi;
+
+function decodeUriStrict(value: string): string | null {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+
+function decodeInvitationPayload(payload: string): HostInvitation | null {
+  const normalized = payload.startsWith(INVITE_PREFIX) ? payload.slice(INVITE_PREFIX.length) : payload;
+  if (!INVITE_PAYLOAD_RE.test(normalized)) return null;
+  try {
+    const json = new TextDecoder("utf-8", { fatal: true }).decode(decode(normalized));
+    const parsed = HostInvitation.safeParse(JSON.parse(json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+export function encodeHostInvitation(invitation: HostInvitation): string {
+  const { shortCode: _omit, ...wire } = invitation;
+  return `${INVITE_PREFIX}${encode(new TextEncoder().encode(JSON.stringify(wire)))}`;
+}
+
+export function encodeHostInvitationDeepLink(invitation: HostInvitation): string {
+  return `ramulus://invite#${encodeHostInvitation(invitation).slice(INVITE_PREFIX.length)}`;
+}
+
+/**
+ * Encodes an invitation as a universal HTTPS/HTTP Web link (`https://<relay>/invite#<payload>`).
+ * The invitation payload stays strictly in the URL `#fragment` so HTTP servers never receive it.
+ * Both mobile browsers (zero-install Relay H5) and the Ramulus Mobile App QR scanner accept this link.
+ */
+export function encodeHostInvitationWebLink(invitation: HostInvitation, webInviteBaseUrl: string): string {
+  const parsed = new URL(webInviteBaseUrl);
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new TypeError("Web invitation base URL must use http:// or https://");
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  parsed.pathname = /\/invite$/i.test(cleanPath) ? cleanPath : `${cleanPath}/invite`;
+  parsed.search = "";
+  parsed.hash = encodeHostInvitation(invitation).slice(INVITE_PREFIX.length);
+  return parsed.toString();
+}
+
+export function parseHostInviteInput(raw: string): ParsedHostInviteInput {
+  const text = raw.trim();
+  if (!text) return { kind: "empty" };
+
+  if (INVITE_TOKEN_RE.test(text)) {
+    const invitation = decodeInvitationPayload(text);
+    if (invitation) return { kind: "invitation", invitation, source: "token" };
+    return { kind: "invalid", reason: "Invalid Host invitation code" };
+  }
+
+  if (!/\s/.test(text) && /^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+    let parsed: URL | null = null;
+    try {
+      parsed = new URL(text);
+    } catch {
+      parsed = null;
+    }
+    if (parsed) {
+      const protocol = parsed.protocol.toLowerCase();
+      const rawHash = parsed.hash.replace(/^#/, "");
+      const decodedHash = rawHash ? decodeUriStrict(rawHash) : "";
+      if (rawHash && decodedHash === null) {
+        return { kind: "invalid", reason: "Invalid link fragment encoding" };
+      }
+      const hashValue = (decodedHash ?? "").trim();
+
+      if (protocol === "ramulus:") {
+        const hostAction = parsed.hostname.toLowerCase();
+        const pathParts = parsed.pathname.replace(/^\/+/, "").split("/").filter(Boolean);
+        const action = hostAction || (pathParts[0]?.toLowerCase() ?? "");
+        const restParts = hostAction ? pathParts : pathParts.slice(1);
+
+        if (action === "invite") {
+          const pathCandidate = restParts[0] ? decodeUriStrict(restParts[0]) : "";
+          const candidate =
+            hashValue ||
+            parsed.searchParams.get("invite")?.trim() ||
+            parsed.searchParams.get("token")?.trim() ||
+            pathCandidate?.trim() ||
+            "";
+          const invitation = candidate ? decodeInvitationPayload(candidate) : null;
+          if (invitation) return { kind: "invitation", invitation, source: "deeplink" };
+          return { kind: "invalid", reason: "Invalid Host invitation in invite link" };
+        }
+
+        if (action === "pair") {
+          const pathCode = restParts[0] ? decodeUriStrict(restParts[0]) : "";
+          const code = hashValue || parsed.searchParams.get("code")?.trim() || pathCode?.trim() || "";
+          if (code) return { kind: "browser_pair_link", code, url: text };
+          return { kind: "invalid", reason: "Pairing link is missing a pairing code" };
+        }
+
+        return { kind: "invalid", reason: "Unsupported Ramulus link type" };
+      }
+
+      if (protocol === "https:" || protocol === "http:") {
+        if (/\/invite\/?$/i.test(parsed.pathname)) {
+          const candidate =
+            hashValue || parsed.searchParams.get("invite")?.trim() || parsed.searchParams.get("token")?.trim() || "";
+          const invitation = candidate ? decodeInvitationPayload(candidate) : null;
+          if (invitation) return { kind: "invitation", invitation, source: "deeplink" };
+          return { kind: "invalid", reason: "Invalid Host invitation in invite link" };
+        }
+
+        if (/\/pair\/?$/i.test(parsed.pathname)) {
+          const code = hashValue || parsed.searchParams.get("code")?.trim() || "";
+          if (code) return { kind: "browser_pair_link", code, url: text };
+          return { kind: "invalid", reason: "Pairing link is missing a pairing code" };
+        }
+
+        return { kind: "bare_url", url: text };
+      }
+
+      if (protocol === "wss:") {
+        return { kind: "bare_url", url: text };
+      }
+    }
+  }
+
+  if (!/\s/.test(text)) {
+    const relPair = /^\/?pair\/?#(.+)$/i.exec(text);
+    if (relPair?.[1]) {
+      const code = decodeUriStrict(relPair[1])?.trim() ?? "";
+      if (code) return { kind: "browser_pair_link", code };
+      return { kind: "invalid", reason: "Invalid pairing link encoding" };
+    }
+  }
+
+  if (text.startsWith("{") && text.endsWith("}")) {
+    try {
+      const parsedJson = HostInvitation.safeParse(JSON.parse(text));
+      if (parsedJson.success) {
+        return { kind: "invitation", invitation: parsedJson.data, source: "json" };
+      }
+    } catch {
+      // Fall through to embedded scan
+    }
+  }
+
+  for (const match of text.matchAll(EMBEDDED_INVITE_TOKEN_RE)) {
+    const payload = match[1];
+    if (!payload) continue;
+    const invitation = decodeInvitationPayload(payload);
+    if (invitation) return { kind: "invitation", invitation, source: "embedded" };
+  }
+  for (const match of text.matchAll(EMBEDDED_INVITE_LINK_RE)) {
+    const rawCandidate = match[1];
+    if (!rawCandidate) continue;
+    const decoded = decodeUriStrict(rawCandidate)?.trim();
+    if (!decoded) continue;
+    const invitation = decodeInvitationPayload(decoded);
+    if (invitation) return { kind: "invitation", invitation, source: "embedded" };
+  }
+
+  return { kind: "invalid", reason: "Unrecognized Host invitation" };
+}
+
+export function parseHostInvitation(value: string): HostInvitation {
+  const parsed = parseHostInviteInput(value);
+  if (parsed.kind === "invitation") return parsed.invitation;
+  throw new Error("Invalid Host invitation");
+}
+
+function ordered(routes: readonly HostRoute[], mode: "auto" | RouteKind = "auto", onCellular = false): HostRoute[] {
+  return routes
+    .filter((route) => mode === "auto" || mode === route.kind)
+    .sort((a, b) => routeRank(a, onCellular) - routeRank(b, onCellular));
+}
+
+function deadline(signal?: AbortSignal | null, milliseconds = 4000): AbortSignal {
+  const limit = AbortSignal.timeout(milliseconds);
+  return signal ? AbortSignal.any([signal, limit]) : limit;
+}
+
+async function requireOk(response: Response) {
+  if (response.ok) return response;
+  const body = (await response.json().catch(() => null)) as {
+    error?: {
+      code?: string;
+      message?: string;
+      detail?: Record<string, unknown>;
+      nextAction?: Record<string, unknown> | string;
+    };
+  } | null;
+  throw new HostRequestError(
+    response.status,
+    body?.error?.code ?? "http_error",
+    body?.error?.message ?? `HTTP ${response.status}`,
+    undefined,
+    body?.error?.detail,
+    body?.error?.nextAction,
+  );
+}
+
+function isRelayTransportMessage(message: string): boolean {
+  return (
+    message === "Relay path unavailable" ||
+    message === "Relay channel closed" ||
+    message === "Relay channel disconnected" ||
+    message === "Relay channel cancelled" ||
+    message === "Relay HTTP channel timed out" ||
+    message.startsWith("Relay HTTP channel closed") ||
+    message === "Relay output buffer full" ||
+    message === "Relay input buffer full" ||
+    message === "Relay device disconnected"
+  );
+}
+
+export function routeUnavailable(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let cur: unknown = error;
+  let unavailable = false;
+  while (cur && typeof cur === "object" && !seen.has(cur) && seen.size < 8) {
+    seen.add(cur);
+    if (cur instanceof Error && cur.name === "RelayIdentityError") return false;
+    if ("code" in cur && typeof cur.code === "string" && /CERT|TLS|SSL/.test(cur.code)) return false;
+    if (
+      cur instanceof TypeError ||
+      cur instanceof SseTimeoutError ||
+      (cur instanceof Error && cur.name === "SseTimeoutError") ||
+      ((cur instanceof DOMException || cur instanceof Error) && cur.name === "TimeoutError") ||
+      (cur instanceof Error && isRelayTransportMessage(cur.message)) ||
+      (cur instanceof HostRequestError && cur.status >= 502 && cur.status <= 504)
+    ) {
+      unavailable = true;
+    }
+    cur = "cause" in cur ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return unavailable;
+}
+
+/** Whether an automatic read can keep displaying its previously verified data after a transport failure. */
+export function isTransientHostReadError(error: unknown): boolean {
+  if (error instanceof TypeError && !/fetch|network|^load failed$/i.test(error.message)) return false;
+  if (error instanceof HostRequestError) {
+    if (error.code === "host_disconnected" || error.code === "local_host_unavailable") return true;
+    // A domain-specific failure (for example, a missing workspace) may also use HTTP 503.
+    if (error.code !== "http_error" && error.code !== "unavailable" && error.code !== "service_unavailable")
+      return false;
+  }
+  return routeUnavailable(error);
+}
+
+const relayFetches = new WeakMap<HostRoute, Promise<typeof fetch>>();
+const relayFetchInstances = new WeakMap<HostRoute, typeof fetch>();
+let relayTransportModulePromise: Promise<typeof import("@ramulus/relay-transport")> | null = null;
+
+function loadRelayTransport() {
+  relayTransportModulePromise ??= import("@ramulus/relay-transport");
+  return relayTransportModulePromise;
+}
+
+let relayFetchCloser: ((fetchImpl: typeof fetch) => void) | null = null;
+
+function closeRelayRouteTransport(route: HostRoute): void {
+  if (route.kind !== "relay") return;
+  const instance = relayFetchInstances.get(route);
+  if (instance) relayFetchCloser?.(instance);
+}
+
+export const defaultRouteFetch: RouteFetch = (route, hostId) => {
+  if (route.kind !== "relay") return globalThis.fetch.bind(globalThis);
+  const getTransport = () => {
+    let transport = relayFetches.get(route);
+    if (!transport) {
+      const created = loadRelayTransport()
+        .then((mod) => {
+          relayFetchCloser = mod.closeRelayFetch;
+          const fetchFn = mod.createRelayFetch({
+            relayUrl: route.origin,
+            hostId,
+            hostPublicKey: route.hostPublicKey,
+            accessToken: route.accessToken,
+          });
+          relayFetchInstances.set(route, fetchFn);
+          return fetchFn;
+        })
+        .catch((err) => {
+          if (relayFetches.get(route) === created) relayFetches.delete(route);
+          throw err;
+        });
+      relayFetches.set(route, created);
+      transport = created;
+    }
+    return transport;
+  };
+  return async (input, init) => (await getTransport())(input, init);
+};
+
+const verifiedKeyCache = new Map<string, Promise<CryptoKey>>();
+const MAX_VERIFIED_KEYS = 64;
+
+function isSubtleEd25519Unavailable(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = "name" in error ? String((error as { name?: unknown }).name ?? "") : "";
+  const message = "message" in error ? String((error as { message?: unknown }).message ?? "") : "";
+  return name === "NotSupportedError" || /unrecognized name|not supported|unsupported|ed25519|subtle/i.test(message);
+}
+
+function importVerifyKey(publicKey: string): Promise<CryptoKey> {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    return Promise.reject(new DOMException("SubtleCrypto is unavailable", "NotSupportedError"));
+  }
+  const hit = verifiedKeyCache.get(publicKey);
+  if (hit) return hit;
+  const p = subtle.importKey("spki", decode(publicKey), "Ed25519", false, ["verify"]).catch((err) => {
+    verifiedKeyCache.delete(publicKey);
+    throw err;
+  });
+  if (verifiedKeyCache.size >= MAX_VERIFIED_KEYS) {
+    const oldest = verifiedKeyCache.keys().next().value;
+    if (oldest !== undefined) verifiedKeyCache.delete(oldest);
+  }
+  verifiedKeyCache.set(publicKey, p);
+  return p;
+}
+
+async function verifyHostEd25519Signature(
+  publicKey: string,
+  signature: string,
+  payload: Uint8Array<ArrayBuffer>,
+): Promise<boolean> {
+  const sigBytes = decode(signature);
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      const key = await importVerifyKey(publicKey);
+      return await subtle.verify("Ed25519", key, sigBytes, payload);
+    } catch (err) {
+      if (!isSubtleEd25519Unavailable(err)) throw err;
+    }
+  }
+  const { verifyEd25519Spki } = await import("@ramulus/relay-transport");
+  return verifyEd25519Spki(decode(publicKey), sigBytes, payload);
+}
+
+async function prove(
+  route: HostRoute,
+  binding: BoundIdentity,
+  fetchRoute: RouteFetch,
+  signal?: AbortSignal | null,
+  options?: { headers?: Record<string, string>; timeoutMs?: number },
+) {
+  const nonce = secret();
+  const requestSignal = deadline(signal, options?.timeoutMs ?? routeTimeoutMs(route));
+  const startedAt = performance.now();
+  const response = await fetchRoute(route, binding.hostId)(
+    `${originOf(route)}${HostAccessRoutes.proof}?nonce=${nonce}`,
+    {
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      ...(options?.headers ? { headers: options.headers } : {}),
+      signal: requestSignal,
+    },
+  );
+  const rttMs = Math.max(0, Math.round(performance.now() - startedAt));
+  await requireOk(response);
+  const payload = await response.json().catch(() => null);
+  requestSignal.throwIfAborted();
+  const parsed = HostProof.safeParse(payload);
+  if (!parsed.success) throw new HostRequestError(409, "host_identity_changed", "Invalid Host identity proof");
+  const proof = parsed.data;
+  if (
+    proof.hostId !== binding.hostId ||
+    proof.dataEpoch !== binding.dataEpoch ||
+    proof.publicKey !== binding.publicKey ||
+    proof.nonce !== nonce
+  ) {
+    throw new HostRequestError(409, "host_identity_changed", "Host identity has changed");
+  }
+  if (!(await verifyHostEd25519Signature(proof.publicKey, proof.signature, hostProofPayload(proof, nonce)))) {
+    throw new HostRequestError(409, "host_identity_changed", "Unable to verify Host identity");
+  }
+  return { proof, rttMs };
+}
+
+const ROUTE_HINT_STORAGE_PREFIX = "ramulus.route.hint.v1:";
+const ROUTE_HINT_TTL_MS = 24 * 60 * 60 * 1000;
+
+function readRememberedRouteKey(hostId: string, netType: string): string | null {
+  try {
+    const ls = (globalThis as { localStorage?: Storage }).localStorage;
+    if (!ls) return null;
+    const raw = ls.getItem(`${ROUTE_HINT_STORAGE_PREFIX}${hostId}:${netType}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { key?: unknown; at?: unknown };
+    if (typeof parsed.key !== "string" || typeof parsed.at !== "number") return null;
+    if (Date.now() - parsed.at > ROUTE_HINT_TTL_MS) {
+      ls.removeItem(`${ROUTE_HINT_STORAGE_PREFIX}${hostId}:${netType}`);
+      return null;
+    }
+    return parsed.key;
+  } catch {
+    return null;
+  }
+}
+
+function writeRememberedRouteKey(hostId: string, netType: string, key: string): void {
+  try {
+    const ls = (globalThis as { localStorage?: Storage }).localStorage;
+    if (!ls) return;
+    ls.setItem(`${ROUTE_HINT_STORAGE_PREFIX}${hostId}:${netType}`, JSON.stringify({ key, at: Date.now() }));
+  } catch {
+    /* private mode / quota / non-browser */
+  }
+}
+
+/**
+ * Staggered Happy Eyeballs route selection:
+ * launches candidates with network-specific head starts,
+ * promotes lower-priority routes immediately if all higher-priority probes fail early,
+ * uses the first verified address of each kind and gives higher-priority kinds a ~120ms grace window,
+ * and immediately aborts losing probes once a winner is selected.
+ * Remembered direct routes settle immediately. A remembered relay can start right away
+ * but still gives eligible direct paths the usual grace window.
+ */
+async function selectRoute<T>(
+  candidates: readonly HostRoute[],
+  probe: (route: HostRoute, signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal | null,
+  onCellular = false,
+  preferredRouteKey: string | null = null,
+): Promise<{ route: HostRoute; result: T }> {
+  signal?.throwIfAborted();
+  if (candidates.length === 0) throw new Error("Unable to reach any authorized route for this Host");
+  if (candidates.length === 1) {
+    const [only] = candidates;
+    if (!only) throw new Error("Unable to reach any authorized route for this Host");
+    const ctrl = new AbortController();
+    const onParentAbort = () => ctrl.abort(signal?.reason);
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+    try {
+      const result = await probe(only, ctrl.signal);
+      return { route: only, result };
+    } catch (error) {
+      if (!routeUnavailable(error)) throw error;
+      throw new Error("Unable to reach any authorized route for this Host", { cause: error });
+    } finally {
+      signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  return new Promise<{ route: HostRoute; result: T }>((resolve, reject) => {
+    const hasTailscale = candidates.some((c) => c.kind === "tailscale");
+    const isPreferred = (route: HostRoute) =>
+      preferredRouteKey !== null && `${route.kind}\0${route.origin}` === preferredRouteKey;
+    const warmRelay = candidates.some((route) => route.kind === "relay" && isPreferred(route));
+    const effectiveRank = (route: HostRoute) =>
+      isPreferred(route) && route.kind !== "relay" ? -1 : routeRank(route, onCellular);
+    const effectiveStagger = (route: HostRoute) =>
+      isPreferred(route) || (warmRelay && route.kind !== "relay" && !(onCellular && isPrivateLanRoute(route)))
+        ? 0
+        : routeStaggerMs(route, onCellular, hasTailscale);
+    const baseStagger = Math.min(...candidates.map((c) => effectiveStagger(c)));
+    const states: ("scheduled" | "running" | "failed" | "succeeded")[] = candidates.map(() => "scheduled");
+    const controllers: (AbortController | null)[] = candidates.map(() => null);
+    const timers: (ReturnType<typeof setTimeout> | null)[] = candidates.map(() => null);
+    let best: { index: number; route: HostRoute; result: T } | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastCause: unknown;
+    let settled = false;
+
+    const cleanup = () => {
+      if (graceTimer !== null) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      for (let i = 0; i < timers.length; i++) {
+        const timer = timers[i];
+        if (timer != null) {
+          clearTimeout(timer);
+          timers[i] = null;
+        }
+      }
+      signal?.removeEventListener("abort", onParentAbort);
+      for (const ctrl of controllers) {
+        ctrl?.abort();
+      }
+    };
+
+    const finishResolve = (winner: { route: HostRoute; result: T }) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ route: winner.route, result: winner.result });
+    };
+
+    const finishReject = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+
+    const onParentAbort = () => finishReject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    const hasHigherPending = ({ index, route }: { index: number; route: HostRoute }): boolean => {
+      const rank = effectiveRank(route);
+      for (const [earlierIndex, earlierRoute] of candidates.entries()) {
+        if (earlierIndex === index) continue;
+        if (effectiveRank(earlierRoute) >= rank) continue;
+        if (states[earlierIndex] === "scheduled" || states[earlierIndex] === "running") return true;
+      }
+      return false;
+    };
+
+    const maybeSettleBest = () => {
+      if (!best || settled) return;
+      if (!hasHigherPending(best)) {
+        finishResolve(best);
+        return;
+      }
+      if (graceTimer === null) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          if (best) finishResolve(best);
+        }, ROUTE_GRACE_MS);
+      }
+    };
+
+    const maybeLaunchNextEarly = () => {
+      for (let i = 0; i < candidates.length; i++) {
+        if (states[i] === "scheduled") {
+          let allHigherFailed = true;
+          for (let j = 0; j < i; j++) {
+            if (states[j] !== "failed") {
+              allHigherFailed = false;
+              break;
+            }
+          }
+          if (allHigherFailed) {
+            const timer = timers[i];
+            if (timer != null) {
+              clearTimeout(timer);
+              timers[i] = null;
+            }
+            launch(i);
+          }
+          break;
+        }
+      }
+    };
+
+    const launch = (i: number) => {
+      if (settled || states[i] !== "scheduled") return;
+      const route = candidates[i];
+      if (!route) return;
+      states[i] = "running";
+      const ctrl = new AbortController();
+      controllers[i] = ctrl;
+      void Promise.resolve()
+        .then(() => probe(route, ctrl.signal))
+        .then(
+          (result) => {
+            if (settled) return;
+            states[i] = "succeeded";
+            if (!best || effectiveRank(route) < effectiveRank(best.route)) {
+              best = { index: i, route, result };
+            }
+            maybeSettleBest();
+          },
+          (error: unknown) => {
+            if (settled) return;
+            states[i] = "failed";
+            if (!routeUnavailable(error)) {
+              finishReject(error);
+              return;
+            }
+            lastCause = error;
+            if (best) {
+              maybeSettleBest();
+              return;
+            }
+            if (states.every((st) => st === "failed")) {
+              finishReject(new Error("Unable to reach any authorized route for this Host", { cause: lastCause }));
+              return;
+            }
+            maybeLaunchNextEarly();
+          },
+        );
+    };
+
+    for (const [i, candidate] of candidates.entries()) {
+      const delayMs = Math.max(0, effectiveStagger(candidate) - baseStagger);
+      if (delayMs === 0) {
+        launch(i);
+      } else {
+        timers[i] = setTimeout(() => {
+          timers[i] = null;
+          launch(i);
+        }, delayMs);
+      }
+    }
+  });
+}
+
+export interface InspectedInvitation {
+  invitation: HostInvitation;
+  preview: InvitePreview;
+}
+
+export function assertReviewedDeviceGrant(binding: RemoteHostBinding, preview: InvitePreview): void {
+  const actual = binding.grant;
+  const matches = (left: readonly string[], right: readonly string[]) =>
+    left.length === right.length && left.every((value) => right.includes(value));
+  if (
+    actual.revokedAt !== null ||
+    actual.scope !== preview.scope ||
+    !matches(actual.capabilities, preview.capabilities) ||
+    !matches(actual.workspaceIds, preview.workspaceIds) ||
+    !matches(actual.paths, preview.paths) ||
+    !matches(actual.agentDispatchWorkspaceIds ?? [], preview.agentDispatchWorkspaceIds ?? [])
+  ) {
+    throw new HostRequestError(
+      409,
+      "host_grant_changed",
+      "The Host returned different permissions from the reviewed invitation",
+    );
+  }
+}
+
+/**
+ * Resolves a human-entered Host address (`192.168.1.88`, `studio.local`, `mac.tail123.ts.net`,
+ * `100.64.0.10:4317`, `https://box.example.com`) into ordered candidate HTTP/HTTPS origins.
+ * Public hostnames strictly resolve to `https://` only so credentials/claims never traverse plaintext WAN.
+ */
+export function resolveCandidateHostOrigins(addressInput: string): string[] {
+  const trimmed = addressInput.trim();
+  if (!trimmed || /\s/.test(trimmed)) return [];
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:") return [parsed.origin];
+      if (parsed.protocol === "http:" && isPrivateOrLocalHostname(parsed.hostname)) return [parsed.origin];
+      return [];
+    } catch {
+      return [];
+    }
+  }
+  const hostPort = trimmed.replace(/^\/+/, "").replace(/\/.*$/, "");
+  if (!hostPort) return [];
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${hostPort}`);
+  } catch {
+    return [];
+  }
+  if (!parsed.hostname || parsed.username || parsed.password) return [];
+  const hostname = parsed.hostname;
+  const formattedHost = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
+  const isPrivate = isPrivateOrLocalHostname(hostname);
+  const isTsDns = hostname.toLowerCase().endsWith(".ts.net");
+  const port = parsed.port;
+  const candidates: string[] = [];
+  if (port) {
+    const authority = `${formattedHost}:${port}`;
+    if (port === "443" || port === "8443" || (!isPrivate && !isTsDns)) {
+      candidates.push(`https://${authority}`);
+      if (isPrivate) candidates.push(`http://${authority}`);
+    } else {
+      if (isPrivate) candidates.push(`http://${authority}`);
+      candidates.push(`https://${authority}`);
+    }
+  } else if (isTsDns) {
+    candidates.push(`https://${formattedHost}:8443`, `https://${formattedHost}`);
+  } else if (isPrivate) {
+    candidates.push(`http://${formattedHost}:4317`, `https://${formattedHost}:8443`, `https://${formattedHost}:4317`);
+  } else {
+    candidates.push(`https://${formattedHost}`);
+  }
+  return [...new Set(candidates)];
+}
+
+/**
+ * Exchanges a Host address + 8-character short pairing code (`XXXX-XXXX`) for the Host's signed invitation.
+ * Stops immediately when a genuine Ramulus Host rejects the code (401/429) to avoid burning rate-limit attempts.
+ */
+export async function claimHostInvitationByShortCode(
+  addressInput: string,
+  shortCode: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<{ invitation: HostInvitation; matchedOrigin: string }> {
+  const normalized = normalizeShortInviteCode(shortCode);
+  if (!normalized) {
+    throw new HostRequestError(400, "invalid_short_code", "Enter a valid 8-character pairing code (e.g. ABCD-1234)");
+  }
+  const origins = resolveCandidateHostOrigins(addressInput);
+  if (!origins.length) {
+    throw new HostRequestError(
+      400,
+      "invalid_host_address",
+      "Enter a valid Host address (IP, Tailscale name, or HTTPS URL)",
+    );
+  }
+  let lastError: unknown = null;
+  for (const origin of origins) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    try {
+      const res = await fetchImpl(origin + HostAccessRoutes.claim, {
+        method: "POST",
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ shortCode: normalized }),
+        signal: deadline(signal, 5_000),
+      });
+      if (res.ok) {
+        const invitation = HostInvitation.parse(await res.json());
+        return { invitation, matchedOrigin: origin };
+      }
+      const isRamulusHost = Boolean(res.headers.get("x-ramulus-host-id"));
+      const body = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
+      const errCode = body?.error?.code ?? (res.status === 429 ? "rate_limited" : "invite_invalid");
+      const errMsg = body?.error?.message ?? `Host returned ${res.status}`;
+      if (isRamulusHost && (res.status === 400 || res.status === 401 || res.status === 429)) {
+        throw new HostRequestError(res.status, errCode, errMsg);
+      }
+      lastError = new HostRequestError(res.status, errCode, errMsg);
+    } catch (err) {
+      if (err instanceof HostRequestError && (err.status === 400 || err.status === 401 || err.status === 429)) {
+        throw err;
+      }
+      if (signal?.aborted) throw err;
+      lastError = err;
+    }
+  }
+  const pageIsHttps = typeof globalThis.location?.protocol === "string" && globalThis.location.protocol === "https:";
+  if (pageIsHttps && origins.every((o) => o.startsWith("http://"))) {
+    throw new HostRequestError(
+      503,
+      "mixed_content_blocked",
+      "This HTTPS page cannot connect directly to a plaintext LAN HTTP address. Use Tailscale HTTPS or paste the full invite.",
+    );
+  }
+  if (lastError instanceof HostRequestError) throw lastError;
+  throw new HostRequestError(503, "host_unreachable", "Could not reach a Ramulus Host at that address");
+}
+
+/**
+ * Claims a signed invitation using a Host address + 8-character short code, then runs full Ed25519 identity
+ * verification (`verifyHostProof`) and fetches the Host's `InvitePreview` for user confirmation.
+ */
+export async function inspectHostByShortCode(
+  addressInput: string,
+  shortCode: string,
+  fetchRoute: RouteFetch,
+  signal?: AbortSignal,
+): Promise<InspectedInvitation> {
+  const { invitation, matchedOrigin } = await claimHostInvitationByShortCode(addressInput, shortCode, fetch, signal);
+  const hasMatched = invitation.routes.some((r) => r.kind !== "relay" && r.origin === matchedOrigin);
+  let effectiveInvitation = invitation;
+  if (!hasMatched) {
+    try {
+      const hostname = new URL(matchedOrigin).hostname.toLowerCase();
+      const kind = hostname.endsWith(".ts.net") || isTailscaleIpv4Hostname(hostname) ? "tailscale" : "lan";
+      const parsedRoute = HostRoute.safeParse({ kind, origin: matchedOrigin });
+      if (parsedRoute.success && invitation.routes.some((r) => r.kind === kind)) {
+        effectiveInvitation = {
+          ...invitation,
+          routes: [parsedRoute.data, ...invitation.routes].slice(0, 8),
+        };
+      }
+    } catch {
+      // Keep original routes from the signed invitation.
+    }
+  }
+  return inspectHostInvitation(effectiveInvitation, fetchRoute, signal);
+}
+
+export async function inspectHostInvitation(
+  invitation: HostInvitation,
+  fetchRoute: RouteFetch,
+  signal?: AbortSignal,
+): Promise<InspectedInvitation> {
+  const { route } = await selectRoute(
+    ordered(invitation.routes),
+    (route, probeSignal) => prove(route, invitation, fetchRoute, probeSignal),
+    signal,
+  );
+  const response = await requireOk(
+    await fetchRoute(route, invitation.hostId)(originOf(route) + HostAccessRoutes.preview, {
+      method: "POST",
+      credentials: "omit",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ id: invitation.id, code: invitation.code }),
+      signal: deadline(signal),
+    }),
+  );
+  const preview = InvitePreview.parse(await response.json());
+  if (preview.id !== invitation.id || preview.hostId !== invitation.hostId) {
+    throw new Error("Host for this invitation has changed");
+  }
+  return { invitation, preview };
+}
+
+/** Persist this exact redemption attempt in the platform's protected storage before sending. */
+export async function prepareDeviceRedemption(
+  inspected: InspectedInvitation,
+  deviceName: string,
+): Promise<RedeemInvite> {
+  const base = {
+    id: inspected.invitation.id,
+    code: inspected.invitation.code,
+    name: deviceName.trim(),
+    deviceToken: secret(),
+  };
+  const subtle = globalThis.crypto?.subtle;
+  if (subtle) {
+    try {
+      const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+      if ("publicKey" in key && "privateKey" in key) {
+        const input = {
+          ...base,
+          devicePublicKey: encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey))),
+        };
+        const signature = await subtle.sign(
+          "Ed25519",
+          key.privateKey,
+          deviceProofPayload(inspected.invitation.hostId, input),
+        );
+        return { ...input, proof: encode(new Uint8Array(signature)) };
+      }
+    } catch (err) {
+      if (!isSubtleEd25519Unavailable(err)) throw err;
+    }
+  }
+  const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
+  let devicePublicKey = "";
+  const { signature } = await generateAndSignEd25519Spki((spki) => {
+    devicePublicKey = encode(spki);
+    return deviceProofPayload(inspected.invitation.hostId, { ...base, devicePublicKey });
+  });
+  return { ...base, devicePublicKey, proof: encode(signature) };
+}
+
+export async function redeemHostInvitation(
+  invitation: HostInvitation,
+  input: RedeemInvite,
+  fetchRoute: RouteFetch,
+  signal?: AbortSignal,
+  name = invitation.hostId,
+): Promise<RemoteHostBinding> {
+  const { route } = await selectRoute(
+    ordered(invitation.routes),
+    (route, probeSignal) => prove(route, invitation, fetchRoute, probeSignal),
+    signal,
+  );
+  const response = await requireOk(
+    await fetchRoute(route, invitation.hostId)(originOf(route) + HostAccessRoutes.redeem, {
+      method: "POST",
+      credentials: "omit",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(input),
+      signal: deadline(signal),
+    }),
+  );
+  const grant = DeviceGrant.parse(await response.json());
+  if (grant.devicePublicKey !== input.devicePublicKey) {
+    throw new Error("Device identity returned by Host does not match");
+  }
+  const { hostId, dataEpoch, publicKey } = invitation;
+  return {
+    hostId,
+    dataEpoch,
+    publicKey,
+    name,
+    grant,
+    token: input.deviceToken,
+    mode: "auto",
+    routes: invitation.routes.filter((path) => grant.paths.includes(path.kind)),
+  };
+}
+
+/**
+ * 1-click zero-QR pairing for a Host discovered in the user's Layer 1 Cloud Host Directory.
+ * Verifies the Host's Ed25519 identity over Happy Eyeballs (LAN → Tailscale → Noise XX Relay),
+ * signs a fresh Ed25519 device proof, and exchanges the owner's Cloud access token via `POST /api/host/cloud-claim`.
+ */
+export async function claimCloudHost(
+  entry: CloudHostDirectoryEntry,
+  accessToken: string,
+  deviceName: string,
+  fetchRoute: RouteFetch = defaultRouteFetch,
+  signal?: AbortSignal,
+): Promise<RemoteHostBinding> {
+  const routes = parseCloudHostRoutes(entry.routes);
+  if (routes.length === 0) {
+    throw new HostRequestError(503, "no_routes", "This Host has not published any reachable routes yet");
+  }
+  const boundIdentity: BoundIdentity = {
+    hostId: entry.hostId,
+    dataEpoch: entry.dataEpoch,
+    publicKey: entry.hostPublicKey,
+  };
+  const onCellular = detectBrowserCellular();
+  const { route } = await selectRoute(
+    ordered(routes, "auto", onCellular),
+    (candidate, probeSignal) => prove(candidate, boundIdentity, fetchRoute, probeSignal),
+    signal,
+    onCellular,
+  );
+
+  const cleanName = deviceName.trim() || "Ramulus Web";
+  const deviceToken = secret();
+  let devicePublicKey = "";
+  let proof = "";
+
+  const subtle = globalThis.crypto?.subtle;
+  let signedWithSubtle = false;
+  if (subtle) {
+    try {
+      const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+      if ("publicKey" in key && "privateKey" in key) {
+        devicePublicKey = encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey)));
+        const sig = await subtle.sign(
+          "Ed25519",
+          key.privateKey,
+          cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken }),
+        );
+        proof = encode(new Uint8Array(sig));
+        signedWithSubtle = true;
+      }
+    } catch (err) {
+      if (!isSubtleEd25519Unavailable(err)) throw err;
+    }
+  }
+  if (!signedWithSubtle) {
+    const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
+    const { signature } = await generateAndSignEd25519Spki((spki) => {
+      devicePublicKey = encode(spki);
+      return cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken });
+    });
+    proof = encode(signature);
+  }
+
+  const response = await requireOk(
+    await fetchRoute(route, entry.hostId)(originOf(route) + HostAccessRoutes.cloudClaim, {
+      method: "POST",
+      credentials: "omit",
+      redirect: "error",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        accessToken,
+        name: cleanName,
+        devicePublicKey,
+        deviceToken,
+        proof,
+      }),
+      signal: deadline(signal),
+    }),
+  );
+  const grant = DeviceGrant.parse(await response.json());
+  if (grant.devicePublicKey !== devicePublicKey) {
+    throw new Error("Device identity returned by Host does not match");
+  }
+  return {
+    hostId: entry.hostId,
+    dataEpoch: entry.dataEpoch,
+    publicKey: entry.hostPublicKey,
+    name: entry.name,
+    grant,
+    token: deviceToken,
+    mode: "auto",
+    routes: routes.filter((path) => grant.paths.includes(path.kind)),
+  };
+}
+
+export interface RouteObservation {
+  kind: RouteKind;
+  checkedAt: number;
+  status: "reachable" | "unavailable" | "rejected";
+  error?: string;
+  rttMs?: number | null;
+}
+
+/** Recover by authenticating with the saved replacement before attempting the original rotation. */
+export async function rotateHostToken(
+  binding: RemoteHostBinding,
+  token: string,
+  fetchRoute: RouteFetch,
+  signal?: AbortSignal,
+): Promise<RemoteHostBinding> {
+  if (binding.token === token) return binding;
+  const { route } = await selectRoute(
+    ordered(binding.routes, binding.mode),
+    (route, probeSignal) => prove(route, binding, fetchRoute, probeSignal),
+    signal,
+  );
+  const send = (path: string, init: RequestInit) =>
+    fetchRoute(route, binding.hostId)(originOf(route) + path, {
+      ...init,
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      signal: deadline(signal),
+    });
+  const verify = () => send(HostAccessRoutes.session, { headers: deviceHeaders(binding, token) });
+  const observed = await verify();
+  if (observed.status === 401) {
+    await observed.body?.cancel();
+    await requireOk(
+      await send(HostAccessRoutes.rotate, {
+        method: "POST",
+        headers: { ...deviceHeaders(binding), "content-type": "application/json" },
+        body: JSON.stringify({ token }),
+      }),
+    );
+    await requireOk(await verify());
+  } else {
+    await requireOk(observed);
+  }
+  return { ...binding, token };
+}
+
+export interface RemoteRecheckOptions {
+  /** Skip probing the currently active route if activity (HTTP response or SSE heartbeat) was observed within this window. */
+  skipCurrentIfActiveWithinMs?: number;
+  /** Reset exponential backoff cooldowns on unreachable higher-priority routes before probing. */
+  resetCooldowns?: boolean;
+}
+
+interface ActiveRoute {
+  route: HostRoute;
+  controller: AbortController;
+  instanceId: string;
+  observedRtt: { ms: number; at: number } | null;
+  relayMetered: boolean;
+  latency: { ms: number; at: number; warmSamples: number[] } | null;
+  lastAuthCheckedAt: number;
+  probe: Promise<HostProof> | null;
+  probeWithAuth: boolean;
+  activeSseCount: number;
+  pendingWrites: number;
+  writesDrained?: () => void;
+  confirmAfterWrite: boolean;
+  consecutiveNonStreamFailures: number;
+}
+
+export function createRemoteHostConnection(binding: RemoteHostBinding, fetchRoute: RouteFetch) {
+  let mode = binding.mode;
+  let active: ActiveRoute | null = null;
+  let failedRoute: Pick<ActiveRoute, "route" | "instanceId"> | null = null;
+  let preferredCandidate: { route: HostRoute; instanceId: string; firstSeenAt: number } | null = null;
+  let confirmationTimer: ReturnType<typeof setTimeout> | undefined;
+  let networkGeneration = 0;
+  let selecting: Promise<void> | null = null;
+  let checking: Promise<void> | null = null;
+  let switching: AbortController | null = null;
+  let committingMode: Promise<void> | null = null;
+  let probes = new AbortController();
+  let stopped = false;
+  let invalid: HostRequestError | null = null;
+  let lastActivityAt = 0;
+  let networkType: "wifi" | "cellular" | "none" | "unknown" = "unknown";
+  let lastAllRoutesExhaustedAt = 0;
+  let envMonitorCleanup: (() => void) | null = null;
+  let latencyTimer: ReturnType<typeof setTimeout> | undefined;
+  const routeKey = (route: HostRoute) => `${route.kind}\0${route.origin}`;
+  const routeObservations = new Map<string, RouteObservation>();
+  let observationsSnapshot: RouteObservation[] = [];
+  const listeners = new Set<(handoff: boolean) => void>();
+  const viewers = new Set<() => void>();
+  const cooldowns = new Map<string, { until: number; failures: number }>();
+
+  const rebuildObservationsSnapshot = () => {
+    const byKind = new Map<RouteKind, RouteObservation>();
+    const rank = (status: RouteObservation["status"]) => (status === "reachable" ? 0 : status === "rejected" ? 1 : 2);
+    for (const obs of routeObservations.values()) {
+      const prev = byKind.get(obs.kind);
+      if (!prev) {
+        byKind.set(obs.kind, obs);
+        continue;
+      }
+      const prevRank = rank(prev.status);
+      const nextRank = rank(obs.status);
+      if (
+        nextRank < prevRank ||
+        (nextRank === prevRank &&
+          ((obs.status === "reachable" &&
+            typeof obs.rttMs === "number" &&
+            (typeof prev.rttMs !== "number" || obs.rttMs < prev.rttMs)) ||
+            obs.checkedAt > prev.checkedAt))
+      ) {
+        byKind.set(obs.kind, obs);
+      }
+    }
+    observationsSnapshot = [...byKind.values()];
+  };
+
+  const publish = (handoff = false) => {
+    for (const listener of listeners) listener(handoff);
+  };
+
+  const noteActivity = () => {
+    lastActivityAt = Date.now();
+    if (active) active.consecutiveNonStreamFailures = 0;
+  };
+
+  const isCooledDown = (route: HostRoute) => (cooldowns.get(routeKey(route))?.until ?? 0) > Date.now();
+
+  const markRouteCooldown = (route: HostRoute) => {
+    const key = routeKey(route);
+    const prev = cooldowns.get(key);
+    const failures = (prev?.failures ?? 0) + 1;
+    const step =
+      ROUTE_COOLDOWN_STEPS_MS[Math.min(failures - 1, ROUTE_COOLDOWN_STEPS_MS.length - 1)] ?? ROUTE_COOLDOWN_STEPS_MS[2];
+    cooldowns.set(key, { until: Date.now() + step, failures });
+  };
+
+  const clearRouteCooldown = (route: HostRoute) => {
+    cooldowns.delete(routeKey(route));
+  };
+
+  const resetCooldowns = () => {
+    cooldowns.clear();
+    lastAllRoutesExhaustedAt = 0;
+  };
+
+  const clearNetworkConfirmation = () => {
+    switching?.abort();
+    networkGeneration++;
+    clearTimeout(confirmationTimer);
+    confirmationTimer = undefined;
+    preferredCandidate = null;
+  };
+
+  function latencySampleMaxAge(route: HostRoute): number {
+    return route.kind === "relay" ? RELAY_LATENCY_SAMPLE_MAX_AGE_MS : LATENCY_SAMPLE_MAX_AGE_MS;
+  }
+
+  function latencyRefreshInterval(route: HostRoute, displayedMs?: number | null): number {
+    if (route.kind === "relay") return RELAY_LATENCY_REFRESH_MS;
+    if (typeof displayedMs === "number" && displayedMs >= LATENCY_DEGRADED_THRESHOLD_MS) {
+      return LATENCY_DEGRADED_REFRESH_MS;
+    }
+    return LATENCY_REFRESH_MS;
+  }
+
+  function scheduleLatencyRefresh(delay: number, allowConfirmation = true) {
+    clearTimeout(latencyTimer);
+    latencyTimer = undefined;
+    const current = active;
+    if (!current || !envMonitorCleanup || globalThis.document?.visibilityState !== "visible" || !online()) return;
+
+    const maxAge = latencySampleMaxAge(current.route);
+    const expiresAt = (current.latency?.at ?? Infinity) + maxAge;
+    const untilExpiry = Math.max(0, expiresAt - Date.now());
+    latencyTimer = setTimeout(
+      () => {
+        if (untilExpiry < delay) {
+          current.latency = null;
+          publish();
+          scheduleLatencyRefresh(delay - untilExpiry, allowConfirmation);
+          return;
+        }
+        // Reuse recent Host responses for Relay latency. Edge keepalive only measures the first leg.
+        const now = Date.now();
+        const observed = current.observedRtt;
+        if (
+          current.route.kind === "relay" &&
+          observed &&
+          now - observed.at < RELAY_LATENCY_REFRESH_MS &&
+          now - current.lastAuthCheckedAt < LATENCY_AUTH_REVALIDATE_MS
+        ) {
+          const ms = stabilizeDisplayRtt(current.latency?.ms, Math.round(observed.ms));
+          const changed = current.latency?.ms !== ms;
+          current.latency = { ms, at: observed.at, warmSamples: [] };
+          if (changed) publish();
+          scheduleLatencyRefresh(RELAY_LATENCY_REFRESH_MS, false);
+          return;
+        }
+        void checkActiveRoute(current, allowConfirmation).catch((error) => {
+          if (active === current) invalidateForProofError(error);
+        });
+      },
+      Math.min(delay, untilExpiry),
+    );
+  }
+
+  const online = () => globalThis.navigator?.onLine !== false;
+
+  const detachEnvMonitors = () => {
+    envMonitorCleanup?.();
+    envMonitorCleanup = null;
+    clearTimeout(latencyTimer);
+    latencyTimer = undefined;
+  };
+
+  const attachEnvMonitors = () => {
+    if (envMonitorCleanup) return;
+    const cleanups: (() => void)[] = [];
+    if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
+      const onNetworkChange = () => {
+        clearNetworkConfirmation();
+        if (active) {
+          active.latency = null;
+          active.observedRtt = null;
+          publish();
+        }
+        if (online()) resetCooldowns();
+        scheduleLatencyRefresh(LATENCY_QUICK_REFRESH_MS);
+      };
+      globalThis.window.addEventListener("online", onNetworkChange);
+      globalThis.window.addEventListener("offline", onNetworkChange);
+      cleanups.push(() => {
+        globalThis.window.removeEventListener("online", onNetworkChange);
+        globalThis.window.removeEventListener("offline", onNetworkChange);
+      });
+    }
+    if (typeof globalThis.document !== "undefined" && typeof globalThis.document.addEventListener === "function") {
+      const onVisibility = () => {
+        if (globalThis.document.visibilityState === "hidden") {
+          clearNetworkConfirmation();
+          // The store pauses SSE separately. The Relay session keeps its normal idle deadline.
+          clearTimeout(latencyTimer);
+          latencyTimer = undefined;
+          return;
+        }
+        // Do NOT wipe route cooldowns on ordinary tab/app switches (avoids doomed 1.5s LAN probes on cellular);
+        // cooldowns reset on actual network changes or explicit recheck(true).
+        // Stagger direct-route probes past foreground SSE reconnect & snapshot catch-up bursts so RTT stays accurate.
+        scheduleLatencyRefresh(
+          active?.route.kind === "relay" ? RELAY_LATENCY_REFRESH_MS : LATENCY_FOREGROUND_SETTLE_MS,
+        );
+      };
+      globalThis.document.addEventListener("visibilitychange", onVisibility);
+      cleanups.push(() => {
+        globalThis.document.removeEventListener("visibilitychange", onVisibility);
+      });
+    }
+    envMonitorCleanup = () => {
+      for (const fn of cleanups) fn();
+    };
+    scheduleLatencyRefresh(LATENCY_QUICK_REFRESH_MS);
+  };
+
+  const change = (route: HostRoute | null, instanceId = "") => {
+    if ((active?.route === route && active.instanceId === instanceId) || (!active && !route)) return;
+    const previous = active;
+    const priorPath = previous ?? failedRoute;
+    if (route) failedRoute = null;
+    clearTimeout(confirmationTimer);
+    confirmationTimer = undefined;
+    preferredCandidate = null;
+    const sample = route ? routeObservations.get(routeKey(route)) : undefined;
+    active = route
+      ? {
+          route,
+          controller: new AbortController(),
+          instanceId,
+          observedRtt: null,
+          relayMetered: route.kind === "relay",
+          latency: sample?.rttMs == null ? null : { ms: sample.rttMs, at: sample.checkedAt, warmSamples: [] },
+          lastAuthCheckedAt: Date.now(),
+          probe: null,
+          probeWithAuth: false,
+          activeSseCount: 0,
+          pendingWrites: 0,
+          confirmAfterWrite: false,
+          consecutiveNonStreamFailures: 0,
+        }
+      : null;
+    if (route) {
+      noteActivity();
+      writeRememberedRouteKey(binding.hostId, networkType, routeKey(route));
+    }
+    previous?.controller.abort();
+    if (previous?.route.kind === "relay" && route?.kind !== "relay") {
+      closeRelayRouteTransport(previous.route);
+    }
+    scheduleLatencyRefresh(route?.kind === "relay" ? RELAY_LATENCY_REFRESH_MS : LATENCY_QUICK_REFRESH_MS);
+    publish(Boolean(previous && route && previous.instanceId === instanceId));
+    // A failed route can pass through null before a new proof succeeds. SSE
+    // already retries in that case, but independent sockets can still be open.
+    if (route && priorPath && priorPath.instanceId === instanceId && routeKey(priorPath.route) !== routeKey(route)) {
+      for (const restart of viewers) restart();
+    }
+  };
+
+  const reset = () => {
+    switching?.abort();
+    probes.abort();
+    probes = new AbortController();
+    selecting = null;
+    checking = null;
+    invalid = null;
+    change(null);
+    cooldowns.clear();
+  };
+
+  const routeFailed = (current: NonNullable<typeof active>) => {
+    if (active !== current) return;
+    failedRoute = { route: current.route, instanceId: current.instanceId };
+    markRouteCooldown(current.route);
+    change(null);
+  };
+
+  const activeRttMs = (): number | null => {
+    const sample = active?.latency;
+    if (!active || !sample || !online()) return null;
+    return Date.now() - sample.at < latencySampleMaxAge(active.route) ? sample.ms : null;
+  };
+
+  const observedRttMs = (): number | null => {
+    if (!active || !online()) return null;
+    const sample = active.observedRtt;
+    if (sample && Date.now() - sample.at < latencySampleMaxAge(active.route)) return Math.round(sample.ms);
+    return activeRttMs();
+  };
+
+  const activeRouteKind = (): RouteKind | null => active?.route.kind ?? null;
+  const activeDirectOrigin = (): string | null =>
+    active && active.route.kind !== "relay" ? active.route.origin : null;
+
+  function invalidateForProofError(error: unknown) {
+    if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_"))) {
+      invalid = error;
+      change(null);
+    }
+  }
+
+  function checkActiveRoute(current: ActiveRoute, allowConfirmation = true, requireAuth = false): Promise<HostProof> {
+    if (current.probe && (!requireAuth || current.probeWithAuth)) {
+      return current.probe;
+    }
+    // Periodic background RTT probes on an already-authenticated direct route omit custom device
+    // headers so cross-origin Safari/iPadOS PWAs send a CORS-simple 1-RTT GET with zero OPTIONS preflight
+    // while still verifying the Ed25519 HostProof. Full device auth revalidates every 5 minutes or on recheck().
+    const skipAuth =
+      !requireAuth &&
+      current.route.kind !== "relay" &&
+      current.consecutiveNonStreamFailures === 0 &&
+      Date.now() - current.lastAuthCheckedAt < LATENCY_AUTH_REVALIDATE_MS;
+    const withAuth = !skipAuth;
+    let run: Promise<HostProof> | null = null;
+    run = (async () => {
+      let confirmDelayMs: number | null = null;
+      try {
+        const proof = await check(current.route, current.controller.signal, current, { skipAuth });
+        const recent = current.latency;
+        const latest = recent?.warmSamples.at(-1);
+        if (allowConfirmation && recent && latest !== undefined && isLargeLatencyChange(latest, recent.ms)) {
+          // Space upward spike confirmation further apart (3.5s) so a single transient 1-2s Host CPU/build
+          // burst cannot lock two samples inside the same stall; confirm downward recoveries promptly (1.5s).
+          confirmDelayMs = latest > recent.ms ? LATENCY_SPIKE_CONFIRM_MS : LATENCY_QUICK_REFRESH_MS;
+        }
+        return proof;
+      } finally {
+        if (current.probe === run) {
+          current.probe = null;
+          current.probeWithAuth = false;
+        }
+        if (active === current) {
+          const nextDelay = confirmDelayMs ?? latencyRefreshInterval(current.route, current.latency?.ms);
+          scheduleLatencyRefresh(nextDelay, confirmDelayMs === null);
+        }
+      }
+    })();
+    current.probe = run;
+    current.probeWithAuth = withAuth;
+    return run;
+  }
+
+  async function check(
+    route: HostRoute,
+    signal: AbortSignal,
+    current?: ActiveRoute,
+    opts?: { skipAuth?: boolean },
+  ): Promise<HostProof> {
+    const record = (row: Omit<RouteObservation, "kind" | "checkedAt">) => {
+      if (signal.aborted) return;
+      const checkedAt = Date.now();
+      const key = routeKey(route);
+      const prevObs = routeObservations.get(key);
+      const prevLatencyMs = current?.latency?.ms;
+      routeObservations.set(key, { kind: route.kind, checkedAt, ...row });
+      if (row.status !== "reachable" && preferredCandidate?.route === route) preferredCandidate = null;
+      if (current && row.rttMs != null && online()) {
+        const prior = current.latency;
+        const recent = prior && checkedAt - prior.at < LATENCY_SAMPLE_MAX_AGE_MS ? prior : null;
+        const { ms, warmSamples } = computeFilteredLatency(recent, row.rttMs);
+        current.latency = { ms, at: checkedAt, warmSamples };
+      }
+      const nextLatencyMs = current?.latency?.ms;
+      const sameHealth = prevObs !== undefined && prevObs.status === row.status && prevObs.error === row.error;
+      if (sameHealth && prevLatencyMs === nextLatencyMs && (!current || prevObs.rttMs === row.rttMs)) return;
+      rebuildObservationsSnapshot();
+      // For the active route, avoid waking React subscribers on sub-deadband micro-jitter when displayed RTT is steady.
+      if (current && sameHealth && prevLatencyMs === nextLatencyMs) return;
+      publish();
+    };
+    const timeoutMs = routeTimeoutMs(route);
+    const skipAuth = Boolean(opts?.skipAuth && current && route.kind !== "relay");
+    try {
+      const { proof, rttMs } = await prove(route, binding, fetchRoute, signal, {
+        ...(skipAuth ? {} : { headers: deviceHeaders(binding) }),
+        timeoutMs,
+      });
+      if (!skipAuth) {
+        if (proof.sessionOk !== true) {
+          const sessionRes = await fetchRoute(route, binding.hostId)(originOf(route) + HostAccessRoutes.session, {
+            headers: deviceHeaders(binding),
+            credentials: "omit",
+            redirect: "error",
+            cache: "no-store",
+            signal: deadline(signal, timeoutMs),
+          });
+          if (proof.sessionOk === false && sessionRes.status === 404) {
+            void sessionRes.body?.cancel().catch(() => {});
+            throw new HostRequestError(
+              401,
+              "device_unauthorized",
+              "Device authorization is invalid, expired, or revoked",
+            );
+          }
+          await requireOk(sessionRes);
+          if (proof.sessionOk === false) {
+            throw new HostRequestError(
+              401,
+              "device_unauthorized",
+              "Device authorization is invalid, expired, or revoked",
+            );
+          }
+        }
+        if (current) current.lastAuthCheckedAt = Date.now();
+      }
+      signal.throwIfAborted();
+      if (current && current.instanceId !== proof.instanceId) {
+        current.instanceId = proof.instanceId;
+        current.latency = null;
+        current.observedRtt = null;
+        preferredCandidate = null;
+      }
+      if (preferredCandidate?.route === route && preferredCandidate.instanceId !== proof.instanceId) {
+        preferredCandidate = null;
+      }
+      clearRouteCooldown(route);
+      record({ status: "reachable", rttMs });
+      return proof;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      const unavailable = routeUnavailable(error);
+      record({
+        status: unavailable ? "unavailable" : "rejected",
+        error: error instanceof Error ? error.message : String(error),
+        rttMs: null,
+      });
+      if (unavailable && !current) markRouteCooldown(route);
+      if (error instanceof Error && error.name === "RelayIdentityError") {
+        throw new HostRequestError(409, "host_identity_changed", error.message);
+      }
+      throw error;
+    }
+  }
+
+  async function revalidateActiveRoute(current: ActiveRoute): Promise<boolean> {
+    const { signal } = current.controller;
+    try {
+      await checkActiveRoute(current, true, true);
+      signal.throwIfAborted();
+      noteActivity();
+      return true;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!routeUnavailable(error)) throw error;
+      return false;
+    }
+  }
+
+  function assertMatchingInstance(current: ActiveRoute, alternate: HostProof) {
+    if (current.instanceId !== alternate.instanceId) {
+      throw new HostRequestError(
+        409,
+        "host_identity_conflict",
+        "Two running instances detected with the same Host identity",
+      );
+    }
+  }
+
+  function scheduleDirectConfirmation(candidate: NonNullable<typeof preferredCandidate>) {
+    const current = active;
+    if (!current || current.route.kind !== "relay" || mode !== "auto" || !envMonitorCleanup) return;
+    clearTimeout(confirmationTimer);
+    confirmationTimer = setTimeout(() => {
+      confirmationTimer = undefined;
+      if (
+        preferredCandidate !== candidate ||
+        switching ||
+        active !== current ||
+        checking ||
+        !online() ||
+        networkType === "none" ||
+        globalThis.document?.visibilityState === "hidden" ||
+        !binding.routes.includes(candidate.route) ||
+        Date.now() - candidate.firstSeenAt >= ROUTE_PROBE_FRESH_MS
+      )
+        return;
+      if (current.pendingWrites) {
+        current.confirmAfterWrite = true;
+        return;
+      }
+      // Recheck only the proven address. The existing promotion path revalidates
+      // stale Relay proofs and refuses mismatched instances or network generations.
+      const attempt = promotePreferredRoute(current, [candidate.route], true, () => true, networkType === "cellular")
+        .catch((error) => {
+          if (active === current) invalidateForProofError(error);
+        })
+        .finally(() => {
+          if (checking === attempt) checking = null;
+        });
+      checking = attempt;
+    }, PREFERRED_ROUTE_CONFIRM_MIN_MS);
+  }
+
+  function preferredRouteConfirmed(route: HostRoute, instanceId: string): boolean {
+    const now = Date.now();
+    const previous = preferredCandidate;
+    if (
+      previous?.route !== route ||
+      previous.instanceId !== instanceId ||
+      now - previous.firstSeenAt >= ROUTE_PROBE_FRESH_MS
+    ) {
+      preferredCandidate = { route, instanceId, firstSeenAt: now };
+      scheduleDirectConfirmation(preferredCandidate);
+      return false;
+    }
+    return now - previous.firstSeenAt >= PREFERRED_ROUTE_CONFIRM_MIN_MS;
+  }
+
+  async function promotePreferredRoute(
+    current: ActiveRoute,
+    alternatives: HostRoute[],
+    skipCurrent: boolean,
+    recentlyActive: () => boolean,
+    onCellular: boolean,
+  ) {
+    const generation = networkGeneration;
+    const cancelAlternatives = new AbortController();
+    const signal = AbortSignal.any([current.controller.signal, cancelAlternatives.signal]);
+    let currentProbe: Promise<boolean> | undefined;
+    const verifyCurrent = () => {
+      if (!currentProbe) {
+        currentProbe = revalidateActiveRoute(current);
+        // A rejected proof ends the check, even while preferred addresses are still in flight.
+        void currentProbe.catch((error) => cancelAlternatives.abort(error));
+      }
+      return currentProbe;
+    };
+
+    if (!skipCurrent) void verifyCurrent();
+    try {
+      const { route, result: proof } = await selectRoute(
+        alternatives,
+        async (candidate, candidateSignal) => {
+          const proof = await check(candidate, candidateSignal);
+          const observed = routeObservations.get(routeKey(current.route));
+          const hasRecentProof =
+            observed?.status === "reachable" && Date.now() - observed.checkedAt < ROUTE_PROBE_FRESH_MS;
+          if ((!hasRecentProof || current.instanceId !== proof.instanceId) && (await verifyCurrent())) {
+            assertMatchingInstance(current, proof);
+          }
+          return proof;
+        },
+        signal,
+        onCellular,
+      );
+      signal.throwIfAborted();
+      const currentVerified = !currentProbe || (await currentProbe);
+      signal.throwIfAborted();
+      if (networkGeneration !== generation) return;
+      if (currentVerified) assertMatchingInstance(current, proof);
+      if (currentVerified || recentlyActive()) {
+        if (current.instanceId !== proof.instanceId || !preferredRouteConfirmed(route, proof.instanceId)) return;
+        if (current.pendingWrites) {
+          current.confirmAfterWrite = true;
+          return;
+        }
+      } else {
+        markRouteCooldown(current.route);
+      }
+      change(route, proof.instanceId);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!routeUnavailable(error)) throw error;
+      // Keep the active stream while a preferred path is being verified. Only drop
+      // an unavailable route once there is no verified replacement or recent traffic.
+      if (currentProbe && !(await currentProbe) && networkGeneration === generation && !recentlyActive()) {
+        routeFailed(current);
+      }
+    }
+  }
+
+  const ALL_ROUTES_EXHAUSTED_COOLDOWN_MS = 1_500;
+
+  async function ensureActiveRoute(): Promise<NonNullable<typeof active>> {
+    const probe = probes.signal;
+    if (!active && !selecting) {
+      const onCellular = mode === "auto" && networkType === "cellular";
+      const candidates = ordered(binding.routes, mode, onCellular);
+      const available = candidates.filter((path) => !isCooledDown(path));
+      if (available.length === 0 && Date.now() - lastAllRoutesExhaustedAt < ALL_ROUTES_EXHAUSTED_COOLDOWN_MS) {
+        throw new Error("Unable to reach any authorized route for this Host");
+      }
+      const pool = available.length ? available : candidates;
+      const rememberedKey = mode === "auto" ? readRememberedRouteKey(binding.hostId, networkType) : null;
+      const hintedRoute =
+        rememberedKey && available.length > 0 ? pool.find((r) => routeKey(r) === rememberedKey) : undefined;
+      const orderedPool = hintedRoute ? [hintedRoute, ...pool.filter((r) => r !== hintedRoute)] : pool;
+      const attempt = selectRoute(
+        orderedPool,
+        (route, routeSignal) => check(route, routeSignal),
+        probe,
+        onCellular,
+        hintedRoute ? rememberedKey : null,
+      )
+        .then(({ route, result: proof }) => {
+          probe.throwIfAborted();
+          lastAllRoutesExhaustedAt = 0;
+          change(route, proof.instanceId);
+        })
+        .catch((error) => {
+          if (routeUnavailable(error)) lastAllRoutesExhaustedAt = Date.now();
+          throw error;
+        })
+        .finally(() => {
+          if (selecting === attempt) selecting = null;
+        });
+      selecting = attempt;
+    }
+    if (!active) await selecting;
+    const current = active;
+    if (!current) throw new Error("Host disconnected");
+    return current;
+  }
+
+  function requireAccess() {
+    if (invalid) throw invalid;
+    if (binding.grant.expiresAt <= Date.now() || binding.grant.revokedAt !== null) {
+      throw new HostRequestError(401, "device_unauthorized", "Device authorization is invalid, expired, or revoked");
+    }
+  }
+
+  const routed: typeof fetch = async (input, init) => {
+    if (stopped) throw new Error("Host disconnected");
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.origin !== VIRTUAL_ORIGIN) throw new Error("Invalid Host request URL");
+
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    const accept = new Headers(init?.headers).get("accept")?.toLowerCase() ?? "";
+    const isEventStream = accept.includes("text/event-stream");
+    const isStreaming =
+      isEventStream || accept === QWEN_PCM_TYPE.toLowerCase() || url.pathname.includes("/stream-http");
+    const canFailoverRetry = (method === "GET" || method === "HEAD") && !isStreaming;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (stopped) throw new Error("Host disconnected");
+      requireAccess();
+      let current = await ensureActiveRoute();
+      // Only the short persistence step holds new writes. The old route remains
+      // fully usable while we verify the requested address.
+      const writing = method !== "GET" && method !== "HEAD";
+      while (writing && committingMode) {
+        await committingMode;
+        init?.signal?.throwIfAborted();
+        if (stopped) throw new Error("Host disconnected");
+        requireAccess();
+        current = await ensureActiveRoute();
+      }
+      init?.signal?.throwIfAborted();
+      const hasOtherRoute = ordered(binding.routes, mode).some((r) => r !== current.route);
+      const t0 = performance.now();
+      // The SSE heartbeat watchdog starts after headers arrive.
+      const opening = isEventStream ? new AbortController() : null;
+      const openingTimer = opening
+        ? setTimeout(
+            () => opening.abort(new DOMException("Timed out waiting for Host event stream response", "TimeoutError")),
+            routeTimeoutMs(current.route),
+          )
+        : undefined;
+      if (writing) current.pendingWrites++;
+      try {
+        const control = current.controller.signal;
+        const signals = [control];
+        if (init?.signal) signals.push(init.signal);
+        if (opening) signals.push(opening.signal);
+        const signal = signals.length === 1 ? control : AbortSignal.any(signals);
+        const response = await fetchRoute(current.route, binding.hostId)(
+          originOf(current.route) + url.pathname + url.search,
+          {
+            ...init,
+            signal,
+            redirect: "error",
+            credentials: "omit",
+          },
+        );
+        signal.throwIfAborted();
+        if (response.status === 401) {
+          const unauthorized = new HostRequestError(
+            401,
+            "device_unauthorized",
+            "Device authorization is invalid, expired, or revoked",
+          );
+          invalid = unauthorized;
+          change(null);
+          void response.body?.cancel().catch(() => {});
+          throw unauthorized;
+        }
+        const hostAnswered = response.headers.get("x-ramulus-instance-id") === current.instanceId;
+        const relayMetered = response.headers.get("x-ramulus-relay-metered");
+        if (active === current && current.route.kind === "relay" && (relayMetered === "0" || relayMetered === "1")) {
+          current.relayMetered = relayMetered === "1";
+        }
+        if (response.status >= 502 && response.status <= 504 && !hostAnswered) {
+          const protectLiveSse =
+            !isStreaming &&
+            active === current &&
+            current.activeSseCount > 0 &&
+            Date.now() - lastActivityAt < LIVE_SSE_ERROR_PROTECT_WINDOW_MS &&
+            ++current.consecutiveNonStreamFailures < 2;
+          if (!protectLiveSse) {
+            routeFailed(current);
+            if (attempt === 0 && canFailoverRetry && hasOtherRoute && !init?.signal?.aborted && !stopped && !invalid) {
+              void response.body?.cancel().catch(() => {});
+              continue;
+            }
+          }
+          return response;
+        }
+        noteActivity();
+        if (!isStreaming && (response.ok || response.status === 304) && active === current) {
+          const sample = Math.max(0, Math.min(30_000, performance.now() - t0));
+          const now = Date.now();
+          const previous = current.observedRtt;
+          const recent = previous && now - previous.at < latencySampleMaxAge(current.route) ? previous.ms : null;
+          current.observedRtt = { ms: recent === null ? sample : recent * 0.7 + sample * 0.3, at: now };
+          // If the badge is currently pinned at a degraded direct-route spike (>=300ms) while a real
+          // non-stream request just completed swiftly (<150ms), expedite a recovery probe so it clears fast.
+          if (
+            current.route.kind !== "relay" &&
+            !current.probe &&
+            current.latency &&
+            current.latency.ms >= LATENCY_DEGRADED_THRESHOLD_MS &&
+            sample < 150 &&
+            Date.now() - current.latency.at >= 2_000
+          ) {
+            scheduleLatencyRefresh(1_000, true);
+          }
+        }
+        return response;
+      } catch (error) {
+        // A verified handoff may have cancelled a read before its headers arrived.
+        // Never replay commands or streams, or retry a caller cancellation.
+        if (
+          attempt === 0 &&
+          canFailoverRetry &&
+          !init?.signal?.aborted &&
+          current.controller.signal.aborted &&
+          active &&
+          active !== current &&
+          active.instanceId === current.instanceId &&
+          !invalid &&
+          !stopped
+        )
+          continue;
+        if (routeUnavailable(error) && !init?.signal?.aborted) {
+          const protectLiveSse =
+            !isStreaming &&
+            active === current &&
+            current.activeSseCount > 0 &&
+            Date.now() - lastActivityAt < LIVE_SSE_ERROR_PROTECT_WINDOW_MS &&
+            ++current.consecutiveNonStreamFailures < 2;
+          if (!protectLiveSse) {
+            routeFailed(current);
+            if (attempt === 0 && canFailoverRetry && hasOtherRoute && !stopped && !invalid) {
+              continue;
+            }
+          }
+        }
+        throw error;
+      } finally {
+        if (writing && --current.pendingWrites === 0) {
+          current.writesDrained?.();
+          if (current.confirmAfterWrite) {
+            current.confirmAfterWrite = false;
+            if (active === current && preferredCandidate) scheduleDirectConfirmation(preferredCandidate);
+          }
+        }
+        if (openingTimer !== undefined) clearTimeout(openingTimer);
+      }
+    }
+    throw new Error("Host disconnected");
+  };
+
+  // Disable HostClient's inner GET retries because `routed` already handles route failover,
+  // avoiding 3×2 retry amplification and repeated Happy Eyeballs probe storms on unreachable Hosts.
+  const baseClient = createHostClient({
+    baseUrl: VIRTUAL_ORIGIN,
+    fetch: routed,
+    device: binding,
+    retryDelaysMs: [],
+    getRouteKind: activeRouteKind,
+    isRelayMetered: () => active?.relayMetered ?? false,
+    getDirectBaseUrl: activeDirectOrigin,
+    onRouteChange(restart, lifetime) {
+      if (lifetime.aborted) return;
+      viewers.add(restart);
+      lifetime.addEventListener("abort", () => viewers.delete(restart), { once: true });
+    },
+  });
+
+  return {
+    client: {
+      ...baseClient,
+      observedRttMs,
+      async snapshot(...args: Parameters<typeof baseClient.snapshot>) {
+        const snapshot = await baseClient.snapshot(...args);
+        if (snapshot.host.id !== binding.hostId || snapshot.host.dataEpoch !== binding.dataEpoch) {
+          throw new HostRequestError(409, "host_identity_changed", "Host data timeline has changed");
+        }
+        return snapshot;
+      },
+      async *observe(...options: Parameters<typeof baseClient.observe>) {
+        const openedRef: { current: ActiveRoute | null } = { current: null };
+        let streamError: unknown = null;
+        const [since, signal, onOpen, observeOpts] = options;
+        const wrappedObserveOpts = {
+          ...observeOpts,
+          onHeartbeat: () => {
+            noteActivity();
+            observeOpts?.onHeartbeat?.();
+          },
+        };
+        try {
+          const events = baseClient.observe(
+            since,
+            signal,
+            (meta) => {
+              openedRef.current = active;
+              if (openedRef.current) openedRef.current.activeSseCount++;
+              noteActivity();
+              onOpen?.(meta);
+            },
+            wrappedObserveOpts,
+          );
+          for await (const event of events) {
+            if (openedRef.current !== active || signal.aborted) break;
+            noteActivity();
+            yield event;
+          }
+        } catch (error) {
+          streamError = error;
+          throw invalid ?? error;
+        } finally {
+          const opened = openedRef.current;
+          if (opened) opened.activeSseCount = Math.max(0, opened.activeSseCount - 1);
+          // Only penalize/cooldown the route on actual transport failure or watchdog timeout,
+          // never on clean SSE EOF (e.g. brief Host restart or keepalive cycle).
+          if (
+            opened &&
+            !signal.aborted &&
+            streamError !== null &&
+            (routeUnavailable(streamError) || streamError instanceof SseTimeoutError)
+          ) {
+            routeFailed(opened);
+          }
+        }
+        if (invalid && !signal.aborted) throw invalid;
+      },
+    },
+    path: activeRouteKind,
+    activeRouteKind,
+    activeRttMs,
+    activeDirectOrigin,
+    lastActivityAt: () => lastActivityAt,
+    noteActivity,
+    resetCooldowns,
+    observations: () => observationsSnapshot,
+    subscribe(listener: (handoff: boolean) => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    async setMode(next: "auto" | RouteKind, save?: (validate: () => void) => Promise<void>) {
+      while (committingMode) await committingMode;
+      switching?.abort();
+      if (next === mode) return;
+      requireAccess();
+      clearNetworkConfirmation();
+      const controller = new AbortController();
+      switching = controller;
+      const generation = networkGeneration;
+      const current = active;
+      let signal = current ? AbortSignal.any([controller.signal, current.controller.signal]) : controller.signal;
+      let target: { route: HostRoute; result: HostProof } | undefined;
+      let release: (() => void) | undefined;
+      const validate = () => {
+        signal.throwIfAborted();
+        requireAccess();
+        if (generation !== networkGeneration || (target && !binding.routes.includes(target.route)))
+          throw new DOMException("Host routes changed", "AbortError");
+        if (current && target) assertMatchingInstance(current, target.result);
+      };
+      try {
+        if (current && next !== "auto" && current.route.kind !== next) {
+          target = await selectRoute(ordered(binding.routes, next), (route, scope) => check(route, scope), signal);
+          signal = deadline(signal, ROUTE_PROBE_FRESH_MS);
+          validate();
+        }
+        // Do not interrupt a write already sent on the old path. Wait outside
+        // the directory's shared persistence queue, bounded by the proof lifetime.
+        if (current && target && current.pendingWrites) {
+          while (current.pendingWrites) {
+            signal.throwIfAborted();
+            await new Promise<void>((resolve, reject) => {
+              const cancel = () => {
+                delete current.writesDrained;
+                reject(signal.reason);
+              };
+              current.writesDrained = () => {
+                delete current.writesDrained;
+                signal.removeEventListener("abort", cancel);
+                resolve();
+              };
+              signal.addEventListener("abort", cancel, { once: true });
+            });
+            validate();
+          }
+        }
+        committingMode = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        if (save) await save(validate);
+        mode = next;
+        if (
+          !current ||
+          active !== current ||
+          generation !== networkGeneration ||
+          signal.aborted ||
+          (target && (!binding.routes.includes(target.route) || current.instanceId !== target.result.instanceId))
+        ) {
+          if (!invalid) reset();
+        } else if (target) {
+          change(target.route, target.result.instanceId);
+        }
+      } finally {
+        if (target?.route.kind === "relay" && active?.route !== target.route) closeRelayRouteTransport(target.route);
+        if (switching === controller) switching = null;
+        if (release) {
+          committingMode = null;
+          release();
+        }
+      }
+      if (next === "auto" && active)
+        void this.recheck(false, { resetCooldowns: true, skipCurrentIfActiveWithinMs: 25_000 });
+    },
+    updateRoutes(nextRoutes: readonly HostRoute[]) {
+      if (nextRoutes.length === 0) return;
+      switching?.abort();
+      binding.routes = [...nextRoutes];
+      lastAllRoutesExhaustedAt = 0;
+      resetCooldowns();
+      if (!active) {
+        clearNetworkConfirmation();
+      } else if (mode === "auto" && active.route.kind !== "lan" && !stopped) {
+        // Fresh LAN / Tailscale routes arrived from Cloud Directory while on Relay: race & promote immediately!
+        void this.recheck(false, { resetCooldowns: true }).catch(() => {});
+      }
+      publish();
+    },
+    async recheck(force = false, recheckOpts?: RemoteRecheckOptions) {
+      if (force || recheckOpts?.resetCooldowns) resetCooldowns();
+      if (!force && recheckOpts?.resetCooldowns) clearNetworkConfirmation();
+      const current = active;
+      if (checking) return checking;
+      if (!current || stopped || selecting || invalid || switching) return;
+      const generation = networkGeneration;
+      const activityAtStart = lastActivityAt;
+      const lastProbeAt = routeObservations.get(routeKey(current.route))?.checkedAt ?? 0;
+      const activityWindow = force ? 0 : (recheckOpts?.skipCurrentIfActiveWithinMs ?? 0);
+      const recentlyActive = () =>
+        lastActivityAt > activityAtStart || (lastActivityAt > 0 && Date.now() - lastActivityAt < activityWindow);
+      const skipCurrent = recentlyActive() && Date.now() - lastProbeAt < ROUTE_PROBE_FRESH_MS;
+      const onCellular = mode === "auto" && networkType === "cellular";
+      const alternatives = force
+        ? ordered(binding.routes, "auto", onCellular).filter((path) => path !== current.route)
+        : mode === "auto"
+          ? ordered(binding.routes, "auto", onCellular).filter(
+              (path) =>
+                !(onCellular && isPrivateLanRoute(path)) &&
+                routeRank(path, onCellular) < routeRank(current.route, onCellular) &&
+                !isCooledDown(path),
+            )
+          : [];
+      if (skipCurrent && alternatives.length === 0) return;
+
+      const signal = current.controller.signal;
+      const probeScope = probes.signal;
+      const checkCurrent = async (refreshSample = false) => {
+        if ((await revalidateActiveRoute(current)) || (refreshSample && recentlyActive())) return true;
+        if (networkGeneration === generation) routeFailed(current);
+        return false;
+      };
+
+      const attempt = (async () => {
+        try {
+          if (!force && alternatives.length > 0) {
+            await promotePreferredRoute(current, alternatives, skipCurrent, recentlyActive, onCellular);
+            return;
+          }
+          let currentHealthy = await checkCurrent(true);
+          if (!force) return;
+
+          let bestCandidate: { route: HostRoute; instanceId: string } | null = null;
+          const settled = await Promise.allSettled(
+            alternatives.map(async (path) => ({ path, detected: await check(path, probeScope) })),
+          );
+          probeScope.throwIfAborted();
+          for (const outcome of settled) {
+            if (outcome.status === "rejected") {
+              if (!routeUnavailable(outcome.reason)) throw outcome.reason;
+              continue;
+            }
+            const { path, detected } = outcome.value;
+            if (currentHealthy && current.instanceId !== detected.instanceId) {
+              // A saved proof can predate a restart. Confirm both paths before reporting a conflict.
+              currentHealthy = await checkCurrent();
+              if (currentHealthy) assertMatchingInstance(current, detected);
+            }
+            const allowedByMode = mode === "auto" || mode === path.kind;
+            const strictlyBetter =
+              !currentHealthy || routeRank(path, onCellular) < routeRank(current.route, onCellular);
+            if (
+              allowedByMode &&
+              strictlyBetter &&
+              (!bestCandidate || routeRank(path, onCellular) < routeRank(bestCandidate.route, onCellular))
+            ) {
+              bestCandidate = { route: path, instanceId: detected.instanceId };
+            }
+          }
+
+          if (
+            bestCandidate &&
+            !probeScope.aborted &&
+            !invalid &&
+            networkGeneration === generation &&
+            (active === current || (!currentHealthy && active === null)) &&
+            (!currentHealthy || preferredRouteConfirmed(bestCandidate.route, bestCandidate.instanceId))
+          ) {
+            if (currentHealthy && current.pendingWrites) {
+              current.confirmAfterWrite = true;
+              return;
+            }
+            change(bestCandidate.route, bestCandidate.instanceId);
+          }
+        } catch (error) {
+          if (probeScope.aborted || networkGeneration !== generation || (signal.aborted && !force)) return;
+          invalidateForProofError(error);
+        }
+      })().finally(() => {
+        if (checking === attempt) checking = null;
+      });
+      checking = attempt;
+      return attempt;
+    },
+    setNetworkType(next: "wifi" | "cellular" | "none" | "unknown") {
+      if (next === networkType) return;
+      clearNetworkConfirmation();
+      networkType = next;
+      if (next === "wifi" || next === "cellular") {
+        lastAllRoutesExhaustedAt = 0;
+        resetCooldowns();
+      }
+    },
+    start() {
+      stopped = false;
+      attachEnvMonitors();
+    },
+    stop() {
+      stopped = true;
+      failedRoute = null;
+      detachEnvMonitors();
+      reset();
+    },
+  };
+}

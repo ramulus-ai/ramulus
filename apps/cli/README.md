@@ -1,0 +1,93 @@
+# @ramulus/cli
+
+[简体中文](README.zh-CN.md)
+
+`ramulus context` and `ramulus agent context` show the current delegation depth. `ramulus graph tree` returns the full tree by default. Its `--depth` option limits only the layers shown in that query.
+
+Run `ramulus host status --json` to observe the local service. For a safe zero-interruption restart while Agents are active, run `ramulus host restart --when-idle` (or `--cancel-deferred` to cancel). For an immediate reviewed service change, run `ramulus host review <start|stop|restart>` and inspect the target. Confirm it with `ramulus host apply <review-id>`. Query progress or recover a lost acknowledgement with `ramulus host original <review-id> --json`.
+
+These commands use the local product home's supervisor. They can inspect a separately started Host and change only an instance the supervisor owns. Explicit stop keeps automatic Desktop startup suppressed across application restarts.
+
+The Ramulus CLI uses the Client SDK for Host operations.
+
+| Command from the repository    | Result                                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `pnpm ramulus status [--json]` | Show the selected Host and its authorized data. JSON includes the workspace IDs. |
+| `pnpm ramulus agents`          | List executors and their readiness on the selected Host.                         |
+| `pnpm ramulus projects`        | Show the selected Host's Project, Workspace and Agent tree.                      |
+| `pnpm ramulus extensions`      | Show the selected Host's registered extensions and readiness.                    |
+| `pnpm ramulus host pair`       | Generate a one-time link for a Web/H5 browser on the local Host.                 |
+
+For the local Host, set `RAMULUS_HOST_URL` to its loopback HTTP or HTTPS origin when using a custom port. Set `RAMULUS_HOME` (`~/.ramulus` by default) to the same home as the Host so the CLI can read its local token.
+
+## Connect to another Host
+
+Desktop and the operator CLI use the paired connections owned by the local Host service. A Host paired in Desktop is available in `ramulus host list`. Use its alias or Host ID with `--host`.
+
+1. On the Host machine, run `ramulus host invite` with exactly one access scope flag. Use `--full-access` for all workspaces and Host files, `--all-workspaces` for all current and future workspaces, or repeat `--workspace <id>` for specific workspaces. Pass `--capability` for each allowed action. The `register` capability requires `--full-access`. Repeat `--dispatch-workspace <id>` to allow delegated Agent runs in specific workspaces within the grant, with the `run` capability. Pass `--relay` to allow the Host's configured Relay.
+2. Send the invitation to the receiving device through a private channel. On that device, run `ramulus host add studio --invite-stdin < invitation.txt`. You can also pipe it from a trusted secret manager. Pass `--name <device-name>` to identify this device in the Host's authorization list.
+3. Review the Host identity and public key fingerprint, workspaces, permissions and connection paths. Confirm with `ramulus host add --confirm <review-id>`. If confirmation is interrupted, repeat it with the same review ID. Use `ramulus host list` to recover the original review details and ID.
+4. Run `ramulus host use studio` to select the paired Host for subsequent commands. The default route policy tries LAN, Tailscale and Relay in order where authorized. To choose a specific route, use `ramulus host use studio --route <lan|tailscale|relay>`. Use `--route auto` to restore automatic selection. Pass `--host local` or `--host studio` to override selection for one command, or run `ramulus host use local` to restore the default.
+
+`ramulus host list [--json]` shows saved connections and pending reviews on this device. `ramulus host forget studio` removes the local record and returns the default selection to the local Host if needed. To end the device's Host authorization, run `ramulus host devices [--json]` on the original Host machine, then `ramulus host revoke <grant-id>`. Device authorization and local service commands always operate on the local Host.
+
+The local Host stores the original pairing request and completed credentials in its encrypted vault. The CLI keeps only its default Host ID in its local preferences. Use `ramulus host device-permissions <id> --capability <cap>` on the issuing Host to update the capability list, or `--clear-dispatch` to remove Agent dispatch from the existing grant. Invite output contains a one-time secret. [Host device access](../host/README.md#device-access)
+
+For a paired Host authorized for Agent delegation, create a local coordinator with `ramulus agent create --profile coordinator --allow-peer <host-id>` and the usual workspace, executor and prompt. The Agent can use `ramulus agent delegate --target-host <host-id> --workspace <workspace-id>` with its task objective and title.
+
+## Computer input
+
+Operators and paired devices with `computer.control` acquire control for one target with `ramulus computer control take <target> --json`. Pass the returned `sessionId` and `id` to raw input commands, for example `ramulus computer type <sessionId> --lease-id <id> --text "Hello"`. Release control with `ramulus computer control release <sessionId> --lease-id <id>`. Agents can continue to use raw input commands without a lease ID, with acquisition subject to their Host grant.
+
+Linux background input depends on the target application's supported input route. Use `ramulus terminal` for shell commands when a terminal emulator refuses background GUI input.
+
+## Manage Agent software, accounts and Host Vault
+
+Agent software and account/vault commands work on `--host local` (via the loopback `Ramulus-Host` operator token) and on paired remote Hosts whose device grant includes `manage_software` or `manage_auth`.
+
+- `pnpm ramulus agents` / `pnpm ramulus agents refresh [executor]`: list or re-probe executors and their native provenance/auth status. A targeted refresh uses the SDK timeout and reports a failed native probe as a command failure.
+- `pnpm ramulus agents software`: inspect installation provenance, installed vs latest version, and active software phase.
+- `pnpm ramulus agents check [executor]`: check official releases for one executor or all executors in batch.
+- `pnpm ramulus agents install <executor> [version]` / `update [executor] [version]` / `rollback <executor> [version]` / `uninstall <executor>` / `cancel <executor>`: run native-global-first or managed software lifecycle actions.
+- `pnpm ramulus agents accounts [executor] [--json]` / `login <executor> [--method <id>] [--profile <id>] [--secret-stdin]` / `logout <executor> [provider]` / `profiles [executor]`: inspect accounts & rate limits, start unified login flows, sign out, or list isolated profiles.
+- `pnpm ramulus agents custom-list [--json]` / `custom-add <id> --command <cmd> [--name <name>] [--args ...] [--env K=V] [--icon <slug>]` / `custom-test <command> [--args ...]` / `custom-remove <id>`: register, live-test (`initialize` handshake), list, or remove Custom ACP executors on the selected Host.
+- `pnpm ramulus agents registry [query] [--refresh] [--json]` / `registry-install <registryId> [--channel binary|npx|uvx] [--id <customId>] [--overwrite]`: browse the official ACP Registry catalog and install verified binary, `npx`, or `uvx` ACP Agents in one command.
+- `pnpm ramulus vault status|list|add --label <name> --provider <provider> --secret-stdin|verify <id>|remove <id> [--force]`: inspect SecretVault protection level and local discovered AI services, add secrets safely via stdin, verify stored credentials live, or remove credentials (with 409 reference protection unless `--force`; plaintext secrets are never printed).
+
+## WYSIWYG Native Library management
+
+Operators can manage local native agent configurations directly through `ramulus library`:
+
+- **MCP servers & Router**: `ramulus library mcp add <name> (--url <url> | --command <cmd> [--args '...']) [--agents claude,codex] [--local-only] [--direct]`, `mcp show <name>`, `mcp off <name> [--here]`, `mcp on <name>`, `mcp local <name> [--clear]`, `mcp here <name> (--command <cmd> | --clear)`, `mcp router [--on|--off|--connect|--code-mode|--all-tools]`.
+- **Skills**: `ramulus library skill hand-over <executor> <name>`, `skill rm-gone`, `skill where [--shared|--agents]`, `skill how [--link|--copy]`, `skill auto-update [--on|--off]`, `remove <id> [--put-back]`.
+- **Instructions, Plugins & Projects**: `ramulus library instructions set <setId>`, `plugin list|import <source>|on <name>|off <name>|update <name>|rm <name>`, `project list|export <workspaceId>|apply <workspaceId> --file <bundle.json>`.
+
+## History and full-text search
+
+The `history` command family (`src/commands/history.ts`) provides pure-Ramulus read-only browsing, full-text FTS5 search, transcript inspection, redacted export, and search index maintenance over `@ramulus/client`:
+
+- `ramulus history list [--bucket all|day|yesterday|week|month|older] [--workspace <id>] [--project <id>] [--branch <name>] [--executor <id>] [--archived|--active] [--has <flag>] [--sort updated|created|turns|cost] [--limit <n>] [--cursor <c>] [--json]`
+- `ramulus history search <query> [--workspace <id>] [--project <id>] [--branch <name>] [--executor <id>] [--archived|--active] [--file <path>] [--has <flag>] [--after <t>] [--before <t>] [--sort relevance|updated|created|turns|cost] [--include-aux | --no-aux] [--limit <n>] [--cursor <c>] [--json]`
+- `ramulus history show <sessionKey-or-agentId> [--turn <n> | --before-turn <n>] [--limit <n>] [--json]`
+- `ramulus history export <sessionKey-or-agentId> [--format markdown|json] [--no-tools] [--reasoning] [--out <file>] [--json]`
+- `ramulus history status [--json]` and `ramulus history reindex [--target all|ramulus] [--json]` (`reindex` is operator-only and rejected with exit code `3` in Pinned Agent Mode; `status` is also enforced by the Host's Agent access boundaries).
+- `ramulus agent search <query>` also supports `--archived`, `--messages` / `--content`, `--file <path>`, `--after <t>`, and `--before <t>` via the same Host FTS5 search engine.
+
+## Unified CLI, 4-level Help & Pinned Agent Mode
+
+Every CLI command is registered in the declarative `CommandRegistry` (`src/framework/registry.ts`) and communicates exclusively through `@ramulus/client` (zero raw `fetch()` calls).
+
+Command families are declared in `src/command-groups.ts`. The CLI loads the requested group's handlers on demand. Root help and completions use the family metadata, and the unfiltered command catalog loads all groups.
+
+- **4-level Help & introspection:** `ramulus --help` (`H0`), `ramulus <family> --help` (`H1`), `ramulus <family> <subcommand> --help` (`H2`), `ramulus help <topic>` (`H3`), `ramulus commands --json`, `ramulus schema <command> --json`, and `ramulus completion <zsh|bash|fish>`.
+- **JSON envelope & deterministic exit codes:** `--json` emits `{ ok: true, schemaVersion: 1, command, hostId, dataEpoch, data, receipt? }` on success and `{ ok: false, schemaVersion: 1, command, error }` on error. Exit codes (`src/framework/envelope.ts`): `0` success, `1` error, `2` usage/validation, `3` auth/forbidden/pinned-mode violation, `4` not found, `5` conflict/busy/rate-limited/wait-timeout, `6` `outcome_unknown` (inspect `ramulus receipt get <commandId> --json` before retrying).
+- **Locale behavior (`src/i18n.ts`):** Human-facing terminal output localizes to English (`en`, default) or Simplified Chinese (`zh-CN`) from `RAMULUS_LOCALE`, `LC_ALL`, `LC_MESSAGES`, and `LANG`. `--json`, `--quiet`, machine envelopes, error codes, exit codes, and command/flag syntax remain strictly English and deterministic regardless of locale.
+- **Pinned Agent Mode.** The CLI binds to the issuing Host using its scoped Agent credential. A remote `--host`, `--hosts`, `--all-hosts` or operator-only command returns exit code `3`. Authorized delegation goes through the issuing Host.
+- **33 command families (+ `vault` extension):** `version`, `commands`, `schema`, `context`, `receipt`, `status`, `doctor`, `resolve`, `completion`, `skills`, `profile`, `suite`, `project` (alias `projects`), `workspace`, `worktree`, `git`, `agent`, `assignment`, `graph`, `computer`, `browser`, `genui`, `plan`, `run`, `terminal`, `library`, `executors` (alias `agents`), `extensions`, `host` (`capacity`, `recommend`, `peer`, `pair`, `invite`, `add`, `devices`, service controls), `usage`, `pet`, `spec`, and `history`, plus the `vault` extension (`src/commands/auth-vault-software.ts`, alongside `agents`/`executors` software and account subcommands).
+
+`ramulus agent wait` recognizes completed native subagents (`done`) and idle top-level Agents. It checks the snapshot first and opens an event stream only while the requested condition is outstanding.
+
+- Entry: `src/main.ts`
+- Workspace dependencies: `@ramulus/core`, `@ramulus/client`, `@ramulus/host-service`, `@ramulus/i18n`, `@ramulus/profile`
+
+[Skill + CLI architecture](../../docs/en/architecture/skill-cli-system.md) · [History and full-stack search](../../docs/en/architecture/history-and-search.md) · [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
