@@ -3,7 +3,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { executableCandidates, resolveExecutable, resolveSupervisorEntryPath } from "./client.ts";
+import {
+  executableCandidates,
+  resolveExecutable,
+  resolveSupervisorEntryPath,
+  resolveSupervisorRuntime,
+} from "./client.ts";
 import { parseSupervisorHomeFromArgs } from "./diagnostics.ts";
 import { stripEphemeralDesktopEnv } from "./private-state.ts";
 
@@ -19,6 +24,24 @@ afterEach(() => {
   for (const dir of tempDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+describe("supervisor runtime", () => {
+  it("keeps the shell PATH for tools while packaged Desktop uses its bundled Node", () => {
+    const env = { PATH: makeTempDir("ramulus-path-") };
+    const customNode = join(env.PATH, "node");
+    writeFileSync(customNode, "old system runtime", { mode: 0o755 });
+    const electron = join(env.PATH, "Ramulus");
+    expect(resolveSupervisorRuntime(customNode, env, true, electron)).toEqual({ node: electron, electronAsNode: true });
+    expect(resolveSupervisorRuntime(customNode, env, false, electron)).toEqual({
+      node: customNode,
+      electronAsNode: false,
+    });
+    expect(resolveSupervisorRuntime("missing-node", env, false, electron)).toEqual({
+      node: electron,
+      electronAsNode: true,
+    });
+  });
 });
 
 describe("resolveExecutable", () => {

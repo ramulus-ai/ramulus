@@ -16,7 +16,7 @@ Node 守护监督进程（supervisor）按产品主目录独占管理一个受�
 
 受管 Host 默认监听配置好的回环地址，也接受同 IP 地址族的显式 `RAMULUS_HOST_LISTEN` 通配地址，从而在 Host 对网络接口提供服务时本地观测仍保持可用。监督进程自身的控制端点始终仅绑定回环地址。
 
-在源码仓库检出环境中，Host 入口指向同级的 `apps/host/src/main.ts`；分发包可通过 `RAMULUS_HOST_ENTRY` 指定已安装的 Node 兼容 Host 入口。审查流程会对可执行入口文件计算指纹。原生 Host 依赖运行在系统 Node 上。`@ramulus/host-service/node-path` 负责识别按版本固定的 Node 安装路径（Homebrew Cellar、pnpm `nodejs/<ver>`、nvm、fnm、mise、asdf、Volta、Scoop、Nix），并将其规范化为稳定的非版本化符号链接，确保长生命周期的监督进程与生成的 CLI shim 在 Node 及共享库升级后依然正常工作。监督进程由 Desktop 或本地管理命令按需拉起。
+在源码仓库检出环境中，Host 入口指向同级的 `apps/host/src/main.ts`；分发包可通过 `RAMULUS_HOST_ENTRY` 指定已安装的 Node 兼容 Host 入口。审查流程会对可执行入口文件计算指纹。桌面发行包设置 `preferBundledNode`，即使用户的 Shell 指向旧版本 Node，监督进程和受管 Host 也会使用 Electron 自带的 Node。开发环境和独立 CLI 优先使用系统 Node。`@ramulus/host-service/node-path` 负责识别按版本固定的 Node 安装路径（Homebrew Cellar、pnpm `nodejs/<ver>`、nvm、fnm、mise、asdf、Volta、Scoop、Nix），并将其规范化为稳定的非版本化符号链接，确保长生命周期的监督进程与生成的 CLI shim 在 Node 及共享库升级后依然正常工作。监督进程由 Desktop 或本地管理命令按需拉起。
 
 `@ramulus/host-service/paths` 定义由 Host、Desktop、CLI 与监督进程共享的规范双根目录布局：隐藏的产品主目录 `~/.ramulus`（`RAMULUS_HOME`）用于存放 `host/`、`runtimes/`、`models/`、`cache/`、`host-service/`、`desktop/` 与 `cli/`；可见的用户空间目录 `~/Ramulus`（`RAMULUS_SPACES_DIR`）用于存放 `Personal/`、`Pet/` 与 `Worktrees/`。当 `RAMULUS_HOME` 指向非默认目录且未显式设置 `RAMULUS_SPACES_DIR` 时，用户空间会自动隔离在 `<RAMULUS_HOME>/spaces` 下。
 

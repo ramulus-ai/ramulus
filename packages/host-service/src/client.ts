@@ -92,6 +92,7 @@ export interface LocalHostControl {
 export interface LocalHostControlOptions {
   defaultBaseUrl?: string;
   autoUpgradeWatch?: boolean;
+  preferBundledNode?: boolean;
   supervisorEntry?: string;
 }
 
@@ -176,6 +177,20 @@ export function resolveExecutable(
     }
   }
   return null;
+}
+
+// A packaged Desktop must not depend on the Node version or shims in the user's shell.
+export function resolveSupervisorRuntime(
+  node: string,
+  env: NodeJS.ProcessEnv,
+  preferBundledNode: boolean,
+  electronPath = process.versions.electron ? process.execPath : undefined,
+): { node: string; electronAsNode: boolean } {
+  if (preferBundledNode && electronPath) return { node: electronPath, electronAsNode: true };
+  const path = env.PATH ?? env.Path ?? process.env.PATH ?? process.env.Path;
+  const executable = resolveExecutable(node, path, env);
+  if (!executable && electronPath) return { node: electronPath, electronAsNode: true };
+  return { node: executable ? canonicalizeNodeExecutable(executable) : node, electronAsNode: false };
 }
 
 export interface ResolveSupervisorEntryOptions {
@@ -486,12 +501,8 @@ export function createLocalHostControl(
     rotateLogFileIfOversized(supervisorLogPath);
     const log = openSync(supervisorLogPath, "a", 0o600);
     const spawnEnv = sanitizeTempDirEnv(await resolveUserShellEnv(env));
-    const resolvedPathEnv = spawnEnv.PATH ?? spawnEnv.Path ?? process.env.PATH ?? process.env.Path;
-    const rawResolvedNode = resolveExecutable(config.node, resolvedPathEnv, spawnEnv);
-    const resolvedNode = rawResolvedNode ? canonicalizeNodeExecutable(rawResolvedNode) : null;
-    const useElectronFallback = !resolvedNode && Boolean(process.versions.electron);
-    const executable = resolveSupervisorEntry(useElectronFallback);
-    const nodeExecutable = resolvedNode ?? (useElectronFallback ? process.execPath : config.node);
+    const runtime = resolveSupervisorRuntime(config.node, spawnEnv, Boolean(options?.preferBundledNode));
+    const executable = resolveSupervisorEntry(runtime.electronAsNode);
     let failed: Error | undefined;
     const rawWatchPid =
       env.RAMULUS_SUPERVISOR_WATCH_PARENT_PID?.trim() ||
@@ -499,19 +510,19 @@ export function createLocalHostControl(
     const parsedWatchPid = /^\d+$/.test(rawWatchPid) ? Number.parseInt(rawWatchPid, 10) : 0;
     const supervisorConfig = {
       ...config,
-      node: nodeExecutable,
+      node: runtime.node,
       ...(autoUpgradeWatchEnabled ? { autoUpgradeWatch: true } : {}),
-      ...(useElectronFallback ? { electronAsNode: true } : {}),
+      ...(runtime.electronAsNode ? { electronAsNode: true } : {}),
       ...(parsedWatchPid > 1 ? { watchParentPid: parsedWatchPid } : {}),
     };
     try {
-      const child = spawn(nodeExecutable, [executable, JSON.stringify(supervisorConfig)], {
+      const child = spawn(runtime.node, [executable, JSON.stringify(supervisorConfig)], {
         detached: true,
         stdio: ["ignore", log, log],
         env: {
           ...spawnEnv,
           RAMULUS_SKIP_SHELL_ENV: "1",
-          ELECTRON_RUN_AS_NODE: useElectronFallback ? "1" : undefined,
+          ELECTRON_RUN_AS_NODE: runtime.electronAsNode ? "1" : undefined,
         },
       });
       child.once("error", (error) => {

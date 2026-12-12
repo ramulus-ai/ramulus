@@ -208,6 +208,7 @@ const localHostEntry = resolveLocalHostEntry({
 });
 const localHost = createLocalHostControl(localHostEntry, localHostEnv, {
   autoUpgradeWatch: autoUpgradeEligible(),
+  preferBundledNode: app.isPackaged,
 });
 
 let quitting = false;
