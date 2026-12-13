@@ -42,7 +42,7 @@ pnpm release stage v1.4.0-beta.1 ../release-v1.4.0-beta.1
 
 - **官网和文档**。在独立的官网检出目录执行 `pnpm build`。同步脚本从 `RAMULUS_SOURCE_DIR` 读取对应版本的文档、品牌资源和链接。预览后再部署。
 - **网页工作台**。在上述源码目录安装锁定依赖后，Cloud 可用 `RAMULUS_CORE_DIR` 和 `RAMULUS_WEB_REVISION` 做契约检查。使用 `RAMULUS_WEB_DIST` 和 `RAMULUS_WEB_SHA256` 暂存同一构建。由部署方单独固定 Cloud 提交和上一版资源，验证旧标签页、离线启动和更新。测试版只用于预览。
-- **独立服务**。API、Relay、数据库迁移和商店上传各自验收与回滚。主仓不读取私有仓库和部署凭据。官网或 Web 部署中断时，复用该标签重试对应环节，无需重新发布桌面端。
+- **独立服务**。API、Relay、数据库迁移和商店上传各自验收与回滚。主仓不读取私有仓库和部署凭据。交接中断时可复用该标签重试，无需重新发布桌面端。`ramulus.app` 需要按[托管 Web 流程](#托管-web)单独复核。
 
 ## 先选发布范围
 
@@ -51,6 +51,7 @@ pnpm release stage v1.4.0-beta.1 ../release-v1.4.0-beta.1
 | 预览 | 在 main 运行 [Release Desktop + Web](../../../.github/workflows/release-desktop.yml)，设置 `operation=plan` 和 `channel=beta` 或 `stable` | 只生成版本、提交和变更说明 |
 | 演练 | 在分支运行默认的 `operation=rehearsal` | 使用 `0.0.0` 或 `0.0.0-beta.0`，保留产物 14 天 |
 | 桌面测试版或稳定版 | 在 main 使用 `operation=candidate` 和已审核的频道 | 先构建签名候选包，再经 `desktop-release` 审批。测试版不设为 Latest，稳定版设为 Latest |
+| 托管 Web | 使用上游主分支成功构建的 Web 产物，检查隔离预览 | 只有人工批准的发布才会更新 `ramulus.app` |
 | 独立 Web | 按下文构建并部署完整站点 | 浏览器通过等待激活的服务工作线程更新 |
 | [移动端](../../../.github/workflows/release-mobile.yml) | 手动触发或推送 `mobile-v*` | 标签构建不签名。TestFlight 需单独手动申请并审批 |
 | [npm 包](#npm-包) | 验证各平台，发布不可变的 `npm-v*` 附件，再逐包暂存 | 注册表另行双重验证审批 |
@@ -67,13 +68,17 @@ gh workflow run release-desktop.yml --ref main -f operation=rehearsal -f channel
 
 两个签名选项都关闭时无需提供签名凭据。先检查四组原生打包和 Web 构建结果，再下载 `ramulus-manifests`。只读汇总任务会比对 Web 回执和 Linux 驱动源码的提交，确认 Mac 两种架构、Windows 安装程序和 Linux 三种格式齐全，再生成三份更新清单。如需复核，将每个产物解压到与其同名的目录，在这些目录的上一级执行 `sha256sum -c ramulus-manifests/SHA256SUMS`。演练文件仅供检查。只有签名候选包才会进入独立审批任务。
 
+每个打包任务都会启动待打包的原生驱动，查询内存中的 SQLite 数据库，并在终端里运行命令。两个 Mac 任务都按桌面应用支持的最低版本 macOS 13 构建驱动，并检查 Swift 搜索路径是否只有 `/usr/lib/swift`。Mac 无签名演练还会分别用 ZIP 中的应用和挂载后 DMG 中的应用重复原生检查，核对 Finder 背景和「应用程序」链接。
+
+Windows 无签名演练会在临时构建机上确认安装器和应用都未签名，为当前用户安装应用，用安装后的 Electron 可执行文件重复原生检查，再卸载应用。静默测试不覆盖交互式安装界面和 SmartScreen 提示。
+
 需要签名时，工作流在构建前检查所需配置是否齐全，以及 Windows 证书指纹格式是否正确。实际签名和公证由打包任务验证。测试版和稳定版候选包都要求 Mac 和 Windows 签名。
 
 ### Apple 签名演练
 
 先在[证书、标识符和描述文件](https://developer.apple.com/account/resources/)中确认团队已生效。购买仍在处理时，签名权限尚未开放。Developer ID Application 和 Apple Distribution 分别使用独立密钥。比对证书与原申请的公钥，再用钥匙串访问核对团队、有效期和私钥配对。加密备份和密码须保存在源码与构建日志之外。
 
-- **Mac** 在已核对的提交上手动运行 Release Desktop + Web，仅启用 `sign_macos`，即可验证 Apple 芯片和 Intel 两种架构的签名、公证及凭证，无需 Windows 证书。Windows 和 Linux 仍会构建。手动演练不会公开发布。若要同时验证两个平台的签名，启用 `require_signing`。候选包始终要求两个平台的签名。
+- **Mac** 在已核对的提交通过 `main` 推送触发的 CI 后，针对该提交手动运行 Release Desktop + Web，仅启用 `sign_macos`，即可验证 Apple 芯片和 Intel 两种架构的应用及 DMG 的签名、公证和随附票据，无需 Windows 证书。Windows 和 Linux 仍会构建。手动演练不会公开发布。若要同时验证两个平台的签名，启用 `require_signing`。候选包始终要求两个平台的签名。
 - **iPhone 和 iPad** 在同一团队注册 `dev.ramulus.mobile` 和 `dev.ramulus.mobile.ShareExtension`，两者都加入 `group.dev.ramulus.mobile`，主应用另启用推送通知和关联域名。使用同一张 Apple Distribution 证书，为两个目标各生成一份 App Store Connect 描述文件。发布前核对主应用授权文件中的域名。先用 `platform=ios`、`require_signing=true` 和 `upload_testflight=false` 运行 Release Mobile。分别核对[移动端签名配置](../../../apps/mobile/README.zh-CN.md)和 APNs 推送凭据。
 
 ## npm 包
@@ -122,7 +127,7 @@ Web 和移动端构建会在 `dist/legal/` 写入根许可、品牌条款、第�
 
    将 Actions 仓库变量 `WIN_SIGNER_SHA256` 设为已核准的 Windows 签名终端证书的 [SHA-256 指纹](https://learn.microsoft.com/dotnet/api/system.security.cryptography.x509certificates.x509certificate.getcerthashstring)，使用不带分隔符的 64 位十六进制字符串。从签发机构或独立核验过的公开证书副本获取指纹。更换证书时重新核对发布者身份并更新指纹。
 
-   候选包始终要求签名。上传产物前，各 Mac 构建机分别打开 ZIP 和 DMG，检查其中应用的嵌套代码签名、[Developer ID 和团队标识](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)、应用标识及[随附的公证票据](https://developer.apple.com/documentation/security/resolving-common-notarization-issues)。Windows 安装程序和 `win-unpacked` 中的主程序都必须具有来自核准证书的有效 [Authenticode 签名](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/get-authenticodesignature)。草稿中如有额外附件，发布会暂停，等待排查。
+   候选包始终要求签名。各 Mac 构建机先为 ZIP 更新包中的应用签名、公证并附加票据，再单独[为 DMG 签名和公证](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)，并附加磁盘映像自己的票据。只有 ZIP 需要差分更新文件。上传前，工作流核验 DMG 的 [Developer ID 和团队标识](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)、[随附的公证票据](https://developer.apple.com/documentation/security/resolving-common-notarization-issues)、Gatekeeper 评估结果及“应用程序”链接。ZIP 和 DMG 内的应用都必须通过嵌套签名、团队标识、应用标识、公证票据和 `syspolicy_check distribution` 检查。Windows 安装程序和 `win-unpacked` 中的主程序都必须具有来自核准证书的有效 [Authenticode 签名](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/get-authenticodesignature)。草稿中如有额外附件，发布会暂停，等待排查。
 3. 从预览结果中选择已审核的标签。应用内摘要只能写一行，最多 160 个 UTF-16 代码单元。仅在影响重大的更新中使用精确前缀 `[important] `。**以下命令会请求签名与公证。** 请替换示例标签和摘要。
 
 ```sh
@@ -150,6 +155,29 @@ pnpm release prepare v1.4.0-beta.1 "改善设备唤醒后的重连体验"
 - [桌面更新器](../../../apps/desktop/src/main/updater.ts) 启动至少一分钟后按需检查。稳定版间隔 12 小时，测试版 6 小时。自动模式在退出时安装，下载后提醒模式等用户确认，手动模式关闭定时检查。暂停七天会暂停后台检查和退出安装。手动检查仍可下载。
 - 普通桌面版本下载就绪 24 小时后才提醒，重要版本就绪即提醒。重要标记不会触发远程强制刷新，也不会唤醒已停止的检查。选择「稍后」只隐藏该频道、版本和级别的提醒，保留原来的安装策略。
 - [工作台](../../../packages/workbench-ui/src/shell/UpdateNotice.tsx) 在右下角显示详情。常规提醒可在 20 秒后缩到顶栏，悬停、键盘焦点、未保存文件和操作失败会阻止自动收起。重要提醒可手动收起。手机仅在工作台列表显示。设置页保留安装或刷新操作，未保存文件会阻止通过卡片执行更新。
+
+## 托管 Web
+
+托管的 PWA 可以独立发布，无需桌面标签、npm 发版、官网变更、API 迁移或 Relay 发布。需要联合发布时，核对各目标使用相同的公开仓库提交，分别审批并保留各自的恢复方式。原有的桌面标签构建和交接流程继续用于版本分发。
+
+1. [CI](../../../.github/workflows/ci.yml) 构建远程模式的 Web 文件，固定版本、提交和时间占位值。只有上游 main 推送才会留存 `web-candidate-<attempt>`，有效期 14 天。[构建凭据](../../../scripts/ci/web.mjs) 记录实际提交、工作流运行及尝试次数、外壳 ID、文件树 SHA-256 和编辑过的更新说明。私有侧必须核验成功的 main 推送、唯一通过的 `CI gate`、Web 构建和指定产物。PR 与 fork 不接触部署凭据。
+2. 应用托管配置后，将待发布文件与线上版本比较，共享包带来的变化也会进入比较。只有提交或说明变化时，生产版本保持不变。文件发生变化时才在准备阶段按 UTC 日期和当日序号分配候选版本 `YYYY.MM.DD.n`。同时冻结新版和使用前一版外壳的恢复包，两者都包含新旧静态资源。
+3. 发布前核对提交范围、版本、说明、兼容性结果、隔离预览和两份摘要。通过真实的 npm 与桌面已发布 Host 检查[配对、重启、重连和撤销](../../../apps/web/ci/check-host.mjs)。验证双标签页升级、未缓存的旧资源（如有）、离线启动和恢复。维护者必须在私有仓库中人工批准对应的生产任务，在 24 小时内发布核验过的文件。线上基线或预览发生变化后需要重新审核。
+4. 先让旧入口同时提供两代资源，再一起切换 HTML 和服务工作线程。被替换的资源在发布后至少保留七天。核对公网文件内容、缓存响应头、许可声明和旧资源。回退需要单独的人工批准，只允许恢复当前部署对应的上一版，同时保留已分配的最大序号和所有本地数据。
+
+### 编写 Web 更新说明
+
+有用户可见的变化时，在 [apps/web/changes](../../../apps/web/changes) 下添加一个文件。使用唯一且稳定的小写短文件名，以 `.json` 结尾。每种语言用一行，各不超过 160 个 UTF-16 代码单元。发布前保留该文件，后续变化使用新文件名。例如
+
+```json
+{
+  "level": "feature",
+  "en": "Review changes before refreshing.",
+  "zh-CN": "刷新前可以查看更新内容。"
+}
+```
+
+多次 main 推送中尚未发布的说明会一起展示，按最高级别提醒。没有新说明时默认为 `quiet`，仅在设置中提供更新操作，不弹出浮动卡片。`feature` 提醒可以自动收起到顶栏，`important` 提醒会持续显示，直到用户操作。所有级别都不会强制刷新。设置页分别从已加载的文档和等待激活的服务工作线程读取版本，并提供对应的公开代码变更链接。
 
 ## 独立部署 Web
 

@@ -42,7 +42,7 @@ The script checks out the tag and compares its commit, version, archive and dire
 
 - **Site and docs**. Run `pnpm build` in a disposable site checkout. Its sync step reads docs, branding and URLs from `RAMULUS_SOURCE_DIR`. Preview before deployment.
 - **Web workbench**. Install frozen dependencies in the staged source checkout. Cloud can check contracts against `RAMULUS_CORE_DIR` and `RAMULUS_WEB_REVISION`, then stage the build using `RAMULUS_WEB_DIST` and `RAMULUS_WEB_SHA256`. The deployer pins the Cloud revision separately, retains the previous assets and tests old tabs, offline startup and updates. Keep betas in preview.
-- **Independent services**. API, Relay, database migrations and store submissions have their own acceptance and recovery steps. Private repositories and deployment credentials stay outside the main build. Retry a failed site or Web deployment from the same tag without republishing Desktop.
+- **Independent services**. API, Relay, database migrations and store submissions have their own acceptance and recovery steps. Private repositories and deployment credentials stay outside the main build. Retry a failed handoff from the same tag without republishing Desktop. For `ramulus.app`, follow the [hosted Web procedure](#hosted-web) and its separate review.
 
 ## Choose the scope
 
@@ -51,6 +51,7 @@ The script checks out the tag and compares its commit, version, archive and dire
 | Preview | [Release Desktop + Web](../../../.github/workflows/release-desktop.yml) on main with `operation=plan` and `channel=beta` or `stable` | Version, SHA and changelog only |
 | Rehearse | `operation=rehearsal` (default) on a branch | Artifacts retained for 14 days using `0.0.0` or `0.0.0-beta.0` |
 | Desktop beta or stable | `operation=candidate` on main with the reviewed channel | Signed candidate, then `desktop-release` approval. Beta stays out of Latest. Stable becomes Latest |
+| Hosted Web | Use the successful upstream Web build and review an isolated preview | Only a human-approved promotion changes `ramulus.app` |
 | Standalone Web | Build and deploy the complete site as described below | Browsers update through a waiting service worker |
 | [Mobile](../../../.github/workflows/release-mobile.yml) | Manual dispatch or `mobile-v*` | Tag builds are unsigned. TestFlight requires a separate manual request and approval |
 | [npm packages](#npm-packages) | Verify platforms, publish immutable `npm-v*` assets, then stage each package | Separate registry approval with 2FA |
@@ -67,13 +68,17 @@ gh workflow run release-desktop.yml --ref main -f operation=rehearsal -f channel
 
 With both signing options off, this run requires no signing credentials. Check the four native packaging jobs and Web, then download `ramulus-manifests`. The read-only assembly job checks the Web receipt and Linux driver source revision, requires both Mac architectures, the Windows installer and all three Linux formats, and generates three update manifests. To check the original artifacts, extract each into its own directory named after the artifact, then run `sha256sum -c ramulus-manifests/SHA256SUMS` from their parent directory. These are rehearsal files. Only a signed candidate can reach the separate approval job.
 
+Each packaging job starts the staged driver, queries an in-memory SQLite database and runs a command in a terminal. Both Mac jobs target the app's macOS 13 minimum for the driver and check that its Swift search path contains only `/usr/lib/swift`. Unsigned Mac rehearsals repeat the native checks inside the apps from the ZIP and the mounted DMG, and check the Finder background and Applications link.
+
+For unsigned Windows rehearsals, the disposable runner checks that the installer and app are unsigned, installs for the current user, repeats the native checks with the installed Electron executable and uninstalls. This silent test leaves the interactive installer and SmartScreen prompts untested.
+
 For signed runs, the workflow checks the required settings before building. This checks their presence and the Windows fingerprint format. The packaging jobs verify the actual signatures and notarization. Both beta and stable candidates require Mac and Windows signing.
 
 ### Apple signing rehearsal
 
 Wait for an active team in [Certificates, Identifiers & Profiles](https://developer.apple.com/account/resources/). A pending purchase does not grant signing access. Use separate keys for Developer ID Application and Apple Distribution. Verify the public keys against their original certificate requests, then check the team, expiry and private-key pairing in Keychain Access. Keep encrypted backups and passwords outside source control and build logs.
 
-- **Mac.** Run Release Desktop + Web manually on a reviewed revision with only `sign_macos` enabled. This exercises Apple silicon and Intel signing, notarization and ticket checks without Windows credentials. Windows and Linux still build. No release is published. Use `require_signing` to rehearse both signing platforms. Candidates always require both.
+- **Mac.** After the reviewed commit passes push CI on `main`, run Release Desktop + Web on that revision with only `sign_macos` enabled. This checks signing, notarization and stapled tickets for the app and DMG on Apple silicon and Intel without Windows credentials. Windows and Linux still build. No release is published. Use `require_signing` to rehearse both signing platforms. Candidates always require both.
 - **iPhone and iPad.** Register `dev.ramulus.mobile` and `dev.ramulus.mobile.ShareExtension` in the same team. Assign `group.dev.ramulus.mobile` to both, and enable Push Notifications and Associated Domains for the main app. Use a separate App Store Connect provisioning profile for each target with the same Apple Distribution certificate. Check the domain in the main app entitlements before release. Run Release Mobile with `platform=ios`, `require_signing=true` and `upload_testflight=false` first. Check the [mobile signing inputs](../../../apps/mobile/README.md) separately from APNs delivery credentials.
 
 ## npm packages
@@ -122,7 +127,7 @@ Keep `Ramulus-computer-source.tar.gz` beside the Linux installers on every downl
 
    Set the Actions repository variable `WIN_SIGNER_SHA256` to the [SHA-256 fingerprint](https://learn.microsoft.com/dotnet/api/system.security.cryptography.x509certificates.x509certificate.getcerthashstring) of the approved Windows leaf certificate, as 64 hex digits without separators. Obtain it from the issuer or a separately verified copy of the public certificate. Confirm the publisher and update the fingerprint when the certificate changes.
 
-   Every candidate requires signing. Before uploading artifacts, the workflow opens both the ZIP and DMG on each Mac runner and checks the enclosed app’s nested signatures, [Developer ID and team](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/), bundle ID and [stapled notarization ticket](https://developer.apple.com/documentation/security/resolving-common-notarization-issues). On Windows it requires valid [Authenticode signatures](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/get-authenticodesignature) from the approved certificate on both the installer and the main executable in `win-unpacked`. If a draft contains unexpected assets, publication stops for review.
+   Every candidate requires signing. Each Mac runner signs, notarizes and staples the app for the ZIP updater, then [signs and notarizes the DMG](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution) and staples its own ticket. Only the ZIP needs an update blockmap. Before upload, the workflow checks the DMG’s [Developer ID and team](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/), [stapled ticket](https://developer.apple.com/documentation/security/resolving-common-notarization-issues), Gatekeeper assessment and Applications link. Both enclosed apps must pass nested signature, team, bundle ID, ticket and `syspolicy_check distribution` checks. On Windows it requires valid [Authenticode signatures](https://learn.microsoft.com/powershell/module/microsoft.powershell.security/get-authenticodesignature) from the approved certificate on both the installer and the main executable in `win-unpacked`. If a draft contains unexpected assets, publication stops for review.
 3. Choose one reviewed tag from the plan. Use a single line of up to 160 UTF-16 code units for the in-app summary. Reserve the exact prefix `[important] ` for high-impact updates. **This command requests signing and notarization.** Replace the example with the reviewed tag and text.
 
 ```sh
@@ -150,6 +155,29 @@ Verify `version`, `files[].url`, byte sizes and Base64 SHA-512 hashes. Run `open
 - The [Desktop updater](../../../apps/desktop/src/main/updater.ts) waits at least one minute after startup. Checks are spaced 12 hours apart on Stable and six hours apart on Beta. Automatic installs on quit. Ask mode waits for confirmation after downloading. Manual disables scheduled checks. A seven-day pause suspends background checks and quit-time installation. Manual checks can still download.
 - Desktop surfaces routine releases after 24 hours of readiness and important releases immediately upon readiness. Importance neither forces a refresh nor wakes disabled checks. Later suppresses that channel, version and importance combination while preserving the installation policy.
 - The [Workbench](../../../packages/workbench-ui/src/shell/UpdateNotice.tsx) shows details in the bottom-right corner. Routine notices can shrink into the toolbar after 20 seconds. Hover, keyboard focus, unsaved files and failed actions prevent automatic collapse. Important notices collapse manually. Phones show notices only on the Workbench list. Settings retains the install or refresh action. Unsaved files block updates through the card.
+
+## Hosted Web
+
+The hosted PWA has an independent release cycle. It can ship without a Desktop tag, npm release, website change, API migration or Relay rollout. For a coordinated release, match the exact public revision across targets and keep their approvals and recovery separate. The existing tagged Desktop build and handoff remain available for distribution.
+
+1. [CI](../../../.github/workflows/ci.yml) builds a remote Web bundle with neutral version, commit and time fields. Only an upstream main push retains `web-candidate-<attempt>` for 14 days. The [receipt](../../../scripts/ci/web.mjs) records the actual revision, run, attempt, shell ID, SHA-256 of the tree and editorial notes. A private consumer must validate the successful main push, its unique `CI gate`, the Web build and the exact artifact. PRs and forks receive no deployment credentials.
+2. Compare the prepared files with the active build after applying the hosting policy. This includes changes from shared packages. A new revision or new notes alone leave production unchanged. Assign a proposed UTC date and sequence (`YYYY.MM.DD.n`) only when preparing a changed build. Freeze both the deployable tree and the previous shell with the combined asset set.
+3. Before promoting, review the source range, version, notes, compatibility results, isolated preview and both digests. Test actual released npm and Desktop Hosts through [pairing, restart, reconnect and revocation](../../../apps/web/ci/check-host.mjs). Verify a two-tab upgrade, an uncached older chunk when available, offline startup and recovery. A maintainer must approve the exact private production job. Promote the reviewed files within 24 hours. A changed production base or preview needs another review.
+4. Serve the previous entry with both asset sets before switching HTML and the worker together. Retain displaced chunks for at least seven days after promotion. Check the public bytes, cache headers, notices and previous assets. For recovery, obtain separate human approval and restore only the active deployment's matching recovery tree. Preserve the last allocated number and all local data.
+
+### Write Web notes
+
+For a visible change, add one file under [apps/web/changes](../../../apps/web/changes) with a stable, unique lowercase slug ending in `.json`. Use one line per language, each at most 160 UTF-16 code units. Keep the file until it has shipped. Use a new slug for a subsequent change. For example
+
+```json
+{
+  "level": "feature",
+  "en": "Review changes before refreshing.",
+  "zh-CN": "刷新前可以查看更新内容。"
+}
+```
+
+Unpublished entries accumulate across main pushes. The highest level wins. A build with no new entry defaults to `quiet`. Quiet updates remain available in Settings with no floating notice. A `feature` update can collapse into the toolbar. An `important` notice stays visible until the user acts. None force a refresh. Settings reads the installed document and waiting worker separately, and links to the corresponding public changes.
 
 ## Standalone Web
 
