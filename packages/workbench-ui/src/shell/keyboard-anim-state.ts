@@ -4,7 +4,6 @@
 let activeMotionCount = 0;
 let activeComposerMorphCount = 0;
 const motionListeners = new Set<(animating: boolean) => void>();
-const composerMorphListeners = new Set<(morphing: boolean) => void>();
 
 export interface MorphFinishOptions {
   /** True when stopping mid-flight for a reversal, reset, or unmount (do not commit end-of-expand scrollTop). */
@@ -43,13 +42,6 @@ export function subscribeKeyboardAnimating(listener: (animating: boolean) => voi
   };
 }
 
-export function subscribeComposerMorphing(listener: (morphing: boolean) => void): () => void {
-  composerMorphListeners.add(listener);
-  return () => {
-    composerMorphListeners.delete(listener);
-  };
-}
-
 export function setKeyboardMotionCount(next: number): void {
   const prevActive = activeMotionCount > 0;
   activeMotionCount = Math.max(0, next);
@@ -68,12 +60,7 @@ export function bumpKeyboardMotionCount(delta: number): void {
 }
 
 export function bumpComposerMorphCount(delta: number): void {
-  const prevActive = activeComposerMorphCount > 0;
   activeComposerMorphCount = Math.max(0, activeComposerMorphCount + delta);
-  const nextActive = activeComposerMorphCount > 0;
-  if (prevActive !== nextActive) {
-    for (const fn of composerMorphListeners) fn(nextActive);
-  }
 }
 
 /**
