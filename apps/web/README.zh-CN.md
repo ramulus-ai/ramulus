@@ -2,6 +2,8 @@
 
 [English](README.md) · [发版与应用更新](../../docs/zh-CN/engineering/releases.md)
 
+[托管 Web 流程](../../docs/zh-CN/engineering/releases.md#托管-web)使用未写入发行版本的远程模式 CI 构建。有用户可见的变化时，在 [changes](changes) 添加双语说明。已加载页面从文档读取 `ramulus-web-release`，等待激活的服务工作线程提供自己的元数据。旧标签页在新版就绪时依然显示当前使用的版本。静默更新可在设置中执行。带标签和自托管的构建沿用原来的版本和发布链接。
+
 生产构建会在 `dist/legal/` 写入项目许可、品牌条款、第三方声明、依赖和字体授权文本。独立部署保留整个目录，验证 `/legal/dependencies.txt` 返回原始文本。
 
 同源 `/pair#…` 链接先交换会话 Cookie，再启动订阅。配对期间跳过上次目标预取和旧缓存提示。每次从配对链接进入都使用独立的投影与 SSE 命名空间，只有成功后才保存供后续访问复用，键中不含配对码。远程 Relay 和会话视图按需加载。构建清单分别列出首屏模块和离线安装需要的附加依赖。
@@ -13,6 +15,8 @@
 支持两种自动启动模式：
 - **同源 Host 模式**：由 Host 直接托管（`/` 或 `/pair#<code>`）时，通过同源 HTTP/SSE 连接该 Host。
 - **零安装远程 Relay 模式**：由 `@ramulus/relay` 托管（`<meta name="ramulus-web-mode" content="remote">`）、使用 `VITE_RAMULUS_WEB_MODE=remote` 构建或经通用邀请链接（`/invite#<payload>`）打开时，在浏览器内挂载 `createHostDirectoryStore` + `defaultRouteFetch`（`@ramulus/relay-transport`），无需安装 Tailscale 或原生手机 App 即可经由局域网、Tailscale 或 Relay 端到端加密通信。尚未配对时，入口页提供 PWA 安装、账号登录、电脑上的 npm 启动命令、设备配对、桌面下载与演示。演示按需加载样例数据，仅保存在内存。
+
+在 ramulus.app 中打开“设置 → 我的 Host”，选择已配对的电脑，进入“维护 Host”。目标 Host 检查自己的发布渠道。刷新网页应用和切换 Host 版本相互独立。旧版本需要先在目标电脑升级一次。[开启权限和恢复操作](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)
 
 需要热更新开发时，请运行 `pnpm dev:web` 并另行启动 `pnpm host` 或 `pnpm dev:host`（自动化验收可直接运行 `pnpm accept:env up` 一键拉起隔离测试端口全栈）。若 Host 使用了自定义端口或主目录，请在 Web 开发服务器侧设置匹配的 `RAMULUS_HOST_URL` 与 `RAMULUS_HOME`。Vite 开发代理会自动使用本机 Host 令牌为本机同源 HTTP、SSE 与 WebSocket 请求鉴权，并在开发态支持通过 `RAMULUS_ACCEPT_FAULT_FILE` 动态注入弱网/断网/断流故障（`pnpm accept:env fault`）。更换 Host 实例导致 SSE 响应中断时，代理会关闭浏览器端的事件流，让客户端立即开始重连。仅在 Vite 开发态与 `fixtures.html` 中（`import.meta.env.DEV`），支持通过 `?skipOnboarding=1&appearance=light|dark|system&locale=zh-CN|en|system&palette=...` 在首帧前预置外观、语言与引导状态；生产构建会完全忽略这些参数。
 

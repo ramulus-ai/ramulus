@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
 
+The [hosted Web procedure](../../docs/en/engineering/releases.md#hosted-web) uses a neutral remote CI build. Add bilingual notes in [changes](changes) for visible changes. The installed page reads `ramulus-web-release` from its document. The waiting worker supplies its own metadata, so an older tab keeps its installed version while a newer release is available. Quiet updates remain actionable in Settings. Tagged and self-hosted builds keep their existing version and release links.
+
 The production build writes project licenses, brand terms, third-party notices and dependency and font grants to `dist/legal/`. Preserve this directory when deploying and check that `/legal/dependencies.txt` returns the original text.
 
 A same-origin `/pair#…` launch waits for the cookie exchange before starting observation. It skips saved-target prefetch and previous cache hints. Each pairing link opens a fresh projection and SSE namespace. Only a successful exchange publishes that namespace for future visits. The key contains no pairing code. Remote Relay and conversation views load on demand. The build records extra dependencies for offline installation separately from first-load modules.
@@ -13,6 +15,8 @@ One build: desktop browsers get Web, phone browsers get H5. No native privileges
 Supports two automatic boot modes:
 - **Same-origin Host mode**: when served directly by the Host (`/` or `/pair#<code>`), connects to that Host over same-origin HTTP/SSE.
 - **Zero-install Remote Relay mode**: when served by `@ramulus/relay` (`<meta name="ramulus-web-mode" content="remote">`), built with `VITE_RAMULUS_WEB_MODE=remote`, or opened via a universal invite URL (`/invite#<payload>`), mounts `createHostDirectoryStore` + `defaultRouteFetch` (`@ramulus/relay-transport`) in the browser and communicates end-to-end encrypted over LAN, Tailscale, or Relay without installing Tailscale or a native mobile app. The empty Workbench offers PWA installation, account sign-in, a local npm command on computers, pairing, Desktop download and a demo. The demo loads fixtures on demand and stores sample data in memory.
+
+To maintain a paired computer from ramulus.app, open **Settings → My Hosts**, choose that computer and review **Host maintenance**. The Host checks its own release channel. Refreshing the Web app is independent of switching the Host version. Older installations need a local update first. [Enable access and recover an operation](../../docs/en/architecture/host-continuity.md#web-host-maintenance)
 
 For hot reload, run `pnpm dev:web` alongside `pnpm host` or `pnpm dev:host` (or `pnpm accept:env up` for an isolated test-port stack). Set `RAMULUS_HOST_URL` and `RAMULUS_HOME` on the Web server to match a Host using a custom port or home. The Vite development proxy authenticates local, same-origin HTTP, SSE, and WebSocket requests with the Host token, and honors `RAMULUS_ACCEPT_FAULT_FILE` in dev mode for live weak-network/offline/SSE/WebSocket fault injection (`pnpm accept:env fault`). When a Host replacement interrupts an SSE response, the proxy closes the browser stream so the client can reconnect immediately. In Vite dev mode and `fixtures.html` only (`import.meta.env.DEV`), URL query parameters `?skipOnboarding=1&appearance=light|dark|system&locale=zh-CN|en|system&palette=...` pre-seed client display preferences before first paint; production builds ignore them completely.
 

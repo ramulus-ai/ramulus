@@ -31,7 +31,7 @@ export function checkWeb(root, version) {
   const worker = readFileSync(join(root, "sw.js"), "utf8");
   const build = JSON.parse(/^const build = (\{.*\});$/m.exec(worker)?.[1] ?? "null");
   if (
-    !version ||
+    typeof version !== "string" ||
     !build?.id ||
     !build.assets?.length ||
     !html.includes(`name="ramulus-shell" content="${build.id}"`) ||
@@ -49,6 +49,7 @@ export function checkWeb(root, version) {
 
 function bundle(dir) {
   const version = process.env.RAMULUS_RELEASE_VERSION;
+  if (!version) throw new Error("Missing release version");
   const root = resolve("apps/web/dist");
   const build = checkWeb(root, version);
   distributionNotices("web", root, true);

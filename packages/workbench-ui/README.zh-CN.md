@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+Web 外壳在选中 Host 的详情和已配对的同源服务页面展示 `HostMaintenanceCard`。预览默认等待空闲。标签页只按来源引用保存待确认的操作 ID，重连后向同一服务查询回执。操作者可在“设备配对”中授予或撤销维护权限。[权限与恢复](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)
+
 [网页启动页](../../apps/web/README.zh-CN.md)在顶部显示安装和账号入口。已有电脑的配对操作位于下方列表首行，手机保留扫码能力。电脑上可直接复制 npm 命令。本机安装设置通过平台接口提供可选的 ramulus.app 连接，创建邀请前必须确认权限。
 
 仅原生 iOS 应用在配对页底部一次性询问本设备的 AI 共享选择，用户可在「设置 → 我的 Host」更改。[移动外壳](../../apps/mobile/README.zh-CN.md)在发送命令前检查本设备保存的选择，对话中不弹出授权提示。
@@ -22,7 +24,7 @@
 
 终端在流打开后允许输入，按解析器确认的游标恢复。前台积压 131072 个 UTF-16 码元、后台积压 32768 个码元，或积压 512 次写入时，等解析器消化完再继续读。远程浏览器的输入等待当前连接获得控制权。关闭视图时丢弃待发输入，并释放迟到的控制租约。
 
-桌面端和 Web 在右下角弹出更新卡片。手机仅在工作台列表显示。收起后可从顶栏重新展开，选择「稍后」会隐藏本次提醒。设置页集中显示版本、状态、更新说明和更新操作。编辑器有未保存的更改时，卡片会阻止刷新或重启。Web 外壳通过 `WorkbenchPlatform.webUpdates` 提供 Worker 状态和激活操作。详见[发版指南](../../docs/zh-CN/engineering/releases.md)。
+桌面端和 Web 在右下角弹出更新卡片。手机仅在工作台列表显示。收起后可从顶栏重新展开，选择「稍后」会隐藏本次提醒。设置页集中显示版本、状态、更新说明和更新操作。编辑器有未保存的更改时，卡片会阻止刷新或重启。托管 Web 从 `WorkbenchPlatform.webRelease` 读取当前版本和本地化更新亮点，单独展示待更新说明，静默更新仅在设置页显示。Web 外壳通过 `WorkbenchPlatform.webUpdates` 提供 Worker 状态和激活操作。详见[发版指南](../../docs/zh-CN/engineering/releases.md)。
 
 文件与媒体预览（`workbench/FileView.tsx`、`workbench/preview/`、`workbench/rich/`）在 `FileView`、`AttachmentPreviewModal` 与 `PetArtifactPreviewModal` 之间共享统一的单行顶栏槽位与溢出菜单注册表（`workbench/preview/header-slot.tsx`），使所有阅读器与编辑器都仅挂载单一顶栏，避免冗余的二级工具栏与编辑器底部状态栏（以轻量的浮动 `⌃G` 跳转行浮层替代状态栏，将 `Preview`/`Source` 保持为二态切换器，并把 `Split` 及次要操作收拢进 `⋯`）。预览体系通过签名 HTTP Range 票据直接流式播放视频、音频与 PDF（绕过 32 MiB `ResourceCache`），提供带切后台自动暂停的 Ramulus Tier-4 玻璃态音视频播放器以及可直接在聊天中播放音视频/PDF 的附件模态框（`AttachmentPreviewModal`），以混合式 120fps GPU 缩放/平移手势配合静止后清晰原生布局光栅化驱动 `ImageStage`/`ImageLightbox`（限制光栅适配 `<= 100%`），通过共享离屏 `image-decode-cache.ts` + `mediaUrlPool` 预解码、零闪屏双缓冲驻留与方向性 WAAPI 滑动过渡（遵循 `prefers-reduced-motion`）、本地 Host 原始无损直读（`image-policy.ts`）与远程 DPR 缩略图提升观感，在模式切换时保持 `Preview`/`Split`/`Source` 面板常驻挂载，在 Markdown 预览中渲染 Mermaid/KaTeX/Lightbox 图库，并将大体积 CSV/Office 解析卸载至 Web Worker 池，辅以电子表格横向虚拟化与第 0 帧 Lezer 语法高亮。
 
@@ -46,7 +48,7 @@ Settings › Voice 展示已连接 Host 的离线 TTS 目录。Apple Silicon Hos
 
 会话较短时，键盘会先占用消息下方的空白。最新消息与输入框相接后，两者再一起上移。新建 Agent 时，页面会随草稿增高调整滚动位置，让输入框和发送按钮保持可见。手机上的紧凑输入框会随键盘一起收起。横屏高度较小时，新建 Agent 页会将输入区和工具栏并排显示。横屏高度不超过 360 个 CSS 像素时，键盘打开期间还会暂时收起悬浮顶栏。
 
-平板转屏时，工作台会更新键盘占用的空间，取消基于旧布局计算的动画。阅读区在新边界内平滑就位，收起的侧栏不会滑过正文。竖屏新建 Agent 时，空间充足的窗格会加宽输入框，默认显示三行，并增大操作按钮的触控区域。窄分屏保留紧凑布局。横竖屏由键盘遮挡前的窗口尺寸决定，唤起键盘不会切换布局。
+平板转屏时，工作台会更新键盘占用的空间，取消基于旧布局计算的动画。阅读区在新边界内平滑就位，收起的侧栏不会滑过正文。竖屏新建 Agent 时，保留平衡的居中宽度、双行输入区与紧凑底部托盘，并通过隐形热区垫保持完整触控面积。窄分屏保留紧凑布局。横竖屏由键盘遮挡前的窗口尺寸决定，唤起键盘不会切换布局。
 
 通过外壳直达指定设置页时，目标页及样式会与设置对话框并行加载。手机默认进入设置目录时，跳过通用页预加载。导航、键盘聚焦和悬停复用同一份模块加载任务。
 
