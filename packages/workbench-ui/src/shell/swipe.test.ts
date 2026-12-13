@@ -89,6 +89,10 @@ describe("Workbench horizontal navigation", () => {
     try {
       expect(ownsHorizontalScroll(child, zone, false)).toBe(true);
       expect(ownsHorizontalScroll(child, zone, true)).toBe(false);
+      // Vertical-only conversation scrollers (`overflow-x: hidden; overflow-y: auto`) never hijack horizontal swipes
+      scroller.style.overflowX = "hidden";
+      scroller.style.overflowY = "auto";
+      expect(ownsHorizontalScroll(child, zone, false)).toBe(false);
     } finally {
       zone.remove();
     }

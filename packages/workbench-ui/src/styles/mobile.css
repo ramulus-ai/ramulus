@@ -470,6 +470,9 @@
 .app[data-tier="mobile"][data-mob-top-floating="true"] :is(.conv, .mob-create-stage) .scroll-stage > .scroll {
   scroll-padding-top: calc(var(--mob-top-h) + var(--sat-eff) + 10px);
 }
+.app[data-tier="mobile"] :is(.conv, .mob-create-stage) .col {
+  padding-inline: calc(12px + var(--sal)) calc(12px + var(--sar));
+}
 .app[data-tier="mobile"][data-mob-top-floating="true"] :is(.conv, .mob-create-stage) .col {
   padding-top: calc(var(--mob-top-h) + var(--sat-eff) + 14px);
 }
@@ -1110,7 +1113,9 @@
 
 .mob-hub-scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: calc(var(--mob-top-h) + var(--sat-eff) + 6px) calc(14px + var(--sar))
@@ -2135,7 +2140,9 @@
 
 .mob-create-scroll {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 12px calc(16px + var(--sar)) 10px calc(16px + var(--sal));
@@ -4440,6 +4447,7 @@
   flex: 1 1 auto;
   min-height: 0;
   max-height: none;
+  overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
   scroll-padding-bottom: 10px;
