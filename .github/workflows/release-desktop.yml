@@ -313,6 +313,7 @@ jobs:
           fi
 
       - name: Run the staged driver and exercise SQLite and the terminal
+        timeout-minutes: 3
         run: node apps/desktop/scripts/smoke-native.mjs apps/desktop/resources
 
       - name: Install electron-builder under a short path for NSIS

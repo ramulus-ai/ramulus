@@ -14,6 +14,7 @@ const Database = host("./node_modules/better-sqlite3");
 const db = new Database(":memory:");
 assert.equal(db.prepare("SELECT 1 AS value").get().value, 1);
 db.close();
+console.log(`Verified the native driver and SQLite on ${process.platform}-${process.arch} in ${process.execPath}`);
 
 // Windows loads the ConPTY binding only when a terminal starts.
 const pty = host("./node_modules/node-pty");
@@ -36,4 +37,8 @@ const exit = await new Promise((resolve, reject) => {
 });
 assert.equal(exit.exitCode, 0);
 assert.match(output, /ramulus-pty/);
-console.log(`Verified the native driver, SQLite and PTY on ${process.platform}-${process.arch} in ${process.execPath}`);
+// node-pty 1.1 leaves its ConPTY output worker listening after cmd.exe exits
+// normally. End this one-shot probe only after both assertions and the final write.
+process.stdout.write("Verified PTY output and exit code\n", () => {
+  if (windows) process.exit();
+});
