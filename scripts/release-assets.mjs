@@ -66,21 +66,25 @@ export async function seal(root, directory, info, notes) {
     names.add(file.name);
     files.push({ path, ...file });
   };
-  for (const platform of ["mac-arm64", "mac-x64", "linux-x64", "win-x64"]) {
+  const version = releaseVersion(info.tag);
+  // electron-builder uses Debian's amd64 and RPM/AppImage's x86_64 architecture names.
+  for (const [platform, suffixes] of [
+    ["mac-arm64", ["mac-arm64.zip", "mac-arm64.dmg"]],
+    ["mac-x64", ["mac-x64.zip", "mac-x64.dmg"]],
+    ["win-x64", ["win-x64.exe"]],
+    ["linux-x64", ["linux-amd64.deb", "linux-x86_64.rpm", "linux-x86_64.AppImage"]],
+  ]) {
     const dir = `ramulus-desktop-${platform}-${info.channel}`;
+    const installers = suffixes.map((suffix) => `Ramulus-${version}-${suffix}`);
+    const expected = new Set(installers);
+    if (platform === "linux-x64") expected.add("Ramulus-computer-source.tar.gz");
+    const blockmaps = new Set(installers.map((name) => `${name}.blockmap`));
     for (const name of readdirSync(join(root, dir)).sort()) {
-      if (
-        !(name === "Ramulus-computer-source.tar.gz" && platform === "linux-x64") &&
-        !(
-          name.startsWith(`Ramulus-${releaseVersion(info.tag)}-`) &&
-          /\.(zip|dmg|exe|AppImage|deb|rpm|blockmap)$/.test(name)
-        )
-      )
-        throw new Error(`Unexpected installer ${name}`);
+      if (!expected.delete(name) && !blockmaps.has(name)) throw new Error(`Unexpected installer ${name}`);
       await add(`${dir}/${name}`);
     }
+    if (expected.size) throw new Error(`Missing files in ${dir}: ${[...expected].join(", ")}`);
   }
-  if (!names.has("Ramulus-computer-source.tar.gz")) throw new Error("Missing driver source");
   for (const name of ["Ramulus-web.tar.gz", "ramulus-release.json"]) await add(`ramulus-web/${name}`);
   const manifests = readdirSync(directory).sort();
   if (manifests.length !== 3) throw new Error("Unexpected manifest count");

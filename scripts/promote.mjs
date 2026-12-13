@@ -77,6 +77,15 @@ export function publish(
 ) {
   const { revision, tag, channel, notes, summary } = info;
   requireApproval("desktop-release", env, request);
+  const releases = request("releases?per_page=100");
+  let draft = releases.find((r) => r.tag_name === tag);
+  // The final PATCH may have succeeded before a connection loss. Resume verification without writing again.
+  if (draft && !draft.draft) {
+    if (!draft.immutable) throw new Error("Already public without release immutability");
+    ensureTag(info, digest, request);
+    checkRelease(draft, info, digest, false);
+    return;
+  }
   verifySource(revision, request);
   // A retry may see its own immutable tag. Never move, delete or reuse another run's tag.
   selectVersion(
@@ -84,9 +93,6 @@ export function publish(
     channel,
     tag,
   );
-  const releases = request("releases?per_page=100");
-  let draft = releases.find((r) => r.tag_name === tag);
-  if (draft && !draft.draft) throw new Error("Already public. Run verification only.");
   if (draft) checkRelease(draft, info, digest, true, true);
   ensureTag(info, digest, request, !draft);
   const prerelease = channel === "beta";

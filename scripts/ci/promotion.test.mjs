@@ -82,7 +82,10 @@ test("candidate assembly binds the planned version, summary, updater hashes and 
     mkdirSync(dir);
     for (const ext of exts)
       writeFileSync(
-        join(dir, `Ramulus-${info.version}-${target === "linux-x64" ? "linux-x86_64" : target}.${ext}`),
+        join(
+          dir,
+          `Ramulus-${info.version}-${target === "linux-x64" ? (ext === "deb" ? "linux-amd64" : "linux-x86_64") : target}.${ext}`,
+        ),
         target,
       );
   }
@@ -101,6 +104,10 @@ test("candidate assembly binds the planned version, summary, updater hashes and 
       CANDIDATE_SUMMARY: info.summary,
     },
   });
+  const extra = join(root, "ramulus-desktop-linux-x64-beta", `Ramulus-${info.version}-extra.exe`);
+  writeFileSync(extra, "unexpected");
+  await assert.rejects(seal(root, dir, info, info.notes), /Unexpected installer/);
+  rmSync(extra);
   const digest = await seal(root, dir, info, info.notes);
   const expected = { ...info, digest };
   const record = await openCandidate(root, expected);
@@ -195,6 +202,16 @@ test("a partial draft resumes only for the same approved tag and matching assets
   assert.throws(retry, /Already public/);
   assert.throws(() => checkOrigin(info.tag, record, digest, request), /immutable/);
   draft.immutable = true;
+  const before = structuredClone(draft);
+  publish(record, digest, ".", {
+    env,
+    request: (path, body) => {
+      assert.equal(body, undefined, "A public retry must be read-only");
+      return request(path);
+    },
+    upload: () => assert.fail("Unexpected upload"),
+  });
+  assert.deepEqual(draft, before);
   checkOrigin(info.tag, record, digest, request);
   assert.throws(() => checkOrigin(info.tag, { ...record, signed: false }, digest, request));
 });
