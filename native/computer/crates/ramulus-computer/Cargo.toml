@@ -29,8 +29,6 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 sha2 = { workspace = true }
 fs2 = { workspace = true }
-cap-std = "4.0.3"
-cap-fs-ext = "4.0.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 image = { workspace = true }
 
