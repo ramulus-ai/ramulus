@@ -2259,6 +2259,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   >();
   const petLoadingOlder = new Map<string, { controller: AbortController; done: Promise<void> }>();
   const petLoadingNewer = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const petDetailReads = new Map<string, { draftChanged: boolean }>();
   const petScrollAnchors = new Map<string, number>();
   const dirtyPetConversations = new Set<string>();
   const convLastAccess = new Map<string, number>();
@@ -3748,6 +3749,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   function cancelPetReads(petId?: string) {
     if (petId !== undefined) {
+      petDetailReads.delete(petId);
       const p1 = petLoading.get(petId);
       if (p1) {
         p1.controller.abort();
@@ -3765,6 +3767,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       return;
     }
+    petDetailReads.clear();
     for (const r of petLoading.values()) r.controller.abort();
     petLoading.clear();
     for (const r of petLoadingOlder.values()) r.controller.abort();
@@ -3874,6 +3877,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const scope = currentScope();
     if (!scope || cacheScopeKey(scope) !== ev.scopeKey) return;
     if (ev.kind === "draft") {
+      const pending = petDetailReads.get(ev.petId);
+      if (pending) pending.draftChanged = true;
       const prevDrafts = state.petDrafts ?? {};
       const nextDrafts = ev.draft ? { ...prevDrafts, [ev.petId]: ev.draft } : omitKey(prevDrafts, ev.petId);
       set({ ...state, petDrafts: nextDrafts }, { petIds: [ev.petId], treeChanged: false });
@@ -4390,7 +4395,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     for (const id of dirtyPetConversations) {
       if (!petRecovery.has(id) && petObserved(id)) pendingPetRecovery.add(id);
     }
-    drainPetRecovery(foreground);
+    // A startup snapshot may cover messages absent from the preloaded page.
+    // An observed tail can fill that gap before the first stream opens.
+    const starting =
+      state.connection === "connecting" &&
+      isRemoteOrNonLoopback() &&
+      !isBrowserOffline() &&
+      globalThis.document?.visibilityState !== "hidden";
+    drainPetRecovery(foreground || starting);
   }
   function drainPetRecovery(foreground = false) {
     const signal = abort?.signal;
@@ -4751,12 +4763,15 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
         // Anchor-preserving Pet resync on 410 cursor_expired / snapshot resync.
         if (sameTree) {
+          // Silent preloads can be in flight before a conversation exists.
+          for (const [petId, read] of petLoading) {
+            if (!state.petConversations?.[petId]?.hasNewer && !petScrollAnchors.has(petId))
+              read.coverThrough = snap.seq;
+          }
           for (const [petId, petConv] of Object.entries(state.petConversations ?? {})) {
             if (petConv.status !== "ready") continue;
             const anchored = petConv.hasNewer || petScrollAnchors.has(petId);
             if (isResync || (!anchored && (petConv.cached || (petConv.seq !== undefined && petConv.seq < snap.seq)))) {
-              const pending = petLoading.get(petId);
-              if (pending && !anchored) pending.coverThrough = snap.seq;
               dirtyPetConversations.add(petId);
             }
           }
@@ -4907,6 +4922,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             });
             settleAttemptWaiters();
             void flushQueuedPetOutbox();
+            revalidateObservedPetMessages();
             if (!needsPostReconnectRefresh || signal.aborted) return;
             for (const id of watchedChangesRefs.keys()) scheduleObservedChangesReload(id, 60);
             const observedSet = observedAgentIds !== null ? new Set(observedAgentIds) : null;
@@ -4921,7 +4937,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               }
               void loadConversation(id, { silent: true });
             }
-            revalidateObservedPetMessages();
           };
           const onStreamOpen = (meta?: ObserveMeta) => {
             if (signal.aborted || streamAttempt.signal.aborted) return;
@@ -5181,6 +5196,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 if (scope && updatedMatters) void cache.putPetMatters?.(scope, e.matter.petId, updatedMatters);
               }
               if (e.type === "pet.defaults.updated" || e.type === "pet.upserted" || e.type === "pet.removed") {
+                if (e.type === "pet.removed") cancelPetReads(e.petId);
                 const scope = currentScope();
                 if (scope) {
                   void cache.putPetSummaries?.(scope, {
@@ -6006,6 +6022,46 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     return loadConversation(agentId, { forceTail: true });
   }
 
+  // These local reads can outlive the HTTP page or a same-scope snapshot.
+  // New reads, cancellation and scope purges invalidate the previous owner.
+  function hydratePetDetails(petId: string, scope: CacheScope) {
+    const read = { draftChanged: false };
+    petDetailReads.set(petId, read);
+    const hydrate = async <T>(value: T | Promise<T | null> | null | undefined, project: (v: T) => HostState) => {
+      const cached = await value;
+      const active = currentScope();
+      if (
+        !cached ||
+        disposed ||
+        petDetailReads.get(petId) !== read ||
+        !active ||
+        options.isCurrentCacheScope?.() === false ||
+        cacheScopeKey(active) !== cacheScopeKey(scope)
+      )
+        return;
+      const next = project(cached);
+      if (next !== state) set(next, { petIds: [petId], treeChanged: false });
+    };
+    void Promise.allSettled([
+      !state.petDrafts?.[petId] &&
+        hydrate(cache.peekPetDraft?.(scope, petId) ?? cache.getPetDraft?.(scope, petId), (draft) =>
+          read.draftChanged || state.petDrafts?.[petId]
+            ? state
+            : { ...state, petDrafts: { ...state.petDrafts, [petId]: draft } },
+        ),
+      !state.petMatters?.[petId] &&
+        hydrate(cache.peekPetMatters?.(scope, petId) ?? cache.getPetMatters?.(scope, petId), (data) =>
+          state.petMatters?.[petId] ? state : { ...state, petMatters: { ...state.petMatters, [petId]: data.matters } },
+        ),
+      !state.petHotMemory?.[petId] &&
+        hydrate(cache.peekPetHotMemory?.(scope, petId) ?? cache.getPetHotMemory?.(scope, petId), (memory) =>
+          state.petHotMemory?.[petId] ? state : { ...state, petHotMemory: { ...state.petHotMemory, [petId]: memory } },
+        ),
+    ]).then(() => {
+      if (petDetailReads.get(petId) === read) petDetailReads.delete(petId);
+    });
+  }
+
   function loadPetMessages(
     petId: string,
     loadOptions?: {
@@ -6101,50 +6157,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const curScope = currentScope();
       const getCurPetConv = () => state.petConversations?.[petId];
       if (curScope && !loadOptions?.warmTail) {
-        // Drafts and memory hydrate independently of the message deadline.
-        const generation = cacheReadGeneration;
-        void Promise.all([
-          !state.petDrafts?.[petId]
-            ? Promise.resolve(cache.peekPetDraft?.(curScope, petId) ?? cache.getPetDraft?.(curScope, petId) ?? null)
-            : Promise.resolve(null),
-          !state.petMatters?.[petId]
-            ? Promise.resolve(cache.peekPetMatters?.(curScope, petId) ?? cache.getPetMatters?.(curScope, petId) ?? null)
-            : Promise.resolve(null),
-          !state.petHotMemory?.[petId]
-            ? Promise.resolve(
-                cache.peekPetHotMemory?.(curScope, petId) ?? cache.getPetHotMemory?.(curScope, petId) ?? null,
-              )
-            : Promise.resolve(null),
-        ])
-          .then(([cachedDraft, cachedMatters, cachedMem]) => {
-            const active = currentScope();
-            if (
-              signal.aborted ||
-              disposed ||
-              !active ||
-              options.isCurrentCacheScope?.() === false ||
-              generation !== cacheReadGeneration ||
-              cacheScopeKey(active) !== cacheScopeKey(curScope)
-            )
-              return;
-            let nextState = state;
-            if (cachedDraft && !nextState.petDrafts?.[petId]) {
-              nextState = { ...nextState, petDrafts: { ...(nextState.petDrafts ?? {}), [petId]: cachedDraft } };
-            }
-            if (cachedMatters && !nextState.petMatters?.[petId]) {
-              nextState = {
-                ...nextState,
-                petMatters: { ...(nextState.petMatters ?? {}), [petId]: cachedMatters.matters },
-              };
-            }
-            if (cachedMem && !nextState.petHotMemory?.[petId]) {
-              nextState = { ...nextState, petHotMemory: { ...(nextState.petHotMemory ?? {}), [petId]: cachedMem } };
-            }
-            if (nextState !== state) {
-              set(nextState, { petIds: [petId], treeChanged: false });
-            }
-          })
-          .catch(() => {});
+        hydratePetDetails(petId, curScope);
         if (!forceTail && getCurPetConv()?.status !== "ready" && cache.getPetMessages) {
           await waitForCache(cache.getPetMessages(curScope, petId), CONVERSATION_CACHE_WAIT_MS, (cached) => {
             if (petLoading.get(petId)?.controller === controller) hydrateTail(cached);
@@ -6333,6 +6346,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         },
         { petIds: [petId], treeChanged: false },
       );
+      if (next.status === "ready" && !next.error && pendingPetRecovery.has(petId) && !petRecovery.has(petId)) {
+        revalidateObservedPetMessages();
+      }
       if (curScope && cache.deletePetOutboxItem && next.status === "ready") {
         const idsToDelete = new Set<string>(prunedIds);
         const peekedOutbox = cache.peekPetOutbox?.(curScope, petId);
@@ -7065,6 +7081,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       setPetOutboxInState(petId, null, commandId);
     },
     async savePetDraft(petId, draft) {
+      const pending = petDetailReads.get(petId);
+      if (pending) pending.draftChanged = true;
       const scope = currentScope() ?? {
         hostId: state.host?.id ?? "pending",
         dataEpoch: state.host?.dataEpoch ?? "",
@@ -7085,6 +7103,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return normalized;
     },
     async clearPetDraft(petId) {
+      const pending = petDetailReads.get(petId);
+      if (pending) pending.draftChanged = true;
       const scope = currentScope();
       if (scope) await cache.deletePetDraft?.(scope, petId);
       set({ ...state, petDrafts: omitKey(state.petDrafts, petId) }, { petIds: [petId], treeChanged: false });

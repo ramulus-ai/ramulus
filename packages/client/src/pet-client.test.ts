@@ -920,6 +920,83 @@ describe("HostClient PetRoutes, MediaFetchScheduler, PetStreamPhase, 1.2s silent
     expect(requests.some((r) => r.url.includes("/api/pets/market/preflight") && r.method === "POST")).toBe(true);
   });
 
+  it.each([
+    ["snapshot", "restore", "saved draft"],
+    ["messages", "restore", "saved draft"],
+    ["snapshot", "clear", undefined],
+    ["messages", "edit", "new draft"],
+    ["snapshot", "purge", undefined],
+  ] as const)("fills the initial Pet message gap (%s first, %s draft)", async (first, action, expectedDraft) => {
+    vi.useFakeTimers();
+    const petId = "pet-h";
+    const prior = makePetMessage(petId, "h", 1);
+    const reply = makePetMessage(petId, "h", 2);
+    const cursors: (string | null)[] = [];
+    const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+    const client = createHostClient({
+      baseUrl: "https://host.local",
+      fetch: async (input) => {
+        const url = new URL(String(input));
+        if (!url.pathname.endsWith("/messages")) return new Response(null, { status: 404 });
+        cursors.push(url.searchParams.get("sinceSeq"));
+        if (cursors.length === 1) {
+          await delay(first === "messages" ? 5 : 20);
+          return Response.json({ messages: [prior], hasMore: false, oldestSeq: 1, newestSeq: 1, seq: 10 });
+        }
+        return Response.json({
+          messages: [reply],
+          incremental: true,
+          hasMore: false,
+          oldestSeq: 2,
+          newestSeq: 2,
+          seq: 11,
+        });
+      },
+    });
+    const cache = createClientCacheStorage({ disableIdb: true });
+    cache.getPetDraft = async () => {
+      await delay(100);
+      return { petId, text: "saved draft", mode: "queue", matterId: null, updatedAt: 1 };
+    };
+    cache.getPetHotMemory = async () => {
+      await delay(1_000);
+      return null;
+    };
+    const store = createHostStore(
+      {
+        ...client,
+        async snapshot() {
+          await delay(first === "snapshot" ? 5 : 20);
+          return { ...makeSnapshot("h"), seq: 11 };
+        },
+        async *observe(_since, signal, open) {
+          await delay(500);
+          open?.();
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+      { cache, cachedTree: makeSnapshot("h"), getProfile: () => "lan" },
+    );
+    try {
+      store.start();
+      void store.loadPetMessages?.(petId, { silent: true });
+      store.subscribePet?.(petId, () => {});
+      await vi.advanceTimersByTimeAsync(30);
+      expect(store.getState().connection).toBe("connecting");
+      expect(cursors).toEqual([null, "10"]);
+      expect(store.getPetConversation?.(petId)?.messages).toEqual([prior, reply]);
+      if (action === "clear") await store.clearPetDraft?.(petId);
+      if (action === "edit") await store.savePetDraft?.(petId, { text: "new draft", mode: "queue", matterId: null });
+      if (action === "purge") await cache.purgeAll();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(store.getState().petDrafts?.[petId]?.text).toBe(expectedDraft);
+      expect(cursors).toHaveLength(2);
+    } finally {
+      store.dispose?.();
+      cache.close();
+    }
+  });
+
   it("refreshes an observed remote Pet tail before the resumed stream can replay older messages", async () => {
     vi.useFakeTimers();
     const petId = "pet-h";
