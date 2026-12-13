@@ -4,6 +4,8 @@
 
 `preloadSavedConversation(store, storageKey)` lets Web and Mobile start a single conversation read before the Workbench mounts. It follows the focused pane in the selected workspace (`workbench@…`) or Pet (`pet@…`), including split layouts and legacy unscoped tabs. Other destinations and non-conversation tabs skip the read.
 
+After a deliberate background suspension, the connection indicator starts its retry window when the page becomes visible. A connection failure that began before suspension keeps its original timer.
+
 The Web shell shows `HostMaintenanceCard` in the selected Host’s details and on a paired same-origin service page. The review defaults to waiting for idle. The tab stores only the pending ID under the source reference and asks the same service for its receipt after reconnection. The operator can grant or remove maintenance under **Device pairing**. [Permissions and recovery](../../docs/en/architecture/host-continuity.md#web-host-maintenance)
 
 The [Web start screen](../../apps/web/README.md) groups installation and account actions above the local npm command on computers. The first list row pairs an existing computer, using QR scanning where available. Local installation settings offer an optional ramulus.app connection through the platform bridge. Users review permissions before the shell requests an invitation.

@@ -4,6 +4,8 @@
 
 `preloadSavedConversation(store, storageKey)` 让 Web 和移动端在 Workbench 挂载前预取一个会话。它按选中工作区（`workbench@…`）或 Pet（`pet@…`）的焦点窗格查找当前标签页，兼容分屏布局和旧版未分组标签页。在其他页面或选中非会话标签页时跳过预取。
 
+应用主动在后台挂起后，连接指示器从页面重新可见时开始计算重试时间。挂起前就已发生的连接故障保留原来的计时。
+
 Web 外壳在选中 Host 的详情和已配对的同源服务页面展示 `HostMaintenanceCard`。预览默认等待空闲。标签页只按来源引用保存待确认的操作 ID，重连后向同一服务查询回执。操作者可在“设备配对”中授予或撤销维护权限。[权限与恢复](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)
 
 [网页启动页](../../apps/web/README.zh-CN.md)在顶部显示安装和账号入口。已有电脑的配对操作位于下方列表首行，手机保留扫码能力。电脑上可直接复制 npm 命令。本机安装设置通过平台接口提供可选的 ramulus.app 连接，创建邀请前必须确认权限。
