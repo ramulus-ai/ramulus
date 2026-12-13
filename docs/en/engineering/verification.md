@@ -34,11 +34,17 @@ The single required GitHub Actions check is `CI gate`. It runs after dependencie
 The [main rule](https://github.com/ramulus-ai/ramulus/rules/29388277) is active. For routine integration, review the PR revision and required checks, then select the [merge queue](https://github.com/ramulus-ai/ramulus/queue/main) in GitHub. With GitHub CLI, after authorization to merge, set `PR` to the pull request number and `SHA` to the full head commit you reviewed.
 
 ```sh
-gh pr checks "$PR" --required --watch
-gh pr merge "$PR" --match-head-commit "$SHA"
+gh pr checks "$PR" --required --watch &&
+  id=$(gh pr view "$PR" --json id --jq .id) &&
+  gh api graphql -f id="$id" -f sha="$SHA" -f query='
+    mutation($id: ID!, $sha: GitObjectID!) {
+      enqueuePullRequest(input: {pullRequestId: $id, expectedHeadOid: $sha}) {
+        mergeQueueEntry { position state }
+      }
+    }'
 ```
 
-A successful merge request can still be waiting in the queue. Wait for the candidate checks and confirm the PR is `MERGED`, then find the main push run by its final SHA. Review any new head commit before retrying. Keep administrator bypass out of routine merges.
+If no required check appears yet, retry once `CI gate` starts. This requests a queue entry directly with repository auto-merge disabled. A queue position confirms admission only. Wait for the candidate checks and confirm the PR is `MERGED`, then find the main push run by its final SHA. Review any new head commit before retrying. Keep administrator bypass out of routine merges.
 
 Deploy the workflow before switching on the rule. From a clean checkout of a green main revision, an administrator previews with `node scripts/ci/protect-main.mjs` and provisions it once with `node scripts/ci/protect-main.mjs --apply`. Review effective rules using `gh api repos/{owner}/{repo}/rules/branches/main`. Existing rules remain intact. Refresh any older PR by merging the new main and pushing again. If a check is pending, verify the candidate SHA, workflow approval, merge conflicts and the `merge_group` trigger. Rerun infrastructure failures on the same SHA. If a broken trigger blocks all repairs, an administrator can temporarily disable only **Require tested integration on main**, repair the workflow, verify main and re-enable that rule. Never remove the existing history or release-tag protections.
 
