@@ -125,7 +125,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(miss).toBe(-1);
   });
 
-  it("folds phone tools independently of the draft and keeps running actions outside the disclosure", async () => {
+  it("keeps phone tools in a single strip with voice, queue and stop alongside the draft", async () => {
     const prevWidth = window.innerWidth;
     const prevHeight = window.innerHeight;
     const viewport = (width: number, height: number) => {
@@ -142,24 +142,18 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       fireEvent.click(wiki);
       const input = await screen.findByRole("textbox", { name: "消息输入" });
       const composer = input.closest<HTMLElement>(".composer")!;
-      const more = composer.querySelector<HTMLButtonElement>("[data-composer-more]")!;
-      const tools = document.getElementById(more.getAttribute("aria-controls")!)!;
-      expect(more.getAttribute("aria-expanded")).toBe("false");
-      expect(tools.querySelector(".perm-chip")).toBeTruthy();
-      expect(tools.querySelector("[data-composer-mention]")).toBeTruthy();
-      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "保留草稿" }));
-      await waitFor(() => expect(tools.querySelector(".voice-btn")).toBeTruthy());
-      for (const selector of ["[data-composer-add]", ".model", ".send-alt", ".queue-send", ".stopb"]) {
-        expect(composer.querySelector(selector)).toBeTruthy();
-        expect(tools.querySelector(selector)).toBeNull();
+      expect(composer.querySelector("[data-composer-more]")).toBeNull();
+      const left = composer.querySelector('.cbar[data-mobile="true"] > .l')!;
+      expect(left.firstElementChild?.hasAttribute("data-composer-add")).toBe(true);
+      const strip = left.querySelector(".cbar-strip")!;
+      for (const selector of [".model", ".perm-chip", "[data-composer-mention]"]) {
+        expect(strip.querySelector(selector)?.parentElement).toBe(strip);
       }
-      fireEvent.click(more);
-      expect(more.getAttribute("aria-expanded")).toBe("true");
-      const mention = tools.querySelector<HTMLButtonElement>("[data-composer-mention]")!;
-      mention.focus();
-      fireEvent.keyDown(mention, { key: "Escape" });
-      expect(document.activeElement).toBe(more);
-      expect(more.getAttribute("aria-expanded")).toBe("false");
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "保留草稿" }));
+      await waitFor(() => expect(composer.querySelector(".send-alt")).toBeTruthy());
+      for (const selector of [".voice-btn", ".send-alt", ".queue-send", ".stopb"]) {
+        expect(composer.querySelector(`.cbar > .r ${selector}`)).toBeTruthy();
+      }
       expect(input.textContent).toContain("保留草稿");
       fireEvent.click(composer.querySelector(".send-alt[data-how='queue']")!);
       await waitFor(() => expect(document.querySelector(".queue-dock")?.textContent).toContain("保留草稿"));

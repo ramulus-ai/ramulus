@@ -31,7 +31,7 @@ import {
   recordPermissionChoice,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -600,8 +600,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const editorRef = useRef<ComposerEditorHandle>(null);
   const modelChipRef = useRef<ModelChipHandle>(null);
   const permBtnRef = useRef<HTMLButtonElement>(null);
-  const toolRowId = useId();
-  const [toolsOpen, setToolsOpen] = useState(false);
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -791,10 +789,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 
   const openingConversation = submission.pending?.command.type === "agent.create";
-  const { box, compact, expanded, narrow } = useCompactComposer(
+  const { box, compact, expanded } = useCompactComposer(
     !hidden && !isTabletWeb && (!p.newDraft || openingConversation) && materials.length === 0,
   );
-  const foldTools = narrow ?? isMobile;
   const captureExpandMotion = useExpandedSurfaceMotion(box, editorExpanded);
   const toggleEditorExpanded = useCallback(() => {
     captureExpandMotion();
@@ -1587,7 +1584,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             }
           } else {
             clearComposerDraft();
-            if (foldTools) setToolsOpen(true);
             requestAnimationFrame(() => permBtnRef.current?.click());
           }
           return;
@@ -2298,6 +2294,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           onDrop={onDrop}
           onKeyDown={(e) => {
             if (
+              !compact ||
               e.key !== "Escape" ||
               e.defaultPrevented ||
               e.nativeEvent.isComposing ||
@@ -2307,18 +2304,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               return;
             const active = document.activeElement;
             if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
-            if (toolsOpen && foldTools) {
-              e.preventDefault();
-              e.stopPropagation();
-              if (active.closest(".cbar-tools")) {
-                e.currentTarget
-                  .querySelector<HTMLButtonElement>("[data-composer-more]")
-                  ?.focus({ preventScroll: true });
-              }
-              setToolsOpen(false);
-              return;
-            }
-            if (!compact) return;
             e.preventDefault();
             e.stopPropagation();
             active.blur();
@@ -3227,10 +3212,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               />
             );
             const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
-            // Make room for both queue actions and Stop on phones, but keep
-            // the live microphone in reach while recording or transcribing.
-            const tuckVoice =
-              foldTools && p.running && !isOfflineQueueMode && hasSendablePayload && voiceDictation.phase === "idle";
             const runningPrimarySend = (
               <button
                 type="button"
@@ -3249,38 +3230,21 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             return (
               <>
                 <VoiceDictationBar voice={voiceDictation} compact={isMobile} />
-                <div className="cbar" data-mobile={foldTools ? "true" : undefined}>
+                <div className="cbar" data-mobile={isMobile ? "true" : undefined}>
                   <div className="l">
                     {attachNode}
-                    {foldTools ? (
-                      <>
-                        {goalModeNode ?? modelNode}
-                        <button
-                          type="button"
-                          className="chip icon cbar-more"
-                          data-composer-more=""
-                          aria-label={t("common.more")}
-                          aria-controls={toolRowId}
-                          aria-expanded={toolsOpen}
-                          onPointerDown={(e) => {
-                            if (box.current?.querySelector(".composer-editor:focus")) e.preventDefault();
-                          }}
-                          onClick={() => setToolsOpen((open) => !open)}
-                        >
-                          <Icon name="chev" />
-                        </button>
-                        <div id={toolRowId} className="cbar-tools">
-                          {goalModeNode ? modelNode : null}
-                          {permNode}
-                          {orchNode}
-                          {isolatedNode}
-                          {execNode}
-                          {mentionNode}
-                          {contextRingNode}
-                          {expandNode}
-                          {tuckVoice ? voiceNode : null}
-                        </div>
-                      </>
+                    {isMobile ? (
+                      <div className="cbar-strip">
+                        {goalModeNode}
+                        {modelNode}
+                        {permNode}
+                        {orchNode}
+                        {isolatedNode}
+                        {execNode}
+                        {mentionNode}
+                        {contextRingNode}
+                        {expandNode}
+                      </div>
                     ) : (
                       <>
                         {mentionNode}
@@ -3293,14 +3257,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     )}
                   </div>
                   <div className="r">
-                    {!foldTools ? (
+                    {!isMobile ? (
                       <>
                         {execNode}
                         {modelNode}
                         {contextRingNode}
                       </>
                     ) : null}
-                    {!tuckVoice ? voiceNode : null}
+                    {voiceNode}
                     {p.running && !isOfflineQueueMode ? (
                       <>
                         {armedCommand && canRunArmed ? (
