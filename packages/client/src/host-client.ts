@@ -61,7 +61,6 @@ import {
   ComposioStatus,
   ConnectivityRoutes,
   type ContextCarryPreset,
-  ContinuityDraftStreamEvent,
   type Conversation,
   ConversationSearchResponse,
   type ConversationSearchScope,
@@ -261,10 +260,6 @@ import {
   type StreamProfile,
   SuitePackage,
   SuitePreview,
-  SyncedDraft,
-  type SyncedDraftDeleteReason,
-  type SyncedDraftScope,
-  type SyncedDraftUpdate,
   SystemDoctorReport,
   SystemDoctorRoutes,
   type TailscaleServeEnableInput,
@@ -356,16 +351,6 @@ export class FileConflictError extends HostRequestError {
   constructor(message: string, current: FileContent | null) {
     super(409, "file_conflict", message);
     this.name = "FileConflictError";
-    this.current = current;
-  }
-}
-
-/** Raised when saving a synced draft whose Host revision moved ahead of `baseRevision`. */
-export class DraftConflictError extends HostRequestError {
-  readonly current: SyncedDraft | null;
-  constructor(message: string, current: SyncedDraft | null) {
-    super(409, "draft_conflict", message);
-    this.name = "DraftConflictError";
     this.current = current;
   }
 }
@@ -1409,21 +1394,6 @@ export interface HostClient {
     input?: NotificationClearInput,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; cleared: number; ids: string[] }>;
-  listSyncedDrafts?(scope?: SyncedDraftScope, signal?: AbortSignal): Promise<SyncedDraft[]>;
-  getSyncedDraft?(scope: SyncedDraftScope, targetId: string, signal?: AbortSignal): Promise<SyncedDraft | null>;
-  saveSyncedDraft?(
-    scope: SyncedDraftScope,
-    targetId: string,
-    input: SyncedDraftUpdate,
-    signal?: AbortSignal,
-  ): Promise<SyncedDraft>;
-  deleteSyncedDraft?(
-    scope: SyncedDraftScope,
-    targetId: string,
-    reason: SyncedDraftDeleteReason,
-    revision: number,
-    signal?: AbortSignal,
-  ): Promise<{ ok: boolean; removed: boolean }>;
   getReadAnchor?(agentId: string, signal?: AbortSignal): Promise<ReadAnchor | null>;
   saveReadAnchor?(agentId: string, lastReadTurnId: string | null, signal?: AbortSignal): Promise<ReadAnchor>;
   getRecentTabs?(signal?: AbortSignal): Promise<RecentTabEntry[]>;
@@ -1705,7 +1675,6 @@ export interface HostClient {
     | SlashCommandsStreamEvent
     | WorkspaceChangesStreamEvent
     | HistoryIndexStreamEvent
-    | ContinuityDraftStreamEvent
     | McpOAuthStreamEvent
   >;
 }
@@ -1726,7 +1695,6 @@ const ErrorBody = z.object({
     nextAction: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
   }),
   current: FileContent.optional(),
-  currentDraft: SyncedDraft.optional(),
   usedBy: z.array(CredentialUsageRef).optional(),
 });
 const FileDeleteResult = z.object({ path: z.string(), kind: z.enum(["file", "dir"]) });
@@ -1737,15 +1705,6 @@ const UpdateAllResponse = z.object({
 });
 const CallbackRelayResponse = z.object({ status: z.number().int(), ok: z.boolean() });
 const OkResponse = z.object({ ok: z.boolean() });
-const SyncedDraftListResponse = z.union([
-  z.array(SyncedDraft),
-  z.object({ drafts: z.array(SyncedDraft) }).transform((res) => res.drafts),
-]);
-const SyncedDraftResponse = z.union([
-  SyncedDraft.nullable(),
-  z.object({ draft: SyncedDraft.nullable() }).transform((res) => res.draft),
-]);
-const SyncedDraftDeleteResponse = z.object({ ok: z.boolean(), removed: z.boolean() });
 const ReadAnchorResponse = z.union([
   ReadAnchor.nullable(),
   z.object({ anchor: ReadAnchor.nullable() }).transform((res) => res.anchor),
@@ -2007,11 +1966,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
     etagCache.set(key, entry);
   }
 
-  async function resolveToken(invalidatePrevious?: string): Promise<string | null> {
+  async function resolveToken(): Promise<string | null> {
     if (!options.getToken) return options.token ?? null;
-    if (invalidatePrevious !== undefined && cachedToken === invalidatePrevious) {
-      cachedToken = null;
-    }
     if (cachedToken) return cachedToken;
     if (!tokenFlight) {
       const flight = options
@@ -2066,8 +2022,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const method = (requestInit.method ?? "GET").toUpperCase();
     const isSse = headers.get("accept")?.toLowerCase().includes("text/event-stream") === true;
     const isStreamingRead = isSse || headers.get("accept") === QWEN_PCM_TYPE || path.includes("/stream-http");
-    const canRetry = (method === "GET" || method === "HEAD") && retry !== false && !isStreamingRead;
+    const isRead = method === "GET" || method === "HEAD";
+    const canRetry = isRead && retry !== false && !isStreamingRead;
 
+    const instanceAtStart = observedInstanceId;
     let res!: Response;
     for (let attempt = 0; ; attempt++) {
       requestInit.signal?.throwIfAborted();
@@ -2115,8 +2073,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
 
       const retryBaseDelay = retryDelays[attempt];
+      const retryAfter = res.headers.get("retry-after");
       if (
         canRetry &&
+        !retryAfter &&
         res.status >= 502 &&
         res.status <= 504 &&
         !requestInit.signal?.aborted &&
@@ -2140,6 +2100,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const respHostId = res.headers.get("x-ramulus-host-id");
     const respDataEpoch = res.headers.get("x-ramulus-data-epoch");
     const respInstanceId = res.headers.get("x-ramulus-instance-id");
+    // A slow reply from a retired instance must not roll credentials or validators back.
+    if (
+      requestInit.signal?.aborted ||
+      (observedInstanceId !== instanceAtStart && respInstanceId && respInstanceId !== observedInstanceId)
+    ) {
+      if (!requestInit.signal?.aborted && !isRead) return requireSuccessfulResponse(res);
+      void res.body?.cancel().catch(() => {});
+      throw new DOMException("Superseded Host response", "AbortError");
+    }
     if (respHostId && respHostId !== observedHostId) {
       if (observedHostId !== null) {
         clearConditionalCaches();
@@ -2169,8 +2138,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
 
     if (res.status === 401) {
       clearConditionalCaches();
-      if (!retried && options.getToken && !options.agentToken && !options.device && !hasExplicitAuth) {
-        const refreshed = await resolveToken(usedToken ?? "");
+      const operatorToken = options.getToken && !options.agentToken && !options.device && !hasExplicitAuth;
+      // A rejected write invalidates its token without replay. A read (including an
+      // unopened SSE stream) can safely reauthenticate once with the original cursor.
+      if (operatorToken && cachedToken === usedToken) cachedToken = null;
+      if (operatorToken && isRead && !retried) {
+        const refreshed = await resolveToken();
         if (refreshed && (refreshed !== usedToken || instanceChanged)) {
           void res.body?.cancel().catch(() => {});
           return request(path, init, true);
@@ -2188,9 +2161,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (parsed.success) {
         if (res.status === 409 && parsed.data.error.code === "file_conflict") {
           throw new FileConflictError(parsed.data.error.message, parsed.data.current ?? null);
-        }
-        if (res.status === 409 && parsed.data.error.code === "draft_conflict") {
-          throw new DraftConflictError(parsed.data.error.message, parsed.data.currentDraft ?? null);
         }
         throw new HostRequestError(
           res.status,
@@ -3883,44 +3853,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
           signal: signal ?? null,
         },
       ),
-    async listSyncedDrafts(scope, signal) {
-      const path = scope
-        ? `${ConnectivityRoutes.drafts}?scope=${encodeURIComponent(scope)}`
-        : ConnectivityRoutes.drafts;
-      try {
-        return await jsonConditional(SyncedDraftListResponse, path, { signal: signal ?? null });
-      } catch (err) {
-        if (err instanceof HostRequestError && err.status === 404) return [];
-        throw err;
-      }
-    },
-    async getSyncedDraft(scope, targetId, signal) {
-      try {
-        return await json(SyncedDraftResponse, ConnectivityRoutes.draft(scope, targetId), { signal: signal ?? null });
-      } catch (err) {
-        if (err instanceof HostRequestError && err.status === 404) return null;
-        throw err;
-      }
-    },
-    saveSyncedDraft: (scope, targetId, input, signal) =>
-      json(SyncedDraft, ConnectivityRoutes.draft(scope, targetId), {
-        method: "PUT",
-        body: JSON.stringify(input),
-        signal: signal ?? null,
-      }),
-    async deleteSyncedDraft(scope, targetId, reason, revision, signal) {
-      const base = ConnectivityRoutes.draft(scope, targetId);
-      const path = `${base}?reason=${encodeURIComponent(reason)}&revision=${revision}`;
-      try {
-        return await json(SyncedDraftDeleteResponse, path, {
-          method: "DELETE",
-          signal: signal ?? null,
-        });
-      } catch (err) {
-        if (err instanceof HostRequestError && err.status === 404) return { ok: true, removed: false };
-        throw err;
-      }
-    },
     async getReadAnchor(agentId, signal) {
       try {
         return await json(ReadAnchorResponse, ConnectivityRoutes.readAnchor(agentId), { signal: signal ?? null });
@@ -5314,15 +5246,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
             continue;
           }
           const ev = HistoryIndexStreamEvent.safeParse(data);
-          if (ev.success) yield ev.data;
-        } else if (m.event === "continuity") {
-          let data: unknown;
-          try {
-            data = JSON.parse(m.data);
-          } catch {
-            continue;
-          }
-          const ev = ContinuityDraftStreamEvent.safeParse(data);
           if (ev.success) yield ev.data;
         } else if (m.event === "mcp_oauth") {
           let data: unknown;

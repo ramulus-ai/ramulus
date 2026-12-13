@@ -574,8 +574,6 @@ export interface Prefs {
   syncEnabled: boolean;
   /** Pinned Host ID (or source key) used for cross-device preference sync in multi-Host setups (`null` = local/auto-anchor). */
   syncHostId: string | null;
-  /** Whether unsent conversation, New Agent, and Pet drafts sync across devices via the connected Host (device-local). */
-  draftSyncEnabled: boolean;
   /** Epoch ms of last portable preference mutation (device-local metadata). */
   prefsUpdatedAt: number;
   /** Last acknowledged Host monotonic preferences revision for `prefsSyncHostId` (`0` = never synced). */
@@ -889,6 +887,13 @@ export type DraftCommand = CommandOf<"agent.create" | "agent.send">;
 
 export interface DraftSubmission {
   command: DraftCommand;
+  source?: { key: string; reference: string };
+  /** Single-Host H5 also needs the exact timeline and pairing that owned the send. */
+  scopeKey?: string;
+  tokens?: Mention[];
+  materials?: DraftMaterial[];
+  checkingReceipt?: boolean;
+  outcomeUnknown?: boolean;
   sending: boolean;
   /** Client wall-clock timestamp recorded on first send for seamless optimistic timing. */
   sentAt?: number;
@@ -1065,7 +1070,6 @@ export function defaultPrefs(): Prefs {
     autoResume: { ...DEFAULT_AUTO_RESUME_SETTINGS },
     syncEnabled: false,
     syncHostId: null,
-    draftSyncEnabled: true,
     prefsUpdatedAt: 0,
     prefsSyncRevision: 0,
     prefsSyncHostId: null,
@@ -1371,7 +1375,6 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
         : typeof p.syncHostId === "string" && p.syncHostId.trim()
           ? p.syncHostId.trim()
           : fallback.syncHostId,
-    draftSyncEnabled: typeof p.draftSyncEnabled === "boolean" ? p.draftSyncEnabled : fallback.draftSyncEnabled,
     prefsUpdatedAt:
       typeof p.prefsUpdatedAt === "number" && Number.isFinite(p.prefsUpdatedAt) && p.prefsUpdatedAt >= 0
         ? Math.floor(p.prefsUpdatedAt)
@@ -1961,7 +1964,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           const type = (submission?.command as { type?: string } | undefined)?.type;
           return type === "agent.create" || type === "agent.send";
         })
-        .map(([key, submission]) => [key, { ...submission, sending: false }]),
+        .map(([key, submission]) => [key, { ...submission, sending: false, checkingReceipt: false }]),
     ),
     planSubmissions: Object.fromEntries(
       Object.entries(p.planSubmissions ?? {}).map(([key, submission]) => [key, { ...submission, sending: false }]),

@@ -1275,6 +1275,20 @@ export const en: Record<keyof typeof zhCN, string> = {
   "thread.jumpPrevTurn": "Previous turn",
   "thread.jumpNextTurn": "Next turn",
   "composer.sendFailed": "Not sent: {message} · your draft is kept",
+  "host.preparingWorkspace": "Preparing your workspace",
+  "composer.preparing": "Preparing",
+  "composer.notSent": "Not sent. Your draft is still here.",
+  "composer.notSentAttachments": "Not sent. Check your attachments.",
+  "composer.checkingSend": "Checking whether your message was sent",
+  "host.noSpace": "This device needs more space before you can send.",
+  "host.recheckStorage": "Check again",
+  "host.spaceHelp": "How to fix",
+  "host.freeSpace": "Free up space on this device, then check again. The original backup is kept.",
+  "host.viewProgress": "View progress",
+  "host.verifyingData": "Verifying data",
+  "host.backingUp": "Backing up data",
+  "host.stepsDone": "Completed {done} of {total} steps",
+  "host.checkData": "Check your data. Keep the database and backup and review the details.",
   "composer.receiptMissing": "The Host receipt is missing. Your draft is kept.",
   "composer.recoverSend": "Recover original send",
   "composer.sendUnknown": "The Agent outcome is unknown. {message}",
@@ -1289,6 +1303,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "composer.attach.label": "Add",
   "composer.attach.image": "Add image…",
   "composer.attach.imageUnsupported": "This executor does not support image input",
+  "composer.attach.missing":
+    "An attachment is unavailable. Check the files and reattach any missing originals before sending again.",
   "composer.attach.tooLarge": "File exceeds the 20 MB size limit",
   "composer.attach.file": "Add file…",
   "composer.attach.fileUnsupported": "This executor does not support file attachments",
@@ -1459,7 +1475,9 @@ export const en: Record<keyof typeof zhCN, string> = {
   "draft.note": "Starts on your first message — unsent drafts and defaults stay saved.",
   "draft.stashedToast": "Draft saved — it will restore next time you start a new Agent",
   "draft.restoredToast": "Restored your previous unsent draft",
-  "draft.stashedBannerTitle": "Previous unsent draft",
+  "draft.restoreSaved": "Restore saved draft",
+  "draft.discardSaved": "Discard saved draft",
+  "draft.discardedSaved": "Discarded saved draft",
   "draft.noWorkspace": "No Workspace available yet",
   "draft.noWorkspaceBody": "Add a folder on the Host as a Workspace first.",
   "draft.wsUnavailable": "The Workspace is unavailable: {why}",
@@ -3087,7 +3105,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "set.data": "Sync & data",
   "set.data.lead": "Manage cross-device sync, local preference backups, chat imports and encrypted Host backups.",
   "set.data.remoteOnlyNote":
-    "Chat imports and encrypted Host backups are managed on a computer running a local Host; cross-device preference and draft sync work here.",
+    "Chat imports and encrypted Host backups are managed on a computer running a local Host; cross-device preference sync works here.",
   "set.about": "About & updates",
   "set.about.lead": "Version info, software updates, release highlights and help resources.",
   "set.rootSub.general": "Language, window layout, desktop app and messaging",
@@ -5924,9 +5942,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "set.sync.now": "Sync now",
   "set.sync.done": "Preferences synced with Host",
   "set.sync.failed": "Sync failed: {message}",
-  "set.sync.drafts": "Sync unsent drafts across devices",
-  "set.sync.draftsSub":
-    "Keep unsent conversation, New Agent, and Pet drafts synced via Host so you can continue elsewhere; cleared automatically when sent or emptied",
   "set.backup.export": "Export preferences bundle",
   "set.backup.exportSub":
     "Export portable themes, font families, permission defaults, editor and terminal preferences (never includes API keys, credentials, or Host policies).",
@@ -6924,7 +6939,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "computer.wizard.linux.restartNeededHint":
     "Linux permissions updated. Click Recheck or restart Ramulus Computer so the session applies the new grant.",
 
-  // Wave 4 Track C — Extended Device Capabilities
   "hostAccess.cap.pet": "Use Pet Companion",
   "hostAccess.cap.petDesc": "Allow interacting with Ramulus Pet, companion preferences and memory remotely.",
   "hostAccess.cap.plans": "Manage Scheduled Plans",
@@ -6938,7 +6952,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "My Device · Full",
   "host.invite.presetPhoneFullDesc": "Full access: everyday work, remote screen, cross-Host dispatch and Host admin",
 
-  // Wave 4 Track C — One-Click Web/LAN QR Pairing
   "pair.qr.title": "Browser & LAN QR pairing",
   "pair.qr.sub": "Generate a one-time pairing link and scan it from a phone or browser on your network.",
   "pair.qr.generate": "Generate pairing QR",
@@ -6998,7 +7011,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.invite.copiedBtn": "Copied",
   "host.invite.copyFailed": "Could not write to clipboard. Open raw invitation text below to copy manually.",
 
-  // Wave 4 Track C — Visual Remote Access & Discovery
   "remoteAccess.title": "Remote access",
   "remoteAccess.tip": "Connect across networks via encrypted Relay, local Wi-Fi, or Tailscale.",
   "remoteAccess.lanEnabled": "Allow LAN connections",
@@ -7092,7 +7104,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "remoteAccess.loadFailed": "Couldn’t load remote access settings: {message}",
   "remoteAccess.unavailable": "Remote access configuration is not available on this Host.",
 
-  // Wave 4 Track C — Web/H5 Step-Up Admin Unlock
   "stepUp.title": "Unlock Admin Controls (12 hr)",
   "stepUp.sub":
     "Remote browser sessions require a one-time verification code from the Host to manage accounts, Agent software and remote access.",
@@ -7110,7 +7121,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "stepUp.successToast": "Admin controls unlocked for 12 hours",
   "stepUp.invalidCode": "Enter the 6-digit verification code",
 
-  // Wave 4 Track C — Offline Outbox Queue
   "outbox.queueBtn": "Queue offline",
   "outbox.queueTip": "Save message to offline outbox — sends automatically when reconnected",
   "outbox.queueAria": "Queue message offline",
@@ -7123,32 +7133,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "outbox.retry": "Retry",
   "outbox.cancel": "Cancel",
   "outbox.queuedToast": "Queued offline — will send when reconnected",
-
-  // Wave 4 Track C — Cross-Device Continuity
-  "continuity.resumeDraft": "Draft from another device",
-  "continuity.fromDevice": "Draft from {device}",
-  "continuity.conflictBadge": "Local draft",
-  "continuity.applyDraft": "Apply",
-  "continuity.appendDraft": "Append",
-  "continuity.replaceDraft": "Replace",
-  "continuity.dismissDraft": "Discard synced draft",
-  "continuity.dismissLocalDraft": "Discard saved draft",
-  "continuity.expandDraft": "Show full draft",
-  "continuity.collapseDraft": "Collapse",
-  "continuity.attachmentsOnly": "{n, plural, one {# attachment} other {# attachments}}",
-  "continuity.moreItems": "+{n} more",
-  "continuity.linesCount": "{n, plural, one {# line} other {# lines}}",
-  "continuity.replacedToast": "Replaced local draft",
-  "continuity.appendedToast": "Appended draft from {device}",
-  "continuity.appendedGenericToast": "Appended synced draft",
-  "continuity.discardedToast": "Discarded draft from {device}",
-  "continuity.discardedGenericToast": "Discarded synced draft",
-  "continuity.discardedLocalToast": "Discarded saved draft",
-  "continuity.discardFailed": "Could not discard synced draft: {message}",
-  "continuity.badgeTip": "Draft from {device}: {preview}",
-  "continuity.badgeTipGeneric": "Draft from another device: {preview}",
-  "continuity.badgeShort": "{device} draft",
-  "continuity.badgeShortGeneric": "Synced draft",
 
   // Auth Wizard & Accounts presets (i18n migration)
   "auth.fallback.gatewayLabel": "API Key / Custom Model Gateway",
@@ -10722,8 +10706,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "cloudSync.handoffStartCta": "Unlock from another device",
   "cloudSync.handoffUnlocked": "Sync Vault unlocked via device handoff",
   "cloudSync.handoffWaitingHint": "Enter this 6-digit code on an unlocked device (expires in 90s):",
-  "cloudSync.ns.drafts": "Unsent drafts",
-  "cloudSync.ns.draftsSub": "Encrypted backup of active unsent message drafts across devices",
   "cloudSync.ns.prompt_templates": "Prompt templates",
   "cloudSync.ns.prompt_templatesSub": "Reusable personal prompt snippets and instructions",
   "cloudSync.ns.workspace_blueprints": "Swap-machine workspace blueprints",
@@ -10736,13 +10718,11 @@ export const en: Record<keyof typeof zhCN, string> = {
   "cloudSync.shareMeta": "{size} · Expires {expires}",
   "cloudSync.quickShareMessage": "Create encrypted share link",
   "cloudSync.portableTitle": "Synced swap-machine blueprints & assets",
-  "cloudSync.portableSub":
-    "Decrypted locally from your E2EE vault. Copy git clone commands, restore drafts, or export offline JSON.",
+  "cloudSync.portableSub": "Decrypted locally from your E2EE vault. Copy git clone commands or export offline JSON.",
   "cloudSync.portableExportCta": "Export JSON",
   "cloudSync.portableExported": "Exported portable sync snapshot JSON",
   "cloudSync.portableTabWorkspaces": "Workspaces",
   "cloudSync.portableTabLibrary": "Library",
-  "cloudSync.portableTabDrafts": "Drafts",
   "cloudSync.portableTabPets": "Pets",
   "cloudSync.portableEmpty": "No decrypted records in this category yet. Click Sync now after enabling this namespace.",
   "cloudSync.portableNoRemote": "Local workspace (no Git remote)",
@@ -10751,8 +10731,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "cloudSync.portableCloneCopied": "Copied git clone command",
   "cloudSync.portableCopy": "Copy",
   "cloudSync.portableCopied": "Copied to clipboard",
-  "cloudSync.portableRestoreDraft": "Restore to composer",
-  "cloudSync.portableDraftRestored": "Draft restored to active workspace",
   "cloudBilling.title": "Plan, Quotas & Subscription",
   "cloudBilling.plan.free": "Free",
   "cloudBilling.plan.plus": "Plus",
@@ -10761,7 +10739,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "cloudBilling.global": "International · USD",
   "cloudBilling.cnPreview":
     "Early mainland China estimates. Prices and benefits may change. Coming soon. Bring your own Host. Model fees are separate. WeChat Pay and Alipay are planned for manual monthly renewal.",
-  "cloudBilling.cnPlus": "Remote access, approval alerts and draft sync.",
+  "cloudBilling.cnPlus": "Remote access and approval alerts.",
   "cloudBilling.cnPro": "Remote browser previews and versioned skills.",
   "cloudBilling.cnMax": "Multi-host reports, email digests and more streaming capacity.",
   "cloudBilling.cnMinimum": "¥58 monthly minimum · Hosts extra",
@@ -10839,7 +10817,7 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Completely optional — local Host, LAN, Tailscale & QR pairing always work without an account.",
   "cloudAccount.continueLocalOnly": "Continue local only",
   "cloudAccount.perkZeroQr": "1-click connect to your Macs & servers — no QR codes or manual IPs",
-  "cloudAccount.perkE2eeSync": "Zero-knowledge E2EE sync for preferences, Skills, profiles & drafts",
+  "cloudAccount.perkE2eeSync": "Zero-knowledge E2EE sync for preferences, Skills and profiles",
   "cloudAccount.perkPushShare": "Cross-device approval push notifications & encrypted #k= share links",
   "cloudAccount.pickHostSub": "Pick any online Host from your account to connect with one click.",
   "cloudAccount.signedInToast": "Signed in as {name}",

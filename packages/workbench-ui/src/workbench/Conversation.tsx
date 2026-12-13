@@ -1,6 +1,7 @@
 // Agent conversation tab: streamlined thread without redundant pinned header bar,
 // optimistic send + immediate 0s timing, critically-damped auto-follow scroll with floating
 // jump-to-latest pill, and composer dock. Reads through the store; writes only through commands.
+import { cacheScopeKey } from "@ramulus/client";
 import type {
   Agent,
   AttachmentRef,
@@ -15,7 +16,6 @@ import type {
   Receipt,
   ReviewTarget,
   SuitePackage,
-  SyncedDraft,
   Turn,
   TurnCheckpoint,
 } from "@ramulus/core";
@@ -45,9 +45,9 @@ import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
 import { animateMobileCreateComposer } from "../shell/stage-motion.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
-import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
+import { outboxStore } from "../state/outbox-store.ts";
 import { primaryChord, resolveShortcutEvent } from "../state/shortcuts.ts";
-import { composerOf, type DraftMaterial, newId, useUi } from "../state/ui-store.ts";
+import { composerOf, newId, useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
@@ -91,12 +91,6 @@ import {
 } from "./model/conversation-jump.ts";
 import { createConversationRelationsSelector } from "./model/conversation-relations.ts";
 import {
-  buildMaterialsFromSyncedDraft,
-  joinDraftTexts,
-  mergeDraftMaterials,
-  useSyncedDraftContinuity,
-} from "./model/draft-continuity.ts";
-import {
   buildEntries,
   clearFirstPrompt,
   type Entry,
@@ -110,7 +104,6 @@ import {
 import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "./model/file-navigation.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
 import { copyRichMarkdown } from "./rich-copy.ts";
-import { SyncedDraftBanner } from "./SyncedDraftBanner.tsx";
 import {
   OpeningPrompt,
   type ThreadActions,
@@ -123,6 +116,7 @@ import {
 import { ThreadLoading } from "./ThreadLoading.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
+import { useAuthorizedSubmission } from "./use-draft-submission.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
 import {
   canNestedScrollConsumeY,
@@ -141,7 +135,6 @@ interface AcceptedHandoff extends OptimisticSend {
 const EMPTY_ITEMS: Item[] = [];
 const EMPTY_TURNS: Turn[] = [];
 const EMPTY_QUESTIONS: ItemOf<"question">[] = [];
-const EMPTY_DRAFT_MATERIALS: DraftMaterial[] = [];
 const FIND_SCOPES: readonly ConversationSearchScope[] = ["all", "messages", "tools", "errors", "reasoning"];
 const CSS_HIGHLIGHT_ALL = "ramulus-find";
 const CSS_HIGHLIGHT_ACTIVE = "ramulus-find-active";
@@ -637,66 +630,6 @@ function collectLocalFindHits(
   return out;
 }
 
-function ConversationDraftContinuity({
-  agentId,
-  live,
-  canWrite,
-  onApply,
-  onAppend,
-}: {
-  agentId: string;
-  live: boolean;
-  canWrite: boolean;
-  onApply: (draft: SyncedDraft, mode: "apply" | "replace") => void;
-  onAppend: (draft: SyncedDraft) => void;
-}) {
-  const api = useShell();
-  const t = useT();
-  const target = agentKey(agentId);
-  const localText = useUi((s) => s.drafts[target] ?? "");
-  const localMaterials = useUi((s) => s.draftMaterials[target] ?? EMPTY_DRAFT_MATERIALS);
-  const continuity = useSyncedDraftContinuity({
-    host: api.host,
-    scope: "agent",
-    targetId: agentId,
-    live,
-    canWrite,
-    localText,
-    localMaterials,
-    onApply,
-    onAppend,
-    onDiscarded: (draft, undo) => {
-      api.overlays.toast(
-        draft.deviceName
-          ? t("continuity.discardedToast", { device: draft.deviceName })
-          : t("continuity.discardedGenericToast"),
-        {
-          kind: "info",
-          ms: 6000,
-          action: {
-            label: t("common.undo"),
-            run: () => void undo(),
-          },
-        },
-      );
-    },
-    onDiscardError: (err) => {
-      api.overlays.toast(t("continuity.discardFailed", { message: formatUserError(err, t) }), { kind: "err" });
-    },
-  });
-  return continuity.promptDraft ? (
-    <SyncedDraftBanner
-      draft={continuity.promptDraft}
-      hasLocalContent={continuity.hasLocalContent}
-      discarding={continuity.discarding}
-      onApply={continuity.apply}
-      onAppend={continuity.append}
-      onReplace={continuity.replace}
-      onDiscard={() => void continuity.discard()}
-    />
-  ) : null;
-}
-
 export const Conversation = memo(function Conversation({ agentId, paneId }: { agentId: string; paneId: string }) {
   const api = useShell();
   const t = useT();
@@ -758,10 +691,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const live = connection === "live";
   const liveRef = useRef(live);
   liveRef.current = live;
-  const outboxItems = useOutboxForAgent(agentId);
-  const hasQueuedOutbox = outboxItems.some((item) => item.status === "queued");
-  const flushingOutboxRef = useRef(false);
-  const [outboxFlushNonce, setOutboxFlushNonce] = useState(0);
   const lastSavedReadAnchorRef = useRef<{ agentId: string; turnId: string } | null>(null);
   const readAnchorWriteRef = useRef(Promise.resolve());
   const capabilities = useVisibleHostTree(() =>
@@ -874,7 +803,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   useObserveAgent(api.host, agentExists ? agentId : null);
 
   // Optimistic send state: appears immediately on Send and hands off synchronously in-place once Host emits the turn.
-  const submission = useUi((s) => s.submissions[target]);
+  const submission = useAuthorizedSubmission(target);
   const firstPrompt = pendingFirstPrompt(agentId);
   const [handoff, setHandoff] = useState<AcceptedHandoff | null>(null);
   const [queueLaunches, setQueueLaunches] = useState<
@@ -973,223 +902,92 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const onComposerFocus = useCallback(() => {
     if (canPrewarmRef.current) api.host.warmAgent?.(agentId);
   }, [agentId, api.host]);
-  const focusComposerEditor = useCallback(() => {
-    requestAnimationFrame(() => {
-      if (typeof document === "undefined") return;
-      const escapedTarget =
-        typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(target) : target;
-      const el = document.querySelector<HTMLElement>(
-        `.dock[data-target="${escapedTarget}"] .composer-editor, .dock[data-target="${escapedTarget}"] textarea`,
-      );
-      if (!el) return;
-      el.focus();
-      if (el instanceof HTMLTextAreaElement) {
-        const len = el.value.length;
-        el.setSelectionRange(len, len);
-      } else if (typeof window !== "undefined") {
-        const sel = window.getSelection();
-        if (sel) {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          range.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-      }
-    });
-  }, [target]);
 
-  const applySyncedDraft = useCallback(
-    (draft: SyncedDraft, mode: "apply" | "replace") => {
-      const curState = api.ui.getState();
-      const prevText = curState.drafts[target] ?? "";
-      const prevMaterials = curState.draftMaterials[target] ?? EMPTY_DRAFT_MATERIALS;
-      const nextMaterials = buildMaterialsFromSyncedDraft(draft);
-      api.ui.getState().set((s) => {
-        const draftMaterials = { ...s.draftMaterials };
-        if (nextMaterials.length > 0) draftMaterials[target] = nextMaterials;
-        else delete draftMaterials[target];
-        return {
-          drafts: { ...s.drafts, [target]: draft.text },
-          draftMaterials,
-          comp: { ...s.comp, [target]: { ...composerOf(s, target), mode: "agent" } },
-        };
-      });
-      triggerHaptic(api.platform, api.ui, "selection");
-      focusComposerEditor();
-      if (mode === "replace" && (prevText.trim() || prevMaterials.length > 0)) {
-        api.overlays.toast(t("continuity.replacedToast"), {
-          kind: "info",
-          ms: 5000,
-          action: {
-            label: t("common.undo"),
-            run: () => {
-              api.ui.getState().set((s) => {
-                const draftMaterials = { ...s.draftMaterials };
-                if (prevMaterials.length > 0) draftMaterials[target] = prevMaterials;
-                else delete draftMaterials[target];
-                return {
-                  drafts: { ...s.drafts, [target]: prevText },
-                  draftMaterials,
-                };
-              });
-              focusComposerEditor();
-            },
-          },
-        });
-      }
-    },
-    [api, focusComposerEditor, t, target],
-  );
-
-  const appendSyncedDraft = useCallback(
-    (draft: SyncedDraft) => {
-      const curState = api.ui.getState();
-      const prevText = curState.drafts[target] ?? "";
-      const prevMaterials = curState.draftMaterials[target] ?? EMPTY_DRAFT_MATERIALS;
-      const incomingMaterials = buildMaterialsFromSyncedDraft(draft);
-      api.ui.getState().set((s) => {
-        const curText = s.drafts[target] ?? "";
-        const curMaterials = s.draftMaterials[target] ?? EMPTY_DRAFT_MATERIALS;
-        const mergedMaterials = mergeDraftMaterials(curMaterials, incomingMaterials);
-        const draftMaterials = { ...s.draftMaterials };
-        if (mergedMaterials.length > 0) draftMaterials[target] = mergedMaterials;
-        else delete draftMaterials[target];
-        return {
-          drafts: { ...s.drafts, [target]: joinDraftTexts(curText, draft.text) },
-          draftMaterials,
-          comp: { ...s.comp, [target]: { ...composerOf(s, target), mode: "agent" } },
-        };
-      });
-      triggerHaptic(api.platform, api.ui, "selection");
-      focusComposerEditor();
-      if (prevText.trim() || prevMaterials.length > 0) {
-        api.overlays.toast(
-          draft.deviceName
-            ? t("continuity.appendedToast", { device: draft.deviceName })
-            : t("continuity.appendedGenericToast"),
-          {
-            kind: "info",
-            ms: 5000,
-            action: {
-              label: t("common.undo"),
-              run: () => {
-                api.ui.getState().set((s) => {
-                  const draftMaterials = { ...s.draftMaterials };
-                  if (prevMaterials.length > 0) draftMaterials[target] = prevMaterials;
-                  else delete draftMaterials[target];
-                  return {
-                    drafts: { ...s.drafts, [target]: prevText },
-                    draftMaterials,
-                  };
-                });
-                focusComposerEditor();
-              },
-            },
-          },
-        );
-      }
-    },
-    [api, focusComposerEditor, t, target],
-  );
-
-  // Sequentially flush offline-queued messages using their original idempotent commandId once reconnected.
-  const flushOutbox = useCallback(async () => {
-    if (flushingOutboxRef.current || !liveRef.current) return;
-    flushingOutboxRef.current = true;
-    try {
-      while (liveRef.current) {
-        const next = outboxStore
-          .getState()
-          .listForAgent(agentId)
-          .find((item) => item.status === "queued");
-        if (!next) break;
-        outboxStore.getState().markSending(agentId, next.id);
-        let mergedAttachments: AttachmentRef[] = next.attachments ? [...next.attachments] : [];
-        let uploadInterrupted = false;
-        let uploadFailedReason: string | null = null;
-        if (next.pendingBlobs && next.pendingBlobs.length > 0) {
-          for (const pb of next.pendingBlobs) {
-            try {
-              const blob = await draftBlobStore.get(pb.blobKey);
-              if (!blob) {
-                uploadFailedReason = t("err.generic");
-                break;
-              }
-              let ref: AttachmentRef | null = null;
-              if (pb.sha256 && api.host.client.checkAttachmentByHash) {
-                ref = await api.host.client.checkAttachmentByHash(pb.workspaceId, pb.sha256).catch(() => null);
-              }
-              if (!ref && api.host.client.uploadAttachment) {
-                ref = await api.host.client.uploadAttachment(pb.workspaceId, {
-                  data: blob,
-                  name: pb.name,
-                  mime: pb.mime,
-                  kind: pb.kind,
-                  ...(pb.sha256 ? { sha256: pb.sha256 } : {}),
-                  ...(pb.width != null ? { width: pb.width } : {}),
-                  ...(pb.height != null ? { height: pb.height } : {}),
-                  ...(pb.lqip != null ? { lqip: pb.lqip } : {}),
-                });
-              }
-              if (!ref) {
-                uploadFailedReason = t("err.generic");
-                break;
-              }
-              mergedAttachments = [...mergedAttachments, ref];
-            } catch (err) {
-              if (!liveRef.current) {
-                uploadInterrupted = true;
-              } else {
-                uploadFailedReason = formatUserError(err, t);
-              }
-              break;
-            }
-          }
-        }
-        if (uploadInterrupted) {
-          outboxStore.getState().markQueued(agentId, next.id);
-          break;
-        }
-        if (uploadFailedReason) {
-          outboxStore.getState().markFailed(agentId, next.id, uploadFailedReason);
-          continue;
-        }
-        const res = await runCommand(
-          api.host,
-          "agent.send",
-          {
-            agentId,
-            text: next.text,
-            mentions: next.mentions,
-            ...(next.syncedDraftRevision ? { syncedDraftRevision: next.syncedDraftRevision } : {}),
-            ...(mergedAttachments.length > 0 ? { attachments: mergedAttachments } : {}),
-            mode: next.mode ?? "queue",
-          },
-          next.id,
-        );
-        if (res.receipt?.status === "accepted") {
-          for (const pb of next.pendingBlobs ?? []) {
-            void draftBlobStore.remove(pb.blobKey);
-          }
-          outboxStore.getState().remove(agentId, next.id);
-        } else if (res.transportUnknown && !liveRef.current) {
-          outboxStore.getState().markQueued(agentId, next.id);
-          break;
+  // Select exactly one stored item. An interrupted send only permits a receipt query.
+  const onRetryOutbox = useCallback(
+    async (itemId: string) => {
+      const box = outboxStore.getState();
+      const item = box.listForAgent(agentId).find((entry) => entry.id === itemId);
+      if (!item || !liveRef.current || item.status === "sending" || item.status === "checking") return;
+      const scope = () => {
+        const current = api.host.scopeForResource?.(agentId);
+        return current ? cacheScopeKey(current) : undefined;
+      };
+      const owner = item.scopeKey ?? scope();
+      const available = () =>
+        scope() === owner && (api.host.connectionForWorkspace?.(agentId) ?? api.host.getState().connection) === "live";
+      if (!available()) return;
+      const checking = item.status === "unconfirmed";
+      box.setMessageStatus(agentId, item.id, checking ? "checking" : "sending", undefined, owner);
+      const input = {
+        agentId,
+        text: item.text,
+        mentions: item.mentions,
+        mode: item.mode ?? "queue",
+      };
+      const unresolved = (error?: string) => box.setMessageStatus(agentId, item.id, "unconfirmed", error);
+      try {
+        let receipt: Receipt | null;
+        if (checking) {
+          receipt = (await api.host.recoverReceipt?.({ type: "agent.send", commandId: item.id, ...input })) ?? null;
+          if (!receipt) return unresolved(t("host.receiptNotFound"));
         } else {
-          outboxStore.getState().markFailed(agentId, next.id, res.error ?? t("err.generic"));
+          const attachments: AttachmentRef[] = [...(item.attachments ?? [])];
+          for (const pb of item.pendingBlobs ?? []) {
+            const blob = await draftBlobStore.get(pb.blobKey);
+            if (!available()) throw new Error(t("err.hostResourceMissing"));
+            if (!blob) throw new Error(t("composer.attach.missing"));
+            let ref = pb.sha256
+              ? await api.host.client.checkAttachmentByHash?.(pb.workspaceId, pb.sha256).catch(() => null)
+              : null;
+            if (!available()) throw new Error(t("err.hostResourceMissing"));
+            ref ??= await api.host.client.uploadAttachment?.(pb.workspaceId, {
+              data: blob,
+              name: pb.name,
+              mime: pb.mime,
+              kind: pb.kind,
+              ...(pb.sha256 ? { sha256: pb.sha256 } : {}),
+              ...(pb.width != null ? { width: pb.width } : {}),
+              ...(pb.height != null ? { height: pb.height } : {}),
+              ...(pb.lqip != null ? { lqip: pb.lqip } : {}),
+            });
+            if (!ref) throw new Error(t("media.loadFailed"));
+            attachments.push(ref);
+          }
+          if (!available()) throw new Error(t("err.hostResourceMissing"));
+          const result = await runCommand(
+            api.host,
+            "agent.send",
+            {
+              ...input,
+              ...(attachments.length ? { attachments } : {}),
+            },
+            item.id,
+          );
+          if (result.transportUnknown) return unresolved();
+          if (!result.receipt) throw new Error(result.error ?? t("err.generic"));
+          receipt = result.receipt;
         }
+        if (!available() || receipt.error?.code === "outcome_unknown") return unresolved();
+        if (receipt.status !== "accepted") {
+          box.setMessageStatus(
+            agentId,
+            item.id,
+            "failed",
+            receipt.error?.code === "attachment_not_found"
+              ? t("composer.attach.missing")
+              : formatUserError(receipt.error ?? receipt.status, t),
+          );
+          return;
+        }
+        for (const pb of item.pendingBlobs ?? []) void draftBlobStore.remove(pb.blobKey);
+        box.remove(agentId, item.id);
+      } catch (error) {
+        box.setMessageStatus(agentId, item.id, checking ? "unconfirmed" : "failed", formatUserError(error, t));
       }
-    } finally {
-      flushingOutboxRef.current = false;
-    }
-  }, [agentId, api.host, t]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: outboxFlushNonce triggers a manual or queued outbox flush while already live
-  useEffect(() => {
-    if (!live || !hasQueuedOutbox) return;
-    void flushOutbox();
-  }, [flushOutbox, hasQueuedOutbox, live, outboxFlushNonce]);
+    },
+    [agentId, api.host, t],
+  );
 
   const latestTurn = conv?.hasNewer ? undefined : conv?.turns.at(-1);
   // A start event can reach the client before its matching Agent row. A newer,
@@ -1257,17 +1055,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         awaitingInputTurnId = input ? null : (candidate?.id ?? null);
       }
     } else if (cmd && submitted) {
-      if (!hostRunning && origin?.commandId !== cmd.commandId) {
-        activeOptimistic = submitted;
-      } else if (hostRunning && cmd.mode === "steer") {
-        const confirmedSteer = conv?.items.some(
+      if ((!hostRunning && origin?.commandId !== cmd.commandId) || (hostRunning && cmd.mode === "steer")) {
+        // After reload the local turn index is gone. Suppress a duplicate visual echo
+        // without treating a matching message as proof of command acceptance.
+        const alreadyVisible = conv?.items.some(
           (item) =>
             item.kind === "user_message" &&
             item.createdAt >= submitted.startedAt - 1000 &&
             item.text === cmd.text &&
             (item.attachments?.length ?? 0) === (cmd.attachments?.length ?? 0),
         );
-        if (!confirmedSteer) activeOptimistic = { ...submitted, steer: true };
+        if (!alreadyVisible) activeOptimistic = hostRunning ? { ...submitted, steer: true } : submitted;
       }
     }
 
@@ -3598,21 +3396,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [userMessages],
   );
 
-  const onRetryOutbox = useCallback(() => setOutboxFlushNonce((n) => n + 1), []);
-  const canWriteDraftContinuity = Boolean(canRun && agent && !agent.archived && !ws?.archived && !ws?.unavailable);
-  const draftContinuityNode = useMemo(
-    () => (
-      <ConversationDraftContinuity
-        agentId={agentId}
-        live={live}
-        canWrite={canWriteDraftContinuity}
-        onApply={applySyncedDraft}
-        onAppend={appendSyncedDraft}
-      />
-    ),
-    [agentId, appendSyncedDraft, applySyncedDraft, canWriteDraftContinuity, live],
-  );
-
   // Stabilize all Composer props so high-rate assistant streaming tokens never re-render memo(Composer).
   const agentExecutor = agent?.executor ?? "";
   const agentModel = agent?.model ?? null;
@@ -5203,7 +4986,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           questions={composerQuestions}
           pendingApprovals={pendingApprovalCount}
           followUps={followUpsNode}
-          draftContinuity={draftContinuityNode}
           onRetryOutbox={onRetryOutbox}
           autoResumeBar={autoResumeBar}
           blocked={blocked}

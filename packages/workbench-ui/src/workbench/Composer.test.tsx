@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -154,6 +154,18 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       for (const selector of [".voice-btn", ".send-alt", ".queue-send", ".stopb"]) {
         expect(composer.querySelector(`.cbar > .r ${selector}`)).toBeTruthy();
       }
+      expect(input.textContent).toContain("保留草稿");
+
+      act(() => store.stop());
+      await waitFor(() => expect(composer.querySelector(".is-preparing")).toBeTruthy());
+      expect(composer.querySelectorAll(".voice-btn")).toHaveLength(1);
+      expect(composer.querySelector(".cbar > .r .voice-btn")).toBeTruthy();
+      expect(composer.querySelector(".send-alt, .stopb")).toBeNull();
+      act(() => store.start());
+      await waitFor(() => expect(composer.querySelector(".send-alt")).toBeTruthy());
+      expect(composer.querySelector(".cbar > .r .voice-btn")).toBeTruthy();
+      expect(composer.querySelectorAll(".voice-btn")).toHaveLength(1);
+      expect(composer.querySelector(".composer-editor")).toBe(input);
       expect(input.textContent).toContain("保留草稿");
       fireEvent.click(composer.querySelector(".send-alt[data-how='queue']")!);
       await waitFor(() => expect(document.querySelector(".queue-dock")?.textContent).toContain("保留草稿"));
@@ -704,6 +716,46 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
+  it("restores text and reuploads an expired file without sending again", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const dispatch = client.command.bind(client);
+    const command = vi.spyOn(client, "command").mockImplementation(async (type, input, commandId) => {
+      if (type !== "agent.send") return dispatch(type, input, commandId);
+      return {
+        commandId: commandId!,
+        status: "rejected",
+        result: null,
+        error: { code: "attachment_not_found", message: "Expired" },
+        at: Date.now(),
+      };
+    });
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "保留原消息" }));
+      const root = document.querySelector<HTMLElement>('.composer[data-target="agent:a-wiki"]')!;
+      const picker = root.querySelector<HTMLInputElement>('input[type="file"]:not([accept])')!;
+      const file = new File(["original file"], "original.txt", { type: "text/plain" });
+      Object.defineProperty(picker, "files", { value: [file], configurable: true });
+      fireEvent.change(picker);
+      const ready = () => root.querySelector('.draft-material[data-status="ready"]');
+      await waitFor(() => expect(ready()).not.toBeNull());
+      fireEvent.click(root.querySelector(".send-main, .send")!);
+      await waitFor(() => expect(upload).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(ready()).not.toBeNull());
+      expect(await (upload.mock.calls[1]![1].data as Blob).text()).toBe("original file");
+      expect(input.textContent).toBe("保留原消息");
+      expect(command.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
+    } finally {
+      view.unmount();
+      client.dispose();
+    }
+  });
+
   it("opens conversation skills from Add without a separate toolbar button", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -818,7 +870,98 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     client.dispose();
   });
 
-  it("queues messages offline in Composer outbox and auto-flushes sequentially with original commandId on reconnect", async () => {
+  it("checks the original queued command after an uncertain send without dispatching other items", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const send = vi.spyOn(client, "command");
+    const lookup = vi.fn<NonNullable<typeof client.getReceipt>>().mockResolvedValue(null);
+    client.getReceipt = lookup;
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
+      act(() => {
+        for (const id of ["c-old-first", "c-old-second"]) {
+          outboxStore.getState().enqueue({ id, text: id, agentId: "a-wiki", mentions: [] });
+        }
+      });
+      const row = (await screen.findByText("c-old-first")).closest<HTMLElement>(".outbox-row")!;
+      send.mockRejectedValueOnce(new CommandOutcomeUnknownError("c-old-first", new Error("interrupted")));
+      fireEvent.click(within(row).getByText("发送"));
+      fireEvent.click(await within(row).findByText("检查回执"));
+      expect(await within(row).findByText("尚未找到原请求回执。")).toBeTruthy();
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls[0]?.[0]).toBe("c-old-first");
+      expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
+      expect(
+        outboxStore
+          .getState()
+          .listForAgent("a-wiki")
+          .map((item) => item.status),
+      ).toEqual(["unconfirmed", "queued"]);
+      lookup.mockResolvedValueOnce({
+        commandId: "c-old-first",
+        status: "accepted",
+        at: Date.now(),
+        error: null,
+        result: null,
+      });
+      fireEvent.click(within(row).getByText("检查回执"));
+      await waitFor(() => expect(screen.queryByText("c-old-first")).toBeNull());
+      expect(lookup.mock.calls.map(([id]) => id)).toEqual(["c-old-first", "c-old-first"]);
+      expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
+      expect(
+        outboxStore
+          .getState()
+          .listForAgent("a-wiki")
+          .map((item) => item.id),
+      ).toEqual(["c-old-second"]);
+    } finally {
+      view.unmount();
+      outboxStore.getState().clearAll();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("requires an explicit retry when an attachment upload failed before a reconnect", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const upload = vi.spyOn(client, "uploadAttachment").mockRejectedValueOnce(new Error("Upload failed"));
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const selector = '.composer[data-target="agent:a-wiki"]';
+      await waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
+      const composer = document.querySelector<HTMLElement>(selector)!;
+      const picker = composer.querySelector<HTMLInputElement>('input[type="file"]:not([accept])')!;
+      Object.defineProperty(picker, "files", {
+        value: [new File(["test"], "failed.txt", { type: "text/plain" })],
+        configurable: true,
+      });
+      fireEvent.change(picker);
+      const row = (await within(composer).findByText("failed.txt")).closest(".draft-material")!;
+      await waitFor(() => expect(row.getAttribute("data-status")).toBe("error"));
+      act(() => store.stop());
+      await waitFor(() => expect(store.getState().connection).not.toBe("live"));
+      act(() => store.start());
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(row.getAttribute("data-status")).toBe("error");
+      fireEvent.click(row.querySelector(".draft-material-open")!);
+      fireEvent.click(await screen.findByText("重试", { selector: "button.mi b" }));
+      await waitFor(() => expect(row.getAttribute("data-status")).toBe("ready"));
+      expect(upload).toHaveBeenCalledTimes(2);
+    } finally {
+      view.unmount();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps the same draft and editor across a pause without queueing or replaying Enter", async () => {
     outboxStore.getState().clearAll();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const commandSpy = vi.spyOn(client, "command");
@@ -829,382 +972,43 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
     await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
 
-    // Go offline
     act(() => {
       store.stop();
     });
     await waitFor(() => expect(store.getState().connection).not.toBe("live"));
 
-    // Type message while offline -> button becomes Queue offline
-    const wikiComposer = document.querySelector<HTMLElement>('.composer[data-target="agent:a-wiki"]')!;
-    const input = wikiComposer.querySelector<HTMLElement>(".composer-editor")!;
-    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "断网时先排队这条消息" }));
-    const queueBtn = await waitFor(() => {
-      const btn = wikiComposer.querySelector<HTMLButtonElement>(".offline-queue");
-      expect(btn).not.toBeNull();
-      expect(btn?.disabled).toBe(false);
-      return btn!;
+    const composer = document.querySelector<HTMLElement>('.composer[data-target="agent:a-wiki"]')!;
+    const input = composer.querySelector<HTMLElement>(".composer-editor")!;
+    input.focus();
+    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "等恢复后再发" }));
+    fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
+    const waiting = await within(composer).findByText("准备中");
+    fireEvent.click(waiting);
+    expect(await within(composer).findByText("尚未发送，内容已保留")).toBeTruthy();
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const picker = composer.querySelector<HTMLInputElement>('input[type="file"]:not([accept])')!;
+    Object.defineProperty(picker, "files", {
+      value: [new File(["offline"], "offline.txt", { type: "text/plain" })],
+      configurable: true,
     });
-
-    fireEvent.click(queueBtn);
-    await waitFor(() => {
-      const bar = document.querySelector(".outbox-bar");
-      expect(bar).not.toBeNull();
-      expect(bar?.textContent).toContain("断网时先排队这条消息");
-    });
-
-    const queuedItem = outboxStore.getState().listForAgent("a-wiki")[0];
-    expect(queuedItem).toBeTruthy();
-    const originalCommandId = queuedItem!.id;
-    expect(commandSpy).not.toHaveBeenCalledWith("agent.send", expect.anything(), originalCommandId);
-
-    // Reconnect -> Conversation automatically flushes with exact original commandId and clears outbox
-    act(() => {
-      store.start();
-    });
-    await waitFor(() => {
-      expect(commandSpy).toHaveBeenCalledWith(
-        "agent.send",
-        expect.objectContaining({ agentId: "a-wiki", text: "断网时先排队这条消息" }),
-        originalCommandId,
-      );
-    });
-    await waitFor(() => {
-      expect(outboxStore.getState().listForAgent("a-wiki")).toHaveLength(0);
-      expect(document.querySelector(".outbox-bar")).toBeNull();
-    });
-
+    fireEvent.change(picker);
+    expect(await within(composer).findByText("offline.txt")).toBeTruthy();
+    expect(upload).not.toHaveBeenCalled();
+    expect(outboxStore.getState().listForAgent("a-wiki")).toHaveLength(0);
+    act(() => store.start());
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    expect(composer.querySelector(".composer-editor")).toBe(input);
+    expect(input.textContent).toContain("等恢复后再发");
+    await waitFor(() => expect(composer.querySelector('.draft-material[data-status="ready"]')).not.toBeNull());
+    expect(upload).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(input);
+    expect(commandSpy.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(0);
     store.stop();
     client.dispose();
     outboxStore.getState().clearAll();
   });
 
-  it("delivers cross-device draft live via SSE with device label, supports expand, conflict append/replace+undo, and DELETE on discard", async () => {
-    localStorage.clear();
-    const client = createFixtureClient({ script: false, latencyMs: 0 });
-    const anchorSpy = vi.spyOn(client, "saveReadAnchor");
-    const deleteSpy = vi.spyOn(client, "deleteSyncedDraft");
-    const store = createHostStore(client, { reconnectDelayMs: 25 });
-    render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-    await waitFor(() => expect(store.getState().connection).toBe("live"));
-
-    fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
-    await waitFor(() => expect(document.querySelector(".composer")).not.toBeNull());
-    expect(document.querySelector(".continuity-draft")).toBeNull();
-
-    // 1. Live SSE arrival into an already-open conversation (no reload needed!)
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "来自手机的第一行未发送草稿\n第二行详细排查说明",
-        deviceId: "other-device-iphone",
-        deviceName: "iPhone 16 Pro",
-        devicePlatform: "mobile",
-      });
-    });
-
-    const banner = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(banner.textContent).toContain("来自 iPhone 16 Pro 的草稿");
-    expect(banner.textContent).toContain("来自手机的第一行未发送草稿");
-    const input = await screen.findByRole("textbox", { name: "消息输入" });
-    expect(input.textContent).not.toContain("来自手机的第一行未发送草稿");
-
-    // 2. Expand/collapse full multi-line draft preview
-    const previewBtn = banner.querySelector<HTMLButtonElement>(".continuity-draft-preview-btn")!;
-    expect(previewBtn.getAttribute("aria-expanded")).toBe("false");
-    fireEvent.click(previewBtn);
-    expect(previewBtn.getAttribute("aria-expanded")).toBe("true");
-    expect(banner.getAttribute("data-expanded")).toBe("true");
-
-    // 3. Typing local draft switches banner to non-destructive conflict mode (Append / Replace)
-    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "本地正在写的内容" }));
-    await waitFor(() => {
-      expect(banner.getAttribute("data-conflict")).toBe("true");
-      expect(banner.textContent).toContain("追加");
-      expect(banner.textContent).toContain("替换");
-    });
-
-    // 4. Clicking Replace swaps text and surfaces an Undo toast that restores local text
-    fireEvent.click(banner.querySelector(".continuity-draft-replace")!);
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(input.textContent).toContain("来自手机的第一行未发送草稿");
-    });
-    const undoBtn = await screen.findByRole("button", { name: "撤销" });
-    fireEvent.click(undoBtn);
-    await waitFor(() => {
-      expect(input.textContent).toContain("本地正在写的内容");
-    });
-
-    // 5. A newer remote revision arrives -> Discard deletes it from Host (`reason = "discarded"`)
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "准备丢弃的远端草稿",
-        deviceId: "other-device-iphone",
-        deviceName: "iPhone 16 Pro",
-        devicePlatform: "mobile",
-      });
-    });
-    const banner2 = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    fireEvent.click(banner2.querySelector(".continuity-draft-discard")!);
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(deleteSpy).toHaveBeenCalledWith("agent", "a-wiki", "discarded", expect.any(Number));
-    });
-    await expect(client.getSyncedDraft!("agent", "a-wiki")).resolves.toBeNull();
-
-    // 6. Another brand-new draft after discard gets a strictly higher revision -> appears cleanly & Append merges both!
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "追加的新段落",
-        deviceId: "other-device-iphone",
-        deviceName: "iPhone 16 Pro",
-        devicePlatform: "mobile",
-      });
-    });
-    const banner3 = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    fireEvent.click(banner3.querySelector(".continuity-draft-apply")!); // in conflict mode this is Append ("追加")
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(input.textContent).toContain("本地正在写的内容");
-      expect(input.textContent).toContain("追加的新段落");
-    });
-
-    // Best-effort read anchor was saved for this conversation
-    await waitFor(() => expect(anchorSpy).toHaveBeenCalledWith("a-wiki", expect.any(String)));
-
-    store.stop();
-    client.dispose();
-  });
-
-  it("shows Sidebar RemoteDraftBadge, inline media/snippet preview chips with overflow expand, and Undo for Discard & Append", async () => {
-    localStorage.clear();
-    const client = createFixtureClient({ script: false, latencyMs: 0 });
-    const store = createHostStore(client, { reconnectDelayMs: 25 });
-    render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-    await waitFor(() => expect(store.getState().connection).toBe("live"));
-
-    // Seed a remote draft with image LQIP thumbnail, file, code snippet, and browser capture (>3 chips)
-    const tinyPng =
-      "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "请结合这几张截图和代码片段一起排查\n第 2 行：注意状态同步边界\n第 3 行：验证移动端表现",
-        attachments: [
-          {
-            id: "att-1",
-            kind: "image",
-            name: "screen-diff.png",
-            mime: "image/png",
-            size: 24_576,
-            sha256: "a".repeat(64),
-            lqip: tinyPng,
-          },
-          {
-            id: "att-2",
-            kind: "file",
-            name: "trace.log",
-            mime: "text/plain",
-            size: 4096,
-            sha256: "b".repeat(64),
-          },
-        ],
-        snippets: [
-          {
-            id: "snip-1",
-            name: "draft-continuity.ts",
-            sourcePath: "packages/workbench-ui/src/workbench/model/draft-continuity.ts",
-            lineStart: 12,
-            lineEnd: 48,
-            lineCount: 37,
-            content: "export const demo = true;",
-          },
-        ],
-        captures: [
-          {
-            id: "cap-1",
-            name: "Preview viewport",
-            url: "http://localhost:5173",
-          },
-        ],
-        deviceId: "other-device-ipad",
-        deviceName: "iPad Pro",
-        devicePlatform: "mobile",
-      });
-    });
-
-    // 1. Sidebar Agent row shows RemoteDraftBadge before the user even opens the conversation
-    const badge = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>('.row[data-node="a:a-wiki"] .sb-draft-badge');
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(badge.getAttribute("aria-label")).toContain("iPad Pro");
-
-    // 2. Open conversation -> banner shows inline image thumbnail + first 3 chips + "+1 项" overflow button without needing expand
-    fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
-    const banner = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(banner.querySelector(".continuity-draft-paper")).not.toBeNull();
-    expect(banner.querySelector("img.continuity-draft-thumb")?.getAttribute("src")).toBe(tinyPng);
-    expect(banner.textContent).toContain("screen-diff.png");
-    expect(banner.textContent).toContain("draft-continuity.ts");
-    expect(banner.textContent).toContain("L12–48");
-    expect(banner.textContent).toContain("3 行");
-    const moreBtn = within(banner).getByRole("button", { name: "+1 项" });
-    fireEvent.click(moreBtn);
-    await waitFor(() => {
-      expect(banner.getAttribute("data-expanded")).toBe("true");
-      expect(banner.textContent).toContain("Preview viewport");
-    });
-
-    // 3. Discard removes banner & sidebar badge, and surfaces Undo toast that restores the synced draft to Host
-    fireEvent.click(banner.querySelector(".continuity-draft-discard")!);
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(document.querySelector('.row[data-node="a:a-wiki"] .sb-draft-badge')).toBeNull();
-    });
-    const discardToast = await screen.findByText(/已丢弃来自 iPad Pro 的草稿/);
-    const discardUndoBtn = within(discardToast.closest(".toast") as HTMLElement).getByRole("button", { name: "撤销" });
-    fireEvent.click(discardUndoBtn);
-    const restoredBanner = await waitFor(() => {
-      const el = document.querySelector<HTMLElement>(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(restoredBanner.textContent).toContain("来自 iPad Pro 的草稿");
-
-    // 4. Typing local content switches to conflict badge + Append with reversible Undo toast
-    const input = await screen.findByRole("textbox", { name: "消息输入" });
-    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "本机先写的段落" }));
-    await waitFor(() => {
-      expect(restoredBanner.getAttribute("data-conflict")).toBe("true");
-      expect(restoredBanner.querySelector(".continuity-draft-conflict-pill")?.textContent).toBe("本机也有草稿");
-    });
-    fireEvent.click(restoredBanner.querySelector(".continuity-draft-apply")!);
-    await waitFor(() => {
-      expect(input.textContent).toContain("本机先写的段落");
-      expect(input.textContent).toContain("请结合这几张截图和代码片段一起排查");
-    });
-    const appendToast = await screen.findByText(/已追加来自 iPad Pro 的草稿/);
-    const appendUndoBtn = within(appendToast.closest(".toast") as HTMLElement).getByRole("button", { name: "撤销" });
-    fireEvent.click(appendUndoBtn);
-    await waitFor(() => {
-      expect(input.textContent).toContain("本机先写的段落");
-      expect(input.textContent).not.toContain("请结合这几张截图和代码片段一起排查");
-    });
-
-    store.stop();
-    client.dispose();
-  });
-
-  it("supports cross-device New Agent draft resume on workspace scope", async () => {
-    localStorage.clear();
-    const client = createFixtureClient({ script: false, latencyMs: 0 });
-    await client.saveSyncedDraft!("new_agent", "w-main", {
-      text: "在手机上起草的新建 Agent 提示词",
-      deviceId: "other-device-ipad",
-      deviceName: "iPad Pro",
-      devicePlatform: "mobile",
-    });
-    const store = createHostStore(client, { reconnectDelayMs: 25 });
-    render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-    await waitFor(() => expect(store.getState().connection).toBe("live"));
-
-    // Open New Agent tab
-    const newAgentButtons = await screen.findAllByRole("button", { name: /新建 Agent/ });
-    fireEvent.click(newAgentButtons[0]!);
-    const banner = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    expect(banner.textContent).toContain("来自 iPad Pro 的草稿");
-    expect(banner.textContent).toContain("在手机上起草的新建 Agent 提示词");
-
-    // 1-click Apply fills the New Agent composer
-    fireEvent.click(banner.querySelector(".continuity-draft-apply")!);
-    const input = await screen.findByRole("textbox", { name: "消息输入" });
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(input.textContent).toContain("在手机上起草的新建 Agent 提示词");
-    });
-
-    store.stop();
-    client.dispose();
-  });
-
-  it("clears synced draft on Host when local draft is emptied and respects draftSyncEnabled opt-out", async () => {
-    localStorage.clear();
-    const client = createFixtureClient({ script: false, latencyMs: 0 });
-    const deleteSpy = vi.spyOn(client, "deleteSyncedDraft");
-    await client.saveSyncedDraft!("agent", "a-wiki", {
-      text: "先填入再清空的草稿",
-      deviceId: "other-device-mac",
-      deviceName: "Mac Desktop",
-      devicePlatform: "desktop",
-    });
-    const store = createHostStore(client, { reconnectDelayMs: 25 });
-    render(<Workbench store={store} platform={webPlatform()} storageKey="test.draft.clear" synthetic />);
-    await waitFor(() => expect(store.getState().connection).toBe("live"));
-
-    fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
-    const banner = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-
-    // Apply then empty the composer -> immediately calls DELETE with reason "cleared"
-    fireEvent.click(banner.querySelector(".continuity-draft-apply")!);
-    const input = await screen.findByRole("textbox", { name: "消息输入" });
-    await waitFor(() => expect(input.textContent).toContain("先填入再清空的草稿"));
-
-    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "" }));
-    await waitFor(() => {
-      expect(deleteSpy).toHaveBeenCalledWith("agent", "a-wiki", "cleared", expect.any(Number));
-    });
-    await expect(client.getSyncedDraft!("agent", "a-wiki")).resolves.toBeNull();
-
-    // Disable draft sync via Settings -> incoming remote draft is suppressed
-    store.stop();
-    cleanup();
-    const raw = JSON.parse(localStorage.getItem("test.draft.clear") ?? '{"state":{},"version":2}');
-    raw.state = { ...(raw.state ?? {}), prefs: { ...(raw.state?.prefs ?? {}), draftSyncEnabled: false } };
-    localStorage.setItem("test.draft.clear", JSON.stringify(raw));
-
-    await client.saveSyncedDraft!("agent", "a-wiki", {
-      text: "关闭同步后不应弹出的草稿",
-      deviceId: "other-device-mac",
-      deviceName: "Mac Desktop",
-      devicePlatform: "desktop",
-    });
-    const store2 = createHostStore(client, { reconnectDelayMs: 25 });
-    render(<Workbench store={store2} platform={webPlatform()} storageKey="test.draft.clear" synthetic />);
-    await waitFor(() => expect(store2.getState().connection).toBe("live"));
-    await waitFor(() => expect(document.querySelector(".composer")).not.toBeNull());
-    await new Promise((r) => setTimeout(r, 80));
-    expect(document.querySelector(".continuity-draft")).toBeNull();
-
-    store2.stop();
-    client.dispose();
-  });
-
-  it("sends a replaced draft without stale mentions and keeps the next device draft across a late receipt", async () => {
+  it("preserves new local input across a late receipt", async () => {
     localStorage.clear();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const dispatch = client.command.bind(client);
@@ -1212,7 +1016,6 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     const receiptDelay = new Promise<void>((resolve) => {
       releaseReceipt = resolve;
     });
-    const deleteSpy = vi.spyOn(client, "deleteSyncedDraft");
     const commandSpy = vi.spyOn(client, "command").mockImplementation(async (type, input, commandId) => {
       const receipt = await dispatch(type, input, commandId);
       if (type === "agent.send") await receiptDelay;
@@ -1225,30 +1028,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
     const input = await screen.findByRole("textbox", { name: "消息输入" });
 
-    // Seed an inline mention in local draft, then replace via remote draft banner
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "干净的纯文本远端草稿",
-        deviceId: "other-device-phone",
-        deviceName: "iPhone",
-        devicePlatform: "mobile",
-      });
-    });
-    const banner = await waitFor(() => {
-      const el = document.querySelector(".continuity-draft");
-      expect(el).not.toBeNull();
-      return el!;
-    });
-    // Type a mention locally, then click Replace so external value sync replaces ProseMirror doc
-    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "@README.md 本地旧草稿" }));
-    await waitFor(() => expect(banner.getAttribute("data-conflict")).toBe("true"));
-    fireEvent.click(banner.querySelector(".continuity-draft-replace")!);
-    await waitFor(() => {
-      expect(document.querySelector(".continuity-draft")).toBeNull();
-      expect(input.textContent).toContain("干净的纯文本远端草稿");
-    });
-
-    // Send the replaced draft and verify mentions array is clean (no leaked README.md mention)
+    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "第一条消息" }));
     const wikiComposer = document.querySelector<HTMLElement>('.composer[data-target="agent:a-wiki"]')!;
     const sendBtn = await waitFor(() => {
       const btn = wikiComposer.querySelector<HTMLButtonElement>(".send-main, .send");
@@ -1262,28 +1042,16 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(sendCall).toBeTruthy();
       expect(sendCall![1]).toMatchObject({
         agentId: "a-wiki",
-        text: "干净的纯文本远端草稿",
-        syncedDraftRevision: 1,
+        text: "第一条消息",
         mentions: [],
       });
     });
-    await waitFor(async () => expect(await client.getSyncedDraft!("agent", "a-wiki")).toBeNull());
-    await act(async () => {
-      await client.saveSyncedDraft!("agent", "a-wiki", {
-        text: "手机刚刚写下的新草稿",
-        deviceId: "other-device-phone",
-        deviceName: "iPhone",
-        devicePlatform: "mobile",
-      });
-    });
-    const nextDraft = await screen.findByText("手机刚刚写下的新草稿");
+    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "下一条消息" }));
     await act(async () => {
       releaseReceipt();
       await Promise.all(commandSpy.mock.results.map((result) => result.value));
     });
-    expect(nextDraft.isConnected).toBe(true);
-    expect(deleteSpy).not.toHaveBeenCalled();
-    expect(await client.getSyncedDraft!("agent", "a-wiki")).toMatchObject({ revision: 2 });
+    expect(input.textContent).toBe("下一条消息");
 
     store.stop();
     client.dispose();

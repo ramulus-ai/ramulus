@@ -21,7 +21,6 @@ import {
   AgentSoftwareRequest,
   AgentSoftwareRoutes,
   AttachmentKind,
-  type AttachmentRef,
   AuthCallbackRelayRequest,
   AuthSessionRoutes,
   AuthSessionStartRequest,
@@ -46,7 +45,6 @@ import {
   ComputerRoutes,
   ConnectivityRoutes,
   ContextCarryPreset,
-  type ContinuityDraftStreamEvent,
   CustomAcpAgentCreateInput,
   CustomAcpAgentId,
   CustomAcpAgentUpdateInput,
@@ -68,7 +66,6 @@ import {
   type HostEvent,
   HostExtensionsRoute,
   HostPermissionUpdate,
-  hasSyncedDraftContent,
   Id,
   InviteCode,
   InviteRequest,
@@ -120,9 +117,6 @@ import {
   StepUpVerifyInput,
   type StreamDelta,
   StreamProfile,
-  SyncedDraftDeleteReason,
-  SyncedDraftScope,
-  SyncedDraftUpdate,
   SystemDoctorRoutes,
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
@@ -620,7 +614,6 @@ const hostFrame = (
     | SlashCommandsStreamEvent
     | WorkspaceChangesStreamEvent
     | HistoryIndexStreamEvent
-    | ContinuityDraftStreamEvent
     | McpOAuthStreamEvent,
 ) =>
   "seq" in e
@@ -635,11 +628,9 @@ const hostFrame = (
             ? frame("workspace", e)
             : e.type === "history.index.updated"
               ? frame("history", e)
-              : e.type === "continuity.draft.updated"
-                ? frame("continuity", e)
-                : e.type === "mcp.oauth.updated"
-                  ? frame("mcp_oauth", e)
-                  : frame("delta", e);
+              : e.type === "mcp.oauth.updated"
+                ? frame("mcp_oauth", e)
+                : frame("delta", e);
 
 /** Builds an SSE `event: host` frame from a raw SQLite JSON payload without JSON.parse/stringify. */
 function rawHostFrame(seq: number, rawData: string): string {
@@ -709,7 +700,33 @@ function createEventStream(pingMs = PING_MS) {
       let wake: (() => void) | undefined;
       let off: (() => void) | undefined;
       const abort = () => stream.abort();
-      stream.onAbort(() => wake?.());
+      let cancelWrite: (() => void) | undefined;
+      stream.onAbort(() => {
+        wake?.();
+        cancelWrite?.();
+      });
+      // Hono's writer can stay blocked after the request is gone. Release just
+      // this subscription, including its queue and stream slot, on abort or stall.
+      async function writeFrame(frame: string) {
+        if (stream.aborted) return;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            stream.write(frame),
+            new Promise<void>((resolve) => {
+              cancelWrite = resolve;
+              timer = setTimeout(() => {
+                abort();
+                resolve();
+              }, 30_000);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+          cancelWrite = undefined;
+        }
+      }
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) {
         signal.removeEventListener("abort", abort);
@@ -812,7 +829,7 @@ function createEventStream(pingMs = PING_MS) {
             chunk = "";
             chunkBytes = 0;
             scannedSinceYield = 0;
-            await stream.write(out);
+            await writeFrame(out);
           };
           for (const item of replay()) {
             if (stream.aborted) break;
@@ -859,7 +876,7 @@ function createEventStream(pingMs = PING_MS) {
             liveChunkBytes += next.bytes;
           }
           if (liveChunkBytes > 0) {
-            await stream.write(liveChunk);
+            await writeFrame(liveChunk);
             droppedSinceDrain = 0;
             continue;
           }
@@ -872,7 +889,7 @@ function createEventStream(pingMs = PING_MS) {
             };
           });
           wake = undefined;
-          if (ping && !stream.aborted && !finished && count === 0) await stream.write(": ping\n\n");
+          if (ping && !stream.aborted && !finished && count === 0) await writeFrame(": ping\n\n");
         }
       } finally {
         signal.removeEventListener("abort", abort);
@@ -1055,7 +1072,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
     | SlashCommandsStreamEvent
     | WorkspaceChangesStreamEvent
     | HistoryIndexStreamEvent
-    | ContinuityDraftStreamEvent
     | McpOAuthStreamEvent;
   type BroadcastListener = (
     raw: BroadcastEvent,
@@ -2100,231 +2116,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
     return c.json({ elevated: true, expiresAt: verified.expiresAt, loopback: isLoopback(c) });
   });
 
-  const resolveDraftTarget = (
-    c: Context<HostEnv>,
-    rawScope: string,
-    targetId: string,
-    requireWrite: boolean,
-  ):
-    | { ok: true; scope: SyncedDraftScope; targetId: string; workspaceId: string | null }
-    | { ok: false; res: Response } => {
-    const access = c.get("access");
-    if (access?.actorKind === "agent" || access?.actorKind === "pet_turn") {
-      return {
-        ok: false,
-        res: fail(c, 403, "agent_scope_forbidden", "Agent or Pet tokens cannot access synced drafts"),
-      };
-    }
-    const parsedScope = SyncedDraftScope.safeParse(rawScope);
-    if (!parsedScope.success) {
-      return { ok: false, res: fail(c, 400, "bad_request", "Invalid draft scope") };
-    }
-    const scope = parsedScope.data;
-    const grant = grantOf(c);
-    if (scope === "agent") {
-      const agent = repo.agent(targetId);
-      if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) {
-        return { ok: false, res: fail(c, 404, "not_found", "Agent not found") };
-      }
-      if (requireWrite) {
-        if (grant && !grant.capabilities.includes("operate")) {
-          return { ok: false, res: fail(c, 403, "forbidden", "Modifying synced drafts requires operate capability") };
-        }
-        if (agent.archived || agent.nativeSubagent) {
-          return { ok: false, res: fail(c, 409, "invalid_state", "Synced drafts are unavailable for this Agent") };
-        }
-        const ws = repo.workspace(agent.workspaceId);
-        if (ws?.archived) {
-          return { ok: false, res: fail(c, 409, "invalid_state", "Workspace is archived") };
-        }
-      }
-      return { ok: true, scope, targetId, workspaceId: agent.workspaceId };
-    }
-    if (scope === "new_agent") {
-      const ws = repo.workspace(targetId);
-      if (!ws || !allowedWorkspace(c, host, ws.id)) {
-        return { ok: false, res: fail(c, 404, "not_found", "Workspace not found") };
-      }
-      if (requireWrite) {
-        if (grant && !grant.capabilities.includes("operate")) {
-          return { ok: false, res: fail(c, 403, "forbidden", "Modifying synced drafts requires operate capability") };
-        }
-        if (ws.archived) {
-          return { ok: false, res: fail(c, 409, "invalid_state", "Workspace is archived") };
-        }
-      }
-      return { ok: true, scope, targetId: ws.id, workspaceId: ws.id };
-    }
-    // scope === "pet"
-    if (grant && (requireWrite ? !grant.capabilities.includes("operate") : !grant.capabilities.includes("read"))) {
-      return { ok: false, res: fail(c, 403, "forbidden", "Device grant does not include Pet draft access") };
-    }
-    const pet = repo.pet(targetId);
-    if (!pet) {
-      return { ok: false, res: fail(c, 404, "not_found", "Pet not found") };
-    }
-    if (requireWrite && pet.status === "archived") {
-      return { ok: false, res: fail(c, 409, "invalid_state", "Pet is archived") };
-    }
-    return { ok: true, scope, targetId: pet.petId, workspaceId: null };
-  };
-
-  const sanitizeDraftAttachments = (
-    c: Context<HostEnv>,
-    scope: SyncedDraftScope,
-    workspaceId: string | null,
-    refs: readonly AttachmentRef[] | undefined,
-  ): { ok: true; refs: AttachmentRef[] } | { ok: false; res: Response } => {
-    if (!refs || refs.length === 0) return { ok: true, refs: [] };
-    const out: AttachmentRef[] = [];
-    const seen = new Set<string>();
-    for (const ref of refs) {
-      if (seen.has(ref.id)) continue;
-      const stored = host.attachments.get(ref.id);
-      if (!stored) {
-        return {
-          ok: false,
-          res: fail(c, 400, "attachment_not_found", `Attachment not found: ${ref.name}`),
-        };
-      }
-      if (scope === "pet") {
-        if (!allowedWorkspace(c, host, stored.workspaceId)) {
-          return {
-            ok: false,
-            res: fail(c, 403, "forbidden", "Attachment workspace is outside device grant scope"),
-          };
-        }
-      } else if (stored.workspaceId !== workspaceId) {
-        return {
-          ok: false,
-          res: fail(c, 400, "attachment_not_found", `Workspace attachment not found: ${ref.name}`),
-        };
-      }
-      seen.add(stored.ref.id);
-      out.push(stored.ref);
-    }
-    return { ok: true, refs: out };
-  };
-
-  app.get(ConnectivityRoutes.drafts, (c) => {
-    const access = c.get("access");
-    if (access?.actorKind === "agent" || access?.actorKind === "pet_turn") {
-      return fail(c, 403, "agent_scope_forbidden", "Agent or Pet tokens cannot access synced drafts");
-    }
-    const rawScope = c.req.query("scope");
-    let scopeFilter: SyncedDraftScope | undefined;
-    if (rawScope !== undefined && rawScope !== "") {
-      const parsedScope = SyncedDraftScope.safeParse(rawScope);
-      if (!parsedScope.success) return fail(c, 400, "bad_request", "Invalid draft scope filter");
-      scopeFilter = parsedScope.data;
-    }
-    const grant = grantOf(c);
-    return jsonWithEtag(
-      c,
-      host.continuity.listDrafts({
-        ...(scopeFilter ? { scope: scopeFilter } : {}),
-        allow: (draft) => {
-          if (draft.scope === "agent") {
-            const agent = repo.agent(draft.targetId);
-            if (!agent || agent.archived || agent.nativeSubagent) return false;
-            const ws = repo.workspace(agent.workspaceId);
-            if (ws?.archived) return false;
-            return allowedWorkspace(c, host, agent.workspaceId);
-          }
-          if (draft.scope === "new_agent") {
-            const ws = repo.workspace(draft.targetId);
-            if (!ws || ws.archived) return false;
-            return allowedWorkspace(c, host, ws.id);
-          }
-          if (grant && !grant.capabilities.includes("read")) return false;
-          const pet = repo.pet(draft.targetId);
-          return !!pet && pet.status !== "archived";
-        },
-      }),
-    );
-  });
-  app.get("/api/continuity/drafts/:scope/:targetId", (c) => {
-    const resolved = resolveDraftTarget(c, c.req.param("scope"), c.req.param("targetId"), false);
-    if (!resolved.ok) return resolved.res;
-    c.header("cache-control", "no-store");
-    if (resolved.scope === "agent") {
-      const agent = repo.agent(resolved.targetId);
-      const ws = resolved.workspaceId ? repo.workspace(resolved.workspaceId) : null;
-      if (!agent || agent.archived || agent.nativeSubagent || ws?.archived) return c.json(null);
-    } else if (resolved.scope === "new_agent") {
-      const ws = repo.workspace(resolved.targetId);
-      if (!ws || ws.archived) return c.json(null);
-    } else {
-      const pet = repo.pet(resolved.targetId);
-      if (!pet || pet.status === "archived") return c.json(null);
-    }
-    return c.json(host.continuity.getDraft(resolved.scope, resolved.targetId));
-  });
-  app.put("/api/continuity/drafts/:scope/:targetId", limitBody(256 * 1024), async (c) => {
-    const resolved = resolveDraftTarget(c, c.req.param("scope"), c.req.param("targetId"), true);
-    if (!resolved.ok) return resolved.res;
-    const parsed = SyncedDraftUpdate.safeParse(await c.req.json().catch(() => null));
-    if (!parsed.success) return fail(c, 400, "bad_request", formatZodIssue(parsed.error, "Invalid draft format"));
-    const attResult = sanitizeDraftAttachments(c, resolved.scope, resolved.workspaceId, parsed.data.attachments);
-    if (!attResult.ok) return attResult.res;
-    const sanitizedCaptures = [];
-    for (const cap of parsed.data.captures ?? []) {
-      if (cap.ref) {
-        const capAtt = sanitizeDraftAttachments(c, resolved.scope, resolved.workspaceId, [cap.ref]);
-        if (!capAtt.ok) return capAtt.res;
-        sanitizedCaptures.push({ ...cap, ref: capAtt.refs[0] });
-      } else {
-        sanitizedCaptures.push(cap);
-      }
-    }
-    if (
-      !hasSyncedDraftContent({
-        text: parsed.data.text,
-        attachments: attResult.refs,
-        snippets: parsed.data.snippets,
-        captures: sanitizedCaptures,
-      })
-    ) {
-      return fail(c, 400, "bad_request", "Synced draft cannot be empty; use DELETE to clear it");
-    }
-    const grant = grantOf(c);
-    const access = c.get("access");
-    const effectiveDeviceName =
-      grant?.name?.trim() ||
-      parsed.data.deviceName?.trim() ||
-      (access?.actorKind === "local-operator" ? host.config.hostName : null);
-    const saveResult = host.continuity.saveDraft(resolved.scope, resolved.targetId, resolved.workspaceId, {
-      ...parsed.data,
-      attachments: attResult.refs,
-      captures: sanitizedCaptures,
-      deviceName: effectiveDeviceName,
-    });
-    c.header("cache-control", "no-store");
-    if (!saveResult.ok) {
-      return c.json(
-        {
-          error: { code: "draft_conflict", message: "A newer synced draft exists on the Host" },
-          currentDraft: saveResult.current,
-        },
-        409,
-      );
-    }
-    return c.json(saveResult.draft);
-  });
-  app.delete("/api/continuity/drafts/:scope/:targetId", (c) => {
-    const resolved = resolveDraftTarget(c, c.req.param("scope"), c.req.param("targetId"), true);
-    if (!resolved.ok) return resolved.res;
-    const revision = z.coerce.number().int().positive().safeParse(c.req.query("revision"));
-    if (!revision.success) return fail(c, 400, "bad_request", "A positive draft revision is required");
-    const rawReason = c.req.query("reason");
-    const parsedReason = rawReason ? SyncedDraftDeleteReason.safeParse(rawReason) : null;
-    const reason = parsedReason?.success ? parsedReason.data : "discarded";
-    c.header("cache-control", "no-store");
-    return c.json({
-      ok: true,
-      removed: host.continuity.deleteDraft(resolved.scope, resolved.targetId, reason, revision.data),
-    });
-  });
   app.get("/api/continuity/read-anchor/:agentId", (c) => {
     if (c.get("access")?.actorKind === "agent") {
       return fail(c, 403, "agent_scope_forbidden", "Agent token cannot access reading anchors");
@@ -2609,7 +2400,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
                   vaultCredentials: [],
                   agentProfiles: [],
                   executorBindings: [],
-                  syncedDrafts: [],
                   userPreferences: null,
                   autoResumeSettings: undefined,
                   permissionSettings: undefined,
@@ -2620,7 +2410,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
                     vaultCredentials: [],
                     agentProfiles: [],
                     executorBindings: [],
-                    syncedDrafts: [],
                     userPreferences: null,
                     autoResumeSettings: undefined,
                     permissionSettings: undefined,
@@ -6344,10 +6133,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
                 workspaceIds: grant.workspaceIds,
                 capabilities: grant.capabilities,
                 deviceGrant: grant,
-                canConsumeSyncedDraft: () => {
-                  const live = host.devices.liveGrant(grant.id);
-                  return !!live && live.capabilities.includes("operate") && allowsCommand(host, live, parsed.data);
-                },
               }
             : {}),
           ...(agentPrincipal ? { agentPrincipal } : {}),
@@ -6998,7 +6783,6 @@ export function createApp(host: HostInstance, options: { relay?: boolean; agentS
         | SlashCommandsStreamEvent
         | WorkspaceChangesStreamEvent
         | HistoryIndexStreamEvent
-        | ContinuityDraftStreamEvent
         | McpOAuthStreamEvent,
     ): boolean => {
       if (grant && !visibleEvent(host, grant, event)) return false;
