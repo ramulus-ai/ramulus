@@ -6,6 +6,7 @@ Read [ARCHITECTURE.md](ARCHITECTURE.md), [DESIGN.md](DESIGN.md) and the README o
 
 - **Ramulus is a public open-source project maintained by multiple contributors for long-term use.** Read [CONTRIBUTING.md](CONTRIBUTING.md). Base changes on this repository's design, documented decisions and maintainer review. Keep proposed changes focused. Protect concurrent work and credit contributors.
 - **Resolve open questions with the maintainers.** For a public contract, migration or cross-package design decision, summarize the impact and alternatives in an issue or PR. Keep vulnerability reports private using [SECURITY.md](SECURITY.md). Keep credentials, private data, machine paths and local agent sessions such as `.pi/` out of public changes.
+- **Keep parallel changes isolated.** Give each task a short-lived branch and each concurrent writer a separate worktree. Main requires a PR, resolved review conversations and the GitHub merge queue. Follow the [integration policy](docs/en/engineering/verification.md#merge-policy-and-recovery) for authorized pushes and merges. Record the tested revision at each stage. Branch feedback, a PR merge result and a queue candidate do not establish release readiness for the final main commit.
 
 ## Repository skills
 
@@ -80,8 +81,7 @@ Treat released SDKs, plugins, CLI behavior, documented configuration, Host and C
 
 ## Contributions and releases
 
-- Use [ramulus-dev](.agents/skills/ramulus-dev/SKILL.md) for local work, [ramulus-ci](.agents/skills/ramulus-ci/SKILL.md) for authorized commits, task branches and PR checks, and [ramulus-release](.agents/skills/ramulus-release/SKILL.md) for release operations. Keep fork CI read-only and free of signing, publishing and live-provider credentials. Never run untrusted PR code with a privileged token.
-- Resolve review threads and check the required `CI gate` on the PR and merge queue. Verify the exact main push after merge. See [verification](docs/en/engineering/verification.md) for scope and retries.
+- Keep fork CI read-only and free of signing, publishing and live-provider credentials. Never run untrusted PR code with a privileged token.
 - A routine push or merge grants no release authority. Use `pnpm release plan beta` or `pnpm release plan stable` for readiness. Only request a signed candidate with explicit authorization. Leave approval to a human in the relevant GitHub Environment. Never approve on a maintainer's behalf, push a Desktop tag, rebuild approved packages or publish from a fork. Follow the [release procedure](docs/en/engineering/releases.md) for independent npm, TestFlight, site and Cloud operations.
 
 ## Checks and acceptance
