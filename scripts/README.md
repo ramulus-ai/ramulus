@@ -6,7 +6,9 @@
 
 Repository build, check, package, test and verification scripts. Add a script here when a root `package.json` script needs more than a one-line command.
 
-[Release guide](../docs/en/engineering/releases.md) · `pnpm release plan <tag>` checks the release target. `pnpm release stage <tag> <directory>` prepares one version for the site and Web.
+[Release guide](../docs/en/engineering/releases.md) · `pnpm release plan beta` or `pnpm release plan stable` previews changes. `pnpm release prepare <channel-or-tag>` requests a signed candidate. `promote.mjs` publishes the same files after human approval and verifies downloads. `pnpm release stage <tag> <directory>` prepares local site and Web inputs.
+
+The [CI scripts](ci/) select checks, validate job outcomes, summarize timing and verify the release commit. The [verification guide](../docs/en/engineering/verification.md#what-ci-covers) covers the event matrix and the one-time main rule setup. Run `node --test scripts/ci/*.test.mjs` to exercise the policy without changing GitHub.
 
 `verify.ts` runs the root check (`biome check --error-on-warnings`, architecture boundaries, and lint ratchet) and workspace verification tasks through Turbo. In changed mode it resolves the Git merge base and passes the changed packages and their dependents to Turbo.
 
