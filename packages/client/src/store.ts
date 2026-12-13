@@ -2281,7 +2281,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   let observedAgentIds: readonly string[] | null = null;
   let lastObservedKey: string | null = null;
   let lastSentFocusKey: string | null = null;
-  let focusWrite: { streamId: string; queued: boolean; skippedEvents: boolean } | null = null;
+  let focusWrite: { streamId: string; queued: boolean; changedAgents: boolean; skippedThrough: number } | null = null;
   let hasFocusFilter = false;
   let abort: AbortController | null = null;
   const changesReads = new Map<
@@ -2948,7 +2948,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const signal = activeStreamAttempt.signal;
     const recovering = lastSentFocusKey === null;
     const changedAgents = !lastSentFocusKey?.startsWith(`${focusPart}|`);
-    const write = { streamId: sentStreamId, queued: false, skippedEvents: false };
+    const write = { streamId: sentStreamId, queued: false, changedAgents, skippedThrough: 0 };
     focusWrite = write;
     lastSentFocusKey = payloadKey;
     void client
@@ -2963,8 +2963,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       .then(() => {
         // The stream may have advanced its cursor while filtering out this tab.
         if (signal.aborted || focusWrite !== write) return;
-        if (recovering) catchUpVisibleConversations("focus");
-        else if (changedAgents && write.skippedEvents) catchUpVisibleConversations("cursor");
+        if (recovering || write.skippedThrough) catchUpVisibleConversations("focus", write.skippedThrough);
       })
       .catch((error) => {
         if (signal.aborted || focusWrite !== write || activeStreamId !== sentStreamId) return;
@@ -2984,7 +2983,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         // A missing or unresponsive subscription can still send healthy heartbeats.
         // Reopen with the current focus in the URL and fill the skipped message bodies.
         wakeStalledStream();
-        catchUpVisibleConversations("focus");
+        catchUpVisibleConversations("focus", write.skippedThrough);
       })
       .finally(() => {
         if (focusWrite !== write) return;
@@ -3561,7 +3560,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   // Read the visible tails independently of the tree and SSE handshake. A
   // suspended stream can have missed live text even at the same durable seq.
-  function catchUpVisibleConversations(reason: "resume" | "focus" | "cursor" = "resume") {
+  function catchUpVisibleConversations(reason: "resume" | "focus" = "resume", skippedThrough = 0) {
     if (!state.host || isBrowserOffline() || !isRemoteOrNonLoopback()) return;
     // Native resume may run before the WebView becomes visible, after the
     // original visibility listener was detached by suspend().
@@ -3570,9 +3569,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     for (const id of observedAgentIds ?? Object.keys(state.conversations)) {
       const conv = state.conversations[id];
       if (!conv || conv.hasNewer) continue;
-      if (reason === "cursor" && conv.seq !== undefined && conv.seq >= state.seq) continue;
+      if (skippedThrough && conv.seq !== undefined && conv.seq >= skippedThrough) continue;
       const pending = loading.get(id);
-      if (pending && pending.aroundTurn === undefined) pending.coverThrough = state.seq;
+      if (pending && pending.aroundTurn === undefined) {
+        pending.coverThrough = Math.max(pending.coverThrough ?? 0, skippedThrough || state.seq);
+      }
       void loadConversation(id, { silent: true, foreground: true });
     }
     if (reason !== "resume") return;
@@ -4993,7 +4994,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               // A filtered body advances the cursor explicitly or leaves a gap
               // before the next visible event. Contiguous notifications and
               // read markers alone do not warrant another conversation GET.
-              if (focusWrite && (e.type === "host.cursor" || e.seq > state.seq + 1)) focusWrite.skippedEvents = true;
+              if (focusWrite?.changedAgents) {
+                if (e.type === "host.cursor") focusWrite.skippedThrough = e.seq;
+                else if (e.seq > state.seq + 1) focusWrite.skippedThrough = e.seq - 1;
+              }
               lastSseEventId = String(e.seq);
               if (e.type === "turn.upserted" || e.type === "item.upserted" || e.type === "item.removed") {
                 recordConversationUpdate(e);
@@ -5121,6 +5125,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 const isActive =
                   e.agent.state === "running" || e.agent.state === "waiting" || e.agent.state === "pending";
                 const loadedConv = next.conversations[e.agent.id];
+                if (
+                  focusWrite?.skippedThrough &&
+                  observedAgentIds?.includes(e.agent.id) &&
+                  !isActive &&
+                  (wasActive || (e.agent.unread && !prevAgent?.unread))
+                ) {
+                  // Completion can arrive while the old filter still hides
+                  // this reply. Do not wait for the focus request to time out.
+                  catchUpVisibleConversations("focus", focusWrite.skippedThrough);
+                }
                 if (
                   currentProfile !== "local" &&
                   hasFocusFilter &&

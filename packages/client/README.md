@@ -67,7 +67,7 @@ Remote startup shares authenticated route selection between the snapshot and the
 
 Opening a conversation or resuming a visible remote session can fetch the latest messages while SSE reconnects. A silent tail request stalled for five seconds can be replaced on return. History and explicit navigation keep their requested windows. After three seconds hidden, observed tails refresh independently of the conditional snapshot requested after five seconds. Warm resume also starts this read alongside stream setup. The conversation cursor never advances the Host event cursor. If a concurrent snapshot skips past a pending response, the store requests the missing interval from the response cursor.
 
-The store retries a transient SSE focus update once with the latest selection. A missing stream, a focus timeout (at most five seconds by default), or a second transport failure reopens the stream with that selection. The store then checks the visible conversations for messages filtered out during the switch.
+The store retries a transient SSE focus update once with the latest selection. A missing stream, a focus timeout (at most five seconds by default), or a second transport failure reopens the stream with that selection. If an Agent finishes after the stream skipped events, the store can fetch its reply even before the focus update completes. Contiguous notifications and read markers alone do not trigger another message request.
 
 An accepted `agent.markRead` receipt clears the unread flag for the same Agent revision even if SSE is still catching up. A newer Agent event wins. Pet messages use the same 32 ms cache budget as Agent conversations. Drafts and memory load independently, and a late message page retains live changes received during the read.
 
