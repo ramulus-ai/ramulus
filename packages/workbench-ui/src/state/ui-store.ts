@@ -1818,7 +1818,7 @@ function boundOpenMap(open: Record<string, boolean>): Record<string, boolean> {
   return bounded;
 }
 
-function readPersistedUiState(storageKey: string): Partial<UiState> | null {
+export function readPersistedUiState(storageKey: string): Partial<UiState> | null {
   const storage = safeLocalStorage();
   if (!storage) return null;
   try {

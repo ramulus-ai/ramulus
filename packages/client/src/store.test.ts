@@ -369,6 +369,47 @@ describe("projection", () => {
 });
 
 describe("store", () => {
+  it.each(["accepted", "rejected", "newer activity"])(
+    "reconciles a mark-read receipt before SSE replay (%s)",
+    async (scenario) => {
+      const stream = eventStream();
+      const ack = deferred<Response>();
+      const unread = { ...agent, unread: true };
+      const store = makeStore(async (input) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/api/snapshot") return Response.json({ ...snapshot, agents: [unread] });
+        if (path === "/api/events") return stream.response();
+        if (path === "/api/commands") return ack.promise;
+        return new Response(null, { status: 404 });
+      });
+      await waitForState(store, (s) => s.connection === "live");
+      const read = store.command("agent.markRead", { agentId: agent.id }, "cmd-read");
+      expect(store.getState().agents[0]?.unread).toBe(false);
+      if (scenario === "newer activity") {
+        stream.send({ type: "agent.upserted", seq: 4, agent: { ...unread, updatedAt: 3 } });
+        await waitForState(store, (s) => s.seq === 4);
+      }
+      const rejected = scenario === "rejected";
+      ack.resolve(
+        Response.json({
+          commandId: "cmd-read",
+          status: rejected ? "rejected" : "accepted",
+          result: null,
+          error: rejected ? { code: "forbidden", message: "denied" } : null,
+          at: 2,
+        }),
+      );
+      await read;
+      expect(store.getState().agents[0]?.unread).toBe(scenario !== "accepted");
+      expect(store.getState().seq).toBe(scenario === "newer activity" ? 4 : 3);
+      if (scenario === "accepted") {
+        stream.send({ type: "agent.upserted", seq: 4, agent: { ...unread, updatedAt: 4 } });
+        await waitForState(store, (s) => s.seq === 4);
+        expect(store.getState().agents[0]?.unread).toBe(true);
+      }
+    },
+  );
+
   it("keeps a live command catalog out of drafts and evicts it when the native thread changes", async () => {
     const stream = eventStream();
     const store = makeStore(async (input) =>
