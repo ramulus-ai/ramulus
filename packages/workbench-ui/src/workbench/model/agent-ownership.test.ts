@@ -5,6 +5,7 @@ import {
   buildAgentOwnershipIndex,
   clustersIntersect,
   formatWorktreeOwnershipTooltip,
+  sidebarAgentWorktrees,
   summarizeOwnedSessions,
 } from "./agent-ownership.ts";
 
@@ -52,6 +53,34 @@ function makeAgent(overrides: Partial<Agent> & Pick<Agent, "id" | "title">): Age
 }
 
 describe("agent-ownership index", () => {
+  it("places the intact conversation tree under its latest worktree and falls back when it disappears", () => {
+    const home = makeWs({ id: "home", name: "Main", primary: true });
+    const creator = makeAgent({ id: "a", workspaceId: home.id, title: "Creator" });
+    const child = makeAgent({ id: "child", workspaceId: home.id, parentId: creator.id, title: "Child" });
+    const older = makeWs({ id: "older", name: "A", worktree: true, createdByAgentId: creator.id });
+    const newer = { ...older, id: "newer", createdAt: 200 };
+    const other = { ...older, id: "other", createdByAgentId: child.id };
+    const agents = [child, creator];
+    const placements = (workspaces: Workspace[]) => sidebarAgentWorktrees(agents, [home, other, ...workspaces]);
+    expect(placements([newer, older])).toEqual(
+      new Map([
+        [creator.id, newer.id],
+        [child.id, newer.id],
+      ]),
+    );
+    expect(placements([older, { ...newer, archived: true }]).get(creator.id)).toBe(older.id);
+    expect(placements([]).size).toBe(0);
+    expect(placements([{ ...older, projectId: "another-project" }]).size).toBe(0);
+    expect(creator.workspaceId).toBe(home.id);
+  });
+
+  it("never links to a similarly named Agent on another Host", () => {
+    const ws = makeWs({ id: "remote~wt", name: "Topic", worktree: true, createdByAgentId: "remote~a" });
+    const agents = [makeAgent({ id: "other~a", title: "Other" })];
+    const index = buildAgentOwnershipIndex({ agents, workspaces: [ws], t: mockT });
+    expect(index.worktreeInfo.get(ws.id)?.avatarAgents).toEqual([]);
+  });
+
   it("groups owned runtime sessions by Agent with multi-Host scoped ID fallback and computes constellation clusters across Worktrees", () => {
     const mainWs = makeWs({ id: "w-main", name: "ramulus", primary: true, branch: "main" });
     const emptyWt = makeWs({
@@ -255,6 +284,7 @@ describe("agent-ownership index", () => {
     expect(index.clusterOfAgent("a-2-w")).toBe("a-2");
     const busyInfo = index.worktreeInfo.get("w-busy");
     expect(busyInfo?.residentAgents.map((a) => a.id)).toEqual(["a-2-w"]);
+    expect(busyInfo?.avatarAgents.map((a) => a.id)).toEqual(["a-2", "a-2-w"]);
     expect(clustersIntersect(busyInfo?.clusterKeys, "a-2")).toBe(true);
     expect(clustersIntersect(emptyInfo?.clusterKeys, "a-1")).toBe(true);
     expect(clustersIntersect(busyInfo?.clusterKeys, "a-1")).toBe(false);

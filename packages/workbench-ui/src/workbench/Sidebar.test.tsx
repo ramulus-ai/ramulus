@@ -351,6 +351,9 @@ describe("rebuilt destination sidebars", () => {
       const needs = filters.getByRole("button", { name: "需要你" });
       const search = screen.getByRole("textbox", { name: "筛选 Agent 或工作区" });
 
+      fireEvent.change(search, { target: { value: "渲染器实验" } });
+      expect(needs.querySelector(".sb-seg-dot")).toBeTruthy();
+      expect(screen.getByRole("treeitem", { name: /^审阅渲染器订阅清理/ })).toBeTruthy();
       fireEvent.change(search, { target: { value: "双语链接对齐" } });
       expect(needs.querySelector(".sb-seg-dot")).toBeNull();
       const projectRow = screen.getByRole("treeitem", { name: "Ramulus" });

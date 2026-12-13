@@ -24,10 +24,8 @@ export interface WorktreeOwnershipInfo {
   creatorAgent: Agent | null;
   residentAgents: Agent[];
   supervisors: Agent[];
-  /** Compact micro-avatar list (at most 2 agents: active residents prioritized, falling back to creator). */
+  /** Up to two shortcuts, with the active creator first, then residents in status order. */
   avatarAgents: Agent[];
-  /** Number of additional active resident agents beyond `avatarAgents`. */
-  overflowCount: number;
   /** True when the worktree has 0 active resident agents and displays only its creator Agent. */
   creatorOnly: boolean;
   /** True when `creatorOnly` and the creator Agent is archived (cleanup signal). */
@@ -88,6 +86,44 @@ export function resolveAgentById(
     if (sameHost) return sameHost;
   }
   return candidates[0] ?? null;
+}
+
+/** Place each conversation tree once, without changing the workspace used to open its tabs. */
+export function sidebarAgentWorktrees(agents: readonly Agent[], workspaces: readonly Workspace[]): Map<string, string> {
+  const latest = new Map<string, Workspace>();
+  for (const ws of workspaces) {
+    if (!ws.worktree || ws.primary || ws.archived || !ws.createdByAgentId) continue;
+    const previous = latest.get(ws.createdByAgentId);
+    if (
+      !previous ||
+      ws.createdAt > previous.createdAt ||
+      (ws.createdAt === previous.createdAt && ws.id > previous.id)
+    ) {
+      latest.set(ws.createdByAgentId, ws);
+    }
+  }
+  const result = new Map<string, string>();
+  if (!latest.size) return result;
+  const byId = new Map(workspaces.map((ws) => [ws.id, ws]));
+  const children = new Map<string, string[]>();
+  for (const agent of agents) {
+    if (agent.parentId) {
+      const siblings = children.get(agent.parentId);
+      if (siblings) siblings.push(agent.id);
+      else children.set(agent.parentId, [agent.id]);
+      continue;
+    }
+    const target = latest.get(agent.id);
+    if (!target || target.id === agent.workspaceId) continue;
+    const home = byId.get(agent.workspaceId);
+    if (!home || home.archived || home.hostId !== target.hostId || home.projectId !== target.projectId) continue;
+    result.set(agent.id, target.id);
+  }
+  // Map iteration also visits newly appended descendants, regardless of snapshot order.
+  for (const [id, workspaceId] of result) {
+    for (const child of children.get(id) ?? []) result.set(child, workspaceId);
+  }
+  return result;
 }
 
 export function buildAgentOwnershipIndex({
@@ -213,7 +249,8 @@ export function buildAgentOwnershipIndex({
   const worktreeInfo = new Map<string, WorktreeOwnershipInfo>();
   for (const ws of workspaces) {
     if (ws.archived) continue;
-    const creatorAgent = resolveAgent(ws.createdByAgentId);
+    // The SDK scopes both IDs. A raw-ID fallback could open a different Host's conversation.
+    const creatorAgent = ws.createdByAgentId ? (byId.get(ws.createdByAgentId) ?? null) : null;
     if (creatorAgent) linkAgentWorktree(creatorAgent, ws);
 
     const residentAgents = residentsByWs.get(ws.id) ?? [];
@@ -230,8 +267,12 @@ export function buildAgentOwnershipIndex({
 
     const creatorOnly = residentAgents.length === 0 && creatorAgent !== null;
     const creatorArchived = creatorOnly && Boolean(creatorAgent?.archived);
-    const avatarAgents = residentAgents.length > 0 ? residentAgents.slice(0, 2) : creatorAgent ? [creatorAgent] : [];
-    const overflowCount = residentAgents.length > 2 ? residentAgents.length - 2 : 0;
+    const includeCreator = creatorAgent && !creatorAgent.archived && creatorAgent.workspaceId !== ws.id;
+    const avatarAgents = includeCreator
+      ? [creatorAgent, ...residentAgents.slice(0, 1)]
+      : creatorOnly
+        ? [creatorAgent]
+        : residentAgents.slice(0, 2);
 
     worktreeInfo.set(ws.id, {
       workspaceId: ws.id,
@@ -239,7 +280,6 @@ export function buildAgentOwnershipIndex({
       residentAgents,
       supervisors,
       avatarAgents,
-      overflowCount,
       creatorOnly,
       creatorArchived,
       clusterKeys,
