@@ -24,12 +24,6 @@ export interface WorktreeOwnershipInfo {
   creatorAgent: Agent | null;
   residentAgents: Agent[];
   supervisors: Agent[];
-  /** Up to two shortcuts, with the active creator first, then residents in status order. */
-  avatarAgents: Agent[];
-  /** True when the worktree has 0 active resident agents and displays only its creator Agent. */
-  creatorOnly: boolean;
-  /** True when `creatorOnly` and the creator Agent is archived (cleanup signal). */
-  creatorArchived: boolean;
   /** Constellation cluster keys associated with this worktree (supports M:N relationships). */
   clusterKeys: Set<string>;
 }
@@ -265,23 +259,11 @@ export function buildAgentOwnershipIndex({
     for (const a of residentAgents) addCluster(a);
     for (const a of supervisors) addCluster(a);
 
-    const creatorOnly = residentAgents.length === 0 && creatorAgent !== null;
-    const creatorArchived = creatorOnly && Boolean(creatorAgent?.archived);
-    const includeCreator = creatorAgent && !creatorAgent.archived && creatorAgent.workspaceId !== ws.id;
-    const avatarAgents = includeCreator
-      ? [creatorAgent, ...residentAgents.slice(0, 1)]
-      : creatorOnly
-        ? [creatorAgent]
-        : residentAgents.slice(0, 2);
-
     worktreeInfo.set(ws.id, {
       workspaceId: ws.id,
       creatorAgent,
       residentAgents,
       supervisors,
-      avatarAgents,
-      creatorOnly,
-      creatorArchived,
       clusterKeys,
     });
   }
@@ -320,28 +302,26 @@ export function summarizeOwnedSessions(sessions: readonly RuntimeSessionView[]):
   return { terminals, browsers, computers, attention, error };
 }
 
+export function formatWorktreeCreator(creator: Agent, t: T): string {
+  return creator.archived
+    ? t("wt.owner.createdByArchived", { name: creator.title })
+    : t("wt.owner.createdBy", { name: creator.title });
+}
+
 /** Formats a rich full-name tooltip describing a Worktree's creator, resident Agents, and supervisors. */
 export function formatWorktreeOwnershipTooltip(info: WorktreeOwnershipInfo | undefined, t: T): string | null {
   if (!info) return null;
   const parts: string[] = [];
-  if (info.residentAgents.length > 0) {
+  if (info.creatorAgent) parts.push(formatWorktreeCreator(info.creatorAgent, t));
+  const creatorIsSoleResident =
+    info.residentAgents.length === 1 && info.residentAgents[0]?.id === info.creatorAgent?.id;
+  if (info.residentAgents.length > 0 && !creatorIsSoleResident) {
     const names = info.residentAgents
       .slice(0, 3)
       .map((a) => a.title)
       .join(", ");
     const suffix = info.residentAgents.length > 3 ? ` +${info.residentAgents.length - 3}` : "";
     parts.push(t("wt.owner.residents", { names: `${names}${suffix}` }));
-  }
-  if (info.creatorAgent) {
-    const alreadySingleResident =
-      info.residentAgents.length === 1 && info.residentAgents[0]?.id === info.creatorAgent.id;
-    if (!alreadySingleResident) {
-      parts.push(
-        info.creatorAgent.archived
-          ? t("wt.owner.createdByArchived", { name: info.creatorAgent.title })
-          : t("wt.owner.createdBy", { name: info.creatorAgent.title }),
-      );
-    }
   }
   if (info.supervisors.length > 0) {
     const sup = info.supervisors

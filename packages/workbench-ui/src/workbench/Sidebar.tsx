@@ -93,6 +93,7 @@ import { useAgentLabel } from "./labels.ts";
 import {
   buildAgentOwnershipIndex,
   clustersIntersect,
+  formatWorktreeCreator,
   formatWorktreeOwnershipTooltip,
   sidebarAgentWorktrees,
   summarizeOwnedSessions,
@@ -2223,33 +2224,26 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                       const wtConstellationHit = Boolean(
                         hoverClusters && wtOwner && clustersIntersect(wtOwner.clusterKeys, hoverClusters),
                       );
-                      const wsOwnerSignals =
-                        wtOwner && wtOwner.avatarAgents.length > 0 ? (
-                          <span
-                            className={`ws-wt-owners${wtOwner.creatorOnly ? " is-creator-only" : ""}${wtOwner.creatorArchived ? " is-archived" : ""}`}
-                          >
-                            {wtOwner.avatarAgents.map((a) => {
-                              const tip = t("shell.openDest", { name: a.title });
-                              return (
-                                <button
-                                  type="button"
-                                  key={a.id}
-                                  className="ws-wt-owner-dot"
-                                  aria-label={tip}
-                                  data-tip={tip}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    const key = agentKey(a.id);
-                                    const pane = paneOfKey(api.group(), key);
-                                    api.openTab(key, { dest: "workbench", ...(pane ? { paneId: pane.id } : {}) });
-                                  }}
-                                >
-                                  <AgentMark agent={a} label={label.mark(a)} stateLabel={label.state(a)} />
-                                </button>
-                              );
-                            })}
-                          </span>
-                        ) : null;
+                      const creator = wtOwner?.creatorAgent;
+                      const creatorTip = creator
+                        ? `${formatWorktreeCreator(creator, t)} · ${t("orch.openAgent")}`
+                        : undefined;
+                      const creatorShortcut = creator ? (
+                        <button
+                          type="button"
+                          className={creator.archived ? "ws-wt-owner-dot is-archived" : "ws-wt-owner-dot"}
+                          aria-label={creatorTip}
+                          data-tip={creatorTip}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const key = agentKey(creator.id);
+                            const pane = paneOfKey(api.group(), key);
+                            api.openTab(key, { dest: "workbench", ...(pane ? { paneId: pane.id } : {}) });
+                          }}
+                        >
+                          <AgentMark agent={creator} label={label.mark(creator)} stateLabel={label.state(creator)} />
+                        </button>
+                      ) : null;
 
                       const unavHasNext =
                         items.length > 0 || wsPendingForks.length > 0 || wsSessions.length > 0 || meta.hasDirectChildWt;
@@ -2411,13 +2405,13 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                             aria={joinLocalizedClauses([ws.name, project.name, hostName], locale)}
                             tip={[
                               wtOwnerTip,
-                              (hostName || wsOwnerSignals) && ws.branch && ws.name !== ws.branch ? ws.branch : null,
+                              (hostName || creator) && ws.branch && ws.name !== ws.branch ? ws.branch : null,
                               depth >= 2 && parentBranch ? t("wt.lineageFrom", { branch: parentBranch }) : null,
                               ws.path,
                             ]
                               .filter(Boolean)
                               .join(" · ")}
-                            signals={wsOwnerSignals}
+                            signals={creatorShortcut}
                             meta={items.length ? String(items.length) : ""}
                             metaCls={wsCollapsedAtt ? "ws-count is-att" : "ws-count"}
                             onContextMenu={(e) => {

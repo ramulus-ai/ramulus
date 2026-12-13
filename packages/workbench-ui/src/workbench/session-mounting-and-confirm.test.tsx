@@ -233,7 +233,7 @@ describe("Agent session mounting, Worktree ownership marks, and terminal close d
       n.textContent?.includes(emptyWorktree.name),
     ) as HTMLElement;
     expect(wtNode).toBeTruthy();
-    expect(wtNode.querySelector(".ws-wt-owners.is-creator-only")).toBeTruthy();
+    expect(wtNode.querySelectorAll("button.ws-wt-owner-dot")).toHaveLength(1);
 
     // Hovering the worktree with mouse activates Constellation Highlight on both worktree and owning Agent
     const wtRow = wtNode.querySelector(".row.ws") as HTMLElement;

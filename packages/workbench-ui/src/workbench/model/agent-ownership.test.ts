@@ -78,7 +78,7 @@ describe("agent-ownership index", () => {
     const ws = makeWs({ id: "remote~wt", name: "Topic", worktree: true, createdByAgentId: "remote~a" });
     const agents = [makeAgent({ id: "other~a", title: "Other" })];
     const index = buildAgentOwnershipIndex({ agents, workspaces: [ws], t: mockT });
-    expect(index.worktreeInfo.get(ws.id)?.avatarAgents).toEqual([]);
+    expect(index.worktreeInfo.get(ws.id)?.creatorAgent).toBeNull();
   });
 
   it("groups owned runtime sessions by Agent with multi-Host scoped ID fallback and computes constellation clusters across Worktrees", () => {
@@ -267,24 +267,25 @@ describe("agent-ownership index", () => {
     expect(sum).toEqual({ terminals: 1, browsers: 1, computers: 0, attention: true, error: false });
     expect(index.sessionsByAgent.get("a-2-w")?.map((s) => s.id)).toEqual(["c-1"]);
 
-    // Empty worktree created by a-1 shows creatorOnly micro-avatar & tooltip
     const emptyInfo = index.worktreeInfo.get("w-empty");
-    expect(emptyInfo?.creatorOnly).toBe(true);
-    expect(emptyInfo?.creatorArchived).toBe(false);
-    expect(emptyInfo?.avatarAgents.map((a) => a.id)).toEqual(["a-1"]);
+    expect(emptyInfo?.creatorAgent).toBe(a1);
     expect(formatWorktreeOwnershipTooltip(emptyInfo, mockT)).toContain('wt.owner.createdBy:{"name":"Fix OAuth"}');
 
-    // Archived creator worktree flags creatorArchived
     const oldInfo = index.worktreeInfo.get("w-old");
-    expect(oldInfo?.creatorOnly).toBe(true);
-    expect(oldInfo?.creatorArchived).toBe(true);
+    expect(oldInfo?.creatorAgent).toBe(aOld);
+    expect(formatWorktreeOwnershipTooltip(oldInfo, mockT)).toContain(
+      'wt.owner.createdByArchived:{"name":"Legacy Cleanup"}',
+    );
 
     // Cross-tree delegated worker shares constellation cluster with its supervisor & worktree
     expect(index.clusterOfAgent("a-2")).toBe("a-2");
     expect(index.clusterOfAgent("a-2-w")).toBe("a-2");
     const busyInfo = index.worktreeInfo.get("w-busy");
     expect(busyInfo?.residentAgents.map((a) => a.id)).toEqual(["a-2-w"]);
-    expect(busyInfo?.avatarAgents.map((a) => a.id)).toEqual(["a-2", "a-2-w"]);
+    expect(busyInfo?.creatorAgent).toBe(a2);
+    expect(formatWorktreeOwnershipTooltip(busyInfo, mockT)).toBe(
+      'wt.owner.createdBy:{"name":"Refactor Sync"} · wt.owner.residents:{"names":"Migrate Storage"}',
+    );
     expect(clustersIntersect(busyInfo?.clusterKeys, "a-2")).toBe(true);
     expect(clustersIntersect(emptyInfo?.clusterKeys, "a-1")).toBe(true);
     expect(clustersIntersect(busyInfo?.clusterKeys, "a-1")).toBe(false);

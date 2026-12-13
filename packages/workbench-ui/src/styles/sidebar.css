@@ -2685,21 +2685,15 @@
   background: color-mix(in oklab, var(--danger) 14%, transparent);
 }
 
-/* Keep the shortcut still as the workspace actions slide into view. */
-.ws-wt-owners {
-  display: inline-flex;
-  align-items: center;
-  flex: none;
-  order: 1;
-  gap: 2px;
-}
-
-.ws-wt-owners ~ .row-chev {
+/* Keep the creator shortcut still as the workspace actions slide into view. */
+.ws-wt-owner-dot ~ .row-chev {
   order: 2;
 }
 
 .ws-wt-owner-dot {
   display: inline-flex;
+  flex: none;
+  order: 1;
   align-items: center;
   justify-content: center;
   width: var(--owner-target, 24px);
@@ -2751,41 +2745,29 @@
   mask-image: none;
 }
 
-.ws-wt-owners.is-creator-only .ws-wt-owner-dot {
-  opacity: 0.78;
-}
-
-.ws-wt-owners.is-archived .ws-wt-owner-dot {
+.ws-wt-owner-dot.is-archived {
   opacity: 0.48;
   filter: grayscale(0.4);
 }
 
-.sbb[data-tree="rails"] .row.ws > .row-pill:has(> .ws-wt-owners) {
+.sbb[data-tree="rails"] .row.ws > .row-pill:has(> .ws-wt-owner-dot) {
   container: worktree / inline-size;
 }
 
-.sbb[data-tree="rails"] .ws-two:has(~ .ws-wt-owners) {
+.sbb[data-tree="rails"] .ws-two:has(~ .ws-wt-owner-dot) {
   container: worktree-title / inline-size;
 }
 
-@container worktree-title (width < 140px) {
+/* Leave enough room for the worktree name before adding a branch chip. */
+@container worktree-title (width < 180px) {
   .sbb[data-tree="rails"] .ws-two .l2:has(.ws-br) {
     display: none;
   }
 }
 
 @container worktree (width < 300px) {
-  .sbb[data-tree] .row.ws > .row-pill > .ws-wt-owners ~ .row-meta-slot {
+  .sbb[data-tree] .row.ws > .row-pill > .ws-wt-owner-dot ~ .row-meta-slot {
     display: var(--owner-secondary, grid);
-  }
-  .ws-wt-owner-dot + .ws-wt-owner-dot {
-    display: var(--owner-secondary, inline-flex);
-  }
-}
-
-@container worktree (width < 230px) {
-  .ws-wt-owner-dot + .ws-wt-owner-dot {
-    display: none;
   }
 }
 
