@@ -100,6 +100,8 @@ node scripts/npm/pack.mjs launcher --version "$version" --out "$out"
 5. npm 仅发布 `ramulus-ai`、`@ramulus-ai/sdk`、`@ramulus-ai/relay`、`@ramulus-ai/plugin-sdk` 和 `@ramulus-ai/create-plugin`。为每个包配置只能暂存的可信发布者，指定 `ramulus-ai/ramulus`、`npm-stage.yml` 和 `npm-staging`。在 main 上逐个运行[提交已验证的 npm 包](../../../.github/workflows/npm-stage.yml)。复核人批准后，任务重查附注标签对应提交的主干 CI 和文件证明，再暂存原始归档。仅稳定版使用 `latest`。
 6. 从 `npm stage list --json` 核对包名、版本、标签、发布者和校验值。等待验证结束后[使用双重验证批量批准](https://docs.npmjs.com/staged-publishing/)。逐个检查注册表标签、SHA-512 完整性与原始压缩包是否一致，并测试全新安装。若部分失败，先核对各项结果再重试。
 
+遇到 `ENEEDAUTH` 时，逐包核对 npm 的[可信发布者](https://docs.npmjs.com/trusted-publishers/)配置，包括组织、仓库、工作流文件名、环境名称和暂存权限。复核已有暂存结果后再重试，不要把个人登录令牌放入 CI。
+
 ## 随包许可与声明
 
 锁定依赖安装后运行 `pnpm check:licenses`、`pnpm computer:check-licenses` 和 `node --test scripts/distribution-notices.test.mjs`。检查会解析带括号的 SPDX 表达式，并按版本和许可声明匹配已审查的例外。新增例外时核查原始发布包，记录授权依据，补充回归测试。

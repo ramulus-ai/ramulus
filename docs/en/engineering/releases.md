@@ -100,6 +100,8 @@ node scripts/npm/pack.mjs launcher --version "$version" --out "$out"
 5. Publish only `ramulus-ai`, `@ramulus-ai/sdk`, `@ramulus-ai/relay`, `@ramulus-ai/plugin-sdk` and `@ramulus-ai/create-plugin` to npm. Configure a staging-only trusted publisher for each package using `ramulus-ai/ramulus`, `npm-stage.yml` and `npm-staging`. Run [Stage verified npm packages](../../../.github/workflows/npm-stage.yml) on main for each package. After review, the job rechecks main CI on the annotated tag’s commit and file attestations before staging the original archive. Use `latest` only for stable versions.
 6. Inspect `npm stage list --json` and match package names, versions, tags, publishers and checksums. Wait for validation and [approve the batch with 2FA](https://docs.npmjs.com/staged-publishing/). Check each registry tag and SHA-512 integrity against the archive and test a clean install. Check partial results before retrying.
 
+For `ENEEDAUTH`, check the [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for each npm package, including organization, repository, workflow filename, environment and staging permission. Inspect existing staged versions before retrying. Keep personal login tokens out of CI.
+
 ## Distribution notices
 
 Run `pnpm check:licenses`, `pnpm computer:check-licenses` and `node --test scripts/distribution-notices.test.mjs` against the frozen installation. The checks evaluate grouped SPDX expressions and pin package exceptions to reviewed versions and license declarations. For any new exception, inspect the original archive, document the grant and add a regression test.
