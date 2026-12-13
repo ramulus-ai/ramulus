@@ -245,7 +245,7 @@ mod imp {
                         Texture2D: Default::default(),
                     },
                 };
-                let mut make_slot = || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
+                let make_slot = || -> Result<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)> {
                     let mut tex = None;
                     d3d.device.CreateTexture2D(&tex_desc, None, Some(&mut tex))?;
                     let tex = tex.ok_or_else(|| anyhow!("CreateTexture2D(NV12) None"))?;

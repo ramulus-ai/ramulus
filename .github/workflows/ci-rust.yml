@@ -94,11 +94,23 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' || inputs.macos }}
     runs-on: macos-15
     timeout-minutes: 25
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Select the newest installed Xcode on macOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          developer=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' | sort -V | tail -1)
+          test -n "$developer"
+          export DEVELOPER_DIR="$developer/Contents/Developer"
+          xcodebuild -version
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
