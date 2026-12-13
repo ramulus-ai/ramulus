@@ -281,7 +281,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     () => buildDeviceEnvironment(seats.tier, api.platform.kind, inputModality, os),
     [seats.tier, api.platform.kind, inputModality, os],
   );
-  const fitKeyboardViewport = api.platform.kind === "web" && !seats.compact && env.keyboardAware;
+  const fitKeyboardViewport = api.platform.kind === "web" && env.keyboardAware;
   const keyboardAware = env.keyboardAware || initialKeyboardAware;
   useSyncShellFormTier(api, seats.tier);
   const key = useActiveKey();
@@ -1433,6 +1433,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       beginShellSwipe("touch", touch.identifier, touch.clientX, touch.clientY, e.timeStamp, e.target);
     }
     if (swipeRef.current?.source !== "touch") return;
+    removeTouchMove.current?.();
+    removeTouchMove.current = null;
     const el = e.currentTarget;
     const contacts = watchSingleTouch(abortAnySwipe);
     const onMove = (event: TouchEvent) => {
