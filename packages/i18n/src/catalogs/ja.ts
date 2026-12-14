@@ -3567,6 +3567,15 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.path.lan": "LAN",
   "host.path.tailscale": "Tailscale",
   "host.path.relay": "Relay",
+  "host.direct.checking": "直接接続を確認中…",
+  "host.direct.retrying": "Relay を使用中です。直接接続を自動で再試行します。",
+  "host.direct.unavailable": "ホストまたは端末で直接接続を利用できません。",
+  "host.path.direct": "直接",
+  "host.path.directHint":
+    "自動モードでは Cloudflare STUN で直接接続を試みます。ペアリングした端末同士で IP アドレスが見える場合があります。",
+  "remoteAccess.natTraversal": "NAT 越えによる直接接続を許可",
+  "remoteAccess.natTraversalSub":
+    "Relay でのペアリング後、Cloudflare STUN でより速い直接接続を試みます。互いの IP アドレスが見える場合があります。",
   "host.routeActive": "現在の経路：{path}",
   "host.checkRoutes": "経路を確認",
   "host.pathReachable": "到達可能",
@@ -6877,6 +6886,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "sys.runtimeSource.missing": "未インストール",
   "sys.action.install": "インストール",
   "sys.action.repair": "修復",
+  "sys.action.reinstall": "再インストール",
   "sys.action.installing": "インストール中…",
   "sys.installSuccess": "{runtime} の準備が完了しました。",
   "sys.installFailed": "{runtime} のインストールに失敗しました: {message}",
@@ -7999,6 +8009,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "sys.cli.summary.pathReady": "PATH で利用可能",
   "sys.cli.summary.pathPending": "PATH の設定が未完了",
   "sys.cli.summary.needsRepair": "要対応",
+  "sys.cli.summary.shadowed": "PATH 優先順位",
   "sys.cli.banner.inAppTitle": "Ramulus 内に標準搭載・利用可能",
   "sys.cli.banner.inAppDesc":
     "アプリ内の Agent、Worktree、PC 自動化は自動で動作します。外部ターミナルや独立した Agent から使う場合のみ、両方のコマンドをグローバル PATH に追加してください（シェル設定は編集されません）。",
@@ -8014,7 +8025,12 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "sys.cli.banner.repairTitle": "グローバル CLI シムの修復が必要です",
   "sys.cli.banner.conflictTitle": "CLI インストール先にファイルが競合しています",
   "sys.cli.banner.repairDesc":
-    "既存のグローバルシムが古いか、PATH 上の別ファイルに隠れているか、他ファイルと競合しています。アプリ内の機能には影響しません。ワンクリックで修復できます。",
+    "既存のグローバルシムが古い Ramulus ランタイムまたはエントリポイントを指しています。アプリ内の機能には影響しません。ワンクリックで更新できます。",
+  "sys.cli.banner.conflictDesc":
+    "この CLI インストール先には別のファイルが既に存在します。アプリ内の機能には影響しません。下のパスを確認してから置き換えてください。",
+  "sys.cli.banner.shadowedTitle": "PATH 内の別のコマンドが優先されています",
+  "sys.cli.banner.shadowedDesc":
+    "アプリ内の機能には影響しません。下に表示されている同名ファイルを削除するか、{dir} をシェルの PATH の先頭に配置してください：",
   "sys.cli.banner.syncComputerTitle": "ramulus は準備完了です — ramulus-computer を PATH に同期できます",
   "sys.cli.banner.syncComputerDesc":
     "アプリ内の PC 自動化は通常通り動作します。同期すると、ネイティブの ramulus-computer ドライバーも {dir} にリンクされます。",

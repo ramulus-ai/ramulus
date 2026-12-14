@@ -3559,6 +3559,15 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.path.lan": "LAN",
   "host.path.tailscale": "Tailscale",
   "host.path.relay": "Relay",
+  "host.direct.checking": "Checking the direct connection…",
+  "host.direct.retrying": "Using Relay. Direct connection will retry automatically.",
+  "host.direct.unavailable": "This Host or device isn’t offering a direct connection.",
+  "host.path.direct": "Direct",
+  "host.path.directHint":
+    "Automatic tries a direct connection using Cloudflare STUN. Paired devices may see each other’s IP address.",
+  "remoteAccess.natTraversal": "Allow direct connections through NAT",
+  "remoteAccess.natTraversalSub":
+    "After pairing over Relay, try a faster path using Cloudflare STUN. Each device may see the other’s IP address.",
   "host.routeActive": "Active path: {path}",
   "host.checkRoutes": "Check paths",
   "host.pathReachable": "Reachable",
@@ -6872,6 +6881,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sys.runtimeSource.missing": "Missing",
   "sys.action.install": "Install",
   "sys.action.repair": "Repair",
+  "sys.action.reinstall": "Reinstall",
   "sys.action.installing": "Installing…",
   "sys.installSuccess": "{runtime} is ready.",
   "sys.installFailed": "Failed to install {runtime}: {message}",
@@ -7989,6 +7999,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sys.cli.summary.pathReady": "Ready in PATH",
   "sys.cli.summary.pathPending": "PATH step left",
   "sys.cli.summary.needsRepair": "Needs attention",
+  "sys.cli.summary.shadowed": "PATH precedence",
   "sys.cli.banner.inAppTitle": "Built-in and ready inside Ramulus",
   "sys.cli.banner.inAppDesc":
     "In-app Agents, Worktrees, and Computer automation work automatically. Add both commands to global PATH only for external terminals or standalone Agents (without editing shell config).",
@@ -8004,7 +8015,12 @@ export const en: Record<keyof typeof zhCN, string> = {
   "sys.cli.banner.repairTitle": "Global CLI shim needs repair",
   "sys.cli.banner.conflictTitle": "File conflict at CLI target path",
   "sys.cli.banner.repairDesc":
-    "An existing global shim is outdated, shadowed on PATH, or conflicts with another file. In-app features are unaffected; repair it in one click.",
+    "An existing global shim points to an older Ramulus runtime or entrypoint. In-app features are unaffected; refresh it in one click.",
+  "sys.cli.banner.conflictDesc":
+    "Another file already exists at this CLI target path. In-app features are unaffected; review the path below before replacing it.",
+  "sys.cli.banner.shadowedTitle": "Another command takes precedence in PATH",
+  "sys.cli.banner.shadowedDesc":
+    "In-app features are unaffected. Remove the shadowing executable shown below, or place {dir} earlier in your shell PATH:",
   "sys.cli.banner.syncComputerTitle": "ramulus is ready — sync ramulus-computer to PATH",
   "sys.cli.banner.syncComputerDesc":
     "In-app Computer automation works as usual; sync to also link the native ramulus-computer driver into {dir}.",

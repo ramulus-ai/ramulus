@@ -195,6 +195,9 @@ export interface HostSourceSummary {
   local: boolean;
   enabled: boolean;
   path: RouteKind | null;
+  /** Only "active" moves application traffic off the authorized Relay path. */
+  directState?: "checking" | "active" | "retrying" | "unavailable";
+  allowNatTraversal?: boolean;
   observations: RouteObservation[];
   observedAt: number | null;
   capabilities: readonly DeviceCapability[] | null;
@@ -219,6 +222,7 @@ export interface HostDirectory {
   remove(key: string): Promise<void>;
   connect(key: string, enabled: boolean): Promise<void>;
   setMode(key: string, mode: RouteKind | "auto"): Promise<void>;
+  setNatTraversal?(key: string, enabled: boolean): Promise<void>;
   setAlias(key: string, alias: string | null): Promise<void>;
   /** Auto-heals stale LAN/Tailscale/Relay routes for already-paired Hosts whose Ed25519 identity matches the Cloud Host Directory. */
   reconcileCloudHostRoutes?(cloudHosts: readonly CloudHostDirectoryEntry[]): Promise<number>;
@@ -1689,6 +1693,7 @@ export function createHostDirectoryStore(
     const ref = sourceId(raw, entry.binding);
     const host = project(entry).host;
     const path = entry.transport?.path() ?? null;
+    const directState = entry.transport?.directState();
     const observations = entry.transport?.observations() ?? NO_OBSERVATIONS;
     const observedAt = entry.cached?.observedAt ?? null;
     const connection = entry.enabled
@@ -1712,6 +1717,7 @@ export function createHostDirectoryStore(
         entry.enabled,
         entry.binding,
         path,
+        directState,
         observations,
         observedAt,
         connection,
@@ -1735,6 +1741,10 @@ export function createHostDirectoryStore(
         paths: [...new Set(entry.binding?.routes.map((p) => p.kind) ?? [])],
         mode: entry.binding?.mode ?? "auto",
         path,
+        ...(directState ? { directState } : {}),
+        ...(entry.binding?.routes.some((r) => r.kind === "relay") && {
+          allowNatTraversal: entry.binding.allowNatTraversal !== false,
+        }),
         observations,
         observedAt,
         capabilities: entry.binding?.grant.capabilities ?? null,
@@ -2818,7 +2828,7 @@ export function createHostDirectoryStore(
       if (!t) return;
       if (handoff) void entry.store.recheck?.({ routeChanged: true });
       const obs = t.observations();
-      const healthSig = `${t.path() ?? ""}|${obs.map((o) => `${o.kind}:${o.status}:${o.error ?? ""}`).join(",")}`;
+      const healthSig = `${t.path() ?? ""}|${t.directState() ?? ""}|${obs.map((o) => `${o.kind}:${o.status}:${o.error ?? ""}`).join(",")}`;
       const rtt = t.activeRttMs();
       const rttChanged =
         (rtt === null) !== (lastTransportRtt === null) ||
@@ -3356,11 +3366,13 @@ export function createHostDirectoryStore(
             binding.mode === "auto" && oldMode !== "auto" && binding.routes.some((path) => path.kind === oldMode)
               ? oldMode
               : undefined;
-          if (preservedAlias !== undefined || preservedMode !== undefined) {
+          const preserveOptOut = binding.allowNatTraversal === undefined && current.binding.allowNatTraversal === false;
+          if (preservedAlias !== undefined || preservedMode !== undefined || preserveOptOut) {
             nextBinding = {
               ...binding,
               ...(preservedAlias !== undefined ? { alias: preservedAlias } : {}),
               ...(preservedMode !== undefined ? { mode: preservedMode } : {}),
+              ...(preserveOptOut && { allowNatTraversal: false }),
             };
           }
         }
@@ -3426,6 +3438,17 @@ export function createHostDirectoryStore(
         entry.transport.resetCooldowns();
         await entry.store.recheck?.({ resetBackoff: true });
       }
+    },
+    setNatTraversal(key, enabled) {
+      return changeBindings(async () => {
+        const entry = entries.get(key);
+        if (!entry?.binding || !entry.transport || (entry.binding.allowNatTraversal !== false) === enabled) return;
+        const binding = { ...entry.binding, allowNatTraversal: enabled };
+        await persist(key, { binding, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
+        entry.binding = binding;
+        entry.transport.setNatTraversal(enabled);
+        publish();
+      });
     },
     setAlias(key, alias) {
       return changeBindings(async () => {
@@ -3541,7 +3564,7 @@ export function createHostDirectoryStore(
         if (!entry.enabled) continue;
         if (entry.store.suspend) entry.store.suspend();
         else entry.store.stop();
-        entry.transport?.stop();
+        entry.transport?.suspend();
       }
     },
     resume() {
