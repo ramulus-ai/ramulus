@@ -5927,11 +5927,6 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "ペアリング済みのリモート Host とエグゼキューターを管理します。切断中も Host 上で作業は継続されます。",
   "companion.empty.noHostHint": "PC の Host に接続すると、コンパニオンを起動して会話できます。",
-  "companion.comingSoon.badge": "近日公開",
-  "companion.comingSoon.title": "Companion は近日公開予定です",
-  "companion.comingSoon.body":
-    "コンパニオン体験は現在調整中で、今後のリリースで公開予定です。ワークベンチと Agent はそのままご利用いただけます。",
-  "companion.comingSoon.backToWorkbench": "ワークベンチに戻る",
   "keys.group.conversation": "会話と Agent",
   "keys.group.view": "表示とビュー",
   "keys.group.pane": "ペイン限定",

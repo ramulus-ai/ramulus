@@ -2,7 +2,7 @@
 
 [English](../../en/architecture/identifiers-and-references.md) · [文档首页](../index.md) · [架构](../../../ARCHITECTURE.zh-CN.md)
 
-Ramulus 覆盖多个交互界面——工作台对话线程、Pet 对话流、历史记录预览、Spec 文档、多 Agent 编排图、CLI 命令以及跨 Host 深链。Agent 与外部运行时会在 Markdown 正文、汇报与转录中频繁产出实体 ID、原生会话 ID（Native Session ID）、跨界面引用链接、块级指令以及系统/运行时协议标签。
+Ramulus 覆盖多个交互界面——工作台对话线程、Companion 对话流、历史记录预览、Spec 文档、多 Agent 编排图、CLI 命令以及跨 Host 深链。Agent 与外部运行时会在 Markdown 正文、汇报与转录中频繁产出实体 ID、原生会话 ID（Native Session ID）、跨界面引用链接、块级指令以及系统/运行时协议标签。
 
 本文档定义跨越 `@ramulus/core`、`@ramulus/client`、`@ramulus/host`、`@ramulus/cli`、`@ramulus/profile` 与 `@ramulus/workbench-ui` 的统一语法契约、解析管线、Store 实时归属规则、UI 胶囊渲染、多出口降级以及教导 AI 规范输出的策略。
 
@@ -16,16 +16,16 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 | --- | --- | --- | --- |
 | Agent 对话 | `a-` | `ramulus://agent/[<hostId>/]<agentId>` | 工作台 `agent:<id>` 标签页 |
 | Ramulus 会话 | `ramulus:<agentId>` | `ramulus://session/ramulus/<agentId>[?host=<hostId>]` | 工作台 `agent:<id>` 标签页（或历史预览） |
-| 原生会话（Native Session） | `native:[<hostId>:]<exec>:<nativeId>`、`<exec>:<nativeId>`、`custom:<slug>:<nativeId>`、裸 `nativeId` | `ramulus://session/native/<exec>/<encodedNativeId>[?host=<hostId>]` | 已托管时直达关联 Agent/Pet 标签页；否则跳转至 History 按 `nativeId` 检索 |
-| Workspace / Worktree | `w-`、`petfs_*`、`hostfs_*` | `ramulus://workspace/<workspaceId>`（别名 `worktree`） | 打开对应工作区活跃 Agent 或新建草稿 |
+| 原生会话（Native Session） | `native:[<hostId>:]<exec>:<nativeId>`、`<exec>:<nativeId>`、`custom:<slug>:<nativeId>`、裸 `nativeId` | `ramulus://session/native/<exec>/<encodedNativeId>[?host=<hostId>]` | 已托管时直达关联 Agent/Companion 标签页；否则跳转至 History 按 `nativeId` 检索 |
+| Workspace / Worktree | `w-`、`companionfs_*`、`hostfs_*` | `ramulus://workspace/<workspaceId>`（别名 `worktree`） | 打开对应工作区活跃 Agent 或新建草稿 |
 | Project | `p-` | `ramulus://project/<projectId>` | 工作台 `project:<id>` 标签页 |
 | 协作编排图（Coordination） | `cord-`、`coord-` | `ramulus://coordination/<coordinationId>`（别名 `coord`、`graph`） | 工作台 `graph:<id>` 标签页 |
 | 委派任务（Assignment） | `asgn-`、`asg-` | `ramulus://assignment/<assignmentId>`（别名 `asgn`） | 打开承接 Agent 或编排图 |
 | 结构化报告（Report） | `rep-` | `ramulus://report/<reportId>[?assignment=<assignmentId>]` | 打开汇报 Agent 或编排图 |
 | 跨 Agent 提问 | `xq-` | `ramulus://question/<questionId>` | 打开目标 Agent 或编排图 |
 | Worktree 操作 | `wtop-` | `ramulus://worktree-op/<operationId>`（别名 `wtop`） | 打开目标工作区或关联 Agent |
-| Pet | `pet-`、`pmsg-`、`pturn-`、`trig-`、`pw-`（或 Pet slug） | `ramulus://pet/[<hostId>/]<petId>` | Pet 主对话界面 |
-| Pet 事项（Matter） | `mat-`（或 Matter slug） | `ramulus://matter/<slugOrId>[?pet=<petId>]` | Pet 事项视图 |
+| Companion | `companion-`、`cmsg-`、`cturn-`、`trig-`、`cw-`（或 Companion slug） | `ramulus://companion/[<hostId>/]<companionId>` | Companion 主对话界面 |
+| Companion 事项（Matter） | `cm-`（或 Matter slug） | `ramulus://matter/<slugOrId>[?companion=<companionId>]` | Companion 事项视图 |
 | Spec 变更 / 文档 | `spc-`、`ks-` | `ramulus://spec/<sourceId>/<relPath>[?change=<changeId>]` | Spec 界面 |
 | 计划（Plan / Schedule） | `s-` | `ramulus://plan/<scheduleId>`（别名 `plans`） | Plans 界面 |
 | 计划运行（Run） | `r-` | `ramulus://run/<runId>[?plan=<scheduleId>]`（别名 `runs`） | Plans 运行详情 |
@@ -33,7 +33,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 | 浏览器会话（Browser） | `br-` | `ramulus://browser/<sessionId>[?host=<hostId>]` | 工作台 `browser:<id>` 标签页 |
 | 终端（Terminal） | `term-` | `ramulus://terminal/<terminalId>[?workspace=<workspaceId>]`（别名 `term`） | 工作台 `term:<id>` 标签页 |
 | Library 条目 | `lib-` | *（已分类实体前缀，在 Library 中打开）* | Library 界面 |
-| 交付物（Artifact） | `part-`、`artifact:<name>` | `ramulus://artifact/<nameOrId>`（别名 `artifact:<name>`） | Artifact 预览弹窗 / 文件查看器 |
+| 交付物（Artifact） | `cart-`、`artifact:<name>` | `ramulus://artifact/<nameOrId>`（别名 `artifact:<name>`） | Artifact 预览弹窗 / 文件查看器 |
 | 工作区文件 / Diff | 相对路径、`file://`、`vscode://file/...` | `ramulus://file/<workspaceId>/<path>[#L<line>[-L<end>]]`、`ramulus://diff/<workspaceId>[/<path>]` | 分屏文件 / Diff 视图 |
 | GenUI 交互视图 | `gen_` | `::genui{id="<id>" title="..."}` | 内联沙箱 GenUI 卡片 |
 | Host / 配对 / 分享 | `h-` / Host ID | `ramulus://host/<hostId>`、`ramulus://pair#...`、`ramulus://invite#...`、`ramulus://share#...` | Host 设置 / 配对向导 / 分享收件箱 |
@@ -42,7 +42,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 
 外部 Agent 运行时各自维护原生会话 ID（如 Claude Code / Codex / Antigravity / Grok 的 UUID、`thread_*`、`ses_*`、`pi-rpc-*`，或包含 `:` / `/` 的自定义 ACP 会话 ID）。Ramulus 在 4 处追踪原生会话：
 
-1. **当前托管会话**：`agent.nativeRef` 与 `pet.nativeRef`。
+1. **当前托管会话**：`agent.nativeRef` 与 `companion.nativeRef`。
 2. **中途切换执行器保留的历史原生会话**：`agent.nativeSessions[]`。
 3. **投影出来的原生子 Agent**：`agent.nativeSubagent.nativeId`。
 4. **未导入的外部磁盘 / ACP 会话**：Host 侧 `native_sessions_cache`，可通过 `native:<hostId>:<executor>:<nativeId>`、`native:<executor>:<nativeId>`、`<executor>:<nativeId>` 或 `ramulus://session/native/<executor>/<encodedNativeId>` 寻址。
@@ -52,7 +52,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 ## 2. 分层解析与渲染管线
 
 ```text
-原始文本（Agent 回复 / Pet 消息 / 历史预览 / Spec / 上下文包）
+原始文本（Agent 回复 / Companion 消息 / 历史预览 / Spec / 上下文包）
   │
   ├─► 1. 协议包装标签扫描（@ramulus/core · 代码围栏免疫）
   │     拆分 Ramulus 与外部运行时注入的 XML / 注释标签：
@@ -76,10 +76,10 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
   │     • 渲染大圆角 `.inline-material` 胶囊芯片，配 16×16 精致 duotone 图标、执行器徽标、
   │       实时语义状态点、悬浮完整信息与一键分屏跳转
   │     • Native Session 三级归属解析：
-  │         HostStore 已托管 Agent/Pet → History 原生会话预览 → 静默态兜底徽章（支持复制）
+  │         HostStore 已托管 Agent/Companion → History 原生会话预览 → 静默态兜底徽章（支持复制）
   │
   └─► 5. 单一来源的多出口降级（@ramulus/core）
-        剪贴板纯文本、富文本 HTML 导出、TTS 语音播报与 Pet/History 单行预览全部复用同一降级器，
+        剪贴板纯文本、富文本 HTML 导出、TTS 语音播报与 Companion/History 单行预览全部复用同一降级器，
         彻底消除 `::genui`、私有标记或 XML 标签泄漏。
 ```
 
@@ -88,7 +88,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 - **显式规范链接始终识别**：`[名称](ramulus://...)` 与 `[文件](artifact:...)` 在 `DOMPurify` 中通过白名单钩子安全保留在 `data-ramulus-href` 上（配合可键盘聚焦的 `href="#"`），绝不放行危险可执行协议。
 - **裸 ID 严格校验，绝不误伤正文**：
   - 围栏代码块（`` ``` `` / `~~~`）与 `<pre>` 内的任何 ID 与标签均保持原样不改写。
-  - 行内 `<code>` 与普通正文中的裸前缀 ID（`a-xxx`、`w-xxx`、`asgn-xxx`、`cord-xxx`、`rep-xxx`、`spc-xxx`、`s-xxx`、`r-xxx`、`cs-xxx`、`br-xxx`、`term-xxx`、`pet-xxx`、`@a-xxx`、`@w-xxx`）以及裸 Native Session ID（如 UUID / `thread_*`），**仅在实时 `HostStore` 索引中确切命中时才升级为可点击胶囊**；未命中时保持原始字面文本。
+  - 行内 `<code>` 与普通正文中的裸前缀 ID（`a-xxx`、`w-xxx`、`asgn-xxx`、`cord-xxx`、`rep-xxx`、`spc-xxx`、`s-xxx`、`r-xxx`、`cs-xxx`、`br-xxx`、`term-xxx`、`companion-xxx`、`@a-xxx`、`@w-xxx`）以及裸 Native Session ID（如 UUID / `thread_*`），**仅在实时 `HostStore` 索引中确切命中时才升级为可点击胶囊**；未命中时保持原始字面文本。
   - 显式会话键（`ramulus:<id>`、`native:<exec>:<id>`、`native:<host>:<exec>:<id>`、`custom:<slug>:<id>` 及内置已知执行器的 `<knownExecutor>:<id>`）始终按会话引用解析，未命中已托管对话时也呈现带执行器身份与复制能力的静默胶囊，点击可跳转 History 预览。
 - **权限边界诚实**：遵循 `ramulus-history` 规则，未导入的 `native:*` 对 Agent Token 仍返回 `403`（退出码 `3`）；人类用户在 Workbench UI 中以操作者身份点击原生会话胶囊时可直接预览或导入。
 

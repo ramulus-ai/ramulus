@@ -739,7 +739,7 @@ describe("HTTP Range 206, thumbnails, and signed media streaming", () => {
     writeFileSync(join(companionInfo.workspacePath, "outputs", "sample.pdf"), pdfArtifactBytes);
     const issuedCompanion = host.agentAccess.issueCompanionToken({
       companionId: primaryCompanionId,
-      turnId: "pturn_range_test",
+      turnId: "cturn_range_test",
       role: "main",
       grantCap: "standard",
     });
@@ -748,7 +748,7 @@ describe("HTTP Range 206, thumbnails, and signed media streaming", () => {
         type: "companion.publish",
         commandId: "cmd_companion_art_range",
         companionId: primaryCompanionId,
-        turnId: "pturn_range_test",
+        turnId: "cturn_range_test",
         opId: "op_companion_art_range",
         intent: "answer",
         text: "PDF report attached",

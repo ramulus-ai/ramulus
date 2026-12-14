@@ -2,7 +2,7 @@
 
 [简体中文](../../zh-CN/architecture/identifiers-and-references.md) · [Documentation](../index.md) · [Architecture](../../../ARCHITECTURE.md)
 
-Ramulus spans multiple execution surfaces — Workbench threads, Pet conversations, History previews, Spec documents, Orchestration graphs, CLI commands, and multi-Host deep links. Agents and external runtimes routinely emit entity IDs, native session IDs, cross-surface links, inline directives, and runtime protocol envelopes inside Markdown prose.
+Ramulus spans multiple execution surfaces — Workbench threads, Companion conversations, History previews, Spec documents, Orchestration graphs, CLI commands, and multi-Host deep links. Agents and external runtimes routinely emit entity IDs, native session IDs, cross-surface links, inline directives, and runtime protocol envelopes inside Markdown prose.
 
 This document defines the single canonical grammar, parsing pipeline, Store-backed resolution rules, UI presentation, degradation rules, and AI authoring conventions shared across `@ramulus/core`, `@ramulus/client`, `@ramulus/host`, `@ramulus/cli`, `@ramulus/profile`, and `@ramulus/workbench-ui`.
 
@@ -16,16 +16,16 @@ Host-minted IDs use a short type prefix followed by a 12-character lowercase alp
 | --- | --- | --- | --- |
 | Agent | `a-` | `ramulus://agent/[<hostId>/]<agentId>` | Workbench `agent:<id>` tab |
 | Session (Ramulus) | `ramulus:<agentId>` | `ramulus://session/ramulus/<agentId>[?host=<hostId>]` | Workbench `agent:<id>` tab (or History preview) |
-| Session (Native) | `native:[<hostId>:]<exec>:<nativeId>`, `<exec>:<nativeId>`, `custom:<slug>:<nativeId>`, bare `nativeId` | `ramulus://session/native/<exec>/<encodedNativeId>[?host=<hostId>]` | Linked Agent/Pet tab if managed; otherwise opens History searching by `nativeId` |
-| Workspace / Worktree | `w-`, `petfs_*`, `hostfs_*` | `ramulus://workspace/<workspaceId>` (alias `worktree`) | Workspace active Agent or new draft |
+| Session (Native) | `native:[<hostId>:]<exec>:<nativeId>`, `<exec>:<nativeId>`, `custom:<slug>:<nativeId>`, bare `nativeId` | `ramulus://session/native/<exec>/<encodedNativeId>[?host=<hostId>]` | Linked Agent/Companion tab if managed; otherwise opens History searching by `nativeId` |
+| Workspace / Worktree | `w-`, `companionfs_*`, `hostfs_*` | `ramulus://workspace/<workspaceId>` (alias `worktree`) | Workspace active Agent or new draft |
 | Project | `p-` | `ramulus://project/<projectId>` | Workbench `project:<id>` tab |
 | Coordination / DAG | `cord-`, `coord-` | `ramulus://coordination/<coordinationId>` (aliases `coord`, `graph`) | Workbench `graph:<id>` tab |
 | Assignment | `asgn-`, `asg-` | `ramulus://assignment/<assignmentId>` (alias `asgn`) | Owning Agent tab or Coordination graph |
 | Agent Report | `rep-` | `ramulus://report/<reportId>[?assignment=<assignmentId>]` | Reporting Agent tab or Coordination graph |
 | Cross-Agent Question | `xq-` | `ramulus://question/<questionId>` | Target Agent tab or Coordination graph |
 | Worktree Operation | `wtop-` | `ramulus://worktree-op/<operationId>` (alias `wtop`) | Target Workspace or Agent tab |
-| Pet | `pet-`, `pmsg-`, `pturn-`, `trig-`, `pw-` (or Pet slug) | `ramulus://pet/[<hostId>/]<petId>` | Pet talk view |
-| Pet Matter | `mat-` (or Matter slug) | `ramulus://matter/<slugOrId>[?pet=<petId>]` | Pet matters view |
+| Companion | `companion-`, `cmsg-`, `cturn-`, `trig-`, `cw-` (or Companion slug) | `ramulus://companion/[<hostId>/]<companionId>` | Companion talk view |
+| Companion Matter | `cm-` (or Matter slug) | `ramulus://matter/<slugOrId>[?companion=<companionId>]` | Companion matters view |
 | Spec Change / Source | `spc-`, `ks-` | `ramulus://spec/<sourceId>/<relPath>[?change=<changeId>]` | Spec destination |
 | Plan / Schedule | `s-` | `ramulus://plan/<scheduleId>` (alias `plans`) | Plans destination |
 | Plan Run | `r-` | `ramulus://run/<runId>[?plan=<scheduleId>]` (alias `runs`) | Plans run detail |
@@ -33,7 +33,7 @@ Host-minted IDs use a short type prefix followed by a 12-character lowercase alp
 | Browser Session | `br-` | `ramulus://browser/<sessionId>[?host=<hostId>]` | Workbench `browser:<id>` tab |
 | Terminal | `term-` | `ramulus://terminal/<terminalId>[?workspace=<workspaceId>]` (alias `term`) | Workbench `term:<id>` tab |
 | Library Entry | `lib-` | *(classified entity prefix; opened via Library)* | Library destination |
-| Artifact | `part-`, `artifact:<name>` | `ramulus://artifact/<nameOrId>` (alias `artifact:<name>`) | Artifact preview modal / file viewer |
+| Artifact | `cart-`, `artifact:<name>` | `ramulus://artifact/<nameOrId>` (alias `artifact:<name>`) | Artifact preview modal / file viewer |
 | Workspace File / Diff | workspace-relative, `file://`, `vscode://file/...` | `ramulus://file/<workspaceId>/<path>[#L<line>[-L<end>]]`, `ramulus://diff/<workspaceId>[/<path>]` | File viewer / Diff view beside |
 | GenUI Surface | `gen_` | `::genui{id="<id>" title="..."}` | Inline sandboxed GenUI card |
 | Host / Pairing / Share | `h-` / host ID | `ramulus://host/<hostId>`, `ramulus://pair#...`, `ramulus://invite#...`, `ramulus://share#...` | Host settings / Pairing / Share intake |
@@ -42,7 +42,7 @@ Host-minted IDs use a short type prefix followed by a 12-character lowercase alp
 
 External Agent runtimes own their own session IDs (UUIDs for Claude Code / Codex / Antigravity / Grok, `thread_*`, `ses_*`, `pi-rpc-*`, custom ACP IDs that may contain `:` or `/`). Ramulus tracks native sessions across four places:
 
-1. **Active managed session**: `agent.nativeRef` and `pet.nativeRef`.
+1. **Active managed session**: `agent.nativeRef` and `companion.nativeRef`.
 2. **Prior sessions after mid-conversation executor switch**: `agent.nativeSessions[]`.
 3. **Projected native subagents**: `agent.nativeSubagent.nativeId`.
 4. **Unimported disk / ACP sessions**: Host `native_sessions_cache`, addressable by `native:<hostId>:<executor>:<nativeId>`, `native:<executor>:<nativeId>`, `<executor>:<nativeId>`, or `ramulus://session/native/<executor>/<encodedNativeId>`.
@@ -52,7 +52,7 @@ One pure parser in `@ramulus/core` (`parseSessionIdentifier`) handles all forms 
 ## 2. Layered parsing and rendering pipeline
 
 ```text
-Raw text (Agent reply / Pet message / History transcript / Spec / Context bundle)
+Raw text (Agent reply / Companion message / History transcript / Spec / Context bundle)
   │
   ├─► 1. Protocol Envelope Scanner (@ramulus/core · fence-safe)
   │     Splits Ramulus & external runtime XML/comment envelopes:
@@ -76,11 +76,11 @@ Raw text (Agent reply / Pet message / History transcript / Spec / Context bundle
   │     • Renders generous-radius `.inline-material` capsule chips with sculpted 16×16 duotone icons,
   │       executor marks, live status dots, hover metadata, and one-click navigation / split-open
   │     • Managed-first native session lookup:
-  │         HostStore managed Agent/Pet → History native preview → calm fallback badge with copy
+  │         HostStore managed Agent/Companion → History native preview → calm fallback badge with copy
   │
   └─► 5. Single-Source Degradation (@ramulus/core)
         One degradation function drives clipboard plain text, rich HTML export, TTS speech synthesis,
-        and Pet/History one-line previews so internal markup never leaks into previews or speech.
+        and Companion/History one-line previews so internal markup never leaks into previews or speech.
 ```
 
 ## 3. Compatibility and zero-false-positive rules
@@ -88,7 +88,7 @@ Raw text (Agent reply / Pet message / History transcript / Spec / Context bundle
 - **Explicit canonical links always parse**: `[Title](ramulus://...)` and `[Name](artifact:...)` are preserved safely through `DOMPurify` (stored on `data-ramulus-href` with keyboard-focusable `href="#"`, never allowing arbitrary executable schemes).
 - **Bare IDs require verification**:
   - Inside fenced code blocks (` ``` ` / `~~~`) and `<pre>`, raw IDs and envelopes are never rewritten.
-  - Inside inline `<code>` and prose outside existing `<a>`, a bare prefixed ID (`a-xxx`, `w-xxx`, `asgn-xxx`, `cord-xxx`, `rep-xxx`, `spc-xxx`, `s-xxx`, `r-xxx`, `cs-xxx`, `br-xxx`, `term-xxx`, `pet-xxx`, `@a-xxx`, `@w-xxx`) or bare native session ID (e.g. a UUID or `thread_*`) is upgraded into a clickable chip **only when it resolves to a known entity in the live `HostStore` index**. Unknown strings remain literal text/code.
+  - Inside inline `<code>` and prose outside existing `<a>`, a bare prefixed ID (`a-xxx`, `w-xxx`, `asgn-xxx`, `cord-xxx`, `rep-xxx`, `spc-xxx`, `s-xxx`, `r-xxx`, `cs-xxx`, `br-xxx`, `term-xxx`, `companion-xxx`, `@a-xxx`, `@w-xxx`) or bare native session ID (e.g. a UUID or `thread_*`) is upgraded into a clickable chip **only when it resolves to a known entity in the live `HostStore` index**. Unknown strings remain literal text/code.
   - Explicit session keys (`ramulus:<id>`, `native:<exec>:<id>`, `native:<host>:<exec>:<id>`, `custom:<slug>:<id>`, and `<knownExecutor>:<id>` where `<knownExecutor>` is a registered built-in executor) always parse as session references and render either a resolved Agent/History chip or a calm unresolved session chip with executor identity and copy affordance.
 - **Authorization honesty**: Unimported `native:*` sessions remain forbidden (`403` / exit code `3`) to Agent tokens per `ramulus-history`, while human operators clicking a native session chip in the Workbench UI preview or import it through their operator session.
 

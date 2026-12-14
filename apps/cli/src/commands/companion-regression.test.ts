@@ -67,7 +67,7 @@ async function startMockCompanionHost(
       RAMULUS_HOST_URL: baseUrl,
       RAMULUS_AGENT_TOKEN: "t".repeat(48),
       RAMULUS_AGENT_ID: "companion_primary",
-      RAMULUS_COMPANION_TURN_ID: "pturn_reg_1",
+      RAMULUS_COMPANION_TURN_ID: "cturn_reg_1",
       RAMULUS_COMPANION_ROLE: "main",
       ...extra,
     }),
@@ -124,7 +124,7 @@ describe("Gate 2 Regression: ramulus companion CLI edge cases", () => {
           body: {
             commandId: String(cmd.commandId),
             status: "accepted",
-            result: { messageId: "pmsg_reg_1", seq: "1" },
+            result: { messageId: "cmsg_reg_1", seq: "1" },
             error: null,
             at: 1,
           },
@@ -183,7 +183,7 @@ describe("Gate 2 Regression: ramulus companion CLI edge cases", () => {
       command: "companion publish",
       hostId: "host-reg-1",
       dataEpoch: "epoch-reg-1",
-      data: { messageId: "pmsg_reg_1", seq: "1" },
+      data: { messageId: "cmsg_reg_1", seq: "1" },
     });
     expect(envelope.receipt.status).toBe("accepted");
 
@@ -287,7 +287,7 @@ describe("Gate 2 Regression: ramulus companion CLI edge cases", () => {
           body: {
             commandId: String(cmd.commandId),
             status: "accepted",
-            result: { delegationId: "pdel_reg_1" },
+            result: { delegationId: "cdel_reg_1" },
             error: null,
             at: 1,
           },

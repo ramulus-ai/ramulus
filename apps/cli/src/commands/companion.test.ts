@@ -73,7 +73,7 @@ async function startMockCompanionHost(
       RAMULUS_HOST_URL: baseUrl,
       RAMULUS_AGENT_TOKEN: "p".repeat(48),
       RAMULUS_COMPANION_ID: "companion_primary",
-      RAMULUS_COMPANION_TURN_ID: "pturn_1",
+      RAMULUS_COMPANION_TURN_ID: "cturn_1",
       RAMULUS_COMPANION_ROLE: "main",
       ...extra,
     }),
@@ -219,7 +219,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
         return {
           body: {
             companionId: "companion_primary",
-            turnId: "pturn_1",
+            turnId: "cturn_1",
             role: "main",
             priority: "P0",
             sourceKind: "chat",
@@ -228,7 +228,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             workspacePath: "/tmp/companions/ramulus",
             runtimeRevision: "rev-abc123",
             memoryRevision: "mrev-abc123",
-            outputDirectory: "/tmp/out-pturn_1",
+            outputDirectory: "/tmp/out-cturn_1",
             attachments: [],
             triggerPayload: null,
           },
@@ -240,9 +240,9 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             companionId: "companion_primary",
             opId: "op-pub-123456",
             payloadHash: "abc",
-            messageId: "pmsg_1",
+            messageId: "cmsg_1",
             createdAt: 1_733_256_000_000,
-            data: { messageId: "pmsg_1", seq: "1" },
+            data: { messageId: "cmsg_1", seq: "1" },
           },
         };
       }
@@ -255,11 +255,11 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             messages: [
               {
-                messageId: "pmsg_1",
+                messageId: "cmsg_1",
                 seq: 1,
                 companionId: "companion_primary",
                 hostId: "host-companion-1",
-                turnId: "pturn_1",
+                turnId: "cturn_1",
                 role: "companion",
                 intent: "answer",
                 mood: "happy",
@@ -301,7 +301,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             body: {
               commandId: cmd.commandId,
               status: "accepted",
-              result: { messageId: "pmsg_1", seq: "1", opId },
+              result: { messageId: "cmsg_1", seq: "1", opId },
               error: null,
               at: Date.now(),
             },
@@ -312,7 +312,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             body: {
               commandId: cmd.commandId,
               status: "accepted",
-              result: { turnId: "pturn_1", publicDelivery: "silenced", opId: String(cmd.opId) },
+              result: { turnId: "cturn_1", publicDelivery: "silenced", opId: String(cmd.opId) },
               error: null,
               at: Date.now(),
             },
@@ -330,7 +330,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       ok: true,
       command: "companion turn context",
       hostId: "host-companion-1",
-      data: { companionId: "companion_primary", turnId: "pturn_1", grantCap: "standard" },
+      data: { companionId: "companion_primary", turnId: "cturn_1", grantCap: "standard" },
     });
 
     // 2. publish with repeatable --artifact/--name/--mime, --ref, --choice, --matter, --urgency
@@ -397,7 +397,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       choices: [{ label: "Proceed" }, { label: "Abort" }],
     });
     expect(commandsSent[0]?.turnId).toBeUndefined();
-    expect(JSON.parse(pubRes.stdout).data).toMatchObject({ messageId: "pmsg_1", opId: "op-pub-123456" });
+    expect(JSON.parse(pubRes.stdout).data).toMatchObject({ messageId: "cmsg_1", opId: "op-pub-123456" });
 
     // 2b. publish without explicit --id auto-generates a valid pub-<hex> opId
     const autoIdPubRes = await runCli(
@@ -421,7 +421,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       mock.companionTurnEnv(),
     );
     expect(recRes.exitCode).toBe(EXIT_OK);
-    expect(JSON.parse(recRes.stdout).data.messageId).toBe("pmsg_1");
+    expect(JSON.parse(recRes.stdout).data.messageId).toBe("cmsg_1");
 
     const recMiss = await runCli(
       ["companion", "publish", "receipt", "--id", "op-missing", "--json"],
@@ -452,7 +452,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
         "--id",
         "op-sil-explicit-turn",
         "--turn",
-        "pturn_explicit",
+        "cturn_explicit",
         "--reason",
         "Explicit turn check",
         "--json",
@@ -463,7 +463,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(commandsSent.at(-1)).toMatchObject({
       type: "companion.turn.silence",
       companionId: "companion_primary",
-      turnId: "pturn_explicit",
+      turnId: "cturn_explicit",
       opId: "op-sil-explicit-turn",
     });
 
@@ -484,14 +484,14 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
   it("handles worker lifecycle (start, list, status, send, stop, archive, report)", async () => {
     const cmds: Array<{ type: string; [k: string]: unknown }> = [];
     const sampleWorker = {
-      workerId: "pw_1",
+      workerId: "cw_1",
       companionId: "companion_primary",
       taskId: "task_1",
       matterId: "pm_1",
       coordinationId: null,
       title: "Analyze logs",
       brief: "Inspect CI logs",
-      scratchRelDir: "scratch/task_1/pw_1/",
+      scratchRelDir: "scratch/task_1/cw_1/",
       status: "running",
       executor: "codex",
       model: "gpt-6-luna",
@@ -513,7 +513,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             commandId: cmd.commandId,
             status: "accepted",
-            result: { workerId: "pw_1", taskId: "task_1", scratchRelDir: "scratch/task_1/pw_1/", status: "ok" },
+            result: { workerId: "cw_1", taskId: "task_1", scratchRelDir: "scratch/task_1/cw_1/", status: "ok" },
             error: null,
             at: Date.now(),
           },
@@ -552,20 +552,20 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(listRes.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(listRes.stdout).data).toHaveLength(1);
 
-    const statusRes = await runCli(["companion", "worker", "status", "pw_1", "--json"], mock.opEnv);
+    const statusRes = await runCli(["companion", "worker", "status", "cw_1", "--json"], mock.opEnv);
     expect(statusRes.exitCode).toBe(EXIT_OK);
-    expect(JSON.parse(statusRes.stdout).data.workerId).toBe("pw_1");
+    expect(JSON.parse(statusRes.stdout).data.workerId).toBe("cw_1");
 
     expect(
-      (await runCli(["companion", "worker", "send", "pw_1", "Check stderr too", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "worker", "send", "cw_1", "Check stderr too", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
-    expect(cmds[1]).toMatchObject({ type: "companion.worker.send", workerId: "pw_1", text: "Check stderr too" });
+    expect(cmds[1]).toMatchObject({ type: "companion.worker.send", workerId: "cw_1", text: "Check stderr too" });
 
-    expect((await runCli(["companion", "worker", "stop", "pw_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds[2]).toMatchObject({ type: "companion.worker.stop", workerId: "pw_1" });
+    expect((await runCli(["companion", "worker", "stop", "cw_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect(cmds[2]).toMatchObject({ type: "companion.worker.stop", workerId: "cw_1" });
 
-    expect((await runCli(["companion", "worker", "archive", "pw_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds[3]).toMatchObject({ type: "companion.worker.archive", workerId: "pw_1" });
+    expect((await runCli(["companion", "worker", "archive", "cw_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect(cmds[3]).toMatchObject({ type: "companion.worker.archive", workerId: "cw_1" });
 
     const repRes = await runCli(
       [
@@ -577,26 +577,26 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
         "--summary",
         "Zero errors found",
         "--artifact",
-        "scratch/task_1/pw_1/out.md",
+        "scratch/task_1/cw_1/out.md",
         "--json",
       ],
-      mock.companionTurnEnv({ RAMULUS_COMPANION_ROLE: "worker", RAMULUS_COMPANION_WORKER_ID: "pw_1" }),
+      mock.companionTurnEnv({ RAMULUS_COMPANION_ROLE: "worker", RAMULUS_COMPANION_WORKER_ID: "cw_1" }),
     );
     expect(repRes.exitCode).toBe(EXIT_OK);
     expect(cmds[4]).toMatchObject({
       type: "companion.worker.report",
       companionId: "companion_primary",
-      workerId: "pw_1",
+      workerId: "cw_1",
       status: "done",
       summary: "Zero errors found",
-      artifacts: ["scratch/task_1/pw_1/out.md"],
+      artifacts: ["scratch/task_1/cw_1/out.md"],
     });
   });
 
   it("handles delegation targets, start (resolving hostId:slug), status, result, reply, cancel, and report", async () => {
     const cmds: Array<{ type: string; [k: string]: unknown }> = [];
     const sampleDel = {
-      delegationId: "pdel_1",
+      delegationId: "cdel_1",
       coordinationId: null,
       fromCompanion: { hostId: "host-companion-1", dataEpoch: "epoch-2", companionId: "companion_primary" },
       toCompanion: { hostId: "host-peer-9", dataEpoch: "epoch-9", companionId: "companion_peer_fox" },
@@ -616,7 +616,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           mime: "application/json",
           sizeBytes: 128,
           sha256: "a".repeat(64),
-          immutableRelPath: "delegations/pdel_1/bench.json",
+          immutableRelPath: "delegations/cdel_1/bench.json",
         },
       ],
       wakeDispatchedVersion: 2,
@@ -656,7 +656,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             commandId: cmd.commandId,
             status: "accepted",
-            result: { delegationId: "pdel_1" },
+            result: { delegationId: "cdel_1" },
             error: null,
             at: 1,
           },
@@ -700,18 +700,18 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       attachments: [{ path: "work/plan.md", name: "plan.md", mime: "text/markdown" }],
     });
 
-    expect((await runCli(["companion", "delegate", "status", "pdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    const resCmd = await runCli(["companion", "delegate", "result", "pdel_1", "--json"], mock.opEnv);
+    expect((await runCli(["companion", "delegate", "status", "cdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    const resCmd = await runCli(["companion", "delegate", "result", "cdel_1", "--json"], mock.opEnv);
     expect(resCmd.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(resCmd.stdout).data.resultSummary).toBe("All benchmarks green");
 
     expect(
-      (await runCli(["companion", "delegate", "reply", "pdel_1", "Use release profile", "--json"], mock.opEnv))
+      (await runCli(["companion", "delegate", "reply", "cdel_1", "Use release profile", "--json"], mock.opEnv))
         .exitCode,
     ).toBe(EXIT_OK);
     expect(cmds[1]).toMatchObject({
       type: "companion.delegate.reply",
-      delegationId: "pdel_1",
+      delegationId: "cdel_1",
       text: "Use release profile",
     });
 
@@ -719,19 +719,19 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(
       (
         await runCli(
-          ["companion", "delegate", "reply", "pdel_1", "--text", "Use staging profile", "--json"],
+          ["companion", "delegate", "reply", "cdel_1", "--text", "Use staging profile", "--json"],
           mock.opEnv,
         )
       ).exitCode,
     ).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.delegate.reply",
-      delegationId: "pdel_1",
+      delegationId: "cdel_1",
       text: "Use staging profile",
     });
 
-    expect((await runCli(["companion", "delegate", "cancel", "pdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.delegate.cancel", delegationId: "pdel_1" });
+    expect((await runCli(["companion", "delegate", "cancel", "cdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect(cmds.at(-1)).toMatchObject({ type: "companion.delegate.cancel", delegationId: "cdel_1" });
 
     const delReport = await runCli(
       [
@@ -746,13 +746,13 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
         "Prepared diff",
         "--json",
       ],
-      mock.companionTurnEnv({ RAMULUS_COMPANION_ROLE: "delegate", RAMULUS_COMPANION_DELEGATION_ID: "pdel_1" }),
+      mock.companionTurnEnv({ RAMULUS_COMPANION_ROLE: "delegate", RAMULUS_COMPANION_DELEGATION_ID: "cdel_1" }),
     );
     expect(delReport.exitCode).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.delegate.report",
       companionId: "companion_primary",
-      delegationId: "pdel_1",
+      delegationId: "cdel_1",
       status: "needs_input",
       needsInputPrompt: "Which target branch?",
       summary: "Prepared diff",
@@ -1072,7 +1072,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
               companionId: "companion_primary",
               eventId: "ev_1",
               outcome: "accepted",
-              turnId: "pturn_9",
+              turnId: "cturn_9",
               extractedPayload: { event: "ci.failed", branch: "main" },
               reason: null,
               delayedDelivery: false,
@@ -1119,8 +1119,8 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
               runId: "trun_2",
               triggerId: "trig_ci",
               outcome: "accepted",
-              messageId: "pmsg_2",
-              turnId: "pturn_2",
+              messageId: "cmsg_2",
+              turnId: "cturn_2",
             },
             error: null,
             at: 1,
@@ -1269,11 +1269,11 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             messages: [
               {
-                messageId: "pmsg_1",
+                messageId: "cmsg_1",
                 seq: 42,
                 companionId: "companion_primary",
                 hostId: "host-companion-1",
-                turnId: "pturn_live",
+                turnId: "cturn_live",
                 role: "companion",
                 intent: "answer",
                 mood: "happy",
@@ -1303,7 +1303,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             {
               requestId: "perm_1",
               companionId: "companion_primary",
-              turnId: "pturn_live",
+              turnId: "cturn_live",
               action: "Run calendar sync",
               detail: "mcp:calendar/create_event",
               toolName: "calendar/create_event",
@@ -1321,8 +1321,8 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             {
               artifactId: "part_1",
               companionId: "companion_primary",
-              messageId: "pmsg_1",
-              turnId: turnFilter ?? "pturn_live",
+              messageId: "cmsg_1",
+              turnId: turnFilter ?? "cturn_live",
               name: "summary.md",
               mime: "text/markdown",
               sizeBytes: 512,
@@ -1341,7 +1341,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             commandId: cmd.commandId,
             status: "accepted",
-            result: { ok: "true", turnId: "pturn_retry_2", status: "failed" },
+            result: { ok: "true", turnId: "cturn_retry_2", status: "failed" },
             error: null,
             at: 1,
           },
@@ -1392,27 +1392,27 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     });
 
     // turn retry / check / cancel --withdraw
-    expect((await runCli(["companion", "turn", "retry", "pturn_err", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect((await runCli(["companion", "turn", "retry", "cturn_err", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.turn.retry",
       companionId: "companion_primary",
-      turnId: "pturn_err",
+      turnId: "cturn_err",
     });
 
-    expect((await runCli(["companion", "turn", "check", "pturn_unk", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect((await runCli(["companion", "turn", "check", "cturn_unk", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.turn.check",
       companionId: "companion_primary",
-      turnId: "pturn_unk",
+      turnId: "cturn_unk",
     });
 
     expect(
-      (await runCli(["companion", "turn", "cancel", "pturn_q", "--withdraw", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "turn", "cancel", "cturn_q", "--withdraw", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.turn.cancel",
       companionId: "companion_primary",
-      turnId: "pturn_q",
+      turnId: "cturn_q",
       withdrawMessage: true,
     });
 
@@ -1429,7 +1429,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.permission.answer",
       companionId: "companion_primary",
-      turnId: "pturn_live",
+      turnId: "cturn_live",
       requestId: "perm_1",
       decision: "allow_always",
     });
@@ -1442,7 +1442,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(missingPerm.exitCode).toBe(EXIT_NOT_FOUND);
 
     // artifacts list
-    const artRes = await runCli(["companion", "artifacts", "--turn", "pturn_live", "--json"], mock.opEnv);
+    const artRes = await runCli(["companion", "artifacts", "--turn", "cturn_live", "--json"], mock.opEnv);
     expect(artRes.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(artRes.stdout).data.artifacts[0].name).toBe("summary.md");
 

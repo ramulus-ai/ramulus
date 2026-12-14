@@ -5981,11 +5981,6 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "Gerencie Hosts remotos e executores pareados. O trabalho continua rodando no Host enquanto estiver desconectado.",
   "companion.empty.noHostHint": "Conecte um Host do computador para despertar e conversar com seu companheiro.",
-  "companion.comingSoon.badge": "Em breve",
-  "companion.comingSoon.title": "O Companion chega em breve",
-  "companion.comingSoon.body":
-    "Ainda estamos aprimorando a experiência do companheiro para uma próxima versão. O espaço de trabalho e os Agentes já estão prontos para uso.",
-  "companion.comingSoon.backToWorkbench": "Voltar ao espaço de trabalho",
   "keys.group.conversation": "Conversa e Agentes",
   "keys.group.view": "Visualização e exibição",
   "keys.group.pane": "Específicos do painel",

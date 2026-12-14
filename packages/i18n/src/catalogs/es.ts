@@ -6030,11 +6030,6 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "Gestiona Hosts remotos emparejados y ejecutores. El trabajo sigue ejecutándose en tu Host mientras estás desconectado.",
   "companion.empty.noHostHint": "Conecta un Host de equipo para despertar y chatear con tu compañero.",
-  "companion.comingSoon.badge": "Próximamente",
-  "companion.comingSoon.title": "Companion llegará pronto",
-  "companion.comingSoon.body":
-    "Todavía estamos puliendo la experiencia del acompañante para una próxima versión. El espacio de trabajo y los Agentes ya están listos para usar.",
-  "companion.comingSoon.backToWorkbench": "Volver al espacio de trabajo",
   "keys.group.conversation": "Conversación y Agentes",
   "keys.group.view": "Vista y pantalla",
   "keys.group.pane": "Específicos de panel",

@@ -23,7 +23,7 @@ ramulus/
 │   ├── mcp-client/        # MCP 客户端传输与能力
 │   ├── documents/         # 文档解析、索引、展示支持
 │   ├── relay-transport/   # Relay 载体、Noise 通道、HTTP 分帧
-│   ├── pet/               # Pet 共享逻辑
+│   ├── companion/         # Companion 共享逻辑
 │   ├── host-service/      # 本机 Host 守护进程、独占租约、规范目录布局与构建/崩溃恢复
 │   └── i18n/              # 语言区域协商、ICU 运行时、文案目录
 ├── builtins/              # 统一内置能力目录：Skills、Profiles、Suites、L3 Help 专题与原生桥接辅助工具
@@ -45,12 +45,12 @@ ramulus/
 | 包 | 可依赖 |
 | --- | --- |
 | `core`、`host-service`、`i18n`、`relay-transport` | — |
-| `agents`、`documents`、`extensions`、`mcp-client`、`pet`、`profile` | `core` |
+| `agents`、`documents`、`extensions`、`mcp-client`、`companion`、`profile` | `core` |
 | `spec` | `core`、`documents` |
 | `engine` | `core`、`mcp-client` |
 | `client` | `core`、`relay-transport` |
-| `workbench-ui` | `core`、`client`、`host-service`、`i18n`、`pet` |
-| `host` | `core`、`client`、`agents`、`profile`、`spec`、`extensions`、`mcp-client`、`documents`、`pet`、`relay-transport`、`host-service`、`i18n` |
+| `workbench-ui` | `core`、`client`、`host-service`、`i18n`、`companion` |
+| `host` | `core`、`client`、`agents`、`profile`、`spec`、`extensions`、`mcp-client`、`documents`、`companion`、`relay-transport`、`host-service`、`i18n` |
 | `cli` | `core`、`client`、`host-service`、`profile`、`i18n` |
 | `desktop` | `core`、`client`、`host-service`、`workbench-ui`、`i18n` |
 | `mobile`、`web` | `core`、`client`、`workbench-ui`、`i18n` |

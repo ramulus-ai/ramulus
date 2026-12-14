@@ -6062,11 +6062,6 @@ export const de: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "Verwalte gekoppelte entfernte Hosts und Executors. Aufgaben laufen auf deinem Host weiter, auch wenn die Verbindung getrennt ist.",
   "companion.empty.noHostHint": "Verbinde einen Computer-Host, um dein Companion zu wecken und mit ihm zu chatten.",
-  "companion.comingSoon.badge": "Demnächst",
-  "companion.comingSoon.title": "Companion kommt bald",
-  "companion.comingSoon.body":
-    "Wir feilen noch am Begleiter-Erlebnis für eine spätere Version. Workbench und Agents stehen dir bereits voll zur Verfügung.",
-  "companion.comingSoon.backToWorkbench": "Zurück zur Workbench",
   "keys.group.conversation": "Unterhaltung & Agents",
   "keys.group.view": "Ansicht & Darstellung",
   "keys.group.pane": "Bereichsbezogen",

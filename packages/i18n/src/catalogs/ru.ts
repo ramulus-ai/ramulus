@@ -6021,11 +6021,6 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "Управляйте сопряжёнными удалёнными Host и исполнителями. Работа продолжается на вашем Host даже при отключении.",
   "companion.empty.noHostHint": "Подключите компьютер Host, чтобы разбудить Companion и начать общение.",
-  "companion.comingSoon.badge": "Скоро",
-  "companion.comingSoon.title": "Companion скоро появится",
-  "companion.comingSoon.body":
-    "Мы ещё дорабатываем режим компаньона для одного из следующих обновлений. Рабочая область и Агенты уже готовы к работе.",
-  "companion.comingSoon.backToWorkbench": "Вернуться в рабочую область",
   "keys.group.conversation": "Беседа и Агенты",
   "keys.group.view": "Вид и отображение",
   "keys.group.pane": "В пределах панели",

@@ -5717,10 +5717,6 @@ export const zhCN = {
   "host.mobileFirstBody": "在电脑端打开 Ramulus「设置 › 设备配对」生成二维码或邀请码，即可连接到你的工作区与 Agent。",
   "set.host.leadMobile": "管理已配对的远程 Host 与执行器。断开连接后，工作仍在 Host 上运行。",
   "companion.empty.noHostHint": "连接电脑 Host 后即可启用并对话。",
-  "companion.comingSoon.badge": "即将推出",
-  "companion.comingSoon.title": "Companion 即将推出",
-  "companion.comingSoon.body": "陪伴伙伴体验仍在打磨中，将于后续版本开放；工作台与 Agent 已可正常使用。",
-  "companion.comingSoon.backToWorkbench": "返回工作台",
 
   // ── Upgraded Shortcuts, Settings & Customization ────────────────────────
   "keys.group.conversation": "对话与 Agent",

@@ -5918,11 +5918,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "set.host.leadMobile":
     "Manage paired remote Hosts and executors. Work keeps running on your Host while disconnected.",
   "companion.empty.noHostHint": "Connect a computer Host to awaken and chat with your companion.",
-  "companion.comingSoon.badge": "Coming soon",
-  "companion.comingSoon.title": "Companion is coming soon",
-  "companion.comingSoon.body":
-    "We're still shaping the companion experience for a future release. Your Workbench and Agents are ready to use right now.",
-  "companion.comingSoon.backToWorkbench": "Back to Workbench",
 
   // ── Upgraded Shortcuts, Settings & Customization ────────────────────────
   "keys.group.conversation": "Conversation & Agents",

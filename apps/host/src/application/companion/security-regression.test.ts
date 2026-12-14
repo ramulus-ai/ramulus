@@ -211,7 +211,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const issuedMain = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_art_test",
+      turnId: "cturn_art_test",
       role: "main",
       grantCap: "standard",
     });
@@ -221,7 +221,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
           type: "companion.publish",
           commandId: "cmd_art_escape",
           companionId: companionA,
-          turnId: "pturn_art_test",
+          turnId: "cturn_art_test",
           opId: "op_art_escape_1",
           intent: "answer",
           text: "artifact check",
@@ -346,7 +346,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const untrusted = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_untrusted_1",
+      turnId: "cturn_untrusted_1",
       role: "main",
       untrustedSource: true,
       grantCap: "readonly_triage",
@@ -365,7 +365,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     // Even if caller tried grantCap: "standard" with untrustedSource: true, principal stays clamped to read-only triage
     const untrustedStd = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_untrusted_2",
+      turnId: "cturn_untrusted_2",
       role: "main",
       untrustedSource: true,
       grantCap: "standard",
@@ -431,10 +431,10 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     });
     expect(termWs.status).toBe(403);
 
-    // Allowed: companion.publish on own (companionA, pturn_untrusted_1)
+    // Allowed: companion.publish on own (companionA, cturn_untrusted_1)
     host.repo.write(() =>
       host.repo.saveCompanionTurn({
-        turnId: "pturn_untrusted_1",
+        turnId: "cturn_untrusted_1",
         companionId: companionA,
         priority: "P1",
         sourceKind: "webhook",
@@ -467,7 +467,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.publish",
         commandId: "cmd_pub_explicit",
         companionId: companionA,
-        turnId: "pturn_untrusted_1",
+        turnId: "cturn_untrusted_1",
         opId: "op_untrusted_pub_1",
         intent: "alert",
         text: "Triage alert",
@@ -482,7 +482,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.publish",
         commandId: "cmd_spoof_companion",
         companionId: companionB,
-        turnId: "pturn_untrusted_1",
+        turnId: "cturn_untrusted_1",
         opId: "op_spoof_companion_1",
         intent: "alert",
         text: "Spoof",
@@ -496,7 +496,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.publish",
         commandId: "cmd_spoof_turn",
         companionId: companionA,
-        turnId: "pturn_other_turn",
+        turnId: "cturn_other_turn",
         opId: "op_spoof_turn_1",
         intent: "alert",
         text: "Spoof turn",
@@ -507,9 +507,9 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     // Worker & Delegate role spoofing checks
     const workerTok = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_worker_1",
+      turnId: "cturn_worker_1",
       role: "worker",
-      workerId: "pw_real",
+      workerId: "cw_real",
     });
     const workerSpoof = await agentHttp(workerTok.token, Routes.commands, {
       method: "POST",
@@ -517,7 +517,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.worker.report",
         commandId: "cmd_w_spoof",
         companionId: companionA,
-        workerId: "pw_other",
+        workerId: "cw_other",
         status: "done",
         summary: "spoofed",
       }),
@@ -526,7 +526,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const delegateTok = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_del_1",
+      turnId: "cturn_del_1",
       role: "delegate",
       delegationId: "del_real",
     });
@@ -562,7 +562,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const companionA = host.snapshot().primaryCompanionId!;
     const tok = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_bind_1",
+      turnId: "cturn_bind_1",
       role: "main",
       grantCap: "standard",
     });
@@ -618,13 +618,13 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     for (const [cmdType, payload] of [
       [
         "companion.publish",
-        { companionId: primaryId, turnId: "pturn_1", opId: "op_dev_pub_1", intent: "answer", text: "from device" },
+        { companionId: primaryId, turnId: "cturn_1", opId: "op_dev_pub_1", intent: "answer", text: "from device" },
       ],
       [
         "companion.turn.silence",
-        { companionId: primaryId, turnId: "pturn_1", opId: "op_dev_sil_1", reason: "from device" },
+        { companionId: primaryId, turnId: "cturn_1", opId: "op_dev_sil_1", reason: "from device" },
       ],
-      ["companion.worker.report", { companionId: primaryId, workerId: "pw_1", status: "done", summary: "from device" }],
+      ["companion.worker.report", { companionId: primaryId, workerId: "cw_1", status: "done", summary: "from device" }],
       [
         "companion.delegate.report",
         { companionId: primaryId, delegationId: "del_1", status: "completed", summary: "from device" },
@@ -727,7 +727,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const tokA = host.agentAccess.issueCompanionToken({
       companionId: companionA,
-      turnId: "pturn_pub_idem",
+      turnId: "cturn_pub_idem",
       role: "main",
       grantCap: "standard",
     });
@@ -735,7 +735,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const baseBody = {
       type: "companion.publish",
       companionId: companionA,
-      turnId: "pturn_pub_idem",
+      turnId: "cturn_pub_idem",
       opId: "op_idem_check_01",
       intent: "answer",
       text: "Here is the report",
@@ -781,7 +781,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const tokB = host.agentAccess.issueCompanionToken({
       companionId: companionB,
-      turnId: "pturn_pub_b",
+      turnId: "cturn_pub_b",
       role: "main",
       grantCap: "standard",
     });
@@ -791,7 +791,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.publish",
         commandId: "cmd_pub_b1",
         companionId: companionB,
-        turnId: "pturn_pub_b",
+        turnId: "cturn_pub_b",
         opId: "op_idem_check_01",
         intent: "answer",
         text: "Different Companion same opId",
@@ -801,7 +801,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     host.repo.write(() =>
       host.repo.saveCompanionTurn({
-        turnId: "pturn_pub_idem",
+        turnId: "cturn_pub_idem",
         companionId: companionA,
         priority: "P3",
         sourceKind: "schedule",
@@ -833,7 +833,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.turn.silence",
         commandId: "cmd_sil_1",
         companionId: companionA,
-        turnId: "pturn_pub_idem",
+        turnId: "cturn_pub_idem",
         opId: "op_sil_then_pub",
         reason: "nothing to report",
       }),
@@ -846,7 +846,7 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.publish",
         commandId: "cmd_pub_after_sil",
         companionId: companionA,
-        turnId: "pturn_pub_idem",
+        turnId: "cturn_pub_idem",
         opId: "op_sil_then_pub",
         intent: "alert",
         text: "Trying to reuse silence opId",

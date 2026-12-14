@@ -988,12 +988,12 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     expect(blockedHookRes.status).toBe(403);
 
     // 3. Out-of-order relay cancel tombstone before relayAccept
-    const cancelOop = await http("/api/companions/relay/delegations/pdel_ooo_1/cancel", { method: "POST" });
+    const cancelOop = await http("/api/companions/relay/delegations/cdel_ooo_1/cancel", { method: "POST" });
     expect(cancelOop.status).toBe(200);
     await cmd("companion.defaults.update", { patch: { allowCrossHostDelegation: true } });
     const acceptOop = await cmd("companion.delegate.relayAccept", {
       delegation: {
-        delegationId: "pdel_ooo_1",
+        delegationId: "cdel_ooo_1",
         coordinationId: null,
         matterId: null,
         fromCompanion: { hostId: "h_other", dataEpoch: "ep_other", companionId: "companion_other" },
@@ -1020,9 +1020,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // 4. Delegate token blocked from target Companion messages/memory/triggers/files; AgentGrant 'companion' preset can GET /api/companions
     const delTok = host.agentAccess.issueCompanionToken({
       companionId: primaryId,
-      turnId: "pturn_del_iso",
+      turnId: "cturn_del_iso",
       role: "delegate",
-      delegationId: "pdel_iso",
+      delegationId: "cdel_iso",
       grantCap: "standard",
     });
     for (const sub of ["messages", "memory", "triggers", "files"]) {
@@ -1033,7 +1033,7 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     }
     const targetsMainTok = host.agentAccess.issueCompanionToken({
       companionId: primaryId,
-      turnId: "pturn_main_targets",
+      turnId: "cturn_main_targets",
       role: "main",
       grantCap: "standard",
     });

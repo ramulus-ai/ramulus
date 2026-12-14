@@ -5831,11 +5831,6 @@ export const ko: Record<keyof typeof zhCN, string> = {
     "컴퓨터의 ‘설정 › 기기 페어링’에서 QR 코드나 초대 코드를 생성해 워크스페이스와 Agent에 연결하세요.",
   "set.host.leadMobile": "페어링된 원격 Host와 실행기를 관리합니다. 연결이 끊어져도 작업은 Host에서 계속 실행됩니다.",
   "companion.empty.noHostHint": "컴퓨터 Host를 연결하면 Companion을 깨우고 대화를 나눌 수 있어요.",
-  "companion.comingSoon.badge": "출시 예정",
-  "companion.comingSoon.title": "Companion이 곧 출시됩니다",
-  "companion.comingSoon.body":
-    "컴패니언 경험을 다듬고 있으며 추후 버전에서 공개될 예정입니다. 워크벤치와 Agent는 지금 바로 사용할 수 있습니다.",
-  "companion.comingSoon.backToWorkbench": "워크벤치로 돌아가기",
   "keys.group.conversation": "대화 및 Agent",
   "keys.group.view": "보기 및 화면",
   "keys.group.pane": "창별 단축키",

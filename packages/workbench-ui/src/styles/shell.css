@@ -309,11 +309,6 @@
   overflow: hidden;
   flex: none;
 }
-.dest-mi-soon {
-  font-size: var(--text-micro);
-  line-height: 15px;
-  padding: 0 7px;
-}
 .dest-menu-lbl {
   padding: 4px 10px 3px;
   font-size: var(--text-micro);
