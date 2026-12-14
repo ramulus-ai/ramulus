@@ -930,14 +930,17 @@ button.companion-orow-main:focus-visible {
 .companion-panel-subtabs-seg {
   width: 100%;
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
 .companion-panel-subtabs-seg > button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 6px;
+  font-size: var(--text-micro);
 }
 
 .companion-files-subpane {
@@ -2154,11 +2157,19 @@ button.companion-orow-main:focus-visible {
   gap: 6px;
 }
 
-.companion-pane-toolbar {
+.companion-hero-meta-row {
   display: flex;
   align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.companion-pane-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
 }
 
 .companion-pane-toolbar.is-inline {

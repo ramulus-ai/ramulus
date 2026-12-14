@@ -208,9 +208,9 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   const [instructionBrief, setInstructionBrief] = useState(initialTrigger?.instructionBrief ?? "");
 
   const steps = [
-    { id: "kind", label: t("companion.wizard.step1") },
-    { id: "source", label: t("companion.wizard.step2") },
-    { id: "policy", label: t("companion.wizard.step3") },
+    { id: "kind", label: t("companion.trigger.step.kind") },
+    { id: "source", label: t("companion.trigger.step.source") },
+    { id: "policy", label: t("companion.trigger.step.policy") },
     { id: "review", label: t("companion.create.stepReview") },
   ];
 

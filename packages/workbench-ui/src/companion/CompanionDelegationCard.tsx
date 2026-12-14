@@ -224,7 +224,7 @@ export function CompanionDelegationCard({
           {peerCompanion ? (
             <button type="button" className="btn xs ghost" onClick={() => jumpToCompanion(peerCompanion)}>
               <Icon name="comment" cls="xs" />
-              <span>{t("companion.delegate.jumpTarget", { name: peerCompanion.name })}</span>
+              <span className="ell">{t("companion.delegate.jumpTarget", { name: peerCompanion.name })}</span>
             </button>
           ) : (
             <span />
@@ -232,7 +232,7 @@ export function CompanionDelegationCard({
           {active && onCancel ? (
             <button type="button" className="btn xs ghost" onClick={() => void onCancel(delegation.delegationId)}>
               <Icon name="stop" cls="xs" />
-              <span>{t("companion.delegate.cancel")}</span>
+              <span>{variant === "panel" ? t("common.cancel") : t("companion.delegate.cancel")}</span>
             </button>
           ) : null}
         </footer>

@@ -589,15 +589,17 @@ function CompanionHeroCard({
         <div className="companion-hero-id">
           <div className="companion-hero-name-row">
             <b className="ell">{companion.name}</b>
-            <CompanionStatusLabel status={status} className="companion-hero-status" />
           </div>
-          {metaParts.length > 0 ? (
-            <span className="companion-hero-sub ell" title={metaParts.join(" · ")}>
-              {metaParts.join(" · ")}
-            </span>
-          ) : (
-            <span className="companion-hero-sub ell">{hostName || t("companion.panel.idle")}</span>
-          )}
+          <div className="companion-hero-meta-row">
+            <CompanionStatusLabel status={status} className="companion-hero-status" />
+            {metaParts.length > 0 ? (
+              <span className="companion-hero-sub ell" title={metaParts.join(" · ")}>
+                {metaParts.join(" · ")}
+              </span>
+            ) : (
+              <span className="companion-hero-sub ell">{hostName || t("companion.panel.idle")}</span>
+            )}
+          </div>
         </div>
 
         <div className="companion-hero-compact-acts">
@@ -1421,7 +1423,7 @@ function formatHumanPanelTrigger(tr: CompanionTriggerRule, t: ReturnType<typeof 
   } else if (tr.source.type === "ramulus_event") {
     when = tr.source.eventTypes.join(", ");
   } else if (tr.source.type === "filesystem") {
-    when = tr.source.basePath;
+    when = tr.source.basePath?.trim() || tr.source.globs?.join(", ") || "";
   } else if (tr.source.type === "webhook") {
     when = `Webhook`;
   } else {
@@ -1433,7 +1435,7 @@ function formatHumanPanelTrigger(tr: CompanionTriggerRule, t: ReturnType<typeof 
       : tr.quietHoursPolicy === "urgent_breakthrough"
         ? t("companion.triggers.humanQuietBreak")
         : t("companion.triggers.humanQuietDefer");
-  return `${when} · ${quiet}`;
+  return [when.trim(), quiet.trim()].filter(Boolean).join(" · ");
 }
 
 function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummary }) {
@@ -2222,7 +2224,7 @@ function CompanionFilesSubtabs({
         <span ref={thumb.thumbRef} className="rm-seg-thumb" aria-hidden="true" />
         <button ref={thumb.setItemRef("files")} type="button" aria-pressed={subTab === "files"} onClick={onSelectFiles}>
           <Icon name="folder" cls="xs" />
-          <span>{t("companion.panel.workspaceFiles")}</span>
+          <span className="ell">{t("companion.panel.workspaceFiles")}</span>
         </button>
         <button
           ref={thumb.setItemRef("artifacts")}
@@ -2231,7 +2233,7 @@ function CompanionFilesSubtabs({
           onClick={onSelectArtifacts}
         >
           <Icon name="file" cls="xs" />
-          <span>{t("companion.panel.artifacts")}</span>
+          <span className="ell">{t("companion.panel.artifacts")}</span>
           {artifactsCount > 0 ? <span className="companion-seg-count num">{artifactsCount}</span> : null}
         </button>
         <button
@@ -2241,7 +2243,7 @@ function CompanionFilesSubtabs({
           onClick={onSelectComputer}
         >
           <Icon name="monitor" cls="xs" />
-          <span>{t("companion.panel.computer")}</span>
+          <span className="ell">{t("companion.panel.computer")}</span>
         </button>
       </fieldset>
     </div>

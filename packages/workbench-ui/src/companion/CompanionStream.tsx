@@ -2442,17 +2442,25 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
       linkedTurn?.status === "unknown");
 
   const bubbleRef = useRef<HTMLDivElement>(null);
-  const shouldBloom = isFreshArrival && msg.role === "companion" && !bloomedMsgIds?.has(msg.messageId);
+  const [isBlooming, setIsBlooming] = useState(
+    () => isFreshArrival && msg.role === "companion" && !bloomedMsgIds?.has(msg.messageId),
+  );
+  const typingAnchorRef = useRef(typingAnchorRect);
+  typingAnchorRef.current = typingAnchorRect;
 
   useLayoutEffect(() => {
-    if (!shouldBloom) return;
+    if (!isBlooming) return;
     bloomedMsgIds?.add(msg.messageId);
     const el = bubbleRef.current;
-    if (!el || prefersReducedMotion() || typeof el.animate !== "function") return;
+    if (!el || prefersReducedMotion() || typeof el.animate !== "function") {
+      const doneTimer = window.setTimeout(() => setIsBlooming(false), 180);
+      return () => window.clearTimeout(doneTimer);
+    }
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const fromW = typingAnchorRect?.width ?? 68;
-    const fromH = typingAnchorRect?.height ?? 38;
+    const anchor = typingAnchorRef.current;
+    const fromW = anchor?.width ?? 68;
+    const fromH = anchor?.height ?? 38;
     const sx = Math.max(0.28, Math.min(0.92, fromW / rect.width));
     const sy = Math.max(0.45, Math.min(0.94, fromH / rect.height));
     const anim = el.animate(
@@ -2473,11 +2481,19 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
         easing: "cubic-bezier(0.16, 1, 0.3, 1)",
       },
     );
-    anim.finished?.catch(() => undefined);
+    let cancelled = false;
+    anim.finished
+      ?.then(() => {
+        if (!cancelled) setIsBlooming(false);
+      })
+      .catch(() => undefined);
     return () => {
+      cancelled = true;
       anim.cancel();
     };
-  }, [bloomedMsgIds, msg.messageId, shouldBloom, typingAnchorRect]);
+  }, [bloomedMsgIds, isBlooming, msg.messageId]);
+
+  const shouldBloom = isBlooming;
 
   return (
     <div
