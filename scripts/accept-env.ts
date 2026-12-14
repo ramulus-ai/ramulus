@@ -1809,7 +1809,7 @@ async function runHeadlessBrowserSmoke(
       let stderrBuf = "";
       const timer = setTimeout(() => {
         rejectPort(new Error(`Timed out waiting for headless Chrome DevTools port (${stderrBuf.slice(-400)})`));
-      }, 15_000);
+      }, 30_000);
       const onData = (chunk: Buffer) => {
         stderrBuf += chunk.toString("utf8");
         const match = /DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)\//.exec(stderrBuf);
