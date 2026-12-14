@@ -643,6 +643,40 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       exitCode: 0,
       diffs: null,
     });
+    // Also verify shell-based reads (e.g. Codex `execute` with `cat`) record passive heat,
+    // while shell mutations targeting memory files do NOT inflate read heat.
+    s1.emit({
+      type: "tool.started",
+      callId: "exec-cat-mem",
+      toolKind: "execute",
+      title: "cat MEMORY.md && cat memory/workflow.md",
+      input: { command: "/bin/zsh -lc 'cat MEMORY.md && cat memory/workflow.md'" },
+      locations: [],
+    });
+    s1.emit({
+      type: "tool.done",
+      callId: "exec-cat-mem",
+      status: "completed",
+      output: wfInitial,
+      exitCode: 0,
+      diffs: null,
+    });
+    s1.emit({
+      type: "tool.started",
+      callId: "exec-write-mem",
+      toolKind: "execute",
+      title: "append memory/workflow.md",
+      input: { command: "/bin/zsh -lc 'cat <<EOF >> memory/workflow.md\ntest\nEOF'" },
+      locations: [],
+    });
+    s1.emit({
+      type: "tool.done",
+      callId: "exec-write-mem",
+      status: "completed",
+      output: "",
+      exitCode: 0,
+      diffs: null,
+    });
     s1.emit({ type: "text.delta", key: "final", delta: "Run `pnpm typecheck` locally on Mac." });
     s1.emit({ type: "turn.done", status: "completed", message: null });
 
@@ -659,10 +693,12 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(reply1!.text).not.toContain("PRIVATE REASONING");
     expect(reply1!.text).not.toContain("PRE-TOOL CHATTER");
 
-    // Verify passive SQLite companion_memory_stats recorded the tool read WITHOUT touching memory/workflow.md on disk
+    // Verify passive SQLite companion_memory_stats recorded both read and shell-cat reads
+    // WITHOUT touching memory/workflow.md on disk and WITHOUT counting the mutating redirect.
     expect(readFileSync(wfPath, "utf8")).toBe(wfInitial);
     const statsAfterTool = host.repo.companionMemoryStats(primaryId);
-    expect(statsAfterTool.find((st) => st.relPath === "memory/workflow.md")?.accessCount).toBeGreaterThanOrEqual(1);
+    expect(statsAfterTool.find((st) => st.relPath === "memory/workflow.md")?.accessCount).toBe(2);
+    expect(statsAfterTool.find((st) => st.relPath === "MEMORY.md")?.accessCount).toBe(1);
 
     // 2. External memory edit updates memoryRevision ONLY -> next warm turn MUST NOT reset session
     //    AND MUST prepend `[Memory updated since last turn: ...]` delta hint!
@@ -688,10 +724,52 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     const turn2Prompt = s2.sent[1]!.text;
     expect(turn2Prompt).toContain("[Memory updated since last turn:");
     expect(turn2Prompt).toContain("MEMORY.md");
-    s2.emit({ type: "text.delta", key: "ans2", delta: "You prefer dark theme." });
+    // Emit a mid-turn tool + explicit companion.publish and verify execSummary.toolCount is live (not 0!)
+    s2.emit({
+      type: "tool.started",
+      callId: "pub-call-2",
+      toolKind: "execute",
+      title: "ramulus companion publish",
+      input: { command: "ramulus companion publish --intent answer 'You prefer dark theme.'" },
+      locations: [],
+    });
+    await expect.poll(() => host.repo.companionTurn(turn2Id)?.toolCount, { timeout: 2000 }).toBe(1);
+    const turn2Tok = s2.options.env?.RAMULUS_AGENT_TOKEN ?? "";
+    expect(turn2Tok).not.toBe("");
+    const pub2Res = await agentApp.request("/api/commands", {
+      method: "POST",
+      headers: {
+        authorization: `Ramulus-Agent ${turn2Tok}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "companion.publish",
+        commandId: `cmd-pub2-${Date.now()}`,
+        companionId: primaryId,
+        turnId: turn2Id,
+        opId: "op-stage2-live-toolcount",
+        intent: "answer",
+        text: "You prefer dark theme.",
+        urgency: "normal",
+      }),
+    });
+    expect(pub2Res.status).toBe(200);
+    s2.emit({
+      type: "tool.done",
+      callId: "pub-call-2",
+      status: "completed",
+      output: "Published",
+      exitCode: 0,
+      diffs: null,
+    });
     s2.emit({ type: "turn.done", status: "completed", message: null });
     await expect.poll(() => host.repo.companionTurn(turn2Id)?.status, { timeout: 5000 }).toBe("completed");
     expect(host.repo.companionTurn(turn2Id)?.sessionResetReason).toBeNull();
+    const reply2 = host.repo
+      .companionMessages(primaryId, { limit: 10 })
+      .messages.find((m) => m.turnId === turn2Id && m.role === "companion");
+    expect(reply2?.execSummary?.publicDelivery).toBe("published");
+    expect(reply2?.execSummary?.toolCount).toBe(1);
 
     // 3. Background schedule turn emitting plain text without explicit publish MUST NOT auto-publish!
     const msgCountBeforeBg = host.repo.companionMessages(primaryId, { limit: 50 }).messages.length;

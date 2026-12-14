@@ -83,6 +83,50 @@ const PRIORITY_RANK: Record<CompanionPriority, number> = {
 const DELTA_COALESCE_MS = 16;
 const DEFAULT_PRIVATE_WAKE_COALESCE_MS = 250;
 
+const SHELL_READ_MEMORY_RE =
+  /\b(?:cat|head|tail|sed|awk|rg|grep|egrep|fgrep|ag|bat|nl|wc|less|more|find|fd|ls|stat)\b|\bcompanion\s+memory\s+(?:read|search|list)\b/i;
+
+const SHELL_MUTATE_MEMORY_RE =
+  /\b(?:rm|mv|unlink|truncate|tee)\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)\b|\bcompanion\s+memory\s+(?:write|delete|archive|pin|organize|rollback)\b|(?:^|[^0-9&])>>?\s*["']?(?:[^\s"';|&]*\/)?(?:MEMORY\.md|memory\/)/i;
+
+function extractShellCommandText(input: unknown): string {
+  if (typeof input === "string") return input;
+  if (input && typeof input === "object") {
+    const rec = input as Record<string, unknown>;
+    if (typeof rec.command === "string") return rec.command;
+    if (typeof rec.cmd === "string") return rec.cmd;
+    if (Array.isArray(rec.command)) return rec.command.map((part) => String(part)).join(" ");
+  }
+  return "";
+}
+
+function isMemoryReadTool(toolKind: string | null | undefined, shellCmd: string, rawToolStr: string): boolean {
+  if (toolKind === "read" || toolKind === "search" || !toolKind) return true;
+  if (toolKind === "execute") {
+    const target = shellCmd || rawToolStr;
+    return SHELL_READ_MEMORY_RE.test(target) && !SHELL_MUTATE_MEMORY_RE.test(target);
+  }
+  return false;
+}
+
+function extractReadMemoryRelPaths(ev: {
+  toolKind?: string | null;
+  title?: string | null;
+  input?: unknown;
+  locations?: Array<{ path?: string | null }> | null;
+}): string[] {
+  const shellCmd = extractShellCommandText(ev.input);
+  const locText = ev.locations?.map((loc) => loc.path ?? "").join(" ") ?? "";
+  const rawToolStr = `${ev.title ?? ""} ${typeof ev.input === "string" ? ev.input : JSON.stringify(ev.input ?? "")} ${locText}`;
+  if (!isMemoryReadTool(ev.toolKind, shellCmd, rawToolStr)) return [];
+  const touched = new Set<string>();
+  if (/\bmemory\.md\b/i.test(rawToolStr)) touched.add("MEMORY.md");
+  for (const m of rawToolStr.matchAll(/memory\/([a-zA-Z0-9_\-\u4e00-\u9fff]+\.md)/g)) {
+    if (m[1]) touched.add(`memory/${m[1]}`);
+  }
+  return [...touched];
+}
+
 interface QueuedTask {
   taskKey: string;
   companionId: string;
@@ -2316,8 +2360,20 @@ export class CompanionDispatcher {
           finishReasoningSpan();
           resetFallbackBuffer();
           toolCount += 1;
+          const liveTurn = this.repo.companionTurn(turnId);
+          if (liveTurn && liveTurn.toolCount !== toolCount) {
+            try {
+              this.repo.saveCompanionTurn({ ...liveTurn, toolCount }, { emit: false });
+            } catch {
+              // Best-effort live tool count sync for mid-turn `companion.publish` execSummary
+            }
+          }
           activeToolTitle = ev.title ? ev.title.slice(0, 160) : null;
-          const phaseKind = ev.toolKind === "read" || ev.toolKind === "search" ? "reading_memory" : "working";
+          const readMemoryPaths = extractReadMemoryRelPaths(ev);
+          const phaseKind =
+            ev.toolKind === "read" || ev.toolKind === "search" || readMemoryPaths.length > 0
+              ? "reading_memory"
+              : "working";
           this.emitPhase(companionId, turnId, phaseKind, {
             toolTitle: activeToolTitle,
             toolKind: ev.toolKind ?? null,
@@ -2327,21 +2383,14 @@ export class CompanionDispatcher {
           });
           const rawToolStr = `${ev.title ?? ""} ${JSON.stringify(ev.input ?? "")}`;
           const toolText = rawToolStr.toLowerCase();
-          // Passively record SQLite memory heat stats when read/search tools inspect MEMORY.md or memory/*.md
-          if (role === "main" && (ev.toolKind === "read" || ev.toolKind === "search" || !ev.toolKind)) {
-            const touched = new Set<string>();
-            if (/\bmemory\.md\b/i.test(rawToolStr)) touched.add("MEMORY.md");
-            for (const m of rawToolStr.matchAll(/memory\/([a-zA-Z0-9_\-\u4e00-\u9fff]+\.md)/g)) {
-              if (m[1]) touched.add(`memory/${m[1]}`);
-            }
-            if (touched.size > 0) {
-              const at = this.now();
-              for (const rel of touched) {
-                try {
-                  this.repo.recordCompanionMemoryAccess(companionId, rel, at);
-                } catch {
-                  // Best-effort passive stat tracking
-                }
+          // Passively record SQLite memory heat stats when read/search/shell-read tools inspect MEMORY.md or memory/*.md
+          if (role === "main" && readMemoryPaths.length > 0) {
+            const at = this.now();
+            for (const rel of readMemoryPaths) {
+              try {
+                this.repo.recordCompanionMemoryAccess(companionId, rel, at);
+              } catch {
+                // Best-effort passive stat tracking
               }
             }
           }

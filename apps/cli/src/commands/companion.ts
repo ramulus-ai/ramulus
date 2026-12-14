@@ -1,5 +1,6 @@
 // Complete `ramulus companion` v2.0 CLI command suite routing exclusively through @ramulus/client (`client.companion` & `client.command`).
 // Supports `--json`, `--companion <companionId|slug>`, `--command-id <id>`, Pinned Agent Mode, and exit codes 0..6 (`EXIT_CONFLICT` on 409).
+import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import type {
@@ -531,10 +532,14 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     subcommand: "publish",
     summary: "Publish a Companion message (and optional artifacts, refs, choices) to the Public Message Plane",
     usage:
-      "ramulus companion publish --id <opId> --intent <progress|answer|question|alert|digest> [--mood <m>] [--artifact <path> --name <n> --mime <type>]... [--ref <kind:id>]... [--choice <label>]... [--matter <id>] [--urgency normal|urgent] <text>",
+      "ramulus companion publish [--id <opId>] --intent <progress|answer|question|alert|digest> [--mood <m>] [--artifact <path> --name <n> --mime <type>]... [--ref <kind:id>]... [--choice <label>]... [--matter <id>] [--urgency normal|urgent] <text>",
     flags: [
       COMPANION_FLAG,
-      { name: "id", type: "string", required: true, description: "Idempotent publication operation ID (8..128 chars)" },
+      {
+        name: "id",
+        type: "string",
+        description: "Idempotent publication operation ID (8..128 chars; auto-generated if omitted)",
+      },
       { name: "intent", type: "string", required: true, description: "progress | answer | question | alert | digest" },
       { name: "mood", type: "string", description: "Optional Companion mood tag" },
       {
@@ -556,16 +561,16 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     mutating: true,
     requiredCapabilities: ["companion.publish"],
     handler: async ({ parsed, args, env }) => {
-      const opId = flagStr(parsed, "id")?.trim();
+      const opId = flagStr(parsed, "id")?.trim() || `pub-${randomBytes(8).toString("hex")}`;
       const rawIntent = flagStr(parsed, "intent")?.trim();
       const intentParsed = CompanionMessageIntent.safeParse(rawIntent);
       const text = readTextOption(parsed, flagStr(parsed, "body") ?? (args.join(" ").trim() || undefined));
-      if (!opId || !intentParsed.success || !text) {
+      if (!intentParsed.success || !text) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
           message:
-            "Usage: ramulus companion publish --id <opId> --intent <progress|answer|question|alert|digest> <markdown text>",
+            "Usage: ramulus companion publish [--id <opId>] --intent <progress|answer|question|alert|digest> <markdown text>",
         });
       }
       const urgencyRaw = flagStr(parsed, "urgency") ?? "normal";
@@ -676,23 +681,27 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "turn silence",
     summary: "Explicitly silence a background turn without publishing to the public stream",
-    usage: "ramulus companion turn silence --id <opId> --reason <text> [--companion <companionId|slug>] [--json]",
+    usage: "ramulus companion turn silence [--id <opId>] --reason <text> [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
-      { name: "id", type: "string", required: true, description: "Idempotent operation ID (8..128 chars)" },
+      {
+        name: "id",
+        type: "string",
+        description: "Idempotent operation ID (8..128 chars; auto-generated if omitted)",
+      },
       { name: "reason", type: "string", required: true, description: "Audit reason for silencing the turn" },
       { name: "turn", type: "string", description: "Explicit turnId (optional; Host resolves active turn from token)" },
     ],
     mutating: true,
     requiredCapabilities: ["companion.publish"],
     handler: async ({ parsed, args, env }) => {
-      const opId = flagStr(parsed, "id")?.trim();
+      const opId = flagStr(parsed, "id")?.trim() || `sil-${randomBytes(8).toString("hex")}`;
       const reason = flagStr(parsed, "reason")?.trim() || args.join(" ").trim();
-      if (!opId || !reason) {
+      if (!reason) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus companion turn silence --id <opId> --reason <text>",
+          message: "Usage: ramulus companion turn silence [--id <opId>] --reason <text>",
         });
       }
       const target = await resolveSingleTarget(parsed, env);

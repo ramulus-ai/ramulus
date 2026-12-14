@@ -399,6 +399,14 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(commandsSent[0]?.turnId).toBeUndefined();
     expect(JSON.parse(pubRes.stdout).data).toMatchObject({ messageId: "pmsg_1", opId: "op-pub-123456" });
 
+    // 2b. publish without explicit --id auto-generates a valid pub-<hex> opId
+    const autoIdPubRes = await runCli(
+      ["companion", "publish", "--intent", "answer", "--text", "Auto opId works", "--json"],
+      mock.companionTurnEnv(),
+    );
+    expect(autoIdPubRes.exitCode).toBe(EXIT_OK);
+    expect(String(commandsSent.at(-1)?.opId ?? "")).toMatch(/^pub-[0-9a-f]{16}$/);
+
     // 3. 409 command_conflict -> EXIT_CONFLICT (5)
     const conflictRes = await runCli(
       ["companion", "publish", "--id", "op-pub-123456", "--intent", "answer", "--json", "Different text!"],
@@ -458,6 +466,14 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       turnId: "pturn_explicit",
       opId: "op-sil-explicit-turn",
     });
+
+    // 5c. turn silence without explicit --id auto-generates a valid sil-<hex> opId
+    const autoSilence = await runCli(
+      ["companion", "turn", "silence", "--reason", "Quiet turn", "--json"],
+      mock.companionTurnEnv(),
+    );
+    expect(autoSilence.exitCode).toBe(EXIT_OK);
+    expect(String(commandsSent.at(-1)?.opId ?? "")).toMatch(/^sil-[0-9a-f]{16}$/);
 
     // 6. chat history
     const histRes = await runCli(["companion", "chat", "history", "--limit", "15"], mock.opEnv);
