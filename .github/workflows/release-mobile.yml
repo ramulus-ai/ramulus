@@ -465,7 +465,7 @@ jobs:
 
       - name: Export requested TestFlight IPA
         id: export
-        if: inputs.upload_testflight
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_testflight == true }}
         working-directory: apps/mobile
         shell: bash
         env:
@@ -557,7 +557,7 @@ jobs:
           cp "${files[0]}" "$RUNNER_TEMP/testflight.ipa"
           echo "$EXPECTED  $RUNNER_TEMP/testflight.ipa" | shasum -a 256 -c -
       - name: Upload signed iOS build to TestFlight
-        if: inputs.upload_testflight
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_testflight == true }}
         shell: bash
         env:
           APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}

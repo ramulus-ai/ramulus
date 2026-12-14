@@ -413,7 +413,7 @@ test("the required check has no paths filter, enforces hardening contracts, and 
   // PR verify restores Turbo cache read-only; main and release branches write back.
   assert.match(ci, /actions\/cache\/restore@v6/);
   // Gitleaks (incremental on PRs) and ffmpeg caches plus browser smoke are wired into CI.
-  assert.match(ci, /GITLEAKS_CACHE_DIR:/);
+  assert.match(ci, /GITLEAKS_CACHE_DIR="\$HOME\/\.cache\/ramulus-ci\/gitleaks"/);
   assert.match(ci, /GITLEAKS_LOG_OPTS:/);
   assert.match(ci, /install-ffmpeg\.sh/);
   assert.match(ci, /--browser-smoke/);

@@ -55,9 +55,8 @@ jobs:
           key: gitleaks-linux-x64-v8.30.1-551f6fc8
       - name: Scan secrets (PR diff on pull requests; full history on push/nightly)
         env:
-          GITLEAKS_CACHE_DIR: ${{ runner.home }}/.cache/ramulus-ci/gitleaks
           GITLEAKS_LOG_OPTS: ${{ github.event_name == 'pull_request' && format('{0}..HEAD', github.event.pull_request.base.sha) || 'HEAD' }}
-        run: bash scripts/scan-release-history.sh
+        run: GITLEAKS_CACHE_DIR="$HOME/.cache/ramulus-ci/gitleaks" bash scripts/scan-release-history.sh
       - run: pnpm check:ci
       - run: node --test scripts/ci/*.test.mjs scripts/release*.test.mjs scripts/distribution-notices.test.mjs scripts/npm/*/*.test.mjs
       - name: Check documentation outside the package cache
