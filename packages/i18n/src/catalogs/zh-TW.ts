@@ -7962,6 +7962,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "準備上下文中…",
   "companion.phase.thinking": "思考中…",
   "companion.phase.reading_memory": "讀取記憶中…",
+  "companion.phase.working": "執行中…",
+  "companion.phase.waiting": "等待確認…",
   "companion.phase.publishing": "正在發布更新…",
   "companion.intent.progress": "階段進度",
   "companion.intent.answer": "正式回覆",

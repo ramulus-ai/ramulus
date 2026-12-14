@@ -8483,6 +8483,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "Подготовка контекста…",
   "companion.phase.thinking": "Размышление…",
   "companion.phase.reading_memory": "Чтение памяти…",
+  "companion.phase.working": "Выполняется…",
+  "companion.phase.waiting": "Ожидает ответа…",
   "companion.phase.publishing": "Публикация ответа…",
   "companion.intent.progress": "Ход выполнения",
   "companion.intent.answer": "Ответ",

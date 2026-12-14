@@ -8093,6 +8093,8 @@ export const zhCN = {
   "companion.phase.preparing": "准备上下文…",
   "companion.phase.thinking": "思考中…",
   "companion.phase.reading_memory": "查阅记忆中…",
+  "companion.phase.working": "执行中…",
+  "companion.phase.waiting": "等待确认…",
   "companion.phase.publishing": "整理回复中…",
   "companion.intent.progress": "阶段进展",
   "companion.intent.answer": "正式回复",

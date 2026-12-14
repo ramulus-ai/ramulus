@@ -1441,8 +1441,8 @@ export class CompanionDispatcher {
 
     const warm = this.warmWorkerSessions.get(worker.workerId);
     if (warm) {
-      await this.closeWarmSession(warm, "worker_stopped");
       this.warmWorkerSessions.delete(worker.workerId);
+      await this.closeWarmSession(warm, "worker_stopped");
     }
 
     const ts = this.now();
@@ -1738,6 +1738,17 @@ export class CompanionDispatcher {
       role === "main" ? this.warmMainSessions : role === "worker" ? this.warmWorkerSessions : this.warmDelegateSessions;
     const warmKey = role === "main" ? companionId : role === "worker" ? (workerId ?? turnId) : (delegationId ?? turnId);
     let warm = warmMap.get(warmKey) ?? null;
+    if (warm?.closing) {
+      warmMap.delete(warmKey);
+      warm = null;
+    }
+    if (warm) {
+      if (warm.idleTimer) {
+        clearTimeout(warm.idleTimer);
+        warm.idleTimer = null;
+      }
+      warm.busy = true;
+    }
     let markedMainStarting = false;
     let sessionResetReason: string | null = null;
     let sessionContinuity: CompanionSessionContinuity = warm ? "warm_reused" : "fresh";
@@ -1823,31 +1834,26 @@ export class CompanionDispatcher {
         : null;
 
       // Check warm session compatibility & runtimeRevision continuity (memory edits NEVER reset warm sessions!)
+      const resetWarm = async (reason: string) => {
+        if (!warm) return;
+        const stale = warm;
+        warm = null;
+        if (warmMap.get(warmKey) === stale) warmMap.delete(warmKey);
+        await this.closeWarmSession(stale, reason);
+      };
       if (warm) {
-        if (warm.idleTimer) {
-          clearTimeout(warm.idleTimer);
-          warm.idleTimer = null;
-        }
         if (warm.executor !== resolved.executor) {
           sessionResetReason = "executor_changed";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else if (warm.runtimeRevision !== synced.runtimeRevision) {
           sessionResetReason = "runtime_revision_changed";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else if (warm.mcpDigest !== companionLibrary.digest) {
           sessionResetReason = "library_changed";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else if (warm.untrustedSource !== input.untrustedSource || warm.grantCap !== input.grantCap) {
           sessionResetReason = "trust_boundary_changed";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else if (warm.model !== resolved.model || warm.effort !== resolved.effort || warm.fast !== resolved.fast) {
           const prevSel: ModelSelection = { model: warm.model, effort: warm.effort, fast: warm.fast };
           const nextSel: ModelSelection = { model: resolved.model, effort: resolved.effort, fast: resolved.fast };
@@ -1856,9 +1862,7 @@ export class CompanionDispatcher {
             : false;
           if (!configured) {
             sessionResetReason = "model_changed";
-            await this.closeWarmSession(warm, sessionResetReason);
-            warmMap.delete(warmKey);
-            warm = null;
+            await resetWarm(sessionResetReason);
           } else {
             warm.model = resolved.model;
             warm.effort = resolved.effort;
@@ -1873,9 +1877,7 @@ export class CompanionDispatcher {
           : false;
         if (applied === false) {
           sessionResetReason = "permission_changed";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else {
           warm.permissionMode = resolved.permissionMode;
         }
@@ -1903,9 +1905,7 @@ export class CompanionDispatcher {
         });
         if (!rebound) {
           sessionResetReason = sessionResetReason ?? "token_expired";
-          await this.closeWarmSession(warm, sessionResetReason);
-          warmMap.delete(warmKey);
-          warm = null;
+          await resetWarm(sessionResetReason);
         } else {
           warm.tokenTurnId = turnId;
           sessionContinuity = "warm_reused";
@@ -2634,19 +2634,31 @@ export class CompanionDispatcher {
         warm.busy = false;
         this.agentAccess.setCompanionTurnActive(turnId, false);
         if (turnStatus === "failed" || turnStatus === "unknown" || turnStatus === "cancelled" || this.closed) {
+          if (warmMap.get(warmKey) === warm) warmMap.delete(warmKey);
           await this.closeWarmSession(warm, turnStatus);
-          warmMap.delete(warmKey);
         } else {
           const idleCloseMs = defaults.idleCloseMs;
           const capturedWarm = warm;
           warm.idleTimer = setTimeout(() => {
-            if (warmMap.get(warmKey) === capturedWarm && !capturedWarm.busy) {
+            if (warmMap.get(warmKey) === capturedWarm && !capturedWarm.busy && !capturedWarm.closing) {
+              capturedWarm.idleTimer = null;
               if (role === "main") {
                 try {
                   this.onMemoryTurnLifecycle?.(companionId, "idle_close");
                 } catch {
                   // best-effort silent organize hook
                 }
+              }
+              // Re-check after lifecycle hook: if an idle_close silent consolidation turn (or any
+              // concurrent turn) synchronously claimed this warm session, keep it alive for that
+              // turn — its own completion will schedule the next idle close.
+              if (
+                warmMap.get(warmKey) !== capturedWarm ||
+                capturedWarm.busy ||
+                capturedWarm.closing ||
+                (role === "main" && this.activeMainByCompanion.has(companionId))
+              ) {
+                return;
               }
               warmMap.delete(warmKey);
               void this.closeWarmSession(capturedWarm, "idle_close");
@@ -2915,7 +2927,12 @@ export class CompanionDispatcher {
     } catch {
       // ignore session close errors during teardown
     }
-    if (warm.role === "main" && !this.closed) {
+    if (
+      warm.role === "main" &&
+      !this.closed &&
+      !this.warmMainSessions.has(warm.companionId) &&
+      !this.activeMainByCompanion.has(warm.companionId)
+    ) {
       try {
         this.updateCompanionNativeState(warm.companionId, "dormant");
       } catch {

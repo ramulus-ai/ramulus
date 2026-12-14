@@ -16,7 +16,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeerHostManagerOptions } from "../../connections/peers.ts";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
-import { type ControlledAdapter, createControlledAdapter } from "../../testing/controlled-adapter.ts";
+import {
+  type ControlledAdapter,
+  type ControlledSession,
+  createControlledAdapter,
+} from "../../testing/controlled-adapter.ts";
 import { executeCommand } from "../commands.ts";
 
 async function waitFor(pred: () => boolean, timeoutMs = 4000, label = "predicate"): Promise<void> {
@@ -581,6 +585,65 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(adapter.sessions).toHaveLength(2);
     s2.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(r2.result!.turnId!)?.status === "completed");
+  });
+
+  it("2b-idle-extract. [REGRESSION] idle_close silent memory consolidation reuses warm session without closing it underneath", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const base = createControlledAdapter("claude");
+    const adapter: ControlledAdapter = {
+      ...base,
+      start: async (opts) => {
+        const s = (await base.start(opts)) as ControlledSession;
+        const origSend = s.send.bind(s);
+        s.send = async (input) => {
+          if (s.closed) throw new Error("Agent session is closed");
+          return origSend(input);
+        };
+        // Real adapters yield asynchronously during skill discovery before session.send()
+        s.listDiscoveredSkills = async () => {
+          await Promise.resolve();
+          return [];
+        };
+        return s;
+      },
+    };
+    const { host, cmd } = await setupHost("idle-close-extract", { adapters: [adapter] });
+    const companionId = host.snapshot().primaryCompanionId!;
+
+    await cmd("companion.defaults.update", { patch: { idleCloseMs: 10_000, autoMemoryExtract: true } });
+
+    // 2 substantive chat turns satisfy idle_close threshold (count >= 2)
+    const r1 = await cmd("companion.send", { companionId, text: "chat turn 1" });
+    const s1 = await base.waitForSend(1, 1);
+    s1.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(r1.result!.turnId!)?.status === "completed");
+
+    const r2 = await cmd("companion.send", { companionId, text: "chat turn 2" });
+    await base.waitForSend(1, 2);
+    s1.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(r2.result!.turnId!)?.status === "completed");
+
+    // Advance past idleCloseMs: silent P4 idle_close consolidation starts on the warm session
+    await vi.advanceTimersByTimeAsync(10_500);
+    await base.waitForSend(1, 3);
+    expect(s1.closed).toBe(false);
+    expect(s1.sent[2]?.text).toContain("trigger: idle_close");
+
+    const extractTurn = host.repo
+      .companionTurns(companionId, 10)
+      .find((t) => t.sourceKind === "internal_wake" && t.priority === "P4");
+    expect(extractTurn).toBeDefined();
+    expect(extractTurn?.status).toBe("running");
+    expect(extractTurn?.error).toBeNull();
+
+    s1.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(extractTurn!.turnId)?.status === "completed");
+    expect(host.repo.companionTurn(extractTurn!.turnId)?.error).toBeNull();
+
+    // After the silent consolidation turn finishes, the next idle expiration cleanly closes s1
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(s1.closed).toBe(true);
+    expect(host.companion.getCompanion(companionId)?.nativeSessionState).toBe("dormant");
   });
 
   // ── 3. Cross-Host Delegation (peer_direct & client_relay) ──

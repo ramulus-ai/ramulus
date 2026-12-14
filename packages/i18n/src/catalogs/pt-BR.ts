@@ -8451,6 +8451,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "Preparando contexto…",
   "companion.phase.thinking": "Pensando…",
   "companion.phase.reading_memory": "Lendo memória…",
+  "companion.phase.working": "Trabalhando…",
+  "companion.phase.waiting": "Aguardando você…",
   "companion.phase.publishing": "Publicando atualização…",
   "companion.intent.progress": "Progresso",
   "companion.intent.answer": "Resposta",

@@ -587,6 +587,16 @@ function formatHumanTriggerSummary(
   return `${when} · ${quiet}`;
 }
 
+const COMPANION_PHASE_LABEL_KEY: Record<CompanionStreamPhase["phase"], Parameters<ReturnType<typeof useT>>[0]> = {
+  queued: "companion.phase.queued",
+  preparing: "companion.phase.preparing",
+  thinking: "companion.phase.thinking",
+  reading_memory: "companion.phase.reading_memory",
+  working: "companion.phase.working",
+  waiting: "companion.phase.waiting",
+  publishing: "companion.phase.publishing",
+};
+
 function CompanionLivePhaseCard({
   companion,
   phase,
@@ -650,7 +660,7 @@ function CompanionLivePhaseCard({
             data-tone={phaseTone}
             data-working={working ? "true" : undefined}
             onClick={onPeekRun}
-            aria-label={`${t(`companion.phase.${phase.phase}` as Parameters<typeof t>[0])} · ${t("companion.turn.detail")}`}
+            aria-label={`${t(COMPANION_PHASE_LABEL_KEY[phase.phase])} · ${t("companion.turn.detail")}`}
           >
             <span className="companion-typing-dots" aria-hidden="true">
               <span />
@@ -661,9 +671,7 @@ function CompanionLivePhaseCard({
           <div className="companion-typing-meta">
             <button type="button" className="companion-typing-status-btn" onClick={onPeekRun}>
               <span className="companion-phase-text">
-                <ActivityLabel active={working}>
-                  {t(`companion.phase.${phase.phase}` as Parameters<typeof t>[0])}
-                </ActivityLabel>
+                <ActivityLabel active={working}>{t(COMPANION_PHASE_LABEL_KEY[phase.phase])}</ActivityLabel>
               </span>
               {phase.toolTitle ? <span className="companion-phase-tool ell">{phase.toolTitle}</span> : null}
               {elapsedLabel ? <span className="companion-phase-clock num">{elapsedLabel}</span> : null}

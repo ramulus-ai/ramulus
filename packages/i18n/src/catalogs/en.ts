@@ -8372,6 +8372,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "Preparing context…",
   "companion.phase.thinking": "Thinking…",
   "companion.phase.reading_memory": "Reading memory…",
+  "companion.phase.working": "Working…",
+  "companion.phase.waiting": "Waiting for you…",
   "companion.phase.publishing": "Publishing update…",
   "companion.intent.progress": "Progress",
   "companion.intent.answer": "Answer",

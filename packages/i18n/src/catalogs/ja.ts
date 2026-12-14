@@ -8380,6 +8380,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "コンテキストを準備中…",
   "companion.phase.thinking": "思考中…",
   "companion.phase.reading_memory": "メモリを参照中…",
+  "companion.phase.working": "作業中…",
+  "companion.phase.waiting": "確認を待っています…",
   "companion.phase.publishing": "返信を整理中…",
   "companion.intent.progress": "進捗",
   "companion.intent.answer": "回答",

@@ -8235,6 +8235,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.phase.preparing": "컨텍스트 준비 중…",
   "companion.phase.thinking": "생각하는 중…",
   "companion.phase.reading_memory": "기억 읽는 중…",
+  "companion.phase.working": "작업 중…",
+  "companion.phase.waiting": "확인 대기 중…",
   "companion.phase.publishing": "업데이트 게시 중…",
   "companion.intent.progress": "진행 상황",
   "companion.intent.answer": "답변",
