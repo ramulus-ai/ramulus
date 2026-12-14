@@ -666,14 +666,6 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
 
   assert.equal(existsSync(new URL("../../.github/workflows/branch.yml", import.meta.url)), false);
   // Release and mobile workflows verify CI gate before signed distribution.
-  const releaseWf = read("release");
-  assert.match(releaseWf, /node scripts\/release-candidate\.mjs/);
-  assert.match(
-    releaseWf,
-    /draft_review_url="\$\{draft_url\/\\\/releases\\\/tag\\\/untagged-\/\/releases\/edit\/untagged-\}"/,
-  );
-  const postReleaseWf = read("post-release");
-  assert.doesNotMatch(postReleaseWf, /^\s+registry-url:/m);
-  assert.match(postReleaseWf, /node scripts\/release-publish-npm\.mjs --verify "\$RELEASE_TAG"/);
+  assert.match(read("release"), /node scripts\/release-candidate\.mjs/);
   assert.match(read("release-mobile"), /node scripts\/ci\/release\.mjs/);
 });

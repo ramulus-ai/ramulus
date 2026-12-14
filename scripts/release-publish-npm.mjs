@@ -176,6 +176,16 @@ async function main() {
   const channel = version.includes("-beta.") ? "beta" : "latest";
 
   if (verifyOnly) {
+    const requestedPackages = positional.slice(1);
+    if (requestedPackages.length > 0) {
+      const expected = [...PUBLIC_NPM_PACKAGES].sort();
+      const actual = [...new Set(requestedPackages)].sort();
+      if (actual.length !== expected.length || actual.some((pkg, idx) => pkg !== expected[idx])) {
+        throw new Error(
+          `Expected exact public npm package set (${expected.join(", ")}), got: ${requestedPackages.join(", ")}`,
+        );
+      }
+    }
     const timeoutMs = Number(process.env.NPM_VERIFY_TIMEOUT_MS || DEFAULT_VERIFY_TIMEOUT_MS);
     const intervalMs = Number(process.env.NPM_VERIFY_INTERVAL_MS || DEFAULT_VERIFY_INTERVAL_MS);
     await waitForPublishedPackages({ version, distTag: channel, timeoutMs, intervalMs });

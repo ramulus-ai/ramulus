@@ -91,5 +91,6 @@ jobs:
               exit 1
             fi
           fi
-          node scripts/release-publish-npm.mjs --verify "$RELEASE_TAG"
+          node scripts/release-publish-npm.mjs --verify "$RELEASE_TAG" \
+            ramulus-ai @ramulus-ai/sdk @ramulus-ai/relay @ramulus-ai/plugin-sdk @ramulus-ai/create-plugin
           echo "Verified ${RELEASE_TAG}: all 5 npm packages published on @${dist_tag} with OIDC provenance, GitHub Release immutable, and releases.ramulus.dev/${channel}.json live." >> "$GITHUB_STEP_SUMMARY"
