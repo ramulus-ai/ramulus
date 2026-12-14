@@ -304,18 +304,26 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
       },
     },
     {
-      label: t("companion.panel.files"),
-      icon: "folder",
+      label: t("companion.panel.work"),
+      icon: "goal",
       run: () => {
-        api.setRtab("files");
+        api.setRtab("work");
         api.setRight(true);
       },
     },
     {
-      label: t("companion.panel.computer"),
-      icon: "monitor",
+      label: t("companion.panel.memoryTriggers"),
+      icon: "read",
       run: () => {
-        api.setRtab("computer");
+        api.setRtab("memory");
+        api.setRight(true);
+      },
+    },
+    {
+      label: t("companion.panel.filesComputer"),
+      icon: "folder",
+      run: () => {
+        api.setRtab("files");
         api.setRight(true);
       },
     },

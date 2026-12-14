@@ -331,11 +331,12 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".mob-bnav-wrap.is-hidden")).toBeNull();
 
       // Switch across Companion, standalone (+) Create primary page, and More without hook-order crashes
-      // Companion renders the Coming Soon frontend gate without a redundant substrip.
+      // Companion renders the live Companion Talk/Sanctuary directly without a redundant substrip or Coming Soon gate.
       fireEvent.click(screen.getByRole("button", { name: "Companion" }));
       expect(app?.dataset.mobileTab).toBe("companion");
       expect(document.querySelector(".mob-substrip")).toBeNull();
-      await waitFor(() => expect(document.querySelector('[data-companion-coming-soon="true"]')).toBeTruthy());
+      expect(document.querySelector('[data-companion-coming-soon="true"]')).toBeNull();
+      await waitFor(() => expect(document.querySelector(".companion-talk-stage, .companion-sanctuary")).toBeTruthy());
 
       // Centered (+) tab opens the standalone primary Create page with bottom nav intact
       fireEvent.click(screen.getByRole("button", { name: "新建" }));

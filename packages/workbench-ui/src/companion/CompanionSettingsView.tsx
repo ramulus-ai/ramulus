@@ -30,6 +30,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { SurfacePending } from "../ui/lazy-chunk.tsx";
 import { RemoteDirBrowser } from "../ui/RemoteDirBrowser.tsx";
 import { ServiceBrandIcon } from "../ui/ServiceBrandIcon.tsx";
+import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { PermissionModeCards } from "../workbench/PermPicker.tsx";
 import { resolveCompanionDisplayStatus } from "./display-status.ts";
@@ -1226,59 +1227,80 @@ function CompanionCapabilitiesSection({
     );
   };
 
-  const rows = useMemo(() => {
-    const byId = new Map<string, { mode: "enable" | "disable"; source: "host_shared" | "companion_scoped" }>();
-    for (const b of sharedBindings) {
-      byId.set(b.entryId, { mode: b.mode, source: "host_shared" });
-    }
-    if (scope === "companion") {
-      for (const b of companionBindings) {
-        byId.set(b.entryId, { mode: b.mode, source: "companion_scoped" });
-      }
-    }
-    const out: Array<{
-      entryId: string;
-      name: string;
-      kind: "mcp" | "skill";
-      source: "host_shared" | "companion_scoped";
-      oauthMode: boolean;
-      health?: McpHealthReport | undefined;
-    }> = [];
-    for (const [entryId, meta] of byId) {
-      if (meta.mode !== "enable") continue;
-      const entry = library.find((e) => e.id === entryId);
-      if (!entry || entry.disabled || entry.offHere) continue;
-      if (entry.resource.kind !== "mcp" && entry.resource.kind !== "skill") continue;
-      out.push({
-        entryId,
-        name: entry.resource.name,
-        kind: entry.resource.kind,
-        source: meta.source,
-        oauthMode:
+  const availableLibraryItems = useMemo(() => {
+    const sharedMap = new Map(sharedBindings.map((b) => [b.entryId, b.mode]));
+    const companionMap = new Map(companionBindings.map((b) => [b.entryId, b.mode]));
+    return library
+      .filter(
+        (entry) =>
+          !entry.disabled &&
+          !entry.offHere &&
+          (entry.resource.kind === "mcp" || entry.resource.kind === "skill"),
+      )
+      .map((entry) => {
+        const sharedMode = sharedMap.get(entry.id) ?? null;
+        const ownMode = companionMap.get(entry.id) ?? null;
+        const enabled =
+          scope === "host"
+            ? sharedMode === "enable"
+            : ownMode === "enable" || (ownMode === null && sharedMode === "enable");
+        const source: "host_shared" | "companion_scoped" | "none" =
+          scope === "host"
+            ? enabled
+              ? "host_shared"
+              : "none"
+            : ownMode !== null
+              ? "companion_scoped"
+              : sharedMode === "enable"
+                ? "host_shared"
+                : "none";
+        const oauthMode =
           entry.resource.kind === "mcp" &&
           entry.resource.server.transport !== "stdio" &&
-          Boolean(entry.resource.server.oauth),
-        health: entry.resource.kind === "mcp" ? healthById.get(entryId) : undefined,
+          Boolean(entry.resource.server.oauth);
+        return {
+          entryId: entry.id,
+          name: entry.resource.name,
+          kind: entry.resource.kind as "mcp" | "skill",
+          enabled,
+          source,
+          oauthMode,
+          health: entry.resource.kind === "mcp" ? healthById.get(entry.id) : undefined,
+        };
       });
-    }
-    return out;
-  }, [healthById, library, companionBindings, scope, sharedBindings]);
+  }, [companionBindings, healthById, library, scope, sharedBindings]);
 
-  const handleToggleOff = (entryId: string, source: "host_shared" | "companion_scoped") => {
-    if (scope === "host" || source === "host_shared") {
-      if (scope === "host") {
-        onSaveHostBindings(sharedBindings.filter((b) => b.entryId !== entryId));
-      } else {
-        // Override host_shared binding to disable for this Companion only
+  const handleToggleBinding = (entryId: string, nextEnabled: boolean, source: "host_shared" | "companion_scoped" | "none") => {
+    if (scope === "host") {
+      if (nextEnabled) {
         const next = [
-          ...companionBindings.filter((b) => b.entryId !== entryId),
-          { entryId, mode: "disable" as const, pinnedRevision: null },
+          ...sharedBindings.filter((b) => b.entryId !== entryId),
+          { entryId, mode: "enable" as const, pinnedRevision: null },
         ];
-        onSaveCompanionBindings(next);
+        onSaveHostBindings(next);
+      } else {
+        onSaveHostBindings(sharedBindings.filter((b) => b.entryId !== entryId));
       }
       return;
     }
-    onSaveCompanionBindings(companionBindings.filter((b) => b.entryId !== entryId));
+    const isInheritedShared = sharedBindings.some((b) => b.entryId === entryId && b.mode === "enable");
+    if (nextEnabled) {
+      if (isInheritedShared) {
+        onSaveCompanionBindings(companionBindings.filter((b) => b.entryId !== entryId));
+      } else {
+        onSaveCompanionBindings([
+          ...companionBindings.filter((b) => b.entryId !== entryId),
+          { entryId, mode: "enable" as const, pinnedRevision: null },
+        ]);
+      }
+    } else if (isInheritedShared || source === "host_shared") {
+      onSaveCompanionBindings([
+        ...companionBindings.filter((b) => b.entryId !== entryId),
+        { entryId, mode: "disable" as const, pinnedRevision: null },
+      ]);
+    } else {
+      onSaveCompanionBindings(companionBindings.filter((b) => b.entryId !== entryId));
+    }
   };
 
   const handleOAuthSignIn = async (entryId: string) => {
@@ -1305,16 +1327,14 @@ function CompanionCapabilitiesSection({
           <h2>{t("companion.cfg.capabilities")}</h2>
         </div>
         <div className="companion-cfg-head-btns">
-          <button type="button" className="btn xs" onClick={() => onOpenMarket("connector")}>
-            <Icon name="link" cls="xs" />
-            <span>{t("companion.cfg.manageConnectors")}</span>
-          </button>
-          <button type="button" className="btn xs ghost" onClick={() => onOpenMarket("all")}>
+          <button type="button" className="btn xs" onClick={() => onOpenMarket("all")}>
             <Icon name="context" cls="xs" />
-            <span>{t("rail.library")}</span>
+            <span>{t("companion.settings.openLibrary")}</span>
           </button>
         </div>
       </div>
+
+      <p className="companion-plans-boundary-note">{t("companion.settings.libraryBoundLead")}</p>
 
       <div className="companion-cfg-rows">
         <div className="companion-cap-card-list">
@@ -1362,46 +1382,48 @@ function CompanionCapabilitiesSection({
             </div>
           </div>
 
-          {/* Bound MCP & Skills Rows */}
-          {rows.length === 0 ? (
+          {/* Library-bound MCP & Skills via shared WizardToggleList */}
+          {availableLibraryItems.length === 0 ? (
             <div className="companion-cfg-row">
               <div className="companion-cfg-copy">
-                <span>{scope === "host" ? t("companion.cfg.noSharedCaps") : t("companion.cfg.noCompanionCaps", { companion: companionName })}</span>
+                <span>
+                  {scope === "host"
+                    ? t("companion.cfg.noSharedCaps")
+                    : t("companion.cfg.noCompanionCaps", { companion: companionName })}
+                </span>
               </div>
+              <button type="button" className="btn xs primary" onClick={() => onOpenMarket("all")}>
+                <Icon name="context" cls="xs" />
+                <span>{t("companion.settings.openLibrary")}</span>
+              </button>
             </div>
           ) : (
-            rows.map((row) => {
-              const needsAuth = row.oauthMode && row.health?.status === "needs_auth";
-              return (
-                <div key={row.entryId} className="companion-cap-row">
-                  <div className="companion-cap-row-main">
-                    {row.kind === "mcp" ? (
-                      <ServiceBrandIcon name={row.name} fallbackIcon="server" size={34} />
-                    ) : (
-                      <span className="svc-brand-tile" style={{ width: 34, height: 34 }} aria-hidden="true">
-                        <Icon name="sparkles" cls="sm" />
-                      </span>
-                    )}
-                    <div className="companion-cap-row-copy">
-                      <strong>
-                        <span className="ell">{row.name}</span>
-                        <span className="companion-inherit-badge">
-                          {row.source === "host_shared"
-                            ? t("companion.market.target.host_shared")
-                            : t("companion.market.target.companion_scoped")}
-                        </span>
-                        {row.kind === "mcp" && row.health?.status === "ok" && row.health.tools.length > 0 ? (
-                          <span className="conn-status-pill is-ok num">
-                            {t("library.connectors.toolsReady", { count: row.health.tools.length })}
-                          </span>
-                        ) : needsAuth ? (
-                          <span className="conn-status-pill is-pending">{t("companion.market.needsSignIn")}</span>
-                        ) : null}
-                      </strong>
-                      <span>{row.kind === "mcp" ? "MCP" : "Skill"}</span>
-                    </div>
-                  </div>
-                  <div className="companion-cap-row-acts">
+            <WizardToggleList>
+              {availableLibraryItems.map((row) => {
+                const needsAuth = row.oauthMode && row.health?.status === "needs_auth";
+                const subParts = [
+                  row.kind === "mcp" ? "MCP" : "Skill",
+                  row.source === "host_shared"
+                    ? t("companion.market.target.host_shared")
+                    : row.source === "companion_scoped"
+                      ? t("companion.market.target.companion_scoped")
+                      : null,
+                  row.kind === "mcp" && row.health?.status === "ok" && row.health.tools.length > 0
+                    ? t("library.connectors.toolsReady", { count: row.health.tools.length })
+                    : needsAuth
+                      ? t("companion.market.needsSignIn")
+                      : null,
+                ].filter(Boolean);
+                return (
+                  <div key={row.entryId} className="companion-lib-toggle-item">
+                    <WizardToggleRow
+                      checked={row.enabled}
+                      disabled={disabled}
+                      onChange={(next) => handleToggleBinding(row.entryId, next, row.source)}
+                      icon={row.kind === "mcp" ? "server" : "sparkles"}
+                      title={row.name}
+                      description={subParts.join(" · ")}
+                    />
                     {needsAuth && hostStore.client.libraryMcpOAuthStart ? (
                       <button
                         type="button"
@@ -1417,18 +1439,10 @@ function CompanionCapabilitiesSection({
                         <span>{t("library.market.signInOAuth")}</span>
                       </button>
                     ) : null}
-                    <button
-                      type="button"
-                      className="btn xs ghost"
-                      disabled={disabled}
-                      onClick={() => handleToggleOff(row.entryId, row.source)}
-                    >
-                      <span>{t("companion.cfg.disableCap")}</span>
-                    </button>
                   </div>
-                </div>
-              );
-            })
+                );
+              })}
+            </WizardToggleList>
           )}
         </div>
       </div>
@@ -1561,6 +1575,17 @@ function HostDefaultsSections({
               ))}
             </fieldset>
           </div>
+
+          <WizardToggleList>
+            <WizardToggleRow
+              checked={defaults?.autoMemoryExtract ?? true}
+              disabled={saving}
+              onChange={(next) => onSave({ autoMemoryExtract: next })}
+              icon="spark"
+              title={t("companion.settings.autoMemoryExtract")}
+              description={t("companion.settings.autoMemoryExtractSub")}
+            />
+          </WizardToggleList>
         </div>
       </section>
 

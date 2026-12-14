@@ -1,7 +1,6 @@
 import "./companion-dest-styles.ts";
-import type { Agent, CompanionDelegation, CompanionMatter, CompanionRef, CompanionSummary, CompanionWorkerSession } from "@ramulus/core";
-import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
-import { useEffect, useMemo, useState } from "react";
+import type { Agent, CompanionDelegation, CompanionMatter, CompanionRef, CompanionWorkerSession } from "@ramulus/core";
+import { useMemo, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -9,15 +8,14 @@ import { Markdown } from "../markdown.tsx";
 import { useShell } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { WizardFooter, WizardOptionCard, WizardOptionGroup, WizardSection } from "../ui/Wizard.tsx";
+import { WizardFooter, WizardSection } from "../ui/Wizard.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
-import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
+import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
+import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
 import {
-  type CompanionDelegationTarget,
   rawCompanionId,
   resolveCompanionFromList,
-  toCompanionRef,
   useCompanionActions,
   useCompanionDelegations,
   useCompanionFiles,
@@ -114,73 +112,6 @@ function StartWorkerDialog({
   );
 }
 
-function StartDelegationDialog({
-  options,
-  allCompanions,
-  onSubmit,
-  onClose,
-}: {
-  options: readonly (CompanionDelegationTarget | CompanionSummary)[];
-  allCompanions: readonly CompanionSummary[];
-  onSubmit: (input: { title: string; brief: string; target: CompanionDelegationTarget | CompanionSummary }) => Promise<boolean>;
-  onClose: () => void;
-}) {
-  const t = useT();
-  const [title, setTitle] = useState("");
-  const [brief, setBrief] = useState("");
-  const [selectedTargetId, setSelectedTargetId] = useState(options[0]?.companionId ?? "");
-  const [busy, setBusy] = useState(false);
-
-  const selected = options.find((o) => o.companionId === selectedTargetId) ?? options[0] ?? null;
-
-  return (
-    <div className="wiz-body">
-      <WizardSection title={t("common.name")}>
-        <input className="input" value={title} onChange={(e) => setTitle(e.target.value)} />
-      </WizardSection>
-
-      <WizardSection title={t("companion.delegate.title")}>
-        <WizardOptionGroup mode="radio" label={t("companion.delegate.title")}>
-          {options.map((tgt) => {
-            const fullCompanion = allCompanions.find((p) => p.companionId === tgt.companionId);
-            return (
-              <WizardOptionCard
-                key={tgt.companionId}
-                selected={selectedTargetId === tgt.companionId}
-                onSelect={() => setSelectedTargetId(tgt.companionId)}
-                leading={<CompanionAvatar appearance={fullCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE} size={28} />}
-                title={tgt.name}
-                description={tgt.hostId}
-                compact
-              />
-            );
-          })}
-        </WizardOptionGroup>
-      </WizardSection>
-
-      <WizardSection title={t("companion.matters.newPrompt")}>
-        <textarea className="input" rows={4} value={brief} onChange={(e) => setBrief(e.target.value)} />
-      </WizardSection>
-
-      <WizardFooter
-        onCancel={onClose}
-        primaryType="button"
-        primaryLabel={t("companion.delegate.start")}
-        primaryDisabled={!title.trim() || !brief.trim() || !selected || busy}
-        onPrimary={() => {
-          if (!title.trim() || !brief.trim() || !selected) return;
-          setBusy(true);
-          void onSubmit({ title: title.trim(), brief: brief.trim(), target: selected })
-            .then((ok) => {
-              if (ok) onClose();
-            })
-            .finally(() => setBusy(false));
-        }}
-      />
-    </div>
-  );
-}
-
 function stripMatterFrontmatter(raw: string): string {
   const match = raw.match(/^---\r?\n[\s\S]*?\r?\n---\r?\n*/);
   return match ? raw.slice(match[0].length).trimStart() : raw;
@@ -213,8 +144,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
 
   const { matters, createMatter, updateMatter, resolveMatter, archiveMatter, refresh } = useCompanionMatters(companionId);
   const { workers, startWorker, sendWorker, stopWorker, archiveWorker } = useCompanionWorkers(companionId);
-  const { delegations, targets, refreshTargets, startDelegation, replyDelegation, cancelDelegation } =
-    useCompanionDelegations(companionId);
+  const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companionId);
   const { openMatter, setView, openFile } = useCompanionActions();
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -223,12 +153,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
   const [mdDraft, setMdDraft] = useState("");
   const [savingMd, setSavingMd] = useState(false);
   const [workerReplyDrafts, setWorkerReplyDrafts] = useState<Record<string, string>>({});
-  const [delegationReplyDrafts, setDelegationReplyDrafts] = useState<Record<string, string>>({});
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-
-  useEffect(() => {
-    void refreshTargets();
-  }, [refreshTargets]);
 
   const visibleMatters = useMemo(() => {
     if (filterStatus === "all") return matters;
@@ -323,37 +248,11 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
 
   const openStartDelegationDialog = () => {
     if (!activeMatter || !companionId) return;
-    const eligibleTargets = targets.filter((tgt) => tgt.eligible && tgt.companionId !== companionId);
-    const fallbackCompanions = allCompanions.filter((p) => p.companionId !== companionId);
-    if (eligibleTargets.length === 0 && fallbackCompanions.length === 0) {
-      setErrorMsg(t("companion.switcher.empty"));
-      return;
-    }
-
-    const options = eligibleTargets.length > 0 ? eligibleTargets : fallbackCompanions;
-    api.overlays.dialog(
-      (close) => (
-        <StartDelegationDialog
-          options={options}
-          allCompanions={allCompanions}
-          onClose={close}
-          onSubmit={async ({ title, brief, target }) => {
-            const res = await startDelegation({
-              matterId: activeMatter.matterId,
-              title,
-              brief,
-              toCompanion: toCompanionRef(target),
-            });
-            if (res.error) {
-              setErrorMsg(res.error);
-              return false;
-            }
-            return true;
-          }}
-        />
-      ),
-      { title: t("companion.delegate.start"), cls: "wiz" },
-    );
+    openCompanionDelegationWizard(api, {
+      companionId,
+      matterId: activeMatter.matterId,
+      initialTitle: activeMatter.title,
+    });
   };
 
   if (!companion) return null;
@@ -609,6 +508,11 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                             <span className="muted mono" style={{ fontSize: "var(--text-caption)" }}>
                               {w.executor} · {w.scratchRelDir}
                             </span>
+                            {w.workspaceRef ? (
+                              <span className="tag">
+                                {t("companion.worker.readonlyWorkspace")}: {w.workspaceRef.branch ?? w.workspaceRef.path ?? w.workspaceRef.workspaceId}
+                              </span>
+                            ) : null}
                             {w.reportSummary || w.latestProgress ? (
                               <span style={{ fontSize: "var(--text-caption)" }}>
                                 {w.reportSummary ?? w.latestProgress}
@@ -692,91 +596,16 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                     <div className="empty-note">{t("companion.inspector.emptyRadar")}</div>
                   ) : (
                     <div className="companion-linked-grid">
-                      {linkedDelegations.map((del) => {
-                        const replyDraft = delegationReplyDrafts[del.delegationId] ?? "";
-                        const live =
-                          del.status === "pending_delivery" ||
-                          del.status === "accepted" ||
-                          del.status === "running" ||
-                          del.status === "needs_input";
-                        return (
-                          <div key={del.delegationId} className="companion-linked-card">
-                            <div className="companion-matter-item-head">
-                              <b>{del.title}</b>
-                              <span
-                                className={`tag${del.status === "needs_input" ? " att" : del.status === "failed" ? " err" : ""}`}
-                              >
-                                {t(`companion.delegate.status.${del.status}`)}
-                              </span>
-                            </div>
-                            <span className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                              {t(`companion.delegate.mode.${del.transportMode}`)}
-                            </span>
-                            {del.needsInputPrompt ? (
-                              <div className="notice att" style={{ padding: "6px 9px" }}>
-                                <span>{del.needsInputPrompt}</span>
-                              </div>
-                            ) : null}
-                            {del.status === "needs_input" ? (
-                              <div style={{ display: "flex", gap: 6 }}>
-                                <input
-                                  className="input"
-                                  style={{ height: 30, fontSize: "var(--text-caption)" }}
-                                  placeholder={t("companion.delegate.reply")}
-                                  value={replyDraft}
-                                  onChange={(e) =>
-                                    setDelegationReplyDrafts((prev) => ({
-                                      ...prev,
-                                      [del.delegationId]: e.target.value,
-                                    }))
-                                  }
-                                />
-                                <button
-                                  type="button"
-                                  className="btn xs primary"
-                                  disabled={!replyDraft.trim()}
-                                  onClick={() => {
-                                    void replyDelegation(del.delegationId, replyDraft.trim()).then((r) => {
-                                      if (!r.error) {
-                                        setDelegationReplyDrafts((prev) => ({
-                                          ...prev,
-                                          [del.delegationId]: "",
-                                        }));
-                                      }
-                                    });
-                                  }}
-                                >
-                                  {t("companion.delegate.reply")}
-                                </button>
-                              </div>
-                            ) : null}
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                              {del.coordinationId ? (
-                                <button
-                                  type="button"
-                                  className="btn xs ghost"
-                                  onClick={() => {
-                                    if (del.coordinationId) {
-                                      api.openTab(graphKey(del.coordinationId));
-                                    }
-                                  }}
-                                >
-                                  {t("companion.matter.openGraph")}
-                                </button>
-                              ) : null}
-                              {live ? (
-                                <button
-                                  type="button"
-                                  className="btn xs danger ghost"
-                                  onClick={() => void cancelDelegation(del.delegationId)}
-                                >
-                                  {t("companion.delegate.cancel")}
-                                </button>
-                              ) : null}
-                            </div>
-                          </div>
-                        );
-                      })}
+                      {linkedDelegations.map((del) => (
+                        <CompanionDelegationCard
+                          key={del.delegationId}
+                          delegation={del}
+                          currentCompanionId={companion.companionId}
+                          variant="stream"
+                          onReply={replyDelegation}
+                          onCancel={cancelDelegation}
+                        />
+                      ))}
                     </div>
                   )}
                 </section>

@@ -14,6 +14,7 @@ import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import {
   WizardFacts,
   WizardFooter,
@@ -45,6 +46,51 @@ const SOURCE_TYPES: Array<{
   { type: "schedule", icon: "calendarClock", labelKey: "companion.trigger.channel.schedule" },
   { type: "webhook", icon: "globe", labelKey: "companion.trigger.channel.webhook" },
   { type: "mcp", icon: "server", labelKey: "companion.trigger.channel.mcp" },
+];
+
+const TRIGGER_STARTERS: ReadonlyArray<{
+  id: "digest" | "agentAlert" | "fileWatch" | "webhook";
+  icon: IconName;
+  sourceType: SourceType;
+  titleKey:
+    | "companion.triggers.starter.digest.title"
+    | "companion.triggers.starter.agentAlert.title"
+    | "companion.triggers.starter.fileWatch.title"
+    | "companion.triggers.starter.webhook.title";
+  descKey:
+    | "companion.triggers.starter.digest.desc"
+    | "companion.triggers.starter.agentAlert.desc"
+    | "companion.triggers.starter.fileWatch.desc"
+    | "companion.triggers.starter.webhook.desc";
+}> = [
+  {
+    id: "digest",
+    icon: "calendarClock",
+    sourceType: "schedule",
+    titleKey: "companion.triggers.starter.digest.title",
+    descKey: "companion.triggers.starter.digest.desc",
+  },
+  {
+    id: "agentAlert",
+    icon: "bolt",
+    sourceType: "ramulus_event",
+    titleKey: "companion.triggers.starter.agentAlert.title",
+    descKey: "companion.triggers.starter.agentAlert.desc",
+  },
+  {
+    id: "fileWatch",
+    icon: "folder",
+    sourceType: "filesystem",
+    titleKey: "companion.triggers.starter.fileWatch.title",
+    descKey: "companion.triggers.starter.fileWatch.desc",
+  },
+  {
+    id: "webhook",
+    icon: "globe",
+    sourceType: "webhook",
+    titleKey: "companion.triggers.starter.webhook.title",
+    descKey: "companion.triggers.starter.webhook.desc",
+  },
 ];
 
 const RAMULUS_EVENT_PRESETS = [
@@ -315,8 +361,47 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
           <>
             <WizardHead
               title={initialTrigger ? t("companion.trigger.edit") : t("companion.trigger.new")}
-              sub={t(`companion.trigger.channel.${sourceType}`)}
+              sub={t("companion.triggers.plansBoundary")}
             />
+            {!initialTrigger ? (
+              <WizardSection title={t("companion.triggers.starterTitle")}>
+                <WizardOptionGroup mode="radio" label={t("companion.triggers.starterTitle")}>
+                  {TRIGGER_STARTERS.map((st) => (
+                    <WizardOptionCard
+                      key={st.id}
+                      compact
+                      selected={sourceType === st.sourceType && title === t(st.titleKey)}
+                      onSelect={() => {
+                        setSourceType(st.sourceType);
+                        setTitle(t(st.titleKey));
+                        if (st.id === "digest") {
+                          setCadenceKind("daily");
+                          setCadenceHour(9);
+                          setCadenceMinute(0);
+                          setQuietHoursPolicy("defer_digest");
+                          setInstructionBrief(t("companion.triggers.starter.digest.desc"));
+                        } else if (st.id === "agentAlert") {
+                          setRamulusEvents(["agent.failed", "agent.needs_approval", "worktree.conflict"]);
+                          setQuietHoursPolicy("urgent_breakthrough");
+                          setInstructionBrief(t("companion.triggers.starter.agentAlert.desc"));
+                        } else if (st.id === "fileWatch") {
+                          setFsGlobsText("docs/**/*.md, README*.md");
+                          setQuietHoursPolicy("defer_digest");
+                          setInstructionBrief(t("companion.triggers.starter.fileWatch.desc"));
+                        } else {
+                          setQuietHoursPolicy("defer_digest");
+                          setGrantCap("readonly_triage");
+                          setInstructionBrief(t("companion.triggers.starter.webhook.desc"));
+                        }
+                      }}
+                      icon={st.icon}
+                      title={t(st.titleKey)}
+                      description={t(st.descKey)}
+                    />
+                  ))}
+                </WizardOptionGroup>
+              </WizardSection>
+            ) : null}
             <WizardSection title={t("common.name")}>
               <input
                 className="input"
@@ -330,6 +415,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                 {SOURCE_TYPES.map((opt) => (
                   <WizardOptionCard
                     key={opt.type}
+                    compact
                     selected={sourceType === opt.type}
                     onSelect={() => setSourceType(opt.type)}
                     icon={opt.icon}
@@ -562,67 +648,33 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
               </>
             )}
 
-            <WizardSection title={t("companion.trigger.fields")}>
-              <input
-                className="input mono"
-                value={fieldsText}
-                placeholder="repository.full_name, pull_request.title, sender.login"
-                onChange={(e) => setFieldsText(e.target.value)}
-              />
-            </WizardSection>
-            <WizardSection title={t("companion.trigger.filterJson")}>
-              <textarea
-                className="input mono"
-                rows={3}
-                value={filterJsonText}
-                placeholder='{"action": "opened"}'
-                onChange={(e) => setFilterJsonText(e.target.value)}
-              />
-            </WizardSection>
+            <Disclosure summary={t("companion.triggers.advancedSettings")}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 10, paddingTop: 8 }}>
+                <WizardSection title={t("companion.trigger.fields")}>
+                  <input
+                    className="input mono"
+                    value={fieldsText}
+                    placeholder="repository.full_name, pull_request.title, sender.login"
+                    onChange={(e) => setFieldsText(e.target.value)}
+                  />
+                </WizardSection>
+                <WizardSection title={t("companion.trigger.filterJson")}>
+                  <textarea
+                    className="input mono"
+                    rows={3}
+                    value={filterJsonText}
+                    placeholder='{"action": "opened"}'
+                    onChange={(e) => setFilterJsonText(e.target.value)}
+                  />
+                </WizardSection>
+              </div>
+            </Disclosure>
           </>
         )}
 
         {step === 2 && (
           <>
-            <WizardHead title={t("companion.trigger.overlap")} sub={t(`companion.trigger.channel.${sourceType}`)} />
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10 }}>
-              <WizardSection title={t("companion.trigger.debounce")}>
-                <input
-                  className="input num"
-                  type="number"
-                  min={0}
-                  value={debounceMs}
-                  onChange={(e) => setDebounceMs(Number(e.target.value))}
-                />
-              </WizardSection>
-              <WizardSection title={t("companion.trigger.coalesce")}>
-                <input
-                  className="input num"
-                  type="number"
-                  min={0}
-                  value={coalesceWindowSec}
-                  onChange={(e) => setCoalesceWindowSec(Number(e.target.value))}
-                />
-              </WizardSection>
-              <WizardSection title={t("companion.trigger.cooldown")}>
-                <input
-                  className="input num"
-                  type="number"
-                  min={0}
-                  value={cooldownSec}
-                  onChange={(e) => setCooldownSec(Number(e.target.value))}
-                />
-              </WizardSection>
-            </div>
-            <WizardSection title={t("companion.trigger.overlap")}>
-              <div className="seg">
-                {(["merge", "queue", "skip"] as const).map((op) => (
-                  <button key={op} type="button" aria-pressed={overlap === op} onClick={() => setOverlap(op)}>
-                    {t(`companion.trigger.overlap.${op}`)}
-                  </button>
-                ))}
-              </div>
-            </WizardSection>
+            <WizardHead title={t("companion.cfg.quietHours")} sub={t(`companion.trigger.channel.${sourceType}`)} />
             <WizardSection title={t("companion.cfg.quietHours")}>
               <div className="seg">
                 {(["defer_digest", "silence", "urgent_breakthrough"] as const).map((qp) => (
@@ -637,20 +689,72 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                 ))}
               </div>
             </WizardSection>
-            <WizardSection title={t("companion.cfg.grants")}>
-              <WizardOptionGroup label={t("companion.cfg.grants")}>
-                <WizardOptionCard
-                  selected={grantCap === "readonly_triage"}
-                  onSelect={() => setGrantCap("readonly_triage")}
-                  title={t("companion.trigger.grantCap.readonly_triage")}
-                />
-                <WizardOptionCard
-                  selected={grantCap === "standard"}
-                  onSelect={() => setGrantCap("standard")}
-                  title={t("companion.trigger.grantCap.standard")}
-                />
-              </WizardOptionGroup>
+            <WizardSection title={t("companion.trigger.instructionBrief")}>
+              <textarea
+                className="input"
+                rows={3}
+                value={instructionBrief}
+                onChange={(e) => setInstructionBrief(e.target.value)}
+              />
             </WizardSection>
+            <Disclosure summary={t("companion.triggers.advancedSettings")}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 12, paddingTop: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10 }}>
+                  <WizardSection title={t("companion.trigger.debounce")}>
+                    <input
+                      className="input num"
+                      type="number"
+                      min={0}
+                      value={debounceMs}
+                      onChange={(e) => setDebounceMs(Number(e.target.value))}
+                    />
+                  </WizardSection>
+                  <WizardSection title={t("companion.trigger.coalesce")}>
+                    <input
+                      className="input num"
+                      type="number"
+                      min={0}
+                      value={coalesceWindowSec}
+                      onChange={(e) => setCoalesceWindowSec(Number(e.target.value))}
+                    />
+                  </WizardSection>
+                  <WizardSection title={t("companion.trigger.cooldown")}>
+                    <input
+                      className="input num"
+                      type="number"
+                      min={0}
+                      value={cooldownSec}
+                      onChange={(e) => setCooldownSec(Number(e.target.value))}
+                    />
+                  </WizardSection>
+                </div>
+                <WizardSection title={t("companion.trigger.overlap")}>
+                  <div className="seg">
+                    {(["merge", "queue", "skip"] as const).map((op) => (
+                      <button key={op} type="button" aria-pressed={overlap === op} onClick={() => setOverlap(op)}>
+                        {t(`companion.trigger.overlap.${op}`)}
+                      </button>
+                    ))}
+                  </div>
+                </WizardSection>
+                <WizardSection title={t("companion.cfg.grants")}>
+                  <WizardOptionGroup label={t("companion.cfg.grants")}>
+                    <WizardOptionCard
+                      compact
+                      selected={grantCap === "readonly_triage"}
+                      onSelect={() => setGrantCap("readonly_triage")}
+                      title={t("companion.trigger.grantCap.readonly_triage")}
+                    />
+                    <WizardOptionCard
+                      compact
+                      selected={grantCap === "standard"}
+                      onSelect={() => setGrantCap("standard")}
+                      title={t("companion.trigger.grantCap.standard")}
+                    />
+                  </WizardOptionGroup>
+                </WizardSection>
+              </div>
+            </Disclosure>
           </>
         )}
 
@@ -709,14 +813,16 @@ export function openCompanionTriggerWizard(
   opts: {
     companionId: string;
     trigger?: CompanionTriggerRule | null;
+    initialTrigger?: CompanionTriggerRule | null;
     onSaved?: () => void;
   },
 ) {
+  const existing = opts.trigger ?? opts.initialTrigger ?? null;
   return api.overlays.dialog(
     (close) => (
       <CompanionTriggerWizard
         companionId={opts.companionId}
-        initialTrigger={opts.trigger}
+        initialTrigger={existing}
         onCancel={close}
         onSaved={() => {
           opts.onSaved?.();
@@ -725,7 +831,7 @@ export function openCompanionTriggerWizard(
       />
     ),
     {
-      title: opts.trigger ? api.t("companion.trigger.edit") : api.t("companion.trigger.new"),
+      title: existing ? api.t("companion.trigger.edit") : api.t("companion.trigger.new"),
       cls: "wiz",
     },
   );

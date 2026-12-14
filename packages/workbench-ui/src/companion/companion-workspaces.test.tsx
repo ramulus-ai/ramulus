@@ -300,7 +300,13 @@ function mountCompanionWorkspaces(locale: "en" | "zh-CN" = "en", extra?: ReactNo
 
 describe("Companion right-sidebar Workspaces tab integration", () => {
   it("registers the 4th workspaces tab on companionDestination.right", () => {
-    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["activity", "workspaces", "files", "computer"]);
+    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
+      "overview",
+      "workspaces",
+      "work",
+      "memory",
+      "files",
+    ]);
   });
 
   it("renders grouped workspaces, drills into Agents/Files/Changes, opens Agents in Companion Stage, and attaches refs", async () => {

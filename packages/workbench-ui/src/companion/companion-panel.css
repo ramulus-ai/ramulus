@@ -2090,6 +2090,268 @@ button.companion-orow-main:focus-visible {
   flex: none;
 }
 
+/* ── Flat Redesigned Right-Panel Surfaces (Compact Header, Work, Memory & Watches) ─ */
+.companion-hero-card.is-compact {
+  padding: 10px 11px;
+  gap: 8px;
+}
+
+.companion-hero-face.is-compact {
+  width: 38px;
+  height: 38px;
+}
+
+.companion-hero-compact-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+
+.companion-all-clear-card {
+  gap: 10px;
+}
+
+.companion-all-clear-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.companion-all-clear-ic {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--status-accepted) 14%, var(--surface));
+  color: var(--status-accepted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.companion-all-clear-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.companion-all-clear-copy b {
+  font-size: var(--text-nav);
+  color: var(--text);
+}
+
+.companion-all-clear-copy span {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.companion-quick-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.companion-pane-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.companion-pane-toolbar.is-inline {
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.companion-del-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.companion-private-pill {
+  font-size: var(--text-micro);
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
+  color: var(--brand-accent);
+  white-space: nowrap;
+}
+
+.companion-mem-budget {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.companion-mem-budget-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+}
+
+.companion-mem-bar {
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  overflow: hidden;
+}
+
+.companion-mem-bar-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--brand-accent);
+  transition: width var(--motion-surface) var(--ease-standard);
+}
+
+.companion-mem-bar-fill[data-warn="true"] {
+  background: var(--status-attention);
+}
+
+.companion-mem-lastrun {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  font-size: var(--text-caption);
+}
+
+.companion-mem-lastrun-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.companion-mem-conflict-mini {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 42%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 7%, var(--surface));
+}
+
+.companion-mem-conflict-mini-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--text-caption);
+}
+
+.companion-mem-conflict-tag {
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--status-attention);
+}
+
+.companion-mem-conflict-mini-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.companion-plans-boundary-note {
+  margin: 0;
+  font-size: var(--text-micro);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.companion-watch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+.companion-watch-row[data-enabled="false"] {
+  opacity: 0.72;
+}
+
+.companion-watch-row-main {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  min-width: 0;
+  flex: 1;
+  gap: 1px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.companion-watch-row-main b {
+  font-size: var(--text-nav);
+  font-weight: 600;
+  color: var(--text);
+  max-width: 100%;
+}
+
+.companion-watch-row-main > span {
+  font-size: var(--text-micro);
+  max-width: 100%;
+}
+
+.companion-watch-next {
+  color: var(--brand-accent);
+}
+
+.companion-watch-row-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.companion-pill-switch {
+  position: relative;
+  width: 34px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  padding: 0;
+  flex: none;
+  transition: background var(--motion-feedback) var(--ease-standard), border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.companion-pill-switch[data-checked="true"] {
+  background: var(--brand-accent);
+  border-color: var(--brand-accent);
+}
+
+.companion-pill-switch-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-round);
+  background: var(--raised);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.18);
+  transition: transform var(--motion-feedback) var(--ease-spring);
+}
+
+.companion-pill-switch[data-checked="true"] .companion-pill-switch-knob {
+  transform: translateX(14px);
+}
+
 /* ── Reduced Transparency, Reduced Motion & Touch Targets ─────────────────── */
 @media (pointer: coarse) {
   .companion-orow,
@@ -2098,7 +2360,8 @@ button.companion-orow-main:focus-visible {
   .companion-comp-sess-hit,
   .companion-ws-group-head,
   .companion-ws-row,
-  .companion-ws-agent-row {
+  .companion-ws-agent-row,
+  .companion-watch-row {
     min-height: 44px;
   }
 }
@@ -2109,7 +2372,8 @@ button.companion-orow-main:focus-visible {
 :root[data-pointer="coarse"] .companion-comp-sess-hit,
 :root[data-pointer="coarse"] .companion-ws-group-head,
 :root[data-pointer="coarse"] .companion-ws-row,
-:root[data-pointer="coarse"] .companion-ws-agent-row {
+:root[data-pointer="coarse"] .companion-ws-agent-row,
+:root[data-pointer="coarse"] .companion-watch-row {
   min-height: 44px;
 }
 
@@ -2121,9 +2385,11 @@ button.companion-orow-main:focus-visible {
   }
   .companion-sec-chev,
   .companion-budget-fill,
+  .companion-mem-bar-fill,
+  .companion-pill-switch,
+  .companion-pill-switch-knob,
   .companion-hero-face,
   .companion-hero-btn,
-  .companion-bento-tile,
   .companion-rctx-av,
   .companion-orow,
   .companion-comp-sess,

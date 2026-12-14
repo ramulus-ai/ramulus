@@ -55,10 +55,11 @@ export function preloadCompanionDestination(): Promise<void> {
 }
 
 const COMPANION_PANEL_TABS: RightDef["tabs"] = [
-  { id: "activity", icon: "inbox", title: "companion.panel.activity" },
+  { id: "overview", icon: "inbox", title: "companion.panel.overview" },
   { id: "workspaces", icon: "branch", title: "companion.panel.workspaces" },
-  { id: "files", icon: "folder", title: "companion.panel.files" },
-  { id: "computer", icon: "monitor", title: "companion.panel.computer" },
+  { id: "work", icon: "goal", title: "companion.panel.work" },
+  { id: "memory", icon: "read", title: "companion.panel.memoryTriggers" },
+  { id: "files", icon: "folder", title: "companion.panel.filesComputer" },
 ];
 
 function useCompanionPanelCount(tab: string): number {
@@ -67,6 +68,17 @@ function useCompanionPanelCount(tab: string): number {
   const companionId = activeCompanion?.companionId ?? null;
   const companionHostId = activeCompanion?.hostId ?? null;
   const pendingPermissions = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0));
+  const pendingMemoryConflicts = useCompanionSlice(companionId, (s) =>
+    companionId
+      ? (s.companionMemoryRuns?.[companionId] ?? []).reduce(
+          (sum, run) =>
+            sum + (run.status === "needs_confirmation" ? run.conflicts.filter((c) => c.status === "pending").length : 0),
+          0,
+        )
+      : 0,
+  );
+  const activeWorkCount =
+    (activeCompanion?.activeWorkerCount ?? 0) + (activeCompanion?.activeDelegationCount ?? 0);
   const companionGrants = useCompanionSlice(companionId, (s) => (companionId ? (s.companionConfigs?.[companionId]?.workspaceGrants ?? null) : null));
   const defaultPolicy = useHostTree((s) => s.companionDefaults?.defaultWorkspacePolicy ?? "readonly_all");
   const workspaceAlertCount = useHostTree((s) => {
@@ -93,9 +105,12 @@ function useCompanionPanelCount(tab: string): number {
       (s.computerSessions ?? []).filter((sess) => sess.state === "handoff_waiting" || sess.state === "agent_acting")
         .length,
   );
-  if (tab === "activity") return (activeCompanion?.blockingCount ?? 0) + pendingPermissions;
+  if (tab === "overview" || tab === "activity")
+    return (activeCompanion?.blockingCount ?? 0) + pendingPermissions + pendingMemoryConflicts;
   if (tab === "workspaces") return workspaceAlertCount;
-  if (tab === "computer") return computerAlertCount;
+  if (tab === "work") return activeWorkCount;
+  if (tab === "memory") return pendingMemoryConflicts;
+  if (tab === "files" || tab === "computer") return computerAlertCount;
   return 0;
 }
 

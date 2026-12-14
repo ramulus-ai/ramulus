@@ -14,7 +14,7 @@ import type { DraftMaterial } from "../../state/draft-store.ts";
 import { allKeys, panes } from "../../state/layout.ts";
 import { newId } from "../../state/ui-store.ts";
 import { focusComposerForTarget, openAgentDraftWithContext } from "../actions.tsx";
-import { agentKey, wsAndRest } from "../keys.ts";
+import { agentKey, fileKey, wsAndRest } from "../keys.ts";
 import type { DiffHunk, DiffLine } from "../preview/diff.ts";
 import { formatSnippetForPrompt } from "./composer-snippet.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace } from "./file-navigation.ts";
@@ -746,6 +746,9 @@ export function deliverSelectionToTarget(
     triggerHaptic(api.platform, api.ui, "light");
     if (!stayInFile) {
       api.openTab(`companion-talk:${target.companionId}`, { dest: "companion" });
+      if (selection.sourceWorkspaceId && selection.path && !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)) {
+        api.openTab(fileKey(selection.sourceWorkspaceId, selection.path), { dest: "companion", beside: true });
+      }
       focusComposerForTarget(api, companionTargetKey);
     } else {
       api.overlays.toast(
@@ -758,6 +761,9 @@ export function deliverSelectionToTarget(
             label: t("sel.viewTarget"),
             run: () => {
               api.openTab(`companion-talk:${target.companionId}`, { dest: "companion" });
+              if (selection.sourceWorkspaceId && selection.path && !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)) {
+                api.openTab(fileKey(selection.sourceWorkspaceId, selection.path), { dest: "companion", beside: true });
+              }
               focusComposerForTarget(api, companionTargetKey);
             },
           },
@@ -962,6 +968,9 @@ export async function quickAskWithSelection(
       });
     }
     api.openTab(`companion-talk:${target.companionId}`, { dest: "companion" });
+    if (selection.sourceWorkspaceId && selection.path && !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)) {
+      api.openTab(fileKey(selection.sourceWorkspaceId, selection.path), { dest: "companion", beside: true });
+    }
     focusComposerForTarget(api, companionTargetKey);
     return { sent: false, targetKey: companionTargetKey };
   }

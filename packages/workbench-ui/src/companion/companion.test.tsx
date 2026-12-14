@@ -340,15 +340,29 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     fireEvent.click(studioBtn);
     expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
-    // Right sidebar exposes 4 tabs (Activity, Workspaces, Files, Computer).
-    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["activity", "workspaces", "files", "computer"]);
+    // Right sidebar exposes 5 flat tabs (Overview, Workspaces, Work & Delegations, Memory & Watches, Files & Computer).
+    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
+      "overview",
+      "workspaces",
+      "work",
+      "memory",
+      "files",
+    ]);
 
-    // Activity: Needs you leads, then In progress with Workers.
+    // Overview: Compact Companion header + Needs you leads (with live Delegation Handoff Card), then In progress with Workers.
     await screen.findByText("需要你");
     await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
 
-    // Files: reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
+    // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
+    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
+    await screen.findByText("发出的委派");
+
+    // Memory & Watches tab exposes strictly private Memory + 4 KiB budget + friendly Watches directly.
+    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "memory" } }));
+    await screen.findByText("仅此伙伴私有");
+
+    // Files & Computer: reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
     await screen.findByText("AGENTS.md");
     await screen.findByText("SOUL.md");
@@ -366,15 +380,15 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       expect.objectContaining({ dest: "companion" }),
     );
 
-    // Computer tab: session-first visual thumbnails, single switch toggle, and zero static rate-limit clutter.
-    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "computer" } }));
+    // Computer subtab inside Files & Computer: session-first visual thumbnails, single switch toggle, and zero static rate-limit clutter.
+    fireEvent.click(screen.getByRole("button", { name: "电脑操控" }));
     const compSwitch = await screen.findByRole("switch", { name: /电脑操控/ });
     expect(document.querySelector(".companion-comp-thumb")).not.toBeNull();
     fireEvent.click(compSwitch);
     await waitFor(() => expect(compSwitch.getAttribute("aria-checked")).toBe("true"));
     expect(screen.queryByText(/次\/分/)).toBeNull();
 
-    // Legacy persisted `capabilities` tab falls back cleanly to Activity without exposing workspace grant clutter.
+    // Legacy persisted `capabilities` tab falls back cleanly to Overview without exposing workspace grant clutter.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "capabilities" } }));
     await screen.findByText("需要你");
     expect(screen.queryByText("ramulus-companion-main")).toBeNull();
@@ -646,11 +660,13 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       // 1.2s reconnect grace: hidden during brief disconnect, shown when disconnectNoticeVisible becomes true
       expect(screen.queryByText("Reconnecting to Host… showing cached messages")).toBeNull();
       expect(typeof ctx.host.getState().silentReconnectGrace).toBe("boolean");
-      expect(document.querySelector('.companion-phase-bar[data-tone="working"] .shine')).toBeTruthy();
+      expect(document.querySelector('.companion-typing-bubble[data-tone="working"]')).toBeTruthy();
+      expect(document.querySelectorAll('.companion-typing-bubble[data-tone="working"] .companion-typing-dots > span')).toHaveLength(3);
+      expect(document.querySelector(".companion-typing-line .shine")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "trigger-reconnect-notice" }));
       expect(screen.getByText("Reconnecting to Host… showing cached messages")).toBeTruthy();
-      expect(document.querySelector(".companion-phase-bar .shine")).toBeNull();
-      expect(document.querySelector('.companion-phase-dot[data-tone="idle"]')).toBeTruthy();
+      expect(document.querySelector(".companion-typing-line .shine")).toBeNull();
+      expect(document.querySelector('.companion-typing-bubble[data-tone="idle"]')).toBeTruthy();
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
@@ -1234,13 +1250,13 @@ describe("Companion mode UX overhaul regressions", () => {
     }
   });
 
-  it("renders redesigned CompanionPanel Hero + 2x2 Bento + inline Recent Turns and redesigned CompanionSettingsView with tone presets, standing rules, resolved grants, and Host Defaults switches", async () => {
-    const ctx = mountWithShell(() => <CompanionPanel tab="activity" />, "en");
+  it("renders flat redesigned CompanionPanel (compact header, zero 2x2 Bento, live Delegation card, inline Recent Turns) and redesigned CompanionSettingsView with tone presets, standing rules, Library bindings, and Host Defaults switches", async () => {
+    const ctx = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
 
-    // Companion Hero Card + 2x2 Bento workspace grid + Recent Turns card
-    expect(document.querySelector(".companion-hero-card")).not.toBeNull();
-    expect(document.querySelectorAll(".companion-bento-tile")).toHaveLength(4);
+    // Compact Companion Header + ZERO 2x2 Bento tiles + Recent Turns card
+    expect(document.querySelector(".companion-hero-card.is-compact")).not.toBeNull();
+    expect(document.querySelectorAll(".companion-bento-tile")).toHaveLength(0);
     expect(document.querySelector(".companion-turns-card")).not.toBeNull();
 
     cleanup();

@@ -6,6 +6,7 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
@@ -196,7 +197,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
               <span>{t("companion.view.triggers")}</span>
             </div>
             <h1>{t("companion.triggers")}</h1>
-            <p className="lead">{t("companion.cfg.sources")}</p>
+            <p className="lead">{t("companion.triggers.plansBoundary")}</p>
           </div>
           <div className="companion-page-head-acts">
             <button type="button" className="btn sm" onClick={() => void refresh()}>
@@ -313,17 +314,15 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                           </div>
 
                           <div className="companion-trigger-meta">
-                            <span className="mono">{sourceDetail}</span>
-                            <span>·</span>
-                            <span>
-                              {t("companion.trigger.debounce")}: {rule.debounceMs}ms
-                            </span>
-                            <span>·</span>
-                            <span>
-                              {t("companion.trigger.cooldown")}: {rule.cooldownSec}s
-                            </span>
+                            <span>{sourceDetail}</span>
                             <span>·</span>
                             <span>{t(`companion.trigger.quietPolicy.${rule.quietHoursPolicy}`)}</span>
+                            {rule.nextRunAt ? (
+                              <>
+                                <span>·</span>
+                                <span className="num">{formatShortDate(rule.nextRunAt, locale)}</span>
+                              </>
+                            ) : null}
                           </div>
 
                           {rule.instructionBrief ? (
@@ -331,6 +330,22 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                               {rule.instructionBrief}
                             </p>
                           ) : null}
+
+                          <Disclosure summary={t("companion.triggers.advancedSettings")} variant="pill">
+                            <div className="companion-trigger-meta" style={{ paddingTop: 6 }}>
+                              <span>{t(`companion.trigger.grantCap.${rule.grantCap}`)}</span>
+                              <span>·</span>
+                              <span>
+                                {t("companion.trigger.debounce")}: {rule.debounceMs}ms
+                              </span>
+                              <span>·</span>
+                              <span>
+                                {t("companion.trigger.cooldown")}: {rule.cooldownSec}s
+                              </span>
+                              <span>·</span>
+                              <span>{t(`companion.trigger.overlap.${rule.overlap}`)}</span>
+                            </div>
+                          </Disclosure>
 
                           {rule.source.type === "webhook" ? (
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

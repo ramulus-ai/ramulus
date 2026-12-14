@@ -173,7 +173,7 @@ function rowMenu(
   pinBusy: boolean,
   open: (
     view?: "talk" | "settings" | "studio" | null,
-    panel?: "activity" | "workspaces" | "files" | "computer",
+    panel?: "overview" | "workspaces" | "work" | "memory" | "files",
   ) => void,
   actions: {
     setPrimary: (companionId: string) => void;
@@ -206,10 +206,11 @@ function rowMenu(
     { sep: true },
     ...foldSubmenu(t("companion.menu.openView"), "panels", [
       { label: t("companion.studio.title"), icon: "palette", run: () => open("studio") },
-      { label: t("companion.panel.activity"), icon: "inbox", run: () => open(null, "activity") },
+      { label: t("companion.panel.overview"), icon: "inbox", run: () => open(null, "overview") },
       { label: t("companion.panel.workspaces"), icon: "branch", run: () => open(null, "workspaces") },
-      { label: t("companion.panel.files"), icon: "folder", run: () => open(null, "files") },
-      { label: t("companion.panel.computer"), icon: "monitor", run: () => open(null, "computer") },
+      { label: t("companion.panel.work"), icon: "goal", run: () => open(null, "work") },
+      { label: t("companion.panel.memoryTriggers"), icon: "read", run: () => open(null, "memory") },
+      { label: t("companion.panel.filesComputer"), icon: "folder", run: () => open(null, "files") },
     ]),
     { label: t("companion.view.settings"), icon: "sliders", run: () => open("settings") },
     { sep: true },
@@ -241,7 +242,7 @@ function useCompanionOpener(onNavigate?: () => void) {
   return (
     companion: CompanionSummary,
     view?: "talk" | "settings" | "studio" | null,
-    panel?: "activity" | "workspaces" | "files" | "computer",
+    panel?: "overview" | "workspaces" | "work" | "memory" | "files",
   ) => {
     triggerHaptic(api.platform, api.ui, "selection");
     selectCompanion(toCompanionRef(companion));

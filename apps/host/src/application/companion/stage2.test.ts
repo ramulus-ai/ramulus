@@ -609,7 +609,7 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       toolKind: "read",
       title: "Read memory/workflow.md",
       input: { path: "memory/workflow.md" },
-      locations: [{ path: wfPath }],
+      locations: [{ path: wfPath, line: null }],
     });
     s1.emit({
       type: "tool.done",

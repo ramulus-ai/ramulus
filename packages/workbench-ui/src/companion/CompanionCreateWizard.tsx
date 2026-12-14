@@ -34,6 +34,102 @@ import { usePatReaction, useCompanionActions, useCompanionSummary, useCompanions
 const PERM_OPTIONS: readonly PermissionMode[] = ["read-only", "ask", "auto", "full"];
 const PACE_OPTIONS: readonly CompanionAlertPace[] = ["urgent", "normal", "all"];
 
+type CompanionStarterTemplateId = "ramulus" | "reviewer" | "watcher" | "researcher" | "custom";
+
+interface CompanionStarterTemplate {
+  id: CompanionStarterTemplateId;
+  speciesId: string;
+  colorwayId?: string;
+  accessoryId?: string;
+  titleKey:
+    | "companion.template.ramulus.title"
+    | "companion.template.reviewer.title"
+    | "companion.template.watcher.title"
+    | "companion.template.researcher.title"
+    | "companion.template.custom.title";
+  descKey:
+    | "companion.template.ramulus.desc"
+    | "companion.template.reviewer.desc"
+    | "companion.template.watcher.desc"
+    | "companion.template.researcher.desc"
+    | "companion.template.custom.desc";
+  permissionMode?: PermissionMode;
+  paceOverride?: CompanionAlertPace | null;
+  rulesByLocale?: Record<"en" | "zh-CN", string[]>;
+}
+
+const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
+  {
+    id: "ramulus",
+    speciesId: "ramulus",
+    titleKey: "companion.template.ramulus.title",
+    descKey: "companion.template.ramulus.desc",
+    permissionMode: "ask",
+    paceOverride: null,
+  },
+  {
+    id: "reviewer",
+    speciesId: "owl",
+    accessoryId: "glasses",
+    titleKey: "companion.template.reviewer.title",
+    descKey: "companion.template.reviewer.desc",
+    permissionMode: "read-only",
+    paceOverride: "urgent",
+    rulesByLocale: {
+      en: [
+        "Focus on correctness, architecture boundaries, edge cases, and regression risk.",
+        "Lead with concrete findings and file references.",
+      ],
+      "zh-CN": [
+        "聚焦正确性、架构边界、边界条件与回归风险。",
+        "结论先行并附带精准文件位置。",
+      ],
+    },
+  },
+  {
+    id: "watcher",
+    speciesId: "otter",
+    titleKey: "companion.template.watcher.title",
+    descKey: "companion.template.watcher.desc",
+    permissionMode: "read-only",
+    paceOverride: "normal",
+    rulesByLocale: {
+      en: [
+        "Stay quiet when everything is healthy; batch routine updates into calm digests.",
+        "Escalate immediately on failed builds, conflicts, or pending human approvals.",
+      ],
+      "zh-CN": [
+        "一切正常时保持安静，常规动态汇总为温和简报。",
+        "遇到构建失败、冲突或等待审批时第一时间清晰提醒。",
+      ],
+    },
+  },
+  {
+    id: "researcher",
+    speciesId: "fox",
+    titleKey: "companion.template.researcher.title",
+    descKey: "companion.template.researcher.desc",
+    permissionMode: "ask",
+    paceOverride: "normal",
+    rulesByLocale: {
+      en: [
+        "Synthesize multi-source notes into clear options with trade-offs and citations.",
+        "Maintain structured MATTER.md notes for cross-day research threads.",
+      ],
+      "zh-CN": [
+        "将多来源信息提炼为清晰选项、权衡与出处引证。",
+        "跨天专题研究持续维护结构化 MATTER.md 笔记。",
+      ],
+    },
+  },
+  {
+    id: "custom",
+    speciesId: "cat",
+    titleKey: "companion.template.custom.title",
+    descKey: "companion.template.custom.desc",
+  },
+];
+
 function slugifyName(raw: string): string {
   const cleaned = raw
     .trim()
@@ -106,6 +202,9 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
   const [createdCompanion, setCreatedCompanion] = useState<{ companionId: string; hostId: string; name: string } | null>(null);
 
   const initialSpecies = getCompanionSpecies(initialAppearance?.speciesId ?? "ramulus");
+  const [templateId, setTemplateId] = useState<CompanionStarterTemplateId>(
+    initialAppearance?.speciesId && initialAppearance.speciesId !== "ramulus" ? "custom" : "ramulus",
+  );
   const [speciesId, setSpeciesId] = useState(initialSpecies.id);
   const [colorwayId, setColorwayId] = useState(initialAppearance?.colorwayId ?? initialSpecies.defaultColorwayId);
   const [accessoryId, setAccessoryId] = useState(initialAppearance?.accessoryId ?? initialSpecies.defaultAccessoryId);
@@ -177,6 +276,9 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
     setError(null);
     try {
       const basePersona = defaultPersonaForSpecies(selectedSpecies.id, locale);
+      const selectedTemplate = COMPANION_STARTER_TEMPLATES.find((tpl) => tpl.id === templateId);
+      const templateRules =
+        selectedTemplate?.rulesByLocale?.[locale === "zh-CN" ? "zh-CN" : "en"] ?? basePersona.rules;
       const outcome = await createCompanion(
         {
           name: resolvedName,
@@ -189,7 +291,7 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
             name: resolvedName,
             tone: basePersona.tone,
             greeting: basePersona.greeting.replace(basePersona.name, resolvedName),
-            rules: basePersona.rules,
+            rules: templateRules,
           },
           ...(execMode === "override" && mainExecutor
             ? {
@@ -277,6 +379,49 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
         {step === 0 ? (
           <>
             <WizardHead title={t("companion.wizard.step1Head")} sub={t("companion.wizard.step1Sub")} />
+
+            <WizardSection title={t("companion.template.sectionTitle")}>
+              <WizardOptionGroup mode="radio" label={t("companion.template.sectionTitle")}>
+                {COMPANION_STARTER_TEMPLATES.map((tpl) => {
+                  const sp = getCompanionSpecies(tpl.speciesId);
+                  return (
+                    <WizardOptionCard
+                      key={tpl.id}
+                      mode="radio"
+                      compact
+                      selected={templateId === tpl.id}
+                      onSelect={() => {
+                        setTemplateId(tpl.id);
+                        if (tpl.id !== "custom") {
+                          setSpeciesId(sp.id);
+                          setColorwayId(tpl.colorwayId ?? sp.defaultColorwayId);
+                          setAccessoryId(tpl.accessoryId ?? sp.defaultAccessoryId);
+                          if (!initialName) setName(sp.defaultPersona[locale].name);
+                          if (tpl.permissionMode) setPermissionMode(tpl.permissionMode);
+                          if (tpl.paceOverride !== undefined) setPaceOverride(tpl.paceOverride);
+                        }
+                      }}
+                      leading={
+                        <CompanionAvatar
+                          appearance={{
+                            speciesId: sp.id,
+                            colorwayId: tpl.colorwayId ?? sp.defaultColorwayId,
+                            accessoryId: tpl.accessoryId ?? sp.defaultAccessoryId,
+                            customCoatColor: null,
+                            customImage: null,
+                            customImageKind: null,
+                          }}
+                          size={30}
+                        />
+                      }
+                      title={t(tpl.titleKey)}
+                      description={t(tpl.descKey)}
+                    />
+                  );
+                })}
+              </WizardOptionGroup>
+            </WizardSection>
+
             <div
               ref={wizStageRef}
               className="companion-wiz-hero-stage"
