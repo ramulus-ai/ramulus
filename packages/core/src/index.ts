@@ -44,7 +44,7 @@ export * from "./notifications.ts";
 export * from "./official-urls.ts";
 export * from "./orchestration.ts";
 export * from "./permission-settings.ts";
-export * from "./pet.ts";
+export * from "./companion.ts";
 export * from "./providers.ts";
 export * from "./resilience.ts";
 export * from "./rules.ts";

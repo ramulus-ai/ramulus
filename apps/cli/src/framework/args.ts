@@ -182,7 +182,7 @@ const VALUE_FLAGS = new Set([
   "sort",
   "cursor",
   "cwd",
-  "pet",
+  "companion",
   "intent",
   "mood",
   "mime",

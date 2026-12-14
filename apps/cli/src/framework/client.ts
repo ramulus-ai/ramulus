@@ -7,8 +7,8 @@ import type {
   HistoryIndexStreamEvent,
   HostEvent,
   McpOAuthStreamEvent,
-  PetStreamPhase,
-  PetTraceStreamEvent,
+  CompanionStreamPhase,
+  CompanionTraceStreamEvent,
   RemoteHostBinding,
   SlashCommandsStreamEvent,
   SoftwareStreamEvent,
@@ -263,8 +263,8 @@ export async function waitUntilHostEvent<T>(
     check: (
       ev:
         | HostEvent
-        | PetStreamPhase
-        | PetTraceStreamEvent
+        | CompanionStreamPhase
+        | CompanionTraceStreamEvent
         | StreamDelta
         | StreamDeltaBatch
         | SoftwareStreamEvent
