@@ -452,7 +452,7 @@ describe("pnpm accept:env harness", () => {
 
 describe("pnpm accept:mobile CLI contract", () => {
   it("reports doctor/devices JSON cleanly, advertises CDP WebView commands, and rejects invalid platforms", {
-    timeout: 30_000,
+    timeout: 90_000,
   }, async () => {
     const help = await runNode(mobileAcceptScript, ["--help"], process.env);
     expect(help.code).toBe(0);

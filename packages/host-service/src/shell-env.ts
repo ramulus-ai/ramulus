@@ -568,7 +568,8 @@ export async function resolveUserShellEnv(
   }
 
   const merged: NodeJS.ProcessEnv = { ...baseEnv };
-  merged.PATH = mergePathLists([shellEnv?.PATH, baseEnv.PATH, fallbacks.join(delimiter)]);
+  const pathSep = platform === "win32" ? ";" : ":";
+  merged.PATH = mergePathLists([shellEnv?.PATH, baseEnv.PATH, fallbacks.join(pathSep)], pathSep, platform === "win32");
 
   if (shellEnv) {
     for (const [key, value] of Object.entries(shellEnv)) {
