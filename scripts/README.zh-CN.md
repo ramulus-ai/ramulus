@@ -6,7 +6,7 @@
 
 仓库级构建、检查、打包、测试与验证脚本。当根目录 `package.json` 中的脚本逻辑超出单行命令时，应沉淀到此目录。
 
-[发版指南](../docs/zh-CN/engineering/releases.md) · `pnpm release plan beta` 或 `pnpm release plan stable` 只读预览。`pnpm release prepare <频道或标签>` 请求构建候选包。`release-signing.mjs` 要求 Mac 签名与公证，并在配置齐全时启用 Windows 签名。`promote.mjs` 在人工批准后发布同一批文件并验证下载。`pnpm release stage <标签> <目录>` 在本地准备官网和 Web 文件。
+[发版指南](../docs/zh-CN/engineering/releases.md) · `pnpm release plan beta|stable [--scope full|host-npm]` 只读预览版本与变更；`pnpm release prepare <频道或标签> [摘要] [--scope full|host-npm]` 触发统一的 `.github/workflows/release.yml` 构建 GitHub Draft Release。`runtime-pins.json` 统一钉死 5 平台 `uv` 与 `ripgrep` 版本及 SHA-256，供 `stage-release-runtimes.sh` 与 `distribution-notices.mjs` 共用。`release-signing.mjs` 在 `beta` 与 `stable` 的 `full` 发布中均要求 Mac 签名与公证，并在配置齐全时启用 Windows 签名。`release-channels.mjs` 生成并校验 `channels.json` 与 `SHA256SUMS`；人工公开 Draft Release 后，`.github/workflows/post-release.yml` 在不可变标签上调用 `release-publish-npm.mjs` 与 `release-cloudflare.mjs` 经 OIDC 批量打包发布 5 个 npm 包并同步 `releases.ramulus.dev`（边缘路由见 [infra/releases-worker](../infra/releases-worker/README.md)）。
 
 [CI 脚本](ci/)无需 `pnpm install` 即可计算验证范围、核对任务结果、汇总耗时、缓存 Linux `ffmpeg` 安装包（`install-ffmpeg.sh`）、基于 RustSec/OSV 审计 `native/computer/Cargo.lock`（`audit-cargo.mjs`）并校验发布提交。[验证指南](../docs/zh-CN/engineering/verification.md#ci-覆盖范围)说明各事件对应的检查与主干规则的首次配置。用 `node --test scripts/ci/*.test.mjs` 测试规则，过程不更改 GitHub 配置。
 
@@ -29,3 +29,7 @@
 `accept-tablet.ts`（`pnpm accept:tablet --env <name> | --url <webUrl> --out <dir> [--json]`）通过外层 `ramulus browser` 对隔离 `accept:env` Web/H5 实例执行标准横屏与竖屏平板矩阵巡检（`860 × 640`、`1024 × 640`、`1180 × 820`、`820 × 1180`），覆盖粗指针触控、浅色/深色、玉绿色板与 `zh-CN`/`en` 双语，自动硬断言左下角菜单零纵向溢出、不撞顶栏、英文底栏零截断、语言/显示原地钻取、切换左侧导航栏无感重锚、再点关闭、`medium-sheet` 顶栏 `inert` 与零控制台报错，并输出 PNG 截图供人工看图复核。
 
 `accept-mobile.ts`（`pnpm accept:mobile doctor|devices|boot|build|install|launch|connect|open-url|screenshot|ui-tree|tap|swipe|type|key|webview-eval|webview-console|appearance|font-scale|logs|shutdown`）直接基于系统 Android SDK（`adb` / `emulator` + `adb forward` 调试 WebView CDP）与 Xcode（`xcrun simctl` / `xcodebuild`，打开 Simulator.app 时通过外层 `ramulus computer` 桥接 `ui-tree`/`tap`/`swipe`/`type`/`key`）驱动原生移动端模拟器，零外部编排依赖；通过 `adb reverse`（Android）或共享回环（iOS）配合一次性 `ramulus://invite#...` 深链直连 `pnpm accept:env` 隔离 Host。仅在触及 T3 `@ramulus/mobile` 原生桥/系统栏/输入法/深链边界时使用。
+
+在搭载 Apple 芯片的 Mac 上，`boot --platform android --headless` 为新建的测试手机申请 2 个虚拟 CPU 和 2 GiB 内存。模拟器可能会按系统镜像的最低要求上调内存（实测 Android 36 镜像为 2.5 GiB）。已有 AVD 文件保留原有资源配置。无窗口启动时使用 `-feature -ModemSimulator` 避免 Cuttlefish 调制解调器空转。测试蜂窝网络时请去掉 `--headless` 启动模拟器。
+
+如果 `boot` 返回 `reused: false`，请在测试结束后用 `pnpm accept:mobile shutdown --platform android --device <序列号>` 关闭模拟器。`adb emu avd stop` 只会暂停虚拟机，QEMU 仍会占用内存。
