@@ -3,16 +3,23 @@
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
 import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { useState } from "react";
+import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
-import { toCompanionRef, useCompanionActions, useCompanionsDirectory } from "./use-companion.ts";
+import {
+  type CompanionDelegationTarget,
+  toCompanionRef,
+  useCompanionActions,
+  useCompanionsDirectory,
+} from "./use-companion.ts";
 
 export interface CompanionDelegationCardProps {
   delegation: CompanionDelegation;
   currentCompanionId: string;
+  targets?: readonly CompanionDelegationTarget[] | undefined;
   variant?: "stream" | "panel";
   onReply?: ((delegationId: string, text: string) => Promise<{ error?: string | null } | unknown>) | undefined;
   onCancel?: ((delegationId: string) => Promise<unknown>) | undefined;
@@ -40,6 +47,7 @@ function delegationTone(status: CompanionDelegation["status"]): "attention" | "w
 export function CompanionDelegationCard({
   delegation,
   currentCompanionId,
+  targets,
   variant = "stream",
   onReply,
   onCancel,
@@ -48,6 +56,7 @@ export function CompanionDelegationCard({
   const api = useShell();
   const t = useT();
   const { allCompanions, hostGroups } = useCompanionsDirectory();
+  const peerHosts = useHostTree((s) => s.peerHosts);
   const { selectCompanion, setView } = useCompanionActions();
 
   const [replyText, setReplyText] = useState("");
@@ -61,14 +70,23 @@ export function CompanionDelegationCard({
   const toCompanion: CompanionSummary | undefined = allCompanions.find(
     (c) => c.companionId === delegation.toCompanion.companionId,
   );
+  const fromTarget = targets?.find(
+    (tgt) => tgt.companionId === delegation.fromCompanion.companionId && tgt.hostId === delegation.fromCompanion.hostId,
+  );
+  const toTarget = targets?.find(
+    (tgt) => tgt.companionId === delegation.toCompanion.companionId && tgt.hostId === delegation.toCompanion.hostId,
+  );
   const peerCompanion = isOutbound ? toCompanion : fromCompanion;
+  const peerTarget = isOutbound ? toTarget : fromTarget;
   const peerRef = isOutbound ? delegation.toCompanion : delegation.fromCompanion;
   const peerHostName =
     hostGroups.find((g) => g.hostId === peerRef.hostId)?.hostName ??
+    peerTarget?.hostName ??
+    peerHosts?.find((p) => p.hostId === peerRef.hostId)?.name ??
     (delegation.transportMode === "local" ? t("companion.delegate.localBadge") : peerRef.hostId);
 
-  const fromName = fromCompanion?.name ?? delegation.fromCompanion.companionId.slice(-6);
-  const toName = toCompanion?.name ?? delegation.toCompanion.companionId.slice(-6);
+  const fromName = fromCompanion?.name ?? fromTarget?.name ?? delegation.fromCompanion.companionId.slice(-6);
+  const toName = toCompanion?.name ?? toTarget?.name ?? delegation.toCompanion.companionId.slice(-6);
   const tone = delegationTone(delegation.status);
   const active =
     delegation.status === "pending_delivery" ||

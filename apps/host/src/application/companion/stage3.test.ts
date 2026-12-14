@@ -820,7 +820,18 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     expect(runs.length).toBeGreaterThanOrEqual(3);
     expect(runs.every((r) => r.triggerId === whTrigId)).toBe(true);
 
-    // 6. Companion delete cleans up schedules and triggers
+    // 6. Paused Companion cleanly filters triggers without throwing, then resumes
+    await cmd("companion.pause", { companionId: primaryId });
+    const pausedTest = await cmd("companion.trigger.test", {
+      companionId: primaryId,
+      triggerId: mcpTrig.result!.triggerId!,
+      payload: { prNumber: 77 },
+    });
+    expect(pausedTest.status).toBe("accepted");
+    expect(pausedTest.result!.outcome).toBe("filtered");
+    await cmd("companion.resume", { companionId: primaryId });
+
+    // 7. Companion delete cleans up schedules and triggers
     const secCompanionRes = await cmd("companion.create", { name: "Secondary Trigger Companion" });
     const secCompanionId = secCompanionRes.result!.companionId!;
     const secSchedTrig = await cmd("companion.trigger.upsert", {

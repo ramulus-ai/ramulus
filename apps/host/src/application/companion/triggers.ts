@@ -1298,6 +1298,18 @@ export class CompanionTriggerService {
     if (!companion || companion.status === "archived") {
       throw new CommandError("not_found", `Companion not available: ${trigger.companionId}`);
     }
+    if (companion.status === "paused") {
+      return this.recordTriggerRun({
+        triggerId: trigger.triggerId,
+        companionId: trigger.companionId,
+        eventId: opts.eventId ?? null,
+        outcome: "filtered",
+        turnId: null,
+        extractedPayload,
+        reason: "Companion is paused",
+        delayedDelivery: delayed,
+      });
+    }
     const defaults = this.#deps.defaults.get();
     if (isCompanionInQuietHours(defaults, companion, ts) && trigger.quietHoursPolicy !== "urgent_breakthrough") {
       if (trigger.quietHoursPolicy === "defer_digest") {

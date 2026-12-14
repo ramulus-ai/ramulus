@@ -669,11 +669,11 @@ function ActivityOverview({
 }) {
   const api = useShell();
   const t = useT();
-  const { setView, openPanel, peekRun } = useCompanionActions();
+  const { setView, openPanel, peekRun, openFile } = useCompanionActions();
   const { hostGroups } = useCompanionsDirectory();
   const { activeTurn, cancelTurn } = useCompanionTurns(companion.companionId, 40);
   const { workers, stopWorker, archiveWorker } = useCompanionWorkers(companion.companionId);
-  const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
+  const { delegations, targets, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
   const { runs: memoryRuns, resolveMemoryConflict } = useCompanionMemory(companion.companionId);
   const { permissions, answerPermission } = useCompanionPermissions(companion.companionId);
   const runtimeLabel = useCompanionEffectiveRuntimeLabel(companion);
@@ -891,9 +891,11 @@ function ActivityOverview({
                   key={d.delegationId}
                   delegation={d}
                   currentCompanionId={companion.companionId}
+                  targets={targets}
                   variant="panel"
                   onReply={replyDelegation}
                   onCancel={cancelDelegation}
+                  onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
                 />
               ))}
             </div>
@@ -1210,7 +1212,7 @@ function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSumma
   const { setView, openMatter, openFile } = useCompanionActions();
   const { activeMatters, matters, resolveMatter } = useCompanionMatters(companion.companionId);
   const { workers, stopWorker, archiveWorker } = useCompanionWorkers(companion.companionId);
-  const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
+  const { delegations, targets, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
 
   const openMatters = activeMatters.filter((m) => m.status === "active" || m.status === "blocked");
   const liveWorkers = workers.filter((w) => w.status === "running" || w.status === "queued" || w.status === "idle");
@@ -1375,9 +1377,11 @@ function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSumma
                   key={d.delegationId}
                   delegation={d}
                   currentCompanionId={companion.companionId}
+                  targets={targets}
                   variant="panel"
                   onReply={replyDelegation}
                   onCancel={cancelDelegation}
+                  onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
                 />
               ))}
             </div>
@@ -1398,9 +1402,11 @@ function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSumma
                   key={d.delegationId}
                   delegation={d}
                   currentCompanionId={companion.companionId}
+                  targets={targets}
                   variant="panel"
                   onReply={replyDelegation}
                   onCancel={cancelDelegation}
+                  onOpenArtifact={(relPath) => openFile(relPath, { companionId: companion.companionId })}
                 />
               ))}
             </div>

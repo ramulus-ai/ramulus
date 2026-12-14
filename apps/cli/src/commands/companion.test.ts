@@ -715,8 +715,23 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       text: "Use release profile",
     });
 
+    // delegate reply also accepts --text alias alongside positional <text>
+    expect(
+      (
+        await runCli(
+          ["companion", "delegate", "reply", "pdel_1", "--text", "Use staging profile", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
+    ).toBe(EXIT_OK);
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.delegate.reply",
+      delegationId: "pdel_1",
+      text: "Use staging profile",
+    });
+
     expect((await runCli(["companion", "delegate", "cancel", "pdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds[2]).toMatchObject({ type: "companion.delegate.cancel", delegationId: "pdel_1" });
+    expect(cmds.at(-1)).toMatchObject({ type: "companion.delegate.cancel", delegationId: "pdel_1" });
 
     const delReport = await runCli(
       [
@@ -734,7 +749,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       mock.companionTurnEnv({ RAMULUS_COMPANION_ROLE: "delegate", RAMULUS_COMPANION_DELEGATION_ID: "pdel_1" }),
     );
     expect(delReport.exitCode).toBe(EXIT_OK);
-    expect(cmds[3]).toMatchObject({
+    expect(cmds.at(-1)).toMatchObject({
       type: "companion.delegate.report",
       companionId: "companion_primary",
       delegationId: "pdel_1",
@@ -1171,6 +1186,39 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     );
     expect(prevRes.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(prevRes.stdout).data.wouldOutcome).toBe("accepted");
+
+    // Inline --data JSON works on trigger preview, trigger test, and poke
+    const inlinePrevRes = await runCli(
+      ["companion", "trigger", "preview", "ci-watch", "--data", '{"event":"ci.failed"}', "--json"],
+      mock.opEnv,
+    );
+    expect(inlinePrevRes.exitCode).toBe(EXIT_OK);
+    expect(
+      (
+        await runCli(
+          ["companion", "trigger", "test", "ci-watch", "--data", '{"event":"ci.failed"}', "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
+    ).toBe(EXIT_OK);
+    expect(
+      (
+        await runCli(
+          [
+            "companion",
+            "poke",
+            "--companion",
+            "ramulus",
+            "--trigger",
+            "ci-watch",
+            "--data",
+            '{"event":"ci.failed"}',
+            "--json",
+          ],
+          mock.opEnv,
+        )
+      ).exitCode,
+    ).toBe(EXIT_OK);
 
     expect(
       (await runCli(["companion", "trigger", "test", "ci-watch", "--data-file", payloadFile, "--json"], mock.opEnv))

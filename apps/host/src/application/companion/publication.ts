@@ -274,6 +274,10 @@ export class CompanionPublicationService {
         .companionDelegations(companionId)
         .filter((d) => ["pending_delivery", "accepted", "running", "needs_input"].includes(d.status)).length;
 
+      const triggerSourceLabel = turn?.triggerId
+        ? (this.repo.companionTrigger(turn.triggerId)?.title ?? turn.triggerId)
+        : null;
+
       const message: CompanionPublicMessage = {
         messageId,
         seq,
@@ -285,7 +289,7 @@ export class CompanionPublicationService {
         mood: cmd.mood ?? null,
         text: cmd.text,
         sourceKind: mapTurnSourceToMessageSource(turn?.sourceKind),
-        sourceLabel: turn?.triggerId ?? null,
+        sourceLabel: triggerSourceLabel,
         matterId: cmd.matterId ?? null,
         urgency: cmd.urgency,
         choices: (cmd.choices ?? []).map((c) => ({

@@ -1270,6 +1270,14 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
     void refresh();
   }, [companionId, refresh, tabHidden]);
 
+  const hasRemoteDelegation = delegations.some((d) => d.transportMode !== "local");
+  const fetchedTargetsForRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!companionId || tabHidden || !hasRemoteDelegation || fetchedTargetsForRef.current === companionId) return;
+    fetchedTargetsForRef.current = companionId;
+    void refreshTargets();
+  }, [companionId, hasRemoteDelegation, refreshTargets, tabHidden]);
+
   const startDelegation = useCallback(
     async (input: Omit<CommandInput<"companion.delegate.start">, "fromCompanionId">) => {
       if (!companionId)

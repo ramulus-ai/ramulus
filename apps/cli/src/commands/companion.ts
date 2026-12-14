@@ -1273,10 +1273,12 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "delegate reply",
     summary: "Reply to a `needs_input` Companion delegation",
-    usage: "ramulus companion delegate reply <delegationId> <text> [--companion <companionId|slug>] [--json]",
+    usage:
+      "ramulus companion delegate reply <delegationId> <text> [--text <text>] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "delegation", type: "string", description: "Delegation ID" },
+      { name: "text", type: "string", description: "Reply text (alternative to positional <text>)" },
       { name: "text-file", type: "string", description: "Read reply text from file (or - for stdin)" },
     ],
     mutating: true,
@@ -2353,11 +2355,14 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "trigger preview",
     summary: "Dry-run filter predicate and whitelist field extraction against a sample payload",
-    usage: "ramulus companion trigger preview <id|slug> --data-file <json> [--companion <companionId|slug>] [--json]",
+    usage:
+      "ramulus companion trigger preview <id|slug> (--data-file <json> | --data <json> | --input <json>) [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "trigger", type: "string", description: "Trigger ID or slug" },
-      { name: "data-file", type: "string", required: true, description: "JSON payload file (or - for stdin)" },
+      { name: "data-file", type: "string", description: "JSON payload file (or - for stdin)" },
+      { name: "data", type: "string", description: "Inline JSON object payload" },
+      { name: "input", type: "string", description: "Alias for --data (inline JSON object or @file)" },
     ],
     requiredCapabilities: ["companion.trigger"],
     handler: async ({ parsed, args, env }) => {
@@ -2390,11 +2395,14 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "trigger test",
     summary: "Execute a trigger through the 5-stage pipeline (recording TriggerRun & enqueuing turn if accepted)",
-    usage: "ramulus companion trigger test <id|slug> [--data-file <json>] [--companion <companionId|slug>] [--json]",
+    usage:
+      "ramulus companion trigger test <id|slug> [--data-file <json> | --data <json> | --input <json>] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "trigger", type: "string", description: "Trigger ID or slug" },
       { name: "data-file", type: "string", description: "Optional JSON payload file (or - for stdin)" },
+      { name: "data", type: "string", description: "Optional inline JSON object payload" },
+      { name: "input", type: "string", description: "Alias for --data (inline JSON object or @file)" },
     ],
     mutating: true,
     requiredCapabilities: ["companion.trigger"],
@@ -2691,11 +2699,14 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "poke",
     summary: "Poke a Companion by firing a trigger immediately with an optional JSON payload",
-    usage: "ramulus companion poke --companion <companionId|slug> --trigger <id|slug> [--data-file <json>] [--json]",
+    usage:
+      "ramulus companion poke --companion <companionId|slug> --trigger <id|slug> [--data-file <json> | --data <json> | --input <json>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "trigger", type: "string", required: true, description: "Trigger ID or slug" },
       { name: "data-file", type: "string", description: "Optional JSON payload file (or - for stdin)" },
+      { name: "data", type: "string", description: "Optional inline JSON object payload" },
+      { name: "input", type: "string", description: "Alias for --data (inline JSON object or @file)" },
     ],
     mutating: true,
     requiredCapabilities: ["companion.trigger"],

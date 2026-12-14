@@ -855,10 +855,16 @@ export const CompanionStream = memo(function CompanionStream({
   const t = useT();
   const locale = useLocale();
   const { peekRun, openFile } = useCompanionActions();
-  const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
+  const {
+    delegations,
+    targets: delegationTargets,
+    replyDelegation,
+    cancelDelegation,
+  } = useCompanionDelegations(companion.companionId);
   const { triggers, enableTrigger, refresh: refreshTriggers } = useCompanionTriggers(companion.companionId);
   const companionStatus = useCompanionStatus(companion);
   const delegationsById = useMemo(() => new Map(delegations.map((d) => [d.delegationId, d])), [delegations]);
+  const triggersById = useMemo(() => new Map(triggers.map((tr) => [tr.triggerId, tr])), [triggers]);
   const triggersBySlug = useMemo(() => new Map(triggers.map((tr) => [tr.slug, tr])), [triggers]);
   const typingBubbleRef = useRef<HTMLButtonElement | null>(null);
   const lastTypingRectRef = useRef<{ width: number; height: number } | null>(null);
@@ -2056,7 +2062,11 @@ export const CompanionStream = memo(function CompanionStream({
                     typingAnchorRect={isFresh && msg.role === "companion" ? lastTypingRectRef.current : null}
                     bloomedMsgIds={bloomedMsgIdsRef.current}
                     linkedDelegations={linkedDelegations}
+                    delegationTargets={delegationTargets}
                     linkedTrigger={linkedTrigger}
+                    resolvedSourceLabel={
+                      msg.sourceLabel ? (triggersById.get(msg.sourceLabel)?.title ?? msg.sourceLabel) : null
+                    }
                     onReplyDelegation={replyDelegation}
                     onCancelDelegation={cancelDelegation}
                     onToggleTrigger={enableTrigger}
@@ -2294,7 +2304,9 @@ interface CompanionMessageRowProps {
   typingAnchorRect?: { width: number; height: number } | null | undefined;
   bloomedMsgIds?: Set<string> | undefined;
   linkedDelegations?: readonly import("@ramulus/core").CompanionDelegation[] | undefined;
+  delegationTargets?: readonly import("./use-companion.ts").CompanionDelegationTarget[] | undefined;
   linkedTrigger?: import("@ramulus/core").CompanionTriggerRule | null | undefined;
+  resolvedSourceLabel?: string | null | undefined;
   onReplyDelegation?: ((delegationId: string, text: string) => Promise<unknown>) | undefined;
   onCancelDelegation?: ((delegationId: string) => Promise<unknown>) | undefined;
   onToggleTrigger?: ((triggerId: string, enabled: boolean) => Promise<unknown>) | undefined;
@@ -2361,7 +2373,9 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   typingAnchorRect,
   bloomedMsgIds,
   linkedDelegations = [],
+  delegationTargets,
   linkedTrigger = null,
+  resolvedSourceLabel = null,
   onReplyDelegation,
   onCancelDelegation,
   onToggleTrigger,
@@ -2735,10 +2749,12 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
         >
           <div className="companion-msg-companion-col">
             <div className="companion-msg-companion-lead">
-              {msg.sourceLabel || (intent !== "answer" && intent !== "question") ? (
+              {resolvedSourceLabel || msg.sourceLabel || (intent !== "answer" && intent !== "question") ? (
                 <div className="companion-msg-overline">
                   {intent !== "answer" && intent !== "question" ? <span>{t(`companion.intent.${intent}`)}</span> : null}
-                  {msg.sourceLabel ? <span>{msg.sourceLabel}</span> : null}
+                  {resolvedSourceLabel || msg.sourceLabel ? (
+                    <span>{resolvedSourceLabel || msg.sourceLabel}</span>
+                  ) : null}
                 </div>
               ) : null}
               {parsedQuote.quote ? (
@@ -2854,6 +2870,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                     key={del.delegationId}
                     delegation={del}
                     currentCompanionId={companionId}
+                    targets={delegationTargets}
                     variant="stream"
                     onReply={onReplyDelegation}
                     onCancel={onCancelDelegation}
