@@ -411,26 +411,41 @@ describe("Stage 1 Companion Core (M1A)", () => {
     };
     expect(traceBody.entries.some((e) => e.type === "tool.done" && Boolean(e.spillRelPath))).toBe(true);
 
-    // Turn 2: warm native session reuse when workspaceRevision unchanged, AND tests "missing" zero-leak
-    const send2 = await cmd("companion.send", { companionId, text: "Forget to publish", mode: "queue" });
+    // Turn 2: warm native session reuse when runtimeRevision unchanged, chat plain-text fallback
+    // (publishes final post-tool text as fallback_published while NEVER leaking reasoning/tool stdout),
+    // and missing zero-leak when a turn finishes with empty output!
+    const send2 = await cmd("companion.send", { companionId, text: "Fallback answer", mode: "queue" });
     const turn2Id = send2.result!.turnId!;
     const reused = await adapter.waitForSend(1, 3);
     expect(adapter.sessions).toHaveLength(1); // Reused warm session!
-    reused.emit({ type: "text.done", key: "m2", text: "SECRET_RAW_STDOUT_DO_NOT_EXPOSE" });
+    reused.emit({ type: "reasoning.delta", key: "r2", delta: "SECRET_REASONING_DO_NOT_EXPOSE" });
+    reused.emit({ type: "text.done", key: "m2", text: "Clean plain-text fallback answer" });
     reused.emit({ type: "turn.done", status: "completed", message: null });
 
     await viWaitFor(() => host.repo.companionTurn(turn2Id)?.status === "completed");
-    expect(host.repo.companionTurn(turn2Id)?.publicDelivery).toBe("missing");
+    expect(host.repo.companionTurn(turn2Id)?.publicDelivery).toBe("fallback_published");
+    const msgsAfterFallback = host.repo.companionMessages(companionId).messages;
+    expect(msgsAfterFallback.some((m) => m.text === "Clean plain-text fallback answer" && m.role === "companion")).toBe(true);
+    expect(msgsAfterFallback.some((m) => m.text.includes("SECRET_REASONING_DO_NOT_EXPOSE"))).toBe(false);
+
+    // Turn 2b: empty-output chat turn without publish -> missing zero-leak system notice
+    const send2b = await cmd("companion.send", { companionId, text: "Silent empty turn", mode: "queue" });
+    const turn2bId = send2b.result!.turnId!;
+    const reused2 = await adapter.waitForSend(1, 4);
+    reused2.emit({ type: "reasoning.delta", key: "r2b", delta: "SECRET_RAW_STDOUT_DO_NOT_EXPOSE" });
+    reused2.emit({ type: "turn.done", status: "completed", message: null });
+    await viWaitFor(() => host.repo.companionTurn(turn2bId)?.status === "completed");
+    expect(host.repo.companionTurn(turn2bId)?.publicDelivery).toBe("missing");
     const msgsAfterMissing = host.repo.companionMessages(companionId).messages;
     expect(msgsAfterMissing.some((m) => m.text.includes("SECRET_RAW_STDOUT_DO_NOT_EXPOSE"))).toBe(false);
     expect(msgsAfterMissing.some((m) => m.role === "system" && m.text.includes("without a public reply"))).toBe(true);
 
-    // Turn 3: workspaceRevision change forces clean native session reset + tests companion.turn.silence
+    // Turn 3: runtimeRevision change forces clean native session reset + tests companion.turn.silence
     writeFileSync(join(companionDir, "SOUL.md"), "# Updated Soul\nBe even more concise.\n");
     const send3 = await cmd("companion.send", { companionId, text: "Stay silent", mode: "queue" });
     const turn3Id = send3.result!.turnId!;
     const session3 = await adapter.waitForSend(2, 1); // New session created due to revision change!
-    expect(host.repo.companionTurn(turn3Id)?.sessionResetReason).toBe("workspace_revision_changed");
+    expect(host.repo.companionTurn(turn3Id)?.sessionResetReason).toBe("runtime_revision_changed");
     const turn3Token = session3.options.env!.RAMULUS_AGENT_TOKEN!;
     const silenceRes = await agentApp.request(Routes.commands, {
       method: "POST",

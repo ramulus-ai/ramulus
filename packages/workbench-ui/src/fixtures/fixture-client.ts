@@ -148,12 +148,14 @@ import {
   normalizeRelativePath,
   type PairCode,
   CompanionAvatarPackManifest,
-  type CompanionCompactionProposal,
   CompanionCustomAvatar,
   type CompanionDelegation,
   CompanionInstanceConfig,
   type CompanionMatter,
-  type CompanionMemoryEntry,
+  type CompanionMemoryFileContent,
+  type CompanionMemoryOverview,
+  type CompanionMemoryRun,
+  type CompanionMemoryTopicFile,
   type CompanionNotificationDelivery,
   type CompanionNotificationRule,
   type CompanionPublicMessage,
@@ -3546,8 +3548,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         state.companionWorkers[next.companionId] = [];
         state.companionDelegations[next.companionId] = [];
         state.companionMatters[next.companionId] = [];
-        state.companionMemory[next.companionId] = [];
-        state.companionCompactions[next.companionId] = [];
+        state.companionMemory[next.companionId] = { files: [], contents: {} };
+        state.companionMemoryRuns[next.companionId] = [];
         state.companionTriggers[next.companionId] = [];
         state.companionTriggerRuns[next.companionId] = [];
         state.companionNotificationRules[next.companionId] = [
@@ -3573,7 +3575,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ];
         state.companionCapabilities[next.companionId] = {
           companionId: next.companionId,
-          workspaceRevision: next.workspaceRevision,
+          runtimeRevision: next.runtimeRevision,
+          memoryRevision: next.memoryRevision,
           instructionBudget: {
             usedBytes: 2400,
             limitBytes: 32768,
@@ -3820,7 +3823,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           isCustomDirectory: true,
           status: "active",
           workspaceUnavailableReason: null,
-          workspaceRevision: `rev-${uid("bind").slice(-6)}`,
+          runtimeRevision: `rev-${uid("bind").slice(-6)}`,
           updatedAt: now,
         };
         state.companions[idx] = next;
@@ -3836,7 +3839,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           isCustomDirectory: false,
           status: "active",
           workspaceUnavailableReason: null,
-          workspaceRevision: `rev-${uid("unbind").slice(-6)}`,
+          runtimeRevision: `rev-${uid("unbind").slice(-6)}`,
           updatedAt: now,
         };
         state.companions[idx] = next;
@@ -3916,7 +3919,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           model: companion.mainExec.mode === "override" ? companion.mainExec.model : state.companionDefaults.mainModel,
           nativeSessionId: `sess-${companion.slug}`,
           sessionResetReason: null,
-          workspaceRevision: companion.workspaceRevision,
+          runtimeRevision: companion.runtimeRevision,
+          memoryRevision: companion.memoryRevision,
           inputPreview: cmd.text.slice(0, 400),
           traceRelPath: `traces/${turnId}.jsonl`,
           toolCount: 0,
@@ -4164,89 +4168,127 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         emit({ type: "companion.delegation.upserted", delegation: clone(del) });
         return { delegationId: del.delegationId };
       }
-      case "companion.memory.upsert": {
-        const secretCheck = scanMemorySecrets(cmd.text);
+      case "companion.memory.write": {
+        const secretCheck = scanMemorySecrets(cmd.content);
         if (!secretCheck.ok) {
           reject("secret_rejected", `拒绝写入包含敏感凭据的记忆 (${secretCheck.reason})`);
         }
-        if (!state.companionMemory[cmd.companionId]) state.companionMemory[cmd.companionId] = [];
-        const entries = state.companionMemory[cmd.companionId] ?? [];
+        const bucket = state.companionMemory[cmd.companionId] ?? { files: [], contents: {} };
+        state.companionMemory[cmd.companionId] = bucket;
         const today = new Date(now).toISOString().slice(0, 10);
-        const existingIdx = cmd.supersedes ? entries.findIndex((e) => e.id === cmd.supersedes) : -1;
-        const prevMem = existingIdx >= 0 ? entries[existingIdx] : undefined;
-        const memoryId =
-          prevMem?.id ??
-          `mem_${uid("m")
-            .replace(/[^a-zA-Z0-9_-]/g, "")
-            .slice(0, 10)}`;
-        const entry: CompanionMemoryEntry = {
-          id: memoryId,
-          tier: cmd.tier ?? "warm",
-          filePath: cmd.tier === "hot" ? "MEMORY.md" : `memory/${sanitizeCompanionSlug(cmd.topic, "notes")}.md`,
-          topic: cmd.topic,
-          text: cmd.text,
-          importance: cmd.importance ?? "normal",
-          confidence: cmd.confidence ?? "user_confirmed",
-          createdDate: prevMem ? prevMem.createdDate : today,
-          usedDate: today,
-          hits: prevMem ? prevMem.hits + 1 : 1,
-          expiresDate: cmd.expiresDate ?? null,
-          pinned: cmd.pinned ?? (prevMem ? prevMem.pinned : false),
+        const relPath =
+          cmd.relPath ?? (cmd.tier === "hot" ? "MEMORY.md" : `memory/${sanitizeCompanionSlug(cmd.topic ?? "notes", "notes")}.md`);
+        bucket.contents[relPath] = cmd.content;
+        const sizeBytes = new TextEncoder().encode(cmd.content).byteLength;
+        const existingIdx = bucket.files.findIndex((f) => f.relPath === relPath);
+        const nextFile: CompanionMemoryTopicFile = {
+          relPath,
+          tier: relPath === "MEMORY.md" ? "hot" : "warm",
+          topic: relPath === "MEMORY.md" ? "core" : relPath.replace(/^memory\//, "").replace(/\.md$/, ""),
+          title: cmd.title ?? (existingIdx >= 0 ? bucket.files[existingIdx]!.title : relPath),
+          summary: cmd.content.replace(/^---[\s\S]*?---/, "").trim().slice(0, 120),
+          sizeBytes,
+          updated: today,
+          pinned: cmd.pinned ?? (existingIdx >= 0 ? bucket.files[existingIdx]!.pinned : false),
+          expires: cmd.expires ?? null,
+          accessCount: existingIdx >= 0 ? bucket.files[existingIdx]!.accessCount : 0,
+          lastAccessedAt: existingIdx >= 0 ? bucket.files[existingIdx]!.lastAccessedAt : null,
+          secretWarning: null,
         };
-        if (existingIdx >= 0) entries[existingIdx] = entry;
-        else entries.unshift(entry);
-        return { memoryId: entry.id };
+        if (existingIdx >= 0) bucket.files[existingIdx] = nextFile;
+        else bucket.files.unshift(nextFile);
+        const run: CompanionMemoryRun = {
+          runId: uid("mrun"),
+          companionId: cmd.companionId,
+          kind: "write",
+          status: "applied",
+          summary: `Updated ${relPath}`,
+          changedFiles: [relPath],
+          archivedFiles: [],
+          snapshotId: uid("snap"),
+          conflicts: [],
+          createdAt: now,
+        };
+        state.companionMemoryRuns[cmd.companionId] = [run, ...(state.companionMemoryRuns[cmd.companionId] ?? [])];
+        emit({ type: "companion.memory.run.upserted", run: clone(run) });
+        return { runId: run.runId, relPath, status: "applied" };
       }
       case "companion.memory.pin": {
-        const entries = state.companionMemory[cmd.companionId] ?? [];
-        const entry = entries.find((e) => e.id === cmd.memoryId) ?? reject("not_found", "找不到该记忆条目");
-        entry.pinned = cmd.pinned;
-        return { memoryId: entry.id, pinned: String(entry.pinned) };
+        const bucket = state.companionMemory[cmd.companionId];
+        const file = bucket?.files.find((f) => f.relPath === cmd.relPath) ?? reject("not_found", "找不到该记忆文件");
+        file.pinned = cmd.pinned;
+        return { relPath: file.relPath, pinned: String(file.pinned) };
       }
-      case "companion.memory.forget": {
-        const entries = state.companionMemory[cmd.companionId] ?? [];
-        state.companionMemory[cmd.companionId] = entries.filter((e) => e.id !== cmd.memoryId);
-        return { memoryId: cmd.memoryId };
-      }
-      case "companion.memory.compact.run": {
-        if (!state.companionCompactions[cmd.companionId]) state.companionCompactions[cmd.companionId] = [];
-        const proposals = state.companionCompactions[cmd.companionId] ?? [];
-        const proposal: CompanionCompactionProposal = {
-          proposalId: uid("cmp"),
+      case "companion.memory.archive": {
+        const bucket = state.companionMemory[cmd.companionId];
+        if (bucket) {
+          bucket.files = bucket.files.filter((f) => f.relPath !== cmd.relPath);
+          delete bucket.contents[cmd.relPath];
+        }
+        const run: CompanionMemoryRun = {
+          runId: uid("mrun"),
           companionId: cmd.companionId,
-          createdAt: now,
-          status: "pending",
+          kind: "archive",
+          status: "applied",
+          summary: `Archived ${cmd.relPath}`,
+          changedFiles: [cmd.relPath],
+          archivedFiles: [cmd.relPath],
           snapshotId: uid("snap"),
-          deterministicArchivedIds: [],
-          mergedCount: 1,
           conflicts: [],
-          fileDiffs: [
-            {
-              filePath: "MEMORY.md",
-              oldText: "- [旧条目] 冗余测试备注",
-              newText: "- [归并] 已整理近期测试与发布上下文",
-            },
-          ],
+          createdAt: now,
         };
-        proposals.unshift(proposal);
-        emit({ type: "companion.compaction.upserted", proposal: clone(proposal) });
-        return { proposalId: proposal.proposalId };
+        state.companionMemoryRuns[cmd.companionId] = [run, ...(state.companionMemoryRuns[cmd.companionId] ?? [])];
+        emit({ type: "companion.memory.run.upserted", run: clone(run) });
+        return { runId: run.runId, archivedFile: cmd.relPath };
       }
-      case "companion.memory.compact.apply": {
-        const proposals = state.companionCompactions[cmd.companionId] ?? [];
-        const proposal =
-          proposals.find((p) => p.proposalId === cmd.proposalId) ?? reject("not_found", "找不到压缩提案");
-        proposal.status = "applied";
-        emit({ type: "companion.compaction.upserted", proposal: clone(proposal) });
-        return { proposalId: proposal.proposalId };
+      case "companion.memory.delete": {
+        const bucket = state.companionMemory[cmd.companionId];
+        if (bucket) {
+          bucket.files = bucket.files.filter((f) => f.relPath !== cmd.relPath);
+          delete bucket.contents[cmd.relPath];
+        }
+        return { deleted: cmd.relPath };
       }
-      case "companion.memory.compact.rollback": {
-        const proposals = state.companionCompactions[cmd.companionId] ?? [];
-        const proposal =
-          proposals.find((p) => p.proposalId === cmd.proposalId) ?? reject("not_found", "找不到压缩提案");
-        proposal.status = "rolled_back";
-        emit({ type: "companion.compaction.upserted", proposal: clone(proposal) });
-        return { proposalId: proposal.proposalId };
+      case "companion.memory.organize": {
+        const run: CompanionMemoryRun = {
+          runId: uid("mrun"),
+          companionId: cmd.companionId,
+          kind: cmd.mode === "sweep" ? "expiry_sweep" : "manual_organize",
+          status: "applied",
+          summary: cmd.mode === "sweep" ? "已完成过期扫描与索引同步" : "已完成静默记忆整理并保存回滚快照",
+          changedFiles: ["MEMORY.md"],
+          archivedFiles: [],
+          snapshotId: uid("snap"),
+          conflicts: [],
+          createdAt: now,
+        };
+        state.companionMemoryRuns[cmd.companionId] = [run, ...(state.companionMemoryRuns[cmd.companionId] ?? [])];
+        emit({ type: "companion.memory.run.upserted", run: clone(run) });
+        return { runId: run.runId, status: "applied" };
+      }
+      case "companion.memory.rollback": {
+        const runs = state.companionMemoryRuns[cmd.companionId] ?? [];
+        const run = runs.find((r) => r.runId === cmd.runId) ?? reject("not_found", "找不到该记忆变更记录");
+        run.status = "rolled_back";
+        emit({ type: "companion.memory.run.upserted", run: clone(run) });
+        return { runId: run.runId, status: "rolled_back" };
+      }
+      case "companion.memory.resolve_conflict": {
+        const runs = state.companionMemoryRuns[cmd.companionId] ?? [];
+        const run = runs.find((r) => r.runId === cmd.runId) ?? reject("not_found", "找不到该冲突记录");
+        for (const c of run.conflicts) {
+          if (c.conflictId === cmd.conflictId) {
+            c.status =
+              cmd.decision === "accept_proposed"
+                ? "accepted_proposed"
+                : cmd.decision === "keep_existing"
+                  ? "kept_existing"
+                  : "dismissed";
+          }
+        }
+        if (!run.conflicts.some((c) => c.status === "pending")) run.status = "applied";
+        emit({ type: "companion.memory.run.upserted", run: clone(run) });
+        return { runId: run.runId, conflictId: cmd.conflictId, status: run.status };
       }
       case "companion.trigger.upsert": {
         if (!state.companionTriggers[cmd.companionId]) state.companionTriggers[cmd.companionId] = [];
@@ -8356,7 +8398,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           turnId: state.companionTurns[companionId]?.[0]?.turnId ?? "pt-ctx",
           role: "main",
           workspacePath: companion?.workspacePath ?? "~/.ramulus/companions/ramulus",
-          workspaceRevision: companion?.workspaceRevision ?? null,
+          runtimeRevision: companion?.runtimeRevision ?? null,
+          memoryRevision: companion?.memoryRevision ?? null,
         };
       },
       async publishReceipt() {
@@ -8421,19 +8464,59 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         await wait(15);
         return new Blob([JSON.stringify({ artifact: name, ok: true })], { type: "application/json" });
       },
-      async memory(companionId: string, opts) {
+      async memory(companionId: string, opts): Promise<CompanionMemoryOverview> {
         await wait(20);
-        let list = state.companionMemory[companionId] ?? [];
-        if (opts?.tier) list = list.filter((e) => e.tier === opts.tier);
-        if (opts?.q?.trim()) {
-          const q = opts.q.trim().toLowerCase();
-          list = list.filter((e) => `${e.topic} ${e.text} ${e.filePath}`.toLowerCase().includes(q));
-        }
-        return clone(list);
+        const bucket = state.companionMemory[companionId] ?? { files: [], contents: {} };
+        const hotContent = bucket.contents["MEMORY.md"] ?? "";
+        const runs = state.companionMemoryRuns[companionId] ?? [];
+        const files = opts?.tier ? bucket.files.filter((f) => f.tier === opts.tier) : bucket.files;
+        const pendingConflicts = runs
+          .filter((r) => r.status === "needs_confirmation")
+          .flatMap((r) => r.conflicts.filter((c) => c.status === "pending"));
+        const companion = state.companions.find((c) => c.companionId === companionId);
+        return clone({
+          companionId,
+          hotPath: "MEMORY.md",
+          hotBytes: new TextEncoder().encode(hotContent).byteLength,
+          hotLimitBytes: 4096,
+          hotContent,
+          hotSecretWarning: null,
+          memoryRevision: companion?.memoryRevision ?? null,
+          files,
+          recentRuns: runs,
+          pendingConflicts,
+        });
       },
-      async compactions(companionId: string) {
+      async memoryFile(companionId: string, path: string): Promise<CompanionMemoryFileContent> {
+        await wait(15);
+        const bucket = state.companionMemory[companionId] ?? { files: [], contents: {} };
+        const content = bucket.contents[path] ?? "";
+        const meta = bucket.files.find((f) => f.relPath === path);
+        if (meta) {
+          meta.accessCount += 1;
+          meta.lastAccessedAt = Date.now();
+        }
+        return clone({
+          companionId,
+          relPath: path,
+          tier: path === "MEMORY.md" ? "hot" : path.startsWith("memory/.archive/") ? "archive" : "warm",
+          frontmatter: {
+            ...(meta?.title ? { title: meta.title } : {}),
+            ...(meta?.updated ? { updated: meta.updated } : {}),
+            ...(meta?.pinned ? { pinned: true } : {}),
+            ...(meta?.expires ? { expires: meta.expires } : {}),
+          },
+          content,
+          body: content.replace(/^---[\s\S]*?---\s*/, ""),
+          sizeBytes: new TextEncoder().encode(content).byteLength,
+          accessCount: meta?.accessCount ?? 1,
+          lastAccessedAt: meta?.lastAccessedAt ?? Date.now(),
+          secretWarning: null,
+        });
+      },
+      async memoryRuns(companionId: string) {
         await wait(20);
-        return clone(state.companionCompactions[companionId] ?? []);
+        return clone(state.companionMemoryRuns[companionId] ?? []);
       },
       async files(companionId: string, path = ""): Promise<CompanionFilesResult> {
         await wait(20);

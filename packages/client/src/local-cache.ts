@@ -8,8 +8,8 @@ import {
   isTailscaleIpv4Hostname,
   type CompanionMatter,
   CompanionMatter as CompanionMatterSchema,
-  type CompanionMemoryEntry,
-  CompanionMemoryEntry as CompanionMemoryEntrySchema,
+  type CompanionMemoryOverview,
+  CompanionMemoryOverview as CompanionMemoryOverviewSchema,
   type CompanionPublicMessage,
   CompanionPublicMessage as CompanionPublicMessageSchema,
   type CompanionSummary,
@@ -171,7 +171,7 @@ export interface CachedCompanionHotMemoryRecord {
   scope: string;
   companionId: string;
   markdown: string;
-  entries: CompanionMemoryEntry[];
+  overview: CompanionMemoryOverview | null;
   updatedAt: number;
   cachedAt: number;
 }
@@ -221,7 +221,7 @@ const CachedCompanionHotMemorySchema = z.object({
   scope: z.string(),
   companionId: z.string(),
   markdown: z.string(),
-  entries: z.array(CompanionMemoryEntrySchema),
+  overview: CompanionMemoryOverviewSchema.nullable().default(null),
   updatedAt: z.number().int(),
   cachedAt: z.number().int(),
   lastAccess: z.number().optional(),
@@ -1823,7 +1823,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
           scope: parsed.data.scope,
           companionId: parsed.data.companionId,
           markdown: parsed.data.markdown,
-          entries: parsed.data.entries,
+          overview: parsed.data.overview ?? null,
           updatedAt: parsed.data.updatedAt,
           cachedAt: parsed.data.cachedAt,
           key: fullKey,
@@ -1841,12 +1841,11 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       const scopeKey = cacheScopeKey(scope);
       const fullKey = `${scopeKey}|${record.companionId}`;
       const now = Date.now();
-      const hotEntries = record.entries.filter((e) => e.tier === "hot");
       const full = {
         scope: scopeKey,
         companionId: record.companionId,
         markdown: record.markdown,
-        entries: hotEntries.length > 0 ? hotEntries : [...record.entries],
+        overview: record.overview ?? null,
         updatedAt: record.updatedAt,
         cachedAt: now,
         key: fullKey,

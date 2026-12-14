@@ -7963,6 +7963,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "提醒",
   "companion.intent.digest": "彙總簡報",
   "companion.delivery.published": "已發布",
+  "companion.delivery.fallback_published": "已發布回覆",
   "companion.delivery.silenced": "已靜默",
   "companion.delivery.missing": "未發布回覆",
   "companion.delivery.missingHint": "此輪次已完成，但未發布公開訊息。",

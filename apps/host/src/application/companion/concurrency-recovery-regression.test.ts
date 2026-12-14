@@ -478,7 +478,7 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const s3 = await adapter.waitForSend(2, 1);
     expect(s1.closed).toBe(true);
     expect(adapter.sessions).toHaveLength(2);
-    expect(host.repo.companionTurn(r3.result!.turnId!)?.sessionResetReason).toBe("workspace_revision_changed");
+    expect(host.repo.companionTurn(r3.result!.turnId!)?.sessionResetReason).toBe("runtime_revision_changed");
     expect(
       (await agentApp.request(CompanionRoutes.companionTurnContext(companionId), { headers: { authorization: `Ramulus-Agent ${tok1}` } }))
         .status,
@@ -1360,7 +1360,8 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
       "companion_turns",
       "companion_workers",
       "companion_matters",
-      "companion_compactions",
+      "companion_memory_stats",
+      "companion_memory_runs",
     ]) {
       expect(countFor(table)).toBe(0);
     }

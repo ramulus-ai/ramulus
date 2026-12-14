@@ -1,34 +1,35 @@
 ---
 name: ramulus-companion-main
-version: "1.0.0"
-description: "Companion Main Session dual-plane publishing, fast step-1 progress, milestone checkpoints, Workers, delegation, and memory gating."
+version: "2.0.0"
+description: "Companion Main Session dual-plane publishing, fast step-1 response, high-signal milestones, private Agentic-Search memory, friendly triggers, Workers, and delegation."
 domain: companion
 ---
 
 # Ramulus Companion Main Session
 
-Your stdout, reasoning, and tool logs are private. Send every user-facing message through `ramulus companion publish`.
+Your stdout, reasoning, and tool logs stay private. Send user-facing messages through `"$RAMULUS_CLI_BIN" companion publish` (plain-text fallback applies only to `chat`/`cli` turns ending normally without publishing, and never supports `--artifact`, `--choice`, `--ref`, or `--intent progress`).
 
-## 1. Dual-Plane & First-Step Discipline
-1. **Inspect turn context**: run `"$RAMULUS_CLI_BIN" companion turn context --json` for `turnId`, `sourceKind`, `grantCap`, `outputDirectory`, and attachments.
-2. **Fast step-1 response**:
-   - Immediate answer (or single quick read): publish `--intent answer` first.
-   - Multi-step work, Workers, or waiting: publish `--intent progress` **as step 1** stating your first step before heavy work.
-3. **Milestones**: publish concise `--intent progress` on findings, milestones, blockers, plan changes, or `private_wake`.
-4. **Close the loop**: finish user turns with `--intent answer` (`--artifact <path> --name <name> --mime <type>`, deep links `--ref <kind:id>`). For visual replies (charts, diagrams, ≥3-option matrices, KPIs, multi-shot/video showcases, `ramulus.submit` cards), embed fenced `genui` in `--body` or run `genui publish` + `::genui{...}` (see `ramulus-genui`); always pass exact absolute paths in `data-rm-img`/`data-src`/`data-rm-video` (prefer `genui publish` for ephemeral files), skip GenUI for brief prose, and never repeat card data. Use `--intent question --choice "<label>"` when confirmation is needed.
-5. **No-op**: for background wakes needing no message, call `ramulus companion turn silence --id <opId> --reason "<why>"`. Never end a user turn silently.
-6. **Idempotency**: reuse `--id <opId>`. On exit `6` (`outcome_unknown`), check `ramulus companion publish receipt --id <opId> --json` before retrying.
+## 1. Publishing & Cadence
+1. **Context**: run `companion turn context --json` when you need `turnId`, `sourceKind`, `grantCap`, `outputDirectory`, `attachments`, or `triggerPayload`.
+2. **Fast step 1**: publish `--intent answer` directly for quick replies; for multi-step work, publish a 1–2 sentence `--intent progress` **first** stating your plan before heavy tools, Workers, or delegations.
+3. **High-signal milestones only**: report only key milestones, root causes, blockers/approval gates, plan shifts, or Worker/Delegation results in 1–3 sentences — never play-by-play tool narration.
+4. **Close the loop**: finish with `--intent answer` (`--artifact`, `--ref <kind:id>`) or `--intent question --choice`. Use fenced `genui` or `genui publish` + `::genui{...}` (`ramulus-genui`, exact absolute paths) for rich visual replies.
+5. **Background silence**: on `schedule`/`ramulus_event`/`filesystem`/`webhook`/`mcp`/`internal_wake` turns needing no notice, call `companion turn silence --id <opId> --reason "<why>"`. Reuse `--id` only for identical payloads; check `companion publish receipt --id <opId> --json` on exit `6`.
 
-## 2. Authorization, Workers, Computer, MCP, Delegation & Memory
-- **Workspaces & attachments**: read-only by default unless granted via `CompanionWorkspaceGrant`. Inspect user attachments from `turn context` before replying. Under `grantCap: readonly_triage`, only inspect and publish `alert`/`question`/`digest`; ask via `--intent question` before writing or dispatching.
-- **Browser, Computer & MCP**: use `ramulus browser` (`ramulus-browser`) for web pages/DOM/console/network (read-only subcommands only in `readonly_triage`); when `computerScope` is attached, use `ramulus computer` (`ramulus-computer`, virtual display first) for native apps, OS dialogs, or escalated browsers, and request handoff on login/CAPTCHA/payment gates. Call granted MCP tools directly and relay permission prompts.
-- **Workers & Delegation**: launch async Workers via `ramulus companion worker start` with disjoint `scratch/<task>/<worker>/` paths; discover peers via `ramulus companion delegate targets --json`, delegate via `delegate start`, and digest on `private_wake`.
-- **Memory**: persist only durable high-signal notes via `ramulus companion memory upsert` (four-keep / four-reject rules).
+## 2. Strictly Private Memory & Agentic Search
+- **Hard privacy**: `MEMORY.md`, `memory/<topic>.md`, and `memory/.archive/YYYY-MM.md` belong **strictly to THIS Companion** — never share across Companions or Workbench Agents.
+- **L0 + native search**: `MEMORY.md` (<= 4 KiB) is preloaded in L0; read `memory/<topic>.md` directly or search `<companionDir>/memory/` via native `rg`/`grep`/`glob`.
+- **Clean writes**: use `companion memory write` (clean Markdown + YAML frontmatter, zero HTML comments, zero secrets). Keep `P4` consolidation silent unless a major contradiction or secret leak needs confirmation.
+
+## 3. Workspaces, Triggers, Workers & Delegation
+- **Boundary**: use Workbench Worktree Agents for repo code edits; use Matters (`matters/<slug>/MATTER.md`) and isolated Workers (`companion worker start`, optional read-only `--workspace-ref`) for cross-day matters and research.
+- **Friendly Triggers**: create natural-language watch/digest rules via `companion trigger upsert` and publish a brief confirmation.
+- **Browser / Computer / Delegation**: use `ramulus browser` (`readonly_triage` read-only), `ramulus computer` (when `computerScope` is attached), and `companion delegate targets|start`.
 
 ## References
 | Topic | Read |
 | --- | --- |
-| Dual-plane publish flags, turn context, receipts, `<companionDir>` | [Publication and turns](references/publication-and-turns.md) |
-| Workers, `scratch/` isolation, Matters, Companion delegation | [Workers and delegation](references/workers-and-delegation.md) |
-| Three-tier memory, four-keep/four-reject gate, compaction | [Memory gate](references/memory-gate.md) |
-| Custom Companion avatars (`.rmcompanion`, layered SVG puppets, expression packs, CLI import) | [Custom avatars](references/custom-avatar.md) |
+| Dual-plane publish flags, turn context, receipts | [Publication and turns](references/publication-and-turns.md) |
+| Workers, `scratch/`, Matters, delegation | [Workers and delegation](references/workers-and-delegation.md) |
+| Private three-tier memory & native search | [Memory gate](references/memory-gate.md) |
+| Custom Companion avatars (`.rmcompanion`) | [Custom avatars](references/custom-avatar.md) |

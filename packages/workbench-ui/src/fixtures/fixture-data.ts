@@ -34,11 +34,11 @@ import {
   type PeerHostSummary,
   type PermissionOption,
   type CompanionCapabilityStatus,
-  type CompanionCompactionProposal,
   type CompanionDelegation,
   type CompanionInstanceConfig,
   type CompanionMatter,
-  type CompanionMemoryEntry,
+  type CompanionMemoryRun,
+  type CompanionMemoryTopicFile,
   type CompanionNotificationDelivery,
   type CompanionNotificationRule,
   type CompanionPublicMessage,
@@ -130,8 +130,8 @@ export interface FixtureState {
   companionWorkers: Record<string, CompanionWorkerSession[]>;
   companionDelegations: Record<string, CompanionDelegation[]>;
   companionMatters: Record<string, CompanionMatter[]>;
-  companionMemory: Record<string, CompanionMemoryEntry[]>;
-  companionCompactions: Record<string, CompanionCompactionProposal[]>;
+  companionMemory: Record<string, { files: CompanionMemoryTopicFile[]; contents: Record<string, string> }>;
+  companionMemoryRuns: Record<string, CompanionMemoryRun[]>;
   companionTriggers: Record<string, CompanionTriggerRule[]>;
   companionTriggerRuns: Record<string, CompanionTriggerRun[]>;
   companionNotificationRules: Record<string, CompanionNotificationRule[]>;
@@ -3686,7 +3686,8 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
     now: now - 20 * MIN,
   });
   primaryCompanion.nativeSessionState = "live";
-  primaryCompanion.workspaceRevision = "rev-9a3f2b1c";
+  primaryCompanion.runtimeRevision = "rev-9a3f2b1c";
+  primaryCompanion.memoryRevision = "mem-3c1a8e02";
   primaryCompanion.workspaceGrants = [
     {
       scopeKind: "workspace",
@@ -3731,7 +3732,8 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
     rules: ["只读审阅为主，修改代码前必须先给出补丁摘要", "保持中英文文档双向同步"],
   };
   owlCompanion.mainExec = { mode: "override", executor: "claude", model: "claude-sonnet-4-5", effort: "high" };
-  owlCompanion.workspaceRevision = "rev-4d8e1a22";
+  owlCompanion.runtimeRevision = "rev-4d8e1a22";
+  owlCompanion.memoryRevision = "mem-4d8e1a22";
 
   const otterCompanion = createDefaultCompanionInstanceConfig({
     companionId: "companion-otter",
@@ -3759,7 +3761,8 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
   };
   otterCompanion.paceOverride = "urgent";
   otterCompanion.nativeSessionState = "live";
-  otterCompanion.workspaceRevision = "rev-7b11c009";
+  otterCompanion.runtimeRevision = "rev-7b11c009";
+  otterCompanion.memoryRevision = "mem-7b11c009";
 
   const companionData = fixtureCompanionEcosystem(now, primaryCompanion, owlCompanion, otterCompanion);
   const orch = fixtureOrchestration(now);
@@ -4125,7 +4128,7 @@ function fixtureCompanionEcosystem(
   | "companionDelegations"
   | "companionMatters"
   | "companionMemory"
-  | "companionCompactions"
+  | "companionMemoryRuns"
   | "companionTriggers"
   | "companionTriggerRuns"
   | "companionNotificationRules"
@@ -4401,7 +4404,7 @@ function fixtureCompanionEcosystem(
         model: "gpt-5-codex",
         nativeSessionId: "sess-ram-1",
         sessionResetReason: null,
-        workspaceRevision: "rev-9a3f2b1c",
+        runtimeRevision: "rev-9a3f2b1c",
         inputPreview: "帮我巡检一下今天的主工作区变更，顺便查一下为什么 Tablet E2E 昨晚报了超时。",
         traceRelPath: "traces/pt-ram-1.jsonl",
         toolCount: 6,
@@ -4426,7 +4429,7 @@ function fixtureCompanionEcosystem(
         model: "gpt-5-codex",
         nativeSessionId: "sess-ram-1",
         sessionResetReason: null,
-        workspaceRevision: "rev-9a3f2b1c",
+        runtimeRevision: "rev-9a3f2b1c",
         inputPreview: "检查 w-renderer 写入授权状态",
         traceRelPath: "traces/pt-ram-2.jsonl",
         toolCount: 1,
@@ -4451,7 +4454,7 @@ function fixtureCompanionEcosystem(
         model: "gpt-5-codex",
         nativeSessionId: "sess-ram-1",
         sessionResetReason: null,
-        workspaceRevision: "rev-9a3f2b1c",
+        runtimeRevision: "rev-9a3f2b1c",
         inputPreview: "[trigger] agent-failure-watch",
         traceRelPath: "traces/pt-ram-4.jsonl",
         toolCount: 1,
@@ -4476,7 +4479,7 @@ function fixtureCompanionEcosystem(
         model: "gpt-5-codex",
         nativeSessionId: "sess-ram-1",
         sessionResetReason: null,
-        workspaceRevision: "rev-9a3f2b1c",
+        runtimeRevision: "rev-9a3f2b1c",
         inputPreview: "快速探测本地端口",
         traceRelPath: "traces/pt-ram-5.jsonl",
         toolCount: 2,
@@ -4661,139 +4664,157 @@ function fixtureCompanionEcosystem(
     [otterId]: [],
   };
 
-  const companionMemory: Record<string, CompanionMemoryEntry[]> = {
-    [ramId]: [
-      {
-        id: "mem_9a3c",
-        tier: "hot",
-        filePath: "MEMORY.md",
-        topic: "日程习惯",
-        text: "每天上午 09:00 汇总待办事项，安静时段 23:00–08:00 仅保留紧急突破通知。",
-        importance: "critical",
-        confidence: "user_confirmed",
-        createdDate: "2026-12-01",
-        usedDate: "2026-12-04",
-        hits: 14,
-        expiresDate: null,
-        pinned: true,
+  const ramHotMd = [
+    "# Memory",
+    "",
+    "## 核心偏好",
+    "- 每天上午 09:00 汇总待办事项，安静时段 23:00–08:00 仅保留紧急突破通知。",
+    "- 回复直接给结论，中文为主，保留精确英文术语。",
+    "",
+    "## 主题索引",
+    "- [release-policy](memory/release-policy.md) — 发布窗口与周五合并规范（发版 / release / CI）",
+    "- [architecture](memory/architecture.md) — 多 Host 硬件角色与构建边界（Mac Studio / ARM64 / tsrs）",
+    "",
+  ].join("\n");
+  const ramReleaseMd = [
+    "---",
+    "title: 发布窗口约定",
+    "updated: 2026-12-03",
+    "pinned: true",
+    "---",
+    "",
+    "- 周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
+    "- 签名版发布必须经过人类在 GitHub Environment 审批。",
+    "",
+  ].join("\n");
+  const ramArchMd = [
+    "---",
+    "title: 多 Host 硬件与构建边界",
+    "updated: 2026-12-04",
+    "---",
+    "",
+    "- Mac Studio 通过 LAN 直连，Linux ARM64 平板通过 Tailscale 连接。",
+    "- 禁止在 ARM64 平板上运行 tsrs，类型检查统一留在本机执行。",
+    "",
+  ].join("\n");
+  const ramArchiveMd = [
+    "# Memory Archive (2026-11)",
+    "",
+    "## 临时排查",
+    "_source: `memory/port-debug.md` · expired: 2026-11-30 · reason: expired_",
+    "",
+    "- 11 月临时调试端口 4399 的日志记录已归档。",
+    "",
+  ].join("\n");
+
+  const companionMemory: FixtureState["companionMemory"] = {
+    [ramId]: {
+      files: [
+        {
+          relPath: "MEMORY.md",
+          tier: "hot",
+          topic: "core",
+          title: "Memory",
+          summary: "每天上午 09:00 汇总待办事项，安静时段 23:00–08:00 仅保留紧急突破通知。",
+          sizeBytes: new TextEncoder().encode(ramHotMd).byteLength,
+          updated: "2026-12-04",
+          pinned: false,
+          expires: null,
+          accessCount: 14,
+          lastAccessedAt: now - 5 * MIN,
+          secretWarning: null,
+        },
+        {
+          relPath: "memory/release-policy.md",
+          tier: "warm",
+          topic: "release-policy",
+          title: "发布窗口约定",
+          summary: "周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
+          sizeBytes: new TextEncoder().encode(ramReleaseMd).byteLength,
+          updated: "2026-12-03",
+          pinned: true,
+          expires: null,
+          accessCount: 9,
+          lastAccessedAt: now - 18 * MIN,
+          secretWarning: null,
+        },
+        {
+          relPath: "memory/architecture.md",
+          tier: "warm",
+          topic: "architecture",
+          title: "多 Host 硬件与构建边界",
+          summary: "Mac Studio 通过 LAN 直连，Linux ARM64 平板通过 Tailscale 连接。",
+          sizeBytes: new TextEncoder().encode(ramArchMd).byteLength,
+          updated: "2026-12-04",
+          pinned: false,
+          expires: null,
+          accessCount: 5,
+          lastAccessedAt: now - 45 * MIN,
+          secretWarning: null,
+        },
+        {
+          relPath: "memory/.archive/2026-11.md",
+          tier: "archive",
+          topic: "2026-11",
+          title: "Memory Archive (2026-11)",
+          summary: "11 月临时调试端口 4399 的日志记录已归档。",
+          sizeBytes: new TextEncoder().encode(ramArchiveMd).byteLength,
+          updated: "2026-11-30",
+          pinned: false,
+          expires: null,
+          accessCount: 0,
+          lastAccessedAt: null,
+          secretWarning: null,
+        },
+      ],
+      contents: {
+        "MEMORY.md": ramHotMd,
+        "memory/release-policy.md": ramReleaseMd,
+        "memory/architecture.md": ramArchMd,
+        "memory/.archive/2026-11.md": ramArchiveMd,
       },
-      {
-        id: "mem_4f12",
-        tier: "hot",
-        filePath: "MEMORY.md",
-        topic: "架构约定",
-        text: "Mac Studio 通过 LAN 直连，Linux ARM64 平板通过 Tailscale 连接；禁止在平板上运行 tsrs。",
-        importance: "high",
-        confidence: "user_confirmed",
-        createdDate: "2026-12-02",
-        usedDate: "2026-12-04",
-        hits: 9,
-        expiresDate: null,
-        pinned: true,
-      },
-      {
-        id: "mem_7c01",
-        tier: "warm",
-        filePath: "memory/schedule.md",
-        topic: "发布窗口",
-        text: "周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
-        importance: "normal",
-        confidence: "observed",
-        createdDate: "2026-11-28",
-        usedDate: "2026-12-03",
-        hits: 3,
-        expiresDate: null,
-        pinned: false,
-      },
-      {
-        id: "mem_2b88",
-        tier: "warm",
-        filePath: "memory/architecture.md",
-        topic: "设计系统",
-        text: "Marketplace 卡片遵循外圆角 22px + 内距 10px + 内瓦片 12px 的同心圆角规范。",
-        importance: "high",
-        confidence: "user_confirmed",
-        createdDate: "2026-12-03",
-        usedDate: "2026-12-04",
-        hits: 5,
-        expiresDate: null,
-        pinned: false,
-      },
-      {
-        id: "mem_arch1",
-        tier: "archive",
-        filePath: "memory/.archive/2026-11.md",
-        topic: "临时排查",
-        text: "11 月临时调试端口 4399 的日志记录已归档。",
-        importance: "ephemeral",
-        confidence: "observed",
-        createdDate: "2026-11-15",
-        usedDate: "2026-11-16",
-        hits: 0,
-        expiresDate: "2026-11-30",
-        pinned: false,
-      },
-    ],
-    [owlId]: [],
-    [otterId]: [],
+    },
+    [owlId]: { files: [], contents: {} },
+    [otterId]: { files: [], contents: {} },
   };
 
-  const companionCompactions: Record<string, CompanionCompactionProposal[]> = {
+  const companionMemoryRuns: Record<string, CompanionMemoryRun[]> = {
     [ramId]: [
       {
-        proposalId: "cmp-ram-1",
+        runId: "mrun-ram-silent-1",
         companionId: ramId,
-        createdAt: now - 30 * MIN,
-        status: "pending",
-        snapshotId: "snap-cmp-1",
-        deterministicArchivedIds: ["mem_arch1"],
-        mergedCount: 2,
+        kind: "silent_extract",
+        status: "applied",
+        summary: "已静默整理近期对话并更新 memory/architecture.md 与 MEMORY.md 索引",
+        changedFiles: ["memory/architecture.md", "MEMORY.md"],
+        archivedFiles: ["memory/port-debug.md"],
+        snapshotId: "snap-mrun-1",
+        conflicts: [],
+        createdAt: now - 25 * MIN,
+      },
+      {
+        runId: "mrun-ram-conflict-1",
+        companionId: ramId,
+        kind: "write",
+        status: "needs_confirmation",
+        summary: "检测到与已置顶发布规则存在明显冲突，需确认后再覆盖",
+        changedFiles: [],
+        archivedFiles: [],
+        snapshotId: null,
         conflicts: [
           {
-            conflictId: "cnf-1",
-            existing: {
-              id: "mem_7c01",
-              tier: "warm",
-              filePath: "memory/schedule.md",
-              topic: "发布窗口",
-              text: "周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
-              importance: "normal",
-              confidence: "observed",
-              createdDate: "2026-11-28",
-              usedDate: "2026-12-03",
-              hits: 3,
-              expiresDate: null,
-              pinned: false,
-            },
-            incoming: {
-              id: "mem_9f20",
-              tier: "warm",
-              filePath: "memory/schedule.md",
-              topic: "发布窗口",
-              text: "周五全天冻结主分支直接合并，需由 Owl 审阅后方可放行。",
-              importance: "high",
-              confidence: "inferred",
-              createdDate: "2026-12-04",
-              usedDate: "2026-12-04",
-              hits: 1,
-              expiresDate: null,
-              pinned: false,
-            },
-            reason: "同一主题「发布窗口」对周五合并冻结时间存在差异",
+            conflictId: "mcnf-1",
+            kind: "contradiction",
+            relPath: "memory/release-policy.md",
+            title: "发布窗口规则存在冲突 (memory/release-policy.md)",
+            summary: "现有置顶规则与新写入内容在周五合并策略上直接冲突。",
+            existingSnippet: "- 周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
+            proposedSnippet: "- 周五全天禁止主分支合并，必须由 Owl 审阅后方可放行。",
+            proposedContent: `${ramReleaseMd.trimEnd()}\n- 周五全天禁止主分支合并，必须由 Owl 审阅后方可放行。\n`,
+            status: "pending",
           },
         ],
-        fileDiffs: [
-          {
-            filePath: "MEMORY.md",
-            oldText: "- [日程习惯] 每天上午 09:00 汇总待办事项。\n- [临时排查] 11 月调试端口记录。",
-            newText: "- [日程习惯] 每天上午 09:00 汇总待办事项，安静时段 23:00–08:00 仅保留紧急突破通知。",
-          },
-          {
-            filePath: "memory/schedule.md",
-            oldText: "- [发布窗口] 周五晚间 20:00 后避免触发非必要主分支合并。",
-            newText: "- [发布窗口] 周五晚间 20:00 后避免触发非必要主分支合并，优先等待 CI 绿灯。",
-          },
-        ],
+        createdAt: now - 10 * MIN,
       },
     ],
     [owlId]: [],
@@ -5152,7 +5173,8 @@ function fixtureCompanionEcosystem(
 
   const buildCaps = (companion: CompanionInstanceConfig): CompanionCapabilityStatus => ({
     companionId: companion.companionId,
-    workspaceRevision: companion.workspaceRevision,
+    runtimeRevision: companion.runtimeRevision,
+    memoryRevision: companion.memoryRevision,
     instructionBudget: {
       usedBytes: companion.companionId === ramId ? 27420 : 8420,
       limitBytes: 32768,
@@ -5252,7 +5274,8 @@ function fixtureCompanionEcosystem(
         workspacePath: "~/Companions/studio-arch",
         isCustomDirectory: false,
         workspaceUnavailableReason: null,
-        workspaceRevision: "rev-studio-1",
+        runtimeRevision: "rev-studio-1",
+        memoryRevision: "mem-studio-1",
         activeWorkerCount: 1,
         activeDelegationCount: 0,
         unreadCount: 0,
@@ -5288,7 +5311,8 @@ function fixtureCompanionEcosystem(
         workspacePath: "~/companions/linux-ci",
         isCustomDirectory: false,
         workspaceUnavailableReason: null,
-        workspaceRevision: "rev-linux-1",
+        runtimeRevision: "rev-linux-1",
+        memoryRevision: "mem-linux-1",
         activeWorkerCount: 0,
         activeDelegationCount: 0,
         unreadCount: 0,
@@ -5448,7 +5472,7 @@ function fixtureCompanionEcosystem(
     companionDelegations,
     companionMatters,
     companionMemory,
-    companionCompactions,
+    companionMemoryRuns,
     companionTriggers,
     companionTriggerRuns,
     companionNotificationRules,

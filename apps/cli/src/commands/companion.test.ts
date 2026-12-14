@@ -106,7 +106,8 @@ function makeCompanions() {
       workspacePath: "/tmp/companions/ramulus",
       isCustomDirectory: false,
       workspaceUnavailableReason: null,
-      workspaceRevision: "rev-abc123",
+      runtimeRevision: "rev-abc123",
+      memoryRevision: "mrev-abc123",
       activeWorkerCount: 1,
       activeDelegationCount: 0,
       unreadCount: 0,
@@ -128,7 +129,8 @@ function makeCompanions() {
       workspacePath: "/tmp/companions/fox-lab",
       isCustomDirectory: true,
       workspaceUnavailableReason: null,
-      workspaceRevision: "rev-def456",
+      runtimeRevision: "rev-def456",
+      memoryRevision: "mrev-def456",
       activeWorkerCount: 0,
       activeDelegationCount: 0,
       unreadCount: 2,
@@ -156,7 +158,8 @@ function makeCompanionConfig(companionId = "companion_primary") {
     workspacePath: summary.workspacePath,
     isCustomDirectory: summary.isCustomDirectory,
     workspaceUnavailableReason: null,
-    workspaceRevision: summary.workspaceRevision,
+    runtimeRevision: summary.runtimeRevision,
+    memoryRevision: summary.memoryRevision,
     appearance: summary.appearance,
     persona: { name: summary.name, tone: "warm", greeting: "Hi!", rules: ["Ask first"] },
     mainExec: { mode: "inherit", executor: null, model: null, effort: null },
@@ -184,7 +187,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(famHelp.stdout).toContain("worker start");
     expect(famHelp.stdout).toContain("delegate start");
     expect(famHelp.stdout).toContain("matter create");
-    expect(famHelp.stdout).toContain("memory upsert");
+    expect(famHelp.stdout).toContain("memory write");
     expect(famHelp.stdout).toContain("watch add");
     expect(famHelp.stdout).toContain("trigger preview");
     expect(famHelp.stdout).toContain("poke");
@@ -199,7 +202,8 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(cmds).toContain("companion chat history");
     expect(cmds).toContain("companion worker report");
     expect(cmds).toContain("companion delegate report");
-    expect(cmds).toContain("companion memory compact");
+    expect(cmds).toContain("companion memory organize");
+    expect(cmds).toContain("companion memory rollback");
     expect(cmds).toContain("companion watch add");
     expect(cmds).toContain("companion trigger history");
     expect(cmds).toContain("companion poke");
@@ -222,7 +226,8 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             grantCap: "standard",
             untrustedSource: false,
             workspacePath: "/tmp/companions/ramulus",
-            workspaceRevision: "rev-abc123",
+            runtimeRevision: "rev-abc123",
+            memoryRevision: "mrev-abc123",
             outputDirectory: "/tmp/out-pturn_1",
             attachments: [],
             triggerPayload: null,
@@ -712,7 +717,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     });
   });
 
-  it("handles matters CRUD and three-tier memory (list, search, read, upsert, pin, forget, compact dry-run/apply/rollback)", async () => {
+  it("handles matters CRUD and clean three-tier memory (list, read, write, pin, archive, delete, organize, runs, rollback)", async () => {
     const cmds: Array<{ type: string; [k: string]: unknown }> = [];
     const sampleMatter = {
       matterId: "pm_1",
@@ -738,27 +743,74 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
           body: {
             kind: "file",
             path: p,
-            file: { path: p, size: 24, text: `# ${p}\n- [core] Remember X\n`, truncated: false, version: "v1" },
+            file: { path: p, size: 24, text: `# ${p}\n- Remember X\n`, truncated: false, version: "v1" },
           },
+        };
+      }
+      if (pathname === "/api/companions/companion_research/memory/file") {
+        const p = search.get("path") ?? "MEMORY.md";
+        return {
+          body: {
+            companionId: "companion_research",
+            relPath: p,
+            tier: p === "MEMORY.md" ? "hot" : "warm",
+            frontmatter: { title: "Memory" },
+            body: "# Memory\n\n- Remember X\n",
+            content: "# Memory\n\n- Remember X\n",
+            sizeBytes: 24,
+            accessCount: 1,
+            lastAccessedAt: 100,
+            secretWarning: null,
+          },
+        };
+      }
+      if (pathname === "/api/companions/companion_research/memory/runs") {
+        return {
+          body: [
+            {
+              runId: "mrun_1",
+              companionId: "companion_research",
+              kind: "expiry_sweep",
+              status: "applied",
+              summary: "Archived 1 expired file",
+              changedFiles: ["MEMORY.md"],
+              archivedFiles: ["memory/.archive/2026-12.md"],
+              snapshotId: "msnap_1",
+              conflicts: [],
+              createdAt: 100,
+            },
+          ],
         };
       }
       if (pathname === "/api/companions/companion_research/memory") {
         return {
-          body: [
-            {
-              id: "mem_abc1",
-              tier: search.get("tier") ?? "warm",
-              filePath: "memory/conventions.md",
-              topic: "conventions",
-              text: "Always use Biome check",
-              importance: "high",
-              confidence: "user_confirmed",
-              createdDate: "2026-12-01",
-              usedDate: "2026-12-03",
-              hits: 3,
-              pinned: false,
-            },
-          ],
+          body: {
+            companionId: "companion_research",
+            hotPath: "MEMORY.md",
+            hotBytes: 24,
+            hotLimitBytes: 4096,
+            hotContent: "# Memory\n\n- Remember X\n",
+            hotSecretWarning: null,
+            memoryRevision: "mrev-def456",
+            files: [
+              {
+                relPath: "memory/conventions.md",
+                tier: (search.get("tier") as "hot" | "warm" | "archive" | null) ?? "warm",
+                topic: "conventions",
+                title: "Conventions",
+                summary: "Always use Biome check",
+                sizeBytes: 64,
+                updated: "2026-12-03",
+                pinned: false,
+                expires: null,
+                accessCount: 3,
+                lastAccessedAt: 100,
+                secretWarning: null,
+              },
+            ],
+            recentRuns: [],
+            pendingConflicts: [],
+          },
         };
       }
       if (pathname === "/api/commands" && req.method === "POST") {
@@ -770,9 +822,9 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
             status: "accepted",
             result: {
               matterId: "pm_1",
-              proposalId: "pcomp_1",
-              snapshotId: "psnap_1",
-              status: "ok",
+              runId: "mrun_1",
+              snapshotId: "msnap_1",
+              status: "applied",
             },
             error: null,
             at: 1,
@@ -812,69 +864,68 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       (await runCli(["companion", "matter", "archive", "release-v2", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
 
-    // Memory commands
+    // Clean 3-tier Memory commands
     expect(
       (await runCli(["companion", "memory", "list", "--companion", "fox-lab", "--tier", "warm", "--json"], mock.opEnv)).exitCode,
-    ).toBe(EXIT_OK);
-    expect(
-      (await runCli(["companion", "memory", "search", "Biome", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
     const readMem = await runCli(["companion", "memory", "read", "MEMORY.md", "--companion", "fox-lab"], mock.opEnv);
     expect(readMem.exitCode).toBe(EXIT_OK);
     expect(readMem.stdout).toContain("Remember X");
 
-    const upsertRes = await runCli(
+    const writeRes = await runCli(
       [
         "companion",
         "memory",
-        "upsert",
+        "write",
         "--companion",
         "fox-lab",
         "--topic",
         "conventions",
+        "--title",
+        "Conventions",
         "--text",
-        "Always run pnpm check",
-        "--imp",
-        "ephemeral",
+        "- Always run pnpm check",
         "--expires",
         "2026-12-31",
-        "--supersedes",
-        "mem_abc1",
         "--json",
       ],
       mock.opEnv,
     );
-    expect(upsertRes.exitCode).toBe(EXIT_OK);
-    expect(cmds.find((c) => c.type === "companion.memory.upsert")).toMatchObject({
+    expect(writeRes.exitCode, writeRes.stdout + writeRes.stderr).toBe(EXIT_OK);
+    expect(cmds.find((c) => c.type === "companion.memory.write")).toMatchObject({
       companionId: "companion_research",
       topic: "conventions",
-      text: "Always run pnpm check",
-      importance: "ephemeral",
-      expiresDate: "2026-12-31",
-      supersedes: "mem_abc1",
+      title: "Conventions",
+      content: "- Always run pnpm check",
+      expires: "2026-12-31",
     });
 
     expect(
-      (await runCli(["companion", "memory", "pin", "mem_abc1", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
-    ).toBe(EXIT_OK);
-    expect(
-      (await runCli(["companion", "memory", "forget", "mem_abc1", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
-    ).toBe(EXIT_OK);
-
-    // Compaction dry-run, apply, rollback
-    expect(
-      (await runCli(["companion", "memory", "compact", "--dry-run", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
-    ).toBe(EXIT_OK);
-    expect(
-      (await runCli(["companion", "memory", "compact", "--apply", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
-    ).toBe(EXIT_OK);
-    expect(
-      (await runCli(["companion", "memory", "compact", "--rollback", "pcomp_1", "--companion", "fox-lab", "--json"], mock.opEnv))
+      (await runCli(["companion", "memory", "pin", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
         .exitCode,
     ).toBe(EXIT_OK);
-    expect(cmds.some((c) => c.type === "companion.memory.compact.run" && c.dryRun === true)).toBe(true);
-    expect(cmds.some((c) => c.type === "companion.memory.compact.apply" && c.proposalId === "pcomp_1")).toBe(true);
-    expect(cmds.some((c) => c.type === "companion.memory.compact.rollback" && c.proposalId === "pcomp_1")).toBe(true);
+    expect(
+      (await runCli(["companion", "memory", "archive", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
+        .exitCode,
+    ).toBe(EXIT_OK);
+    expect(
+      (await runCli(["companion", "memory", "delete", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
+        .exitCode,
+    ).toBe(EXIT_OK);
+
+    // Organize, runs, rollback
+    expect(
+      (await runCli(["companion", "memory", "organize", "--mode", "sweep", "--companion", "fox-lab", "--json"], mock.opEnv))
+        .exitCode,
+    ).toBe(EXIT_OK);
+    expect(
+      (await runCli(["companion", "memory", "runs", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
+    ).toBe(EXIT_OK);
+    expect(
+      (await runCli(["companion", "memory", "rollback", "mrun_1", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
+    ).toBe(EXIT_OK);
+    expect(cmds.some((c) => c.type === "companion.memory.organize" && c.mode === "sweep")).toBe(true);
+    expect(cmds.some((c) => c.type === "companion.memory.rollback" && c.runId === "mrun_1")).toBe(true);
   });
 
   it("handles watch & trigger suite, list/status/capabilities/send/poke, Pinned Agent Mode & exit codes 2/3/6", async () => {
@@ -915,7 +966,8 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
         return {
           body: {
             companionId: "companion_primary",
-            workspaceRevision: "rev-abc123",
+            runtimeRevision: "rev-abc123",
+            memoryRevision: "mrev-abc123",
             instructionBudget: {
               usedBytes: 1024,
               limitBytes: 32_768,

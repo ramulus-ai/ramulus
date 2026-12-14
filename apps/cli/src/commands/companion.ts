@@ -10,8 +10,6 @@ import {
   CompanionAvatarPackManifest,
   CompanionCustomAvatarKind,
   type CompanionMatter,
-  type CompanionMemoryConfidence,
-  type CompanionMemoryImportance,
   type CompanionMemoryTier,
   CompanionMessageIntent,
   CompanionMessageRef,
@@ -1622,13 +1620,13 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
   });
 
   // ═══════════════════════════════════════════════════════════════════════════
-  // Three-Tier Memory
+  // Strictly Private Three-Tier Companion Memory
   // ═══════════════════════════════════════════════════════════════════════════
 
   registry.register({
     family: "companion",
     subcommand: "memory list",
-    summary: "List parsed three-tier Companion memory entries",
+    summary: "List strictly private Companion memory files (L1 MEMORY.md, L2 memory/*.md, L3 archive) and access heat",
     usage: "ramulus companion memory list [--tier hot|warm|archive] [--companion <companionId|slug>] [--json]",
     flags: [COMPANION_FLAG, { name: "tier", type: "string", description: "Filter by tier: hot | warm | archive" }],
     requiredCapabilities: ["companion.memory"],
@@ -1644,62 +1642,20 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
-        const entries = await requireCompanionClient(target.client).memory(
+        const overview = await requireCompanionClient(target.client).memory(
           companionId,
           tier ? { tier: tier as CompanionMemoryTier } : undefined,
         );
         return {
-          data: entries,
+          data: overview,
           renderText: () =>
-            entries
-              .map((e) => `${e.id}  [${e.tier}/${e.importance}${e.pinned ? "/pin" : ""}]  (${e.topic})  ${e.text}`)
-              .join("\n") || "No memory entries.",
-        };
-      } finally {
-        target.close();
-      }
-    },
-  });
-
-  registry.register({
-    family: "companion",
-    subcommand: "memory search",
-    summary: "Search Companion memories across hot, warm, and archive tiers",
-    usage: "ramulus companion memory search <query> [--tier hot|warm|archive] [--companion <companionId|slug>] [--json]",
-    flags: [
-      COMPANION_FLAG,
-      { name: "q", type: "string", description: "Search query (alias --query)" },
-      { name: "tier", type: "string", description: "Filter by tier: hot | warm | archive" },
-    ],
-    requiredCapabilities: ["companion.memory"],
-    handler: async ({ parsed, args, env }) => {
-      const q = flagStr(parsed, "q", "query")?.trim() || args.join(" ").trim();
-      if (!q) {
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "missing_argument",
-          message: "Usage: ramulus companion memory search <query>",
-        });
-      }
-      const tier = flagStr(parsed, "tier");
-      if (tier && !["hot", "warm", "archive"].includes(tier)) {
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "invalid_argument",
-          message: `--tier must be hot, warm, or archive (got "${tier}")`,
-        });
-      }
-      const target = await resolveSingleTarget(parsed, env);
-      try {
-        const companionId = await resolveCompanionId(target.client, parsed, env);
-        const entries = await requireCompanionClient(target.client).memory(companionId, {
-          q,
-          ...(tier ? { tier: tier as CompanionMemoryTier } : {}),
-        });
-        return {
-          data: entries,
-          renderText: () =>
-            entries.map((e) => `${e.id}  [${e.tier}/${e.topic}]  ${e.text}`).join("\n") || "No matching memories.",
+            [
+              `MEMORY.md: ${overview.hotBytes}/${overview.hotLimitBytes} bytes`,
+              ...overview.files.map(
+                (f) =>
+                  `${f.relPath}  [${f.tier}${f.pinned ? "/pin" : ""}${f.expires ? `/exp:${f.expires}` : ""}]  (${f.sizeBytes}B · ${f.accessCount} reads)  ${f.title}`,
+              ),
+            ].join("\n"),
         };
       } finally {
         target.close();
@@ -1710,7 +1666,7 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
   registry.register({
     family: "companion",
     subcommand: "memory read",
-    summary: "Read MEMORY.md or a topic Markdown file (memory/<topic>.md)",
+    summary: "Read MEMORY.md or a private topic Markdown file (memory/<topic>.md) and record access heat",
     usage: "ramulus companion memory read <topic|MEMORY.md> [--companion <companionId|slug>] [--json]",
     flags: [COMPANION_FLAG, { name: "topic", type: "string", description: "Topic name or MEMORY.md" }],
     requiredCapabilities: ["companion.memory"],
@@ -1727,17 +1683,10 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
-        const res = await requireCompanionClient(target.client).files(companionId, relPath);
-        if (res.kind !== "file") {
-          throw new CliError({
-            exitCode: EXIT_USAGE,
-            code: "invalid_path",
-            message: `${relPath} is a directory, not a memory file`,
-          });
-        }
+        const file = await requireCompanionClient(target.client).memoryFile(companionId, relPath);
         return {
-          data: res.file,
-          renderText: () => res.file.text ?? "",
+          data: file,
+          renderText: () => file.content,
         };
       } finally {
         target.close();
@@ -1747,88 +1696,87 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
 
   registry.register({
     family: "companion",
-    subcommand: "memory upsert",
-    summary: "Insert or supersede a Companion memory entry (enforces secret scanner & L1 4 KiB cap)",
+    subcommand: "memory write",
+    summary: "Write or update private Companion Markdown memory (enforces secret scanner, budget & rollback snapshot)",
     usage:
-      "ramulus companion memory upsert --topic <t> --text <...> [--tier hot|warm] [--imp critical|high|normal|ephemeral] [--expires YYYY-MM-DD] [--supersedes <memId>] [--pin] [--companion <companionId|slug>] [--json]",
+      "ramulus companion memory write (--topic <slug> | --tier hot) --text <...> [--title <...>] [--mode replace|append] [--expires YYYY-MM-DD] [--pin] [--summary <...>] [--keywords <a,b>] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
-      { name: "topic", type: "string", required: true, description: "Memory topic slug" },
-      { name: "text", type: "string", required: true, description: "Concise memory fact" },
+      { name: "topic", type: "string", description: "Warm memory topic slug (creates memory/<topic>.md)" },
+      { name: "path", type: "string", description: "Explicit relative path (MEMORY.md or memory/<topic>.md)" },
       { name: "tier", type: "string", description: "hot (MEMORY.md) | warm (default, memory/<topic>.md)" },
-      { name: "imp", type: "string", description: "critical | high | normal (default) | ephemeral" },
-      { name: "conf", type: "string", description: "user_confirmed | observed (default) | inferred" },
-      { name: "expires", type: "string", description: "Optional expiration date YYYY-MM-DD" },
-      { name: "supersedes", type: "string", description: "Explicit memory ID to supersede in place" },
-      { name: "pin", type: "boolean", description: "Pin this memory entry against compaction sweep" },
-      { name: "text-file", type: "string", description: "Read memory text from file (or - for stdin)" },
+      { name: "title", type: "string", description: "Optional human-readable title in YAML frontmatter" },
+      { name: "text", type: "string", description: "Clean Markdown content" },
+      { name: "text-file", type: "string", description: "Read Markdown content from file (or - for stdin)" },
+      { name: "mode", type: "string", description: "replace (default) | append" },
+      { name: "expires", type: "string", description: "Optional hard-expiry date YYYY-MM-DD" },
+      { name: "pin", type: "boolean", description: "Pin topic file against silent automated mutation" },
+      { name: "summary", type: "string", description: "One-line summary to register in MEMORY.md topic index" },
+      { name: "keywords", type: "string", description: "Comma-separated keywords for MEMORY.md topic index" },
     ],
     mutating: true,
     requiredCapabilities: ["companion.memory"],
     handler: async ({ parsed, args, env }) => {
-      const topic = flagStr(parsed, "topic")?.trim();
-      const text = readTextOption(parsed, flagStr(parsed, "body") ?? (args.join(" ").trim() || undefined));
-      if (!topic || !text) {
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "missing_argument",
-          message: "Usage: ramulus companion memory upsert --topic <t> --text <...>",
-        });
-      }
-      const tierRaw = flagStr(parsed, "tier") ?? "warm";
-      if (!["hot", "warm", "archive"].includes(tierRaw)) {
+      const tierRaw = flagStr(parsed, "tier") ?? (flagStr(parsed, "path")?.toUpperCase() === "MEMORY.MD" ? "hot" : "warm");
+      if (tierRaw !== "hot" && tierRaw !== "warm") {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "invalid_argument",
           message: `--tier must be hot or warm (got "${tierRaw}")`,
         });
       }
-      const impRaw = flagStr(parsed, "imp", "importance") ?? "normal";
-      if (!["critical", "high", "normal", "ephemeral"].includes(impRaw)) {
+      const topic = flagStr(parsed, "topic")?.trim();
+      const relPath = flagStr(parsed, "path")?.trim();
+      const content = readTextOption(parsed, flagStr(parsed, "body") ?? (args.join(" ").trim() || undefined));
+      if (!content || (tierRaw === "warm" && !topic && !relPath)) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "missing_argument",
+          message: "Usage: ramulus companion memory write (--topic <slug> | --tier hot) --text <...>",
+        });
+      }
+      const modeRaw = flagStr(parsed, "mode") ?? "replace";
+      if (modeRaw !== "replace" && modeRaw !== "append") {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "invalid_argument",
-          message: `--imp must be critical, high, normal, or ephemeral (got "${impRaw}")`,
+          message: `--mode must be replace or append (got "${modeRaw}")`,
         });
       }
-      const confRaw = flagStr(parsed, "conf", "confidence") ?? "observed";
-      if (!["user_confirmed", "observed", "inferred"].includes(confRaw)) {
+      const expires = flagStr(parsed, "expires") ?? undefined;
+      if (expires && !/^\d{4}-\d{2}-\d{2}$/.test(expires)) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "invalid_argument",
-          message: `--conf must be user_confirmed, observed, or inferred (got "${confRaw}")`,
+          message: `--expires must be YYYY-MM-DD (got "${expires}")`,
         });
       }
-      const expiresDate = flagStr(parsed, "expires") ?? null;
-      if (expiresDate && !/^\d{4}-\d{2}-\d{2}$/.test(expiresDate)) {
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "invalid_argument",
-          message: `--expires must be YYYY-MM-DD (got "${expiresDate}")`,
-        });
-      }
-      const supersedes = flagStr(parsed, "supersedes") ?? null;
+      const title = flagStr(parsed, "title")?.trim();
+      const indexSummary = flagStr(parsed, "summary")?.trim();
+      const indexKeywords = splitCsvOrList(parsed, "keywords");
       const pinned = flagBool(parsed, "pin");
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
           await target.client.command(
-            "companion.memory.upsert",
+            "companion.memory.write",
             {
               companionId,
-              topic,
-              text,
-              tier: tierRaw as CompanionMemoryTier,
-              importance: impRaw as CompanionMemoryImportance,
-              confidence: confRaw as CompanionMemoryConfidence,
-              expiresDate,
-              supersedes,
+              tier: tierRaw,
+              ...(topic ? { topic } : {}),
+              ...(relPath ? { relPath } : {}),
+              ...(title ? { title } : {}),
+              content,
+              mode: modeRaw,
               ...(pinned ? { pinned: true } : {}),
+              ...(expires ? { expires } : {}),
+              ...(indexSummary ? { indexSummary } : {}),
+              ...(indexKeywords.length ? { indexKeywords } : {}),
             },
             flagStr(parsed, "command-id"),
           ),
-          "companion memory upsert",
+          "companion memory write",
         );
         return { data: receipt.result, receipt };
       } finally {
@@ -1840,29 +1788,30 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
   registry.register({
     family: "companion",
     subcommand: "memory pin",
-    summary: "Pin (or --unpin) a Companion memory entry",
-    usage: "ramulus companion memory pin <memId> [--unpin] [--companion <companionId|slug>] [--json]",
-    flags: [COMPANION_FLAG, { name: "unpin", type: "boolean", description: "Unpin the memory entry" }],
+    summary: "Pin (or --unpin) a warm Companion memory topic file",
+    usage: "ramulus companion memory pin <topic|memory/topic.md> [--unpin] [--companion <companionId|slug>] [--json]",
+    flags: [COMPANION_FLAG, { name: "unpin", type: "boolean", description: "Unpin the memory topic file" }],
     mutating: true,
     requiredCapabilities: ["companion.memory"],
     handler: async ({ parsed, args, env }) => {
-      const memoryId = args[0] ?? flagStr(parsed, "id");
-      if (!memoryId) {
+      const rawTarget = args[0] ?? flagStr(parsed, "topic", "path");
+      if (!rawTarget) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus companion memory pin <memId> [--unpin]",
+          message: "Usage: ramulus companion memory pin <topic|memory/topic.md> [--unpin]",
         });
       }
+      const relPath = normalizeMemoryReadPath(rawTarget);
       const pinned = !flagBool(parsed, "unpin");
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.pin", { companionId, memoryId, pinned }, flagStr(parsed, "command-id")),
+          await target.client.command("companion.memory.pin", { companionId, relPath, pinned }, flagStr(parsed, "command-id")),
           "companion memory pin",
         );
-        return { data: receipt.result ?? { memoryId, pinned }, receipt };
+        return { data: receipt.result ?? { relPath, pinned }, receipt };
       } finally {
         target.close();
       }
@@ -1871,29 +1820,67 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
 
   registry.register({
     family: "companion",
-    subcommand: "memory forget",
-    summary: "Remove a Companion memory entry by ID",
-    usage: "ramulus companion memory forget <memId> [--companion <companionId|slug>] [--json]",
+    subcommand: "memory archive",
+    summary: "Archive a warm Companion memory topic file into memory/.archive/YYYY-MM.md",
+    usage: "ramulus companion memory archive <topic|memory/topic.md> [--reason <...>] [--companion <companionId|slug>] [--json]",
+    flags: [COMPANION_FLAG, { name: "reason", type: "string", description: "Optional archival reason" }],
+    mutating: true,
+    requiredCapabilities: ["companion.memory"],
+    handler: async ({ parsed, args, env }) => {
+      const rawTarget = args[0] ?? flagStr(parsed, "topic", "path");
+      if (!rawTarget) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "missing_argument",
+          message: "Usage: ramulus companion memory archive <topic|memory/topic.md>",
+        });
+      }
+      const relPath = normalizeMemoryReadPath(rawTarget);
+      const reason = flagStr(parsed, "reason")?.trim();
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        const companionId = await resolveCompanionId(target.client, parsed, env);
+        const receipt = assertReceiptAccepted(
+          await target.client.command(
+            "companion.memory.archive",
+            { companionId, relPath, ...(reason ? { reason } : {}) },
+            flagStr(parsed, "command-id"),
+          ),
+          "companion memory archive",
+        );
+        return { data: receipt.result, receipt };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "companion",
+    subcommand: "memory delete",
+    summary: "Delete a warm or archive Companion memory file (with rollback snapshot)",
+    usage: "ramulus companion memory delete <topic|relPath> [--companion <companionId|slug>] [--json]",
     flags: [COMPANION_FLAG],
     mutating: true,
     requiredCapabilities: ["companion.memory"],
     handler: async ({ parsed, args, env }) => {
-      const memoryId = args[0] ?? flagStr(parsed, "id");
-      if (!memoryId) {
+      const rawTarget = args[0] ?? flagStr(parsed, "topic", "path");
+      if (!rawTarget) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus companion memory forget <memId>",
+          message: "Usage: ramulus companion memory delete <topic|relPath>",
         });
       }
+      const relPath = normalizeMemoryReadPath(rawTarget);
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.forget", { companionId, memoryId }, flagStr(parsed, "command-id")),
-          "companion memory forget",
+          await target.client.command("companion.memory.delete", { companionId, relPath }, flagStr(parsed, "command-id")),
+          "companion memory delete",
         );
-        return { data: receipt.result ?? { memoryId, forgotten: true }, receipt };
+        return { data: receipt.result, receipt };
       } finally {
         target.close();
       }
@@ -1902,85 +1889,92 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
 
   registry.register({
     family: "companion",
-    subcommand: "memory compact",
-    summary: "Run, preview (--dry-run), apply (--apply), or rollback (--rollback <id>) memory compaction",
-    usage:
-      "ramulus companion memory compact [--dry-run | --apply [--proposal <id>] | --rollback <proposalId>] [--companion <companionId|slug>] [--json]",
+    subcommand: "memory organize",
+    summary: "Run deterministic hard-expiry sweep or silent P4 memory consolidation",
+    usage: "ramulus companion memory organize [--mode sweep|extract] [--force] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
-      { name: "dry-run", type: "boolean", description: "Run zero-LLM preview without mutating memory files" },
-      { name: "apply", type: "boolean", description: "Apply an existing proposal (or run and apply)" },
-      { name: "proposal", type: "string", description: "Existing compaction proposalId for --apply" },
-      { name: "rollback", type: "string", description: "Roll back a previously applied compaction proposalId" },
+      { name: "mode", type: "string", description: "sweep (0-LLM expiry + index) | extract (default, + P4 consolidation)" },
+      { name: "force", type: "boolean", description: "Bypass cooldown for silent extraction" },
     ],
     mutating: true,
     requiredCapabilities: ["companion.memory"],
-    handler: async ({ parsed, args, env }) => {
-      const rollbackId = flagStr(parsed, "rollback")?.trim();
-      const applyFlag = flagBool(parsed, "apply");
-      const dryRun = flagBool(parsed, "dry-run");
-      if (rollbackId && (applyFlag || dryRun)) {
+    handler: async ({ parsed, env }) => {
+      const modeRaw = flagStr(parsed, "mode") ?? "extract";
+      if (modeRaw !== "sweep" && modeRaw !== "extract") {
         throw new CliError({
           exitCode: EXIT_USAGE,
-          code: "conflicting_flags",
-          message: "Cannot combine --rollback with --apply or --dry-run",
+          code: "invalid_argument",
+          message: `--mode must be sweep or extract (got "${modeRaw}")`,
         });
       }
-      if (applyFlag && dryRun) {
-        throw new CliError({
-          exitCode: EXIT_USAGE,
-          code: "conflicting_flags",
-          message: "Cannot combine --apply and --dry-run",
-        });
-      }
-
+      const force = flagBool(parsed, "force");
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
-        if (rollbackId) {
-          const receipt = assertReceiptAccepted(
-            await target.client.command(
-              "companion.memory.compact.rollback",
-              { companionId, proposalId: rollbackId },
-              flagStr(parsed, "command-id"),
-            ),
-            "companion memory compact",
-          );
-          return { data: receipt.result, receipt };
-        }
-
-        if (applyFlag) {
-          let proposalId = flagStr(parsed, "proposal", "id")?.trim() ?? args[0];
-          if (!proposalId) {
-            const runReceipt = assertReceiptAccepted(
-              await target.client.command("companion.memory.compact.run", { companionId, dryRun: false }),
-              "companion memory compact",
-            );
-            proposalId = runReceipt.result?.proposalId;
-            if (!proposalId) {
-              throw new CliError({
-                exitCode: EXIT_NOT_FOUND,
-                code: "proposal_missing",
-                message: "Compaction run did not return a proposalId",
-              });
-            }
-          }
-          const receipt = assertReceiptAccepted(
-            await target.client.command(
-              "companion.memory.compact.apply",
-              { companionId, proposalId },
-              flagStr(parsed, "command-id"),
-            ),
-            "companion memory compact",
-          );
-          return { data: receipt.result, receipt };
-        }
-
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.compact.run", { companionId, dryRun }, flagStr(parsed, "command-id")),
-          "companion memory compact",
+          await target.client.command(
+            "companion.memory.organize",
+            { companionId, mode: modeRaw, force },
+            flagStr(parsed, "command-id"),
+          ),
+          "companion memory organize",
         );
         return { data: receipt.result, receipt };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "companion",
+    subcommand: "memory rollback",
+    summary: "Roll back a prior Companion memory write, archive, or consolidation run from snapshot",
+    usage: "ramulus companion memory rollback <runId> [--companion <companionId|slug>] [--json]",
+    flags: [COMPANION_FLAG],
+    mutating: true,
+    requiredCapabilities: ["companion.memory"],
+    handler: async ({ parsed, args, env }) => {
+      const runId = args[0] ?? flagStr(parsed, "run", "id");
+      if (!runId) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "missing_argument",
+          message: "Usage: ramulus companion memory rollback <runId>",
+        });
+      }
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        const companionId = await resolveCompanionId(target.client, parsed, env);
+        const receipt = assertReceiptAccepted(
+          await target.client.command("companion.memory.rollback", { companionId, runId }, flagStr(parsed, "command-id")),
+          "companion memory rollback",
+        );
+        return { data: receipt.result, receipt };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "companion",
+    subcommand: "memory runs",
+    summary: "List recent Companion memory updates, silent consolidation runs, and conflicts",
+    usage: "ramulus companion memory runs [--companion <companionId|slug>] [--json]",
+    flags: [COMPANION_FLAG],
+    requiredCapabilities: ["companion.memory"],
+    handler: async ({ parsed, env }) => {
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        const companionId = await resolveCompanionId(target.client, parsed, env);
+        const runs = await requireCompanionClient(target.client).memoryRuns(companionId);
+        return {
+          data: runs,
+          renderText: () =>
+            runs.map((r) => `${r.runId}  [${r.kind}/${r.status}]  ${r.summary}`).join("\n") || "No memory runs.",
+        };
       } finally {
         target.close();
       }
@@ -2509,7 +2503,7 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
         return {
           data: companion,
           renderText: () =>
-            `${companion.persona.name} (${companion.slug}, ${companion.companionId})${companion.isPrimary ? " [DEFAULT]" : ""}\nstatus=${companion.status} native=${companion.nativeSessionState} dir=${companion.workspacePath}${companion.isCustomDirectory ? " (custom)" : ""}\nrevision=${companion.workspaceRevision ?? "—"}`,
+            `${companion.persona.name} (${companion.slug}, ${companion.companionId})${companion.isPrimary ? " [DEFAULT]" : ""}\nstatus=${companion.status} native=${companion.nativeSessionState} dir=${companion.workspacePath}${companion.isCustomDirectory ? " (custom)" : ""}\nruntimeRevision=${companion.runtimeRevision ?? "—"} memoryRevision=${companion.memoryRevision ?? "—"}`,
         };
       } finally {
         target.close();
@@ -2534,7 +2528,7 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
           renderText: () => {
             const b = caps.instructionBudget;
             const lines = [
-              `Companion:      ${caps.companionId}  revision=${caps.workspaceRevision ?? "—"}`,
+              `Companion:      ${caps.companionId}  runtimeRevision=${caps.runtimeRevision ?? "—"}  memoryRevision=${caps.memoryRevision ?? "—"}`,
               `Budget:   ${b.usedBytes}/${b.limitBytes} bytes (${Math.round(b.ratio * 100)}%, ${b.status})`,
               `Mode:     ${caps.effectiveGrants.permissionMode} · default=${caps.effectiveGrants.defaultWorkspacePolicy} · workspaceGrants=${caps.effectiveGrants.workspaceGrants.length}`,
               `Skills (${caps.discoveredSkills.length}):`,

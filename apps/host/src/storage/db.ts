@@ -337,13 +337,6 @@ CREATE TABLE IF NOT EXISTS companion_matters (
   data TEXT NOT NULL,
   UNIQUE(companion_id, slug)
 );
-CREATE TABLE IF NOT EXISTS companion_compactions (
-  proposal_id TEXT PRIMARY KEY,
-  companion_id TEXT NOT NULL REFERENCES companions(companion_id) ON DELETE CASCADE,
-  status TEXT NOT NULL,
-  created_at INTEGER NOT NULL,
-  data TEXT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS companion_memory_stats (
   companion_id TEXT NOT NULL REFERENCES companions(companion_id) ON DELETE CASCADE,
   rel_path TEXT NOT NULL,
@@ -2420,13 +2413,6 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
           updated_at INTEGER NOT NULL,
           data TEXT NOT NULL,
           UNIQUE(companion_id, slug)
-        );
-        CREATE TABLE IF NOT EXISTS companion_compactions (
-          proposal_id TEXT PRIMARY KEY,
-          companion_id TEXT NOT NULL REFERENCES companions(companion_id) ON DELETE CASCADE,
-          status TEXT NOT NULL,
-          created_at INTEGER NOT NULL,
-          data TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS companion_memory_stats (
           companion_id TEXT NOT NULL REFERENCES companions(companion_id) ON DELETE CASCADE,

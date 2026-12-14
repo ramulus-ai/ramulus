@@ -308,6 +308,8 @@ export const HostCompanionDefaults = z.object({
   idleCloseMs: z.number().int().min(10_000).max(3_600_000).default(300_000),
   allowCrossHostDelegation: z.boolean().default(true),
   allowRelayWebhooks: z.boolean().default(true),
+  autoMemoryExtract: z.boolean().default(true),
+  autoMemoryEveryNTurns: z.number().int().min(2).max(50).default(6),
   voice: HostCompanionVoiceDefaults.prefault({}),
   libraryBindings: z.array(CompanionLibraryBinding).max(200).default([]),
   updatedAt: z.number().int().nonnegative(),
@@ -377,6 +379,8 @@ export const HostCompanionDefaultsPatch = z.object({
   idleCloseMs: z.number().int().min(10_000).max(3_600_000).optional(),
   allowCrossHostDelegation: z.boolean().optional(),
   allowRelayWebhooks: z.boolean().optional(),
+  autoMemoryExtract: z.boolean().optional(),
+  autoMemoryEveryNTurns: z.number().int().min(2).max(50).optional(),
   voice: HostCompanionVoiceDefaults.partial().optional(),
   libraryBindings: z.array(CompanionLibraryBinding).max(200).optional(),
 });
@@ -427,7 +431,10 @@ export const CompanionInstanceConfig = z.object({
   workspacePath: z.string().min(1).max(4096),
   isCustomDirectory: z.boolean(),
   workspaceUnavailableReason: z.string().nullable().default(null),
-  workspaceRevision: z.string().nullable().default(null),
+  /** Hard structural revision (AGENTS.md, SOUL.md, triggers, skills, executor/permissions) — resets warm sessions. */
+  runtimeRevision: z.string().nullable().default(null),
+  /** Soft memory revision (MEMORY.md + memory/*.md) — NEVER resets warm sessions or nativeRef. */
+  memoryRevision: z.string().nullable().default(null),
   appearance: CompanionAppearance,
   persona: CompanionPersona,
   mainExec: CompanionExecutorSpec,
@@ -497,7 +504,8 @@ export const CompanionSummary = z.object({
   workspacePath: z.string(),
   isCustomDirectory: z.boolean(),
   workspaceUnavailableReason: z.string().nullable(),
-  workspaceRevision: z.string().nullable(),
+  runtimeRevision: z.string().nullable(),
+  memoryRevision: z.string().nullable().default(null),
   activeWorkerCount: z.number().int().nonnegative(),
   activeDelegationCount: z.number().int().nonnegative(),
   unreadCount: z.number().int().nonnegative(),
@@ -536,7 +544,8 @@ export function toCompanionSummary(
     workspacePath: config.workspacePath,
     isCustomDirectory: config.isCustomDirectory,
     workspaceUnavailableReason: config.workspaceUnavailableReason,
-    workspaceRevision: config.workspaceRevision,
+    runtimeRevision: config.runtimeRevision,
+    memoryRevision: config.memoryRevision,
     activeWorkerCount: counts.activeWorkerCount ?? 0,
     activeDelegationCount: counts.activeDelegationCount ?? 0,
     unreadCount: counts.unreadCount ?? 0,
@@ -572,7 +581,8 @@ export function createDefaultCompanionInstanceConfig(input: {
     workspacePath: input.workspacePath,
     isCustomDirectory: input.isCustomDirectory ?? false,
     workspaceUnavailableReason: null,
-    workspaceRevision: null,
+    runtimeRevision: null,
+    memoryRevision: null,
     appearance: { ...DEFAULT_COMPANION_APPEARANCE },
     persona: { ...DEFAULT_COMPANION_PERSONA, rules: [...DEFAULT_COMPANION_PERSONA.rules] },
     mainExec: { ...DEFAULT_COMPANION_EXECUTOR_SPEC },
@@ -598,7 +608,7 @@ export function createDefaultCompanionInstanceConfig(input: {
 export const CompanionMessageIntent = z.enum(["progress", "answer", "question", "alert", "digest"]);
 export type CompanionMessageIntent = z.infer<typeof CompanionMessageIntent>;
 
-export const CompanionPublicDelivery = z.enum(["published", "silenced", "missing"]);
+export const CompanionPublicDelivery = z.enum(["published", "fallback_published", "silenced", "missing"]);
 export type CompanionPublicDelivery = z.infer<typeof CompanionPublicDelivery>;
 
 export const CompanionPriority = z.enum(["P0", "P1", "P2", "P3", "P4"]);
@@ -796,7 +806,8 @@ export const CompanionTurn = z.object({
   sessionResetReason: z.string().nullable(),
   /** How the underlying native executor session was obtained for this turn. */
   sessionContinuity: CompanionSessionContinuity.nullable().optional(),
-  workspaceRevision: z.string().nullable(),
+  runtimeRevision: z.string().nullable(),
+  memoryRevision: z.string().nullable().optional(),
   inputPreview: boundedString(400),
   /** Originating user message ID when started from chat (enables recall, retry, and jump-to-message). */
   originMessageId: Id.nullable().optional(),
@@ -825,12 +836,21 @@ export const CompanionTurn = z.object({
 });
 export type CompanionTurn = z.infer<typeof CompanionTurn>;
 
+export const CompanionWorkerWorkspaceRef = z.object({
+  workspaceId: Id,
+  branch: z.string().max(240).nullable().optional(),
+  path: z.string().max(1024).nullable().optional(),
+});
+export type CompanionWorkerWorkspaceRef = z.infer<typeof CompanionWorkerWorkspaceRef>;
+
 export const CompanionWorkerSession = z.object({
   workerId: Id,
   companionId: Id,
   taskId: Id,
   matterId: Id.nullable(),
   coordinationId: Id.nullable(),
+  /** Optional read-only reference to a Workbench workspace/worktree (never breaks scratch/ isolation). */
+  workspaceRef: CompanionWorkerWorkspaceRef.nullable().optional(),
   title: z.string().min(1).max(160),
   brief: z.string().max(8000),
   scratchRelDir: z.string(), // scratch/<taskId>/<workerId>/
@@ -914,62 +934,107 @@ export const CompanionMatter = z.object({
 });
 export type CompanionMatter = z.infer<typeof CompanionMatter>;
 
-// ── Three-Tier Memory & Compaction ─────────────────────────────────────────────
+// ── Strictly Private Three-Tier Companion Memory ────────────────────────────────
+// Architecture invariant: every memory file (`MEMORY.md`, `memory/<topic>.md`,
+// `memory/.archive/YYYY-MM.md`) belongs strictly to ONE Companion instance and is
+// never shared across Companions or Workbench agents.
 
 export const CompanionMemoryTier = z.enum(["hot", "warm", "archive"]);
 export type CompanionMemoryTier = z.infer<typeof CompanionMemoryTier>;
 
-export const CompanionMemoryImportance = z.enum(["critical", "high", "normal", "ephemeral"]);
-export type CompanionMemoryImportance = z.infer<typeof CompanionMemoryImportance>;
-
-export const CompanionMemoryConfidence = z.enum(["user_confirmed", "observed", "inferred"]);
-export type CompanionMemoryConfidence = z.infer<typeof CompanionMemoryConfidence>;
-
-export const CompanionMemoryEntry = z.object({
-  id: z.string().regex(/^mem_[a-zA-Z0-9_-]{4,32}$/),
-  tier: CompanionMemoryTier,
-  filePath: z.string(), // MEMORY.md | memory/<topic>.md | memory/.archive/YYYY-MM.md
-  topic: z.string(),
-  text: z.string().min(1).max(2000),
-  importance: CompanionMemoryImportance,
-  confidence: CompanionMemoryConfidence,
-  createdDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  usedDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  hits: z.number().int().nonnegative(),
-  expiresDate: z
+export const CompanionMemoryFrontmatter = z.object({
+  title: z.string().max(160).optional(),
+  updated: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
-    .nullable()
     .optional(),
-  pinned: z.boolean().default(false),
+  pinned: z.boolean().optional(),
+  expires: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .optional(),
 });
-export type CompanionMemoryEntry = z.infer<typeof CompanionMemoryEntry>;
+export type CompanionMemoryFrontmatter = z.infer<typeof CompanionMemoryFrontmatter>;
 
-export const CompanionCompactionProposal = z.object({
-  proposalId: Id,
+export const CompanionMemoryStat = z.object({
   companionId: Id,
-  createdAt: z.number().int(),
-  status: z.enum(["pending", "applied", "discarded", "rolled_back"]),
-  snapshotId: Id.nullable(),
-  deterministicArchivedIds: z.array(z.string()),
-  mergedCount: z.number().int().nonnegative(),
-  conflicts: z.array(
-    z.object({
-      conflictId: Id,
-      existing: CompanionMemoryEntry,
-      incoming: CompanionMemoryEntry,
-      reason: z.string(),
-    }),
-  ),
-  fileDiffs: z.array(
-    z.object({
-      filePath: z.string(),
-      oldText: z.string(),
-      newText: z.string(),
-    }),
-  ),
+  relPath: z.string().min(1).max(260),
+  lastAccessedAt: z.number().int(),
+  accessCount: z.number().int().nonnegative(),
 });
-export type CompanionCompactionProposal = z.infer<typeof CompanionCompactionProposal>;
+export type CompanionMemoryStat = z.infer<typeof CompanionMemoryStat>;
+
+export const CompanionMemoryTopicFile = z.object({
+  relPath: z.string(), // MEMORY.md | memory/<topic>.md | memory/.archive/YYYY-MM.md
+  tier: CompanionMemoryTier,
+  topic: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  updated: z.string().nullable(),
+  pinned: z.boolean().default(false),
+  expires: z.string().nullable().default(null),
+  accessCount: z.number().int().nonnegative().default(0),
+  lastAccessedAt: z.number().int().nullable().default(null),
+  secretWarning: z.string().nullable().default(null),
+});
+export type CompanionMemoryTopicFile = z.infer<typeof CompanionMemoryTopicFile>;
+
+export const CompanionMemoryConflict = z.object({
+  conflictId: Id,
+  kind: z.enum(["contradiction", "mass_delete", "pinned_edit", "secret_rejected"]),
+  relPath: z.string(),
+  title: z.string(),
+  summary: z.string(),
+  existingSnippet: z.string(),
+  proposedSnippet: z.string(),
+  proposedContent: z.string().nullable().optional(),
+  status: z.enum(["pending", "kept_existing", "accepted_proposed", "dismissed"]).default("pending"),
+});
+export type CompanionMemoryConflict = z.infer<typeof CompanionMemoryConflict>;
+
+export const CompanionMemoryRun = z.object({
+  runId: Id,
+  companionId: Id,
+  kind: z.enum(["silent_extract", "expiry_sweep", "manual_organize", "write", "archive", "rollback"]),
+  status: z.enum(["applied", "needs_confirmation", "rolled_back", "blocked_secret", "noop"]),
+  summary: z.string(),
+  changedFiles: z.array(z.string()).default([]),
+  archivedFiles: z.array(z.string()).default([]),
+  snapshotId: Id.nullable().default(null),
+  conflicts: z.array(CompanionMemoryConflict).default([]),
+  createdAt: z.number().int(),
+  resolvedAt: z.number().int().nullable().optional(),
+});
+export type CompanionMemoryRun = z.infer<typeof CompanionMemoryRun>;
+
+export const CompanionMemoryOverview = z.object({
+  companionId: Id,
+  hotPath: z.literal("MEMORY.md"),
+  hotBytes: z.number().int().nonnegative(),
+  hotLimitBytes: z.number().int().positive(),
+  hotContent: z.string(),
+  hotSecretWarning: z.string().nullable().default(null),
+  memoryRevision: z.string().nullable(),
+  files: z.array(CompanionMemoryTopicFile),
+  recentRuns: z.array(CompanionMemoryRun),
+  pendingConflicts: z.array(CompanionMemoryConflict),
+});
+export type CompanionMemoryOverview = z.infer<typeof CompanionMemoryOverview>;
+
+export const CompanionMemoryFileContent = z.object({
+  companionId: Id,
+  relPath: z.string(),
+  tier: CompanionMemoryTier,
+  frontmatter: CompanionMemoryFrontmatter,
+  content: z.string(),
+  body: z.string(),
+  sizeBytes: z.number().int().nonnegative(),
+  accessCount: z.number().int().nonnegative(),
+  lastAccessedAt: z.number().int().nullable(),
+  secretWarning: z.string().nullable().default(null),
+});
+export type CompanionMemoryFileContent = z.infer<typeof CompanionMemoryFileContent>;
 
 // ── Triggers, Relay Webhooks, Notifications, Capabilities & Marketplace ───────
 
@@ -1115,7 +1180,8 @@ export type CompanionSkillDiscoveryLevel = z.infer<typeof CompanionSkillDiscover
 
 export const CompanionCapabilityStatus = z.object({
   companionId: Id,
-  workspaceRevision: z.string().nullable(),
+  runtimeRevision: z.string().nullable(),
+  memoryRevision: z.string().nullable().default(null),
   instructionBudget: z.object({
     usedBytes: z.number().int().nonnegative(),
     limitBytes: z.number().int().positive(), // 32768 for Codex
@@ -1171,7 +1237,8 @@ export const CompanionRoutes = {
   companionDelegationAttachment: (companionId: string, delegationId: string, name: string) =>
     `/api/companions/${encodeURIComponent(companionId)}/delegations/${encodeURIComponent(delegationId)}/attachments/${encodeURIComponent(name)}`,
   companionMemory: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/memory`,
-  companionCompactions: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/compactions`,
+  companionMemoryFile: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/memory/file`,
+  companionMemoryRuns: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/memory/runs`,
   companionFiles: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/files`,
   companionCapabilities: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/capabilities`,
   companionTriggers: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/triggers`,

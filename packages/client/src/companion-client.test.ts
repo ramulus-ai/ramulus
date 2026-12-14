@@ -3,11 +3,11 @@ import type {
   HostEvent,
   HostCompanionDefaults,
   CompanionCapabilityStatus,
-  CompanionCompactionProposal,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
-  CompanionMemoryEntry,
+  CompanionMemoryRun,
+  CompanionMemoryTopicFile,
   CompanionNotificationDelivery,
   CompanionPublicMessage,
   CompanionStreamPhase,
@@ -422,23 +422,35 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
     await cache1.putCompanionMatters!(scopeA, "companion-1", [activeMatter, blockedMatter, resolvedMatter]);
 
     // Write hot memory, local draft, and outbox item
-    const memEntry: CompanionMemoryEntry = {
-      id: "mem_abc123",
+    const memFile: CompanionMemoryTopicFile = {
+      relPath: "MEMORY.md",
       tier: "hot",
-      filePath: "MEMORY.md",
-      topic: "prefs",
-      text: "Prefers concise summaries.",
-      importance: "high",
-      confidence: "user_confirmed",
-      createdDate: "2026-12-01",
-      usedDate: "2026-12-03",
-      hits: 3,
+      topic: "core",
+      title: "Memory",
+      summary: "Prefers concise summaries.",
+      sizeBytes: 28,
+      updated: "2026-12-03",
       pinned: true,
+      expires: null,
+      accessCount: 3,
+      lastAccessedAt: 200,
+      secretWarning: null,
     };
     await cache1.putCompanionHotMemory!(scopeA, {
       companionId: "companion-1",
       markdown: "- Prefers concise summaries.\n",
-      entries: [memEntry],
+      overview: {
+        companionId: "companion-1",
+        hotPath: "MEMORY.md",
+        hotBytes: 28,
+        hotLimitBytes: 4096,
+        hotContent: "- Prefers concise summaries.\n",
+        hotSecretWarning: null,
+        memoryRevision: "sha256:abc",
+        files: [memFile],
+        recentRuns: [],
+        pendingConflicts: [],
+      },
       updatedAt: 200,
     });
     await cache1.putCompanionDraft!(scopeA, {
@@ -499,7 +511,7 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
     expect(cachedMatters?.matters.map((m) => m.matterId)).toEqual(["mat-1", "mat-2"]);
 
     const cachedMem = await coldCache.getCompanionHotMemory!(scopeA, "companion-1");
-    expect(cachedMem?.entries).toEqual([memEntry]);
+    expect(cachedMem?.overview?.files).toEqual([memFile]);
     expect(cachedMem?.markdown).toContain("Prefers concise summaries.");
 
     expect(await coldCache.getCompanionDraft!(scopeA, "companion-1")).toMatchObject({ text: "draft text", matterId: "mat-1" });
@@ -811,13 +823,27 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       if (url.includes("/api/companions/p1/matters")) return Response.json([]);
       if (url.includes("/api/companions/delegation-targets")) return Response.json([]);
       if (url.includes("/api/companions/p1/delegations")) return Response.json([]);
-      if (url.includes("/api/companions/p1/memory")) return Response.json([]);
-      if (url.includes("/api/companions/p1/compactions")) return Response.json([]);
+      if (url.includes("/api/companions/p1/memory/runs")) return Response.json([]);
+      if (url.includes("/api/companions/p1/memory")) {
+        return Response.json({
+          companionId: "p1",
+          hotPath: "MEMORY.md",
+          hotBytes: 0,
+          hotLimitBytes: 4096,
+          hotContent: "",
+          hotSecretWarning: null,
+          memoryRevision: null,
+          files: [],
+          recentRuns: [],
+          pendingConflicts: [],
+        });
+      }
       if (url.includes("/api/companions/p1/files")) return Response.json({ kind: "dir", path: "", entries: [] });
       if (url.includes("/api/companions/p1/capabilities")) {
         const cap: CompanionCapabilityStatus = {
           companionId: "p1",
-          workspaceRevision: null,
+          runtimeRevision: null,
+          memoryRevision: null,
           instructionBudget: { usedBytes: 100, limitBytes: 32768, ratio: 0.01, status: "ok", breakdown: [] },
           discoveredSkills: [],
           effectiveGrants: {
@@ -871,7 +897,7 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     await companion.delegations("p1");
     await companion.delegationTargets();
     await companion.memory("p1", { tier: "hot" });
-    await companion.compactions("p1");
+    await companion.memoryRuns("p1");
     await companion.files("p1");
     await companion.capabilities("p1");
     await companion.triggers("p1");
@@ -1283,7 +1309,8 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       model: "gpt-6-luna",
       nativeSessionId: null,
       sessionResetReason: null,
-      workspaceRevision: null,
+      runtimeRevision: null,
+      memoryRevision: null,
       inputPreview: "hi",
       traceRelPath: null,
       toolCount: 0,
@@ -1379,18 +1406,19 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       createdAt: 1000,
     };
     sendDurable(19, { seq: 19, type: "companion.triggerRun.created", run: trigRun });
-    const proposal: CompanionCompactionProposal = {
-      proposalId: "comp-1",
+    const memRun: CompanionMemoryRun = {
+      runId: "mrun-1",
       companionId: "companion-1",
-      createdAt: 1000,
-      status: "pending",
-      snapshotId: null,
-      deterministicArchivedIds: [],
-      mergedCount: 1,
+      kind: "silent_extract",
+      status: "applied",
+      summary: "Archived 1 expired note",
+      changedFiles: ["MEMORY.md"],
+      archivedFiles: ["memory/.archive/2026-12.md"],
+      snapshotId: "snap-1",
       conflicts: [],
-      fileDiffs: [],
+      createdAt: 1000,
     };
-    sendDurable(20, { seq: 20, type: "companion.compaction.upserted", proposal });
+    sendDurable(20, { seq: 20, type: "companion.memory.run.upserted", run: memRun });
     const notif: CompanionNotificationDelivery = {
       deliveryId: "ndel-1",
       companionId: "companion-1",
@@ -1415,7 +1443,7 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     expect(st.companionDelegations?.["companion-1"]?.[0]?.resultSummary).toBe("All good");
     expect(st.companionTriggers?.["companion-1"]?.[0]?.triggerId).toBe("tr-1");
     expect(st.companionTriggerRuns?.["companion-1"]?.[0]?.runId).toBe("trun-1");
-    expect(st.companionCompactions?.["companion-1"]?.[0]?.proposalId).toBe("comp-1");
+    expect(st.companionMemoryRuns?.["companion-1"]?.[0]?.runId).toBe("mrun-1");
     expect(st.companionNotifications?.["companion-1"]?.[0]?.deliveryId).toBe("ndel-1");
 
     // Drop SSE while blocking reconnect for 1.35s -> immediate connection === "reconnecting",

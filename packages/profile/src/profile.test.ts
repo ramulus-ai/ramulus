@@ -27,7 +27,8 @@ import {
 import { ProfileCatalog } from "./registry.ts";
 import {
   buildL0Bootstrap,
-  computeCompanionWorkspaceRevision,
+  computeCompanionMemoryRevision,
+  computeCompanionRuntimeRevision,
   libraryProfileToPackage,
   librarySkillToPackage,
   librarySuiteToPackage,
@@ -559,7 +560,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(emptyRes.summary.l0Tokens).toBeLessThanOrEqual(350);
   });
 
-  it("isolates ramulus-companion-main, ramulus-companion-worker, and ramulus-companion-delegate by Companion role and computes deterministic workspaceRevision", () => {
+  it("isolates ramulus-companion-main, ramulus-companion-worker, and ramulus-companion-delegate by Companion role and splits runtimeRevision from memoryRevision", () => {
     const catalog = new ProfileCatalog();
 
     const mainRes = resolveCompanionAdoption({
@@ -585,7 +586,24 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(mainSkills).not.toContain("ramulus-companion-worker");
     expect(mainSkills).not.toContain("ramulus-companion-delegate");
     expect(mainRes.summary.l0Tokens).toBeLessThanOrEqual(350);
-    expect(mainRes.workspaceRevision).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(mainRes.runtimeRevision).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(mainRes.memoryRevision).toMatch(/^sha256:[a-f0-9]{64}$/);
+
+    // Editing MEMORY.md changes memoryRevision ONLY — never invalidates runtimeRevision!
+    const mainResMemEdited = resolveCompanionAdoption({
+      workspaceId: "companion_1",
+      executor: "codex",
+      cliVersion: "0.1.0",
+      libraryEntries: [],
+      companionRole: "main",
+      agentsManagedBlock: "managed v1",
+      soulMarkdown: "# Ramulus",
+      memoryMarkdown: "- [pref] concise\n- prefers dark mode",
+      permissionMode: "ask",
+      catalog,
+    });
+    expect(mainResMemEdited.runtimeRevision).toBe(mainRes.runtimeRevision);
+    expect(mainResMemEdited.memoryRevision).not.toBe(mainRes.memoryRevision);
 
     const workerRes = resolveCompanionAdoption({
       workspaceId: "companion_1",
@@ -627,36 +645,32 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(plainRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-companion-worker");
     expect(plainRes.adoption.skills.map((s) => s.name)).not.toContain("ramulus-companion-delegate");
 
-    // workspaceRevision is deterministic and reacts to SOUL.md and AgentGrant changes
+    // runtimeRevision is deterministic and reacts to SOUL.md and AgentGrant changes (never memory)
     const fallbackDigest = `sha256:${"0".repeat(64)}`;
-    const revA = computeCompanionWorkspaceRevision({
+    const revA = computeCompanionRuntimeRevision({
       agentsManagedBlock: "m",
       soulMarkdown: "# A",
-      memoryMarkdown: "",
       instructions: "",
       skills: [{ name: "ramulus-companion-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
       grant: { readOnly: false, permissionMode: "ask" },
     });
-    const revASame = computeCompanionWorkspaceRevision({
+    const revASame = computeCompanionRuntimeRevision({
       agentsManagedBlock: "m",
       soulMarkdown: "# A",
-      memoryMarkdown: "",
       instructions: "",
       skills: [{ name: "ramulus-companion-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
       grant: { readOnly: false, permissionMode: "ask" },
     });
-    const revB = computeCompanionWorkspaceRevision({
+    const revB = computeCompanionRuntimeRevision({
       agentsManagedBlock: "m",
       soulMarkdown: "# A (edited)",
-      memoryMarkdown: "",
       instructions: "",
       skills: [{ name: "ramulus-companion-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
       grant: { readOnly: false, permissionMode: "ask" },
     });
-    const revGrantChanged = computeCompanionWorkspaceRevision({
+    const revGrantChanged = computeCompanionRuntimeRevision({
       agentsManagedBlock: "m",
       soulMarkdown: "# A",
-      memoryMarkdown: "",
       instructions: "",
       skills: [{ name: "ramulus-companion-main", digest: mainRes.adoption.skills[0]?.digest ?? fallbackDigest }],
       grant: {
@@ -668,6 +682,9 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(revA).toBe(revASame);
     expect(revB).not.toBe(revA);
     expect(revGrantChanged).not.toBe(revA);
+    expect(computeCompanionMemoryRevision({ memoryMarkdown: "hot-v1" })).not.toBe(
+      computeCompanionMemoryRevision({ memoryMarkdown: "hot-v2" }),
+    );
   });
 });
 

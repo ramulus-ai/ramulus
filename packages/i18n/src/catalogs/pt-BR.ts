@@ -8449,6 +8449,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "Alerta",
   "companion.intent.digest": "Resumo",
   "companion.delivery.published": "Publicada",
+  "companion.delivery.fallback_published": "Resposta publicada",
   "companion.delivery.silenced": "Silenciada",
   "companion.delivery.missing": "Nenhuma resposta publicada",
   "companion.delivery.missingHint": "Este turno foi concluído sem publicar uma mensagem pública.",

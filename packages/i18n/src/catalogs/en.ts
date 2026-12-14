@@ -8363,6 +8363,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "Alert",
   "companion.intent.digest": "Digest",
   "companion.delivery.published": "Published",
+  "companion.delivery.fallback_published": "Published reply",
   "companion.delivery.silenced": "Silenced",
   "companion.delivery.missing": "No reply published",
   "companion.delivery.missingHint": "This turn completed without publishing a public message.",

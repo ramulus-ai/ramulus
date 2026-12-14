@@ -4,7 +4,7 @@ import type {
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
-  CompanionMemoryEntry,
+  CompanionMemoryTopicFile,
   CompanionPublicMessage,
   CompanionSummary,
   RemoteHostBinding,
@@ -346,18 +346,19 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     const scopeEpoch1Local = { hostId: "h-iso", dataEpoch: "ep-1", grantId: null };
 
     const cache = createClientCacheStorage();
-    const memEntry = (id: string, text: string): CompanionMemoryEntry => ({
-      id,
+    const memFile = (relPath: string, summary: string): CompanionMemoryTopicFile => ({
+      relPath,
       tier: "hot",
-      filePath: "MEMORY.md",
-      topic: "prefs",
-      text,
-      importance: "high",
-      confidence: "user_confirmed",
-      createdDate: "2026-12-01",
-      usedDate: "2026-12-03",
-      hits: 1,
+      topic: "core",
+      title: "Memory",
+      summary,
+      sizeBytes: summary.length,
+      updated: "2026-12-03",
       pinned: true,
+      expires: null,
+      accessCount: 1,
+      lastAccessedAt: 100,
+      secretWarning: null,
     });
 
     // Populate all 6 stores for scopeEpoch1Grant1
@@ -377,7 +378,18 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     await cache.putCompanionHotMemory!(scopeEpoch1Grant1, {
       companionId: "companion-1",
       markdown: "- secret-ep1-g1\n",
-      entries: [memEntry("mem_ep1g1", "secret-ep1-g1")],
+      overview: {
+        companionId: "companion-1",
+        hotPath: "MEMORY.md",
+        hotBytes: 16,
+        hotLimitBytes: 4096,
+        hotContent: "- secret-ep1-g1\n",
+        hotSecretWarning: null,
+        memoryRevision: "sha256:ep1",
+        files: [memFile("MEMORY.md", "secret-ep1-g1")],
+        recentRuns: [],
+        pendingConflicts: [],
+      },
       updatedAt: 100,
     });
     await cache.putCompanionDraft!(scopeEpoch1Grant1, {
@@ -1191,7 +1203,8 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
             model: "gpt-5",
             nativeSessionId: null,
             sessionResetReason: null,
-            workspaceRevision: null,
+            runtimeRevision: null,
+            memoryRevision: null,
             inputPreview: "hello race",
             traceRelPath: null,
             toolCount: 0,

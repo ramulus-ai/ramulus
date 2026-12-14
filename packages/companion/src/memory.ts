@@ -1,18 +1,22 @@
-// Three-tier Companion memory helpers (browser-safe; zero node:* imports):
-// - L1 Hot (`MEMORY.md`, <= 4096 bytes), L2 Warm (`memory/<topic>.md`, <= 16384 bytes), L3 Cold (`memory/.archive/YYYY-MM.md`)
-// - Markdown line parser & serializer with HTML metadata comments
-// - Secret / credential scanner (regex + Shannon entropy)
-// - Write gate with Jaccard trigram/token supersede
-// - Stage 1 deterministic sweep (0 LLM cost)
-import type { CompanionMemoryConfidence, CompanionMemoryEntry, CompanionMemoryImportance, CompanionMemoryTier } from "@ramulus/core";
+// Strictly single-Companion private three-tier Markdown memory helpers (browser-safe; zero node:* imports):
+// - Architecture invariant: memory files belong strictly to ONE Companion instance (`<companionDir>`)
+//   and are never shared across Companions or Workbench agents.
+// - L1 Hot (`MEMORY.md`, <= 4096 bytes): core preferences + lightweight topic index
+// - L2 Warm (`memory/<topic>.md`, <= 16384 bytes): free-form Markdown with lightweight YAML frontmatter
+// - L3 Cold (`memory/.archive/YYYY-MM.md`): archived expired or retired notes
+// - Native Agentic Search (`rg`/`glob`/`read`) + L0 Guidance injection replace all legacy HTML-comment
+//   metadata, backend substring search, and 3-gram Jaccard heuristics.
+// - Preserves secret/credential scanner (11 patterns + Shannon entropy >= 3.8).
+import type { CompanionMemoryFrontmatter, CompanionMemoryTier } from "@ramulus/core";
 import { utf8ByteLength } from "./workspace-files.ts";
 
 export const COMPANION_HOT_MEMORY_MAX_BYTES = 4096;
+export const COMPANION_HOT_MEMORY_WARN_BYTES = 3584; // 3.5 KiB soft threshold for silent organize
 export const COMPANION_WARM_MEMORY_MAX_BYTES = 16_384;
-export const COMPANION_MEMORY_STALE_DAYS = 90;
-export const COMPANION_MEMORY_SUPERSEDE_THRESHOLD = 0.72;
+export const COMPANION_WARM_MEMORY_WARN_BYTES = 14_336; // 14 KiB soft threshold for silent organize
 
 const UNSAFE_SEGMENT = /(?:^|\/)\.\.(?:\/|$)|[<>:"|?*\0\\]/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
  * Normalizes a topic name or memory path into `memory/<slug>.md`.
@@ -24,8 +28,9 @@ export function normalizeMemoryPath(input: string): string | null {
   const withoutPrefix = trimmed.startsWith("memory/") ? trimmed.slice("memory/".length) : trimmed;
   if (!withoutPrefix || withoutPrefix.includes("/")) return null;
   const stem = withoutPrefix.replace(/\.md$/i, "").trim();
-  if (!stem || stem === "." || stem === "..") return null;
-  const clean = stem.replace(/\s+/g, "-");
+  if (!stem || stem === "." || stem === ".." || stem.startsWith(".")) return null;
+  const clean = stem.replace(/\s+/g, "-").replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]+/g, "-").replace(/^-+|-+$/g, "");
+  if (!clean) return null;
   return `memory/${clean}.md`;
 }
 
@@ -39,11 +44,16 @@ export function normalizeMemoryFilePath(input: string): string | null {
   return normalizeMemoryPath(trimmed);
 }
 
-export function memoryTitleFromContent(path: string, content: string): string {
-  const heading = /^#\s+(.+?)\s*$/m.exec(content)?.[1]?.trim();
-  if (heading) return heading;
-  const base = path.split("/").pop() ?? path;
-  return base.replace(/\.md$/i, "");
+export function inferMemoryTier(filePath: string): CompanionMemoryTier {
+  if (filePath === "MEMORY.md") return "hot";
+  if (filePath.startsWith("memory/.archive/")) return "archive";
+  return "warm";
+}
+
+export function inferMemoryTopic(filePath: string): string {
+  if (filePath === "MEMORY.md") return "core";
+  const base = filePath.split("/").pop() ?? filePath;
+  return base.replace(/\.md$/i, "") || "notes";
 }
 
 // ── Secret & Credential Scanner ───────────────────────────────────────────────
@@ -118,305 +128,280 @@ export function scanMemorySecrets(text: string): SecretScanResult {
   return { ok: true };
 }
 
-// ── Entry Parsing & Serialization ─────────────────────────────────────────────
+// ── Lightweight YAML Frontmatter & Free-Form Markdown ─────────────────────────
 
-const META_COMMENT_RE = /<!--\s*([^>]*?)\s*-->\s*$/;
-const ENTRY_LINE_RE = /^[-*]\s+(?:\[([^\]]+)\]\s+)?(.+?)\s*(?:<!--\s*([^>]*?)\s*-->)?\s*$/;
-
-function parseCommentMeta(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const tokenRe = /([a-zA-Z_]+):\s*([^\s]+)/g;
-  for (const m of raw.matchAll(tokenRe)) {
-    if (m[1] && m[2]) out[m[1]] = m[2];
-  }
-  return out;
+export interface ParsedMemoryFile {
+  frontmatter: CompanionMemoryFrontmatter;
+  body: string;
 }
 
-function inferTierFromPath(filePath: string): CompanionMemoryTier {
-  if (filePath === "MEMORY.md") return "hot";
-  if (filePath.startsWith("memory/.archive/")) return "archive";
-  return "warm";
-}
-
-function inferTopicFromPath(filePath: string): string {
-  if (filePath === "MEMORY.md") return "core";
-  const base = filePath.split("/").pop() ?? filePath;
-  return base.replace(/\.md$/i, "") || "general";
-}
-
-export function formatMemoryEntryLine(entry: CompanionMemoryEntry): string {
-  const metaParts = [
-    `id: ${entry.id}`,
-    `imp: ${entry.importance}`,
-    `conf: ${entry.confidence}`,
-    `created: ${entry.createdDate}`,
-    `used: ${entry.usedDate}`,
-    `hits: ${entry.hits}`,
-  ];
-  if (entry.expiresDate) metaParts.push(`expires: ${entry.expiresDate}`);
-  if (entry.pinned) metaParts.push("pinned: true");
-  const topicLabel = entry.topic.trim() || "general";
-  return `- [${topicLabel}] ${entry.text.trim()} <!-- ${metaParts.join(" ")} -->`;
-}
-
-export function parseMemoryMarkdown(
-  filePath: string,
-  markdown: string,
-  tierOverride?: CompanionMemoryTier,
-): CompanionMemoryEntry[] {
-  const tier = tierOverride ?? inferTierFromPath(filePath);
-  const defaultTopic = inferTopicFromPath(filePath);
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
-  const entries: CompanionMemoryEntry[] = [];
-  let seq = 0;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed.startsWith("- ") && !trimmed.startsWith("* ")) continue;
-    const match = ENTRY_LINE_RE.exec(trimmed);
-    if (!match) continue;
-    const bracketTopic = match[1]?.trim();
-    let text = match[2]?.trim() ?? "";
-    const commentRaw = match[3] ?? "";
-    if (!commentRaw) {
-      const trailing = META_COMMENT_RE.exec(text);
-      if (trailing) {
-        text = text.slice(0, trailing.index).trim();
-      }
+function unquoteYamlScalar(raw: string): string {
+  const s = raw.trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    try {
+      return s.startsWith('"') ? JSON.parse(s) : s.slice(1, -1);
+    } catch {
+      return s.slice(1, -1);
     }
-    if (!text) continue;
-    const meta = parseCommentMeta(commentRaw);
-    seq += 1;
-    const id = meta.id && /^mem_[a-zA-Z0-9_-]{4,32}$/.test(meta.id) ? meta.id : `mem_parsed_${seq}`;
-    const imp = (["critical", "high", "normal", "ephemeral"] as const).includes(meta.imp as CompanionMemoryImportance)
-      ? (meta.imp as CompanionMemoryImportance)
-      : "normal";
-    const conf = (["user_confirmed", "observed", "inferred"] as const).includes(meta.conf as CompanionMemoryConfidence)
-      ? (meta.conf as CompanionMemoryConfidence)
-      : "observed";
-    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
-    const createdDate = meta.created && dateRe.test(meta.created) ? meta.created : "1970-01-01";
-    const usedDate = meta.used && dateRe.test(meta.used) ? meta.used : createdDate;
-    const hits = meta.hits && /^\d+$/.test(meta.hits) ? Number.parseInt(meta.hits, 10) : 0;
-    const expiresDate = meta.expires && dateRe.test(meta.expires) ? meta.expires : null;
-    const pinned = meta.pinned === "true";
-
-    entries.push({
-      id,
-      tier,
-      filePath,
-      topic: bracketTopic || defaultTopic,
-      text,
-      importance: imp,
-      confidence: conf,
-      createdDate,
-      usedDate,
-      hits,
-      ...(expiresDate ? { expiresDate } : {}),
-      pinned,
-    });
   }
-  return entries;
+  return s;
 }
 
-export function renderMemoryMarkdown(entries: readonly CompanionMemoryEntry[], heading?: string): string {
-  const title = heading?.trim() ? `# ${heading.trim()}\n\n` : "";
-  const body = entries.map(formatMemoryEntryLine).join("\n");
-  return body ? `${title}${body}\n` : `${title}`;
+export function parseMemoryFrontmatter(markdown: string): ParsedMemoryFile {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  if (!normalized.startsWith("---\n")) {
+    return { frontmatter: {}, body: normalized.trim() };
+  }
+  const endIdx = normalized.indexOf("\n---\n", 4);
+  const split = endIdx >= 0 ? endIdx : normalized.endsWith("\n---") ? normalized.length - 4 : -1;
+  if (split < 0) {
+    return { frontmatter: {}, body: normalized.trim() };
+  }
+  const rawYaml = normalized.slice(4, split);
+  const body = (endIdx >= 0 ? normalized.slice(split + 5) : "").trim();
+  const frontmatter: CompanionMemoryFrontmatter = {};
+  for (const line of rawYaml.split("\n")) {
+    const colon = line.indexOf(":");
+    if (colon <= 0) continue;
+    const key = line.slice(0, colon).trim();
+    const val = unquoteYamlScalar(line.slice(colon + 1));
+    if (!val) continue;
+    if (key === "title") frontmatter.title = val.slice(0, 160);
+    else if (key === "updated" && ISO_DATE_RE.test(val)) frontmatter.updated = val;
+    else if (key === "pinned") frontmatter.pinned = val === "true";
+    else if (key === "expires" && ISO_DATE_RE.test(val)) frontmatter.expires = val;
+  }
+  return { frontmatter, body };
 }
 
-// ── Trigram / Token Jaccard Similarity & Write Gate ───────────────────────────
+function formatYamlValue(val: string): string {
+  if (/[:#\n"'`[\]{}]/.test(val) || /^\s|\s$/.test(val)) {
+    return JSON.stringify(val);
+  }
+  return val;
+}
 
-function normalizeForSimilarity(text: string): string {
-  return text
+export function renderMemoryFrontmatter(frontmatter: CompanionMemoryFrontmatter, body: string): string {
+  const lines: string[] = [];
+  if (frontmatter.title?.trim()) lines.push(`title: ${formatYamlValue(frontmatter.title.trim())}`);
+  if (frontmatter.updated && ISO_DATE_RE.test(frontmatter.updated)) lines.push(`updated: ${frontmatter.updated}`);
+  if (frontmatter.pinned) lines.push("pinned: true");
+  if (frontmatter.expires && ISO_DATE_RE.test(frontmatter.expires)) lines.push(`expires: ${frontmatter.expires}`);
+  const cleanBody = body.replace(/\r\n/g, "\n").trim();
+  if (lines.length === 0) {
+    return cleanBody ? `${cleanBody}\n` : "";
+  }
+  const fm = `---\n${lines.join("\n")}\n---`;
+  return cleanBody ? `${fm}\n\n${cleanBody}\n` : `${fm}\n`;
+}
+
+export function memoryTitleFromContent(path: string, content: string): string {
+  const parsed = parseMemoryFrontmatter(content);
+  if (parsed.frontmatter.title?.trim()) return parsed.frontmatter.title.trim();
+  const heading = /^#\s+(.+?)\s*$/m.exec(parsed.body)?.[1]?.trim();
+  if (heading) return heading;
+  return inferMemoryTopic(path);
+}
+
+export function extractMemorySummary(content: string, maxLen = 140): string {
+  const { body } = parseMemoryFrontmatter(content);
+  for (const rawLine of body.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const stripped = line
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!stripped) continue;
+    return stripped.length > maxLen ? `${stripped.slice(0, maxLen - 1)}…` : stripped;
+  }
+  return "";
+}
+
+export function renderDefaultMemoryMd(): string {
+  return "# Memory\n\n## Core Preferences\n\n## Topics\n";
+}
+
+export function isMemoryFileExpired(frontmatter: CompanionMemoryFrontmatter, todayIso: string): boolean {
+  return Boolean(frontmatter.expires && ISO_DATE_RE.test(frontmatter.expires) && frontmatter.expires < todayIso);
+}
+
+// ── MEMORY.md Topic Index Maintenance ─────────────────────────────────────────
+
+const TOPIC_SECTION_RE = /^##\s+(?:Topics|Topic Index|主题索引|主题)\s*$/im;
+
+export function upsertMemoryIndexEntry(
+  memoryMd: string,
+  entry: { relPath: string; topic: string; summary: string; keywords?: readonly string[] },
+): string {
+  const normalized = (memoryMd || renderDefaultMemoryMd()).replace(/\r\n/g, "\n");
+  const kwSuffix = entry.keywords && entry.keywords.length > 0 ? ` (${entry.keywords.join(" / ")})` : "";
+  const bullet = `- [${entry.topic}](${entry.relPath}) — ${entry.summary.trim()}${kwSuffix}`;
+  const escapedPath = entry.relPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const existingLineRe = new RegExp(`^[-*]\\s+\\[[^\\]]+\\]\\(${escapedPath}\\).*$`, "m");
+
+  if (existingLineRe.test(normalized)) {
+    const replaced = normalized.replace(existingLineRe, bullet);
+    return replaced.endsWith("\n") ? replaced : `${replaced}\n`;
+  }
+
+  const sectionMatch = TOPIC_SECTION_RE.exec(normalized);
+  if (sectionMatch && sectionMatch.index !== undefined) {
+    const afterHeader = sectionMatch.index + sectionMatch[0].length;
+    const rest = normalized.slice(afterHeader);
+    const nextH2 = /\n##\s+/.exec(rest);
+    if (nextH2 && nextH2.index !== undefined) {
+      const beforeNext = normalized.slice(0, afterHeader + nextH2.index).trimEnd();
+      const tail = normalized.slice(afterHeader + nextH2.index);
+      return `${beforeNext}\n${bullet}\n${tail.startsWith("\n") ? tail : `\n${tail}`}`;
+    }
+    return `${normalized.trimEnd()}\n${bullet}\n`;
+  }
+
+  return `${normalized.trimEnd()}\n\n## Topics\n${bullet}\n`;
+}
+
+export function removeMemoryIndexEntry(memoryMd: string, relPath: string): string {
+  const normalized = memoryMd.replace(/\r\n/g, "\n");
+  const escapedPath = relPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const lineRe = new RegExp(`^[-*]\\s+\\[[^\\]]+\\]\\(${escapedPath}\\).*$\\n?`, "gm");
+  return normalized.replace(lineRe, "");
+}
+
+// ── High-Risk Change & Contradiction Detection (Silent-First Guardrails) ──────
+
+export type MemoryRiskFinding = {
+  kind: "contradiction" | "mass_delete" | "pinned_edit" | "secret_rejected";
+  title: string;
+  summary: string;
+  existingSnippet: string;
+  proposedSnippet: string;
+};
+
+const POSITIVE_RULE_RE = /\b(?:always|must|prefer|use|enable|require)\b|(?:始终|必须|务必|默认使用|优先|偏好)/i;
+const NEGATIVE_RULE_RE = /\b(?:never|forbid|ban|avoid|disable|don't|do not|must not)\b|(?:禁止|绝不|不要|切勿|严禁|禁用)/i;
+
+function extractSignificantTerms(line: string): string[] {
+  const clean = line
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-}
-
-function buildFeatureSet(text: string): Set<string> {
-  const norm = normalizeForSimilarity(text);
-  const features = new Set<string>();
-  if (!norm) return features;
-  for (const token of norm.split(" ")) {
-    if (token) features.add(`w:${token}`);
+  const stop = new Set([
+    "always",
+    "never",
+    "must",
+    "prefer",
+    "forbid",
+    "avoid",
+    "use",
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "not",
+    "do",
+    "don",
+  ]);
+  const tokens = clean.split(" ").filter((t) => t.length >= 2 && !stop.has(t));
+  // Also extract 2-char CJK chunks for Chinese core rule matching without heavy stemming
+  const cjkChunks: string[] = [];
+  const cjkRuns = clean.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
+  for (const run of cjkRuns) {
+    const stripped = run.replace(/始终|必须|务必|默认|使用|优先|偏好|禁止|绝不|不要|切勿|严禁|禁用/g, "");
+    if (stripped.length >= 2) cjkChunks.push(stripped);
   }
-  const compact = norm.replace(/\s+/g, "");
-  if (compact.length < 3) {
-    features.add(`g:${compact}`);
-  } else {
-    for (let i = 0; i <= compact.length - 3; i++) {
-      features.add(`g:${compact.slice(i, i + 3)}`);
-    }
-  }
-  return features;
-}
-
-function featureSetSimilarity(setA: Set<string>, setB: Set<string>): number {
-  if (setA.size === 0 && setB.size === 0) return 1;
-  if (setA.size === 0 || setB.size === 0) return 0;
-  let intersection = 0;
-  for (const item of setA) {
-    if (setB.has(item)) intersection += 1;
-  }
-  const union = setA.size + setB.size - intersection;
-  return union === 0 ? 0 : intersection / union;
-}
-
-export function memorySimilarity(a: string, b: string): number {
-  return featureSetSimilarity(buildFeatureSet(a), buildFeatureSet(b));
-}
-
-export interface UpsertMemoryInput {
-  existing: readonly CompanionMemoryEntry[];
-  newEntry: CompanionMemoryEntry;
-  supersedes?: string | null;
-  today: string;
-  hotMaxBytes?: number;
-  similarityThreshold?: number;
-}
-
-export type UpsertMemoryResult =
-  | {
-      ok: true;
-      entries: CompanionMemoryEntry[];
-      upserted: CompanionMemoryEntry;
-      supersededId: string | null;
-    }
-  | {
-      ok: false;
-      code: "secret_rejected" | "hot_budget_exceeded";
-      reason: string;
-      usedBytes?: number;
-      limitBytes?: number;
-    };
-
-export function upsertMemoryEntry(input: UpsertMemoryInput): UpsertMemoryResult {
-  const scan = scanMemorySecrets(input.newEntry.text);
-  if (!scan.ok) {
-    return { ok: false, code: "secret_rejected", reason: scan.reason };
-  }
-
-  const threshold = input.similarityThreshold ?? COMPANION_MEMORY_SUPERSEDE_THRESHOLD;
-  const list = [...input.existing];
-  let matchIdx = -1;
-
-  if (input.supersedes) {
-    matchIdx = list.findIndex((e) => e.id === input.supersedes);
-  }
-  if (matchIdx === -1) {
-    const newTopicLower = input.newEntry.topic.toLowerCase();
-    const newFeatures = buildFeatureSet(input.newEntry.text);
-    let bestScore = 0;
-    for (let i = 0; i < list.length; i++) {
-      const cur = list[i];
-      if (!cur) continue;
-      if (cur.topic.toLowerCase() !== newTopicLower) continue;
-      const score = featureSetSimilarity(buildFeatureSet(cur.text), newFeatures);
-      if (score >= threshold && score > bestScore) {
-        bestScore = score;
-        matchIdx = i;
-      }
-    }
-  }
-
-  let supersededId: string | null = null;
-  let finalEntry: CompanionMemoryEntry;
-  if (matchIdx >= 0) {
-    const prev = list[matchIdx] as CompanionMemoryEntry;
-    supersededId = prev.id;
-    finalEntry = {
-      ...input.newEntry,
-      id: prev.id,
-      createdDate: prev.createdDate,
-      usedDate: input.today,
-      hits: prev.hits + 1,
-      pinned: input.newEntry.pinned || prev.pinned,
-    };
-    list[matchIdx] = finalEntry;
-  } else {
-    finalEntry = {
-      ...input.newEntry,
-      usedDate: input.newEntry.usedDate || input.today,
-    };
-    list.push(finalEntry);
-  }
-
-  if (finalEntry.tier === "hot") {
-    const hotLimit = input.hotMaxBytes ?? COMPANION_HOT_MEMORY_MAX_BYTES;
-    const hotEntries = list.filter((e) => e.tier === "hot");
-    const hotBytes = utf8ByteLength(renderMemoryMarkdown(hotEntries, "Memory"));
-    if (hotBytes > hotLimit) {
-      return {
-        ok: false,
-        code: "hot_budget_exceeded",
-        reason: `Hot memory MEMORY.md exceeds ${hotLimit} bytes (${hotBytes} bytes).`,
-        usedBytes: hotBytes,
-        limitBytes: hotLimit,
-      };
-    }
-  }
-
-  return { ok: true, entries: list, upserted: finalEntry, supersededId };
-}
-
-// ── Stage 1 Deterministic Memory Sweep ────────────────────────────────────────
-
-function parseIsoDayMs(yyyyMmDd: string): number {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(yyyyMmDd);
-  if (!m) return Number.NaN;
-  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-}
-
-export function daysBetweenIsoDates(fromDate: string, toDate: string): number {
-  const fromMs = parseIsoDayMs(fromDate);
-  const toMs = parseIsoDayMs(toDate);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
-  return Math.floor((toMs - fromMs) / 86_400_000);
-}
-
-export interface DeterministicSweepResult {
-  kept: CompanionMemoryEntry[];
-  archived: CompanionMemoryEntry[];
-  archiveRelPath: string;
+  return [...new Set([...tokens, ...cjkChunks])];
 }
 
 /**
- * Stage 1 zero-LLM-cost sweep:
- * Archives expired `ephemeral` entries (`expiresDate < today`) and
- * `normal` entries with `hits === 0` and `(today - usedDate) > 90 days` (unless pinned).
+ * Evaluates whether an automated background memory edit crosses one of the 3 high-risk
+ * interruption thresholds: secret leak, pinned file mutation / mass deletion, or direct
+ * hard-rule contradiction. Routine edits return `null` so automation stays silent.
  */
-export function runDeterministicMemorySweep(
-  entries: readonly CompanionMemoryEntry[],
-  today: string,
-  staleDays = COMPANION_MEMORY_STALE_DAYS,
-): DeterministicSweepResult {
-  const month = /^\d{4}-\d{2}/.exec(today)?.[0] ?? "1970-01";
-  const archiveRelPath = `memory/.archive/${month}.md`;
-  const kept: CompanionMemoryEntry[] = [];
-  const archived: CompanionMemoryEntry[] = [];
+export function detectMemoryChangeRisk(input: {
+  relPath: string;
+  prevContent: string;
+  nextContent: string;
+  automated: boolean;
+}): MemoryRiskFinding | null {
+  const scan = scanMemorySecrets(input.nextContent);
+  if (!scan.ok) {
+    return {
+      kind: "secret_rejected",
+      title: `Blocked secret in ${input.relPath}`,
+      summary: scan.reason,
+      existingSnippet: extractMemorySummary(input.prevContent) || "(empty)",
+      proposedSnippet: "[redacted secret content]",
+    };
+  }
 
-  for (const entry of entries) {
-    if (entry.tier === "archive") {
-      kept.push(entry);
-      continue;
-    }
-    if (entry.pinned) {
-      kept.push(entry);
-      continue;
-    }
-    const expiredEphemeral =
-      entry.importance === "ephemeral" && typeof entry.expiresDate === "string" && entry.expiresDate < today;
-    const staleZeroHitNormal =
-      entry.importance === "normal" && entry.hits === 0 && daysBetweenIsoDates(entry.usedDate, today) > staleDays;
+  const prevParsed = parseMemoryFrontmatter(input.prevContent);
+  const nextParsed = parseMemoryFrontmatter(input.nextContent);
 
-    if (expiredEphemeral || staleZeroHitNormal) {
-      archived.push({ ...entry, tier: "archive", filePath: archiveRelPath });
-    } else {
-      kept.push(entry);
+  if (input.automated && prevParsed.frontmatter.pinned && input.prevContent.trim() !== input.nextContent.trim()) {
+    return {
+      kind: "pinned_edit",
+      title: `Pinned memory change requires confirmation (${input.relPath})`,
+      summary: "This file is pinned; confirm before allowing automatic updates.",
+      existingSnippet: prevParsed.body.slice(0, 260),
+      proposedSnippet: nextParsed.body.slice(0, 260),
+    };
+  }
+
+  const prevBytes = utf8ByteLength(prevParsed.body);
+  const nextBytes = utf8ByteLength(nextParsed.body);
+  if (input.automated && prevBytes >= 200 && nextBytes < prevBytes * 0.5) {
+    return {
+      kind: "mass_delete",
+      title: `Large deletion detected in ${input.relPath}`,
+      summary: `Proposed update shrinks content from ${prevBytes} B to ${nextBytes} B (>50% removal).`,
+      existingSnippet: prevParsed.body.slice(0, 260),
+      proposedSnippet: nextParsed.body.slice(0, 260) || "(empty)",
+    };
+  }
+
+  // Check for direct hard-rule polarity contradictions on overlapping subjects
+  const prevLines = prevParsed.body
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("- ") || l.startsWith("* "));
+  const nextLines = nextParsed.body
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.startsWith("- ") || l.startsWith("* "));
+
+  for (const oldLine of prevLines) {
+    const oldPos = POSITIVE_RULE_RE.test(oldLine);
+    const oldNeg = NEGATIVE_RULE_RE.test(oldLine);
+    if (oldPos === oldNeg) continue;
+    const oldTerms = new Set(extractSignificantTerms(oldLine));
+    if (oldTerms.size === 0) continue;
+    for (const newLine of nextLines) {
+      if (newLine === oldLine) continue;
+      const newPos = POSITIVE_RULE_RE.test(newLine);
+      const newNeg = NEGATIVE_RULE_RE.test(newLine);
+      if (newPos === newNeg) continue;
+      if ((oldPos && newNeg) || (oldNeg && newPos)) {
+        const newTerms = extractSignificantTerms(newLine);
+        const shared = newTerms.filter((t) => oldTerms.has(t));
+        if (shared.length >= 1) {
+          return {
+            kind: "contradiction",
+            title: `Conflicting rule detected in ${input.relPath}`,
+            summary: `Existing and incoming rules disagree around: ${shared.slice(0, 3).join(", ")}.`,
+            existingSnippet: oldLine.slice(0, 240),
+            proposedSnippet: newLine.slice(0, 240),
+          };
+        }
+      }
     }
   }
 
-  return { kept, archived, archiveRelPath };
+  return null;
 }

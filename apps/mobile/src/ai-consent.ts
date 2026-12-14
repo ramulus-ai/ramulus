@@ -38,7 +38,7 @@ const launches = new Set<CommandType>([
   // Returning a delegated result can enqueue another turn on the originating Host.
   "companion.delegate.relayDeliverResult",
   "companion.trigger.test",
-  "companion.memory.compact.run",
+  "companion.memory.organize",
   "spec.reviseWithAgent",
   "spec.task.dispatch",
 ]);

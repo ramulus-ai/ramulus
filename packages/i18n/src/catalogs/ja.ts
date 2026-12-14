@@ -8372,6 +8372,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "アラート",
   "companion.intent.digest": "ダイジェスト",
   "companion.delivery.published": "公開済み",
+  "companion.delivery.fallback_published": "返信を公開済み",
   "companion.delivery.silenced": "サイレント済み",
   "companion.delivery.missing": "返信は公開されていません",
   "companion.delivery.missingHint": "このターンは公開メッセージを送信せずに完了しました。",

@@ -2614,7 +2614,9 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             </div>
 
-            {msg.execSummary && msg.execSummary.publicDelivery !== "published" ? (
+            {msg.execSummary &&
+            msg.execSummary.publicDelivery !== "published" &&
+            msg.execSummary.publicDelivery !== "fallback_published" ? (
               <div className="companion-msg-delivery-note">
                 <span className={`pill${msg.execSummary.publicDelivery === "missing" ? " warn" : " muted"}`}>
                   {t(`companion.delivery.${msg.execSummary.publicDelivery}`)}

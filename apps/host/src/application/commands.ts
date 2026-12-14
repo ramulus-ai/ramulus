@@ -347,12 +347,13 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number): Result | N
     case "companion.turn.silence":
     case "companion.publish":
     case "companion.choice.answer":
-    case "companion.memory.upsert":
+    case "companion.memory.write":
     case "companion.memory.pin":
-    case "companion.memory.forget":
-    case "companion.memory.compact.run":
-    case "companion.memory.compact.apply":
-    case "companion.memory.compact.rollback":
+    case "companion.memory.archive":
+    case "companion.memory.delete":
+    case "companion.memory.organize":
+    case "companion.memory.rollback":
+    case "companion.memory.resolve_conflict":
     case "companion.worker.start":
     case "companion.worker.send":
     case "companion.worker.stop":

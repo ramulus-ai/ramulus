@@ -1,12 +1,5 @@
 import "./companion-dest-styles.ts";
-import type {
-  CompanionCompactionProposal,
-  CompanionMemoryConfidence,
-  CompanionMemoryEntry,
-  CompanionMemoryImportance,
-  CompanionMemoryTier,
-  CompanionRef,
-} from "@ramulus/core";
+import type { CompanionMemoryRun, CompanionMemoryTier, CompanionMemoryTopicFile, CompanionRef } from "@ramulus/core";
 import { useMemo, useRef, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useT } from "../i18n.tsx";
@@ -23,91 +16,140 @@ import {
   useCompanionsDirectory,
 } from "./use-companion.ts";
 
-const MEMORY_TIERS: readonly CompanionMemoryTier[] = ["hot", "warm", "archive"];
-const MEMORY_IMPORTANCE: readonly CompanionMemoryImportance[] = ["critical", "high", "normal", "ephemeral"];
-const MEMORY_CONFIDENCE: readonly CompanionMemoryConfidence[] = ["user_confirmed", "observed", "inferred"];
+const HOT_MEMORY_BUDGET_BYTES = 4096;
 
-function UpsertMemoryDialog({
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
+
+function WriteMemoryDialog({
   initialTier,
-  existing,
+  initialTopic,
+  initialTitle,
+  initialContent,
+  initialPinned,
+  initialExpires,
+  initialRelPath,
   onSave,
   onClose,
 }: {
-  initialTier: CompanionMemoryTier;
-  existing?: CompanionMemoryEntry | undefined;
+  initialTier: "hot" | "warm";
+  initialTopic?: string | undefined;
+  initialTitle?: string | undefined;
+  initialContent?: string | undefined;
+  initialPinned?: boolean | undefined;
+  initialExpires?: string | undefined;
+  initialRelPath?: string | undefined;
   onSave: (input: {
-    tier: CompanionMemoryTier;
-    topic: string;
-    text: string;
-    importance: CompanionMemoryImportance;
-    confidence: CompanionMemoryConfidence;
-    supersedes?: string;
+    tier: "hot" | "warm";
+    topic?: string;
+    relPath?: string;
+    title?: string;
+    content: string;
+    pinned?: boolean;
+    expires?: string | null;
+    indexSummary?: string;
   }) => Promise<boolean>;
   onClose: () => void;
 }) {
   const t = useT();
-  const [memTier, setMemTier] = useState<CompanionMemoryTier>(existing?.tier ?? initialTier);
-  const [topic, setTopic] = useState(existing?.topic ?? "");
-  const [text, setText] = useState(existing?.text ?? "");
-  const [importance, setImportance] = useState<CompanionMemoryImportance>(existing?.importance ?? "normal");
-  const [confidence, setConfidence] = useState<CompanionMemoryConfidence>(existing?.confidence ?? "user_confirmed");
+  const [memTier, setMemTier] = useState<"hot" | "warm">(initialTier);
+  const [topic, setTopic] = useState(initialTopic ?? "");
+  const [title, setTitle] = useState(initialTitle ?? "");
+  const [content, setContent] = useState(initialContent ?? "");
+  const [pinned, setPinned] = useState(Boolean(initialPinned));
+  const [expires, setExpires] = useState(initialExpires ?? "");
+  const [indexSummary, setIndexSummary] = useState("");
   const [busy, setBusy] = useState(false);
+
+  const canSave = Boolean(content.trim() && (memTier === "hot" || topic.trim() || initialRelPath));
 
   return (
     <div className="wiz-body">
-      <WizardSection title={t("companion.memory")}>
-        <fieldset className="seg" aria-label={t("companion.memory")}>
-          {MEMORY_TIERS.map((tierOpt) => (
-            <button key={tierOpt} type="button" aria-pressed={memTier === tierOpt} onClick={() => setMemTier(tierOpt)}>
-              {t(`companion.memory.tier.${tierOpt}`)}
-            </button>
-          ))}
-        </fieldset>
-      </WizardSection>
+      {!initialRelPath ? (
+        <WizardSection title={t("companion.memory")}>
+          <fieldset className="seg" aria-label={t("companion.memory")}>
+            {(["hot", "warm"] as const).map((tierOpt) => (
+              <button key={tierOpt} type="button" aria-pressed={memTier === tierOpt} onClick={() => setMemTier(tierOpt)}>
+                {t(`companion.memory.tier.${tierOpt}`)}
+              </button>
+            ))}
+          </fieldset>
+        </WizardSection>
+      ) : null}
 
-      <WizardSection title={t("companion.memory.namePlaceholder")}>
-        <input className="input" value={topic} onChange={(e) => setTopic(e.target.value)} />
-      </WizardSection>
+      {memTier === "warm" ? (
+        <>
+          <WizardSection title={t("companion.memory.namePlaceholder")}>
+            <input
+              className="input"
+              value={topic}
+              disabled={Boolean(initialRelPath)}
+              placeholder="release-policy"
+              onChange={(e) => setTopic(e.target.value)}
+            />
+          </WizardSection>
+          <WizardSection title={t("common.name")}>
+            <input className="input" value={title} placeholder={topic || "Topic title"} onChange={(e) => setTitle(e.target.value)} />
+          </WizardSection>
+        </>
+      ) : null}
 
       <WizardSection title={t("companion.memory.contentPlaceholder")}>
-        <textarea className="input" rows={4} value={text} onChange={(e) => setText(e.target.value)} />
+        <textarea
+          className="input mono"
+          rows={8}
+          value={content}
+          placeholder={memTier === "hot" ? "# Memory\n\n## Core Preferences\n- ..." : "- Clean Markdown notes..."}
+          onChange={(e) => setContent(e.target.value)}
+        />
       </WizardSection>
 
-      <WizardSection title={t("companion.memory.imp.normal")}>
-        <fieldset className="seg" aria-label={t("companion.memory.imp.normal")}>
-          {MEMORY_IMPORTANCE.map((imp) => (
-            <button key={imp} type="button" aria-pressed={importance === imp} onClick={() => setImportance(imp)}>
-              {t(`companion.memory.imp.${imp}`)}
-            </button>
-          ))}
-        </fieldset>
-      </WizardSection>
-
-      <WizardSection title={t("companion.memory.conf.user_confirmed")}>
-        <fieldset className="seg" aria-label={t("companion.memory.conf.user_confirmed")}>
-          {MEMORY_CONFIDENCE.map((conf) => (
-            <button key={conf} type="button" aria-pressed={confidence === conf} onClick={() => setConfidence(conf)}>
-              {t(`companion.memory.conf.${conf}`)}
-            </button>
-          ))}
-        </fieldset>
-      </WizardSection>
+      {memTier === "warm" ? (
+        <WizardSection title={t("companion.memory.pinned")}>
+          <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+            <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: "var(--text-nav)" }}>
+              <input type="checkbox" checked={pinned} onChange={(e) => setPinned(e.target.checked)} />
+              <span>{t("companion.memory.pin")}</span>
+            </label>
+            <input
+              className="input"
+              type="date"
+              style={{ width: 170 }}
+              value={expires}
+              aria-label="expires"
+              onChange={(e) => setExpires(e.target.value)}
+            />
+            {!initialRelPath ? (
+              <input
+                className="input"
+                style={{ flex: 1, minWidth: 180 }}
+                value={indexSummary}
+                placeholder="MEMORY.md index summary (optional)"
+                onChange={(e) => setIndexSummary(e.target.value)}
+              />
+            ) : null}
+          </div>
+        </WizardSection>
+      ) : null}
 
       <WizardFooter
         onCancel={onClose}
         primaryType="button"
         primaryLabel={t("common.save")}
-        primaryDisabled={!topic.trim() || !text.trim() || busy}
+        primaryDisabled={!canSave || busy}
         onPrimary={() => {
-          if (!topic.trim() || !text.trim()) return;
+          if (!canSave) return;
           setBusy(true);
           void onSave({
             tier: memTier,
-            topic: topic.trim(),
-            text: text.trim(),
-            importance,
-            confidence,
-            ...(existing?.id ? { supersedes: existing.id } : {}),
+            ...(memTier === "warm" && topic.trim() ? { topic: topic.trim() } : {}),
+            ...(initialRelPath ? { relPath: initialRelPath } : {}),
+            ...(memTier === "warm" && title.trim() ? { title: title.trim() } : {}),
+            content: content.trim(),
+            ...(memTier === "warm" ? { pinned, expires: expires.trim() || null } : {}),
+            ...(memTier === "warm" && indexSummary.trim() ? { indexSummary: indexSummary.trim() } : {}),
           })
             .then((ok) => {
               if (ok) onClose();
@@ -117,17 +159,6 @@ function UpsertMemoryDialog({
       />
     </div>
   );
-}
-
-const HOT_MEMORY_BUDGET_BYTES = 4096;
-
-function utf8Bytes(text: string): number {
-  return new TextEncoder().encode(text).length;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  return `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
 export interface CompanionWorkspaceMemoryViewProps {
@@ -146,54 +177,82 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
   const { exec, openFile, openPanel } = useCompanionActions();
 
   const [tier, setTier] = useState<CompanionMemoryTier | "all">("all");
-  const [search, setSearch] = useState("");
+  const [filterText, setFilterText] = useState("");
   const [draggingInbox, setDraggingInbox] = useState(false);
   const [secretError, setSecretError] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [busyCompaction, setBusyCompaction] = useState(false);
-  const [conflictChoices, setConflictChoices] = useState<
-    Record<string, Record<string, "keep_existing" | "accept_incoming" | "keep_both">>
-  >({});
+  const [busyOrganize, setBusyOrganize] = useState(false);
 
   const inboxInputRef = useRef<HTMLInputElement>(null);
 
   const {
-    entries,
-    hotMemory,
-    compactions,
+    overview,
+    files,
+    runs,
     loading: memLoading,
     error: memError,
     refresh: refreshMem,
-    upsertMemory,
+    readMemoryFile,
+    writeMemory,
     pinMemory,
-    forgetMemory,
-    compactRun,
-    compactApply,
-    compactRollback,
-  } = useCompanionMemory(companionId, {
-    ...(tier !== "all" ? { tier } : {}),
-    ...(search.trim() ? { q: search.trim() } : {}),
-  });
+    archiveMemory,
+    deleteMemory,
+    organizeMemory,
+    rollbackMemoryRun,
+    resolveMemoryConflict,
+  } = useCompanionMemory(companionId, tier !== "all" ? { tier } : undefined);
 
-  const hotUsedBytes = useMemo(() => {
-    if (hotMemory?.markdown) return utf8Bytes(hotMemory.markdown);
-    return entries.filter((e) => e.tier === "hot").reduce((sum, e) => sum + utf8Bytes(`${e.topic}\n${e.text}`), 0);
-  }, [entries, hotMemory?.markdown]);
+  const visibleFiles = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return files;
+    return files.filter((f) => `${f.relPath} ${f.topic} ${f.title} ${f.summary}`.toLowerCase().includes(q));
+  }, [files, filterText]);
 
-  const hotRatio = Math.min(1, hotUsedBytes / HOT_MEMORY_BUDGET_BYTES);
+  const hotUsedBytes = overview?.hotBytes ?? 0;
+  const hotLimitBytes = overview?.hotLimitBytes ?? HOT_MEMORY_BUDGET_BYTES;
+  const hotRatio = Math.min(1, hotUsedBytes / Math.max(1, hotLimitBytes));
   const hotPct = Math.min(100, Math.round(hotRatio * 100));
 
-  const openUpsertMemoryDialog = (existing?: CompanionMemoryEntry) => {
+  const runsWithPendingConflicts = useMemo(
+    () => runs.filter((r) => r.status === "needs_confirmation" && r.conflicts.some((c) => c.status === "pending")),
+    [runs],
+  );
+
+  const openWriteMemoryDialog = async (existing?: CompanionMemoryTopicFile) => {
+    let initialContent = "";
+    let initialTitle = existing?.title ?? "";
+    let initialPinned = existing?.pinned ?? false;
+    let initialExpires = existing?.expires ?? "";
+    if (existing) {
+      try {
+        const loaded = await readMemoryFile(existing.relPath);
+        if (loaded) {
+          initialContent = existing.tier === "hot" ? loaded.content : loaded.body;
+          initialTitle = loaded.frontmatter.title ?? existing.title;
+          initialPinned = Boolean(loaded.frontmatter.pinned);
+          initialExpires = loaded.frontmatter.expires ?? "";
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
     api.overlays.dialog(
       (close) => (
-        <UpsertMemoryDialog
-          initialTier={tier === "all" ? "warm" : tier}
-          existing={existing}
+        <WriteMemoryDialog
+          initialTier={existing ? (existing.tier === "hot" ? "hot" : "warm") : tier === "hot" ? "hot" : "warm"}
+          initialTopic={existing?.topic}
+          initialTitle={initialTitle}
+          initialContent={initialContent}
+          initialPinned={initialPinned}
+          initialExpires={initialExpires}
+          initialRelPath={existing?.relPath}
           onClose={close}
           onSave={async (input) => {
             setSecretError(null);
             setErrorMsg(null);
-            const res = await upsertMemory(input);
+            const res = await writeMemory(input);
             if (res.error) {
               if (res.error.toLowerCase().includes("secret")) {
                 setSecretError(t("companion.memory.secretBlocked"));
@@ -206,23 +265,23 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
           }}
         />
       ),
-      { title: existing ? t("common.edit") : t("companion.memory.upsert"), cls: "wiz" },
+      { title: existing ? existing.relPath : t("companion.memory.upsert"), cls: "wiz" },
     );
   };
 
-  const handleRunCompaction = async (dryRun: boolean) => {
-    setBusyCompaction(true);
+  const handleOrganize = async (mode: "sweep" | "extract") => {
+    setBusyOrganize(true);
     setErrorMsg(null);
     try {
-      const res = await compactRun(dryRun);
+      const res = await organizeMemory(mode, mode === "extract");
       if (res.error) setErrorMsg(res.error);
     } finally {
-      setBusyCompaction(false);
+      setBusyOrganize(false);
     }
   };
 
-  const handleUploadInbox = async (files: FileList | null) => {
-    if (!files || files.length === 0 || !companionId) return;
+  const handleUploadInbox = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0 || !companionId) return;
     setErrorMsg(null);
     const companionUploadFn = api.host.client.companion?.uploadAttachment;
     const targetWs = (api.host.getState().workspaces ?? [])[0]?.id ?? "";
@@ -233,7 +292,7 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
     }
     try {
       const uploaded = [];
-      for (const file of Array.from(files)) {
+      for (const file of Array.from(fileList)) {
         const isImg = file.type.startsWith("image/");
         const payload = {
           data: file,
@@ -276,37 +335,33 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
         <header className="companion-page-head">
           <div>
             <div className="eyebrow">
-              <Icon name="folder" cls="xs" />
+              <Icon name="lock" cls="xs" />
               <span>{t("companion.view.workspace")}</span>
             </div>
-            <h1>{t("companion.workspace")}</h1>
+            <h1>{t("companion.memory")}</h1>
             <p className="lead">{t("companion.memory.lead")}</p>
           </div>
           <div className="companion-page-head-acts">
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() => {
-                void refreshMem();
-              }}
-            >
+            <button type="button" className="btn sm" onClick={() => void refreshMem()}>
               <Icon name="reload" cls="xs" />
               <span>{t("companion.action.refresh")}</span>
             </button>
-            <button type="button" className="btn primary sm" onClick={() => openUpsertMemoryDialog()}>
+            <button type="button" className="btn primary sm" onClick={() => void openWriteMemoryDialog()}>
               <Icon name="plus" cls="xs" />
               <span>{t("companion.memory.upsert")}</span>
             </button>
           </div>
         </header>
 
-        {secretError ? (
+        {overview?.hotSecretWarning || secretError ? (
           <div className="companion-secret-alert" role="alert">
             <Icon name="shield" cls="xs" />
-            <span style={{ flex: 1 }}>{secretError}</span>
-            <button type="button" className="btn xs ghost" onClick={() => setSecretError(null)}>
-              {t("common.close")}
-            </button>
+            <span style={{ flex: 1 }}>{secretError ?? overview?.hotSecretWarning}</span>
+            {secretError ? (
+              <button type="button" className="btn xs ghost" onClick={() => setSecretError(null)}>
+                {t("common.close")}
+              </button>
+            ) : null}
           </div>
         ) : null}
 
@@ -321,11 +376,11 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
           </div>
         ) : null}
 
-        {/* 1. Hot Memory Health Card & Compaction */}
+        {/* 1. L1 Hot Memory Health Card & Silent-First Organize */}
         <section className="companion-memory-health">
           <div className="companion-memory-health-top">
             <div>
-              <h2>{t("companion.memory.hotBudget", { used: hotUsedBytes, limit: HOT_MEMORY_BUDGET_BYTES })}</h2>
+              <h2>{t("companion.memory.hotBudget", { used: hotUsedBytes, limit: hotLimitBytes })}</h2>
               <span className="muted" style={{ fontSize: "var(--text-caption)" }}>
                 MEMORY.md ({formatBytes(hotUsedBytes)} / 4.0 KiB)
               </span>
@@ -337,16 +392,16 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
               <button
                 type="button"
                 className="btn sm"
-                disabled={busyCompaction}
-                onClick={() => void handleRunCompaction(true)}
+                disabled={busyOrganize}
+                onClick={() => void handleOrganize("sweep")}
               >
                 {t("companion.memory.compact.dryRun")}
               </button>
               <button
                 type="button"
                 className="btn sm primary"
-                disabled={busyCompaction}
-                onClick={() => void handleRunCompaction(false)}
+                disabled={busyOrganize}
+                onClick={() => void handleOrganize("extract")}
               >
                 <Icon name="spark" cls="xs" />
                 <span>{t("companion.memory.compact.run")}</span>
@@ -363,134 +418,66 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
           </div>
         </section>
 
-        {/* 2. Semantic Compaction Proposals & Diff Review */}
-        {compactions.length > 0 ? (
+        {/* 2. Major Contradiction / Risk Confirmation Cards (Quiet: ONLY shown when attention needed) */}
+        {runsWithPendingConflicts.length > 0 ? (
           <section className="companion-card">
             <div className="companion-section-head">
-              <h2>{t("companion.memory.compact.title")}</h2>
-              <span className="tag num">{compactions.length}</span>
+              <h2>{t("companion.memory.compact.conflicts", { n: runsWithPendingConflicts.reduce((n, r) => n + r.conflicts.filter((c) => c.status === "pending").length, 0) })}</h2>
             </div>
-            {compactions.map((prop: CompanionCompactionProposal) => {
-              const resolutions = conflictChoices[prop.proposalId] ?? {};
-              return (
-                <div key={prop.proposalId} className="companion-card is-subtle" style={{ padding: 12 }}>
-                  <div className="companion-section-head">
-                    <div>
-                      <b>{t("companion.memory.compact.mergedCount", { n: prop.mergedCount })}</b>
-                      <div className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                        {t(`companion.memory.compact.status.${prop.status}`)} ·{" "}
-                        {t("companion.memory.compact.archivedCount", { n: prop.deterministicArchivedIds.length })}
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      {prop.status === "pending" ? (
-                        <button
-                          type="button"
-                          className="btn sm primary"
-                          onClick={() => void compactApply(prop.proposalId, resolutions)}
-                        >
-                          {t("companion.memory.compact.apply")}
-                        </button>
-                      ) : null}
-                      {prop.status === "applied" ? (
-                        <button type="button" className="btn sm" onClick={() => void compactRollback(prop.proposalId)}>
-                          <Icon name="undo" cls="xs" />
-                          <span>{t("companion.memory.compact.rollback")}</span>
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {prop.conflicts.length > 0 ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <span className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                        {t("companion.memory.compact.conflicts", { n: prop.conflicts.length })}
-                      </span>
-                      {prop.conflicts.map((conflict) => {
-                        const chosen = resolutions[conflict.conflictId] ?? "keep_existing";
-                        return (
-                          <div key={conflict.conflictId} className="companion-memory-entry">
-                            <div className="companion-memory-entry-top">
-                              <b>{conflict.existing.topic}</b>
-                              <div className="seg">
-                                <button
-                                  type="button"
-                                  aria-pressed={chosen === "keep_existing"}
-                                  onClick={() =>
-                                    setConflictChoices((prev) => ({
-                                      ...prev,
-                                      [prop.proposalId]: {
-                                        ...(prev[prop.proposalId] ?? {}),
-                                        [conflict.conflictId]: "keep_existing",
-                                      },
-                                    }))
-                                  }
-                                >
-                                  {t("companion.memory.compact.keepExisting")}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-pressed={chosen === "accept_incoming"}
-                                  onClick={() =>
-                                    setConflictChoices((prev) => ({
-                                      ...prev,
-                                      [prop.proposalId]: {
-                                        ...(prev[prop.proposalId] ?? {}),
-                                        [conflict.conflictId]: "accept_incoming",
-                                      },
-                                    }))
-                                  }
-                                >
-                                  {t("companion.memory.compact.acceptIncoming")}
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-pressed={chosen === "keep_both"}
-                                  onClick={() =>
-                                    setConflictChoices((prev) => ({
-                                      ...prev,
-                                      [prop.proposalId]: {
-                                        ...(prev[prop.proposalId] ?? {}),
-                                        [conflict.conflictId]: "keep_both",
-                                      },
-                                    }))
-                                  }
-                                >
-                                  {t("companion.memory.compact.keepBoth")}
-                                </button>
-                              </div>
-                            </div>
-                            <span className="muted" style={{ fontSize: "var(--text-caption)" }}>
-                              {conflict.reason}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : null}
-
-                  {prop.fileDiffs.length > 0 ? (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                      {prop.fileDiffs.map((diff) => (
-                        <div key={diff.filePath}>
-                          <div className="muted mono" style={{ fontSize: "var(--text-caption)", marginBottom: 4 }}>
-                            {diff.filePath}
-                          </div>
-                          <div className="companion-compaction-diff">
-                            <pre className="companion-compaction-pane is-old">{diff.oldText}</pre>
-                            <pre className="companion-compaction-pane is-new">{diff.newText}</pre>
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {runsWithPendingConflicts.map((run) =>
+                run.conflicts
+                  .filter((c) => c.status === "pending")
+                  .map((conflict) => (
+                    <div key={conflict.conflictId} className="companion-memory-entry is-pinned">
+                      <div className="companion-memory-entry-top">
+                        <div>
+                          <b>{conflict.title}</b>
+                          <div className="muted mono" style={{ fontSize: "var(--text-caption)" }}>
+                            {conflict.relPath}
                           </div>
                         </div>
-                      ))}
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn xs"
+                            onClick={() => void resolveMemoryConflict(run.runId, conflict.conflictId, "keep_existing")}
+                          >
+                            {t("companion.memory.compact.keepExisting")}
+                          </button>
+                          {conflict.kind !== "secret_rejected" ? (
+                            <button
+                              type="button"
+                              className="btn xs primary"
+                              onClick={() => void resolveMemoryConflict(run.runId, conflict.conflictId, "accept_proposed")}
+                            >
+                              {t("companion.memory.compact.acceptIncoming")}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn xs ghost"
+                            onClick={() => void resolveMemoryConflict(run.runId, conflict.conflictId, "dismiss")}
+                          >
+                            {t("common.close")}
+                          </button>
+                        </div>
+                      </div>
+                      <p className="muted" style={{ fontSize: "var(--text-caption)" }}>
+                        {conflict.summary}
+                      </p>
+                      <div className="companion-compaction-diff">
+                        <pre className="companion-compaction-pane is-old">{conflict.existingSnippet}</pre>
+                        <pre className="companion-compaction-pane is-new">{conflict.proposedSnippet}</pre>
+                      </div>
                     </div>
-                  ) : null}
-                </div>
-              );
-            })}
+                  )),
+              )}
+            </div>
           </section>
         ) : null}
 
-        {/* 3. Three-Tier Memory Browser */}
+        {/* 3. Private Three-Tier Markdown Memory Browser */}
         <section className="companion-card">
           <div className="companion-section-head">
             <h2>{t("companion.memory")}</h2>
@@ -505,53 +492,119 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
               <input
                 className="input"
                 style={{ width: 200, height: 32 }}
-                value={search}
+                value={filterText}
                 placeholder={t("companion.memory.search")}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => setFilterText(e.target.value)}
               />
             </div>
           </div>
 
-          {memLoading && entries.length === 0 ? (
+          {memLoading && visibleFiles.length === 0 ? (
             <div className="empty-note">{t("conv.loading")}</div>
-          ) : entries.length === 0 ? (
+          ) : visibleFiles.length === 0 ? (
             <div className="empty-note">{t("companion.memory.emptyBody")}</div>
           ) : (
             <div className="companion-memory-list">
-              {entries.map((entry) => (
-                <article key={entry.id} className={`companion-memory-entry${entry.pinned ? " is-pinned" : ""}`}>
+              {visibleFiles.map((file) => (
+                <article key={file.relPath} className={`companion-memory-entry${file.pinned ? " is-pinned" : ""}`}>
                   <div className="companion-memory-entry-top">
                     <div className="companion-memory-badges">
-                      <b>{entry.topic}</b>
-                      <span className="tag">{t(`companion.memory.tier.${entry.tier}`)}</span>
-                      {entry.pinned ? <span className="tag ok">{t("companion.memory.pinned")}</span> : null}
-                      <span className="tag">{t(`companion.memory.imp.${entry.importance}`)}</span>
+                      <b>{file.title}</b>
+                      <span className="tag">{t(`companion.memory.tier.${file.tier}`)}</span>
+                      {file.pinned ? <span className="tag ok">{t("companion.memory.pinned")}</span> : null}
+                      {file.expires ? <span className="tag att">exp {file.expires}</span> : null}
+                      <span className="tag num">{formatBytes(file.sizeBytes)}</span>
+                      {file.accessCount > 0 ? <span className="tag num">{file.accessCount}×</span> : null}
+                      {file.secretWarning ? <span className="tag err">secret</span> : null}
                     </div>
                     <div style={{ display: "flex", gap: 6 }}>
+                      {file.tier === "warm" ? (
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          onClick={() => void pinMemory(file.relPath, !file.pinned)}
+                        >
+                          <Icon name="pin" cls="xs" />
+                          <span>{file.pinned ? t("companion.memory.unpin") : t("companion.memory.pin")}</span>
+                        </button>
+                      ) : null}
+                      {file.tier !== "archive" ? (
+                        <button type="button" className="btn xs ghost" onClick={() => void openWriteMemoryDialog(file)}>
+                          <Icon name="edit" cls="xs" />
+                        </button>
+                      ) : null}
                       <button
                         type="button"
                         className="btn xs ghost"
-                        onClick={() => void pinMemory(entry.id, !entry.pinned)}
+                        onClick={() => openFile(file.relPath, { companionId: companion.companionId })}
                       >
-                        <Icon name="pin" cls="xs" />
-                        <span>{entry.pinned ? t("companion.memory.unpin") : t("companion.memory.pin")}</span>
+                        <Icon name="file" cls="xs" />
                       </button>
-                      <button type="button" className="btn xs ghost" onClick={() => openUpsertMemoryDialog(entry)}>
-                        <Icon name="edit" cls="xs" />
-                      </button>
-                      <button type="button" className="btn xs danger ghost" onClick={() => void forgetMemory(entry.id)}>
-                        <Icon name="trash" cls="xs" />
-                      </button>
+                      {file.tier === "warm" ? (
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          onClick={() => void archiveMemory(file.relPath)}
+                        >
+                          <Icon name="archive" cls="xs" />
+                        </button>
+                      ) : null}
+                      {file.tier !== "hot" ? (
+                        <button
+                          type="button"
+                          className="btn xs danger ghost"
+                          onClick={() => void deleteMemory(file.relPath)}
+                        >
+                          <Icon name="trash" cls="xs" />
+                        </button>
+                      ) : null}
                     </div>
                   </div>
-                  <p style={{ fontSize: "var(--text-nav)", lineHeight: 1.5, whiteSpace: "pre-wrap" }}>{entry.text}</p>
+                  <div className="muted mono" style={{ fontSize: "var(--text-caption)" }}>
+                    {file.relPath}
+                    {file.updated ? ` · ${file.updated}` : ""}
+                  </div>
+                  {file.summary ? (
+                    <p style={{ fontSize: "var(--text-nav)", lineHeight: 1.5, marginTop: 4 }}>{file.summary}</p>
+                  ) : null}
                 </article>
               ))}
             </div>
           )}
         </section>
 
-        {/* 4. Companion Directory Shortcuts & inbox/ Dropzone (reuses Workbench FilesPanel + FileView) */}
+        {/* 4. Silent Consolidation & Write History with 1-Click Rollback */}
+        {runs.length > 0 ? (
+          <section className="companion-card">
+            <div className="companion-section-head">
+              <h2>{t("companion.memory.compact.title")}</h2>
+              <span className="tag num">{runs.length}</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {runs.slice(0, 10).map((run: CompanionMemoryRun) => (
+                <div key={run.runId} className="companion-card is-subtle" style={{ padding: 12 }}>
+                  <div className="companion-section-head">
+                    <div>
+                      <b>{run.summary}</b>
+                      <div className="muted" style={{ fontSize: "var(--text-caption)" }}>
+                        {run.kind} · {run.status}
+                        {run.changedFiles.length > 0 ? ` · ${run.changedFiles.join(", ")}` : ""}
+                      </div>
+                    </div>
+                    {run.snapshotId && run.status === "applied" ? (
+                      <button type="button" className="btn xs" onClick={() => void rollbackMemoryRun(run.runId)}>
+                        <Icon name="undo" cls="xs" />
+                        <span>{t("companion.memory.compact.rollback")}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
+
+        {/* 5. Companion Directory Shortcuts & inbox/ Dropzone */}
         <section className="companion-card">
           <div className="companion-section-head">
             <div>

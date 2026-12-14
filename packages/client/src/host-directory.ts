@@ -57,10 +57,10 @@ import {
   type NotificationRecord,
   type PendingNativeFork,
   type CompanionArtifact,
-  type CompanionCompactionProposal,
   type CompanionDelegation,
   type CompanionInstanceConfig,
   type CompanionMatter,
+  type CompanionMemoryRun,
   type CompanionNotificationDelivery,
   type CompanionPendingPermission,
   type CompanionStreamPhase,
@@ -362,7 +362,7 @@ const NON_TREE_STATE_KEYS = new Set<string>([
   "companionLiveTraces",
   "companionTriggers",
   "companionTriggerRuns",
-  "companionCompactions",
+  "companionMemoryRuns",
   "companionHotMemory",
   "companionNotifications",
 ] satisfies (keyof HostState)[]);
@@ -831,7 +831,7 @@ export function createHostDirectoryStore(
   const memoCompanionMatters = createMemo<Readonly<Record<string, readonly CompanionMatter[]>>>();
   const memoCompanionTriggers = createMemo<Readonly<Record<string, readonly CompanionTriggerRule[]>>>();
   const memoCompanionTriggerRuns = createMemo<Readonly<Record<string, readonly CompanionTriggerRun[]>>>();
-  const memoCompanionCompactions = createMemo<Readonly<Record<string, readonly CompanionCompactionProposal[]>>>();
+  const memoCompanionMemoryRuns = createMemo<Readonly<Record<string, readonly CompanionMemoryRun[]>>>();
   const memoCompanionNotifications = createMemo<Readonly<Record<string, readonly CompanionNotificationDelivery[]>>>();
   const memoCompanionOutbox = createMemo<Readonly<Record<string, readonly CompanionOutboxItem[]>>>();
   const memoCompanionDrafts = createMemo<Readonly<Record<string, CompanionLocalDraft>>>();
@@ -1485,10 +1485,10 @@ export function createHostDirectoryStore(
         id,
         scopeCompanionList,
       ),
-      companionCompactions: projectCompanionRecords(
-        raw.companionCompactions,
-        old?.companionCompactions,
-        cached?.companionCompactions,
+      companionMemoryRuns: projectCompanionRecords(
+        raw.companionMemoryRuns,
+        old?.companionMemoryRuns,
+        cached?.companionMemoryRuns,
         id,
         scopeCompanionList,
       ),
@@ -1854,9 +1854,9 @@ export function createHostDirectoryStore(
       many.map((s) => s.companionTriggerRuns),
       () => (only ? (only.companionTriggerRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionTriggerRuns ?? {}))),
     );
-    const companionCompactions = memoCompanionCompactions(
-      many.map((s) => s.companionCompactions),
-      () => (only ? (only.companionCompactions ?? {}) : Object.assign({}, ...many.map((s) => s.companionCompactions ?? {}))),
+    const companionMemoryRuns = memoCompanionMemoryRuns(
+      many.map((s) => s.companionMemoryRuns),
+      () => (only ? (only.companionMemoryRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionMemoryRuns ?? {}))),
     );
     const companionNotifications = memoCompanionNotifications(
       many.map((s) => s.companionNotifications),
@@ -2049,7 +2049,7 @@ export function createHostDirectoryStore(
       companionMatters,
       companionTriggers,
       companionTriggerRuns,
-      companionCompactions,
+      companionMemoryRuns,
       companionNotifications,
       companionOutbox,
       companionDrafts,
@@ -5444,13 +5444,23 @@ export function createHostDirectoryStore(
           return requireCompanionClient(target).relayDelegationArtifact(delegationId, name, signal);
         },
         async memory(companionId, opts) {
-          const { entry, value } = resolveCompanionTarget(companionId);
-          return requireCompanionClient(entry).memory(value, opts);
-        },
-        async compactions(companionId, signal) {
           const { entry, source, value } = resolveCompanionTarget(companionId);
-          const list = await requireCompanionClient(entry).compactions(value, signal);
-          return list.map((c) => ({ ...c, companionId: sc(source, c.companionId) }));
+          const ov = await requireCompanionClient(entry).memory(value, opts);
+          return {
+            ...ov,
+            companionId: sc(source, ov.companionId),
+            recentRuns: ov.recentRuns.map((r) => ({ ...r, companionId: sc(source, r.companionId) })),
+          };
+        },
+        async memoryFile(companionId, path, signal) {
+          const { entry, source, value } = resolveCompanionTarget(companionId);
+          const file = await requireCompanionClient(entry).memoryFile(value, path, signal);
+          return { ...file, companionId: sc(source, file.companionId) };
+        },
+        async memoryRuns(companionId, signal) {
+          const { entry, source, value } = resolveCompanionTarget(companionId);
+          const list = await requireCompanionClient(entry).memoryRuns(value, signal);
+          return list.map((r) => ({ ...r, companionId: sc(source, r.companionId) }));
         },
         async files(companionId, path, signal) {
           const { entry, value } = resolveCompanionTarget(companionId);
@@ -7908,8 +7918,15 @@ export function createHostDirectoryStore(
       return list.map((m) => ({ ...m, companionId: scoped(source, m.companionId) }));
     },
     async loadCompanionHotMemory(companionId) {
-      const { entry, value } = route(companionId);
-      return (await entry.store.loadCompanionHotMemory?.(value)) ?? [];
+      const { entry, source, value } = route(companionId);
+      const ov = (await entry.store.loadCompanionHotMemory?.(value)) ?? null;
+      return ov
+        ? {
+            ...ov,
+            companionId: scoped(source, ov.companionId),
+            recentRuns: ov.recentRuns.map((r) => ({ ...r, companionId: scoped(source, r.companionId) })),
+          }
+        : null;
     },
     async loadCompanionDelegations(companionId) {
       const { entry, value } = route(companionId);
@@ -7945,10 +7962,10 @@ export function createHostDirectoryStore(
       const list = (await entry.store.loadCompanionTriggerRuns?.(value, opts)) ?? [];
       return list.map((r) => ({ ...r, companionId: scoped(source, r.companionId) }));
     },
-    async loadCompanionCompactions(companionId) {
+    async loadCompanionMemoryRuns(companionId) {
       const { entry, source, value } = route(companionId);
-      const list = (await entry.store.loadCompanionCompactions?.(value)) ?? [];
-      return list.map((c) => ({ ...c, companionId: scoped(source, c.companionId) }));
+      const list = (await entry.store.loadCompanionMemoryRuns?.(value)) ?? [];
+      return list.map((r) => ({ ...r, companionId: scoped(source, r.companionId) }));
     },
     async loadCompanionNotificationDeliveries(companionId, limit) {
       const { entry, source, value } = route(companionId);

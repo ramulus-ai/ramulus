@@ -1184,9 +1184,13 @@ export class AgentAccessService {
       case "companion.matter.update":
       case "companion.matter.resolve":
       case "companion.matter.archive":
-      case "companion.memory.upsert":
+      case "companion.memory.write":
       case "companion.memory.pin":
-      case "companion.memory.forget":
+      case "companion.memory.archive":
+      case "companion.memory.delete":
+      case "companion.memory.organize":
+      case "companion.memory.rollback":
+      case "companion.memory.resolve_conflict":
       case "companion.trigger.upsert":
       case "companion.trigger.remove":
       case "companion.trigger.enable":
@@ -1741,10 +1745,11 @@ export class AgentAccessService {
         }
         return null;
 
-      case "companion.memory.upsert":
+      case "companion.memory.write":
       case "companion.memory.pin":
-      case "companion.memory.forget":
-      case "companion.memory.compact.run":
+      case "companion.memory.archive":
+      case "companion.memory.delete":
+      case "companion.memory.organize":
         return isMainWritable ? null : deny("companion_scope_forbidden", "Companion memory edits require a writable Main turn");
 
       case "companion.matter.create":
@@ -2272,8 +2277,10 @@ export class AgentAccessService {
         return event.run.companionId === principal.companionId;
       case "companion.delegation.upserted":
         return event.delegation.fromCompanion.companionId === principal.companionId || event.delegation.toCompanion.companionId === principal.companionId;
-      case "companion.compaction.upserted":
-        return event.proposal.companionId === principal.companionId;
+      case "companion.memory.run.upserted":
+        return event.run.companionId === principal.companionId;
+      case "companion.memory.updated":
+        return event.companionId === principal.companionId;
       case "companion.notification.delivered":
         return event.delivery.companionId === principal.companionId;
       case "companion.phase":

@@ -25,10 +25,10 @@ import { AgentReport, Assignment, CrossAgentQuestion } from "./orchestration.ts"
 import { HostPermissionSettings } from "./permission-settings.ts";
 import {
   HostCompanionDefaults,
-  CompanionCompactionProposal,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
+  CompanionMemoryRun,
   CompanionNotificationDelivery,
   CompanionPendingPermission,
   CompanionPlanStep,
@@ -259,7 +259,14 @@ export const HostEvent = z.discriminatedUnion("type", [
   z.object({ seq: z.number().int(), type: z.literal("companion.matter.upserted"), matter: CompanionMatter }),
   z.object({ seq: z.number().int(), type: z.literal("companion.trigger.upserted"), trigger: CompanionTriggerRule }),
   z.object({ seq: z.number().int(), type: z.literal("companion.triggerRun.created"), run: CompanionTriggerRun }),
-  z.object({ seq: z.number().int(), type: z.literal("companion.compaction.upserted"), proposal: CompanionCompactionProposal }),
+  z.object({ seq: z.number().int(), type: z.literal("companion.memory.run.upserted"), run: CompanionMemoryRun }),
+  z.object({
+    seq: z.number().int(),
+    type: z.literal("companion.memory.updated"),
+    companionId: Id,
+    memoryRevision: z.string().nullable(),
+    changedFiles: z.array(z.string()),
+  }),
   z.object({ seq: z.number().int(), type: z.literal("companion.notification.delivered"), delivery: CompanionNotificationDelivery }),
   z.object({ seq: z.number().int(), type: z.literal("assignment.upserted"), assignment: Assignment }),
   z.object({ seq: z.number().int(), type: z.literal("report.created"), report: AgentReport }),

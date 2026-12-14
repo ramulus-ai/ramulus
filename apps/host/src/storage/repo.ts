@@ -41,11 +41,12 @@ import {
   type PeerHostSummary,
   PermissionPrefs,
   type CompanionArtifact,
-  type CompanionCompactionProposal,
   type CompanionDelegation,
   type CompanionExecutorSpec,
   type CompanionInstanceConfig,
   type CompanionMatter,
+  type CompanionMemoryRun,
+  type CompanionMemoryStat,
   type CompanionNotificationDelivery,
   type CompanionNotificationRule,
   type CompanionPendingPermission,
@@ -1266,6 +1267,13 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
             autoReadReplies: typeof rawVoice?.autoReadReplies === "boolean" ? rawVoice.autoReadReplies : false,
             defaultVoiceId: typeof rawVoice?.defaultVoiceId === "string" ? rawVoice.defaultVoiceId : null,
           };
+    const autoMemoryExtract = typeof raw.autoMemoryExtract === "boolean" ? raw.autoMemoryExtract : true;
+    const autoMemoryEveryNTurns =
+      typeof raw.autoMemoryEveryNTurns === "number" &&
+      Number.isFinite(raw.autoMemoryEveryNTurns) &&
+      raw.autoMemoryEveryNTurns >= 1
+        ? Math.trunc(raw.autoMemoryEveryNTurns)
+        : 6;
     const libraryBindings = Array.isArray(raw.libraryBindings) ? raw.libraryBindings : [];
     const updatedAt = typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0;
 
@@ -1286,6 +1294,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       idleCloseMs === raw.idleCloseMs &&
       allowCrossHostDelegation === raw.allowCrossHostDelegation &&
       allowRelayWebhooks === raw.allowRelayWebhooks &&
+      autoMemoryExtract === raw.autoMemoryExtract &&
+      autoMemoryEveryNTurns === raw.autoMemoryEveryNTurns &&
       voice === raw.voice &&
       libraryBindings === raw.libraryBindings &&
       updatedAt === raw.updatedAt
@@ -1311,6 +1321,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       idleCloseMs,
       allowCrossHostDelegation,
       allowRelayWebhooks,
+      autoMemoryExtract,
+      autoMemoryEveryNTurns,
       voice,
       libraryBindings,
       updatedAt,
@@ -1341,7 +1353,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const pinned = typeof raw.pinned === "boolean" ? raw.pinned : false;
     const workspaceUnavailableReason =
       typeof raw.workspaceUnavailableReason === "string" ? raw.workspaceUnavailableReason : null;
-    const workspaceRevision = typeof raw.workspaceRevision === "string" ? raw.workspaceRevision : null;
+    const runtimeRevision = typeof raw.runtimeRevision === "string" ? raw.runtimeRevision : null;
+    const memoryRevision = typeof raw.memoryRevision === "string" ? raw.memoryRevision : null;
     const rawAppearance = raw.appearance && typeof raw.appearance === "object" ? raw.appearance : null;
     const appearance =
       rawAppearance &&
@@ -1407,7 +1420,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (
       pinned === raw.pinned &&
       workspaceUnavailableReason === raw.workspaceUnavailableReason &&
-      workspaceRevision === raw.workspaceRevision &&
+      runtimeRevision === raw.runtimeRevision &&
+      memoryRevision === raw.memoryRevision &&
       appearance === raw.appearance &&
       persona === raw.persona &&
       mainExec === raw.mainExec &&
@@ -1431,7 +1445,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       ...raw,
       pinned,
       workspaceUnavailableReason,
-      workspaceRevision,
+      runtimeRevision,
+      memoryRevision,
       appearance,
       persona,
       mainExec,
@@ -2162,31 +2177,67 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     this.emit({ type: "companion.matter.upserted", matter });
   }
 
-  companionCompactions(companionId: string): CompanionCompactionProposal[] {
-    return this.parseRows<CompanionCompactionProposal>(
+  recordCompanionMemoryAccess(companionId: string, relPath: string, accessedAt: number) {
+    this.db
+      .stmt<[string, string, number]>(
+        `INSERT INTO companion_memory_stats (companion_id, rel_path, last_accessed_at, access_count)
+         VALUES (?, ?, ?, 1)
+         ON CONFLICT(companion_id, rel_path) DO UPDATE SET
+           last_accessed_at = MAX(companion_memory_stats.last_accessed_at, excluded.last_accessed_at),
+           access_count = companion_memory_stats.access_count + 1`,
+      )
+      .run(companionId, relPath, accessedAt);
+  }
+
+  companionMemoryStats(companionId: string): CompanionMemoryStat[] {
+    const rows = this.db
+      .stmt<[string], { companion_id: string; rel_path: string; last_accessed_at: number; access_count: number }>(
+        `SELECT companion_id, rel_path, last_accessed_at, access_count
+         FROM companion_memory_stats
+         WHERE companion_id = ?
+         ORDER BY last_accessed_at DESC`,
+      )
+      .all(companionId);
+    return rows.map((r) => ({
+      companionId: r.companion_id,
+      relPath: r.rel_path,
+      lastAccessedAt: r.last_accessed_at,
+      accessCount: r.access_count,
+    }));
+  }
+
+  companionMemoryRuns(companionId: string, limit = 50): CompanionMemoryRun[] {
+    return this.parseRows<CompanionMemoryRun>(
       this.db
-        .stmt<[string], DataRow>("SELECT data FROM companion_compactions WHERE companion_id = ? ORDER BY created_at DESC")
-        .all(companionId),
-      "companion_compactions",
+        .stmt<[string, number], DataRow>(
+          "SELECT data FROM companion_memory_runs WHERE companion_id = ? ORDER BY created_at DESC LIMIT ?",
+        )
+        .all(companionId, limit),
+      "companion_memory_runs",
     );
   }
 
-  companionCompaction(proposalId: string): CompanionCompactionProposal | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_compactions WHERE proposal_id = ?").get(proposalId);
-    return this.parseRow<CompanionCompactionProposal>(r, "companion_compactions");
+  companionMemoryRun(runId: string): CompanionMemoryRun | null {
+    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_memory_runs WHERE run_id = ?").get(runId);
+    return this.parseRow<CompanionMemoryRun>(r, "companion_memory_runs");
   }
 
-  saveCompanionCompaction(proposal: CompanionCompactionProposal) {
+  saveCompanionMemoryRun(run: CompanionMemoryRun) {
     this.db
-      .stmt<[string, string, string, number, string]>(
-        `INSERT INTO companion_compactions (proposal_id, companion_id, status, created_at, data)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(proposal_id) DO UPDATE SET
+      .stmt<[string, string, string, string, number, string]>(
+        `INSERT INTO companion_memory_runs (run_id, companion_id, kind, status, created_at, data)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           kind = excluded.kind,
            status = excluded.status,
            data = excluded.data`,
       )
-      .run(proposal.proposalId, proposal.companionId, proposal.status, proposal.createdAt, JSON.stringify(proposal));
-    this.emit({ type: "companion.compaction.upserted", proposal });
+      .run(run.runId, run.companionId, run.kind, run.status, run.createdAt, JSON.stringify(run));
+    this.emit({ type: "companion.memory.run.upserted", run });
+  }
+
+  emitCompanionMemoryUpdated(companionId: string, memoryRevision: string | null, changedFiles: string[]) {
+    this.emit({ type: "companion.memory.updated", companionId, memoryRevision, changedFiles });
   }
 
   companionTriggers(companionId?: string): CompanionTriggerRule[] {

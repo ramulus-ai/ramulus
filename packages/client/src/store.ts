@@ -41,11 +41,11 @@ import {
   normalizeBuiltinSkillsPolicy,
   type PeerHostSummary,
   type CompanionArtifact,
-  type CompanionCompactionProposal,
   type CompanionDelegation,
   type CompanionInstanceConfig,
   type CompanionMatter,
-  type CompanionMemoryEntry,
+  type CompanionMemoryOverview,
+  type CompanionMemoryRun,
   type CompanionNotificationDelivery,
   type CompanionPendingPermission,
   type CompanionPublicMessage,
@@ -238,7 +238,7 @@ export interface HostState {
   companionMatters?: Readonly<Record<string, readonly CompanionMatter[]>>;
   companionTriggers?: Readonly<Record<string, readonly CompanionTriggerRule[]>>;
   companionTriggerRuns?: Readonly<Record<string, readonly CompanionTriggerRun[]>>;
-  companionCompactions?: Readonly<Record<string, readonly CompanionCompactionProposal[]>>;
+  companionMemoryRuns?: Readonly<Record<string, readonly CompanionMemoryRun[]>>;
   companionNotifications?: Readonly<Record<string, readonly CompanionNotificationDelivery[]>>;
   companionOutbox?: Readonly<Record<string, readonly CompanionOutboxItem[]>>;
   companionDrafts?: Readonly<Record<string, CompanionLocalDraft>>;
@@ -288,7 +288,7 @@ export const COMPANION_DETAIL_KEYS = [
   "companionMatters",
   "companionTriggers",
   "companionTriggerRuns",
-  "companionCompactions",
+  "companionMemoryRuns",
   "companionConfigs",
   "companionHotMemory",
   "companionNotifications",
@@ -342,7 +342,7 @@ export interface HostStore {
   loadNewerCompanionMessages?(companionId: string, limit?: number): Promise<void>;
   loadCompanionConfig?(companionId: string): Promise<CompanionInstanceConfig | null>;
   loadCompanionMatters?(companionId: string): Promise<CompanionMatter[]>;
-  loadCompanionHotMemory?(companionId: string): Promise<CompanionMemoryEntry[]>;
+  loadCompanionHotMemory?(companionId: string): Promise<CompanionMemoryOverview | null>;
   loadCompanionDelegations?(companionId: string): Promise<CompanionDelegation[]>;
   loadCompanionWorkers?(companionId: string): Promise<CompanionWorkerSession[]>;
   loadCompanionTurns?(companionId: string, limit?: number): Promise<CompanionTurn[]>;
@@ -350,7 +350,7 @@ export interface HostStore {
   loadCompanionPermissions?(companionId: string): Promise<CompanionPendingPermission[]>;
   loadCompanionTriggers?(companionId: string): Promise<CompanionTriggerRule[]>;
   loadCompanionTriggerRuns?(companionId: string, options?: { triggerId?: string; limit?: number }): Promise<CompanionTriggerRun[]>;
-  loadCompanionCompactions?(companionId: string): Promise<CompanionCompactionProposal[]>;
+  loadCompanionMemoryRuns?(companionId: string): Promise<CompanionMemoryRun[]>;
   loadCompanionNotificationDeliveries?(companionId: string, limit?: number): Promise<CompanionNotificationDelivery[]>;
   sendCompanionOutbox?(
     companionId: string,
@@ -517,7 +517,7 @@ const initial: HostState = {
   companionMatters: {},
   companionTriggers: {},
   companionTriggerRuns: {},
-  companionCompactions: {},
+  companionMemoryRuns: {},
   companionNotifications: {},
   companionOutbox: {},
   companionDrafts: {},
@@ -1127,7 +1127,7 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
         companionMatters: omitKey(s.companionMatters, e.companionId),
         companionTriggers: omitKey(s.companionTriggers, e.companionId),
         companionTriggerRuns: omitKey(s.companionTriggerRuns, e.companionId),
-        companionCompactions: omitKey(s.companionCompactions, e.companionId),
+        companionMemoryRuns: omitKey(s.companionMemoryRuns, e.companionId),
         companionNotifications: omitKey(s.companionNotifications, e.companionId),
         companionOutbox: omitKey(s.companionOutbox, e.companionId),
         companionDrafts: omitKey(s.companionDrafts, e.companionId),
@@ -1311,15 +1311,30 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
         companionTriggerRuns: { ...prevRuns, [e.run.companionId]: nextList },
       };
     }
-    case "companion.compaction.upserted": {
-      const prevCompactions = s.companionCompactions ?? {};
-      const existing = prevCompactions[e.proposal.companionId] ?? [];
-      const nextList = upsert(existing, e.proposal, (p) => p.proposalId === e.proposal.proposalId).sort(
+    case "companion.memory.run.upserted": {
+      const prevRuns = s.companionMemoryRuns ?? {};
+      const existing = prevRuns[e.run.companionId] ?? [];
+      const nextList = upsert(existing, e.run, (r) => r.runId === e.run.runId).sort(
         (a, b) => b.createdAt - a.createdAt,
       );
       return {
         ...s,
-        companionCompactions: { ...prevCompactions, [e.proposal.companionId]: nextList },
+        companionMemoryRuns: { ...prevRuns, [e.run.companionId]: nextList },
+      };
+    }
+    case "companion.memory.updated": {
+      const prevCompanions = s.companions ?? [];
+      const nextCompanions = prevCompanions.map((c) =>
+        c.companionId === e.companionId ? { ...c, memoryRevision: e.memoryRevision } : c,
+      );
+      const prevConfigs = s.companionConfigs ?? {};
+      const curCfg = prevConfigs[e.companionId];
+      return {
+        ...s,
+        companions: nextCompanions,
+        ...(curCfg
+          ? { companionConfigs: { ...prevConfigs, [e.companionId]: { ...curCfg, memoryRevision: e.memoryRevision } } }
+          : {}),
       };
     }
     case "companion.notification.delivered": {
@@ -5062,7 +5077,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 e.type === "companion.matter.upserted" ||
                 e.type === "companion.trigger.upserted" ||
                 e.type === "companion.triggerRun.created" ||
-                e.type === "companion.compaction.upserted" ||
+                e.type === "companion.memory.run.upserted" ||
+                e.type === "companion.memory.updated" ||
                 e.type === "companion.notification.delivered";
               const companionEventPid =
                 e.type === "companion.message.upserted"
@@ -5083,11 +5099,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                                 ? e.trigger.companionId
                                 : e.type === "companion.triggerRun.created"
                                   ? e.run.companionId
-                                  : e.type === "companion.compaction.upserted"
-                                    ? e.proposal.companionId
-                                    : e.type === "companion.notification.delivered"
-                                      ? e.delivery.companionId
-                                      : undefined;
+                                  : e.type === "companion.memory.run.upserted"
+                                    ? e.run.companionId
+                                    : e.type === "companion.memory.updated"
+                                      ? e.companionId
+                                      : e.type === "companion.notification.delivered"
+                                        ? e.delivery.companionId
+                                        : undefined;
               const convAgentId =
                 e.type === "item.upserted"
                   ? e.item.agentId
@@ -6886,14 +6904,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return matters;
     },
     async loadCompanionHotMemory(companionId) {
-      if (!client.companion) return [];
-      const entries = await client.companion.memory(companionId, { tier: "hot" });
+      if (!client.companion) return null;
+      const overview = await client.companion.memory(companionId);
       const scope = currentScope();
       const record: CachedCompanionHotMemoryRecord = {
         scope: scope ? cacheScopeKey(scope) : "anon",
         companionId,
-        markdown: entries.map((e) => `- [${e.topic}] ${e.text}`).join("\n"),
-        entries,
+        markdown: overview.hotContent,
+        overview,
         updatedAt: Date.now(),
         cachedAt: Date.now(),
       };
@@ -6901,15 +6919,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         void cache.putCompanionHotMemory?.(scope, {
           companionId,
           markdown: record.markdown,
-          entries: record.entries,
+          overview: record.overview,
           updatedAt: record.updatedAt,
         });
       }
       set(
-        { ...state, companionHotMemory: { ...(state.companionHotMemory ?? {}), [companionId]: record } },
+        {
+          ...state,
+          companionHotMemory: { ...(state.companionHotMemory ?? {}), [companionId]: record },
+          companionMemoryRuns: { ...(state.companionMemoryRuns ?? {}), [companionId]: overview.recentRuns },
+        },
         { companionIds: [companionId], treeChanged: false },
       );
-      return entries;
+      return overview;
     },
     async loadCompanionDelegations(companionId) {
       if (!client.companion) return [];
@@ -6974,14 +6996,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       );
       return runs;
     },
-    async loadCompanionCompactions(companionId) {
+    async loadCompanionMemoryRuns(companionId) {
       if (!client.companion) return [];
-      const compactions = await client.companion.compactions(companionId);
+      const runs = await client.companion.memoryRuns(companionId);
       set(
-        { ...state, companionCompactions: { ...(state.companionCompactions ?? {}), [companionId]: compactions } },
+        { ...state, companionMemoryRuns: { ...(state.companionMemoryRuns ?? {}), [companionId]: runs } },
         { companionIds: [companionId], treeChanged: false },
       );
-      return compactions;
+      return runs;
     },
     async loadCompanionNotificationDeliveries(companionId, limit) {
       if (!client.companion) return [];

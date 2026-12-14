@@ -107,7 +107,9 @@ interface WarmSessionEntry {
   effort: string | null;
   fast: boolean;
   permissionMode: PermissionMode;
-  workspaceRevision: string | null;
+  runtimeRevision: string | null;
+  memoryRevision: string | null;
+  memoryFileHashes: Record<string, string>;
   mcpDigest: string;
   untrustedSource: boolean;
   grantCap: "readonly_triage" | "standard";
@@ -182,6 +184,9 @@ export class CompanionDispatcher {
   private closed = false;
   private onDelegateTurnFinished:
     | ((delegationId: string, status: CompanionTurn["status"], error: string | null) => void)
+    | null = null;
+  private onMemoryTurnLifecycle:
+    | ((companionId: string, trigger: "chat_turn" | "idle_close" | "matter_resolved") => void)
     | null = null;
 
   constructor(options: {
@@ -441,10 +446,29 @@ export class CompanionDispatcher {
 
     const dir = join(this.dataDir, "library", "companions", companion.companionId, opts.role);
     mkdirSync(dir, { recursive: true });
+
+    // L0 Guaranteed Delivery of private MEMORY.md (<= 4 KiB, secret-scanned) for main trusted sessions.
+    // Intentionally excluded from `digest` so memory edits NEVER invalidate warm sessions or nativeRef.
+    let effectiveL0 = adoption.l0Bootstrap ?? "";
+    if (opts.role === "main" && opts.allowCompanionMcp) {
+      try {
+        const hot = this.sync.readSafeHotMemory(companion.workspacePath);
+        if (hot.content) {
+          const memBlock = [
+            "## Private Memory (MEMORY.md — strictly private to this Companion)",
+            hot.content,
+          ].join("\n");
+          effectiveL0 = effectiveL0 ? `${effectiveL0}\n\n${memBlock}` : memBlock;
+        }
+      } catch {
+        // Ignore unreadable memory directory during launch
+      }
+    }
+
     return {
       library: {
-        instructions: adoption.l0Bootstrap ?? "",
-        ...(adoption.l0Bootstrap ? { l0Bootstrap: adoption.l0Bootstrap } : {}),
+        instructions: effectiveL0,
+        ...(effectiveL0 ? { l0Bootstrap: effectiveL0 } : {}),
         skills: adoption.skills,
         hooks: [],
         servers,
@@ -463,7 +487,7 @@ export class CompanionDispatcher {
       fast: boolean;
       permissionMode: PermissionMode;
     },
-    workspaceRevision: string | null,
+    runtimeRevision: string | null,
     mcpDigest: string,
   ): string {
     return createHash("sha256")
@@ -474,7 +498,7 @@ export class CompanionDispatcher {
           effort: resolved.effort,
           fast: resolved.fast,
           permissionMode: resolved.permissionMode,
-          workspaceRevision,
+          runtimeRevision,
           mcpDigest,
         }),
       )
@@ -582,7 +606,11 @@ export class CompanionDispatcher {
 
     const defaults = this.registry.getDefaults();
     const synced = this.sync.syncWorkspace(companion, defaults);
-    const updatedCompanion: CompanionInstanceConfig = { ...companion, workspaceRevision: synced.workspaceRevision };
+    const updatedCompanion: CompanionInstanceConfig = {
+      ...companion,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
+    };
 
     // If steering an active Main session turn
     const warm = this.warmMainSessions.get(companion.companionId);
@@ -600,7 +628,11 @@ export class CompanionDispatcher {
       this.repo.write(() => {
         const seq = this.repo.nextCompanionMessageSeq(companion.companionId);
         const nextLastRead = Math.max(updatedCompanion.lastReadSeq ?? 0, seq);
-        if (synced.workspaceRevision !== companion.workspaceRevision || nextLastRead !== (companion.lastReadSeq ?? 0)) {
+        if (
+          synced.runtimeRevision !== companion.runtimeRevision ||
+          synced.memoryRevision !== companion.memoryRevision ||
+          nextLastRead !== (companion.lastReadSeq ?? 0)
+        ) {
           this.repo.saveCompanion({ ...updatedCompanion, lastReadSeq: nextLastRead });
         }
         const msg: CompanionPublicMessage = {
@@ -662,7 +694,8 @@ export class CompanionDispatcher {
       nativeSessionId: warm?.nativeRef?.nativeId ?? companion.nativeRef?.nativeId ?? null,
       sessionResetReason: null,
       sessionContinuity: null,
-      workspaceRevision: synced.workspaceRevision,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
       inputPreview: (cmd.text || userArtifacts.map((a) => `[${a.name}]`).join(" ")).slice(0, 400),
       originMessageId: messageId,
       traceRelPath: `traces/${turnId}.jsonl`,
@@ -682,7 +715,11 @@ export class CompanionDispatcher {
     this.repo.write(() => {
       const seq = this.repo.nextCompanionMessageSeq(companion.companionId);
       const nextLastRead = Math.max(updatedCompanion.lastReadSeq ?? 0, seq);
-      if (synced.workspaceRevision !== companion.workspaceRevision || nextLastRead !== (companion.lastReadSeq ?? 0)) {
+      if (
+        synced.runtimeRevision !== companion.runtimeRevision ||
+        synced.memoryRevision !== companion.memoryRevision ||
+        nextLastRead !== (companion.lastReadSeq ?? 0)
+      ) {
         this.repo.saveCompanion({ ...updatedCompanion, lastReadSeq: nextLastRead });
       }
       const userMsg: CompanionPublicMessage = {
@@ -771,7 +808,8 @@ export class CompanionDispatcher {
       model: resolved.model,
       nativeSessionId: null,
       sessionResetReason: null,
-      workspaceRevision: synced.workspaceRevision,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
       inputPreview: input.promptText.slice(0, 400),
       traceRelPath: `traces/${turnId}.jsonl`,
       toolCount: 0,
@@ -807,6 +845,26 @@ export class CompanionDispatcher {
     cb: ((delegationId: string, status: CompanionTurn["status"], error: string | null) => void) | null,
   ): void {
     this.onDelegateTurnFinished = cb;
+  }
+
+  attachMemoryLifecycleCallback(
+    cb: ((companionId: string, trigger: "chat_turn" | "idle_close" | "matter_resolved") => void) | null,
+  ): void {
+    this.onMemoryTurnLifecycle = cb;
+  }
+
+  enqueueInternalWake(input: {
+    companionId: string;
+    priority: CompanionPriority;
+    promptText: string;
+    inputPreview?: string;
+  }): { turnId: string } {
+    return this.enqueueMainTurn({
+      companionId: input.companionId,
+      priority: input.priority,
+      sourceKind: "internal_wake",
+      promptText: input.promptText,
+    });
   }
 
   getCapacityCounts(): { active: number; queued: number } {
@@ -857,7 +915,8 @@ export class CompanionDispatcher {
       model: resolved.model,
       nativeSessionId: null,
       sessionResetReason: null,
-      workspaceRevision: synced.workspaceRevision,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
       inputPreview: input.promptText.slice(0, 400),
       traceRelPath: `traces/${turnId}.jsonl`,
       toolCount: 0,
@@ -980,7 +1039,11 @@ export class CompanionDispatcher {
 
     const defaults = this.registry.getDefaults();
     const synced = this.sync.syncWorkspace(companion, defaults);
-    const updatedCompanion: CompanionInstanceConfig = { ...companion, workspaceRevision: synced.workspaceRevision };
+    const updatedCompanion: CompanionInstanceConfig = {
+      ...companion,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
+    };
     const resolved = resolveCompanionExecution({ defaults, companion: updatedCompanion, role: "main", executors: this.executors });
     const ts = this.now();
     const newTurnId = newId("cturn");
@@ -1002,7 +1065,8 @@ export class CompanionDispatcher {
       nativeSessionId: this.warmMainSessions.get(companion.companionId)?.nativeRef?.nativeId ?? companion.nativeRef?.nativeId ?? null,
       sessionResetReason: null,
       sessionContinuity: null,
-      workspaceRevision: synced.workspaceRevision,
+      runtimeRevision: synced.runtimeRevision,
+      memoryRevision: synced.memoryRevision,
       inputPreview: promptText.slice(0, 400),
       originMessageId: prev.originMessageId ?? null,
       traceRelPath: `traces/${newTurnId}.jsonl`,
@@ -1020,7 +1084,10 @@ export class CompanionDispatcher {
     };
 
     this.repo.write(() => {
-      if (synced.workspaceRevision !== companion.workspaceRevision) {
+      if (
+        synced.runtimeRevision !== companion.runtimeRevision ||
+        synced.memoryRevision !== companion.memoryRevision
+      ) {
         this.repo.saveCompanion(updatedCompanion);
       }
       this.repo.saveCompanionTurn(nextTurn);
@@ -1136,6 +1203,7 @@ export class CompanionDispatcher {
       taskId,
       matterId: cmd.matterId ?? null,
       coordinationId: cmd.coordinationId ?? null,
+      ...(cmd.workspaceRef !== undefined ? { workspaceRef: cmd.workspaceRef } : {}),
       title: cmd.title,
       brief: cmd.brief,
       scratchRelDir,
@@ -1169,7 +1237,8 @@ export class CompanionDispatcher {
       model: resolved.model,
       nativeSessionId: null,
       sessionResetReason: null,
-      workspaceRevision: companion.workspaceRevision,
+      runtimeRevision: companion.runtimeRevision,
+      memoryRevision: companion.memoryRevision,
       inputPreview: cmd.brief.slice(0, 400),
       traceRelPath: `traces/${turnId}.jsonl`,
       toolCount: 0,
@@ -1245,7 +1314,8 @@ export class CompanionDispatcher {
       model: worker.model,
       nativeSessionId: null,
       sessionResetReason: null,
-      workspaceRevision: companion.workspaceRevision,
+      runtimeRevision: companion.runtimeRevision,
+      memoryRevision: companion.memoryRevision,
       inputPreview: cmd.text.slice(0, 400),
       traceRelPath: `traces/${turnId}.jsonl`,
       toolCount: 0,
@@ -1557,7 +1627,8 @@ export class CompanionDispatcher {
       grantCap: input.grantCap,
       untrustedSource: input.untrustedSource,
       workspacePath: companion.workspacePath,
-      workspaceRevision: companion.workspaceRevision,
+      runtimeRevision: companion.runtimeRevision,
+      memoryRevision: companion.memoryRevision,
       outputDirectory: outDir,
       scratchRelDir: input.scratchRelDir ?? null,
       workerId: workerId ?? null,
@@ -1606,22 +1677,54 @@ export class CompanionDispatcher {
     let thoughtStartedAt: number | null = null;
     let thoughtDurationMs = 0;
     let lastEventAt = this.now();
+    // Buffers ONLY final post-tool assistant text (NEVER reasoning or tool stdout) for chat/cli dual-plane fallback.
+    const fallbackTextByKey = new Map<string, string>();
+    const fallbackTextOrder: string[] = [];
+    const resetFallbackBuffer = () => {
+      fallbackTextByKey.clear();
+      fallbackTextOrder.length = 0;
+    };
+    const appendFallbackDelta = (key: string, delta: string) => {
+      if (!fallbackTextByKey.has(key)) fallbackTextOrder.push(key);
+      fallbackTextByKey.set(key, (fallbackTextByKey.get(key) ?? "") + delta);
+    };
+    const setFallbackDone = (key: string, text: string) => {
+      if (!fallbackTextByKey.has(key)) fallbackTextOrder.push(key);
+      fallbackTextByKey.set(key, text);
+    };
+    const collectFallbackText = (): string | null => {
+      const parts = fallbackTextOrder
+        .map((k) => (fallbackTextByKey.get(k) ?? "").trim())
+        .filter(Boolean);
+      const joined = parts.join("\n\n").trim();
+      return joined || null;
+    };
 
     try {
       const synced = this.sync.syncWorkspace(companion, defaults);
-      const workspaceRevisionChanged = synced.workspaceRevision !== companion.workspaceRevision;
-      if (workspaceRevisionChanged) {
+      const runtimeRevisionChanged = synced.runtimeRevision !== companion.runtimeRevision;
+      const memoryRevisionChanged = synced.memoryRevision !== companion.memoryRevision;
+      if (runtimeRevisionChanged) {
         companion = {
           ...companion,
-          workspaceRevision: synced.workspaceRevision,
+          runtimeRevision: synced.runtimeRevision,
+          memoryRevision: synced.memoryRevision,
           nativeRef: null,
           nativeSessionConfigHash: null,
           updatedAt: this.now(),
         };
         this.repo.write(() => this.repo.saveCompanion(companion));
         if (!warm) {
-          sessionResetReason = "workspace_revision_changed";
+          sessionResetReason = "runtime_revision_changed";
         }
+      } else if (memoryRevisionChanged) {
+        // Soft sync ONLY: update memoryRevision without touching nativeRef or warm session!
+        companion = {
+          ...companion,
+          memoryRevision: synced.memoryRevision,
+          updatedAt: this.now(),
+        };
+        this.repo.write(() => this.repo.saveCompanion(companion));
       }
 
       const resolved = resolveCompanionExecution({
@@ -1646,10 +1749,10 @@ export class CompanionDispatcher {
         allowCompanionMcp,
       });
       const configHash = allowCompanionMcp
-        ? this.computeMainSessionConfigHash(resolved, synced.workspaceRevision, companionLibrary.digest)
+        ? this.computeMainSessionConfigHash(resolved, synced.runtimeRevision, companionLibrary.digest)
         : null;
 
-      // Check warm session compatibility & workspaceRevision continuity
+      // Check warm session compatibility & runtimeRevision continuity (memory edits NEVER reset warm sessions!)
       if (warm) {
         if (warm.idleTimer) {
           clearTimeout(warm.idleTimer);
@@ -1660,8 +1763,8 @@ export class CompanionDispatcher {
           await this.closeWarmSession(warm, sessionResetReason);
           warmMap.delete(warmKey);
           warm = null;
-        } else if (warm.workspaceRevision !== synced.workspaceRevision) {
-          sessionResetReason = "workspace_revision_changed";
+        } else if (warm.runtimeRevision !== synced.runtimeRevision) {
+          sessionResetReason = "runtime_revision_changed";
           await this.closeWarmSession(warm, sessionResetReason);
           warmMap.delete(warmKey);
           warm = null;
@@ -1818,7 +1921,9 @@ export class CompanionDispatcher {
           effort: resolved.effort,
           fast: resolved.fast,
           permissionMode: resolved.permissionMode,
-          workspaceRevision: synced.workspaceRevision,
+          runtimeRevision: synced.runtimeRevision,
+          memoryRevision: synced.memoryRevision,
+          memoryFileHashes: { ...synced.memoryFileHashes },
           mcpDigest: companionLibrary.digest,
           untrustedSource: input.untrustedSource,
           grantCap: input.grantCap,
@@ -1857,7 +1962,8 @@ export class CompanionDispatcher {
             nativeSessionId: warm?.nativeRef?.nativeId ?? null,
             sessionResetReason,
             sessionContinuity,
-            workspaceRevision: synced.workspaceRevision,
+            runtimeRevision: synced.runtimeRevision,
+            memoryRevision: synced.memoryRevision,
             lastEventAt: startTs,
             startedAt: startTs,
           });
@@ -1888,10 +1994,33 @@ export class CompanionDispatcher {
 
       this.emitPhase(companionId, turnId, "thinking", { startedAt: startTs, lastEventAt: startTs });
 
-      // Raw prompt pass-through (zero prompt assembly!)
+      // Raw prompt pass-through + lightweight 1-line external memory delta hint on warm session reuse
+      let effectivePromptText = input.promptText;
+      if (
+        role === "main" &&
+        sessionContinuity === "warm_reused" &&
+        warm.memoryRevision !== null &&
+        warm.memoryRevision !== synced.memoryRevision
+      ) {
+        const changedMemFiles: string[] = [];
+        const allKeys = new Set([...Object.keys(warm.memoryFileHashes), ...Object.keys(synced.memoryFileHashes)]);
+        for (const rel of [...allKeys].sort()) {
+          if (warm.memoryFileHashes[rel] !== synced.memoryFileHashes[rel]) {
+            changedMemFiles.push(rel);
+          }
+        }
+        if (changedMemFiles.length > 0) {
+          const preview = changedMemFiles.slice(0, 6).join(", ");
+          const more = changedMemFiles.length > 6 ? ` (+${changedMemFiles.length - 6} more)` : "";
+          const hint = `[Memory updated since last turn: ${preview}${more} — re-read if relevant]`;
+          effectivePromptText = effectivePromptText ? `${hint}\n\n${effectivePromptText}` : hint;
+        }
+        warm.memoryRevision = synced.memoryRevision;
+        warm.memoryFileHashes = { ...synced.memoryFileHashes };
+      }
       const resolvedAttachments = this.resolveTurnAttachments(input.attachments);
       const turnInput: TurnInput = {
-        text: input.promptText,
+        text: effectivePromptText,
         mentions: [],
         ...(resolvedAttachments.length > 0 ? { attachments: resolvedAttachments } : {}),
       };
@@ -2145,6 +2274,9 @@ export class CompanionDispatcher {
           continue;
         }
         if (ev.type === "text.delta" || ev.type === "reasoning.delta") {
+          if (ev.type === "text.delta") {
+            appendFallbackDelta(ev.key, ev.delta);
+          }
           queueDelta(ev.type, ev.key, ev.delta);
           continue;
         }
@@ -2153,6 +2285,7 @@ export class CompanionDispatcher {
 
         if (ev.type === "tool.started") {
           finishReasoningSpan();
+          resetFallbackBuffer();
           toolCount += 1;
           activeToolTitle = ev.title ? ev.title.slice(0, 160) : null;
           const phaseKind = ev.toolKind === "read" || ev.toolKind === "search" ? "reading_memory" : "working";
@@ -2163,7 +2296,26 @@ export class CompanionDispatcher {
             thoughtDurationMs,
             lastEventAt,
           });
-          const toolText = `${ev.title ?? ""} ${JSON.stringify(ev.input ?? "")}`.toLowerCase();
+          const rawToolStr = `${ev.title ?? ""} ${JSON.stringify(ev.input ?? "")}`;
+          const toolText = rawToolStr.toLowerCase();
+          // Passively record SQLite memory heat stats when read/search tools inspect MEMORY.md or memory/*.md
+          if (role === "main" && (ev.toolKind === "read" || ev.toolKind === "search" || !ev.toolKind)) {
+            const touched = new Set<string>();
+            if (/\bmemory\.md\b/i.test(rawToolStr)) touched.add("MEMORY.md");
+            for (const m of rawToolStr.matchAll(/memory\/([a-zA-Z0-9_\-\u4e00-\u9fff]+\.md)/g)) {
+              if (m[1]) touched.add(`memory/${m[1]}`);
+            }
+            if (touched.size > 0) {
+              const at = this.now();
+              for (const rel of touched) {
+                try {
+                  this.repo.recordCompanionMemoryAccess(companionId, rel, at);
+                } catch {
+                  // Best-effort passive stat tracking
+                }
+              }
+            }
+          }
           for (const skillName of knownSkillNames) {
             const lower = skillName.toLowerCase();
             if (
@@ -2279,6 +2431,7 @@ export class CompanionDispatcher {
 
         if (ev.type === "text.done" || ev.type === "reasoning.done") {
           if (ev.type === "reasoning.done") finishReasoningSpan();
+          if (ev.type === "text.done") setFallbackDone(ev.key, ev.text);
           appendTraceLine({ type: ev.type, key: ev.key, text: ev.text });
           continue;
         }
@@ -2349,9 +2502,22 @@ export class CompanionDispatcher {
       flushCoalescedDelta();
       await closeTraceStream();
 
-      // Persist latest nativeRef on standard main session completion for cross-idle & cross-restart resume
+      // Persist latest nativeRef and post-turn memory snapshot so self-edits inside this turn don't emit a redundant delta hint next turn
       if (allowCompanionMcp && warm.nativeRef) {
         this.persistCompanionNativeRef(companionId, warm.nativeRef, configHash);
+      }
+      if (role === "main") {
+        try {
+          const postMem = this.sync.computeMemorySnapshot(companion.workspacePath);
+          warm.memoryRevision = postMem.memoryRevision;
+          warm.memoryFileHashes = { ...postMem.memoryFileHashes };
+          if (postMem.memoryRevision !== companion.memoryRevision) {
+            companion = { ...companion, memoryRevision: postMem.memoryRevision, updatedAt: this.now() };
+            this.repo.write(() => this.repo.saveCompanion(companion));
+          }
+        } catch {
+          // ignore unreadable workspace after turn
+        }
       }
 
       // Re-probe discovered skills post-turn
@@ -2397,6 +2563,13 @@ export class CompanionDispatcher {
           const capturedWarm = warm;
           warm.idleTimer = setTimeout(() => {
             if (warmMap.get(warmKey) === capturedWarm && !capturedWarm.busy) {
+              if (role === "main") {
+                try {
+                  this.onMemoryTurnLifecycle?.(companionId, "idle_close");
+                } catch {
+                  // best-effort silent organize hook
+                }
+              }
               warmMap.delete(warmKey);
               void this.closeWarmSession(capturedWarm, "idle_close");
             }
@@ -2415,6 +2588,7 @@ export class CompanionDispatcher {
       }
 
       const endTs = this.now();
+      const fallbackText = collectFallbackText();
       this.finalizeTurnRecord(turnId, {
         status: turnStatus,
         error: turnError,
@@ -2423,7 +2597,16 @@ export class CompanionDispatcher {
         plan: activePlan,
         thoughtDurationMs: thoughtDurationMs > 0 ? thoughtDurationMs : null,
         lastEventAt,
+        fallbackText,
       });
+
+      if (role === "main" && turnStatus === "completed" && (input.sourceKind === "chat" || input.sourceKind === "cli")) {
+        try {
+          this.onMemoryTurnLifecycle?.(companionId, "chat_turn");
+        } catch {
+          // best-effort silent organize hook
+        }
+      }
 
       if (role === "worker" && workerId) {
         this.finalizeWorkerTurn(workerId, turnStatus, turnError, endTs);
@@ -2445,17 +2628,28 @@ export class CompanionDispatcher {
       plan?: CompanionPlanStep[];
       thoughtDurationMs?: number | null;
       lastEventAt?: number | null;
+      fallbackText?: string | null;
     },
   ): void {
     this.repo.write(() => {
       const turn = this.repo.companionTurn(turnId);
       if (!turn) return;
-      const publicDelivery = turn.publicDelivery ?? "missing";
+      const isUserInitiated = turn.sourceKind === "chat" || turn.sourceKind === "cli";
+      const cleanFallback = outcome.fallbackText?.trim() || null;
+      const shouldFallbackPublish =
+        turn.publicDelivery === null &&
+        isUserInitiated &&
+        outcome.status === "completed" &&
+        cleanFallback !== null;
+
+      const publicDelivery: CompanionTurn["publicDelivery"] = shouldFallbackPublish
+        ? "fallback_published"
+        : (turn.publicDelivery ?? "missing");
       const isFailedLike =
         outcome.status === "failed" ||
         outcome.status === "unknown" ||
         outcome.status === "cancelled" ||
-        (publicDelivery === "missing" && (turn.sourceKind === "chat" || turn.sourceKind === "cli"));
+        (publicDelivery === "missing" && isUserInitiated);
       const classified = isFailedLike
         ? classifyCompanionFailure(outcome.error, { status: outcome.status, publicDelivery })
         : null;
@@ -2475,13 +2669,45 @@ export class CompanionDispatcher {
       };
       this.repo.saveCompanionTurn(updatedTurn);
 
-      // Dual-plane enforcement: user-facing turns without explicit publish or silence record
-      // publicDelivery: "missing" with a restrained system notice — NEVER leaking raw stdout!
-      if (
-        publicDelivery === "missing" &&
-        (turn.sourceKind === "chat" || turn.sourceKind === "cli") &&
-        outcome.status !== "cancelled"
-      ) {
+      // Dual-plane user-turn fallback: when a chat/cli turn completes cleanly with final assistant
+      // text (excluding reasoning & tool logs) but forgot `companion publish`, publish it gracefully as an answer.
+      // Background turns NEVER fall back and still strictly require explicit `publish` or `turn silence`.
+      if (shouldFallbackPublish && cleanFallback) {
+        const seq = this.repo.nextCompanionMessageSeq(turn.companionId);
+        const fallbackMsg: CompanionPublicMessage = {
+          messageId: newId("cmsg"),
+          seq,
+          companionId: turn.companionId,
+          hostId: this.hostId,
+          turnId: turn.turnId,
+          role: "companion",
+          intent: "answer",
+          mood: null,
+          text: cleanFallback,
+          sourceKind: turn.sourceKind === "cli" ? "cli" : "chat",
+          sourceLabel: null,
+          matterId: null,
+          urgency: "normal",
+          choices: [],
+          refs: [],
+          artifacts: [],
+          execSummary: {
+            durationMs: Math.max(0, outcome.endedAt - (turn.startedAt ?? turn.queuedAt)),
+            toolCount: outcome.toolCount,
+            workerCount: 0,
+            delegationCount: 0,
+            publicDelivery: "fallback_published",
+          },
+          clientCommandId: null,
+          createdAt: outcome.endedAt,
+        };
+        this.repo.saveCompanionMessage(fallbackMsg);
+        return;
+      }
+
+      // Dual-plane enforcement: failed/empty user-facing turns without explicit publish or fallback
+      // record publicDelivery: "missing" with a restrained system recovery notice.
+      if (publicDelivery === "missing" && isUserInitiated && outcome.status !== "cancelled") {
         const seq = this.repo.nextCompanionMessageSeq(turn.companionId);
         const noticeText = outcome.error
           ? `Turn ended without a public reply (${outcome.error}).`
@@ -2751,7 +2977,8 @@ export class CompanionDispatcher {
       grantCap: principal.grantCap ?? "standard",
       untrustedSource: principal.untrustedSource ?? false,
       workspacePath: companion.workspacePath,
-      workspaceRevision: companion.workspaceRevision,
+      runtimeRevision: companion.runtimeRevision,
+      memoryRevision: companion.memoryRevision,
       outputDirectory: companionTurnOutputDir(this.dataDir, companionId, principal.turnId),
       scratchRelDir: worker?.scratchRelDir ?? null,
       workerId: principal.workerId ?? null,

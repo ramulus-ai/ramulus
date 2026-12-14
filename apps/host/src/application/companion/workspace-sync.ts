@@ -33,8 +33,10 @@ import {
 } from "@ramulus/core";
 import {
   CODEX_INSTRUCTION_LIMIT_BYTES,
-  computeInstructionBudget,
+  COMPANION_HOT_MEMORY_MAX_BYTES,
   COMPANION_WORKSPACE_SUBDIRS,
+  computeInstructionBudget,
+  renderDefaultMemoryMd,
   renderManagedAgentsSection,
   renderSoulMd,
   scanMemorySecrets,
@@ -65,8 +67,17 @@ export interface SkillConflictEntry {
   conflictReason: string;
 }
 
+export interface CompanionMemoryHashSnapshot {
+  memoryRevision: string;
+  memoryFileHashes: Record<string, string>;
+  secretWarnings: Record<string, string>;
+}
+
 export interface CompanionWorkspaceSyncResult {
-  workspaceRevision: string;
+  runtimeRevision: string;
+  memoryRevision: string;
+  memoryFileHashes: Record<string, string>;
+  memorySecretWarnings: Record<string, string>;
   instructionBudget: CompanionCapabilityStatus["instructionBudget"];
   skillRoots: string[];
   skillConflicts: SkillConflictEntry[];
@@ -100,8 +111,8 @@ export function companionDelegationDir(dataDir: string, companionId: string, del
   return resolve(companionStateDir(dataDir, companionId), "delegations", delegationId);
 }
 
-export function companionCompactionSnapshotDir(dataDir: string, companionId: string, snapshotId: string): string {
-  return resolve(companionStateDir(dataDir, companionId), "compaction-snapshots", snapshotId);
+export function companionMemorySnapshotDir(dataDir: string, companionId: string, snapshotId: string): string {
+  return resolve(companionStateDir(dataDir, companionId), "memory-snapshots", snapshotId);
 }
 
 export function isPathInside(realRoot: string, realTarget: string): boolean {
@@ -328,7 +339,7 @@ export class CompanionWorkspaceSyncService {
   ensureStateDirectories(companionId: string): string {
     const stateRoot = companionStateDir(this.dataDir, companionId);
     mkdirSync(stateRoot, { recursive: true, mode: 0o700 });
-    for (const sub of ["artifacts", "attachments", "turns", "delegations", "traces", "compaction-snapshots"]) {
+    for (const sub of ["artifacts", "attachments", "turns", "delegations", "traces", "memory-snapshots"]) {
       mkdirSync(join(stateRoot, sub), { recursive: true, mode: 0o700 });
     }
     return stateRoot;
@@ -348,7 +359,8 @@ export class CompanionWorkspaceSyncService {
           status: companion.status,
           workspacePath: companion.workspacePath,
           isCustomDirectory: companion.isCustomDirectory,
-          workspaceRevision: companion.workspaceRevision,
+          runtimeRevision: companion.runtimeRevision,
+          memoryRevision: companion.memoryRevision,
           updatedAt: companion.updatedAt,
         },
         null,
@@ -576,56 +588,126 @@ export class CompanionWorkspaceSyncService {
     // 3. MEMORY.md (create if missing; preserve user edits)
     const memTarget = assertCompanionPathContained(realRoot, "MEMORY.md", { allowMissing: true });
     if (!existsSync(memTarget.absPath)) {
-      atomicWriteText(memTarget.absPath, "# Memory\n\n");
+      atomicWriteText(memTarget.absPath, renderDefaultMemoryMd());
       this.statCache.delete(memTarget.absPath);
     }
 
-    // 3b. Secret scanner on SOUL.md, MEMORY.md, and memory/*.md
-    for (const rel of ["SOUL.md", "MEMORY.md"]) {
-      const target = assertCompanionPathContained(realRoot, rel, { allowMissing: true });
-      if (existsSync(target.absPath)) {
-        const text = readFileSync(target.absPath, "utf8");
-        const scan = scanMemorySecrets(text);
-        if (!scan.ok) {
-          throw new CommandError("secret_rejected", `${rel}: ${scan.reason}`);
-        }
+    // 3b. Secret scanner on SOUL.md (hard block) + MEMORY.md & memory/*.md (containment check + non-inject warning)
+    const soulScanTarget = assertCompanionPathContained(realRoot, "SOUL.md", { allowMissing: true });
+    if (existsSync(soulScanTarget.absPath)) {
+      const text = readFileSync(soulScanTarget.absPath, "utf8");
+      const scan = scanMemorySecrets(text);
+      if (!scan.ok) {
+        throw new CommandError("secret_rejected", `SOUL.md: ${scan.reason}`);
       }
     }
-    const memDirTarget = assertCompanionPathContained(realRoot, "memory", { allowMissing: true });
-    if (existsSync(memDirTarget.absPath) && statSync(memDirTarget.absPath).isDirectory()) {
-      for (const name of readdirSync(memDirTarget.absPath)) {
-        if (!name.endsWith(".md") || name.startsWith(".")) continue;
-        const child = assertCompanionPathContained(realRoot, `memory/${name}`, { allowMissing: true });
-        if (existsSync(child.absPath) && statSync(child.absPath).isFile()) {
-          const text = readFileSync(child.absPath, "utf8");
-          const scan = scanMemorySecrets(text);
-          if (!scan.ok) {
-            throw new CommandError("secret_rejected", `memory/${name}: ${scan.reason}`);
-          }
-        }
-      }
-    }
+    const memSnap = this.computeMemorySnapshot(realRoot);
 
     // 4. Native per-executor skill roots with ownership ledger
     const { skillRoots, skillConflicts, ledgerEntries } = this.syncNativeSkillRoots(companion, defaults);
 
-    // 5. Instruction budget + workspaceRevision
+    // 5. Instruction budget + split runtimeRevision & memoryRevision
     const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
     const budget = computeInstructionBudget(
       this.activeInstructionParts(companion, defaults, mainExec),
       CODEX_INSTRUCTION_LIMIT_BYTES,
     );
-    const revision = this.computeWorkspaceRevision(realRoot, companion, defaults, ledgerEntries);
+    const runtimeRevision = this.computeRuntimeRevision(realRoot, companion, defaults, ledgerEntries);
 
     return {
-      workspaceRevision: revision,
+      runtimeRevision,
+      memoryRevision: memSnap.memoryRevision,
+      memoryFileHashes: memSnap.memoryFileHashes,
+      memorySecretWarnings: memSnap.secretWarnings,
       instructionBudget: budget,
       skillRoots,
       skillConflicts,
     };
   }
 
-  computeWorkspaceRevision(
+  /**
+   * Reads `MEMORY.md` safely for L0 Guidance injection on session start/resume.
+   * Enforces symlink containment, secret scanning (never injects tainted content), and <= 4 KiB budget.
+   */
+  readSafeHotMemory(companionDir: string): { content: string | null; bytes: number; secretWarning: string | null } {
+    const checked = assertCompanionPathContained(companionDir, "MEMORY.md", { allowMissing: true });
+    if (!existsSync(checked.absPath) || !statSync(checked.absPath).isFile()) {
+      return { content: null, bytes: 0, secretWarning: null };
+    }
+    const raw = readFileSync(checked.absPath, "utf8");
+    const bytes = utf8ByteLength(raw);
+    const scan = scanMemorySecrets(raw);
+    if (!scan.ok) {
+      return { content: null, bytes, secretWarning: scan.reason };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === renderDefaultMemoryMd().trim()) {
+      return { content: null, bytes, secretWarning: null };
+    }
+    if (bytes <= COMPANION_HOT_MEMORY_MAX_BYTES) {
+      return { content: trimmed, bytes, secretWarning: null };
+    }
+    // Trim cleanly on line boundaries if user manually edited MEMORY.md above 4 KiB
+    const lines = trimmed.split("\n");
+    const kept: string[] = [];
+    let used = 0;
+    for (const line of lines) {
+      const lineBytes = utf8ByteLength(`${line}\n`);
+      if (used + lineBytes > COMPANION_HOT_MEMORY_MAX_BYTES - 96) break;
+      kept.push(line);
+      used += lineBytes;
+    }
+    kept.push("<!-- truncated at 4 KiB hot memory limit; read MEMORY.md directly for full text -->");
+    return { content: kept.join("\n"), bytes, secretWarning: null };
+  }
+
+  /**
+   * Computes `memoryRevision` and per-file SHA-256 hashes strictly over `MEMORY.md` and `memory/*.md`.
+   * Also checks symlink containment (throws invalid_path on escaping symlink) and collects secret warnings.
+   */
+  computeMemorySnapshot(companionDir: string): CompanionMemoryHashSnapshot {
+    const hash = createHash("sha256");
+    const memoryFileHashes: Record<string, string> = {};
+    const secretWarnings: Record<string, string> = {};
+
+    const visit = (rel: string) => {
+      const checked = assertCompanionPathContained(companionDir, rel, { allowMissing: true });
+      if (!existsSync(checked.absPath) || !statSync(checked.absPath).isFile()) return;
+      const cached = this.readCachedText(checked.absPath);
+      if (!cached) return;
+      const scan = scanMemorySecrets(cached.text);
+      if (!scan.ok) {
+        secretWarnings[rel] = scan.reason;
+      }
+      const fileHash = createHash("sha256").update(cached.text, "utf8").digest("hex").slice(0, 16);
+      memoryFileHashes[rel] = fileHash;
+      hash.update(`M:${rel}:${fileHash}\n`);
+    };
+
+    visit("MEMORY.md");
+
+    const memDirCheck = assertCompanionPathContained(companionDir, "memory", { allowMissing: true });
+    if (existsSync(memDirCheck.absPath) && statSync(memDirCheck.absPath).isDirectory()) {
+      const names = readdirSync(memDirCheck.absPath)
+        .filter((n) => !n.startsWith(".") && n.endsWith(".md"))
+        .sort();
+      for (const name of names) {
+        visit(`memory/${name}`);
+      }
+    }
+
+    return {
+      memoryRevision: hash.digest("hex"),
+      memoryFileHashes,
+      secretWarnings,
+    };
+  }
+
+  /**
+   * Computes `runtimeRevision` over structural runtime config (AGENTS.md, SOUL.md, triggers, skills, executor/permissions).
+   * Intentionally excludes MEMORY.md and memory/*.md so memory edits NEVER reset warm native sessions.
+   */
+  computeRuntimeRevision(
     companionDir: string,
     companion: CompanionInstanceConfig,
     defaults: HostCompanionDefaults,
@@ -646,22 +728,19 @@ export class CompanionWorkspaceSyncService {
 
     addFile("AGENTS.md");
     addFile("SOUL.md");
-    addFile("MEMORY.md");
 
-    for (const dirRel of ["memory", "triggers"]) {
-      try {
-        const dirCheck = assertCompanionPathContained(companionDir, dirRel, { allowMissing: true });
-        if (existsSync(dirCheck.absPath) && statSync(dirCheck.absPath).isDirectory()) {
-          const names = readdirSync(dirCheck.absPath)
-            .filter((n) => !n.startsWith(".") && (n.endsWith(".md") || n.endsWith(".yaml") || n.endsWith(".yml")))
-            .sort();
-          for (const name of names) {
-            addFile(`${dirRel}/${name}`);
-          }
+    try {
+      const dirCheck = assertCompanionPathContained(companionDir, "triggers", { allowMissing: true });
+      if (existsSync(dirCheck.absPath) && statSync(dirCheck.absPath).isDirectory()) {
+        const names = readdirSync(dirCheck.absPath)
+          .filter((n) => !n.startsWith(".") && (n.endsWith(".yaml") || n.endsWith(".yml")))
+          .sort();
+        for (const name of names) {
+          addFile(`triggers/${name}`);
         }
-      } catch {
-        // ignore
       }
+    } catch {
+      // ignore
     }
 
     const ledger = ledgerEntries ?? this.readSkillLedger(companion.companionId);
@@ -759,7 +838,8 @@ export class CompanionWorkspaceSyncService {
     const effectivePerm = companion.permissionMode ?? defaults.permissionMode;
     return {
       companionId: companion.companionId,
-      workspaceRevision: companion.workspaceRevision,
+      runtimeRevision: companion.runtimeRevision,
+      memoryRevision: companion.memoryRevision,
       instructionBudget: budget,
       discoveredSkills,
       effectiveGrants: {

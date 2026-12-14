@@ -183,14 +183,15 @@ import {
   type CompanionAvatarMotionStyle,
   CompanionAvatarPackManifest,
   CompanionCapabilityStatus,
-  CompanionCompactionProposal,
   CompanionCustomAvatar,
   type CompanionCustomAvatarKind,
   CompanionDelegation,
   CompanionInstanceConfig,
   type CompanionLayeredSvgPivots,
   CompanionMatter,
-  CompanionMemoryEntry,
+  CompanionMemoryFileContent,
+  CompanionMemoryOverview,
+  CompanionMemoryRun,
   type CompanionMemoryTier,
   CompanionNotificationDelivery,
   CompanionNotificationRule,
@@ -795,9 +796,10 @@ export interface CompanionClient {
   relayDelegationArtifact(delegationId: string, name: string, signal?: AbortSignal): Promise<Blob>;
   memory(
     companionId: string,
-    options?: { q?: string; tier?: CompanionMemoryTier; signal?: AbortSignal },
-  ): Promise<CompanionMemoryEntry[]>;
-  compactions(companionId: string, signal?: AbortSignal): Promise<CompanionCompactionProposal[]>;
+    options?: { tier?: CompanionMemoryTier; signal?: AbortSignal },
+  ): Promise<CompanionMemoryOverview>;
+  memoryFile(companionId: string, path: string, signal?: AbortSignal): Promise<CompanionMemoryFileContent>;
+  memoryRuns(companionId: string, signal?: AbortSignal): Promise<CompanionMemoryRun[]>;
   files(companionId: string, path?: string, signal?: AbortSignal): Promise<CompanionFilesResult>;
   capabilities(companionId: string, signal?: AbortSignal): Promise<CompanionCapabilityStatus>;
   triggers(companionId: string, signal?: AbortSignal): Promise<CompanionTriggerRule[]>;
@@ -3064,15 +3066,20 @@ export function createHostClient(options: HostClientOptions): HostClient {
       },
       memory: (companionId, opts) => {
         const qs = new URLSearchParams();
-        if (opts?.q !== undefined) qs.set("q", opts.q);
         if (opts?.tier) qs.set("tier", opts.tier);
         const suffix = qs.size ? `?${qs.toString()}` : "";
-        return jsonConditional(z.array(CompanionMemoryEntry), `${CompanionRoutes.companionMemory(companionId)}${suffix}`, {
+        return jsonConditional(CompanionMemoryOverview, `${CompanionRoutes.companionMemory(companionId)}${suffix}`, {
           signal: opts?.signal ?? null,
         });
       },
-      compactions: (companionId, signal) =>
-        json(z.array(CompanionCompactionProposal), CompanionRoutes.companionCompactions(companionId), { signal: signal ?? null }),
+      memoryFile: (companionId, path, signal) =>
+        json(
+          CompanionMemoryFileContent,
+          `${CompanionRoutes.companionMemoryFile(companionId)}?path=${encodeURIComponent(path)}`,
+          { signal: signal ?? null },
+        ),
+      memoryRuns: (companionId, signal) =>
+        json(z.array(CompanionMemoryRun), CompanionRoutes.companionMemoryRuns(companionId), { signal: signal ?? null }),
       files: (companionId, path, signal) => {
         const suffix = path !== undefined && path !== "" ? `?path=${encodeURIComponent(path)}` : "";
         return json(CompanionFilesResult, `${CompanionRoutes.companionFiles(companionId)}${suffix}`, { signal: signal ?? null });

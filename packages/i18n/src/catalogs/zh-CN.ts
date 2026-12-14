@@ -8091,6 +8091,7 @@ export const zhCN = {
   "companion.intent.alert": "提醒",
   "companion.intent.digest": "汇总简报",
   "companion.delivery.published": "已发布",
+  "companion.delivery.fallback_published": "已发布回复",
   "companion.delivery.silenced": "已静默",
   "companion.delivery.missing": "未发布回复",
   "companion.delivery.missingHint": "该轮次已结束，但未向公开消息流发布回复。",

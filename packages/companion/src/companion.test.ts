@@ -1,4 +1,4 @@
-import { DEFAULT_COMPANION_APPEARANCE, DEFAULT_COMPANION_PERSONA, type CompanionMatter, type CompanionMemoryEntry } from "@ramulus/core";
+import { DEFAULT_COMPANION_APPEARANCE, DEFAULT_COMPANION_PERSONA, type CompanionMatter } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   buildAgentAvatarPrompt,
@@ -7,14 +7,16 @@ import {
   decodeCompanionShareCode,
   defaultPersonaForSpecies,
   deriveCustomPalette,
+  detectMemoryChangeRisk,
   encodeCompanionShareCode,
   evaluateTriggerFilter,
   extractManagedAgentsBlock,
+  extractMemorySummary,
   extractWhitelistedFields,
   getCompanionColorway,
   getCompanionSpecies,
   getCompanionTemplateIconMeta,
-  memorySimilarity,
+  isMemoryFileExpired,
   memoryTitleFromContent,
   normalizeMemoryFilePath,
   normalizeMemoryPath,
@@ -24,25 +26,26 @@ import {
   COMPANION_SHARE_CODE_PREFIX,
   COMPANION_SPECIES,
   parseMatterMd,
-  parseMemoryMarkdown,
+  parseMemoryFrontmatter,
   parseSoulMd,
   parseTriggerYaml,
   pickPatLine,
+  removeMemoryIndexEntry,
+  renderDefaultMemoryMd,
   renderManagedAgentsSection,
   renderMatterMd,
-  renderMemoryMarkdown,
+  renderMemoryFrontmatter,
   renderSoulMd,
   renderTriggerYaml,
   resolveCustomPoseSlot,
   resolveCompanionAccessories,
   resolveCompanionPalette,
-  runDeterministicMemorySweep,
   sanitizeAvatarSvg,
   sanitizeCompanionSlug,
   scanMemorySecrets,
   toggleCompanionAccessory,
   upsertManagedAgentsBlock,
-  upsertMemoryEntry,
+  upsertMemoryIndexEntry,
   validateCompanionDirectoryCandidate,
 } from "./index.ts";
 
@@ -220,94 +223,96 @@ describe("@ramulus/companion three-tier memory & write gate", () => {
     expect(scanMemorySecrets("My api_key is X9kP2mQ8zL4wR7vN3bT6yH1cF5jD0sA").ok).toBe(false);
   });
 
-  it("parses, renders, supersedes similar entries, enforces L1 4KiB limit, and sweeps stale entries", () => {
-    const entry: CompanionMemoryEntry = {
-      id: "mem_9a3c",
-      tier: "hot",
-      filePath: "MEMORY.md",
-      topic: "workflow",
-      text: "Run pnpm typecheck locally on Mac and offload vitest to UserLAnd tablet",
-      importance: "critical",
-      confidence: "user_confirmed",
-      createdDate: "2026-12-01",
-      usedDate: "2026-12-02",
-      hits: 3,
-      pinned: false,
-    };
-    const md = renderMemoryMarkdown([entry], "Memory");
-    const parsed = parseMemoryMarkdown("MEMORY.md", md, "hot");
-    expect(parsed).toEqual([entry]);
-
-    const similarText = "Run pnpm typecheck locally on Mac and offload vitest to UserLAnd tablet!";
-    expect(memorySimilarity(entry.text, similarText)).toBeGreaterThanOrEqual(0.72);
-    const upserted = upsertMemoryEntry({
-      existing: parsed,
-      newEntry: {
-        ...entry,
-        id: "mem_new1",
-        text: similarText,
-        createdDate: "2026-12-04",
-        usedDate: "2026-12-04",
-        hits: 1,
-      },
-      today: "2026-12-04",
-    });
-    expect(upserted.ok).toBe(true);
-    if (!upserted.ok) return;
-    expect(upserted.supersededId).toBe("mem_9a3c");
-    expect(upserted.entries).toHaveLength(1);
-    expect(upserted.upserted.hits).toBe(4);
-    expect(upserted.upserted.createdDate).toBe("2026-12-01");
-
-    // Secret rejection in write gate
-    const secretRejected = upsertMemoryEntry({
-      existing: parsed,
-      newEntry: { ...entry, id: "mem_sec1", text: "token Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abc123def456" },
-      today: "2026-12-04",
-    });
-    expect(secretRejected.ok).toBe(false);
-    if (!secretRejected.ok) expect(secretRejected.code).toBe("secret_rejected");
-
-    // Hot memory 4 KiB budget check
-    const bigBudget = upsertMemoryEntry({
-      existing: [
-        { ...entry, id: "mem_a", text: "a".repeat(1900) },
-        { ...entry, id: "mem_b", topic: "other", text: "b".repeat(1900) },
-      ],
-      newEntry: { ...entry, id: "mem_c", topic: "third", text: "c".repeat(600) },
-      today: "2026-12-04",
-    });
-    expect(bigBudget.ok).toBe(false);
-    if (!bigBudget.ok) expect(bigBudget.code).toBe("hot_budget_exceeded");
-
-    // Stage 1 deterministic sweep
-    const sweep = runDeterministicMemorySweep(
-      [
-        { ...entry, id: "mem_keep_crit", importance: "critical", usedDate: "2026-01-01", hits: 0 },
-        { ...entry, id: "mem_keep_pin", importance: "normal", usedDate: "2026-01-01", hits: 0, pinned: true },
-        {
-          ...entry,
-          id: "mem_exp_eph",
-          tier: "warm",
-          filePath: "memory/tmp.md",
-          importance: "ephemeral",
-          expiresDate: "2026-11-30",
-        },
-        {
-          ...entry,
-          id: "mem_stale_norm",
-          tier: "warm",
-          filePath: "memory/old.md",
-          importance: "normal",
-          usedDate: "2026-08-01",
-          hits: 0,
-        },
-      ],
-      "2026-12-04",
+  it("round-trips YAML frontmatter, maintains MEMORY.md topic index, evaluates expiry, and detects high-risk edits", () => {
+    const rendered = renderMemoryFrontmatter(
+      { title: "Workflow Preferences", updated: "2026-12-01", pinned: true, expires: "2027-01-15" },
+      "# Workflow\n\n- Always run pnpm typecheck locally on Mac.",
     );
-    expect(sweep.kept.map((e) => e.id)).toEqual(["mem_keep_crit", "mem_keep_pin"]);
-    expect(sweep.archived.map((e) => e.id)).toEqual(["mem_exp_eph", "mem_stale_norm"]);
-    expect(sweep.archiveRelPath).toBe("memory/.archive/2026-12.md");
+    expect(rendered).not.toContain("<!-- id:");
+    const parsed = parseMemoryFrontmatter(rendered);
+    expect(parsed.frontmatter).toEqual({
+      title: "Workflow Preferences",
+      updated: "2026-12-01",
+      pinned: true,
+      expires: "2027-01-15",
+    });
+    expect(parsed.body).toBe("# Workflow\n\n- Always run pnpm typecheck locally on Mac.");
+    expect(memoryTitleFromContent("memory/workflow.md", rendered)).toBe("Workflow Preferences");
+    expect(extractMemorySummary(rendered)).toContain("Always run pnpm typecheck");
+
+    // Hard expiry check
+    expect(isMemoryFileExpired(parsed.frontmatter, "2026-12-14")).toBe(false);
+    expect(isMemoryFileExpired({ expires: "2026-11-30" }, "2026-12-14")).toBe(true);
+    expect(isMemoryFileExpired({}, "2026-12-14")).toBe(false);
+
+    // MEMORY.md topic index upsert & remove
+    const baseHot = renderDefaultMemoryMd();
+    const withTopic = upsertMemoryIndexEntry(baseHot, {
+      relPath: "memory/workflow.md",
+      topic: "workflow",
+      summary: "Mac typecheck & tablet vitest split",
+      keywords: ["pnpm", "vitest"],
+    });
+    expect(withTopic).toContain("- [workflow](memory/workflow.md) — Mac typecheck & tablet vitest split (pnpm / vitest)");
+    const updatedTopic = upsertMemoryIndexEntry(withTopic, {
+      relPath: "memory/workflow.md",
+      topic: "workflow",
+      summary: "Updated build rules",
+    });
+    expect(updatedTopic.match(/memory\/workflow\.md/g)).toHaveLength(1);
+    expect(updatedTopic).toContain("Updated build rules");
+    const removedTopic = removeMemoryIndexEntry(updatedTopic, "memory/workflow.md");
+    expect(removedTopic).not.toContain("memory/workflow.md");
+
+    // High-risk change detection: routine silent edit returns null
+    expect(
+      detectMemoryChangeRisk({
+        relPath: "memory/notes.md",
+        prevContent: "- Prefers dark theme.\n",
+        nextContent: "- Prefers dark theme.\n- Uses compact rail.\n",
+        automated: true,
+      }),
+    ).toBeNull();
+
+    // High-risk: secret rejected
+    expect(
+      detectMemoryChangeRisk({
+        relPath: "memory/notes.md",
+        prevContent: "- Notes",
+        nextContent: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.abc123def456",
+        automated: false,
+      })?.kind,
+    ).toBe("secret_rejected");
+
+    // High-risk: automated edit of pinned file
+    expect(
+      detectMemoryChangeRisk({
+        relPath: "memory/workflow.md",
+        prevContent: rendered,
+        nextContent: renderMemoryFrontmatter({ ...parsed.frontmatter }, "- Replaced body"),
+        automated: true,
+      })?.kind,
+    ).toBe("pinned_edit");
+
+    // High-risk: automated >50% mass deletion
+    expect(
+      detectMemoryChangeRisk({
+        relPath: "memory/notes.md",
+        prevContent: `- ${"detailed context line ".repeat(15)}\n`,
+        nextContent: "- short\n",
+        automated: true,
+      })?.kind,
+    ).toBe("mass_delete");
+
+    // High-risk: direct polarity contradiction on core rule
+    expect(
+      detectMemoryChangeRisk({
+        relPath: "MEMORY.md",
+        prevContent: "- Always run pnpm typecheck locally on Mac.\n",
+        nextContent: "- Never run pnpm typecheck locally on Mac.\n",
+        automated: false,
+      })?.kind,
+    ).toBe("contradiction");
   });
 });
 

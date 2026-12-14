@@ -8229,6 +8229,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "알림",
   "companion.intent.digest": "요약 보고",
   "companion.delivery.published": "게시됨",
+  "companion.delivery.fallback_published": "답변 게시됨",
   "companion.delivery.silenced": "무음 처리됨",
   "companion.delivery.missing": "게시된 답변 없음",
   "companion.delivery.missingHint": "이 턴은 공개 메시지를 게시하지 않고 완료되었습니다.",

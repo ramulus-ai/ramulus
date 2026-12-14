@@ -26,10 +26,11 @@ import type {
   McpOAuthStreamEvent,
   PeerHostSummary,
   CompanionArtifact,
-  CompanionCompactionProposal,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
+  CompanionMemoryRun,
+  CompanionMemoryStat,
   CompanionNotificationDelivery,
   CompanionNotificationRule,
   CompanionPendingPermission,
@@ -198,9 +199,12 @@ interface CompanionStore extends UnitOfWork {
   companionMatter(matterId: string): CompanionMatter | null;
   companionMatterBySlug(companionId: string, slug: string): CompanionMatter | null;
   saveCompanionMatter(matter: CompanionMatter): void;
-  companionCompactions(companionId: string): CompanionCompactionProposal[];
-  companionCompaction(proposalId: string): CompanionCompactionProposal | null;
-  saveCompanionCompaction(proposal: CompanionCompactionProposal): void;
+  recordCompanionMemoryAccess(companionId: string, relPath: string, accessedAt: number): void;
+  companionMemoryStats(companionId: string): CompanionMemoryStat[];
+  companionMemoryRuns(companionId: string, limit?: number): CompanionMemoryRun[];
+  companionMemoryRun(runId: string): CompanionMemoryRun | null;
+  saveCompanionMemoryRun(run: CompanionMemoryRun): void;
+  emitCompanionMemoryUpdated(companionId: string, memoryRevision: string | null, changedFiles: string[]): void;
   companionTriggers(companionId?: string): CompanionTriggerRule[];
   companionTrigger(triggerId: string): CompanionTriggerRule | null;
   companionTriggerBySlug(companionId: string, slug: string): CompanionTriggerRule | null;

@@ -324,12 +324,13 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
     cmd.type === "companion.pause" ||
     cmd.type === "companion.resume" ||
     cmd.type === "companion.archive" ||
-    cmd.type === "companion.memory.upsert" ||
+    cmd.type === "companion.memory.write" ||
     cmd.type === "companion.memory.pin" ||
-    cmd.type === "companion.memory.forget" ||
-    cmd.type === "companion.memory.compact.run" ||
-    cmd.type === "companion.memory.compact.apply" ||
-    cmd.type === "companion.memory.compact.rollback" ||
+    cmd.type === "companion.memory.archive" ||
+    cmd.type === "companion.memory.delete" ||
+    cmd.type === "companion.memory.organize" ||
+    cmd.type === "companion.memory.rollback" ||
+    cmd.type === "companion.memory.resolve_conflict" ||
     cmd.type === "companion.trigger.upsert" ||
     cmd.type === "companion.trigger.remove" ||
     cmd.type === "companion.trigger.enable" ||
@@ -706,7 +707,8 @@ export function visibleEvent(
     case "companion.matter.upserted":
     case "companion.trigger.upserted":
     case "companion.triggerRun.created":
-    case "companion.compaction.upserted":
+    case "companion.memory.run.upserted":
+    case "companion.memory.updated":
     case "companion.notification.delivered":
     case "companion.phase":
     case "companion.trace.entry":

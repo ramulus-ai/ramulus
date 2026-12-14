@@ -24,14 +24,13 @@ import {
   type HostCompanionDefaultsPatch,
   type CompanionAppearance,
   type CompanionArtifact,
-  type CompanionCompactionProposal,
   type CompanionConfigurePatch,
   type CompanionDelegation,
   type CompanionInstanceConfig,
   type CompanionMatter,
-  type CompanionMemoryConfidence,
-  type CompanionMemoryEntry,
-  type CompanionMemoryImportance,
+  type CompanionMemoryFileContent,
+  type CompanionMemoryOverview,
+  type CompanionMemoryRun,
   type CompanionMemoryTier,
   type CompanionNotificationDelivery,
   type CompanionNotificationRule,
@@ -91,7 +90,7 @@ const EMPTY_ARTIFACTS: readonly CompanionArtifact[] = [];
 const EMPTY_LIVE_TRACE: readonly CompanionTraceEntry[] = [];
 const EMPTY_TRIGGERS: readonly CompanionTriggerRule[] = [];
 const EMPTY_TRIGGER_RUNS: readonly CompanionTriggerRun[] = [];
-const EMPTY_COMPACTIONS: readonly CompanionCompactionProposal[] = [];
+const EMPTY_MEMORY_RUNS: readonly CompanionMemoryRun[] = [];
 const EMPTY_DELIVERIES: readonly CompanionNotificationDelivery[] = [];
 const EMPTY_HOSTS: readonly HostSourceSummary[] = [];
 
@@ -1352,20 +1351,19 @@ export function useCompanionTurnTrace(
   return { entries, total, hasMore, loading, error, loadMore, refresh };
 }
 
-/** Three-tier Memory (`hot`, `warm`, `archive`) + Worker semantic Compaction diff/apply/rollback hook. */
-export function useCompanionMemory(companionId: string | null | undefined, options?: { tier?: CompanionMemoryTier; q?: string }) {
+/** Strictly private three-tier Companion Memory (`MEMORY.md`, `memory/<topic>.md`, `memory/.archive/`) + silent run history & rollback hook. */
+export function useCompanionMemory(companionId: string | null | undefined, options?: { tier?: CompanionMemoryTier }) {
   const hostStore = useHostStore();
   const tier = options?.tier;
-  const q = options?.q;
 
-  const compactions = useSyncExternalStore(
+  const memoryRuns = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionCompactions?.[companionId] ?? EMPTY_COMPACTIONS) : EMPTY_COMPACTIONS),
+      () => (companionId ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS) : EMPTY_MEMORY_RUNS),
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionCompactions?.[companionId] ?? EMPTY_COMPACTIONS) : EMPTY_COMPACTIONS),
+      () => (companionId ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS) : EMPTY_MEMORY_RUNS),
       [hostStore, companionId],
     ),
   );
@@ -1377,64 +1375,74 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
   );
 
   const tabHidden = useTabHidden();
-  const [entries, setEntries] = useState<CompanionMemoryEntry[]>([]);
+  const [overview, setOverview] = useState<CompanionMemoryOverview | null>(cachedHot?.overview ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
-    if (!companionId || !hostStore.client.companion) return [];
+    if (!companionId || !hostStore.client.companion) return null;
     setLoading(true);
     setError(null);
     try {
-      const [list] = await Promise.all([
-        hostStore.client.companion.memory(companionId, {
-          ...(tier ? { tier } : {}),
-          ...(q?.trim() ? { q: q.trim() } : {}),
-        }),
-        hostStore.loadCompanionCompactions?.(companionId),
-        ...(tier === "hot" || !tier ? [hostStore.loadCompanionHotMemory?.(companionId)] : []),
+      const [ov] = await Promise.all([
+        hostStore.client.companion.memory(companionId, tier ? { tier } : undefined),
+        ...(tier ? [] : [hostStore.loadCompanionHotMemory?.(companionId)]),
       ]);
-      setEntries(list);
-      return list;
+      setOverview(ov);
+      return ov;
     } catch (err) {
       setError(formatUserError(err));
       const hotFallback = hostStore.getState().companionHotMemory?.[companionId] ?? null;
-      if (hotFallback && (!tier || tier === "hot")) {
-        setEntries(hotFallback.entries);
+      if (hotFallback?.overview) {
+        setOverview(hotFallback.overview);
       }
-      return [];
+      return null;
     } finally {
       setLoading(false);
     }
-  }, [hostStore, companionId, q, tier]);
+  }, [hostStore, companionId, tier]);
 
   useEffect(() => {
     if (!companionId || tabHidden) return;
     void refresh();
   }, [companionId, refresh, tabHidden]);
 
-  const upsertMemory = useCallback(
+  const readMemoryFile = useCallback(
+    async (relPath: string): Promise<CompanionMemoryFileContent | null> => {
+      if (!companionId || !hostStore.client.companion) return null;
+      const file = await hostStore.client.companion.memoryFile(companionId, relPath);
+      void refresh();
+      return file;
+    },
+    [hostStore, companionId, refresh],
+  );
+
+  const writeMemory = useCallback(
     async (input: {
-      topic: string;
-      text: string;
-      tier?: CompanionMemoryTier;
-      importance?: CompanionMemoryImportance;
-      confidence?: CompanionMemoryConfidence;
-      expiresDate?: string | null;
-      supersedes?: string | null;
+      tier: "hot" | "warm";
+      topic?: string;
+      relPath?: string;
+      title?: string;
+      content: string;
+      mode?: "replace" | "append";
       pinned?: boolean;
+      expires?: string | null;
+      indexSummary?: string;
+      indexKeywords?: string[];
     }) => {
       if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.upsert", {
+      const res = await runCommand(hostStore, "companion.memory.write", {
         companionId,
-        topic: input.topic,
-        text: input.text,
-        tier: input.tier ?? "warm",
-        importance: input.importance ?? "normal",
-        confidence: input.confidence ?? "user_confirmed",
-        ...(input.expiresDate !== undefined ? { expiresDate: input.expiresDate } : {}),
-        ...(input.supersedes !== undefined ? { supersedes: input.supersedes } : {}),
+        tier: input.tier,
+        ...(input.topic ? { topic: input.topic } : {}),
+        ...(input.relPath ? { relPath: input.relPath } : {}),
+        ...(input.title !== undefined ? { title: input.title } : {}),
+        content: input.content,
+        mode: input.mode ?? "replace",
         ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+        ...(input.expires !== undefined ? { expires: input.expires } : {}),
+        ...(input.indexSummary ? { indexSummary: input.indexSummary } : {}),
+        ...(input.indexKeywords?.length ? { indexKeywords: input.indexKeywords } : {}),
       });
       if (!res.error) void refresh();
       return res;
@@ -1443,45 +1451,22 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
   );
 
   const pinMemory = useCallback(
-    async (memoryId: string, pinned: boolean) => {
+    async (relPath: string, pinned: boolean) => {
       if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.pin", { companionId, memoryId, pinned });
+      const res = await runCommand(hostStore, "companion.memory.pin", { companionId, relPath, pinned });
       if (!res.error) void refresh();
       return res;
     },
     [hostStore, companionId, refresh],
   );
 
-  const forgetMemory = useCallback(
-    async (memoryId: string) => {
+  const archiveMemory = useCallback(
+    async (relPath: string, reason?: string) => {
       if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.forget", { companionId, memoryId });
-      if (!res.error) void refresh();
-      return res;
-    },
-    [hostStore, companionId, refresh],
-  );
-
-  const compactRun = useCallback(
-    async (dryRun = true) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.compact.run", { companionId, dryRun });
-      if (!res.error) void hostStore.loadCompanionCompactions?.(companionId);
-      return res;
-    },
-    [hostStore, companionId],
-  );
-
-  const compactApply = useCallback(
-    async (
-      proposalId: string,
-      conflictResolutions?: Record<string, "keep_existing" | "accept_incoming" | "keep_both">,
-    ) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.compact.apply", {
+      const res = await runCommand(hostStore, "companion.memory.archive", {
         companionId,
-        proposalId,
-        ...(conflictResolutions ? { conflictResolutions } : {}),
+        relPath,
+        ...(reason ? { reason } : {}),
       });
       if (!res.error) void refresh();
       return res;
@@ -1489,10 +1474,45 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
     [hostStore, companionId, refresh],
   );
 
-  const compactRollback = useCallback(
-    async (proposalId: string) => {
+  const deleteMemory = useCallback(
+    async (relPath: string) => {
       if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      const res = await runCommand(hostStore, "companion.memory.compact.rollback", { companionId, proposalId });
+      const res = await runCommand(hostStore, "companion.memory.delete", { companionId, relPath });
+      if (!res.error) void refresh();
+      return res;
+    },
+    [hostStore, companionId, refresh],
+  );
+
+  const organizeMemory = useCallback(
+    async (mode: "sweep" | "extract" = "extract", force = false) => {
+      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      const res = await runCommand(hostStore, "companion.memory.organize", { companionId, mode, force });
+      if (!res.error) void refresh();
+      return res;
+    },
+    [hostStore, companionId, refresh],
+  );
+
+  const rollbackMemoryRun = useCallback(
+    async (runId: string) => {
+      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      const res = await runCommand(hostStore, "companion.memory.rollback", { companionId, runId });
+      if (!res.error) void refresh();
+      return res;
+    },
+    [hostStore, companionId, refresh],
+  );
+
+  const resolveMemoryConflict = useCallback(
+    async (runId: string, conflictId: string, decision: "keep_existing" | "accept_proposed" | "dismiss") => {
+      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      const res = await runCommand(hostStore, "companion.memory.resolve_conflict", {
+        companionId,
+        runId,
+        conflictId,
+        decision,
+      });
       if (!res.error) void refresh();
       return res;
     },
@@ -1500,18 +1520,22 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
   );
 
   return {
-    entries,
+    overview,
+    files: overview?.files ?? [],
     hotMemory: cachedHot,
-    compactions,
+    runs: memoryRuns.length > 0 ? memoryRuns : (overview?.recentRuns ?? EMPTY_MEMORY_RUNS),
+    pendingConflicts: overview?.pendingConflicts ?? [],
     loading,
     error,
     refresh,
-    upsertMemory,
+    readMemoryFile,
+    writeMemory,
     pinMemory,
-    forgetMemory,
-    compactRun,
-    compactApply,
-    compactRollback,
+    archiveMemory,
+    deleteMemory,
+    organizeMemory,
+    rollbackMemoryRun,
+    resolveMemoryConflict,
   };
 }
 

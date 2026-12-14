@@ -65,8 +65,9 @@ interface CompanionStage23Hooks {
   handleDirectWebhook?: (c: Context) => Promise<Response> | Response;
   handlePublicWebhookHttp?: (c: Context) => Promise<Response> | Response;
   listDelegationTargets?: () => Promise<unknown> | unknown;
-  listMemory?: (companionId: string, query: { q?: string; tier?: string }) => unknown;
-  listCompactions?: (companionId: string) => unknown;
+  getMemoryOverview?: (companionId: string, query: { tier?: string }) => unknown;
+  getMemoryFile?: (companionId: string, relPath: string) => unknown;
+  listMemoryRuns?: (companionId: string) => unknown;
   listDelegations?: (companionId: string) => unknown;
   getDelegationAttachment?: (
     companionId: string,
@@ -267,18 +268,20 @@ export function createCompanionHostModule(options: {
     handleCommand: async (cmd, ctx) => {
       const principal: CompanionTokenPrincipal | null | undefined = ctx.companionPrincipal;
       switch (cmd.type) {
-        case "companion.memory.upsert":
-          return memory.upsert(cmd);
+        case "companion.memory.write":
+          return memory.write(cmd);
         case "companion.memory.pin":
           return memory.pin(cmd);
-        case "companion.memory.forget":
-          return memory.forget(cmd);
-        case "companion.memory.compact.run":
-          return memory.compactRun(cmd);
-        case "companion.memory.compact.apply":
-          return memory.compactApply(cmd);
-        case "companion.memory.compact.rollback":
-          return memory.compactRollback(cmd);
+        case "companion.memory.archive":
+          return memory.archive(cmd);
+        case "companion.memory.delete":
+          return memory.deleteFile(cmd);
+        case "companion.memory.organize":
+          return memory.organize(cmd);
+        case "companion.memory.rollback":
+          return memory.rollback(cmd);
+        case "companion.memory.resolve_conflict":
+          return memory.resolveConflict(cmd);
         case "companion.delegate.start": {
           const d = await delegation.start(cmd, principal ?? undefined);
           return {
@@ -367,12 +370,12 @@ export function createCompanionHostModule(options: {
       return c.json(res.body, res.status as 200 | 202 | 401 | 403 | 404 | 413);
     },
     listDelegationTargets: () => delegation.listTargets(),
-    listMemory: (companionId, query) =>
-      memory.list(companionId, {
-        ...(query.q !== undefined ? { q: query.q } : {}),
+    getMemoryOverview: (companionId, query) =>
+      memory.overview(companionId, {
         ...(query.tier === "hot" || query.tier === "warm" || query.tier === "archive" ? { tier: query.tier } : {}),
       }),
-    listCompactions: (companionId) => memory.listCompactions(companionId),
+    getMemoryFile: (companionId, relPath) => memory.readFile(companionId, relPath, { recordAccess: true }),
+    listMemoryRuns: (companionId) => memory.listRuns(companionId),
     listDelegations: (companionId) => delegation.listDelegations(companionId),
     getDelegationAttachment: (companionId, delegationId, name) => delegation.getOutboundAttachment(companionId, delegationId, name),
     relayCreateDelegation: (body) =>
@@ -404,6 +407,10 @@ export function createCompanionHostModule(options: {
       triggers.close();
       delegation.close();
     },
+  });
+
+  dispatcher.attachMemoryLifecycleCallback((companionId, trigger) => {
+    memory.maybeScheduleSilentOrganize(companionId, trigger);
   });
 
   registry.attachLifecycleCallbacks({
@@ -646,6 +653,7 @@ export function createCompanionHostModule(options: {
         }
         case "companion.matter.resolve": {
           const m = publication.resolveMatter(cmd);
+          memory.maybeScheduleSilentOrganize(cmd.companionId, "matter_resolved");
           return { matterId: m.matterId, status: m.status };
         }
         case "companion.matter.archive": {

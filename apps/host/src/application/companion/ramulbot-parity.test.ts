@@ -585,12 +585,12 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     const companionId = String(created.result?.companionId ?? "");
     expect(companionId).toBeTruthy();
 
-    // Sync workspace first so workspaceRevision is already up to date (reproduces the exact
-    // condition where executeTurn skips workspaceRevisionChanged reset and hits canResumeNative).
+    // Sync workspace first so runtimeRevision is already up to date (reproduces the exact
+    // condition where executeTurn skips runtimeRevisionChanged reset and hits canResumeNative).
     const before = host.repo.companion(companionId)!;
     const synced = host.companion.sync.syncWorkspace(before, host.companion.defaults.get());
     host.repo.write(() => {
-      host.repo.saveCompanion({ ...before, workspaceRevision: synced.workspaceRevision });
+      host.repo.saveCompanion({ ...before, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision });
     });
 
     // Simulate pre-nativeRef SQLite JSON persisted before commit 1f8a0a6 (missing newer keys).
@@ -795,7 +795,8 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
           nativeSessionId: null,
           sessionResetReason: null,
           sessionContinuity: null,
-          workspaceRevision: existing.workspaceRevision,
+          runtimeRevision: existing.runtimeRevision,
+          memoryRevision: existing.memoryRevision,
           inputPreview: "orphaned turn",
           originMessageId: null,
           traceRelPath: "traces/cturn-orphaned-1.jsonl",

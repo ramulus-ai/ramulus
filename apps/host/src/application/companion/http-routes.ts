@@ -1021,32 +1021,48 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     const denied = requireCompanionReadAccess(c, helpers, companionId);
     if (denied) return denied;
     try {
-      if (companionService.stage23?.listMemory) {
-        const q = c.req.query("q");
+      if (companionService.stage23?.getMemoryOverview) {
         const tier = c.req.query("tier");
         return jsonWithEtag(
           c,
-          companionService.stage23.listMemory(companionId, {
-            ...(q !== undefined ? { q } : {}),
+          companionService.stage23.getMemoryOverview(companionId, {
             ...(tier !== undefined ? { tier } : {}),
           }),
         );
       }
-      return fail(c, 501, "not_implemented", "Three-tier Companion memory API is enabled in Stage 2 (M2A)");
+      return fail(c, 501, "not_implemented", "Three-tier Companion memory API is unavailable");
     } catch (err) {
       return handleCompanionError(c, err, fail);
     }
   });
 
-  app.get("/api/companions/:companionId/compactions", (c) => {
+  app.get("/api/companions/:companionId/memory/file", (c) => {
+    const companionId = c.req.param("companionId");
+    const denied = requireCompanionReadAccess(c, helpers, companionId);
+    if (denied) return denied;
+    const relPath = c.req.query("path") ?? "";
+    if (!relPath.trim()) {
+      return fail(c, 400, "invalid_path", "Missing required ?path= query parameter");
+    }
+    try {
+      if (companionService.stage23?.getMemoryFile) {
+        return c.json(companionService.stage23.getMemoryFile(companionId, relPath));
+      }
+      return fail(c, 501, "not_implemented", "Three-tier Companion memory file API is unavailable");
+    } catch (err) {
+      return handleCompanionError(c, err, fail);
+    }
+  });
+
+  app.get("/api/companions/:companionId/memory/runs", (c) => {
     const companionId = c.req.param("companionId");
     const denied = requireCompanionReadAccess(c, helpers, companionId);
     if (denied) return denied;
     try {
-      if (companionService.stage23?.listCompactions) {
-        return c.json(companionService.stage23.listCompactions(companionId));
+      if (companionService.stage23?.listMemoryRuns) {
+        return c.json(companionService.stage23.listMemoryRuns(companionId));
       }
-      return fail(c, 501, "not_implemented", "Companion memory compaction is enabled in Stage 2 (M2A)");
+      return fail(c, 501, "not_implemented", "Companion memory run history is unavailable");
     } catch (err) {
       return handleCompanionError(c, err, fail);
     }

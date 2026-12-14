@@ -8510,6 +8510,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "Alerta",
   "companion.intent.digest": "Resumen",
   "companion.delivery.published": "Publicado",
+  "companion.delivery.fallback_published": "Respuesta publicada",
   "companion.delivery.silenced": "Silenciado",
   "companion.delivery.missing": "No se publicó respuesta",
   "companion.delivery.missingHint": "Este turno finalizó sin publicar un mensaje público.",

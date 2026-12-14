@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Command, CompanionRoutes, Routes } from "@ramulus/core";
-import { formatMemoryEntryLine } from "@ramulus/companion";
+import { renderMemoryFrontmatter } from "@ramulus/companion";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
@@ -74,232 +74,204 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     return { dir, host, app, agentApp, adapter, cmd, http, operatorHeaders };
   }
 
-  it("enforces secret scanning on memory.upsert & SOUL/MEMORY sync, Jaccard >= 0.72 supersede, L1 4 KiB budget, and symlink containment", async () => {
+  it("enforces secret scanning on memory.write, clean 3-tier Markdown frontmatter, L1 4 KiB budget, passive access stats, and symlink containment", async () => {
     const { dir, host, cmd, http } = await setup();
     const primaryId = host.snapshot().primaryCompanionId!;
     const companionDir = join(dir, "companions", "ramulus");
 
-    // 1. Secret scanner blocks API keys/tokens in companion.memory.upsert
-    const badMem = await cmd("companion.memory.upsert", {
+    // 1. Secret scanner blocks API keys/tokens in companion.memory.write
+    const badMem = await cmd("companion.memory.write", {
       companionId: primaryId,
-      topic: "auth",
-      text: "Production Stripe key is sk-live-1234567890abcdefghijklmnop and token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
       tier: "warm",
+      topic: "auth",
+      content: "Production Stripe key is sk-live-1234567890abcdefghijklmnop and token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     });
     expect(badMem.status).toBe("rejected");
     expect(badMem.error?.code).toBe("secret_rejected");
 
-    // 2. Upsert into warm & hot tiers + search query + pin/forget
-    const up1 = await cmd("companion.memory.upsert", {
+    // 2. Write clean warm topic file (zero HTML comments) + auto-index in MEMORY.md
+    const w1 = await cmd("companion.memory.write", {
       companionId: primaryId,
-      topic: "deploy",
-      text: "Always deploy Ramulus backend releases on Tuesday mornings after running smoke checks",
       tier: "warm",
-      importance: "high",
-    });
-    expect(up1.status).toBe("accepted");
-    const mem1Id = up1.result!.memoryId!;
-    expect(existsSync(join(companionDir, "memory", "deploy.md"))).toBe(true);
-
-    // Jaccard >= 0.72 supersedes near-duplicate entry in same file
-    const up2 = await cmd("companion.memory.upsert", {
-      companionId: primaryId,
       topic: "deploy",
-      text: "Always deploy Ramulus backend releases on Tuesday mornings after full smoke checks",
-      tier: "warm",
-      importance: "high",
+      title: "Deploy Policy",
+      content: "- Always deploy Ramulus backend releases on Tuesday mornings after running smoke checks.",
+      indexSummary: "Tuesday morning deploy checks",
     });
-    expect(up2.status).toBe("accepted");
-    expect(up2.result!.supersededId).toBe(mem1Id);
+    expect(w1.status).toBe("accepted");
+    const deployPath = join(companionDir, "memory", "deploy.md");
+    expect(existsSync(deployPath)).toBe(true);
+    const rawDeploy = readFileSync(deployPath, "utf8");
+    expect(rawDeploy).not.toContain("<!-- id:");
+    expect(rawDeploy).toContain("title: Deploy Policy");
+    expect(readFileSync(join(companionDir, "MEMORY.md"), "utf8")).toContain("memory/deploy.md");
 
-    // Search API filters accurately by query and tier
-    const searchRes = await http(`${CompanionRoutes.companionMemory(primaryId)}?q=Tuesday&tier=warm`);
-    expect(searchRes.status).toBe(200);
-    const entries = (await searchRes.json()) as Array<{ id: string; text: string; pinned: boolean }>;
-    expect(entries).toHaveLength(1);
-    expect(entries[0]!.id).toBe(up2.result!.memoryId);
+    // 3. Overview & readFile increment passive SQLite companion_memory_stats without rewriting Markdown
+    const mtimeBeforeRead = readFileSync(deployPath, "utf8");
+    const readRes = await http(`${CompanionRoutes.companionMemoryFile(primaryId)}?path=memory/deploy.md`);
+    expect(readRes.status).toBe(200);
+    const readBody = (await readRes.json()) as { relPath: string; body: string; frontmatter: { title?: string } };
+    expect(readBody.relPath).toBe("memory/deploy.md");
+    expect(readBody.frontmatter.title).toBe("Deploy Policy");
+    expect(readFileSync(deployPath, "utf8")).toBe(mtimeBeforeRead);
 
-    // Pin & unpin + forget
-    const pinRes = await cmd("companion.memory.pin", { companionId: primaryId, memoryId: entries[0]!.id, pinned: true });
+    const overviewRes = await http(`${CompanionRoutes.companionMemory(primaryId)}?tier=warm`);
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as {
+      files: Array<{ relPath: string; pinned: boolean; accessCount: number }>;
+    };
+    const deployItem = overview.files.find((f) => f.relPath === "memory/deploy.md");
+    expect(deployItem).toBeDefined();
+    expect(deployItem!.accessCount).toBeGreaterThanOrEqual(1);
+
+    // 4. Pin & unpin
+    const pinRes = await cmd("companion.memory.pin", { companionId: primaryId, relPath: "memory/deploy.md", pinned: true });
     expect(pinRes.status).toBe("accepted");
     expect(pinRes.result!.pinned).toBe("true");
+    expect(readFileSync(deployPath, "utf8")).toContain("pinned: true");
 
-    // 3. L1 Hot (MEMORY.md) 4 KiB budget enforcement
-    let rejectedBudget = false;
-    for (let i = 0; i < 6; i++) {
-      const filler = `${"alpha beta gamma delta ".repeat(35)}unique-${i}-${"word".repeat(5)}`;
-      const res = await cmd("companion.memory.upsert", {
-        companionId: primaryId,
-        topic: `hot-${i}`,
-        text: filler.slice(0, 950),
-        tier: "hot",
-      });
-      if (res.status === "rejected" && res.error?.code === "hot_budget_exceeded") {
-        rejectedBudget = true;
-        break;
-      }
-    }
-    expect(rejectedBudget).toBe(true);
+    // 5. L1 Hot (MEMORY.md) 4 KiB hard budget enforcement
+    const overBudget = await cmd("companion.memory.write", {
+      companionId: primaryId,
+      tier: "hot",
+      content: `# Memory\n\n${"alpha beta gamma ".repeat(300)}\n`,
+    });
+    expect(overBudget.status).toBe("rejected");
+    expect(overBudget.error?.code).toBe("hot_budget_exceeded");
 
-    // 4. Symlink escaping Companion workspace boundary inside memory/ is blocked on read/list
+    // 6. Contradiction hold + explicit conflict resolution
+    const baseRule = await cmd("companion.memory.write", {
+      companionId: primaryId,
+      tier: "warm",
+      topic: "style-rule",
+      content: "- Always run pnpm typecheck locally before committing.",
+    });
+    expect(baseRule.status).toBe("accepted");
+    const contradicting = await cmd("companion.memory.write", {
+      companionId: primaryId,
+      tier: "warm",
+      topic: "style-rule",
+      content: "- Never run pnpm typecheck locally before committing.",
+    });
+    expect(contradicting.status).toBe("accepted");
+    expect(contradicting.result!.status).toBe("needs_confirmation");
+    const conflictRunId = contradicting.result!.runId!;
+    const conflictId = contradicting.result!.conflictId!;
+    // Existing file stays untouched until user confirms
+    expect(readFileSync(join(companionDir, "memory", "style-rule.md"), "utf8")).toContain("Always run pnpm typecheck");
+
+    const resolved = await cmd("companion.memory.resolve_conflict", {
+      companionId: primaryId,
+      runId: conflictRunId,
+      conflictId,
+      decision: "accept_proposed",
+    });
+    expect(resolved.status).toBe("accepted");
+    expect(readFileSync(join(companionDir, "memory", "style-rule.md"), "utf8")).toContain("Never run pnpm typecheck");
+
+    // 7. Symlink escaping Companion workspace boundary inside memory/ is blocked on read/list
     const outsideFile = join(dir, "outside-secret.md");
-    writeFileSync(outsideFile, "# Outside\n- [mem_evil] (2026-01-01) Leaked outside note", "utf8");
+    writeFileSync(outsideFile, "# Outside\n- Leaked outside note", "utf8");
     symlinkSync(outsideFile, join(companionDir, "memory", "evil.md"));
     const evilListRes = await http(CompanionRoutes.companionMemory(primaryId));
     expect(evilListRes.status).toBe(403);
     rmSync(join(companionDir, "memory", "evil.md"), { force: true });
 
-    // 5. Forget works cleanly
-    const forgetRes = await cmd("companion.memory.forget", { companionId: primaryId, memoryId: entries[0]!.id });
-    expect(forgetRes.status).toBe("accepted");
-    expect(forgetRes.result!.forgotten).toBe("true");
+    // 8. Delete cleans up file & MEMORY.md topic index
+    const delRes = await cmd("companion.memory.delete", { companionId: primaryId, relPath: "memory/deploy.md" });
+    expect(delRes.status).toBe("accepted");
+    expect(existsSync(deployPath)).toBe(false);
+    expect(readFileSync(join(companionDir, "MEMORY.md"), "utf8")).not.toContain("memory/deploy.md");
 
-    // 6. Secret scanner runs on SOUL.md / MEMORY.md sync
+    // 9. Secret-tainted MEMORY.md is quarantined from L0 Guidance injection and reported via secretWarnings
+    writeFileSync(join(companionDir, "MEMORY.md"), "# Memory\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "utf8");
+    const safeHot = host.companion.sync.readSafeHotMemory(companionDir);
+    expect(safeHot.secretWarning).toBeTruthy();
+    expect(safeHot.content).toBeNull();
+    writeFileSync(join(companionDir, "MEMORY.md"), "# Memory\n\n## Core Preferences\n- Clean preference\n", "utf8");
+
+    // 10. Secret scanner still rejects SOUL.md secrets on sync
     writeFileSync(join(companionDir, "SOUL.md"), "# Soul\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "utf8");
     const companionCfg = host.companion.getCompanion(primaryId)!;
     expect(() => host.companion.sync.syncWorkspace(companionCfg, host.companion.getDefaults())).toThrow(/secret/i);
   });
 
-  it("executes two-stage memory compaction (deterministic .archive/ sweep + Worker proposal + apply + rollback + workspaceRevision)", async () => {
+  it("executes deterministic hard-expiry sweep + silent organize + atomic memory-snapshots rollback without changing runtimeRevision", async () => {
     const clockMs = Date.UTC(2026, 11, 4, 12, 0, 0);
-    const { dir, host, adapter, cmd, http } = await setup({ now: () => clockMs });
+    const { dir, host, cmd, http } = await setup({ now: () => clockMs });
     const primaryId = host.snapshot().primaryCompanionId!;
     const companionDir = join(dir, "companions", "ramulus");
 
-    // Seed warm memory with:
-    // - expired ephemeral entry
-    // - > 90-day zero-hit normal entry
-    // - pinned old entry (must be kept!)
-    // - active recent entry (must be kept!)
-    const warmPath = join(companionDir, "memory", "ops.md");
+    const expiredPath = join(companionDir, "memory", "oct-deploy.md");
+    const pinnedPath = join(companionDir, "memory", "audit.md");
+    const activePath = join(companionDir, "memory", "cluster.md");
+
     writeFileSync(
-      warmPath,
-      [
-        "# Ops",
-        "",
-        formatMemoryEntryLine({
-          id: "mem_exp1",
-          tier: "warm",
-          filePath: "memory/ops.md",
-          topic: "ops",
-          text: "Temporary deploy window on Oct 15",
-          importance: "ephemeral",
-          confidence: "observed",
-          createdDate: "2026-10-01",
-          usedDate: "2026-10-01",
-          hits: 2,
-          expiresDate: "2026-10-15",
-          pinned: false,
-        }),
-        formatMemoryEntryLine({
-          id: "mem_stale1",
-          tier: "warm",
-          filePath: "memory/ops.md",
-          topic: "ops",
-          text: "Old unused staging host 10.0.0.4",
-          importance: "normal",
-          confidence: "observed",
-          createdDate: "2026-06-01",
-          usedDate: "2026-06-01",
-          hits: 0,
-          expiresDate: null,
-          pinned: false,
-        }),
-        formatMemoryEntryLine({
-          id: "mem_pin1",
-          tier: "warm",
-          filePath: "memory/ops.md",
-          topic: "ops",
-          text: "Always keep audit trail enabled",
-          importance: "normal",
-          confidence: "user_confirmed",
-          createdDate: "2026-05-01",
-          usedDate: "2026-05-01",
-          hits: 0,
-          expiresDate: null,
-          pinned: true,
-        }),
-        formatMemoryEntryLine({
-          id: "mem_active1",
-          tier: "warm",
-          filePath: "memory/ops.md",
-          topic: "ops",
-          text: "Primary cluster runs in us-west-2",
-          importance: "high",
-          confidence: "user_confirmed",
-          createdDate: "2026-12-01",
-          usedDate: "2026-12-02",
-          hits: 5,
-          expiresDate: null,
-          pinned: false,
-        }),
-        "",
-      ].join("\n"),
+      expiredPath,
+      renderMemoryFrontmatter({ title: "Oct Deploy Window", updated: "2026-10-01", expires: "2026-10-15" }, "- Temp deploy freeze."),
+      "utf8",
+    );
+    writeFileSync(
+      pinnedPath,
+      renderMemoryFrontmatter({ title: "Audit Trail", updated: "2026-05-01", pinned: true, expires: "2026-06-01" }, "- Always keep audit trail enabled."),
+      "utf8",
+    );
+    writeFileSync(
+      activePath,
+      renderMemoryFrontmatter({ title: "Primary Cluster", updated: "2026-12-01" }, "- Primary cluster runs in us-west-2."),
       "utf8",
     );
 
-    const revBefore = host.companion.sync.syncWorkspace(
+    const syncBefore = host.companion.sync.syncWorkspace(
       host.companion.getCompanion(primaryId)!,
       host.companion.getDefaults(),
-    ).workspaceRevision;
+    );
+    const runtimeRevBefore = syncBefore.runtimeRevision;
+    const memoryRevBefore = syncBefore.memoryRevision;
 
-    // Run Stage 1 + Stage 2 compaction (spawns low-priv Worker in scratch/compact-<id>/)
-    const runRes = await cmd("companion.memory.compact.run", { companionId: primaryId, dryRun: false });
+    // Run deterministic sweep (zero LLM calls!)
+    const runRes = await cmd("companion.memory.organize", { companionId: primaryId, mode: "sweep" });
     expect(runRes.status).toBe("accepted");
-    const proposalId = runRes.result!.proposalId!;
-    // Wait for compaction Worker session to start in scratch/compact-<proposalId>/
-    const workerSession = await adapter.waitForSend(1);
-    const compactWorkers = host.repo
-      .companionWorkers(primaryId)
-      .filter((w) => w.scratchRelDir.includes(`compact-${proposalId}`));
-    expect(compactWorkers).toHaveLength(1);
-    expect(workerSession.sent[0]!.text).toContain(`compact-${proposalId}`);
-    workerSession.emit({ type: "turn.done", status: "completed", message: null });
-
-    // Proposal is persisted and listed with fileDiffs
-    const compListRes = await http(CompanionRoutes.companionCompactions(primaryId));
-    expect(compListRes.status).toBe(200);
-    const proposals = (await compListRes.json()) as Array<{
-      proposalId: string;
-      status: string;
-      deterministicArchivedIds: string[];
-      fileDiffs: Array<{ filePath: string; oldText: string; newText: string }>;
-    }>;
-    const prop = proposals.find((p) => p.proposalId === proposalId)!;
-    expect(prop.status).toBe("pending");
-    expect(prop.deterministicArchivedIds).toContain("mem_exp1");
-    expect(prop.deterministicArchivedIds).toContain("mem_stale1");
-    expect(prop.deterministicArchivedIds).not.toContain("mem_pin1");
-    expect(prop.deterministicArchivedIds).not.toContain("mem_active1");
-    expect(prop.fileDiffs.some((d) => d.filePath === "memory/ops.md")).toBe(true);
-    expect(prop.fileDiffs.some((d) => d.filePath.startsWith("memory/.archive/"))).toBe(true);
-
-    // Apply compaction proposal -> updates files, archives cold entries, stores snapshot, updates workspaceRevision
-    const applyRes = await cmd("companion.memory.compact.apply", { companionId: primaryId, proposalId });
-    expect(applyRes.status).toBe("accepted");
-    const snapshotId = applyRes.result!.snapshotId!;
+    const runId = runRes.result!.runId!;
+    const snapshotId = runRes.result!.snapshotId!;
     expect(
-      existsSync(join(dir, "host", "state", "companions", primaryId, "compaction-snapshots", snapshotId, "manifest.json")),
+      existsSync(join(dir, "host", "state", "companions", primaryId, "memory-snapshots", snapshotId, "manifest.json")),
     ).toBe(true);
 
-    const opsAfterApply = readFileSync(warmPath, "utf8");
-    expect(opsAfterApply).not.toContain("mem_exp1");
-    expect(opsAfterApply).not.toContain("mem_stale1");
-    expect(opsAfterApply).toContain("mem_pin1");
-    expect(opsAfterApply).toContain("mem_active1");
-    expect(existsSync(join(companionDir, "memory", ".archive", "2026-12.md"))).toBe(true);
-    expect(readFileSync(join(companionDir, "memory", ".archive", "2026-12.md"), "utf8")).toContain("mem_stale1");
+    // Expired non-pinned file archived to .archive/2026-12.md; pinned & active files preserved!
+    expect(existsSync(expiredPath)).toBe(false);
+    expect(existsSync(pinnedPath)).toBe(true);
+    expect(existsSync(activePath)).toBe(true);
+    const archivePath = join(companionDir, "memory", ".archive", "2026-12.md");
+    expect(existsSync(archivePath)).toBe(true);
+    expect(readFileSync(archivePath, "utf8")).toContain("Temp deploy freeze.");
 
-    const revAfterApply = host.companion.getCompanion(primaryId)!.workspaceRevision;
-    expect(revAfterApply).not.toBe(revBefore);
+    // Split revision invariant: memoryRevision changed, runtimeRevision stayed IDENTICAL!
+    const afterOrganize = host.companion.getCompanion(primaryId)!;
+    expect(afterOrganize.runtimeRevision).toBe(runtimeRevBefore);
+    expect(afterOrganize.memoryRevision).not.toBe(memoryRevBefore);
 
-    // Rollback restores pre-compaction files & workspaceRevision
-    const rbRes = await cmd("companion.memory.compact.rollback", { companionId: primaryId, proposalId });
+    // Memory run appears in /memory/runs API (with pinned_edit confirmation hold for expired pinned audit.md)
+    const runsRes = await http(CompanionRoutes.companionMemoryRuns(primaryId));
+    expect(runsRes.status).toBe(200);
+    const runs = (await runsRes.json()) as Array<{
+      runId: string;
+      status: string;
+      snapshotId: string | null;
+      conflicts: Array<{ kind: string; relPath: string }>;
+    }>;
+    const foundRun = runs.find((r) => r.runId === runId);
+    expect(foundRun?.status).toBe("needs_confirmation");
+    expect(foundRun?.conflicts.some((c) => c.kind === "pinned_edit" && c.relPath === "memory/audit.md")).toBe(true);
+
+    // 1-click Rollback restores expired file cleanly and preserves runtimeRevision
+    const rbRes = await cmd("companion.memory.rollback", { companionId: primaryId, runId });
     expect(rbRes.status).toBe("accepted");
     expect(rbRes.result!.status).toBe("rolled_back");
-    expect(readFileSync(warmPath, "utf8")).toContain("mem_stale1");
-    expect(readFileSync(warmPath, "utf8")).toContain("mem_exp1");
-    expect(host.companion.getCompanion(primaryId)!.workspaceRevision).toBe(revBefore);
+    expect(existsSync(expiredPath)).toBe(true);
+    expect(readFileSync(expiredPath, "utf8")).toContain("Temp deploy freeze.");
+    expect(host.companion.getCompanion(primaryId)!.runtimeRevision).toBe(runtimeRevBefore);
+    expect(host.companion.getCompanion(primaryId)!.memoryRevision).toBe(memoryRevBefore);
   });
 
   it("reports 5-level discoveredSkills (configured, prepared, native_discovered, recently_used, pending_or_conflict)", async () => {
@@ -568,10 +540,149 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(repliesBody.entries.every((e) => String(e.type).startsWith("text."))).toBe(true);
 
     // Free-text query matches inside tool input & title
-    const searchRes = await http(`${CompanionRoutes.companionTurnTrace(primaryId, turnId)}?filter=SOUL.md`);
-    const searchBody = (await searchRes.json()) as { entries: Array<Record<string, unknown>> };
+    const searchRes = await http(`${CompanionRoutes.companionMemory(primaryId)}`);
+    expect(searchRes.status).toBe(200);
+    const traceSearchRes = await http(`${CompanionRoutes.companionTurnTrace(primaryId, turnId)}?filter=SOUL.md`);
+    const searchBody = (await traceSearchRes.json()) as { entries: Array<Record<string, unknown>> };
     expect(searchBody.entries.some((e) => e.type === "tool.started")).toBe(true);
     expect(searchBody.entries.some((e) => e.type === "tool.done")).toBe(true);
+  });
+
+  it("enforces strict single-Companion memory privacy, L0 MEMORY.md delivery, split revision warm-session preservation with delta hint, passive tool heat stats, and chat-only plain-text fallback", async () => {
+    const { dir, host, agentApp, adapter, cmd, http } = await setup();
+    const primaryId = host.snapshot().primaryCompanionId!;
+    const companionADir = join(dir, "companions", "ramulus");
+
+    // Seed MEMORY.md and memory/workflow.md for Companion A
+    writeFileSync(
+      join(companionADir, "MEMORY.md"),
+      "# Memory\n\n## Core Preferences\n- Always reply concisely in bullet points.\n\n## Topics\n- [workflow](memory/workflow.md) — Build split\n",
+      "utf8",
+    );
+    const wfPath = join(companionADir, "memory", "workflow.md");
+    const wfInitial = renderMemoryFrontmatter({ title: "Workflow", updated: "2026-12-01" }, "- Run typecheck locally.");
+    writeFileSync(wfPath, wfInitial, "utf8");
+
+    // Create a second Companion B to verify strict single-Companion memory isolation
+    const createdB = await cmd("companion.create", { name: "Owl", slug: "owl" });
+    expect(createdB.status).toBe("accepted");
+    const companionBId = createdB.result!.companionId!;
+
+    // Companion A token MUST NOT read or mutate Companion B memory
+    const tokA = host.agentAccess.issueCompanionToken({
+      companionId: primaryId,
+      turnId: "cturn_iso_a",
+      role: "main",
+      grantCap: "standard",
+    });
+    const crossRead = await agentApp.request(CompanionRoutes.companionMemory(companionBId), {
+      headers: { authorization: `Ramulus-Agent ${tokA.token}` },
+    });
+    expect(crossRead.status).toBe(403);
+    const crossWrite = await appFetchCmd(host, agentApp, tokA.token, "companion.memory.write", {
+      companionId: companionBId,
+      tier: "warm",
+      topic: "stolen",
+      mode: "replace",
+      content: "- cross companion leak",
+    });
+    expect(crossWrite.status).toBe(403);
+
+    // 1. Send user chat turn 1 -> verify L0 Guidance carries MEMORY.md, passive tool heat increments without rewriting file,
+    //    and plain-text fallback publishes ONLY final post-tool assistant text (zero reasoning / pre-tool leakage!)
+    const send1 = await cmd("companion.send", { companionId: primaryId, text: "How should we build?" });
+    expect(send1.status).toBe("accepted");
+    const turn1Id = send1.result!.turnId!;
+    const s1 = await adapter.waitForSend(1, 1);
+
+    // L0 Guidance on launch MUST contain MEMORY.md content
+    expect(s1.options.library?.l0Bootstrap ?? s1.options.library?.instructions ?? "").toContain(
+      "Always reply concisely in bullet points.",
+    );
+
+    // Emit reasoning + pre-tool chatter + tool reading memory/workflow.md + post-tool final text (NO companion.publish call!)
+    s1.emit({ type: "reasoning.delta", key: "r1", delta: "PRIVATE REASONING MUST NEVER LEAK" });
+    s1.emit({ type: "text.delta", key: "pre", delta: "PRE-TOOL CHATTER MUST NOT LEAK" });
+    s1.emit({
+      type: "tool.started",
+      callId: "read-wf",
+      toolKind: "read",
+      title: "Read memory/workflow.md",
+      input: { path: "memory/workflow.md" },
+      locations: [{ path: wfPath }],
+    });
+    s1.emit({
+      type: "tool.done",
+      callId: "read-wf",
+      status: "completed",
+      output: wfInitial,
+      exitCode: 0,
+      diffs: null,
+    });
+    s1.emit({ type: "text.delta", key: "final", delta: "Run `pnpm typecheck` locally on Mac." });
+    s1.emit({ type: "turn.done", status: "completed", message: null });
+
+    await expect.poll(() => host.repo.companionTurn(turn1Id)?.status, { timeout: 5000 }).toBe("completed");
+    const completedTurn1 = host.repo.companionTurn(turn1Id)!;
+    expect(completedTurn1.publicDelivery).toBe("fallback_published");
+
+    // Verify published message has ONLY final post-tool text (no reasoning, no pre-tool text)
+    const msgsAfter1 = host.repo.companionMessages(primaryId, { limit: 10 }).messages;
+    const reply1 = msgsAfter1.find((m) => m.turnId === turn1Id && m.role === "companion");
+    expect(reply1).toBeDefined();
+    expect(reply1!.intent).toBe("answer");
+    expect(reply1!.text).toBe("Run `pnpm typecheck` locally on Mac.");
+    expect(reply1!.text).not.toContain("PRIVATE REASONING");
+    expect(reply1!.text).not.toContain("PRE-TOOL CHATTER");
+
+    // Verify passive SQLite companion_memory_stats recorded the tool read WITHOUT touching memory/workflow.md on disk
+    expect(readFileSync(wfPath, "utf8")).toBe(wfInitial);
+    const statsAfterTool = host.repo.companionMemoryStats(primaryId);
+    expect(statsAfterTool.find((st) => st.relPath === "memory/workflow.md")?.accessCount).toBeGreaterThanOrEqual(1);
+
+    // 2. External memory edit updates memoryRevision ONLY -> next warm turn MUST NOT reset session
+    //    AND MUST prepend `[Memory updated since last turn: ...]` delta hint!
+    const runtimeRevBeforeEdit = host.repo.companion(primaryId)!.runtimeRevision;
+    const memRevBeforeEdit = host.repo.companion(primaryId)!.memoryRevision;
+    const extWrite = await cmd("companion.memory.write", {
+      companionId: primaryId,
+      tier: "hot",
+      mode: "replace",
+      content: "# Memory\n\n## Core Preferences\n- Always reply concisely in bullet points.\n- Prefer dark theme.\n",
+    });
+    expect(extWrite.status).toBe("accepted");
+    expect(host.repo.companion(primaryId)!.runtimeRevision).toBe(runtimeRevBeforeEdit);
+    expect(host.repo.companion(primaryId)!.memoryRevision).not.toBe(memRevBeforeEdit);
+
+    const send2 = await cmd("companion.send", { companionId: primaryId, text: "What theme do I prefer?" });
+    expect(send2.status).toBe("accepted");
+    const turn2Id = send2.result!.turnId!;
+    const s2 = await adapter.waitForSend(1, 2);
+    // Warm session reused without resetting!
+    expect(s2).toBe(s1);
+    expect(adapter.sessions).toHaveLength(1);
+    const turn2Prompt = s2.sent[1]!.text;
+    expect(turn2Prompt).toContain("[Memory updated since last turn:");
+    expect(turn2Prompt).toContain("MEMORY.md");
+    s2.emit({ type: "text.delta", key: "ans2", delta: "You prefer dark theme." });
+    s2.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.companionTurn(turn2Id)?.status, { timeout: 5000 }).toBe("completed");
+    expect(host.repo.companionTurn(turn2Id)?.sessionResetReason).toBeNull();
+
+    // 3. Background schedule turn emitting plain text without explicit publish MUST NOT auto-publish!
+    const msgCountBeforeBg = host.repo.companionMessages(primaryId, { limit: 50 }).messages.length;
+    const bgTurn = host.companion.dispatcher.enqueueMainTurn({
+      companionId: primaryId,
+      priority: "P3",
+      sourceKind: "schedule",
+      promptText: "Silent background check",
+    });
+    const s3 = await adapter.waitForSend(1, 3);
+    s3.emit({ type: "text.delta", key: "bg", delta: "Background plain text must stay private." });
+    s3.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.companionTurn(bgTurn.turnId)?.status, { timeout: 5000 }).toBe("completed");
+    expect(host.repo.companionTurn(bgTurn.turnId)?.publicDelivery).toBe("missing");
+    expect(host.repo.companionMessages(primaryId, { limit: 50 }).messages.length).toBe(msgCountBeforeBg);
   });
 });
 

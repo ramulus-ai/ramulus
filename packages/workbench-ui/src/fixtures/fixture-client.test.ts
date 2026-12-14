@@ -503,29 +503,40 @@ describe("fixture client", () => {
     expect(targets?.some((t) => t.transportMode === "peer_direct" && t.hostId === "mac-studio")).toBe(true);
     expect(targets?.some((t) => t.transportMode === "client_relay" && t.hostId === "ci-linux")).toBe(true);
 
-    // Secret scanner blocks secret memory writes; clean writes succeed
-    const blockedMem = await client.command("companion.memory.upsert", {
+    // Secret scanner blocks secret memory writes; clean writes, organize, and rollback succeed
+    const blockedMem = await client.command("companion.memory.write", {
       companionId,
-      topic: "secrets",
-      text: "my token is sk-proj-1234567890abcdefghij1234567890",
       tier: "warm",
-      importance: "normal",
-      confidence: "user_confirmed",
+      topic: "secrets",
+      mode: "replace",
+      content: "my token is sk-proj-1234567890abcdefghij1234567890",
     });
     expect(blockedMem.status).toBe("rejected");
     expect(blockedMem.error?.code).toBe("secret_rejected");
 
-    const compactApply = await client.command("companion.memory.compact.apply", {
+    const cleanMem = await client.command("companion.memory.write", {
       companionId,
-      proposalId: "cmp-ram-1",
+      tier: "warm",
+      topic: "release-notes",
+      title: "Release Notes",
+      mode: "replace",
+      content: "- Keep release notes concise.",
     });
-    expect(compactApply.status).toBe("accepted");
-    const compactRollback = await client.command("companion.memory.compact.rollback", {
-      companionId,
-      proposalId: "cmp-ram-1",
-    });
-    expect(compactRollback.status).toBe("accepted");
+    expect(cleanMem.status).toBe("accepted");
 
-    // Marketplace preflight detects trigger conflict vs clean skill install + export
+    const organizeRes = await client.command("companion.memory.organize", {
+      companionId,
+      mode: "sweep",
+      force: false,
+    });
+    expect(organizeRes.status).toBe("accepted");
+    const runs = await client.companion?.memoryRuns(companionId);
+    expect(runs?.length).toBeGreaterThan(0);
+    const runId = runs?.[0]?.runId ?? "mrun-ram-1";
+    const rollbackRes = await client.command("companion.memory.rollback", {
+      companionId,
+      runId,
+    });
+    expect(rollbackRes.status).toBe("accepted");
   });
 });

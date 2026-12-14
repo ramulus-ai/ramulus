@@ -8474,6 +8474,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "Оповещение",
   "companion.intent.digest": "Сводка",
   "companion.delivery.published": "Опубликовано",
+  "companion.delivery.fallback_published": "Ответ опубликован",
   "companion.delivery.silenced": "Заглушено",
   "companion.delivery.missing": "Ответ не опубликован",
   "companion.delivery.missingHint": "Этот ход завершился без публикации сообщения в общий поток.",

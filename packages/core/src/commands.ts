@@ -48,14 +48,12 @@ import {
   CompanionDelegation,
   CompanionExecutorSpec,
   CompanionLibraryBinding,
-  CompanionMemoryConfidence,
-  CompanionMemoryImportance,
-  CompanionMemoryTier,
   CompanionMessageIntent,
   CompanionMessageRef,
   CompanionPersona,
   CompanionRef,
   CompanionTriggerRuleInput,
+  CompanionWorkerWorkspaceRef,
   CompanionWorkspaceGrant,
 } from "./companion.ts";
 import { ScheduleSpec } from "./scheduling.ts";
@@ -637,6 +635,7 @@ export const Command = z
       taskId: Id.optional(),
       matterId: Id.nullable().optional(),
       coordinationId: Id.nullable().optional(),
+      workspaceRef: CompanionWorkerWorkspaceRef.nullable().optional(),
       title: z.string().trim().min(1).max(160),
       brief: z.string().trim().min(1).max(8000),
       executor: ExecutorId.nullable().optional(),
@@ -761,30 +760,42 @@ export const Command = z
         .max(16)
         .optional(),
     }),
-    cmd("companion.memory.upsert", {
+    cmd("companion.memory.write", {
       companionId: Id,
-      topic: z.string().trim().min(1).max(120),
-      text: z.string().trim().min(1).max(2000),
-      tier: CompanionMemoryTier.default("warm"),
-      importance: CompanionMemoryImportance.default("normal"),
-      confidence: CompanionMemoryConfidence.default("observed"),
-      expiresDate: z
+      tier: z.enum(["hot", "warm"]).default("warm"),
+      topic: z.string().trim().min(1).max(120).optional(),
+      relPath: z.string().trim().min(1).max(240).optional(),
+      title: z.string().trim().max(160).optional(),
+      content: z.string().max(32_768),
+      mode: z.enum(["replace", "append"]).default("replace"),
+      pinned: z.boolean().optional(),
+      expires: z
         .string()
         .regex(/^\d{4}-\d{2}-\d{2}$/)
         .nullable()
         .optional(),
-      supersedes: z.string().nullable().optional(),
-      pinned: z.boolean().optional(),
+      indexSummary: z.string().trim().max(240).optional(),
+      indexKeywords: z.array(z.string().trim().min(1).max(40)).max(12).optional(),
     }),
-    cmd("companion.memory.pin", { companionId: Id, memoryId: z.string().min(1), pinned: z.boolean() }),
-    cmd("companion.memory.forget", { companionId: Id, memoryId: z.string().min(1) }),
-    cmd("companion.memory.compact.run", { companionId: Id, dryRun: z.boolean().default(false) }),
-    cmd("companion.memory.compact.apply", {
+    cmd("companion.memory.pin", { companionId: Id, relPath: z.string().min(1).max(240), pinned: z.boolean() }),
+    cmd("companion.memory.archive", {
       companionId: Id,
-      proposalId: Id,
-      conflictResolutions: z.record(Id, z.enum(["keep_existing", "accept_incoming", "keep_both"])).optional(),
+      relPath: z.string().min(1).max(240),
+      reason: z.string().trim().max(240).optional(),
     }),
-    cmd("companion.memory.compact.rollback", { companionId: Id, proposalId: Id }),
+    cmd("companion.memory.delete", { companionId: Id, relPath: z.string().min(1).max(240) }),
+    cmd("companion.memory.organize", {
+      companionId: Id,
+      mode: z.enum(["sweep", "extract"]).default("extract"),
+      force: z.boolean().default(false),
+    }),
+    cmd("companion.memory.rollback", { companionId: Id, runId: Id }),
+    cmd("companion.memory.resolve_conflict", {
+      companionId: Id,
+      runId: Id,
+      conflictId: Id,
+      decision: z.enum(["keep_existing", "accept_proposed", "dismiss"]),
+    }),
     cmd("companion.trigger.upsert", { companionId: Id, trigger: CompanionTriggerRuleInput }),
     cmd("companion.trigger.enable", { companionId: Id, triggerId: Id, enabled: z.boolean() }),
     cmd("companion.trigger.remove", { companionId: Id, triggerId: Id }),

@@ -235,7 +235,11 @@ export class CompanionRegistryService {
     if (status === "active") {
       try {
         const synced = this.sync.syncWorkspace(companion, defaults);
-        companion = { ...companion, workspaceRevision: synced.workspaceRevision };
+        companion = {
+          ...companion,
+          runtimeRevision: synced.runtimeRevision,
+          memoryRevision: synced.memoryRevision,
+        };
       } catch (err) {
         companion = {
           ...companion,
@@ -437,7 +441,7 @@ export class CompanionRegistryService {
     };
 
     const synced = this.sync.syncWorkspace(next, defaults, { initializeIfMissing: true });
-    next = { ...next, workspaceRevision: synced.workspaceRevision };
+    next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
 
     this.repo.write(() => {
       if (next.isPrimary) {
@@ -454,7 +458,11 @@ export class CompanionRegistryService {
     return { companionId: next.companionId, slug: next.slug, workspacePath: next.workspacePath };
   }
 
-  configureCompanion(cmd: CommandOf<"companion.configure">): { companionId: string; workspaceRevision: string | null } {
+  configureCompanion(cmd: CommandOf<"companion.configure">): {
+    companionId: string;
+    runtimeRevision: string | null;
+    memoryRevision: string | null;
+  } {
     const current = this.requireCompanion(cmd.companionId);
     const patch = cmd.patch;
     const defaults = this.defaults.get();
@@ -581,7 +589,8 @@ export class CompanionRegistryService {
       });
       next = {
         ...next,
-        workspaceRevision: synced.workspaceRevision,
+        runtimeRevision: synced.runtimeRevision,
+        memoryRevision: synced.memoryRevision,
         ...(next.status === "workspace_unavailable"
           ? { status: "active" as const, workspaceUnavailableReason: null }
           : {}),
@@ -590,7 +599,11 @@ export class CompanionRegistryService {
 
     this.repo.write(() => this.repo.saveCompanion(next));
     this.sync.writeManifest(next);
-    return { companionId: next.companionId, workspaceRevision: next.workspaceRevision };
+    return {
+      companionId: next.companionId,
+      runtimeRevision: next.runtimeRevision,
+      memoryRevision: next.memoryRevision,
+    };
   }
 
   setPrimaryCompanion(companionId: string): { primaryCompanionId: string } {
@@ -791,7 +804,8 @@ export class CompanionRegistryService {
   bindDirectory(cmd: CommandOf<"companion.bindDirectory">): {
     companionId: string;
     workspacePath: string;
-    workspaceRevision: string | null;
+    runtimeRevision: string | null;
+    memoryRevision: string | null;
   } {
     const companion = this.requireCompanion(cmd.companionId);
     const canonicalPath = canonicalizeTargetDirectory(cmd.path, cmd.initializeIfMissing);
@@ -813,18 +827,24 @@ export class CompanionRegistryService {
     };
 
     const synced = this.sync.syncWorkspace(next, defaults, { initializeIfMissing: cmd.initializeIfMissing });
-    next = { ...next, workspaceRevision: synced.workspaceRevision };
+    next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
 
     this.repo.write(() => this.repo.saveCompanion(next));
     this.sync.writeManifest(next);
     return {
       companionId: next.companionId,
       workspacePath: next.workspacePath,
-      workspaceRevision: next.workspaceRevision,
+      runtimeRevision: next.runtimeRevision,
+      memoryRevision: next.memoryRevision,
     };
   }
 
-  unbindDirectory(companionId: string): { companionId: string; workspacePath: string; workspaceRevision: string | null } {
+  unbindDirectory(companionId: string): {
+    companionId: string;
+    workspacePath: string;
+    runtimeRevision: string | null;
+    memoryRevision: string | null;
+  } {
     const companion = this.requireCompanion(companionId);
     this.callbacks.onCompanionSessionInvalidate?.(companion.companionId, "directory_unbound");
 
@@ -848,14 +868,15 @@ export class CompanionRegistryService {
     // Non-destructive: old custom directory is left completely untouched on disk;
     // managed directory is initialized cleanly.
     const synced = this.sync.syncWorkspace(next, defaults, { initializeIfMissing: true });
-    next = { ...next, workspaceRevision: synced.workspaceRevision };
+    next = { ...next, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision };
 
     this.repo.write(() => this.repo.saveCompanion(next));
     this.sync.writeManifest(next);
     return {
       companionId: next.companionId,
       workspacePath: next.workspacePath,
-      workspaceRevision: next.workspaceRevision,
+      runtimeRevision: next.runtimeRevision,
+      memoryRevision: next.memoryRevision,
     };
   }
 

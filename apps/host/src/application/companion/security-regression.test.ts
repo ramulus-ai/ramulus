@@ -183,17 +183,16 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     rmSync(join(companionADir, "SOUL.md"), { force: true });
     writeFileSync(join(companionADir, "SOUL.md"), "# Ramulus\n");
 
-    // MEMORY.md & memory/*.md symlink escape -> memory upsert/list & sync reject
+    // MEMORY.md & memory/*.md symlink escape -> memory write/list & sync reject
     rmSync(join(companionADir, "MEMORY.md"), { force: true });
     symlinkSync(secretFile, join(companionADir, "MEMORY.md"));
-    const memUpsertEscape = await cmd("companion.memory.upsert", {
+    const memWriteEscape = await cmd("companion.memory.write", {
       companionId: companionA,
-      topic: "core",
-      text: "hello",
       tier: "hot",
+      content: "# Memory\n\n- hello\n",
     });
-    expect(memUpsertEscape.status).toBe("rejected");
-    expect(memUpsertEscape.error?.code).toBe("invalid_path");
+    expect(memWriteEscape.status).toBe("rejected");
+    expect(memWriteEscape.error?.code).toBe("invalid_path");
     rmSync(join(companionADir, "MEMORY.md"), { force: true });
     writeFileSync(join(companionADir, "MEMORY.md"), "# Memory\n\n");
 
@@ -386,7 +385,10 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         type: "companion.grant.workspace",
         payload: { companionId: companionA, scopeKind: "workspace", scopeId: ws.id, access: "workspace" },
       },
-      { type: "companion.memory.upsert", payload: { companionId: companionA, topic: "t", text: "injected", tier: "warm" } },
+      {
+        type: "companion.memory.write",
+        payload: { companionId: companionA, tier: "warm", topic: "t", mode: "replace", content: "injected" },
+      },
       {
         type: "computer.session.open",
         payload: { targetId: "screen:0", workspaceId: ws.id, isolationMode: "virtual_display" },
@@ -430,7 +432,8 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         model: null,
         nativeSessionId: null,
         sessionResetReason: null,
-        workspaceRevision: null,
+        runtimeRevision: null,
+        memoryRevision: null,
         inputPreview: "webhook",
         traceRelPath: null,
         toolCount: 0,
@@ -651,10 +654,10 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const readOnlyDev = await issueDeviceToken(["read"]);
     for (const [cmdType, payload] of [
-      ["companion.memory.upsert", { companionId: primaryId, topic: "t", text: "note", tier: "warm" }],
-      ["companion.memory.pin", { companionId: primaryId, memoryId: "mem_1234", pinned: true }],
-      ["companion.memory.forget", { companionId: primaryId, memoryId: "mem_1234" }],
-      ["companion.memory.compact.run", { companionId: primaryId, dryRun: true }],
+      ["companion.memory.write", { companionId: primaryId, tier: "warm", topic: "t", mode: "replace", content: "note" }],
+      ["companion.memory.pin", { companionId: primaryId, relPath: "memory/t.md", pinned: true }],
+      ["companion.memory.delete", { companionId: primaryId, relPath: "memory/t.md" }],
+      ["companion.memory.organize", { companionId: primaryId, mode: "sweep", force: false }],
       ["companion.notify.rule.update", { companionId: primaryId, mode: "silent_inbox" }],
     ] as const) {
       const res = await deviceHttp(readOnlyDev.token, Routes.commands, {
@@ -779,7 +782,8 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         model: null,
         nativeSessionId: null,
         sessionResetReason: null,
-        workspaceRevision: null,
+        runtimeRevision: null,
+        memoryRevision: null,
         inputPreview: "bg",
         traceRelPath: null,
         toolCount: 0,

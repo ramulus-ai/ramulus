@@ -937,10 +937,9 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   return { adoption, summary, suite, profile };
 }
 
-export interface CompanionWorkspaceRevisionInput {
+export interface CompanionRuntimeRevisionInput {
   agentsManagedBlock?: string | null | undefined;
   soulMarkdown?: string | null | undefined;
-  memoryMarkdown?: string | null | undefined;
   instructions?: string | null | undefined;
   skills?: readonly { name: string; digest: string }[] | undefined;
   grant?:
@@ -954,10 +953,11 @@ export interface CompanionWorkspaceRevisionInput {
 }
 
 /**
- * Computes a deterministic SHA-256 `workspaceRevision` over Companion managed instructions,
- * SOUL.md, hot MEMORY.md, adopted Library instructions, materialized Skills, and effective workspace access.
+ * Computes a deterministic SHA-256 `runtimeRevision` over Companion managed instructions,
+ * SOUL.md, adopted Library instructions, materialized Skills, and effective workspace access.
+ * Intentionally excludes MEMORY.md / memory/*.md so memory edits never reset warm sessions.
  */
-export function computeCompanionWorkspaceRevision(input: CompanionWorkspaceRevisionInput): ContentDigest {
+export function computeCompanionRuntimeRevision(input: CompanionRuntimeRevisionInput): ContentDigest {
   const hash = createHash("sha256");
   const norm = (s: string | null | undefined) => (s ?? "").replace(/\r\n/g, "\n");
   const sortedSkills = [...(input.skills ?? [])]
@@ -968,10 +968,9 @@ export function computeCompanionWorkspaceRevision(input: CompanionWorkspaceRevis
     .sort((a, b) => `${a.scopeKind}:${a.scopeId}`.localeCompare(`${b.scopeKind}:${b.scopeId}`));
 
   const canonical = JSON.stringify({
-    v: 3,
+    v: 4,
     agentsManagedBlock: norm(input.agentsManagedBlock),
     soulMarkdown: norm(input.soulMarkdown),
-    memoryMarkdown: norm(input.memoryMarkdown),
     instructions: norm(input.instructions),
     skills: sortedSkills,
     grant: {
@@ -981,6 +980,20 @@ export function computeCompanionWorkspaceRevision(input: CompanionWorkspaceRevis
     },
   });
   hash.update(canonical, "utf8");
+  return `sha256:${hash.digest("hex")}`;
+}
+
+/** Computes a deterministic SHA-256 `memoryRevision` strictly over MEMORY.md and memory/*.md. */
+export function computeCompanionMemoryRevision(input: {
+  memoryMarkdown?: string | null | undefined;
+  topicFiles?: Readonly<Record<string, string>> | undefined;
+}): ContentDigest {
+  const hash = createHash("sha256");
+  const norm = (s: string | null | undefined) => (s ?? "").replace(/\r\n/g, "\n");
+  const topics = Object.entries(input.topicFiles ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => [k, norm(v)]);
+  hash.update(JSON.stringify({ v: 1, memoryMarkdown: norm(input.memoryMarkdown), topics }), "utf8");
   return `sha256:${hash.digest("hex")}`;
 }
 
@@ -996,7 +1009,8 @@ export interface ResolveCompanionAdoptionInput extends Omit<ResolveAdoptionInput
 
 export interface ResolvedCompanionAdoption extends ResolvedAdoption {
   companionRole: CompanionTurnRole;
-  workspaceRevision: ContentDigest;
+  runtimeRevision: ContentDigest;
+  memoryRevision: ContentDigest;
   attachedGrant: {
     readOnly: boolean;
     permissionMode: PermissionMode | null;
@@ -1004,7 +1018,7 @@ export interface ResolvedCompanionAdoption extends ResolvedAdoption {
   };
 }
 
-/** Resolves role-scoped Companion skill/library adoption and computes deterministic workspaceRevision with attached access. */
+/** Resolves role-scoped Companion skill/library adoption and computes split runtimeRevision + memoryRevision. */
 export function resolveCompanionAdoption(input: ResolveCompanionAdoptionInput): ResolvedCompanionAdoption {
   const resolved = resolveAgentAdoption({
     ...input,
@@ -1016,18 +1030,21 @@ export function resolveCompanionAdoption(input: ResolveCompanionAdoptionInput): 
     permissionMode: input.permissionMode ?? null,
     workspaceGrants: input.workspaceGrants ?? [],
   };
-  const workspaceRevision = computeCompanionWorkspaceRevision({
+  const runtimeRevision = computeCompanionRuntimeRevision({
     agentsManagedBlock: input.agentsManagedBlock,
     soulMarkdown: input.soulMarkdown,
-    memoryMarkdown: input.memoryMarkdown,
     instructions: resolved.adoption.instructions,
     skills: resolved.summary.skills.map((s) => ({ name: s.name, digest: s.digest })),
     grant: attachedGrant,
   });
+  const memoryRevision = computeCompanionMemoryRevision({
+    memoryMarkdown: input.memoryMarkdown,
+  });
   return {
     ...resolved,
     companionRole: input.companionRole,
-    workspaceRevision,
+    runtimeRevision,
+    memoryRevision,
     attachedGrant,
   };
 }

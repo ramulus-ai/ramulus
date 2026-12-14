@@ -8544,6 +8544,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "companion.intent.alert": "Hinweis",
   "companion.intent.digest": "Zusammenfassung",
   "companion.delivery.published": "Veröffentlicht",
+  "companion.delivery.fallback_published": "Antwort veröffentlicht",
   "companion.delivery.silenced": "Stummgeschaltet",
   "companion.delivery.missing": "Keine Antwort veröffentlicht",
   "companion.delivery.missingHint": "Dieser Zug wurde beendet, ohne eine öffentliche Nachricht zu veröffentlichen.",

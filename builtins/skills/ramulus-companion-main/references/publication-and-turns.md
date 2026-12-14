@@ -5,7 +5,7 @@ Run at the start of trigger, schedule, or wake turns (or whenever attachment/out
 ```sh
 ramulus companion turn context --json
 ```
-Key fields: `companionId`, `turnId`, `priority`, `sourceKind`, `grantCap` (`readonly_triage` | `standard`), `workspaceRevision`, `outputDirectory`, `attachments`, `triggerPayload` (whitelisted fields only).
+Key fields: `companionId`, `turnId`, `priority`, `sourceKind`, `grantCap` (`readonly_triage` | `standard`), `runtimeRevision`, `memoryRevision`, `outputDirectory`, `attachments`, `triggerPayload` (whitelisted fields only).
 
 ## Publishing to the Public Stream
 ```sh
