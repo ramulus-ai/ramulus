@@ -2,10 +2,10 @@
 // supports schedule, ramulus_event, filesystem, webhook, and MCP server event sources,
 // debounce/coalesce/cooldown/overlap, quietHoursPolicy, grantCap, filter/fields, and instructionBrief.
 import type {
-  LibraryEntry,
   CompanionTriggerRule,
   CompanionTriggerRuleInput,
   CompanionTriggerSource,
+  LibraryEntry,
   ScheduleCadence,
   Workspace,
 } from "@ramulus/core";
@@ -202,7 +202,9 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
   const [quietHoursPolicy, setQuietHoursPolicy] = useState<CompanionTriggerRule["quietHoursPolicy"]>(
     initialTrigger?.quietHoursPolicy ?? "defer_digest",
   );
-  const [grantCap, setGrantCap] = useState<CompanionTriggerRule["grantCap"]>(initialTrigger?.grantCap ?? "readonly_triage");
+  const [grantCap, setGrantCap] = useState<CompanionTriggerRule["grantCap"]>(
+    initialTrigger?.grantCap ?? "readonly_triage",
+  );
   const [instructionBrief, setInstructionBrief] = useState(initialTrigger?.instructionBrief ?? "");
 
   const steps = [

@@ -6,25 +6,6 @@ import type {
   BrowserHandoffState,
   BrowserSession,
   Command,
-  ComputerAuditEvent,
-  ComputerHandoffState,
-  ComputerSession,
-  ComputerSettings,
-  CrossAgentQuestion,
-  ExecutorBinding,
-  HistoryIndexStreamEvent,
-  HostCredential,
-  HostEvent,
-  HostCompanionDefaults,
-  Item,
-  KnowledgeSource,
-  LibraryAdoption,
-  LibraryEntry,
-  LibraryResource,
-  LibrarySettings,
-  LibrarySyncKind,
-  McpOAuthStreamEvent,
-  PeerHostSummary,
   CompanionArtifact,
   CompanionDelegation,
   CompanionInstanceConfig,
@@ -43,6 +24,25 @@ import type {
   CompanionTriggerRun,
   CompanionTurn,
   CompanionWorkerSession,
+  ComputerAuditEvent,
+  ComputerHandoffState,
+  ComputerSession,
+  ComputerSettings,
+  CrossAgentQuestion,
+  ExecutorBinding,
+  HistoryIndexStreamEvent,
+  HostCompanionDefaults,
+  HostCredential,
+  HostEvent,
+  Item,
+  KnowledgeSource,
+  LibraryAdoption,
+  LibraryEntry,
+  LibraryResource,
+  LibrarySettings,
+  LibrarySyncKind,
+  McpOAuthStreamEvent,
+  PeerHostSummary,
   Project,
   Receipt,
   SlashCommandsStreamEvent,
@@ -183,7 +183,10 @@ interface CompanionStore extends UnitOfWork {
   saveCompanionTurn(turn: CompanionTurn, opts?: { emit?: boolean }): void;
   companionPublishOp(companionId: string, opId: string): CompanionPublishOpRecord | null;
   saveCompanionPublishOp(record: CompanionPublishOpRecord): void;
-  companionWorkers(companionId: string, opts?: { matterId?: string; status?: CompanionWorkerSession["status"] }): CompanionWorkerSession[];
+  companionWorkers(
+    companionId: string,
+    opts?: { matterId?: string; status?: CompanionWorkerSession["status"] },
+  ): CompanionWorkerSession[];
   companionWorker(workerId: string): CompanionWorkerSession | null;
   runningCompanionWorkers(companionId?: string): CompanionWorkerSession[];
   saveCompanionWorker(worker: CompanionWorkerSession, opts?: { emit?: boolean }): void;

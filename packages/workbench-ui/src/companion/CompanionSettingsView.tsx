@@ -1,19 +1,19 @@
 // Companion Settings: streamlined two-scope configuration (This Companion & Host Defaults) reusing
 // shared `<PermissionModeCards>`, `<CompanionExecutorSettings>`, and `<Disclosure>` with zero duplicate controls.
 import "./companion-dest-styles.ts";
+import { COMPANION_TONE_PRESETS, getCompanionColorway } from "@ramulus/companion";
 import type {
-  ComposioStatus,
-  HostCompanionDefaults,
-  McpHealthReport,
-  PermissionMode,
   CompanionBackdropPreset,
   CompanionDefaultWorkspacePolicy,
   CompanionInstanceConfig,
   CompanionLibraryBinding,
   CompanionRef,
   CompanionWorkspaceAccess,
+  ComposioStatus,
+  HostCompanionDefaults,
+  McpHealthReport,
+  PermissionMode,
 } from "@ramulus/core";
-import { getCompanionColorway, COMPANION_TONE_PRESETS } from "@ramulus/companion";
 import { type ChangeEvent, type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { ComposioLoginWizard } from "../destinations/library/ConnectorsPanel.tsx";
 import { formatUserError } from "../errors.ts";
@@ -33,12 +33,12 @@ import { ServiceBrandIcon } from "../ui/ServiceBrandIcon.tsx";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { PermissionModeCards } from "../workbench/PermPicker.tsx";
-import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionExecutorSettings } from "./CompanionExecutorSettings.tsx";
 import { PinStarIcon } from "./CompanionList.tsx";
 import { COMPANION_BACKDROP_PRESETS, useCompanionBackdrop } from "./companion-backdrop.ts";
+import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import {
   rawCompanionId,
   resolveCompanionFromList,
@@ -70,17 +70,21 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
 
   const { allCompanions, primaryCompanion } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
-  const companion = summaryState.companion ?? resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ?? null;
+  const companion =
+    summaryState.companion ??
+    resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
+    null;
   const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
 
   const { config, loading, error: configError, refresh } = useSelectedCompanionConfig(companionId);
-  const livePhase = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPhases?.[companionId] ?? null) : null));
+  const livePhase = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPhases?.[companionId] ?? null) : null,
+  );
   const { turns } = useCompanionTurns(companionId, 8);
   const {
     openStudio,
     openFile,
     openPanel,
-    setView,
     configure,
     togglePin,
     setPrimary,
@@ -260,7 +264,10 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
     if (!file || !companion) return;
     try {
       await backdrop.setCustomImage(file);
-      await saveOutcome(configure(companion.companionId, { appearance: { backdropPreset: "custom" } }), t("companion.backdrop.saved"));
+      await saveOutcome(
+        configure(companion.companionId, { appearance: { backdropPreset: "custom" } }),
+        t("companion.backdrop.saved"),
+      );
     } catch (err) {
       setErrorMsg(formatUserError(err, t));
     }
@@ -303,9 +310,13 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
       onSave={(role, spec) => {
         if (scope === "companion") {
           return saveOutcome(
-            configure(rawCompanionId(companion.companionId), role === "main" ? { mainExec: spec } : { workerExec: spec }, {
-              hostId: companion.hostId,
-            }),
+            configure(
+              rawCompanionId(companion.companionId),
+              role === "main" ? { mainExec: spec } : { workerExec: spec },
+              {
+                hostId: companion.hostId,
+              },
+            ),
           );
         }
         const { executor, model, effort } = spec;
@@ -372,7 +383,10 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
         ) : scope === "companion" ? (
           <>
             {/* 1. Companion Hero Card */}
-            <section className="companion-card companion-cfg-hero" style={{ "--companion-tint": tintColor } as CSSProperties}>
+            <section
+              className="companion-card companion-cfg-hero"
+              style={{ "--companion-tint": tintColor } as CSSProperties}
+            >
               <div className="companion-cfg-look-left">
                 <span className="companion-cfg-hero-av">
                   <CompanionAvatar appearance={companion.appearance} state={displayStatus.pose} size={52} />
@@ -380,7 +394,9 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                 <div className="companion-cfg-hero-copy">
                   <div className="companion-cfg-look-title">
                     <b>{companion.name}</b>
-                    {companion.isPrimary ? <span className="companion-primary-pill">{t("companion.primary.badge")}</span> : null}
+                    {companion.isPrimary ? (
+                      <span className="companion-primary-pill">{t("companion.primary.badge")}</span>
+                    ) : null}
                     <span className="companion-status-pill" data-status={companion.status}>
                       {t(displayStatus.labelKey, displayStatus.labelValues)}
                     </span>
@@ -521,7 +537,11 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
               </div>
 
               <div className="companion-cfg-savebar">
-                {personaDirty ? <span className="companion-cfg-dirty-pill">{t("companion.rules.dirty")}</span> : <span />}
+                {personaDirty ? (
+                  <span className="companion-cfg-dirty-pill">{t("companion.rules.dirty")}</span>
+                ) : (
+                  <span />
+                )}
                 <div className="companion-cfg-savebar-acts">
                   {personaDirty ? (
                     <button type="button" className="btn sm ghost" disabled={saving} onClick={discardPersonaChanges}>
@@ -628,7 +648,9 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                         disabled={saving || !hostOnline}
                         onClick={async () => {
                           await backdrop.clearCustomImage();
-                          await saveOutcome(configure(companion.companionId, { appearance: { backdropPreset: "none" } }));
+                          await saveOutcome(
+                            configure(companion.companionId, { appearance: { backdropPreset: "none" } }),
+                          );
                         }}
                       >
                         {t("companion.backdrop.clearCustom")}
@@ -864,8 +886,12 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                     <button
                       type="button"
                       className="btn sm ghost"
-                      disabled={saving || !hostOnline || (!config?.nativeRef && companion.nativeSessionState === "dormant")}
-                      onClick={() => void saveOutcome(resetSession(companion.companionId), t("companion.session.resetDone"))}
+                      disabled={
+                        saving || !hostOnline || (!config?.nativeRef && companion.nativeSessionState === "dormant")
+                      }
+                      onClick={() =>
+                        void saveOutcome(resetSession(companion.companionId), t("companion.session.resetDone"))
+                      }
                     >
                       <Icon name="reload" cls="xs" />
                       <span>{t("companion.session.reset")}</span>
@@ -972,7 +998,13 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
               defaults={hostDefaults}
               disabled={saving || !hostOnline}
               onSaveCompanionBindings={(bindings) =>
-                void saveOutcome(configure(rawCompanionId(companion.companionId), { libraryBindings: bindings }, { hostId: companion.hostId }))
+                void saveOutcome(
+                  configure(
+                    rawCompanionId(companion.companionId),
+                    { libraryBindings: bindings },
+                    { hostId: companion.hostId },
+                  ),
+                )
               }
               onSaveHostBindings={(bindings) =>
                 void saveOutcome(updateHostDefaults({ libraryBindings: bindings }, companion.hostId))
@@ -1018,8 +1050,12 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
 
                 <div className="companion-cfg-row">
                   <div className="companion-cfg-copy">
-                    <b>{companion.status === "paused" ? t("companion.cfg.resumeAction") : t("companion.cfg.pauseAction")}</b>
-                    <span>{companion.status === "paused" ? t("companion.cfg.resumeDesc") : t("companion.cfg.pauseDesc")}</span>
+                    <b>
+                      {companion.status === "paused" ? t("companion.cfg.resumeAction") : t("companion.cfg.pauseAction")}
+                    </b>
+                    <span>
+                      {companion.status === "paused" ? t("companion.cfg.resumeDesc") : t("companion.cfg.pauseDesc")}
+                    </span>
                   </div>
                   {companion.status === "paused" ? (
                     <button
@@ -1046,8 +1082,16 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
 
                 <div className="companion-cfg-row">
                   <div className="companion-cfg-copy">
-                    <b>{companion.status === "archived" ? t("companion.cfg.unarchiveAction") : t("companion.matters.archive")}</b>
-                    <span>{companion.status === "archived" ? t("companion.cfg.unarchiveDesc") : t("companion.cfg.archiveDesc")}</span>
+                    <b>
+                      {companion.status === "archived"
+                        ? t("companion.cfg.unarchiveAction")
+                        : t("companion.matters.archive")}
+                    </b>
+                    <span>
+                      {companion.status === "archived"
+                        ? t("companion.cfg.unarchiveDesc")
+                        : t("companion.cfg.archiveDesc")}
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -1067,7 +1111,11 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                     }}
                   >
                     <Icon name={companion.status === "archived" ? "play" : "archive"} cls="xs" />
-                    <span>{companion.status === "archived" ? t("companion.cfg.unarchiveAction") : t("companion.matters.archive")}</span>
+                    <span>
+                      {companion.status === "archived"
+                        ? t("companion.cfg.unarchiveAction")
+                        : t("companion.matters.archive")}
+                    </span>
                   </button>
                 </div>
 
@@ -1122,7 +1170,11 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                 disabled={saving || !hostOnline}
                 onSaveCompanionBindings={(bindings) =>
                   void saveOutcome(
-                    configure(rawCompanionId(companion.companionId), { libraryBindings: bindings }, { hostId: companion.hostId }),
+                    configure(
+                      rawCompanionId(companion.companionId),
+                      { libraryBindings: bindings },
+                      { hostId: companion.hostId },
+                    ),
                   )
                 }
                 onSaveHostBindings={(bindings) =>
@@ -1233,9 +1285,7 @@ function CompanionCapabilitiesSection({
     return library
       .filter(
         (entry) =>
-          !entry.disabled &&
-          !entry.offHere &&
-          (entry.resource.kind === "mcp" || entry.resource.kind === "skill"),
+          !entry.disabled && !entry.offHere && (entry.resource.kind === "mcp" || entry.resource.kind === "skill"),
       )
       .map((entry) => {
         const sharedMode = sharedMap.get(entry.id) ?? null;
@@ -1270,7 +1320,11 @@ function CompanionCapabilitiesSection({
       });
   }, [companionBindings, healthById, library, scope, sharedBindings]);
 
-  const handleToggleBinding = (entryId: string, nextEnabled: boolean, source: "host_shared" | "companion_scoped" | "none") => {
+  const handleToggleBinding = (
+    entryId: string,
+    nextEnabled: boolean,
+    source: "host_shared" | "companion_scoped" | "none",
+  ) => {
     if (scope === "host") {
       if (nextEnabled) {
         const next = [
@@ -1404,14 +1458,14 @@ function CompanionCapabilitiesSection({
                 const subParts = [
                   row.kind === "mcp" ? "MCP" : "Skill",
                   row.source === "host_shared"
-                    ? t("companion.market.target.host_shared")
+                    ? t("companion.scope.host_shared")
                     : row.source === "companion_scoped"
-                      ? t("companion.market.target.companion_scoped")
+                      ? t("companion.scope.companion_scoped")
                       : null,
                   row.kind === "mcp" && row.health?.status === "ok" && row.health.tools.length > 0
                     ? t("library.connectors.toolsReady", { count: row.health.tools.length })
                     : needsAuth
-                      ? t("companion.market.needsSignIn")
+                      ? t("companion.scope.needsSignIn")
                       : null,
                 ].filter(Boolean);
                 return (

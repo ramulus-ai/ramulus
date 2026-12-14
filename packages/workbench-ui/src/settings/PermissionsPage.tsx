@@ -21,13 +21,13 @@ import {
   unscopeIdentifier,
 } from "@ramulus/core";
 import { useCallback, useMemo, useState } from "react";
+import { openCompanionViewTab } from "../companion/keys.ts";
+import { useCompanionActions } from "../companion/use-companion.ts";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecLogo, Icon } from "../icons.tsx";
 import { readPermissionSettings, saveHostPermissionPrefs } from "../model/host-permission-settings.ts";
-import { openCompanionViewTab } from "../companion/keys.ts";
-import { useCompanionActions } from "../companion/use-companion.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { useUi } from "../state/ui-store.ts";
@@ -266,7 +266,11 @@ function HostPermissions({
 
   const openCompanionSettings = () => {
     api.ui.getState().set(() => ({ settings: null }));
-    openCompanionViewTab(api, "settings", selectedHostCompanionId ? { companionId: selectedHostCompanionId } : undefined);
+    openCompanionViewTab(
+      api,
+      "settings",
+      selectedHostCompanionId ? { companionId: selectedHostCompanionId } : undefined,
+    );
   };
 
   const fullConfirmSub =

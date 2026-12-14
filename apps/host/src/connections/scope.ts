@@ -1,5 +1,7 @@
 import {
   type Command,
+  type CompanionStreamPhase,
+  type CompanionTraceStreamEvent,
   type DeviceCapability,
   type DeviceGrant,
   type HistoryIndexStreamEvent,
@@ -9,8 +11,6 @@ import {
   type LibraryEntry,
   type McpOAuthStreamEvent,
   type NotificationRecord,
-  type CompanionStreamPhase,
-  type CompanionTraceStreamEvent,
   requiredDeviceManagementCapability,
   type SlashCommandsStreamEvent,
   type Snapshot,
@@ -554,7 +554,9 @@ export function visibleNotification(host: HostInstance, grant: DeviceGrant, noti
 }
 
 export function permissionConfirmationVisible(host: HostInstance, grant: DeviceGrant, id: string): boolean {
-  return visibleWorkspace(host, grant, id) || (id.startsWith("companion:") && host.repo.companion(id.slice(4)) !== null);
+  return (
+    visibleWorkspace(host, grant, id) || (id.startsWith("companion:") && host.repo.companion(id.slice(4)) !== null)
+  );
 }
 
 /** Project workspace memory and confirmation history through the device grant. */

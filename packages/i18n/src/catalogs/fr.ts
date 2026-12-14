@@ -484,7 +484,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "project.eyebrow": "Projet",
   "project.lead":
     "Un projet sert uniquement à organiser ; chaque espace de travail est lié à un Host et à un répertoire réel.",
-  "project.leadPersonal": "Votre projet personnel par défaut : votre espace personnel et l’espace Companion s’y trouvent.",
+  "project.leadPersonal":
+    "Votre projet personnel par défaut : votre espace personnel et l’espace Companion s’y trouvent.",
   "project.leadEmpty": "Ce projet est vide. Ajoutez un premier espace de travail pour commencer à créer des Agents.",
   "project.workspaces": "Espaces de travail",
   "project.agentCount": "{n, plural, one {# Agent} other {# Agents}}",
@@ -2039,7 +2040,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.matters.archived": "Archivés",
   "companion.matters.new": "Nouveau sujet",
   "companion.matters.newTitle": "Lancer un nouveau sujet",
-  "companion.matters.newPrompt": "Décrivez une tâche en plusieurs étapes à déléguer en arrière-plan sur un sujet dédié.",
+  "companion.matters.newPrompt":
+    "Décrivez une tâche en plusieurs étapes à déléguer en arrière-plan sur un sujet dédié.",
   "companion.matters.newPlaceholder": "ex. : Résumer les commits de la semaine dans un brouillon de mise à jour…",
   "companion.matters.create": "Lancer le sujet",
   "companion.matters.addressing": "Suivi de « {title} »",
@@ -2104,7 +2106,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.studio.eye.calm": "Serein",
   "companion.studio.accentColor": "Couleur d’accent",
   "companion.studio.eyeColor": "Couleur des yeux",
-  "companion.studio.accessoryMultiHint": "Combinez jusqu’à un accessoire par emplacement (tête, oreille, visage, talisman)",
+  "companion.studio.accessoryMultiHint":
+    "Combinez jusqu’à un accessoire par emplacement (tête, oreille, visage, talisman)",
   "companion.studio.railPreview": "Aperçu dans la barre",
   "companion.studio.applyPersona": "Appliquer la personnalité {species}",
   "companion.studio.personaApplied": "Nom, ton et règles par défaut appliqués pour {species}",
@@ -2123,7 +2126,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Importez des portraits fixes ou animés, des packs d’expressions multi-états, des planches de sprites, des paquets .rmcompanion ou créez avec un Agent.",
   "companion.studio.uploadBtn": "Choisir une image",
   "companion.studio.clearUpload": "Utiliser un look prédéfini",
-  "companion.studio.uploadTooBig": "L’image reste trop volumineuse après compression — choisissez un fichier plus léger",
+  "companion.studio.uploadTooBig":
+    "L’image reste trop volumineuse après compression — choisissez un fichier plus léger",
   "companion.studio.uploadDone": "Portrait personnalisé appliqué",
   "companion.studio.uploadAtlas": "Atlas de sprites 8×11 détecté et appliqué",
   "companion.studio.nameLabel": "Nom",
@@ -2192,7 +2196,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.custom.agentDesc":
     "Décrivez une créature ou joignez une image de référence — Companion crée un pack d’avatar valide et l’applique via CLI.",
   "companion.custom.agent.layered": "Marionnette SVG en couches",
-  "companion.custom.agent.layeredDesc": "Vecteurs multi-parties avec clignement naturel, balancement de queue et regard",
+  "companion.custom.agent.layeredDesc":
+    "Vecteurs multi-parties avec clignement naturel, balancement de queue et regard",
   "companion.custom.agent.stickers": "Pack d’expressions",
   "companion.custom.agent.stickersDesc": "Série cohérente de portraits d’états ou d’autocollants animés",
   "companion.custom.agent.sheet": "Planche de sprites",
@@ -3214,7 +3219,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "set.perm.resetDone": "Paramètres d’autorisation rétablis par défaut",
   "set.perm.presetSection": "Préréglages rapides",
   "set.perm.preset.safe": "Prudent",
-  "set.perm.preset.safeDesc": "Demander avant de modifier ou d’agir à l’extérieur. Companion a un accès en lecture seule.",
+  "set.perm.preset.safeDesc":
+    "Demander avant de modifier ou d’agir à l’extérieur. Companion a un accès en lecture seule.",
   "set.perm.preset.smooth": "Quotidien fluide",
   "set.perm.preset.smoothBadge": "Recommandé",
   "set.perm.preset.smoothDesc":
@@ -4635,7 +4641,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "ob.companion.offlineNote":
     "Le Host est actuellement hors ligne ; une fois connecté, vous pourrez enregistrer l’apparence de votre compagnon depuis la page Companion.",
   "ob.companion.pvDesktopCap": "Cliquez sur votre compagnon dans l’aperçu pour lui dire bonjour.",
-  "ob.companion.pvMobileCap": "Mobile : niché dans la barre flottante inférieure pour un coup d’œil rapide en déplacement",
+  "ob.companion.pvMobileCap":
+    "Mobile : niché dans la barre flottante inférieure pour un coup d’œil rapide en déplacement",
   "ob.companion.bubbleActive": "1 modification en attente de relecture",
   "ob.companion.bubbleSleep": "Se repose tranquillement…",
   "ob.companion.sumOn": "{name} ({species})",
@@ -5751,7 +5758,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Le Host local n’est pas connecté. Démarrez-le ou reconnectez-le pour discuter avec Companion et modifier les paramètres.",
   "companion.hostOfflineBanner": "Le Host local est hors ligne. Affichage en lecture seule jusqu’à la reconnexion.",
   "companion.preparingWorkspace": "Préparation de l’espace de travail Companion…",
-  "companion.workspaceNotReady": "L’espace de travail Companion n’est pas encore prêt. Relancez la configuration pour continuer.",
+  "companion.workspaceNotReady":
+    "L’espace de travail Companion n’est pas encore prêt. Relancez la configuration pour continuer.",
   "companion.retryPrepare": "Réessayer la configuration",
   "companion.actionRequiresHost": "Le Host local n’est pas encore connecté. Démarrez le Host local et réessayez.",
   "err.localHostUnavailable": "Le Host local n’est pas démarré. Démarrez-le et réessayez.",
@@ -6182,7 +6190,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "set.notify.onComplete": "Alertes de fin de tour",
   "set.notify.onError": "Alertes d’erreur et d’interruption",
   "set.notify.onCompanion": "Messages du Companion",
-  "set.notify.onCompanionSub": "Notifier lorsque votre Companion vous contacte spontanément ou signale une mise à jour urgente.",
+  "set.notify.onCompanionSub":
+    "Notifier lorsque votre Companion vous contacte spontanément ou signale une mise à jour urgente.",
   "set.notify.onPlanFailed": "Échecs de plans planifiés",
   "set.notify.onPlanFailedSub": "Alerter lorsqu’une exécution de plan automatisé échoue.",
   "set.notify.onHostAlert": "Alertes de déconnexion et d’authentification du Host",
@@ -8466,7 +8475,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.memory.unpin": "Désépingler",
   "companion.memory.forget": "Oublier",
   "companion.memory.upsert": "Enregistrer le souvenir",
-  "companion.memory.secretBlocked": "Bloqué : un secret ou identifiant potentiel a été détecté dans le texte de mémoire.",
+  "companion.memory.secretBlocked":
+    "Bloqué : un secret ou identifiant potentiel a été détecté dans le texte de mémoire.",
   "companion.memory.hits": "{n} accès",
   "companion.memory.expires": "Expire le {date}",
   "companion.memory.compact.title": "Compactage de la mémoire",
@@ -8597,30 +8607,48 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.template.reviewer.title": "Hibou · Relecteur de code",
   "companion.template.reviewer.desc": "Examine les diffs, cas limites, frontières d’architecture et régressions.",
   "companion.template.watcher.title": "Loutre · Veilleur de garde",
-  "companion.template.watcher.desc": "Sentinelle discrète pour les bilans quotidiens, alertes d’échec et tri silencieux.",
+  "companion.template.watcher.desc":
+    "Sentinelle discrète pour les bilans quotidiens, alertes d’échec et tri silencieux.",
   "companion.template.researcher.title": "Renard · Partenaire de recherche",
-  "companion.template.researcher.desc": "Synthétise recherches, documents et études longues avec des citations claires.",
+  "companion.template.researcher.desc":
+    "Synthétise recherches, documents et études longues avec des citations claires.",
   "companion.template.custom.title": "Personnaliser de zéro",
   "companion.template.custom.desc": "Choisissez librement espèce, palette, accessoires et règles.",
+  "companion.template.reviewer.rule1":
+    "Priorise l’exactitude, les frontières d’architecture, les cas limites et les risques de régression.",
+  "companion.template.reviewer.rule2": "Commence par les constats concrets et les références de fichiers.",
+  "companion.template.watcher.rule1":
+    "Reste silencieux quand tout va bien ; regroupe les mises à jour courantes dans des synthèses calmes.",
+  "companion.template.watcher.rule2":
+    "Alerte immédiatement en cas d’échec de build, de conflit ou d’approbation en attente.",
+  "companion.template.researcher.rule1":
+    "Synthétise les sources multiples en options claires avec compromis et références.",
+  "companion.template.researcher.rule2":
+    "Tiens à jour des notes MATTER.md structurées pour les recherches sur plusieurs jours.",
   "companion.settings.openLibrary": "Ouvrir Library",
-  "companion.settings.libraryBoundLead": "Activez les serveurs MCP, Skills et Connecteurs installés dans votre Library.",
+  "companion.settings.libraryBoundLead":
+    "Activez les serveurs MCP, Skills et Connecteurs installés dans votre Library.",
   "companion.settings.autoMemoryExtract": "Organisation silencieuse de la mémoire",
-  "companion.settings.autoMemoryExtractSub": "Synthétise les notes durables en arrière-plan et archive les expirations avec annulation en un clic.",
+  "companion.settings.autoMemoryExtractSub":
+    "Synthétise les notes durables en arrière-plan et archive les expirations avec annulation en un clic.",
   "companion.linkage.splitHint": "En vue scindée : {title}",
   "companion.linkage.attachSplit": "Joindre réf.",
   "companion.linkage.newAgentHere": "Nouvel Agent ici",
   "companion.linkage.newAgentConfirm": "Lancer un Agent de code dans ce worktree ?",
-  "companion.linkage.newAgentBody": "Les modifications tournent dans un vrai Agent Workbench partageant la même session.",
+  "companion.linkage.newAgentBody":
+    "Les modifications tournent dans un vrai Agent Workbench partageant la même session.",
   "companion.delegate.handoff": "Passation de délégation",
   "companion.delegate.localBadge": "Cet hôte",
   "companion.delegate.replyPlaceholder": "Répondre pour continuer…",
   "companion.delegate.jumpTarget": "Ouvrir {name}",
   "companion.delegate.wizardTitle": "Déléguer à un autre Companion",
-  "companion.delegate.wizardSub": "Confiez une tâche ciblée à un Companion local ou distant. Le résultat revient automatiquement.",
+  "companion.delegate.wizardSub":
+    "Confiez une tâche ciblée à un Companion local ou distant. Le résultat revient automatiquement.",
   "companion.delegate.noTargets": "Aucun autre Companion actif disponible pour déléguer.",
   "companion.delegate.briefPlaceholder": "Décrivez l’objectif, le contexte et le livrable attendu…",
   "companion.worker.readonlyWorkspace": "Réf. lecture seule",
-  "companion.triggers.plansBoundary": "Les veilles Companion rappellent et trient en douceur. Pour les tâches planifiées d’ingénierie, utilisez Plans.",
+  "companion.triggers.plansBoundary":
+    "Les veilles Companion rappellent et trient en douceur. Pour les tâches planifiées d’ingénierie, utilisez Plans.",
   "companion.triggers.starterTitle": "Choisir un scénario courant",
   "companion.triggers.starter.digest.title": "Bilan quotidien",
   "companion.triggers.starter.digest.desc": "Résume chaque matin à 09:00 les suivis et l’activité de l’espace.",
@@ -8688,57 +8716,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.matter.status.archived": "Archivé",
   "companion.matter.resolve": "Résoudre le sujet",
   "companion.matter.openGraph": "Ouvrir le graphe",
-  "companion.market.title": "Marché Companion",
-  "companion.market.search": "Rechercher des modèles, déclencheurs, MCP, Skills ou apparences…",
-  "companion.market.clearSearch": "Effacer la recherche",
-  "companion.market.cat.all": "Tout",
-  "companion.market.cat.featured": "En vedette",
-  "companion.market.cat.connector": "Connecteurs",
-  "companion.market.cat.installed": "Installés",
-  "companion.market.cat.updates": "Mises à jour",
-  "companion.market.cat.companionTemplate": "Modèles Companion",
-  "companion.market.cat.triggerPreset": "Déclencheurs",
-  "companion.market.cat.notificationPreset": "Notifications",
-  "companion.market.cat.mcp": "MCP",
-  "companion.market.cat.skill": "Skills",
-  "companion.market.cat.companionSkin": "Apparences",
-  "companion.market.cat.preview": "Aperçus",
-  "companion.market.invalidPackFormat": "Format JSON de pack Companion invalide (.ramulus-pet-pack.json attendu).",
-  "companion.market.dropSupportedTypes": "Déposez un fichier .ramulus-pet-pack.json ou Skill .md.",
-  "companion.market.contextAssembling": "Assemblage pour {companionName} · {hostLabel}",
-  "companion.market.contextSub": "Installez pour ce Companion uniquement ou partagez sur tous les Companions de ce Host.",
-  "companion.market.dropZoneTitle": "Déposez .ramulus-pet-pack.json ou Skill .md",
-  "companion.market.dropZoneSub": "Exécute une vérification des conflits et des secrets avant l’installation.",
-  "companion.market.dropPickBtn": "Choisir un fichier de pack",
-  "companion.market.dropFactFile": "Fichier",
-  "companion.market.createNewCompanionTitle": "Créer en tant que nouveau Companion",
-  "companion.market.createNewCompanionDesc": "Désactivé : applique l’apparence et la personnalité sur « {companionName} »",
-  "companion.market.exportDefaultDesc":
-    "Modèle assaini exporté depuis {companionName} (exclut les secrets, la mémoire et l’historique)",
-  "companion.market.exportSanitizationLabel": "Assainissement",
-  "companion.market.exportSanitizationValue": "Secrets du coffre, entrées de mémoire et historique de discussion retirés",
-  "companion.market.exportSub":
-    "Exporte l’apparence, la personnalité, les références de Skills et les schémas de déclencheurs assainis sans secrets, mémoire ni historique privé.",
-  "companion.market.target.host_shared": "Partagé sur le Host",
-  "companion.market.target.companion_scoped": "Ce Companion uniquement",
-  "companion.market.installed.none": "Non installé",
-  "companion.market.installed.host_shared": "Partagé sur le Host",
-  "companion.market.installed.companion_scoped": "Installé sur le Companion",
-  "companion.market.installed.both": "Host + Companion",
-  "companion.market.preflight.title": "Vérification préalable",
-  "companion.market.preflight.reused": "Existant réutilisé",
-  "companion.market.preflight.created": "Sera créé",
-  "companion.market.preflight.conflicts": "Conflits",
-  "companion.market.preflight.capabilities": "Capacités requises",
-  "companion.market.preflight.warnings": "Avertissements",
-  "companion.market.preflight.cannotInstall": "Résolvez les conflits avant l’installation.",
-  "companion.market.install": "Installer",
-  "companion.market.installedToast": "« {title} » installé",
-  "companion.market.updateAvailable": "Mise à jour disponible",
-  "companion.market.exportTitle": "Exporter le modèle Companion assaini",
-  "companion.market.exportBtn": "Exporter le modèle",
-  "companion.market.exportDone": "Modèle assaini exporté",
-  "companion.market.empty": "Aucun pack correspondant trouvé.",
+  "companion.scope.host_shared": "Partagé sur le Host",
+  "companion.scope.companion_scoped": "Ce Companion uniquement",
   "companion.voice.play": "Lire à voix haute",
   "companion.voice.stop": "Arrêter l’audio",
   "companion.voice.autoRead": "Lecture automatique des réponses du Companion",
@@ -8820,7 +8799,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.wsPolicy.readonly_all.desc":
     "Le Companion peut lire tous les espaces de travail ; les modifications de fichiers et l’envoi de tâches nécessitent une autorisation par espace de travail.",
   "companion.wsPolicy.deny_all": "Sélection uniquement",
-  "companion.wsPolicy.deny_all.desc": "Seuls les espaces de travail explicitement autorisés sont visibles par ce Companion.",
+  "companion.wsPolicy.deny_all.desc":
+    "Seuls les espaces de travail explicitement autorisés sont visibles par ce Companion.",
   "companion.wsAccess.title": "Accès aux espaces de travail",
   "companion.wsAccess.allowAllOneClick": "Autoriser tous les espaces de travail",
   "companion.wsAccess.perWorkspaceTitle": "Exceptions par espace de travail",
@@ -8918,11 +8898,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.cfg.resumeAction": "Reprendre le Companion",
   "companion.cfg.pauseDesc":
     "Suspend les déclencheurs en arrière-plan et les tours proactifs tout en conservant l’historique.",
-  "companion.cfg.resumeDesc": "Reprend les réponses normales, les déclencheurs planifiés et les mises à jour proactives.",
+  "companion.cfg.resumeDesc":
+    "Reprend les réponses normales, les déclencheurs planifiés et les mises à jour proactives.",
   "companion.cfg.archiveDesc":
     "Masque ce Companion de la liste active tout en conservant les fichiers de son espace de travail et son historique.",
   "companion.cfg.unarchiveAction": "Restaurer le Companion",
-  "companion.cfg.unarchiveDesc": "Replace ce Companion archivé dans la liste active avec ses fichiers et son historique intacts.",
+  "companion.cfg.unarchiveDesc":
+    "Replace ce Companion archivé dans la liste active avec ses fichiers et son historique intacts.",
   "companion.cfg.deleteDesc": "Supprime définitivement cette instance de Companion du Host.",
   "companion.cfg.scopeCompanionShort": "Ce Companion",
   "companion.cfg.scopeHostShort": "Par défaut (Host)",
@@ -8930,7 +8912,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.cfg.permSub.auto":
     "Exécuter automatiquement les outils courants sans risque ; demander pour les actions sensibles.",
   "companion.cfg.permSub.full": "Autoriser l’exécution autonome des outils dans les espaces de travail accordés.",
-  "companion.cfg.wsPolicySub": "Accès de base pour les espaces de travail sans autorisation explicite pour ce Companion.",
+  "companion.cfg.wsPolicySub":
+    "Accès de base pour les espaces de travail sans autorisation explicite pour ce Companion.",
   "companion.cfg.sttSub": "Autoriser la dictée au microphone dans la zone de saisie du Companion.",
   "companion.cfg.ttsSub": "Activer la lecture vocale des réponses sur les clients compatibles.",
   "companion.cfg.autoReadSub": "Lire automatiquement les nouvelles réponses à haute voix en dehors des heures calmes.",
@@ -9815,7 +9798,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.computer.mode.virtual_display": "Écran virtuel",
   "companion.computer.modeDesc.allow_foreground":
     "Permet de prendre le focus au premier plan lorsque l’automatisation en arrière-plan est indisponible.",
-  "companion.computer.modeDesc.background_only": "Ne vole jamais le focus et n’active jamais les fenêtres au premier plan.",
+  "companion.computer.modeDesc.background_only":
+    "Ne vole jamais le focus et n’active jamais les fenêtres au premier plan.",
   "companion.computer.modeDesc.smart":
     "Privilégie l’arrière-plan et les écrans virtuels, en demandant une reprise manuelle si le premier plan est nécessaire.",
   "companion.computer.modeDesc.virtual_display": "Isole les actions GUI du bureau dans un écran virtuel dédié.",
@@ -9978,7 +9962,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.triggers.emptyLead":
     "Ajoutez une planification, un observateur d’Espace de travail ou un webhook pour que votre Companion agisse de manière proactive.",
   "companion.power.desc.off": "Suivre les réglages système standard de mise en veille et de verrouillage de l’écran.",
-  "companion.power.desc.prevent_lock": "Maintenir le système et l’écran éveillés pendant l’exécution de Ramulus Desktop.",
+  "companion.power.desc.prevent_lock":
+    "Maintenir le système et l’écran éveillés pendant l’exécution de Ramulus Desktop.",
   "companion.power.desc.prevent_sleep":
     "Empêcher la mise en veille du système pour que les déclencheurs planifiés du Companion et les tours en arrière-plan restent actifs.",
   "companion.power.keepAwake": "Protection contre la mise en veille",
@@ -10218,28 +10203,19 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "library.connectors.chatContinuePrompt": "J’ai terminé l’autorisation, veuillez continuer.",
   "library.connectors.chatContinuePromptApp": "J’ai autorisé {app}, veuillez continuer.",
   "library.market.installAndSignIn": "Installer et se connecter",
-  "companion.market.installScope": "Portée d’installation",
-  "companion.market.targetThisCompanion": "Pour {name}",
-  "companion.market.targetAllCompanions": "Tous les Companion",
-  "companion.market.installedShort": "Installé",
-  "companion.market.updateAction": "Mettre à jour",
-  "companion.market.needsSignIn": "Connexion requise",
-  "companion.market.connStripTitle": "Connecter des applications réelles pour {companion}",
-  "companion.market.connStripReady": "Composio est prêt pour {companion}",
-  "companion.market.connStripReadyApps":
-    "{companion} a {count, plural, one {# application connectée} other {# applications connectées}}",
-  "companion.market.connStripSub":
-    "OAuth en un clic pour Gmail, Google Agenda, Drive, Slack, Notion, GitHub et plus de 1 000 applications.",
-  "companion.market.connStripCta": "Parcourir les applications",
-  "companion.market.chatWithCompanion": "Discuter avec {companion}",
-  "companion.market.vaultEnvHint":
-    "Facultatif : collez une clé pour la stocker chiffrée dans le coffre de votre Host, ou laissez vide pour utiliser votre variable d’environnement.",
+  "companion.scope.installScope": "Portée d’installation",
+  "companion.scope.targetThisCompanion": "Pour {name}",
+  "companion.scope.targetAllCompanions": "Tous les Companion",
+  "companion.scope.needsSignIn": "Connexion requise",
+  "companion.scope.chatWithCompanion": "Discuter avec {companion}",
   "companion.cfg.capabilities": "Applications connectées et capacités",
   "companion.cfg.manageConnectors": "Gérer les connecteurs",
   "companion.cfg.composioConnectedApps":
     "{count, plural, one {# application associée} other {# applications associées}} via Composio",
-  "companion.cfg.composioDisconnected": "Connectez Gmail, Agenda, Drive, Slack et plus de 1 000 applications pour {companion}",
-  "companion.cfg.noCompanionCaps": "Aucun serveur MCP ni Skill lié à {companion} pour l’instant. Installez-en depuis le marché Companion.",
+  "companion.cfg.composioDisconnected":
+    "Connectez Gmail, Agenda, Drive, Slack et plus de 1 000 applications pour {companion}",
+  "companion.cfg.noCompanionCaps":
+    "Aucun serveur MCP ni Skill lié à {companion} pour l’instant. Installez-en depuis le marché Companion.",
   "companion.cfg.noSharedCaps":
     "Aucun serveur MCP ni Skill partagé sur le Host pour l’instant. Installez des packs partagés depuis le marché Companion.",
   "companion.cfg.disableCap": "Désactiver",
@@ -10379,15 +10355,6 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "library.invalidBundle": "Archive invalide",
   "library.groupAria": "Groupe {name}",
   "library.revisions.restoreFailed": "Échec de la restauration",
-  "companion.market.importedSkillDesc": "Pack de Skill importé",
-  "companion.market.secretDetected": "Identifiant potentiel détecté ({reason})",
-  "companion.market.reuseExistingEntry": "L’entrée existante de la Bibliothèque sera réutilisée",
-  "companion.market.localFileAuthor": "Fichier local",
-  "companion.market.sameSlugExists": "Un Skill portant le même identifiant existe déjà dans la Bibliothèque",
-  "companion.market.createSkillInLibrary": "Créer un nouveau Skill dans la Bibliothèque",
-  "companion.market.commandRejected": "Commande rejetée",
-  "companion.market.importedFromFile": "Importé depuis {file}",
-  "companion.market.packIdLabel": "ID du pack",
   "computer.badge.agentMove": "Agent · déplacement",
   "computer.badge.agent": "Agent",
   "computer.telemetry.decode": "Décodage",

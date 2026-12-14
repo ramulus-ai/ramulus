@@ -2443,7 +2443,9 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                                   {!ws.worktree && ws.git?.repoSubpath ? (
                                     <span className="tag mono">{ws.git.repoSubpath}</span>
                                   ) : null}
-                                  {ws.role === "companion" ? <span className="tag">{t("ws.companionSpace")}</span> : null}
+                                  {ws.role === "companion" ? (
+                                    <span className="tag">{t("ws.companionSpace")}</span>
+                                  ) : null}
                                 </span>
                                 <span className="l2">
                                   {hostName ? (

@@ -197,7 +197,8 @@ describe("ComposioService lifecycle, SecretVault encryption, Connect Links, and 
         mcpHealth: host.mcpHealth,
         hostId: host.hostId,
         defaultTargets: () => [{ workspaceId: null, executor: "claude", mode: "enable" }],
-        bindToCompanion: (entryId, companionId, target) => host.companion.registry.bindLibraryEntry(entryId, companionId, target),
+        bindToCompanion: (entryId, companionId, target) =>
+          host.companion.registry.bindLibraryEntry(entryId, companionId, target),
         fetchImpl: mockFetch,
       });
 
@@ -230,7 +231,9 @@ describe("ComposioService lifecycle, SecretVault encryption, Connect Links, and 
         expect(entry.resource.server.headers?.[0]?.credentialId).toBeTruthy();
       }
       expect(
-        host.companion.getCompanion(primaryCompanionId)!.libraryBindings.some((b) => b.entryId === entry.id && b.mode === "enable"),
+        host.companion
+          .getCompanion(primaryCompanionId)!
+          .libraryBindings.some((b) => b.entryId === entry.id && b.mode === "enable"),
       ).toBe(true);
 
       // 4. Connect Slack -> generates Connect Link URL

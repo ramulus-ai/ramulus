@@ -1,23 +1,23 @@
 ---
-title: Pet, Plans(스케줄 및 웹훅) 및 Spec
-description: Pet으로 실시간 Host 상태를 생동감 있는 동반자로 표현하고, Plans에서 주기적·웹훅 기반 작업을 자동화하며, Spec으로 변경 사항을 깔끔하게 검토합니다.
+title: Companion, Plans(스케줄 및 웹훅) 및 Spec
+description: Companion으로 실시간 Host 상태를 생동감 있는 동반자로 표현하고, Plans에서 주기적·웹훅 기반 작업을 자동화하며, Spec으로 변경 사항을 깔끔하게 검토합니다.
 section: guides
 order: 4
 ---
 
-# Pet, Plans(스케줄 및 웹훅) 및 Spec
+# Companion, Plans(스케줄 및 웹훅) 및 Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 대화형 코딩 스레드 외에도 Ramulus는 코딩 세션 전·중·후로 프로젝트를 체계적으로 정리해 주는 세 가지 퍼스트클래스 목적지를 기본 제공합니다.
 
-## Pet — 실제 상태에 기반한 살아 있는 동반자
+## Companion — 실제 상태에 기반한 살아 있는 동반자
 
-기본 Pet의 이름은 **Ramulus**입니다. 단순 장식이 아니라 실제 Host와 Agent 활동을 관찰하고 전용 개인 Workspace(`role: pet`)를 유지하며, 업데이트를 분류하고 대기 중인 승인을 알려 주거나 백그라운드 후속 조치를 대신 조율합니다.
+기본 Companion의 이름은 **Ramulus**입니다. 단순 장식이 아니라 실제 Host와 Agent 활동을 관찰하고 전용 개인 Workspace(`role: companion`)를 유지하며, 업데이트를 분류하고 대기 중인 승인을 알려 주거나 백그라운드 후속 조치를 대신 조율합니다.
 
-- **실제 상태 기반 표정**: Pet 스프라이트 상태는 실제 Host 실행 상태(차분한 유휴, 집중 작업, 주의 대기, 오프라인)를 반영합니다.
-- **엄격한 신뢰 경계**: Pet 턴은 신뢰되지 않은 콘텐츠 격리와 민감 작업에 대한 인간 전용 승인 게이트가 적용된 명시적 `pet_turn` 액터로 실행됩니다.
-- **가이드 생성 및 맞춤 설정**: 가이드 Pet 마법사를 통해 Pet의 성격, 메모리 요약, 트리거, 외형을 자유롭게 설정할 수 있습니다.
+- **실제 상태 기반 표정**: Companion 스프라이트 상태는 실제 Host 실행 상태(차분한 유휴, 집중 작업, 주의 대기, 오프라인)를 반영합니다.
+- **엄격한 신뢰 경계**: Companion 턴은 신뢰되지 않은 콘텐츠 격리와 민감 작업에 대한 인간 전용 승인 게이트가 적용된 명시적 `companion_turn` 액터로 실행됩니다.
+- **가이드 생성 및 맞춤 설정**: 가이드 Companion 마법사를 통해 Companion의 성격, 메모리 요약, 트리거, 외형을 자유롭게 설정할 수 있습니다.
 
 ## Plans — 예약 자동화 및 웹훅
 

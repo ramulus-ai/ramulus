@@ -49,6 +49,7 @@ import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
 import { AgentRuntime, type RuntimeOptions } from "./application/agents/runtime.ts";
 import { SlashCommandCatalogService } from "./application/agents/slash-commands.ts";
+import { type CompanionHostService, createCompanionHostModule } from "./application/companion/index.ts";
 import { ContinuityService } from "./application/continuity.ts";
 import { DataPortabilityService } from "./application/data-portability.ts";
 import { ConversationSearchIndexer } from "./application/history/indexer.ts";
@@ -66,7 +67,6 @@ import { LibraryPluginService } from "./application/library/plugins.ts";
 import { SkillStoreService } from "./application/library/skill-store.ts";
 import { SkillsSourceService } from "./application/library/skills-source.ts";
 import { NotificationService, type RecordNotificationInput } from "./application/notifications.ts";
-import { createCompanionHostModule, type CompanionHostService } from "./application/companion/index.ts";
 import type { WorkspaceDirectory } from "./application/ports.ts";
 import { Scheduler, type SchedulerOptions } from "./application/scheduling/scheduler.ts";
 import { UsageAnalyticsService } from "./application/usage.ts";
@@ -1158,7 +1158,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         .list()
         .filter((e) => e.readiness.status === "ready" || e.readiness.status === "partial")
         .map((e) => ({ workspaceId: null, executor: e.id, mode: "enable" as const })),
-    bindToCompanion: (entryId, companionId, target) => companion.registry.bindLibraryEntry(entryId, companionId, target),
+    bindToCompanion: (entryId, companionId, target) =>
+      companion.registry.bindLibraryEntry(entryId, companionId, target),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   mcpOAuth.onAuthUpdate((ev) => {
@@ -1407,7 +1408,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const grant = devices.liveGrant(id);
         return Boolean(grant && grant.capabilities.includes("operate"));
       },
-      onCompanionTriggerFire: (companionId, triggerId, scheduledAt) => companion.onScheduleTriggerFire?.(companionId, triggerId, scheduledAt),
+      onCompanionTriggerFire: (companionId, triggerId, scheduledAt) =>
+        companion.onScheduleTriggerFire?.(companionId, triggerId, scheduledAt),
       ...options.scheduling,
     },
   );

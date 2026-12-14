@@ -228,9 +228,13 @@ export function companionFsWorkspaceId(companionId: string): string {
   if (tilde > 0) {
     const scope = companionId.slice(0, tilde + 1);
     const tail = companionId.slice(tilde + 1);
-    return tail.startsWith(COMPANION_FS_WORKSPACE_PREFIX) ? companionId : `${scope}${COMPANION_FS_WORKSPACE_PREFIX}${tail}`;
+    return tail.startsWith(COMPANION_FS_WORKSPACE_PREFIX)
+      ? companionId
+      : `${scope}${COMPANION_FS_WORKSPACE_PREFIX}${tail}`;
   }
-  return companionId.startsWith(COMPANION_FS_WORKSPACE_PREFIX) ? companionId : `${COMPANION_FS_WORKSPACE_PREFIX}${companionId}`;
+  return companionId.startsWith(COMPANION_FS_WORKSPACE_PREFIX)
+    ? companionId
+    : `${COMPANION_FS_WORKSPACE_PREFIX}${companionId}`;
 }
 
 export function parseCompanionFsWorkspaceId(workspaceId: string): string | null {
@@ -1243,14 +1247,17 @@ export const CompanionRoutes = {
   companionCapabilities: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/capabilities`,
   companionTriggers: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/triggers`,
   companionTriggerRuns: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/trigger-runs`,
-  companionNotificationRules: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/notification-rules`,
-  companionNotificationDeliveries: (companionId: string) => `/api/companions/${encodeURIComponent(companionId)}/notification-deliveries`,
+  companionNotificationRules: (companionId: string) =>
+    `/api/companions/${encodeURIComponent(companionId)}/notification-rules`,
+  companionNotificationDeliveries: (companionId: string) =>
+    `/api/companions/${encodeURIComponent(companionId)}/notification-deliveries`,
   companionTriggerPreview: (companionId: string, triggerId: string) =>
     `/api/companions/${encodeURIComponent(companionId)}/triggers/${encodeURIComponent(triggerId)}/preview`,
   companionWebhookIngress: (triggerId: string) => `/api/hooks/companion/${encodeURIComponent(triggerId)}`,
   companionPublicWebhookIngress: (publicHookId: string) => `/api/hooks/public/${encodeURIComponent(publicHookId)}`,
   companionRelayDelegations: "/api/companions/relay/delegations",
-  companionRelayDelegation: (delegationId: string) => `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}`,
+  companionRelayDelegation: (delegationId: string) =>
+    `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}`,
   companionRelayDelegationCancel: (delegationId: string) =>
     `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/cancel`,
   companionRelayDelegationReply: (delegationId: string) =>

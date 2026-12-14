@@ -1106,8 +1106,8 @@ function bringToCompanionMenuItems(
     if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
-  if (sorted.length === 1) {
-    const only = sorted[0]!;
+  const only = sorted.length === 1 ? sorted[0] : undefined;
+  if (only) {
     return [
       {
         label: `${api.t("companion.ws.mention")} · ${only.name}`,
@@ -1369,7 +1369,7 @@ export function agentMenuItems(
               ref: {
                 kind: "agent",
                 hostId: ws?.hostId ?? hostState.host?.id ?? "local",
-                agentId: a.id.includes(":") ? a.id.split(":").pop()! : a.id,
+                agentId: a.id.includes(":") ? (a.id.split(":").pop() ?? a.id) : a.id,
                 workspaceId: a.workspaceId,
                 title: a.title,
               },

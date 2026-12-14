@@ -8,6 +8,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  type CompanionTokenPrincipal,
   type ComputerAttachBrowserResult,
   type ComputerAuditEvent,
   type ComputerControlEnvelope,
@@ -32,7 +33,6 @@ import {
   DEFAULT_SENSITIVE_APP_BLOCKLIST,
   type DeviceGrant,
   isCompanionPrincipalReadOnly,
-  type CompanionTokenPrincipal,
   type RuntimeSessionLifecycle,
   type RuntimeSessionOwnerKind,
   resolveCompanionWorkspaceAccess,
@@ -159,7 +159,8 @@ function isAutonomousComputerActor(actor: ComputerActor): boolean {
 
 function autonomousComputerActorId(actor: ComputerActor): string | null {
   if (actor.kind === "agent") return actor.agentPrincipal?.agentId ?? null;
-  if (actor.kind === "companion_turn") return actor.companionPrincipal ? `companion:${actor.companionPrincipal.companionId}` : null;
+  if (actor.kind === "companion_turn")
+    return actor.companionPrincipal ? `companion:${actor.companionPrincipal.companionId}` : null;
   return null;
 }
 
@@ -1410,7 +1411,9 @@ export class ComputerCoordinator {
       const principal = actor.companionPrincipal;
       if (!this.companionCanUseComputer(principal)) return [];
       const companionActorId = `companion:${principal.companionId}`;
-      return all.filter((s) => s.agentId === companionActorId || this.companionWorkspaceVisible(principal, s.workspaceId));
+      return all.filter(
+        (s) => s.agentId === companionActorId || this.companionWorkspaceVisible(principal, s.workspaceId),
+      );
     }
     return [];
   }
@@ -2261,7 +2264,9 @@ export class ComputerCoordinator {
       // Check pointer hit-test for password field protection
       const settings = this.getSettings();
       const shouldBlockPassword =
-        actor.kind === "companion_turn" ? Boolean(actor.companionPrincipal?.computerScope?.blockPasswordFields ?? true) : true;
+        actor.kind === "companion_turn"
+          ? Boolean(actor.companionPrincipal?.computerScope?.blockPasswordFields ?? true)
+          : true;
       if (
         shouldBlockPassword &&
         (body.action.kind === "click" || body.action.kind === "pointer_down" || body.action.kind === "text")
@@ -2672,7 +2677,9 @@ export class ComputerCoordinator {
     if (isAutonomousComputerActor(actor)) {
       this.enforceAgentActionRateAndFence(session, actor);
       const shouldBlockPassword =
-        actor.kind === "companion_turn" ? Boolean(actor.companionPrincipal?.computerScope?.blockPasswordFields ?? true) : true;
+        actor.kind === "companion_turn"
+          ? Boolean(actor.companionPrincipal?.computerScope?.blockPasswordFields ?? true)
+          : true;
       if (shouldBlockPassword && this.sensitiveTokensBySession.get(sessionId)?.has(input.token)) {
         await this.handleSensitiveFieldTrigger(session, actor, "Element is a password field (AXSecureTextField)");
       }
@@ -3250,7 +3257,11 @@ export class ComputerCoordinator {
       throw new ComputerError(403, "forbidden", "Device grant lacks computer capability");
     }
     if (isAutonomousComputerActor(actor) && session.agentId !== autonomousComputerActorId(actor)) {
-      throw new ComputerError(403, "forbidden", "Only the owning Agent/Companion or a human operator can cancel a handoff");
+      throw new ComputerError(
+        403,
+        "forbidden",
+        "Only the owning Agent/Companion or a human operator can cancel a handoff",
+      );
     }
     if (!session.handoff) {
       throw new ComputerError(409, "no_handoff", "Session has no active handoff");
@@ -4071,8 +4082,11 @@ export class ComputerCoordinator {
     if (!ws) return false;
     const defaultPolicy = this.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
     return (
-      resolveCompanionWorkspaceAccess(p.workspaceGrants, { workspaceId: ws.id, projectId: ws.projectId }, defaultPolicy) !==
-      "none"
+      resolveCompanionWorkspaceAccess(
+        p.workspaceGrants,
+        { workspaceId: ws.id, projectId: ws.projectId },
+        defaultPolicy,
+      ) !== "none"
     );
   }
 
@@ -4231,7 +4245,10 @@ export class ComputerCoordinator {
     }
     if (actor.kind === "companion_turn" && actor.companionPrincipal) {
       const companionActorId = `companion:${actor.companionPrincipal.companionId}`;
-      if (session.agentId !== companionActorId && !this.companionWorkspaceVisible(actor.companionPrincipal, session.workspaceId)) {
+      if (
+        session.agentId !== companionActorId &&
+        !this.companionWorkspaceVisible(actor.companionPrincipal, session.workspaceId)
+      ) {
         throw new ComputerError(403, "companion_scope_forbidden", "Session outside Companion scope");
       }
     }
@@ -4267,7 +4284,11 @@ export class ComputerCoordinator {
       );
     }
     if (actor.kind === "companion_turn" && !this.companionCanUseComputer(actor.companionPrincipal)) {
-      throw new ComputerError(403, "companion_scope_forbidden", "Computer scripting is blocked for this Companion turn");
+      throw new ComputerError(
+        403,
+        "companion_scope_forbidden",
+        "Computer scripting is blocked for this Companion turn",
+      );
     }
   }
 
@@ -4362,9 +4383,17 @@ export class ComputerCoordinator {
   ): void {
     const scope = principal.computerScope;
     if (!scope || !this.companionCanUseComputer(principal)) {
-      throw new ComputerError(403, "companion_scope_forbidden", "Computer access is not enabled for this Companion turn");
+      throw new ComputerError(
+        403,
+        "companion_scope_forbidden",
+        "Computer access is not enabled for this Companion turn",
+      );
     }
-    const companionActor: ComputerActor = { kind: "companion_turn", actorId: `companion:${principal.companionId}`, companionPrincipal: principal };
+    const companionActor: ComputerActor = {
+      kind: "companion_turn",
+      actorId: `companion:${principal.companionId}`,
+      companionPrincipal: principal,
+    };
     const baseBlocked = this.getBaseSensitivePatterns(settings);
     const blocked = scope.blockedApps.length > 0 ? new Set([...baseBlocked, ...scope.blockedApps]) : baseBlocked;
     for (const pattern of blocked) {
@@ -4471,7 +4500,11 @@ export class ComputerCoordinator {
       const principal = actor.companionPrincipal;
       const scope = principal.computerScope;
       if (!scope || !this.companionCanUseComputer(principal)) {
-        throw new ComputerError(403, "companion_scope_forbidden", "Computer actions are blocked for this Companion turn");
+        throw new ComputerError(
+          403,
+          "companion_scope_forbidden",
+          "Computer actions are blocked for this Companion turn",
+        );
       }
       this.checkCompanionTargetPolicy(
         session.target,

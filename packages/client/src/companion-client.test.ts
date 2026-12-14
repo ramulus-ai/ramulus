@@ -1,7 +1,4 @@
 import type {
-  HostCapacitySnapshot,
-  HostEvent,
-  HostCompanionDefaults,
   CompanionCapabilityStatus,
   CompanionDelegation,
   CompanionInstanceConfig,
@@ -16,13 +13,16 @@ import type {
   CompanionTriggerRun,
   CompanionTurn,
   CompanionWorkerSession,
+  HostCapacitySnapshot,
+  HostCompanionDefaults,
+  HostEvent,
   Receipt,
   RemoteHostBinding,
   Snapshot,
 } from "@ramulus/core";
 import {
-  createDefaultHostCompanionDefaults,
   createDefaultCompanionInstanceConfig,
+  createDefaultHostCompanionDefaults,
   hostProofPayload,
   toCompanionSummary,
 } from "@ramulus/core";
@@ -36,11 +36,11 @@ import {
 } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
 import {
+  type CompanionCacheBroadcastEvent,
+  type CompanionOutboxItem,
   cacheScopeKey,
   createClientCacheStorage,
   MediaFetchScheduler,
-  type CompanionCacheBroadcastEvent,
-  type CompanionOutboxItem,
   reconcileCompanionOutboxItem,
 } from "./local-cache.ts";
 import { createHostStore } from "./store.ts";
@@ -321,7 +321,11 @@ function makeCompanionMessage(
   };
 }
 
-function makeCompanionMatter(companionId: string, matterId: string, status: CompanionMatter["status"] = "active"): CompanionMatter {
+function makeCompanionMatter(
+  companionId: string,
+  matterId: string,
+  status: CompanionMatter["status"] = "active",
+): CompanionMatter {
   return {
     matterId,
     companionId,
@@ -403,7 +407,11 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
     const off = cache2.onCompanionCacheUpdated!((ev) => receivedSyncEvents.push(ev));
 
     const summaryA = makeCompanionSummary("h-a", "companion-1");
-    await cache1.putCompanionSummaries!(scopeA, { companions: [summaryA], primaryCompanionId: "companion-1", companionDefaults: null });
+    await cache1.putCompanionSummaries!(scopeA, {
+      companions: [summaryA],
+      primaryCompanionId: "companion-1",
+      companionDefaults: null,
+    });
 
     // Write 125 messages -> IDB & cache persist only latest 100 ordered ascending
     const msgs125 = Array.from({ length: 125 }, (_, i) => makeCompanionMessage("companion-1", "h-a", i + 1));
@@ -500,7 +508,9 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
 
     expect((await coldCache.getCompanionSummaries!(scopeA))?.companions).toEqual([summaryA]);
     expect((await coldCache.getCompanionSummaries!(scopeB))?.companions).toHaveLength(1);
-    expect(await coldCache.getCompanionSummaries!({ hostId: "h-a", dataEpoch: "ep-1", grantId: "other-grant" })).toBeNull();
+    expect(
+      await coldCache.getCompanionSummaries!({ hostId: "h-a", dataEpoch: "ep-1", grantId: "other-grant" }),
+    ).toBeNull();
 
     const cachedMsgs = await coldCache.getCompanionMessages!(scopeA, "companion-1");
     expect(cachedMsgs?.messages).toHaveLength(100);
@@ -514,7 +524,10 @@ describe("ramulus-companion-v1 IndexedDB cache, scoping, BroadcastChannel, and s
     expect(cachedMem?.overview?.files).toEqual([memFile]);
     expect(cachedMem?.markdown).toContain("Prefers concise summaries.");
 
-    expect(await coldCache.getCompanionDraft!(scopeA, "companion-1")).toMatchObject({ text: "draft text", matterId: "mat-1" });
+    expect(await coldCache.getCompanionDraft!(scopeA, "companion-1")).toMatchObject({
+      text: "draft text",
+      matterId: "mat-1",
+    });
     expect(await coldCache.getCompanionOutbox!(scopeA, "companion-1")).toEqual([outboxItem]);
 
     // purgeScope removes only scopeB while preserving scopeA & scopeC
@@ -704,7 +717,11 @@ describe("Companion Outbox offline queue and unconfirmed receipt reconciliation"
     sseCtrl.error(new Error("drop"));
     await vi.waitFor(() => expect(store.getState().connection).toBe("reconnecting"));
 
-    const queued = await store.sendCompanionOutbox!("companion-1", { text: "offline hello", mode: "queue" }, "cmd-queued-1");
+    const queued = await store.sendCompanionOutbox!(
+      "companion-1",
+      { text: "offline hello", mode: "queue" },
+      "cmd-queued-1",
+    );
     expect(queued.status).toBe("queued_offline");
     expect(commandPostCalls).toBe(0);
 
@@ -716,7 +733,11 @@ describe("Companion Outbox offline queue and unconfirmed receipt reconciliation"
     // 3. Send while online with unknown transport failure -> becomes unconfirmed, not silently re-sent
     failNextCommandWithUnknown = true;
     receipt404Mode = true;
-    const unconfirmed = await store.sendCompanionOutbox!("companion-1", { text: "ambiguous hello", mode: "queue" }, "cmd-ambig-1");
+    const unconfirmed = await store.sendCompanionOutbox!(
+      "companion-1",
+      { text: "ambiguous hello", mode: "queue" },
+      "cmd-ambig-1",
+    );
     expect(unconfirmed.status).toBe("unconfirmed");
     const postsAfterAmbig = commandPostCalls;
 
@@ -922,7 +943,9 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     expect(artReqs[0]?.url).toContain("variant=thumb");
     expect(artReqs[1]?.headers.get("if-none-match")).toBe('"etag-v1"');
 
-    expect(requests.some((r) => r.url.includes("/api/companions/p1/triggers/tr1/preview") && r.method === "POST")).toBe(true);
+    expect(requests.some((r) => r.url.includes("/api/companions/p1/triggers/tr1/preview") && r.method === "POST")).toBe(
+      true,
+    );
   });
 
   it.each([
@@ -991,7 +1014,8 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       expect(cursors).toEqual([null, "10"]);
       expect(store.getCompanionConversation?.(companionId)?.messages).toEqual([prior, reply]);
       if (action === "clear") await store.clearCompanionDraft?.(companionId);
-      if (action === "edit") await store.saveCompanionDraft?.(companionId, { text: "new draft", mode: "queue", matterId: null });
+      if (action === "edit")
+        await store.saveCompanionDraft?.(companionId, { text: "new draft", mode: "queue", matterId: null });
       if (action === "purge") await cache.purgeAll();
       await vi.advanceTimersByTimeAsync(500);
       expect(store.getState().companionDrafts?.[companionId]?.text).toBe(expectedDraft);
@@ -1176,7 +1200,10 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
         releasePage();
         await vi.advanceTimersByTimeAsync(0);
         expect(cursors).toEqual(pageSeq === 12 ? [null, "10"] : [null, "10", "11"]);
-        expect(store.getState().companionConversations?.[companionId]).toMatchObject({ seq: 14, messages: [latest, missed] });
+        expect(store.getState().companionConversations?.[companionId]).toMatchObject({
+          seq: 14,
+          messages: [latest, missed],
+        });
       } finally {
         store.dispose?.();
         cache.close();
@@ -1207,8 +1234,12 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
     expect(isCursorExpiredError(new HostRequestError(404, "not_found", "Nope"))).toBe(false);
 
     // Integration test with HostStore: SSE drops, 1.2s grace window, 410 cursor_expired, event: companion, and 12 companion.* events
-    const initialMsgs = Array.from({ length: 10 }, (_, i) => makeCompanionMessage("companion-1", "h-companion", i + 11)); // seq 11..20
-    const resyncedMsgs = Array.from({ length: 10 }, (_, i) => makeCompanionMessage("companion-1", "h-companion", i + 11));
+    const initialMsgs = Array.from({ length: 10 }, (_, i) =>
+      makeCompanionMessage("companion-1", "h-companion", i + 11),
+    ); // seq 11..20
+    const resyncedMsgs = Array.from({ length: 10 }, (_, i) =>
+      makeCompanionMessage("companion-1", "h-companion", i + 11),
+    );
     const snap = makeSnapshot("h-companion", { companions: [makeCompanionSummary("h-companion", "companion-1")] });
 
     let sseAttempt = 0;
@@ -1280,7 +1311,10 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       sseCtrl.enqueue(new TextEncoder().encode(`id: ${seq}\nevent: host\ndata: ${JSON.stringify(event)}\n\n`));
     };
 
-    const companion2Summary = makeCompanionSummary("h-companion", "companion-2", { isPrimary: false, name: "Helper Companion" });
+    const companion2Summary = makeCompanionSummary("h-companion", "companion-2", {
+      isPrimary: false,
+      name: "Helper Companion",
+    });
     sendDurable(11, {
       seq: 11,
       type: "companion.defaults.updated",
@@ -1292,7 +1326,11 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       companion: companion2Summary,
       config: makeCompanionConfig("h-companion", "companion-2", { isPrimary: false }),
     });
-    sendDurable(13, { seq: 13, type: "companion.message.upserted", message: makeCompanionMessage("companion-1", "h-companion", 21) });
+    sendDurable(13, {
+      seq: 13,
+      type: "companion.message.upserted",
+      message: makeCompanionMessage("companion-1", "h-companion", 21),
+    });
     const turn: CompanionTurn = {
       turnId: "pt-100",
       companionId: "companion-1",
@@ -1320,7 +1358,11 @@ describe("HostClient CompanionRoutes, MediaFetchScheduler, CompanionStreamPhase,
       endedAt: 1500,
     };
     sendDurable(14, { seq: 14, type: "companion.turn.upserted", turn });
-    sendDurable(15, { seq: 15, type: "companion.matter.upserted", matter: makeCompanionMatter("companion-1", "mat-up", "active") });
+    sendDurable(15, {
+      seq: 15,
+      type: "companion.matter.upserted",
+      matter: makeCompanionMatter("companion-1", "mat-up", "active"),
+    });
     const worker: CompanionWorkerSession = {
       workerId: "cw-1",
       companionId: "companion-1",
@@ -1562,9 +1604,21 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
     const pairC = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
     const pubC = b64u(new Uint8Array(await crypto.subtle.exportKey("spki", pairC.publicKey)));
 
-    const companionA = makeCompanionSummary("host-a", "companion-a", { dataEpoch: "ep-a", isPrimary: true, name: "Companion A" });
-    const companionB = makeCompanionSummary("host-b", "companion-b", { dataEpoch: "ep-b", isPrimary: false, name: "Companion B" });
-    const companionC = makeCompanionSummary("host-c", "companion-c", { dataEpoch: "ep-c", isPrimary: false, name: "Companion C" });
+    const companionA = makeCompanionSummary("host-a", "companion-a", {
+      dataEpoch: "ep-a",
+      isPrimary: true,
+      name: "Companion A",
+    });
+    const companionB = makeCompanionSummary("host-b", "companion-b", {
+      dataEpoch: "ep-b",
+      isPrimary: false,
+      name: "Companion B",
+    });
+    const companionC = makeCompanionSummary("host-c", "companion-c", {
+      dataEpoch: "ep-c",
+      isPrimary: false,
+      name: "Companion C",
+    });
 
     const snapA = makeSnapshot("host-a", { dataEpoch: "ep-a", companions: [companionA] });
     const snapB = makeSnapshot("host-b", { dataEpoch: "ep-b", companions: [companionB] });
@@ -1748,9 +1802,9 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
 
     // Check aggregated multi-Host Companion projections
     const st = dir.getState();
-    expect(st.companionsByHost?.local?.map((p) => p.name) ?? st.companionsByHost?.["host-a"]?.map((p) => p.name)).toEqual([
-      "Companion A",
-    ]);
+    expect(
+      st.companionsByHost?.local?.map((p) => p.name) ?? st.companionsByHost?.["host-a"]?.map((p) => p.name),
+    ).toEqual(["Companion A"]);
     expect(st.companionsByHost?.["host-b"]?.map((p) => p.name)).toEqual(["Companion B"]);
     expect(st.allCompanions?.map((p) => p.name)).toEqual(["Companion A", "Companion B", "Companion C"]);
     expect(st.primaryCompanion?.name).toBe("Companion A");
@@ -1811,7 +1865,9 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
       ),
     );
 
-    await vi.waitFor(() => expect(commandsOnA.some((c) => c.type === "companion.delegate.relayDeliverResult")).toBe(true));
+    await vi.waitFor(() =>
+      expect(commandsOnA.some((c) => c.type === "companion.delegate.relayDeliverResult")).toBe(true),
+    );
     const deliverResult = commandsOnA.find((c) => c.type === "companion.delegate.relayDeliverResult")!;
     expect(deliverResult.input.delegationId).toBe("del-relay-1");
     expect(deliverResult.input.status).toBe("completed");
@@ -1843,8 +1899,16 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
     const pairB = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
     const pubB = b64u(new Uint8Array(await crypto.subtle.exportKey("spki", pairB.publicKey)));
 
-    const companionA = makeCompanionSummary("host-a", "companion-a", { dataEpoch: "ep-a", isPrimary: true, name: "Companion A" });
-    const companionB = makeCompanionSummary("host-b", "companion-b", { dataEpoch: "ep-b", isPrimary: false, name: "Companion B" });
+    const companionA = makeCompanionSummary("host-a", "companion-a", {
+      dataEpoch: "ep-a",
+      isPrimary: true,
+      name: "Companion A",
+    });
+    const companionB = makeCompanionSummary("host-b", "companion-b", {
+      dataEpoch: "ep-b",
+      isPrimary: false,
+      name: "Companion B",
+    });
     const snapA = makeSnapshot("host-a", { dataEpoch: "ep-a", companions: [companionA] });
     const snapB = makeSnapshot("host-b", { dataEpoch: "ep-b", companions: [companionB] });
 
@@ -1968,7 +2032,9 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
     await vi.waitFor(() => expect(dir.getState().hostSources?.filter((s) => s.connection === "live")).toHaveLength(2));
 
     const scopedCompanionA =
-      dir.getState().companionsByHost?.["host-a"]?.[0]?.companionId ?? dir.getState().allCompanions?.[0]?.companionId ?? "companion-a";
+      dir.getState().companionsByHost?.["host-a"]?.[0]?.companionId ??
+      dir.getState().allCompanions?.[0]?.companionId ??
+      "companion-a";
     await dir.loadCompanionDelegations!(scopedCompanionA);
     await dir.command(
       "companion.delegate.reply",
@@ -1978,7 +2044,12 @@ describe("HostDirectory Companion projections, GET /api/capacity, and Client Sec
     await vi.waitFor(() => expect(commandsOnB.some((c) => c.type === "companion.delegate.reply")).toBe(true));
 
     // Echo durable running event on Host A -> MUST NOT trigger a second companion.delegate.reply!
-    const runningOnA: CompanionDelegation = { ...delNeedsInputOnA, status: "running", version: 4, needsInputPrompt: "main" };
+    const runningOnA: CompanionDelegation = {
+      ...delNeedsInputOnA,
+      status: "running",
+      version: 4,
+      needsInputPrompt: "main",
+    };
     delegationsOnA = [runningOnA];
     ctrlA.enqueue(
       new TextEncoder().encode(

@@ -4,6 +4,9 @@
 
 import {
   type BrowserClient,
+  type CompanionAvatarImportResponse,
+  type CompanionAvatarUploadPayload,
+  type CompanionFilesResult,
   type ComputerClient,
   type ComputerStreamConnection,
   type ContextBundleQueryOptions,
@@ -14,11 +17,15 @@ import {
   type HistorySessionsQuery,
   type HostClient,
   HostRequestError,
-  type CompanionAvatarImportResponse,
-  type CompanionAvatarUploadPayload,
-  type CompanionFilesResult,
   type TerminalStreamMessage,
 } from "@ramulus/client";
+import {
+  getCompanionAccessory,
+  getCompanionColorway,
+  getCompanionSpecies,
+  sanitizeCompanionSlug,
+  scanMemorySecrets,
+} from "@ramulus/companion";
 import {
   type AcpRegistryAgent,
   type AcpRegistryChannel,
@@ -56,6 +63,23 @@ import {
   Command,
   type CommandInput,
   type CommandType,
+  CompanionAvatarPackManifest,
+  CompanionCustomAvatar,
+  type CompanionDelegation,
+  CompanionInstanceConfig,
+  type CompanionMatter,
+  type CompanionMemoryFileContent,
+  type CompanionMemoryOverview,
+  type CompanionMemoryRun,
+  type CompanionMemoryTopicFile,
+  type CompanionNotificationDelivery,
+  type CompanionNotificationRule,
+  type CompanionPublicMessage,
+  type CompanionSummary,
+  type CompanionTriggerRule,
+  type CompanionTriggerRun,
+  type CompanionTurn,
+  type CompanionWorkerSession,
   type ComposioStatus,
   type ComposioToolkitStatus,
   type ComputerAuditEvent,
@@ -68,6 +92,7 @@ import {
   type CustomAcpProbeResult,
   collectArchivedAncestors,
   collectUnarchivedSubtree,
+  companionMessagePreview,
   createDefaultCompanionInstanceConfig,
   DEFAULT_AUTO_RESUME_SETTINGS,
   DEFAULT_LIBRARY_SETTINGS,
@@ -113,10 +138,10 @@ import {
   type HistorySessionsResponse,
   type HistorySortBy,
   type HistoryTimeBucket,
+  HostCompanionDefaults,
   type HostCredential,
   type HostEvent,
   type HostInvitation,
-  HostCompanionDefaults,
   type InviteRequest,
   type Item,
   type ItemOf,
@@ -147,31 +172,13 @@ import {
   normalizeBuiltinSkillsPolicy,
   normalizeRelativePath,
   type PairCode,
-  CompanionAvatarPackManifest,
-  CompanionCustomAvatar,
-  type CompanionDelegation,
-  CompanionInstanceConfig,
-  type CompanionMatter,
-  type CompanionMemoryFileContent,
-  type CompanionMemoryOverview,
-  type CompanionMemoryRun,
-  type CompanionMemoryTopicFile,
-  type CompanionNotificationDelivery,
-  type CompanionNotificationRule,
-  type CompanionPublicMessage,
-  type CompanionSummary,
-  type CompanionTriggerRule,
-  type CompanionTriggerRun,
-  type CompanionTurn,
-  type CompanionWorkerSession,
   type ProfilePackage,
   type PushTokenRegistration,
-  parseHistoryQuery,
   parseCompanionFsWorkspaceId,
+  parseHistoryQuery,
   parseTimeSpec,
   pendingFollowUps,
   permissionModeAvailable,
-  companionMessagePreview,
   presetCompanionDefaultsPatch,
   type ReadAnchor,
   type Receipt,
@@ -221,7 +228,6 @@ import {
   type WorktreeEntry,
   workspaceNameFromPath,
 } from "@ramulus/core";
-import { getCompanionAccessory, getCompanionColorway, getCompanionSpecies, sanitizeCompanionSlug, scanMemorySecrets } from "@ramulus/companion";
 import {
   createFixtureState,
   FIXTURE_READ_LIMIT,
@@ -745,8 +751,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       if (latestMessage) break;
     }
     return buildCompanionSummary(config, {
-      activeWorkerCount: (state.companionWorkers[companionId] ?? []).filter((w) => ["queued", "running", "idle"].includes(w.status))
-        .length,
+      activeWorkerCount: (state.companionWorkers[companionId] ?? []).filter((w) =>
+        ["queued", "running", "idle"].includes(w.status),
+      ).length,
       activeDelegationCount: delegations.filter((d) =>
         ["pending_delivery", "accepted", "running", "needs_input"].includes(d.status),
       ).length,
@@ -3463,7 +3470,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       case "companion.create": {
         const companionId = uid("companion");
         const baseSlug = sanitizeCompanionSlug(cmd.slug ?? cmd.name, "companion");
-        const slug = state.companions.some((p) => p.slug === baseSlug) ? `${baseSlug}-${companionId.slice(-4)}` : baseSlug;
+        const slug = state.companions.some((p) => p.slug === baseSlug)
+          ? `${baseSlug}-${companionId.slice(-4)}`
+          : baseSlug;
         const hasActivePrimary = state.companions.some((p) => p.isPrimary && p.status !== "archived");
         const isPrimary = cmd.isPrimary === true || !hasActivePrimary;
         if (isPrimary) {
@@ -3612,7 +3621,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const cur = state.companions[idx] ?? reject("not_found", "找不到这个 Companion");
         const p = cmd.patch;
         const nextSpecies = getCompanionSpecies(p.appearance?.speciesId ?? cur.appearance.speciesId);
-        const nextColorway = getCompanionColorway(nextSpecies.id, p.appearance?.colorwayId ?? cur.appearance.colorwayId);
+        const nextColorway = getCompanionColorway(
+          nextSpecies.id,
+          p.appearance?.colorwayId ?? cur.appearance.colorwayId,
+        );
         const nextAccessory = getCompanionAccessory(p.appearance?.accessoryId ?? cur.appearance.accessoryId);
         const next = CompanionInstanceConfig.parse({
           ...cur,
@@ -3720,7 +3732,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         return { companionId: next.companionId };
       }
       case "companion.setPrimary": {
-        const target = state.companions.find((p) => p.companionId === cmd.companionId) ?? reject("not_found", "找不到这个 Companion");
+        const target =
+          state.companions.find((p) => p.companionId === cmd.companionId) ??
+          reject("not_found", "找不到这个 Companion");
         for (let i = 0; i < state.companions.length; i++) {
           const cur = state.companions[i];
           if (!cur) continue;
@@ -3762,7 +3776,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         emit({ type: "companion.upserted", companion: toCompanionSummary(next), config: clone(next) });
         let nextPrimaryCompanionId: string | null = nextIsPrimary ? next.companionId : null;
         if (isArchiving && cur.isPrimary) {
-          const candidates = state.companions.filter((p) => p.companionId !== cur.companionId && p.status !== "archived");
+          const candidates = state.companions.filter(
+            (p) => p.companionId !== cur.companionId && p.status !== "archived",
+          );
           const successor = candidates.find((p) => p.pinned) ?? candidates[0] ?? null;
           if (successor) {
             const sIdx = state.companions.findIndex((p) => p.companionId === successor.companionId);
@@ -3872,7 +3888,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         return { companionId: next.companionId };
       }
       case "companion.send": {
-        const companion = state.companions.find((p) => p.companionId === cmd.companionId) ?? reject("not_found", "找不到这个 Companion");
+        const companion =
+          state.companions.find((p) => p.companionId === cmd.companionId) ??
+          reject("not_found", "找不到这个 Companion");
         if (!state.companionMessages[companion.companionId]) state.companionMessages[companion.companionId] = [];
         const msgs = state.companionMessages[companion.companionId] ?? [];
         if (!state.companionTurns[companion.companionId]) state.companionTurns[companion.companionId] = [];
@@ -3915,7 +3933,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           status: "running",
           publicDelivery: null,
           silenceReason: null,
-          executor: companion.mainExec.mode === "override" ? companion.mainExec.executor : state.companionDefaults.mainExecutor,
+          executor:
+            companion.mainExec.mode === "override" ? companion.mainExec.executor : state.companionDefaults.mainExecutor,
           model: companion.mainExec.mode === "override" ? companion.mainExec.model : state.companionDefaults.mainModel,
           nativeSessionId: `sess-${companion.slug}`,
           sessionResetReason: null,
@@ -4024,7 +4043,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         return { turnId: turn.turnId };
       }
       case "companion.worker.start": {
-        const companion = state.companions.find((p) => p.companionId === cmd.companionId) ?? reject("not_found", "找不到这个 Companion");
+        const companion =
+          state.companions.find((p) => p.companionId === cmd.companionId) ??
+          reject("not_found", "找不到这个 Companion");
         if (!state.companionWorkers[companion.companionId]) state.companionWorkers[companion.companionId] = [];
         const workers = state.companionWorkers[companion.companionId] ?? [];
         const workerId = uid("wrk");
@@ -4112,15 +4133,22 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         return { matterId: matter.matterId };
       }
       case "companion.delegate.start": {
-        const fromCompanion = state.companions.find((p) => p.companionId === cmd.fromCompanionId) ?? reject("not_found", "找不到发起方 Companion");
-        if (!state.companionDelegations[fromCompanion.companionId]) state.companionDelegations[fromCompanion.companionId] = [];
+        const fromCompanion =
+          state.companions.find((p) => p.companionId === cmd.fromCompanionId) ??
+          reject("not_found", "找不到发起方 Companion");
+        if (!state.companionDelegations[fromCompanion.companionId])
+          state.companionDelegations[fromCompanion.companionId] = [];
         const list = state.companionDelegations[fromCompanion.companionId] ?? [];
         const delegationId = uid("del");
         const isLocal = cmd.toCompanion.hostId === state.host.id;
         const del: CompanionDelegation = {
           delegationId,
           coordinationId: cmd.coordinationId ?? null,
-          fromCompanion: { hostId: fromCompanion.hostId, dataEpoch: fromCompanion.dataEpoch, companionId: fromCompanion.companionId },
+          fromCompanion: {
+            hostId: fromCompanion.hostId,
+            dataEpoch: fromCompanion.dataEpoch,
+            companionId: fromCompanion.companionId,
+          },
           toCompanion: clone(cmd.toCompanion),
           transportMode: isLocal ? "local" : "peer_direct",
           title: cmd.title,
@@ -4177,22 +4205,27 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         state.companionMemory[cmd.companionId] = bucket;
         const today = new Date(now).toISOString().slice(0, 10);
         const relPath =
-          cmd.relPath ?? (cmd.tier === "hot" ? "MEMORY.md" : `memory/${sanitizeCompanionSlug(cmd.topic ?? "notes", "notes")}.md`);
+          cmd.relPath ??
+          (cmd.tier === "hot" ? "MEMORY.md" : `memory/${sanitizeCompanionSlug(cmd.topic ?? "notes", "notes")}.md`);
         bucket.contents[relPath] = cmd.content;
         const sizeBytes = new TextEncoder().encode(cmd.content).byteLength;
         const existingIdx = bucket.files.findIndex((f) => f.relPath === relPath);
+        const existing = existingIdx >= 0 ? bucket.files[existingIdx] : undefined;
         const nextFile: CompanionMemoryTopicFile = {
           relPath,
           tier: relPath === "MEMORY.md" ? "hot" : "warm",
           topic: relPath === "MEMORY.md" ? "core" : relPath.replace(/^memory\//, "").replace(/\.md$/, ""),
-          title: cmd.title ?? (existingIdx >= 0 ? bucket.files[existingIdx]!.title : relPath),
-          summary: cmd.content.replace(/^---[\s\S]*?---/, "").trim().slice(0, 120),
+          title: cmd.title ?? existing?.title ?? relPath,
+          summary: cmd.content
+            .replace(/^---[\s\S]*?---/, "")
+            .trim()
+            .slice(0, 120),
           sizeBytes,
           updated: today,
-          pinned: cmd.pinned ?? (existingIdx >= 0 ? bucket.files[existingIdx]!.pinned : false),
+          pinned: cmd.pinned ?? existing?.pinned ?? false,
           expires: cmd.expires ?? null,
-          accessCount: existingIdx >= 0 ? bucket.files[existingIdx]!.accessCount : 0,
-          lastAccessedAt: existingIdx >= 0 ? bucket.files[existingIdx]!.lastAccessedAt : null,
+          accessCount: existing?.accessCount ?? 0,
+          lastAccessedAt: existing?.lastAccessedAt ?? null,
           secretWarning: null,
         };
         if (existingIdx >= 0) bucket.files[existingIdx] = nextFile;
@@ -4402,7 +4435,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       case "companion.notify.webhook.test": {
         const companionId = cmd.companionId ?? state.primaryCompanionId;
         if (!companionId) return reject("not_found", "当前没有可用 Companion");
-        if (!state.companionNotificationDeliveries[companionId]) state.companionNotificationDeliveries[companionId] = [];
+        if (!state.companionNotificationDeliveries[companionId])
+          state.companionNotificationDeliveries[companionId] = [];
         const deliveries = state.companionNotificationDeliveries[companionId] ?? [];
         const delivery: CompanionNotificationDelivery = {
           deliveryId: uid("ndel"),
@@ -4840,7 +4874,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       const companion = state.companions.find((p) => p.companionId === companionId);
       if (!companion) throw new HostRequestError(404, "not_found", "找不到这个 Companion");
       if (companion.status === "workspace_unavailable") {
-        throw new HostRequestError(503, "workspace_unavailable", companion.workspaceUnavailableReason ?? "Companion 目录不可用");
+        throw new HostRequestError(
+          503,
+          "workspace_unavailable",
+          companion.workspaceUnavailableReason ?? "Companion 目录不可用",
+        );
       }
       let files = state.companionFiles[companionId];
       if (!files) {
@@ -8186,7 +8224,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
         return new Blob([svg], { type: "image/svg+xml" });
       },
-      async uploadAvatar(_companionId: string, payload: CompanionAvatarUploadPayload): Promise<CompanionAvatarImportResponse> {
+      async uploadAvatar(
+        _companionId: string,
+        payload: CompanionAvatarUploadPayload,
+      ): Promise<CompanionAvatarImportResponse> {
         await wait(20);
         const { unzipSync } = await import("fflate");
         if ("pack" in payload) {
@@ -8363,7 +8404,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             title: "git status --short",
             status: "completed",
             exitCode: 0,
-            output: "M packages/workbench-ui/src/companion/CompanionStream.tsx\nM packages/workbench-ui/src/companion/CompanionPanel.tsx",
+            output:
+              "M packages/workbench-ui/src/companion/CompanionStream.tsx\nM packages/workbench-ui/src/companion/CompanionPanel.tsx",
           },
           { ts: baseTs + 1650, type: "text.delta", key: "t1", delta: "已完成巡检：" },
           { ts: baseTs + 1820, type: "text.delta", key: "t1", delta: "工作区状态清晰，建议优先修复超时重试。" },
@@ -10399,7 +10441,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         throw new HostRequestError(409, "permission_settings_changed", "Host permission settings changed");
       }
       if (update.preset) {
-        state.companionDefaults = { ...state.companionDefaults, ...presetCompanionDefaultsPatch(update.preset), updatedAt: Date.now() };
+        state.companionDefaults = {
+          ...state.companionDefaults,
+          ...presetCompanionDefaultsPatch(update.preset),
+          updatedAt: Date.now(),
+        };
         emit({ type: "companion.defaults.updated", defaults: clone(state.companionDefaults) });
       }
       permissionSettings = { revision: permissionSettings.revision + 1, prefs: clone(update.prefs) };

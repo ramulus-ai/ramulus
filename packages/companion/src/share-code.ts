@@ -1,6 +1,11 @@
 // Compact share codec (`ramulus-companion:v1:...`) for parametric Companion appearances.
 // Pure TypeScript with zero DOM or external dependencies (works in Web, Mobile, Desktop, CLI, and Host).
-import { type CompanionAppearance, CompanionAvatarMotionStyle, CompanionBackdropPreset, CompanionEyeStyle } from "@ramulus/core";
+import {
+  type CompanionAppearance,
+  CompanionAvatarMotionStyle,
+  CompanionBackdropPreset,
+  CompanionEyeStyle,
+} from "@ramulus/core";
 import { getCompanionColorway, getCompanionSpecies, resolveCompanionAccessories } from "./catalog.ts";
 
 export const COMPANION_SHARE_CODE_PREFIX = "ramulus-companion:v1:";
@@ -71,7 +76,9 @@ export function encodeCompanionShareCode(appearance: CompanionAppearance): strin
   return `${COMPANION_SHARE_CODE_PREFIX}${utf8ToBase64Url(JSON.stringify(payload))}`;
 }
 
-export type DecodeCompanionShareCodeResult = { ok: true; patch: Partial<CompanionAppearance> } | { ok: false; error: string };
+export type DecodeCompanionShareCodeResult =
+  | { ok: true; patch: Partial<CompanionAppearance> }
+  | { ok: false; error: string };
 
 /** Decodes and validates a `ramulus-companion:v1:...` share code into a clean `CompanionAppearance` patch. */
 export function decodeCompanionShareCode(raw: string): DecodeCompanionShareCodeResult {

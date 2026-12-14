@@ -1,11 +1,6 @@
 // Companion v2.0 state projections, multi-Host switcher, virtualized stream/outbox/draft hooks,
 // Inspector data hooks (Run, Radar, Files, Capabilities), Memory/Compaction, Triggers, Market, Media & Voice.
 import {
-  type ConnectionStatus,
-  cacheScopeKey,
-  type HostSourceSummary,
-  type HostStore,
-  type MediaPriority,
   type CompanionConversationState,
   type CompanionDelegationTarget,
   type CompanionFilesResult,
@@ -13,15 +8,16 @@ import {
   type CompanionOutboxItem,
   type CompanionTriggerPreviewResult,
   type CompanionTurnTracePage,
+  type ConnectionStatus,
+  cacheScopeKey,
+  type HostSourceSummary,
+  type HostStore,
+  type MediaPriority,
 } from "@ramulus/client";
+import { type CompanionLocale, getCompanionColorway, getCompanionSpecies, pickPatLine } from "@ramulus/companion";
 import {
   type CommandInput,
   type CommandType,
-  DEFAULT_COMPANION_APPEARANCE,
-  type ExecutorInfo,
-  type HostCapacitySnapshot,
-  type HostCompanionDefaults,
-  type HostCompanionDefaultsPatch,
   type CompanionAppearance,
   type CompanionArtifact,
   type CompanionConfigurePatch,
@@ -46,11 +42,15 @@ import {
   type CompanionTurn,
   type CompanionWorkerSession,
   companionFsWorkspaceId,
+  DEFAULT_COMPANION_APPEARANCE,
+  type ExecutorInfo,
+  type HostCapacitySnapshot,
+  type HostCompanionDefaults,
+  type HostCompanionDefaultsPatch,
   type RouteKind,
   type VoiceTranscribeResult,
 } from "@ramulus/core";
 import { type MessageKey, resolveLocalePreference, translateLoaded } from "@ramulus/i18n/runtime";
-import { getCompanionColorway, getCompanionSpecies, type CompanionLocale, pickPatLine } from "@ramulus/companion";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { formatUserError } from "../errors.ts";
 import { type CommandOutcome, runCommand, useHostStore, useHostTree } from "../host.tsx";
@@ -72,8 +72,8 @@ import {
   stopSpeechIfActive,
   useActiveSpeechState,
 } from "../workbench/voice-player.ts";
-import { openCompanionViewTab, companionTurnKey } from "./keys.ts";
 import type { CompanionPoseState } from "./CompanionAvatar.tsx";
+import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
 export type CompanionPanelTab = "overview" | "workspaces" | "work" | "memory" | "files";
@@ -144,9 +144,23 @@ function isUsableExecutor(info: ExecutorInfo): boolean {
   return info.readiness.status === "ready" || info.readiness.status === "partial";
 }
 
-import { computeCompanionPose, rawCompanionId, resolveCompanionFromList, sameCompanionRef, toCompanionRef, useCompanionSlice } from "./companion-ref.ts";
+import {
+  computeCompanionPose,
+  rawCompanionId,
+  resolveCompanionFromList,
+  sameCompanionRef,
+  toCompanionRef,
+  useCompanionSlice,
+} from "./companion-ref.ts";
 
-export { computeCompanionPose, rawCompanionId, resolveCompanionFromList, sameCompanionRef, toCompanionRef, useCompanionSlice };
+export {
+  computeCompanionPose,
+  rawCompanionId,
+  resolveCompanionFromList,
+  sameCompanionRef,
+  toCompanionRef,
+  useCompanionSlice,
+};
 
 function isHostWithinQuietHours(defaults: HostCompanionDefaults | null, now = new Date()): boolean {
   if (!defaults?.quietHours?.enabled) return false;
@@ -247,15 +261,27 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
   const selectedRef = useUi((s) => s.selectedCompanionRef);
   const locale: CompanionLocale = useLocale();
 
-  const primaryCompanion = useMemo(() => resolveCompanionFromList(allCompanions, null, primaryCompanionId), [allCompanions, primaryCompanionId]);
+  const primaryCompanion = useMemo(
+    () => resolveCompanionFromList(allCompanions, null, primaryCompanionId),
+    [allCompanions, primaryCompanionId],
+  );
   const effectiveCompanion = useMemo(() => {
-    const activeCompanion = targetRef !== undefined ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId) : primaryCompanion;
-    return activeCompanion ?? resolveCompanionFromList(allCompanions, selectedRef, primaryCompanionId) ?? primaryCompanion;
+    const activeCompanion =
+      targetRef !== undefined
+        ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId)
+        : primaryCompanion;
+    return (
+      activeCompanion ?? resolveCompanionFromList(allCompanions, selectedRef, primaryCompanionId) ?? primaryCompanion
+    );
   }, [allCompanions, primaryCompanion, primaryCompanionId, selectedRef, targetRef]);
 
   const effectiveCompanionId = effectiveCompanion?.companionId ?? null;
-  const config = useCompanionSlice(effectiveCompanionId, (s) => (effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null));
-  const phase = useCompanionSlice(effectiveCompanionId, (s) => (effectiveCompanionId ? (s.companionPhases?.[effectiveCompanionId] ?? null) : null));
+  const config = useCompanionSlice(effectiveCompanionId, (s) =>
+    effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null,
+  );
+  const phase = useCompanionSlice(effectiveCompanionId, (s) =>
+    effectiveCompanionId ? (s.companionPhases?.[effectiveCompanionId] ?? null) : null,
+  );
   const turns = useCompanionSlice(effectiveCompanionId, (s) =>
     effectiveCompanionId ? (s.companionTurns?.[effectiveCompanionId] ?? EMPTY_TURNS) : EMPTY_TURNS,
   );
@@ -277,10 +303,13 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
 
   return useMemo(() => {
     const appearance = effectiveCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE;
-    const enabled = effectiveCompanion ? effectiveCompanion.status !== "paused" && effectiveCompanion.status !== "archived" : false;
+    const enabled = effectiveCompanion
+      ? effectiveCompanion.status !== "paused" && effectiveCompanion.status !== "archived"
+      : false;
     const quiet = Boolean(config?.quiet);
     const configured = Boolean(
-      effectiveCompanion && (effectiveCompanion.configured !== false || effectiveCompanion.name !== "Ramulus" || config?.configured),
+      effectiveCompanion &&
+        (effectiveCompanion.configured !== false || effectiveCompanion.name !== "Ramulus" || config?.configured),
     );
     const species = getCompanionSpecies(appearance.speciesId);
     const colorway = getCompanionColorway(appearance.speciesId, appearance.colorwayId);
@@ -295,7 +324,9 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
     const preferredExecId =
       config?.mainExec.mode === "override" ? config.mainExec.executor : (defaults?.mainExecutor ?? null);
     const preferredExec = preferredExecId
-      ? executors.find((e) => (e.id === preferredExecId || rawCompanionId(e.id) === preferredExecId) && isUsableExecutor(e))
+      ? executors.find(
+          (e) => (e.id === preferredExecId || rawCompanionId(e.id) === preferredExecId) && isUsableExecutor(e),
+        )
       : null;
     const defaultExecutor = preferredExec ?? readyExecutors[0] ?? executors[0] ?? null;
 
@@ -493,12 +524,20 @@ export function useSelectedCompanionConfig(companionId: string | null | undefine
     useCallback(
       (l) => {
         if (!companionId) return () => {};
-        return hostStore.subscribeCompanion ? hostStore.subscribeCompanion(companionId, l, false) : hostStore.subscribe(l);
+        return hostStore.subscribeCompanion
+          ? hostStore.subscribeCompanion(companionId, l, false)
+          : hostStore.subscribe(l);
       },
       [hostStore, companionId],
     ),
-    useCallback(() => (companionId ? (hostStore.getState().companionConfigs?.[companionId] ?? null) : null), [hostStore, companionId]),
-    useCallback(() => (companionId ? (hostStore.getState().companionConfigs?.[companionId] ?? null) : null), [hostStore, companionId]),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionConfigs?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionConfigs?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
   );
 
   const [loading, setLoading] = useState(false);
@@ -564,20 +603,32 @@ export function useCompanionStream(
     subscribe,
     useCallback(
       () =>
-        companionId ? (hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId]) : undefined,
+        companionId
+          ? (hostStore.getCompanionConversation?.(companionId) ??
+            hostStore.getState().companionConversations?.[companionId])
+          : undefined,
       [hostStore, companionId],
     ),
     useCallback(
       () =>
-        companionId ? (hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId]) : undefined,
+        companionId
+          ? (hostStore.getCompanionConversation?.(companionId) ??
+            hostStore.getState().companionConversations?.[companionId])
+          : undefined,
       [hostStore, companionId],
     ),
   );
 
   const phase: CompanionStreamPhase | null = useSyncExternalStore(
     subscribe,
-    useCallback(() => (companionId ? (hostStore.getState().companionPhases?.[companionId] ?? null) : null), [hostStore, companionId]),
-    useCallback(() => (companionId ? (hostStore.getState().companionPhases?.[companionId] ?? null) : null), [hostStore, companionId]),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionPhases?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionPhases?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
   );
 
   const outbox: readonly CompanionOutboxItem[] = useSyncExternalStore(
@@ -606,7 +657,8 @@ export function useCompanionStream(
 
   useEffect(() => {
     if (!companionId || hidden) return;
-    const convNow = hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId];
+    const convNow =
+      hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId];
     const hasFreshMessages = Boolean(
       convNow?.status === "ready" && !convNow.cached && (convNow.matterId ?? null) === (matterId ?? null),
     );
@@ -704,7 +756,10 @@ export function useCompanionStream(
   }, [hostStore, companionId]);
 
   const sendMessage = useCallback(
-    async (input: Omit<CommandInput<"companion.send">, "companionId">, commandId?: string): Promise<CompanionOutboxItem | null> => {
+    async (
+      input: Omit<CommandInput<"companion.send">, "companionId">,
+      commandId?: string,
+    ): Promise<CompanionOutboxItem | null> => {
       if (!companionId) return null;
       return hostStore.sendCompanionOutbox
         ? hostStore.sendCompanionOutbox(companionId, input, commandId)
@@ -715,7 +770,12 @@ export function useCompanionStream(
 
   const answerChoice = useCallback(
     async (messageId: string, choiceId: string, note?: string): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.choice.answer", {
         companionId,
         messageId,
@@ -728,10 +788,16 @@ export function useCompanionStream(
 
   const cancelTurn = useCallback(
     async (turnId?: string, opts?: { withdrawMessage?: boolean }): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const resolvedTurnId =
         turnId ??
-        hostStore.getState().companionTurns?.[companionId]?.find((t) => t.status === "running" || t.status === "queued")?.turnId;
+        hostStore.getState().companionTurns?.[companionId]?.find((t) => t.status === "running" || t.status === "queued")
+          ?.turnId;
       if (!resolvedTurnId)
         return { receipt: null, error: companionLocalMsg("companion.err.noActiveTurn"), transportUnknown: false };
       return runCommand(hostStore, "companion.turn.cancel", {
@@ -745,7 +811,12 @@ export function useCompanionStream(
 
   const retryTurn = useCallback(
     async (turnId: string): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.turn.retry", { companionId, turnId });
     },
     [hostStore, companionId],
@@ -753,7 +824,12 @@ export function useCompanionStream(
 
   const checkTurn = useCallback(
     async (turnId: string): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.turn.check", { companionId, turnId });
     },
     [hostStore, companionId],
@@ -761,7 +837,12 @@ export function useCompanionStream(
 
   const answerPermission = useCallback(
     async (turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny"): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.permission.answer", { companionId, turnId, requestId, decision });
     },
     [hostStore, companionId],
@@ -769,7 +850,12 @@ export function useCompanionStream(
 
   const markRead = useCallback(
     async (lastReadSeq: number): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.markRead", { companionId, lastReadSeq });
     },
     [hostStore, companionId],
@@ -879,10 +965,14 @@ export function useCompanionPendingQuestions(companionId: string | null | undefi
   const hostStore = useHostStore();
   const prevRef = useRef<readonly CompanionPublicMessage[]>(EMPTY_PENDING_QUESTIONS);
 
-  const subscribe = useCallback((l: () => void) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]);
+  const subscribe = useCallback(
+    (l: () => void) => subscribeCompanionOrNoop(hostStore, companionId, l),
+    [hostStore, companionId],
+  );
   const read = useCallback((): readonly CompanionPublicMessage[] => {
     if (!companionId) return EMPTY_PENDING_QUESTIONS;
-    const conv = hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId];
+    const conv =
+      hostStore.getCompanionConversation?.(companionId) ?? hostStore.getState().companionConversations?.[companionId];
     const msgs = conv?.messages;
     if (!msgs || msgs.length === 0) {
       prevRef.current = EMPTY_PENDING_QUESTIONS;
@@ -905,7 +995,12 @@ export function useCompanionPendingQuestions(companionId: string | null | undefi
 
   const answerChoice = useCallback(
     async (messageId: string, choiceId: string, note?: string): Promise<CommandOutcome> => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.choice.answer", {
         companionId,
         messageId,
@@ -974,7 +1069,12 @@ export function useCompanionMatters(companionId: string | null | undefined) {
 
   const createMatter = useCallback(
     async (input: Omit<CommandInput<"companion.matter.create">, "companionId">) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.matter.create", { companionId, ...input });
     },
     [hostStore, companionId],
@@ -982,7 +1082,12 @@ export function useCompanionMatters(companionId: string | null | undefined) {
 
   const updateMatter = useCallback(
     async (matterId: string, patch: Omit<CommandInput<"companion.matter.update">, "companionId" | "matterId">) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.matter.update", { companionId, matterId, ...patch });
     },
     [hostStore, companionId],
@@ -990,15 +1095,29 @@ export function useCompanionMatters(companionId: string | null | undefined) {
 
   const resolveMatter = useCallback(
     async (matterId: string, summary?: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
-      return runCommand(hostStore, "companion.matter.resolve", { companionId, matterId, ...(summary ? { summary } : {}) });
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
+      return runCommand(hostStore, "companion.matter.resolve", {
+        companionId,
+        matterId,
+        ...(summary ? { summary } : {}),
+      });
     },
     [hostStore, companionId],
   );
 
   const archiveMatter = useCallback(
     async (matterId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.matter.archive", { companionId, matterId });
     },
     [hostStore, companionId],
@@ -1049,7 +1168,12 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
 
   const startWorker = useCallback(
     async (input: Omit<CommandInput<"companion.worker.start">, "companionId">) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.worker.start", { companionId, ...input });
     },
     [hostStore, companionId],
@@ -1057,7 +1181,12 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
 
   const sendWorker = useCallback(
     async (workerId: string, text: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.worker.send", { companionId, workerId, text });
     },
     [hostStore, companionId],
@@ -1065,7 +1194,12 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
 
   const stopWorker = useCallback(
     async (workerId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.worker.stop", { companionId, workerId });
     },
     [hostStore, companionId],
@@ -1073,7 +1207,12 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
 
   const archiveWorker = useCallback(
     async (workerId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.worker.archive", { companionId, workerId });
     },
     [hostStore, companionId],
@@ -1089,11 +1228,17 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
   const delegations = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionDelegations?.[companionId] ?? EMPTY_DELEGATIONS) : EMPTY_DELEGATIONS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionDelegations?.[companionId] ?? EMPTY_DELEGATIONS)
+          : EMPTY_DELEGATIONS,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionDelegations?.[companionId] ?? EMPTY_DELEGATIONS) : EMPTY_DELEGATIONS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionDelegations?.[companionId] ?? EMPTY_DELEGATIONS)
+          : EMPTY_DELEGATIONS,
       [hostStore, companionId],
     ),
   );
@@ -1127,7 +1272,12 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
 
   const startDelegation = useCallback(
     async (input: Omit<CommandInput<"companion.delegate.start">, "fromCompanionId">) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.delegate.start", { fromCompanionId: companionId, ...input });
     },
     [hostStore, companionId],
@@ -1135,7 +1285,12 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
 
   const replyDelegation = useCallback(
     async (delegationId: string, text: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.delegate.reply", { companionId, delegationId, text });
     },
     [hostStore, companionId],
@@ -1143,7 +1298,12 @@ export function useCompanionDelegations(companionId: string | null | undefined) 
 
   const cancelDelegation = useCallback(
     async (delegationId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.delegate.cancel", { companionId, delegationId });
     },
     [hostStore, companionId],
@@ -1191,7 +1351,12 @@ export function useCompanionTurns(companionId: string | null | undefined, limit 
 
   const cancelTurn = useCallback(
     async (turnId?: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const resolvedTurnId = turnId ?? turns.find((t) => t.status === "running" || t.status === "queued")?.turnId;
       if (!resolvedTurnId)
         return { receipt: null, error: companionLocalMsg("companion.err.noActiveTurn"), transportUnknown: false };
@@ -1210,11 +1375,17 @@ export function useCompanionPermissions(companionId: string | null | undefined) 
   const permissions = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionPermissions?.[companionId] ?? EMPTY_PERMISSIONS) : EMPTY_PERMISSIONS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionPermissions?.[companionId] ?? EMPTY_PERMISSIONS)
+          : EMPTY_PERMISSIONS,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionPermissions?.[companionId] ?? EMPTY_PERMISSIONS) : EMPTY_PERMISSIONS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionPermissions?.[companionId] ?? EMPTY_PERMISSIONS)
+          : EMPTY_PERMISSIONS,
       [hostStore, companionId],
     ),
   );
@@ -1231,7 +1402,12 @@ export function useCompanionPermissions(companionId: string | null | undefined) 
 
   const answerPermission = useCallback(
     async (turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.permission.answer", { companionId, turnId, requestId, decision });
     },
     [hostStore, companionId],
@@ -1249,11 +1425,13 @@ export function useCompanionArtifacts(companionId: string | null | undefined) {
   const artifacts = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS),
+      () =>
+        companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS),
+      () =>
+        companionId ? (hostStore.getState().companionArtifacts?.[companionId] ?? EMPTY_ARTIFACTS) : EMPTY_ARTIFACTS,
       [hostStore, companionId],
     ),
   );
@@ -1359,19 +1537,31 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
   const memoryRuns = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS) : EMPTY_MEMORY_RUNS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS)
+          : EMPTY_MEMORY_RUNS,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS) : EMPTY_MEMORY_RUNS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionMemoryRuns?.[companionId] ?? EMPTY_MEMORY_RUNS)
+          : EMPTY_MEMORY_RUNS,
       [hostStore, companionId],
     ),
   );
 
   const cachedHot = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
-    useCallback(() => (companionId ? (hostStore.getState().companionHotMemory?.[companionId] ?? null) : null), [hostStore, companionId]),
-    useCallback(() => (companionId ? (hostStore.getState().companionHotMemory?.[companionId] ?? null) : null), [hostStore, companionId]),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionHotMemory?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
+    useCallback(
+      () => (companionId ? (hostStore.getState().companionHotMemory?.[companionId] ?? null) : null),
+      [hostStore, companionId],
+    ),
   );
 
   const tabHidden = useTabHidden();
@@ -1430,7 +1620,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
       indexSummary?: string;
       indexKeywords?: string[];
     }) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.write", {
         companionId,
         tier: input.tier,
@@ -1452,7 +1647,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const pinMemory = useCallback(
     async (relPath: string, pinned: boolean) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.pin", { companionId, relPath, pinned });
       if (!res.error) void refresh();
       return res;
@@ -1462,7 +1662,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const archiveMemory = useCallback(
     async (relPath: string, reason?: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.archive", {
         companionId,
         relPath,
@@ -1476,7 +1681,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const deleteMemory = useCallback(
     async (relPath: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.delete", { companionId, relPath });
       if (!res.error) void refresh();
       return res;
@@ -1486,7 +1696,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const organizeMemory = useCallback(
     async (mode: "sweep" | "extract" = "extract", force = false) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.organize", { companionId, mode, force });
       if (!res.error) void refresh();
       return res;
@@ -1496,7 +1711,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const rollbackMemoryRun = useCallback(
     async (runId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.rollback", { companionId, runId });
       if (!res.error) void refresh();
       return res;
@@ -1506,7 +1726,12 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 
   const resolveMemoryConflict = useCallback(
     async (runId: string, conflictId: string, decision: "keep_existing" | "accept_proposed" | "dismiss") => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.memory.resolve_conflict", {
         companionId,
         runId,
@@ -1543,7 +1768,10 @@ export function useCompanionMemory(companionId: string | null | undefined, optio
 export function useCompanionTriggers(companionId: string | null | undefined) {
   const hostStore = useHostStore();
   const tabHidden = useTabHidden();
-  const subscribe = useCallback((l: () => void) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]);
+  const subscribe = useCallback(
+    (l: () => void) => subscribeCompanionOrNoop(hostStore, companionId, l),
+    [hostStore, companionId],
+  );
 
   const triggers = useSyncExternalStore(
     subscribe,
@@ -1560,24 +1788,35 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
   const runs = useSyncExternalStore(
     subscribe,
     useCallback(
-      () => (companionId ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS) : EMPTY_TRIGGER_RUNS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS)
+          : EMPTY_TRIGGER_RUNS,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS) : EMPTY_TRIGGER_RUNS),
+      () =>
+        companionId
+          ? (hostStore.getState().companionTriggerRuns?.[companionId] ?? EMPTY_TRIGGER_RUNS)
+          : EMPTY_TRIGGER_RUNS,
       [hostStore, companionId],
     ),
   );
 
   const refresh = useCallback(async () => {
     if (!companionId) return;
-    await Promise.all([hostStore.loadCompanionTriggers?.(companionId), hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 })]);
+    await Promise.all([
+      hostStore.loadCompanionTriggers?.(companionId),
+      hostStore.loadCompanionTriggerRuns?.(companionId, { limit: 100 }),
+    ]);
   }, [hostStore, companionId]);
 
   const refreshRuns = useCallback(
     async (triggerId?: string, limit = 100) => {
       if (!companionId) return [];
-      return (await hostStore.loadCompanionTriggerRuns?.(companionId, { ...(triggerId ? { triggerId } : {}), limit })) ?? [];
+      return (
+        (await hostStore.loadCompanionTriggerRuns?.(companionId, { ...(triggerId ? { triggerId } : {}), limit })) ?? []
+      );
     },
     [hostStore, companionId],
   );
@@ -1589,7 +1828,12 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
 
   const upsertTrigger = useCallback(
     async (trigger: CompanionTriggerRuleInput) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.trigger.upsert", { companionId, trigger });
       if (!res.error) void refresh();
       return res;
@@ -1599,7 +1843,12 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
 
   const enableTrigger = useCallback(
     async (triggerId: string, enabled: boolean) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       return runCommand(hostStore, "companion.trigger.enable", { companionId, triggerId, enabled });
     },
     [hostStore, companionId],
@@ -1607,7 +1856,12 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
 
   const removeTrigger = useCallback(
     async (triggerId: string) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.trigger.remove", { companionId, triggerId });
       if (!res.error) void refresh();
       return res;
@@ -1617,7 +1871,12 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
 
   const testTrigger = useCallback(
     async (triggerId: string, payload?: Record<string, unknown>) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.trigger.test", {
         companionId,
         triggerId,
@@ -1636,14 +1895,24 @@ export function useCompanionTriggers(companionId: string | null | undefined) {
       eventId?: string,
     ): Promise<CompanionTriggerPreviewResult | null> => {
       if (!companionId || !hostStore.client.companion) return null;
-      return hostStore.client.companion.triggerPreview(companionId, triggerId, payload, eventId ? { eventId } : undefined);
+      return hostStore.client.companion.triggerPreview(
+        companionId,
+        triggerId,
+        payload,
+        eventId ? { eventId } : undefined,
+      );
     },
     [hostStore, companionId],
   );
 
   const rotatePublicHook = useCallback(
     async (triggerId: string, enable?: boolean) => {
-      if (!companionId) return { receipt: null, error: companionLocalMsg("companion.err.noCompanionSelected"), transportUnknown: false };
+      if (!companionId)
+        return {
+          receipt: null,
+          error: companionLocalMsg("companion.err.noCompanionSelected"),
+          transportUnknown: false,
+        };
       const res = await runCommand(hostStore, "companion.webhook.rotatePublicHook", {
         companionId,
         triggerId,
@@ -1675,11 +1944,17 @@ export function useCompanionNotifications(companionId: string | null | undefined
   const deliveries = useSyncExternalStore(
     useCallback((l) => subscribeCompanionOrNoop(hostStore, companionId, l), [hostStore, companionId]),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionNotifications?.[companionId] ?? EMPTY_DELIVERIES) : EMPTY_DELIVERIES),
+      () =>
+        companionId
+          ? (hostStore.getState().companionNotifications?.[companionId] ?? EMPTY_DELIVERIES)
+          : EMPTY_DELIVERIES,
       [hostStore, companionId],
     ),
     useCallback(
-      () => (companionId ? (hostStore.getState().companionNotifications?.[companionId] ?? EMPTY_DELIVERIES) : EMPTY_DELIVERIES),
+      () =>
+        companionId
+          ? (hostStore.getState().companionNotifications?.[companionId] ?? EMPTY_DELIVERIES)
+          : EMPTY_DELIVERIES,
       [hostStore, companionId],
     ),
   );
@@ -1975,7 +2250,10 @@ export function useCompanionActions() {
   );
 
   const setView = useCallback(
-    (companionView: CompanionViewId, opts?: { companionId?: string | null; beside?: OpenBesideOption; matterSlug?: string | null }) => {
+    (
+      companionView: CompanionViewId,
+      opts?: { companionId?: string | null; beside?: OpenBesideOption; matterSlug?: string | null },
+    ) => {
       openCompanionViewTab(api, companionView, opts);
     },
     [api],
@@ -2064,8 +2342,12 @@ export function useCompanionActions() {
       const targetCompanionId =
         typeof companionIdOrPatch === "string"
           ? companionIdOrPatch
-          : (api.ui.getState().selectedCompanionRef?.companionId ?? s.primaryCompanionId ?? s.companions[0]?.companionId ?? "");
-      const patch = typeof companionIdOrPatch === "string" ? (patchOrOpts as CompanionConfigurePatch) : companionIdOrPatch;
+          : (api.ui.getState().selectedCompanionRef?.companionId ??
+            s.primaryCompanionId ??
+            s.companions[0]?.companionId ??
+            "");
+      const patch =
+        typeof companionIdOrPatch === "string" ? (patchOrOpts as CompanionConfigurePatch) : companionIdOrPatch;
       const options =
         typeof companionIdOrPatch === "string"
           ? maybeOpts
@@ -2091,23 +2373,35 @@ export function useCompanionActions() {
   );
 
   const togglePin = useCallback(
-    (companionId: string, pinned: boolean) => exec("companion.configure", { companionId, patch: { pinned } }, { silent: true }),
+    (companionId: string, pinned: boolean) =>
+      exec("companion.configure", { companionId, patch: { pinned } }, { silent: true }),
     [exec],
   );
 
   const resetSession = useCallback(
     (companionId: string, reason?: string) =>
-      exec("companion.session.reset", { companionId, ...(reason ? { reason } : {}) }, { successToast: t("companion.session.resetDone") }),
+      exec(
+        "companion.session.reset",
+        { companionId, ...(reason ? { reason } : {}) },
+        { successToast: t("companion.session.resetDone") },
+      ),
     [exec, t],
   );
 
   const markRead = useCallback(
-    (companionId: string, lastReadSeq: number) => exec("companion.markRead", { companionId, lastReadSeq }, { silent: true }),
+    (companionId: string, lastReadSeq: number) =>
+      exec("companion.markRead", { companionId, lastReadSeq }, { silent: true }),
     [exec],
   );
 
-  const retryTurn = useCallback((companionId: string, turnId: string) => exec("companion.turn.retry", { companionId, turnId }), [exec]);
-  const checkTurn = useCallback((companionId: string, turnId: string) => exec("companion.turn.check", { companionId, turnId }), [exec]);
+  const retryTurn = useCallback(
+    (companionId: string, turnId: string) => exec("companion.turn.retry", { companionId, turnId }),
+    [exec],
+  );
+  const checkTurn = useCallback(
+    (companionId: string, turnId: string) => exec("companion.turn.check", { companionId, turnId }),
+    [exec],
+  );
   const answerPermission = useCallback(
     (companionId: string, turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") =>
       exec("companion.permission.answer", { companionId, turnId, requestId, decision }),
@@ -2116,7 +2410,10 @@ export function useCompanionActions() {
 
   const pauseCompanion = useCallback((companionId: string) => exec("companion.pause", { companionId }), [exec]);
   const resumeCompanion = useCallback((companionId: string) => exec("companion.resume", { companionId }), [exec]);
-  const archiveCompanion = useCallback((companionId: string, archived = true) => exec("companion.archive", { companionId, archived }), [exec]);
+  const archiveCompanion = useCallback(
+    (companionId: string, archived = true) => exec("companion.archive", { companionId, archived }),
+    [exec],
+  );
   const deleteCompanion = useCallback(
     async (companionId: string, deleteFiles = false, options?: { successToast?: string }) => {
       const outcome = await exec("companion.delete", { companionId, deleteFiles }, options);
@@ -2127,7 +2424,10 @@ export function useCompanionActions() {
           (outcome.receipt?.result as { nextPrimaryCompanionId?: string } | undefined)?.nextPrimaryCompanionId ?? null;
         const fallback =
           (nextPrimaryId
-            ? remaining.find((p) => p.companionId === nextPrimaryId || rawCompanionId(p.companionId) === rawCompanionId(nextPrimaryId))
+            ? remaining.find(
+                (p) =>
+                  p.companionId === nextPrimaryId || rawCompanionId(p.companionId) === rawCompanionId(nextPrimaryId),
+              )
             : null) ??
           remaining.find((p) => p.companionId === hs.primaryCompanionId && p.status !== "archived") ??
           remaining.find((p) => p.isPrimary && p.status !== "archived") ??
@@ -2137,14 +2437,18 @@ export function useCompanionActions() {
         api.ui.getState().set((s) => {
           const scopeKey = `companion@${companionId}`;
           const hasGroup = scopeKey in s.groups;
-          const isSelected = s.selectedCompanionRef?.companionId === companionId || (fallback === null && s.selectedCompanionRef !== null);
+          const isSelected =
+            s.selectedCompanionRef?.companionId === companionId ||
+            (fallback === null && s.selectedCompanionRef !== null);
           if (!hasGroup && !isSelected) return {};
           const nextGroups = hasGroup
             ? Object.fromEntries(Object.entries(s.groups).filter(([k]) => k !== scopeKey))
             : s.groups;
           return {
             ...(hasGroup ? { groups: nextGroups } : {}),
-            ...(isSelected ? { selectedCompanionRef: fallback ? toCompanionRef(fallback) : null, companionPeekRunId: null } : {}),
+            ...(isSelected
+              ? { selectedCompanionRef: fallback ? toCompanionRef(fallback) : null, companionPeekRunId: null }
+              : {}),
           };
         });
       }
@@ -2155,18 +2459,26 @@ export function useCompanionActions() {
 
   const bindDirectory = useCallback(
     (companionId: string, path: string, initializeIfMissing = true) =>
-      exec("companion.bindDirectory", { companionId, path, initializeIfMissing }, { successToast: t("companion.dir.bound") }),
+      exec(
+        "companion.bindDirectory",
+        { companionId, path, initializeIfMissing },
+        { successToast: t("companion.dir.bound") },
+      ),
     [exec, t],
   );
 
   const unbindDirectory = useCallback(
-    (companionId: string) => exec("companion.unbindDirectory", { companionId }, { successToast: t("companion.dir.unbound") }),
+    (companionId: string) =>
+      exec("companion.unbindDirectory", { companionId }, { successToast: t("companion.dir.unbound") }),
     [exec, t],
   );
 
   const grantWorkspace = useCallback(
-    (companionId: string, input: Omit<CommandInput<"companion.grant.workspace">, "companionId">, opts?: { hostId?: string | null }) =>
-      exec("companion.grant.workspace", { companionId, ...input }, opts),
+    (
+      companionId: string,
+      input: Omit<CommandInput<"companion.grant.workspace">, "companionId">,
+      opts?: { hostId?: string | null },
+    ) => exec("companion.grant.workspace", { companionId, ...input }, opts),
     [exec],
   );
 
@@ -2205,7 +2517,11 @@ export function useCompanionActions() {
   };
 }
 
-export function usePatReaction(speciesId: string, locale: CompanionLocale, customLines?: readonly string[] | undefined) {
+export function usePatReaction(
+  speciesId: string,
+  locale: CompanionLocale,
+  customLines?: readonly string[] | undefined,
+) {
   const [patted, setPatted] = useState(false);
   const [patTier, setPatTier] = useState<"gentle" | "delighted" | "cozy">("gentle");
   const [squished, setSquished] = useState(false);

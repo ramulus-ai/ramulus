@@ -1,23 +1,23 @@
 ---
-title: Pet, Plans (programaciones y webhooks) y Spec
-description: Convierte el estado en vivo del Host en un acompañante expresivo con Pet, automatiza tareas periódicas o por webhook en Plans y revisa cambios con claridad mediante Spec.
+title: Companion, Plans (programaciones y webhooks) y Spec
+description: Convierte el estado en vivo del Host en un acompañante expresivo con Companion, automatiza tareas periódicas o por webhook en Plans y revisa cambios con claridad mediante Spec.
 section: guides
 order: 4
 ---
 
-# Pet, Plans (programaciones y webhooks) y Spec
+# Companion, Plans (programaciones y webhooks) y Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 Más allá de los hilos interactivos de programación, Ramulus incluye tres destinos de primera clase que mantienen tus proyectos organizados antes, durante y entre sesiones de desarrollo.
 
-## Pet — Un acompañante vivo basado en el estado real
+## Companion — Un acompañante vivo basado en el estado real
 
-El Pet predeterminado se llama **Ramulus**. En lugar de ser un adorno decorativo, Pet observa la actividad real del Host y de los Agents, dispone de un Workspace personal dedicado (`role: pet`) y puede clasificar novedades, recordarte aprobaciones pendientes o coordinar seguimientos en segundo plano por ti.
+El Companion predeterminado se llama **Ramulus**. En lugar de ser un adorno decorativo, Companion observa la actividad real del Host y de los Agents, dispone de un Workspace personal dedicado (`role: companion`) y puede clasificar novedades, recordarte aprobaciones pendientes o coordinar seguimientos en segundo plano por ti.
 
-- **Expresiones basadas en estado real**: Los estados del sprite de Pet reflejan la ejecución real del Host: reposo sereno, trabajo enfocado, espera de atención o sin conexión.
-- **Límite estricto de confianza**: Los turnos de Pet se ejecutan bajo un actor explícito `pet_turn` con aislamiento de contenido no confiable y puertas de aprobación exclusivamente humanas para acciones sensibles.
-- **Creación guiada y personalización**: Ajusta la personalidad, el resumen de memoria, los disparadores y la apariencia de Pet mediante el asistente guiado de Pet.
+- **Expresiones basadas en estado real**: Los estados del sprite de Companion reflejan la ejecución real del Host: reposo sereno, trabajo enfocado, espera de atención o sin conexión.
+- **Límite estricto de confianza**: Los turnos de Companion se ejecutan bajo un actor explícito `companion_turn` con aislamiento de contenido no confiable y puertas de aprobación exclusivamente humanas para acciones sensibles.
+- **Creación guiada y personalización**: Ajusta la personalidad, el resumen de memoria, los disparadores y la apariencia de Companion mediante el asistente guiado de Companion.
 
 ## Plans — Automatizaciones programadas y webhooks
 

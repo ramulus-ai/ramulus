@@ -71,7 +71,12 @@ function WriteMemoryDialog({
         <WizardSection title={t("companion.memory")}>
           <fieldset className="seg" aria-label={t("companion.memory")}>
             {(["hot", "warm"] as const).map((tierOpt) => (
-              <button key={tierOpt} type="button" aria-pressed={memTier === tierOpt} onClick={() => setMemTier(tierOpt)}>
+              <button
+                key={tierOpt}
+                type="button"
+                aria-pressed={memTier === tierOpt}
+                onClick={() => setMemTier(tierOpt)}
+              >
                 {t(`companion.memory.tier.${tierOpt}`)}
               </button>
             ))}
@@ -91,7 +96,12 @@ function WriteMemoryDialog({
             />
           </WizardSection>
           <WizardSection title={t("common.name")}>
-            <input className="input" value={title} placeholder={topic || "Topic title"} onChange={(e) => setTitle(e.target.value)} />
+            <input
+              className="input"
+              value={title}
+              placeholder={topic || "Topic title"}
+              onChange={(e) => setTitle(e.target.value)}
+            />
           </WizardSection>
         </>
       ) : null}
@@ -172,7 +182,10 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
 
   const { allCompanions, primaryCompanion } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
-  const companion = summaryState.companion ?? resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ?? null;
+  const companion =
+    summaryState.companion ??
+    resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
+    null;
   const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
   const { exec, openFile, openPanel } = useCompanionActions();
 
@@ -422,7 +435,14 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
         {runsWithPendingConflicts.length > 0 ? (
           <section className="companion-card">
             <div className="companion-section-head">
-              <h2>{t("companion.memory.compact.conflicts", { n: runsWithPendingConflicts.reduce((n, r) => n + r.conflicts.filter((c) => c.status === "pending").length, 0) })}</h2>
+              <h2>
+                {t("companion.memory.compact.conflicts", {
+                  n: runsWithPendingConflicts.reduce(
+                    (n, r) => n + r.conflicts.filter((c) => c.status === "pending").length,
+                    0,
+                  ),
+                })}
+              </h2>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {runsWithPendingConflicts.map((run) =>
@@ -449,7 +469,9 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
                             <button
                               type="button"
                               className="btn xs primary"
-                              onClick={() => void resolveMemoryConflict(run.runId, conflict.conflictId, "accept_proposed")}
+                              onClick={() =>
+                                void resolveMemoryConflict(run.runId, conflict.conflictId, "accept_proposed")
+                              }
                             >
                               {t("companion.memory.compact.acceptIncoming")}
                             </button>
@@ -541,11 +563,7 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
                         <Icon name="file" cls="xs" />
                       </button>
                       {file.tier === "warm" ? (
-                        <button
-                          type="button"
-                          className="btn xs ghost"
-                          onClick={() => void archiveMemory(file.relPath)}
-                        >
+                        <button type="button" className="btn xs ghost" onClick={() => void archiveMemory(file.relPath)}>
                           <Icon name="archive" cls="xs" />
                         </button>
                       ) : null}
@@ -622,7 +640,11 @@ export function CompanionWorkspaceMemoryView({ companionRef }: CompanionWorkspac
                 <Icon name="file" cls="xs" />
                 <span>MEMORY.md</span>
               </button>
-              <button type="button" className="btn xs ghost" onClick={() => openFile("SOUL.md", { companionId: companion.companionId })}>
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => openFile("SOUL.md", { companionId: companion.companionId })}
+              >
                 <Icon name="file" cls="xs" />
                 <span>SOUL.md</span>
               </button>

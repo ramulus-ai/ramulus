@@ -25,6 +25,9 @@ import {
   useRef,
   useState,
 } from "react";
+import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
+import { companionIdOfTabKey } from "../companion/keys.ts";
+import { useCompanionSummary } from "../companion/use-companion.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { openConnectionPopover } from "../host/ConnectionControls.tsx";
 import { RemoteStartSurface } from "../host/RemoteStartSurface.tsx";
@@ -43,9 +46,6 @@ import {
   workspacesOf,
 } from "../model/tree.ts";
 import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
-import { companionIdOfTabKey } from "../companion/keys.ts";
-import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
-import { useCompanionSummary } from "../companion/use-companion.ts";
 import {
   GitHubMark,
   GoogleMark,
@@ -736,7 +736,9 @@ function MobileHubTopBar({
     createWs?.branch && !sameCrumbName(createWs.name, createWs.branch)
       ? `${createBaseName} · ${createWs.branch}`
       : createBaseName;
-  const companionName = companionSummary.companion ? companionSummary.name.trim() || t("rail.companion") : t("companion.space");
+  const companionName = companionSummary.companion
+    ? companionSummary.name.trim() || t("rail.companion")
+    : t("companion.space");
   const showHostPill = fleet.total >= 2;
   const floatingHub = floating ?? mobileTopBarFloats("hub", mobileTab, null, false);
   return (
@@ -3697,11 +3699,7 @@ export function MobileBottomNav({ hidden }: { hidden: boolean }) {
 
   const companionPose = companionSummary.pose;
   const companionDotTone =
-    companionSummary.blockingCount > 0
-      ? "att"
-      : companionSummary.unreadCount > 0
-        ? "companion"
-        : null;
+    companionSummary.blockingCount > 0 ? "att" : companionSummary.unreadCount > 0 ? "companion" : null;
 
   const selectTab = (tab: MobileTabId) => {
     triggerHaptic(api.platform, api.ui, "selection");
@@ -3759,7 +3757,9 @@ export function MobileBottomNav({ hidden }: { hidden: boolean }) {
               ) : (
                 <Icon name="companion" cls="sm" />
               )}
-              {companionDotTone ? <span className="mob-btab-dot" data-tone={companionDotTone} aria-hidden="true" /> : null}
+              {companionDotTone ? (
+                <span className="mob-btab-dot" data-tone={companionDotTone} aria-hidden="true" />
+              ) : null}
             </span>
             <span>{t("mobile.tab.companion")}</span>
           </button>

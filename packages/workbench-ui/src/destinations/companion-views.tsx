@@ -3,11 +3,15 @@
 // or @ramulus/companion (315 KB 10-language species/colorway/pat-line catalog).
 import { binaryFilePreview, type CompanionRef } from "@ramulus/core";
 import { useMemo } from "react";
-import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
-import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
-import { isBorrowedWorkbenchTabKey, openCompanionViewTab, COMPANION_EMPTY_KEY, companionIdOfTabKey, companionTurnTarget } from "../companion/keys.ts";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
+import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
+import {
+  COMPANION_EMPTY_KEY,
+  companionIdOfTabKey,
+  companionTurnTarget,
+  isBorrowedWorkbenchTabKey,
+  openCompanionViewTab,
+} from "../companion/keys.ts";
 import {
   resolveCompanionFromList,
   toCompanionRef,
@@ -17,6 +21,8 @@ import {
   useCompanionsDirectory,
   useCompanionTurns,
 } from "../companion/use-companion.ts";
+import { useT } from "../i18n.tsx";
+import { Icon } from "../icons.tsx";
 import { keyType, type ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import { useUi } from "../state/ui-store.ts";
@@ -29,8 +35,12 @@ import { wsAndRest } from "../workbench/keys.ts";
 import { FileView } from "../workbench/lazy-surfaces.ts";
 import { useCompanionTabInfo } from "./companion.tsx";
 
-const CompanionList = deferredSurface(() => import("../companion/CompanionList.tsx").then((m) => ({ default: m.CompanionList })));
-export const CompanionPanel = deferredSurface(() => import("../companion/CompanionPanel.tsx").then((m) => ({ default: m.CompanionPanel })));
+const CompanionList = deferredSurface(() =>
+  import("../companion/CompanionList.tsx").then((m) => ({ default: m.CompanionList })),
+);
+export const CompanionPanel = deferredSurface(() =>
+  import("../companion/CompanionPanel.tsx").then((m) => ({ default: m.CompanionPanel })),
+);
 const CompanionEmptySanctuary = deferredSurface(() =>
   import("../companion/CompanionCreateWizard.tsx").then((m) => ({ default: m.CompanionEmptySanctuary })),
 );
@@ -43,7 +53,9 @@ const CompanionMattersView = deferredSurface(() =>
 const CompanionSettingsView = deferredSurface(() =>
   import("../companion/CompanionSettingsView.tsx").then((m) => ({ default: m.CompanionSettingsView })),
 );
-const CompanionTalkView = deferredSurface(() => import("../companion/CompanionTalkView.tsx").then((m) => ({ default: m.CompanionTalkView })));
+const CompanionTalkView = deferredSurface(() =>
+  import("../companion/CompanionTalkView.tsx").then((m) => ({ default: m.CompanionTalkView })),
+);
 const CompanionTriggersView = deferredSurface(() =>
   import("../companion/CompanionTriggersView.tsx").then((m) => ({ default: m.CompanionTriggersView })),
 );
@@ -53,7 +65,9 @@ const CompanionTurnDetailView = deferredSurface(() =>
 const CompanionWorkspaceMemoryView = deferredSurface(() =>
   import("../companion/CompanionWorkspaceMemoryView.tsx").then((m) => ({ default: m.CompanionWorkspaceMemoryView })),
 );
-const LookStudio = deferredSurface(() => import("../companion/LookStudio.tsx").then((m) => ({ default: m.LookStudio })));
+const LookStudio = deferredSurface(() =>
+  import("../companion/LookStudio.tsx").then((m) => ({ default: m.LookStudio })),
+);
 
 export function preloadCompanionSurfaces(): void {
   void CompanionTalkView.preload();
@@ -76,7 +90,11 @@ function useActiveCompanion(explicitCompanionId?: string | null) {
   const targetRef = explicitCompanion ? toCompanionRef(explicitCompanion) : selectedCompanionRef;
   const summaryState = useCompanionSummary(targetRef);
   const resolved = useMemo(
-    () => explicitCompanion ?? summaryState.companion ?? resolveCompanionFromList(allCompanions, selectedCompanionRef, primaryCompanion?.companionId) ?? null,
+    () =>
+      explicitCompanion ??
+      summaryState.companion ??
+      resolveCompanionFromList(allCompanions, selectedCompanionRef, primaryCompanion?.companionId) ??
+      null,
     [allCompanions, explicitCompanion, primaryCompanion?.companionId, selectedCompanionRef, summaryState.companion],
   );
   const companionRef: CompanionRef | null = useMemo(() => {
@@ -93,7 +111,15 @@ function useActiveCompanion(explicitCompanionId?: string | null) {
   };
 }
 
-function CompanionTurnTabView({ companionId, turnId, onClose }: { companionId: string; turnId: string; onClose: () => void }) {
+function CompanionTurnTabView({
+  companionId,
+  turnId,
+  onClose,
+}: {
+  companionId: string;
+  turnId: string;
+  onClose: () => void;
+}) {
   const t = useT();
   const { turns, refresh } = useCompanionTurns(companionId);
   const turn = useMemo(() => turns.find((item) => item.turnId === turnId) ?? null, [turnId, turns]);
@@ -170,7 +196,11 @@ export function CompanionTabRender({ tabKey, paneId, hidden }: { tabKey: string;
     case "companion-turn": {
       const { companionId: targetCompanionId, turnId } = companionTurnTarget(tabKey);
       return (
-        <CompanionTurnTabView companionId={targetCompanionId || companion.companionId} turnId={turnId} onClose={() => api.closeTab(tabKey, paneId)} />
+        <CompanionTurnTabView
+          companionId={targetCompanionId || companion.companionId}
+          turnId={turnId}
+          onClose={() => api.closeTab(tabKey, paneId)}
+        />
       );
     }
     default:
@@ -211,14 +241,22 @@ export function CompanionCrumb({ tabKey }: { tabKey: string | null }) {
   const info = useCompanionTabInfo(tabKey ?? COMPANION_EMPTY_KEY);
   const { companion } = useActiveCompanion(tabCompanionId);
   const companionId = companion?.companionId ?? null;
-  const phase = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPhases?.[companionId] ?? null) : null));
+  const phase = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPhases?.[companionId] ?? null) : null,
+  );
   const activeTurn = useCompanionSlice(companionId, (s) =>
     companionId
-      ? ((s.companionTurns?.[companionId] ?? []).find((item) => item.status === "running" || item.status === "queued") ?? null)
+      ? ((s.companionTurns?.[companionId] ?? []).find(
+          (item) => item.status === "running" || item.status === "queued",
+        ) ?? null)
       : null,
   );
-  const quiet = useCompanionSlice(companionId, (s) => (companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false));
-  const pendingPermissions = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0));
+  const quiet = useCompanionSlice(companionId, (s) =>
+    companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
+  );
+  const pendingPermissions = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
+  );
   const effectivePhase =
     phase ??
     (companionId && activeTurn
@@ -399,7 +437,9 @@ export function CompanionTopActions({ tabKey }: { tabKey: string | null }) {
         data-tip={t("companion.view.settings")}
         onPointerEnter={() => void CompanionSettingsView.preload()}
         onFocus={() => void CompanionSettingsView.preload()}
-        onClick={() => openCompanionViewTab(api, isSettings ? "talk" : "settings", { companionId: companion.companionId })}
+        onClick={() =>
+          openCompanionViewTab(api, isSettings ? "talk" : "settings", { companionId: companion.companionId })
+        }
       >
         <Icon name="sliders" cls="xs" />
         <span className="companion-top-pill-lbl">{t("companion.settings")}</span>

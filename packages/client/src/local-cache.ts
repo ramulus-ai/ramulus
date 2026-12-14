@@ -2,10 +2,6 @@
 // Strictly scoped by (hostId, dataEpoch, grantId) so credential revocation or epoch changes purge atomically.
 import {
   CachedHostTree,
-  type HostCompanionDefaults,
-  HostCompanionDefaults as HostCompanionDefaultsSchema,
-  Item,
-  isTailscaleIpv4Hostname,
   type CompanionMatter,
   CompanionMatter as CompanionMatterSchema,
   type CompanionMemoryOverview,
@@ -14,6 +10,10 @@ import {
   CompanionPublicMessage as CompanionPublicMessageSchema,
   type CompanionSummary,
   CompanionSummary as CompanionSummarySchema,
+  type HostCompanionDefaults,
+  HostCompanionDefaults as HostCompanionDefaultsSchema,
+  Item,
+  isTailscaleIpv4Hostname,
   type Receipt,
   Receipt as ReceiptSchema,
   type RouteKind,
@@ -368,16 +368,25 @@ export interface ClientCacheStorage {
   /** Companion v2.0 (`ramulus-companion-v1`) scoped offline cache & outbox methods. */
   peekCompanionSummaries?(scope: CacheScope): CachedCompanionSummariesRecord | null;
   getCompanionSummaries?(scope: CacheScope): Promise<CachedCompanionSummariesRecord | null>;
-  putCompanionSummaries?(scope: CacheScope, record: Omit<CachedCompanionSummariesRecord, "scope" | "cachedAt">): Promise<void>;
+  putCompanionSummaries?(
+    scope: CacheScope,
+    record: Omit<CachedCompanionSummariesRecord, "scope" | "cachedAt">,
+  ): Promise<void>;
   peekCompanionMessages?(scope: CacheScope, companionId: string): CachedCompanionMessagesRecord | null;
   getCompanionMessages?(scope: CacheScope, companionId: string): Promise<CachedCompanionMessagesRecord | null>;
-  putCompanionMessages?(scope: CacheScope, record: Omit<CachedCompanionMessagesRecord, "scope" | "cachedAt">): Promise<void>;
+  putCompanionMessages?(
+    scope: CacheScope,
+    record: Omit<CachedCompanionMessagesRecord, "scope" | "cachedAt">,
+  ): Promise<void>;
   peekCompanionMatters?(scope: CacheScope, companionId: string): CachedCompanionMattersRecord | null;
   getCompanionMatters?(scope: CacheScope, companionId: string): Promise<CachedCompanionMattersRecord | null>;
   putCompanionMatters?(scope: CacheScope, companionId: string, matters: readonly CompanionMatter[]): Promise<void>;
   peekCompanionHotMemory?(scope: CacheScope, companionId: string): CachedCompanionHotMemoryRecord | null;
   getCompanionHotMemory?(scope: CacheScope, companionId: string): Promise<CachedCompanionHotMemoryRecord | null>;
-  putCompanionHotMemory?(scope: CacheScope, record: Omit<CachedCompanionHotMemoryRecord, "scope" | "cachedAt">): Promise<void>;
+  putCompanionHotMemory?(
+    scope: CacheScope,
+    record: Omit<CachedCompanionHotMemoryRecord, "scope" | "cachedAt">,
+  ): Promise<void>;
   peekCompanionDraft?(scope: CacheScope, companionId: string): CompanionLocalDraft | null;
   getCompanionDraft?(scope: CacheScope, companionId: string): Promise<CompanionLocalDraft | null>;
   putCompanionDraft?(scope: CacheScope, draft: CompanionLocalDraft): Promise<void>;
@@ -439,11 +448,25 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
   const companionMemoryMem = new Map<string, CachedCompanionHotMemoryRecord & { key: string; lastAccess: number }>();
   const companionDraftsMem = new Map<
     string,
-    { key: string; scope: string; companionId: string; draft: CompanionLocalDraft; cachedAt: number; lastAccess: number }
+    {
+      key: string;
+      scope: string;
+      companionId: string;
+      draft: CompanionLocalDraft;
+      cachedAt: number;
+      lastAccess: number;
+    }
   >();
   const companionOutboxMem = new Map<
     string,
-    { key: string; scope: string; companionId: string; commandId: string; item: CompanionOutboxItem; lastAccess: number }
+    {
+      key: string;
+      scope: string;
+      companionId: string;
+      commandId: string;
+      item: CompanionOutboxItem;
+      lastAccess: number;
+    }
   >();
   let mediaMemBytes = 0;
   let convDbPromise: Promise<IDBDatabase | null> | null = null;

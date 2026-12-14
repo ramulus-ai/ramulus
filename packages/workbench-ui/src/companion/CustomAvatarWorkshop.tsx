@@ -3,6 +3,15 @@
 // - L3: Multi-state expression sticker pack board (8 pose slots with graceful idle fallback)
 // - L3+: Visual Sprite Sheet Grid Slicer (2x2 / 3x2 / 4x2 / 8x11 legacy / custom cols×rows + per-pose row & FPS mapping)
 // - L4: `.rmcompanion` pack import/export, `ramulus-companion:v1:...` share codes, and Agent Co-Creation brief launcher
+
+import {
+  type AgentAvatarCraftStyle,
+  buildAgentAvatarPrompt,
+  type CompanionLocale,
+  decodeCompanionShareCode,
+  encodeCompanionShareCode,
+  LEGACY_8X11_SPRITESHEET_SPEC,
+} from "@ramulus/companion";
 import type {
   CompanionAppearance,
   CompanionAvatarCrop,
@@ -13,14 +22,6 @@ import type {
   CompanionSpriteRowSpec,
   CompanionSpriteSheetSpec,
 } from "@ramulus/core";
-import {
-  type AgentAvatarCraftStyle,
-  buildAgentAvatarPrompt,
-  decodeCompanionShareCode,
-  encodeCompanionShareCode,
-  LEGACY_8X11_SPRITESHEET_SPEC,
-  type CompanionLocale,
-} from "@ramulus/companion";
 import {
   type ChangeEvent,
   type CSSProperties,
@@ -87,7 +88,10 @@ const STICKER_SLOTS: readonly {
   { pose: "sleeping", labelKey: "companion.studio.pose.sleeping" },
 ];
 
-const SHEET_STATE_KEYS: readonly { pose: CompanionPoseState; labelKey: `companion.studio.pose.${CompanionPoseState}` }[] = [
+const SHEET_STATE_KEYS: readonly {
+  pose: CompanionPoseState;
+  labelKey: `companion.studio.pose.${CompanionPoseState}`;
+}[] = [
   { pose: "idle", labelKey: "companion.studio.pose.idle" },
   { pose: "wave", labelKey: "companion.studio.pose.wave" },
   { pose: "running", labelKey: "companion.studio.pose.running" },
@@ -224,7 +228,8 @@ export function CustomAvatarWorkshop({
     };
   }, [onPreviewChange]);
 
-  const effectiveMotionStyle: CompanionAvatarMotionStyle = appearance.motionStyle ?? activeCustom?.motionStyle ?? "poised";
+  const effectiveMotionStyle: CompanionAvatarMotionStyle =
+    appearance.motionStyle ?? activeCustom?.motionStyle ?? "poised";
 
   // Emit live zero-latency preview to Look Studio's Hero stage whenever staged assets or framing change
   useEffect(() => {
@@ -249,7 +254,9 @@ export function CustomAvatarWorkshop({
     }
 
     if (tab === "stickers") {
-      const entries = Object.entries(stickerFiles).filter((e): e is [CompanionPoseState, StagedSlotFile] => Boolean(e[1]));
+      const entries = Object.entries(stickerFiles).filter((e): e is [CompanionPoseState, StagedSlotFile] =>
+        Boolean(e[1]),
+      );
       if (entries.length > 0) {
         const previewUrls: Record<string, string> = {};
         const slots: string[] = [];
@@ -1044,7 +1051,10 @@ export function CustomAvatarWorkshop({
             {SHEET_STATE_KEYS.map((item) => {
               const spec = sheetSpec.states[item.pose] ?? { row: 0, frames: 1, stillFrame: 0, fps: 6, loop: true };
               return (
-                <div key={item.pose} className={`companion-sheet-map-row${previewPose === item.pose ? " is-active" : ""}`}>
+                <div
+                  key={item.pose}
+                  className={`companion-sheet-map-row${previewPose === item.pose ? " is-active" : ""}`}
+                >
                   <button type="button" className="companion-sheet-pose-btn" onClick={() => onSelectPose(item.pose)}>
                     {t(item.labelKey)}
                   </button>

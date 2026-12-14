@@ -165,8 +165,8 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
 
     expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
-    expect(searchSettings("宠物", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
-    expect(searchSettings("宠物", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
+    expect(searchSettings("伙伴", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
+    expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
     expect(searchSettings("vault", baseCtx).some((h) => h.page === "providers")).toBe(true);
     expect(searchSettings("黑名单", baseCtx).some((h) => h.target === "computer.settings.safety")).toBe(true);
     expect(searchSettings("终端", baseCtx).some((h) => h.page === "editor")).toBe(true);

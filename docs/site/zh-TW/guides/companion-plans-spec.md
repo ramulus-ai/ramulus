@@ -1,23 +1,23 @@
 ---
-title: Pet、Plans（排程與 Webhook）與 Spec
-description: 透過 Pet 將真實 Host 狀態化為富表現力的協同夥伴、用 Plans 自動化執行定期或 Webhook 觸發的工作，並用 Spec 俐落審閱變更規格。
+title: Companion、Plans（排程與 Webhook）與 Spec
+description: 透過 Companion 將真實 Host 狀態化為富表現力的協同夥伴、用 Plans 自動化執行定期或 Webhook 觸發的工作，並用 Spec 俐落審閱變更規格。
 section: guides
 order: 4
 ---
 
-# Pet、Plans（排程與 Webhook）與 Spec
+# Companion、Plans（排程與 Webhook）與 Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 除了互動式程式開發對話之外，Ramulus 內建三個一等公民目的地分區，讓專案在編碼前、編碼中與兩次工作階段之間都能井然有序。
 
-## Pet —— 紮根於真實狀態的活潑夥伴
+## Companion —— 紮根於真實狀態的活潑夥伴
 
-預設的 Pet 名為 **Ramulus**。它不是花俏的裝飾品，而是持續觀察真實 Host 與 Agent 活動、擁有專屬個人 Workspace（`role: pet`）的協同夥伴，能幫你整理進度更新、提醒待處理的核准，或代表你協調背景後續作業。
+預設的 Companion 名為 **Ramulus**。它不是花俏的裝飾品，而是持續觀察真實 Host 與 Agent 活動、擁有專屬個人 Workspace（`role: companion`）的協同夥伴，能幫你整理進度更新、提醒待處理的核准，或代表你協調背景後續作業。
 
-- **源自真實狀態的表情**：Pet 精靈狀態直接反映實際的 Host 執行情況——沉靜待命、專注工作、等待關注或離線。
-- **嚴格的信任邊界**：Pet 回合在明確的 `pet_turn` 主體下執行，具備不可信內容隔離，並對敏感動作套用僅限人類的核准閘門。
-- **引導式建立與自訂**：透過引導式 Pet 精靈個人化設定 Pet 的性格、記憶摘要、觸發條件與外觀。
+- **源自真實狀態的表情**：Companion 精靈狀態直接反映實際的 Host 執行情況——沉靜待命、專注工作、等待關注或離線。
+- **嚴格的信任邊界**：Companion 回合在明確的 `companion_turn` 主體下執行，具備不可信內容隔離，並對敏感動作套用僅限人類的核准閘門。
+- **引導式建立與自訂**：透過引導式 Companion 精靈個人化設定 Companion 的性格、記憶摘要、觸發條件與外觀。
 
 ## Plans —— 排程自動化與 Webhook
 

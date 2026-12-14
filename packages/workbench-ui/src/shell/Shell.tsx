@@ -1,7 +1,7 @@
 // Shell: title bar · rail · destination sidebar · stage window groups ·
 // right sidebar, with the responsive seats of docs/en/architecture/clients.md.
 
-import { DEFAULT_COMPANION_APPEARANCE, type CompanionPoseState, ramulusSiteUrl } from "@ramulus/core";
+import { type CompanionPoseState, DEFAULT_COMPANION_APPEARANCE, ramulusSiteUrl } from "@ramulus/core";
 import { getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
 import {
   type CSSProperties,
@@ -18,6 +18,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useCompanionChromeSummary } from "../companion/companion-ref.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { ConnectionTag, LocalHostRecoveryBanner } from "../host/ConnectionControls.tsx";
 import { useHostTree } from "../host.tsx";
@@ -25,7 +26,6 @@ import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, Icon, Kbd } from "../icons.tsx";
 import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { usePrefersReducedMotion, useResolvedTheme } from "../model/use-resolved-theme.ts";
-import { useCompanionChromeSummary } from "../companion/companion-ref.ts";
 import { openExternalUrl } from "../platform-io.ts";
 import {
   GitHubMark,
@@ -2081,7 +2081,9 @@ function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boo
       </h2>
     );
   }
-  const companionLabel = companionSummary.configured ? companionSummary.name.trim() || t("rail.companion") : t("rail.companion");
+  const companionLabel = companionSummary.configured
+    ? companionSummary.name.trim() || t("rail.companion")
+    : t("rail.companion");
   const title = cur === "workbench" ? "Ramulus" : cur === "companion" ? companionLabel : t(api.dests[cur].label);
   return (
     <button
@@ -2110,7 +2112,6 @@ function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boo
 
 function SidebarModeSwitch({ mode }: { mode: "workbench" | "companion" | null }) {
   const api = useShell();
-  const t = useT();
   const selectedCompanionRef = useUi((s) => s.selectedCompanionRef);
   const companion = useCompanionChromeSummary(selectedCompanionRef);
   return (
@@ -2787,7 +2788,11 @@ const Rail = memo(function Rail({
   return (
     <nav className="rail" aria-label={t("shell.rail")} inert={compact && !sheet ? true : undefined}>
       {showCompanionItem ? (
-        <CompanionItem current={cur === "companion"} browsing={browsing === "companion"} onClick={() => choose("companion")} />
+        <CompanionItem
+          current={cur === "companion"}
+          browsing={browsing === "companion"}
+          onClick={() => choose("companion")}
+        />
       ) : null}
       <div className="rail-flow">
         {orderedVisible.map((id) => {
@@ -2900,7 +2905,7 @@ function CompanionItem({ current, browsing, onClick }: { current: boolean; brows
     ? t("rail.companion")
     : !companionSummary.enabled
       ? `${label} · ${t("companion.state.off")}`
-        : `${label} · ${t(`companion.state.${pose === "sleeping" || pose === "wave" ? "idle" : pose}`)}`;
+      : `${label} · ${t(`companion.state.${pose === "sleeping" || pose === "wave" ? "idle" : pose}`)}`;
   return (
     <button
       type="button"
@@ -2918,7 +2923,11 @@ function CompanionItem({ current, browsing, onClick }: { current: boolean; brows
       onClick={onClick}
     >
       <span className="cpn-rail-look" aria-hidden="true">
-        {companionReady ? <LazyCompanionAvatar appearance={appearance} state={pose} size={36} /> : <Icon name="companion" />}
+        {companionReady ? (
+          <LazyCompanionAvatar appearance={appearance} state={pose} size={36} />
+        ) : (
+          <Icon name="companion" />
+        )}
       </span>
       {badge > 0 ? (
         <span className="rbadge num" aria-hidden="true">

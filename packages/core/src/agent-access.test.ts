@@ -107,7 +107,9 @@ describe("unified permission mode, access summary, and companion capabilities", 
     expect(resolveCompanionWorkspaceAccess([], { projectId: "p-1", workspaceId: "ws-2" }, "all_workspaces")).toBe(
       "workspace",
     );
-    expect(resolveCompanionWorkspaceAccess([], { projectId: "p-1", workspaceId: "ws-2" }, "readonly_all")).toBe("read-only");
+    expect(resolveCompanionWorkspaceAccess([], { projectId: "p-1", workspaceId: "ws-2" }, "readonly_all")).toBe(
+      "read-only",
+    );
     expect(resolveCompanionWorkspaceAccess([], { projectId: "p-1", workspaceId: "ws-2" }, "deny_all")).toBe("none");
   });
 });

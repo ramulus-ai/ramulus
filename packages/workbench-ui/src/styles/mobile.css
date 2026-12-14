@@ -522,7 +522,10 @@
 .app[data-tier="mobile"][data-mob-top-floating="true"] .companion-matter-banner {
   margin-top: calc(var(--mob-top-h) + var(--sat-eff) + 2px);
 }
-.app[data-tier="mobile"][data-mob-top-floating="true"] .companion-matter-banner + .companion-stream-wrap .companion-stream-scroll {
+.app[data-tier="mobile"][data-mob-top-floating="true"]
+  .companion-matter-banner
+  + .companion-stream-wrap
+  .companion-stream-scroll {
   padding-top: 14px;
 }
 

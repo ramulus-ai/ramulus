@@ -1283,7 +1283,11 @@ export function createMobileNotificationsAdapter(options?: {
 
     async notify(payload) {
       const channelId =
-        payload.priority === "urgent" ? "ramulus_approvals" : payload.companionId ? "ramulus_companion" : "ramulus_tasks";
+        payload.priority === "urgent"
+          ? "ramulus_approvals"
+          : payload.companionId
+            ? "ramulus_companion"
+            : "ramulus_tasks";
       const tag = payload.tag || payload.id;
       try {
         const plugin = getBridgePlugin("LocalNotifications");

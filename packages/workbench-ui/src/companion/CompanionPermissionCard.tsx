@@ -1,5 +1,5 @@
 // Thin Companion adapter over the shared `<ApprovalRequestCard>` primitive (zero duplicate approval chrome).
-import { type ApprovalRiskTier, classifyApprovalRisk, type CompanionPendingPermission } from "@ramulus/core";
+import { type ApprovalRiskTier, type CompanionPendingPermission, classifyApprovalRisk } from "@ramulus/core";
 import { useMemo, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useT } from "../i18n.tsx";

@@ -456,7 +456,11 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
       [historyCss, /^\.hist-scroll\s*\{[^}]*\}/m, ".hist-scroll"],
       [historyCss, /^\.hist-prev-body\s*\{[^}]*\}/m, ".hist-prev-body"],
       [companionStreamCss, /^\.companion-stream-scroll\s*\{[^}]*\}/m, ".companion-stream-scroll"],
-      [companionStreamCss, /\.companion-talk-stage\[data-empty="true"\]\s*\{[^}]*\}/, ".companion-talk-stage[data-empty]"],
+      [
+        companionStreamCss,
+        /\.companion-talk-stage\[data-empty="true"\]\s*\{[^}]*\}/,
+        ".companion-talk-stage[data-empty]",
+      ],
     ] as const) {
       const blk = blockOf(css, re, label);
       expect(blk, `${label} must set overflow-x: hidden`).toContain("overflow-x: hidden;");

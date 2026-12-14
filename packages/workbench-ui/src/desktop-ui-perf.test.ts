@@ -145,10 +145,16 @@ describe("workbench UI performance invariants", () => {
     expect(keyframeBlock(read("workbench/graph-view.css"), "graph-shimmer")).not.toContain("background-position");
     expect(keyframeBlock(read("styles/settings.css"), "kb-pulse")).not.toContain("background");
     const companionStreamCss = read("companion/companion-stream.css");
-    expect(companionStreamCss).toMatch(/\.companion-phase-dot\[data-tone="working"\]\s*\{[^}]*animation: companion-phase-pulse/);
+    expect(companionStreamCss).toMatch(
+      /\.companion-phase-dot\[data-tone="working"\]\s*\{[^}]*animation: companion-phase-pulse/,
+    );
     expect(companionStreamCss).not.toMatch(/\.companion-phase-(dot|text)\s*\{[^}]*animation:/);
-    expect(companionStreamCss).not.toMatch(/\.companion-stream-wrap\.has-backdrop\s+\.companion-msg-bubble\s*\{[^}]*backdrop-filter/);
-    expect(companionStreamCss).not.toMatch(/\.companion-stream-wrap\.has-backdrop\s+\.companion-date-marker\s*\{[^}]*backdrop-filter/);
+    expect(companionStreamCss).not.toMatch(
+      /\.companion-stream-wrap\.has-backdrop\s+\.companion-msg-bubble\s*\{[^}]*backdrop-filter/,
+    );
+    expect(companionStreamCss).not.toMatch(
+      /\.companion-stream-wrap\.has-backdrop\s+\.companion-date-marker\s*\{[^}]*backdrop-filter/,
+    );
     expect(thread).toContain('.effort-panel .effort-meter[data-level="5"] i[data-on="true"]');
     expect(thread).not.toMatch(/^\s*\.effort-meter\[data-level="5"\]\s+i\[data-on="true"\]\s*\{/m);
   });

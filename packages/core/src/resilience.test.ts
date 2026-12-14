@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import {
   Agent,
   AssignmentBlockerDetail,
+  CompanionStreamPhase,
   ComputerTarget,
   clampText,
   defaultPermissionPrefs,
   NotificationRecord,
   normalizeAssignmentBlockerDetail,
-  CompanionStreamPhase,
   parseConversationResilient,
   parseHostEventResilient,
   parseSnapshotResilient,

@@ -20,18 +20,6 @@ import {
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { getNativeSyncSpec } from "@ramulus/agents";
 import {
-  type ExecutorId,
-  type FileContent,
-  type FileEntry,
-  type HostCompanionDefaults,
-  normalizeRelativePath,
-  type CompanionCapabilityStatus,
-  type CompanionInstanceConfig,
-  type CompanionSkillDiscoveryLevel,
-  type SkillDiscoveryEntry,
-  type SkillPackage,
-} from "@ramulus/core";
-import {
   CODEX_INSTRUCTION_LIMIT_BYTES,
   COMPANION_HOT_MEMORY_MAX_BYTES,
   COMPANION_WORKSPACE_SUBDIRS,
@@ -43,10 +31,22 @@ import {
   upsertManagedAgentsBlock,
   utf8ByteLength,
 } from "@ramulus/companion";
+import {
+  type CompanionCapabilityStatus,
+  type CompanionInstanceConfig,
+  type CompanionSkillDiscoveryLevel,
+  type ExecutorId,
+  type FileContent,
+  type FileEntry,
+  type HostCompanionDefaults,
+  normalizeRelativePath,
+  type SkillDiscoveryEntry,
+  type SkillPackage,
+} from "@ramulus/core";
 import type { ProfileCatalog } from "@ramulus/profile";
 import type { Executors } from "../agents/executors.ts";
 import { CommandError } from "../command-error.ts";
-import { resolveInstructionText, resolveCompanionLibraryAdoption } from "../library/catalog.ts";
+import { resolveCompanionLibraryAdoption, resolveInstructionText } from "../library/catalog.ts";
 import type { CommandStore } from "../ports.ts";
 import { resolveCompanionExecution } from "./defaults.ts";
 
@@ -401,7 +401,12 @@ export class CompanionWorkspaceSyncService {
     pkg: SkillPackage;
     source: "builtin" | "library";
   }> {
-    const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
+    const mainExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "main",
+      executors: this.executors,
+    }).executor;
     const adopted = resolveCompanionLibraryAdoption({
       repo: this.repo,
       builtins: this.profileCatalog,
@@ -456,8 +461,18 @@ export class CompanionWorkspaceSyncService {
     companion: CompanionInstanceConfig,
     defaults: HostCompanionDefaults,
   ): { skillRoots: string[]; skillConflicts: SkillConflictEntry[]; ledgerEntries: SkillLedgerEntry[] } {
-    const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
-    const workerExec = resolveCompanionExecution({ defaults, companion, role: "worker", executors: this.executors }).executor;
+    const mainExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "main",
+      executors: this.executors,
+    }).executor;
+    const workerExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "worker",
+      executors: this.executors,
+    }).executor;
     const neededRoots = [...new Set([mainExec, workerExec].map(nativeSkillRootRelForExecutor))].sort();
     const targetSkills = this.resolveTargetSkills(companion, defaults);
     const prevLedger = this.readSkillLedger(companion.companionId);
@@ -500,13 +515,19 @@ export class CompanionWorkspaceSyncService {
         const prevEntry = prevLedger.find((e) => e.rootRelPath === rootRelPath && e.skillName === pkg.name);
         if (!prevEntry || prevEntry.sha256 !== sha256 || !existsSync(join(skillCheck.absPath, "SKILL.md"))) {
           mkdirSync(skillCheck.absPath, { recursive: true });
-          const mdCheck = assertCompanionPathContained(companion.workspacePath, `${skillRel}/SKILL.md`, { allowMissing: true });
+          const mdCheck = assertCompanionPathContained(companion.workspacePath, `${skillRel}/SKILL.md`, {
+            allowMissing: true,
+          });
           atomicWriteText(mdCheck.absPath, skillMdBody);
           for (const [refRel, refBody] of refEntries) {
             if (refRel.includes("..") || isAbsolute(refRel)) continue;
-            const refTarget = assertCompanionPathContained(companion.workspacePath, `${skillRel}/references/${refRel}`, {
-              allowMissing: true,
-            });
+            const refTarget = assertCompanionPathContained(
+              companion.workspacePath,
+              `${skillRel}/references/${refRel}`,
+              {
+                allowMissing: true,
+              },
+            );
             atomicWriteText(refTarget.absPath, `${refBody.trim()}\n`);
           }
         }
@@ -607,7 +628,12 @@ export class CompanionWorkspaceSyncService {
     const { skillRoots, skillConflicts, ledgerEntries } = this.syncNativeSkillRoots(companion, defaults);
 
     // 5. Instruction budget + split runtimeRevision & memoryRevision
-    const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
+    const mainExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "main",
+      executors: this.executors,
+    }).executor;
     const budget = computeInstructionBudget(
       this.activeInstructionParts(companion, defaults, mainExec),
       CODEX_INSTRUCTION_LIMIT_BYTES,
@@ -755,11 +781,19 @@ export class CompanionWorkspaceSyncService {
     return hash.digest("hex");
   }
 
-  getInstructionBudget(companion: CompanionInstanceConfig, defaults: HostCompanionDefaults): CompanionCapabilityStatus["instructionBudget"] {
+  getInstructionBudget(
+    companion: CompanionInstanceConfig,
+    defaults: HostCompanionDefaults,
+  ): CompanionCapabilityStatus["instructionBudget"] {
     if (!existsSync(companion.workspacePath)) {
       return computeInstructionBudget([], CODEX_INSTRUCTION_LIMIT_BYTES);
     }
-    const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
+    const mainExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "main",
+      executors: this.executors,
+    }).executor;
     return computeInstructionBudget(
       this.activeInstructionParts(companion, defaults, mainExec),
       CODEX_INSTRUCTION_LIMIT_BYTES,
@@ -767,7 +801,12 @@ export class CompanionWorkspaceSyncService {
   }
 
   getCapabilityStatus(companion: CompanionInstanceConfig, defaults: HostCompanionDefaults): CompanionCapabilityStatus {
-    const mainExec = resolveCompanionExecution({ defaults, companion, role: "main", executors: this.executors }).executor;
+    const mainExec = resolveCompanionExecution({
+      defaults,
+      companion,
+      role: "main",
+      executors: this.executors,
+    }).executor;
     const budget = this.getInstructionBudget(companion, defaults);
     const targetSkills = this.resolveTargetSkills(companion, defaults);
     const ledger = this.readSkillLedger(companion.companionId);

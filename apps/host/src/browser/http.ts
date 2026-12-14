@@ -10,8 +10,8 @@ import {
   BrowserRawInputAction,
   BrowserViewportPreset,
   BrowserWaitInput,
-  type DeviceGrant,
   type CompanionTokenPrincipal,
+  type DeviceGrant,
   RuntimeSessionLifecycle,
 } from "@ramulus/core";
 import { type Context, Hono } from "hono";
@@ -165,7 +165,9 @@ function actorFrom(c: Context<BrowserEnv>): BrowserActor {
   const access = c.get("access");
   return {
     kind: access?.actorKind ?? "local-operator",
-    actorId: access?.companionPrincipal ? `companion:${access.companionPrincipal.companionId}` : (access?.authorityId ?? "local-operator"),
+    actorId: access?.companionPrincipal
+      ? `companion:${access.companionPrincipal.companionId}`
+      : (access?.authorityId ?? "local-operator"),
     deviceGrant: access?.grant ?? null,
     agentPrincipal: access?.agentPrincipal ?? null,
     companionPrincipal: access?.companionPrincipal ?? null,

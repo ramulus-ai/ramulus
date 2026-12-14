@@ -832,7 +832,11 @@ export class ComposioService {
     const entry = this.ensureEntry(server, { targets: effectiveTargets });
     if (options?.companionTarget !== "none" && this.#deps.bindToCompanion) {
       const companionTarget = options?.companionTarget ?? "host_shared";
-      this.#deps.bindToCompanion(entry.id, companionTarget === "companion_scoped" ? (options?.companionId ?? null) : null, companionTarget);
+      this.#deps.bindToCompanion(
+        entry.id,
+        companionTarget === "companion_scoped" ? (options?.companionId ?? null) : null,
+        companionTarget,
+      );
     }
     const flow = await this.#deps.mcpOAuth.startSignIn(entry, options?.label);
     return {
@@ -931,7 +935,11 @@ export class ComposioService {
     this.#deps.mcpOAuth.clearAccounts(entry.id);
     if (input.companionTarget !== "none" && this.#deps.bindToCompanion) {
       const companionTarget = input.companionTarget ?? "host_shared";
-      this.#deps.bindToCompanion(entry.id, companionTarget === "companion_scoped" ? (input.companionId ?? null) : null, companionTarget);
+      this.#deps.bindToCompanion(
+        entry.id,
+        companionTarget === "companion_scoped" ? (input.companionId ?? null) : null,
+        companionTarget,
+      );
     }
 
     await this.refreshApps().catch(() => undefined);

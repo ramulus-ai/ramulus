@@ -115,7 +115,9 @@ export function QuickHistoryImport({
       const exact = availableWorkspaces.find((w) => w.id === selectedWorkspaceId);
       if (exact) return exact;
     }
-    return availableWorkspaces.find((w) => w.role !== "home" && w.role !== "companion") ?? availableWorkspaces[0] ?? null;
+    return (
+      availableWorkspaces.find((w) => w.role !== "home" && w.role !== "companion") ?? availableWorkspaces[0] ?? null
+    );
   }, [availableWorkspaces, lockedWorkspace, selectedWorkspaceId]);
 
   const connection = useMemo(() => {

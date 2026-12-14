@@ -2,7 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Command, type HostRoute, CompanionRoutes, Routes } from "@ramulus/core";
+import { Command, CompanionRoutes, type HostRoute, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeerHostManagerOptions } from "../../connections/peers.ts";
 import { createHost } from "../../host.ts";
@@ -160,7 +160,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
       eligible: boolean;
       transportMode: string;
     }>;
-    expect(targets.some((t) => t.hostId === hostA.host.hostId && t.companionId === companionA && t.eligible)).toBe(true);
+    expect(targets.some((t) => t.hostId === hostA.host.hostId && t.companionId === companionA && t.eligible)).toBe(
+      true,
+    );
     const remoteTarget = targets.find((t) => t.hostId === hostB.host.hostId && t.companionId === companionB)!;
     expect(remoteTarget.eligible).toBe(true);
     expect(remoteTarget.transportMode).toBe("peer_direct");
@@ -180,7 +182,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     const coordId = "coord_dual_host_1";
     const startRes = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Analyze remote logs",
       brief: "Check attached input and return a verified artifact",
       coordinationId: coordId,
@@ -200,7 +206,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
 
     // Host B starts isolated delegate turn & received verified sha256 attachment
     const bDelegateSess = await hostB.adapter.waitForSend(1);
-    expect(bDelegateSess.options.cwd.replaceAll("\\", "/")).toContain(`state/companions/${companionB}/delegations/${delegationId}`);
+    expect(bDelegateSess.options.cwd.replaceAll("\\", "/")).toContain(
+      `state/companions/${companionB}/delegations/${delegationId}`,
+    );
     const copiedAtt = join(
       hostB.dir,
       "host",
@@ -219,7 +227,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // 3. Zero transitive trust: Host B's delegate session CANNOT initiate nested delegations
     const nestedDeniedRes = await hostB.agentCmd(bToken, "companion.delegate.start", {
       fromCompanionId: companionB,
-      toCompanion: { hostId: hostA.host.hostId, dataEpoch: hostA.host.identity.identity.dataEpoch, companionId: companionA },
+      toCompanion: {
+        hostId: hostA.host.hostId,
+        dataEpoch: hostA.host.identity.identity.dataEpoch,
+        companionId: companionA,
+      },
       title: "Transitive hop",
       brief: "Should fail",
     });
@@ -303,7 +315,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // 5. Cancel tombstone prevents late start/completion
     const cStart = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Cancellable task",
       brief: "Cancel immediately",
     });
@@ -327,7 +343,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
 
     const startRes = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: "host_unpaired_b", dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: "host_unpaired_b",
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Client relayed task",
       brief: "Relay this across disconnected peers",
       attachments: [
@@ -346,7 +366,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     const delegationId = startRes.result!.delegationId!;
 
     // Client downloads attachment via GET /api/companions/:companionId/delegations/:delegationId/attachments/:name
-    const dlRes = await hostA.http(CompanionRoutes.companionDelegationAttachment(companionA, delegationId, "relay-input.txt"));
+    const dlRes = await hostA.http(
+      CompanionRoutes.companionDelegationAttachment(companionA, delegationId, "relay-input.txt"),
+    );
     expect(dlRes.status).toBe(200);
     const downloadedBuf = Buffer.from(await dlRes.arrayBuffer());
     expect(downloadedBuf.toString("utf8")).toBe("relay payload bytes");
@@ -393,7 +415,10 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // Host B completes with an artifact -> client downloads & calls companion.delegate.relayDeliverResult on Host A
     const outBytes = Buffer.from("relayed-artifact-ok", "utf8");
     const outSha = createHash("sha256").update(outBytes).digest("hex");
-    writeFileSync(join(hostB.dir, "host", "state", "companions", companionB, "delegations", delegationId, "out.txt"), outBytes);
+    writeFileSync(
+      join(hostB.dir, "host", "state", "companions", companionB, "delegations", delegationId, "out.txt"),
+      outBytes,
+    );
 
     const bRep = await hostB.agentCmd(bTok, "companion.delegate.report", {
       companionId: companionB,
@@ -526,7 +551,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     );
 
     // Rotate public hook
-    const rotRes = await cmd("companion.webhook.rotatePublicHook", { companionId: primaryId, triggerId: whTrigId, enable: true });
+    const rotRes = await cmd("companion.webhook.rotatePublicHook", {
+      companionId: primaryId,
+      triggerId: whTrigId,
+      enable: true,
+    });
     expect(rotRes.status).toBe("accepted");
     const publicHookId = rotRes.result!.relayPublicHookId!;
     expect(publicHookId).toMatch(/^hook_/);
@@ -675,9 +704,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // Companion messages flow through Host NotificationService + PushNotificationService, while Companion logs real outbound webhooks.
     expect(deliveries.some((d) => d.channel === "desktop")).toBe(false);
     expect(deliveries.some((d) => d.channel === "outbound_webhook" && d.status === "delivered")).toBe(true);
-    expect(host.notifications.list().notifications.some((n) => n.kind === "companion.message" && n.companionId === primaryId)).toBe(
-      true,
-    );
+    expect(
+      host.notifications
+        .list()
+        .notifications.some((n) => n.kind === "companion.message" && n.companionId === primaryId),
+    ).toBe(true);
     // Outbound webhook & mobile push NEVER leak sensitive text
     expect(JSON.stringify(pushRequests)).not.toContain("Sensitive secret diagnostic text");
     expect(webhookRequests.some((w) => w.url === "https://hooks.example.test/notify")).toBe(true);
@@ -685,7 +716,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // companion.markRead auto-resolves unread notifications for this Companion
     const readCompanionRes = await cmd("companion.markRead", { companionId: primaryId, lastReadSeq: 0 });
     expect(readCompanionRes.status).toBe("accepted");
-    expect(host.notifications.list({ unreadOnly: true }).notifications.some((n) => n.companionId === primaryId)).toBe(false);
+    expect(host.notifications.list({ unreadOnly: true }).notifications.some((n) => n.companionId === primaryId)).toBe(
+      false,
+    );
 
     // 4. Schedule trigger registers real Scheduler companion_trigger job + nullable workspaceId & fires cleanly
     const schedRes = await cmd("companion.trigger.upsert", {
@@ -804,8 +837,9 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
         },
       },
     });
-    const secScheduleId = (host.repo.companionTrigger(secSchedTrig.result!.triggerId!)!.source as { scheduleId: string })
-      .scheduleId;
+    const secScheduleId = (
+      host.repo.companionTrigger(secSchedTrig.result!.triggerId!)!.source as { scheduleId: string }
+    ).scheduleId;
     expect(host.scheduler.schedules().some((s) => s.id === secScheduleId)).toBe(true);
     await cmd("companion.delete", { companionId: secCompanionId, deleteFiles: true });
     expect(host.scheduler.schedules().some((s) => s.id === secScheduleId)).toBe(false);
@@ -887,7 +921,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     expect(t2.status).toBe("accepted");
     expect(t2.result!.triggerId).toBe(trigId);
 
-    const rotRes = await cmd("companion.webhook.rotatePublicHook", { companionId: primaryId, triggerId: trigId, enable: true });
+    const rotRes = await cmd("companion.webhook.rotatePublicHook", {
+      companionId: primaryId,
+      triggerId: trigId,
+      enable: true,
+    });
     expect(rotRes.status).toBe("accepted");
     const pubId = rotRes.result!.relayPublicHookId!;
     expect(pubId).toMatch(/^hook_[0-9a-f]{32}$/);
@@ -921,7 +959,11 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     // allowRelayWebhooks=false blocks rotatePublicHook, listPublicHooks, and public webhook HTTP/RPC
     await cmd("companion.defaults.update", { patch: { allowRelayWebhooks: false } });
     expect(host.companion.triggers.listPublicHooks()).toEqual([]);
-    const blockedRot = await cmd("companion.webhook.rotatePublicHook", { companionId: primaryId, triggerId: trigId, enable: true });
+    const blockedRot = await cmd("companion.webhook.rotatePublicHook", {
+      companionId: primaryId,
+      triggerId: trigId,
+      enable: true,
+    });
     expect(blockedRot.status).toBe("rejected");
     const blockedHookRes = await app.fetch(
       markInternalRelayWebhookRequest(

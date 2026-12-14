@@ -4,6 +4,15 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 import {
+  isAllowedAvatarSlot,
+  LEGACY_8X11_SPRITESHEET_SPEC,
+  MAX_AVATAR_FILE_BYTES,
+  MAX_AVATAR_FILES,
+  MAX_AVATAR_PACK_BYTES,
+  resolveCompanionAccessories,
+  sanitizeAvatarSvg,
+} from "@ramulus/companion";
+import {
   CompanionAvatarCrop,
   CompanionAvatarFrameMode,
   CompanionAvatarMotionStyle,
@@ -14,15 +23,6 @@ import {
   CompanionLayeredSvgPivots,
   CompanionSpriteSheetSpec,
 } from "@ramulus/core";
-import {
-  isAllowedAvatarSlot,
-  LEGACY_8X11_SPRITESHEET_SPEC,
-  MAX_AVATAR_FILE_BYTES,
-  MAX_AVATAR_FILES,
-  MAX_AVATAR_PACK_BYTES,
-  resolveCompanionAccessories,
-  sanitizeAvatarSvg,
-} from "@ramulus/companion";
 import { unzipSync, zipSync } from "fflate";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";

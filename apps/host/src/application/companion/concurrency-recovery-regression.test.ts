@@ -10,7 +10,7 @@ import {
   type RemoteHostBinding,
   redeemHostInvitation,
 } from "@ramulus/client";
-import { Command, type HostRoute, CompanionRoutes, Routes } from "@ramulus/core";
+import { Command, CompanionRoutes, type HostRoute, Routes } from "@ramulus/core";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeerHostManagerOptions } from "../../connections/peers.ts";
@@ -221,7 +221,9 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const { host, agentApp, cmd } = await setupHost("wake-batch", { adapters: [adapter] });
     const companionId = host.snapshot().primaryCompanionId!;
 
-    await cmd("companion.defaults.update", { patch: { maxHostCompanionSlots: 6, maxConcurrentWorkersPerCompanion: 4 } });
+    await cmd("companion.defaults.update", {
+      patch: { maxHostCompanionSlots: 6, maxConcurrentWorkersPerCompanion: 4 },
+    });
 
     const w1 = await cmd("companion.worker.start", { companionId, title: "Worker A", brief: "task A" });
     const w2 = await cmd("companion.worker.start", { companionId, title: "Worker B", brief: "task B" });
@@ -261,7 +263,9 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     wakeSess.emit({ type: "turn.done", status: "completed", message: null });
 
     await new Promise((r) => setTimeout(r, 350));
-    const wakeTurns = host.repo.companionTurns(companionId).filter((t) => t.sourceKind === "internal_wake" && t.priority === "P2");
+    const wakeTurns = host.repo
+      .companionTurns(companionId)
+      .filter((t) => t.sourceKind === "internal_wake" && t.priority === "P2");
     expect(wakeTurns).toHaveLength(1);
   });
 
@@ -301,7 +305,8 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
 
     await waitFor(
       () =>
-        host.repo.companionTurns(companionId).filter((t) => t.sourceKind === "internal_wake" && t.priority === "P2").length >= 2,
+        host.repo.companionTurns(companionId).filter((t) => t.sourceKind === "internal_wake" && t.priority === "P2")
+          .length >= 2,
       1500,
       "follow-up worker turn 2 failure private_wake",
     );
@@ -466,8 +471,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(adapter.sessions).toHaveLength(1);
     expect(host.repo.companionTurn(r2.result!.turnId!)?.sessionResetReason).toBeNull();
     expect(
-      (await agentApp.request(CompanionRoutes.companionTurnContext(companionId), { headers: { authorization: `Ramulus-Agent ${tok1}` } }))
-        .status,
+      (
+        await agentApp.request(CompanionRoutes.companionTurnContext(companionId), {
+          headers: { authorization: `Ramulus-Agent ${tok1}` },
+        })
+      ).status,
     ).toBe(200);
     s2.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(r2.result!.turnId!)?.status === "completed");
@@ -480,8 +488,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(adapter.sessions).toHaveLength(2);
     expect(host.repo.companionTurn(r3.result!.turnId!)?.sessionResetReason).toBe("runtime_revision_changed");
     expect(
-      (await agentApp.request(CompanionRoutes.companionTurnContext(companionId), { headers: { authorization: `Ramulus-Agent ${tok1}` } }))
-        .status,
+      (
+        await agentApp.request(CompanionRoutes.companionTurnContext(companionId), {
+          headers: { authorization: `Ramulus-Agent ${tok1}` },
+        })
+      ).status,
     ).toBe(401);
     s3.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(r3.result!.turnId!)?.status === "completed");
@@ -610,7 +621,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     await hostA.cmd("companion.defaults.update", { patch: { allowCrossHostDelegation: false } });
     const deniedOrigin = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Blocked origin",
       brief: "Should fail",
     });
@@ -622,7 +637,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     writeFileSync(join(hostA.dir, "companions", "ramulus", "bad-att.txt"), "actual content");
     const badShaStart = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Bad sha",
       brief: "Should reject sha mismatch",
       attachments: [
@@ -639,8 +658,16 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
       delegation: {
         delegationId: "del-bad-sha-relay",
         coordinationId: null,
-        fromCompanion: { hostId: hostA.host.hostId, dataEpoch: hostA.host.identity.identity.dataEpoch, companionId: companionA },
-        toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+        fromCompanion: {
+          hostId: hostA.host.hostId,
+          dataEpoch: hostA.host.identity.identity.dataEpoch,
+          companionId: companionA,
+        },
+        toCompanion: {
+          hostId: hostB.host.hostId,
+          dataEpoch: hostB.host.identity.identity.dataEpoch,
+          companionId: companionB,
+        },
         transportMode: "peer_direct",
         title: "Tampered",
         brief: "Tampered",
@@ -674,7 +701,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     blockPeerTraffic = true;
     const discDel = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Offline recovery",
       brief: "Retry on reconnect",
     });
@@ -688,7 +719,10 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     await waitFor(() => hostA.host.repo.companionDelegation(discDelId)?.status === "running");
 
     const bTok = bSess.options.env!.RAMULUS_AGENT_TOKEN!;
-    writeFileSync(join(hostB.dir, "host", "state", "companions", companionB, "delegations", discDelId, "out.txt"), "real artifact");
+    writeFileSync(
+      join(hostB.dir, "host", "state", "companions", companionB, "delegations", discDelId, "out.txt"),
+      "real artifact",
+    );
     const badReport = await hostB.agentCmd(bTok, "companion.delegate.report", {
       companionId: companionB,
       delegationId: discDelId,
@@ -728,15 +762,25 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const companionA = hostA.host.snapshot().primaryCompanionId!;
     const companionB = hostB.host.snapshot().primaryCompanionId!;
 
-    const oooCancelRes = await hostB.http(CompanionRoutes.companionRelayDelegationCancel("del-ooo-cancel"), { method: "POST" });
+    const oooCancelRes = await hostB.http(CompanionRoutes.companionRelayDelegationCancel("del-ooo-cancel"), {
+      method: "POST",
+    });
     expect([200, 202]).toContain(oooCancelRes.status);
 
     const staleAcceptAfterCancel = await hostB.cmd("companion.delegate.relayAccept", {
       delegation: {
         delegationId: "del-ooo-cancel",
         coordinationId: null,
-        fromCompanion: { hostId: hostA.host.hostId, dataEpoch: hostA.host.identity.identity.dataEpoch, companionId: companionA },
-        toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+        fromCompanion: {
+          hostId: hostA.host.hostId,
+          dataEpoch: hostA.host.identity.identity.dataEpoch,
+          companionId: companionA,
+        },
+        toCompanion: {
+          hostId: hostB.host.hostId,
+          dataEpoch: hostB.host.identity.identity.dataEpoch,
+          companionId: companionB,
+        },
         transportMode: "peer_direct",
         title: "Cancelled before arrival",
         brief: "Should NOT execute",
@@ -819,7 +863,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
 
     const startRes = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Client relay needs_input flow",
       brief: "Ask then finish",
     });
@@ -839,7 +887,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     });
     bSess.emit({ type: "turn.done", status: "completed", message: null });
 
-    await waitFor(() => hostA.host.repo.companionDelegation(delId)?.status === "needs_input", 2500, "A receives needs_input");
+    await waitFor(
+      () => hostA.host.repo.companionDelegation(delId)?.status === "needs_input",
+      2500,
+      "A receives needs_input",
+    );
     await hostA.cmd("companion.delegate.reply", { companionId: companionA, delegationId: delId, text: "Use Prod" });
 
     const bSess2 = await hostB.adapter.waitForSend(1, 2);
@@ -852,7 +904,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     });
     bSess2.emit({ type: "turn.done", status: "completed", message: null });
 
-    await waitFor(() => hostA.host.repo.companionDelegation(delId)?.status === "completed", 2500, "A receives completed");
+    await waitFor(
+      () => hostA.host.repo.companionDelegation(delId)?.status === "completed",
+      2500,
+      "A receives completed",
+    );
     const aWake = await hostA.adapter.waitForSend(1, 1);
     aWake.emit({ type: "turn.done", status: "completed", message: null });
     expect(hostC.host.repo.companionDelegation(delId)).toBeNull();
@@ -868,8 +924,16 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
       delegation: {
         delegationId: "del-dup-needs-input",
         coordinationId: null,
-        fromCompanion: { hostId: hostA.host.hostId, dataEpoch: hostA.host.identity.identity.dataEpoch, companionId: companionA },
-        toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+        fromCompanion: {
+          hostId: hostA.host.hostId,
+          dataEpoch: hostA.host.identity.identity.dataEpoch,
+          companionId: companionA,
+        },
+        toCompanion: {
+          hostId: hostB.host.hostId,
+          dataEpoch: hostB.host.identity.identity.dataEpoch,
+          companionId: companionB,
+        },
         transportMode: "client_relay",
         title: "Needs input idempotency",
         brief: "Ask user",
@@ -957,7 +1021,11 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
 
     const startRes = await hostA.cmd("companion.delegate.start", {
       fromCompanionId: companionA,
-      toCompanion: { hostId: hostB.host.hostId, dataEpoch: hostB.host.identity.identity.dataEpoch, companionId: companionB },
+      toCompanion: {
+        hostId: hostB.host.hostId,
+        dataEpoch: hostB.host.identity.identity.dataEpoch,
+        companionId: companionB,
+      },
       title: "Cancel relay",
       brief: "Run then cancel",
     });
@@ -1126,9 +1194,17 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
       },
     });
     const mergeTrig = host.repo.companionTrigger(mergeTrigRes.result!.triggerId!)!;
-    const m1 = await host.companion.triggers.dispatchPipeline(mergeTrig, { commit: "c1" }, { eventId: "m1", skipAuth: true });
+    const m1 = await host.companion.triggers.dispatchPipeline(
+      mergeTrig,
+      { commit: "c1" },
+      { eventId: "m1", skipAuth: true },
+    );
     expect(m1.outcome).toBe("accepted");
-    const m2 = await host.companion.triggers.dispatchPipeline(mergeTrig, { commit: "c2" }, { eventId: "m2", skipAuth: true });
+    const m2 = await host.companion.triggers.dispatchPipeline(
+      mergeTrig,
+      { commit: "c2" },
+      { eventId: "m2", skipAuth: true },
+    );
     expect(m2.outcome).toBe("coalesced");
 
     const sm1 = await adapter.waitForSend(1, 1);
@@ -1136,7 +1212,10 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     await waitFor(() => host.repo.companionTurn(m1.turnId!)?.status === "completed");
 
     await waitFor(
-      () => host.repo.companionTurns(companionId).some((t) => t.triggerId === mergeTrig.triggerId && t.turnId !== m1.turnId),
+      () =>
+        host.repo
+          .companionTurns(companionId)
+          .some((t) => t.triggerId === mergeTrig.triggerId && t.turnId !== m1.turnId),
       2000,
       "coalesced payload c2 flushed to a follow-up Companion turn",
     );

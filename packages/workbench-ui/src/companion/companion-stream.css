@@ -115,7 +115,10 @@
   --companion-user-bg: var(--companion-bubble-light-bg, var(--companion-user-theme-bg, var(--surface-user-message)));
   --companion-user-ink: var(--companion-bubble-light-ink, var(--companion-user-theme-ink, var(--text)));
   --companion-user-border: var(--companion-bubble-light-border, var(--companion-user-theme-border, var(--border)));
-  --companion-user-accent: var(--companion-bubble-light-accent, var(--companion-user-theme-accent, var(--brand-accent)));
+  --companion-user-accent: var(
+    --companion-bubble-light-accent,
+    var(--companion-user-theme-accent, var(--brand-accent))
+  );
   --companion-reply-bg: color-mix(in oklab, var(--inset) 88%, var(--surface));
   position: relative;
   flex: 1;
@@ -193,7 +196,8 @@
 :root:not([data-tier="mobile"])
   .companion-stream-wrap:is([data-scroll-top="true"], [data-scroll-bottom="true"])
   > .companion-stream-scroll,
-.companion-stream-wrap.has-backdrop:is([data-scroll-top="true"], [data-scroll-bottom="true"]) > .companion-stream-scroll {
+.companion-stream-wrap.has-backdrop:is([data-scroll-top="true"], [data-scroll-bottom="true"])
+  > .companion-stream-scroll {
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0px,
@@ -1922,11 +1926,18 @@
   pointer-events: none;
 }
 
-.app:not([data-tier="mobile"]) .companion-talk-stage:not([data-empty="true"]) > .dock.companion-composer-dock > .dock-in {
+.app:not([data-tier="mobile"])
+  .companion-talk-stage:not([data-empty="true"])
+  > .dock.companion-composer-dock
+  > .dock-in {
   pointer-events: none;
 }
 
-.app:not([data-tier="mobile"]) .companion-talk-stage:not([data-empty="true"]) > .dock.companion-composer-dock > .dock-in > * {
+.app:not([data-tier="mobile"])
+  .companion-talk-stage:not([data-empty="true"])
+  > .dock.companion-composer-dock
+  > .dock-in
+  > * {
   pointer-events: auto;
 }
 
@@ -2013,7 +2024,8 @@
   padding: 15px 15px 12px 19px;
 }
 
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"] .composer-editor {
+.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"]
+  .composer-editor {
   min-height: 60px;
 }
 
@@ -2021,7 +2033,8 @@
   --composer-border: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
 }
 
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"]:focus-within > .composer-surface {
+.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"]:focus-within
+  > .composer-surface {
   box-shadow:
     var(--companion-capsule-shadow-expanded),
     0 0 0 3px color-mix(in oklab, var(--brand-accent) 9%, transparent),
@@ -2047,7 +2060,8 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"], .disabled):hover > .composer-surface {
+  .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"], .disabled):hover
+    > .composer-surface {
     border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--companion-capsule-border));
     box-shadow:
       var(--companion-capsule-shadow-hover),
@@ -2067,7 +2081,8 @@
   display: none;
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) > .composer-editor-wrap {
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  > .composer-editor-wrap {
   grid-column: 2;
   grid-row: 1;
   height: var(--companion-capsule-ctl);
@@ -2131,7 +2146,10 @@
   gap: 5px;
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .l > [data-composer-add],
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  .cbar
+  .l
+  > [data-composer-add],
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   .cbar
   .r
@@ -2142,11 +2160,17 @@
   min-height: var(--companion-capsule-ctl);
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .r > .send.queue-send {
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  .cbar
+  .r
+  > .send.queue-send {
   height: var(--companion-capsule-ctl);
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .l > [data-composer-add] {
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  .cbar
+  .l
+  > [data-composer-add] {
   background: color-mix(in oklab, var(--text) 4.5%, transparent);
   color: var(--secondary);
 }
@@ -2160,13 +2184,19 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .l > [data-composer-add]:hover {
+  .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+    .cbar
+    .l
+    > [data-composer-add]:hover {
     background: color-mix(in oklab, var(--text) 9%, transparent);
     color: var(--text);
   }
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .r > .send:disabled {
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  .cbar
+  .r
+  > .send:disabled {
   background: color-mix(in oklab, var(--text) 7%, transparent);
   color: var(--tertiary);
   opacity: 1;
@@ -2196,7 +2226,10 @@
   box-shadow: 0 0 0 1.5px var(--raised);
 }
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) .cbar .l > :not([data-composer-add]),
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  .cbar
+  .l
+  > :not([data-composer-add]),
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   .cbar
   .r
@@ -3256,9 +3289,9 @@
 }
 
 .companion-stream-wrap.has-backdrop .companion-typing-bubble {
-  background: color-mix(in oklab, var(--raised) 84%, transparent);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
+  background: color-mix(in oklab, var(--raised) 88%, transparent);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3334,7 +3367,9 @@
   color: var(--secondary);
   background: transparent;
   cursor: pointer;
-  transition: background var(--motion-feedback) var(--ease-standard), color var(--motion-feedback) var(--ease-standard);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3354,7 +3389,9 @@
   color: var(--secondary);
   background: transparent;
   cursor: pointer;
-  transition: background var(--motion-feedback) var(--ease-standard), color var(--motion-feedback) var(--ease-standard);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3382,7 +3419,9 @@
   border: 1px solid var(--border);
   background: var(--raised);
   box-shadow: var(--elevation-raised);
-  transition: border-color var(--motion-feedback) var(--ease-standard), box-shadow var(--motion-feedback) var(--ease-standard);
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    box-shadow var(--motion-feedback) var(--ease-standard);
 }
 
 .companion-del-card.is-panel {

@@ -20,19 +20,12 @@ import {
   type WriteStream,
 } from "node:fs";
 import { basename, join } from "node:path";
+import { classifyCompanionFailure } from "@ramulus/companion";
 import {
   type AgentEvent,
   type AgentSession,
   type AttachmentRef,
   type CommandOf,
-  clampText,
-  classifyApprovalRisk,
-  type ExecutorId,
-  type LibraryMcp,
-  type ModelSelection,
-  type NativeRef,
-  type PermissionMode,
-  type PermissionOption,
   type CompanionArtifact,
   type CompanionInstanceConfig,
   type CompanionPendingPermission,
@@ -46,12 +39,19 @@ import {
   type CompanionTurn,
   type CompanionTurnSourceKind,
   type CompanionWorkerSession,
+  clampText,
+  classifyApprovalRisk,
+  type ExecutorId,
+  type LibraryMcp,
+  type ModelSelection,
+  type NativeRef,
+  type PermissionMode,
+  type PermissionOption,
   type ResolvedAttachment,
   type SkillDiscoveryEntry,
   type StartOptions,
   type TurnInput,
 } from "@ramulus/core";
-import { classifyCompanionFailure } from "@ramulus/companion";
 import { type ProfileCatalog, resolveCompanionAdoption } from "@ramulus/profile";
 import type { AttachmentStore } from "../../storage/attachments.ts";
 import { INLINE_TOOL_OUTPUT_MAX_BYTES, ToolOutputSpill } from "../../storage/tool-outputs.ts";
@@ -227,7 +227,9 @@ export class CompanionDispatcher {
     companionId: string,
     turnId: string,
     phase: CompanionStreamPhase["phase"],
-    extra?: Omit<CompanionStreamPhase, "type" | "companionId" | "turnId" | "phase" | "startedAt"> & { startedAt?: number },
+    extra?: Omit<CompanionStreamPhase, "type" | "companionId" | "turnId" | "phase" | "startedAt"> & {
+      startedAt?: number;
+    },
   ): void {
     const ts = this.now();
     const toolTitle =
@@ -454,10 +456,9 @@ export class CompanionDispatcher {
       try {
         const hot = this.sync.readSafeHotMemory(companion.workspacePath);
         if (hot.content) {
-          const memBlock = [
-            "## Private Memory (MEMORY.md — strictly private to this Companion)",
-            hot.content,
-          ].join("\n");
+          const memBlock = ["## Private Memory (MEMORY.md — strictly private to this Companion)", hot.content].join(
+            "\n",
+          );
           effectiveL0 = effectiveL0 ? `${effectiveL0}\n\n${memBlock}` : memBlock;
         }
       } catch {
@@ -537,7 +538,9 @@ export class CompanionDispatcher {
     });
   }
 
-  async answerPermission(cmd: CommandOf<"companion.permission.answer">): Promise<{ requestId: string; decision: string }> {
+  async answerPermission(
+    cmd: CommandOf<"companion.permission.answer">,
+  ): Promise<{ requestId: string; decision: string }> {
     this.registry.requireCompanion(cmd.companionId);
     const entry = this.pendingPermissions.get(cmd.requestId);
     if (!entry || entry.permission.companionId !== cmd.companionId || entry.permission.turnId !== cmd.turnId) {
@@ -674,8 +677,19 @@ export class CompanionDispatcher {
     const ts = this.now();
     const messageId = newId("cmsg");
     const turnId = newId("cturn");
-    const resolved = resolveCompanionExecution({ defaults, companion: updatedCompanion, role: "main", executors: this.executors });
-    const userArtifacts = this.materializeUserAttachments(companion.companionId, turnId, messageId, cmd.attachments, ts);
+    const resolved = resolveCompanionExecution({
+      defaults,
+      companion: updatedCompanion,
+      role: "main",
+      executors: this.executors,
+    });
+    const userArtifacts = this.materializeUserAttachments(
+      companion.companionId,
+      turnId,
+      messageId,
+      cmd.attachments,
+      ts,
+    );
 
     const turn: CompanionTurn = {
       turnId,
@@ -970,7 +984,9 @@ export class CompanionDispatcher {
     }
   }
 
-  async cancelTurn(cmd: CommandOf<"companion.turn.cancel">): Promise<{ turnId: string; status: string; withdrawn?: string }> {
+  async cancelTurn(
+    cmd: CommandOf<"companion.turn.cancel">,
+  ): Promise<{ turnId: string; status: string; withdrawn?: string }> {
     this.registry.requireCompanion(cmd.companionId);
     const turn = this.repo.companionTurn(cmd.turnId);
     if (!turn || turn.companionId !== cmd.companionId) {
@@ -1044,7 +1060,12 @@ export class CompanionDispatcher {
       runtimeRevision: synced.runtimeRevision,
       memoryRevision: synced.memoryRevision,
     };
-    const resolved = resolveCompanionExecution({ defaults, companion: updatedCompanion, role: "main", executors: this.executors });
+    const resolved = resolveCompanionExecution({
+      defaults,
+      companion: updatedCompanion,
+      role: "main",
+      executors: this.executors,
+    });
     const ts = this.now();
     const newTurnId = newId("cturn");
 
@@ -1062,7 +1083,8 @@ export class CompanionDispatcher {
       silenceReason: null,
       executor: resolved.executor,
       model: resolved.model,
-      nativeSessionId: this.warmMainSessions.get(companion.companionId)?.nativeRef?.nativeId ?? companion.nativeRef?.nativeId ?? null,
+      nativeSessionId:
+        this.warmMainSessions.get(companion.companionId)?.nativeRef?.nativeId ?? companion.nativeRef?.nativeId ?? null,
       sessionResetReason: null,
       sessionContinuity: null,
       runtimeRevision: synced.runtimeRevision,
@@ -1084,10 +1106,7 @@ export class CompanionDispatcher {
     };
 
     this.repo.write(() => {
-      if (
-        synced.runtimeRevision !== companion.runtimeRevision ||
-        synced.memoryRevision !== companion.memoryRevision
-      ) {
+      if (synced.runtimeRevision !== companion.runtimeRevision || synced.memoryRevision !== companion.memoryRevision) {
         this.repo.saveCompanion(updatedCompanion);
       }
       this.repo.saveCompanionTurn(nextTurn);
@@ -1413,7 +1432,12 @@ export class CompanionDispatcher {
   schedulePrivateWake(companionId: string, summary: string): void {
     if (this.closed) return;
     const companion = this.repo.companion(companionId);
-    if (!companion || companion.status === "archived" || companion.status === "paused" || companion.status === "workspace_unavailable") {
+    if (
+      !companion ||
+      companion.status === "archived" ||
+      companion.status === "paused" ||
+      companion.status === "workspace_unavailable"
+    ) {
       return;
     }
 
@@ -1640,7 +1664,11 @@ export class CompanionDispatcher {
     });
 
     let traceStream: WriteStream | null = null;
-    if (companion.status === "workspace_unavailable" || companion.status === "archived" || companion.status === "paused") {
+    if (
+      companion.status === "workspace_unavailable" ||
+      companion.status === "archived" ||
+      companion.status === "paused"
+    ) {
       const ts = this.now();
       const errMsg = companion.workspaceUnavailableReason ?? `Companion is ${companion.status}`;
       this.finalizeTurnRecord(turnId, {
@@ -1693,9 +1721,7 @@ export class CompanionDispatcher {
       fallbackTextByKey.set(key, text);
     };
     const collectFallbackText = (): string | null => {
-      const parts = fallbackTextOrder
-        .map((k) => (fallbackTextByKey.get(k) ?? "").trim())
-        .filter(Boolean);
+      const parts = fallbackTextOrder.map((k) => (fallbackTextByKey.get(k) ?? "").trim()).filter(Boolean);
       const joined = parts.join("\n\n").trim();
       return joined || null;
     };
@@ -1901,7 +1927,10 @@ export class CompanionDispatcher {
             session = await adapter.resume(companion.nativeRef, startOpts);
             sessionContinuity = "resumed";
           } catch (resumeErr) {
-            console.warn("[companion-dispatcher] native session resume failed, falling back to fresh session:", resumeErr);
+            console.warn(
+              "[companion-dispatcher] native session resume failed, falling back to fresh session:",
+              resumeErr,
+            );
             sessionResetReason = "resume_failed";
             sessionContinuity = "reset_fallback";
             session = await adapter.start(startOpts);
@@ -2600,7 +2629,11 @@ export class CompanionDispatcher {
         fallbackText,
       });
 
-      if (role === "main" && turnStatus === "completed" && (input.sourceKind === "chat" || input.sourceKind === "cli")) {
+      if (
+        role === "main" &&
+        turnStatus === "completed" &&
+        (input.sourceKind === "chat" || input.sourceKind === "cli")
+      ) {
         try {
           this.onMemoryTurnLifecycle?.(companionId, "chat_turn");
         } catch {
@@ -2637,10 +2670,7 @@ export class CompanionDispatcher {
       const isUserInitiated = turn.sourceKind === "chat" || turn.sourceKind === "cli";
       const cleanFallback = outcome.fallbackText?.trim() || null;
       const shouldFallbackPublish =
-        turn.publicDelivery === null &&
-        isUserInitiated &&
-        outcome.status === "completed" &&
-        cleanFallback !== null;
+        turn.publicDelivery === null && isUserInitiated && outcome.status === "completed" && cleanFallback !== null;
 
       const publicDelivery: CompanionTurn["publicDelivery"] = shouldFallbackPublish
         ? "fallback_published"

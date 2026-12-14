@@ -47,9 +47,9 @@ import {
   type BrowserViewportPreset,
   type BrowserWaitInput,
   type BrowserWaitResult,
+  type CompanionTokenPrincipal,
   type DeviceGrant,
   isCompanionPrincipalReadOnly,
-  type CompanionTokenPrincipal,
   probeImageDimensionsFromBytes,
   type RuntimeSessionLifecycle,
   type RuntimeSessionOwnerKind,
@@ -109,7 +109,8 @@ function isAutonomousBrowserActor(actor: BrowserActor): boolean {
 
 function autonomousBrowserActorId(actor: BrowserActor): string | null {
   if (actor.kind === "agent") return actor.agentPrincipal?.agentId ?? null;
-  if (actor.kind === "companion_turn") return actor.companionPrincipal ? `companion:${actor.companionPrincipal.companionId}` : null;
+  if (actor.kind === "companion_turn")
+    return actor.companionPrincipal ? `companion:${actor.companionPrincipal.companionId}` : null;
   return null;
 }
 
@@ -655,7 +656,9 @@ export class BrowserCoordinator {
       const principal = actor.companionPrincipal;
       if (principal.role !== "main") return [];
       const companionActorId = `companion:${principal.companionId}`;
-      return all.filter((s) => s.agentId === companionActorId || this.companionWorkspaceVisible(principal, s.workspaceId));
+      return all.filter(
+        (s) => s.agentId === companionActorId || this.companionWorkspaceVisible(principal, s.workspaceId),
+      );
     }
     return [];
   }
@@ -2439,7 +2442,11 @@ export class BrowserCoordinator {
         ) {
           throw new BrowserError(403, "agent_scope_forbidden", "Workspace outside Agent scope");
         }
-        if (actor?.kind === "companion_turn" && actor.companionPrincipal && !this.companionWorkspaceVisible(actor.companionPrincipal, ws.id)) {
+        if (
+          actor?.kind === "companion_turn" &&
+          actor.companionPrincipal &&
+          !this.companionWorkspaceVisible(actor.companionPrincipal, ws.id)
+        ) {
           throw new BrowserError(403, "companion_scope_forbidden", "Workspace outside Companion scope");
         }
         wsPath = ws.path;
@@ -2586,8 +2593,11 @@ export class BrowserCoordinator {
     if (!ws) return false;
     const defaultPolicy = this.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
     return (
-      resolveCompanionWorkspaceAccess(p.workspaceGrants, { workspaceId: ws.id, projectId: ws.projectId }, defaultPolicy) !==
-      "none"
+      resolveCompanionWorkspaceAccess(
+        p.workspaceGrants,
+        { workspaceId: ws.id, projectId: ws.projectId },
+        defaultPolicy,
+      ) !== "none"
     );
   }
 
@@ -2622,9 +2632,15 @@ export class BrowserCoordinator {
     }
     if (
       actor.kind === "companion_turn" &&
-      (!actor.companionPrincipal || actor.companionPrincipal.role !== "main" || isCompanionPrincipalReadOnly(actor.companionPrincipal))
+      (!actor.companionPrincipal ||
+        actor.companionPrincipal.role !== "main" ||
+        isCompanionPrincipalReadOnly(actor.companionPrincipal))
     ) {
-      throw new BrowserError(403, "companion_scope_forbidden", "Browser actions require a writable Companion Main turn");
+      throw new BrowserError(
+        403,
+        "companion_scope_forbidden",
+        "Browser actions require a writable Companion Main turn",
+      );
     }
   }
 
@@ -2649,7 +2665,10 @@ export class BrowserCoordinator {
     }
     if (actor.kind === "companion_turn" && actor.companionPrincipal) {
       const companionActorId = `companion:${actor.companionPrincipal.companionId}`;
-      if (session.agentId !== companionActorId && !this.companionWorkspaceVisible(actor.companionPrincipal, session.workspaceId)) {
+      if (
+        session.agentId !== companionActorId &&
+        !this.companionWorkspaceVisible(actor.companionPrincipal, session.workspaceId)
+      ) {
         throw new BrowserError(403, "companion_scope_forbidden", "Browser session outside Companion scope");
       }
     }
@@ -2662,7 +2681,11 @@ export class BrowserCoordinator {
       const actorId = autonomousBrowserActorId(actor);
       const owns = actorId !== null && session.agentId === actorId;
       if (!owns && session.ownerKind !== "agent") {
-        throw new BrowserError(403, "not_owner", "Agents and Companions can only close or modify their own Browser sessions");
+        throw new BrowserError(
+          403,
+          "not_owner",
+          "Agents and Companions can only close or modify their own Browser sessions",
+        );
       }
     }
   }

@@ -1,8 +1,13 @@
-import { DEFAULT_COMPANION_APPEARANCE, DEFAULT_COMPANION_PERSONA, type CompanionMatter } from "@ramulus/core";
+import { type CompanionMatter, DEFAULT_COMPANION_APPEARANCE, DEFAULT_COMPANION_PERSONA } from "@ramulus/core";
 import { describe, expect, it } from "vitest";
 import {
   buildAgentAvatarPrompt,
   buildTriggerRuleFromInput,
+  COMPANION_ACCESSORIES,
+  COMPANION_MANAGED_BEGIN,
+  COMPANION_MANAGED_END,
+  COMPANION_SHARE_CODE_PREFIX,
+  COMPANION_SPECIES,
   computeInstructionBudget,
   decodeCompanionShareCode,
   defaultPersonaForSpecies,
@@ -20,11 +25,6 @@ import {
   memoryTitleFromContent,
   normalizeMemoryFilePath,
   normalizeMemoryPath,
-  COMPANION_ACCESSORIES,
-  COMPANION_MANAGED_BEGIN,
-  COMPANION_MANAGED_END,
-  COMPANION_SHARE_CODE_PREFIX,
-  COMPANION_SPECIES,
   parseMatterMd,
   parseMemoryFrontmatter,
   parseSoulMd,
@@ -37,9 +37,9 @@ import {
   renderMemoryFrontmatter,
   renderSoulMd,
   renderTriggerYaml,
-  resolveCustomPoseSlot,
   resolveCompanionAccessories,
   resolveCompanionPalette,
+  resolveCustomPoseSlot,
   sanitizeAvatarSvg,
   sanitizeCompanionSlug,
   scanMemorySecrets,
@@ -86,7 +86,9 @@ describe("@ramulus/companion catalog", () => {
     const derived = deriveCustomPalette(base, "#5d8aa8");
     expect(derived.coat).toBe("#5d8aa8");
     expect(derived.face).toBe(base.face);
-    expect(resolveCompanionPalette({ speciesId: "cat", colorwayId: "ginger", customCoatColor: "#5d8aa8" })).toEqual(derived);
+    expect(resolveCompanionPalette({ speciesId: "cat", colorwayId: "ginger", customCoatColor: "#5d8aa8" })).toEqual(
+      derived,
+    );
 
     expect(defaultPersonaForSpecies("capybara", "zh-CN").name).toBe("豚豚");
     expect(defaultPersonaForSpecies("fox", "en").name).toBe("Maple");
@@ -176,7 +178,9 @@ describe("@ramulus/companion workspace files, managed AGENTS.md block & collisio
       homeDir: "/Users/tester",
     };
     expect(validateCompanionDirectoryCandidate("/Users/tester/Notes/Companion", constraints).ok).toBe(true);
-    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/sub", constraints).ok).toBe(false);
+    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/sub", constraints).ok).toBe(
+      false,
+    );
     expect(validateCompanionDirectoryCandidate("/Users/tester/dev", constraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/dev/app/notes", constraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/host/state", constraints).ok).toBe(false);
@@ -253,7 +257,9 @@ describe("@ramulus/companion three-tier memory & write gate", () => {
       summary: "Mac typecheck & tablet vitest split",
       keywords: ["pnpm", "vitest"],
     });
-    expect(withTopic).toContain("- [workflow](memory/workflow.md) — Mac typecheck & tablet vitest split (pnpm / vitest)");
+    expect(withTopic).toContain(
+      "- [workflow](memory/workflow.md) — Mac typecheck & tablet vitest split (pnpm / vitest)",
+    );
     const updatedTopic = upsertMemoryIndexEntry(withTopic, {
       relPath: "memory/workflow.md",
       topic: "workflow",

@@ -4,10 +4,10 @@
 // opening files, diffs, and Agents directly inside Companion's Stage beside Companion Talk.
 import {
   type Agent,
-  type FileEntry,
   type CompanionDefaultWorkspacePolicy,
   type CompanionSummary,
   type CompanionWorkspaceAccess,
+  type FileEntry,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
@@ -37,9 +37,9 @@ import { FilesPanel } from "../workbench/Right.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
 import {
   buildCompanionWorkspacesModel,
-  type EffectiveCompanionWorkspaceAccess,
   type CompanionAccessGroup,
   type CompanionWorkspaceEntry,
+  type EffectiveCompanionWorkspaceAccess,
   type ResolvedCompanionWorkspaceAccess,
 } from "./companion-workspaces-model.ts";
 import { rawCompanionId, useCompanionActions, useSelectedCompanionConfig } from "./use-companion.ts";
@@ -230,7 +230,17 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
         setGrantBusyWsId(null);
       }
     },
-    [api.overlays, api.platform, api.ui, grantBusyWsId, grantWorkspace, companion.hostId, companion.companionId, refreshConfig, t],
+    [
+      api.overlays,
+      api.platform,
+      api.ui,
+      grantBusyWsId,
+      grantWorkspace,
+      companion.hostId,
+      companion.companionId,
+      refreshConfig,
+      t,
+    ],
   );
 
   const buildAccessMenuItems = useCallback(
@@ -379,7 +389,15 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
       ];
       api.overlays.menu(anchor, items, point ? { point } : { align: "end" });
     },
-    [api, buildAccessMenuItems, mentionWorkspace, openNewAgentInCompanionStage, openWorkspaceInWorkbench, companion.status, t],
+    [
+      api,
+      buildAccessMenuItems,
+      mentionWorkspace,
+      openNewAgentInCompanionStage,
+      openWorkspaceInWorkbench,
+      companion.status,
+      t,
+    ],
   );
 
   // ── Level 2: Drilled-In Workspace Detail ──────────────────────────────────
@@ -680,7 +698,9 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                   {changedCount > 0 ? (
                     <div className="companion-ws-changes-bar">
                       <span className="companion-ws-changes-summary num">
-                        {changedCount === 1 ? t("companion.ws.changeOne") : t("companion.ws.changesCount", { n: changedCount })}
+                        {changedCount === 1
+                          ? t("companion.ws.changeOne")
+                          : t("companion.ws.changesCount", { n: changedCount })}
                       </span>
                       <button
                         type="button"
@@ -918,7 +938,9 @@ function CompanionAccessGroupCard({
                   const metaParts: string[] = [];
                   if (entry.agentCount > 0) {
                     metaParts.push(
-                      entry.agentCount === 1 ? t("companion.ws.agentOne") : t("companion.ws.agentsCount", { n: entry.agentCount }),
+                      entry.agentCount === 1
+                        ? t("companion.ws.agentOne")
+                        : t("companion.ws.agentsCount", { n: entry.agentCount }),
                     );
                   }
                   if (entry.changedFilesCount > 0) {

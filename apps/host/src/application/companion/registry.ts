@@ -5,20 +5,20 @@ import { existsSync, mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import {
-  type CommandOf,
-  createDefaultCompanionInstanceConfig,
-  type HostCompanionDefaults,
-  type CompanionInstanceConfig,
-  type CompanionNotificationRule,
-  type CompanionSummary,
-} from "@ramulus/core";
-import {
   getCompanionAccessory,
   getCompanionColorway,
   getCompanionSpecies,
   sanitizeCompanionSlug,
   validateCompanionDirectoryCandidate,
 } from "@ramulus/companion";
+import {
+  type CommandOf,
+  type CompanionInstanceConfig,
+  type CompanionNotificationRule,
+  type CompanionSummary,
+  createDefaultCompanionInstanceConfig,
+  type HostCompanionDefaults,
+} from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
@@ -156,7 +156,9 @@ export class CompanionRegistryService {
   }
 
   private pickNextPrimaryCompanion(excludeCompanionId?: string): CompanionInstanceConfig | null {
-    const candidates = this.repo.companions().filter((p) => p.companionId !== excludeCompanionId && p.status !== "archived");
+    const candidates = this.repo
+      .companions()
+      .filter((p) => p.companionId !== excludeCompanionId && p.status !== "archived");
     return candidates.find((p) => p.pinned) ?? candidates[0] ?? null;
   }
 
@@ -191,7 +193,8 @@ export class CompanionRegistryService {
       return nextPrimary ? { ...nextPrimary, isPrimary: true, updatedAt: ts } : null;
     }
 
-    const alreadyBootstrapped = Boolean(this.repo.getKv?.(COMPANION_BOOTSTRAPPED_KV_KEY)) || this.repo.companionDefaults() !== null;
+    const alreadyBootstrapped =
+      Boolean(this.repo.getKv?.(COMPANION_BOOTSTRAPPED_KV_KEY)) || this.repo.companionDefaults() !== null;
     if (alreadyBootstrapped) {
       if (!this.repo.getKv?.(COMPANION_BOOTSTRAPPED_KV_KEY)) {
         this.repo.write(() => {
@@ -468,7 +471,10 @@ export class CompanionRegistryService {
     const defaults = this.defaults.get();
 
     const nextSpecies = getCompanionSpecies(patch.appearance?.speciesId ?? current.appearance.speciesId);
-    const nextColorway = getCompanionColorway(nextSpecies.id, patch.appearance?.colorwayId ?? current.appearance.colorwayId);
+    const nextColorway = getCompanionColorway(
+      nextSpecies.id,
+      patch.appearance?.colorwayId ?? current.appearance.colorwayId,
+    );
     const nextAccessory = getCompanionAccessory(patch.appearance?.accessoryId ?? current.appearance.accessoryId);
 
     const nextAppearance = {
@@ -625,7 +631,10 @@ export class CompanionRegistryService {
     return { primaryCompanionId: target.companionId };
   }
 
-  markRead(companionId: string, lastReadSeq: number): { companionId: string; lastReadSeq: number; unreadCount: number } {
+  markRead(
+    companionId: string,
+    lastReadSeq: number,
+  ): { companionId: string; lastReadSeq: number; unreadCount: number } {
     const companion = this.requireCompanion(companionId);
     const latestSeq = this.repo.companionMessages(companionId, { limit: 1 }).messages.at(-1)?.seq ?? 0;
     const requested = Math.max(0, Math.trunc(lastReadSeq));
@@ -700,7 +709,10 @@ export class CompanionRegistryService {
     return { companionId, status: next.status };
   }
 
-  archiveCompanion(companionId: string, archived: boolean): { companionId: string; status: string; nextPrimaryCompanionId: string | null } {
+  archiveCompanion(
+    companionId: string,
+    archived: boolean,
+  ): { companionId: string; status: string; nextPrimaryCompanionId: string | null } {
     const companion = this.requireCompanion(companionId);
     if (archived) {
       this.callbacks.onCompanionTeardown?.(companionId);
@@ -892,7 +904,9 @@ export class CompanionRegistryService {
       }
     }
 
-    const filtered = companion.workspaceGrants.filter((g) => !(g.scopeKind === cmd.scopeKind && g.scopeId === cmd.scopeId));
+    const filtered = companion.workspaceGrants.filter(
+      (g) => !(g.scopeKind === cmd.scopeKind && g.scopeId === cmd.scopeId),
+    );
     const nextGrants =
       cmd.access === null
         ? filtered
@@ -951,10 +965,9 @@ export class CompanionRegistryService {
 
   /** Enables a Library entry either across all Companions on this Host (`host_shared`) or for one Companion (`companion_scoped`). */
   bindLibraryEntry(entryId: string, companionId: string | null, target: "host_shared" | "companion_scoped"): void {
-    const upsert = (bindings: readonly { entryId: string; mode: "enable" | "disable"; pinnedRevision: number | null }[]) => [
-      ...bindings.filter((b) => b.entryId !== entryId),
-      { entryId, mode: "enable" as const, pinnedRevision: null },
-    ];
+    const upsert = (
+      bindings: readonly { entryId: string; mode: "enable" | "disable"; pinnedRevision: number | null }[],
+    ) => [...bindings.filter((b) => b.entryId !== entryId), { entryId, mode: "enable" as const, pinnedRevision: null }];
     if (target === "host_shared") {
       const defaults = this.defaults.get();
       this.defaults.update({

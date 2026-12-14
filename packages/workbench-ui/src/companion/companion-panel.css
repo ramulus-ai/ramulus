@@ -2328,7 +2328,9 @@ button.companion-orow-main:focus-visible {
   cursor: pointer;
   padding: 0;
   flex: none;
-  transition: background var(--motion-feedback) var(--ease-standard), border-color var(--motion-feedback) var(--ease-standard);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
 }
 
 .companion-pill-switch[data-checked="true"] {

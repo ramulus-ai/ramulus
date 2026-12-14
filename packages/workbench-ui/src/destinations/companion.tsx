@@ -4,23 +4,23 @@ import type { HostState } from "@ramulus/client";
 import { parseCompanionFsWorkspaceId } from "@ramulus/core";
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { useMemo } from "react";
-import { useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
-import { FileIcon, type IconName } from "../icons.tsx";
-import { agentStatusFilter } from "../model/tree.ts";
+import { attachRefToCompanionComposer } from "../companion/companion-composer-refs.ts";
+import { computeCompanionPose, useCompanionChromeSummary, useCompanionSlice } from "../companion/companion-ref.ts";
+import { resolveCompanionWorkspaceAccess } from "../companion/companion-workspaces-model.ts";
 import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
 import {
-  isBorrowedWorkbenchTabKey,
-  openCompanionViewTab,
   COMPANION_EMPTY_KEY,
   COMPANION_FLEX_TYPES,
   companionIdOfTabKey,
   companionTalkKey,
   companionTurnTarget,
+  isBorrowedWorkbenchTabKey,
+  openCompanionViewTab,
 } from "../companion/keys.ts";
-import { attachRefToCompanionComposer } from "../companion/companion-composer-refs.ts";
-import { computeCompanionPose, useCompanionChromeSummary, useCompanionSlice } from "../companion/companion-ref.ts";
-import { resolveCompanionWorkspaceAccess } from "../companion/companion-workspaces-model.ts";
+import { useHostTree } from "../host.tsx";
+import { useT } from "../i18n.tsx";
+import { FileIcon, type IconName } from "../icons.tsx";
+import { agentStatusFilter } from "../model/tree.ts";
 import { keyType, type ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import type { DestDef, RightDef, TabInfo } from "../shell/types.ts";
@@ -67,19 +67,23 @@ function useCompanionPanelCount(tab: string): number {
   const activeCompanion = companion ?? primaryCompanion;
   const companionId = activeCompanion?.companionId ?? null;
   const companionHostId = activeCompanion?.hostId ?? null;
-  const pendingPermissions = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0));
+  const pendingPermissions = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
+  );
   const pendingMemoryConflicts = useCompanionSlice(companionId, (s) =>
     companionId
       ? (s.companionMemoryRuns?.[companionId] ?? []).reduce(
           (sum, run) =>
-            sum + (run.status === "needs_confirmation" ? run.conflicts.filter((c) => c.status === "pending").length : 0),
+            sum +
+            (run.status === "needs_confirmation" ? run.conflicts.filter((c) => c.status === "pending").length : 0),
           0,
         )
       : 0,
   );
-  const activeWorkCount =
-    (activeCompanion?.activeWorkerCount ?? 0) + (activeCompanion?.activeDelegationCount ?? 0);
-  const companionGrants = useCompanionSlice(companionId, (s) => (companionId ? (s.companionConfigs?.[companionId]?.workspaceGrants ?? null) : null));
+  const activeWorkCount = (activeCompanion?.activeWorkerCount ?? 0) + (activeCompanion?.activeDelegationCount ?? 0);
+  const companionGrants = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionConfigs?.[companionId]?.workspaceGrants ?? null) : null,
+  );
   const defaultPolicy = useHostTree((s) => s.companionDefaults?.defaultWorkspacePolicy ?? "readonly_all");
   const workspaceAlertCount = useHostTree((s) => {
     if (tab !== "workspaces" || !companionHostId) return 0;
@@ -127,7 +131,12 @@ const COMPANION_VIEW_NAV = [
 ] as const satisfies ReadonlyArray<{
   id: CompanionViewId;
   icon: IconName;
-  labelKey: "companion.view.talk" | "companion.view.matters" | "companion.view.triggers" | "companion.view.workspace" | "companion.view.settings";
+  labelKey:
+    | "companion.view.talk"
+    | "companion.view.matters"
+    | "companion.view.triggers"
+    | "companion.view.workspace"
+    | "companion.view.settings";
 }>;
 
 function resolveCompanionIdForGroup(host: HostState, targetCompanionId: string | null): string | null {
@@ -172,14 +181,22 @@ export function useCompanionTabInfo(key: string): TabInfo {
     return list.find((p) => p.companionId === s.primaryCompanionId) ?? list[0];
   });
   const companionId = companion?.companionId ?? null;
-  const phase = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPhases?.[companionId] ?? null) : null));
+  const phase = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPhases?.[companionId] ?? null) : null,
+  );
   const activeTurn = useCompanionSlice(companionId, (s) =>
     companionId
-      ? ((s.companionTurns?.[companionId] ?? []).find((item) => item.status === "running" || item.status === "queued") ?? null)
+      ? ((s.companionTurns?.[companionId] ?? []).find(
+          (item) => item.status === "running" || item.status === "queued",
+        ) ?? null)
       : null,
   );
-  const quiet = useCompanionSlice(companionId, (s) => (companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false));
-  const pendingPermissions = useCompanionSlice(companionId, (s) => (companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0));
+  const quiet = useCompanionSlice(companionId, (s) =>
+    companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
+  );
+  const pendingPermissions = useCompanionSlice(companionId, (s) =>
+    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
+  );
   const effectivePhase =
     phase ??
     (companionId && activeTurn
@@ -211,11 +228,17 @@ export function useCompanionTabInfo(key: string): TabInfo {
   switch (type) {
     case "companion-talk": {
       const pose = computeCompanionPose(companion ?? null, effectivePhase, quiet);
-      const status = resolveCompanionDisplayStatus(companion ?? null, { phase: effectivePhase, quiet, pendingPermissions });
+      const status = resolveCompanionDisplayStatus(companion ?? null, {
+        phase: effectivePhase,
+        quiet,
+        pendingPermissions,
+      });
       return {
         title: companion?.name || t("companion.view.talk"),
         tip: companion ? `${companion.name} · ${t(status.labelKey)}` : t("companion.view.talk"),
-        unread: Boolean(companion && (companion.unreadCount > 0 || companion.blockingCount > 0 || pendingPermissions > 0)),
+        unread: Boolean(
+          companion && (companion.unreadCount > 0 || companion.blockingCount > 0 || pendingPermissions > 0),
+        ),
         ...(companion
           ? {
               mark: (
@@ -306,7 +329,7 @@ export function useCompanionTabInfo(key: string): TabInfo {
   }
 }
 
-export const liveCompanionDestination: DestDef = {
+export const companionDestination: DestDef = {
   id: "companion",
   label: "rail.companion",
   railLabel: "rail.companion.short",
@@ -364,12 +387,32 @@ export const liveCompanionDestination: DestDef = {
       }
       return [
         { label: t("companion.view.talk"), icon: "comment", run: () => openCompanionViewTab(api, "talk", { paneId }) },
-        { label: t("companion.view.matters"), icon: "goal", run: () => openCompanionViewTab(api, "matters", { paneId }) },
-        { label: t("companion.view.triggers"), icon: "bolt", run: () => openCompanionViewTab(api, "triggers", { paneId }) },
-        { label: t("companion.view.workspace"), icon: "read", run: () => openCompanionViewTab(api, "workspace", { paneId }) },
+        {
+          label: t("companion.view.matters"),
+          icon: "goal",
+          run: () => openCompanionViewTab(api, "matters", { paneId }),
+        },
+        {
+          label: t("companion.view.triggers"),
+          icon: "bolt",
+          run: () => openCompanionViewTab(api, "triggers", { paneId }),
+        },
+        {
+          label: t("companion.view.workspace"),
+          icon: "read",
+          run: () => openCompanionViewTab(api, "workspace", { paneId }),
+        },
         { sep: true },
-        { label: t("companion.studio.title"), icon: "palette", run: () => openCompanionViewTab(api, "studio", { paneId }) },
-        { label: t("companion.view.settings"), icon: "sliders", run: () => openCompanionViewTab(api, "settings", { paneId }) },
+        {
+          label: t("companion.studio.title"),
+          icon: "palette",
+          run: () => openCompanionViewTab(api, "studio", { paneId }),
+        },
+        {
+          label: t("companion.view.settings"),
+          icon: "sliders",
+          run: () => openCompanionViewTab(api, "settings", { paneId }),
+        },
         {
           label: t("companion.panel.workspaces"),
           icon: "branch",
@@ -438,5 +481,3 @@ export const liveCompanionDestination: DestDef = {
     );
   },
 };
-
-export const companionDestination: DestDef = liveCompanionDestination;

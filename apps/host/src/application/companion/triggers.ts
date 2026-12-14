@@ -5,18 +5,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, type FSWatcher, realpathSync, rmSync, watch } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import type {
-  CommandOf,
-  HostEvent,
-  CompanionAlertPace,
-  CompanionNotificationDelivery,
-  CompanionNotificationRule,
-  CompanionPublicMessage,
-  CompanionTriggerRule,
-  CompanionTriggerRun,
-  CompanionTriggerRunOutcome,
-} from "@ramulus/core";
-import { CompanionTriggerRuleInput, resolveCompanionWorkspaceAccess } from "@ramulus/core";
 import {
   buildTriggerRuleFromInput,
   evaluateTriggerFilter,
@@ -25,6 +13,18 @@ import {
   sanitizeCompanionSlug,
   validateTriggerYamlSecrets,
 } from "@ramulus/companion";
+import type {
+  CommandOf,
+  CompanionAlertPace,
+  CompanionNotificationDelivery,
+  CompanionNotificationRule,
+  CompanionPublicMessage,
+  CompanionTriggerRule,
+  CompanionTriggerRun,
+  CompanionTriggerRunOutcome,
+  HostEvent,
+} from "@ramulus/core";
+import { CompanionTriggerRuleInput, resolveCompanionWorkspaceAccess } from "@ramulus/core";
 import type { PushNotificationService } from "../../connections/push.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import { newId } from "../../util/ids.ts";
@@ -33,7 +33,7 @@ import type { McpOAuthService } from "../library/mcp-oauth.ts";
 import type { McpRouterService, McpServerEvent } from "../library/mcp-router.ts";
 import type { CommandStore, RelayWebhookPayload, RelayWebhookResult } from "../ports.ts";
 import type { Scheduler } from "../scheduling/scheduler.ts";
-import { isCompanionInQuietHours, type CompanionDefaultsService } from "./defaults.ts";
+import { type CompanionDefaultsService, isCompanionInQuietHours } from "./defaults.ts";
 import type { CompanionDispatcher } from "./dispatcher.ts";
 import type { CompanionRegistryService } from "./registry.ts";
 import { assertCompanionPathContained, atomicWriteText } from "./workspace-sync.ts";
@@ -234,7 +234,10 @@ export class CompanionTriggerService {
     return out;
   }
 
-  private assessTriggerHealth(rule: CompanionTriggerRule): { health: CompanionTriggerRule["health"]; reason: string | null } {
+  private assessTriggerHealth(rule: CompanionTriggerRule): {
+    health: CompanionTriggerRule["health"];
+    reason: string | null;
+  } {
     if (!rule.enabled) return { health: "disabled", reason: "Trigger is disabled" };
     switch (rule.source.type) {
       case "webhook": {
@@ -371,7 +374,11 @@ export class CompanionTriggerService {
     if (rule.source.type === "filesystem") {
       try {
         const companion = this.#deps.registry.requireCompanion(rule.companionId);
-        const watchDir = this.resolveContainedWatchPath(rule.companionId, rule.source.workspaceId, rule.source.basePath);
+        const watchDir = this.resolveContainedWatchPath(
+          rule.companionId,
+          rule.source.workspaceId,
+          rule.source.basePath,
+        );
         const globs = rule.source.globs;
         const watcher = watch(watchDir, { recursive: true, persistent: false }, (eventType, filename) => {
           if (this.#closed || !filename) return;
@@ -516,7 +523,10 @@ export class CompanionTriggerService {
     const resolvedSlug = sanitizeCompanionSlug(parsedTriggerInput.slug ?? parsedTriggerInput.title, "trigger");
     const existingBySlug = this.#deps.repo.companionTriggerBySlug(cmd.companionId, resolvedSlug);
     if (parsedTriggerInput.triggerId && existingBySlug && existingBySlug.triggerId !== parsedTriggerInput.triggerId) {
-      throw new CommandError("conflict", `Trigger slug '${resolvedSlug}' already exists on Companion ${cmd.companionId}`);
+      throw new CommandError(
+        "conflict",
+        `Trigger slug '${resolvedSlug}' already exists on Companion ${cmd.companionId}`,
+      );
     }
     const triggerId = parsedTriggerInput.triggerId ?? existingBySlug?.triggerId ?? newId("trig");
     const existing = this.#deps.repo.companionTrigger(triggerId) ?? existingBySlug;
@@ -534,7 +544,9 @@ export class CompanionTriggerService {
     };
 
     if (existing && existing.yamlRelPath !== rule.yamlRelPath) {
-      const oldCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, { allowMissing: true });
+      const oldCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, {
+        allowMissing: true,
+      });
       if (existsSync(oldCheck.absPath)) rmSync(oldCheck.absPath, { force: true });
     }
     this.writeTriggerYaml(rule);
@@ -577,7 +589,9 @@ export class CompanionTriggerService {
     const companion = this.#deps.registry.getCompanion(cmd.companionId);
     this.disarmTriggerRuntime(existing.triggerId, existing.companionId);
     if (companion) {
-      const absCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, { allowMissing: true });
+      const absCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, {
+        allowMissing: true,
+      });
       if (existsSync(absCheck.absPath)) rmSync(absCheck.absPath, { force: true });
     }
     this.#deps.repo.write(() => this.#deps.repo.deleteCompanionTrigger(cmd.triggerId));
@@ -593,7 +607,10 @@ export class CompanionTriggerService {
     }
     const enable = cmd.enable ?? true;
     if (enable && !this.#deps.defaults.get().allowRelayWebhooks) {
-      throw new CommandError("forbidden", "Relay public webhooks are disabled by host companionDefaults.allowRelayWebhooks");
+      throw new CommandError(
+        "forbidden",
+        "Relay public webhooks are disabled by host companionDefaults.allowRelayWebhooks",
+      );
     }
     const nextHookId = enable ? `hook_${randomBytes(16).toString("hex")}` : null;
     const updated: CompanionTriggerRule = {
@@ -1513,7 +1530,9 @@ export class CompanionTriggerService {
     };
   }
 
-  private recordDelivery(input: Omit<CompanionNotificationDelivery, "deliveryId" | "createdAt">): CompanionNotificationDelivery {
+  private recordDelivery(
+    input: Omit<CompanionNotificationDelivery, "deliveryId" | "createdAt">,
+  ): CompanionNotificationDelivery {
     const rec: CompanionNotificationDelivery = {
       deliveryId: newId("ndel"),
       createdAt: this.#now(),
@@ -1627,7 +1646,9 @@ export class CompanionTriggerService {
     for (const trig of triggers) {
       this.disarmTriggerRuntime(trig.triggerId, companionId);
       if (companion) {
-        const absCheck = assertCompanionPathContained(companion.workspacePath, trig.yamlRelPath, { allowMissing: true });
+        const absCheck = assertCompanionPathContained(companion.workspacePath, trig.yamlRelPath, {
+          allowMissing: true,
+        });
         if (existsSync(absCheck.absPath)) {
           rmSync(absCheck.absPath, { force: true });
         }

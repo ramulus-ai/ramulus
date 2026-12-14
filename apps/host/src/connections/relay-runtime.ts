@@ -1,4 +1,4 @@
-import { HostRoute, CompanionRoutes } from "@ramulus/core";
+import { CompanionRoutes, HostRoute } from "@ramulus/core";
 import {
   isRelayToken,
   RELAY_INFO_PATH,
@@ -194,7 +194,11 @@ export async function startConfiguredRelay(
   });
   connector.syncPublicHooks(listHooks());
   const unsub = host.repo.subscribe((ev) => {
-    if (ev.type === "companion.trigger.upserted" || ev.type === "companion.removed" || ev.type === "companion.defaults.updated") {
+    if (
+      ev.type === "companion.trigger.upserted" ||
+      ev.type === "companion.removed" ||
+      ev.type === "companion.defaults.updated"
+    ) {
       connector.syncPublicHooks(listHooks());
     }
   });

@@ -411,7 +411,10 @@ export function CompanionAccessoryLayer({
     case "bandaid": {
       const { cheekX, cheekY } = anchors;
       return (
-        <g className="companion-acc companion-acc-bandaid" transform={`translate(${cheekX}, ${cheekY}) rotate(-18) scale(1.12)`}>
+        <g
+          className="companion-acc companion-acc-bandaid"
+          transform={`translate(${cheekX}, ${cheekY}) rotate(-18) scale(1.12)`}
+        >
           <rect
             x="-13"
             y="-5.5"

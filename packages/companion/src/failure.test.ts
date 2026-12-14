@@ -25,7 +25,9 @@ describe("classifyCompanionFailure", () => {
     expect(classifyCompanionFailure("workspace_unavailable: directory missing").code).toBe("workspace_unavailable");
     expect(classifyCompanionFailure("permission denied by policy").code).toBe("permission_denied");
     expect(classifyCompanionFailure("aborted by user", { status: "cancelled" }).code).toBe("cancelled");
-    expect(classifyCompanionFailure("", { status: "completed", publicDelivery: "missing" }).code).toBe("silent_no_reply");
+    expect(classifyCompanionFailure("", { status: "completed", publicDelivery: "missing" }).code).toBe(
+      "silent_no_reply",
+    );
     expect(classifyCompanionFailure("something unexpected happened").code).toBe("unknown");
     expect(
       classifyCompanionFailure("Cannot read properties of undefined (reading 'executor')", {

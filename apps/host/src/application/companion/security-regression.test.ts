@@ -4,10 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   Command,
+  CompanionRoutes,
   type DeviceCapability,
   deviceProofPayload,
   isCompanionPrincipalReadOnly,
-  CompanionRoutes,
   Routes,
 } from "@ramulus/core";
 import { isRelayPublicHookId } from "@ramulus/relay-transport";
@@ -246,9 +246,9 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const skillRoot = join(companionADir, ".claude", "skills");
     rmSync(join(skillRoot, "ramulus-companion-main"), { recursive: true, force: true });
     symlinkSync(secretSkillDir, join(skillRoot, "ramulus-companion-main"));
-    expect(() => host.companion.sync.syncWorkspace(host.companion.getCompanion(companionA)!, host.companion.getDefaults())).toThrow(
-      /escape|invalid_path/i,
-    );
+    expect(() =>
+      host.companion.sync.syncWorkspace(host.companion.getCompanion(companionA)!, host.companion.getDefaults()),
+    ).toThrow(/escape|invalid_path/i);
   });
 
   it("1b. enforces symlink containment on triggers/<slug>.yaml writes and deletes", async () => {
@@ -279,7 +279,11 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const customCompanionBDir = join(dir, "custom-companion-b");
     mkdirSync(customCompanionBDir, { recursive: true });
-    const companionBRes = await cmd("companion.create", { name: "Companion B", slug: "companion-b", workspacePath: customCompanionBDir });
+    const companionBRes = await cmd("companion.create", {
+      name: "Companion B",
+      slug: "companion-b",
+      workspacePath: customCompanionBDir,
+    });
     expect(companionBRes.status).toBe("accepted");
     const companionBAlias = join(dir, "alias-companion-b");
     symlinkSync(customCompanionBDir, companionBAlias);
@@ -301,7 +305,11 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
       companionBAlias,
       join(companionBAlias, "sub"),
     ]) {
-      const res = await cmd("companion.bindDirectory", { companionId: companionA, path: bad, initializeIfMissing: true });
+      const res = await cmd("companion.bindDirectory", {
+        companionId: companionA,
+        path: bad,
+        initializeIfMissing: true,
+      });
       expect(res.status, `expected path_collision for ${bad}`).toBe("rejected");
     }
   });
@@ -311,7 +319,11 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const { host, cmd } = await setup();
     const companionA = host.snapshot().primaryCompanionId!;
     for (const sysAlias of ["/var", "/etc"]) {
-      const res = await cmd("companion.bindDirectory", { companionId: companionA, path: sysAlias, initializeIfMissing: false });
+      const res = await cmd("companion.bindDirectory", {
+        companionId: companionA,
+        path: sysAlias,
+        initializeIfMissing: false,
+      });
       expect(res.status, `expected macOS system critical path rejection for ${sysAlias}`).toBe("rejected");
       expect(res.error?.code).toBe("path_collision");
     }
@@ -325,7 +337,12 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const companionB = companionBRes.result!.companionId!;
 
     const ws = host.snapshot().workspaces[0]!;
-    await cmd("companion.grant.workspace", { companionId: companionA, scopeKind: "workspace", scopeId: ws.id, access: "workspace" });
+    await cmd("companion.grant.workspace", {
+      companionId: companionA,
+      scopeKind: "workspace",
+      scopeId: ws.id,
+      access: "workspace",
+    });
 
     const untrusted = host.agentAccess.issueCompanionToken({
       companionId: companionA,
@@ -584,12 +601,17 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     expect(delFilesRes.status).toBe(403);
     expect(existsSync(join(dir, "companions", "disposable"))).toBe(true);
 
-    const delFilesDirect = await cmd("companion.delete", { companionId: companion2Id, deleteFiles: true }, "cmd_dev_delfiles_direct", {
-      id: fullDev.grant.id,
-      workspaceIds: fullDev.grant.workspaceIds,
-      capabilities: fullDev.grant.capabilities,
-      deviceGrant: fullDev.grant,
-    });
+    const delFilesDirect = await cmd(
+      "companion.delete",
+      { companionId: companion2Id, deleteFiles: true },
+      "cmd_dev_delfiles_direct",
+      {
+        id: fullDev.grant.id,
+        workspaceIds: fullDev.grant.workspaceIds,
+        capabilities: fullDev.grant.capabilities,
+        deviceGrant: fullDev.grant,
+      },
+    );
     expect(delFilesDirect.status).toBe("rejected");
     expect(delFilesDirect.error?.code).toBe("forbidden");
 
@@ -598,9 +620,15 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
         "companion.publish",
         { companionId: primaryId, turnId: "pturn_1", opId: "op_dev_pub_1", intent: "answer", text: "from device" },
       ],
-      ["companion.turn.silence", { companionId: primaryId, turnId: "pturn_1", opId: "op_dev_sil_1", reason: "from device" }],
+      [
+        "companion.turn.silence",
+        { companionId: primaryId, turnId: "pturn_1", opId: "op_dev_sil_1", reason: "from device" },
+      ],
       ["companion.worker.report", { companionId: primaryId, workerId: "pw_1", status: "done", summary: "from device" }],
-      ["companion.delegate.report", { companionId: primaryId, delegationId: "del_1", status: "completed", summary: "from device" }],
+      [
+        "companion.delegate.report",
+        { companionId: primaryId, delegationId: "del_1", status: "completed", summary: "from device" },
+      ],
     ] as const) {
       const res = await deviceHttp(fullDev.token, Routes.commands, {
         method: "POST",
@@ -654,7 +682,10 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
 
     const readOnlyDev = await issueDeviceToken(["read"]);
     for (const [cmdType, payload] of [
-      ["companion.memory.write", { companionId: primaryId, tier: "warm", topic: "t", mode: "replace", content: "note" }],
+      [
+        "companion.memory.write",
+        { companionId: primaryId, tier: "warm", topic: "t", mode: "replace", content: "note" },
+      ],
       ["companion.memory.pin", { companionId: primaryId, relPath: "memory/t.md", pinned: true }],
       ["companion.memory.delete", { companionId: primaryId, relPath: "memory/t.md" }],
       ["companion.memory.organize", { companionId: primaryId, mode: "sweep", force: false }],
@@ -670,7 +701,10 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     const operateDev = await issueDeviceToken(["read", "operate"]);
     for (const [cmdType, payload] of [
       ["companion.defaults.update", { patch: { allowCrossHostDelegation: false } }],
-      ["companion.grant.workspace", { companionId: primaryId, scopeKind: "workspace", scopeId: ws.id, access: "workspace" }],
+      [
+        "companion.grant.workspace",
+        { companionId: primaryId, scopeKind: "workspace", scopeId: ws.id, access: "workspace" },
+      ],
       ["companion.webhook.rotatePublicHook", { companionId: primaryId, triggerId: "trig_1", enable: true }],
     ] as const) {
       const res = await deviceHttp(operateDev.token, Routes.commands, {
@@ -849,7 +883,11 @@ describe("Companion v2.0 Security Boundaries & Edge Regression Suite (Host)", ()
     expect(trigRes.status).toBe("accepted");
     const triggerId = trigRes.result!.triggerId!;
 
-    const rotRes = await cmd("companion.webhook.rotatePublicHook", { companionId: companionA, triggerId, enable: true });
+    const rotRes = await cmd("companion.webhook.rotatePublicHook", {
+      companionId: companionA,
+      triggerId,
+      enable: true,
+    });
     expect(rotRes.status).toBe("accepted");
     const publicHookId = rotRes.result!.relayPublicHookId!;
 

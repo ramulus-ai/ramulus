@@ -3,10 +3,10 @@
 // groups Projects & Worktree families cleanly by authorization tier, and aggregates live Agent/change signals.
 import type {
   Agent,
-  HostCompanionDefaults,
   CompanionDefaultWorkspacePolicy,
   CompanionWorkspaceAccess,
   CompanionWorkspaceGrant,
+  HostCompanionDefaults,
   Project,
   Workspace,
   WorkspaceChanges,

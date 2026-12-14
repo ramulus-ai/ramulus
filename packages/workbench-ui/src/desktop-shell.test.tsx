@@ -404,7 +404,7 @@ describe("Desktop Shell UI: Preferences, Updater, Badge Sync, Deep Links, Open F
         expect(document.querySelector('.composer .draft-material.is-image[data-status="ready"]')).not.toBeNull(),
       );
 
-      // 7. Quick Entry submit (target: "companion") -> lands on the Companion Coming Soon gate while Companion is deferred
+      // 7. Quick Entry submit (target: "companion") -> opens live Companion Talk directly (no Coming Soon gate)
       act(() => {
         harness.emitQuickEntry({
           text: "Hey Companion, remind me at 5pm",
@@ -412,7 +412,8 @@ describe("Desktop Shell UI: Preferences, Updater, Badge Sync, Deep Links, Open F
         });
       });
       await waitFor(() => {
-        expect(document.querySelector('[data-companion-coming-soon="true"]')).toBeTruthy();
+        expect(document.querySelector('[data-companion-coming-soon="true"]')).toBeNull();
+        expect(document.querySelector(".companion-talk-stage, .companion-sanctuary")).toBeTruthy();
       });
     } finally {
       rendered.unmount();

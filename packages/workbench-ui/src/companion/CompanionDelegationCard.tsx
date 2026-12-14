@@ -163,9 +163,7 @@ export function CompanionDelegationCard({
 
       <div className="companion-del-body">
         <div className="companion-del-title">{delegation.title}</div>
-        {delegation.brief && variant === "stream" ? (
-          <p className="companion-del-brief">{delegation.brief}</p>
-        ) : null}
+        {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
         {delegation.resultSummary ? (
           <div className="companion-del-result">
             <Icon name="check" cls="xs" />
@@ -195,11 +193,7 @@ export function CompanionDelegationCard({
                 disabled={replyBusy}
                 onChange={(e) => setReplyText(e.target.value)}
               />
-              <button
-                type="submit"
-                className="btn xs primary"
-                disabled={!replyText.trim() || replyBusy}
-              >
+              <button type="submit" className="btn xs primary" disabled={!replyText.trim() || replyBusy}>
                 {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="xs" />}
                 <span>{t("common.send")}</span>
               </button>
@@ -225,24 +219,18 @@ export function CompanionDelegationCard({
         </div>
       ) : null}
 
-      {(peerCompanion || (active && onCancel)) ? (
+      {peerCompanion || (active && onCancel) ? (
         <footer className="companion-del-foot">
           {peerCompanion ? (
-            <button
-              type="button"
-              className="btn xs ghost"
-              onClick={() => jumpToCompanion(peerCompanion)}
-            >
+            <button type="button" className="btn xs ghost" onClick={() => jumpToCompanion(peerCompanion)}>
               <Icon name="comment" cls="xs" />
               <span>{t("companion.delegate.jumpTarget", { name: peerCompanion.name })}</span>
             </button>
-          ) : <span />}
+          ) : (
+            <span />
+          )}
           {active && onCancel ? (
-            <button
-              type="button"
-              className="btn xs ghost"
-              onClick={() => void onCancel(delegation.delegationId)}
-            >
+            <button type="button" className="btn xs ghost" onClick={() => void onCancel(delegation.delegationId)}>
               <Icon name="stop" cls="xs" />
               <span>{t("companion.delegate.cancel")}</span>
             </button>

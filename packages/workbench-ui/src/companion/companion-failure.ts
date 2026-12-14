@@ -1,6 +1,7 @@
 // Calm, localized failure presentation and recovery routing for Companion turns & system alerts.
-import type { CompanionFailureCode, CompanionPublicDelivery, CompanionTurn } from "@ramulus/core";
+
 import { classifyCompanionFailure } from "@ramulus/companion";
+import type { CompanionFailureCode, CompanionPublicDelivery, CompanionTurn } from "@ramulus/core";
 
 export interface CompanionFailureView {
   code: CompanionFailureCode;

@@ -1,6 +1,6 @@
 import { EditorSelection, EditorState } from "@codemirror/state";
 import { createHostStore } from "@ramulus/client";
-import { hostFsLocation, companionFsWorkspaceId } from "@ramulus/core";
+import { companionFsWorkspaceId, hostFsLocation } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -539,7 +539,9 @@ describe("SelectionHandoffBar, SnippetPopover, Diff & JSON preview UI integratio
       }
 
       // Companion workspace file routes to structured companion-main:<companionId> draftMaterials instead of raw draft text
-      const companion = (host.getState().allCompanions ?? host.getState().companions ?? []).find((p) => p.status !== "archived");
+      const companion = (host.getState().allCompanions ?? host.getState().companions ?? []).find(
+        (p) => p.status !== "archived",
+      );
       if (companion) {
         const companionFsWs = companionFsWorkspaceId(companion.companionId);
         const resolvedCompanion = resolveHandoffTargets(api, companionFsWs);
@@ -554,7 +556,9 @@ describe("SelectionHandoffBar, SnippetPopover, Diff & JSON preview UI integratio
           charCount: 24,
           origin: "markdown",
         };
-        const companionRes = deliverSelectionToTarget(api, companionSel, resolvedCompanion.defaultTarget!, { stayInFile: true });
+        const companionRes = deliverSelectionToTarget(api, companionSel, resolvedCompanion.defaultTarget!, {
+          stayInFile: true,
+        });
         expect(companionRes.targetKey).toBe(`companion-main:${companion.companionId}`);
         const companionMat = ui.getState().draftMaterials[companionRes.targetKey]?.[0];
         expect(companionMat?.kind).toBe("snippet");

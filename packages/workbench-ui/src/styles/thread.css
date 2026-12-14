@@ -4426,7 +4426,9 @@ button.compact-pill:active {
 /* When Ambient Backdrop is active (Phone or Tablet), GPU scroll-stage / pane clip-path trims
    the stream cleanly so lifted docks stay transparent instead of flashing an opaque mask slab. */
 :root[data-backdrop-active="true"] :is(.conv, .companion-talk-stage, .mob-create-stage) > .dock[data-kb-lift="true"],
-:root[data-backdrop-active="true"] :is(.conv, .companion-talk-stage, .mob-create-stage) > .dock[data-kb-lift="true"]::after,
+:root[data-backdrop-active="true"]
+  :is(.conv, .companion-talk-stage, .mob-create-stage)
+  > .dock[data-kb-lift="true"]::after,
 :root[data-backdrop-active="true"] :is(.ccommit, .sb-dock)[data-kb-lift="true"],
 :root[data-backdrop-active="true"] :is(.ccommit, .sb-dock)[data-kb-lift="true"]::after {
   background: transparent;

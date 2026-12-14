@@ -1,14 +1,14 @@
 import "./companion-dest-styles.ts";
+import { resolveCompanionPalette } from "@ramulus/companion";
 import type {
   AttachmentRef,
-  ComputerSession,
-  PermissionMode,
   CompanionConfigurePatch,
   CompanionMessageRef,
   CompanionRef,
   CompanionStreamPhase,
+  ComputerSession,
+  PermissionMode,
 } from "@ramulus/core";
-import { resolveCompanionPalette } from "@ramulus/companion";
 import { type CSSProperties, type DragEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
@@ -18,14 +18,14 @@ import { useShell } from "../shell/context.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import { computerKey } from "../workbench/keys.ts";
-import { isBorrowedWorkbenchTabKey, companionTalkKey } from "./keys.ts";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
-import { filterVisibleStreamMessages, CompanionStream } from "./CompanionStream.tsx";
+import { CompanionStream, filterVisibleStreamMessages } from "./CompanionStream.tsx";
 import { useCompanionBackdrop } from "./companion-backdrop.ts";
 import { deriveStageContextRef } from "./companion-composer-refs.ts";
 import type { CompanionReplyQuote } from "./companion-reply-quote.ts";
 import { findCompanionMessageMatches } from "./companion-transcript.ts";
+import { companionTalkKey, isBorrowedWorkbenchTabKey } from "./keys.ts";
 
 const EMPTY_COMPUTER_SESSIONS: readonly ComputerSession[] = [];
 
@@ -76,7 +76,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const { setView, resumeCompanion, openMatter, configure } = useCompanionActions();
 
   const companion = useMemo(
-    () => summaryState.companion ?? resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ?? null,
+    () =>
+      summaryState.companion ??
+      resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
+      null,
     [allCompanions, companionRef, primaryCompanion?.companionId, summaryState.companion],
   );
 
@@ -129,7 +132,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
   const activeMatter = useMemo(() => {
     if (!companionActiveMatterSlug) return null;
-    return activeMatters.find((m) => m.slug === companionActiveMatterSlug || m.matterId === companionActiveMatterSlug) ?? null;
+    return (
+      activeMatters.find((m) => m.slug === companionActiveMatterSlug || m.matterId === companionActiveMatterSlug) ??
+      null
+    );
   }, [activeMatters, companionActiveMatterSlug]);
 
   const stream = useCompanionStream(companionId, activeMatter?.matterId ?? null, { includeDraft: false });
@@ -137,7 +143,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const { permissions, answerPermission } = useCompanionPermissions(companionId);
   const voice = useCompanionVoice(selectedConfig.config, selectedConfig.hostDefaults);
   const backdrop = useCompanionBackdrop(companionId ?? "", companion?.appearance.backdropPreset);
-  const companionPalette = useMemo(() => (companion ? resolveCompanionPalette(companion.appearance) : null), [companion]);
+  const companionPalette = useMemo(
+    () => (companion ? resolveCompanionPalette(companion.appearance) : null),
+    [companion],
+  );
   const visibleMessages = useMemo(() => filterVisibleStreamMessages(stream.messages), [stream.messages]);
 
   const effectivePhase: CompanionStreamPhase | null = useMemo(() => {
@@ -461,7 +470,9 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       aria-label={companion.name}
       style={
         {
-          ...(companionPalette ? { "--companion-tint": companionPalette.coat, "--companion-tint-2": companionPalette.accent } : {}),
+          ...(companionPalette
+            ? { "--companion-tint": companionPalette.coat, "--companion-tint-2": companionPalette.accent }
+            : {}),
           "--companion-bg-opacity": backdrop.style.opacity,
           "--companion-bg-blur": `${backdrop.style.blur}px`,
         } as CSSProperties
@@ -648,7 +659,9 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           voice={voice}
           onAnswerChoice={stream.answerChoice}
           onAnswerPermission={answerPermission}
-          onUpgradePermissionAndApprove={currentCompanionPerm !== "full" ? handleUpgradePermissionAndApprove : undefined}
+          onUpgradePermissionAndApprove={
+            currentCompanionPerm !== "full" ? handleUpgradePermissionAndApprove : undefined
+          }
           onCancelTurn={activeTurnId ? handleCancelTurn : undefined}
           onRetryTurn={handleRetryTurn}
           onCheckTurn={handleCheckTurn}

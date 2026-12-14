@@ -10,7 +10,7 @@ Pure Companion domain catalog and helpers shared by the Host and Workbench UI.
 - **Workspace files (`src/workspace-files.ts`)**: non-destructive `AGENTS.md` managed-block helpers (`<!-- RAMULUS COMPANION MANAGED BEGIN/END -->`), `SOUL.md` serialization and parsing (`# Name`, `Tone`, `Greeting`, `Rules` while preserving user-authored sections verbatim), `MATTER.md` frontmatter/body serialization, directory collision and containment checks, and instruction byte-budget accounting.
 - **Triggers (`src/triggers.ts`)**: pure `triggers/<slug>.yaml` parser/serializer, plaintext secret guard, structured filter predicates, and whitelist field extraction.
 - **Failure classification (`src/failure.ts`)**: pure `classifyCompanionFailure()` mapping raw executor and runtime errors into structured `CompanionFailureCode` values and parsed retry delays.
-- **Memory (`src/memory.ts`)**: safe `memory/<topic>.md` path normalization, secret scanning, and title extraction.
+- **Memory (`src/memory.ts`)**: Pure rules for **strictly single-Companion private three-tier Markdown memory** (`MEMORY.md` `<= 4 KiB`, `memory/<topic>.md` `<= 16 KiB`, `memory/.archive/YYYY-MM.md`): YAML frontmatter parsing/serialization (`title`, `updated`, `pinned`, `expires`), safe relative path & symlink containment checks, secret scanning, and byte-budget enforcement. Memory is strictly private to one Companion instance — never shared across Companions or Workbench Agents, and never polluted with inline HTML comments or backend substring indices (recalled natively via L0 `MEMORY.md` injection + Agentic Search).
 - **Entry**: `src/index.ts`
 - **Workspace dependencies**: `@ramulus/core`
 

@@ -97,7 +97,11 @@ export const BUILTIN_GENERAL_SKILL_SLUGS = [
 ] as const;
 
 /** Internal Companion-turn-only built-in skills (managed strictly by Companion role, never exposed in general toggles). */
-export const COMPANION_ROLE_SKILL_SLUGS = ["ramulus-companion-main", "ramulus-companion-worker", "ramulus-companion-delegate"] as const;
+export const COMPANION_ROLE_SKILL_SLUGS = [
+  "ramulus-companion-main",
+  "ramulus-companion-worker",
+  "ramulus-companion-delegate",
+] as const;
 
 export const BuiltinSkillsPolicy = z.object({
   /** Master switch for built-in Ramulus capability skills (when false, all general built-in skills are off). */

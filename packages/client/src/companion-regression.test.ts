@@ -1,25 +1,25 @@
 import type {
-  HostEvent,
-  HostCompanionDefaults,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
   CompanionMemoryTopicFile,
   CompanionPublicMessage,
   CompanionSummary,
+  HostCompanionDefaults,
+  HostEvent,
   RemoteHostBinding,
   Snapshot,
 } from "@ramulus/core";
 import {
-  createDefaultHostCompanionDefaults,
   createDefaultCompanionInstanceConfig,
+  createDefaultHostCompanionDefaults,
   hostProofPayload,
   toCompanionSummary,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHostClient, HostRequestError, SILENT_RECONNECT_GRACE_MS } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
-import { cacheScopeKey, createClientCacheStorage, type CompanionOutboxItem } from "./local-cache.ts";
+import { type CompanionOutboxItem, cacheScopeKey, createClientCacheStorage } from "./local-cache.ts";
 import { createHostStore } from "./store.ts";
 
 afterEach(() => {
@@ -265,7 +265,11 @@ function makeCompanionMessage(
   };
 }
 
-function makeCompanionMatter(companionId: string, matterId: string, status: CompanionMatter["status"] = "active"): CompanionMatter {
+function makeCompanionMatter(
+  companionId: string,
+  matterId: string,
+  status: CompanionMatter["status"] = "active",
+): CompanionMatter {
   return {
     matterId,
     companionId,
@@ -284,7 +288,12 @@ function makeCompanionMatter(companionId: string, matterId: string, status: Comp
 
 function makeSnapshot(
   hostId: string,
-  opts?: { dataEpoch?: string; companions?: CompanionSummary[]; companionDefaults?: HostCompanionDefaults; seq?: number },
+  opts?: {
+    dataEpoch?: string;
+    companions?: CompanionSummary[];
+    companionDefaults?: HostCompanionDefaults;
+    seq?: number;
+  },
 ): Snapshot {
   const dataEpoch = opts?.dataEpoch ?? "ep-1";
   const companions = opts?.companions ?? [makeCompanionSummary(hostId, `companion-${hostId}`, { dataEpoch })];
@@ -374,7 +383,9 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
       oldestSeq: 1,
       newestSeq: 1,
     });
-    await cache.putCompanionMatters!(scopeEpoch1Grant1, "companion-1", [makeCompanionMatter("companion-1", "mat-ep1-g1")]);
+    await cache.putCompanionMatters!(scopeEpoch1Grant1, "companion-1", [
+      makeCompanionMatter("companion-1", "mat-ep1-g1"),
+    ]);
     await cache.putCompanionHotMemory!(scopeEpoch1Grant1, {
       companionId: "companion-1",
       markdown: "- secret-ep1-g1\n",
@@ -431,12 +442,18 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     expect(cache.peekCompanionDraft!(scopeEpoch1Grant2, "companion-1")).toBeNull();
     expect(cache.peekCompanionDraft!(scopeEpoch1Local, "companion-1")).toBeNull();
     expect(cache.peekCompanionOutbox!(scopeEpoch2Grant1, "companion-1")).toEqual([]);
-    expect(cache.peekCompanionOutbox!(scopeEpoch1Grant2, "companion-1").map((i) => i.commandId)).toEqual(["cmd-ep1-g2"]);
+    expect(cache.peekCompanionOutbox!(scopeEpoch1Grant2, "companion-1").map((i) => i.commandId)).toEqual([
+      "cmd-ep1-g2",
+    ]);
 
     // Cold IDB reload MUST NOT leak across dataEpoch or grantId
     const cold = createClientCacheStorage();
-    expect((await cold.getCompanionMessages!(scopeEpoch1Grant1, "companion-1"))?.messages[0]?.text).toBe("secret-ep1-g1");
-    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe("secret-ep2-g1");
+    expect((await cold.getCompanionMessages!(scopeEpoch1Grant1, "companion-1"))?.messages[0]?.text).toBe(
+      "secret-ep1-g1",
+    );
+    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe(
+      "secret-ep2-g1",
+    );
     expect(await cold.getCompanionMessages!(scopeEpoch1Grant2, "companion-1")).toBeNull();
     expect(await cold.getCompanionMessages!(scopeEpoch1Local, "companion-1")).toBeNull();
     expect(await cold.getCompanionSummaries!(scopeEpoch1Grant2)).toBeNull();
@@ -444,7 +461,9 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     expect(await cold.getCompanionHotMemory!(scopeEpoch2Grant1, "companion-1")).toBeNull();
     expect(await cold.getCompanionDraft!(scopeEpoch1Grant2, "companion-1")).toBeNull();
     expect(await cold.getCompanionOutbox!(scopeEpoch2Grant1, "companion-1")).toEqual([]);
-    expect((await cold.getCompanionOutbox!(scopeEpoch1Grant2, "companion-1")).map((i) => i.commandId)).toEqual(["cmd-ep1-g2"]);
+    expect((await cold.getCompanionOutbox!(scopeEpoch1Grant2, "companion-1")).map((i) => i.commandId)).toEqual([
+      "cmd-ep1-g2",
+    ]);
 
     // purgeScope removes ALL 6 stores for scopeEpoch1Grant1 while keeping scopeEpoch2Grant1 & scopeEpoch1Grant2
     const purgedKeys: string[] = [];
@@ -467,13 +486,19 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
       }
     }
     // Other scopes remain intact
-    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe("secret-ep2-g1");
-    expect((await cold.getCompanionOutbox!(scopeEpoch1Grant2, "companion-1")).map((i) => i.commandId)).toEqual(["cmd-ep1-g2"]);
+    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe(
+      "secret-ep2-g1",
+    );
+    expect((await cold.getCompanionOutbox!(scopeEpoch1Grant2, "companion-1")).map((i) => i.commandId)).toEqual([
+      "cmd-ep1-g2",
+    ]);
 
     // sweepStaleScopes keeps ONLY scopeEpoch2Grant1, evicts scopeEpoch1Grant2 across IDB & memory
     await cold.sweepStaleScopes(new Set([cacheScopeKey(scopeEpoch2Grant1)]));
     expect(await cold.getCompanionOutbox!(scopeEpoch1Grant2, "companion-1")).toEqual([]);
-    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe("secret-ep2-g1");
+    expect((await cold.getCompanionMessages!(scopeEpoch2Grant1, "companion-1"))?.messages[0]?.text).toBe(
+      "secret-ep2-g1",
+    );
     for (const st of companionDb.stores.values()) {
       for (const rec of st.records.values()) {
         expect(rec.scope).toBe(cacheScopeKey(scopeEpoch2Grant1));
@@ -497,7 +522,12 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
         return Response.json(
           makeSnapshot("h-rot", {
             dataEpoch: currentEpoch,
-            companions: [makeCompanionSummary("h-rot", "companion-1", { dataEpoch: currentEpoch, name: `Companion ${currentEpoch}` })],
+            companions: [
+              makeCompanionSummary("h-rot", "companion-1", {
+                dataEpoch: currentEpoch,
+                name: `Companion ${currentEpoch}`,
+              }),
+            ],
           }),
         );
       }
@@ -535,7 +565,9 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     store.setCompanionScrollAnchor!("companion-1", 1);
 
     expect(store.getCompanionConversation!("companion-1")?.messages[0]?.text).toBe("msg-ep-1");
-    expect(await cache.getCompanionDraft!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1")).not.toBeNull();
+    expect(
+      await cache.getCompanionDraft!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1"),
+    ).not.toBeNull();
 
     // Rotate dataEpoch on server and force 410 resync
     currentEpoch = "ep-2";
@@ -546,8 +578,12 @@ describe("Gate 2 Regression: ramulus-companion-v1 IDB isolation across (hostId, 
     // Old epoch drafts/messages/conversations MUST NOT leak into ep-2 state or IDB
     expect(store.getState().companionDrafts?.["companion-1"]).toBeUndefined();
     expect(store.getCompanionConversation!("companion-1")).toBeUndefined();
-    expect(await cache.getCompanionDraft!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1")).toBeNull();
-    expect(await cache.getCompanionMessages!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1")).toBeNull();
+    expect(
+      await cache.getCompanionDraft!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1"),
+    ).toBeNull();
+    expect(
+      await cache.getCompanionMessages!({ hostId: "h-rot", dataEpoch: "ep-1", grantId: null }, "companion-1"),
+    ).toBeNull();
 
     // Also verify scroll anchor from ep-1 did NOT leak into ep-2 (bug check!)
     expect(store.getCompanionScrollAnchor!("companion-1")).toBeNull();
@@ -636,7 +672,9 @@ describe("Gate 2 Regression: Outbox reconciliation & no silent resend", () => {
     sseCtrl.error(new Error("blip"));
     await vi.waitFor(() => expect(receiptGets).toContain("cmd-unc-1"));
     await vi.waitFor(() =>
-      expect(store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-unc-1")).toBeUndefined(),
+      expect(
+        store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-unc-1"),
+      ).toBeUndefined(),
     );
     expect(commandPosts).toEqual(["cmd-unc-1"]);
 
@@ -668,7 +706,9 @@ describe("Gate 2 Regression: Outbox reconciliation & no silent resend", () => {
     sseCtrl.error(new Error("reload-blip"));
     await vi.waitFor(() => expect(receiptGets).toContain("cmd-crashed-sending"));
     await vi.waitFor(() =>
-      expect(store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-crashed-sending")).toBeUndefined(),
+      expect(
+        store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-crashed-sending"),
+      ).toBeUndefined(),
     );
     expect(await cache.getCompanionOutboxItem!(scope, "cmd-crashed-sending")).toBeNull();
     expect(commandPosts).not.toContain("cmd-crashed-sending");
@@ -694,7 +734,9 @@ describe("Gate 2 Regression: 1.2s silent reconnect grace & 410 cursor_expired an
     const fetchMock: typeof globalThis.fetch = async (input, init) => {
       const url = String(input);
       if (new URL(url).pathname === "/api/snapshot") {
-        return Response.json(makeSnapshot("h-grace", { seq: 25, companions: [makeCompanionSummary("h-grace", "companion-1")] }));
+        return Response.json(
+          makeSnapshot("h-grace", { seq: 25, companions: [makeCompanionSummary("h-grace", "companion-1")] }),
+        );
       }
       if (url.includes("/api/companions/companion-1/messages")) {
         messageQueries.push(url);
@@ -798,9 +840,21 @@ describe("Gate 2 Regression: HostDirectory client_relay edge cases", () => {
     const pairC = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
     const pubC = b64u(new Uint8Array(await crypto.subtle.exportKey("spki", pairC.publicKey)));
 
-    const companionA = makeCompanionSummary("host-a", "companion-a", { dataEpoch: "ep-a", isPrimary: true, name: "Companion A" });
-    const companionB = makeCompanionSummary("host-b", "companion-b", { dataEpoch: "ep-b", isPrimary: false, name: "Companion B" });
-    const companionC = makeCompanionSummary("host-c", "companion-c", { dataEpoch: "ep-c", isPrimary: false, name: "Companion C" });
+    const companionA = makeCompanionSummary("host-a", "companion-a", {
+      dataEpoch: "ep-a",
+      isPrimary: true,
+      name: "Companion A",
+    });
+    const companionB = makeCompanionSummary("host-b", "companion-b", {
+      dataEpoch: "ep-b",
+      isPrimary: false,
+      name: "Companion B",
+    });
+    const companionC = makeCompanionSummary("host-c", "companion-c", {
+      dataEpoch: "ep-c",
+      isPrimary: false,
+      name: "Companion C",
+    });
 
     const snapA = makeSnapshot("host-a", {
       dataEpoch: "ep-a",
@@ -1052,7 +1106,9 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
     const fetchMock: typeof globalThis.fetch = async (input, init) => {
       const url = String(input);
       if (new URL(url).pathname === "/api/snapshot") {
-        return Response.json(makeSnapshot("h-prune", { seq, companions: [makeCompanionSummary("h-prune", "companion-1")] }));
+        return Response.json(
+          makeSnapshot("h-prune", { seq, companions: [makeCompanionSummary("h-prune", "companion-1")] }),
+        );
       }
       if (url.includes("/api/companions/companion-1/messages")) {
         return Response.json({
@@ -1106,7 +1162,9 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
 
     // 1. loadCompanionMessages loads persisted message with clientCommandId="cmd-stale-reload" -> prunes outbox + IDB
     await store.loadCompanionMessages!("companion-1");
-    expect(store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-stale-reload")).toBeUndefined();
+    expect(
+      store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-stale-reload"),
+    ).toBeUndefined();
     expect(await cache.getCompanionOutboxItem!(scope, "cmd-stale-reload")).toBeNull();
 
     // 2. Normal send followed by SSE companion.message.upserted prunes accepted outbox entry immediately
@@ -1127,7 +1185,9 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
       ),
     );
     await vi.waitFor(() =>
-      expect(store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-live-1")).toBeUndefined(),
+      expect(
+        store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-live-1"),
+      ).toBeUndefined(),
     );
     expect(await cache.getCompanionOutboxItem!(scope, "cmd-live-1")).toBeNull();
 
@@ -1151,7 +1211,9 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
     );
     await vi.waitFor(() =>
       expect(
-        store.getState().companionConversations?.["companion-1"]?.messages.some((m) => m.clientCommandId === "cmd-race-1"),
+        store
+          .getState()
+          .companionConversations?.["companion-1"]?.messages.some((m) => m.clientCommandId === "cmd-race-1"),
       ).toBe(true),
     );
     resolveDelayedCommand(
@@ -1164,7 +1226,9 @@ describe("Companion outbox settlement pruning & live phase cleanup", () => {
       }),
     );
     await racePromise;
-    expect(store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-race-1")).toBeUndefined();
+    expect(
+      store.getState().companionOutbox?.["companion-1"]?.find((i) => i.commandId === "cmd-race-1"),
+    ).toBeUndefined();
     expect(await cache.getCompanionOutboxItem!(scope, "cmd-race-1")).toBeNull();
 
     // 4. companion.turn.upserted reaching terminal status clears stale companionPhases[companionId]

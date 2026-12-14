@@ -40,7 +40,11 @@ type PlanCommand = CommandOf<
 >;
 type RunCommand = CommandOf<"workRun.cancel" | "workRun.resume" | "workRun.release">;
 
-export type CompanionTriggerFireHandler = (companionId: string, triggerId: string, scheduledAt: number) => Promise<void> | void;
+export type CompanionTriggerFireHandler = (
+  companionId: string,
+  triggerId: string,
+  scheduledAt: number,
+) => Promise<void> | void;
 
 export interface SchedulerOptions {
   now?: () => number;
@@ -178,7 +182,10 @@ export class Scheduler implements TurnScheduling {
 
   removeCompanionSchedulesForCompanion(companionId: string): void {
     for (const s of this.store.schedules()) {
-      if (s.companionId === companionId || (s.target.kind === "companion_trigger" && s.target.companionId === companionId)) {
+      if (
+        s.companionId === companionId ||
+        (s.target.kind === "companion_trigger" && s.target.companionId === companionId)
+      ) {
         this.removeCompanionTriggerSchedule(s.id);
       }
     }
@@ -440,7 +447,10 @@ export class Scheduler implements TurnScheduling {
   ): boolean {
     if (authorityId === null) return true;
     if (workspaceId === null) {
-      return companionId !== null && (this.options.canDispatchCompanion ? this.options.canDispatchCompanion(authorityId, companionId) : true);
+      return (
+        companionId !== null &&
+        (this.options.canDispatchCompanion ? this.options.canDispatchCompanion(authorityId, companionId) : true)
+      );
     }
     const pairedDispatch = command?.type === "agent.create" && command.pairedDispatch === true;
     return this.options.canDispatch?.(authorityId, workspaceId, "operate", pairedDispatch) === true;

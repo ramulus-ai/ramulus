@@ -10,8 +10,8 @@ import {
   type FileEntry,
   hostFsLocation,
   hostFsRootPath,
-  parseHostFsWorkspaceId,
   parseCompanionFsWorkspaceId,
+  parseHostFsWorkspaceId,
 } from "@ramulus/core";
 import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
@@ -141,7 +141,9 @@ export function FileView({ ws, path, paneId }: { ws: string; path: string; paneI
   const allWorkspaces = useHostTree((s) => s.workspaces);
   const companionId = parseCompanionFsWorkspaceId(ws);
   const hostFs = parseHostFsWorkspaceId(ws);
-  const companionOwner = useHostTree((s) => (companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined));
+  const companionOwner = useHostTree((s) =>
+    companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined,
+  );
   const workspace = companionId || hostFs ? undefined : allWorkspaces.find((w) => w.id === ws);
   const wtFamily = useMemo(() => findWorktreeFamily(workspace, allWorkspaces), [allWorkspaces, workspace]);
   const activeGroupWs = useUi((s) => s.ws);

@@ -1121,7 +1121,12 @@ rl.on("line", (line) => {
           cwd: fx.dir,
           skills: [
             { name: "companion-main", path: "", scope: "user", enabled: false },
-            { name: "companion-main", path: "/repo/.agents/skills/companion-main/SKILL.md", scope: "repo", enabled: true },
+            {
+              name: "companion-main",
+              path: "/repo/.agents/skills/companion-main/SKILL.md",
+              scope: "repo",
+              enabled: true,
+            },
           ],
         },
       ],

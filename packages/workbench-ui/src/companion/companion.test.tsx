@@ -5,14 +5,14 @@
 // Outbox & 1.2s reconnect grace, CompanionStream virtualizer & progress retirement, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
 import { createHostStore } from "@ramulus/client";
-import { DEFAULT_COMPANION_APPEARANCE, type CompanionPublicMessage } from "@ramulus/core";
-import { createI18n, translate } from "@ramulus/i18n";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
+import { type CompanionPublicMessage, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { liveCompanionDestination as companionDestination } from "../destinations/companion.tsx";
+import { companionDestination } from "../destinations/companion.tsx";
 import { plansDestination } from "../destinations/plans.tsx";
 import { createFixtureClient, type FixtureClient } from "../fixtures/index.ts";
 import { HostProvider, useHostTree } from "../host.tsx";
@@ -24,15 +24,15 @@ import { createGroup } from "../state/layout.ts";
 import { defaultShortcutPrefs } from "../state/shortcuts.ts";
 import { createUiStore, UiContext, useUi } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
-import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
-import { filterVisibleStreamMessages, CompanionStream } from "./CompanionStream.tsx";
+import { CompanionStream, filterVisibleStreamMessages } from "./CompanionStream.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
+import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import { useCompanionStream, useCompanionVoice } from "./use-companion.ts";
 
 const disposers: (() => void)[] = [];
@@ -146,7 +146,9 @@ describe("Companion executor settings", () => {
 
 describe("CompanionAvatar layered SVG engine", () => {
   it("renders animated head SVG for Ramulus by default and across all 17 animal species with colorways and accessories", () => {
-    const { container, rerender } = render(<CompanionAvatar appearance={DEFAULT_COMPANION_APPEARANCE} state="idle" size={64} />);
+    const { container, rerender } = render(
+      <CompanionAvatar appearance={DEFAULT_COMPANION_APPEARANCE} state="idle" size={64} />,
+    );
     expect(container.querySelector(".companion-avatar.is-svg")?.getAttribute("data-species")).toBe("ramulus");
     expect(container.querySelector("svg.companion-svg")).not.toBeNull();
 
@@ -426,7 +428,9 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(defaultDialog.textContent).toContain("默认 Companion 身份将自动顺延");
     fireEvent.click(within(defaultDialog).getByRole("button", { name: "删除" }));
 
-    await waitFor(() => expect(ctx.host.getState().companions.some((p) => p.companionId === "companion-ramulus")).toBe(false));
+    await waitFor(() =>
+      expect(ctx.host.getState().companions.some((p) => p.companionId === "companion-ramulus")).toBe(false),
+    );
     expect(ctx.host.getState().primaryCompanionId).toBe("companion-owl");
     expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl");
     expect(ctx.ui.getState().groups["companion@companion-ramulus"]).toBeUndefined();
@@ -440,7 +444,9 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       fireEvent.click(delItem);
       const dlg = await screen.findByRole("dialog", { name: `删除「${remaining.name}」？` });
       fireEvent.click(within(dlg).getByRole("button", { name: "删除" }));
-      await waitFor(() => expect(ctx.host.getState().companions.some((p) => p.companionId === remaining.companionId)).toBe(false));
+      await waitFor(() =>
+        expect(ctx.host.getState().companions.some((p) => p.companionId === remaining.companionId)).toBe(false),
+      );
     }
     expect(ctx.host.getState().companions).toEqual([]);
     expect(ctx.host.getState().primaryCompanionId).toBeNull();
@@ -661,7 +667,9 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       expect(screen.queryByText("Reconnecting to Host… showing cached messages")).toBeNull();
       expect(typeof ctx.host.getState().silentReconnectGrace).toBe("boolean");
       expect(document.querySelector('.companion-typing-bubble[data-tone="working"]')).toBeTruthy();
-      expect(document.querySelectorAll('.companion-typing-bubble[data-tone="working"] .companion-typing-dots > span')).toHaveLength(3);
+      expect(
+        document.querySelectorAll('.companion-typing-bubble[data-tone="working"] .companion-typing-dots > span'),
+      ).toHaveLength(3);
       expect(document.querySelector(".companion-typing-line .shine")).toBeTruthy();
       fireEvent.click(screen.getByRole("button", { name: "trigger-reconnect-notice" }));
       expect(screen.getByText("Reconnecting to Host… showing cached messages")).toBeTruthy();
@@ -1396,7 +1404,9 @@ describe("Companion mode UX overhaul regressions", () => {
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
     await waitFor(() => {
       const companionId = ctx.host.getState().companions[0]?.companionId;
-      expect(companionId && (ctx.host.getState().companionConversations?.[companionId]?.messages.length ?? 0)).toBeGreaterThan(0);
+      expect(
+        companionId && (ctx.host.getState().companionConversations?.[companionId]?.messages.length ?? 0),
+      ).toBeGreaterThan(0);
     });
 
     expect(document.querySelector(".companion-talk-stage")).not.toBeNull();
@@ -1416,7 +1426,12 @@ describe("Companion mode UX overhaul regressions", () => {
     // Replay the exact Codex dual-plane trace sequence: pre-tool narration -> 4 shell calls -> empty text.done -> 5 usage snapshots.
     const rawTrace: Record<string, unknown>[] = [
       { ts: 1000, type: "text.delta", key: "msg_1", delta: "I'm checking the companion's reply " },
-      { ts: 1020, type: "text.done", key: "msg_1", text: "I'm checking the companion's reply and publishing instructions." },
+      {
+        ts: 1020,
+        type: "text.done",
+        key: "msg_1",
+        text: "I'm checking the companion's reply and publishing instructions.",
+      },
       {
         ts: 1100,
         type: "tool.started",

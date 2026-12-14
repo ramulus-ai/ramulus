@@ -1,10 +1,10 @@
 // HTTP REST routes for Knowledge Sources and Spec queries on the Host.
 import {
+  type CompanionTokenPrincipal,
   type DeviceGrant,
   KnowledgeDomain,
   KnowledgeRoutes,
   KnowledgeScope,
-  type CompanionTokenPrincipal,
 } from "@ramulus/core";
 import type { Context, Hono } from "hono";
 import type { AgentPrincipal } from "./application/agents/access.ts";

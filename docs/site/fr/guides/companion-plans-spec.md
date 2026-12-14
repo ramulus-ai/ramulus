@@ -1,23 +1,23 @@
 ---
-title: Pet, Plans (tâches planifiées et webhooks) et Spec
-description: Transformez l'état réel du Host en compagnon expressif avec Pet, automatisez des tâches récurrentes ou déclenchées par webhook dans Plans et révisez vos changements avec Spec.
+title: Companion, Plans (tâches planifiées et webhooks) et Spec
+description: Transformez l'état réel du Host en compagnon expressif avec Companion, automatisez des tâches récurrentes ou déclenchées par webhook dans Plans et révisez vos changements avec Spec.
 section: guides
 order: 4
 ---
 
-# Pet, Plans (tâches planifiées et webhooks) et Spec
+# Companion, Plans (tâches planifiées et webhooks) et Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 Au-delà des fils de codage interactifs, Ramulus intègre trois destinations de première classe pour garder vos projets organisés avant, pendant et entre vos sessions de développement.
 
-## Pet — Un compagnon vivant ancré dans l'état réel
+## Companion — Un compagnon vivant ancré dans l'état réel
 
-Le Pet par défaut s'appelle **Ramulus**. Loin d'être un gadget décoratif, Pet observe l'activité réelle du Host et des Agents, dispose de son propre Workspace personnel (`role: pet`), et peut trier les mises à jour, vous rappeler les approbations en attente ou coordonner des suivis en arrière-plan pour votre compte.
+Le Companion par défaut s'appelle **Ramulus**. Loin d'être un gadget décoratif, Companion observe l'activité réelle du Host et des Agents, dispose de son propre Workspace personnel (`role: companion`), et peut trier les mises à jour, vous rappeler les approbations en attente ou coordonner des suivis en arrière-plan pour votre compte.
 
-- **Expressions fidèles à l'état** : les animations de Pet reflètent l'exécution réelle du Host — calme au repos, concentré en cours de travail, en attente d'attention ou hors ligne.
-- **Frontière de confiance stricte** : les tours de Pet s'exécutent sous un acteur explicite `pet_turn`, avec isolation des contenus non fiables et validations exclusivement humaines pour les actions sensibles.
-- **Création et personnalisation guidées** : configurez la personnalité, le résumé de mémoire, les déclencheurs et l'apparence de Pet grâce à l'assistant guidé Pet.
+- **Expressions fidèles à l'état** : les animations de Companion reflètent l'exécution réelle du Host — calme au repos, concentré en cours de travail, en attente d'attention ou hors ligne.
+- **Frontière de confiance stricte** : les tours de Companion s'exécutent sous un acteur explicite `companion_turn`, avec isolation des contenus non fiables et validations exclusivement humaines pour les actions sensibles.
+- **Création et personnalisation guidées** : configurez la personnalité, le résumé de mémoire, les déclencheurs et l'apparence de Companion grâce à l'assistant guidé Companion.
 
 ## Plans — Automatisations planifiées et webhooks
 

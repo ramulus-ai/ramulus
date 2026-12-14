@@ -1,6 +1,7 @@
 // HTTP routes for Ramulus Computer V2 mounted at `/api/computer/*`.
 // Stateless L1 handler delegating domain/security/media logic to `ComputerCoordinator` & `MediaBroker`.
 import {
+  type CompanionTokenPrincipal,
   ComputerControlEnvelope,
   ComputerHandoffKind,
   ComputerInputAction,
@@ -9,7 +10,6 @@ import {
   ComputerRecordingOptions,
   ComputerSettings,
   type DeviceGrant,
-  type CompanionTokenPrincipal,
   RuntimeSessionLifecycle,
 } from "@ramulus/core";
 import { type Context, Hono } from "hono";
@@ -201,7 +201,9 @@ function actorFrom(c: Context<ComputerEnv>): ComputerActor {
   const access = c.get("access");
   return {
     kind: access?.actorKind ?? "local-operator",
-    actorId: access?.companionPrincipal ? `companion:${access.companionPrincipal.companionId}` : (access?.authorityId ?? "local-operator"),
+    actorId: access?.companionPrincipal
+      ? `companion:${access.companionPrincipal.companionId}`
+      : (access?.authorityId ?? "local-operator"),
     deviceGrant: access?.grant ?? null,
     agentPrincipal: access?.agentPrincipal ?? null,
     companionPrincipal: access?.companionPrincipal ?? null,

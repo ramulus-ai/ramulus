@@ -378,7 +378,9 @@ describe("Guidance-First Environment Injection & Minimal Hard-Redline Intercepti
     expect(companionsListRes.status).toBe(200);
     const companions = (await companionsListRes.json()) as Array<{ companionId: string }>;
     expect(companions.length).toBeGreaterThanOrEqual(1);
-    const companionDetailRes = await appFetch(`/api/companions/${companions[0]!.companionId}`, { headers: workerHeaders });
+    const companionDetailRes = await appFetch(`/api/companions/${companions[0]!.companionId}`, {
+      headers: workerHeaders,
+    });
     expect(companionDetailRes.status).toBe(403);
 
     // 3. Hard human-only redlines MUST STILL return 403 for default worker!

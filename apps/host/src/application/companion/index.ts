@@ -3,12 +3,12 @@
 // (Three-Tier Memory & Compaction, Cross-Host Delegation, 7-Channel Triggers & Notifications, Marketplace).
 import type {
   Command,
-  HostCompanionDefaults,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionPendingPermission,
   CompanionSummary,
   CompanionTokenPrincipal,
+  HostCompanionDefaults,
 } from "@ramulus/core";
 import type { ProfileCatalog } from "@ramulus/profile";
 import type { Context } from "hono";
@@ -377,7 +377,8 @@ export function createCompanionHostModule(options: {
     getMemoryFile: (companionId, relPath) => memory.readFile(companionId, relPath, { recordAccess: true }),
     listMemoryRuns: (companionId) => memory.listRuns(companionId),
     listDelegations: (companionId) => delegation.listDelegations(companionId),
-    getDelegationAttachment: (companionId, delegationId, name) => delegation.getOutboundAttachment(companionId, delegationId, name),
+    getDelegationAttachment: (companionId, delegationId, name) =>
+      delegation.getOutboundAttachment(companionId, delegationId, name),
     relayCreateDelegation: (body) =>
       delegation.relayAccept({
         type: "companion.delegate.relayAccept",
@@ -540,7 +541,9 @@ export function createCompanionHostModule(options: {
     } {
       const companions = registry.listSummaries();
       const primary =
-        companions.find((p) => p.isPrimary && p.status !== "archived") ?? companions.find((p) => p.status !== "archived") ?? null;
+        companions.find((p) => p.isPrimary && p.status !== "archived") ??
+        companions.find((p) => p.status !== "archived") ??
+        null;
       return {
         companionDefaults: defaults.get(),
         companions,

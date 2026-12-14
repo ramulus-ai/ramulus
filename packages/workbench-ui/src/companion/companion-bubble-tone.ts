@@ -138,7 +138,9 @@ function solveLighterInk(hue: number, sat: number, bgHex: string, minContrast: n
  * Derives soft, luminous, WCAG-verified user-bubble palettes from a Companion's colorway, or `null`
  * for neutral/porcelain colorways so the stream uses Ramulus's active theme bubble tokens.
  */
-export function resolveCompanionBubbleTone(palette: Pick<CompanionColorPalette, "coat" | "accent">): CompanionBubbleTone | null {
+export function resolveCompanionBubbleTone(
+  palette: Pick<CompanionColorPalette, "coat" | "accent">,
+): CompanionBubbleTone | null {
   const coatRgb = parseHex(palette.coat);
   const accentRgb = parseHex(palette.accent);
   if (!coatRgb) return null;

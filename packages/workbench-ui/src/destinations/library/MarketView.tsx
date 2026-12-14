@@ -2356,8 +2356,8 @@ export function MarketView({
               type="button"
               className={`library-chip lib-mkt-chip${syncToCompanions ? " is-on" : ""}`}
               aria-pressed={syncToCompanions}
-              aria-label={t("companion.market.targetAllCompanions")}
-              title={t("companion.market.targetAllCompanions")}
+              aria-label={t("companion.scope.targetAllCompanions")}
+              title={t("companion.scope.targetAllCompanions")}
               onClick={() => setSyncToCompanions((v) => !v)}
             >
               <Icon name="companion" cls="xs" />

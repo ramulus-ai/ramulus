@@ -2,7 +2,7 @@
 // (companion, woodland, water), 6-7 curated colorways per species, 14 head-native multi-slot
 // accessories, persona presets, pat reactions and custom-coat shading math.
 import type { CompanionAppearance, CompanionPersona } from "@ramulus/core";
-import { type ExtraCompanionLocale, COMPANION_CATALOG_L10N } from "./catalog-l10n.ts";
+import { COMPANION_CATALOG_L10N, type ExtraCompanionLocale } from "./catalog-l10n.ts";
 
 export type CompanionLocale = "zh-CN" | "zh-TW" | "en" | "ja" | "ko" | "es" | "fr" | "de" | "pt-BR" | "ru";
 export type LocalizedText = Record<CompanionLocale, string>;
@@ -2769,7 +2769,10 @@ export function resolveCompanionAccessories(
 }
 
 /** Toggles one accessory inside a multi-slot loadout (picking `"none"` clears all; same-slot swaps cleanly). */
-export function toggleCompanionAccessory(current: readonly string[], nextId: CompanionAccessoryId): CompanionAccessoryId[] {
+export function toggleCompanionAccessory(
+  current: readonly string[],
+  nextId: CompanionAccessoryId,
+): CompanionAccessoryId[] {
   if (nextId === "none") return [];
   const target = getCompanionAccessory(nextId);
   if (!target.slot || target.id === "none") return [];

@@ -6,14 +6,14 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFile
 import { basename, join, relative, resolve, sep } from "node:path";
 import type {
   CommandOf,
-  HostCompanionDefaults,
-  PeerHostSummary,
   CompanionDelegation,
   CompanionDelegationArtifact,
   CompanionDelegationAttachment,
   CompanionSummary,
   CompanionTokenPrincipal,
   CompanionTurn,
+  HostCompanionDefaults,
+  PeerHostSummary,
 } from "@ramulus/core";
 import type { PeerHostManager } from "../../connections/peers.ts";
 import { newId } from "../../util/ids.ts";
@@ -109,7 +109,10 @@ export class CompanionDelegationService {
   readonly #retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   readonly #retryAttempts = new Map<string, number>();
   readonly #earlyCancelTombstones = new Set<string>();
-  readonly #peerCatalogCache = new Map<string, { defaults: HostCompanionDefaults; companions: CompanionSummary[]; updatedAt: number }>();
+  readonly #peerCatalogCache = new Map<
+    string,
+    { defaults: HostCompanionDefaults; companions: CompanionSummary[]; updatedAt: number }
+  >();
   #closed = false;
 
   constructor(deps: CompanionDelegationServiceDeps) {
@@ -302,9 +305,15 @@ export class CompanionDelegationService {
     };
   }
 
-  private loadRelayAttachmentPayloads(fromCompanionId: string, delegation: CompanionDelegation): RelayAttachmentInput[] {
+  private loadRelayAttachmentPayloads(
+    fromCompanionId: string,
+    delegation: CompanionDelegation,
+  ): RelayAttachmentInput[] {
     if (delegation.attachments.length === 0) return [];
-    const attDir = join(companionDelegationDir(this.#deps.dataDir, fromCompanionId, delegation.delegationId), "attachments");
+    const attDir = join(
+      companionDelegationDir(this.#deps.dataDir, fromCompanionId, delegation.delegationId),
+      "attachments",
+    );
     const out: RelayAttachmentInput[] = [];
     for (const att of delegation.attachments) {
       const safeName = sanitizeLeafName(att.name);
@@ -330,7 +339,10 @@ export class CompanionDelegationService {
     return out;
   }
 
-  async start(cmd: CommandOf<"companion.delegate.start">, principal?: CompanionTokenPrincipal): Promise<CompanionDelegation> {
+  async start(
+    cmd: CommandOf<"companion.delegate.start">,
+    principal?: CompanionTokenPrincipal,
+  ): Promise<CompanionDelegation> {
     if (principal) {
       if (principal.companionId !== cmd.fromCompanionId) {
         throw new CommandError("forbidden", "Companion token does not match fromCompanionId");
@@ -430,7 +442,11 @@ export class CompanionDelegationService {
       this.#deps.repo.saveCompanionDelegation(delegation, { direction: "outbound", opId: cmd.opId ?? null });
       if (cmd.matterId) {
         const matter = this.#deps.repo.companionMatter(cmd.matterId);
-        if (matter && matter.companionId === cmd.fromCompanionId && !matter.linkedDelegationIds.includes(delegationId)) {
+        if (
+          matter &&
+          matter.companionId === cmd.fromCompanionId &&
+          !matter.linkedDelegationIds.includes(delegationId)
+        ) {
           this.#deps.repo.saveCompanionMatter({
             ...matter,
             linkedDelegationIds: [...matter.linkedDelegationIds, delegationId],
@@ -572,7 +588,10 @@ export class CompanionDelegationService {
   async cancel(cmd: CommandOf<"companion.delegate.cancel">): Promise<CompanionDelegation> {
     const existing = this.#deps.repo.companionDelegation(cmd.delegationId);
     if (!existing) throw new CommandError("not_found", `Delegation not found: ${cmd.delegationId}`);
-    if (existing.fromCompanion.companionId !== cmd.companionId && existing.toCompanion.companionId !== cmd.companionId) {
+    if (
+      existing.fromCompanion.companionId !== cmd.companionId &&
+      existing.toCompanion.companionId !== cmd.companionId
+    ) {
       throw new CommandError("forbidden", "Delegation does not belong to specified Companion");
     }
     if (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled") {
@@ -610,7 +629,10 @@ export class CompanionDelegationService {
   async reply(cmd: CommandOf<"companion.delegate.reply">): Promise<CompanionDelegation> {
     const existing = this.#deps.repo.companionDelegation(cmd.delegationId);
     if (!existing) throw new CommandError("not_found", `Delegation not found: ${cmd.delegationId}`);
-    if (existing.fromCompanion.companionId !== cmd.companionId && existing.toCompanion.companionId !== cmd.companionId) {
+    if (
+      existing.fromCompanion.companionId !== cmd.companionId &&
+      existing.toCompanion.companionId !== cmd.companionId
+    ) {
       throw new CommandError("forbidden", "Delegation does not belong to specified Companion");
     }
     if (existing.status !== "needs_input") {
@@ -628,7 +650,11 @@ export class CompanionDelegationService {
         endedAt: null,
       };
       this.#deps.repo.write(() => this.#deps.repo.saveCompanionDelegation(updated));
-      const targetDir = companionDelegationDir(this.#deps.dataDir, updated.toCompanion.companionId, updated.delegationId);
+      const targetDir = companionDelegationDir(
+        this.#deps.dataDir,
+        updated.toCompanion.companionId,
+        updated.delegationId,
+      );
       mkdirSync(targetDir, { recursive: true });
       this.#deps.dispatcher.enqueueDelegateTurn({
         companionId: updated.toCompanion.companionId,
@@ -657,7 +683,10 @@ export class CompanionDelegationService {
     return updated;
   }
 
-  async report(cmd: CommandOf<"companion.delegate.report">, principal?: CompanionTokenPrincipal): Promise<CompanionDelegation> {
+  async report(
+    cmd: CommandOf<"companion.delegate.report">,
+    principal?: CompanionTokenPrincipal,
+  ): Promise<CompanionDelegation> {
     if (
       !principal ||
       principal.role !== "delegate" ||
@@ -737,11 +766,17 @@ export class CompanionDelegationService {
 
     const incoming = cmd.delegation;
     if (incoming.toCompanion.hostId !== this.#deps.hostId) {
-      throw new CommandError("invalid_input", `Target hostId '${incoming.toCompanion.hostId}' does not match this Host`);
+      throw new CommandError(
+        "invalid_input",
+        `Target hostId '${incoming.toCompanion.hostId}' does not match this Host`,
+      );
     }
     const targetCompanion = this.#deps.registry.getCompanion(incoming.toCompanion.companionId);
     if (!targetCompanion || targetCompanion.status === "archived") {
-      throw new CommandError("not_found", `Target Companion not found or archived: ${incoming.toCompanion.companionId}`);
+      throw new CommandError(
+        "not_found",
+        `Target Companion not found or archived: ${incoming.toCompanion.companionId}`,
+      );
     }
 
     const existing = this.#deps.repo.companionDelegation(incoming.delegationId);

@@ -11,12 +11,6 @@ import {
   type AgentScopeFence,
   BrowserRoutes,
   type Command,
-  ComputerRoutes,
-  type ComputerScope,
-  type DeviceGrant,
-  type HostEvent,
-  isCompanionPrincipalReadOnly,
-  type PermissionMode,
   type CompanionGrantCap,
   type CompanionStreamPhase,
   type CompanionTokenPrincipal,
@@ -24,6 +18,12 @@ import {
   type CompanionTraceStreamEvent,
   type CompanionTurnRole,
   type CompanionWorkspaceAccess,
+  ComputerRoutes,
+  type ComputerScope,
+  type DeviceGrant,
+  type HostEvent,
+  isCompanionPrincipalReadOnly,
+  type PermissionMode,
   Routes,
   resolveCompanionWorkspaceAccess,
   type Snapshot,
@@ -1324,7 +1324,11 @@ export class AgentAccessService {
       }
       return false;
     }
-    if (path === "/api/companions" || path === "/api/companions/defaults" || path === "/api/companions/delegation-targets") {
+    if (
+      path === "/api/companions" ||
+      path === "/api/companions/defaults" ||
+      path === "/api/companions/delegation-targets"
+    ) {
       return method === "GET";
     }
     if (path === "/api/knowledge/sources" || path === "/api/knowledge/search") {
@@ -1487,7 +1491,10 @@ export class AgentAccessService {
   }
 
   /** Filters durable SSE events strictly to resources visible to this AgentPrincipal. */
-  visibleEvent(p: AgentPrincipal, event: HostEvent | StreamDelta | CompanionStreamPhase | CompanionTraceStreamEvent): boolean {
+  visibleEvent(
+    p: AgentPrincipal,
+    event: HostEvent | StreamDelta | CompanionStreamPhase | CompanionTraceStreamEvent,
+  ): boolean {
     const fence = p.scopeFence;
     const unfenced = fence === null;
     switch (event.type) {
@@ -1580,7 +1587,10 @@ export class AgentAccessService {
 
   // ── Companion v2.0 turn token enforcement (independent from Agent access) ──
 
-  companionWorkspaceAccessFor(principal: CompanionTokenPrincipal, workspaceId: string): CompanionWorkspaceAccess | "none" {
+  companionWorkspaceAccessFor(
+    principal: CompanionTokenPrincipal,
+    workspaceId: string,
+  ): CompanionWorkspaceAccess | "none" {
     const ws = this.repo.workspace(workspaceId);
     const defaultPolicy = this.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
     return resolveCompanionWorkspaceAccess(
@@ -1629,10 +1639,20 @@ export class AgentAccessService {
     const matchesCompanionId = (companionId: string) => companionId === principal.companionId;
 
     if ("companionId" in cmd && typeof cmd.companionId === "string" && !matchesCompanionId(cmd.companionId)) {
-      return deny("companion_scope_forbidden", `Companion token is scoped to ${principal.companionId}, not ${cmd.companionId}`);
+      return deny(
+        "companion_scope_forbidden",
+        `Companion token is scoped to ${principal.companionId}, not ${cmd.companionId}`,
+      );
     }
-    if ("fromCompanionId" in cmd && typeof cmd.fromCompanionId === "string" && !matchesCompanionId(cmd.fromCompanionId)) {
-      return deny("companion_scope_forbidden", `Companion token is scoped to ${principal.companionId}, not ${cmd.fromCompanionId}`);
+    if (
+      "fromCompanionId" in cmd &&
+      typeof cmd.fromCompanionId === "string" &&
+      !matchesCompanionId(cmd.fromCompanionId)
+    ) {
+      return deny(
+        "companion_scope_forbidden",
+        `Companion token is scoped to ${principal.companionId}, not ${cmd.fromCompanionId}`,
+      );
     }
 
     // Hard human-only redlines (never allowed for any Companion token)
@@ -1666,7 +1686,8 @@ export class AgentAccessService {
 
     // Spec & Knowledge mutations (Main writable + workspace grant on owning source workspace)
     if (cmd.type === "knowledge.source.reindex") {
-      if (!isMainWritable) return deny("companion_scope_forbidden", "Reindexing knowledge requires a writable Companion Main turn");
+      if (!isMainWritable)
+        return deny("companion_scope_forbidden", "Reindexing knowledge requires a writable Companion Main turn");
       if (!cmd.sourceId || !this.companionCanWriteKnowledgeSource(principal, cmd.sourceId)) {
         return deny(
           "companion_workspace_forbidden",
@@ -1676,7 +1697,8 @@ export class AgentAccessService {
       return null;
     }
     if (cmd.type.startsWith("spec.")) {
-      if (!isMainWritable) return deny("companion_scope_forbidden", "Spec mutations require a writable Companion Main turn");
+      if (!isMainWritable)
+        return deny("companion_scope_forbidden", "Spec mutations require a writable Companion Main turn");
       const sourceId =
         "sourceId" in cmd
           ? cmd.sourceId
@@ -1686,7 +1708,10 @@ export class AgentAccessService {
               ? this.repo.specComment(cmd.threadId)?.sourceId
               : undefined;
       if (typeof sourceId === "string" && sourceId && !this.companionCanWriteKnowledgeSource(principal, sourceId)) {
-        return deny("companion_workspace_forbidden", `Companion lacks workspace write access for Spec source ${sourceId}`);
+        return deny(
+          "companion_workspace_forbidden",
+          `Companion lacks workspace write access for Spec source ${sourceId}`,
+        );
       }
       return null;
     }
@@ -1720,7 +1745,9 @@ export class AgentAccessService {
       case "companion.worker.send":
       case "companion.worker.stop":
       case "companion.worker.archive":
-        return isMainWritable ? null : deny("companion_scope_forbidden", "Companion workers require a writable Companion Main turn");
+        return isMainWritable
+          ? null
+          : deny("companion_scope_forbidden", "Companion workers require a writable Companion Main turn");
 
       case "companion.worker.report":
         if (principal.role !== "worker") {
@@ -1734,11 +1761,16 @@ export class AgentAccessService {
       case "companion.delegate.start":
       case "companion.delegate.cancel":
       case "companion.delegate.reply":
-        return isMainWritable ? null : deny("companion_scope_forbidden", "Companion delegation requires a writable Companion Main turn");
+        return isMainWritable
+          ? null
+          : deny("companion_scope_forbidden", "Companion delegation requires a writable Companion Main turn");
 
       case "companion.delegate.report":
         if (principal.role !== "delegate") {
-          return deny("companion_scope_forbidden", "Only a Companion Delegate turn may execute companion.delegate.report");
+          return deny(
+            "companion_scope_forbidden",
+            "Only a Companion Delegate turn may execute companion.delegate.report",
+          );
         }
         if (principal.delegationId && cmd.delegationId !== principal.delegationId) {
           return deny("companion_scope_forbidden", "companion.delegate.report delegationId does not match token");
@@ -1750,7 +1782,9 @@ export class AgentAccessService {
       case "companion.memory.archive":
       case "companion.memory.delete":
       case "companion.memory.organize":
-        return isMainWritable ? null : deny("companion_scope_forbidden", "Companion memory edits require a writable Main turn");
+        return isMainWritable
+          ? null
+          : deny("companion_scope_forbidden", "Companion memory edits require a writable Main turn");
 
       case "companion.matter.create":
       case "companion.matter.update":
@@ -1761,7 +1795,9 @@ export class AgentAccessService {
       case "companion.trigger.enable":
       case "companion.trigger.test":
       case "companion.configure":
-        return isMainWritable ? null : deny("companion_scope_forbidden", "Companion management requires a writable Main turn");
+        return isMainWritable
+          ? null
+          : deny("companion_scope_forbidden", "Companion management requires a writable Main turn");
 
       case "schedule.create": {
         if (!isMainWritable) {
@@ -1814,7 +1850,10 @@ export class AgentAccessService {
           return deny("agent_scope_forbidden", "Controlling agents requires a writable Companion Main turn");
         }
         if (!this.companionCanWriteAgent(principal, cmd.agentId)) {
-          return deny("companion_workspace_forbidden", `Companion lacks workspace write access on agent ${cmd.agentId}`);
+          return deny(
+            "companion_workspace_forbidden",
+            `Companion lacks workspace write access on agent ${cmd.agentId}`,
+          );
         }
         return null;
       }
@@ -1827,9 +1866,15 @@ export class AgentAccessService {
           return deny("companion_scope_forbidden", "Cross-Host delegation is disabled for this Companion");
         }
         if (cmd.fromAgentId && !this.companionCanWriteAgent(principal, cmd.fromAgentId)) {
-          return deny("companion_workspace_forbidden", `Companion lacks workspace write access on agent ${cmd.fromAgentId}`);
+          return deny(
+            "companion_workspace_forbidden",
+            `Companion lacks workspace write access on agent ${cmd.fromAgentId}`,
+          );
         }
-        if (cmd.targetWorkspaceId && this.companionWorkspaceAccessFor(principal, cmd.targetWorkspaceId) !== "workspace") {
+        if (
+          cmd.targetWorkspaceId &&
+          this.companionWorkspaceAccessFor(principal, cmd.targetWorkspaceId) !== "workspace"
+        ) {
           return deny("companion_workspace_forbidden", `Companion lacks workspace access on ${cmd.targetWorkspaceId}`);
         }
         if (
@@ -1849,14 +1894,23 @@ export class AgentAccessService {
           return deny("agent_scope_forbidden", "Orchestration DAGs require a writable Companion Main turn");
         }
         if (cmd.fromAgentId && !this.companionCanWriteAgent(principal, cmd.fromAgentId)) {
-          return deny("companion_workspace_forbidden", `Companion lacks workspace write access on agent ${cmd.fromAgentId}`);
+          return deny(
+            "companion_workspace_forbidden",
+            `Companion lacks workspace write access on agent ${cmd.fromAgentId}`,
+          );
         }
         for (const node of cmd.nodes) {
           if (node.targetHostId && node.targetHostId !== this.hostId && !principal.allowCrossHostDelegation) {
             return deny("companion_scope_forbidden", "Cross-Host delegation is disabled for this Companion");
           }
-          if (node.targetWorkspaceId && this.companionWorkspaceAccessFor(principal, node.targetWorkspaceId) !== "workspace") {
-            return deny("companion_workspace_forbidden", `Companion lacks workspace access on ${node.targetWorkspaceId}`);
+          if (
+            node.targetWorkspaceId &&
+            this.companionWorkspaceAccessFor(principal, node.targetWorkspaceId) !== "workspace"
+          ) {
+            return deny(
+              "companion_workspace_forbidden",
+              `Companion lacks workspace access on ${node.targetWorkspaceId}`,
+            );
           }
           if (
             node.createWorktree?.sourceWorkspaceId &&
@@ -1884,7 +1938,10 @@ export class AgentAccessService {
           (!this.companionCanWriteAgent(principal, assignment.fromAgent.agentId) &&
             !(assignment.toAgent && this.companionCanWriteAgent(principal, assignment.toAgent.agentId)))
         ) {
-          return deny("companion_workspace_forbidden", "Assignment is outside this Companion's writable workspace scope");
+          return deny(
+            "companion_workspace_forbidden",
+            "Assignment is outside this Companion's writable workspace scope",
+          );
         }
         return null;
       }
@@ -1894,17 +1951,26 @@ export class AgentAccessService {
           return deny("agent_scope_forbidden", "Cross-agent questions require a writable Companion Main turn");
         }
         if (cmd.fromAgentId && !this.companionCanWriteAgent(principal, cmd.fromAgentId)) {
-          return deny("companion_workspace_forbidden", `Companion lacks workspace write access on agent ${cmd.fromAgentId}`);
+          return deny(
+            "companion_workspace_forbidden",
+            `Companion lacks workspace write access on agent ${cmd.fromAgentId}`,
+          );
         }
         if (!this.companionCanWriteAgent(principal, cmd.toAgentId)) {
-          return deny("companion_workspace_forbidden", `Companion lacks workspace write access on agent ${cmd.toAgentId}`);
+          return deny(
+            "companion_workspace_forbidden",
+            `Companion lacks workspace write access on agent ${cmd.toAgentId}`,
+          );
         }
         return null;
       }
 
       case "agent.reply": {
         if (!isMainWritable) {
-          return deny("agent_scope_forbidden", "Replying to cross-agent questions requires a writable Companion Main turn");
+          return deny(
+            "agent_scope_forbidden",
+            "Replying to cross-agent questions requires a writable Companion Main turn",
+          );
         }
         const q = this.repo.crossQuestion(cmd.questionId);
         if (
@@ -1912,7 +1978,10 @@ export class AgentAccessService {
           (!this.companionCanWriteAgent(principal, q.toAgent.agentId) &&
             !this.companionCanWriteAgent(principal, q.fromAgent.agentId))
         ) {
-          return deny("companion_workspace_forbidden", "Cross-agent question is outside this Companion's writable scope");
+          return deny(
+            "companion_workspace_forbidden",
+            "Cross-agent question is outside this Companion's writable scope",
+          );
         }
         return null;
       }
@@ -1948,13 +2017,19 @@ export class AgentAccessService {
 
       case "computer.session.open": {
         if (!isMainWritable || !principal.computerScope) {
-          return deny("companion_scope_forbidden", "Computer control requires a writable Companion Main turn with Computer access");
+          return deny(
+            "companion_scope_forbidden",
+            "Computer control requires a writable Companion Main turn with Computer access",
+          );
         }
         if (
           cmd.isolationMode === "allow_foreground" &&
           (principal.computerScope.virtualDisplayOnly || principal.computerScope.isolationMode !== "allow_foreground")
         ) {
-          return deny("companion_scope_forbidden", "Foreground Computer mode is not permitted by this Companion's Computer scope");
+          return deny(
+            "companion_scope_forbidden",
+            "Foreground Computer mode is not permitted by this Companion's Computer scope",
+          );
         }
         if (cmd.workspaceId && this.companionWorkspaceAccessFor(principal, cmd.workspaceId) === "none") {
           return deny("companion_workspace_forbidden", `Companion lacks workspace access on ${cmd.workspaceId}`);
@@ -1967,7 +2042,10 @@ export class AgentAccessService {
       case "computer.handoff.request":
       case "computer.handoff.cancel": {
         if (!isMainWritable || !principal.computerScope) {
-          return deny("companion_scope_forbidden", "Computer control requires a writable Companion Main turn with Computer access");
+          return deny(
+            "companion_scope_forbidden",
+            "Computer control requires a writable Companion Main turn with Computer access",
+          );
         }
         const session = this.repo.computerSession(cmd.sessionId);
         const companionActorId = `companion:${principal.companionId}`;
@@ -2046,7 +2124,11 @@ export class AgentAccessService {
     if (path === Routes.events && method === "GET") return true;
     if ((path === Routes.snapshot || path === Routes.executorModels) && method === "GET") return true;
     if (path.startsWith("/api/receipts/") && method === "GET") return true;
-    if (path === "/api/companions" || path === "/api/companions/defaults" || path === "/api/companions/delegation-targets") {
+    if (
+      path === "/api/companions" ||
+      path === "/api/companions/defaults" ||
+      path === "/api/companions/delegation-targets"
+    ) {
       return method === "GET";
     }
 
@@ -2276,7 +2358,10 @@ export class AgentAccessService {
       case "companion.triggerRun.created":
         return event.run.companionId === principal.companionId;
       case "companion.delegation.upserted":
-        return event.delegation.fromCompanion.companionId === principal.companionId || event.delegation.toCompanion.companionId === principal.companionId;
+        return (
+          event.delegation.fromCompanion.companionId === principal.companionId ||
+          event.delegation.toCompanion.companionId === principal.companionId
+        );
       case "companion.memory.run.upserted":
         return event.run.companionId === principal.companionId;
       case "companion.memory.updated":
@@ -2287,7 +2372,9 @@ export class AgentAccessService {
       case "companion.trace.entry":
         return event.companionId === principal.companionId;
       case "workspace.upserted":
-        return principal.role !== "delegate" && this.companionWorkspaceAccessFor(principal, event.workspace.id) !== "none";
+        return (
+          principal.role !== "delegate" && this.companionWorkspaceAccessFor(principal, event.workspace.id) !== "none"
+        );
       case "workspace.deleted":
         return principal.role !== "delegate";
       case "agent.upserted":
@@ -2369,7 +2456,8 @@ export class AgentAccessService {
       case "run.upserted":
         return (
           isMain &&
-          (event.run.workspaceId === null || this.companionWorkspaceAccessFor(principal, event.run.workspaceId) !== "none")
+          (event.run.workspaceId === null ||
+            this.companionWorkspaceAccessFor(principal, event.run.workspaceId) !== "none")
         );
       default:
         return false;
@@ -2541,7 +2629,9 @@ export class AgentAccessService {
         const canSeeComputers = agentPrincipal
           ? this.canObserveComputer(agentPrincipal)
           : companionPrincipal
-            ? companionIsMain && !isCompanionPrincipalReadOnly(companionPrincipal) && Boolean(companionPrincipal.computerScope)
+            ? companionIsMain &&
+              !isCompanionPrincipalReadOnly(companionPrincipal) &&
+              Boolean(companionPrincipal.computerScope)
             : deviceGrant
               ? deviceGrant.capabilities.includes("computer")
               : true;

@@ -105,8 +105,10 @@ export class SchedulingRepo implements SchedulingStore {
 
   saveSchedule(record: ScheduleRecord): void {
     const { schedule } = record;
-    const companionId = schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
-    const triggerId = schedule.triggerId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.triggerId : null);
+    const companionId =
+      schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
+    const triggerId =
+      schedule.triggerId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.triggerId : null);
     this.db
       .stmt<[string, string | null, string | null, string | null, number | null, number, string]>(
         `INSERT INTO schedules (id, workspace_id, companion_id, trigger_id, next_at, is_deleted, data) VALUES (?, ?, ?, ?, ?, ?, ?)

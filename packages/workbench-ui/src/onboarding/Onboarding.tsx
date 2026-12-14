@@ -3,19 +3,19 @@
 import "./onboarding.css";
 import "../workbench/new-agent-orchestration.css";
 import { type HostSourceSummary, newCommandId } from "@ramulus/client";
+import { COMPANION_SPECIES, defaultPersonaForSpecies, getCompanionSpecies } from "@ramulus/companion";
 import {
   type CapabilityRoutingSettings,
+  type CompanionAppearance,
   DEFAULT_LIBRARY_SETTINGS,
   type DiscoveredLocalService,
   type ExecutorId,
   type ExecutorInfo,
-  type CompanionAppearance,
   type RoleArchetype,
   type Workspace,
 } from "@ramulus/core";
 import type { Locale, MessageKey } from "@ramulus/i18n";
 import { getLocaleMeta } from "@ramulus/i18n/runtime";
-import { defaultPersonaForSpecies, getCompanionSpecies, COMPANION_SPECIES } from "@ramulus/companion";
 import {
   type FormEvent,
   type RefObject,
@@ -29,6 +29,13 @@ import {
   useRef,
   useState,
 } from "react";
+import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
+import {
+  useCompanionActions,
+  useCompanionSummary,
+  usePatReaction,
+  useSelectedCompanionConfig,
+} from "../companion/use-companion.ts";
 import { extractPairingCode } from "../connection.tsx";
 import { EXECUTOR_NAMES } from "../destinations/library/shared.tsx";
 import { formatUserError } from "../errors.ts";
@@ -39,8 +46,6 @@ import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, ExecLogo, Icon, type IconName, Kbd, ProviderLogo } from "../icons.tsx";
 import { activeCloudUser, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
-import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
-import { usePatReaction, useCompanionActions, useCompanionSummary, useSelectedCompanionConfig } from "../companion/use-companion.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { openAddCredentialDialog } from "../settings/accounts/AccountsPage.tsx";
 import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
@@ -95,9 +100,9 @@ import { archetypeIcon, archetypeLabel, openLibrarySection, ROLE_ARCHETYPES } fr
 import { useExecutorInventory } from "../workbench/use-executor-catalog.ts";
 import {
   AtmospherePreview,
+  CompanionSanctuaryArt,
   HostBridgeArt,
   type OnboardingProfile,
-  CompanionSanctuaryArt,
   RailLayoutPreview,
   ReadyBloomArt,
   TypographyPreviewArt,
@@ -254,7 +259,9 @@ export function Onboarding() {
   const resolvedLocale = useLocale();
   const systemLocale = useSystemLocale();
   const companionSummary = useCompanionSummary(null);
-  const { config: loadedCompanionConfig } = useSelectedCompanionConfig(companionSummary.primaryCompanion?.companionId ?? null);
+  const { config: loadedCompanionConfig } = useSelectedCompanionConfig(
+    companionSummary.primaryCompanion?.companionId ?? null,
+  );
   const companionPersona = loadedCompanionConfig?.persona ?? companionSummary.config?.persona;
   const { configure, createCompanion, pauseCompanion, resumeCompanion } = useCompanionActions();
   const creatingCompanionRef = useRef(false);
@@ -333,9 +340,12 @@ export function Onboarding() {
           ? companionSummary.appearance.accessoryId
           : selectedSpecies.defaultAccessoryId,
       customCoatColor: null,
-      customImage: selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
+      customImage:
+        selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
       customImageKind:
-        selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
+        selectedSpecies.id === companionSummary.appearance.speciesId
+          ? companionSummary.appearance.customImageKind
+          : null,
     }),
     [colorwayId, companionSummary.appearance, selectedSpecies],
   );
@@ -610,7 +620,8 @@ export function Onboarding() {
       const sp = getCompanionSpecies(next.species);
       const basePersona = defaultPersonaForSpecies(sp.id, companionSummary.locale);
       const cleanName = next.name.trim() || basePersona.name;
-      const targetCompanionId = companionSummary.primaryCompanion?.companionId ?? companionSummary.companion?.companionId;
+      const targetCompanionId =
+        companionSummary.primaryCompanion?.companionId ?? companionSummary.companion?.companionId;
       if (!targetCompanionId) {
         if (!next.enabled || creatingCompanionRef.current) return;
         creatingCompanionRef.current = true;
@@ -661,10 +672,13 @@ export function Onboarding() {
           speciesId: sp.id,
           colorwayId: next.colorway,
           accessoryId:
-            sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.accessoryId : sp.defaultAccessoryId,
+            sp.id === companionSummary.appearance.speciesId
+              ? companionSummary.appearance.accessoryId
+              : sp.defaultAccessoryId,
           customCoatColor: null,
           customImage: sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-          customImageKind: sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
+          customImageKind:
+            sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
         },
         persona: {
           name: cleanName,
@@ -721,7 +735,9 @@ export function Onboarding() {
     const nextColorway = sp.defaultColorwayId;
     const prevDefault = getCompanionSpecies(speciesId).defaultPersona[companionSummary.locale].name;
     const nextName =
-      !companionName.trim() || companionName.trim() === prevDefault ? sp.defaultPersona[companionSummary.locale].name : companionName;
+      !companionName.trim() || companionName.trim() === prevDefault
+        ? sp.defaultPersona[companionSummary.locale].name
+        : companionName;
     setSpeciesId(sp.id);
     setColorwayId(nextColorway);
     setCompanionName(nextName);
@@ -1864,7 +1880,9 @@ function LookAndCompanionStep({
             <span>{t("ob.look.companionSec")}</span>
             <div className="ob-sec-acts">
               <button type="button" className="link-btn" onClick={onToggleShowAll}>
-                {showAllSpecies ? t("ob.companion.lessSpecies") : t("ob.companion.moreSpecies", { n: COMPANION_SPECIES.length })}
+                {showAllSpecies
+                  ? t("ob.companion.lessSpecies")
+                  : t("ob.companion.moreSpecies", { n: COMPANION_SPECIES.length })}
               </button>
               <button
                 type="button"
@@ -2334,7 +2352,11 @@ function WorkspaceLayoutStep({
               >
                 <span className="ob-rail-chip-ic" aria-hidden="true">
                   {companionReady ? (
-                    <CompanionAvatar appearance={companionAppearance} state={companionEnabled ? "idle" : "sleeping"} size={18} />
+                    <CompanionAvatar
+                      appearance={companionAppearance}
+                      state={companionEnabled ? "idle" : "sleeping"}
+                      size={18}
+                    />
                   ) : (
                     <Icon name="companion" cls="xs" />
                   )}

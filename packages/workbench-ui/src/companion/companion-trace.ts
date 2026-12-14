@@ -2,7 +2,7 @@
 // coalesces fragmented `text.delta` / `reasoning.delta` chunks, pairs `tool.started` + `tool.done`
 // by `callId`, infers semantic ToolKind & readable titles/locations, extracts token usage, and
 // projects the turn into standard Workbench `Entry[]` for unified `<ThreadView>` rendering.
-import type { ItemOf, Location, CompanionPublicMessage, CompanionTurn, ToolKind, Turn, TurnUsage } from "@ramulus/core";
+import type { CompanionPublicMessage, CompanionTurn, ItemOf, Location, ToolKind, Turn, TurnUsage } from "@ramulus/core";
 import {
   type Activity,
   type Entry,
@@ -162,7 +162,8 @@ function shortenPathsInText(text: string, companionWorkspacePath?: string | null
   }
   return out.replace(
     /(^|[\s'"=])(\/(?:Users|home)\/[^/\s'"]+\/[^\s'"]+)/g,
-    (_, prefix: string, matchedPath: string) => `${prefix}${relativizeCompanionPath(matchedPath, companionWorkspacePath).display}`,
+    (_, prefix: string, matchedPath: string) =>
+      `${prefix}${relativizeCompanionPath(matchedPath, companionWorkspacePath).display}`,
   );
 }
 
@@ -595,7 +596,15 @@ export function buildCompanionTurnThreadEntries(input: {
   includePrompt?: boolean;
   isLive?: boolean;
 }): Entry[] {
-  const { turn, steps, publishedMessages = [], usage, companionWorkspacePath, includePrompt = true, isLive = false } = input;
+  const {
+    turn,
+    steps,
+    publishedMessages = [],
+    usage,
+    companionWorkspacePath,
+    includePrompt = true,
+    isLive = false,
+  } = input;
   const agentId = `companion-turn:${turn.turnId}`;
   const turnId = turn.turnId;
   const baseTs = turn.startedAt ?? turn.queuedAt;

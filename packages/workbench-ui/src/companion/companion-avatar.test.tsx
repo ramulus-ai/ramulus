@@ -3,13 +3,13 @@
 // 4-tier Custom Avatar rendering (still, stickers, spritesheet, layered_svg),
 // and LookStudio + CustomAvatarWorkshop interactive workflows.
 import { createHostStore } from "@ramulus/client";
-import { DEFAULT_COMPANION_APPEARANCE, type CompanionAppearance, type CompanionCustomAvatar } from "@ramulus/core";
-import { createI18n, translate } from "@ramulus/i18n";
 import { encodeCompanionShareCode, LEGACY_8X11_SPRITESHEET_SPEC } from "@ramulus/companion";
+import { type CompanionAppearance, type CompanionCustomAvatar, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
+import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { liveCompanionDestination as companionDestination } from "../destinations/companion.tsx";
+import { companionDestination } from "../destinations/companion.tsx";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -18,8 +18,8 @@ import { ShellContext } from "../shell/context.ts";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
-import { LookStudio } from "./LookStudio.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { LookStudio } from "./LookStudio.tsx";
 
 const disposers: (() => void)[] = [];
 
@@ -165,7 +165,12 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
     // Panda renders high-contrast eye-patch face + dark ears
     rerender(
       <CompanionAvatar
-        appearance={{ ...DEFAULT_COMPANION_APPEARANCE, speciesId: "panda", colorwayId: "classic", accessoryId: "bandaid" }}
+        appearance={{
+          ...DEFAULT_COMPANION_APPEARANCE,
+          speciesId: "panda",
+          colorwayId: "classic",
+          accessoryId: "bandaid",
+        }}
         state="wave"
         motion="hero"
         size={120}
@@ -292,16 +297,22 @@ describe("LookStudio & CustomAvatarWorkshop interactive workflows", () => {
     // 9 pose buttons render and update stage pose immediately
     const thinkingBtn = await screen.findByRole("button", { name: "思考" });
     fireEvent.click(thinkingBtn);
-    expect(document.querySelector(".companion-studio-stage .companion-avatar")?.getAttribute("data-state")).toBe("thinking");
+    expect(document.querySelector(".companion-studio-stage .companion-avatar")?.getAttribute("data-state")).toBe(
+      "thinking",
+    );
 
     const celebrateBtn = screen.getByRole("button", { name: "庆祝" });
     fireEvent.click(celebrateBtn);
-    expect(document.querySelector(".companion-studio-stage .companion-avatar")?.getAttribute("data-state")).toBe("celebrate");
+    expect(document.querySelector(".companion-studio-stage .companion-avatar")?.getAttribute("data-state")).toBe(
+      "celebrate",
+    );
 
     // Motion temperament switcher updates Host appearance
     const floatyBtn = screen.getByRole("button", { name: "轻盈漂浮" });
     fireEvent.click(floatyBtn);
-    await waitFor(() => expect(host.getState().companionConfigs?.["companion-ramulus"]?.appearance.motionStyle).toBe("floaty"));
+    await waitFor(() =>
+      expect(host.getState().companionConfigs?.["companion-ramulus"]?.appearance.motionStyle).toBe("floaty"),
+    );
 
     // Multi-slot accessory stacking: beret (head) + flower (ear) both stay equipped
     const beretBtn = screen.getByRole("button", { name: /陶艺贝雷帽/ });

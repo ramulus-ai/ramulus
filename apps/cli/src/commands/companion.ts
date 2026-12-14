@@ -2,7 +2,12 @@
 // Supports `--json`, `--companion <companionId|slug>`, `--command-id <id>`, Pinned Agent Mode, and exit codes 0..6 (`EXIT_CONFLICT` on 409).
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
-import type { HostClient, CompanionAvatarUploadPayload, CompanionClient, CompanionDelegationTarget } from "@ramulus/client";
+import type {
+  CompanionAvatarUploadPayload,
+  CompanionClient,
+  CompanionDelegationTarget,
+  HostClient,
+} from "@ramulus/client";
 import {
   type CommandOf,
   CompanionAvatarFrameMode,
@@ -342,7 +347,9 @@ async function resolveCompanionId(client: HostClient, parsed: ParsedArgs, env: N
   }
 
   const primary =
-    companions.find((p) => p.isPrimary && p.status !== "archived") ?? companions.find((p) => p.status !== "archived") ?? companions[0];
+    companions.find((p) => p.isPrimary && p.status !== "archived") ??
+    companions.find((p) => p.status !== "archived") ??
+    companions[0];
   if (!primary) {
     throw new CliError({
       exitCode: EXIT_NOT_FOUND,
@@ -404,12 +411,16 @@ async function resolveDelegationTarget(client: HostClient, rawTo: string): Promi
   if (colonIdx > 0) {
     const hostPart = trimmed.slice(0, colonIdx).trim();
     const companionPart = trimmed.slice(colonIdx + 1).trim();
-    const match = targets.find((t) => t.hostId === hostPart && (t.companionId === companionPart || t.slug === companionPart));
+    const match = targets.find(
+      (t) => t.hostId === hostPart && (t.companionId === companionPart || t.slug === companionPart),
+    );
     if (match) {
       return { hostId: match.hostId, dataEpoch: match.dataEpoch, companionId: match.companionId };
     }
     const localCompanions: CompanionSummary[] = await companionClient.list().catch(() => []);
-    const localMatch = localCompanions.find((p) => p.hostId === hostPart && (p.companionId === companionPart || p.slug === companionPart));
+    const localMatch = localCompanions.find(
+      (p) => p.hostId === hostPart && (p.companionId === companionPart || p.slug === companionPart),
+    );
     if (localMatch) {
       return { hostId: localMatch.hostId, dataEpoch: localMatch.dataEpoch, companionId: localMatch.companionId };
     }
@@ -526,7 +537,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       { name: "id", type: "string", required: true, description: "Idempotent publication operation ID (8..128 chars)" },
       { name: "intent", type: "string", required: true, description: "progress | answer | question | alert | digest" },
       { name: "mood", type: "string", description: "Optional Companion mood tag" },
-      { name: "artifact", type: "string[]", description: "Artifact file path relative to <companionDir> or outputDirectory" },
+      {
+        name: "artifact",
+        type: "string[]",
+        description: "Artifact file path relative to <companionDir> or outputDirectory",
+      },
       { name: "name", type: "string[]", description: "Display filename paired with --artifact" },
       { name: "mime", type: "string[]", description: "MIME type paired with --artifact" },
       { name: "ref", type: "string[]", description: "Deep-link reference (<kind:id> or JSON CompanionMessageRef)" },
@@ -820,7 +835,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "worker list",
     summary: "List Companion Worker sessions",
-    usage: "ramulus companion worker list [--companion <companionId|slug>] [--matter <id>] [--status <status>] [--json]",
+    usage:
+      "ramulus companion worker list [--companion <companionId|slug>] [--matter <id>] [--status <status>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "matter", type: "string", description: "Filter by Matter ID" },
@@ -833,7 +849,10 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       const target = await resolveSingleTarget(parsed, env);
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
-        const workers = await requireCompanionClient(target.client).workers(companionId, matterId ? { matterId } : undefined);
+        const workers = await requireCompanionClient(target.client).workers(
+          companionId,
+          matterId ? { matterId } : undefined,
+        );
         const filtered = statusFilter ? workers.filter((w) => w.status === statusFilter) : workers;
         return {
           data: filtered,
@@ -915,7 +934,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.worker.send", { companionId, workerId, text }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.worker.send",
+            { companionId, workerId, text },
+            flagStr(parsed, "command-id"),
+          ),
           "companion worker send",
         );
         return { data: receipt.result, receipt };
@@ -946,7 +969,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.worker.stop", { companionId, workerId }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.worker.stop",
+            { companionId, workerId },
+            flagStr(parsed, "command-id"),
+          ),
           "companion worker stop",
         );
         return { data: receipt.result, receipt };
@@ -977,7 +1004,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.worker.archive", { companionId, workerId }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.worker.archive",
+            { companionId, workerId },
+            flagStr(parsed, "command-id"),
+          ),
           "companion worker archive",
         );
         return { data: receipt.result, receipt };
@@ -1011,7 +1042,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus companion worker report --status <done|partial|failed> --summary <s> [--artifact <path>]",
+          message:
+            "Usage: ramulus companion worker report --status <done|partial|failed> --summary <s> [--artifact <path>]",
         });
       }
       const artifacts = flagList(parsed, "artifact")
@@ -1081,7 +1113,12 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       "ramulus companion delegate start --to <hostId:companionId|slug> --title <t> --brief <b> [--attachment <path> --name <n> --mime <type>]... [--matter <id>] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
-      { name: "to", type: "string", required: true, description: "Target Companion (<hostId:companionId|slug> or <companionId|slug>)" },
+      {
+        name: "to",
+        type: "string",
+        required: true,
+        description: "Target Companion (<hostId:companionId|slug> or <companionId|slug>)",
+      },
       { name: "title", type: "string", required: true, description: "Short delegation title" },
       { name: "brief", type: "string", required: true, description: "Self-contained delegation brief" },
       { name: "matter", type: "string", description: "Associated Matter ID" },
@@ -1286,7 +1323,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.delegate.cancel", { companionId, delegationId }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.delegate.cancel",
+            { companionId, delegationId },
+            flagStr(parsed, "command-id"),
+          ),
           "companion delegate cancel",
         );
         return { data: receipt.result, receipt };
@@ -1310,7 +1351,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       { name: "artifact", type: "string[]", description: "Result artifact file path (repeatable)" },
       { name: "name", type: "string[]", description: "Display name paired with --artifact" },
       { name: "mime", type: "string[]", description: "MIME type paired with --artifact" },
-      { name: "delegation", type: "string", description: "Delegation ID (defaults to RAMULUS_COMPANION_DELEGATION_ID)" },
+      {
+        name: "delegation",
+        type: "string",
+        description: "Delegation ID (defaults to RAMULUS_COMPANION_DELEGATION_ID)",
+      },
       { name: "id", type: "string", description: "Optional idempotent opId" },
     ],
     mutating: true,
@@ -1371,7 +1416,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "matter list",
     summary: "List Companion Matters",
-    usage: "ramulus companion matter list [--companion <companionId|slug>] [--status active|blocked|resolved|archived] [--json]",
+    usage:
+      "ramulus companion matter list [--companion <companionId|slug>] [--status active|blocked|resolved|archived] [--json]",
     flags: [COMPANION_FLAG, { name: "status", type: "string", description: "Filter by status" }],
     requiredCapabilities: ["context.read"],
     handler: async ({ parsed, env }) => {
@@ -1717,7 +1763,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     mutating: true,
     requiredCapabilities: ["companion.memory"],
     handler: async ({ parsed, args, env }) => {
-      const tierRaw = flagStr(parsed, "tier") ?? (flagStr(parsed, "path")?.toUpperCase() === "MEMORY.MD" ? "hot" : "warm");
+      const tierRaw =
+        flagStr(parsed, "tier") ?? (flagStr(parsed, "path")?.toUpperCase() === "MEMORY.MD" ? "hot" : "warm");
       if (tierRaw !== "hot" && tierRaw !== "warm") {
         throw new CliError({
           exitCode: EXIT_USAGE,
@@ -1808,7 +1855,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.pin", { companionId, relPath, pinned }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.memory.pin",
+            { companionId, relPath, pinned },
+            flagStr(parsed, "command-id"),
+          ),
           "companion memory pin",
         );
         return { data: receipt.result ?? { relPath, pinned }, receipt };
@@ -1822,7 +1873,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "memory archive",
     summary: "Archive a warm Companion memory topic file into memory/.archive/YYYY-MM.md",
-    usage: "ramulus companion memory archive <topic|memory/topic.md> [--reason <...>] [--companion <companionId|slug>] [--json]",
+    usage:
+      "ramulus companion memory archive <topic|memory/topic.md> [--reason <...>] [--companion <companionId|slug>] [--json]",
     flags: [COMPANION_FLAG, { name: "reason", type: "string", description: "Optional archival reason" }],
     mutating: true,
     requiredCapabilities: ["companion.memory"],
@@ -1877,7 +1929,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.delete", { companionId, relPath }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.memory.delete",
+            { companionId, relPath },
+            flagStr(parsed, "command-id"),
+          ),
           "companion memory delete",
         );
         return { data: receipt.result, receipt };
@@ -1891,10 +1947,15 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "memory organize",
     summary: "Run deterministic hard-expiry sweep or silent P4 memory consolidation",
-    usage: "ramulus companion memory organize [--mode sweep|extract] [--force] [--companion <companionId|slug>] [--json]",
+    usage:
+      "ramulus companion memory organize [--mode sweep|extract] [--force] [--companion <companionId|slug>] [--json]",
     flags: [
       COMPANION_FLAG,
-      { name: "mode", type: "string", description: "sweep (0-LLM expiry + index) | extract (default, + P4 consolidation)" },
+      {
+        name: "mode",
+        type: "string",
+        description: "sweep (0-LLM expiry + index) | extract (default, + P4 consolidation)",
+      },
       { name: "force", type: "boolean", description: "Bypass cooldown for silent extraction" },
     ],
     mutating: true,
@@ -1948,7 +2009,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.memory.rollback", { companionId, runId }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.memory.rollback",
+            { companionId, runId },
+            flagStr(parsed, "command-id"),
+          ),
           "companion memory rollback",
         );
         return { data: receipt.result, receipt };
@@ -2170,7 +2235,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.trigger.upsert", { companionId, trigger }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.trigger.upsert",
+            { companionId, trigger },
+            flagStr(parsed, "command-id"),
+          ),
           "companion watch add",
         );
         return { data: receipt.result, receipt };
@@ -2550,7 +2619,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "send",
     summary: "Send a user message to a Companion (queues or steers Main Session)",
-    usage: "ramulus companion send [--companion <companionId|slug>] [--mode queue|steer] [--matter <id>] [--ref <kind:id>]... <text>",
+    usage:
+      "ramulus companion send [--companion <companionId|slug>] [--mode queue|steer] [--matter <id>] [--ref <kind:id>]... <text>",
     flags: [
       COMPANION_FLAG,
       { name: "mode", type: "string", description: "queue (default) | steer" },
@@ -2663,7 +2733,11 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
       try {
         const companionId = await resolveCompanionId(target.client, parsed, env);
         const receipt = assertReceiptAccepted(
-          await target.client.command("companion.configure", { companionId, patch: { pinned } }, flagStr(parsed, "command-id")),
+          await target.client.command(
+            "companion.configure",
+            { companionId, patch: { pinned } },
+            flagStr(parsed, "command-id"),
+          ),
           "companion pin",
         );
         return {
@@ -2924,7 +2998,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus companion permission answer [--companion <id>] --decision allow|allow_always|deny <requestId>",
+          message:
+            "Usage: ramulus companion permission answer [--companion <id>] --decision allow|allow_always|deny <requestId>",
         });
       }
       if (rawDecision !== "allow" && rawDecision !== "allow_always" && rawDecision !== "deny") {
@@ -2973,7 +3048,8 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
     family: "companion",
     subcommand: "artifacts",
     summary: "List published artifacts for a Companion (optionally filtered by turn or message)",
-    usage: "ramulus companion artifacts [--companion <companionId|slug>] [--turn <turnId>] [--message <messageId>] [--json]",
+    usage:
+      "ramulus companion artifacts [--companion <companionId|slug>] [--turn <turnId>] [--message <messageId>] [--json]",
     flags: [
       COMPANION_FLAG,
       { name: "turn", type: "string", description: "Filter by turnId" },

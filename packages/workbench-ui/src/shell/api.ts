@@ -2,9 +2,14 @@
 
 import type { HostStore } from "@ramulus/client";
 import { isBlockingAttention, isCompanionFsWorkspaceId } from "@ramulus/core";
+import {
+  companionIdOfTabKey,
+  companionTalkKey,
+  companionViewOfTabKey,
+  isCompanionViewTabKey,
+} from "../companion/keys.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
-import { isCompanionViewTabKey, companionIdOfTabKey, companionTalkKey, companionViewOfTabKey } from "../companion/keys.ts";
 import type { WorkbenchPlatform } from "../platform.ts";
 import type { SettingPageId } from "../settings/registry.ts";
 import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
@@ -634,7 +639,11 @@ export function createShellApi(o: {
     return first?.companionId ?? "-";
   };
   const scope = (s = get(), dest: DestId = s.dest) =>
-    dest === "workbench" ? `workbench@${s.ws ?? "-"}` : dest === "companion" ? `companion@${companionScopeId(s)}` : dest;
+    dest === "workbench"
+      ? `workbench@${s.ws ?? "-"}`
+      : dest === "companion"
+        ? `companion@${companionScopeId(s)}`
+        : dest;
   const scopeTarget = (s: UiState, dest: DestId): string | null => {
     if (dest === "companion") {
       const id = companionScopeId(s);
@@ -729,7 +738,9 @@ export function createShellApi(o: {
       const currentCompanionId = dest === "companion" ? companionScopeId(current) : null;
       const matchedCompanion =
         tabCompanionId && tabCompanionId !== currentCompanionId
-          ? (host.getState().allCompanions ?? host.getState().companions ?? []).find((p) => p.companionId === tabCompanionId)
+          ? (host.getState().allCompanions ?? host.getState().companions ?? []).find(
+              (p) => p.companionId === tabCompanionId,
+            )
           : undefined;
       const mountedGroup = current.groups[scope(current, dest)];
       const explicitPane = opt.paneId && mountedGroup ? findPane(mountedGroup, opt.paneId) : undefined;
@@ -749,7 +760,8 @@ export function createShellApi(o: {
         current.dest === dest &&
         (dest !== "workbench" || nextWs === current.ws) &&
         (dest !== "companion" || !tabCompanionId || tabCompanionId === currentCompanionId);
-      const isCompanionHomeTab = dest === "companion" && (key.startsWith("companion-talk:") || key.startsWith("companion-empty:"));
+      const isCompanionHomeTab =
+        dest === "companion" && (key.startsWith("companion-talk:") || key.startsWith("companion-empty:"));
       const computeNextGroup = (g: Group, state: UiState): Group => {
         if (allowSplit && normalizedSplit) {
           const target = (opt.paneId && findPane(g, opt.paneId)) || focusedPane(g);

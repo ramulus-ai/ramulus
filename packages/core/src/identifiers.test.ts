@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { companionPreviewText } from "./companion.ts";
 import {
   classifyPrefixedEntityId,
+  companionMessageRefToRamulusUri,
   contextRefFromRamulusUri,
   contextRefToRamulusUri,
   degradeRamulusMarkup,
@@ -16,13 +18,11 @@ import {
   parseRamulusDirectiveLine,
   parseRamulusUri,
   parseSessionIdentifier,
-  companionMessageRefToRamulusUri,
   scopeIdentifier,
   shortenIdentifier,
   splitHostScope,
   unscopeIdentifier,
 } from "./identifiers.ts";
-import { companionPreviewText } from "./companion.ts";
 
 describe("@ramulus/core unified identifiers, sessions, URIs, and envelopes", () => {
   it("handles multi-Host scoping and optical shortening", () => {
@@ -184,7 +184,10 @@ describe("@ramulus/core unified identifiers, sessions, URIs, and envelopes", () 
       ["ramulus://report/rep-1?assignment=asgn-1", { kind: "report", reportId: "rep-1", assignmentId: "asgn-1" }],
       ["ramulus://question/xq-1", { kind: "question", questionId: "xq-1" }],
       ["ramulus://companion/h-1/companion-ram", { kind: "companion", hostId: "h-1", companionId: "companion-ram" }],
-      ["ramulus://matter/q4-launch?companion=companion-ram", { kind: "matter", slugOrId: "q4-launch", companionId: "companion-ram" }],
+      [
+        "ramulus://matter/q4-launch?companion=companion-ram",
+        { kind: "matter", slugOrId: "q4-launch", companionId: "companion-ram" },
+      ],
       [
         "ramulus://spec/ks-1/changes/auth/proposal.md?change=spc-1",
         { kind: "spec", sourceId: "ks-1", relPath: "changes/auth/proposal.md", changeId: "spc-1" },

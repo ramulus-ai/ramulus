@@ -3,10 +3,9 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { open, readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
+import { MAX_AVATAR_PACK_BYTES } from "@ramulus/companion";
 import {
   AttachmentKind,
-  type DeviceGrant,
-  isCompanionPrincipalReadOnly,
   CompanionAvatarCrop,
   CompanionAvatarFrameMode,
   CompanionAvatarMotionStyle,
@@ -17,8 +16,9 @@ import {
   CompanionSpriteSheetSpec,
   type CompanionTokenPrincipal,
   companionFsWorkspaceId,
+  type DeviceGrant,
+  isCompanionPrincipalReadOnly,
 } from "@ramulus/core";
-import { MAX_AVATAR_PACK_BYTES } from "@ramulus/companion";
 import type { Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
@@ -88,7 +88,11 @@ function handleCompanionError(c: Context, err: unknown, fail: CompanionRouteHelp
   return fail(c, 500, "internal_error", err instanceof Error ? err.message : String(err));
 }
 
-function requireCompanionReadAccess(c: Context, helpers: CompanionRouteHelpers, targetCompanionId?: string): Response | null {
+function requireCompanionReadAccess(
+  c: Context,
+  helpers: CompanionRouteHelpers,
+  targetCompanionId?: string,
+): Response | null {
   const grant = helpers.grantOf(c);
   if (grant && !grant.capabilities.includes("read")) {
     return helpers.fail(c, 403, "forbidden", "Device grant does not include read permission");
@@ -425,7 +429,10 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     selector: z.string().max(512).nullable().optional(),
     lineCount: z.number().int().nonnegative().nullable().optional(),
   });
-  const MultipartCompanionAttachmentMeta = JsonCompanionAttachmentUpload.omit({ dataBase64: true, thumbBase64: true }).partial();
+  const MultipartCompanionAttachmentMeta = JsonCompanionAttachmentUpload.omit({
+    dataBase64: true,
+    thumbBase64: true,
+  }).partial();
   const COMPANION_ATTACHMENT_UPLOAD_BODY_BYTES = 70 * 1024 * 1024;
 
   app.post("/api/companions/:companionId/attachments", limitBody(COMPANION_ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
@@ -566,8 +573,16 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
       return fail(c, 403, "forbidden", "Device grant does not include operate permission");
     }
     const companionPrincipal = helpers.companionPrincipalOf(c);
-    if (companionPrincipal && (companionPrincipal.role !== "main" || isCompanionPrincipalReadOnly(companionPrincipal))) {
-      return fail(c, 403, "companion_scope_forbidden", "Uploading a Companion avatar requires a writable Companion Main turn");
+    if (
+      companionPrincipal &&
+      (companionPrincipal.role !== "main" || isCompanionPrincipalReadOnly(companionPrincipal))
+    ) {
+      return fail(
+        c,
+        403,
+        "companion_scope_forbidden",
+        "Uploading a Companion avatar requires a writable Companion Main turn",
+      );
     }
     try {
       const companion = companionService.registry.requireCompanion(companionId);
@@ -1088,7 +1103,11 @@ export function registerCompanionRoutes<E extends { Variables: Record<string, un
     if (denied) return denied;
     try {
       if (companionService.stage23?.getDelegationAttachment) {
-        const att = companionService.stage23.getDelegationAttachment(companionId, c.req.param("delegationId"), c.req.param("name"));
+        const att = companionService.stage23.getDelegationAttachment(
+          companionId,
+          c.req.param("delegationId"),
+          c.req.param("name"),
+        );
         return new Response(new Uint8Array(att.bytes), {
           status: 200,
           headers: {

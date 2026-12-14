@@ -3,16 +3,21 @@
 // 2.5D spherical gaze parallax, organic blinking, Host-backed custom avatars (still/animated,
 // multi-state stickers, custom spritesheets, and layered SVG puppets), plus legacy customImage.
 import "./companion-avatar.css";
-import type { CompanionAppearance, CompanionAvatarMotionStyle, CompanionCustomAvatar, CompanionPoseState } from "@ramulus/core";
 import {
   getCompanionAccessory,
   getCompanionSpecies,
-  resolveCustomPoseSlot,
   resolveCompanionAccessories,
   resolveCompanionPalette,
+  resolveCustomPoseSlot,
 } from "@ramulus/companion";
+import type {
+  CompanionAppearance,
+  CompanionAvatarMotionStyle,
+  CompanionCustomAvatar,
+  CompanionPoseState,
+} from "@ramulus/core";
 import { type CSSProperties, memo, useId, useMemo } from "react";
-import { AccessoryGradientDefs, DEFAULT_CUSTOM_ANCHORS, CompanionAccessoriesLayer } from "./accessories.tsx";
+import { AccessoryGradientDefs, CompanionAccessoriesLayer, DEFAULT_CUSTOM_ANCHORS } from "./accessories.tsx";
 import { useCompanionAvatarAssetUrls } from "./companion-avatar-assets.ts";
 import { useOrganicBlink } from "./companion-motion.ts";
 import { SPECIES_ANCHORS, SPECIES_RIG_META, SpeciesArtwork } from "./species.tsx";
@@ -210,7 +215,8 @@ export const CompanionAvatar = memo(function CompanionAvatar({
   const species = getCompanionSpecies(appearance.speciesId);
   const accessoryIds = useMemo(() => resolveCompanionAccessories(appearance), [appearance]);
   const palette = useMemo(() => resolveCompanionPalette(appearance), [appearance]);
-  const motionStyle: CompanionAvatarMotionStyle = appearance.customAvatar?.motionStyle ?? appearance.motionStyle ?? "poised";
+  const motionStyle: CompanionAvatarMotionStyle =
+    appearance.customAvatar?.motionStyle ?? appearance.motionStyle ?? "poised";
   const eyeStyle = appearance.eyeStyle ?? "default";
 
   const customAvatar = appearance.customAvatar ?? null;
@@ -298,7 +304,9 @@ export const CompanionAvatar = memo(function CompanionAvatar({
             style={baseStyle}
             aria-hidden="true"
           >
-            {motion === "hero" && customAvatar.frameMode === "cutout" ? <span className="companion-layer-shadow" /> : null}
+            {motion === "hero" && customAvatar.frameMode === "cutout" ? (
+              <span className="companion-layer-shadow" />
+            ) : null}
             <span className="companion-custom-frame" data-frame={customAvatar.frameMode}>
               <span className={`companion-custom-sheet${animateRow ? " is-anim" : ""}`} style={spriteStyle} />
             </span>
@@ -455,7 +463,9 @@ export const CompanionAvatar = memo(function CompanionAvatar({
           style={baseStyle}
           aria-hidden="true"
         >
-          {motion === "hero" && customAvatar.frameMode === "cutout" ? <span className="companion-layer-shadow" /> : null}
+          {motion === "hero" && customAvatar.frameMode === "cutout" ? (
+            <span className="companion-layer-shadow" />
+          ) : null}
           <span className="companion-custom-frame" data-frame={customAvatar.frameMode}>
             <img
               className="companion-custom-img"
@@ -668,7 +678,13 @@ export const CompanionAvatar = memo(function CompanionAvatar({
         </span>
 
         {/* Layer 6: Pure HTML emotion & state micro-FX overlay */}
-        <CompanionStateFxOverlay pose={effectivePose} palette={palette} motion="hero" patTier={patTier} compact={compact} />
+        <CompanionStateFxOverlay
+          pose={effectivePose}
+          palette={palette}
+          motion="hero"
+          patTier={patTier}
+          compact={compact}
+        />
       </span>
     );
   }
@@ -739,7 +755,13 @@ export const CompanionAvatar = memo(function CompanionAvatar({
           />
         </g>
       </svg>
-      <CompanionStateFxOverlay pose={effectivePose} palette={palette} motion="calm" patTier={patTier} compact={compact} />
+      <CompanionStateFxOverlay
+        pose={effectivePose}
+        palette={palette}
+        motion="calm"
+        patTier={patTier}
+        compact={compact}
+      />
     </span>
   );
 });

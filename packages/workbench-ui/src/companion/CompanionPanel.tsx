@@ -1,12 +1,8 @@
 // Companion right sidebar (`DestDef.right`): Companion Overview (activity), Files (reused Workbench `FilesPanel`),
 // and session-first Computer Control.
 import "./companion-dest-styles.ts";
+import { resolveCompanionPalette } from "@ramulus/companion";
 import {
-  type ComputerIsolationMode,
-  ComputerScope,
-  type ComputerSession,
-  defaultCompanionExecutor,
-  type FileEntry,
   type CompanionArtifact,
   type CompanionDelegation,
   type CompanionMatter,
@@ -14,11 +10,15 @@ import {
   type CompanionSummary,
   type CompanionTriggerRule,
   type CompanionTurn,
+  type ComputerIsolationMode,
+  ComputerScope,
+  type ComputerSession,
   companionExecutorSettings,
   companionFsWorkspaceId,
   companionPreviewText,
+  defaultCompanionExecutor,
+  type FileEntry,
 } from "@ramulus/core";
-import { resolveCompanionPalette } from "@ramulus/companion";
 import { Component, type CSSProperties, type ErrorInfo, memo, type ReactNode, useMemo, useRef, useState } from "react";
 import { ComputerPermissionsCard, useComputerReadiness } from "../computer/ComputerPermissionsCard.tsx";
 import { useHostTree } from "../host.tsx";
@@ -42,9 +42,11 @@ import { computerKey, graphKey, wsAndRest } from "../workbench/keys.ts";
 import { resolveModel } from "../workbench/model/composer.ts";
 import { FilesPanel } from "../workbench/Right.tsx";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
-import { formatShortDuration, turnStatusKey } from "./display-status.ts";
-import { openCompanionViewTab } from "./keys.ts";
-import { classifyCompanionArtifactPreview, CompanionArtifactPreviewModal, companionArtifactIcon } from "./CompanionArtifactPreviewModal.tsx";
+import {
+  CompanionArtifactPreviewModal,
+  classifyCompanionArtifactPreview,
+  companionArtifactIcon,
+} from "./CompanionArtifactPreviewModal.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { openCompanionDelegationWizard } from "./CompanionDelegationWizard.tsx";
@@ -54,9 +56,10 @@ import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import { CompanionWorkspacesPane } from "./CompanionWorkspacesPane.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
 import { useCompanionComposerListening, useCompanionGaze, useTurnCelebrate } from "./companion-motion.ts";
+import { formatShortDuration, turnStatusKey } from "./display-status.ts";
+import { openCompanionViewTab } from "./keys.ts";
 import {
   toCompanionRef,
-  usePatReaction,
   useCompanionActions,
   useCompanionArtifacts,
   useCompanionDelegations,
@@ -69,6 +72,7 @@ import {
   useCompanionTriggers,
   useCompanionTurns,
   useCompanionWorkers,
+  usePatReaction,
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
 
@@ -375,14 +379,6 @@ function formatShortWhen(ts: number, locale: string): string {
   return d.toLocaleDateString(locale, { month: "short", day: "numeric" });
 }
 
-function formatClock(ts: number, locale: string): string {
-  const d = new Date(ts);
-  const now = new Date();
-  const time = d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
-  if (d.toDateString() === now.toDateString()) return time;
-  return `${d.toLocaleDateString(locale, { month: "short", day: "numeric" })} ${time}`;
-}
-
 function useCompanionEffectiveRuntimeLabel(companion: CompanionSummary): string {
   const api = useShell();
   const { config, hostDefaults } = useSelectedCompanionConfig(companion.companionId);
@@ -517,8 +513,6 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
       questions={questions}
       onOpenHistory={() => setRoute({ kind: "history" })}
       onOpenQuestion={(messageId) => setRoute({ kind: "question", messageId })}
-      onOpenDelegation={(delegationId) => setRoute({ kind: "delegation", delegationId })}
-      onOpenMatter={(matterId) => setRoute({ kind: "matter", matterId })}
     />
   );
 }
@@ -664,20 +658,15 @@ function ActivityOverview({
   questions,
   onOpenHistory,
   onOpenQuestion,
-  onOpenDelegation,
-  onOpenMatter,
 }: {
   companion: CompanionSummary;
   turns: readonly CompanionTurn[];
   questions: readonly CompanionPublicMessage[];
   onOpenHistory: () => void;
   onOpenQuestion: (messageId: string) => void;
-  onOpenDelegation: (delegationId: string) => void;
-  onOpenMatter: (matterId: string) => void;
 }) {
   const api = useShell();
   const t = useT();
-  const locale = useLocale();
   const { setView, openPanel, peekRun } = useCompanionActions();
   const { hostGroups } = useCompanionsDirectory();
   const { activeTurn, cancelTurn } = useCompanionTurns(companion.companionId, 40);
@@ -699,7 +688,9 @@ function ActivityOverview({
     () =>
       memoryRuns
         .filter((r) => r.status === "needs_confirmation")
-        .flatMap((r) => r.conflicts.filter((c) => c.status === "pending").map((c) => ({ runId: r.runId, conflict: c }))),
+        .flatMap((r) =>
+          r.conflicts.filter((c) => c.status === "pending").map((c) => ({ runId: r.runId, conflict: c })),
+        ),
     [memoryRuns],
   );
   const recentTurns = turns.slice(0, 5);
@@ -841,7 +832,7 @@ function ActivityOverview({
                   subtitle={
                     w.workspaceRef
                       ? `${t("companion.worker.readonlyWorkspace")} · ${w.workspaceRef.branch ?? w.workspaceRef.path ?? w.workspaceRef.workspaceId}`
-                      : w.latestProgress ?? undefined
+                      : (w.latestProgress ?? undefined)
                   }
                   tooltip={w.latestProgress ?? w.title}
                   meta={t(`companion.worker.status.${w.status}`)}
@@ -930,7 +921,12 @@ function ActivityOverview({
               <button
                 type="button"
                 className="btn xs ghost"
-                onClick={() => openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => openPanel("memory") })}
+                onClick={() =>
+                  openCompanionTriggerWizard(api, {
+                    companionId: companion.companionId,
+                    onSaved: () => openPanel("memory"),
+                  })
+                }
               >
                 <Icon name="bolt" cls="xs" />
                 <span>{t("companion.panel.newTrigger")}</span>
@@ -1316,7 +1312,11 @@ function CompanionWorkDelegationsPane({ companion }: { companion: CompanionSumma
           ) : null}
         </PanelSection>
 
-        <PanelSection title={t("companion.worker.title")} count={liveWorkers.length} defaultOpen={liveWorkers.length > 0}>
+        <PanelSection
+          title={t("companion.worker.title")}
+          count={liveWorkers.length}
+          defaultOpen={liveWorkers.length > 0}
+        >
           {liveWorkers.length === 0 ? (
             <p className="companion-quiet-note">{t("companion.panel.bentoEmpty")}</p>
           ) : (
@@ -1441,15 +1441,15 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
   const t = useT();
   const locale = useLocale();
   const { setView, openFile } = useCompanionActions();
+  const { overview, files, runs, organizeMemory, rollbackMemoryRun, resolveMemoryConflict } = useCompanionMemory(
+    companion.companionId,
+  );
   const {
-    overview,
-    files,
-    runs,
-    organizeMemory,
-    rollbackMemoryRun,
-    resolveMemoryConflict,
-  } = useCompanionMemory(companion.companionId);
-  const { triggers, enableTrigger, testTrigger, refresh: refreshTriggers } = useCompanionTriggers(companion.companionId);
+    triggers,
+    enableTrigger,
+    testTrigger,
+    refresh: refreshTriggers,
+  } = useCompanionTriggers(companion.companionId);
   const [organizing, setOrganizing] = useState(false);
 
   const hotUsed = overview?.hotBytes ?? 0;
@@ -1539,17 +1539,19 @@ function CompanionMemoryTriggersPane({ companion }: { companion: CompanionSummar
             {files.length === 0 ? (
               <p className="companion-quiet-note">{t("companion.memory.emptyTitle")}</p>
             ) : (
-              files.slice(0, 8).map((f) => (
-                <PanelRow
-                  key={f.relPath}
-                  icon={f.tier === "hot" ? "spark" : f.pinned ? "pin" : "read"}
-                  iconTone={f.secretWarning ? "error" : f.tier === "hot" ? "brand" : "muted"}
-                  title={f.title || f.topic}
-                  subtitle={f.summary || f.relPath}
-                  meta={f.accessCount > 0 ? `${f.accessCount}×` : undefined}
-                  onClick={() => openFile(f.relPath, { companionId: companion.companionId })}
-                />
-              ))
+              files
+                .slice(0, 8)
+                .map((f) => (
+                  <PanelRow
+                    key={f.relPath}
+                    icon={f.tier === "hot" ? "spark" : f.pinned ? "pin" : "read"}
+                    iconTone={f.secretWarning ? "error" : f.tier === "hot" ? "brand" : "muted"}
+                    title={f.title || f.topic}
+                    subtitle={f.summary || f.relPath}
+                    meta={f.accessCount > 0 ? `${f.accessCount}×` : undefined}
+                    onClick={() => openFile(f.relPath, { companionId: companion.companionId })}
+                  />
+                ))
             )}
           </div>
 
@@ -1684,7 +1686,11 @@ function CompanionFilesView({
   const locale = useLocale();
   const status = useCompanionStatus(companion);
   const { setView, openStudio } = useCompanionActions();
-  const { artifacts, loading: artifactsLoading, refresh: refreshArtifacts } = useCompanionArtifacts(companion.companionId);
+  const {
+    artifacts,
+    loading: artifactsLoading,
+    refresh: refreshArtifacts,
+  } = useCompanionArtifacts(companion.companionId);
   const [subTab, setSubTab] = useState<"files" | "artifacts" | "computer">(initialSubTab);
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
   const compactPath = formatWorkspacePath(companion.workspacePath) || companion.workspacePath;
@@ -1924,7 +1930,9 @@ function CompanionComputerPane({ companion }: { companion: CompanionSummary }) {
       const res = await configure(companion.companionId, { computerScope: next });
       if (!res.error) {
         triggerHaptic(api.platform, api.ui, "selection");
-        api.overlays.toast(t(next ? "companion.computer.scopeEnabled" : "companion.computer.scopeDisabled"), { kind: "ok" });
+        api.overlays.toast(t(next ? "companion.computer.scopeEnabled" : "companion.computer.scopeDisabled"), {
+          kind: "ok",
+        });
         await refresh();
       }
     } finally {
@@ -2027,7 +2035,9 @@ function CompanionComputerPane({ companion }: { companion: CompanionSummary }) {
                       <Icon name="chev" cls="xs companion-comp-sess-chev" />
                     </button>
 
-                    {sess.handoff?.reason ? <p className="companion-comp-handoff-callout">{sess.handoff.reason}</p> : null}
+                    {sess.handoff?.reason ? (
+                      <p className="companion-comp-handoff-callout">{sess.handoff.reason}</p>
+                    ) : null}
 
                     <div className="companion-comp-sess-bar">
                       {isHandoff ? (
@@ -2088,7 +2098,11 @@ function CompanionComputerPane({ companion }: { companion: CompanionSummary }) {
         {!config ? (
           <InspectorLoading label={t("conv.loading")} />
         ) : (
-          <section className="companion-panel-card companion-comp-hero" data-tone={heroTone} aria-label={t("companion.panel.computer")}>
+          <section
+            className="companion-panel-card companion-comp-hero"
+            data-tone={heroTone}
+            aria-label={t("companion.panel.computer")}
+          >
             <div className="companion-comp-hero-head">
               <span className="companion-comp-hero-ic" data-tone={heroTone} aria-hidden="true">
                 <Icon name="monitor" cls="sm" />
@@ -2158,7 +2172,9 @@ function CompanionComputerPane({ companion }: { companion: CompanionSummary }) {
                         </button>
                       ))}
                     </fieldset>
-                    <p className="companion-comp-mode-hint">{t(`companion.computer.modeDesc.${scope.isolationMode}`)}</p>
+                    <p className="companion-comp-mode-hint">
+                      {t(`companion.computer.modeDesc.${scope.isolationMode}`)}
+                    </p>
                   </div>
                 </Disclosure>
               </>
@@ -2198,7 +2214,11 @@ function CompanionFilesSubtabs({
   const thumb = useSlidingThumb<HTMLFieldSetElement>(subTab, { active: visible, measureDeps: artifactsCount });
   return (
     <div className="companion-panel-subtabs">
-      <fieldset ref={thumb.trackRef} className="seg companion-panel-subtabs-seg" aria-label={t("companion.panel.filesComputer")}>
+      <fieldset
+        ref={thumb.trackRef}
+        className="seg companion-panel-subtabs-seg"
+        aria-label={t("companion.panel.filesComputer")}
+      >
         <span ref={thumb.thumbRef} className="rm-seg-thumb" aria-hidden="true" />
         <button ref={thumb.setItemRef("files")} type="button" aria-pressed={subTab === "files"} onClick={onSelectFiles}>
           <Icon name="folder" cls="xs" />

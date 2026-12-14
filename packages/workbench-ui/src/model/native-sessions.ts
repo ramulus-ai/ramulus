@@ -1,10 +1,10 @@
 import type { HostState } from "@ramulus/client";
 import {
   type Agent,
+  type CompanionSummary,
   type HistorySessionSummary,
   type NativeRef,
   type ParsedSessionIdentifier,
-  type CompanionSummary,
   splitHostScope,
   unscopeIdentifier,
 } from "@ramulus/core";
@@ -69,7 +69,9 @@ export function indexNativeSessions(
     for (const ref of agentNativeSessions(agent).prior) register(ref, true, false);
   }
   for (const companion of state?.allCompanions ?? state?.companions ?? []) {
-    const cfg = state?.companionConfigs?.[companion.companionId] ?? state?.companionConfigs?.[unscopeIdentifier(companion.companionId)];
+    const cfg =
+      state?.companionConfigs?.[companion.companionId] ??
+      state?.companionConfigs?.[unscopeIdentifier(companion.companionId)];
     if (cfg?.nativeRef) add(cfg.nativeRef, companion.companionId, companion.hostId, { kind: "companion", companion });
   }
   for (const session of history ?? []) {

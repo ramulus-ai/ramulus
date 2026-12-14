@@ -2,7 +2,7 @@
 // allows Companion's Workspaces panel, Files/Changes views, and sibling split tabs inside Companion Stage
 // to attach structured `CompanionMessageRef` chips (and optional starter prompts) directly into Companion's draft.
 import type { HostState } from "@ramulus/client";
-import { isCompanionFsWorkspaceId, type CompanionMessageRef, unscopeIdentifier } from "@ramulus/core";
+import { type CompanionMessageRef, isCompanionFsWorkspaceId, unscopeIdentifier } from "@ramulus/core";
 import { useSyncExternalStore } from "react";
 import type { IconName } from "../icons.tsx";
 import { keyArg, keyType, type ShellApi } from "../shell/api.ts";
@@ -151,7 +151,10 @@ export function attachRefToCompanionComposer(
  * Derives a soft contextual `CompanionMessageRef` from a borrowed Workbench tab currently open
  * in a sibling split pane inside Companion Stage (so Companion automatically knows what you're looking at).
  */
-export function deriveStageContextRef(tabKey: string | null | undefined, host: HostState): CompanionStageContextItem | null {
+export function deriveStageContextRef(
+  tabKey: string | null | undefined,
+  host: HostState,
+): CompanionStageContextItem | null {
   if (!tabKey) return null;
   const type = keyType(tabKey);
   const arg = keyArg(tabKey);

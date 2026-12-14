@@ -365,7 +365,10 @@ export function validateCompanionDirectoryCandidate(
     return { ok: false, code: "path_collision", reason: "Directory path cannot be empty.", conflictPath: "" };
   }
 
-  const checkEqualOnly = (target: string | null | undefined, label: string): CompanionDirectoryValidationResult | null => {
+  const checkEqualOnly = (
+    target: string | null | undefined,
+    label: string,
+  ): CompanionDirectoryValidationResult | null => {
     if (!target) return null;
     const norm = normalizeCanonicalPath(target, ci);
     if (candidate === norm) {

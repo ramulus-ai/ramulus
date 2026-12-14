@@ -5,12 +5,12 @@ import { companionPreviewText } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildQuoteExcerpt } from "./companion/companion-reply-quote.ts";
 import { createFixtureClient } from "./fixtures/index.ts";
 import { HostProvider } from "./host.tsx";
 import { I18nProvider } from "./i18n.tsx";
 import { Markdown, parseMarkdown, stabilizeStreamingMarkdown } from "./markdown.tsx";
 import { stripMarkdownLine } from "./markdown-extensions.ts";
-import { buildQuoteExcerpt } from "./companion/companion-reply-quote.ts";
 import { webPlatform } from "./platform.ts";
 import { createShellApi, type ShellApi } from "./shell/api.ts";
 import { ShellContext } from "./shell/context.ts";
@@ -292,7 +292,9 @@ describe("Stream previews, reasoning peeks, QueueDock, and Companion excerpts st
     expect(buildQuoteExcerpt("**注意：**请先检查 `markdown.tsx` 中的 `my_var_name`")).toBe(
       "注意：请先检查 markdown.tsx 中的 my_var_name",
     );
-    expect(companionPreviewText("**注意：**检查 `my_var_name` 和 **「配置」**")).toBe("注意：检查 my_var_name 和 「配置」");
+    expect(companionPreviewText("**注意：**检查 `my_var_name` 和 **「配置」**")).toBe(
+      "注意：检查 my_var_name 和 「配置」",
+    );
   });
 
   it("renders nested bold inline code cleanly in CompactInlineText without leaking **", () => {

@@ -3,12 +3,12 @@
 import type { ConnectionStatus, HostSourceSummary, HostStore, HostSyncWarning } from "@ramulus/client";
 import type { RouteKind } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { companionIdOfTabKey } from "../companion/keys.ts";
 import { getHostSourceForSession } from "../computer/host-helpers.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { classifyUserError, formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
-import { companionIdOfTabKey } from "../companion/keys.ts";
 import type { PlatformKind } from "../platform.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { useShell } from "../shell/context.ts";
@@ -556,7 +556,9 @@ function useActiveHostSource(): {
   const api = useShell();
   const destId = useUi((s) => s.dest);
   const ws = useUi((s) => s.ws);
-  const selectedCompanionId = useUi((s) => (s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null));
+  const selectedCompanionId = useUi((s) =>
+    s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null,
+  );
   const key = useUi((s) => (api.dests[s.dest].Single ? null : groupActiveKey(api.group(s))));
   const compSessionId = useComputerDestStore((s) =>
     destId === "computer" && s.route.view === "session" ? s.route.sessionId : null,

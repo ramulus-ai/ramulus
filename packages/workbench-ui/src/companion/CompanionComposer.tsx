@@ -5,13 +5,13 @@
 import type { CompanionLocalDraft } from "@ramulus/client";
 import type {
   AttachmentRef,
-  HostCompanionDefaults,
-  PermissionMode,
   CompanionConfigurePatch,
   CompanionInstanceConfig,
   CompanionMatter,
   CompanionMessageRef,
   CompanionSummary,
+  HostCompanionDefaults,
+  PermissionMode,
   Workspace,
 } from "@ramulus/core";
 import { rawExecutorKey, unscopeIdentifier } from "@ramulus/core";
@@ -61,14 +61,14 @@ import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
 import { useCompanionCapsuleMotion } from "./companion-capsule-motion.ts";
 import {
-  clearCompanionAttachedRefs,
   type CompanionStageContextItem,
+  clearCompanionAttachedRefs,
   companionRefKey,
   removeCompanionAttachedRef,
   useCompanionAttachedRefs,
 } from "./companion-composer-refs.ts";
 import { setCompanionComposerListening } from "./companion-motion.ts";
-import { formatQuotedMessage, type CompanionReplyQuote } from "./companion-reply-quote.ts";
+import { type CompanionReplyQuote, formatQuotedMessage } from "./companion-reply-quote.ts";
 import { useCompanionDraft, type useCompanionVoice } from "./use-companion.ts";
 
 interface CompanionDraftAttachment {
@@ -187,7 +187,10 @@ export const CompanionComposer = memo(function CompanionComposer({
   const rawCompanionMaterials = useUi((s) => s.draftMaterials[companionTargetKey]);
   useDraftMaterialPulseVersion();
   const snippets = useMemo(
-    () => (rawCompanionMaterials ?? []).filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet"),
+    () =>
+      (rawCompanionMaterials ?? []).filter(
+        (m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet",
+      ),
     [rawCompanionMaterials],
   );
   const setSnippets = useCallback(
@@ -361,7 +364,9 @@ export const CompanionComposer = memo(function CompanionComposer({
           token: `@${slug}`,
           icon: "goal",
           tone: "command",
-          ...(m.status === "blocked" ? { badge: t("companion.matter.status.blocked"), badgeTone: "live" as const } : {}),
+          ...(m.status === "blocked"
+            ? { badge: t("companion.matter.status.blocked"), badgeTone: "live" as const }
+            : {}),
           score: 100,
         },
       });
@@ -509,7 +514,8 @@ export const CompanionComposer = memo(function CompanionComposer({
       const controller = new AbortController();
       uploadControllersRef.current.set(draftId, controller);
       const doUpload = (payload: Parameters<NonNullable<typeof wsUploadFn>>[1]) => {
-        if (typeof companionUploadFn === "function") return companionUploadFn(companion.companionId, payload, controller.signal);
+        if (typeof companionUploadFn === "function")
+          return companionUploadFn(companion.companionId, payload, controller.signal);
         if (typeof wsUploadFn === "function") return wsUploadFn(uploadWorkspaceId, payload, controller.signal);
         return Promise.reject(new Error("Upload unavailable"));
       };
@@ -1226,7 +1232,11 @@ export const CompanionComposer = memo(function CompanionComposer({
   ) : null;
 
   return (
-    <div className="dock companion-composer-dock" data-target={companionTargetKey} data-empty={isEmpty ? "true" : undefined}>
+    <div
+      className="dock companion-composer-dock"
+      data-target={companionTargetKey}
+      data-empty={isEmpty ? "true" : undefined}
+    >
       <div className="dock-in">
         {notices ? <div className="companion-composer-notices">{notices}</div> : null}
         {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule click surface & Escape keyboard exit */}

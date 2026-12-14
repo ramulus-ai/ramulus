@@ -1,11 +1,11 @@
 import { newCommandId } from "@ramulus/client";
 import {
+  COMPANION_ROLE_SKILL_SLUGS,
   countEnabledBuiltinSkills,
   isBuiltinSkillEnabled,
   type LibraryEntry,
   LibraryResource,
   normalizeBuiltinSkillsPolicy,
-  COMPANION_ROLE_SKILL_SLUGS,
   type ProfilePackage,
   type SkillPackage,
   type SkillUpdateReport,

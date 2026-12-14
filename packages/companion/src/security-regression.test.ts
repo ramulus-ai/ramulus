@@ -18,14 +18,20 @@ describe("@ramulus/companion security regression — directory collisions & alia
   };
 
   it("blocks exact, parent, child, trailing-slash, and case-variant collisions", () => {
-    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/", baseConstraints).ok).toBe(false);
-    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/nested", baseConstraints).ok).toBe(false);
+    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/", baseConstraints).ok).toBe(
+      false,
+    );
+    expect(
+      validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions/ramulus/nested", baseConstraints).ok,
+    ).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/companions", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/dev/app", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/dev/app/subdir", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/dev", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/host", baseConstraints).ok).toBe(false);
-    expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus/host/state/companions", baseConstraints).ok).toBe(false);
+    expect(
+      validateCompanionDirectoryCandidate("/Users/tester/.ramulus/host/state/companions", baseConstraints).ok,
+    ).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester/.ramulus", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/Users/tester", baseConstraints).ok).toBe(false);
     expect(validateCompanionDirectoryCandidate("/", baseConstraints).ok).toBe(false);

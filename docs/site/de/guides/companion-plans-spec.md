@@ -1,23 +1,23 @@
 ---
-title: Pet, Plans (Zeitpläne & Webhooks) & Spec
-description: Verwandeln Sie den Live-Host-Status mit Pet in einen ausdrucksstarken Begleiter, automatisieren Sie wiederkehrende oder Webhook-gesteuerte Aufgaben in Plans und prüfen Sie Änderungen sauber mit Spec.
+title: Companion, Plans (Zeitpläne & Webhooks) & Spec
+description: Verwandeln Sie den Live-Host-Status mit Companion in einen ausdrucksstarken Begleiter, automatisieren Sie wiederkehrende oder Webhook-gesteuerte Aufgaben in Plans und prüfen Sie Änderungen sauber mit Spec.
 section: guides
 order: 4
 ---
 
-# Pet, Plans (Zeitpläne & Webhooks) & Spec
+# Companion, Plans (Zeitpläne & Webhooks) & Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 Über interaktive Coding-Threads hinaus bringt Ramulus drei erstklassige Arbeitsbereiche mit, die Ihre Projekte vor, während und zwischen Coding-Sitzungen strukturiert halten.
 
-## Pet – Ein lebendiger Begleiter auf Basis realer Zustände
+## Companion – Ein lebendiger Begleiter auf Basis realer Zustände
 
-Das Standard-Pet heißt **Ramulus**. Statt einer bloßen Spielerei beobachtet Pet reale Host- und Agent-Aktivitäten, besitzt einen eigenen persönlichen Workspace (`role: pet`) und kann Updates vorsortieren, Sie an ausstehende Freigaben erinnern oder Folgeaufgaben im Hintergrund koordinieren.
+Das Standard-Companion heißt **Ramulus**. Statt einer bloßen Spielerei beobachtet Companion reale Host- und Agent-Aktivitäten, besitzt einen eigenen persönlichen Workspace (`role: companion`) und kann Updates vorsortieren, Sie an ausstehende Freigaben erinnern oder Folgeaufgaben im Hintergrund koordinieren.
 
-- **Zustandsgebundene Ausdrücke**: Die Sprite-Zustände von Pet spiegeln die tatsächliche Host-Ausführung wider – ruhig im Leerlauf, konzentriert bei der Arbeit, aufmerksamkeitsbedürftig oder offline.
-- **Strikte Vertrauensgrenze**: Pet-Durchläufe werden unter einem eigenen Akteur `pet_turn` mit Isolation nicht vertrauenswürdiger Inhalte und rein menschlichen Freigabeschranken für sensible Aktionen ausgeführt.
-- **Geführte Einrichtung & Anpassung**: Gestalten Sie Persönlichkeit, Erinnerungszusammenfassung, Auslöser und Erscheinungsbild von Pet über den geführten Pet-Assistenten.
+- **Zustandsgebundene Ausdrücke**: Die Sprite-Zustände von Companion spiegeln die tatsächliche Host-Ausführung wider – ruhig im Leerlauf, konzentriert bei der Arbeit, aufmerksamkeitsbedürftig oder offline.
+- **Strikte Vertrauensgrenze**: Companion-Durchläufe werden unter einem eigenen Akteur `companion_turn` mit Isolation nicht vertrauenswürdiger Inhalte und rein menschlichen Freigabeschranken für sensible Aktionen ausgeführt.
+- **Geführte Einrichtung & Anpassung**: Gestalten Sie Persönlichkeit, Erinnerungszusammenfassung, Auslöser und Erscheinungsbild von Companion über den geführten Companion-Assistenten.
 
 ## Plans – Zeitgesteuerte Automatisierungen & Webhooks
 

@@ -12,6 +12,22 @@ import {
   RuntimeSessionLifecycle,
 } from "./browser.ts";
 import {
+  CompanionAlertPace,
+  CompanionAppearance,
+  CompanionConfigurePatch,
+  CompanionDelegation,
+  CompanionExecutorSpec,
+  CompanionLibraryBinding,
+  CompanionMessageIntent,
+  CompanionMessageRef,
+  CompanionPersona,
+  CompanionRef,
+  CompanionTriggerRuleInput,
+  CompanionWorkerWorkspaceRef,
+  CompanionWorkspaceGrant,
+  HostCompanionDefaultsPatch,
+} from "./companion.ts";
+import {
   ComputerHandoffKind,
   ComputerIsolationMode,
   ComputerQualityPreset,
@@ -40,22 +56,6 @@ import {
   PermissionMode,
 } from "./model.ts";
 import { ContextBundle, ReportArtifact, ReportFinding } from "./orchestration.ts";
-import {
-  HostCompanionDefaultsPatch,
-  CompanionAlertPace,
-  CompanionAppearance,
-  CompanionConfigurePatch,
-  CompanionDelegation,
-  CompanionExecutorSpec,
-  CompanionLibraryBinding,
-  CompanionMessageIntent,
-  CompanionMessageRef,
-  CompanionPersona,
-  CompanionRef,
-  CompanionTriggerRuleInput,
-  CompanionWorkerWorkspaceRef,
-  CompanionWorkspaceGrant,
-} from "./companion.ts";
 import { ScheduleSpec } from "./scheduling.ts";
 import { PackageSlug } from "./skills.ts";
 import { BuiltinSkillsPolicy, GuidanceScenario } from "./skills-meta.ts";
@@ -799,7 +799,11 @@ export const Command = z
     cmd("companion.trigger.upsert", { companionId: Id, trigger: CompanionTriggerRuleInput }),
     cmd("companion.trigger.enable", { companionId: Id, triggerId: Id, enabled: z.boolean() }),
     cmd("companion.trigger.remove", { companionId: Id, triggerId: Id }),
-    cmd("companion.trigger.test", { companionId: Id, triggerId: Id, payload: z.record(z.string(), z.unknown()).optional() }),
+    cmd("companion.trigger.test", {
+      companionId: Id,
+      triggerId: Id,
+      payload: z.record(z.string(), z.unknown()).optional(),
+    }),
     cmd("companion.webhook.rotatePublicHook", { companionId: Id, triggerId: Id, enable: z.boolean().optional() }),
     cmd("companion.notify.rule.update", {
       companionId: Id.nullable(),

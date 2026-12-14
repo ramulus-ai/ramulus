@@ -2552,36 +2552,73 @@ describe("SQLite automatic forward migrations", () => {
           data TEXT NOT NULL
         );
       `);
-      v30.prepare("INSERT INTO projects (id, name, personal, created_at) VALUES (?, ?, ?, ?)").run("p-keep", "Keep", 0, 100);
       v30
-        .prepare("INSERT INTO workspaces (id, project_id, host_id, name, path, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .prepare("INSERT INTO projects (id, name, personal, created_at) VALUES (?, ?, ?, ?)")
+        .run("p-keep", "Keep", 0, 100);
+      v30
+        .prepare(
+          "INSERT INTO workspaces (id, project_id, host_id, name, path, archived, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
         .run("ws-keep", "p-keep", "h-1", "KeepWS", "/tmp/keep-ws", 0, 100);
       v30
-        .prepare("INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .prepare(
+          "INSERT INTO pets (pet_id, slug, is_primary, status, workspace_path, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
         .run("pet-exp", "ramulus", 1, "active", "/tmp/pet-exp", 100, JSON.stringify({ petId: "pet-exp" }));
       v30
-        .prepare("INSERT INTO schedules (id, workspace_id, pet_id, trigger_id, next_at, is_deleted, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .prepare(
+          "INSERT INTO schedules (id, workspace_id, pet_id, trigger_id, next_at, is_deleted, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
         .run("sch-ws", "ws-keep", null, null, 999, 0, JSON.stringify({ schedule: { id: "sch-ws" } }));
       v30
-        .prepare("INSERT INTO schedules (id, workspace_id, pet_id, trigger_id, next_at, is_deleted, data) VALUES (?, ?, ?, ?, ?, ?, ?)")
+        .prepare(
+          "INSERT INTO schedules (id, workspace_id, pet_id, trigger_id, next_at, is_deleted, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
         .run("sch-pet", null, "pet-exp", "trig-1", 999, 0, JSON.stringify({ schedule: { id: "sch-pet" } }));
       v30
         .prepare(
           "INSERT INTO work_runs (id, workspace_id, pet_id, trigger_id, schedule_id, scheduled_at, agent_id, turn_id, pending, created_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run("run-ws", "ws-keep", null, null, "sch-ws", 500, null, null, 0, 500, JSON.stringify({ run: { id: "run-ws" } }));
+        .run(
+          "run-ws",
+          "ws-keep",
+          null,
+          null,
+          "sch-ws",
+          500,
+          null,
+          null,
+          0,
+          500,
+          JSON.stringify({ run: { id: "run-ws" } }),
+        );
       v30
         .prepare(
           "INSERT INTO notifications (id, kind, priority, workspace_id, agent_id, pet_id, group_key, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
-        .run("n-keep", "agent.completed", "normal", "ws-keep", null, null, null, 100, 100, JSON.stringify({ id: "n-keep" }));
+        .run(
+          "n-keep",
+          "agent.completed",
+          "normal",
+          "ws-keep",
+          null,
+          null,
+          null,
+          100,
+          100,
+          JSON.stringify({ id: "n-keep" }),
+        );
       v30
         .prepare(
           "INSERT INTO notifications (id, kind, priority, workspace_id, agent_id, pet_id, group_key, created_at, updated_at, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .run("n-pet", "pet.question", "high", null, null, "pet-exp", null, 101, 101, JSON.stringify({ id: "n-pet" }));
-      v30.prepare("INSERT INTO events (seq, data) VALUES (?, ?)").run(1, JSON.stringify({ type: "pet.upserted", petId: "pet-exp" }));
-      v30.prepare("INSERT INTO events (seq, data) VALUES (?, ?)").run(2, JSON.stringify({ type: "project.upserted", id: "p-keep" }));
+      v30
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(1, JSON.stringify({ type: "pet.upserted", petId: "pet-exp" }));
+      v30
+        .prepare("INSERT INTO events (seq, data) VALUES (?, ?)")
+        .run(2, JSON.stringify({ type: "project.upserted", id: "p-keep" }));
       v30.pragma("foreign_keys = ON");
     } finally {
       v30.close();

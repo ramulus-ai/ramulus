@@ -445,7 +445,11 @@ export function NotificationsPage() {
               onClick={() => patchNotify({ onFailed: !prefs.notifications.onFailed }, "notify.err")}
             />
           </Row>
-          <Row title={t("set.notify.onCompanion")} sub={t("set.notify.onCompanionSub")} saved={saved === "notify.companion"}>
+          <Row
+            title={t("set.notify.onCompanion")}
+            sub={t("set.notify.onCompanionSub")}
+            saved={saved === "notify.companion"}
+          >
             <button
               type="button"
               className="switch"

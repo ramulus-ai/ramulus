@@ -7,6 +7,8 @@ import {
   type AgentAdoptionSummary,
   adoptLibrary,
   type BuiltinSkillsPolicy,
+  type CompanionTurnRole,
+  type CompanionWorkspaceGrant,
   type ContentDigest,
   estimateTokens,
   type GuidanceScenario,
@@ -16,8 +18,6 @@ import {
   type LibraryMcp,
   type LibrarySkill,
   type PermissionMode,
-  type CompanionTurnRole,
-  type CompanionWorkspaceGrant,
   type ProfilePackage,
   type RamulusEnvContext,
   type SkillPackage,
@@ -112,7 +112,11 @@ export interface ResolvedAdoption {
   profile: ProfilePackage | null;
 }
 
-const COMPANION_ROLE_SKILLS = new Set(["ramulus-companion-main", "ramulus-companion-worker", "ramulus-companion-delegate"]);
+const COMPANION_ROLE_SKILLS = new Set([
+  "ramulus-companion-main",
+  "ramulus-companion-worker",
+  "ramulus-companion-delegate",
+]);
 const COMPANION_SKILL_BY_ROLE: Record<CompanionTurnRole, string> = {
   main: "ramulus-companion-main",
   worker: "ramulus-companion-worker",

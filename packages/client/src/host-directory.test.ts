@@ -194,7 +194,9 @@ it("rejects cancelled reviews before sending, including commands through a remot
   );
   cleanup.push(() => store.dispose?.());
   const client = store.directory.clientForHost!("review")!;
-  await expect(client.command("companion.send", { companionId: "p", text: "private", mode: "queue" })).rejects.toThrow("cancelled");
+  await expect(client.command("companion.send", { companionId: "p", text: "private", mode: "queue" })).rejects.toThrow(
+    "cancelled",
+  );
   expect(beforeRemoteCommand).toHaveBeenCalledWith(
     expect.objectContaining({
       command: { type: "companion.send", companionId: "p", text: "private", mode: "queue" },

@@ -184,12 +184,16 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(companionStreamTsx).not.toContain("companion-starter-grid");
     expect(companionStreamCss).not.toContain(".companion-starter-grid");
 
-    expect(companionStreamCss).toMatch(/\.dock\.companion-composer-dock\s*>\s*\.dock-in\s*\{[^}]*align-items:\s*stretch;/);
+    expect(companionStreamCss).toMatch(
+      /\.dock\.companion-composer-dock\s*>\s*\.dock-in\s*\{[^}]*align-items:\s*stretch;/,
+    );
 
     // 3. Companion composer always defaults to capsule form across Desktop, Tablet, and Mobile (pure-GPU FLIP bloom/fold)
     expect(companionComposerTsx).toContain('data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}');
     expect(companionComposerTsx).toContain("alwaysCompact: true");
-    expect(companionStreamCss).toContain('.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])');
+    expect(companionStreamCss).toContain(
+      '.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])',
+    );
     expect(companionStreamCss).toContain("border-radius: var(--radius-pill);");
     expect(companionStreamCss).toContain("--companion-col-width: var(--reading-width, 780px);");
     expect(companionStreamCss).toContain('.companion-talk-stage[data-empty="true"]');
@@ -197,7 +201,9 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(companionCapsuleMotionTs).not.toContain("borderRadius:");
 
     // 4. Narrow-pane message actions stay borderless and in-flow (never position: absolute floating pill over next content)
-    expect(companionStreamCss).not.toMatch(/\.companion-msg-side-tools,\s*\.companion-msg-side-meta\s*\{[^}]*position:\s*absolute;/);
+    expect(companionStreamCss).not.toMatch(
+      /\.companion-msg-side-tools,\s*\.companion-msg-side-meta\s*\{[^}]*position:\s*absolute;/,
+    );
     expect(companionStreamCss).toContain("@container pane (max-width: 540px)");
   });
 });

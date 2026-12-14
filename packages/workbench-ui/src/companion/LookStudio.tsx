@@ -4,18 +4,7 @@
 // chat backdrops, and full Custom Avatar Workshop (still/animated, expression packs, sprite sheet
 // grid slicer, `.rmcompanion` import/export, share codes, and Agent co-creation).
 import "./companion-dest-styles.ts";
-import type {
-  CompanionAppearance,
-  CompanionAvatarMotionStyle,
-  CompanionBackdropPreset,
-  CompanionCustomAvatar,
-  CompanionEyeStyle,
-} from "@ramulus/core";
 import {
-  defaultPersonaForSpecies,
-  encodeCompanionShareCode,
-  getCompanionColorway,
-  getCompanionSpecies,
   COMPANION_ACCESSORIES,
   COMPANION_ACCESSORY_SLOTS,
   COMPANION_SPECIES,
@@ -23,10 +12,21 @@ import {
   type CompanionAccessorySlot,
   type CompanionSpeciesCategory,
   type CompanionSpeciesDef,
+  defaultPersonaForSpecies,
+  encodeCompanionShareCode,
+  getCompanionColorway,
+  getCompanionSpecies,
   resolveCompanionAccessories,
   resolveCompanionPalette,
   toggleCompanionAccessory,
 } from "@ramulus/companion";
+import type {
+  CompanionAppearance,
+  CompanionAvatarMotionStyle,
+  CompanionBackdropPreset,
+  CompanionCustomAvatar,
+  CompanionEyeStyle,
+} from "@ramulus/core";
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -35,17 +35,17 @@ import { copyClientText, saveClientFile } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
-import { type CustomAvatarLivePreview, CustomAvatarWorkshop } from "./CustomAvatarWorkshop.tsx";
 import { CompanionAvatar, type CompanionPoseState } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
+import { type CustomAvatarLivePreview, CustomAvatarWorkshop } from "./CustomAvatarWorkshop.tsx";
 import { COMPANION_BACKDROP_PRESETS, useCompanionBackdrop } from "./companion-backdrop.ts";
 import { useCompanionGaze } from "./companion-motion.ts";
 import {
   toCompanionRef,
-  usePatReaction,
   useCompanionActions,
   useCompanionSummary,
   useCompanionsDirectory,
+  usePatReaction,
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
 
@@ -550,7 +550,9 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                 <span className="pill num">+{activeAccessories.length}</span>
               ) : null}
             </div>
-            <p className="companion-studio-desc">{isCustomActive ? t("companion.custom.activeSummary") : species.desc[locale]}</p>
+            <p className="companion-studio-desc">
+              {isCustomActive ? t("companion.custom.activeSummary") : species.desc[locale]}
+            </p>
           </div>
 
           <label className="companion-inline-name">
@@ -794,8 +796,16 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                   t("companion.studio.cat.companion"),
                   COMPANION_SPECIES.filter((s) => s.category === "companion").length,
                 ],
-                ["woodland", t("companion.studio.cat.woodland"), COMPANION_SPECIES.filter((s) => s.category === "woodland").length],
-                ["water", t("companion.studio.cat.water"), COMPANION_SPECIES.filter((s) => s.category === "water").length],
+                [
+                  "woodland",
+                  t("companion.studio.cat.woodland"),
+                  COMPANION_SPECIES.filter((s) => s.category === "woodland").length,
+                ],
+                [
+                  "water",
+                  t("companion.studio.cat.water"),
+                  COMPANION_SPECIES.filter((s) => s.category === "water").length,
+                ],
                 ["custom", t("companion.studio.cat.custom"), null],
               ] as const
             ).map(([id, label, count]) => (
@@ -939,32 +949,36 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
             </button>
           </div>
           <div className="companion-backdrop-grid">
-            {COMPANION_BACKDROP_PRESETS.filter((p) => p.id !== "custom" || Boolean(backdrop.customUrl)).map((preset) => {
-              const selected = (previewAppearance.backdropPreset ?? "none") === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`companion-backdrop-card${selected ? " is-selected" : ""}`}
-                  aria-pressed={selected}
-                  onClick={() => {
-                    triggerHaptic(api.platform, api.ui, "selection");
-                    selectBackdrop(preset.id);
-                  }}
-                >
-                  <span
-                    className="companion-backdrop-swatch"
-                    data-preset={preset.id}
-                    style={
-                      preset.id === "custom" && backdrop.customUrl
-                        ? { backgroundImage: `url("${backdrop.customUrl}")`, backgroundSize: "cover" }
-                        : undefined
-                    }
-                  />
-                  <span className="companion-backdrop-label ell">{t(preset.labelKey as Parameters<typeof t>[0])}</span>
-                </button>
-              );
-            })}
+            {COMPANION_BACKDROP_PRESETS.filter((p) => p.id !== "custom" || Boolean(backdrop.customUrl)).map(
+              (preset) => {
+                const selected = (previewAppearance.backdropPreset ?? "none") === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    className={`companion-backdrop-card${selected ? " is-selected" : ""}`}
+                    aria-pressed={selected}
+                    onClick={() => {
+                      triggerHaptic(api.platform, api.ui, "selection");
+                      selectBackdrop(preset.id);
+                    }}
+                  >
+                    <span
+                      className="companion-backdrop-swatch"
+                      data-preset={preset.id}
+                      style={
+                        preset.id === "custom" && backdrop.customUrl
+                          ? { backgroundImage: `url("${backdrop.customUrl}")`, backgroundSize: "cover" }
+                          : undefined
+                      }
+                    />
+                    <span className="companion-backdrop-label ell">
+                      {t(preset.labelKey as Parameters<typeof t>[0])}
+                    </span>
+                  </button>
+                );
+              },
+            )}
           </div>
         </section>
 
@@ -972,7 +986,12 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
           <div className="companion-upload-card">
             <div className="companion-upload-preview">
               {isCustomActive ? (
-                <CompanionAvatar companionId={companionId} appearance={previewAppearance} state={previewPose} size={64} />
+                <CompanionAvatar
+                  companionId={companionId}
+                  appearance={previewAppearance}
+                  state={previewPose}
+                  size={64}
+                />
               ) : (
                 <Icon name="sparkles" />
               )}

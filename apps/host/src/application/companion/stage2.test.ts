@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Command, CompanionRoutes, Routes } from "@ramulus/core";
 import { renderMemoryFrontmatter } from "@ramulus/companion";
+import { Command, CompanionRoutes, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
@@ -84,7 +84,8 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       companionId: primaryId,
       tier: "warm",
       topic: "auth",
-      content: "Production Stripe key is sk-live-1234567890abcdefghijklmnop and token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+      content:
+        "Production Stripe key is sk-live-1234567890abcdefghijklmnop and token ghp_abcdefghijklmnopqrstuvwxyz0123456789",
     });
     expect(badMem.status).toBe("rejected");
     expect(badMem.error?.code).toBe("secret_rejected");
@@ -125,7 +126,11 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(deployItem!.accessCount).toBeGreaterThanOrEqual(1);
 
     // 4. Pin & unpin
-    const pinRes = await cmd("companion.memory.pin", { companionId: primaryId, relPath: "memory/deploy.md", pinned: true });
+    const pinRes = await cmd("companion.memory.pin", {
+      companionId: primaryId,
+      relPath: "memory/deploy.md",
+      pinned: true,
+    });
     expect(pinRes.status).toBe("accepted");
     expect(pinRes.result!.pinned).toBe("true");
     expect(readFileSync(deployPath, "utf8")).toContain("pinned: true");
@@ -184,7 +189,11 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(readFileSync(join(companionDir, "MEMORY.md"), "utf8")).not.toContain("memory/deploy.md");
 
     // 9. Secret-tainted MEMORY.md is quarantined from L0 Guidance injection and reported via secretWarnings
-    writeFileSync(join(companionDir, "MEMORY.md"), "# Memory\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "utf8");
+    writeFileSync(
+      join(companionDir, "MEMORY.md"),
+      "# Memory\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n",
+      "utf8",
+    );
     const safeHot = host.companion.sync.readSafeHotMemory(companionDir);
     expect(safeHot.secretWarning).toBeTruthy();
     expect(safeHot.content).toBeNull();
@@ -208,17 +217,26 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
 
     writeFileSync(
       expiredPath,
-      renderMemoryFrontmatter({ title: "Oct Deploy Window", updated: "2026-10-01", expires: "2026-10-15" }, "- Temp deploy freeze."),
+      renderMemoryFrontmatter(
+        { title: "Oct Deploy Window", updated: "2026-10-01", expires: "2026-10-15" },
+        "- Temp deploy freeze.",
+      ),
       "utf8",
     );
     writeFileSync(
       pinnedPath,
-      renderMemoryFrontmatter({ title: "Audit Trail", updated: "2026-05-01", pinned: true, expires: "2026-06-01" }, "- Always keep audit trail enabled."),
+      renderMemoryFrontmatter(
+        { title: "Audit Trail", updated: "2026-05-01", pinned: true, expires: "2026-06-01" },
+        "- Always keep audit trail enabled.",
+      ),
       "utf8",
     );
     writeFileSync(
       activePath,
-      renderMemoryFrontmatter({ title: "Primary Cluster", updated: "2026-12-01" }, "- Primary cluster runs in us-west-2."),
+      renderMemoryFrontmatter(
+        { title: "Primary Cluster", updated: "2026-12-01" },
+        "- Primary cluster runs in us-west-2.",
+      ),
       "utf8",
     );
 
@@ -473,7 +491,9 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     wakeSession.emit({ type: "turn.done", status: "completed", message: null });
 
     // Confirm exactly ONE P2 internal_wake turn was enqueued for both worker reports
-    const turns = host.repo.companionTurns(primaryId).filter((t) => t.priority === "P2" && t.sourceKind === "internal_wake");
+    const turns = host.repo
+      .companionTurns(primaryId)
+      .filter((t) => t.priority === "P2" && t.sourceKind === "internal_wake");
     expect(turns).toHaveLength(1);
     void createHash;
   });
@@ -482,7 +502,11 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     const { host, adapter, cmd, http } = await setup();
     const primaryId = host.snapshot().primaryCompanionId!;
 
-    const sent = await cmd("companion.send", { companionId: primaryId, text: "Check Companion trace filters", mode: "queue" });
+    const sent = await cmd("companion.send", {
+      companionId: primaryId,
+      text: "Check Companion trace filters",
+      mode: "queue",
+    });
     expect(sent.status).toBe("accepted");
     const turnId = sent.result!.turnId!;
 
@@ -549,7 +573,7 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
   });
 
   it("enforces strict single-Companion memory privacy, L0 MEMORY.md delivery, split revision warm-session preservation with delta hint, passive tool heat stats, and chat-only plain-text fallback", async () => {
-    const { dir, host, agentApp, adapter, cmd, http } = await setup();
+    const { dir, host, agentApp, adapter, cmd } = await setup();
     const primaryId = host.snapshot().primaryCompanionId!;
     const companionADir = join(dir, "companions", "ramulus");
 

@@ -2,8 +2,9 @@
 // Soft 3D glazed porcelain-plush shading, coordinated living expressions across 9 semantic poses
 // and 4 eye styles, independent left/right ear rigs, and clean 2.5D depth decomposition
 // (`earL` / `earR` / `head` / `face` / `eyes`) for GPU-composited puppets.
-import type { CompanionEyeStyle, CompanionPoseState } from "@ramulus/core";
+
 import type { CompanionColorPalette, CompanionSpeciesId } from "@ramulus/companion";
+import type { CompanionEyeStyle, CompanionPoseState } from "@ramulus/core";
 import type { ReactNode } from "react";
 import type { CompanionAnchors } from "./accessories.tsx";
 
@@ -497,7 +498,17 @@ function FaceEyes({
   );
 }
 
-function FaceBase({ spec, pose, p, uid }: { spec: FaceSpec; pose: CompanionPoseState; p: CompanionColorPalette; uid: string }) {
+function FaceBase({
+  spec,
+  pose,
+  p,
+  uid,
+}: {
+  spec: FaceSpec;
+  pose: CompanionPoseState;
+  p: CompanionColorPalette;
+  uid: string;
+}) {
   const { mouthY, blushDx, blushY, mouthKind, noseY, noseRx = 5, noseRy = 3.5 } = spec;
   const isHappy = pose === "wave" || pose === "celebrate";
   const isCelebrate = pose === "celebrate";

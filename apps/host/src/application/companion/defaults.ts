@@ -1,14 +1,14 @@
 // Host-level Companion defaults, 3-tier executor/model/effort inheritance, and quiet-hours evaluation.
 import {
+  type CompanionInstanceConfig,
+  type CompanionTurnRole,
+  companionExecutorSettings,
   createDefaultHostCompanionDefaults,
   defaultCompanionExecutor,
   type ExecutorId,
   type HostCompanionDefaults,
   type HostCompanionDefaultsPatch,
   type PermissionMode,
-  type CompanionInstanceConfig,
-  type CompanionTurnRole,
-  companionExecutorSettings,
 } from "@ramulus/core";
 import type { Executors } from "../agents/executors.ts";
 import { CommandError } from "../command-error.ts";
@@ -181,7 +181,11 @@ function minutesOfDayInZone(nowMs: number, timeZone: string): number {
   }
 }
 
-export function isCompanionInQuietHours(defaults: HostCompanionDefaults, companion: CompanionInstanceConfig, nowMs = Date.now()): boolean {
+export function isCompanionInQuietHours(
+  defaults: HostCompanionDefaults,
+  companion: CompanionInstanceConfig,
+  nowMs = Date.now(),
+): boolean {
   if (companion.quiet) return true;
   if (companion.quietHoursOverride === "off") return false;
   if (companion.quietHoursOverride === "on") return true;

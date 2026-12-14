@@ -29,7 +29,10 @@ export function normalizeMemoryPath(input: string): string | null {
   if (!withoutPrefix || withoutPrefix.includes("/")) return null;
   const stem = withoutPrefix.replace(/\.md$/i, "").trim();
   if (!stem || stem === "." || stem === ".." || stem.startsWith(".")) return null;
-  const clean = stem.replace(/\s+/g, "-").replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]+/g, "-").replace(/^-+|-+$/g, "");
+  const clean = stem
+    .replace(/\s+/g, "-")
+    .replace(/[^a-zA-Z0-9_\-\u4e00-\u9fff]+/g, "-")
+    .replace(/^-+|-+$/g, "");
   if (!clean) return null;
   return `memory/${clean}.md`;
 }
@@ -281,7 +284,8 @@ export type MemoryRiskFinding = {
 };
 
 const POSITIVE_RULE_RE = /\b(?:always|must|prefer|use|enable|require)\b|(?:始终|必须|务必|默认使用|优先|偏好)/i;
-const NEGATIVE_RULE_RE = /\b(?:never|forbid|ban|avoid|disable|don't|do not|must not)\b|(?:禁止|绝不|不要|切勿|严禁|禁用)/i;
+const NEGATIVE_RULE_RE =
+  /\b(?:never|forbid|ban|avoid|disable|don't|do not|must not)\b|(?:禁止|绝不|不要|切勿|严禁|禁用)/i;
 
 function extractSignificantTerms(line: string): string[] {
   const clean = line

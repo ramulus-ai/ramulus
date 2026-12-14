@@ -31,13 +31,13 @@ import type {
   Assignment,
   CloudHostDirectoryEntry,
   CommandOf,
-  DeviceGrant,
-  HostCapacitySnapshot,
-  HostConnections,
-  HostCompanionDefaults,
-  PeerHostSummary,
   CompanionDelegation,
   CompanionSummary,
+  DeviceGrant,
+  HostCapacitySnapshot,
+  HostCompanionDefaults,
+  HostConnections,
+  PeerHostSummary,
   Receipt,
   SchedulingCandidate,
   SchedulingRecommendation,
@@ -250,8 +250,10 @@ export class PeerHostManager {
     if (options.getComputerTags) this.getComputerTags = options.getComputerTags;
     if (options.onRemoteAssignmentEvent) this.onRemoteAssignmentEvent = options.onRemoteAssignmentEvent;
     if (options.onRemoteReportEvent) this.onRemoteReportEvent = options.onRemoteReportEvent;
-    if (options.onRemoteCompanionDelegationEvent) this.onRemoteCompanionDelegationEvent = options.onRemoteCompanionDelegationEvent;
-    if (options.onRemoteCompanionCatalogChanged) this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
+    if (options.onRemoteCompanionDelegationEvent)
+      this.onRemoteCompanionDelegationEvent = options.onRemoteCompanionDelegationEvent;
+    if (options.onRemoteCompanionCatalogChanged)
+      this.onRemoteCompanionCatalogChanged = options.onRemoteCompanionCatalogChanged;
     this.now = options.now ?? Date.now;
     this.capacityRefreshMs = Math.max(50, options.capacityRefreshMs ?? DEFAULT_CAPACITY_REFRESH_MS);
     this.routeFetch = options.routeFetch ?? createMemoizedPeerRouteFetch(this.peersDir);
@@ -970,13 +972,17 @@ export class PeerHostManager {
     throw lastErr instanceof Error ? lastErr : new CommandError("peer_unavailable", String(lastErr));
   }
 
-  async listPeerCompanions(hostId: string): Promise<{ defaults: HostCompanionDefaults; companions: CompanionSummary[] }> {
+  async listPeerCompanions(
+    hostId: string,
+  ): Promise<{ defaults: HostCompanionDefaults; companions: CompanionSummary[] }> {
     const [companionsRes, defRes] = await Promise.all([
       this.peerFetch(hostId, "/api/companions"),
       this.peerFetch(hostId, "/api/companions/defaults"),
     ]);
-    if (!companionsRes.ok) throw new CommandError("peer_unavailable", `Peer companions fetch failed (${companionsRes.status})`);
-    if (!defRes.ok) throw new CommandError("peer_unavailable", `Peer companion defaults fetch failed (${defRes.status})`);
+    if (!companionsRes.ok)
+      throw new CommandError("peer_unavailable", `Peer companions fetch failed (${companionsRes.status})`);
+    if (!defRes.ok)
+      throw new CommandError("peer_unavailable", `Peer companion defaults fetch failed (${defRes.status})`);
     return {
       companions: (await companionsRes.json()) as CompanionSummary[],
       defaults: (await defRes.json()) as HostCompanionDefaults,
@@ -1040,10 +1046,14 @@ export class PeerHostManager {
   }
 
   async cancelPeerDelegation(hostId: string, delegationId: string): Promise<CompanionDelegation> {
-    const res = await this.peerFetch(hostId, `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/cancel`, {
-      method: "POST",
-      body: "{}",
-    });
+    const res = await this.peerFetch(
+      hostId,
+      `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/cancel`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    );
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
       throw new CommandError(
@@ -1055,10 +1065,14 @@ export class PeerHostManager {
   }
 
   async replyPeerDelegation(hostId: string, delegationId: string, text: string): Promise<CompanionDelegation> {
-    const res = await this.peerFetch(hostId, `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/reply`, {
-      method: "POST",
-      body: JSON.stringify({ text }),
-    });
+    const res = await this.peerFetch(
+      hostId,
+      `/api/companions/relay/delegations/${encodeURIComponent(delegationId)}/reply`,
+      {
+        method: "POST",
+        body: JSON.stringify({ text }),
+      },
+    );
     if (!res.ok) {
       const errBody = (await res.json().catch(() => null)) as { error?: { code?: string; message?: string } } | null;
       throw new CommandError(

@@ -10,36 +10,6 @@ import {
   assignmentReportIds,
   type BrowserHandoffState,
   type BrowserSession,
-  type ComputerAuditEvent,
-  type ComputerHandoffState,
-  type ComputerSession,
-  ComputerSettings,
-  type CrossAgentQuestion,
-  clampText,
-  DEFAULT_COMPUTER_SETTINGS,
-  DEFAULT_LIBRARY_SETTINGS,
-  DEFAULT_COMPANION_APPEARANCE,
-  DEFAULT_COMPANION_PERSONA,
-  defaultPermissionPrefs,
-  EntityAvatar,
-  type ExecutorBinding,
-  type HistoryIndexStreamEvent,
-  type HostCredential,
-  type HostEvent,
-  HostPermissionSettings,
-  type HostCompanionDefaults,
-  type Item,
-  type KnowledgeSource,
-  type LibraryAdoption,
-  type LibraryEntry,
-  type LibraryResource,
-  type LibraryRevisionItem,
-  LibrarySettings,
-  type McpOAuthStreamEvent,
-  NotificationRecord,
-  normalizeAssignmentBlockerDetail,
-  type PeerHostSummary,
-  PermissionPrefs,
   type CompanionArtifact,
   type CompanionDelegation,
   type CompanionExecutorSpec,
@@ -58,8 +28,38 @@ import {
   type CompanionTriggerRun,
   type CompanionTurn,
   type CompanionWorkerSession,
-  type Project,
+  type ComputerAuditEvent,
+  type ComputerHandoffState,
+  type ComputerSession,
+  ComputerSettings,
+  type CrossAgentQuestion,
+  clampText,
   companionMessagePreview,
+  DEFAULT_COMPANION_APPEARANCE,
+  DEFAULT_COMPANION_PERSONA,
+  DEFAULT_COMPUTER_SETTINGS,
+  DEFAULT_LIBRARY_SETTINGS,
+  defaultPermissionPrefs,
+  EntityAvatar,
+  type ExecutorBinding,
+  type HistoryIndexStreamEvent,
+  type HostCompanionDefaults,
+  type HostCredential,
+  type HostEvent,
+  HostPermissionSettings,
+  type Item,
+  type KnowledgeSource,
+  type LibraryAdoption,
+  type LibraryEntry,
+  type LibraryResource,
+  type LibraryRevisionItem,
+  LibrarySettings,
+  type McpOAuthStreamEvent,
+  NotificationRecord,
+  normalizeAssignmentBlockerDetail,
+  type PeerHostSummary,
+  PermissionPrefs,
+  type Project,
   projectAgentPendingPreview,
   type Receipt,
   type SlashCommandsStreamEvent,
@@ -83,13 +83,13 @@ import {
 import type {
   AgentRuntimeStore,
   CommandStore,
-  ExecutorEventStore,
-  NativeAppliedRecord,
   CompanionDelegationDirection,
   CompanionMessagesDelta,
   CompanionMessagesPage,
   CompanionMessagesQuery,
   CompanionPublishOpRecord,
+  ExecutorEventStore,
+  NativeAppliedRecord,
   WorkspaceDetails,
 } from "../application/ports.ts";
 import type { Db } from "./db.ts";
@@ -1482,7 +1482,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
 
   companions(): CompanionInstanceConfig[] {
     return this.parseRows<CompanionInstanceConfig>(
-      this.db.stmt<[], DataRow>("SELECT data FROM companions ORDER BY is_primary DESC, updated_at DESC, companion_id ASC").all(),
+      this.db
+        .stmt<[], DataRow>("SELECT data FROM companions ORDER BY is_primary DESC, updated_at DESC, companion_id ASC")
+        .all(),
       "companions",
       (p) => this.normalizeCompanion(p),
     );
@@ -1499,7 +1501,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   companionByWorkspacePath(workspacePath: string): CompanionInstanceConfig | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companions WHERE workspace_path = ?").get(workspacePath);
+    const r = this.db
+      .stmt<[string], DataRow>("SELECT data FROM companions WHERE workspace_path = ?")
+      .get(workspacePath);
     return this.parseRow<CompanionInstanceConfig>(r, "companions", (p) => this.normalizeCompanion(p));
   }
 
@@ -1540,7 +1544,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     }, 0);
     const latestActivityAt =
       this.db
-        .stmt<[string], { ts: number | null }>("SELECT max(created_at) AS ts FROM companion_messages WHERE companion_id = ?")
+        .stmt<[string], { ts: number | null }>(
+          "SELECT max(created_at) AS ts FROM companion_messages WHERE companion_id = ?",
+        )
         .get(config.companionId)?.ts ?? null;
     const latestRow = this.db
       .stmt<[string], DataRow>(
@@ -1607,7 +1613,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   deleteCompanion(companionId: string): boolean {
     const r = this.db.stmt<[string]>("DELETE FROM companions WHERE companion_id = ?").run(companionId);
     if (r.changes > 0) {
-      this.db.stmt<[string]>("DELETE FROM genui_surfaces WHERE owner_kind = 'companion' AND owner_id = ?").run(companionId);
+      this.db
+        .stmt<[string]>("DELETE FROM genui_surfaces WHERE owner_kind = 'companion' AND owner_id = ?")
+        .run(companionId);
       const notifIds = this.db
         .stmt<[string], { id: string }>("SELECT id FROM notifications WHERE companion_id = ?")
         .all(companionId)
@@ -1667,7 +1675,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
             )
             .all(companionId, cutoff, limit + 1);
       const hasNewer = rows.length > limit;
-      const messages = this.parseRows<CompanionPublicMessage>(hasNewer ? rows.slice(0, limit) : rows, "companion_messages");
+      const messages = this.parseRows<CompanionPublicMessage>(
+        hasNewer ? rows.slice(0, limit) : rows,
+        "companion_messages",
+      );
       const oldestSeq = messages[0]?.seq ?? null;
       const newestSeq = messages.at(-1)?.seq ?? null;
       return {
@@ -1715,10 +1726,15 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
           )
           .all(companionId, matterId, limit + 1)
       : this.db
-          .stmt<[string, number], DataRow>("SELECT data FROM companion_messages WHERE companion_id = ? ORDER BY seq DESC LIMIT ?")
+          .stmt<[string, number], DataRow>(
+            "SELECT data FROM companion_messages WHERE companion_id = ? ORDER BY seq DESC LIMIT ?",
+          )
           .all(companionId, limit + 1);
     const hasMore = rows.length > limit;
-    const messages = this.parseRows<CompanionPublicMessage>(hasMore ? rows.slice(0, limit) : rows, "companion_messages").reverse();
+    const messages = this.parseRows<CompanionPublicMessage>(
+      hasMore ? rows.slice(0, limit) : rows,
+      "companion_messages",
+    ).reverse();
     return {
       messages,
       hasMore,
@@ -1797,7 +1813,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   companionMessage(messageId: string): CompanionPublicMessage | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_messages WHERE message_id = ?").get(messageId);
+    const r = this.db
+      .stmt<[string], DataRow>("SELECT data FROM companion_messages WHERE message_id = ?")
+      .get(messageId);
     return this.parseRow<CompanionPublicMessage>(r, "companion_messages");
   }
 
@@ -1891,7 +1909,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   companionArtifact(artifactId: string): CompanionArtifact | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_artifacts WHERE artifact_id = ?").get(artifactId);
+    const r = this.db
+      .stmt<[string], DataRow>("SELECT data FROM companion_artifacts WHERE artifact_id = ?")
+      .get(artifactId);
     return this.parseRow<CompanionArtifact>(r, "companion_artifacts");
   }
 
@@ -1938,7 +1958,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
           )
           .all(companionId)
       : this.db
-          .stmt<[], DataRow>("SELECT data FROM companion_turns WHERE status IN ('queued', 'running') ORDER BY queued_at ASC")
+          .stmt<[], DataRow>(
+            "SELECT data FROM companion_turns WHERE status IN ('queued', 'running') ORDER BY queued_at ASC",
+          )
           .all();
     return this.parseRows<CompanionTurn>(rows, "companion_turns");
   }
@@ -1954,7 +1976,15 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
            ended_at = excluded.ended_at,
            data = excluded.data`,
       )
-      .run(turn.turnId, turn.companionId, turn.priority, turn.status, turn.queuedAt, turn.endedAt, JSON.stringify(turn));
+      .run(
+        turn.turnId,
+        turn.companionId,
+        turn.priority,
+        turn.status,
+        turn.queuedAt,
+        turn.endedAt,
+        JSON.stringify(turn),
+      );
     if (opts?.emit !== false) {
       this.emit({ type: "companion.turn.upserted", turn });
     }
@@ -1964,7 +1994,14 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const row = this.db
       .stmt<
         [string, string],
-        { companion_id: string; op_id: string; payload_hash: string; message_id: string; created_at: number; data: string }
+        {
+          companion_id: string;
+          op_id: string;
+          payload_hash: string;
+          message_id: string;
+          created_at: number;
+          data: string;
+        }
       >(
         "SELECT companion_id, op_id, payload_hash, message_id, created_at, data FROM companion_publish_ops WHERE companion_id = ? AND op_id = ?",
       )
@@ -1999,7 +2036,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       );
   }
 
-  companionWorkers(companionId: string, opts?: { matterId?: string; status?: CompanionWorkerSession["status"] }): CompanionWorkerSession[] {
+  companionWorkers(
+    companionId: string,
+    opts?: { matterId?: string; status?: CompanionWorkerSession["status"] },
+  ): CompanionWorkerSession[] {
     if (opts?.matterId && opts?.status) {
       return this.parseRows<CompanionWorkerSession>(
         this.db
@@ -2069,7 +2109,14 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
            updated_at = excluded.updated_at,
            data = excluded.data`,
       )
-      .run(worker.workerId, worker.companionId, worker.matterId, worker.status, worker.updatedAt, JSON.stringify(worker));
+      .run(
+        worker.workerId,
+        worker.companionId,
+        worker.matterId,
+        worker.status,
+        worker.updatedAt,
+        JSON.stringify(worker),
+      );
     if (opts?.emit !== false) {
       this.emit({ type: "companion.worker.upserted", worker });
     }
@@ -2102,7 +2149,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<CompanionDelegation>(r, "companion_delegations");
   }
 
-  saveCompanionDelegation(delegation: CompanionDelegation, meta?: { direction?: CompanionDelegationDirection; opId?: string | null }) {
+  saveCompanionDelegation(
+    delegation: CompanionDelegation,
+    meta?: { direction?: CompanionDelegationDirection; opId?: string | null },
+  ) {
     const direction: CompanionDelegationDirection =
       meta?.direction ?? (delegation.transportMode === "local" ? "local" : "outbound");
     const opId = meta?.opId ?? null;
@@ -2242,13 +2292,17 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
 
   companionTriggers(companionId?: string): CompanionTriggerRule[] {
     const rows = companionId
-      ? this.db.stmt<[string], DataRow>("SELECT data FROM companion_triggers WHERE companion_id = ? ORDER BY slug ASC").all(companionId)
+      ? this.db
+          .stmt<[string], DataRow>("SELECT data FROM companion_triggers WHERE companion_id = ? ORDER BY slug ASC")
+          .all(companionId)
       : this.db.stmt<[], DataRow>("SELECT data FROM companion_triggers ORDER BY companion_id ASC, slug ASC").all();
     return this.parseRows<CompanionTriggerRule>(rows, "companion_triggers");
   }
 
   companionTrigger(triggerId: string): CompanionTriggerRule | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_triggers WHERE trigger_id = ?").get(triggerId);
+    const r = this.db
+      .stmt<[string], DataRow>("SELECT data FROM companion_triggers WHERE trigger_id = ?")
+      .get(triggerId);
     return this.parseRow<CompanionTriggerRule>(r, "companion_triggers");
   }
 
@@ -2336,19 +2390,25 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         ? this.db.stmt<[], DataRow>("SELECT data FROM companion_notification_rules").all()
         : companionId === null
           ? this.db.stmt<[], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id IS NULL").all()
-          : this.db.stmt<[string], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id = ?").all(companionId);
+          : this.db
+              .stmt<[string], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id = ?")
+              .all(companionId);
     return this.parseRows<CompanionNotificationRule>(rows, "companion_notification_rules");
   }
 
   companionNotificationRule(ruleId: string): CompanionNotificationRule | null {
-    const r = this.db.stmt<[string], DataRow>("SELECT data FROM companion_notification_rules WHERE rule_id = ?").get(ruleId);
+    const r = this.db
+      .stmt<[string], DataRow>("SELECT data FROM companion_notification_rules WHERE rule_id = ?")
+      .get(ruleId);
     return this.parseRow<CompanionNotificationRule>(r, "companion_notification_rules");
   }
 
   companionNotificationRuleForCompanion(companionId: string | null): CompanionNotificationRule | null {
     const r =
       companionId === null
-        ? this.db.stmt<[], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id IS NULL LIMIT 1").get()
+        ? this.db
+            .stmt<[], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id IS NULL LIMIT 1")
+            .get()
         : this.db
             .stmt<[string], DataRow>("SELECT data FROM companion_notification_rules WHERE companion_id = ? LIMIT 1")
             .get(companionId);

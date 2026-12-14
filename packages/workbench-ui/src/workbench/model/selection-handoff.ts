@@ -4,7 +4,7 @@
 // - Delivers structured snippet materials without duplicating chips or spawning orphan drafts,
 //   supports stay-in-file batch collection and inline Quick Ask for live Agents.
 import type { EditorState } from "@codemirror/state";
-import { type Agent, isActiveAgentState, parseHostFsWorkspaceId, parseCompanionFsWorkspaceId } from "@ramulus/core";
+import { type Agent, isActiveAgentState, parseCompanionFsWorkspaceId, parseHostFsWorkspaceId } from "@ramulus/core";
 import { useSyncExternalStore } from "react";
 import { runCommand } from "../../host.tsx";
 import type { T } from "../../i18n.tsx";
@@ -493,7 +493,12 @@ export function resolveHandoffTargets(
       companionId: owner.companionId,
       name: owner.name,
     };
-    return { targets: [companionTarget], defaultTarget: companionTarget, adjacentTabKey: null, targetWorkspaceId: null };
+    return {
+      targets: [companionTarget],
+      defaultTarget: companionTarget,
+      adjacentTabKey: null,
+      targetWorkspaceId: null,
+    };
   }
 
   const targetWsId = hostFs
@@ -630,7 +635,8 @@ export function resolveHandoffTargets(
   targets.push(newAgentTarget);
 
   // 6. Optional Companion target (secondary)
-  const activeCompanion = allCompanions.find((p) => p.companionId === hostState.primaryCompanionId) ?? allCompanions[0] ?? null;
+  const activeCompanion =
+    allCompanions.find((p) => p.companionId === hostState.primaryCompanionId) ?? allCompanions[0] ?? null;
   if (activeCompanion) {
     targets.push({
       kind: "companion",
@@ -761,7 +767,11 @@ export function deliverSelectionToTarget(
             label: t("sel.viewTarget"),
             run: () => {
               api.openTab(`companion-talk:${target.companionId}`, { dest: "companion" });
-              if (selection.sourceWorkspaceId && selection.path && !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)) {
+              if (
+                selection.sourceWorkspaceId &&
+                selection.path &&
+                !parseCompanionFsWorkspaceId(selection.sourceWorkspaceId)
+              ) {
                 api.openTab(fileKey(selection.sourceWorkspaceId, selection.path), { dest: "companion", beside: true });
               }
               focusComposerForTarget(api, companionTargetKey);

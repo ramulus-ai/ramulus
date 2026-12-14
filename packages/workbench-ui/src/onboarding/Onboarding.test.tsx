@@ -311,7 +311,9 @@ describe("streamlined full-window onboarding", () => {
       expect(homeEntry.getAttribute("aria-pressed")).toBe("false");
       fireEvent.click(homeEntry);
       await waitFor(() => expect(homeEntry.getAttribute("aria-pressed")).toBe("true"));
-      await waitFor(() => expect(document.querySelector(".companion-talk, .companion-list, .companion-shell")).toBeTruthy());
+      await waitFor(() =>
+        expect(document.querySelector(".companion-talk, .companion-list, .companion-shell")).toBeTruthy(),
+      );
       const back = within(modes).getByRole("button", { name: "工作台" });
       fireEvent.click(back);
       await waitFor(() => expect(document.querySelector('[data-stage-active="true"] .newwrap')).toBeTruthy());

@@ -101,7 +101,9 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
       attachments: [uploadedRef],
     });
     const userMsgId = String(sendReceipt.result?.messageId ?? "");
-    const storedMsg = host.repo.companionMessages(companionId, { limit: 10 }).messages.find((m) => m.messageId === userMsgId);
+    const storedMsg = host.repo
+      .companionMessages(companionId, { limit: 10 })
+      .messages.find((m) => m.messageId === userMsgId);
     expect(storedMsg?.artifacts).toHaveLength(1);
     const artId = storedMsg!.artifacts[0]!.artifactId;
     expect(storedMsg!.artifacts[0]!.name).toBe("notes.txt");
@@ -168,7 +170,11 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     });
     expect(pub2.status).toBe(200);
     s1.emit({ type: "turn.done", status: "completed", message: null });
-    await waitFor(() => (host.repo.companionSummary(companionId)?.unreadCount ?? 0) === 1, 3000, "second unreadCount === 1");
+    await waitFor(
+      () => (host.repo.companionSummary(companionId)?.unreadCount ?? 0) === 1,
+      3000,
+      "second unreadCount === 1",
+    );
   });
 
   it("handles native permission.requested -> human companion.permission.answer (rejecting Companion tokens) and non-deadlocking question.requested", async () => {
@@ -366,7 +372,12 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     const companionId = String(created.result?.companionId ?? "");
 
     // Grant writable access on workspace + scoped Computer access
-    await cmd("companion.grant.workspace", { companionId, scopeKind: "workspace", scopeId: ws.id, access: "workspace" });
+    await cmd("companion.grant.workspace", {
+      companionId,
+      scopeKind: "workspace",
+      scopeId: ws.id,
+      access: "workspace",
+    });
     await cmd("companion.configure", {
       companionId,
       patch: {
@@ -466,7 +477,9 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     // 4. History & Spec/Knowledge: scoped reads succeed; host-internal/human-only routes are 403
     expect((await agentApp.request("/api/history/sessions", { headers: companionHeaders })).status).toBe(200);
     expect((await agentApp.request("/api/history/status", { headers: companionHeaders })).status).toBe(403);
-    expect((await agentApp.request("/api/history/native/codex/fake-id", { headers: companionHeaders })).status).toBe(403);
+    expect((await agentApp.request("/api/history/native/codex/fake-id", { headers: companionHeaders })).status).toBe(
+      403,
+    );
     expect((await agentApp.request("/api/knowledge/sources", { headers: companionHeaders })).status).toBe(200);
     expect(
       (
@@ -487,7 +500,9 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     const brSess = (await openBr.json()) as { id: string; agentId: string | null };
     expect(brSess.agentId).toBe(`companion:${companionId}`);
 
-    const listBr = (await (await agentApp.request("/api/browser/sessions", { headers: companionHeaders })).json()) as Array<{
+    const listBr = (await (
+      await agentApp.request("/api/browser/sessions", { headers: companionHeaders })
+    ).json()) as Array<{
       id: string;
     }>;
     expect(listBr.some((b) => b.id === brSess.id)).toBe(true);
@@ -511,7 +526,8 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
       ).status,
     ).toBe(403);
     expect(
-      (await agentApp.request(`/api/browser/sessions/${brSess.id}`, { method: "DELETE", headers: companionHeaders })).status,
+      (await agentApp.request(`/api/browser/sessions/${brSess.id}`, { method: "DELETE", headers: companionHeaders }))
+        .status,
     ).toBe(204);
 
     // 6. Computer companion_turn wiring + computerScope & human-only guardrails
@@ -590,7 +606,11 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     const before = host.repo.companion(companionId)!;
     const synced = host.companion.sync.syncWorkspace(before, host.companion.defaults.get());
     host.repo.write(() => {
-      host.repo.saveCompanion({ ...before, runtimeRevision: synced.runtimeRevision, memoryRevision: synced.memoryRevision });
+      host.repo.saveCompanion({
+        ...before,
+        runtimeRevision: synced.runtimeRevision,
+        memoryRevision: synced.memoryRevision,
+      });
     });
 
     // Simulate pre-nativeRef SQLite JSON persisted before commit 1f8a0a6 (missing newer keys).
@@ -619,7 +639,9 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     delete legacyDefaults.libraryBindings;
     delete legacyDefaults.voice;
     delete legacyDefaults.quietHours;
-    host.repo.db.stmt<[string]>("UPDATE companion_defaults SET data = ? WHERE slot = 1").run(JSON.stringify(legacyDefaults));
+    host.repo.db
+      .stmt<[string]>("UPDATE companion_defaults SET data = ? WHERE slot = 1")
+      .run(JSON.stringify(legacyDefaults));
 
     // All read paths must backfill safe defaults immediately.
     const normalizedDefaults = host.repo.companionDefaults()!;
@@ -661,7 +683,11 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     expect(s1.resumedFrom).toBeNull();
     s1.emit({ type: "text.delta", key: "answer", delta: "可以看见！" });
     s1.emit({ type: "turn.done", status: "completed", message: null });
-    await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed", 3000, "legacy companion turn completed");
+    await waitFor(
+      () => host.repo.companionTurn(turnId)?.status === "completed",
+      3000,
+      "legacy companion turn completed",
+    );
     expect(host.repo.companionTurn(turnId)?.error).toBeNull();
     expect(host.repo.companionTurn(turnId)?.sessionContinuity).toBe("fresh");
 

@@ -6,13 +6,13 @@
 // - Syncs per-device push preferences (`mutedKinds`, `mutedEvents`, `locale`, `dndUntil`, `quietHours`)
 // - Auto-dismisses OS banners and auto-marks notifications read when viewing the target in foreground
 import {
+  type CompanionSummary,
   isActiveNotification,
   isNotificationSuppressedByDnd,
   isUnreadNotification,
   isUrgentNotificationKind,
   type NotificationKind,
   notificationTagForTarget,
-  type CompanionSummary,
 } from "@ramulus/core";
 import { useCallback, useEffect, useRef } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
@@ -246,7 +246,10 @@ export function deriveMutedPushEvents(
 
 /** Derives exact muted `NotificationKind` entries for per-device Host push registration. */
 export function deriveMutedNotificationKinds(
-  prefs: Pick<NotificationPrefs, "enabled" | "onAttention" | "onCompleted" | "onFailed" | "onCompanion" | "onPlanFailed">,
+  prefs: Pick<
+    NotificationPrefs,
+    "enabled" | "onAttention" | "onCompleted" | "onFailed" | "onCompanion" | "onPlanFailed"
+  >,
 ): NotificationKind[] {
   if (!prefs.enabled) {
     return ["agent.approval", "agent.question", "agent.completed", "agent.failed", "companion.message", "plan.failed"];
@@ -325,7 +328,10 @@ export function useAgentNotifications(
     }
     if (target.agentId) onOpenRef.current(target.agentId, target.hostId);
     else if (target.companionId) {
-      onOpenCompanionRef.current?.({ companionId: target.companionId, ...(target.hostId ? { hostId: target.hostId } : {}) });
+      onOpenCompanionRef.current?.({
+        companionId: target.companionId,
+        ...(target.hostId ? { hostId: target.hostId } : {}),
+      });
     } else if (target.scheduleId) onOpenPlansRef.current?.(target.scheduleId);
     else if (target.deepLink && onOpenUriRef.current) onOpenUriRef.current(target.deepLink);
     else if (target.hostId) onOpenHostRef.current?.(target.hostId);
@@ -347,7 +353,9 @@ export function useAgentNotifications(
     const key = resolveActiveDestTabKey(s, "workbench");
     return key?.startsWith("agent:") ? key.slice("agent:".length) : null;
   });
-  const activeCompanionId = useUi((s) => (s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null));
+  const activeCompanionId = useUi((s) =>
+    s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null,
+  );
   const activePlanId = useUi((s) => {
     const key = resolveActiveDestTabKey(s, "plans");
     return key?.startsWith("schedule:") ? key.slice("schedule:".length) : null;
@@ -372,7 +380,9 @@ export function useAgentNotifications(
       void platform.notifications
         ?.dismissByTag?.(notificationTagForTarget({ companionId: resolvedActiveCompanionId }))
         .catch(() => {});
-      const hasUnread = (notifications ?? []).some((n) => isUnreadNotification(n) && n.companionId === resolvedActiveCompanionId);
+      const hasUnread = (notifications ?? []).some(
+        (n) => isUnreadNotification(n) && n.companionId === resolvedActiveCompanionId,
+      );
       if (hasUnread) {
         void store.client.markAllNotificationsRead?.({ companionId: resolvedActiveCompanionId }).catch(() => {});
       }

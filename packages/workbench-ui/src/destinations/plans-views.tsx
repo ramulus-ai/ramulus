@@ -9,12 +9,12 @@ import {
   type WorkRun,
 } from "@ramulus/core";
 import { useCallback, useMemo, useState } from "react";
+import { openCompanionViewTab } from "../companion/keys.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { ExecLogo, Glyph, Icon } from "../icons.tsx";
 import { sortProjects, workspacesOf } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
-import { openCompanionViewTab } from "../companion/keys.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarCollapse, SidebarEmptyCard } from "../shell/SidebarPrimitives.tsx";
@@ -330,7 +330,8 @@ function PlansBody() {
     if (!q) return companionSchedules;
     const names = new Map(companions.map((companion) => [companion.companionId, companion.name]));
     return companionSchedules.filter((schedule) => {
-      const companionId = schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
+      const companionId =
+        schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
       return (
         (companionId ? (names.get(companionId) ?? "Companion") : "Companion").toLowerCase().includes(q) ||
         schedule.title.toLowerCase().includes(q) ||
@@ -528,7 +529,8 @@ function ScheduleRow({ schedule, recent }: { schedule: Schedule; recent?: WorkRu
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const companionId = schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
+  const companionId =
+    schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
   const where = useWhere(schedule.workspaceId, companionId);
   const isCompanion = isCompanionSchedule(schedule);
   const state = planState(schedule, recent);
@@ -1139,7 +1141,9 @@ function ScheduleFacts({ schedule }: { schedule: Schedule }) {
     target.kind === "agent" ? s.agents.find((agent) => agent.id === target.agentId) : undefined,
   );
   const targetCompanion = useHostTree((s) =>
-    target.kind === "companion_trigger" ? (s.allCompanions ?? s.companions).find((p) => p.companionId === target.companionId) : undefined,
+    target.kind === "companion_trigger"
+      ? (s.allCompanions ?? s.companions).find((p) => p.companionId === target.companionId)
+      : undefined,
   );
   const host = useHostStore();
   const executors = useHostTree(
@@ -1186,7 +1190,9 @@ function ScheduleFacts({ schedule }: { schedule: Schedule }) {
                     },
                   }));
                 }
-                openCompanionViewTab(api, "triggers", { ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}) });
+                openCompanionViewTab(api, "triggers", {
+                  ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}),
+                });
               }}
             >
               {targetCompanion ? `${targetCompanion.name} · ` : ""}
@@ -1223,8 +1229,11 @@ function ScheduleDetail({ schedule }: { schedule: Schedule }) {
   const api = useShell();
   const t = useT();
   const host = useHostStore();
-  const companionId = schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
-  const targetCompanion = useHostTree((s) => (companionId ? (s.allCompanions ?? s.companions).find((p) => p.companionId === companionId) : undefined));
+  const companionId =
+    schedule.companionId ?? (schedule.target.kind === "companion_trigger" ? schedule.target.companionId : null);
+  const targetCompanion = useHostTree((s) =>
+    companionId ? (s.allCompanions ?? s.companions).find((p) => p.companionId === companionId) : undefined,
+  );
   const where = useWhere(schedule.workspaceId, companionId);
   const editor = useNewPlan();
   const manage = usePlanManagement(schedule.workspaceId);
@@ -1310,7 +1319,9 @@ function ScheduleDetail({ schedule }: { schedule: Schedule }) {
                     },
                   }));
                 }
-                openCompanionViewTab(api, "triggers", { ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}) });
+                openCompanionViewTab(api, "triggers", {
+                  ...(targetCompanion ? { companionId: targetCompanion.companionId } : {}),
+                });
               } else {
                 editor({ existing: schedule });
               }

@@ -408,11 +408,17 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(JSON.parse(conflictRes.stdout).error.code).toBe("command_conflict");
 
     // 4. publish receipt (found & 404 -> EXIT_NOT_FOUND)
-    const recRes = await runCli(["companion", "publish", "receipt", "--id", "op-pub-123456", "--json"], mock.companionTurnEnv());
+    const recRes = await runCli(
+      ["companion", "publish", "receipt", "--id", "op-pub-123456", "--json"],
+      mock.companionTurnEnv(),
+    );
     expect(recRes.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(recRes.stdout).data.messageId).toBe("pmsg_1");
 
-    const recMiss = await runCli(["companion", "publish", "receipt", "--id", "op-missing", "--json"], mock.companionTurnEnv());
+    const recMiss = await runCli(
+      ["companion", "publish", "receipt", "--id", "op-missing", "--json"],
+      mock.companionTurnEnv(),
+    );
     expect(recMiss.exitCode).toBe(EXIT_NOT_FOUND);
 
     // 5. turn silence
@@ -534,9 +540,9 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(statusRes.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(statusRes.stdout).data.workerId).toBe("pw_1");
 
-    expect((await runCli(["companion", "worker", "send", "pw_1", "Check stderr too", "--json"], mock.opEnv)).exitCode).toBe(
-      EXIT_OK,
-    );
+    expect(
+      (await runCli(["companion", "worker", "send", "pw_1", "Check stderr too", "--json"], mock.opEnv)).exitCode,
+    ).toBe(EXIT_OK);
     expect(cmds[1]).toMatchObject({ type: "companion.worker.send", workerId: "pw_1", text: "Check stderr too" });
 
     expect((await runCli(["companion", "worker", "stop", "pw_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
@@ -684,9 +690,14 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(JSON.parse(resCmd.stdout).data.resultSummary).toBe("All benchmarks green");
 
     expect(
-      (await runCli(["companion", "delegate", "reply", "pdel_1", "Use release profile", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "delegate", "reply", "pdel_1", "Use release profile", "--json"], mock.opEnv))
+        .exitCode,
     ).toBe(EXIT_OK);
-    expect(cmds[1]).toMatchObject({ type: "companion.delegate.reply", delegationId: "pdel_1", text: "Use release profile" });
+    expect(cmds[1]).toMatchObject({
+      type: "companion.delegate.reply",
+      delegationId: "pdel_1",
+      text: "Use release profile",
+    });
 
     expect((await runCli(["companion", "delegate", "cancel", "pdel_1", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
     expect(cmds[2]).toMatchObject({ type: "companion.delegate.cancel", delegationId: "pdel_1" });
@@ -835,12 +846,21 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     });
 
     // Matters via --companion slug ("fox-lab" -> "companion_research")
-    expect((await runCli(["companion", "matter", "list", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
     expect(
-      (await runCli(["companion", "matter", "create", "--companion", "fox-lab", "--title", "Release v2", "--json"], mock.opEnv))
-        .exitCode,
+      (await runCli(["companion", "matter", "list", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
-    const showMatter = await runCli(["companion", "matter", "show", "release-v2", "--companion", "fox-lab", "--json"], mock.opEnv);
+    expect(
+      (
+        await runCli(
+          ["companion", "matter", "create", "--companion", "fox-lab", "--title", "Release v2", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
+    ).toBe(EXIT_OK);
+    const showMatter = await runCli(
+      ["companion", "matter", "show", "release-v2", "--companion", "fox-lab", "--json"],
+      mock.opEnv,
+    );
     expect(showMatter.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(showMatter.stdout).data.markdown).toContain("MATTER.md");
 
@@ -861,12 +881,14 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       ).exitCode,
     ).toBe(EXIT_OK);
     expect(
-      (await runCli(["companion", "matter", "archive", "release-v2", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "matter", "archive", "release-v2", "--companion", "fox-lab", "--json"], mock.opEnv))
+        .exitCode,
     ).toBe(EXIT_OK);
 
     // Clean 3-tier Memory commands
     expect(
-      (await runCli(["companion", "memory", "list", "--companion", "fox-lab", "--tier", "warm", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "memory", "list", "--companion", "fox-lab", "--tier", "warm", "--json"], mock.opEnv))
+        .exitCode,
     ).toBe(EXIT_OK);
     const readMem = await runCli(["companion", "memory", "read", "MEMORY.md", "--companion", "fox-lab"], mock.opEnv);
     expect(readMem.exitCode).toBe(EXIT_OK);
@@ -901,28 +923,45 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     });
 
     expect(
-      (await runCli(["companion", "memory", "pin", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
-        .exitCode,
+      (
+        await runCli(
+          ["companion", "memory", "pin", "memory/conventions.md", "--companion", "fox-lab", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
     ).toBe(EXIT_OK);
     expect(
-      (await runCli(["companion", "memory", "archive", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
-        .exitCode,
+      (
+        await runCli(
+          ["companion", "memory", "archive", "memory/conventions.md", "--companion", "fox-lab", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
     ).toBe(EXIT_OK);
     expect(
-      (await runCli(["companion", "memory", "delete", "memory/conventions.md", "--companion", "fox-lab", "--json"], mock.opEnv))
-        .exitCode,
+      (
+        await runCli(
+          ["companion", "memory", "delete", "memory/conventions.md", "--companion", "fox-lab", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
     ).toBe(EXIT_OK);
 
     // Organize, runs, rollback
     expect(
-      (await runCli(["companion", "memory", "organize", "--mode", "sweep", "--companion", "fox-lab", "--json"], mock.opEnv))
-        .exitCode,
+      (
+        await runCli(
+          ["companion", "memory", "organize", "--mode", "sweep", "--companion", "fox-lab", "--json"],
+          mock.opEnv,
+        )
+      ).exitCode,
     ).toBe(EXIT_OK);
     expect(
       (await runCli(["companion", "memory", "runs", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
     expect(
-      (await runCli(["companion", "memory", "rollback", "mrun_1", "--companion", "fox-lab", "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "memory", "rollback", "mrun_1", "--companion", "fox-lab", "--json"], mock.opEnv))
+        .exitCode,
     ).toBe(EXIT_OK);
     expect(cmds.some((c) => c.type === "companion.memory.organize" && c.mode === "sweep")).toBe(true);
     expect(cmds.some((c) => c.type === "companion.memory.rollback" && c.runId === "mrun_1")).toBe(true);
@@ -1069,7 +1108,12 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
 
     const sendRes = await runCli(["companion", "send", "--companion", "ramulus", "Check status", "--json"], mock.opEnv);
     expect(sendRes.exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.send", companionId: "companion_primary", text: "Check status", mode: "queue" });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.send",
+      companionId: "companion_primary",
+      text: "Check status",
+      mode: "queue",
+    });
 
     // Watches & Triggers
     expect((await runCli(["companion", "watch", "list", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
@@ -1113,10 +1157,13 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(JSON.parse(prevRes.stdout).data.wouldOutcome).toBe("accepted");
 
     expect(
-      (await runCli(["companion", "trigger", "test", "ci-watch", "--data-file", payloadFile, "--json"], mock.opEnv)).exitCode,
+      (await runCli(["companion", "trigger", "test", "ci-watch", "--data-file", payloadFile, "--json"], mock.opEnv))
+        .exitCode,
     ).toBe(EXIT_OK);
     expect((await runCli(["companion", "trigger", "enable", "ci-watch", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect((await runCli(["companion", "trigger", "disable", "ci-watch", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
+    expect((await runCli(["companion", "trigger", "disable", "ci-watch", "--json"], mock.opEnv)).exitCode).toBe(
+      EXIT_OK,
+    );
     expect(
       (await runCli(["companion", "trigger", "history", "ci-watch", "--limit", "5", "--json"], mock.opEnv)).exitCode,
     ).toBe(EXIT_OK);
@@ -1142,7 +1189,10 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     const pinnedHost = await runCli(["companion", "list", "--host", "remote", "--json"], mock.companionTurnEnv());
     expect(pinnedHost.exitCode).toBe(EXIT_AUTH);
 
-    const unknownRes = await runCli(["companion", "send", "--command-id", "cmd-unknown-test", "--json", "hello"], mock.opEnv);
+    const unknownRes = await runCli(
+      ["companion", "send", "--command-id", "cmd-unknown-test", "--json", "hello"],
+      mock.opEnv,
+    );
     expect(unknownRes.exitCode).toBe(EXIT_UNKNOWN);
   });
 
@@ -1239,17 +1289,33 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     // pin / unpin
     const pinRes = await runCli(["companion", "pin", "--companion", "ramulus", "--json"], mock.opEnv);
     expect(pinRes.exitCode, pinRes.stdout + pinRes.stderr).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.configure", companionId: "companion_primary", patch: { pinned: true } });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.configure",
+      companionId: "companion_primary",
+      patch: { pinned: true },
+    });
 
     expect((await runCli(["companion", "pin", "--unpin", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.configure", companionId: "companion_primary", patch: { pinned: false } });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.configure",
+      companionId: "companion_primary",
+      patch: { pinned: false },
+    });
 
     // markRead (auto-resolved latestSeq & explicit --seq)
     expect((await runCli(["companion", "read", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.markRead", companionId: "companion_primary", lastReadSeq: 42 });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.markRead",
+      companionId: "companion_primary",
+      lastReadSeq: 42,
+    });
 
     expect((await runCli(["companion", "read", "--seq", "15", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.markRead", companionId: "companion_primary", lastReadSeq: 15 });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.markRead",
+      companionId: "companion_primary",
+      lastReadSeq: 15,
+    });
 
     // session reset
     expect(
@@ -1263,14 +1329,22 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
 
     // turn retry / check / cancel --withdraw
     expect((await runCli(["companion", "turn", "retry", "pturn_err", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.turn.retry", companionId: "companion_primary", turnId: "pturn_err" });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.turn.retry",
+      companionId: "companion_primary",
+      turnId: "pturn_err",
+    });
 
     expect((await runCli(["companion", "turn", "check", "pturn_unk", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);
-    expect(cmds.at(-1)).toMatchObject({ type: "companion.turn.check", companionId: "companion_primary", turnId: "pturn_unk" });
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.turn.check",
+      companionId: "companion_primary",
+      turnId: "pturn_unk",
+    });
 
-    expect((await runCli(["companion", "turn", "cancel", "pturn_q", "--withdraw", "--json"], mock.opEnv)).exitCode).toBe(
-      EXIT_OK,
-    );
+    expect(
+      (await runCli(["companion", "turn", "cancel", "pturn_q", "--withdraw", "--json"], mock.opEnv)).exitCode,
+    ).toBe(EXIT_OK);
     expect(cmds.at(-1)).toMatchObject({
       type: "companion.turn.cancel",
       companionId: "companion_primary",
@@ -1310,7 +1384,17 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
 
     // companion publish accepts --body alias alongside --text
     const bodyPubRes = await runCli(
-      ["companion", "publish", "--id", "op-body-alias-1", "--intent", "answer", "--body", "Body alias message", "--json"],
+      [
+        "companion",
+        "publish",
+        "--id",
+        "op-body-alias-1",
+        "--intent",
+        "answer",
+        "--body",
+        "Body alias message",
+        "--json",
+      ],
       mock.opEnv,
     );
     expect(bodyPubRes.exitCode, bodyPubRes.stdout + bodyPubRes.stderr).toBe(EXIT_OK);

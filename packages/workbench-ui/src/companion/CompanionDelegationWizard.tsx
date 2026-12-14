@@ -10,11 +10,7 @@ import { triggerHaptic } from "../shell/environment.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { WizardFooter, WizardHead, WizardOptionCard, WizardOptionGroup, WizardSection } from "../ui/Wizard.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
-import {
-  type CompanionDelegationTarget,
-  useCompanionDelegations,
-  useCompanionsDirectory,
-} from "./use-companion.ts";
+import { type CompanionDelegationTarget, useCompanionDelegations, useCompanionsDirectory } from "./use-companion.ts";
 
 interface CompanionDelegationWizardProps {
   companionId: string;
@@ -51,9 +47,10 @@ function CompanionDelegationWizard({
   }, [allCompanions, companionId, targets]);
 
   const [selectedTargetId, setSelectedTargetId] = useState<string>("");
-  const activeTargetId = selectedTargetId && options.some((o) => o.companionId === selectedTargetId)
-    ? selectedTargetId
-    : (options[0]?.companionId ?? "");
+  const activeTargetId =
+    selectedTargetId && options.some((o) => o.companionId === selectedTargetId)
+      ? selectedTargetId
+      : (options[0]?.companionId ?? "");
   const selectedTarget = options.find((o) => o.companionId === activeTargetId) ?? null;
 
   const canSubmit = Boolean(selectedTarget && title.trim() && brief.trim() && !busy);

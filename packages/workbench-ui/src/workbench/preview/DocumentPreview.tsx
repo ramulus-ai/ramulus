@@ -9,8 +9,8 @@ import {
   hostFsLocation,
   hostFsRootPath,
   isSafeRamulusHref,
-  parseHostFsWorkspaceId,
   parseCompanionFsWorkspaceId,
+  parseHostFsWorkspaceId,
 } from "@ramulus/core";
 import createDOMPurify from "dompurify";
 import { type MutableRefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -344,7 +344,9 @@ export default function DocumentPreview({
   const workspaces = useHostTree((s) => s.workspaces);
   const hostFs = parseHostFsWorkspaceId(ws);
   const companionId = parseCompanionFsWorkspaceId(ws);
-  const companionOwner = useHostTree((s) => (companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined));
+  const companionOwner = useHostTree((s) =>
+    companionId ? (s.allCompanions ?? s.companions ?? []).find((p) => p.companionId === companionId) : undefined,
+  );
   const wsPath = hostFs
     ? hostFsRootPath(hostFs.root)
     : companionId

@@ -8,7 +8,7 @@ import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { liveCompanionDestination as companionDestination } from "../destinations/companion.tsx";
+import { companionDestination } from "../destinations/companion.tsx";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -18,7 +18,6 @@ import { ShellContext } from "../shell/context.ts";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
-import { isBorrowedWorkbenchTabKey, isCompanionViewTabKey } from "./keys.ts";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import {
@@ -28,6 +27,7 @@ import {
   useCompanionAttachedRefs,
 } from "./companion-composer-refs.ts";
 import { buildCompanionWorkspacesModel, resolveCompanionWorkspaceAccess } from "./companion-workspaces-model.ts";
+import { isBorrowedWorkbenchTabKey, isCompanionViewTabKey } from "./keys.ts";
 import { useCompanionVoice } from "./use-companion.ts";
 
 const disposers: (() => void)[] = [];
@@ -342,7 +342,9 @@ describe("Companion right-sidebar Workspaces tab integration", () => {
     expect(ctx.openTab).toHaveBeenCalledWith("companion-talk:companion-ramulus", { dest: "companion" });
 
     // If an Agent exists in the drilled-in workspace, clicking it opens in Companion Stage (beside: true), not Workbench
-    const agentMainBtn = document.querySelector<HTMLButtonElement>(".companion-ws-agents-pane .companion-ws-agent-main");
+    const agentMainBtn = document.querySelector<HTMLButtonElement>(
+      ".companion-ws-agents-pane .companion-ws-agent-main",
+    );
     if (agentMainBtn) {
       ctx.openTab.mockClear();
       fireEvent.click(agentMainBtn);
@@ -385,7 +387,10 @@ describe("Companion right-sidebar Workspaces tab integration", () => {
     } as unknown as ShellApi;
 
     expect(openRamulusUri(fakeApi, `ramulus://agent/${agent.id}`)).toBe(true);
-    expect(openTab).toHaveBeenCalledWith(`agent:${agent.id}`, expect.objectContaining({ dest: "companion", beside: true }));
+    expect(openTab).toHaveBeenCalledWith(
+      `agent:${agent.id}`,
+      expect.objectContaining({ dest: "companion", beside: true }),
+    );
 
     openTab.mockClear();
     expect(openRamulusUri(fakeApi, `ramulus://file/${ws.id}/src/index.ts`)).toBe(true);

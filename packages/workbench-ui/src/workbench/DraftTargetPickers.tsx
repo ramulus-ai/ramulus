@@ -537,7 +537,9 @@ function WorkspacePickerPopover({
                         ) : w.worktree ? (
                           <span className="tpk-pill">{t("ws.worktree")}</span>
                         ) : null}
-                        {w.role === "companion" ? <span className="tpk-pill is-accent">{t("ws.companionSpace")}</span> : null}
+                        {w.role === "companion" ? (
+                          <span className="tpk-pill is-accent">{t("ws.companionSpace")}</span>
+                        ) : null}
                         {showHost && hostName ? (
                           <span className={`tpk-pill is-host${hostOffline ? " is-warn" : ""}`}>
                             <Icon name={remote ? "server" : "home"} cls="xs" />

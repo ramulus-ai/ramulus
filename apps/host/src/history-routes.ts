@@ -2,6 +2,7 @@
 // and on-demand Agent hydration on the Host.
 import { createHash } from "node:crypto";
 import {
+  type CompanionTokenPrincipal,
   ConversationSearchScope,
   type DeviceGrant,
   HistoryHasFlag,
@@ -9,7 +10,6 @@ import {
   HistoryRoutes,
   HistorySortBy,
   HistoryTimeBucket,
-  type CompanionTokenPrincipal,
   parseTimeSpec,
 } from "@ramulus/core";
 import type { Context, Hono } from "hono";

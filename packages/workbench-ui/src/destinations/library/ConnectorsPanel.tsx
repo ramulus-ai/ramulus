@@ -598,12 +598,21 @@ export function ConnectorsPanel({
       const entryId = status.entryId;
       if (scope.companionTarget === "host_shared") {
         const cur = companionDefaults?.libraryBindings ?? [];
-        const next = [...cur.filter((b) => b.entryId !== entryId), { entryId, mode: "enable" as const, pinnedRevision: null }];
+        const next = [
+          ...cur.filter((b) => b.entryId !== entryId),
+          { entryId, mode: "enable" as const, pinnedRevision: null },
+        ];
         await runCommand(host, "companion.defaults.update", { patch: { libraryBindings: next } });
       } else {
         const cur = companionConfigs?.[scope.companionId]?.libraryBindings ?? [];
-        const next = [...cur.filter((b) => b.entryId !== entryId), { entryId, mode: "enable" as const, pinnedRevision: null }];
-        await runCommand(host, "companion.configure", { companionId: scope.companionId, patch: { libraryBindings: next } });
+        const next = [
+          ...cur.filter((b) => b.entryId !== entryId),
+          { entryId, mode: "enable" as const, pinnedRevision: null },
+        ];
+        await runCommand(host, "companion.configure", {
+          companionId: scope.companionId,
+          patch: { libraryBindings: next },
+        });
       }
       api.overlays.toast(
         scope.companionTarget === "host_shared"
@@ -629,12 +638,23 @@ export function ConnectorsPanel({
           const entryId = status.entryId;
           if (scope.companionTarget === "host_shared") {
             const cur = companionDefaults?.libraryBindings ?? [];
-            const next = [...cur.filter((b) => b.entryId !== entryId), { entryId, mode: "enable" as const, pinnedRevision: null }];
-            await runCommand(host, "companion.defaults.update", { patch: { libraryBindings: next } }).catch(() => undefined);
+            const next = [
+              ...cur.filter((b) => b.entryId !== entryId),
+              { entryId, mode: "enable" as const, pinnedRevision: null },
+            ];
+            await runCommand(host, "companion.defaults.update", { patch: { libraryBindings: next } }).catch(
+              () => undefined,
+            );
           } else {
             const cur = companionConfigs?.[scope.companionId]?.libraryBindings ?? [];
-            const next = [...cur.filter((b) => b.entryId !== entryId), { entryId, mode: "enable" as const, pinnedRevision: null }];
-            await runCommand(host, "companion.configure", { companionId: scope.companionId, patch: { libraryBindings: next } }).catch(() => undefined);
+            const next = [
+              ...cur.filter((b) => b.entryId !== entryId),
+              { entryId, mode: "enable" as const, pinnedRevision: null },
+            ];
+            await runCommand(host, "companion.configure", {
+              companionId: scope.companionId,
+              patch: { libraryBindings: next },
+            }).catch(() => undefined);
           }
         }
         const res = await host.client.libraryComposioAppConnect({ toolkit: slug });
@@ -658,7 +678,19 @@ export function ConnectorsPanel({
         setConnectingSlug(null);
       }
     },
-    [api.overlays, api.platform, host, isBoundForCompanion, loadStatus, onChanged, scope, t],
+    [
+      api.overlays,
+      api.platform,
+      companionConfigs,
+      companionDefaults?.libraryBindings,
+      host,
+      isBoundForCompanion,
+      loadStatus,
+      onChanged,
+      scope,
+      status?.entryId,
+      t,
+    ],
   );
 
   const openLoginWizard = useCallback(
@@ -856,14 +888,14 @@ export function ConnectorsPanel({
 
         <div className="conn-hero-right">
           {scope.kind === "companion" && scope.onChangeCompanionTarget ? (
-            <fieldset className="conn-companion-scope" aria-label={t("companion.market.installScope")}>
+            <fieldset className="conn-companion-scope" aria-label={t("companion.scope.installScope")}>
               <button
                 type="button"
                 aria-pressed={scope.companionTarget === "companion_scoped"}
                 className={`conn-pill${scope.companionTarget === "companion_scoped" ? " is-on" : ""}`}
                 onClick={() => scope.onChangeCompanionTarget?.("companion_scoped")}
               >
-                {t("companion.market.targetThisCompanion", { name: scope.companionName })}
+                {t("companion.scope.targetThisCompanion", { name: scope.companionName })}
               </button>
               <button
                 type="button"
@@ -871,7 +903,7 @@ export function ConnectorsPanel({
                 className={`conn-pill${scope.companionTarget === "host_shared" ? " is-on" : ""}`}
                 onClick={() => scope.onChangeCompanionTarget?.("host_shared")}
               >
-                {t("companion.market.targetAllCompanions")}
+                {t("companion.scope.targetAllCompanions")}
               </button>
             </fieldset>
           ) : null}
@@ -916,7 +948,7 @@ export function ConnectorsPanel({
                 ) : scope.kind === "companion" && onOpenTalk && connectedCount > 0 ? (
                   <button type="button" className="btn sm primary" onClick={onOpenTalk}>
                     <Icon name="companion" cls="xs" />
-                    <span>{t("companion.market.chatWithCompanion", { companion: scope.companionName })}</span>
+                    <span>{t("companion.scope.chatWithCompanion", { companion: scope.companionName })}</span>
                   </button>
                 ) : null}
                 <button type="button" className="btn sm" disabled={refreshing} onClick={() => void handleRefreshApps()}>

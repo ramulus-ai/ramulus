@@ -1,23 +1,23 @@
 ---
-title: Pet, Plans (Agendamentos e Webhooks) e Spec
-description: Transforme o estado ao vivo do Host em um companheiro expressivo com Pet, automatize tarefas recorrentes ou disparadas por webhook no Plans e revise mudanças com clareza no Spec.
+title: Companion, Plans (Agendamentos e Webhooks) e Spec
+description: Transforme o estado ao vivo do Host em um companheiro expressivo com Companion, automatize tarefas recorrentes ou disparadas por webhook no Plans e revise mudanças com clareza no Spec.
 section: guides
 order: 4
 ---
 
-# Pet, Plans (Agendamentos e Webhooks) e Spec
+# Companion, Plans (Agendamentos e Webhooks) e Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 Além das conversas interativas de programação, o Ramulus oferece três destinos de primeira classe que mantêm seus projetos organizados antes, durante e entre as sessões de código.
 
-## Pet — Um Companheiro Vivo Baseado em Estado Real
+## Companion — Um Companheiro Vivo Baseado em Estado Real
 
-O Pet padrão chama-se **Ramulus**. Longe de ser um enfeite decorativo, o Pet acompanha a atividade real do Host e dos Agents, mantém um Workspace pessoal dedicado (`role: pet`) e pode fazer triagem de atualizações, lembrar você de aprovações pendentes ou coordenar acompanhamentos em segundo plano.
+O Companion padrão chama-se **Ramulus**. Longe de ser um enfeite decorativo, o Companion acompanha a atividade real do Host e dos Agents, mantém um Workspace pessoal dedicado (`role: companion`) e pode fazer triagem de atualizações, lembrar você de aprovações pendentes ou coordenar acompanhamentos em segundo plano.
 
-- **Expressões ligadas à realidade**: Os estados visuais do Pet refletem a execução real do Host — repouso calmo, trabalho focado, aguardando atenção ou offline.
-- **Fronteira rígida de confiança**: Os turnos do Pet executam sob um ator explícito `pet_turn` com isolamento de conteúdo não confiável e portões de aprovação exclusivamente humanos para ações sensíveis.
-- **Criação guiada e personalização**: Personalize a personalidade, o resumo de memória, os gatilhos e a aparência do Pet por meio do assistente guiado do Pet.
+- **Expressões ligadas à realidade**: Os estados visuais do Companion refletem a execução real do Host — repouso calmo, trabalho focado, aguardando atenção ou offline.
+- **Fronteira rígida de confiança**: Os turnos do Companion executam sob um ator explícito `companion_turn` com isolamento de conteúdo não confiável e portões de aprovação exclusivamente humanos para ações sensíveis.
+- **Criação guiada e personalização**: Personalize a personalidade, o resumo de memória, os gatilhos e a aparência do Companion por meio do assistente guiado do Companion.
 
 ## Plans — Automações Agendadas e Webhooks
 

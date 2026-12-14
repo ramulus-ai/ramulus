@@ -139,10 +139,14 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
 
   const { allCompanions, primaryCompanion } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
-  const companion = summaryState.companion ?? resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ?? null;
+  const companion =
+    summaryState.companion ??
+    resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
+    null;
   const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
 
-  const { matters, createMatter, updateMatter, resolveMatter, archiveMatter, refresh } = useCompanionMatters(companionId);
+  const { matters, createMatter, updateMatter, resolveMatter, archiveMatter, refresh } =
+    useCompanionMatters(companionId);
   const { workers, startWorker, sendWorker, stopWorker, archiveWorker } = useCompanionWorkers(companionId);
   const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companionId);
   const { openMatter, setView, openFile } = useCompanionActions();
@@ -167,7 +171,9 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
       if (hit) return hit;
     }
     if (companionActiveMatterSlug) {
-      const slugHit = matters.find((m) => m.slug === companionActiveMatterSlug || m.matterId === companionActiveMatterSlug);
+      const slugHit = matters.find(
+        (m) => m.slug === companionActiveMatterSlug || m.matterId === companionActiveMatterSlug,
+      );
       if (slugHit) return slugHit;
     }
     return visibleMatters[0] ?? matters[0] ?? null;
@@ -510,7 +516,8 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                             </span>
                             {w.workspaceRef ? (
                               <span className="tag">
-                                {t("companion.worker.readonlyWorkspace")}: {w.workspaceRef.branch ?? w.workspaceRef.path ?? w.workspaceRef.workspaceId}
+                                {t("companion.worker.readonlyWorkspace")}:{" "}
+                                {w.workspaceRef.branch ?? w.workspaceRef.path ?? w.workspaceRef.workspaceId}
                               </span>
                             ) : null}
                             {w.reportSummary || w.latestProgress ? (

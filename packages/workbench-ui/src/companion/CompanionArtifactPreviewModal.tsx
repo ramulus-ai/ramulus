@@ -90,7 +90,9 @@ function extOf(name: string): string {
   return base.slice(idx + 1).toLowerCase();
 }
 
-export function classifyCompanionArtifactPreview(artifact: Pick<CompanionArtifact, "name" | "mime">): CompanionArtifactPreviewKind {
+export function classifyCompanionArtifactPreview(
+  artifact: Pick<CompanionArtifact, "name" | "mime">,
+): CompanionArtifactPreviewKind {
   const mime = (artifact.mime || "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
   const ext = extOf(artifact.name);
 
@@ -156,7 +158,12 @@ export interface CompanionArtifactPreviewModalProps {
   onJumpToMessage?: ((messageId: string) => void) | undefined;
 }
 
-export function CompanionArtifactPreviewModal({ companionId, artifact, onClose, onJumpToMessage }: CompanionArtifactPreviewModalProps) {
+export function CompanionArtifactPreviewModal({
+  companionId,
+  artifact,
+  onClose,
+  onJumpToMessage,
+}: CompanionArtifactPreviewModalProps) {
   const t = useT();
   const shell = useContext(ShellContext);
   const host = useHostStore();

@@ -164,7 +164,6 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "免打扰",
       "勿扰时段",
       "角标",
-      "宠物",
       "伙伴",
     ],
   },
@@ -832,7 +831,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "set.notify.enable",
     anchor: "set.notify.section",
     scope: "device",
-    keywords: ["notification", "alert", "sound", "chime", "bell", "companion", "通知", "提醒", "提示音", "宠物", "伙伴"],
+    keywords: ["notification", "alert", "sound", "chime", "bell", "companion", "通知", "提醒", "提示音", "伙伴"],
   },
   {
     id: "general.notifySound",
@@ -1650,7 +1649,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     page: "permissions",
     label: "set.perm.companionDefault",
     scope: "host",
-    keywords: ["companion", "companion", "宠物", "伙伴"],
+    keywords: ["companion", "伙伴"],
   },
   {
     id: "perm.executorsTitle",

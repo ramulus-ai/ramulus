@@ -3,9 +3,9 @@
 // Pure rules only — no Host, SQLite, transport, or UI dependencies.
 // Spec: docs/en/architecture/identifiers-and-references.md
 
+import type { CompanionMessageRef } from "./companion.ts";
 import { inferGenuiTitleFromHtml, parseGenuiDirectiveLine, parseGenuiFenceHeader } from "./genui.ts";
 import type { ContextRef } from "./orchestration.ts";
-import type { CompanionMessageRef } from "./companion.ts";
 
 /** Built-in Ramulus executor IDs recognized across Host, CLI, Client SDK, and Workbench UI. */
 export const KNOWN_EXECUTOR_IDS: ReadonlySet<string> = new Set([

@@ -13,6 +13,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { parseMatterMd, renderMatterMd, sanitizeCompanionSlug } from "@ramulus/companion";
 import type {
   CommandOf,
   CompanionArtifact,
@@ -22,7 +23,6 @@ import type {
   CompanionTurn,
   CompanionWorkerSession,
 } from "@ramulus/core";
-import { parseMatterMd, renderMatterMd, sanitizeCompanionSlug } from "@ramulus/companion";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
@@ -30,9 +30,9 @@ import type { CompanionRegistryService } from "./registry.ts";
 import {
   assertCompanionPathContained,
   atomicWriteText,
-  isPathInside,
   companionArtifactsDir,
   companionTurnOutputDir,
+  isPathInside,
 } from "./workspace-sync.ts";
 
 function canonicalJson(value: unknown): string {
@@ -47,7 +47,9 @@ function hashPayload(value: unknown): string {
   return createHash("sha256").update(canonicalJson(value)).digest("hex");
 }
 
-function mapTurnSourceToMessageSource(sourceKind: CompanionTurn["sourceKind"] | undefined): CompanionPublicMessage["sourceKind"] {
+function mapTurnSourceToMessageSource(
+  sourceKind: CompanionTurn["sourceKind"] | undefined,
+): CompanionPublicMessage["sourceKind"] {
   switch (sourceKind) {
     case "cli":
       return "cli";
@@ -124,7 +126,10 @@ export class CompanionPublicationService {
     return principal;
   }
 
-  publish(cmd: CommandOf<"companion.publish">, principal: CompanionTokenPrincipal | null | undefined): Record<string, string> {
+  publish(
+    cmd: CommandOf<"companion.publish">,
+    principal: CompanionTokenPrincipal | null | undefined,
+  ): Record<string, string> {
     const verified = this.requireMainPrincipal(principal, cmd.companionId, cmd.turnId);
     const companionId = verified.companionId;
     const turnId = verified.turnId;
@@ -516,7 +521,9 @@ export class CompanionPublicationService {
     };
 
     const mdTarget = assertCompanionPathContained(companion.workspacePath, fileRelPath, { allowMissing: true });
-    const notesTarget = assertCompanionPathContained(companion.workspacePath, `matters/${slug}/notes`, { allowMissing: true });
+    const notesTarget = assertCompanionPathContained(companion.workspacePath, `matters/${slug}/notes`, {
+      allowMissing: true,
+    });
     mkdirSync(notesTarget.absPath, { recursive: true });
     atomicWriteText(mdTarget.absPath, renderMatterMd(matter, cmd.notes ?? ""));
 
@@ -592,7 +599,10 @@ export class CompanionPublicationService {
 
   // ── Stage 1 Worker Report Hook ──
 
-  reportWorker(cmd: CommandOf<"companion.worker.report">, principal: CompanionTokenPrincipal | null | undefined): CompanionWorkerSession {
+  reportWorker(
+    cmd: CommandOf<"companion.worker.report">,
+    principal: CompanionTokenPrincipal | null | undefined,
+  ): CompanionWorkerSession {
     if (!principal || principal.role !== "worker") {
       throw new CommandError("forbidden", "Worker report requires an authenticated Companion Worker token");
     }

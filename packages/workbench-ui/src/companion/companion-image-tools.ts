@@ -1,7 +1,8 @@
 // Client-side image inspection, animated-format detection, dominant glow extraction,
 // crisp static thumbnail generation, and safe compression for Custom Companion Avatars.
-import type { CompanionAvatarCrop, CompanionAvatarFrameMode } from "@ramulus/core";
+
 import { MAX_AVATAR_FILE_BYTES } from "@ramulus/companion";
+import type { CompanionAvatarCrop, CompanionAvatarFrameMode } from "@ramulus/core";
 
 export interface ProbedAvatarImage {
   width: number;

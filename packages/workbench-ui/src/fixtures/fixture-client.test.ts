@@ -3,12 +3,12 @@
 import { createHostStore } from "@ramulus/client";
 import {
   CarriedContextBundle,
+  type CompanionStreamPhase,
+  type CompanionTraceStreamEvent,
   type HistoryIndexStreamEvent,
   type HostEvent,
   type ItemKind,
   type McpOAuthStreamEvent,
-  type CompanionStreamPhase,
-  type CompanionTraceStreamEvent,
   type SlashCommandsStreamEvent,
   Snapshot,
   type SoftwareStreamEvent,
@@ -446,7 +446,10 @@ describe("fixture client", () => {
     expect(primaryCompanionId).toBeTruthy();
 
     // Directly deleting the Default Companion succeeds and auto-promotes the pinned active Companion
-    const deletedDefault = await client.command("companion.delete", { companionId: primaryCompanionId, deleteFiles: false });
+    const deletedDefault = await client.command("companion.delete", {
+      companionId: primaryCompanionId,
+      deleteFiles: false,
+    });
     expect(deletedDefault.status).toBe("accepted");
     expect(deletedDefault.result?.nextPrimaryCompanionId).toBe(newCompanionId);
     const afterDelete = Snapshot.parse(await client.snapshot());

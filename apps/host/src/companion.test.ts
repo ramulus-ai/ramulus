@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { deviceProofPayload, CompanionRoutes, companionFsWorkspaceId, type Receipt, Routes } from "@ramulus/core";
+import { CompanionRoutes, companionFsWorkspaceId, deviceProofPayload, type Receipt, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import { createHost } from "./host.ts";
@@ -253,9 +253,9 @@ describe("Stage 1 Companion Core (M1A)", () => {
       discoveredSkills: Array<{ name: string; level: string }>;
       instructionBudget: { status: string; usedBytes: number };
     };
-    expect(caps.discoveredSkills.some((c) => c.name === "ramulus-companion-main" && c.level === "pending_or_conflict")).toBe(
-      true,
-    );
+    expect(
+      caps.discoveredSkills.some((c) => c.name === "ramulus-companion-main" && c.level === "pending_or_conflict"),
+    ).toBe(true);
 
     // 3. 32 KiB instruction budget warn_80 / over_100
     writeFileSync(join(companionDir, "SOUL.md"), "x".repeat(28 * 1024));
@@ -425,7 +425,9 @@ describe("Stage 1 Companion Core (M1A)", () => {
     await viWaitFor(() => host.repo.companionTurn(turn2Id)?.status === "completed");
     expect(host.repo.companionTurn(turn2Id)?.publicDelivery).toBe("fallback_published");
     const msgsAfterFallback = host.repo.companionMessages(companionId).messages;
-    expect(msgsAfterFallback.some((m) => m.text === "Clean plain-text fallback answer" && m.role === "companion")).toBe(true);
+    expect(msgsAfterFallback.some((m) => m.text === "Clean plain-text fallback answer" && m.role === "companion")).toBe(
+      true,
+    );
     expect(msgsAfterFallback.some((m) => m.text.includes("SECRET_REASONING_DO_NOT_EXPOSE"))).toBe(false);
 
     // Turn 2b: empty-output chat turn without publish -> missing zero-leak system notice
@@ -532,7 +534,11 @@ describe("Stage 1 Companion Core (M1A)", () => {
     const companionId = host.snapshot().primaryCompanionId!;
 
     // Matters CRUD + MATTER.md
-    const mCreate = await cmd("companion.matter.create", { companionId, title: "Incident #42", notes: "Investigate timeout" });
+    const mCreate = await cmd("companion.matter.create", {
+      companionId,
+      title: "Incident #42",
+      notes: "Investigate timeout",
+    });
     expect(mCreate.status).toBe("accepted");
     const matterId = mCreate.result!.matterId!;
     const mattersRes = await http(`/api/companions/${companionId}/matters`);

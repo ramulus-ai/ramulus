@@ -1,7 +1,13 @@
 // Guided Companion Creation / Adoption Wizard (.dlg.wiz) with open directory binding & offline recovery banner.
 import "./companion-dest-styles.ts";
-import type { ExecutorInfo, PermissionMode, CompanionAlertPace, CompanionAppearance, CompanionBackdropPreset } from "@ramulus/core";
-import { defaultPersonaForSpecies, getCompanionSpecies, COMPANION_SPECIES } from "@ramulus/companion";
+import { COMPANION_SPECIES, defaultPersonaForSpecies, getCompanionSpecies } from "@ramulus/companion";
+import type {
+  CompanionAlertPace,
+  CompanionAppearance,
+  CompanionBackdropPreset,
+  ExecutorInfo,
+  PermissionMode,
+} from "@ramulus/core";
 import { useId, useRef, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
@@ -29,7 +35,7 @@ import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionEmptyEmblem } from "./CompanionEmptyArt.tsx";
 import { COMPANION_BACKDROP_PRESETS } from "./companion-backdrop.ts";
 import { useCompanionGaze } from "./companion-motion.ts";
-import { usePatReaction, useCompanionActions, useCompanionSummary, useCompanionsDirectory } from "./use-companion.ts";
+import { useCompanionActions, useCompanionSummary, useCompanionsDirectory, usePatReaction } from "./use-companion.ts";
 
 const PERM_OPTIONS: readonly PermissionMode[] = ["read-only", "ask", "auto", "full"];
 const PACE_OPTIONS: readonly CompanionAlertPace[] = ["urgent", "normal", "all"];
@@ -55,7 +61,10 @@ interface CompanionStarterTemplate {
     | "companion.template.custom.desc";
   permissionMode?: PermissionMode;
   paceOverride?: CompanionAlertPace | null;
-  rulesByLocale?: Record<"en" | "zh-CN", string[]>;
+  ruleKeys?: readonly [
+    "companion.template.reviewer.rule1" | "companion.template.watcher.rule1" | "companion.template.researcher.rule1",
+    "companion.template.reviewer.rule2" | "companion.template.watcher.rule2" | "companion.template.researcher.rule2",
+  ];
 }
 
 const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
@@ -75,16 +84,7 @@ const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
     descKey: "companion.template.reviewer.desc",
     permissionMode: "read-only",
     paceOverride: "urgent",
-    rulesByLocale: {
-      en: [
-        "Focus on correctness, architecture boundaries, edge cases, and regression risk.",
-        "Lead with concrete findings and file references.",
-      ],
-      "zh-CN": [
-        "聚焦正确性、架构边界、边界条件与回归风险。",
-        "结论先行并附带精准文件位置。",
-      ],
-    },
+    ruleKeys: ["companion.template.reviewer.rule1", "companion.template.reviewer.rule2"],
   },
   {
     id: "watcher",
@@ -93,16 +93,7 @@ const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
     descKey: "companion.template.watcher.desc",
     permissionMode: "read-only",
     paceOverride: "normal",
-    rulesByLocale: {
-      en: [
-        "Stay quiet when everything is healthy; batch routine updates into calm digests.",
-        "Escalate immediately on failed builds, conflicts, or pending human approvals.",
-      ],
-      "zh-CN": [
-        "一切正常时保持安静，常规动态汇总为温和简报。",
-        "遇到构建失败、冲突或等待审批时第一时间清晰提醒。",
-      ],
-    },
+    ruleKeys: ["companion.template.watcher.rule1", "companion.template.watcher.rule2"],
   },
   {
     id: "researcher",
@@ -111,16 +102,7 @@ const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
     descKey: "companion.template.researcher.desc",
     permissionMode: "ask",
     paceOverride: "normal",
-    rulesByLocale: {
-      en: [
-        "Synthesize multi-source notes into clear options with trade-offs and citations.",
-        "Maintain structured MATTER.md notes for cross-day research threads.",
-      ],
-      "zh-CN": [
-        "将多来源信息提炼为清晰选项、权衡与出处引证。",
-        "跨天专题研究持续维护结构化 MATTER.md 笔记。",
-      ],
-    },
+    ruleKeys: ["companion.template.researcher.rule1", "companion.template.researcher.rule2"],
   },
   {
     id: "custom",
@@ -183,7 +165,13 @@ interface CompanionCreateWizardProps {
   onCreated?: ((companionId: string, hostId: string) => void) | undefined;
 }
 
-function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, onCancel, onCreated }: CompanionCreateWizardProps) {
+function CompanionCreateWizard({
+  initialHostId,
+  initialAppearance,
+  initialName,
+  onCancel,
+  onCreated,
+}: CompanionCreateWizardProps) {
   const api = useShell();
   const t = useT();
   const nameInputId = useId();
@@ -199,7 +187,11 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
   const [highest, setHighest] = useState(0);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [createdCompanion, setCreatedCompanion] = useState<{ companionId: string; hostId: string; name: string } | null>(null);
+  const [createdCompanion, setCreatedCompanion] = useState<{
+    companionId: string;
+    hostId: string;
+    name: string;
+  } | null>(null);
 
   const initialSpecies = getCompanionSpecies(initialAppearance?.speciesId ?? "ramulus");
   const [templateId, setTemplateId] = useState<CompanionStarterTemplateId>(
@@ -208,7 +200,9 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
   const [speciesId, setSpeciesId] = useState(initialSpecies.id);
   const [colorwayId, setColorwayId] = useState(initialAppearance?.colorwayId ?? initialSpecies.defaultColorwayId);
   const [accessoryId, setAccessoryId] = useState(initialAppearance?.accessoryId ?? initialSpecies.defaultAccessoryId);
-  const [backdropPreset, setBackdropPreset] = useState<CompanionBackdropPreset>(initialAppearance?.backdropPreset ?? "none");
+  const [backdropPreset, setBackdropPreset] = useState<CompanionBackdropPreset>(
+    initialAppearance?.backdropPreset ?? "none",
+  );
   const [name, setName] = useState(initialName ?? initialSpecies.defaultPersona[locale].name);
   const [slug, setSlug] = useState("");
   const [dirMode, setDirMode] = useState<"managed" | "custom">("managed");
@@ -277,8 +271,7 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
     try {
       const basePersona = defaultPersonaForSpecies(selectedSpecies.id, locale);
       const selectedTemplate = COMPANION_STARTER_TEMPLATES.find((tpl) => tpl.id === templateId);
-      const templateRules =
-        selectedTemplate?.rulesByLocale?.[locale === "zh-CN" ? "zh-CN" : "en"] ?? basePersona.rules;
+      const templateRules = selectedTemplate?.ruleKeys ? selectedTemplate.ruleKeys.map((k) => t(k)) : basePersona.rules;
       const outcome = await createCompanion(
         {
           name: resolvedName,
@@ -315,7 +308,9 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
         return;
       }
 
-      const result = outcome.receipt?.result as { companionId?: string; hostId?: string; dataEpoch?: string } | undefined;
+      const result = outcome.receipt?.result as
+        | { companionId?: string; hostId?: string; dataEpoch?: string }
+        | undefined;
       const newCompanionId = result?.companionId ?? "";
       const newHostId = result?.hostId ?? targetHostGroup?.hostId ?? "";
       const newEpoch = result?.dataEpoch ?? "";
@@ -553,7 +548,10 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
           </>
         ) : step === 1 ? (
           <>
-            <WizardHead title={t("companion.create.stepDirectory")} sub={t("companion.dir.unbindBody", { path: "<companionDir>" })} />
+            <WizardHead
+              title={t("companion.create.stepDirectory")}
+              sub={t("companion.dir.unbindBody", { path: "<companionDir>" })}
+            />
             <WizardOptionGroup mode="radio" label={t("companion.create.stepDirectory")}>
               <WizardOptionCard
                 mode="radio"
@@ -687,7 +685,9 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
                       onClick={() => setBackdropPreset(preset.id)}
                     >
                       <span className="companion-backdrop-swatch" data-preset={preset.id} />
-                      <span className="companion-backdrop-label ell">{t(preset.labelKey as Parameters<typeof t>[0])}</span>
+                      <span className="companion-backdrop-label ell">
+                        {t(preset.labelKey as Parameters<typeof t>[0])}
+                      </span>
                     </button>
                   );
                 })}
@@ -733,7 +733,10 @@ function CompanionCreateWizard({ initialHostId, initialAppearance, initialName, 
                       ? t("set.companion.inheritHost")
                       : (executors.find((e) => e.id === mainExecutor)?.name ?? mainExecutor),
                 },
-                { label: t("companion.primary.badge"), value: willBePrimary ? t("companion.switcher.primaryBadge") : "-" },
+                {
+                  label: t("companion.primary.badge"),
+                  value: willBePrimary ? t("companion.switcher.primaryBadge") : "-",
+                },
               ]}
             />
           </>

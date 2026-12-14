@@ -16,30 +16,6 @@ import {
   type Command,
   type CommandInput,
   type CommandType,
-  type CompositeProject,
-  type ComputerSession,
-  type ComputerSettings,
-  type CrossAgentQuestion,
-  DEFAULT_COMPUTER_SETTINGS,
-  DEFAULT_LIBRARY_SETTINGS,
-  type ExecutorBinding,
-  type ExecutorInfo,
-  type Host,
-  type HostCapacitySnapshot,
-  type HostCredential,
-  type HostEvent,
-  type HostPermissionSettings,
-  type HostCompanionDefaults,
-  type Item,
-  isAllBuiltinSkillsEnabled,
-  type KnowledgeSource,
-  type LibraryEntry,
-  type LibrarySettings,
-  type McpOAuthStreamEvent,
-  mergeExecutorModels,
-  type NotificationRecord,
-  normalizeBuiltinSkillsPolicy,
-  type PeerHostSummary,
   type CompanionArtifact,
   type CompanionDelegation,
   type CompanionInstanceConfig,
@@ -56,11 +32,35 @@ import {
   type CompanionTriggerRun,
   type CompanionTurn,
   type CompanionWorkerSession,
+  type CompositeProject,
+  type ComputerSession,
+  type ComputerSettings,
+  type CrossAgentQuestion,
+  companionMessagePreview,
+  DEFAULT_COMPUTER_SETTINGS,
+  DEFAULT_LIBRARY_SETTINGS,
+  type ExecutorBinding,
+  type ExecutorInfo,
+  type Host,
+  type HostCapacitySnapshot,
+  type HostCompanionDefaults,
+  type HostCredential,
+  type HostEvent,
+  type HostPermissionSettings,
+  type Item,
+  isAllBuiltinSkillsEnabled,
+  type KnowledgeSource,
+  type LibraryEntry,
+  type LibrarySettings,
+  type McpOAuthStreamEvent,
+  mergeExecutorModels,
+  type NotificationRecord,
+  normalizeBuiltinSkillsPolicy,
+  type PeerHostSummary,
   type Project,
   type ProtocolDecodeAction,
   type ProtocolDecodeIssue,
   type ProtocolDecodeScope,
-  companionMessagePreview,
   preserveHydratedExecutorModels,
   projectAgentPendingPreview,
   projectAgentReports,
@@ -96,12 +96,14 @@ import {
 } from "./host-client.ts";
 import type { HostDirectory, HostSourceSummary } from "./host-directory.ts";
 import {
-  type CachedConversationRecord,
   type CachedCompanionHotMemoryRecord,
   type CachedCompanionMessagesRecord,
+  type CachedConversationRecord,
   type CachedTreeRecord,
   type CacheScope,
   type ClientCacheStorage,
+  type CompanionLocalDraft,
+  type CompanionOutboxItem,
   cacheScopeKey,
   createClientCacheStorage,
   detectStreamProfile,
@@ -109,8 +111,6 @@ import {
   inferDirectRouteKind,
   isLoopbackUrl,
   MediaFetchScheduler,
-  type CompanionLocalDraft,
-  type CompanionOutboxItem,
   reconcileCompanionOutboxItem,
 } from "./local-cache.ts";
 import { isTransientHostReadError } from "./remote-host.ts";
@@ -349,7 +349,10 @@ export interface HostStore {
   loadCompanionArtifacts?(companionId: string): Promise<CompanionArtifact[]>;
   loadCompanionPermissions?(companionId: string): Promise<CompanionPendingPermission[]>;
   loadCompanionTriggers?(companionId: string): Promise<CompanionTriggerRule[]>;
-  loadCompanionTriggerRuns?(companionId: string, options?: { triggerId?: string; limit?: number }): Promise<CompanionTriggerRun[]>;
+  loadCompanionTriggerRuns?(
+    companionId: string,
+    options?: { triggerId?: string; limit?: number },
+  ): Promise<CompanionTriggerRun[]>;
   loadCompanionMemoryRuns?(companionId: string): Promise<CompanionMemoryRun[]>;
   loadCompanionNotificationDeliveries?(companionId: string, limit?: number): Promise<CompanionNotificationDelivery[]>;
   sendCompanionOutbox?(
@@ -822,7 +825,10 @@ function upsertSortedCompanionMessages(
 
 type CompanionMessageEvent = Extract<HostEvent, { type: "companion.message.upserted" | "companion.message.removed" }>;
 
-function projectCompanionMessage(current: CompanionConversationState, event: CompanionMessageEvent): CompanionConversationState {
+function projectCompanionMessage(
+  current: CompanionConversationState,
+  event: CompanionMessageEvent,
+): CompanionConversationState {
   if (current.status !== "ready" || (current.seq !== undefined && event.seq <= current.seq)) return current;
   let messages: CompanionPublicMessage[];
   if (event.type === "companion.message.removed") {
@@ -1091,7 +1097,9 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
         : s.primaryCompanionId === e.companion.companionId
           ? (companions.find((p) => p.isPrimary && p.status !== "archived")?.companionId ?? null)
           : s.primaryCompanionId;
-      const companionConfigs = e.config ? { ...(s.companionConfigs ?? {}), [e.companion.companionId]: e.config } : s.companionConfigs;
+      const companionConfigs = e.config
+        ? { ...(s.companionConfigs ?? {}), [e.companion.companionId]: e.config }
+        : s.companionConfigs;
       return {
         ...s,
         companions,
@@ -1109,7 +1117,9 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       if (s.companionDelegations) {
         for (const [pid, list] of Object.entries(s.companionDelegations)) {
           if (pid === e.companionId) continue;
-          nextDelegations[pid] = list.filter((d) => d.fromCompanion.companionId !== e.companionId && d.toCompanion.companionId !== e.companionId);
+          nextDelegations[pid] = list.filter(
+            (d) => d.fromCompanion.companionId !== e.companionId && d.toCompanion.companionId !== e.companionId,
+          );
         }
       }
       return {
@@ -1185,7 +1195,8 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       if (existingOutbox && existingOutbox.length > 0) {
         const { kept, prunedIds } = pruneCompanionOutboxForMessages(existingOutbox, [msg]);
         if (prunedIds.length > 0) {
-          nextOutbox = kept.length > 0 ? { ...prevOutbox, [msg.companionId]: kept } : omitKey(prevOutbox, msg.companionId);
+          nextOutbox =
+            kept.length > 0 ? { ...prevOutbox, [msg.companionId]: kept } : omitKey(prevOutbox, msg.companionId);
         }
       }
       return {
@@ -1221,7 +1232,8 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       const nextList = existing.filter((p) => p.requestId !== e.requestId);
       return {
         ...s,
-        companionPermissions: nextList.length > 0 ? { ...prevPerms, [e.companionId]: nextList } : omitKey(prevPerms, e.companionId),
+        companionPermissions:
+          nextList.length > 0 ? { ...prevPerms, [e.companionId]: nextList } : omitKey(prevPerms, e.companionId),
       };
     }
     case "companion.turn.upserted": {
@@ -1264,8 +1276,10 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       const nextDelegations = { ...prevDelegations };
       const hostId = s.host?.id;
       const targetCompanionIds = new Set<string>();
-      if (!hostId || e.delegation.fromCompanion.hostId === hostId) targetCompanionIds.add(e.delegation.fromCompanion.companionId);
-      if (hostId && e.delegation.toCompanion.hostId === hostId) targetCompanionIds.add(e.delegation.toCompanion.companionId);
+      if (!hostId || e.delegation.fromCompanion.hostId === hostId)
+        targetCompanionIds.add(e.delegation.fromCompanion.companionId);
+      if (hostId && e.delegation.toCompanion.hostId === hostId)
+        targetCompanionIds.add(e.delegation.toCompanion.companionId);
       if (targetCompanionIds.size === 0) targetCompanionIds.add(e.delegation.fromCompanion.companionId);
       for (const pid of targetCompanionIds) {
         const existing = nextDelegations[pid] ?? [];
@@ -2533,7 +2547,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         const setForCompanion = companionListeners.get(pid);
         if (setForCompanion) for (const l of setForCompanion) l();
       }
-    } else if (companionListeners.size && COMPANION_DETAIL_KEYS.some((key) => nextPublished[key] !== prevPublished[key])) {
+    } else if (
+      companionListeners.size &&
+      COMPANION_DETAIL_KEYS.some((key) => nextPublished[key] !== prevPublished[key])
+    ) {
       for (const [pid, setForCompanion] of companionListeners) {
         if (COMPANION_DETAIL_KEYS.some((key) => nextPublished[key]?.[pid] !== prevPublished[key]?.[pid])) {
           for (const l of setForCompanion) l();
@@ -3594,7 +3611,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
     if (reason !== "resume") return;
     for (const [companionId, conv] of Object.entries(state.companionConversations ?? {})) {
-      if (conv.status === "ready" && !conv.hasNewer && !companionScrollAnchors.has(companionId) && companionObserved(companionId)) {
+      if (
+        conv.status === "ready" &&
+        !conv.hasNewer &&
+        !companionScrollAnchors.has(companionId) &&
+        companionObserved(companionId)
+      ) {
         dirtyCompanionConversations.add(companionId);
       }
     }
@@ -4211,7 +4233,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     });
   };
 
-  const setCompanionOutboxInState = (companionId: string, nextItem: CompanionOutboxItem | null, removeCommandId?: string) => {
+  const setCompanionOutboxInState = (
+    companionId: string,
+    nextItem: CompanionOutboxItem | null,
+    removeCommandId?: string,
+  ) => {
     const prevOutbox = state.companionOutbox ?? {};
     const currentList = prevOutbox[companionId] ?? [];
     if (nextItem?.status === "accepted") removeCommandId = nextItem.commandId;
@@ -4223,7 +4249,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             (a, b) => a.createdAt - b.createdAt,
           )
         : currentList;
-    set({ ...state, companionOutbox: { ...prevOutbox, [companionId]: nextList } }, { companionIds: [companionId], treeChanged: false });
+    set(
+      { ...state, companionOutbox: { ...prevOutbox, [companionId]: nextList } },
+      { companionIds: [companionId], treeChanged: false },
+    );
   };
 
   let flushingCompanionOutbox = false;
@@ -4240,7 +4269,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       for (const item of items) {
         if (disposed || state.connection !== "live") break;
         const needsUnconfirmedReconcile = item.status === "unconfirmed" && !item.reconciledAt;
-        const needsCrashedSendingReconcile = item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId);
+        const needsCrashedSendingReconcile =
+          item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId);
         if (needsUnconfirmedReconcile || needsCrashedSendingReconcile) {
           try {
             const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
@@ -4276,7 +4306,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     try {
       const receipt =
         item.commandType === "companion.choice.answer"
-          ? await client.command("companion.choice.answer", item.payload as CommandInput<"companion.choice.answer">, item.commandId)
+          ? await client.command(
+              "companion.choice.answer",
+              item.payload as CommandInput<"companion.choice.answer">,
+              item.commandId,
+            )
           : await client.command("companion.send", item.payload as CommandInput<"companion.send">, item.commandId);
       const settledAt = Date.now();
       const next: CompanionOutboxItem =
@@ -4341,7 +4375,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
-  async function resyncCompanionAnchoredWindow(companionId: string, conv: CompanionConversationState, signal: AbortSignal) {
+  async function resyncCompanionAnchoredWindow(
+    companionId: string,
+    conv: CompanionConversationState,
+    signal: AbortSignal,
+  ) {
     if (!client.companion || conv.oldestSeq == null) return;
     try {
       const page = await client.companion.messages(companionId, {
@@ -4428,7 +4466,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       pendingCompanionRecovery.delete(companionId);
       const conv = state.companionConversations?.[companionId];
       if (!conv || !dirtyCompanionConversations.has(companionId) || !companionObserved(companionId)) continue;
-      const warmTail = foreground && conv.status === "ready" && !conv.hasNewer && !companionScrollAnchors.has(companionId);
+      const warmTail =
+        foreground && conv.status === "ready" && !conv.hasNewer && !companionScrollAnchors.has(companionId);
       if (!warmTail && state.connection !== "live") continue;
       companionRecovery.add(companionId);
       const opts = { silent: true, warmTail, ...(conv.matterId !== undefined ? { matterId: conv.matterId } : {}) };
@@ -4637,7 +4676,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       // Keep loaded conversations; reload only currently observed stale conversations to avoid a thundering herd.
       const nextCompanions = snap.companions ?? [];
       const nextPrimaryCompanionId =
-        snap.primaryCompanionId ?? nextCompanions.find((p) => p.isPrimary && p.status !== "archived")?.companionId ?? null;
+        snap.primaryCompanionId ??
+        nextCompanions.find((p) => p.isPrimary && p.status !== "archived")?.companionId ??
+        null;
       const nextCompanionDefaults = snap.companionDefaults ?? null;
       const nextCompanionPermissions: Record<string, CompanionPendingPermission[]> = {};
       for (const perm of snap.companionPermissions ?? []) {
@@ -4786,7 +4827,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           for (const [companionId, companionConv] of Object.entries(state.companionConversations ?? {})) {
             if (companionConv.status !== "ready") continue;
             const anchored = companionConv.hasNewer || companionScrollAnchors.has(companionId);
-            if (isResync || (!anchored && (companionConv.cached || (companionConv.seq !== undefined && companionConv.seq < snap.seq)))) {
+            if (
+              isResync ||
+              (!anchored && (companionConv.cached || (companionConv.seq !== undefined && companionConv.seq < snap.seq)))
+            ) {
               dirtyCompanionConversations.add(companionId);
             }
           }
@@ -5211,9 +5255,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               if (e.type === "companion.matter.upserted") {
                 const scope = currentScope();
                 const updatedMatters = next.companionMatters?.[e.matter.companionId];
-                if (scope && updatedMatters) void cache.putCompanionMatters?.(scope, e.matter.companionId, updatedMatters);
+                if (scope && updatedMatters)
+                  void cache.putCompanionMatters?.(scope, e.matter.companionId, updatedMatters);
               }
-              if (e.type === "companion.defaults.updated" || e.type === "companion.upserted" || e.type === "companion.removed") {
+              if (
+                e.type === "companion.defaults.updated" ||
+                e.type === "companion.upserted" ||
+                e.type === "companion.removed"
+              ) {
                 if (e.type === "companion.removed") cancelCompanionReads(e.companionId);
                 const scope = currentScope();
                 if (scope) {
@@ -5246,7 +5295,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               const nextEntries = existing.some((x) => x.seq === e.entry.seq)
                 ? existing
                 : [...existing, e.entry].slice(-500);
-              const nextTraces: Record<string, readonly CompanionTraceEntry[]> = { ...prevTraces, [e.turnId]: nextEntries };
+              const nextTraces: Record<string, readonly CompanionTraceEntry[]> = {
+                ...prevTraces,
+                [e.turnId]: nextEntries,
+              };
               const traceKeys = Object.keys(nextTraces);
               if (traceKeys.length > MAX_COMPANION_LIVE_TRACES) {
                 for (const staleKey of traceKeys.slice(0, traceKeys.length - MAX_COMPANION_LIVE_TRACES)) {
@@ -6062,18 +6114,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     };
     void Promise.allSettled([
       !state.companionDrafts?.[companionId] &&
-        hydrate(cache.peekCompanionDraft?.(scope, companionId) ?? cache.getCompanionDraft?.(scope, companionId), (draft) =>
-          read.draftChanged || state.companionDrafts?.[companionId]
-            ? state
-            : { ...state, companionDrafts: { ...state.companionDrafts, [companionId]: draft } },
+        hydrate(
+          cache.peekCompanionDraft?.(scope, companionId) ?? cache.getCompanionDraft?.(scope, companionId),
+          (draft) =>
+            read.draftChanged || state.companionDrafts?.[companionId]
+              ? state
+              : { ...state, companionDrafts: { ...state.companionDrafts, [companionId]: draft } },
         ),
       !state.companionMatters?.[companionId] &&
-        hydrate(cache.peekCompanionMatters?.(scope, companionId) ?? cache.getCompanionMatters?.(scope, companionId), (data) =>
-          state.companionMatters?.[companionId] ? state : { ...state, companionMatters: { ...state.companionMatters, [companionId]: data.matters } },
+        hydrate(
+          cache.peekCompanionMatters?.(scope, companionId) ?? cache.getCompanionMatters?.(scope, companionId),
+          (data) =>
+            state.companionMatters?.[companionId]
+              ? state
+              : { ...state, companionMatters: { ...state.companionMatters, [companionId]: data.matters } },
         ),
       !state.companionHotMemory?.[companionId] &&
-        hydrate(cache.peekCompanionHotMemory?.(scope, companionId) ?? cache.getCompanionHotMemory?.(scope, companionId), (memory) =>
-          state.companionHotMemory?.[companionId] ? state : { ...state, companionHotMemory: { ...state.companionHotMemory, [companionId]: memory } },
+        hydrate(
+          cache.peekCompanionHotMemory?.(scope, companionId) ?? cache.getCompanionHotMemory?.(scope, companionId),
+          (memory) =>
+            state.companionHotMemory?.[companionId]
+              ? state
+              : { ...state, companionHotMemory: { ...state.companionHotMemory, [companionId]: memory } },
         ),
     ]).then(() => {
       if (companionDetailReads.get(companionId) === read) companionDetailReads.delete(companionId);
@@ -6177,9 +6239,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (curScope && !loadOptions?.warmTail) {
         hydrateCompanionDetails(companionId, curScope);
         if (!forceTail && getCurCompanionConv()?.status !== "ready" && cache.getCompanionMessages) {
-          await waitForCache(cache.getCompanionMessages(curScope, companionId), CONVERSATION_CACHE_WAIT_MS, (cached) => {
-            if (companionLoading.get(companionId)?.controller === controller) hydrateTail(cached);
-          });
+          await waitForCache(
+            cache.getCompanionMessages(curScope, companionId),
+            CONVERSATION_CACHE_WAIT_MS,
+            (cached) => {
+              if (companionLoading.get(companionId)?.controller === controller) hydrateTail(cached);
+            },
+          );
           if (signal.aborted) return;
         }
       }
@@ -6364,7 +6430,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         },
         { companionIds: [companionId], treeChanged: false },
       );
-      if (next.status === "ready" && !next.error && pendingCompanionRecovery.has(companionId) && !companionRecovery.has(companionId)) {
+      if (
+        next.status === "ready" &&
+        !next.error &&
+        pendingCompanionRecovery.has(companionId) &&
+        !companionRecovery.has(companionId)
+      ) {
         revalidateObservedCompanionMessages();
       }
       if (curScope && cache.deleteCompanionOutboxItem && next.status === "ready") {
@@ -6377,7 +6448,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           }
         }
         if (idsToDelete.size > 0) {
-          void Promise.all([...idsToDelete].map((cid) => cache.deleteCompanionOutboxItem?.(curScope, cid).catch(() => {})));
+          void Promise.all(
+            [...idsToDelete].map((cid) => cache.deleteCompanionOutboxItem?.(curScope, cid).catch(() => {})),
+          );
         }
       }
     });
@@ -6396,7 +6469,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const controller = new AbortController();
     const beforeSeq = cur.oldestSeq;
     set(
-      { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: { ...cur, loadingOlder: true } } },
+      {
+        ...state,
+        companionConversations: {
+          ...(state.companionConversations ?? {}),
+          [companionId]: { ...cur, loadingOlder: true },
+        },
+      },
       { companionIds: [companionId], treeChanged: false },
     );
     const done = (async () => {
@@ -6434,13 +6513,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           set(
             {
               ...state,
-              companionConversations: { ...(state.companionConversations ?? {}), [companionId]: { ...latest, loadingOlder: false } },
+              companionConversations: {
+                ...(state.companionConversations ?? {}),
+                [companionId]: { ...latest, loadingOlder: false },
+              },
             },
             { companionIds: [companionId], treeChanged: false },
           );
         }
       } finally {
-        if (companionLoadingOlder.get(companionId)?.controller === controller) companionLoadingOlder.delete(companionId);
+        if (companionLoadingOlder.get(companionId)?.controller === controller)
+          companionLoadingOlder.delete(companionId);
       }
     })();
     companionLoadingOlder.set(companionId, { controller, done });
@@ -6458,7 +6541,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const controller = new AbortController();
     const afterSeq = cur.newestSeq;
     set(
-      { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: { ...cur, loadingNewer: true } } },
+      {
+        ...state,
+        companionConversations: {
+          ...(state.companionConversations ?? {}),
+          [companionId]: { ...cur, loadingNewer: true },
+        },
+      },
       { companionIds: [companionId], treeChanged: false },
     );
     const done = (async () => {
@@ -6497,13 +6586,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           set(
             {
               ...state,
-              companionConversations: { ...(state.companionConversations ?? {}), [companionId]: { ...latest, loadingNewer: false } },
+              companionConversations: {
+                ...(state.companionConversations ?? {}),
+                [companionId]: { ...latest, loadingNewer: false },
+              },
             },
             { companionIds: [companionId], treeChanged: false },
           );
         }
       } finally {
-        if (companionLoadingNewer.get(companionId)?.controller === controller) companionLoadingNewer.delete(companionId);
+        if (companionLoadingNewer.get(companionId)?.controller === controller)
+          companionLoadingNewer.delete(companionId);
       }
     })();
     companionLoadingNewer.set(companionId, { controller, done });
@@ -7007,7 +7100,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     async loadCompanionNotificationDeliveries(companionId, limit) {
       if (!client.companion) return [];
-      const deliveries = await client.companion.notificationDeliveries(companionId, limit !== undefined ? { limit } : undefined);
+      const deliveries = await client.companion.notificationDeliveries(
+        companionId,
+        limit !== undefined ? { limit } : undefined,
+      );
       set(
         { ...state, companionNotifications: { ...(state.companionNotifications ?? {}), [companionId]: deliveries } },
         { companionIds: [companionId], treeChanged: false },
@@ -7056,7 +7152,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const items = (await cache.getCompanionOutbox?.(scope, companionId)) ?? [];
       const out: CompanionOutboxItem[] = [];
       for (const item of items) {
-        if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId))) {
+        if (
+          item.status === "unconfirmed" ||
+          (item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId))
+        ) {
           const updated = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
           if (updated) {
             setCompanionOutboxInState(updated.companionId, updated);
@@ -7129,7 +7228,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (pending) pending.draftChanged = true;
       const scope = currentScope();
       if (scope) await cache.deleteCompanionDraft?.(scope, companionId);
-      set({ ...state, companionDrafts: omitKey(state.companionDrafts, companionId) }, { companionIds: [companionId], treeChanged: false });
+      set(
+        { ...state, companionDrafts: omitKey(state.companionDrafts, companionId) },
+        { companionIds: [companionId], treeChanged: false },
+      );
     },
     setObservedAgents(agentIds) {
       const nextKey = canonicalFocusKey(agentIds);

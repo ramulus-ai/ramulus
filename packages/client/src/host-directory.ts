@@ -21,6 +21,20 @@ import {
   type CloudUnbindRequest,
   type CommandInput,
   type CommandType,
+  type CompanionArtifact,
+  type CompanionDelegation,
+  type CompanionInstanceConfig,
+  type CompanionMatter,
+  type CompanionMemoryRun,
+  type CompanionNotificationDelivery,
+  type CompanionPendingPermission,
+  type CompanionStreamPhase,
+  type CompanionSummary,
+  type CompanionTraceEntry,
+  type CompanionTriggerRule,
+  type CompanionTriggerRun,
+  type CompanionTurn,
+  type CompanionWorkerSession,
   type CompositeProject,
   type ComputerSession,
   type ConversationSearchResponse,
@@ -47,8 +61,8 @@ import {
   type HostCapacitySnapshot,
   type HostPermissionSettings,
   type Item,
-  isHostFsWorkspaceId,
   isCompanionFsWorkspaceId,
+  isHostFsWorkspaceId,
   type KnowledgeSource,
   type NativeRef,
   type NotificationClearInput,
@@ -56,20 +70,6 @@ import {
   type NotificationReadAllInput,
   type NotificationRecord,
   type PendingNativeFork,
-  type CompanionArtifact,
-  type CompanionDelegation,
-  type CompanionInstanceConfig,
-  type CompanionMatter,
-  type CompanionMemoryRun,
-  type CompanionNotificationDelivery,
-  type CompanionPendingPermission,
-  type CompanionStreamPhase,
-  type CompanionSummary,
-  type CompanionTraceEntry,
-  type CompanionTriggerRule,
-  type CompanionTriggerRun,
-  type CompanionTurn,
-  type CompanionWorkerSession,
   type Project,
   type PushTokenRegistration,
   parseCloudHostRoutes,
@@ -117,6 +117,8 @@ import {
   withTimeoutSignal,
 } from "./history-federation.ts";
 import {
+  type CompanionClient,
+  type CompanionDelegationTarget,
   type ContextBundleQueryOptions,
   type HistoryClient,
   type HistorySearchQuery,
@@ -124,17 +126,15 @@ import {
   type HostClient,
   HostRequestError,
   newCommandId,
-  type CompanionClient,
-  type CompanionDelegationTarget,
 } from "./host-client.ts";
 import {
   type CachedCompanionHotMemoryRecord,
+  type CompanionLocalDraft,
+  type CompanionOutboxItem,
   createClientCacheStorage,
   detectStreamProfile,
   inferDirectRouteKind,
   isLoopbackUrl,
-  type CompanionLocalDraft,
-  type CompanionOutboxItem,
 } from "./local-cache.ts";
 import {
   createRemoteHostConnection,
@@ -144,6 +144,8 @@ import {
 } from "./remote-host.ts";
 import { createResourceCache, type ResourceInvalidationOptions } from "./resource-cache.ts";
 import {
+  COMPANION_DETAIL_KEYS,
+  type CompanionConversationState,
   type ConnectionStatus,
   type ConversationState,
   conversationLayout,
@@ -151,8 +153,6 @@ import {
   type HostState,
   type HostStore,
   type HostSyncWarning,
-  COMPANION_DETAIL_KEYS,
-  type CompanionConversationState,
   RELAY_STALE_IDLE_MS,
   retainConversationLayout,
 } from "./store.ts";
@@ -371,11 +371,17 @@ function scopeCompanionValue<T extends { companionId: string }>(value: T, scopeI
   return { ...value, companionId: scopeId(value.companionId) };
 }
 
-function scopeCompanionList<T extends { companionId: string }>(list: readonly T[], scopeId: (id: string) => string): T[] {
+function scopeCompanionList<T extends { companionId: string }>(
+  list: readonly T[],
+  scopeId: (id: string) => string,
+): T[] {
   return list.map((item) => scopeCompanionValue(item, scopeId));
 }
 
-function scopeCompanionConversation(value: CompanionConversationState, scopeId: (id: string) => string): CompanionConversationState {
+function scopeCompanionConversation(
+  value: CompanionConversationState,
+  scopeId: (id: string) => string,
+): CompanionConversationState {
   return { ...value, messages: scopeCompanionList(value.messages, scopeId) };
 }
 
@@ -391,7 +397,8 @@ function projectCompanionRecords<T extends object>(
   for (const [companionId, value] of Object.entries(current ?? {})) {
     const scopedId = scopeId(companionId);
     const projected = cached?.[scopedId];
-    result[scopedId] = projected && previous?.[companionId] === value ? projected : (projectValue?.(value, scopeId) ?? value);
+    result[scopedId] =
+      projected && previous?.[companionId] === value ? projected : (projectValue?.(value, scopeId) ?? value);
   }
   return result;
 }
@@ -745,7 +752,8 @@ export function createHostDirectoryStore(
   const local: Entry = {
     key: "local",
     store: createHostStore(localClient, {
-      isCompanionObserved: (id) => observedCompanionWindows.has(scoped(sourceId(local.store.getState()) ?? "local", id)),
+      isCompanionObserved: (id) =>
+        observedCompanionWindows.has(scoped(sourceId(local.store.getState()) ?? "local", id)),
       cache,
       ...(remoteOnly ? { treeCacheKey: null } : {}),
       getProfile: () => {
@@ -1432,7 +1440,9 @@ export function createHostDirectoryStore(
               ...run,
               id: id(run.id),
               workspaceId: run.workspaceId === null ? null : id(run.workspaceId),
-              ...(run.companionId !== undefined ? { companionId: run.companionId === null ? null : id(run.companionId) } : {}),
+              ...(run.companionId !== undefined
+                ? { companionId: run.companionId === null ? null : id(run.companionId) }
+                : {}),
               ...(run.triggerId !== undefined ? { triggerId: run.triggerId === null ? null : id(run.triggerId) } : {}),
               scheduleId: run.scheduleId && id(run.scheduleId),
               agentId: run.agentId && id(run.agentId),
@@ -1455,7 +1465,13 @@ export function createHostDirectoryStore(
               companionId: id(p.companionId),
             })),
       primaryCompanionId: raw.primaryCompanionId ? id(raw.primaryCompanionId) : null,
-      companionConfigs: projectCompanionRecords(raw.companionConfigs, old?.companionConfigs, cached?.companionConfigs, id, scopeCompanionValue),
+      companionConfigs: projectCompanionRecords(
+        raw.companionConfigs,
+        old?.companionConfigs,
+        cached?.companionConfigs,
+        id,
+        scopeCompanionValue,
+      ),
       companionConversations: projectCompanionRecords(
         raw.companionConversations,
         old?.companionConversations,
@@ -1463,8 +1479,20 @@ export function createHostDirectoryStore(
         id,
         scopeCompanionConversation,
       ),
-      companionPhases: projectCompanionRecords(raw.companionPhases, old?.companionPhases, cached?.companionPhases, id, scopeCompanionValue),
-      companionTurns: projectCompanionRecords(raw.companionTurns, old?.companionTurns, cached?.companionTurns, id, scopeCompanionList),
+      companionPhases: projectCompanionRecords(
+        raw.companionPhases,
+        old?.companionPhases,
+        cached?.companionPhases,
+        id,
+        scopeCompanionValue,
+      ),
+      companionTurns: projectCompanionRecords(
+        raw.companionTurns,
+        old?.companionTurns,
+        cached?.companionTurns,
+        id,
+        scopeCompanionList,
+      ),
       companionPermissions: projectCompanionRecords(
         raw.companionPermissions,
         old?.companionPermissions,
@@ -1472,12 +1500,41 @@ export function createHostDirectoryStore(
         id,
         scopeCompanionList,
       ),
-      companionArtifacts: projectCompanionRecords(raw.companionArtifacts, old?.companionArtifacts, cached?.companionArtifacts, id, scopeCompanionList),
+      companionArtifacts: projectCompanionRecords(
+        raw.companionArtifacts,
+        old?.companionArtifacts,
+        cached?.companionArtifacts,
+        id,
+        scopeCompanionList,
+      ),
       companionLiveTraces: raw.companionLiveTraces ?? {},
-      companionWorkers: projectCompanionRecords(raw.companionWorkers, old?.companionWorkers, cached?.companionWorkers, id, scopeCompanionList),
-      companionDelegations: projectCompanionRecords(raw.companionDelegations, old?.companionDelegations, cached?.companionDelegations, id),
-      companionMatters: projectCompanionRecords(raw.companionMatters, old?.companionMatters, cached?.companionMatters, id, scopeCompanionList),
-      companionTriggers: projectCompanionRecords(raw.companionTriggers, old?.companionTriggers, cached?.companionTriggers, id, scopeCompanionList),
+      companionWorkers: projectCompanionRecords(
+        raw.companionWorkers,
+        old?.companionWorkers,
+        cached?.companionWorkers,
+        id,
+        scopeCompanionList,
+      ),
+      companionDelegations: projectCompanionRecords(
+        raw.companionDelegations,
+        old?.companionDelegations,
+        cached?.companionDelegations,
+        id,
+      ),
+      companionMatters: projectCompanionRecords(
+        raw.companionMatters,
+        old?.companionMatters,
+        cached?.companionMatters,
+        id,
+        scopeCompanionList,
+      ),
+      companionTriggers: projectCompanionRecords(
+        raw.companionTriggers,
+        old?.companionTriggers,
+        cached?.companionTriggers,
+        id,
+        scopeCompanionList,
+      ),
       companionTriggerRuns: projectCompanionRecords(
         raw.companionTriggerRuns,
         old?.companionTriggerRuns,
@@ -1499,9 +1556,27 @@ export function createHostDirectoryStore(
         id,
         scopeCompanionList,
       ),
-      companionOutbox: projectCompanionRecords(raw.companionOutbox, old?.companionOutbox, cached?.companionOutbox, id, scopeCompanionList),
-      companionDrafts: projectCompanionRecords(raw.companionDrafts, old?.companionDrafts, cached?.companionDrafts, id, scopeCompanionValue),
-      companionHotMemory: projectCompanionRecords(raw.companionHotMemory, old?.companionHotMemory, cached?.companionHotMemory, id, scopeCompanionValue),
+      companionOutbox: projectCompanionRecords(
+        raw.companionOutbox,
+        old?.companionOutbox,
+        cached?.companionOutbox,
+        id,
+        scopeCompanionList,
+      ),
+      companionDrafts: projectCompanionRecords(
+        raw.companionDrafts,
+        old?.companionDrafts,
+        cached?.companionDrafts,
+        id,
+        scopeCompanionValue,
+      ),
+      companionHotMemory: projectCompanionRecords(
+        raw.companionHotMemory,
+        old?.companionHotMemory,
+        cached?.companionHotMemory,
+        id,
+        scopeCompanionValue,
+      ),
       assignments:
         cached && old?.assignments === raw.assignments
           ? (cached.assignments ?? [])
@@ -1768,7 +1843,10 @@ export function createHostDirectoryStore(
       () => (only ? only.companions : many.flatMap((s) => s.companions)),
     );
     const companionsByHost = memoCompanionsByHost(
-      [...values.map((v) => v.binding?.hostId ?? v.store.getState().host?.id ?? v.key), ...many.map((s) => s.companions)],
+      [
+        ...values.map((v) => v.binding?.hostId ?? v.store.getState().host?.id ?? v.key),
+        ...many.map((s) => s.companions),
+      ],
       () => {
         const map: Record<string, readonly CompanionSummary[]> = {};
         for (let i = 0; i < values.length; i++) {
@@ -1812,7 +1890,10 @@ export function createHostDirectoryStore(
     );
     const companionConversations = memoCompanionConversations(
       many.map((s) => s.companionConversations),
-      () => (only ? (only.companionConversations ?? {}) : Object.assign({}, ...many.map((s) => s.companionConversations ?? {}))),
+      () =>
+        only
+          ? (only.companionConversations ?? {})
+          : Object.assign({}, ...many.map((s) => s.companionConversations ?? {})),
     );
     const companionPhases = memoCompanionPhases(
       many.map((s) => s.companionPhases),
@@ -1824,15 +1905,18 @@ export function createHostDirectoryStore(
     );
     const companionPermissions = memoCompanionPermissions(
       many.map((s) => s.companionPermissions),
-      () => (only ? (only.companionPermissions ?? {}) : Object.assign({}, ...many.map((s) => s.companionPermissions ?? {}))),
+      () =>
+        only ? (only.companionPermissions ?? {}) : Object.assign({}, ...many.map((s) => s.companionPermissions ?? {})),
     );
     const companionArtifacts = memoCompanionArtifacts(
       many.map((s) => s.companionArtifacts),
-      () => (only ? (only.companionArtifacts ?? {}) : Object.assign({}, ...many.map((s) => s.companionArtifacts ?? {}))),
+      () =>
+        only ? (only.companionArtifacts ?? {}) : Object.assign({}, ...many.map((s) => s.companionArtifacts ?? {})),
     );
     const companionLiveTraces = memoCompanionLiveTraces(
       many.map((s) => s.companionLiveTraces),
-      () => (only ? (only.companionLiveTraces ?? {}) : Object.assign({}, ...many.map((s) => s.companionLiveTraces ?? {}))),
+      () =>
+        only ? (only.companionLiveTraces ?? {}) : Object.assign({}, ...many.map((s) => s.companionLiveTraces ?? {})),
     );
     const companionWorkers = memoCompanionWorkers(
       many.map((s) => s.companionWorkers),
@@ -1840,7 +1924,8 @@ export function createHostDirectoryStore(
     );
     const companionDelegations = memoCompanionDelegations(
       many.map((s) => s.companionDelegations),
-      () => (only ? (only.companionDelegations ?? {}) : Object.assign({}, ...many.map((s) => s.companionDelegations ?? {}))),
+      () =>
+        only ? (only.companionDelegations ?? {}) : Object.assign({}, ...many.map((s) => s.companionDelegations ?? {})),
     );
     const companionMatters = memoCompanionMatters(
       many.map((s) => s.companionMatters),
@@ -1852,15 +1937,20 @@ export function createHostDirectoryStore(
     );
     const companionTriggerRuns = memoCompanionTriggerRuns(
       many.map((s) => s.companionTriggerRuns),
-      () => (only ? (only.companionTriggerRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionTriggerRuns ?? {}))),
+      () =>
+        only ? (only.companionTriggerRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionTriggerRuns ?? {})),
     );
     const companionMemoryRuns = memoCompanionMemoryRuns(
       many.map((s) => s.companionMemoryRuns),
-      () => (only ? (only.companionMemoryRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionMemoryRuns ?? {}))),
+      () =>
+        only ? (only.companionMemoryRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionMemoryRuns ?? {})),
     );
     const companionNotifications = memoCompanionNotifications(
       many.map((s) => s.companionNotifications),
-      () => (only ? (only.companionNotifications ?? {}) : Object.assign({}, ...many.map((s) => s.companionNotifications ?? {}))),
+      () =>
+        only
+          ? (only.companionNotifications ?? {})
+          : Object.assign({}, ...many.map((s) => s.companionNotifications ?? {})),
     );
     const companionOutbox = memoCompanionOutbox(
       many.map((s) => s.companionOutbox),
@@ -1872,7 +1962,8 @@ export function createHostDirectoryStore(
     );
     const companionHotMemory = memoCompanionHotMemory(
       many.map((s) => s.companionHotMemory),
-      () => (only ? (only.companionHotMemory ?? {}) : Object.assign({}, ...many.map((s) => s.companionHotMemory ?? {}))),
+      () =>
+        only ? (only.companionHotMemory ?? {}) : Object.assign({}, ...many.map((s) => s.companionHotMemory ?? {})),
     );
     const knowledgeSources = memoKnowledgeSources(
       many.map((s) => s.knowledgeSources),
@@ -2217,7 +2308,13 @@ export function createHostDirectoryStore(
       fromDel.version > toDel.version &&
       (relayedReplyVersion.get(delegationId) ?? 0) < fromDel.version
     ) {
-      dispatchRelayReply(delegationId, tgt.entry, fromDel.toCompanion.companionId, fromDel.needsInputPrompt, fromDel.version);
+      dispatchRelayReply(
+        delegationId,
+        tgt.entry,
+        fromDel.toCompanion.companionId,
+        fromDel.needsInputPrompt,
+        fromDel.version,
+      );
     }
   }
 
@@ -3061,7 +3158,11 @@ export function createHostDirectoryStore(
       const replyInput = mapped as CommandInput<"companion.delegate.reply">;
       const postReplyDelegation = findDelegationInEntry(entry, replyInput.delegationId);
       const matched = postReplyDelegation ?? preReplyDelegation;
-      if (matched && matched.transportMode === "client_relay" && entryRealHostId(entry) === matched.fromCompanion.hostId) {
+      if (
+        matched &&
+        matched.transportMode === "client_relay" &&
+        entryRealHostId(entry) === matched.fromCompanion.hostId
+      ) {
         const replyVersion =
           postReplyDelegation &&
           postReplyDelegation.status === "running" &&
@@ -7857,7 +7958,8 @@ export function createHostDirectoryStore(
         companionListeners.set(companionId, set);
       }
       set.add(listener);
-      if (observeMessages) observedCompanionWindows.set(companionId, (observedCompanionWindows.get(companionId) ?? 0) + 1);
+      if (observeMessages)
+        observedCompanionWindows.set(companionId, (observedCompanionWindows.get(companionId) ?? 0) + 1);
       if (observeMessages && observedCompanionWindows.get(companionId) === 1) {
         const source = companionId.split("~", 1)[0];
         const owner = [...entries.values()].find((entry) => sourceId(entry.store.getState(), entry.binding) === source);

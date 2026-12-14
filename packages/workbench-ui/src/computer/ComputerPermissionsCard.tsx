@@ -208,7 +208,9 @@ export function ComputerPermissionsCard({ compact = false, hideWhenReady = false
             {state.computerStatus?.platform ? (
               <span className="companion-comp-perm-sub">
                 {state.computerStatus.platform}
-                {state.computerStatus.capabilities.virtualDisplay ? ` · ${t("companion.computer.perm.virtualDisplay")}` : ""}
+                {state.computerStatus.capabilities.virtualDisplay
+                  ? ` · ${t("companion.computer.perm.virtualDisplay")}`
+                  : ""}
               </span>
             ) : null}
           </div>
@@ -218,7 +220,11 @@ export function ComputerPermissionsCard({ compact = false, hideWhenReady = false
             <span className={`pill${state.allGranted ? " ok" : " att"} num`}>{state.grantedCount}/2</span>
           ) : state.computerStatus ? (
             <span className={`pill${state.computerStatus.ready ? " ok" : " att"}`}>
-              {t(state.computerStatus.ready ? "companion.computer.perm.readyBadge" : "companion.computer.perm.needsSetup")}
+              {t(
+                state.computerStatus.ready
+                  ? "companion.computer.perm.readyBadge"
+                  : "companion.computer.perm.needsSetup",
+              )}
             </span>
           ) : null}
           <button
@@ -285,7 +291,11 @@ export function ComputerPermissionsCard({ compact = false, hideWhenReady = false
                       >
                         {isBusy ? <span className="spin" /> : <Icon name="chev" cls="xs" />}
                         <span>
-                          {t(entry?.canRequest ? "companion.computer.perm.grant" : "companion.computer.perm.openSettings")}
+                          {t(
+                            entry?.canRequest
+                              ? "companion.computer.perm.grant"
+                              : "companion.computer.perm.openSettings",
+                          )}
                         </span>
                       </button>
                     ) : (

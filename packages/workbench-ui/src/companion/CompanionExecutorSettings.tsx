@@ -1,11 +1,11 @@
 import {
+  type CompanionExecutorSpec,
+  type CompanionInstanceConfig,
+  companionExecutorSettings,
   DEFAULT_COMPANION_EXECUTOR_SPEC,
   defaultCompanionExecutor,
   type ExecutorInfo,
   type HostCompanionDefaults,
-  type CompanionExecutorSpec,
-  type CompanionInstanceConfig,
-  companionExecutorSettings,
 } from "@ramulus/core";
 import { useRef } from "react";
 import { useT } from "../i18n.tsx";
@@ -53,7 +53,12 @@ export function CompanionExecutorSettings({
       ? defaults?.mainExecutor || defaults?.mainModel || defaults?.mainEffort
       : defaults?.workerExecutor || defaults?.workerModel || defaults?.workerEffort;
     return (
-      <fieldset key={role} className="companion-cfg-row is-wrap companion-exec-row" disabled={disabled} aria-label={title}>
+      <fieldset
+        key={role}
+        className="companion-cfg-row is-wrap companion-exec-row"
+        disabled={disabled}
+        aria-label={title}
+      >
         <div className="companion-cfg-copy">
           <b>
             {title}

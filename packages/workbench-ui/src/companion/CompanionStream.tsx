@@ -6,9 +6,8 @@
 // - Hover-revealed (tap-revealed on touch) timestamps & turn-trace links
 // - Warm vertically centered empty state with interactive Companion avatar
 import type { CompanionOutboxItem } from "@ramulus/client";
+import { resolveCompanionPalette } from "@ramulus/companion";
 import {
-  DEFAULT_COMPANION_PERSONA,
-  isSafeRamulusHref,
   type CompanionArtifact,
   type CompanionMessageRef,
   type CompanionPendingPermission,
@@ -17,10 +16,11 @@ import {
   type CompanionSummary,
   type CompanionTurn,
   companionFsWorkspaceId,
+  DEFAULT_COMPANION_PERSONA,
+  isSafeRamulusHref,
   shortenIdentifier,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { resolveCompanionPalette } from "@ramulus/companion";
 import { elementScroll, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import {
   type CSSProperties,
@@ -55,17 +55,19 @@ import { stripMarkdownForSpeech } from "../workbench/rich-copy.ts";
 import { hasRichUserMarkdown, UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { useMessageTap } from "../workbench/use-message-tap.ts";
 import { useNow } from "../workbench/use-now.ts";
-import { formatShortDuration } from "./display-status.ts";
-import { openCompanionMessageRef } from "./open-ref.ts";
-import { classifyCompanionArtifactPreview, CompanionArtifactPreviewModal, companionArtifactIcon } from "./CompanionArtifactPreviewModal.tsx";
+import {
+  CompanionArtifactPreviewModal,
+  classifyCompanionArtifactPreview,
+  companionArtifactIcon,
+} from "./CompanionArtifactPreviewModal.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { useCompanionStatus } from "./CompanionList.tsx";
 import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import {
-  loadCompanionSavedScrollAnchor,
   type CompanionSavedScrollAnchor,
+  loadCompanionSavedScrollAnchor,
   saveCompanionScrollAnchor,
   useCompanionBackdrop,
 } from "./companion-backdrop.ts";
@@ -73,15 +75,17 @@ import { resolveCompanionBubbleTone } from "./companion-bubble-tone.ts";
 import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companion-failure.ts";
 import { useCompanionComposerListening, useCompanionGaze, useTurnCelebrate } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
+import { formatShortDuration } from "./display-status.ts";
+import { openCompanionMessageRef } from "./open-ref.ts";
 import {
   toCompanionRef,
-  usePatReaction,
   useCompanionActions,
   useCompanionArtifactUrl,
   useCompanionDelegations,
   useCompanionSummary,
   useCompanionTriggers,
   type useCompanionVoice,
+  usePatReaction,
 } from "./use-companion.ts";
 
 // Bounded row-height cache keyed by (hostId, companionId, viewportBucket, rowKey)
@@ -854,14 +858,8 @@ export const CompanionStream = memo(function CompanionStream({
   const { delegations, replyDelegation, cancelDelegation } = useCompanionDelegations(companion.companionId);
   const { triggers, enableTrigger, refresh: refreshTriggers } = useCompanionTriggers(companion.companionId);
   const companionStatus = useCompanionStatus(companion);
-  const delegationsById = useMemo(
-    () => new Map(delegations.map((d) => [d.delegationId, d])),
-    [delegations],
-  );
-  const triggersBySlug = useMemo(
-    () => new Map(triggers.map((tr) => [tr.slug, tr])),
-    [triggers],
-  );
+  const delegationsById = useMemo(() => new Map(delegations.map((d) => [d.delegationId, d])), [delegations]);
+  const triggersBySlug = useMemo(() => new Map(triggers.map((tr) => [tr.slug, tr])), [triggers]);
   const typingBubbleRef = useRef<HTMLButtonElement | null>(null);
   const lastTypingRectRef = useRef<{ width: number; height: number } | null>(null);
   const bloomedMsgIdsRef = useRef<Set<string>>(new Set());
@@ -919,7 +917,9 @@ export const CompanionStream = memo(function CompanionStream({
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [atBottom, setAtBottom] = useState(() => loadCompanionSavedScrollAnchor(companion.companionId)?.atBottom ?? true);
+  const [atBottom, setAtBottom] = useState(
+    () => loadCompanionSavedScrollAnchor(companion.companionId)?.atBottom ?? true,
+  );
   const [expandedRefs, setExpandedRefs] = useState<Record<string, boolean>>({});
   const [rawUserMsgIds, setRawUserMsgIds] = useState<Record<string, boolean>>({});
   const [revealedTouchId, setRevealedTouchId] = useState<string | null>(null);
@@ -1425,7 +1425,9 @@ export const CompanionStream = memo(function CompanionStream({
         void onMarkRead(tailSeq);
       }
     } else if (tailSeq > lastSeenTailSeqRef.current && lastSeenTailSeqRef.current > 0) {
-      const newlyArrived = visibleMessages.filter((r) => r.seq > lastSeenTailSeqRef.current && r.role === "companion").length;
+      const newlyArrived = visibleMessages.filter(
+        (r) => r.seq > lastSeenTailSeqRef.current && r.role === "companion",
+      ).length;
       if (newlyArrived > 0) {
         setUnseenCount((c) => c + newlyArrived);
       }
@@ -1817,7 +1819,8 @@ export const CompanionStream = memo(function CompanionStream({
 
   const trimmedGreeting = greeting?.trim() ?? "";
   const openingGreeting =
-    trimmedGreeting && (trimmedGreeting !== DEFAULT_COMPANION_PERSONA.greeting || companion.name === DEFAULT_COMPANION_PERSONA.name)
+    trimmedGreeting &&
+    (trimmedGreeting !== DEFAULT_COMPANION_PERSONA.greeting || companion.name === DEFAULT_COMPANION_PERSONA.name)
       ? trimmedGreeting
       : t("companion.hello", { name: companion.name });
   const trimmedTone = tone?.trim() ?? "";
@@ -2015,7 +2018,9 @@ export const CompanionStream = memo(function CompanionStream({
                 const linkedDelegations =
                   msg.role === "companion"
                     ? msg.refs
-                        .filter((r): r is Extract<CompanionMessageRef, { kind: "delegation" }> => r.kind === "delegation")
+                        .filter(
+                          (r): r is Extract<CompanionMessageRef, { kind: "delegation" }> => r.kind === "delegation",
+                        )
                         .map((r) => delegationsById.get(r.delegationId))
                         .filter((d): d is NonNullable<typeof d> => Boolean(d))
                     : [];
@@ -2141,7 +2146,11 @@ export const CompanionStream = memo(function CompanionStream({
                 const needsRecovery = item.status === "unconfirmed" || item.status === "rejected";
 
                 return (
-                  <article key={item.commandId} className="companion-msg is-user companion-outbox-entry" data-state={item.status}>
+                  <article
+                    key={item.commandId}
+                    className="companion-msg is-user companion-outbox-entry"
+                    data-state={item.status}
+                  >
                     <div className="companion-msg-row is-user">
                       <div className="companion-msg-user-bubble is-pending" data-state={item.status}>
                         <UserMessageContent
@@ -2224,8 +2233,7 @@ export const CompanionStream = memo(function CompanionStream({
               phase={phase}
               live={phaseLive}
               reemerging={Boolean(
-                visibleMessages.at(-1)?.role === "companion" &&
-                  visibleMessages.at(-1)?.turnId === phase.turnId,
+                visibleMessages.at(-1)?.role === "companion" && visibleMessages.at(-1)?.turnId === phase.turnId,
               )}
               bubbleRef={typingBubbleRef}
               onPeekRun={() => peekRun(phase.turnId, companion.companionId)}
@@ -2252,7 +2260,11 @@ export const CompanionStream = memo(function CompanionStream({
           }}
         >
           <Icon name="arrowDown" cls="xs" />
-          <span>{unseenCount > 0 ? t("companion.stream.jumpNewCount", { n: unseenCount }) : t("companion.stream.jumpLatest")}</span>
+          <span>
+            {unseenCount > 0
+              ? t("companion.stream.jumpNewCount", { n: unseenCount })
+              : t("companion.stream.jumpLatest")}
+          </span>
         </button>
       ) : null}
 
@@ -2302,7 +2314,11 @@ interface CompanionMessageRowProps {
   onSpeak: (messageId: string, text: string) => Promise<void> | void;
   onStopSpeaking: () => void;
   onToggleTouchMeta: (messageId: string) => void;
-  onContextMenu: (e: ReactMouseEvent<HTMLElement>, msg: CompanionPublicMessage, linkedTurn: CompanionTurn | null) => void;
+  onContextMenu: (
+    e: ReactMouseEvent<HTMLElement>,
+    msg: CompanionPublicMessage,
+    linkedTurn: CompanionTurn | null,
+  ) => void;
   onOpenImage: (url: string, label: string) => void;
   onPreviewArtifact: (art: CompanionArtifact) => void;
   onJumpToMessage: (messageId: string) => void;
@@ -2633,7 +2649,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                 </button>
               ))}
               {hiddenRefCount > 0 ? (
-                <button type="button" className="companion-ref-pill is-more" onClick={() => onExpandRefs(msg.messageId)}>
+                <button
+                  type="button"
+                  className="companion-ref-pill is-more"
+                  onClick={() => onExpandRefs(msg.messageId)}
+                >
                   {t("companion.stream.moreRefs", { n: hiddenRefCount })}
                 </button>
               ) : null}
@@ -2911,7 +2931,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   </button>
                 ))}
                 {hiddenRefCount > 0 ? (
-                  <button type="button" className="companion-ref-pill is-more" onClick={() => onExpandRefs(msg.messageId)}>
+                  <button
+                    type="button"
+                    className="companion-ref-pill is-more"
+                    onClick={() => onExpandRefs(msg.messageId)}
+                  >
                     {t("companion.stream.moreRefs", { n: hiddenRefCount })}
                   </button>
                 ) : null}
@@ -2922,8 +2946,14 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               <span className="companion-msg-touch-pill">
                 <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
                 {msg.turnId ? (
-                  <button type="button" className="companion-msg-foot-btn is-trace" onClick={() => onPeekRun(msg.turnId)}>
-                    <span>{traceSummaryParts.length > 0 ? traceSummaryParts.join(" · ") : t("companion.turn.detail")}</span>
+                  <button
+                    type="button"
+                    className="companion-msg-foot-btn is-trace"
+                    onClick={() => onPeekRun(msg.turnId)}
+                  >
+                    <span>
+                      {traceSummaryParts.length > 0 ? traceSummaryParts.join(" · ") : t("companion.turn.detail")}
+                    </span>
                     <Icon name="chev" cls="xs" />
                   </button>
                 ) : null}

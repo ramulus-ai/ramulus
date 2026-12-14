@@ -4,10 +4,10 @@
 import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { type JSX, useId } from "react";
 import { BRAND_MARK_BRANCH_PATH } from "../brand-mark.ts";
-import { useOptionalHostTree } from "../host.tsx";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
 import { CompanionEmptyEmblem } from "../companion/CompanionEmptyArt.tsx";
 import { resolveCompanionFromList } from "../companion/companion-ref.ts";
+import { useOptionalHostTree } from "../host.tsx";
 
 export type EmptyScene =
   | "stage"
@@ -1099,7 +1099,13 @@ function CompanionCompanionArt({ uid }: SceneProps) {
         <StudioBackdrop uid={uid} shadowY={126} shadowRx={44} guide="orbit" />
       </svg>
       {companionReady ? (
-        <CompanionAvatar appearance={companionAppearance} state="idle" size={84} motion="hero" className="es-companion-img" />
+        <CompanionAvatar
+          appearance={companionAppearance}
+          state="idle"
+          size={84}
+          motion="hero"
+          className="es-companion-img"
+        />
       ) : (
         <CompanionEmptyEmblem size={74} glow className="es-companion-img" />
       )}

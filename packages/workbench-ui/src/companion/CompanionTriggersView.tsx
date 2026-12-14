@@ -77,7 +77,10 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
 
   const { allCompanions, primaryCompanion } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
-  const companion = summaryState.companion ?? resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ?? null;
+  const companion =
+    summaryState.companion ??
+    resolveCompanionFromList(allCompanions, companionRef, primaryCompanion?.companionId) ??
+    null;
   const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
 
   const {
@@ -207,7 +210,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
             <button
               type="button"
               className="btn primary sm"
-              onClick={() => openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => void refresh() })}
+              onClick={() =>
+                openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => void refresh() })
+              }
             >
               <Icon name="plus" cls="xs" />
               <span>{t("companion.trigger.new")}</span>
@@ -234,7 +239,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
               <button
                 type="button"
                 className="btn sm primary"
-                onClick={() => openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => void refresh() })}
+                onClick={() =>
+                  openCompanionTriggerWizard(api, { companionId: companion.companionId, onSaved: () => void refresh() })
+                }
               >
                 <Icon name="plus" cls="xs" />
                 <span>{t("companion.trigger.new")}</span>
@@ -489,7 +496,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
               <div className="companion-audit-list">
                 <div className="companion-audit-row">
                   <div>
-                    <b>{alertsEnabled ? t("companion.notify.mode.inherit") : t("companion.notify.mode.silent_inbox")}</b>
+                    <b>
+                      {alertsEnabled ? t("companion.notify.mode.inherit") : t("companion.notify.mode.silent_inbox")}
+                    </b>
                     <div className="muted" style={{ fontSize: "var(--text-caption)", marginTop: 2 }}>
                       {t("companion.notify.globalHint")}
                     </div>
@@ -519,7 +528,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                     <button
                       type="button"
                       className="btn xs"
-                      onClick={() => void testWebhook({ companionId: companion.companionId, ruleId: primaryRule.ruleId })}
+                      onClick={() =>
+                        void testWebhook({ companionId: companion.companionId, ruleId: primaryRule.ruleId })
+                      }
                     >
                       {t("companion.notify.testWebhook")}
                     </button>

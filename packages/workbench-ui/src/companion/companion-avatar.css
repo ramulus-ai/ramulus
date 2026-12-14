@@ -165,7 +165,8 @@
 }
 
 /* ── 2.5D Spherical Head-Turn Gaze Parallax (zero React re-renders: CSS vars via rAF) ── */
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-ear-l,
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-ear-l,
 .companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
   .companion-layer-ear-r {
   translate: calc(var(--gaze-x, 0) * -1.4px) calc(var(--gaze-y, 0) * -0.7px);
@@ -182,22 +183,27 @@
   translate: calc(var(--gaze-x, 0) * -0.35px) calc(var(--gaze-y, 0) * 0.4px);
 }
 
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-head,
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-ears {
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-head,
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-ears {
   translate: calc(var(--gaze-x, 0) * 1.2px) calc(var(--gaze-y, 0) * 0.75px);
   rotate: calc(var(--gaze-x, 0) * 2.5deg);
 }
 
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-face {
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-face {
   translate: calc(var(--gaze-x, 0) * 2.9px) calc(var(--gaze-y, 0) * 1.65px);
   rotate: calc(var(--gaze-x, 0) * 2deg);
 }
 
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-eyes {
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-eyes {
   translate: calc(var(--gaze-x, 0) * 4px) calc(var(--gaze-y, 0) * 2.3px);
 }
 
-.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"]) .companion-layer-acc {
+.companion-avatar.is-puppet[data-motion="hero"]:not([data-state="sleeping"]):not([data-temperament="still"])
+  .companion-layer-acc {
   translate: calc(var(--gaze-x, 0) * 2.5px) calc(var(--gaze-y, 0) * 1.45px);
   rotate: calc(var(--gaze-x, 0) * 2.9deg);
 }
@@ -336,7 +342,8 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .companion-avatar .companion-custom-sheet.is-anim {
-    animation: companion-custom-sheet-play var(--ss-dur, 0.8s) steps(var(--ss-steps, 1), jump-none) var(--ss-iter, infinite);
+    animation: companion-custom-sheet-play var(--ss-dur, 0.8s) steps(var(--ss-steps, 1), jump-none)
+      var(--ss-iter, infinite);
   }
 }
 
@@ -467,8 +474,10 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .companion-avatar.is-still[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-custom-frame,
-  .companion-avatar.is-still[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) > .companion-custom-img {
+  .companion-avatar.is-still[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-custom-frame,
+  .companion-avatar.is-still[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    > .companion-custom-img {
     animation: companion-still-idle 4.2s ease-in-out infinite;
     will-change: transform;
   }
@@ -491,11 +500,13 @@
     will-change: transform;
   }
 
-  .companion-avatar.is-still[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"]) .companion-custom-frame {
+  .companion-avatar.is-still[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"])
+    .companion-custom-frame {
     animation: companion-head-cock-wait 3.2s ease-in-out infinite;
   }
 
-  .companion-avatar.is-still[data-motion="hero"][data-state="failed"]:not([data-temperament="still"]) .companion-custom-frame {
+  .companion-avatar.is-still[data-motion="hero"][data-state="failed"]:not([data-temperament="still"])
+    .companion-custom-frame {
     animation: companion-head-sigh 3.4s ease-in-out infinite;
   }
 
@@ -718,52 +729,65 @@
   }
 
   /* ── 1. IDLE: Serene floating head breath + asymmetric ear micro-sway ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-head-float 4.2s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-face,
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-eyes {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-face,
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-eyes {
     animation: companion-face-buoyancy 4.2s ease-in-out -0.18s infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-acc {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-acc {
     animation: companion-layer-acc-lag 4.2s ease-in-out -0.34s infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-idle-l 4.6s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-idle-r 4.6s ease-in-out -0.45s infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-ear-motion="lop"]:not([data-temperament="still"])
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-ear-motion="lop"]:not(
+      [data-temperament="still"]
+    )
     .companion-layer-ear-l {
     animation: companion-lop-idle-l 4.2s ease-in-out -0.22s infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-ear-motion="lop"]:not([data-temperament="still"])
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-ear-motion="lop"]:not(
+      [data-temperament="still"]
+    )
     .companion-layer-ear-r {
     animation: companion-lop-idle-r 4.2s ease-in-out -0.36s infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-shadow {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-shadow {
     animation: companion-layer-shadow-breathe 4.2s ease-in-out infinite;
   }
 
   /* Custom layered_svg backwards support */
-  .companion-avatar.is-layered-custom[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-body {
+  .companion-avatar.is-layered-custom[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-body {
     animation: companion-layer-body-breathe 4.4s ease-in-out infinite;
   }
 
-  .companion-avatar.is-layered-custom[data-motion="hero"][data-state="idle"]:not([data-temperament="still"]) .companion-layer-back {
+  .companion-avatar.is-layered-custom[data-motion="hero"][data-state="idle"]:not([data-temperament="still"])
+    .companion-layer-back {
     animation: companion-layer-sway 4.8s ease-in-out infinite;
   }
 
@@ -772,7 +796,8 @@
     animation: companion-float-drift 3.8s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-temperament="floaty"] .companion-layer-shadow {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-temperament="floaty"]
+    .companion-layer-shadow {
     animation: companion-layer-shadow-float 3.8s ease-in-out infinite;
   }
 
@@ -792,98 +817,119 @@
     animation-duration: 2.4s;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-temperament="bouncy"] .companion-layer-shadow {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="idle"][data-temperament="bouncy"]
+    .companion-layer-shadow {
     animation: companion-layer-shadow-work 2.4s ease-in-out infinite;
   }
 
   /* ── 2. LISTENING: Attentive forward lean + perked eager ear twitch ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-listen-poise 3.2s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-listen-l 3.2s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="listening"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-listen-r 3.2s ease-in-out -0.18s infinite;
   }
 
   /* ── 3. THINKING: Contemplative sway + curious asymmetric ears ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-think-sway 3s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-think-l 3s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-think-r 3s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"]) .companion-layer-acc {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="thinking"]:not([data-temperament="still"])
+    .companion-layer-acc {
     animation: companion-layer-acc-lag 3s ease-in-out -0.25s infinite;
   }
 
   /* ── 4. RUNNING / WORKING: Composed rhythmic groove nod + alternating ear bounce ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-work-groove 1.12s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-groove-l 1.12s ease-in-out -0.08s infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-groove-r 1.12s ease-in-out -0.64s infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) .companion-layer-acc {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+    .companion-layer-acc {
     animation: companion-layer-acc-lag 1.12s ease-in-out -0.15s infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) .companion-layer-shadow {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+    .companion-layer-shadow {
     animation: companion-layer-shadow-work 1.12s ease-in-out infinite;
   }
 
   /* ── 5. WAITING: Iconic curious head-cock + asymmetric inquisitive ear lift ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-head-cock-wait 3.2s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-wait-l 3.2s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-wait-r 3.2s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"]) .companion-layer-acc {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="waiting"]:not([data-temperament="still"])
+    .companion-layer-acc {
     animation: companion-layer-acc-lag 3.2s ease-in-out -0.22s infinite;
   }
 
   /* ── 6. FAILED: Gentle downcast head-hang & ceramic sigh + drooped ears ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-head-sigh 3.4s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"]) .companion-layer-ear-l {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"])
+    .companion-layer-ear-l {
     animation: companion-ear-droop-l 3.4s ease-in-out infinite;
   }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"]) .companion-layer-ear-r {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="failed"]:not([data-temperament="still"])
+    .companion-layer-ear-r {
     animation: companion-ear-droop-r 3.4s ease-in-out infinite;
   }
 
   /* ── 7. SLEEPING: Cozy snuggled settle + slow deep cheek-breath ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="sleeping"]:not([data-temperament="still"]) .companion-puppet-rig {
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="sleeping"]:not([data-temperament="still"])
+    .companion-puppet-rig {
     animation: companion-sleep-breathe 5s ease-in-out infinite;
     will-change: transform;
   }

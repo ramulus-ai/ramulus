@@ -56,6 +56,37 @@ import {
   type CloudUnbindRequest,
   type CommandInput,
   type CommandType,
+  CompanionArtifact,
+  type CompanionAvatarCrop,
+  type CompanionAvatarFrameMode,
+  type CompanionAvatarMotionStyle,
+  CompanionAvatarPackManifest,
+  CompanionCapabilityStatus,
+  CompanionCustomAvatar,
+  type CompanionCustomAvatarKind,
+  CompanionDelegation,
+  CompanionInstanceConfig,
+  type CompanionLayeredSvgPivots,
+  CompanionMatter,
+  CompanionMemoryFileContent,
+  CompanionMemoryOverview,
+  CompanionMemoryRun,
+  type CompanionMemoryTier,
+  CompanionNotificationDelivery,
+  CompanionNotificationRule,
+  CompanionPendingPermission,
+  CompanionPublicMessage,
+  CompanionRoutes,
+  type CompanionSpriteSheetSpec,
+  CompanionStatus as CompanionStatusSchema,
+  CompanionStreamPhase,
+  CompanionSummary,
+  CompanionTraceStreamEvent,
+  CompanionTriggerRule,
+  CompanionTriggerRun,
+  CompanionTriggerRunOutcome,
+  CompanionTurn,
+  CompanionWorkerSession,
   ComposioConnectAppResult,
   ComposioConnectOAuthResult,
   ComposioStatus,
@@ -113,6 +144,7 @@ import {
   HookTestResult,
   HostAccessRoutes,
   HostCapacitySnapshot,
+  HostCompanionDefaults,
   HostConnections,
   HostCredential,
   type HostCredentialInput,
@@ -127,7 +159,6 @@ import {
   HostMaintenanceStatus,
   HostPermissionSettings,
   type HostPermissionUpdate,
-  HostCompanionDefaults,
   HostProof,
   type InviteRequest,
   Item,
@@ -177,37 +208,6 @@ import {
   PairCode,
   PeerHostRoutes,
   PeerHostSummary,
-  CompanionArtifact,
-  type CompanionAvatarCrop,
-  type CompanionAvatarFrameMode,
-  type CompanionAvatarMotionStyle,
-  CompanionAvatarPackManifest,
-  CompanionCapabilityStatus,
-  CompanionCustomAvatar,
-  type CompanionCustomAvatarKind,
-  CompanionDelegation,
-  CompanionInstanceConfig,
-  type CompanionLayeredSvgPivots,
-  CompanionMatter,
-  CompanionMemoryFileContent,
-  CompanionMemoryOverview,
-  CompanionMemoryRun,
-  type CompanionMemoryTier,
-  CompanionNotificationDelivery,
-  CompanionNotificationRule,
-  CompanionPendingPermission,
-  CompanionPublicMessage,
-  CompanionRoutes,
-  type CompanionSpriteSheetSpec,
-  CompanionStatus as CompanionStatusSchema,
-  CompanionStreamPhase,
-  CompanionSummary,
-  CompanionTraceStreamEvent,
-  CompanionTriggerRule,
-  CompanionTriggerRun,
-  CompanionTriggerRunOutcome,
-  CompanionTurn,
-  CompanionWorkerSession,
   ProfilePackage,
   ProfileProbeResult,
   ProjectExportBundle,
@@ -643,7 +643,8 @@ export const CompanionTurnContext = z
     grantCap: z.enum(["readonly_triage", "standard"]).nullable().optional(),
     untrustedSource: z.boolean().optional(),
     workspacePath: z.string().optional(),
-    workspaceRevision: z.string().nullable().optional(),
+    runtimeRevision: z.string().nullable().optional(),
+    memoryRevision: z.string().nullable().optional(),
     outputDirectory: z.string().nullable().optional(),
     scratchRelDir: z.string().nullable().optional(),
     workerId: z.string().nullable().optional(),
@@ -742,7 +743,11 @@ export interface CompanionClient {
   get(companionId: string, signal?: AbortSignal): Promise<CompanionInstanceConfig>;
   messages(companionId: string, query?: CompanionMessagesQuery): Promise<CompanionMessagesPage>;
   uploadAttachment(companionId: string, payload: AttachmentUploadPayload, signal?: AbortSignal): Promise<AttachmentRef>;
-  uploadAvatar?(companionId: string, payload: CompanionAvatarUploadPayload, signal?: AbortSignal): Promise<CompanionAvatarImportResponse>;
+  uploadAvatar?(
+    companionId: string,
+    payload: CompanionAvatarUploadPayload,
+    signal?: AbortSignal,
+  ): Promise<CompanionAvatarImportResponse>;
   avatarAsset?(
     companionId: string,
     assetId: string,
@@ -777,7 +782,10 @@ export interface CompanionClient {
     range: { start: number; end: number },
     signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; totalSize: number; etag: string | null }>;
-  turns(companionId: string, options?: AbortSignal | { limit?: number; signal?: AbortSignal }): Promise<CompanionTurn[]>;
+  turns(
+    companionId: string,
+    options?: AbortSignal | { limit?: number; signal?: AbortSignal },
+  ): Promise<CompanionTurn[]>;
   turnTrace(
     companionId: string,
     turnId: string,
@@ -1492,8 +1500,15 @@ export interface HostClient {
   createAttachmentStreamTicket?(attachmentId: string, signal?: AbortSignal): Promise<ResolvedMediaStream | null>;
   publishAgentGenui?(agentId: string, input: GenuiPublishInput, signal?: AbortSignal): Promise<GenuiSurfaceMeta>;
   listAgentGenui?(agentId: string, options?: { limit?: number; signal?: AbortSignal }): Promise<GenuiSurfaceMeta[]>;
-  publishCompanionGenui?(companionId: string, input: GenuiPublishInput, signal?: AbortSignal): Promise<GenuiSurfaceMeta>;
-  listCompanionGenui?(companionId: string, options?: { limit?: number; signal?: AbortSignal }): Promise<GenuiSurfaceMeta[]>;
+  publishCompanionGenui?(
+    companionId: string,
+    input: GenuiPublishInput,
+    signal?: AbortSignal,
+  ): Promise<GenuiSurfaceMeta>;
+  listCompanionGenui?(
+    companionId: string,
+    options?: { limit?: number; signal?: AbortSignal },
+  ): Promise<GenuiSurfaceMeta[]>;
   getGenui?(
     genuiId: string,
     options?: {
@@ -2736,9 +2751,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       } satisfies HistoryClient;
     })(),
     companion: {
-      list: (signal) => jsonConditional(z.array(CompanionSummary), CompanionRoutes.companions, { signal: signal ?? null }),
-      defaults: (signal) => jsonConditional(HostCompanionDefaults, CompanionRoutes.companionDefaults, { signal: signal ?? null }),
-      get: (companionId, signal) => jsonConditional(CompanionInstanceConfig, CompanionRoutes.companion(companionId), { signal: signal ?? null }),
+      list: (signal) =>
+        jsonConditional(z.array(CompanionSummary), CompanionRoutes.companions, { signal: signal ?? null }),
+      defaults: (signal) =>
+        jsonConditional(HostCompanionDefaults, CompanionRoutes.companionDefaults, { signal: signal ?? null }),
+      get: (companionId, signal) =>
+        jsonConditional(CompanionInstanceConfig, CompanionRoutes.companion(companionId), { signal: signal ?? null }),
       messages: (companionId, query) => {
         const qs = new URLSearchParams();
         if (query?.beforeSeq !== undefined) qs.set("beforeSeq", String(query.beforeSeq));
@@ -2817,12 +2835,18 @@ export function createHostClient(options: HostClientOptions): HostClient {
         if (opts?.turnId) qs.set("turnId", opts.turnId);
         if (opts?.messageId) qs.set("messageId", opts.messageId);
         const suffix = qs.size ? `?${qs.toString()}` : "";
-        return jsonConditional(z.array(CompanionArtifact), `${CompanionRoutes.companionArtifacts(companionId)}${suffix}`, {
-          signal: opts?.signal ?? null,
-        });
+        return jsonConditional(
+          z.array(CompanionArtifact),
+          `${CompanionRoutes.companionArtifacts(companionId)}${suffix}`,
+          {
+            signal: opts?.signal ?? null,
+          },
+        );
       },
       permissions: (companionId, signal) =>
-        json(z.array(CompanionPendingPermission), CompanionRoutes.companionPermissions(companionId), { signal: signal ?? null }),
+        json(z.array(CompanionPendingPermission), CompanionRoutes.companionPermissions(companionId), {
+          signal: signal ?? null,
+        }),
       async artifact(companionId, artifactId, opts) {
         const variant = opts?.variant === "thumb" ? "thumb" : "full";
         const path = `${CompanionRoutes.companionArtifact(companionId, artifactId)}?variant=${variant}`;
@@ -3010,7 +3034,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const signal = isSignal ? (opts as AbortSignal) : (opts as { signal?: AbortSignal } | undefined)?.signal;
         const limit = isSignal ? undefined : (opts as { limit?: number } | undefined)?.limit;
         const suffix = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
-        return jsonConditional(z.array(CompanionTurn), `${CompanionRoutes.companionTurns(companionId)}${suffix}`, { signal: signal ?? null });
+        return jsonConditional(z.array(CompanionTurn), `${CompanionRoutes.companionTurns(companionId)}${suffix}`, {
+          signal: signal ?? null,
+        });
       },
       turnTrace: (companionId, turnId, opts) => {
         const qs = new URLSearchParams();
@@ -3022,7 +3048,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
           signal: opts?.signal ?? null,
         });
       },
-      turnContext: (companionId, signal) => json(CompanionTurnContext, CompanionRoutes.companionTurnContext(companionId), { signal: signal ?? null }),
+      turnContext: (companionId, signal) =>
+        json(CompanionTurnContext, CompanionRoutes.companionTurnContext(companionId), { signal: signal ?? null }),
       async publishReceipt(companionId, opId, signal) {
         try {
           return await json(CompanionPublishReceipt, CompanionRoutes.companionPublishReceipt(companionId, opId), {
@@ -3038,16 +3065,26 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const signal = isSignal ? (opts as AbortSignal) : (opts as { signal?: AbortSignal } | undefined)?.signal;
         const matterId = isSignal ? undefined : (opts as { matterId?: string } | undefined)?.matterId;
         const suffix = matterId ? `?matterId=${encodeURIComponent(matterId)}` : "";
-        return jsonConditional(z.array(CompanionWorkerSession), `${CompanionRoutes.companionWorkers(companionId)}${suffix}`, {
-          signal: signal ?? null,
-        });
+        return jsonConditional(
+          z.array(CompanionWorkerSession),
+          `${CompanionRoutes.companionWorkers(companionId)}${suffix}`,
+          {
+            signal: signal ?? null,
+          },
+        );
       },
       matters: (companionId, signal) =>
-        jsonConditional(z.array(CompanionMatter), CompanionRoutes.companionMatters(companionId), { signal: signal ?? null }),
+        jsonConditional(z.array(CompanionMatter), CompanionRoutes.companionMatters(companionId), {
+          signal: signal ?? null,
+        }),
       delegations: (companionId, signal) =>
-        jsonConditional(z.array(CompanionDelegation), CompanionRoutes.companionDelegations(companionId), { signal: signal ?? null }),
+        jsonConditional(z.array(CompanionDelegation), CompanionRoutes.companionDelegations(companionId), {
+          signal: signal ?? null,
+        }),
       delegationTargets: (signal) =>
-        json(z.array(CompanionDelegationTarget), CompanionRoutes.companionDelegationTargets, { signal: signal ?? null }),
+        json(z.array(CompanionDelegationTarget), CompanionRoutes.companionDelegationTargets, {
+          signal: signal ?? null,
+        }),
       async delegationAttachment(companionId, delegationId, name, signal) {
         const res = await request(CompanionRoutes.companionDelegationAttachment(companionId, delegationId, name), {
           signal: signal ?? null,
@@ -3082,20 +3119,28 @@ export function createHostClient(options: HostClientOptions): HostClient {
         json(z.array(CompanionMemoryRun), CompanionRoutes.companionMemoryRuns(companionId), { signal: signal ?? null }),
       files: (companionId, path, signal) => {
         const suffix = path !== undefined && path !== "" ? `?path=${encodeURIComponent(path)}` : "";
-        return json(CompanionFilesResult, `${CompanionRoutes.companionFiles(companionId)}${suffix}`, { signal: signal ?? null });
+        return json(CompanionFilesResult, `${CompanionRoutes.companionFiles(companionId)}${suffix}`, {
+          signal: signal ?? null,
+        });
       },
       capabilities: (companionId, signal) =>
         json(CompanionCapabilityStatus, CompanionRoutes.companionCapabilities(companionId), { signal: signal ?? null }),
       triggers: (companionId, signal) =>
-        jsonConditional(z.array(CompanionTriggerRule), CompanionRoutes.companionTriggers(companionId), { signal: signal ?? null }),
+        jsonConditional(z.array(CompanionTriggerRule), CompanionRoutes.companionTriggers(companionId), {
+          signal: signal ?? null,
+        }),
       triggerRuns: (companionId, opts) => {
         const qs = new URLSearchParams();
         if (opts?.triggerId) qs.set("triggerId", opts.triggerId);
         if (opts?.limit !== undefined) qs.set("limit", String(opts.limit));
         const suffix = qs.size ? `?${qs.toString()}` : "";
-        return jsonConditional(z.array(CompanionTriggerRun), `${CompanionRoutes.companionTriggerRuns(companionId)}${suffix}`, {
-          signal: opts?.signal ?? null,
-        });
+        return jsonConditional(
+          z.array(CompanionTriggerRun),
+          `${CompanionRoutes.companionTriggerRuns(companionId)}${suffix}`,
+          {
+            signal: opts?.signal ?? null,
+          },
+        );
       },
       triggerPreview: (companionId, triggerId, payload = {}, opts) =>
         json(CompanionTriggerPreviewResult, CompanionRoutes.companionTriggerPreview(companionId, triggerId), {
@@ -3115,9 +3160,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const signal = isSignal ? (opts as AbortSignal) : (opts as { signal?: AbortSignal } | undefined)?.signal;
         const limit = isSignal ? undefined : (opts as { limit?: number } | undefined)?.limit;
         const suffix = limit !== undefined ? `?limit=${encodeURIComponent(String(limit))}` : "";
-        return json(z.array(CompanionNotificationDelivery), `${CompanionRoutes.companionNotificationDeliveries(companionId)}${suffix}`, {
-          signal: signal ?? null,
-        });
+        return json(
+          z.array(CompanionNotificationDelivery),
+          `${CompanionRoutes.companionNotificationDeliveries(companionId)}${suffix}`,
+          {
+            signal: signal ?? null,
+          },
+        );
       },
     },
     capacity: (signal) => json(HostCapacitySnapshot, Routes.capacity, { signal: signal ?? null }),
@@ -4628,9 +4677,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     async listCompanionGenui(companionId, opts) {
       const qs = opts?.limit !== undefined ? `?limit=${encodeURIComponent(String(opts.limit))}` : "";
-      const res = await json(z.object({ items: z.array(GenuiSurfaceMeta) }), `${Routes.companionGenui(companionId)}${qs}`, {
-        signal: opts?.signal ?? null,
-      });
+      const res = await json(
+        z.object({ items: z.array(GenuiSurfaceMeta) }),
+        `${Routes.companionGenui(companionId)}${qs}`,
+        {
+          signal: opts?.signal ?? null,
+        },
+      );
       return res.items;
     },
     async getGenui(genuiId, opts) {

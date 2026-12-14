@@ -2,13 +2,13 @@
 // `@ramulus/companion` (315 KB 10-language species/colorway/pat-line catalog) or the full 85 KB `use-companion.ts`.
 import type { HostState } from "@ramulus/client";
 import {
-  DEFAULT_COMPANION_APPEARANCE,
   type CompanionAppearance,
   type CompanionPoseState,
   type CompanionRef,
   type CompanionStreamPhase,
   type CompanionSummary,
   type CompanionTurn,
+  DEFAULT_COMPANION_APPEARANCE,
 } from "@ramulus/core";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
@@ -25,7 +25,9 @@ export function rawCompanionId(companionId: string): string {
 }
 
 /** Builds a canonical `CompanionRef` from a `CompanionSummary` or `CompanionInstanceConfig`. */
-export function toCompanionRef(companion: Pick<CompanionSummary, "hostId" | "dataEpoch" | "companionId">): CompanionRef {
+export function toCompanionRef(
+  companion: Pick<CompanionSummary, "hostId" | "dataEpoch" | "companionId">,
+): CompanionRef {
   return {
     hostId: companion.hostId,
     dataEpoch: companion.dataEpoch,
@@ -60,14 +62,21 @@ export function resolveCompanionFromList(
     if (byParts) return byParts;
   }
   if (primaryCompanionId) {
-    const byPrimaryId = companions.find((p) => p.companionId === primaryCompanionId || rawCompanionId(p.companionId) === rawCompanionId(primaryCompanionId));
+    const byPrimaryId = companions.find(
+      (p) =>
+        p.companionId === primaryCompanionId || rawCompanionId(p.companionId) === rawCompanionId(primaryCompanionId),
+    );
     if (byPrimaryId) return byPrimaryId;
   }
   return companions.find((p) => p.isPrimary) ?? companions[0] ?? null;
 }
 
 /** Avatar expression for a Companion: the pose of its unified display status (see `display-status.ts`). */
-export function computeCompanionPose(companion: CompanionSummary | null, phase?: CompanionStreamPhase | null, quiet?: boolean): CompanionPoseState {
+export function computeCompanionPose(
+  companion: CompanionSummary | null,
+  phase?: CompanionStreamPhase | null,
+  quiet?: boolean,
+): CompanionPoseState {
   return resolveCompanionDisplayStatus(companion, { phase: phase ?? null, quiet: Boolean(quiet) }).pose;
 }
 
@@ -110,15 +119,27 @@ export function useCompanionChromeSummary(targetRef?: CompanionRef | null): Comp
   const primaryCompanionId = useHostTree((s) => s.primaryCompanionId);
   const selectedRef = useUi((s) => s.selectedCompanionRef);
 
-  const primaryCompanion = useMemo(() => resolveCompanionFromList(allCompanions, null, primaryCompanionId), [allCompanions, primaryCompanionId]);
+  const primaryCompanion = useMemo(
+    () => resolveCompanionFromList(allCompanions, null, primaryCompanionId),
+    [allCompanions, primaryCompanionId],
+  );
   const effectiveCompanion = useMemo(() => {
-    const activeCompanion = targetRef !== undefined ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId) : primaryCompanion;
-    return activeCompanion ?? resolveCompanionFromList(allCompanions, selectedRef, primaryCompanionId) ?? primaryCompanion;
+    const activeCompanion =
+      targetRef !== undefined
+        ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId)
+        : primaryCompanion;
+    return (
+      activeCompanion ?? resolveCompanionFromList(allCompanions, selectedRef, primaryCompanionId) ?? primaryCompanion
+    );
   }, [allCompanions, primaryCompanion, primaryCompanionId, selectedRef, targetRef]);
 
   const effectiveCompanionId = effectiveCompanion?.companionId ?? null;
-  const config = useCompanionSlice(effectiveCompanionId, (s) => (effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null));
-  const phase = useCompanionSlice(effectiveCompanionId, (s) => (effectiveCompanionId ? (s.companionPhases?.[effectiveCompanionId] ?? null) : null));
+  const config = useCompanionSlice(effectiveCompanionId, (s) =>
+    effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null,
+  );
+  const phase = useCompanionSlice(effectiveCompanionId, (s) =>
+    effectiveCompanionId ? (s.companionPhases?.[effectiveCompanionId] ?? null) : null,
+  );
   const turns = useCompanionSlice(effectiveCompanionId, (s) =>
     effectiveCompanionId ? (s.companionTurns?.[effectiveCompanionId] ?? EMPTY_TURNS) : EMPTY_TURNS,
   );
@@ -140,10 +161,13 @@ export function useCompanionChromeSummary(targetRef?: CompanionRef | null): Comp
 
   return useMemo(() => {
     const appearance = effectiveCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE;
-    const enabled = effectiveCompanion ? effectiveCompanion.status !== "paused" && effectiveCompanion.status !== "archived" : false;
+    const enabled = effectiveCompanion
+      ? effectiveCompanion.status !== "paused" && effectiveCompanion.status !== "archived"
+      : false;
     const quiet = Boolean(config?.quiet);
     const configured = Boolean(
-      effectiveCompanion && (effectiveCompanion.configured !== false || effectiveCompanion.name !== "Ramulus" || config?.configured),
+      effectiveCompanion &&
+        (effectiveCompanion.configured !== false || effectiveCompanion.name !== "Ramulus" || config?.configured),
     );
     const pose = computeCompanionPose(effectiveCompanion, livePhase, quiet);
     return {

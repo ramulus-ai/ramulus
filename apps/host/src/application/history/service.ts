@@ -7,6 +7,7 @@
 import {
   type Agent,
   buildFts5MatchExpr,
+  type CompanionTokenPrincipal,
   type ConversationSearchHit,
   type ConversationSearchResponse,
   type ConversationSearchScope,
@@ -32,7 +33,6 @@ import {
   type HistoryTimeBucket,
   type Item,
   matchingTimeBuckets,
-  type CompanionTokenPrincipal,
   type Project,
   parseHistoryQuery,
   parseSessionIdentifier,

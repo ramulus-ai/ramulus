@@ -15,9 +15,11 @@ import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from 
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView } from "../workbench/Thread.tsx";
 import { useNow } from "../workbench/use-now.ts";
-import { formatShortDuration, turnStatusKey } from "./display-status.ts";
-import { openCompanionViewTab } from "./keys.ts";
-import { classifyCompanionArtifactPreview, CompanionArtifactPreviewModal, companionArtifactIcon } from "./CompanionArtifactPreviewModal.tsx";
+import {
+  CompanionArtifactPreviewModal,
+  classifyCompanionArtifactPreview,
+  companionArtifactIcon,
+} from "./CompanionArtifactPreviewModal.tsx";
 import { buildCompanionFailureView } from "./companion-failure.ts";
 import {
   buildCompanionTurnThreadEntries,
@@ -26,6 +28,8 @@ import {
   normalizeCompanionTraceEntries,
   type TraceFilterKind,
 } from "./companion-trace.ts";
+import { formatShortDuration, turnStatusKey } from "./display-status.ts";
+import { openCompanionViewTab } from "./keys.ts";
 import {
   useCompanionActions,
   useCompanionArtifacts,
@@ -115,7 +119,15 @@ function CompanionTurnSilentHeartbeatNotice({ running, lastBeatAt }: { running: 
   );
 }
 
-export function CompanionTurnDetailView({ companionId, turn, onClose }: { companionId: string; turn: CompanionTurn; onClose?: () => void }) {
+export function CompanionTurnDetailView({
+  companionId,
+  turn,
+  onClose,
+}: {
+  companionId: string;
+  turn: CompanionTurn;
+  onClose?: () => void;
+}) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
@@ -126,7 +138,10 @@ export function CompanionTurnDetailView({ companionId, turn, onClose }: { compan
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
 
   const { allCompanions } = useCompanionsDirectory();
-  const companion = useMemo(() => allCompanions.find((p) => p.companionId === companionId) ?? null, [allCompanions, companionId]);
+  const companion = useMemo(
+    () => allCompanions.find((p) => p.companionId === companionId) ?? null,
+    [allCompanions, companionId],
+  );
   const workspaces = useHostTree((s) => s.workspaces);
   const { retryTurn, checkTurn } = useCompanionActions();
   const { cancelTurn } = useCompanionTurns(companionId, 20);
@@ -137,9 +152,13 @@ export function CompanionTurnDetailView({ companionId, turn, onClose }: { compan
   const isLive = turn.status === "running" || turn.status === "queued";
 
   // Fetch a generous page of raw events so delta coalescing & tool start/done pairing stay coherent.
-  const { entries, total, hasMore, loading, error, loadMore, refresh } = useCompanionTurnTrace(companionId, turn.turnId, {
-    pageSize: 200,
-  });
+  const { entries, total, hasMore, loading, error, loadMore, refresh } = useCompanionTurnTrace(
+    companionId,
+    turn.turnId,
+    {
+      pageSize: 200,
+    },
+  );
 
   // Merge fetched historical JSONL entries with live SSE trace deltas (deduped by seq).
   const mergedEntries = useMemo(() => {
@@ -363,7 +382,9 @@ export function CompanionTurnDetailView({ companionId, turn, onClose }: { compan
                 {turn.model ? ` · ${turn.model}` : ""}
               </span>
             ) : null}
-            {toolCount > 0 ? <span className="companion-turn-chip num">{t("companion.exec.tools", { n: toolCount })}</span> : null}
+            {toolCount > 0 ? (
+              <span className="companion-turn-chip num">{t("companion.exec.tools", { n: toolCount })}</span>
+            ) : null}
             <CompanionTurnDurationChip
               isLive={isLive}
               startedAt={turn.startedAt ?? null}
@@ -404,7 +425,11 @@ export function CompanionTurnDetailView({ companionId, turn, onClose }: { compan
               <span>{t("companion.failure.action.retry")}</span>
             </button>
           ) : null}
-          <button type="button" className="btn xs ghost" onClick={() => openCompanionViewTab(api, "talk", { companionId })}>
+          <button
+            type="button"
+            className="btn xs ghost"
+            onClick={() => openCompanionViewTab(api, "talk", { companionId })}
+          >
             <Icon name="comment" cls="xs" />
             <span>{t("companion.view.talk")}</span>
           </button>
@@ -484,7 +509,11 @@ export function CompanionTurnDetailView({ companionId, turn, onClose }: { compan
               </button>
             ) : null}
             {failureView.canOpenSettings ? (
-              <button type="button" className="btn xs ghost" onClick={() => openCompanionViewTab(api, "settings", { companionId })}>
+              <button
+                type="button"
+                className="btn xs ghost"
+                onClick={() => openCompanionViewTab(api, "settings", { companionId })}
+              >
                 <Icon name="sliders" cls="xs" />
                 <span>{t("companion.settings")}</span>
               </button>

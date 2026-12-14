@@ -319,9 +319,12 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     expect(page1.messages.some((m) => m.messageId === "pm-1")).toBe(true);
     expect(typeof page1.seq).toBe("number");
 
-    const unchangedRes = await app.request(`/api/companions/${companionId}/messages?sinceSeq=${page1.seq}&incremental=1`, {
-      headers,
-    });
+    const unchangedRes = await app.request(
+      `/api/companions/${companionId}/messages?sinceSeq=${page1.seq}&incremental=1`,
+      {
+        headers,
+      },
+    );
     const unchanged = (await unchangedRes.json()) as { unchanged?: boolean; messages: unknown[] };
     expect(unchanged.unchanged).toBe(true);
     expect(unchanged.messages).toEqual([]);
@@ -349,7 +352,9 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
       }),
     );
 
-    const deltaRes = await app.request(`/api/companions/${companionId}/messages?sinceSeq=${page1.seq}&incremental=1`, { headers });
+    const deltaRes = await app.request(`/api/companions/${companionId}/messages?sinceSeq=${page1.seq}&incremental=1`, {
+      headers,
+    });
     const delta = (await deltaRes.json()) as {
       incremental?: boolean;
       messages: { messageId: string }[];

@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { getNativeSyncSpec, stripNativeSyncPathEnv } from "@ramulus/agents";
 import {
+  type CompanionInstanceConfig,
   type EffectiveLibraryPreview,
   type EffectiveTargetResolution,
   type ExecutorId,
@@ -14,7 +15,6 @@ import {
   type LibraryMcp,
   type LibraryResource,
   libraryNativeHookEvent,
-  type CompanionInstanceConfig,
   type ProfilePackage,
   resolveLibraryTarget,
   type SkillPackage,
@@ -122,7 +122,12 @@ export function resolveCompanionLibraryAdoption(input: {
   const skillsMap = new Map<string, CompanionLibraryAdoption["skills"][number]>();
   const servers: CompanionLibraryAdoption["servers"] = [];
 
-  for (const builtinName of ["ramulus-companion-main", "ramulus-companion-worker", "ramulus-companion-delegate", "ramulus-genui"]) {
+  for (const builtinName of [
+    "ramulus-companion-main",
+    "ramulus-companion-worker",
+    "ramulus-companion-delegate",
+    "ramulus-genui",
+  ]) {
     const pkg = builtins.getSkill(builtinName);
     if (pkg) {
       skillsMap.set(pkg.name, { entryId: null, pkg, source: "builtin", revision: null });
@@ -288,7 +293,11 @@ export class LibraryCatalogService {
     return [...byName.values()];
   }
 
-  resolveCompanionAdoption(defaults: HostCompanionDefaults, companion: CompanionInstanceConfig, executor: ExecutorId): CompanionLibraryAdoption {
+  resolveCompanionAdoption(
+    defaults: HostCompanionDefaults,
+    companion: CompanionInstanceConfig,
+    executor: ExecutorId,
+  ): CompanionLibraryAdoption {
     return resolveCompanionLibraryAdoption({
       repo: this.#repo,
       builtins: this.#builtins,

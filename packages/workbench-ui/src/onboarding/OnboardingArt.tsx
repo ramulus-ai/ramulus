@@ -1,13 +1,13 @@
 // Architectural theme-adaptive studio artwork and live interactive previews for Ramulus onboarding.
 // Every visual reads Workbench CSS custom properties so it harmonizes across all 6 palettes
 // in light & dark modes, native macOS vibrancy, and every responsive viewport.
-import type { Agent, ExecutorInfo, CompanionAppearance } from "@ramulus/core";
+import type { Agent, CompanionAppearance, ExecutorInfo } from "@ramulus/core";
 import { type CSSProperties, useEffect, useId, useState } from "react";
 import { agentLogo } from "../assets.ts";
+import { CompanionAvatar, type CompanionPoseState } from "../companion/CompanionAvatar.tsx";
 import { EXECUTOR_NAMES } from "../destinations/library/shared.tsx";
 import { useT } from "../i18n.tsx";
 import { BrandMark, ExecLogo, Icon, type IconName } from "../icons.tsx";
-import { CompanionAvatar, type CompanionPoseState } from "../companion/CompanionAvatar.tsx";
 import type { PlatformKind } from "../platform.ts";
 import type { DestDef } from "../shell/types.ts";
 import { WorkbenchModeSwitch } from "../shell/WorkbenchModeSwitch.tsx";
@@ -880,7 +880,11 @@ export function RailLayoutPreview({
                 onClick={() => setActiveDest("companion")}
               >
                 {companionReady ? (
-                  <CompanionAvatar appearance={companionAppearance} state={companionEnabled ? "idle" : "sleeping"} size={20} />
+                  <CompanionAvatar
+                    appearance={companionAppearance}
+                    state={companionEnabled ? "idle" : "sleeping"}
+                    size={20}
+                  />
                 ) : (
                   <Icon name="companion" cls="xs" />
                 )}
@@ -1020,7 +1024,11 @@ export function RailLayoutPreview({
                       mode={activeDest === "workbench" || activeDest === "companion" ? activeDest : null}
                       companionMark={
                         companionReady ? (
-                          <CompanionAvatar appearance={companionAppearance} state={companionEnabled ? "idle" : "sleeping"} size={15} />
+                          <CompanionAvatar
+                            appearance={companionAppearance}
+                            state={companionEnabled ? "idle" : "sleeping"}
+                            size={15}
+                          />
                         ) : (
                           <Icon name="companion" cls="xs" />
                         )
@@ -1118,7 +1126,9 @@ export function CompanionSanctuaryArt({
           {speciesName ? <span className="tag">{speciesName}</span> : null}
         </div>
         <span className={`ob-companion-speech${bubble ? " is-live" : ""}`}>{speech}</span>
-        <small className="ob-companion-cap">{t(compact ? "ob.companion.pvMobileCap" : "ob.companion.pvDesktopCap")}</small>
+        <small className="ob-companion-cap">
+          {t(compact ? "ob.companion.pvMobileCap" : "ob.companion.pvDesktopCap")}
+        </small>
       </div>
     </div>
   );
@@ -1369,8 +1379,18 @@ export function ReadyBloomArt({
       <div className="ob-ready-seal">
         <BrandMark size={40} />
         {showCompanion && appearance && onPat ? (
-          <button type="button" className="ob-ready-companion-badge" aria-label={t("ob.welcome.patHint")} onClick={onPat}>
-            <CompanionAvatar appearance={appearance} state={patted ? "wave" : "idle"} size={28} patted={Boolean(patted)} />
+          <button
+            type="button"
+            className="ob-ready-companion-badge"
+            aria-label={t("ob.welcome.patHint")}
+            onClick={onPat}
+          >
+            <CompanionAvatar
+              appearance={appearance}
+              state={patted ? "wave" : "idle"}
+              size={28}
+              patted={Boolean(patted)}
+            />
           </button>
         ) : null}
       </div>

@@ -2830,7 +2830,10 @@ export class OrchestrationService {
         assignmentId: del.delegationId,
         agentId: null,
         hostId: del.toCompanion.hostId,
-        hostName: del.toCompanion.hostId === this.hostId ? this.hostName : (peer?.alias ?? peer?.name ?? del.toCompanion.hostId),
+        hostName:
+          del.toCompanion.hostId === this.hostId
+            ? this.hostName
+            : (peer?.alias ?? peer?.name ?? del.toCompanion.hostId),
         workspaceId: del.toCompanion.companionId,
         workspaceName: targetCompanion ? `Companion: ${targetCompanion.persona.name}` : del.toCompanion.companionId,
         branch: del.transportMode,

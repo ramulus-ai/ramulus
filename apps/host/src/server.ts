@@ -42,6 +42,10 @@ import {
   CloudDevicePollRequest,
   CloudUnbindRequest,
   Command,
+  type CompanionStreamPhase,
+  type CompanionTokenPrincipal,
+  type CompanionTraceStreamEvent,
+  type CompanionTurnRole,
   ComputerRoutes,
   ConnectivityRoutes,
   ContextCarryPreset,
@@ -73,9 +77,9 @@ import {
   Id,
   InviteCode,
   InviteRequest,
+  isCompanionPrincipalReadOnly,
   isHostFsWorkspaceId,
   isLoopbackHostname,
-  isCompanionPrincipalReadOnly,
   LibrarySyncKind,
   LibraryTarget,
   McpMarketView,
@@ -88,15 +92,11 @@ import {
   normalizePersistedHostConnections,
   PeerHostRoutes,
   PermissionPrefs,
-  type CompanionStreamPhase,
-  type CompanionTokenPrincipal,
-  type CompanionTraceStreamEvent,
-  type CompanionTurnRole,
   ProjectExportBundle,
   ProjectImportItemSpec,
   PushTokenRegistration,
-  parseHostFsWorkspaceId,
   parseCompanionFsWorkspaceId,
+  parseHostFsWorkspaceId,
   presetCompanionDefaultsPatch,
   projectAgentReports,
   projectCompactExecutor,
@@ -154,11 +154,11 @@ import {
 } from "./application/agents/execution-defaults.ts";
 import { RuntimeError } from "./application/agents/runtime.ts";
 import { CommandError, executeCommand } from "./application/commands.ts";
+import { registerCompanionRoutes } from "./application/companion/http-routes.ts";
 import { BACKUP_REQUEST_LIMIT, DataPortabilityError } from "./application/data-portability.ts";
 import { runHookDryRun } from "./application/library/hook-test.ts";
 import { preinstallNpxMcp } from "./application/library/mcp-npx.ts";
 import { mergeMarkerBlock } from "./application/library/native-sync/markers.ts";
-import { registerCompanionRoutes } from "./application/companion/http-routes.ts";
 import { UsageError } from "./application/usage.ts";
 import { LEGACY_SESSION_COOKIE, SESSION_MAX_AGE } from "./auth.ts";
 import { BrowserError } from "./browser/coordinator.ts";
@@ -1439,7 +1439,12 @@ export function createApp(
       const companionPrincipal = host.agentAccess.verifyCompanionHeader(authorization);
       if (companionPrincipal) {
         if (!host.agentAccess.allowsCompanionRoute(companionPrincipal, c.req.method, c.req.path)) {
-          return fail(c, 403, "companion_scope_forbidden", "Current Companion token is not authorized for this endpoint");
+          return fail(
+            c,
+            403,
+            "companion_scope_forbidden",
+            "Current Companion token is not authorized for this endpoint",
+          );
         }
         c.set("access", {
           authorityId: `companion:${companionPrincipal.companionId}:${companionPrincipal.turnId}`,
@@ -1590,7 +1595,12 @@ export function createApp(
       const companionPrincipal = host.agentAccess.verifyCompanionHeader(authorization);
       if (companionPrincipal) {
         if (!host.agentAccess.allowsCompanionRoute(companionPrincipal, c.req.method, c.req.path)) {
-          return fail(c, 403, "companion_scope_forbidden", "Current Companion token is not authorized for this endpoint");
+          return fail(
+            c,
+            403,
+            "companion_scope_forbidden",
+            "Current Companion token is not authorized for this endpoint",
+          );
         }
         c.set("access", {
           authorityId: `companion:${companionPrincipal.companionId}:${companionPrincipal.turnId}`,
@@ -2753,7 +2763,11 @@ export function createApp(
     return c.json(host.peers.localCapacity());
   });
 
-  const COMPANION_ROLE_SKILLS = new Set(["ramulus-companion-main", "ramulus-companion-worker", "ramulus-companion-delegate"]);
+  const COMPANION_ROLE_SKILLS = new Set([
+    "ramulus-companion-main",
+    "ramulus-companion-worker",
+    "ramulus-companion-delegate",
+  ]);
   const COMPANION_SKILL_BY_ROLE: Record<CompanionTurnRole, string> = {
     main: "ramulus-companion-main",
     worker: "ramulus-companion-worker",
@@ -4501,7 +4515,8 @@ export function createApp(
     const device = grantOf(c);
     const agent = agentPrincipalOf(c);
     const companion = companionPrincipalOf(c);
-    if (companion) return c.json(visibleReports(reports, (id) => host.agentAccess.companionAgentVisible(companion, id)));
+    if (companion)
+      return c.json(visibleReports(reports, (id) => host.agentAccess.companionAgentVisible(companion, id)));
     if (device) return c.json(visibleReports(reports, (id) => visibleAgent(host, device, id)));
     if (agent)
       return c.json(visibleReports(reports, (id) => host.agentAccess.agentVisible(agent, id), agent.rootAgentId));
@@ -4982,7 +4997,9 @@ export function createApp(
     }
     const companionPrincipal = companionPrincipalOf(c);
     if (companionPrincipal && companionPrincipal.companionId !== companionId) {
-      throw new FileAccessError(403, "Companion token cannot access another Companion", { code: "agent_scope_forbidden" });
+      throw new FileAccessError(403, "Companion token cannot access another Companion", {
+        code: "agent_scope_forbidden",
+      });
     }
     if (writable && companionPrincipal && isCompanionPrincipalReadOnly(companionPrincipal)) {
       throw new FileAccessError(403, "Read-only Companion token cannot modify Companion files", {
@@ -5034,7 +5051,12 @@ export function createApp(
   // Agent and Companion tokens never reach them.
   const hostFileSystemRoot = (c: Context<HostEnv>, root: string, writable: boolean) => {
     const access = c.get("access");
-    if (access?.actorKind === "agent" || access?.actorKind === "companion_turn" || agentPrincipalOf(c) || companionPrincipalOf(c)) {
+    if (
+      access?.actorKind === "agent" ||
+      access?.actorKind === "companion_turn" ||
+      agentPrincipalOf(c) ||
+      companionPrincipalOf(c)
+    ) {
       throw new FileAccessError(403, "Agent tokens cannot access Host files outside registered workspaces", {
         code: "agent_scope_forbidden",
       });
@@ -5590,7 +5612,10 @@ export function createApp(
         return fail(c, 403, "agent_scope_forbidden", "Agent tokens cannot publish Companion GenUI surfaces");
       }
       const companionPrincipal = companionPrincipalOf(c);
-      if (companionPrincipal && (companionPrincipal.companionId !== companionId || companionPrincipal.role !== "main")) {
+      if (
+        companionPrincipal &&
+        (companionPrincipal.companionId !== companionId || companionPrincipal.role !== "main")
+      ) {
         return fail(c, 403, "agent_scope_forbidden", "Companion token is not permitted to publish GenUI here");
       }
       const companion = host.companion.repo.companion(companionId);
@@ -6905,7 +6930,8 @@ export function createApp(
         if (!host.agentAccess.visibleEvent(ap, event)) return false;
       }
       if (companionPrincipal) {
-        if (!("seq" in event) && event.type !== "companion.phase" && event.type !== "companion.trace.entry") return false;
+        if (!("seq" in event) && event.type !== "companion.phase" && event.type !== "companion.trace.entry")
+          return false;
         if (!host.agentAccess.visibleEventForCompanion(companionPrincipal, event)) return false;
       }
       return true;

@@ -627,9 +627,9 @@ describe("ramulus-genui Host storage, routes, auth boundaries, Fork lineage, Com
     expect(companionPub.status).toBe(201);
     const companionMeta = (await companionPub.json()) as { id: string; bundledAssets?: number; warnings?: string[] };
     expect(companionMeta.bundledAssets).toBe(1);
-    expect(companionMeta.warnings?.some((w) => w.includes("[unarchived_local_asset]") && w.includes("../escape.png"))).toBe(
-      true,
-    );
+    expect(
+      companionMeta.warnings?.some((w) => w.includes("[unarchived_local_asset]") && w.includes("../escape.png")),
+    ).toBe(true);
     expect(companionMeta.warnings?.some((w) => w.includes("[relative_media_path]"))).toBe(true);
   });
 });

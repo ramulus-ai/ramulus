@@ -13,18 +13,7 @@ import {
   RuntimeSessionLifecycle,
   RuntimeSessionOwnerKind,
 } from "./browser.ts";
-import { ComputerHandoffState, ComputerSession, ComputerSettings } from "./computer.ts";
-import { HistoryRoutes } from "./history.ts";
-import { Item, Turn } from "./items.ts";
-import { KnowledgeRoutes, KnowledgeSource, SpecChange, SpecCommentThread, SpecTaskLink } from "./knowledge.ts";
-import { LibraryEntry, LibraryResource } from "./library.ts";
-import { LibrarySettings } from "./library-ops.ts";
-import { Agent, ExecutorId, Host, Id, Project, TurnUsage, Workspace } from "./model.ts";
-import { NotificationRecord, NotificationRoutes } from "./notifications.ts";
-import { AgentReport, Assignment, CrossAgentQuestion } from "./orchestration.ts";
-import { HostPermissionSettings } from "./permission-settings.ts";
 import {
-  HostCompanionDefaults,
   CompanionDelegation,
   CompanionInstanceConfig,
   CompanionMatter,
@@ -40,7 +29,18 @@ import {
   CompanionTriggerRun,
   CompanionTurn,
   CompanionWorkerSession,
+  HostCompanionDefaults,
 } from "./companion.ts";
+import { ComputerHandoffState, ComputerSession, ComputerSettings } from "./computer.ts";
+import { HistoryRoutes } from "./history.ts";
+import { Item, Turn } from "./items.ts";
+import { KnowledgeRoutes, KnowledgeSource, SpecChange, SpecCommentThread, SpecTaskLink } from "./knowledge.ts";
+import { LibraryEntry, LibraryResource } from "./library.ts";
+import { LibrarySettings } from "./library-ops.ts";
+import { Agent, ExecutorId, Host, Id, Project, TurnUsage, Workspace } from "./model.ts";
+import { NotificationRecord, NotificationRoutes } from "./notifications.ts";
+import { AgentReport, Assignment, CrossAgentQuestion } from "./orchestration.ts";
+import { HostPermissionSettings } from "./permission-settings.ts";
 import { Schedule, WorkRun } from "./scheduling.ts";
 import { boundedTrimmedNullableString } from "./text-bounds.ts";
 import { WorktreeOperation } from "./worktree.ts";
@@ -255,7 +255,11 @@ export const HostEvent = z.discriminatedUnion("type", [
     decision: z.enum(["allow", "allow_always", "deny", "cancelled"]),
   }),
   z.object({ seq: z.number().int(), type: z.literal("companion.worker.upserted"), worker: CompanionWorkerSession }),
-  z.object({ seq: z.number().int(), type: z.literal("companion.delegation.upserted"), delegation: CompanionDelegation }),
+  z.object({
+    seq: z.number().int(),
+    type: z.literal("companion.delegation.upserted"),
+    delegation: CompanionDelegation,
+  }),
   z.object({ seq: z.number().int(), type: z.literal("companion.matter.upserted"), matter: CompanionMatter }),
   z.object({ seq: z.number().int(), type: z.literal("companion.trigger.upserted"), trigger: CompanionTriggerRule }),
   z.object({ seq: z.number().int(), type: z.literal("companion.triggerRun.created"), run: CompanionTriggerRun }),
@@ -267,7 +271,11 @@ export const HostEvent = z.discriminatedUnion("type", [
     memoryRevision: z.string().nullable(),
     changedFiles: z.array(z.string()),
   }),
-  z.object({ seq: z.number().int(), type: z.literal("companion.notification.delivered"), delivery: CompanionNotificationDelivery }),
+  z.object({
+    seq: z.number().int(),
+    type: z.literal("companion.notification.delivered"),
+    delivery: CompanionNotificationDelivery,
+  }),
   z.object({ seq: z.number().int(), type: z.literal("assignment.upserted"), assignment: Assignment }),
   z.object({ seq: z.number().int(), type: z.literal("report.created"), report: AgentReport }),
   z.object({ seq: z.number().int(), type: z.literal("crossQuestion.upserted"), question: CrossAgentQuestion }),

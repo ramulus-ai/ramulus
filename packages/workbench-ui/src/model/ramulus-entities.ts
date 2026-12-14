@@ -8,6 +8,8 @@ import {
   type AgentReport,
   type Assignment,
   type BrowserSession,
+  type CompanionMatter,
+  type CompanionSummary,
   type ComputerSession,
   type CrossAgentQuestion,
   classifyPrefixedEntityId,
@@ -18,8 +20,6 @@ import {
   type HistorySessionSummary,
   KNOWN_EXECUTOR_IDS,
   type KnowledgeSource,
-  type CompanionMatter,
-  type CompanionSummary,
   type Project,
   parseRamulusUri,
   parseSessionIdentifier,
@@ -343,7 +343,9 @@ function computeEntityIndexTag(
     sigParts.push(`r:${r.id}:${r.scheduleId}:${r.status}`);
   }
   for (const companion of state?.allCompanions ?? state?.companions ?? []) {
-    const cfg = state?.companionConfigs?.[companion.companionId] ?? state?.companionConfigs?.[unscopeIdentifier(companion.companionId)];
+    const cfg =
+      state?.companionConfigs?.[companion.companionId] ??
+      state?.companionConfigs?.[unscopeIdentifier(companion.companionId)];
     sigParts.push(
       `companion:${companion.companionId}:${companion.hostId}:${companion.name}:${companion.slug ?? ""}:${cfg?.nativeRef?.executor ?? ""}:${cfg?.nativeRef?.nativeId ?? ""}`,
     );
@@ -1172,7 +1174,8 @@ export function resolveRamulusUriTarget(
     }
 
     case "companion": {
-      const companion = index.companions.get(target.companionId) ?? index.companions.get(unscopeIdentifier(target.companionId));
+      const companion =
+        index.companions.get(target.companionId) ?? index.companions.get(unscopeIdentifier(target.companionId));
       const label = pickLabel(explicitLabel, companion?.name, target.companionId || "Companion");
       const rawId = unscopeIdentifier(companion?.companionId ?? target.companionId);
       return {
@@ -1180,15 +1183,20 @@ export function resolveRamulusUriTarget(
         icon: "companion",
         label,
         tooltip: [companion?.name ?? label, rawId].filter(Boolean).join(" · "),
-        uri: companion ? formatRamulusUri({ kind: "companion", hostId: companion.hostId, companionId: companion.companionId }) : canonicalUri,
+        uri: companion
+          ? formatRamulusUri({ kind: "companion", hostId: companion.hostId, companionId: companion.companionId })
+          : canonicalUri,
         rawId,
         found: Boolean(companion),
-        target: companion ? { kind: "companion", hostId: companion.hostId, companionId: companion.companionId } : target,
+        target: companion
+          ? { kind: "companion", hostId: companion.hostId, companionId: companion.companionId }
+          : target,
       };
     }
 
     case "matter": {
-      const mat = index.companionMatters.get(target.slugOrId) ?? index.companionMatters.get(unscopeIdentifier(target.slugOrId));
+      const mat =
+        index.companionMatters.get(target.slugOrId) ?? index.companionMatters.get(unscopeIdentifier(target.slugOrId));
       const label = pickLabel(explicitLabel, mat?.title, target.slugOrId);
       const rawId = mat?.slug ?? target.slugOrId;
       return {

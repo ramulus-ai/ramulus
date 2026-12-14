@@ -1,7 +1,7 @@
 import {
   type Agent,
-  createDefaultHostCompanionDefaults,
   createDefaultCompanionInstanceConfig,
+  createDefaultHostCompanionDefaults,
   type HostEvent,
   type Item,
   type Snapshot,

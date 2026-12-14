@@ -1,23 +1,23 @@
 ---
-title: Pet・Plans（スケジュール＆Webhook）・Spec
-description: Host のライブ状態を表現豊かなコンパニオンに変える Pet、定期実行や Webhook 駆動を自動化する Plans、そして変更仕様を明快にレビューできる Spec を紹介します。
+title: Companion・Plans（スケジュール＆Webhook）・Spec
+description: Host のライブ状態を表現豊かなコンパニオンに変える Companion、定期実行や Webhook 駆動を自動化する Plans、そして変更仕様を明快にレビューできる Spec を紹介します。
 section: guides
 order: 4
 ---
 
-# Pet・Plans（スケジュール＆Webhook）・Spec
+# Companion・Plans（スケジュール＆Webhook）・Spec
 
-[English](../../en/guides/pet-plans-spec.md)
+[English](../../en/guides/companion-plans-spec.md)
 
 対話型のコーディングスレッドに加えて、Ramulusには開発セッションの前後および進行中を通じてプロジェクトを整理し続ける3つのファーストクラス機能が備わっています。
 
-## Pet — 実際の状態に根ざした生きたコンパニオン
+## Companion — 実際の状態に根ざした生きたコンパニオン
 
-デフォルトのPetの名前は**Ramulus**です。単なる飾りではなく、実際のHostやAgentの活動を観察し、専用の個人Workspace（`role: pet`）を保持しながら、状況の整理、承認待ちのリマインド、バックグラウンドのフォローアップ調整などを手伝ってくれます。
+デフォルトのCompanionの名前は**Ramulus**です。単なる飾りではなく、実際のHostやAgentの活動を観察し、専用の個人Workspace（`role: companion`）を保持しながら、状況の整理、承認待ちのリマインド、バックグラウンドのフォローアップ調整などを手伝ってくれます。
 
-- **実状態に連動する表情**：Petのスプライト状態は実際のHostの稼働状況を反映します（落ち着いた待機、集中作業、対応待ち、オフライン）。
-- **厳格な信頼境界**：Petのターンは明示的な`pet_turn`アクターのもとで実行され、信頼できないコンテンツの隔離と、機密操作に対する人間限定の承認ゲートが適用されます。
-- **ガイド付き作成とカスタマイズ**：Petウィザードを通じて、性格、メモリ要約、トリガー、見た目をカスタマイズできます。
+- **実状態に連動する表情**：Companionのスプライト状態は実際のHostの稼働状況を反映します（落ち着いた待機、集中作業、対応待ち、オフライン）。
+- **厳格な信頼境界**：Companionのターンは明示的な`companion_turn`アクターのもとで実行され、信頼できないコンテンツの隔離と、機密操作に対する人間限定の承認ゲートが適用されます。
+- **ガイド付き作成とカスタマイズ**：Companionウィザードを通じて、性格、メモリ要約、トリガー、見た目をカスタマイズできます。
 
 ## Plans — スケジュール自動化と Webhook
 

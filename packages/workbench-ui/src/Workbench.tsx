@@ -1,6 +1,8 @@
 // <Workbench store platform />: the shared Workbench mounted by Desktop, Mobile and Web/H5.
 import { consumePendingOAuthPkce, createCloudClient, type HostStore, loadStoredCloudSession } from "@ramulus/client";
 import {
+  type CompanionMessageRef,
+  companionPreviewText,
   computeDndUntilPreset,
   isActiveNotification,
   isBlockingAttention,
@@ -9,9 +11,7 @@ import {
   isUrgentNotificationKind,
   isWithinQuietHours,
   type NotificationRecord,
-  type CompanionMessageRef,
   parseRamulusUri,
-  companionPreviewText,
 } from "@ramulus/core";
 import { createLazyI18n, getLocaleMeta, type I18n, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import {
@@ -26,11 +26,14 @@ import {
   useState,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { resolveCompanionFromList, toCompanionRef } from "./companion/companion-ref.ts";
+import { openCompanionViewTab } from "./companion/keys.ts";
+import { findDeepLinkAgent, openCompanionMessageRef } from "./companion/open-ref.ts";
 import { pairCodeFromLocation, reconnectPairedHost } from "./connection-helpers.ts";
+import { companionDestination } from "./destinations/companion.tsx";
 import { computerDestination } from "./destinations/computer/index.tsx";
 import { historyDestination } from "./destinations/history.tsx";
 import { libraryDestination } from "./destinations/library.tsx";
-import { companionDestination } from "./destinations/companion.tsx";
 import { plansDestination } from "./destinations/plans.tsx";
 import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
@@ -47,9 +50,6 @@ import { useCloudE2eeSync } from "./model/use-cloud-e2ee-sync.ts";
 import { useAgentNotifications } from "./model/use-notifications.ts";
 import { usePreferencesSync } from "./model/use-prefs-sync.ts";
 import { useResolvedTheme } from "./model/use-resolved-theme.ts";
-import { openCompanionViewTab } from "./companion/keys.ts";
-import { findDeepLinkAgent, openCompanionMessageRef } from "./companion/open-ref.ts";
-import { resolveCompanionFromList, toCompanionRef } from "./companion/companion-ref.ts";
 import {
   type DesktopNotificationClickPayload,
   type DesktopOpenFilePayload,
@@ -679,7 +679,11 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
 
     let companionUnreadCount = 0;
     let companionBlockingCount = 0;
-    const attentionCompanions: Array<{ companion: (typeof allCompanions)[number]; permCount: number; running: boolean }> = [];
+    const attentionCompanions: Array<{
+      companion: (typeof allCompanions)[number];
+      permCount: number;
+      running: boolean;
+    }> = [];
     const runningCompanions: Array<(typeof allCompanions)[number]> = [];
     for (const p of allCompanions) {
       if (p.status === "archived") continue;
@@ -774,7 +778,8 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     const sortedAttentionCompanions = [...attentionCompanions].sort(
       (a, b) =>
         b.permCount + (b.companion.blockingCount ?? 0) - (a.permCount + (a.companion.blockingCount ?? 0)) ||
-        (b.companion.latestActivityAt ?? b.companion.updatedAt) - (a.companion.latestActivityAt ?? a.companion.updatedAt),
+        (b.companion.latestActivityAt ?? b.companion.updatedAt) -
+          (a.companion.latestActivityAt ?? a.companion.updatedAt),
     );
     for (const { companion: p, permCount } of sortedAttentionCompanions) {
       if (trayItems.length >= 8) break;
@@ -1420,8 +1425,14 @@ function Root({
 
       if (payload.target === "companion") {
         const st = store.getState();
-        const primaryCompanion = resolveCompanionFromList(st.allCompanions ?? st.companions ?? [], null, st.primaryCompanionId);
-        const companionTarget = primaryCompanion ? `companion-main:${primaryCompanion.companionId}` : "companion-main:draft";
+        const primaryCompanion = resolveCompanionFromList(
+          st.allCompanions ?? st.companions ?? [],
+          null,
+          st.primaryCompanionId,
+        );
+        const companionTarget = primaryCompanion
+          ? `companion-main:${primaryCompanion.companionId}`
+          : "companion-main:draft";
         const currentText = ui.getState().drafts[companionTarget] ?? "";
         const nextDraftText = !text.trim()
           ? currentText
@@ -1438,7 +1449,9 @@ function Root({
             companionView: "talk",
             companionActiveMatterSlug: null,
             ...(nextText !== existing ? { drafts: { ...s.drafts, [companionTarget]: nextText } } : {}),
-            ...(imageMat ? { draftMaterials: { ...s.draftMaterials, [companionTarget]: [...prevMats, imageMat] } } : {}),
+            ...(imageMat
+              ? { draftMaterials: { ...s.draftMaterials, [companionTarget]: [...prevMats, imageMat] } }
+              : {}),
           };
         });
         if (primaryCompanion && text.trim()) {

@@ -3,19 +3,19 @@
 // and Settings.
 import type { HostStore } from "@ramulus/client";
 import {
-  isCompanionFsWorkspaceId,
   type CompanionArtifact,
   type CompanionMessageRef,
-  parseRamulusUri,
   companionFsWorkspaceId,
   companionMessageRefToRamulusUri,
+  isCompanionFsWorkspaceId,
+  parseRamulusUri,
   type RamulusUriTarget,
   unscopeIdentifier,
 } from "@ramulus/core";
+import { resolveCompanionFromList, toCompanionRef } from "../companion/companion-ref.ts";
+import { openCompanionViewTab } from "../companion/keys.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { useKnowledgeUi } from "../destinations/knowledge/store.ts";
-import { openCompanionViewTab } from "../companion/keys.ts";
-import { resolveCompanionFromList, toCompanionRef } from "../companion/companion-ref.ts";
 import type { OpenBesideOption, ShellApi } from "../shell/api.ts";
 import { agentKey, browserKey, computerKey, diffKey, fileKey, graphKey, termKey } from "../workbench/keys.ts";
 import { requestFileJump } from "../workbench/model/file-sessions.ts";
@@ -51,7 +51,10 @@ export function findDeepLinkCompanion(store: HostStore, companionId: string, hos
   if (exact) return exact;
   const suffix = `~${encodeURIComponent(companionId)}`;
   const matches = companions.filter(
-    (p) => p.companionId === companionId || p.companionId.endsWith(suffix) || unscopeIdentifier(p.companionId) === companionId,
+    (p) =>
+      p.companionId === companionId ||
+      p.companionId.endsWith(suffix) ||
+      unscopeIdentifier(p.companionId) === companionId,
   );
   if (matches.length === 0) return undefined;
   if (hostId) {
@@ -268,10 +271,13 @@ export function openRamulusUri(
         (target.companionId
           ? companions.find(
               (p) =>
-                (p.companionId === target.companionId || p.slug === target.companionId || unscopeIdentifier(p.companionId) === target.companionId) &&
+                (p.companionId === target.companionId ||
+                  p.slug === target.companionId ||
+                  unscopeIdentifier(p.companionId) === target.companionId) &&
                 (!target.hostId || p.hostId === target.hostId),
             )
-          : null) ?? resolveCompanionFromList(companions, api.ui.getState().selectedCompanionRef, state.primaryCompanionId);
+          : null) ??
+        resolveCompanionFromList(companions, api.ui.getState().selectedCompanionRef, state.primaryCompanionId);
       if (matched) {
         api.ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
         openCompanionViewTab(api, "talk", { companionId: matched.companionId });
@@ -282,7 +288,10 @@ export function openRamulusUri(
     }
 
     case "matter": {
-      openCompanionViewTab(api, "matters", { matterSlug: target.slugOrId, ...(target.companionId ? { companionId: target.companionId } : {}) });
+      openCompanionViewTab(api, "matters", {
+        matterSlug: target.slugOrId,
+        ...(target.companionId ? { companionId: target.companionId } : {}),
+      });
       return true;
     }
 
@@ -396,7 +405,11 @@ export function openRamulusUri(
         });
       } else {
         const companions = state.allCompanions ?? state.companions ?? [];
-        const activeCompanion = resolveCompanionFromList(companions, api.ui.getState().selectedCompanionRef, state.primaryCompanionId);
+        const activeCompanion = resolveCompanionFromList(
+          companions,
+          api.ui.getState().selectedCompanionRef,
+          state.primaryCompanionId,
+        );
         if (activeCompanion) {
           openFileTabDirect(api, {
             workspaceId: companionFsWorkspaceId(activeCompanion.companionId),

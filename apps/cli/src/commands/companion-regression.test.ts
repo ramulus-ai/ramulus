@@ -395,7 +395,18 @@ describe("Gate 2 Regression: ramulus companion CLI edge cases", () => {
 
     // HTTP 502 transport ambiguity -> EXIT_UNKNOWN (6)
     const u1 = await runCli(
-      ["companion", "publish", "--id", "op-http-502", "--intent", "answer", "--command-id", "cid-502", "--json", "hello"],
+      [
+        "companion",
+        "publish",
+        "--id",
+        "op-http-502",
+        "--intent",
+        "answer",
+        "--command-id",
+        "cid-502",
+        "--json",
+        "hello",
+      ],
       mock.opEnv,
     );
     expect(u1.exitCode).toBe(EXIT_UNKNOWN);

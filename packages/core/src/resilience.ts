@@ -6,6 +6,7 @@ import { HostCapacitySnapshot, PeerHostSummary } from "./agent-access.ts";
 import { ExecutorInfo } from "./agent-protocol.ts";
 import { AutoResumeSettings } from "./auto-resume.ts";
 import { BrowserSession } from "./browser.ts";
+import { CompanionPendingPermission, CompanionSummary, HostCompanionDefaults } from "./companion.ts";
 import { ComputerSession, ComputerSettings } from "./computer.ts";
 import {
   AgentPendingPreview,
@@ -23,7 +24,6 @@ import { Agent, Host, Id, Project, Workspace } from "./model.ts";
 import { NotificationRecord } from "./notifications.ts";
 import { AgentReport, Assignment, CrossAgentQuestion } from "./orchestration.ts";
 import { HostPermissionSettings } from "./permission-settings.ts";
-import { HostCompanionDefaults, CompanionPendingPermission, CompanionSummary } from "./companion.ts";
 import { Schedule, WorkRun } from "./scheduling.ts";
 import { clampText } from "./text-bounds.ts";
 import { WorktreeOperation } from "./worktree.ts";

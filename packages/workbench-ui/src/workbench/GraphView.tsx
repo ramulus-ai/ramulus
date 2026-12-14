@@ -5,14 +5,14 @@
 import "./graph-view.css";
 import "./orchestration-cards.css";
 import {
-  DEFAULT_COMPANION_APPEARANCE,
-  type GraphDag,
-  type GraphEdge,
-  type GraphNodeSummary,
   type CompanionDelegation,
   type CompanionMatter,
   type CompanionSummary,
   type CompanionWorkerSession,
+  DEFAULT_COMPANION_APPEARANCE,
+  type GraphDag,
+  type GraphEdge,
+  type GraphNodeSummary,
   type RoleArchetype,
 } from "@ramulus/core";
 import {
@@ -26,14 +26,14 @@ import {
   useRef,
   useState,
 } from "react";
+import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
+import { openCompanionViewTab } from "../companion/keys.ts";
+import { rawCompanionId, toCompanionRef } from "../companion/use-companion.ts";
 import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { BrandEmblem, ExecLogo, Icon } from "../icons.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
-import { openCompanionViewTab } from "../companion/keys.ts";
-import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
-import { rawCompanionId, toCompanionRef } from "../companion/use-companion.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { isShellResizing } from "../shell/resize-phase.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
@@ -199,7 +199,9 @@ interface GraphCompanionNodeMeta {
   delegation: CompanionDelegation | null;
 }
 
-function companionProfileLabelKey(kind: CompanionNodeKind): "graph.companion.matter" | "graph.companion.worker" | "graph.companion.delegation" {
+function companionProfileLabelKey(
+  kind: CompanionNodeKind,
+): "graph.companion.matter" | "graph.companion.worker" | "graph.companion.delegation" {
   switch (kind) {
     case "matter":
       return "graph.companion.matter";
@@ -475,7 +477,8 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     }
 
     for (const del of matchingDelegations) {
-      const companion = companionById.get(del.fromCompanion.companionId) ?? companionById.get(del.toCompanion.companionId) ?? null;
+      const companion =
+        companionById.get(del.fromCompanion.companionId) ?? companionById.get(del.toCompanion.companionId) ?? null;
       const matter = del.matterId ? (matterById.get(del.matterId) ?? null) : null;
       if (!existingIds.has(del.delegationId)) {
         existingIds.add(del.delegationId);
@@ -551,7 +554,16 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
           },
         };
     return { mergedDag: nextDag, companionMetaByNodeId: metaMap };
-  }, [coordinationId, dag, hostInfo?.id, hostInfo?.name, companionDelegationsMap, companionMattersMap, companionWorkersMap, companions]);
+  }, [
+    coordinationId,
+    dag,
+    hostInfo?.id,
+    hostInfo?.name,
+    companionDelegationsMap,
+    companionMattersMap,
+    companionWorkersMap,
+    companions,
+  ]);
 
   const hasDag = Boolean(mergedDag && mergedDag.nodes.length);
 

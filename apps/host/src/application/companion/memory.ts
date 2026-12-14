@@ -11,16 +11,6 @@
 //   surfaces confirmation conflicts ONLY on major rule contradictions, pinned-file / mass-deletion risks, or secrets.
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type {
-  CommandOf,
-  CompanionInstanceConfig,
-  CompanionMemoryConflict,
-  CompanionMemoryFileContent,
-  CompanionMemoryOverview,
-  CompanionMemoryRun,
-  CompanionMemoryTier,
-  CompanionMemoryTopicFile,
-} from "@ramulus/core";
 import {
   COMPANION_HOT_MEMORY_MAX_BYTES,
   COMPANION_HOT_MEMORY_WARN_BYTES,
@@ -42,6 +32,16 @@ import {
   upsertMemoryIndexEntry,
   utf8ByteLength,
 } from "@ramulus/companion";
+import type {
+  CommandOf,
+  CompanionInstanceConfig,
+  CompanionMemoryConflict,
+  CompanionMemoryFileContent,
+  CompanionMemoryOverview,
+  CompanionMemoryRun,
+  CompanionMemoryTier,
+  CompanionMemoryTopicFile,
+} from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { CommandStore } from "../ports.ts";
@@ -152,7 +152,8 @@ export class CompanionMemoryService {
 
     const files: SnapshotFileManifestEntry[] = [];
     for (let i = 0; i < uniquePaths.length; i++) {
-      const rel = uniquePaths[i]!;
+      const rel = uniquePaths[i];
+      if (!rel) continue;
       const checked = assertCompanionPathContained(companion.workspacePath, rel, { allowMissing: true });
       const existed = existsSync(checked.absPath) && statSync(checked.absPath).isFile();
       const backupRelPath = `file-${i}.md`;
