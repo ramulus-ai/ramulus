@@ -16,7 +16,8 @@ export function verifyGate(plan, results) {
     tests: plan.testShards.length > 0,
     smoke: plan.smoke,
     rust: plan.rust,
-    platform: Boolean(plan.platformWindows || plan.platformMacos),
+    platform_windows: Boolean(plan.platformWindows),
+    platform_macos: Boolean(plan.platformMacos),
     ios: plan.ios,
     android: plan.android,
   };

@@ -209,13 +209,23 @@ jobs:
       macos: ${{ fromJSON(needs.plan.outputs.plan).rustMacos }}
       windows: ${{ fromJSON(needs.plan.outputs.plan).rustWindows }}
 
-  platform:
+  platform_windows:
     needs: plan
-    if: fromJSON(needs.plan.outputs.plan).platformWindows || fromJSON(needs.plan.outputs.plan).platformMacos
+    if: fromJSON(needs.plan.outputs.plan).platformWindows
     uses: ./.github/workflows/ci-platform.yml
     with:
-      windows: ${{ fromJSON(needs.plan.outputs.plan).platformWindows }}
-      macos: ${{ fromJSON(needs.plan.outputs.plan).platformMacos }}
+      windows: true
+      macos: false
+      desktop_staging: ${{ github.event_name == 'workflow_dispatch' }}
+
+  # Stagger macOS runtime checks after Rust when both are selected so peak macos-15 demand stays 1.
+  platform_macos:
+    needs: [plan, rust]
+    if: always() && needs.plan.result == 'success' && fromJSON(needs.plan.outputs.plan).platformMacos
+    uses: ./.github/workflows/ci-platform.yml
+    with:
+      windows: false
+      macos: true
       desktop_staging: ${{ github.event_name == 'workflow_dispatch' }}
 
   ios:
@@ -230,7 +240,7 @@ jobs:
 
   gate:
     name: CI gate
-    needs: [plan, check, verify, build, tests, smoke, rust, platform, ios, android]
+    needs: [plan, check, verify, build, tests, smoke, rust, platform_windows, platform_macos, ios, android]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

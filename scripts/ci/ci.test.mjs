@@ -233,7 +233,8 @@ const passed = {
   tests: "success",
   smoke: "success",
   rust: "success",
-  platform: "success",
+  platform_windows: "success",
+  platform_macos: "success",
   ios: "success",
   android: "success",
 };
@@ -255,7 +256,8 @@ test("CI gate rejects missing, failed, cancelled or unexpectedly skipped work", 
   verifyGate(iosOnly, selected);
   assert.throws(() => verifyGate(iosOnly, { ...selected, ios: "skipped" }));
   assert.throws(() => verifyGate(iosOnly, { ...selected, android: "success" }));
-  assert.throws(() => verifyGate(iosOnly, { ...selected, platform: "success" }));
+  assert.throws(() => verifyGate(iosOnly, { ...selected, platform_windows: "success" }));
+  assert.throws(() => verifyGate(iosOnly, { ...selected, platform_macos: "success" }));
   assert.throws(() => verifyGate(null, passed));
 });
 
@@ -607,7 +609,7 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(ci, /uses: \.\/\.github\/workflows\/ci-platform\.yml/);
   assert.match(
     ci,
-    /name: CI gate\s+needs: \[plan, check, verify, build, tests, smoke, rust, platform, ios, android\]\s+if: always\(\)/,
+    /name: CI gate\s+needs: \[plan, check, verify, build, tests, smoke, rust, platform_windows, platform_macos, ios, android\]\s+if: always\(\)/,
   );
 
   // Standalone Nightly workflow owns scheduled full/audit-only regression and staggers macOS jobs.
