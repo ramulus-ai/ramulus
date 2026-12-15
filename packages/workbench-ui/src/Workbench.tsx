@@ -88,6 +88,7 @@ import {
   syncCustomThemeBootCache,
   TEXT_SCALE_FACTOR,
   UiContext,
+  useShortcutChord,
   useUi,
   useUiStore,
 } from "./state/ui-store.ts";
@@ -678,6 +679,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const trayDarkCustomThemeId = useUi((s) => s.prefs.darkCustomThemeId);
   const trayGlass = useUi((s) => s.prefs.glass);
   const trayDarkGlass = useUi((s) => s.prefs.darkGlass);
+  const trayVoiceShortcut = useShortcutChord("voice-dictate");
 
   useEffect(() => {
     if (!setDesktopLocale) return;
@@ -919,7 +921,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
         : undefined;
 
     const trayState: DesktopTrayState = {
-      locale: locale === "zh-CN" ? "zh-CN" : "en",
+      locale,
       connection,
       ...(host?.name ? { hostName: host.name } : {}),
       ...(enabledSources.length > 0 ? { onlineHosts, totalHosts: enabledSources.length } : {}),
@@ -929,6 +931,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
       badgeCount,
       dndUntil: notifPrefs.dndUntil,
       dndActive,
+      voiceDictateShortcut: trayVoiceShortcut ?? "",
       theme: trayTheme,
       ...(trayDarkTheme ? { darkTheme: trayDarkTheme } : {}),
       ...(customPalette ? { customPalette } : {}),
@@ -961,6 +964,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     trayGlass,
     trayProjects,
     trayTheme,
+    trayVoiceShortcut,
     workspaces,
   ]);
 

@@ -4,8 +4,11 @@
 //   shared by Workbench Composer, Companion Composer, and Settings › Voice live test.
 import { useRef } from "react";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, Kbd } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
+import { useDeviceEnvironment } from "../shell/environment.ts";
+import { formatChordText } from "../state/shortcuts.ts";
+import { useShortcutChord } from "../state/ui-store.ts";
 import { formatDictationDuration, type VoiceDictationController } from "./use-voice-dictation.ts";
 
 const BAR_SLOTS = [
@@ -28,6 +31,9 @@ export function VoiceDictationButton({
   disabled?: boolean | undefined;
 }) {
   const t = useT();
+  const env = useDeviceEnvironment();
+  const voiceKbd = useShortcutChord("voice-dictate");
+  const isVirtualKb = env.input.keyboardMode === "virtual";
   const listening = voice.phase === "listening";
   const busy = voice.phase === "starting" || voice.phase === "transcribing";
   const label = listening
@@ -47,7 +53,9 @@ export function VoiceDictationButton({
       aria-pressed={listening}
       aria-busy={busy || undefined}
       aria-label={label}
+      aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
       data-tip={label}
+      data-kbd={isVirtualKb ? undefined : voiceKbd}
       onMouseDown={(e) => e.preventDefault()}
       onClick={voice.toggle}
     >
@@ -68,6 +76,9 @@ export function VoiceDictationBar({
 }) {
   const api = useShell();
   const t = useT();
+  const env = useDeviceEnvironment();
+  const voiceKbd = useShortcutChord("voice-dictate");
+  const isVirtualKb = env.input.keyboardMode === "virtual";
   const audioFileInputRef = useRef<HTMLInputElement>(null);
 
   if (voice.phase === "idle") return null;
@@ -167,6 +178,7 @@ export function VoiceDictationBar({
               className="voice-dock-cancel"
               aria-label={t("chat.dictateCancel")}
               data-tip={t("chat.dictateCancel")}
+              data-kbd={isVirtualKb ? undefined : "Esc"}
               onMouseDown={(e) => e.preventDefault()}
               onClick={voice.cancel}
             >
@@ -175,11 +187,20 @@ export function VoiceDictationBar({
             <button
               type="button"
               className="btn xs primary voice-dock-done"
+              aria-label={voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone")}
+              aria-keyshortcuts={voiceKbd ? formatChordText(voiceKbd) : undefined}
+              data-tip={voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone")}
+              data-kbd={isVirtualKb ? undefined : voiceKbd}
               onMouseDown={(e) => e.preventDefault()}
               onClick={voice.finish}
             >
               <Icon name="check" cls="xs" />
               <span>{voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone")}</span>
+              {!compact && !isVirtualKb && voiceKbd ? (
+                <span aria-hidden="true">
+                  <Kbd k={voiceKbd} size="sm" />
+                </span>
+              ) : null}
             </button>
           </>
         ) : isStarting || isTranscribing ? (
@@ -188,6 +209,7 @@ export function VoiceDictationBar({
             className="voice-dock-cancel"
             aria-label={t("chat.dictateCancel")}
             data-tip={t("chat.dictateCancel")}
+            data-kbd={isVirtualKb ? undefined : "Esc"}
             onMouseDown={(e) => e.preventDefault()}
             onClick={voice.cancel}
           >
