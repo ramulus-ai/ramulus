@@ -521,15 +521,23 @@ class WsRealtimeSession implements LiveRealtimeSession {
   #sendInit(config: LiveRealtimeSessionConfig): void {
     const modalities = config.modalities?.length ? config.modalities : ["audio", "text"];
     if (this.provider === "openai_realtime") {
+      const outputModalities = modalities.includes("audio") ? ["audio"] : ["text"];
       this.#sendJson({
         type: "session.update",
         session: {
-          modalities,
-          input_audio_format: "pcm16",
-          output_audio_format: "pcm16",
-          turn_detection: config.vadEnabled === false ? null : { type: "server_vad" },
+          type: "realtime",
+          output_modalities: outputModalities,
+          audio: {
+            input: {
+              format: { type: "audio/pcm", rate: 24_000 },
+              turn_detection: config.vadEnabled === false ? null : { type: "server_vad" },
+            },
+            output: {
+              format: { type: "audio/pcm", rate: 24_000 },
+              ...(config.voice ? { voice: config.voice } : {}),
+            },
+          },
           ...(config.systemInstruction?.trim() ? { instructions: config.systemInstruction.trim() } : {}),
-          ...(config.voice ? { voice: config.voice } : {}),
           ...(config.tools?.length
             ? {
                 tools: config.tools.map((t) => ({
@@ -1063,7 +1071,6 @@ export function createDefaultLiveRealtimeAdapter(kind: LiveRealtimeProviderKind)
           parsed.searchParams.set("model", config.model.trim());
         }
         url = parsed.toString();
-        headers["OpenAI-Beta"] = "realtime=v1";
         if (config.apiKey?.trim()) headers.Authorization = `Bearer ${config.apiKey.trim()}`;
       } else if (kind === "gemini_live") {
         const parsed = new URL(config.endpointUrl?.trim() || DEFAULT_GEMINI_LIVE_URL);
@@ -1316,7 +1323,7 @@ export class ComputerLiveRunnerManager {
       try {
         const rtSession = await adapter.connect({
           provider,
-          model: loop.status.model ?? "gpt-4o-realtime-preview",
+          model: loop.status.model ?? "gpt-realtime",
           ...(slot.apiKey ? { apiKey: slot.apiKey } : {}),
           ...(endpointUrl ? { endpointUrl } : {}),
           systemInstruction,

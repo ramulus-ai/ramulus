@@ -44,7 +44,7 @@ interface StoredLiveCredentials {
   openVlmApiKey?: string;
 }
 
-const DEFAULT_OPENAI_REALTIME_MODEL = "gpt-4o-realtime-preview";
+const DEFAULT_OPENAI_REALTIME_MODEL = "gpt-realtime";
 const DEFAULT_GEMINI_LIVE_MODEL = "gemini-2.5-flash-native-audio";
 const DEFAULT_OPEN_VLM_MODEL = "qwen2.5-omni-7b";
 

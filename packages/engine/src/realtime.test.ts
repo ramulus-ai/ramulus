@@ -296,7 +296,7 @@ describe("RealtimeSessionAdapter & Provider Adapters (#T15 / #T16)", () => {
 
     const session = await adapter.connect({
       provider: "openai_realtime",
-      model: "gpt-4o-realtime-preview",
+      model: "gpt-realtime",
       apiKey: "sk-oai-test",
       systemInstruction: "Assist with desktop UI live.",
       voice: "verse",
@@ -305,20 +305,22 @@ describe("RealtimeSessionAdapter & Provider Adapters (#T15 / #T16)", () => {
     });
 
     const transport = mock.getLast();
-    expect(transport.connectOptions.url).toBe("wss://api.openai.com/v1/realtime?model=gpt-4o-realtime-preview");
+    expect(transport.connectOptions.url).toBe("wss://api.openai.com/v1/realtime?model=gpt-realtime");
     expect(transport.connectOptions.headers).toMatchObject({
       Authorization: "Bearer sk-oai-test",
-      "OpenAI-Beta": "realtime=v1",
     });
 
-    // 1. Handshake session.update
+    // 1. Handshake session.update (OpenAI Realtime GA schema)
     expect(transport.sent[0]).toMatchObject({
       type: "session.update",
       session: {
-        modalities: ["audio", "text"],
+        type: "realtime",
+        output_modalities: ["audio"],
         instructions: "Assist with desktop UI live.",
-        voice: "verse",
-        turn_detection: { type: "server_vad" },
+        audio: {
+          input: { format: { type: "audio/pcm", rate: 24_000 }, turn_detection: { type: "server_vad" } },
+          output: { format: { type: "audio/pcm", rate: 24_000 }, voice: "verse" },
+        },
         tool_choice: "auto",
       },
     });
@@ -331,7 +333,7 @@ describe("RealtimeSessionAdapter & Provider Adapters (#T15 / #T16)", () => {
       type: "connected",
       sessionId: "sess_oai_99",
       provider: "openai_realtime",
-      model: "gpt-4o-realtime-preview",
+      model: "gpt-realtime",
     });
 
     // 2. Push video frame + audio chunk

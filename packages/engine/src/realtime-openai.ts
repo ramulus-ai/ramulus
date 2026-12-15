@@ -94,13 +94,21 @@ class OpenAiRealtimeSession implements RealtimeSession {
 
   #sendSessionUpdate(config: RealtimeSessionConfig): void {
     const modalities = config.modalities?.length ? config.modalities : ["audio", "text"];
+    const outputModalities = modalities.includes("audio") ? ["audio"] : ["text"];
     const session: Record<string, unknown> = {
-      modalities,
-      input_audio_format: "pcm16",
-      output_audio_format: "pcm16",
-      turn_detection: config.vadEnabled === false ? null : { type: "server_vad" },
+      type: "realtime",
+      output_modalities: outputModalities,
+      audio: {
+        input: {
+          format: { type: "audio/pcm", rate: 24_000 },
+          turn_detection: config.vadEnabled === false ? null : { type: "server_vad" },
+        },
+        output: {
+          format: { type: "audio/pcm", rate: 24_000 },
+          ...(config.voice ? { voice: config.voice } : {}),
+        },
+      },
       ...(config.systemInstruction?.trim() ? { instructions: config.systemInstruction.trim() } : {}),
-      ...(config.voice ? { voice: config.voice } : {}),
       ...(config.tools?.length
         ? {
             tools: config.tools.map((t) => ({
@@ -433,7 +441,6 @@ export class OpenAiRealtimeAdapter implements RealtimeSessionAdapter {
     const factory = config.transportFactory ?? createWebSocketRealtimeTransport;
     const url = buildOpenAiRealtimeUrl(config);
     const headers: Record<string, string> = {
-      "OpenAI-Beta": "realtime=v1",
       ...(config.apiKey?.trim() ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
       ...(config.headers ?? {}),
     };
