@@ -2207,7 +2207,7 @@
   box-shadow: none;
   min-width: 16px;
   height: 16px;
-  font-size: 10px;
+  font-size: var(--text-micro);
 }
 .composer-voice-status.voice-dock.is-compact {
   margin: 0 8px 6px;
