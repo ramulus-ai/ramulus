@@ -17,7 +17,7 @@ const windowsRuntimeInputs =
 const crossPlatformLabels = new Set(["test-cross-platform", "run-full-ci"]);
 // These inputs have dedicated checks. Shared workflow and planner changes still exercise the workspace.
 const supporting =
-  /^(\.github\/(dependabot\.yml$|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly|codeql|release|post-release|release-mobile)\.yml$)|scripts\/accept-mobile\.ts$|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-plan|nightly-gate|smoke-platform)\.mjs$|infra\/releases-worker\/)/;
+  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly|codeql|release|post-release|release-mobile)\.yml$)|scripts\/accept-mobile\.ts$|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-plan|nightly-gate|smoke-platform)\.mjs$|infra\/releases-worker\/)/;
 const sharedMobile =
   /^(apps\/mobile\/(scripts\/(?!build-android\.ts$)|capacitor\.config\.|package\.json$)|scripts\/accept-mobile\.ts$)/;
 const docs =

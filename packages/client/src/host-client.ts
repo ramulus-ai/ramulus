@@ -2008,7 +2008,12 @@ function isValidStreamDeltaBatch(value: unknown): value is StreamDeltaBatch {
 
 export function createHostClient(options: HostClientOptions): HostClient {
   let nextExecutorCheck = 0;
-  let base = options.baseUrl.replace(/\/+$/, "");
+  const stripSlashes = (value: string) => {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === 47) end--;
+    return end === value.length ? value : value.slice(0, end);
+  };
+  let base = stripSlashes(options.baseUrl);
   const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
   let observedHostId: string | null = options.device?.hostId ?? null;
   let observedDataEpoch: string | null = options.device?.dataEpoch ?? null;
@@ -2718,7 +2723,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       return base;
     },
     setBaseUrl(nextUrl: string) {
-      const normalized = nextUrl.replace(/\/+$/, "");
+      const normalized = stripSlashes(nextUrl);
       if (normalized === base) return;
       base = normalized;
       cachedToken = null;
@@ -4935,7 +4940,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
     async createAttachmentStreamTicket(attachmentId, signal) {
       const routeKind = options.getRouteKind?.();
       if (routeKind === "relay") return null;
-      const direct = options.getDirectBaseUrl?.()?.replace(/\/+$/, "");
+      const rawDirect = options.getDirectBaseUrl?.();
+      const direct = rawDirect ? stripSlashes(rawDirect) : undefined;
       const origin =
         direct ||
         base ||
@@ -5160,7 +5166,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
     async createFileStreamTicket(ws, path, signal) {
       const routeKind = options.getRouteKind?.();
       if (routeKind === "relay") return null;
-      const direct = options.getDirectBaseUrl?.()?.replace(/\/+$/, "");
+      const rawDirect = options.getDirectBaseUrl?.();
+      const direct = rawDirect ? stripSlashes(rawDirect) : undefined;
       const origin =
         direct ||
         base ||
