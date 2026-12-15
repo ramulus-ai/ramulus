@@ -2136,6 +2136,9 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       </TestHarness>,
     );
 
+    const advSummary = screen.getByText(/Advanced & Performance Tuning/i).closest("summary")!;
+    fireEvent.click(advSummary);
+
     const section = container.querySelector<HTMLElement>('[data-setting="computer.settings.isolation"]')!;
     expect(section.querySelectorAll('[role="radio"]')).toHaveLength(2);
     expect(section.querySelector('[aria-checked="true"]')?.textContent).toMatch(/background only/i);
@@ -2457,7 +2460,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(summary.stages.total).toBeCloseTo(400, 5);
   });
 
-  it("ComputerSettingsSection renders Dual-Mode cards, Everyday Playbook, Standard-ready engine card with optional key upgrade, shortcut sync, 4-step ComputerLiveWizard, blackout warning, and L3 telemetry", async () => {
+  it("ComputerSettingsSection renders streamlined Dual-Mode cards, 1-click Live toggle, on-demand 4-step wizard, simplified Live Engine keys, and collapsed Advanced overrides", async () => {
     const updateSpy = vi.fn();
     const setEmergencyShortcutSpy = vi.fn(async (accelerator: string) => ({
       registered: true,
@@ -2474,6 +2477,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         label: state?.label ?? null,
         locale: state?.locale ?? "en",
         displayId: state?.displayId ?? null,
+        transcript: state?.transcript ?? null,
+        providerLabel: state?.providerLabel ?? null,
       })),
       hideCapsule: vi.fn(async () => {}),
       updateCapsuleState: vi.fn(async (patch) => ({
@@ -2485,6 +2490,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         label: patch.label ?? null,
         locale: patch.locale ?? "en",
         displayId: patch.displayId ?? null,
+        transcript: patch.transcript ?? null,
+        providerLabel: patch.providerLabel ?? null,
       })),
       setEmergencyShortcut: setEmergencyShortcutSpy,
       onCapsuleAction: vi.fn(() => () => {}),
@@ -2509,22 +2516,23 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     // Syncs globalEmergencyShortcut to Desktop bridge on load
     await waitFor(() => expect(setEmergencyShortcutSpy).toHaveBeenCalledWith("CommandOrControl+Shift+."));
 
-    // Dual-Mode cards + Everyday Workflow Playbook render cleanly without raw <select>
+    // Dual-Mode cards + sleek 1-row quick-launch bar + built-in safety reassurance strip render without raw <select>
     expect(container.querySelectorAll("select")).toHaveLength(0);
     expect(screen.getByText("Background Mode")).toBeTruthy();
     expect(screen.getByText("Live Co-Presence")).toBeTruthy();
 
     const playbook = screen.getByTestId("computer-workflow-playbook");
-    expect(within(playbook).getByText("See & guide me step by step")).toBeTruthy();
-    expect(within(playbook).getByText("Talk & work side by side")).toBeTruthy();
-    expect(within(playbook).getByText("Hand off to background")).toBeTruthy();
+    expect(within(playbook).getByRole("button", { name: "Set up & try Guide" })).toBeTruthy();
+    expect(within(playbook).getByRole("button", { name: "Set up & try Act" })).toBeTruthy();
+    expect(within(playbook).getByRole("button", { name: "Pick background window" })).toBeTruthy();
+    expect(screen.getByTestId("computer-safety-defaults-strip")).toBeTruthy();
 
     // Live Engine card shows friendly Standard-ready status with zero keys required
     const engineCard = screen.getByTestId("computer-live-engine-card");
     expect(within(engineCard).getByTestId("computer-live-standard-ready")).toBeTruthy();
     expect(within(engineCard).getByText(/No extra API key needed/i)).toBeTruthy();
 
-    // Expanding optional Realtime upgrade disclosure saves masked keys (never exposing raw secret) and clears back to Standard
+    // Expanding optional Realtime upgrade disclosure exposes clean API key fields up top (URLs & provider tucked in nested Disclosure)
     const upgradeSummary = within(engineCard)
       .getByText(/Configure \/ upgrade native Realtime audio-video API key/i)
       .closest("summary")!;
@@ -2533,6 +2541,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     const engineForm = within(engineCard).getByTestId("computer-live-engine-form");
     const primaryKeyInput = within(engineForm).getByLabelText("OpenAI primary API key");
     const fallbackKeyInput = within(engineForm).getByLabelText("OpenAI fallback API key (optional)");
+    expect(within(engineForm).getByLabelText("Gemini API key")).toBeTruthy();
+    expect(engineForm.querySelector("details.comp-live-custom-disc")).toBeTruthy();
     fireEvent.change(primaryKeyInput, { target: { value: "sk-live-secret-primary-9876" } });
     fireEvent.change(fallbackKeyInput, { target: { value: "sk-live-secret-fallback-4321" } });
     fireEvent.click(within(engineForm).getByRole("button", { name: "Save engine settings" }));
@@ -2547,13 +2557,32 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     fireEvent.click(within(engineForm).getByRole("button", { name: "Clear saved keys" }));
     await waitFor(() => expect(within(engineCard).getByTestId("computer-live-standard-ready")).toBeTruthy());
 
-    // Toggling Live ON launches 4-step ComputerLiveWizard
+    // 1-click Live switch enables Live immediately with safe defaults (NO mandatory blocking wizard)
     const liveSwitch = screen.getByRole("switch", { name: "Enable Live Co-Presence" });
     expect(liveSwitch.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(liveSwitch);
 
+    await waitFor(() =>
+      expect(updateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          live: expect.objectContaining({
+            enabled: true,
+            defaultSubMode: "guide",
+            blackoutMode: "exclude_and_mask",
+            doubleEscEmergencyStop: true,
+            voiceBargeIn: true,
+          }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(liveSwitch.getAttribute("aria-checked")).toBe("true"));
+    expect(screen.queryByTestId("computer-live-wizard")).toBeNull();
+    expect(within(playbook).getByRole("button", { name: "Try Guide" })).toBeTruthy();
+    expect(within(playbook).getByRole("button", { name: "Start Live Act" })).toBeTruthy();
+
+    // On-demand Setup button still launches and completes the 4-step ComputerLiveWizard
+    fireEvent.click(screen.getByRole("button", { name: /Guided setup/i }));
     const wizard = await screen.findByTestId("computer-live-wizard");
-    // Step 1: Start Style (Workflow)
     expect(within(wizard).getByText("Pick how Live fits your day")).toBeTruthy();
 
     // Step 1 -> Step 2 (Privacy Shield)
@@ -2576,30 +2605,18 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     });
     await waitFor(() => expect(within(wizard).getByText(/Kill-switch verified/i)).toBeTruthy());
 
-    // Confirm enabling Live Co-Presence
     fireEvent.click(within(wizard).getByRole("button", { name: "Enable Live Co-Presence" }));
-    await waitFor(() =>
-      expect(updateSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          live: expect.objectContaining({
-            enabled: true,
-            defaultSubMode: "guide",
-            blackoutMode: "exclude_and_mask",
-          }),
-        }),
-      ),
-    );
-    await waitFor(() => expect(liveSwitch.getAttribute("aria-checked")).toBe("true"));
+    await waitFor(() => expect(screen.queryByTestId("computer-live-wizard")).toBeNull());
 
-    // Turning blackoutMode to "off" renders explicit privacy warning banner
+    // Opening collapsed L3 Advanced disclosure reveals blackoutMode override, isolation, and closed-loop telemetry
+    const advSummary = screen.getByText(/Advanced & Performance Tuning/i).closest("summary")!;
+    fireEvent.click(advSummary);
+
     const liveSection = container.querySelector<HTMLElement>('[data-setting="computer.settings.live"]')!;
     const blackoutGroup = within(liveSection).getByRole("group", { name: "Privacy blackout" });
     fireEvent.click(within(blackoutGroup).getByRole("button", { name: "Off" }));
     await waitFor(() => expect(screen.getByTestId("computer-blackout-off-warning")).toBeTruthy());
 
-    // Opening L3 Advanced disclosure renders AI-Computer Closed-Loop Telemetry with fixture samples
-    const advSummary = screen.getByText(/Advanced & Performance Tuning/i).closest("summary")!;
-    fireEvent.click(advSummary);
     const loopCard = await screen.findByTestId("computer-loop-telemetry");
     await waitFor(() => expect(within(loopCard).getByText("Average stage breakdown")).toBeTruthy());
     expect(within(loopCard).getByText("Capture")).toBeTruthy();
@@ -2738,26 +2755,32 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           sessionId: "cs-fx-1",
           status: "guide",
           subMode: "guide",
+          transcript: null,
+          providerLabel: null,
         }),
       ),
     );
 
-    // Live bar shows Start Live, Engine tier status (Standard Live), Guide/Act switcher, Test Guide, and Move to Background
+    // Live dock shows Living Orb, Start Live, Engine tier status (Standard Live), Guide/Act switcher, circular Test Guide button, and Move to Background
     const liveBar = await screen.findByTestId("computer-live-bar");
     await waitFor(() => expect(liveBar.getAttribute("data-live-mode")).toBe("live"));
+    const liveOrb = liveBar.querySelector<HTMLElement>(".comp-live-orb");
+    expect(liveOrb?.getAttribute("data-state")).toBe("idle");
     const engineStatus = within(liveBar).getByTestId("computer-live-engine-status");
     expect(engineStatus.getAttribute("data-tier")).toBe("standard");
 
-    // Start Live loop -> flips button to Stop Live and shows Listening state
+    // Start Live loop -> flips button to Stop Live, animates orb to listening, and shows Listening state
     const loopToggleBtn = within(liveBar).getByTestId("computer-live-loop-toggle");
     fireEvent.click(loopToggleBtn);
     await waitFor(() => expect(startLoopSpy).toHaveBeenCalledWith("cs-fx-1", expect.any(Object)));
     await waitFor(() => expect(loopToggleBtn.getAttribute("data-running")).toBe("true"));
     expect(within(liveBar).getByText("Stop Live")).toBeTruthy();
     expect(engineStatus.getAttribute("data-runner-state")).toBe("listening");
+    expect(liveOrb?.getAttribute("data-state")).toBe("listening");
 
-    // Test Guide Circle micro-button draws a 3-second click-through circle + label
+    // Test Guide Circle icon button draws a 3-second click-through circle + label
     const testGuideBtn = within(liveBar).getByTestId("computer-live-test-guide");
+    expect(testGuideBtn.getAttribute("aria-label")).toBe("Test Guide");
     fireEvent.click(testGuideBtn);
     await waitFor(() =>
       expect(upsertAnnotationsSpy).toHaveBeenCalledWith(

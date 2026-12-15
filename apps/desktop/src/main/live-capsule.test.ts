@@ -294,8 +294,15 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       expect(win.focus).not.toHaveBeenCalled();
       expect(ctrl.isVisible()).toBe(true);
 
-      // Top-center placement on primary display workArea (1440x875 starting at y=25).
-      expect(win.setPosition).toHaveBeenCalledWith(Math.round((1440 - LIVE_CAPSULE_WIDTH) / 2), 35, false);
+      expect(LIVE_CAPSULE_WIDTH).toBe(468);
+      expect(LIVE_CAPSULE_HEIGHT).toBe(112);
+
+      // Bottom-center placement on primary display workArea (1440x875 starting at y=25, marginBottom=22).
+      expect(win.setPosition).toHaveBeenCalledWith(
+        Math.round((1440 - LIVE_CAPSULE_WIDTH) / 2),
+        25 + 875 - LIVE_CAPSULE_HEIGHT - 22,
+        false,
+      );
 
       // Strict popup, navigation, and permission lockdown.
       const popupPolicy = win.webContents.setWindowOpenHandler.mock.calls[0]?.[0] as
@@ -339,31 +346,60 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       ctrl.dispose();
     });
 
-    it("computes clamped top-center coordinates across primary, secondary, and narrow displays", () => {
+    it("computes clamped bottom-center coordinates across primary, secondary, narrow, and short displays (with marginTop compatibility)", () => {
+      // Primary display workArea (1440x875 starting at y=25), default bottom-center marginBottom=22.
       expect(
         computeLiveCapsulePosition({
           workArea: { x: 0, y: 25, width: 1440, height: 875 },
-          width: 584,
-          height: 68,
+          width: LIVE_CAPSULE_WIDTH,
+          height: LIVE_CAPSULE_HEIGHT,
         }),
-      ).toEqual({ x: 428, y: 35 });
+      ).toEqual({ x: 486, y: 766 });
 
+      // Secondary display workArea (1920x1080 starting at x=1440, y=0).
       expect(
         computeLiveCapsulePosition({
           workArea: { x: 1440, y: 0, width: 1920, height: 1080 },
-          width: 584,
-          height: 68,
+          width: LIVE_CAPSULE_WIDTH,
+          height: LIVE_CAPSULE_HEIGHT,
         }),
-      ).toEqual({ x: 2108, y: 10 });
+      ).toEqual({ x: 2166, y: 946 });
 
-      // Narrow display clamps cleanly to left margin.
+      // Narrow display clamps cleanly to left margin while staying bottom-anchored.
       expect(
         computeLiveCapsulePosition({
-          workArea: { x: 0, y: 0, width: 500, height: 400 },
-          width: 584,
-          height: 68,
+          workArea: { x: 0, y: 0, width: 420, height: 400 },
+          width: LIVE_CAPSULE_WIDTH,
+          height: LIVE_CAPSULE_HEIGHT,
         }),
-      ).toEqual({ x: 12, y: 10 });
+      ).toEqual({ x: 12, y: 266 });
+
+      // Ultra-short display clamps top cleanly below menu bar instead of clipping negative.
+      expect(
+        computeLiveCapsulePosition({
+          workArea: { x: 0, y: 25, width: 1024, height: 100 },
+          width: LIVE_CAPSULE_WIDTH,
+          height: LIVE_CAPSULE_HEIGHT,
+        }),
+      ).toEqual({ x: 278, y: 35 });
+
+      // Explicit marginBottom override.
+      expect(
+        computeLiveCapsulePosition({
+          workArea: { x: 0, y: 25, width: 1440, height: 875 },
+          marginBottom: 30,
+        }),
+      ).toEqual({ x: 486, y: 758 });
+
+      // Legacy marginTop-only parameter remains compatible when passed explicitly.
+      expect(
+        computeLiveCapsulePosition({
+          workArea: { x: 0, y: 25, width: 1440, height: 875 },
+          width: LIVE_CAPSULE_WIDTH,
+          height: LIVE_CAPSULE_HEIGHT,
+          marginTop: 14,
+        }),
+      ).toEqual({ x: 486, y: 39 });
     });
 
     it("supports full show, updateState, voice level clamping, markEmergencyStopped, hide, destroy, and dispose lifecycle", () => {
@@ -379,13 +415,39 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       const win1 = mocks.windows[0]!;
       expect(ctrl.isVisible()).toBe(true);
 
-      // Update state & voice level (with out-of-range clamping)
-      const sAct = ctrl.updateState({ status: "act", voiceLevel: 1.75, voiceActive: true, displayId: 2 });
-      expect(sAct).toMatchObject({ status: "act", subMode: "act", voiceLevel: 1, voiceActive: true, displayId: 2 });
-      expect(win1.setPosition).toHaveBeenLastCalledWith(1440 + Math.round((1920 - LIVE_CAPSULE_WIDTH) / 2), 10, false);
+      // Update state, voice level (with out-of-range clamping), transcript, and providerLabel
+      const sAct = ctrl.updateState({
+        status: "act",
+        voiceLevel: 1.75,
+        voiceActive: true,
+        displayId: 2,
+        transcript: "Opening System Settings…",
+        providerLabel: "Gemini Live",
+      });
+      expect(sAct).toMatchObject({
+        status: "act",
+        subMode: "act",
+        voiceLevel: 1,
+        voiceActive: true,
+        displayId: 2,
+        transcript: "Opening System Settings…",
+        providerLabel: "Gemini Live",
+      });
+      expect(win1.setPosition).toHaveBeenLastCalledWith(
+        1440 + Math.round((1920 - LIVE_CAPSULE_WIDTH) / 2),
+        1080 - LIVE_CAPSULE_HEIGHT - 22,
+        false,
+      );
       expect(win1.webContents.send).toHaveBeenLastCalledWith(
         LIVE_CAPSULE_INTERNAL_CHANNELS.statePush,
-        expect.objectContaining({ state: expect.objectContaining({ status: "act", voiceLevel: 1 }) }),
+        expect.objectContaining({
+          state: expect.objectContaining({
+            status: "act",
+            voiceLevel: 1,
+            transcript: "Opening System Settings…",
+            providerLabel: "Gemini Live",
+          }),
+        }),
       );
 
       // Preempted preserves subMode while changing status
@@ -484,7 +546,9 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       ctrl.dispose();
     });
 
-    it("sanitizes arbitrary state patches and actions defensively", () => {
+    it("sanitizes arbitrary state patches (including transcript and providerLabel) and actions defensively", () => {
+      const longTranscript = `${"a".repeat(200)}\nnext line`;
+      const longProvider = `  ${"P".repeat(70)}  `;
       expect(
         sanitizeLiveCapsuleStatePatch({
           sessionId: "  sess-9  ",
@@ -492,12 +556,29 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
           subMode: "act",
           voiceLevel: Number.NaN,
           voiceActive: "yes",
+          transcript: longTranscript,
+          providerLabel: longProvider,
           displayId: 1.5,
           locale: "xx-INVALID",
         }),
       ).toEqual({
         sessionId: "sess-9",
         subMode: "act",
+        transcript: "a".repeat(160),
+        providerLabel: "P".repeat(48),
+      });
+      expect(
+        sanitizeLiveCapsuleStatePatch({
+          transcript: "  first\n\tsecond  ",
+          providerLabel: "   ",
+        }),
+      ).toEqual({
+        transcript: "first second",
+        providerLabel: null,
+      });
+      expect(sanitizeLiveCapsuleStatePatch({ transcript: null, providerLabel: null })).toEqual({
+        transcript: null,
+        providerLabel: null,
       });
       expect(sanitizeLiveCapsuleAction(null)).toBeNull();
       expect(sanitizeLiveCapsuleAction({ kind: "handoff-bg", sessionId: " s-1 " })).toEqual({
@@ -507,29 +588,48 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
     });
   });
 
-  describe("buildLiveCapsuleHtml bilingual rendering, accessibility, and strict CSP", () => {
-    it("renders English and Simplified Chinese capsule UI with pill radius, reduced-motion/transparency rules, and valid inline script", () => {
+  describe("buildLiveCapsuleHtml bilingual liquid-glass rendering, whisper pill, accessibility, and strict CSP", () => {
+    it("renders English and Simplified Chinese liquid-glass capsule UI with organic orb, whisper subtitle pill, segmented controls, and valid inline script", () => {
       const enHtml = buildLiveCapsuleHtml({
         dark: false,
         nonce: "capsuleNonceEn1",
         locale: "en",
-        initialState: { status: "guide", subMode: "guide" },
+        initialState: {
+          status: "guide",
+          subMode: "guide",
+          providerLabel: "Gemini Live",
+          transcript: "Click the network tab to inspect requests",
+        },
       });
       expect(enHtml).toContain('lang="en"');
       expect(enHtml).toContain('data-appearance="light"');
+      expect(enHtml).toContain("height: 56px");
       expect(enHtml).toContain("border-radius: 9999px");
       expect(enHtml).toContain("prefers-reduced-motion: reduce");
       expect(enHtml).toContain("prefers-reduced-transparency: reduce");
       expect(enHtml).toContain("default-src 'none'");
       expect(enHtml).toContain("script-src 'nonce-capsuleNonceEn1'");
       expect(enHtml).toContain("connect-src 'none'");
+      expect(enHtml).toContain('class="orb"');
+      expect(enHtml).toContain('class="whisper"');
+      expect(enHtml).toContain('data-visible="true"');
+      expect(enHtml).toContain("Click the network tab to inspect requests");
       expect(enHtml).toContain(">Guide<");
-      expect(enHtml).toContain("Guide ↔ Act");
-      expect(enHtml).toContain("Move to Background");
-      expect(enHtml).toContain("Esc × 2");
+      expect(enHtml).toContain(">Act<");
+      expect(enHtml).toContain(">Gemini Live<");
+      expect(enHtml).toContain('role="meter"');
+      expect(enHtml).toContain('id="btn-toggle-submode"');
       expect(enHtml).toContain('data-action="toggle-submode"');
+      expect(enHtml).toContain('id="btn-handoff-bg"');
       expect(enHtml).toContain('data-action="handoff-bg"');
+      expect(enHtml).toContain("Move session to Background mode");
+      expect(enHtml).toContain('id="btn-emergency-stop"');
       expect(enHtml).toContain('data-action="emergency-stop"');
+      expect(enHtml).toContain("Emergency Stop (Esc × 2)");
+      // True-circle stop button carries only an icon (no noisy text/kbd inside the button).
+      const stopBtnMatch = /<button[^>]*id="btn-emergency-stop"[^>]*>([\s\S]*?)<\/button>/.exec(enHtml);
+      expect(stopBtnMatch?.[1]).toContain("<svg");
+      expect(stopBtnMatch?.[1]).not.toContain("<kbd");
       expect(enHtml).not.toMatch(/https?:\/\//i);
       expect(enHtml).not.toMatch(/<details|<select|[▸▾▶▼]/);
 
@@ -546,11 +646,15 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       expect(zhHtml).toContain('lang="zh-CN"');
       expect(zhHtml).toContain('data-appearance="dark"');
       expect(zhHtml).toContain('data-status="preempted"');
+      expect(zhHtml).toContain('data-visible="false"');
       expect(zhHtml).toContain(">已让权<");
-      expect(zhHtml).toContain("引导 ↔ 操作");
-      expect(zhHtml).toContain("转入后台");
-      expect(zhHtml).toContain("急停");
-      expect(zhHtml).toContain("Esc × 2");
+      expect(zhHtml).toContain(">Esc×2 随时停<");
+      expect(zhHtml).toContain(">指路<");
+      expect(zhHtml).toContain(">动手<");
+      expect(zhHtml).toContain("正在引导");
+      expect(zhHtml).toContain("正在操作");
+      expect(zhHtml).toContain("将会话转入后台模式");
+      expect(zhHtml).toContain("紧急停止（Esc × 2）");
       expect(zhHtml).toContain("已急停");
 
       const zhScript = /<script nonce="capsuleNonceZh2">([\s\S]*?)<\/script>/.exec(zhHtml);

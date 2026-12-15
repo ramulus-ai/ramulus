@@ -1718,6 +1718,9 @@ export interface LiveCapsuleCopy {
   statusStopped: string;
   voiceAria: string;
   toggleLabel: string;
+  modeGuide: string;
+  modeAct: string;
+  modeGroupAria: string;
   switchToActTitle: string;
   switchToGuideTitle: string;
   handoffBg: string;
@@ -1725,6 +1728,8 @@ export interface LiveCapsuleCopy {
   emergencyStop: string;
   emergencyStopHint: string;
   emergencyStopTitle: string;
+  stopCaption: string;
+  whisperAria: string;
 }
 
 export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
@@ -1737,6 +1742,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Stopped",
     voiceAria: "Voice level",
     toggleLabel: "Guide ↔ Act",
+    modeGuide: "Guide",
+    modeAct: "Act",
+    modeGroupAria: "Live mode",
     switchToActTitle: "Switch to Act mode",
     switchToGuideTitle: "Switch to Guide mode",
     handoffBg: "Move to Background",
@@ -1744,16 +1752,21 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Stop",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Emergency Stop (Esc × 2)",
+    stopCaption: "Esc×2 to stop",
+    whisperAria: "Live transcript",
   },
   "zh-CN": {
     title: "Ramulus Live",
     regionAria: "Ramulus Live 控制胶囊",
-    statusGuide: "引导",
-    statusAct: "操作",
+    statusGuide: "正在引导",
+    statusAct: "正在操作",
     statusPreempted: "已让权",
     statusStopped: "已急停",
     voiceAria: "语音电平",
     toggleLabel: "引导 ↔ 操作",
+    modeGuide: "指路",
+    modeAct: "动手",
+    modeGroupAria: "实时模式",
     switchToActTitle: "切换到操作模式",
     switchToGuideTitle: "切换到引导模式",
     handoffBg: "转入后台",
@@ -1761,16 +1774,21 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "急停",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "紧急停止（Esc × 2）",
+    stopCaption: "Esc×2 随时停",
+    whisperAria: "实时字幕",
   },
   "zh-TW": {
     title: "Ramulus Live",
     regionAria: "Ramulus Live 控制膠囊",
-    statusGuide: "引導",
-    statusAct: "操作",
+    statusGuide: "正在引導",
+    statusAct: "正在操作",
     statusPreempted: "已讓權",
     statusStopped: "已急停",
     voiceAria: "語音音量",
     toggleLabel: "引導 ↔ 操作",
+    modeGuide: "指路",
+    modeAct: "動手",
+    modeGroupAria: "即時模式",
     switchToActTitle: "切換至操作模式",
     switchToGuideTitle: "切換至引導模式",
     handoffBg: "轉入背景",
@@ -1778,16 +1796,21 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "急停",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "緊急停止（Esc × 2）",
+    stopCaption: "Esc×2 隨時停",
+    whisperAria: "即時字幕",
   },
   ja: {
     title: "Ramulus Live",
     regionAria: "Ramulus Live コントロール",
-    statusGuide: "ガイド",
-    statusAct: "操作",
+    statusGuide: "ガイド中",
+    statusAct: "操作中",
     statusPreempted: "一時譲与",
     statusStopped: "停止中",
     voiceAria: "音声レベル",
     toggleLabel: "ガイド ↔ 操作",
+    modeGuide: "ガイド",
+    modeAct: "操作",
+    modeGroupAria: "ライブモード",
     switchToActTitle: "操作モードに切り替え",
     switchToGuideTitle: "ガイドモードに切り替え",
     handoffBg: "バックグラウンドへ",
@@ -1795,16 +1818,21 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "緊急停止",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "緊急停止（Esc × 2）",
+    stopCaption: "Esc×2 で停止",
+    whisperAria: "ライブ字幕",
   },
   ko: {
     title: "Ramulus Live",
     regionAria: "Ramulus Live 제어 캡슐",
-    statusGuide: "안내",
-    statusAct: "실행",
+    statusGuide: "안내 중",
+    statusAct: "실행 중",
     statusPreempted: "제어 양보",
     statusStopped: "중지됨",
     voiceAria: "음성 레벨",
     toggleLabel: "안내 ↔ 실행",
+    modeGuide: "안내",
+    modeAct: "실행",
+    modeGroupAria: "라이브 모드",
     switchToActTitle: "실행 모드로 전환",
     switchToGuideTitle: "안내 모드로 전환",
     handoffBg: "백그라운드로 전환",
@@ -1812,6 +1840,8 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "긴급 중지",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "긴급 중지 (Esc × 2)",
+    stopCaption: "Esc×2 즉시 중지",
+    whisperAria: "실시간 자막",
   },
   es: {
     title: "Ramulus Live",
@@ -1822,6 +1852,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Detenido",
     voiceAria: "Nivel de voz",
     toggleLabel: "Guía ↔ Actuar",
+    modeGuide: "Guía",
+    modeAct: "Actuar",
+    modeGroupAria: "Modo en vivo",
     switchToActTitle: "Cambiar a modo Actuar",
     switchToGuideTitle: "Cambiar a modo Guía",
     handoffBg: "Mover al fondo",
@@ -1829,6 +1862,8 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Detener",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Parada de emergencia (Esc × 2)",
+    stopCaption: "Esc×2 detener",
+    whisperAria: "Subtítulos en vivo",
   },
   fr: {
     title: "Ramulus Live",
@@ -1839,6 +1874,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Arrêté",
     voiceAria: "Niveau vocal",
     toggleLabel: "Guide ↔ Agir",
+    modeGuide: "Guide",
+    modeAct: "Agir",
+    modeGroupAria: "Mode en direct",
     switchToActTitle: "Passer en mode Agir",
     switchToGuideTitle: "Passer en mode Guide",
     handoffBg: "Arrière-plan",
@@ -1846,6 +1884,8 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Arrêt",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Arrêt d’urgence (Esc × 2)",
+    stopCaption: "Esc×2 arrêter",
+    whisperAria: "Sous-titres en direct",
   },
   de: {
     title: "Ramulus Live",
@@ -1856,6 +1896,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Gestoppt",
     voiceAria: "Sprachpegel",
     toggleLabel: "Führen ↔ Handeln",
+    modeGuide: "Führen",
+    modeAct: "Handeln",
+    modeGroupAria: "Live-Modus",
     switchToActTitle: "In den Handeln-Modus wechseln",
     switchToGuideTitle: "In den Führen-Modus wechseln",
     handoffBg: "Hintergrund",
@@ -1863,6 +1906,8 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Stopp",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Not-Aus (Esc × 2)",
+    stopCaption: "Esc×2 Stopp",
+    whisperAria: "Live-Untertitel",
   },
   "pt-BR": {
     title: "Ramulus Live",
@@ -1873,6 +1918,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Parado",
     voiceAria: "Nível de voz",
     toggleLabel: "Guiar ↔ Agir",
+    modeGuide: "Guiar",
+    modeAct: "Agir",
+    modeGroupAria: "Modo ao vivo",
     switchToActTitle: "Alternar para o modo Agir",
     switchToGuideTitle: "Alternar para o modo Guiar",
     handoffBg: "Segundo plano",
@@ -1880,6 +1928,8 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Parar",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Parada de emergência (Esc × 2)",
+    stopCaption: "Esc×2 parar",
+    whisperAria: "Legenda ao vivo",
   },
   ru: {
     title: "Ramulus Live",
@@ -1890,6 +1940,9 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     statusStopped: "Остановлено",
     voiceAria: "Уровень голоса",
     toggleLabel: "Гид ↔ Действие",
+    modeGuide: "Гид",
+    modeAct: "Действие",
+    modeGroupAria: "Режим Live",
     switchToActTitle: "Переключить в режим Действие",
     switchToGuideTitle: "Переключить в режим Гид",
     handoffBg: "В фон",
@@ -1897,5 +1950,7 @@ export const LIVE_CAPSULE_COPY: Record<Locale, LiveCapsuleCopy> = {
     emergencyStop: "Стоп",
     emergencyStopHint: "Esc × 2",
     emergencyStopTitle: "Экстренная остановка (Esc × 2)",
+    stopCaption: "Esc×2 стоп",
+    whisperAria: "Субтитры Live",
   },
 };

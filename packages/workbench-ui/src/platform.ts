@@ -748,6 +748,8 @@ export interface ComputerLiveCapsuleState {
   label: string | null;
   locale: Locale;
   displayId: number | null;
+  transcript?: string | null;
+  providerLabel?: string | null;
 }
 
 export type ComputerLiveCapsuleStatePatch = Partial<ComputerLiveCapsuleState>;

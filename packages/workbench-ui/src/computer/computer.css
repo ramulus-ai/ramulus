@@ -918,6 +918,14 @@ button.comp-hud-stop {
   bottom: 64px;
 }
 
+.comp-stage-frame:has(.comp-live-dock-anchor) .comp-observe-hint {
+  bottom: 78px;
+}
+
+.comp-stage-frame:has(.comp-live-dock-anchor) .comp-voice-wrap {
+  bottom: calc(84px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
+}
+
 .comp-cursor-locate {
   position: absolute;
   width: 36px;
@@ -2901,12 +2909,17 @@ button.comp-hud-stop {
   .comp-copilot-drawer,
   .comp-observe-hint,
   .comp-live-bar,
+  .comp-live-whisper,
+  .comp-live-orb,
+  .comp-live-orb::after,
+  .comp-live-orb-core,
   .comp-live-seg-btn,
   .comp-live-action-btn,
+  .comp-live-icon-btn,
   .comp-dual-card,
-  .comp-playbook-card,
   .comp-live-engine-card {
     transition: none;
+    animation: none;
   }
 }
 
@@ -3030,107 +3043,66 @@ button.comp-hud-stop {
   line-height: 1.45;
 }
 
-/* ── Everyday Consumer Workflow Playbook (3-card 1-click strip) ─────────── */
-.comp-playbook-head {
+/* ── Compact 1-Row Quick Launch Bar & Built-In Safety Reassurance Strip ─── */
+.comp-quick-bar {
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
 }
 
-.comp-playbook-lead {
-  margin: 0;
-  font-size: var(--text-caption);
+.comp-safety-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--status-accepted) 24%, var(--hairline));
+  background: color-mix(in oklab, var(--status-accepted) 6%, var(--inset));
   color: var(--secondary);
+  font-size: var(--text-caption);
   line-height: 1.45;
 }
 
-.comp-playbook-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-}
-
-@container settings (max-width: 720px) {
-  .comp-playbook-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 960px) {
-  .comp-playbook-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.comp-playbook-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 13px 14px;
-  border-radius: var(--radius-card);
-  border: 1px solid var(--border);
-  background: var(--raised);
-  transition:
-    border-color var(--motion-feedback) var(--ease-standard),
-    background var(--motion-feedback) var(--ease-standard);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .comp-playbook-card:hover {
-    border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
-    background: color-mix(in oklab, var(--brand-accent) 3%, var(--raised));
-  }
-}
-
-.comp-playbook-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.comp-playbook-ic {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-round);
-  display: inline-grid;
-  place-items: center;
+.comp-safety-strip > .i {
   flex: none;
-}
-
-.comp-playbook-ic.is-guide {
-  background: color-mix(in oklab, var(--status-accepted) 15%, var(--inset));
   color: var(--status-accepted);
 }
 
-.comp-playbook-ic.is-act {
-  background: color-mix(in oklab, var(--brand-accent) 14%, var(--inset));
-  color: var(--brand-accent);
+.comp-set-drawer {
+  padding-block: 8px 10px;
 }
 
-.comp-playbook-ic.is-bg {
-  background: color-mix(in oklab, var(--secondary) 12%, var(--inset));
-  color: var(--text);
+.comp-adv-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 4px;
+  border-top: 1px solid var(--hairline);
 }
 
-.comp-playbook-title {
-  font-size: var(--text-nav);
-  color: var(--text);
-  line-height: 1.3;
+.comp-adv-group:first-child {
+  padding-top: 0;
+  margin-top: 0;
+  border-top: 0;
 }
 
-.comp-playbook-desc {
+.comp-adv-subhead {
   margin: 0;
   font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
   color: var(--secondary);
-  line-height: 1.45;
+  letter-spacing: 0.01em;
 }
 
-.comp-playbook-foot {
-  margin-top: auto;
-  padding-top: 4px;
-  display: flex;
-  align-items: center;
+.comp-live-custom-disc {
+  margin-top: 2px;
+}
+
+.comp-live-custom-disc > .rm-disc-body {
+  padding-top: 6px;
 }
 
 /* ── Live Engine & Optional Realtime API Upgrade Card ───────────────────── */
@@ -3391,7 +3363,73 @@ button.comp-hud-stop {
   font-weight: 500;
 }
 
-/* ── Stage Compact Responsive Live Mode Pill Bar ────────────────────────── */
+/* ── ChatGPT / Skydive-Grade Floating Bottom-Center Glass Live Companion Dock ── */
+.comp-live-dock-anchor {
+  position: absolute;
+  bottom: calc(20px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 18;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 24px - var(--sal, 0px) - var(--sar, 0px));
+  pointer-events: none;
+}
+
+.comp-live-dock-anchor[data-touch="true"] {
+  bottom: calc(56px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
+}
+
+/* Floating Live Subtitle Whisper Pill (elevated gently above the dock) */
+.comp-live-whisper {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: min(520px, calc(100vw - 48px));
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 88%, var(--raised));
+  -webkit-backdrop-filter: blur(22px) saturate(1.45);
+  backdrop-filter: blur(22px) saturate(1.45);
+  box-shadow:
+    0 10px 26px -10px color-mix(in oklab, var(--text) 20%, transparent),
+    var(--glass-highlight);
+  color: var(--text);
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  animation: comp-live-whisper-in var(--motion-surface) var(--ease-expo);
+}
+
+@keyframes comp-live-whisper-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.comp-live-whisper-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: var(--brand-accent);
+  flex: none;
+}
+
+.comp-live-whisper-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .comp-live-bar {
   pointer-events: auto;
   display: inline-flex;
@@ -3399,31 +3437,228 @@ button.comp-hud-stop {
   flex-wrap: wrap;
   justify-content: center;
   gap: 6px;
-  max-width: min(100%, 840px);
-  padding: 4px 7px;
+  max-width: min(100%, 760px);
+  padding: 6px 8px 6px 7px;
   border-radius: var(--radius-pill);
-  background: var(--glass-sheen-pop), var(--glass-pop);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 84%, var(--raised));
+  -webkit-backdrop-filter: blur(22px) saturate(1.45);
+  backdrop-filter: blur(22px) saturate(1.45);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  box-shadow:
+    0 16px 38px -12px color-mix(in oklab, var(--text) 22%, transparent),
+    0 2px 10px -2px color-mix(in oklab, var(--text) 10%, transparent),
+    var(--glass-highlight);
   contain: layout style;
+  transition:
+    background var(--motion-surface) var(--ease-standard),
+    border-color var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+:root[data-appearance="dark"] .comp-live-bar,
+:root[data-appearance="dark"] .comp-live-whisper {
+  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 82%, var(--raised));
+  box-shadow:
+    0 18px 44px -12px rgba(0, 0, 0, 0.52),
+    0 2px 10px -2px rgba(0, 0, 0, 0.28),
+    var(--glass-highlight);
+}
+
+/* Collapse floating glass cleanly under reduced transparency, radial theme transition, or resize drags */
+@media (prefers-reduced-transparency: reduce) {
+  .comp-live-bar,
+  .comp-live-whisper {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--raised);
+  }
+}
+
+:root[data-native-reduced-transparency="true"] .comp-live-bar,
+:root[data-native-reduced-transparency="true"] .comp-live-whisper,
+:root[data-theme-transition="radial"] .comp-live-bar,
+:root[data-theme-transition="radial"] .comp-live-whisper,
+:root.is-shell-resizing .comp-live-bar,
+:root.is-shell-resizing .comp-live-whisper {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: var(--raised);
+}
+
+/* Living Organic Voice Orb (calms in idle, breathes in listening/speaking/thinking) */
+.comp-live-orb {
+  --comp-orb-level: 0;
+  position: relative;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-round);
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  background: radial-gradient(
+    circle at 34% 30%,
+    color-mix(in oklab, var(--surface) 44%, var(--brand-accent)) 0%,
+    color-mix(in oklab, var(--brand-accent) 72%, var(--status-accepted)) 58%,
+    color-mix(in oklab, var(--brand-accent) 92%, var(--text)) 100%
+  );
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.42),
+    0 2px 8px -2px color-mix(in oklab, var(--brand-accent) 44%, transparent);
+  transform: scale(calc(1 + var(--comp-orb-level, 0) * 0.14));
+  transition:
+    transform var(--motion-feedback) var(--ease-standard),
+    background var(--motion-surface) var(--ease-standard),
+    box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+.comp-live-orb::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: var(--radius-round);
+  border: 1.5px solid color-mix(in oklab, var(--brand-accent) 36%, transparent);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.comp-live-orb-core {
+  width: 11px;
+  height: 11px;
+  border-radius: var(--radius-round);
+  background: radial-gradient(circle at 36% 32%, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.14) 72%);
+  opacity: 0.78;
+}
+
+.comp-live-orb[data-state="listening"] {
+  background: radial-gradient(
+    circle at 34% 30%,
+    color-mix(in oklab, var(--surface) 42%, var(--status-accepted)) 0%,
+    var(--status-accepted) 58%,
+    color-mix(in oklab, var(--brand-accent) 82%, var(--status-accepted)) 100%
+  );
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.46),
+    0 0 0 3px color-mix(in oklab, var(--status-accepted) 18%, transparent),
+    0 3px 12px -2px color-mix(in oklab, var(--status-accepted) 52%, transparent);
+  animation: comp-orb-breathe 2.2s var(--ease-standard) infinite;
+}
+
+.comp-live-orb[data-state="listening"]::after {
+  border-color: color-mix(in oklab, var(--status-accepted) 45%, transparent);
+  animation: comp-orb-halo 2.2s var(--ease-expo) infinite;
+}
+
+.comp-live-orb[data-state="speaking"] {
+  background: radial-gradient(
+    circle at 32% 28%,
+    color-mix(in oklab, var(--surface) 50%, var(--brand-accent)) 0%,
+    var(--brand-accent) 56%,
+    color-mix(in oklab, var(--status-accepted) 68%, var(--brand-accent)) 100%
+  );
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.52),
+    0 0 0 4px color-mix(in oklab, var(--brand-accent) 22%, transparent),
+    0 4px 16px -2px color-mix(in oklab, var(--brand-accent) 56%, transparent);
+  animation: comp-orb-speak 1.25s var(--ease-standard) infinite;
+}
+
+.comp-live-orb[data-state="speaking"]::after {
+  border-color: color-mix(in oklab, var(--brand-accent) 54%, transparent);
+  animation: comp-orb-halo 1.4s var(--ease-expo) infinite;
+}
+
+.comp-live-orb[data-state="thinking"] {
+  background: conic-gradient(
+    from 0deg,
+    var(--brand-accent),
+    var(--status-accepted),
+    color-mix(in oklab, var(--surface) 45%, var(--brand-accent)),
+    var(--brand-accent)
+  );
+  animation: comp-orb-orbit 2.4s linear infinite;
+}
+
+.comp-live-orb[data-state="paused"] {
+  background: radial-gradient(
+    circle at 34% 30%,
+    color-mix(in oklab, var(--surface) 42%, var(--status-attention)) 0%,
+    var(--status-attention) 68%,
+    color-mix(in oklab, var(--status-attention) 84%, var(--text)) 100%
+  );
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.36);
+}
+
+.comp-live-orb[data-state="error"] {
+  background: radial-gradient(
+    circle at 34% 30%,
+    color-mix(in oklab, var(--surface) 38%, var(--status-error)) 0%,
+    var(--status-error) 70%,
+    color-mix(in oklab, var(--status-error) 84%, var(--text)) 100%
+  );
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.32);
+}
+
+@keyframes comp-orb-breathe {
+  0%,
+  100% {
+    transform: scale(calc(1 + var(--comp-orb-level, 0) * 0.14));
+  }
+  50% {
+    transform: scale(calc(1.07 + var(--comp-orb-level, 0) * 0.16));
+  }
+}
+
+@keyframes comp-orb-speak {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.12);
+  }
+}
+
+@keyframes comp-orb-halo {
+  0% {
+    opacity: 0.72;
+    transform: scale(0.92);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.38);
+  }
+}
+
+@keyframes comp-orb-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.comp-live-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--hairline);
+  flex: none;
+  margin-inline: 1px;
 }
 
 .comp-live-engine-pill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: var(--inset);
+  background: color-mix(in oklab, var(--inset) 82%, transparent);
   border: 1px solid var(--hairline);
   font-size: var(--text-micro);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   color: var(--text);
   white-space: nowrap;
-  max-width: 280px;
 }
 
 .comp-live-engine-pill.is-realtime {
@@ -3437,21 +3672,7 @@ button.comp-hud-stop {
 
 .comp-live-engine-state {
   color: var(--secondary);
-  font-weight: 500;
-}
-
-.comp-live-transcript {
-  max-width: 140px;
-  padding-left: 4px;
-  border-left: 1px solid var(--hairline);
-  color: var(--secondary);
-  font-weight: 400;
-}
-
-@media (max-width: 560px) {
-  .comp-live-transcript {
-    display: none;
-  }
+  font-weight: var(--weight-medium);
 }
 
 .comp-live-pill-badge {
@@ -3460,7 +3681,7 @@ button.comp-hud-stop {
   gap: 5px;
   padding: 0 7px;
   font-size: var(--text-caption);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   color: var(--text);
   white-space: nowrap;
 }
@@ -3472,16 +3693,16 @@ button.comp-hud-stop {
   margin: 0;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: var(--inset);
+  background: color-mix(in oklab, var(--inset) 84%, transparent);
   border: 1px solid var(--hairline);
 }
 
 .comp-live-seg-btn {
-  height: 24px;
-  padding: 0 10px;
+  height: 26px;
+  padding: 0 11px;
   border-radius: var(--radius-pill);
   font-size: var(--text-caption);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   color: var(--secondary);
   white-space: nowrap;
   transition:
@@ -3492,17 +3713,18 @@ button.comp-hud-stop {
 .comp-live-seg-btn.is-active {
   background: var(--button);
   color: var(--button-text);
+  font-weight: var(--weight-semibold);
 }
 
 .comp-live-status-pill {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 24px;
-  padding: 0 8px;
+  height: 26px;
+  padding: 0 9px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
   white-space: nowrap;
 }
 
@@ -3518,48 +3740,83 @@ button.comp-hud-stop {
   border: 1px solid color-mix(in oklab, var(--brand-accent) 40%, transparent);
 }
 
+.comp-live-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  border: 1px solid var(--hairline);
+  background: color-mix(in oklab, var(--raised) 86%, transparent);
+  color: var(--secondary);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-icon-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-icon, 0.92));
+}
+
+.comp-live-icon-btn.is-guide-test {
+  border-color: color-mix(in oklab, var(--status-accepted) 34%, var(--hairline));
+  background: color-mix(in oklab, var(--status-accepted) 10%, var(--raised));
+  color: var(--status-accepted);
+}
+
 .comp-live-action-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 10px;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--raised);
   color: var(--text);
   font-size: var(--text-caption);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   white-space: nowrap;
   transition:
     background var(--motion-feedback) var(--ease-standard),
-    border-color var(--motion-feedback) var(--ease-standard);
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-action-btn:active:not(:disabled) {
+  transform: scale(var(--press-scale-pill, 0.97));
+}
+
+.comp-live-action-btn.is-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--secondary);
+  padding: 0 10px;
 }
 
 .comp-live-action-btn.is-promote {
-  border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 10%, var(--raised));
-  color: var(--brand-accent);
+  border-color: transparent;
+  background: var(--button);
+  color: var(--button-text);
+  font-weight: var(--weight-semibold);
 }
 
 .comp-live-action-btn.is-loop-start {
   border-color: transparent;
   background: var(--button);
   color: var(--button-text);
-  font-weight: 600;
+  font-weight: var(--weight-semibold);
 }
 
 .comp-live-action-btn.is-loop-stop {
-  border-color: color-mix(in oklab, var(--status-error) 38%, var(--border));
-  background: color-mix(in oklab, var(--status-error) 12%, var(--raised));
-  color: var(--status-error);
-  font-weight: 600;
-}
-
-.comp-live-action-btn.is-guide-test {
-  border-color: color-mix(in oklab, var(--status-accepted) 36%, var(--border));
-  background: color-mix(in oklab, var(--status-accepted) 10%, var(--raised));
-  color: var(--status-accepted);
+  border-color: transparent;
+  background: var(--status-error);
+  color: #ffffff;
+  font-weight: var(--weight-semibold);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -3567,20 +3824,46 @@ button.comp-hud-stop {
     background: var(--hover);
     border-color: var(--border-strong);
   }
+  .comp-live-action-btn.is-ghost:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: transparent;
+    color: var(--text);
+  }
+  .comp-live-action-btn.is-promote:hover:not(:disabled),
   .comp-live-action-btn.is-loop-start:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--button) 88%, var(--text));
+    background: var(--btn-primary-hover, color-mix(in oklab, var(--button) 88%, var(--text)));
     border-color: transparent;
   }
   .comp-live-action-btn.is-loop-stop:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--status-error) 18%, var(--raised));
-    border-color: color-mix(in oklab, var(--status-error) 52%, var(--border));
+    background: color-mix(in oklab, var(--status-error) 88%, #000000);
+    border-color: transparent;
   }
-  .comp-live-action-btn.is-guide-test:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--status-accepted) 16%, var(--raised));
+  .comp-live-icon-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
+  .comp-live-icon-btn.is-guide-test:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--status-accepted) 18%, var(--raised));
     border-color: color-mix(in oklab, var(--status-accepted) 48%, var(--border));
+    color: var(--status-accepted);
   }
   .comp-live-seg-btn:hover:not(.is-active, :disabled) {
     color: var(--text);
+  }
+}
+
+@container comp-pane (max-width: 620px) {
+  .comp-live-dock-anchor {
+    bottom: calc(50px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
+  }
+  .comp-live-bar {
+    border-radius: var(--radius-composer);
+    padding: 6px 8px;
+    gap: 5px;
+  }
+  .comp-live-sep {
+    display: none;
   }
 }
 
@@ -3589,7 +3872,11 @@ button.comp-hud-stop {
   .comp-live-action-btn {
     min-height: 44px;
     height: auto;
-    padding: 0 12px;
+    padding: 0 13px;
+  }
+  .comp-live-icon-btn {
+    width: 44px;
+    height: 44px;
   }
 }
 
@@ -3597,12 +3884,21 @@ button.comp-hud-stop {
 :root[data-pointer="coarse"] .comp-live-action-btn {
   min-height: 44px;
   height: auto;
-  padding: 0 12px;
+  padding: 0 13px;
+}
+
+:root[data-pointer="coarse"] .comp-live-icon-btn {
+  width: 44px;
+  height: 44px;
 }
 
 @media (max-height: 680px) {
+  .comp-live-dock-anchor {
+    bottom: calc(12px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
+    gap: 6px;
+  }
   .comp-live-bar {
-    padding: 3px 6px;
-    gap: 4px;
+    padding: 4px 7px;
+    gap: 5px;
   }
 }
