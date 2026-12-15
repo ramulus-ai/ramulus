@@ -30,7 +30,14 @@ import { useT } from "../i18n.tsx";
 import { AgentMark, FileIcon, Icon, ProviderLogo } from "../icons.tsx";
 import { agentNativeSessions, nativeSessionKey } from "../model/native-sessions.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
-import { findWorktreeParent, formatWorkspacePath, indexAgents, isRemote, rootOf } from "../model/tree.ts";
+import {
+  findWorktreeParent,
+  formatWorkspacePath,
+  indexAgents,
+  isRemote,
+  resolveLatestCoordinationAssignment,
+  rootOf,
+} from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { type Seats, useFormTier, useShell, useStageSplitCapability } from "../shell/context.ts";
@@ -2151,7 +2158,7 @@ const AgentStructure = memo(function AgentStructure({
   }, [assignments, idx]);
 
   const relatedWorktrees = useMemo(() => {
-    if (!a) return [];
+    if (!visible || !a) return [];
     const idxOwn = buildAgentOwnershipIndex({
       agents,
       workspaces,
@@ -2159,7 +2166,7 @@ const AgentStructure = memo(function AgentStructure({
       t,
     });
     return idxOwn.relatedWorktreesByAgent.get(a.id) ?? [];
-  }, [a, agents, assignments, t, workspaces]);
+  }, [a, agents, assignments, t, visible, workspaces]);
 
   if (!a)
     return (
@@ -2199,10 +2206,34 @@ const AgentStructure = memo(function AgentStructure({
   })();
 
   const fork = a.forkOf ? idx.byId.get(a.forkOf) : undefined;
-  const relatedAsgn = (assignments ?? []).find(
-    (asgn) =>
-      asgn.rootAgent.agentId === treeRoot.id || asgn.fromAgent.agentId === a.id || asgn.toAgent?.agentId === a.id,
-  );
+  const relatedAsgn =
+    resolveLatestCoordinationAssignment(a, assignments) ??
+    (treeRoot.id !== a.id ? resolveLatestCoordinationAssignment(treeRoot, assignments) : null);
+
+  const remoteAssignmentStatusLabel = (status: Assignment["status"]): string => {
+    switch (status) {
+      case "pending_deps":
+        return t("orch.status.pending_deps");
+      case "queued":
+        return t("orch.status.queued");
+      case "pending_gate":
+        return t("orch.status.pending_gate");
+      case "running":
+        return t("orch.status.running");
+      case "blocked":
+        return t("orch.status.waiting");
+      case "completed":
+        return t("orch.status.completed");
+      case "partial":
+        return t("orch.report.partial");
+      case "failed":
+        return t("orch.status.failed");
+      case "cancelled":
+        return t("orch.status.cancelled");
+      default:
+        return t("orch.status.unknown");
+    }
+  };
 
   const rows: ReactNode[] = [];
   const seenIds = new Set<string>();
@@ -2233,6 +2264,9 @@ const AgentStructure = memo(function AgentStructure({
         <button
           key={`remote:${remoteAsgn.id}`}
           type="button"
+          role="treeitem"
+          tabIndex={-1}
+          aria-level={d + 2}
           className="struct-row struct-remote-row"
           style={{ paddingInlineStart: `${Math.min(d + 1, 5) * 14 + 8}px` }}
           onClick={() => api.openTab(graphKey(remoteAsgn.coordinationId), { dest: "workbench", beside: true })}
@@ -2241,7 +2275,7 @@ const AgentStructure = memo(function AgentStructure({
           <span className="ell">{remoteAsgn.title}</span>
           <HostChip source={src} fallbackName={hostLabel} />
           <span className={`tag${remoteAsgn.status === "blocked" || remoteAsgn.status === "failed" ? " err" : ""}`}>
-            {remoteAsgn.status}
+            {remoteAssignmentStatusLabel(remoteAsgn.status)}
           </span>
         </button>,
       );
@@ -2411,7 +2445,12 @@ const AgentStructure = memo(function AgentStructure({
               </button>
             ) : null}
           </div>
-          <div className="ftree struct-tree" role="tree" aria-label={t("right.structure")}>
+          <div
+            className="ftree struct-tree"
+            role="tree"
+            aria-label={t("right.structure")}
+            onKeyDown={(ev) => treeKeyDown(ev)}
+          >
             {rows}
           </div>
         </section>
@@ -2669,7 +2708,10 @@ const AgentStructure = memo(function AgentStructure({
                   tagTone="accent"
                   openHint={t("right.sessionOpenHint")}
                   onOpen={() => {
-                    openRamulusUri(api, formatNativeSessionUri(s.executor, s.nativeId));
+                    openRamulusUri(
+                      api,
+                      formatNativeSessionUri(s.executor, s.nativeId, agentWs?.hostId ?? agentHostSource?.host?.id),
+                    );
                   }}
                 />
               ))}
@@ -2830,7 +2872,7 @@ const AgentStructure = memo(function AgentStructure({
                       </div>
                     ) : (
                       <div className="struct-router-disclosure">
-                        <div className="struct-router-toggle" title="ramulus-env">
+                        <div className="struct-router-toggle is-static" title="ramulus-env">
                           <Icon name="puzzle" cls="xs struct-router-ic" />
                           <span className="struct-router-label">{t("right.builtinSkills")}</span>
                           <span className="struct-count-pill">{t("context.builtinOff")}</span>
@@ -2966,7 +3008,8 @@ const StructureAgentRow = memo(function StructureAgentRow({
           </span>
           {branch ? (
             <span className="struct-branch mono" title={branch}>
-              ⎇ {branch}
+              <Icon name="branch" cls="xs" />
+              <span className="ell">{branch}</span>
             </span>
           ) : null}
         </span>
