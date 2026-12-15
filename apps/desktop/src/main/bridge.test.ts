@@ -69,8 +69,11 @@ const native = vi.hoisted(() => {
     setLoginItemSettings: vi.fn(),
     setDockBadge: vi.fn(),
     setBadgeCount: vi.fn(),
-    registerGlobalShortcut: vi.fn(() => true),
-    unregisterGlobalShortcut: vi.fn(),
+    registerGlobalShortcut: vi.fn<(acc: string, cb: () => void) => boolean>(() => true),
+    unregisterGlobalShortcut: vi.fn<(acc: string) => void>(),
+    computerEmergencyStop: vi.fn<
+      (sessionId?: string | "all", reason?: string, signal?: AbortSignal) => Promise<{ stoppedCount: number }>
+    >(async () => ({ stoppedCount: 1 })),
     crashReporterStart: vi.fn(),
     traySetToolTip: vi.fn(),
     traySetTitle: vi.fn(),
@@ -151,11 +154,37 @@ const native = vi.hoisted(() => {
     setVisibleOnAllWorkspaces: vi.fn(),
     setAlwaysOnTop: vi.fn(),
   };
+  const liveCapsuleWebContents = {
+    mainFrame: { url: "data:text/html;charset=utf-8,live-capsule" },
+    on: vi.fn(),
+    once: vi.fn(),
+    send: vi.fn(),
+    isLoading: vi.fn(() => false),
+    setWindowOpenHandler: vi.fn(),
+    session: { setPermissionRequestHandler: vi.fn(), setPermissionCheckHandler: vi.fn() },
+  };
+  const liveCapsuleWin = {
+    webContents: liveCapsuleWebContents,
+    isDestroyed: vi.fn(() => false),
+    isVisible: vi.fn(() => false),
+    on: vi.fn(),
+    once: vi.fn(),
+    show: vi.fn(),
+    showInactive: vi.fn(),
+    hide: vi.fn(),
+    focus: vi.fn(),
+    destroy: vi.fn(),
+    loadURL: vi.fn(),
+    setPosition: vi.fn(),
+    setVisibleOnAllWorkspaces: vi.fn(),
+    setAlwaysOnTop: vi.fn(),
+  };
   return {
     handlers,
     events,
     win,
     quickEntryWin,
+    liveCapsuleWin,
     effects,
     event,
     invoke,
@@ -203,6 +232,8 @@ vi.mock("electron", () => ({
     constructor(opts?: { title?: string }) {
       if (opts?.title === "Ramulus Quick Entry" || opts?.title === "Ramulus 快捷入口") {
         Object.assign(this, native.quickEntryWin);
+      } else if (opts?.title === "Ramulus Live") {
+        Object.assign(this, native.liveCapsuleWin);
       } else {
         native.win.isDestroyed.mockReturnValue(false);
         Object.assign(this, native.win);
@@ -210,6 +241,7 @@ vi.mock("electron", () => ({
     }
     static fromWebContents(wc?: unknown) {
       if (wc === native.quickEntryWin.webContents) return native.quickEntryWin;
+      if (wc === native.liveCapsuleWin.webContents) return native.liveCapsuleWin;
       return native.win;
     }
     static getAllWindows() {
@@ -301,7 +333,7 @@ vi.mock("@ramulus/client/desktop-main", () => ({
     getSystemDoctor: vi.fn(async () => null),
     notifyPowerResume: vi.fn(async () => ({ ok: true, woken: 0, scheduled: 0 })),
     notifyPowerSuspend: vi.fn(async () => ({ ok: true })),
-    computer: { emergencyStop: vi.fn(async () => ({ stoppedCount: 0 })) },
+    computer: { emergencyStop: native.effects.computerEmergencyStop },
   }),
 }));
 vi.mock("./host-bindings.ts", () => ({
@@ -390,6 +422,7 @@ describe("Desktop renderer bridge", () => {
     native.effects.getMediaAccessStatus.mockReturnValue("not-determined");
     native.effects.getDesktopSources.mockResolvedValue([]);
     native.effects.registerGlobalShortcut.mockReturnValue(true);
+    native.effects.computerEmergencyStop.mockResolvedValue({ stoppedCount: 1 });
     native.effects.saveDialog.mockResolvedValue({ canceled: true, filePath: "" });
   });
 
@@ -398,6 +431,7 @@ describe("Desktop renderer bridge", () => {
       "applyLocalHost",
       "browser",
       "cancelDeferredRestartLocalHost",
+      "computerLive",
       "consumePendingDeepLinks",
       "deferRestartLocalHost",
       "desktop",
@@ -735,6 +769,12 @@ describe("Desktop renderer bridge", () => {
       await expect(bridge.systemPermissions.resetPermission?.("screen_recording")).rejects.toThrow("untrusted sender");
       await expect(bridge.systemPermissions.relaunchApp?.()).rejects.toThrow("untrusted sender");
       await expect(bridge.refreshComputerRuntime()).rejects.toThrow("untrusted sender");
+      await expect(bridge.computerLive.showCapsule({ status: "guide" })).rejects.toThrow("untrusted sender");
+      await expect(bridge.computerLive.hideCapsule()).rejects.toThrow("untrusted sender");
+      await expect(bridge.computerLive.updateCapsuleState({ voiceLevel: 0.5 })).rejects.toThrow("untrusted sender");
+      await expect(bridge.computerLive.setEmergencyShortcut("CommandOrControl+Shift+E")).rejects.toThrow(
+        "untrusted sender",
+      );
       await expect(bridge.revealPath(workspace)).rejects.toThrow("untrusted sender");
       await expect(bridge.setWindowAppearance("dark")).rejects.toThrow("untrusted sender");
       await expect(bridge.getWindowFullscreen()).rejects.toThrow("untrusted sender");
@@ -1214,5 +1254,75 @@ describe("Desktop renderer bridge", () => {
     await expect(bridge.consumePendingDeepLinks()).resolves.toEqual([
       { url: "ramulus://companion/primary", companionId: "primary" },
     ]);
+  });
+
+  it("bridges Computer Live capsule lifecycle and global emergency stop shortcut safely", async () => {
+    native.liveCapsuleWin.showInactive.mockClear();
+    native.liveCapsuleWin.focus.mockClear();
+    native.liveCapsuleWin.hide.mockClear();
+    native.liveCapsuleWin.webContents.send.mockClear();
+    native.win.webContents.send.mockClear();
+
+    const shown = await bridge.computerLive.showCapsule({
+      sessionId: "live-1",
+      status: "guide",
+      voiceLevel: 0.4,
+      voiceActive: true,
+    });
+    expect(shown).toMatchObject({
+      sessionId: "live-1",
+      status: "guide",
+      subMode: "guide",
+      voiceLevel: 0.4,
+      voiceActive: true,
+    });
+    expect(native.liveCapsuleWin.showInactive).toHaveBeenCalledTimes(1);
+    expect(native.liveCapsuleWin.focus).not.toHaveBeenCalled();
+
+    const updated = await bridge.computerLive.updateCapsuleState({
+      status: "act",
+      voiceLevel: 0.85,
+    });
+    expect(updated).toMatchObject({ status: "act", subMode: "act", voiceLevel: 0.85 });
+
+    // Rebind the global emergency stop shortcut and trigger its OS callback
+    const rebound = await bridge.computerLive.setEmergencyShortcut("CommandOrControl+Shift+E");
+    expect(rebound).toEqual({
+      registered: true,
+      accelerator: "CommandOrControl+Shift+E",
+      error: null,
+    });
+    const shortcutCall = native.effects.registerGlobalShortcut.mock.calls.find(
+      ([acc]) => acc === "CommandOrControl+Shift+E",
+    );
+    expect(shortcutCall).toBeDefined();
+    const triggerCb = shortcutCall?.[1] as (() => void) | undefined;
+    expect(triggerCb).toBeTypeOf("function");
+
+    triggerCb?.();
+    await vi.waitFor(() => {
+      expect(native.effects.computerEmergencyStop).toHaveBeenCalledWith(
+        "all",
+        "desktop_global_shortcut",
+        expect.any(AbortSignal),
+      );
+    });
+    expect(native.win.webContents.send).toHaveBeenCalledWith(
+      "computer:emergency-stop-triggered",
+      expect.objectContaining({
+        sessionId: "all",
+        reason: "desktop_global_shortcut",
+        source: "global_shortcut",
+      }),
+    );
+    expect(native.liveCapsuleWin.webContents.send).toHaveBeenLastCalledWith(
+      "ramulus:live-capsule-state",
+      expect.objectContaining({
+        state: expect.objectContaining({ status: "stopped", voiceLevel: 0, voiceActive: false }),
+      }),
+    );
+
+    await bridge.computerLive.hideCapsule();
+    expect(native.liveCapsuleWin.hide).toHaveBeenCalledTimes(1);
   });
 });

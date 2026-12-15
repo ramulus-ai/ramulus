@@ -2899,7 +2899,710 @@ button.comp-hud-stop {
 
 @media (prefers-reduced-motion: reduce) {
   .comp-copilot-drawer,
-  .comp-observe-hint {
+  .comp-observe-hint,
+  .comp-live-bar,
+  .comp-live-seg-btn,
+  .comp-live-action-btn,
+  .comp-dual-card,
+  .comp-playbook-card,
+  .comp-live-engine-card {
     transition: none;
+  }
+}
+
+/* ── Dual-Mode Overview Cards & Live Co-Presence Settings ───────────────── */
+.comp-dual-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container settings (max-width: 680px) {
+  .comp-dual-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .comp-dual-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.comp-dual-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-dual-card.is-active {
+  border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+}
+
+.comp-dual-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.comp-dual-ic {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
+  color: var(--brand-accent);
+}
+
+.comp-dual-ic.is-live {
+  background: color-mix(in oklab, var(--status-accepted) 14%, var(--inset));
+  color: var(--status-accepted);
+}
+
+.comp-dual-titles {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.comp-dual-titles b {
+  font-size: var(--text-nav);
+  color: var(--text);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comp-dual-titles > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.comp-dual-head > button,
+.comp-dual-head > .pill {
+  flex: none;
+}
+
+.comp-dual-desc {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.comp-dual-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+
+.comp-live-warn {
+  border-color: color-mix(in oklab, var(--status-attention) 48%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 10%, var(--raised));
+  color: var(--text);
+}
+
+.comp-live-muted {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  margin: 0;
+  line-height: 1.45;
+}
+
+/* ── Everyday Consumer Workflow Playbook (3-card 1-click strip) ─────────── */
+.comp-playbook-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.comp-playbook-lead {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.comp-playbook-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container settings (max-width: 720px) {
+  .comp-playbook-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .comp-playbook-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.comp-playbook-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comp-playbook-card:hover {
+    border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+    background: color-mix(in oklab, var(--brand-accent) 3%, var(--raised));
+  }
+}
+
+.comp-playbook-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.comp-playbook-ic {
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.comp-playbook-ic.is-guide {
+  background: color-mix(in oklab, var(--status-accepted) 15%, var(--inset));
+  color: var(--status-accepted);
+}
+
+.comp-playbook-ic.is-act {
+  background: color-mix(in oklab, var(--brand-accent) 14%, var(--inset));
+  color: var(--brand-accent);
+}
+
+.comp-playbook-ic.is-bg {
+  background: color-mix(in oklab, var(--secondary) 12%, var(--inset));
+  color: var(--text);
+}
+
+.comp-playbook-title {
+  font-size: var(--text-nav);
+  color: var(--text);
+  line-height: 1.3;
+}
+
+.comp-playbook-desc {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.comp-playbook-foot {
+  margin-top: auto;
+  padding-top: 4px;
+  display: flex;
+  align-items: center;
+}
+
+/* ── Live Engine & Optional Realtime API Upgrade Card ───────────────────── */
+.comp-live-engine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--status-accepted) 32%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 4%, var(--raised));
+  transition:
+    border-color var(--motion-feedback) var(--ease-standard),
+    background var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-engine-card[data-tier="realtime"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 38%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+}
+
+.comp-live-engine-status,
+.comp-live-engine-hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.comp-live-engine-hero {
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--status-accepted) 38%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 7%, var(--raised));
+}
+
+.comp-live-engine-hero[data-tier="realtime"] {
+  border-color: color-mix(in oklab, var(--brand-accent) 42%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 7%, var(--raised));
+}
+
+.comp-live-engine-hero-ic {
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in oklab, var(--status-accepted) 16%, var(--raised));
+  color: var(--status-accepted);
+}
+
+.comp-live-engine-card[data-tier="realtime"] .comp-live-engine-hero-ic,
+.comp-live-engine-hero[data-tier="realtime"] .comp-live-engine-hero-ic {
+  background: color-mix(in oklab, var(--brand-accent) 16%, var(--raised));
+  color: var(--brand-accent);
+}
+
+.comp-live-engine-hero-copy {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.comp-live-engine-hero-copy b {
+  font-size: var(--text-meta);
+  color: var(--text);
+  line-height: 1.35;
+}
+
+.comp-live-engine-hero-copy > span,
+.comp-live-engine-desc {
+  margin: 0;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.comp-live-engine-head-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.comp-live-key-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.comp-live-upgrade-disc {
+  margin-top: 2px;
+}
+
+.comp-live-engine-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.comp-live-provider-seg {
+  flex-wrap: wrap;
+}
+
+.comp-live-engine-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.comp-live-field-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@container settings (max-width: 680px) {
+  .comp-live-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 760px) {
+  .comp-live-field-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.comp-live-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.comp-live-field > span {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--secondary);
+}
+
+.comp-live-engine-acts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+/* ── Live Co-Presence Guided Wizard Kill-Switch Rehearsal ───────────────── */
+.comp-live-rehearsal {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 42%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 8%, var(--raised));
+}
+
+.comp-live-rehearsal[data-verified="true"] {
+  border-color: color-mix(in oklab, var(--status-accepted) 46%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 9%, var(--raised));
+}
+
+.comp-live-rehearsal-ic {
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-round);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  background: color-mix(in oklab, var(--status-attention) 18%, var(--raised));
+  color: var(--status-attention);
+}
+
+.comp-live-rehearsal[data-verified="true"] .comp-live-rehearsal-ic {
+  background: color-mix(in oklab, var(--status-accepted) 18%, var(--raised));
+  color: var(--status-accepted);
+}
+
+.comp-live-rehearsal-copy {
+  flex: 1;
+  min-width: 170px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.comp-live-rehearsal-copy b {
+  font-size: var(--text-meta);
+  color: var(--text);
+}
+
+.comp-live-rehearsal-kbd {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* ── L3 Closed-Loop Latency Telemetry Drawer ────────────────────────────── */
+.comp-loop-empty {
+  margin: 4px 0 2px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+
+.comp-loop-stage-row {
+  grid-template-columns: 96px minmax(0, 1fr) 72px;
+}
+
+.comp-loop-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.comp-loop-recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 172px;
+  overflow-y: auto;
+}
+
+.comp-loop-recent-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  background: var(--raised);
+  font-size: var(--text-caption);
+}
+
+.comp-loop-recent-action {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+}
+
+.comp-loop-mode-tag {
+  flex: none;
+  font-size: var(--text-micro);
+}
+
+.comp-loop-recent-ms {
+  flex: none;
+  color: var(--secondary);
+  font-weight: 500;
+}
+
+/* ── Stage Compact Responsive Live Mode Pill Bar ────────────────────────── */
+.comp-live-bar {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  max-width: min(100%, 840px);
+  padding: 4px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  contain: layout style;
+}
+
+.comp-live-engine-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  border: 1px solid var(--hairline);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  max-width: 280px;
+}
+
+.comp-live-engine-pill.is-realtime {
+  border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--hairline));
+  background: color-mix(in oklab, var(--brand-accent) 9%, var(--inset));
+}
+
+.comp-live-engine-sep {
+  color: var(--muted);
+}
+
+.comp-live-engine-state {
+  color: var(--secondary);
+  font-weight: 500;
+}
+
+.comp-live-transcript {
+  max-width: 140px;
+  padding-left: 4px;
+  border-left: 1px solid var(--hairline);
+  color: var(--secondary);
+  font-weight: 400;
+}
+
+@media (max-width: 560px) {
+  .comp-live-transcript {
+    display: none;
+  }
+}
+
+.comp-live-pill-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.comp-live-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
+  border: 1px solid var(--hairline);
+}
+
+.comp-live-seg-btn {
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--secondary);
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-seg-btn.is-active {
+  background: var(--button);
+  color: var(--button-text);
+}
+
+.comp-live-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-micro);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.comp-live-status-pill.is-preempted {
+  background: color-mix(in oklab, var(--status-attention) 16%, var(--raised));
+  color: var(--status-attention);
+  border: 1px solid color-mix(in oklab, var(--status-attention) 40%, transparent);
+}
+
+.comp-live-status-pill.is-barge {
+  background: color-mix(in oklab, var(--brand-accent) 16%, var(--raised));
+  color: var(--brand-accent);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 40%, transparent);
+}
+
+.comp-live-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--raised);
+  color: var(--text);
+  font-size: var(--text-caption);
+  font-weight: 500;
+  white-space: nowrap;
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-action-btn.is-promote {
+  border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--border));
+  background: color-mix(in oklab, var(--brand-accent) 10%, var(--raised));
+  color: var(--brand-accent);
+}
+
+.comp-live-action-btn.is-loop-start {
+  border-color: transparent;
+  background: var(--button);
+  color: var(--button-text);
+  font-weight: 600;
+}
+
+.comp-live-action-btn.is-loop-stop {
+  border-color: color-mix(in oklab, var(--status-error) 38%, var(--border));
+  background: color-mix(in oklab, var(--status-error) 12%, var(--raised));
+  color: var(--status-error);
+  font-weight: 600;
+}
+
+.comp-live-action-btn.is-guide-test {
+  border-color: color-mix(in oklab, var(--status-accepted) 36%, var(--border));
+  background: color-mix(in oklab, var(--status-accepted) 10%, var(--raised));
+  color: var(--status-accepted);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-action-btn:hover:not(:disabled) {
+    background: var(--hover);
+    border-color: var(--border-strong);
+  }
+  .comp-live-action-btn.is-loop-start:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--button) 88%, var(--text));
+    border-color: transparent;
+  }
+  .comp-live-action-btn.is-loop-stop:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--status-error) 18%, var(--raised));
+    border-color: color-mix(in oklab, var(--status-error) 52%, var(--border));
+  }
+  .comp-live-action-btn.is-guide-test:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--status-accepted) 16%, var(--raised));
+    border-color: color-mix(in oklab, var(--status-accepted) 48%, var(--border));
+  }
+  .comp-live-seg-btn:hover:not(.is-active, :disabled) {
+    color: var(--text);
+  }
+}
+
+@media (pointer: coarse) {
+  .comp-live-seg-btn,
+  .comp-live-action-btn {
+    min-height: 44px;
+    height: auto;
+    padding: 0 12px;
+  }
+}
+
+:root[data-pointer="coarse"] .comp-live-seg-btn,
+:root[data-pointer="coarse"] .comp-live-action-btn {
+  min-height: 44px;
+  height: auto;
+  padding: 0 12px;
+}
+
+@media (max-height: 680px) {
+  .comp-live-bar {
+    padding: 3px 6px;
+    gap: 4px;
   }
 }

@@ -1,6 +1,6 @@
 // Lightweight local Host client for Electron main process (zero Zod / zero Workbench projections).
 // Keeps main-process bundle lean while honoring ARCHITECTURE.md (all clients reach Host via @ramulus/client).
-import type { Snapshot, SystemDoctorReport } from "@ramulus/core";
+import type { ComputerSettings, Snapshot, SystemDoctorReport } from "@ramulus/core";
 
 export interface DesktopLocalHostClientOptions {
   baseUrl: string;
@@ -15,6 +15,12 @@ export interface DesktopLocalHostClient {
   computer: {
     emergencyStop(sessionId?: string | "all", reason?: string, signal?: AbortSignal): Promise<{ stoppedCount: number }>;
     closeSession(sessionId: string | "all", signal?: AbortSignal): Promise<void>;
+    getSettings?(signal?: AbortSignal): Promise<ComputerSettings>;
+    triggerBargeIn?(
+      sessionId: string,
+      reason?: string,
+      signal?: AbortSignal,
+    ): Promise<{ ok: true; sessionId: string; paused: boolean }>;
   };
 }
 
@@ -95,6 +101,16 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
           throw new Error(`Host request failed (${res.status} closeSession)`);
         }
       },
+      getSettings: (signal) => requestJson<ComputerSettings>("/api/computer/settings", { signal }),
+      triggerBargeIn: (sessionId, reason, signal) =>
+        requestJson<{ ok: true; sessionId: string; paused: boolean }>(
+          `/api/computer/sessions/${encodeURIComponent(sessionId)}/barge-in`,
+          {
+            method: "POST",
+            body: JSON.stringify(reason !== undefined ? { reason } : {}),
+            signal,
+          },
+        ),
     },
   };
 }

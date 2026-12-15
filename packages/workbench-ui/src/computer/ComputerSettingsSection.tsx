@@ -1,22 +1,64 @@
-// L2 Settings › Host › Ramulus Computer (5 visual groups + Adaptive Cursor live preview)
+// L2 Settings › Host › Ramulus Computer (Dual-Mode overview, Everyday Playbook, Live Engine,
+// Live Safety + collapsed tuning, Isolation, Streaming, Mobile, Safety, Adaptive Cursor)
 // and collapsed L3 Advanced & Performance Tuning drawer with live telemetry & Reset to Defaults.
-import { type ComputerSettings, DEFAULT_COMPUTER_SETTINGS } from "@ramulus/core";
-import { useEffect, useRef, useState } from "react";
+import {
+  type ComputerLiveCredentialsStatus,
+  type ComputerLiveCredentialsUpdateRequest,
+  type ComputerLiveRunnerProvider,
+  type ComputerLiveSubMode,
+  type ComputerSettings,
+  DEFAULT_COMPUTER_SETTINGS,
+} from "@ramulus/core";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, Kbd } from "../icons.tsx";
 import { Row, Seg, SetSection } from "../settings/controls.tsx";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { WizardOptionCard, WizardOptionGroup, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
+import { computerKey } from "../workbench/keys.ts";
 import type { ComputerStreamTelemetry } from "./ComputerCanvas.tsx";
+import { openComputerLiveWizard } from "./ComputerLiveWizard.tsx";
 import { getLatestComputerTelemetry, subscribeComputerTelemetry } from "./ComputerTabView.tsx";
+import { ComputerTelemetryDrawer } from "./ComputerTelemetryDrawer.tsx";
 import { openComputerWizard } from "./ComputerWizard.tsx";
 import { cursorHotspotOffset, VectorCursorSvg } from "./GestureCursorEngine.tsx";
 
 const SLIDER_SAVE_DEBOUNCE_MS = 200;
+
+interface ComputerLiveCredentialsClientExt {
+  getLiveCredentials?: (signal?: AbortSignal) => Promise<ComputerLiveCredentialsStatus>;
+  updateLiveCredentials?: (
+    patch: ComputerLiveCredentialsUpdateRequest,
+    signal?: AbortSignal,
+  ) => Promise<ComputerLiveCredentialsStatus>;
+}
+
+const DEFAULT_LIVE_CREDENTIALS: ComputerLiveCredentialsStatus = {
+  preferredProvider: "auto",
+  standardFallbackReady: true,
+  openai: {
+    configured: false,
+    primaryMasked: null,
+    fallbackConfigured: false,
+    fallbackMasked: null,
+    baseUrl: null,
+    realtimeUrl: null,
+    source: "none",
+  },
+  gemini: {
+    configured: false,
+    primaryMasked: null,
+    source: "none",
+  },
+  openVlm: {
+    configured: false,
+    endpointUrl: null,
+  },
+};
 
 export function ComputerSettingsSection({ connected }: { connected: boolean }) {
   const api = useShell();
@@ -30,6 +72,18 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
   const [newBlockedApp, setNewBlockedApp] = useState("");
   const [telemetry, setTelemetry] = useState<ComputerStreamTelemetry | null>(() => getLatestComputerTelemetry());
   const [previewCursor, setPreviewCursor] = useState({ x: 0.56, y: 0.48, rot: 0, clicked: false });
+  const [launchingPlaybook, setLaunchingPlaybook] = useState<ComputerLiveSubMode | null>(null);
+  const [liveCreds, setLiveCreds] = useState<ComputerLiveCredentialsStatus>(DEFAULT_LIVE_CREDENTIALS);
+  const [credProvider, setCredProvider] = useState<ComputerLiveRunnerProvider>("auto");
+  const [openaiPrimaryDraft, setOpenaiPrimaryDraft] = useState("");
+  const [openaiFallbackDraft, setOpenaiFallbackDraft] = useState("");
+  const [openaiBaseUrlDraft, setOpenaiBaseUrlDraft] = useState("");
+  const [openaiRealtimeUrlDraft, setOpenaiRealtimeUrlDraft] = useState("");
+  const [geminiKeyDraft, setGeminiKeyDraft] = useState("");
+  const [openVlmUrlDraft, setOpenVlmUrlDraft] = useState("");
+  const [openVlmKeyDraft, setOpenVlmKeyDraft] = useState("");
+  const [savingCreds, setSavingCreds] = useState(false);
+  const syncedShortcutRef = useRef<string | null>(null);
   const prevPreviewXRef = useRef(0.56);
   const mountedRef = useRef(true);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -121,8 +175,207 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     commit({ ...settingsRef.current, safety: { ...settingsRef.current.safety, ...p } }, opts);
   const patchCursor = (p: Partial<ComputerSettings["cursor"]>) =>
     commit({ ...settingsRef.current, cursor: { ...settingsRef.current.cursor, ...p } });
+  const patchLive = (p: Partial<ComputerSettings["live"]>, opts?: { debounce?: boolean }) =>
+    commit(
+      {
+        ...settingsRef.current,
+        live: { ...(settingsRef.current.live ?? DEFAULT_COMPUTER_SETTINGS.live), ...p },
+      },
+      opts,
+    );
   const patchAdvanced = (p: Partial<ComputerSettings["advanced"]>, opts?: { debounce?: boolean }) =>
     commit({ ...settingsRef.current, advanced: { ...settingsRef.current.advanced, ...p } }, opts);
+
+  const live = settings.live ?? DEFAULT_COMPUTER_SETTINGS.live;
+
+  // Keep Desktop's OS-level global emergency shortcut synced with Host ComputerSettings on load & update.
+  useEffect(() => {
+    const shortcut = live.globalEmergencyShortcut?.trim();
+    const setEmergencyShortcut = api.platform.computerLive?.setEmergencyShortcut;
+    if (!connected || !shortcut || typeof setEmergencyShortcut !== "function") return;
+    if (syncedShortcutRef.current === shortcut) return;
+    syncedShortcutRef.current = shortcut;
+    void setEmergencyShortcut(shortcut).catch(() => {});
+  }, [api.platform.computerLive, connected, live.globalEmergencyShortcut]);
+
+  // Load masked Live Realtime credentials status (zero raw secrets ever returned by Host).
+  useEffect(() => {
+    if (!connected) return;
+    const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
+    if (typeof client.getLiveCredentials !== "function") return;
+    const ctrl = new AbortController();
+    void client
+      .getLiveCredentials(ctrl.signal)
+      .then((status) => {
+        if (!mountedRef.current || ctrl.signal.aborted) return;
+        setLiveCreds(status);
+        setCredProvider(status.preferredProvider);
+        setOpenaiBaseUrlDraft(status.openai.baseUrl ?? "");
+        setOpenaiRealtimeUrlDraft(status.openai.realtimeUrl ?? "");
+        setOpenVlmUrlDraft(status.openVlm.endpointUrl ?? "");
+      })
+      .catch(() => {});
+    return () => ctrl.abort();
+  }, [api.host.client.computer, connected]);
+
+  const openLiveSetupWizard = (starterSubMode?: ComputerLiveSubMode) => {
+    const base = settingsRef.current;
+    const prefilled = starterSubMode
+      ? {
+          ...base,
+          live: { ...(base.live ?? DEFAULT_COMPUTER_SETTINGS.live), defaultSubMode: starterSubMode },
+        }
+      : base;
+    openComputerLiveWizard(api, {
+      settings: prefilled,
+      onConfirm: (next) => {
+        commit(next);
+        const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
+        if (typeof client.getLiveCredentials === "function") {
+          void client
+            .getLiveCredentials()
+            .then((status) => {
+              if (!mountedRef.current) return;
+              setLiveCreds(status);
+              setCredProvider(status.preferredProvider);
+            })
+            .catch(() => {});
+        }
+      },
+    });
+  };
+
+  const quickLaunchLive = async (subMode: ComputerLiveSubMode) => {
+    if (!connected || launchingPlaybook) return;
+    if (!live.enabled) {
+      openLiveSetupWizard(subMode);
+      return;
+    }
+    setLaunchingPlaybook(subMode);
+    try {
+      const targets = await api.host.client.computer.listTargets();
+      if (!mountedRef.current) return;
+      const preferredTarget = targets.find((x) => x.kind === "display") ?? targets[0];
+      if (!preferredTarget) {
+        openComputerWizard(api);
+        return;
+      }
+      const session = await api.host.client.computer.openSession(preferredTarget.id, {
+        workspaceId: api.ui.getState().ws ?? null,
+        mode: "live",
+        liveSubMode: subMode,
+      });
+      if (!mountedRef.current) return;
+      api.openTab(computerKey(session.id), { dest: "workbench", beside: true });
+      api.overlays.toast(
+        t(subMode === "guide" ? "computer.settings.playbook.launchedGuide" : "computer.settings.playbook.launchedAct"),
+        { kind: "ok" },
+      );
+    } catch (err) {
+      if (mountedRef.current) {
+        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      }
+    } finally {
+      if (mountedRef.current) setLaunchingPlaybook(null);
+    }
+  };
+
+  const handleSaveCredentials = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!connected || savingCreds) return;
+    const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
+    if (typeof client.updateLiveCredentials !== "function") return;
+    setSavingCreds(true);
+    try {
+      const patch: ComputerLiveCredentialsUpdateRequest = {
+        preferredProvider: credProvider,
+      };
+      if (openaiPrimaryDraft.trim()) patch.openaiPrimaryKey = openaiPrimaryDraft.trim();
+      if (openaiFallbackDraft.trim()) patch.openaiFallbackKey = openaiFallbackDraft.trim();
+      if (openaiBaseUrlDraft.trim() !== (liveCreds.openai.baseUrl ?? "")) {
+        patch.openaiBaseUrl = openaiBaseUrlDraft.trim() || null;
+      }
+      if (openaiRealtimeUrlDraft.trim() !== (liveCreds.openai.realtimeUrl ?? "")) {
+        patch.openaiRealtimeUrl = openaiRealtimeUrlDraft.trim() || null;
+      }
+      if (geminiKeyDraft.trim()) patch.geminiApiKey = geminiKeyDraft.trim();
+      if (openVlmUrlDraft.trim() !== (liveCreds.openVlm.endpointUrl ?? "")) {
+        patch.openVlmEndpointUrl = openVlmUrlDraft.trim() || null;
+      }
+      if (openVlmKeyDraft.trim()) patch.openVlmApiKey = openVlmKeyDraft.trim();
+
+      const updated = await client.updateLiveCredentials(patch);
+      if (!mountedRef.current) return;
+      setLiveCreds(updated);
+      setCredProvider(updated.preferredProvider);
+      setOpenaiPrimaryDraft("");
+      setOpenaiFallbackDraft("");
+      setOpenaiBaseUrlDraft(updated.openai.baseUrl ?? "");
+      setOpenaiRealtimeUrlDraft(updated.openai.realtimeUrl ?? "");
+      setGeminiKeyDraft("");
+      setOpenVlmUrlDraft(updated.openVlm.endpointUrl ?? "");
+      setOpenVlmKeyDraft("");
+      api.overlays.toast(t("computer.settings.liveEngine.savedToast"), { kind: "ok" });
+    } catch (err) {
+      if (mountedRef.current) {
+        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      }
+    } finally {
+      if (mountedRef.current) setSavingCreds(false);
+    }
+  };
+
+  const handleClearCredentials = async () => {
+    if (!connected || savingCreds) return;
+    const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
+    if (typeof client.updateLiveCredentials !== "function") return;
+    setSavingCreds(true);
+    try {
+      const updated = await client.updateLiveCredentials({
+        preferredProvider: "auto",
+        openaiPrimaryKey: null,
+        openaiFallbackKey: null,
+        openaiBaseUrl: null,
+        openaiRealtimeUrl: null,
+        geminiApiKey: null,
+        openVlmEndpointUrl: null,
+        openVlmApiKey: null,
+      });
+      if (!mountedRef.current) return;
+      setLiveCreds(updated);
+      setCredProvider(updated.preferredProvider);
+      setOpenaiPrimaryDraft("");
+      setOpenaiFallbackDraft("");
+      setOpenaiBaseUrlDraft("");
+      setOpenaiRealtimeUrlDraft("");
+      setGeminiKeyDraft("");
+      setOpenVlmUrlDraft("");
+      setOpenVlmKeyDraft("");
+      api.overlays.toast(t("computer.settings.liveEngine.clearedToast"), { kind: "ok" });
+    } catch (err) {
+      if (mountedRef.current) {
+        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      }
+    } finally {
+      if (mountedRef.current) setSavingCreds(false);
+    }
+  };
+
+  const handleToggleLive = () => {
+    if (!connected) return;
+    if (!live.enabled) {
+      openLiveSetupWizard();
+    } else {
+      patchLive({ enabled: false });
+    }
+  };
+  const hasRealtimeKey = Boolean(
+    liveCreds.openai.configured || liveCreds.gemini.configured || liveCreds.openVlm.configured,
+  );
+  const emergencyKbd = (live.globalEmergencyShortcut || "CommandOrControl+Shift+.").replace(
+    /CommandOrControl/gi,
+    "Mod",
+  );
 
   return (
     <SetSection
@@ -148,6 +401,502 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
       }
     >
       {!connected ? <div className="set-empty-card">{t("computer.offline")}</div> : null}
+
+      {/* Dual-Mode Overview: Classic Background vs Opt-In Live Co-Presence */}
+      <div className="comp-set-block" data-setting="computer.settings.dualMode">
+        <h4 className="comp-set-subhead">{t("computer.settings.dualMode")}</h4>
+        <div className="comp-dual-grid">
+          <div className="comp-dual-card is-active" data-mode="background">
+            <div className="comp-dual-head">
+              <span className="comp-dual-ic" aria-hidden="true">
+                <Icon name="monitor" cls="sm" />
+              </span>
+              <div className="comp-dual-titles">
+                <b>{t("computer.settings.mode.background.title")}</b>
+                <span className="tag">{t("computer.settings.mode.background.badge")}</span>
+              </div>
+              <span className="tag ok">{t("computer.settings.mode.live.statusOn")}</span>
+            </div>
+            <p className="comp-dual-desc">{t("computer.settings.mode.background.desc")}</p>
+          </div>
+
+          <div className={`comp-dual-card${live.enabled ? " is-active" : ""}`} data-mode="live">
+            <div className="comp-dual-head">
+              <span className="comp-dual-ic is-live" aria-hidden="true">
+                <Icon name="sparkles" cls="sm" />
+              </span>
+              <div className="comp-dual-titles">
+                <b>{t("computer.settings.mode.live.title")}</b>
+                <span className="tag">{t("computer.settings.mode.live.badge")}</span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className="switch"
+                aria-checked={live.enabled}
+                aria-label={t("computer.settings.mode.live.toggle")}
+                disabled={!connected}
+                onClick={handleToggleLive}
+              />
+            </div>
+            <p className="comp-dual-desc">{t("computer.settings.mode.live.desc")}</p>
+            <div className="comp-dual-foot">
+              <span className={`tag${live.enabled ? " ok" : ""}`}>
+                {t(live.enabled ? "computer.settings.mode.live.statusOn" : "computer.settings.mode.live.statusOff")}
+              </span>
+              <button
+                type="button"
+                className="btn xs ghost"
+                disabled={!connected}
+                onClick={() => openLiveSetupWizard()}
+              >
+                <Icon name="sliders" cls="xs" />
+                <span>{t("computer.settings.mode.live.setup")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Everyday Consumer Workflow Playbook: 3 inviting 1-click starter cards */}
+      <div
+        className="comp-set-block"
+        data-setting="computer.settings.playbook"
+        data-testid="computer-workflow-playbook"
+      >
+        <div className="comp-playbook-head">
+          <h4 className="comp-set-subhead">{t("computer.settings.playbook.title")}</h4>
+          <p className="comp-playbook-lead">{t("computer.settings.playbook.lead")}</p>
+        </div>
+        <div className="comp-playbook-grid">
+          <div className="comp-playbook-card" data-playbook="live-guide">
+            <div className="comp-playbook-top">
+              <span className="comp-playbook-ic is-guide" aria-hidden="true">
+                <Icon name="target" cls="sm" />
+              </span>
+              <span className="tag ok">{t("computer.settings.playbook.guideBadge")}</span>
+            </div>
+            <b className="comp-playbook-title">{t("computer.settings.playbook.guideTitle")}</b>
+            <p className="comp-playbook-desc">{t("computer.settings.playbook.guideDesc")}</p>
+            <div className="comp-playbook-foot">
+              <button
+                type="button"
+                className="btn sm primary"
+                disabled={!connected || launchingPlaybook !== null}
+                aria-busy={launchingPlaybook === "guide" || undefined}
+                onClick={() => void quickLaunchLive("guide")}
+              >
+                {launchingPlaybook === "guide" ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
+                  <Icon name="target" cls="xs" />
+                )}
+                <span>
+                  {t(live.enabled ? "computer.settings.playbook.guideCta" : "computer.settings.playbook.guideSetupCta")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="comp-playbook-card" data-playbook="live-act">
+            <div className="comp-playbook-top">
+              <span className="comp-playbook-ic is-act" aria-hidden="true">
+                <Icon name="sparkles" cls="sm" />
+              </span>
+              <span className="tag">{t("computer.settings.playbook.actBadge")}</span>
+            </div>
+            <b className="comp-playbook-title">{t("computer.settings.playbook.actTitle")}</b>
+            <p className="comp-playbook-desc">{t("computer.settings.playbook.actDesc")}</p>
+            <div className="comp-playbook-foot">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!connected || launchingPlaybook !== null}
+                aria-busy={launchingPlaybook === "act" || undefined}
+                onClick={() => void quickLaunchLive("act")}
+              >
+                {launchingPlaybook === "act" ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
+                  <Icon name="cursor" cls="xs" />
+                )}
+                <span>
+                  {t(live.enabled ? "computer.settings.playbook.actCta" : "computer.settings.playbook.actSetupCta")}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className="comp-playbook-card" data-playbook="background">
+            <div className="comp-playbook-top">
+              <span className="comp-playbook-ic is-bg" aria-hidden="true">
+                <Icon name="monitor" cls="sm" />
+              </span>
+              <span className="tag">{t("computer.settings.playbook.bgBadge")}</span>
+            </div>
+            <b className="comp-playbook-title">{t("computer.settings.playbook.bgTitle")}</b>
+            <p className="comp-playbook-desc">{t("computer.settings.playbook.bgDesc")}</p>
+            <div className="comp-playbook-foot">
+              <button type="button" className="btn sm" disabled={!connected} onClick={() => openComputerWizard(api)}>
+                <Icon name="monitor" cls="xs" />
+                <span>{t("computer.settings.playbook.bgCta")}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Live Engine & Optional Realtime API Upgrade (Zero-Intimidation Standard Ready by default) */}
+      <div
+        className="comp-set-block"
+        data-setting="computer.settings.liveEngine"
+        data-testid="computer-live-engine-card"
+      >
+        <h4 className="comp-set-subhead">{t("computer.settings.liveEngine.title")}</h4>
+        <div className="comp-live-engine-card" data-tier={hasRealtimeKey ? "realtime" : "standard"}>
+          <div className="comp-live-engine-status">
+            <span className="comp-live-engine-hero-ic" aria-hidden="true">
+              <Icon name={hasRealtimeKey ? "bolt" : "sparkles"} cls="sm" />
+            </span>
+            <div className="comp-live-engine-hero-copy">
+              <div className="comp-live-engine-head-row">
+                <span
+                  className="tag ok"
+                  data-testid={hasRealtimeKey ? "computer-live-realtime-ready" : "computer-live-standard-ready"}
+                >
+                  {t(
+                    hasRealtimeKey
+                      ? "computer.settings.liveEngine.realtimeBadge"
+                      : "computer.settings.liveEngine.standardBadge",
+                  )}
+                </span>
+              </div>
+              <p className="comp-live-engine-desc">
+                {t(
+                  hasRealtimeKey
+                    ? "computer.settings.liveEngine.realtimeDesc"
+                    : "computer.settings.liveEngine.standardDesc",
+                )}
+              </p>
+              {hasRealtimeKey ? (
+                <div className="comp-live-key-chips" data-testid="computer-live-masked-keys">
+                  {liveCreds.openai.configured && liveCreds.openai.primaryMasked ? (
+                    <span className="tag ok mono">{`OpenAI · ${liveCreds.openai.primaryMasked}`}</span>
+                  ) : null}
+                  {liveCreds.openai.fallbackConfigured && liveCreds.openai.fallbackMasked ? (
+                    <span className="tag mono">
+                      {`${t("computer.settings.liveEngine.fallbackReady")} · ${liveCreds.openai.fallbackMasked}`}
+                    </span>
+                  ) : null}
+                  {liveCreds.gemini.configured && liveCreds.gemini.primaryMasked ? (
+                    <span className="tag ok mono">{`Gemini · ${liveCreds.gemini.primaryMasked}`}</span>
+                  ) : null}
+                  {liveCreds.openVlm.configured && liveCreds.openVlm.endpointUrl ? (
+                    <span className="tag mono">{`VLM · ${liveCreds.openVlm.endpointUrl}`}</span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <Disclosure
+            variant="card"
+            className="comp-live-upgrade-disc"
+            summary={t("computer.settings.liveEngine.upgradeDisclosure")}
+          >
+            <form
+              className="comp-live-engine-form"
+              data-testid="computer-live-engine-form"
+              onSubmit={(e) => void handleSaveCredentials(e)}
+            >
+              <Row title={t("computer.settings.liveEngine.providerLabel")}>
+                <Seg
+                  className="comp-live-provider-seg"
+                  label={t("computer.settings.liveEngine.providerLabel")}
+                  value={credProvider}
+                  options={[
+                    ["auto", t("computer.settings.liveEngine.provider.auto")],
+                    ["standard_agent", t("computer.settings.liveEngine.provider.standard_agent")],
+                    ["openai_realtime", t("computer.settings.liveEngine.provider.openai_realtime")],
+                    ["gemini_live", t("computer.settings.liveEngine.provider.gemini_live")],
+                    ["open_vlm", t("computer.settings.liveEngine.provider.open_vlm")],
+                  ]}
+                  onChange={setCredProvider}
+                />
+              </Row>
+
+              {credProvider === "standard_agent" ? (
+                <p className="comp-live-muted">{t("computer.settings.liveEngine.standardOnlyHint")}</p>
+              ) : null}
+
+              {credProvider === "auto" ? (
+                <p className="comp-live-muted">{t("computer.settings.liveEngine.autoHint")}</p>
+              ) : null}
+
+              {credProvider === "auto" || credProvider === "openai_realtime" ? (
+                <div className="comp-live-engine-fields">
+                  <div className="comp-live-field-grid">
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openaiPrimary")}</span>
+                      <input
+                        type="password"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openaiPrimaryDraft}
+                        placeholder={
+                          liveCreds.openai.primaryMasked
+                            ? t("computer.settings.liveEngine.keySavedPlaceholder", {
+                                masked: liveCreds.openai.primaryMasked,
+                              })
+                            : t("computer.settings.liveEngine.keyEmptyPlaceholder")
+                        }
+                        onChange={(e) => setOpenaiPrimaryDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openaiFallback")}</span>
+                      <input
+                        type="password"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openaiFallbackDraft}
+                        placeholder={
+                          liveCreds.openai.fallbackMasked
+                            ? t("computer.settings.liveEngine.keySavedPlaceholder", {
+                                masked: liveCreds.openai.fallbackMasked,
+                              })
+                            : t("computer.settings.liveEngine.keyEmptyPlaceholder")
+                        }
+                        onChange={(e) => setOpenaiFallbackDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                  </div>
+                  <div className="comp-live-field-grid">
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openaiBaseUrl")}</span>
+                      <input
+                        type="url"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openaiBaseUrlDraft}
+                        placeholder="https://api.openai.com/v1"
+                        onChange={(e) => setOpenaiBaseUrlDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openaiRealtimeUrl")}</span>
+                      <input
+                        type="url"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openaiRealtimeUrlDraft}
+                        placeholder="wss://api.openai.com/v1/realtime"
+                        onChange={(e) => setOpenaiRealtimeUrlDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : null}
+
+              {credProvider === "auto" || credProvider === "gemini_live" ? (
+                <div className="comp-live-engine-fields">
+                  <label className="comp-live-field">
+                    <span>{t("computer.settings.liveEngine.geminiKey")}</span>
+                    <input
+                      type="password"
+                      className="input"
+                      autoComplete="off"
+                      disabled={!connected || savingCreds}
+                      value={geminiKeyDraft}
+                      placeholder={
+                        liveCreds.gemini.primaryMasked
+                          ? t("computer.settings.liveEngine.keySavedPlaceholder", {
+                              masked: liveCreds.gemini.primaryMasked,
+                            })
+                          : t("computer.settings.liveEngine.keyEmptyPlaceholder")
+                      }
+                      onChange={(e) => setGeminiKeyDraft(e.currentTarget.value)}
+                    />
+                  </label>
+                </div>
+              ) : null}
+
+              {credProvider === "open_vlm" ? (
+                <div className="comp-live-engine-fields">
+                  <div className="comp-live-field-grid">
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openVlmUrl")}</span>
+                      <input
+                        type="url"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openVlmUrlDraft}
+                        placeholder="http://127.0.0.1:8000/v1"
+                        onChange={(e) => setOpenVlmUrlDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                    <label className="comp-live-field">
+                      <span>{t("computer.settings.liveEngine.openVlmKey")}</span>
+                      <input
+                        type="password"
+                        className="input"
+                        autoComplete="off"
+                        disabled={!connected || savingCreds}
+                        value={openVlmKeyDraft}
+                        placeholder={t("computer.settings.liveEngine.keyEmptyPlaceholder")}
+                        onChange={(e) => setOpenVlmKeyDraft(e.currentTarget.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              ) : null}
+
+              <div className="comp-live-engine-acts">
+                <button type="submit" className="btn sm primary" disabled={!connected || savingCreds}>
+                  {savingCreds ? <span className="spin" aria-hidden="true" /> : <Icon name="check" cls="xs" />}
+                  <span>{t("computer.settings.liveEngine.save")}</span>
+                </button>
+                {hasRealtimeKey ? (
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    disabled={!connected || savingCreds}
+                    onClick={() => void handleClearCredentials()}
+                  >
+                    <Icon name="trash" cls="xs" />
+                    <span>{t("computer.settings.liveEngine.clearKeys")}</span>
+                  </button>
+                ) : null}
+              </div>
+            </form>
+          </Disclosure>
+        </div>
+      </div>
+
+      {/* Live Co-Presence & Safety Configuration (everyday controls up top, technical tuning tucked inside Disclosure) */}
+      <div
+        className="comp-set-block"
+        data-setting="computer.settings.live"
+        data-live-enabled={live.enabled ? "true" : "false"}
+      >
+        <h4 className="comp-set-subhead">{t("computer.settings.live")}</h4>
+        <Row title={t("computer.settings.live.defaultSubMode")}>
+          <Seg
+            label={t("computer.settings.live.defaultSubMode")}
+            value={live.defaultSubMode}
+            options={[
+              ["guide", t("computer.settings.live.subMode.guide")],
+              ["act", t("computer.settings.live.subMode.act")],
+            ]}
+            onChange={(defaultSubMode) => patchLive({ defaultSubMode })}
+          />
+        </Row>
+        <Row title={t("computer.settings.live.blackoutMode")}>
+          <Seg
+            className="comp-stream-scope"
+            label={t("computer.settings.live.blackoutMode")}
+            value={live.blackoutMode}
+            options={[
+              ["exclude_and_mask", t("computer.settings.live.blackout.exclude_and_mask")],
+              ["mask_only", t("computer.settings.live.blackout.mask_only")],
+              ["off", t("computer.settings.live.blackout.off")],
+            ]}
+            onChange={(blackoutMode) => patchLive({ blackoutMode })}
+          />
+        </Row>
+        {live.blackoutMode === "off" ? (
+          <div className="notice comp-live-warn" role="alert" data-testid="computer-blackout-off-warning">
+            <Icon name="shield" cls="sm" />
+            <span>{t("computer.settings.live.blackoutOffWarning")}</span>
+          </div>
+        ) : null}
+        <Row title={t("computer.settings.live.emergencyShortcut")}>
+          <Kbd k={emergencyKbd} size="sm" />
+        </Row>
+        <WizardToggleList>
+          <WizardToggleRow
+            icon="stop"
+            title={t("computer.settings.live.doubleEsc")}
+            description={t("computer.settings.live.doubleEscDesc")}
+            checked={live.doubleEscEmergencyStop}
+            disabled={!connected}
+            onChange={(doubleEscEmergencyStop) => patchLive({ doubleEscEmergencyStop })}
+          />
+          <WizardToggleRow
+            icon="mic"
+            title={t("computer.settings.live.voiceBargeIn")}
+            description={t("computer.settings.live.voiceBargeInDesc")}
+            checked={live.voiceBargeIn}
+            disabled={!connected}
+            onChange={(voiceBargeIn) => patchLive({ voiceBargeIn })}
+          />
+        </WizardToggleList>
+
+        <Disclosure variant="section" className="set-disc-in-group" summary={t("computer.settings.live.tuningSummary")}>
+          <Row title={t("computer.settings.live.clickPacing")}>
+            <Seg
+              label={t("computer.settings.live.clickPacing")}
+              value={live.clickPacing}
+              options={[
+                ["instant", t("computer.settings.live.clickPacing.instant")],
+                ["confirm", t("computer.settings.live.clickPacing.confirm")],
+              ]}
+              onChange={(clickPacing) => patchLive({ clickPacing })}
+            />
+          </Row>
+          <Row title={t("computer.settings.live.preemptPx")}>
+            <RangeSlider
+              label={t("computer.settings.live.preemptPx")}
+              min={4}
+              max={128}
+              step={4}
+              value={live.physicalPreemptThresholdPx}
+              defaultValue={16}
+              unit=" px"
+              onChange={(physicalPreemptThresholdPx) => patchLive({ physicalPreemptThresholdPx }, { debounce: true })}
+            />
+          </Row>
+          <Row title={t("computer.settings.live.aiVisionMaxFps")}>
+            <RangeSlider
+              label={t("computer.settings.live.aiVisionMaxFps")}
+              min={1}
+              max={15}
+              step={1}
+              value={live.aiVisionMaxFps}
+              defaultValue={5}
+              unit=" FPS"
+              onChange={(aiVisionMaxFps) => patchLive({ aiVisionMaxFps }, { debounce: true })}
+            />
+          </Row>
+          <Row title={t("computer.settings.live.aiVisionMaxEdge")}>
+            <Seg
+              label={t("computer.settings.live.aiVisionMaxEdge")}
+              value={live.aiVisionMaxEdge}
+              options={[
+                [768, "768px"],
+                [1024, "1024px"],
+                [1280, "1280px"],
+              ]}
+              onChange={(aiVisionMaxEdge) => patchLive({ aiVisionMaxEdge })}
+            />
+          </Row>
+          <WizardToggleList>
+            <WizardToggleRow
+              icon="bolt"
+              title={t("computer.settings.live.realtimeDirect")}
+              description={t("computer.settings.live.realtimeDirectDesc")}
+              checked={live.allowRealtimeModelDirect}
+              disabled={!connected}
+              onChange={(allowRealtimeModelDirect) => patchLive({ allowRealtimeModelDirect })}
+            />
+          </WizardToggleList>
+        </Disclosure>
+      </div>
 
       <div className="comp-set-block" data-setting="computer.settings.isolation">
         <h4 className="comp-set-subhead">{t("computer.settings.isolation")}</h4>
@@ -795,6 +1544,9 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                 })}
               </div>
             </div>
+
+            {/* L3 AI-Computer Closed-Loop Latency Telemetry */}
+            <ComputerTelemetryDrawer connected={connected} />
 
             <Row title={t("computer.settings.advanced.transportLock")}>
               <Seg

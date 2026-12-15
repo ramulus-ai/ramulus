@@ -208,6 +208,8 @@ pub struct RenderStateCore {
     /// trail). Platforms clear it where they cannot, such as X11 without a
     /// compositing manager.
     pub effects_capable: bool,
+    /// Thread-safe live desktop annotations scoped to this render state.
+    pub annotations: crate::AnnotationRegistry,
 }
 
 impl RenderStateCore {
@@ -270,6 +272,7 @@ impl RenderStateCore {
             minimal_name_presence: 0.0,
             key_chip: None,
             effects_capable: true,
+            annotations: crate::AnnotationRegistry::new(),
         }
     }
 
@@ -512,6 +515,7 @@ impl RenderStateCore {
             || self.session_badge_needs_frame_tick()
             || self.has_resting_motion()
             || self.idle_fade_in_progress()
+            || self.annotations.has_active()
     }
 
     /// Time until the idle fade starts for a placed, visible, settled cursor,
@@ -791,6 +795,7 @@ impl RenderStateCore {
         }
 
         self.tick_idle(dt);
+        self.annotations.expire_stale();
 
         fire_arrival
     }
@@ -1125,6 +1130,14 @@ impl RenderStateCore {
                 true
             }
             OverlayCommand::ShowFocusRect(_) => false, // caller-specific
+            OverlayCommand::UpsertAnnotations {
+                session_id,
+                geometry_epoch,
+                items,
+            } => self.annotations.upsert(&session_id, geometry_epoch, items) > 0,
+            OverlayCommand::ClearAnnotations { session_id, ids } => {
+                self.annotations.clear(&session_id, ids.as_deref()) > 0
+            }
         }
     }
 }
