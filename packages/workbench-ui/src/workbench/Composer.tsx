@@ -2352,8 +2352,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const hasBlockedBanner = Boolean(
     p.blocked || showReadiness || (submission.pending && !sending) || submission.error || configureError,
   );
+  const hasReference = editorText.includes("ramulus://");
   const visuallyCompact =
-    compact && !goalMode && voiceDictation.phase === "idle" && !hasBlockedBanner && materials.length === 0;
+    compact &&
+    !goalMode &&
+    !hasReference &&
+    voiceDictation.phase === "idle" &&
+    !hasBlockedBanner &&
+    materials.length === 0;
   compactExpandStateRef.current = {
     visuallyCompact,
     restingCapsule: visuallyCompact && !expanded && !hardBlocked,
@@ -2489,7 +2495,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
           data-compact={compact && !goalMode && voiceDictation.phase === "idle" ? "auto" : "off"}
-          data-expanded={compact && expanded ? "true" : undefined}
+          data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={draft.trim().length > 0 ? "true" : undefined}
           data-has-materials={imageMaterials.length > 0 || chipMaterials.length > 0 ? "true" : undefined}
@@ -2932,6 +2938,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
           <ComposerEditor
             ref={editorRef}
+            workspaceId={p.workspaceId}
             value={editorText}
             tokens={editorMentions}
             className={editorExpanded && previewMode ? "is-hidden" : undefined}

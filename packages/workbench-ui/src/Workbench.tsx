@@ -547,6 +547,7 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
       return {
         ...detail,
         scheduleId: parsed.scheduleId ?? "",
+        ...(parsed.hostId ? { hostId: parsed.hostId } : {}),
       };
     case "host":
       return {
@@ -1301,7 +1302,9 @@ function Root({
         const companions = st.allCompanions ?? st.companions ?? [];
         const matched =
           (detail.companionId ? findDeepLinkCompanion(store, detail.companionId, detail.hostId) : null) ??
-          resolveCompanionFromList(companions, null, st.primaryCompanionId);
+          (detail.hostId && detail.companionId
+            ? null
+            : resolveCompanionFromList(companions, null, st.primaryCompanionId));
         if (matched) {
           ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
           openCompanionViewTab(api, "talk", { companionId: matched.companionId });
@@ -1316,6 +1319,10 @@ function Root({
         if (ui.getState().onboarding) api.closeOnboarding(false);
         if (detail.scheduleId) {
           const matched = findDeepLinkSchedule(store, detail.scheduleId, detail.hostId);
+          if (!matched && detail.hostId) {
+            api.overlays.toast(api.t("err.notFound"), { kind: "err" });
+            return;
+          }
           const resolvedId = matched?.id ?? detail.scheduleId;
           api.openTab(`schedule:${resolvedId}`, { dest: "plans" });
           void platform.notifications?.dismissByTag?.(`ramulus:plan:${resolvedId}`).catch(() => {});
