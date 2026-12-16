@@ -2,6 +2,7 @@ import {
   type CommandOf,
   canonicalScheduleTimeZone,
   nextOccurrence,
+  permissionModeAvailable,
   previousOccurrence,
   type Schedule,
   type ScheduleCadence,
@@ -479,8 +480,17 @@ export class Scheduler implements TurnScheduling {
         const agent = this.ctx.repo.agent(spec.target.agentId);
         if (!agent || agent.archived || agent.workspaceId !== workspaceId)
           throw new CommandError("invalid_schedule_target", "Agent must belong to this workspace and not be archived");
-      } else if (!this.ctx.executors.info(spec.target.executor) && !this.ctx.executors.adapter(spec.target.executor)) {
-        throw new CommandError("invalid_schedule_target", "Executor not found");
+      } else {
+        const { executor, permissionMode } = spec.target;
+        const caps =
+          this.ctx.executors.info(executor)?.capabilities ?? this.ctx.executors.adapter(executor)?.capabilities();
+        if (!caps) throw new CommandError("invalid_schedule_target", "Executor not found");
+        if (!permissionModeAvailable(caps, permissionMode)) {
+          throw new CommandError(
+            "invalid_schedule_target",
+            `${executor} does not support permission mode ${permissionMode}`,
+          );
+        }
       }
     }
     try {
@@ -592,6 +602,7 @@ export class Scheduler implements TurnScheduling {
     command: DispatchCommand,
     authorityId: string | null,
     callerPrincipal: AgentPrincipal | null = null,
+    turnMeta?: TurnStartMeta,
   ): Record<string, string> {
     this.requireOpen();
     const work = prepareWork(this.ctx, command);
@@ -607,7 +618,7 @@ export class Scheduler implements TurnScheduling {
       throw new CommandError("run_conflict", "This Agent already has a queued, running, or unreconciled task");
     }
     const record = this.newRun(work, authorityId, null, null, command.commandId, this.now());
-    return this.claim(record, callerPrincipal, undefined, true);
+    return this.claim(record, callerPrincipal, turnMeta, true);
   }
 
   rememberFollowUp(itemId: string, authorityId: string | null): void {
@@ -967,7 +978,7 @@ export class Scheduler implements TurnScheduling {
       record.work.command,
       now,
       callerPrincipal,
-      turnMeta,
+      record.run.scheduleId ? { ...turnMeta, origin: "schedule" } : turnMeta,
       skipPrepare ? { skipPrepare: true } : undefined,
     );
     this.change(record, { ...result, status: "starting", admittedAt: this.now(), reason: null });

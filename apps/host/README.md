@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+For [native questions](../../docs/en/architecture/native-capabilities.md#questions), the Host validates each answer and masks secret fields in conversation history. A non-blocking prompt raises a notification while the Agent keeps its running state. A message reply steers the active turn or enters the interactive scheduler after completion. Late admission, the question update and the original answer receipt commit together.
+
+The Host checks `skipPolicy` before consuming a request. Skipping a message closes only that item and its notification in the original session. It never steers or schedules work. A partial message reply quotes only the answered questions. Native RPC skips go through the same single-use relay as answers. The Host rejects a skip once delivery is in progress.
+
 The local operator can turn off **Allow direct connections through NAT** in Remote access. It defaults to on, including for existing settings without a saved choice. Only paired devices on an authenticated Relay session can request a WebRTC application channel. Candidate exchange uses Cloudflare STUN and can reveal IP addresses to the peer. The Host pins the signaling peer’s Noise key and checks the original device grant on each request. Turning the setting off, changing a grant or rotating a token closes the affected channels. This setting leaves Computer video and managed TURN permissions unchanged.
 
 A paired device can combine its first snapshot or event subscription with Relay identity verification. The Host requires an authenticated Relay Noise peer, the matching Host ID and data epoch and a live device credential. The original read handlers enforce scope, validators and cursor recovery. Writes remain separate.
@@ -86,6 +90,8 @@ The Host SQLite database (`host.db`, `src/storage/db.ts` + `src/storage/migratio
 
 Upgrade checks count committed pages once, including WAL changes and excluding reusable pages. The database volume needs room for the live data size in WAL writes, outstanding checkpoint growth, two copies of the tables and indexes that may be rebuilt, and 32 MiB. Normally the check budgets for rebuilding the whole database. When space is tight and all steps fall within v30–33, SQLite `dbstat` measures the other trees so unchanged conversation items and their search indexes only count toward the WAL and backup budgets. A new backup needs 115% of live bytes plus 32 MiB. These budgets add up on the same volume. A verified snapshot can be reused on retry.
 
+New Companion avatar uploads without explicit framing use subject isolation. The Host persists the presentation, original-image pupil centers and optional subject selection with the Companion appearance. Metadata edits reuse the asset ID. A new foreground can reference the active still via `sourceAssetId`. The Host accepts only a single thumb and checks the current portrait before copying the stored source into a new immutable asset. A stale source returns HTTP 409. Export combines those current settings with the stored files. Companion Main writes remain scoped to the current Companion and its existing grant.
+
 ## Streaming, paginated conversations, tool outputs and attachments
 
 The [remote Browser](../../docs/en/architecture/browser.md) endpoint `GET /api/browser/sessions/:id/stream-http` requires a paired Relay device with read access to the session. On unmetered Relay, CDP subscribers share page capture and each retains at most one pending JPEG. Revoking the grant or moving the session to another workspace closes the stream. Metered routes and drivers without screencast support return `204` for screenshot fallback. Input still requires separate authorization.
@@ -154,6 +160,8 @@ An accepted turn receipt includes its durable run ID alongside the created Agent
 An accepted follow-up receipt identifies a persisted queue entry with its original input and file mentions. A normally completed turn automatically dispatches the next pending entry for that Agent. The entry is marked admitted when its turn is created. Stop, failure and restart hold pending entries for explicit continuation. Editing checks the entry revision, and moving or withdrawing an entry requires it to remain pending. A follow-up already admitted to a turn follows normal turn recovery and is never replayed automatically after restart.
 
 ## Scheduling
+
+Agents can preview the next three occurrences in visible Workspaces, including in read-only mode. Spec-scoped sessions remain excluded. The Host validates a new Agent's permission mode against the executor capabilities when saving or enabling a Plan and checks again at dispatch. An incompatible saved Plan can still be paused, edited or removed.
 
 The Host imposes no Host, executor or Workspace concurrency limits: interactive tasks and non-overlapping scheduled runs dispatch immediately, while per-Agent single-flight and unresolved-run guards prevent conflicting work on the same Agent. Queued post-turn follow-up continuations require explicit continuation if interrupted before dispatch by a Host restart.
 

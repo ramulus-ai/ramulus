@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+The optional `QuestionMode` on `question.requested` and conversation questions distinguishes blocking native requests (the default), `non_blocking` requests and `message` replies. The latter carry a Host-bound `replyTo` native reference. All three use the same human-only `agent.answer` command.
+
+`skipPolicy` on a question or blocking preview advertises whole-request skipping (`request`) or whole and per-question skipping (`individual`). Omission preserves the original behavior. A question answer with `answers: null` explicitly skips the request. An empty map still submits an empty form. In a partial answer, `[]` marks an explicitly skipped ID. History uses `status: "cancelled"` with `skipped: true` for a user skip and keeps partial skips in the answer map.
+
 `RemoteAccessConfig.allowNatTraversal` and `RemoteHostBinding.allowNatTraversal` control the Host and device ends of the automatic application path. Each defaults to on when unset. `PendingRedemption` stores the local choice during registration. `RedeemInvite` stays unchanged on the wire. A device needs an affirmative `HostProof.natTraversal` inside its verified Relay session before sending a data-only `DirectOffer` to `HostAccessRoutes.directOffer`.
 
 On Relay, an identity request can specify `Routes.snapshot` or `Routes.events` in `RELAY_INITIAL_READ`. The response carries the UTF-8 JSON of `HostProof` as unpadded base64url in `RELAY_INITIAL_PROOF`. Older Hosts send a standalone proof. Older clients omit the request header.
@@ -26,6 +30,10 @@ The optional `aiSharing` flag in `HostBindingsDocument` records a device-wide sh
 
 `ContextUsageSummary.compaction` marks the latest compaction. Its `tokensBefore` records the previous window size. A null `contextTokens` at this boundary means the new size is pending.
 
+Optional `frameStyle` on presets and `crop.mask` on image packs keep the version-one frame enum compatible. `crop.focus` is one normalized seed. `crop.outline` is a non-empty polygon of 3–128 normalized vertices and takes precedence. `crop.sourceThumb` distinguishes uncropped thumbnails. A versioned `crop.subjectThumb` describes a centered cutout in the existing thumbnail slot. Its rectangle maps normalized source coordinates to the preview. The selection tag invalidates stale geometry. Older clients can show the underlying frame and may drop new fields when saving. Keep the exported pack to restore them after upgrading.
+
+An optional `pivots.portraitEyes` pair on a still Companion avatar or version-one avatar pack gives the two pupil centers as `[x, y]` fractions of the original width and height, measured from the top left before framing. Existing layered SVG pivots retain their original units. Older Hosts can discard the optional points. The image remains usable and the user can mark the eyes again after upgrading.
+
 Companion settings and Host dispatch share the executor selection rules in `companion.ts`. Worker execution applies the Companion’s main override to the Host worker defaults before applying the Companion’s worker override.
 
 Voice contracts cover Host models for local offline speech-to-text (`VoiceSttProvider`, `VoiceTranscribeResult`, `VoiceRoutes.transcribe`) and reply synthesis.
@@ -41,6 +49,8 @@ Pure domain rules, contract schemas (zod), identity and ownership model.
 `HostWorktreeDiscoverySettings` defaults to live discovery and automatic registration of Git worktrees, including those with a detached HEAD. The Host uses these defaults for missing fields and preserves saved choices and ignored paths.
 
 Scheduling contracts describe Workspace-bound automations, run records and their mutations. The calendar module computes deterministic occurrences for a cadence, reference instant and IANA time zone.
+
+Manual and automatic Plan runs carry the turn origin `schedule`. An adapter can use `StartOptions.turnOrigin` and `AgentSession.needsResumeForTurn` when an existing native thread needs different launch options for a scheduled turn.
 
 Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts and configured header accounts.
 

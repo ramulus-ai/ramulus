@@ -5,6 +5,7 @@ import { type AccountSummary, ExecutorAuthInfo, type RateLimitSummary } from "./
 import { AgentManifestSummary, InstallProvenance, NativeEnvironmentInfo } from "./agent-manifest.ts";
 import { AgentSoftwareStatus } from "./agent-software.ts";
 import { ApprovalRiskView } from "./approval.ts";
+import { TurnOrigin } from "./auto-resume.ts";
 import { LibraryAdoption, type LibraryLaunch } from "./library.ts";
 import { ExecutorId, Id, NativeGoal, type NativeGoalAction, NativeRef, PermissionMode } from "./model.ts";
 import { SkillInjectionMode } from "./skills.ts";
@@ -368,6 +369,8 @@ export type TurnInput = z.infer<typeof TurnInput>;
 
 export const StartOptions = z.object({
   cwd: z.string(),
+  /** Origin of the turn opening or resuming this native session. */
+  turnOrigin: TurnOrigin.optional(),
   model: z.string().nullable(),
   effort: z.string().nullable(),
   fast: z.boolean().optional(),
@@ -460,11 +463,24 @@ export const QuestionSpec = z.object({
 });
 export type QuestionSpec = z.infer<typeof QuestionSpec>;
 
+/** Omitted means a blocking native request. A message is answered with ordinary user input, never an RPC result. */
+export const QuestionMode = z.enum(["blocking", "non_blocking", "message"]);
+export type QuestionMode = z.infer<typeof QuestionMode>;
+
+/** Omitted on prompts that cannot be skipped. "individual" also allows an explicit [] per skipped question. */
+export const QuestionSkipPolicy = z.enum(["request", "individual"]);
+export type QuestionSkipPolicy = z.infer<typeof QuestionSkipPolicy>;
+
+export function isBlockingQuestion(question: { mode?: QuestionMode | undefined }): boolean {
+  return question.mode === undefined || question.mode === "blocking";
+}
+
 export const PermissionAnswer = z.object({ kind: z.literal("permission"), optionId: z.string() });
 export const QuestionAnswer = z.object({
   kind: z.literal("question"),
-  /** Question id → selected labels or free text. */
-  answers: z.record(z.string(), z.array(z.string())),
+  /** Question IDs map to answers, or [] for an individually skipped question. Null explicitly skips
+   * the request. An empty map remains a valid form submission and legacy Hosts reject null. */
+  answers: z.record(z.string(), z.array(z.string())).nullable(),
 });
 export const RequestAnswer = z.discriminatedUnion("kind", [PermissionAnswer, QuestionAnswer]);
 export type RequestAnswer = z.infer<typeof RequestAnswer>;
@@ -651,6 +667,8 @@ export const AgentEvent = z.discriminatedUnion("type", [
     type: z.literal("question.requested"),
     requestId: z.string(),
     questions: z.array(QuestionSpec),
+    mode: QuestionMode.optional(),
+    skipPolicy: QuestionSkipPolicy.optional(),
     subagentId: z.string().nullable().optional(),
   }),
   /** The Agent withdrew a pending permission request or question. */
@@ -779,6 +797,8 @@ export interface AgentSession {
   shouldAutoApprovePending?(requestId: string, mode: PermissionMode): boolean;
   /** Prepare the next turn in this session. Return false if it requires a native resume. */
   configureModel?(selection: ModelSelection, previous: ModelSelection): Promise<boolean>;
+  /** A launch-only policy may require reopening the same native thread for a different kind of turn. */
+  needsResumeForTurn?(origin: TurnOrigin, mode: PermissionMode): boolean;
   /** Trigger native context compaction when capabilities.compact is true. */
   compact?(instructions?: string): Promise<void>;
   updateGoal?(action: NativeGoalAction): Promise<NativeGoal | null>;
