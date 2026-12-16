@@ -25,7 +25,7 @@ import { useHostTree } from "../host.tsx";
 import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, Icon, Kbd } from "../icons.tsx";
 import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
-import { usePrefersReducedMotion, useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { openExternalUrl } from "../platform-io.ts";
 import {
   GitHubMark,
@@ -45,7 +45,6 @@ import {
 } from "../state/shortcuts.ts";
 import {
   type DestId,
-  PALETTES,
   type RailDest,
   stepDisplayZoom,
   useShortcutChord,
@@ -53,7 +52,6 @@ import {
   useUiStore,
   visibleRailDests,
 } from "../state/ui-store.ts";
-import { resolveEffectiveGlass } from "../theme-chrome.ts";
 import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs } from "../theme-transition.ts";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
@@ -139,6 +137,7 @@ import {
   SIDEBAR_DOCK_EXIT_MS,
 } from "./stage-motion.ts";
 import { ownsHorizontalScroll, resolveSwipe, type SwipeKind, swipeStart } from "./swipe.ts";
+import { ThemeSwatches } from "./ThemeSwatches.tsx";
 import { treeKeyDown } from "./TreeRow.tsx";
 import { isTouchDragging, restoreOnAbortedDrop, useTouchDragSession } from "./touch-drag.ts";
 import type { DestDef } from "./types.ts";
@@ -933,6 +932,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           return;
         case "open-keys":
           api.openSettings("keys");
+          return;
+        case "open-voice":
+          api.openSettings("voice", "voice.sttSection");
           return;
         case "command-palette":
           api.openPalette("command");
@@ -3068,7 +3070,6 @@ function AvatarMenu({ close }: { close: () => void }) {
   const t = useT();
   const resolvedLocale = useLocale();
   const systemLocale = useSystemLocale();
-  const resolvedTheme = useResolvedTheme();
   const fullscreen = useFullscreenAction();
   const installation = useWebAppInstallation();
   const hostName = useHostTree((s) => s.host?.name ?? "");
@@ -3151,11 +3152,9 @@ function AvatarMenu({ close }: { close: () => void }) {
     installation.state && installation.state !== "installed" && installation.state !== "prompting",
   );
   const hasWebQuickActions = Boolean(fullscreen || showInstall);
-  const effectiveGlass = resolveEffectiveGlass(prefs.glass, prefs.darkGlass, resolvedTheme.appearance);
   const zoomPercent = Math.round(prefs.zoom * 100);
   const stagePercent = Math.round(prefs.stageScale * 100);
-  const displaySummary =
-    stagePercent !== 100 ? `${zoomPercent}% · ${stagePercent}%` : `${zoomPercent}% · ${effectiveGlass}%`;
+  const displaySummary = stagePercent !== 100 ? `${zoomPercent}% · ${stagePercent}%` : `${zoomPercent}%`;
 
   const goBack = useCallback(() => {
     triggerHaptic(api.platform, api.ui, "selection");
@@ -3180,13 +3179,6 @@ function AvatarMenu({ close }: { close: () => void }) {
           ? t("cloudSync.errorBadge")
           : t("cloudSync.notConfiguredBadge");
 
-  const activeCustomId =
-    resolvedTheme.appearance === "dark" && prefs.darkCustomThemeId !== null
-      ? prefs.darkCustomThemeId
-      : prefs.customThemeId;
-  const activeCustomTheme = activeCustomId ? prefs.customThemes.find((ct) => ct.id === activeCustomId) : undefined;
-  const activePalette = resolvedTheme.appearance === "dark" && prefs.darkTheme !== null ? prefs.darkTheme : prefs.theme;
-  const activePaletteLabel = activeCustomTheme ? activeCustomTheme.name : t(`appearance.palette.${activePalette}`);
   const activeTextScaleKey =
     AVATAR_TEXT_SCALES.find(([scale]) => scale === prefs.textScale)?.[1] ?? "set.textScale.standard";
 
@@ -3326,10 +3318,6 @@ function AvatarMenu({ close }: { close: () => void }) {
               ))}
             </div>
           </div>
-          <div className="mrow glrow avm-glass-row">
-            <span className="avm-scale-lbl">{t("appearance.glass")}</span>
-            <TranslucencySlider />
-          </div>
           <hr className="avm-sep avm-display-sep" />
           <button
             type="button"
@@ -3435,7 +3423,7 @@ function AvatarMenu({ close }: { close: () => void }) {
         ) : null}
       </section>
 
-      <section className="avm-card avm-nav-card">
+      <section className="avm-nav-card">
         <button
           type="button"
           className="mi avm-nav-row"
@@ -3484,125 +3472,73 @@ function AvatarMenu({ close }: { close: () => void }) {
           {settingsKbd && showKbdHints ? <Kbd k={settingsKbd} /> : null}
         </button>
         {hasWebQuickActions ? (
-          <>
-            <hr className="avm-sep" />
-            <div className="avatar-web-acts">
-              {fullscreen ? (
-                <button
-                  type="button"
-                  className={`avatar-quick-pill${fullscreen.active ? " is-active" : ""}`}
-                  role="menuitem"
-                  onClick={() => {
-                    close();
-                    fullscreen.run();
-                  }}
-                >
-                  <Icon name={fullscreen.icon} cls="xs" />
-                  <span className="ell">{fullscreen.label}</span>
-                </button>
-              ) : null}
-              {showInstall ? (
-                <button
-                  type="button"
-                  className="avatar-quick-pill"
-                  role="menuitem"
-                  title={installation.state === "insecure" ? t("webApp.httpsRequired") : undefined}
-                  onClick={() => {
-                    close();
-                    installation.install();
-                  }}
-                >
-                  <Icon name="download" cls="xs" />
-                  <span className="ell">{t("webApp.install")}</span>
-                  {installation.state === "insecure" ? <span className="avatar-quick-tag">HTTPS</span> : null}
-                </button>
-              ) : null}
-            </div>
-          </>
+          <div className="avatar-web-acts">
+            {fullscreen ? (
+              <button
+                type="button"
+                className={`avatar-quick-pill${fullscreen.active ? " is-active" : ""}`}
+                role="menuitem"
+                onClick={() => {
+                  close();
+                  fullscreen.run();
+                }}
+              >
+                <Icon name={fullscreen.icon} cls="xs" />
+                <span className="ell">{fullscreen.label}</span>
+              </button>
+            ) : null}
+            {showInstall ? (
+              <button
+                type="button"
+                className="avatar-quick-pill"
+                role="menuitem"
+                title={installation.state === "insecure" ? t("webApp.httpsRequired") : undefined}
+                onClick={() => {
+                  close();
+                  installation.install();
+                }}
+              >
+                <Icon name="download" cls="xs" />
+                <span className="ell">{t("webApp.install")}</span>
+                {installation.state === "insecure" ? <span className="avatar-quick-tag">HTTPS</span> : null}
+              </button>
+            ) : null}
+          </div>
         ) : null}
       </section>
 
-      <section className="avm-card avm-prefs-card">
-        <div className="avm-appearance-head">
-          <div ref={appearanceThumb.trackRef} className="avm-seg" role="toolbar" aria-label={t("appearance.mode")}>
-            <span ref={appearanceThumb.thumbRef} className="avm-seg-thumb" aria-hidden="true" />
-            {AVATAR_APPEARANCES.map(([v, ic, l]) => (
-              <button
-                key={v}
-                ref={appearanceThumb.setItemRef(v)}
-                type="button"
-                className="avm-seg-btn"
-                aria-pressed={prefs.appearance === v}
-                aria-label={t(l)}
-                onClick={(e) => {
-                  triggerHaptic(api.platform, api.ui, "selection");
-                  transitionThemePrefs(api.ui, { appearance: v }, e, {
-                    setWindowAppearance: api.platform.window?.setAppearance,
-                  });
-                }}
-              >
-                <Icon name={ic} cls="xs" />
-                <span className="ell">{t(l)}</span>
-              </button>
-            ))}
-          </div>
-
-          <div className="avm-theme-block">
-            <div className="avm-sub-head">
-              <span className="avm-sub-lbl">{t("appearance.theme")}</span>
-              <span className="avm-sub-val ell">{activePaletteLabel}</span>
-            </div>
-            <span className="dots avm-dots">
-              {PALETTES.map((v) => (
-                <button
-                  key={v}
-                  type="button"
-                  data-tv={v}
-                  aria-pressed={!activeCustomId && activePalette === v}
-                  data-tip={t(`appearance.palette.${v}`)}
-                  aria-label={t(`appearance.palette.${v}`)}
-                  onClick={(e) => {
-                    triggerHaptic(api.platform, api.ui, "selection");
-                    transitionThemePrefs(
-                      api.ui,
-                      {
-                        theme: v,
-                        ...(prefs.darkTheme !== null ? { darkTheme: v } : {}),
-                        customThemeId: null,
-                        darkCustomThemeId: null,
-                      },
-                      e,
-                    );
-                  }}
-                />
-              ))}
-              {prefs.customThemes.slice(0, 4).map((ct) => (
-                <button
-                  key={ct.id}
-                  type="button"
-                  className="dot-custom"
-                  aria-pressed={activeCustomId === ct.id}
-                  data-tip={ct.name}
-                  aria-label={ct.name}
-                  style={{
-                    background: `linear-gradient(135deg, ${ct.light.base} 0 46%, ${ct.dark.accent} 46% 100%)`,
-                  }}
-                  onClick={(e) => {
-                    triggerHaptic(api.platform, api.ui, "selection");
-                    transitionThemePrefs(
-                      api.ui,
-                      { customThemeId: ct.id, ...(prefs.darkTheme !== null ? { darkCustomThemeId: ct.id } : {}) },
-                      e,
-                    );
-                  }}
-                />
-              ))}
-            </span>
-          </div>
+      <section className="avm-card avm-appearance-head" aria-label={t("set.appearance")}>
+        <div ref={appearanceThumb.trackRef} className="avm-seg" role="toolbar" aria-label={t("appearance.mode")}>
+          <span ref={appearanceThumb.thumbRef} className="avm-seg-thumb" aria-hidden="true" />
+          {AVATAR_APPEARANCES.map(([v, ic, l]) => (
+            <button
+              key={v}
+              ref={appearanceThumb.setItemRef(v)}
+              type="button"
+              className="avm-seg-btn"
+              aria-pressed={prefs.appearance === v}
+              aria-label={t(l)}
+              onClick={(e) => {
+                triggerHaptic(api.platform, api.ui, "selection");
+                transitionThemePrefs(api.ui, { appearance: v }, e, {
+                  setWindowAppearance: api.platform.window?.setAppearance,
+                });
+              }}
+            >
+              <Icon name={ic} cls="xs" />
+              <span className="ell">{t(l)}</span>
+            </button>
+          ))}
         </div>
 
-        <hr className="avm-sep" />
+        <ThemeSwatches />
+        <div className="mrow glrow avm-glass-row">
+          <span className="avm-sub-lbl">{t("appearance.glass")}</span>
+          <TranslucencySlider />
+        </div>
+      </section>
 
+      <section className="avm-nav-card">
         {env.formFactor !== "phone" ? (
           <div className="avm-ctrl-row">
             <span className="avm-ic" aria-hidden="true">
@@ -3642,7 +3578,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             <Icon name="globe" cls="sm" />
           </span>
           <span className="grow ell">{t("avatar.language")}</span>
-          <span className="avm-drill-pill">
+          <span className="avm-drill-value">
             <span className="ell" lang={resolvedLocale}>
               {getLocaleMeta(resolvedLocale).autonym}
             </span>
@@ -3669,7 +3605,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             <Icon name="sliders" cls="sm" />
           </span>
           <span className="grow ell">{t("avatar.display")}</span>
-          <span className="avm-drill-pill">
+          <span className="avm-drill-value">
             <span className="num">{displaySummary}</span>
             <Icon name="chev" cls="xs mi-more" />
           </span>
@@ -3690,7 +3626,6 @@ function AvatarMenu({ close }: { close: () => void }) {
                 api.openSettings("keys");
               }}
             >
-              <Icon name="keyboard" cls="xs" />
               <span className="ell">{t("avatar.shortcuts")}</span>
             </button>
           ) : null}
@@ -3703,7 +3638,6 @@ function AvatarMenu({ close }: { close: () => void }) {
               api.openOnboarding();
             }}
           >
-            <Icon name="sparkles" cls="xs" />
             <span className="ell">{t("ob.triggerLabel")}</span>
           </button>
           <button
@@ -3716,7 +3650,6 @@ function AvatarMenu({ close }: { close: () => void }) {
               openExternalUrl(ramulusSiteUrl("/", resolvedLocale), api.platform);
             }}
           >
-            <Icon name="globe" cls="xs" />
             <span className="ell">{t("about.websiteCta")}</span>
           </button>
         </div>
@@ -3918,6 +3851,10 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
         case "focus-composer":
           handled();
           api.focusComposer();
+          return;
+        case "voice-dictate":
+          if (!isMacPlatform() && e.getModifierState("AltGraph")) return;
+          if (!e.repeat && api.toggleVoiceDictation()) handled();
           return;
         case "stop-agent":
           if (api.stopActiveAgent()) handled();
