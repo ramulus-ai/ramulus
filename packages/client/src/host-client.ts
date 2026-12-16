@@ -724,6 +724,8 @@ export type CompanionAvatarUploadPayload =
     }
   | {
       kind: CompanionCustomAvatarKind;
+      /** Reuse only this Companion's active single-image source for a new foreground. */
+      sourceAssetId?: string;
       label?: string;
       frameMode?: CompanionAvatarFrameMode;
       crop?: Partial<CompanionAvatarCrop>;
@@ -1538,7 +1540,10 @@ export interface HostClient {
     range: { start: number; end: number },
     signal?: AbortSignal,
   ): Promise<{ bytes: Uint8Array; totalSize: number; etag: string | null }>;
-  createAttachmentStreamTicket?(attachmentId: string, signal?: AbortSignal): Promise<ResolvedMediaStream | null>;
+  createAttachmentStreamTicket?(
+    attachmentId: string,
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean },
+  ): Promise<ResolvedMediaStream | null>;
   publishAgentGenui?(agentId: string, input: GenuiPublishInput, signal?: AbortSignal): Promise<GenuiSurfaceMeta>;
   listAgentGenui?(agentId: string, options?: { limit?: number; signal?: AbortSignal }): Promise<GenuiSurfaceMeta[]>;
   publishCompanionGenui?(
@@ -1606,7 +1611,11 @@ export interface HostClient {
     path: string,
     signal?: AbortSignal,
   ): Promise<{ size: number; mime: string; etag: string | null; acceptRanges: boolean } | null>;
-  createFileStreamTicket?(workspaceId: string, path: string, signal?: AbortSignal): Promise<ResolvedMediaStream | null>;
+  createFileStreamTicket?(
+    workspaceId: string,
+    path: string,
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean },
+  ): Promise<ResolvedMediaStream | null>;
   readFilePreviewRange?(
     workspaceId: string,
     path: string,
@@ -2976,6 +2985,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
 
         const meta = {
           kind: payload.kind,
+          ...(payload.sourceAssetId !== undefined ? { sourceAssetId: payload.sourceAssetId } : {}),
           ...(payload.label !== undefined ? { label: payload.label } : {}),
           ...(payload.frameMode !== undefined ? { frameMode: payload.frameMode } : {}),
           ...(payload.crop !== undefined ? { crop: payload.crop } : {}),
@@ -4766,7 +4776,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
       return { bytes, totalSize, etag: res.headers.get("etag") };
     },
-    async createAttachmentStreamTicket(attachmentId, signal) {
+    async createAttachmentStreamTicket(attachmentId, signalOrOptions) {
       const routeKind = options.getRouteKind?.();
       if (routeKind === "relay") return null;
       const direct = options.getDirectBaseUrl?.()?.replace(/\/+$/, "");
@@ -4777,11 +4787,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ? globalThis.location.origin
           : "");
       if (!origin || !/^https?:\/\//i.test(origin) || isVirtualHostOrigin(origin)) return null;
+      const opts =
+        signalOrOptions instanceof AbortSignal
+          ? { signal: signalOrOptions, download: false }
+          : { signal: signalOrOptions?.signal, download: signalOrOptions?.download === true };
       try {
         const ticket = await json(MediaStreamTicket, Routes.attachmentStreamTicket(attachmentId), {
           method: "POST",
-          body: "{}",
-          signal: signal ?? null,
+          body: opts.download ? JSON.stringify({ download: true }) : "{}",
+          signal: opts.signal ?? null,
         });
         const url = /^https?:\/\//i.test(ticket.path)
           ? ticket.path
@@ -4794,7 +4808,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
           expiresAt: ticket.expiresAt,
         };
       } catch (err) {
-        if (err instanceof HostRequestError && (err.status === 404 || err.status === 405)) {
+        if (
+          err instanceof HostRequestError &&
+          (err.status === 404 || err.status === 405 || (opts.download && err.status === 400))
+        ) {
           return null;
         }
         throw err;
@@ -4991,7 +5008,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         throw err;
       }
     },
-    async createFileStreamTicket(ws, path, signal) {
+    async createFileStreamTicket(ws, path, signalOrOptions) {
       const routeKind = options.getRouteKind?.();
       if (routeKind === "relay") return null;
       const direct = options.getDirectBaseUrl?.()?.replace(/\/+$/, "");
@@ -5002,11 +5019,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ? globalThis.location.origin
           : "");
       if (!origin || !/^https?:\/\//i.test(origin) || isVirtualHostOrigin(origin)) return null;
+      const opts =
+        signalOrOptions instanceof AbortSignal
+          ? { signal: signalOrOptions, download: false }
+          : { signal: signalOrOptions?.signal, download: signalOrOptions?.download === true };
       try {
         const ticket = await json(MediaStreamTicket, Routes.filePreviewTicket(ws), {
           method: "POST",
-          body: JSON.stringify({ path }),
-          signal: signal ?? null,
+          body: JSON.stringify(opts.download ? { path, download: true } : { path }),
+          signal: opts.signal ?? null,
         });
         const url = /^https?:\/\//i.test(ticket.path)
           ? ticket.path
@@ -5019,7 +5040,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
           expiresAt: ticket.expiresAt,
         };
       } catch (err) {
-        if (err instanceof HostRequestError && (err.status === 404 || err.status === 405)) {
+        if (
+          err instanceof HostRequestError &&
+          (err.status === 404 || err.status === 405 || (opts.download && err.status === 400))
+        ) {
           return null;
         }
         throw err;

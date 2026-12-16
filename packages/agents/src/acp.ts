@@ -44,6 +44,7 @@ import {
   splitFastEffortToken,
   type ToolKind,
   type TurnInput,
+  type TurnOrigin,
 } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import {
@@ -1636,7 +1637,12 @@ interface AcpCatalogDiscovery {
   offersCompact: boolean;
 }
 
+function isScheduledOmpRead(executor: string, origin: TurnOrigin | undefined, mode: PermissionMode): boolean {
+  return executor === "omp" && origin === "schedule" && mode === "read-only";
+}
+
 class AcpSession implements AgentSession {
+  readonly #scheduledOmpRead: boolean;
   readonly executor: ExecutorId;
   readonly #config: AcpAgentConfig;
   readonly #core: SessionCore<Pending>;
@@ -1765,7 +1771,10 @@ class AcpSession implements AgentSession {
     extraSessionOpts?: { forceLaunchMode?: boolean; grokPluginDir?: string | null; nativeCliSystemPrompt?: boolean },
   ) {
     this.executor = config.id;
-    this.#config = config;
+    // OMP's plan mode requires an ask/propose decision even after a complete answer.
+    // Keep scheduled reads non-mutating with a native allowlist and retain real questions.
+    this.#scheduledOmpRead = isScheduledOmpRead(config.id, options.turnOrigin, options.permissionMode);
+    this.#config = this.#scheduledOmpRead ? { ...config, modes: { ...config.modes, "read-only": "default" } } : config;
     this.#capabilities = acpCapabilities(config);
     this.#options = options;
     this.#ownedTempDir = ownedTempDir;
@@ -1810,6 +1819,7 @@ class AcpSession implements AgentSession {
       ...postLaunchArgs,
       ...writableRootArgs,
       ...(options.extraArgs ?? []),
+      ...(this.#scheduledOmpRead ? ["--no-tools", "--tools=read,grep,glob,ask"] : []),
     ];
     this.#agySubagents =
       config.id === "agy"
@@ -2458,9 +2468,10 @@ class AcpSession implements AgentSession {
       const { agentCapabilities: caps } = init;
       initCaps = caps;
       const lightweightFork = Boolean(forkFromId && forkOnly);
-      const mcpServers: acp.McpServer[] = lightweightFork
-        ? []
-        : buildAcpMcpServers(this.#options.library?.servers ?? [], caps, this.#env, this.#config.name);
+      const mcpServers: acp.McpServer[] =
+        lightweightFork || this.#scheduledOmpRead
+          ? []
+          : buildAcpMcpServers(this.#options.library?.servers ?? [], caps, this.#env, this.#config.name);
 
       const additionalDirectories =
         init.supportsAdditionalDirectories && this.#options.writableRoots?.length
@@ -3630,7 +3641,12 @@ class AcpSession implements AgentSession {
     await notification;
   }
 
+  needsResumeForTurn(origin: TurnOrigin, mode: PermissionMode): boolean {
+    return this.#scheduledOmpRead !== isScheduledOmpRead(this.executor, origin, mode);
+  }
+
   async setPermissionMode(mode: PermissionMode): Promise<boolean> {
+    if (this.#scheduledOmpRead && mode !== "read-only") return false;
     if (!this.#capabilities.permissionModes.includes(mode)) {
       throw new AgentError("unsupported", `${this.#config.name} cannot express permission mode ${mode}`);
     }
@@ -4625,6 +4641,12 @@ class AcpSession implements AgentSession {
         return;
       }
       case "agent_message_chunk": {
+        // Gemini CLI acknowledges mode changes with a standalone text chunk before the prompt.
+        // During a turn the same literal can be legitimate assistant output.
+        if (this.executor === "gemini" && !routeSubagentId && !this.#core.turnActive && !this.#compacting) {
+          const text = extractAcpContentText(rawUpdate.content);
+          if (this.#modes.some((mode) => text === `[MODE_UPDATE] ${mode}`)) return;
+        }
         if (this.#compacting && isRootSession && !routeSubagentId) {
           const text = extractAcpContentText(rawUpdate.content);
           if (this.executor === "agy") {

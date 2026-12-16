@@ -19,14 +19,13 @@ import {
   defaultCompanionExecutor,
   type FileEntry,
 } from "@ramulus/core";
-import { Component, type CSSProperties, type ErrorInfo, memo, type ReactNode, useMemo, useRef, useState } from "react";
+import { Component, type CSSProperties, type ErrorInfo, memo, type ReactNode, useMemo, useState } from "react";
 import { ComputerPermissionsCard, useComputerReadiness } from "../computer/ComputerPermissionsCard.tsx";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
-import { saveClientFile } from "../platform-io.ts";
 import { keyType } from "../shell/api.ts";
 import { type Seats, useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
@@ -42,6 +41,7 @@ import { computerKey, graphKey, wsAndRest } from "../workbench/keys.ts";
 import { resolveModel } from "../workbench/model/composer.ts";
 import { FilesPanel } from "../workbench/Right.tsx";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
+import { resolveDownloadFilename, saveMediaFile } from "../workbench/rich/media-actions.ts";
 import {
   CompanionArtifactPreviewModal,
   classifyCompanionArtifactPreview,
@@ -55,7 +55,7 @@ import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
 import { openCompanionTriggerWizard } from "./CompanionTriggerWizard.tsx";
 import { CompanionWorkspacesPane } from "./CompanionWorkspacesPane.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
-import { useCompanionComposerListening, useCompanionGaze, useTurnCelebrate } from "./companion-motion.ts";
+import { useLiveCompanionPose } from "./companion-motion.ts";
 import { formatShortDuration, turnStatusKey } from "./display-status.ts";
 import { openCompanionViewTab } from "./keys.ts";
 import {
@@ -514,6 +514,8 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
 
 function CompanionHeroCard({
   companion,
+  turns,
+  needsAttention,
   hostName,
   showHost,
   runtimeLabel,
@@ -522,6 +524,8 @@ function CompanionHeroCard({
   hostName: string;
   showHost: boolean;
   runtimeLabel: string;
+  turns: readonly CompanionTurn[];
+  needsAttention: boolean;
 }) {
   const api = useShell();
   const t = useT();
@@ -533,25 +537,17 @@ function CompanionHeroCard({
     summary.locale,
     companion.appearance.customAvatar?.patLines,
   );
-  const heroCardRef = useRef<HTMLElement>(null);
-  useCompanionGaze(heroCardRef, true);
-  const isListening = useCompanionComposerListening(companion.companionId);
-  const isCelebrating = useTurnCelebrate(status.tone === "working", status.tone === "ready");
-  const heroPose =
-    status.tone === "ready"
-      ? isCelebrating
-        ? "celebrate"
-        : isListening && status.pose === "idle"
-          ? "listening"
-          : status.pose
-      : status.pose;
+  const heroPose = useLiveCompanionPose(
+    companion.companionId,
+    needsAttention && status.pose !== "sleeping" && status.pose !== "failed" ? "waiting" : status.pose,
+    turns,
+  );
   const palette = resolveCompanionPalette(companion.appearance);
   const isPaused = companion.status === "paused";
   const metaParts = [runtimeLabel, showHost ? hostName : ""].filter(Boolean);
 
   return (
     <section
-      ref={heroCardRef}
       className="companion-hero-card is-compact"
       style={{ "--companion-tint": palette.coat, "--companion-tint-2": palette.accent } as CSSProperties}
       aria-label={companion.name}
@@ -572,6 +568,7 @@ function CompanionHeroCard({
           <CompanionAvatar
             companionId={companion.companionId}
             appearance={companion.appearance}
+            followWork
             state={heroPose}
             size={38}
             patted={patted}
@@ -701,8 +698,15 @@ function ActivityOverview({
 
   return (
     <div className="companion-activity">
-      <div className="companion-activity-body">
-        <CompanionHeroCard companion={companion} hostName={hostName} showHost={showHost} runtimeLabel={runtimeLabel} />
+      <div className="companion-activity-body" data-companion-space={companion.companionId}>
+        <CompanionHeroCard
+          turns={turns}
+          needsAttention={needsCount > 0}
+          companion={companion}
+          hostName={hostName}
+          showHost={showHost}
+          runtimeLabel={runtimeLabel}
+        />
 
         {needsCount > 0 ? (
           <section className="companion-panel-card is-attention" aria-label={t("companion.panel.needsYou")}>
@@ -1710,14 +1714,21 @@ function CompanionFilesView({
   };
 
   const downloadArtifact = async (art: CompanionArtifact) => {
-    try {
-      if (!api.host.client.companion) return;
-      const blob = await api.host.client.companion.artifact(companion.companionId, art.artifactId, { variant: "full" });
-      await saveClientFile({ blob, filename: art.name, mimeType: art.mime }, api.platform);
-      api.overlays.toast(t("companion.artifact.saved", { name: art.name }), { kind: "ok" });
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    }
+    const companionClient = api.host.client.companion;
+    if (!companionClient) return;
+    await saveMediaFile({
+      filename: resolveDownloadFilename({
+        fileName: art.name,
+        sourcePath: art.sourceRelPath,
+        mime: art.mime,
+        fallbackBase: "artifact",
+      }),
+      mimeType: art.mime,
+      loadBlob: () => companionClient.artifact(companion.companionId, art.artifactId, { variant: "full" }),
+      platform: api.platform,
+      overlays: api.overlays,
+      t,
+    });
   };
 
   return (

@@ -20,6 +20,18 @@ The Ramulus CLI uses the Client SDK for Host operations.
 
 For the local Host, set `RAMULUS_HOST_URL` to its loopback HTTP or HTTPS origin when using a custom port. Set `RAMULUS_HOME` (`~/.ramulus` by default) to the same home as the Host so the CLI can read its local token.
 
+## Scheduled Plans
+
+Use `ramulus plan forecast --workspace <id> --cadence daily --hour 9 --timezone Asia/Singapore` to preview the next three runs. The supported cadences are `hourly`, `daily`, `weekdays` and `weekly`. Use `ramulus plan run <id>` to trigger an enabled Plan immediately.
+
+For a new Agent, `ramulus plan create` defaults to the first supported permission mode in the order `auto`, `ask`, `read-only`. Use `--permission-mode` to choose an explicit mode. Full access always requires an explicit choice. A Plan targeting an existing Agent uses that Agent's settings.
+
+## Companion avatars
+
+Use `ramulus companion avatar catalog` for species, colors and accessories. `avatar create look.rmcompanion --source picture.jpg` builds a local pack with subject isolation by default. Select `--frame blend` for soft edges. Use `--species otter` instead of a source for a native character. `avatar generate candidates --source look.rmcompanion` makes four local versions in a new directory. Use `avatar inspect <file> --json` to validate one without contacting a Host. Run `avatar create --help` for pupil, subject, framing and motion options.
+
+On the owning Host, an operator or writable Companion Main turn can run `avatar optimize --frame blend --no-apply` to preview a metadata change. Replace `--no-apply` with `--backup before.rmcompanion` to save a fresh backup and apply. Verify with `avatar inspect --json`, and restore with `avatar import before.rmcompanion`. Operators can pass `--companion <id>` to target a specific Companion. The import command with `--no-apply` still uploads custom assets.
+
 ## Connect to another Host
 
 Desktop and the operator CLI use the paired connections owned by the local Host service. A Host paired in Desktop is available in `ramulus host list`. Use its alias or Host ID with `--host`.

@@ -84,6 +84,8 @@ Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID�
 
 Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `33`（`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
 
+未指定构图的新 Companion 头像默认使用角色抠图。Host 随形象保存呈现方式、原图瞳孔坐标和可选的主体选区。仅编辑元数据会复用素材 ID。更新前景可通过 `sourceAssetId` 引用当前静态头像。Host 只接受单张缩略图，核对当前头像后将已存原图与新前景一起保存为新素材。原图已经更换时会返回 HTTP 409。导出角色包时，Host 将当前配置与已存素材合并。Companion 主会话仍只能在已有授权范围内修改当前伙伴。
+
 ## 流式输出、分页对话、工具输出与附件
 
 [远程浏览器](../../docs/zh-CN/architecture/browser.md) 的 `GET /api/browser/sessions/:id/stream-http` 要求请求来自已配对且具备会话读取权限的 Relay 设备。在非计量 Relay 上，CDP 订阅者共享页面采集，每个订阅最多保留一张待发送的 JPEG。撤销授权或将会话移至其他工作区会关闭串流。对于计量线路或不支持推流的驱动，Host 返回 `204`，客户端回退到截图。输入操作仍需单独授权。
@@ -151,6 +153,8 @@ Host 在运行时接受初始目标后最多等待 30 秒确认回合启动。�
 已受理的后续追问回执标识一条持久化队列项及其原始输入与文件提及。正常完成的轮次会自动派发该 Agent 的下一条待发队列项，并在创建对应轮次时将其标记为已准入；停止、失败或重启则会暂停待发队列等待显式续发。编辑队列项会校验修订号，移动或撤回要求该条目仍处于待发状态；已准入轮次的追问遵循常规轮次恢复语义，重启后绝不自动重放。
 
 ## 任务调度
+
+Agent 可在有权查看的工作区预览未来三次运行，只读模式也可使用。限定在 Spec 范围内的会话仍不能预览。保存或启用计划时，Host 会校验执行器是否支持新建 Agent 的权限模式，并在派发时再次检查。已有计划即使权限不兼容，仍可暂停、编辑或删除。
 
 Host 不施加 Host 级、执行器级或工作区级的并发上限：交互式任务与不重叠的定时运行均立即派发，仅通过单 Agent 单飞与未决运行守卫避免同一 Agent 发生冲突。若排队中的轮次后自动追问在派发前被 Host 重启打断，则需要显式续发。
 

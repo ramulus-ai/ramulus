@@ -97,6 +97,7 @@ import {
   companionMessagePreview,
   createDefaultCompanionInstanceConfig,
   DEFAULT_AUTO_RESUME_SETTINGS,
+  DEFAULT_COMPANION_AVATAR_STYLE,
   DEFAULT_HOST_WORKTREE_DISCOVERY_SETTINGS,
   DEFAULT_LIBRARY_SETTINGS,
   type DeviceCapability,
@@ -3844,6 +3845,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
               : cur.appearance.customEyeColor !== undefined
                 ? { customEyeColor: cur.appearance.customEyeColor }
                 : {}),
+            frameStyle: p.appearance?.frameStyle ?? cur.appearance.frameStyle,
             ...(p.appearance?.eyeStyle !== undefined
               ? { eyeStyle: p.appearance.eyeStyle }
               : cur.appearance.eyeStyle !== undefined
@@ -8591,7 +8593,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           const unpacked = unzipSync(bytes);
           const mBytes = unpacked["manifest.json"];
           if (!mBytes) throw new HostRequestError(400, "invalid_input", "Missing manifest.json");
-          const manifest = CompanionAvatarPackManifest.parse(JSON.parse(new TextDecoder().decode(mBytes)));
+          const rawManifest = JSON.parse(new TextDecoder().decode(mBytes));
+          const manifest = CompanionAvatarPackManifest.parse(rawManifest);
+          if (rawManifest.frameMode === undefined) manifest.crop.mask ??= DEFAULT_COMPANION_AVATAR_STYLE;
           if (manifest.kind === "parametric" && manifest.parametric) {
             return {
               kind: "parametric",
@@ -8642,6 +8646,14 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const assetId = `pav_fx_${Date.now().toString(36)}`;
         const slots: string[] = [];
         let hasThumb = false;
+        if (payload.sourceAssetId) {
+          const source = state.companions.find((c) => c.companionId === _companionId)?.appearance.customAvatar;
+          const blob = fixtureAvatarBlobs.get(`${payload.sourceAssetId}:idle`);
+          if (!blob || source?.assetId !== payload.sourceAssetId)
+            throw new HostRequestError(409, "conflict", "Companion portrait changed");
+          fixtureAvatarBlobs.set(`${assetId}:idle`, blob);
+          slots.push("idle");
+        }
         for (const [slot, item] of Object.entries(payload.files)) {
           const blob =
             item.data instanceof Blob
@@ -8663,9 +8675,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             dominantGlow: payload.dominantGlow ?? null,
             frameMode: payload.frameMode ?? "cutout",
             crop: {
-              scale: payload.crop?.scale ?? 1,
-              offsetX: payload.crop?.offsetX ?? 0,
-              offsetY: payload.crop?.offsetY ?? 0,
+              ...(!payload.frameMode ? { mask: DEFAULT_COMPANION_AVATAR_STYLE } : {}),
+              ...payload.crop,
             },
             motionStyle: payload.motionStyle ?? "poised",
             showEffects: payload.showEffects ?? true,
@@ -8698,6 +8709,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             customCoatColor: companion?.appearance.customCoatColor ?? null,
             customAccentColor: companion?.appearance.customAccentColor ?? null,
             customEyeColor: companion?.appearance.customEyeColor ?? null,
+            frameStyle: companion?.appearance.frameStyle ?? DEFAULT_COMPANION_AVATAR_STYLE,
             eyeStyle: companion?.appearance.eyeStyle ?? "default",
             motionStyle: companion?.appearance.motionStyle ?? "poised",
           },

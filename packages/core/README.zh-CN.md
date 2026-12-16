@@ -26,6 +26,10 @@ Host 正在复核、探测失败、返回空列表或等待确认缩减时，`Re
 
 `ContextUsageSummary.compaction` 标记最近一次压缩，`tokensBefore` 记录压缩前的窗口用量。此时若 `contextTokens` 为空，说明仍在等待压缩后的用量。
 
+预设形象的可选 `frameStyle` 和图片包的 `crop.mask` 保持与第一版边框枚举兼容。`crop.focus` 是归一化的取样点，`crop.outline` 是由 3 至 128 个归一化顶点构成的非空多边形，优先于取样点。`crop.sourceThumb` 标记未裁切的缩略图。带版本的 `crop.subjectThumb` 对应存放在缩略图槽位的居中透明角色。矩形参数把原图坐标映射到预览图，选区标识用于判断轮廓是否失效。旧客户端可展示基础边框，保存时可能丢弃新字段。保留导出的角色包即可在升级后恢复。
+
+静态 Companion 头像及第一版头像包可选填 `pivots.portraitEyes`，用两组 `[x, y]` 标记瞳孔中心。坐标以构图前原图的左上角为原点，分别取宽、高的比例。原有分层 SVG 支点的单位保持不变。旧版 Host 可能忽略这些可选坐标，图片仍能正常使用，升级后可重新标记双眼。
+
 Companion 设置与 Host 调度共享 `companion.ts` 中的执行器选择规则。Worker 执行会先将 Companion 的主覆盖应用到 Host Worker 默认值上，再应用 Companion 自身的 Worker 覆盖。
 
 语音契约涵盖 Host 本地离线语音转文字模型（`VoiceSttProvider`、`VoiceTranscribeResult`、`VoiceRoutes.transcribe`）以及回复语音合成。
@@ -39,6 +43,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 `permission-settings.ts` 定义 Host 的 Agent 默认权限、工作区记忆、「完全访问」确认状态与版本化更新。客户端通过快照与事件解码读取这些设置。
 
 定时调度契约描述绑定到 Workspace 的自动化任务、运行记录及其变更操作。日历模块针对给定周期、参考时刻与 IANA 时区确定性地计算触发时间。
+
+手动和自动触发计划时，轮次来源均为 `schedule`。如果定时轮次需要不同的启动参数，适配器可通过 `StartOptions.turnOrigin` 和 `AgentSession.needsResumeForTurn` 在原生会话中恢复工作。
 
 `McpHealthReport` 的账号摘要限于该服务器的 MCP OAuth 账号和已配置的请求头账号。
 
