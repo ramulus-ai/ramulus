@@ -2891,13 +2891,14 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(screen.getByRole("button", { name: "Enable Live mode in Computer Settings" })).toBeTruthy();
   });
 
-  it("useVoiceDictation supports streaming WebSocket interim text + voice barge-in and falls back to offline recorder on WS failure", async () => {
+  it("streams interim text and voice barge-in, then flushes once when the microphone disconnects", async () => {
     const onCommit = vi.fn();
     const onBargeIn = vi.fn();
+    const track = Object.assign(new EventTarget(), { stop: vi.fn() });
 
     Object.defineProperty(navigator, "mediaDevices", {
       value: {
-        getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })),
+        getUserMedia: vi.fn(async () => ({ getTracks: () => [track] })),
       },
       configurable: true,
     });
@@ -3059,6 +3060,14 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     );
 
     act(() => {
+      track.dispatchEvent(new Event("ended"));
+      track.dispatchEvent(new Event("ended"));
+    });
+    expect(screen.getByTestId("voice-phase").textContent).toBe("transcribing");
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(createdSockets[0]?.sent).toEqual([JSON.stringify({ type: "flush" })]);
+
+    act(() => {
       createdSockets[0]?.onmessage?.({
         data: JSON.stringify({ type: "final", text: "stop clicking that button", language: "en", durationMs: 320 }),
       });
@@ -3069,6 +3078,9 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         expect.objectContaining({ engine: "sherpa_onnx" }),
       ),
     );
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("voice-phase").textContent).toBe("idle");
+    expect(createdSockets[0]?.readyState).toBe(FakeVoiceWs.CLOSED);
   });
 
   it("useVoiceDictation automatically falls back to offline recorder when streaming WebSocket fails to connect", async () => {
