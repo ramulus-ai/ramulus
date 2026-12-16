@@ -1815,6 +1815,23 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       const addNodeBtn = screen.getByRole("button", { name: /Add node/i });
       expect(screen.getAllByText("Ready to confirm").length).toBeGreaterThanOrEqual(1);
 
+      // Hover tracing normally dims unrelated branches. They must remain visible as connection targets.
+      const source = screen.getByRole("button", { name: /Write Tests/ });
+      const target = screen.getByRole("button", { name: /Docs & Changelog/ });
+      fireEvent.mouseEnter(source);
+      fireEvent.click(source);
+      fireEvent.click(await screen.findByRole("button", { name: "Connect" }));
+      expect(target.classList.contains("is-connect-valid")).toBe(true);
+      expect(target.classList.contains("is-dim")).toBe(false);
+      expect(target.classList.contains("is-recede")).toBe(false);
+      fireEvent.click(target);
+      await waitFor(() => {
+        expect(commandsSent).toContainEqual({
+          type: "assignment.update",
+          payload: { assignmentId: "asgn-c", dependsOn: ["asgn-b"] },
+        });
+      });
+
       // 2. 1-click unlink on canvas Depends pill removes asgn-a from asgn-b's dependsOn
       const unlinkBtn = screen.getByRole("button", { name: /Remove dependency/i });
       fireEvent.click(unlinkBtn);

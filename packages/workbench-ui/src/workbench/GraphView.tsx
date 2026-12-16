@@ -973,8 +973,8 @@ export function GraphView({ coordinationId, paneId }: { coordinationId: string; 
     );
   }, [graph, filter, archFilter, hostFilter]);
 
-  // Interactive lineage highlight: hovered node traces live causal path; explicit selection softens unrelated branches gently.
-  const lineageFocusId = hoveredId ?? (selectedId && graph?.nodesById.has(selectedId) ? selectedId : null);
+  // While connecting, show eligible targets even when they are outside the source's current lineage.
+  const lineageFocusId = connecting || tapConnect ? null : (hoveredId ?? selectedId);
   const lineage = useMemo(() => (graph ? computeNodeLineage(graph, lineageFocusId) : null), [graph, lineageFocusId]);
   const isHoverTracing = Boolean(hoveredId);
 
