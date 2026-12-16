@@ -26,6 +26,8 @@ import {
   previousDesktopWebAssets,
   readMacSession,
   recordManagedClosure,
+  type SessionLaunchChild,
+  type SessionLaunchSpec,
   withinLimit,
 } from "@ramulus/host-service/runtime";
 import { resolveUserShellEnv, sanitizeTempDirEnv } from "@ramulus/host-service/shell-env";
@@ -37,6 +39,11 @@ import { configuredDirectRoutes, startConfiguredRelay } from "./connections/rela
 import { listLanIps } from "./connections/remote-access.ts";
 import type { DevChildMessage, DevParentMessage } from "./dev/protocol.ts";
 import { createComputerExtension } from "./extensions/computer.ts";
+import {
+  createStaticPolicyProvider,
+  exportManagedIdentity,
+  loadManagedBootstrapFile,
+} from "./extensions/managed-bootstrap.ts";
 import { createHost, HOST_VERSION } from "./host.ts";
 import { RuntimeManager } from "./runtime/manager.ts";
 import { formatHostError, HostHealthRegistry, installProcessGuards } from "./runtime/resilience.ts";
@@ -107,6 +114,26 @@ const bootStart = performance.now();
 const health = new HostHealthRegistry();
 const config = loadConfig(process.env, rawArgs);
 let hangWatchdog: ReturnType<typeof installHangWatchdog> = null;
+if (rawArgs.includes("--export-managed-identity")) {
+  let signBootstrapSandboxId: string | undefined;
+  const idx = rawArgs.indexOf("--sign-bootstrap");
+  if (idx !== -1) {
+    const val = rawArgs[idx + 1];
+    if (!val || val.startsWith("--")) {
+      console.error("Missing value for --sign-bootstrap");
+      process.exit(1);
+    }
+    signBootstrapSandboxId = val;
+  }
+  try {
+    const exported = await exportManagedIdentity(config.dataDir, signBootstrapSandboxId);
+    console.log(JSON.stringify(exported));
+    process.exit(0);
+  } catch (error) {
+    console.error(formatHostError(error));
+    process.exit(1);
+  }
+}
 if (rawArgs.includes("--preflight-host-db")) {
   try {
     console.log(
@@ -178,6 +205,10 @@ const server = serve({
         activeAgents: activity.activeAgents,
         pendingAgents: activity.pendingAgents,
         busyJobs: activity.busyJobs + pendingWrites,
+        activeTerminals: activity.activeTerminals,
+        activeBrowsers: activity.activeBrowsers,
+        activeComputers: activity.activeComputers,
+        nextScheduleAt: activity.nextScheduleAt,
         activeAgentSummaries: activity.activeAgentSummaries,
       });
     }
@@ -211,8 +242,29 @@ for (const key of ["TMPDIR", "TMP", "TEMP"] as const) {
   }
 }
 const baseEnv = resolvedBaseEnv;
+const managedBootstrapPath = baseEnv.RAMULUS_MANAGED_BOOTSTRAP_FILE?.trim();
+const managedBootstrap = managedBootstrapPath ? loadManagedBootstrapFile(managedBootstrapPath) : null;
+if (managedBootstrap) {
+  if (managedBootstrap.relayUrl && !baseEnv.RAMULUS_RELAY_URL) {
+    baseEnv.RAMULUS_RELAY_URL = managedBootstrap.relayUrl;
+  }
+  if (managedBootstrap.relayRegistrationToken && !baseEnv.RAMULUS_RELAY_REGISTRATION_TOKEN) {
+    baseEnv.RAMULUS_RELAY_REGISTRATION_TOKEN = managedBootstrap.relayRegistrationToken;
+  }
+  if (managedBootstrap.relayAccessToken && !baseEnv.RAMULUS_RELAY_ACCESS_TOKEN) {
+    baseEnv.RAMULUS_RELAY_ACCESS_TOKEN = managedBootstrap.relayAccessToken;
+  }
+  if (managedBootstrap.gatewayUrl && !baseEnv.RAMULUS_AI_GATEWAY_URL) {
+    baseEnv.RAMULUS_AI_GATEWAY_URL = managedBootstrap.gatewayUrl;
+  }
+  if (managedBootstrap.gatewayToken && !baseEnv.RAMULUS_AI_GATEWAY_TOKEN) {
+    baseEnv.RAMULUS_AI_GATEWAY_TOKEN = managedBootstrap.gatewayToken;
+  }
+}
+const managedPolicyProvider = createStaticPolicyProvider(managedBootstrap?.policy);
 const runtimeManager = new RuntimeManager({ runtimesDir: config.runtimesDir, env: baseEnv });
 const env = runtimeManager.resolveEnv(baseEnv);
+let activeMacSessionLauncher: ((spec: SessionLaunchSpec) => SessionLaunchChild) | undefined;
 const computerDaemon = createHostComputerDaemonManager({
   home: config.home,
   env,
@@ -283,7 +335,14 @@ const host = createHost(config, {
   computerSocketPath: computerDaemon.socketPath,
   computerMediaSocketPath: computerDaemon.mediaSocketPath,
   ensureComputerDaemon: (signal) => computerDaemon.ensureRunning(signal),
-  computerExtensions: ({ ipcClient }) => [createComputerExtension({ env: computerEnv, ipcClient })],
+  computerExtensions: ({ ipcClient }) => [
+    createComputerExtension({
+      env: computerEnv,
+      ipcClient,
+      getSessionLauncher: () => activeMacSessionLauncher,
+    }),
+  ],
+  ...(managedPolicyProvider ? { policyProvider: managedPolicyProvider } : {}),
   ptyHolder: {
     mode: parsePtyHolderMode(env.RAMULUS_PTY_HOLDER),
     serviceDir: join(config.home, "host-service"),
@@ -306,6 +365,14 @@ hangWatchdog = installHangWatchdog({
     console.error(`[host] Hang watchdog wrote report (${ev.elapsedMs}ms): ${ev.reportPath}`);
   },
 });
+if (managedBootstrap) {
+  try {
+    host.cloudAccount.bootstrapManagedHost(managedBootstrap.binding);
+    void host.cloudAccount.sendHeartbeat().catch(() => {});
+  } catch (error) {
+    console.error("[host] Failed to apply RAMULUS_MANAGED_BOOTSTRAP_FILE:", formatHostError(error));
+  }
+}
 void computerDaemon
   .ensureRunning()
   .then((ok) => {
@@ -718,7 +785,12 @@ if (managed) {
       if (process.platform === "darwin" && message?.type === "agent.session" && message.instanceId === managed) {
         const { endpoint, sessionId } = message;
         if (isSessionEndpoint(endpoint) && typeof sessionId === "string" && /^[0-9a-f]{1,8}$/.test(sessionId)) {
-          setAgentSessionLauncher((spec) => launchInSession(endpoint, spec));
+          const macLauncher = (spec: SessionLaunchSpec) => launchInSession(endpoint, spec);
+          activeMacSessionLauncher = macLauncher;
+          setAgentSessionLauncher(macLauncher);
+          host.browser.setSessionLauncher(macLauncher);
+          computerDaemon.setSessionLauncher(macLauncher, sessionId);
+          host.extensions.invalidateProbeCache();
           host.runtime.invalidateAllIdleSessions();
           void host.executors
             .recoverLoginSession(sessionId)

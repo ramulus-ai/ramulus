@@ -677,23 +677,24 @@ it("automatically watches and upgrades when autoUpgradeWatch is enabled on packa
 });
 
 it("extends readiness timeout and reports progress when Host emits migrating IPC heartbeats", {
-  timeout: 20_000,
+  timeout: 30_000,
 }, async () => {
   const root = mkdtempSync(join(tmpdir(), "ramulus-mig-ipc-"));
   const home = join(root, "home");
   mkdirSync(home, { recursive: true });
   const entry = fileURLToPath(new URL("./testing/host.ts", import.meta.url));
   const port = await allocFreePort();
-  // Normal start timeout is 1200 ms, while simulated migration takes 2200 ms (< 8000 ms migration timeout).
-  writeFileSync(join(home, "slow-migration-ms"), "2200");
+  // Allow a cold child to send its first heartbeat. Each 6 s gap exceeds the 5 s startup
+  // deadline, and the full 12 s migration requires progress to renew the 10 s deadline.
+  writeFileSync(join(home, "slow-migration-ms"), "12000");
 
   const control = createLocalHostControl(entry, {
     ...process.env,
     RAMULUS_HOME: home,
     RAMULUS_HOST_ENTRY: entry,
     RAMULUS_HOST_URL: `http://127.0.0.1:${port}`,
-    RAMULUS_HOST_START_TIMEOUT_MS: "1200",
-    RAMULUS_HOST_MIGRATION_TIMEOUT_MS: "8000",
+    RAMULUS_HOST_START_TIMEOUT_MS: "5000",
+    RAMULUS_HOST_MIGRATION_TIMEOUT_MS: "10000",
     npm_node_execpath: process.execPath,
   });
   const closing = join(home, "closing");
@@ -716,7 +717,7 @@ it("extends readiness timeout and reports progress when Host emits migrating IPC
           if (migration) observedSteps.add(`${migration.phase} ${migration.completed}/${migration.total}`);
           return op?.outcome;
         },
-        { timeout: 8_000, interval: 40 },
+        { timeout: 22_000, interval: 40 },
       )
       .toBe("complete");
 
@@ -1107,6 +1108,22 @@ it.runIf(process.platform === "darwin")(
       const finalStatus = await control.status();
       expect(finalStatus.state).toBe("running");
       expect(finalStatus.diagnostics?.supervisorSessionMismatch ?? false).toBe(false);
+
+      // Even when a deferred restart is already armed on the supervisor,
+      // a subsequent macOS re-login must still attach the live Aqua session launcher.
+      const activeAgentsFile = join(home, "active-agents.json");
+      const managerFile = join(home, "manager");
+      rmSync(managerFile, { force: true });
+      writeFileSync(activeAgentsFile, JSON.stringify({ activeAgents: 1, pendingAgents: 0 }));
+      const queuedBuild = await control.deferRestart({ reason: "operator", trigger: "operator" });
+      expect(queuedBuild.mode).toBe("deferred");
+      const postDeferredDisc = readDisc();
+      if (!postDeferredDisc) throw new Error("Missing discovery after deferRestart");
+      writeJson(discoveryPath(home), { ...postDeferredDisc, securitySessionId: staleId });
+      expect(await control.reconcileBuild({ sessionOnly: true })).toBeNull();
+      await expect
+        .poll(() => existsSync(managerFile) && readFileSync(managerFile, "utf8").trim(), { timeout: 5_000 })
+        .toBe("Aqua");
     } finally {
       holdShutdown = false;
       await stopTestSupervisor(home);

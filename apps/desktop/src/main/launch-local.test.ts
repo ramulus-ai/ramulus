@@ -292,7 +292,8 @@ describe("launch-local macOS LaunchServices dev launcher", () => {
     const destCreds = join(isolatedHome, "host", LIVE_CREDENTIALS_FILENAME);
     expect(first.credsResult).toEqual({ status: "copied", destPath: destCreds });
     expect(readFileSync(destCreds, "utf8")).toBe(secretPayload);
-    expect(statSync(destCreds).mode & 0o777).toBe(0o600);
+    // The macOS launcher is simulated on Windows, where stat cannot report POSIX group and other bits.
+    if (process.platform !== "win32") expect(statSync(destCreds).mode & 0o777).toBe(0o600);
     expect(logs.join("\n")).not.toContain("AIza-SUPER-SECRET-TEST-KEY");
 
     // Subsequent call preserves existing isolated credentials without overwriting.
