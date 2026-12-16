@@ -8598,6 +8598,14 @@ export function createHostDirectoryStore(
       const { entry, value } = resolve(companionId);
       await entry.store.dismissCompanionOutboxItem?.(value, commandId);
     },
+    restoreCachedCompanionDraft(companionId) {
+      try {
+        const { entry, value } = resolve(companionId);
+        if (entry.enabled) entry.store.restoreCachedCompanionDraft?.(value);
+      } catch {
+        // The owning Host may have been removed between render and subscription.
+      }
+    },
     async saveCompanionDraft(companionId, draft) {
       const { entry, source, value } = resolve(companionId);
       if (!entry.store.saveCompanionDraft) {
