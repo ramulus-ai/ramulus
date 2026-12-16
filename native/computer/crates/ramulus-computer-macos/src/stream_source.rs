@@ -3601,7 +3601,7 @@ mod tests {
         {
             let mut guard = bgra_pb.lock_read_write().unwrap();
             let buf = guard.as_slice_mut().unwrap();
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&[11, 22, 233, 255]); // distinct BGRA sentinel
             }
         }
