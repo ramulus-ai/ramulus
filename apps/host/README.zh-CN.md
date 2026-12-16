@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+对于[原生提问](../../docs/zh-CN/architecture/native-capabilities.md#提问)，Host 会校验回答，并在会话记录中遮盖秘密字段。非阻塞问题会触发通知，Agent 仍保持运行状态。消息回复在回合进行中通过插话送达，回合完成后则交给交互调度器。补答时，新回合的接纳、问题状态更新和原始回答回执在同一事务中提交。
+
+Host 在处理跳过操作前检查 `skipPolicy`。跳过消息问题只关闭原会话中的对应条目和通知，不插话也不创建新任务。部分回答仅引用已作答的问题。跳过原生 RPC 问题与正常作答共用一次性回传机制。回答已经在发送时，Host 会拒绝跳过。
+
 本地操作员可在远程访问中关闭「允许自动打洞直连」。此设置默认开启，也适用于没有保存过该选项的旧配置。只有通过 Relay 认证的已配对设备才能申请 WebRTC 应用数据通道。候选收集使用 Cloudflare STUN，对端可能看到本机 IP 地址。Host 固定信令会话的设备 Noise 公钥，每次请求都检查原设备授权。关闭开关、修改授权或轮换令牌会关闭受影响的通道。电脑画面和托管 TURN 权限保持独立。
 
 已配对设备可以把首次快照或事件流订阅合并到 Relay 身份验证请求。Host 只接受经过 Noise 认证的 Relay 会话、匹配的 Host ID 和数据代次及有效设备凭据，随后通过原有的只读处理器执行范围过滤、ETag 校验和游标恢复。此优化不适用于写请求。
@@ -85,6 +89,8 @@ Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID�
 Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `33`（`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
 
 升级预检从已提交的页数中扣除可复用页。这个数字包含 WAL 中已提交的变更，同一页的多次修改只计一次。数据库所在卷为 WAL 预留一份有效数据的空间，再加上待写回主文件的扩容量、可能重建的表及索引大小的两倍和 32 MiB。默认按全库重建估算。空间紧张且迁移步骤都在 v30–33 范围内时，使用 SQLite 的 `dbstat` 统计其他表和索引，保持不变的会话记录和搜索索引只计入 WAL 和备份预算。新备份按有效数据的 115% 再加 32 MiB 预留。同卷时合并计算。重试时可以复用已验证的快照。
+
+未指定构图的新 Companion 头像默认使用角色抠图。Host 随形象保存呈现方式、原图瞳孔坐标和可选的主体选区。仅编辑元数据会复用素材 ID。更新前景可通过 `sourceAssetId` 引用当前静态头像。Host 只接受单张缩略图，核对当前头像后将已存原图与新前景一起保存为新素材。原图已经更换时会返回 HTTP 409。导出角色包时，Host 将当前配置与已存素材合并。Companion 主会话仍只能在已有授权范围内修改当前伙伴。
 
 ## 流式输出、分页对话、工具输出与附件
 
