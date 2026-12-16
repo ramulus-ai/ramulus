@@ -20,6 +20,8 @@ The live store keeps the latest Agent reports and explicit assignment references
 
 The Voice API manages Host models for local offline speech-to-text (`transcribeVoiceAudio`), audio attachment extraction, and read-aloud synthesis. For Qwen playback, `streamQwenSpeech` resolves at the first audio packet and supports cancellation while the body is being read. File consumers can use `synthesizeVoiceSpeech` for a complete WAV.
 
+On a compatible Host, `prepareVoiceDictation` resolves to true when the recognizer is ready. The same Host client sends interim and final WAV segments through `transcribeVoiceAudio`. Callers can still submit a complete recording if preparation fails.
+
 Client SDK: typed HTTP/SSE transport, direct/relay connections, commands, read models, projections, unified `ResourceCache`, local-first IndexedDB v2 caching, `ConnectionMonitor`, and receipt matching.
 
 `getUsageQuotas` reads account and subscription details for one Host. The Workbench caches the list for 30 seconds per Host and grant. Executor, profile and Vault events invalidate it.

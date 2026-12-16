@@ -36,7 +36,7 @@ import type { MenuItem } from "../ui/overlays.tsx";
 import { formatRouteLabel, formatRttMs } from "../workbench/HostChip.tsx";
 import { browserKey, computerKey } from "../workbench/keys.ts";
 import { usePageHidden } from "../workbench/use-now.ts";
-import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
+import { useVoiceDictation, useVoiceLevels } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
 import { ComputerAnnotationDock } from "./ComputerAnnotationDock.tsx";
 import { ComputerCanvas, type ComputerCanvasHandle, type ComputerStreamTelemetry } from "./ComputerCanvas.tsx";
@@ -1629,14 +1629,15 @@ export function ComputerStageView({
       : currentLiveSubMode === "act"
         ? "act"
         : "guide";
+  const levels = useVoiceLevels(voice);
   const capsuleVoiceLevel = useMemo(() => {
-    if (voice.phase !== "listening" || voice.levels.length === 0) return 0;
+    if (voice.phase !== "listening" || levels.length === 0) return 0;
     let peak = 0;
-    for (const lv of voice.levels) {
+    for (const lv of levels) {
       if (lv > peak) peak = lv;
     }
     return Math.round(Math.max(0, Math.min(1, peak)) * 20) / 20;
-  }, [voice.levels, voice.phase]);
+  }, [levels, voice.phase]);
   const capsuleVoiceActive = Boolean(
     voice.phase === "listening" ||
       showBargeInBadge ||

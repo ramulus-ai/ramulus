@@ -22,6 +22,8 @@ Host 目录在工作区树、Agent 详情和会话读取中，为当前会话、
 
 语音 API 负责管理 Host 上用于本地离线语音转文字（`transcribeVoiceAudio`）、音频附件提取与朗读合成的模型。对于 Qwen 朗读播放，`streamQwenSpeech` 会在首个音频包到达时立即 resolve，并支持在读取响应体期间取消。文件消费者可使用 `synthesizeVoiceSpeech` 获取完整的 WAV 文件。
 
+连接兼容的 Host 时，`prepareVoiceDictation` 在识别器就绪后返回 true。客户端使用同一个 Host 连接通过 `transcribeVoiceAudio` 发送预览与定稿用的 WAV 片段。准备失败时仍可提交完整录音。
+
 Client SDK：类型化 HTTP/SSE 传输层、直连与 Relay 连接、命令发送、读模型与投影、统一 `ResourceCache`、本地优先 IndexedDB v2 缓存、`ConnectionMonitor` 以及回执匹配。
 
 `getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。
