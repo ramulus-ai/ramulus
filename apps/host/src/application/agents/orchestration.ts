@@ -235,6 +235,7 @@ export interface OrchestrationServiceOptions {
     terminals?: readonly import("@ramulus/core").TerminalInfo[];
     browserReady?: boolean;
     computerReady?: boolean;
+    computerLiveReady?: boolean;
   };
   now?: () => number;
 }
@@ -259,6 +260,7 @@ export class OrchestrationService {
         terminals?: readonly import("@ramulus/core").TerminalInfo[];
         browserReady?: boolean;
         computerReady?: boolean;
+        computerLiveReady?: boolean;
       })
     | undefined;
   private readonly now: () => number;

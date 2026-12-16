@@ -72,7 +72,15 @@ export const SkillDomain = z.enum([
 ]);
 export type SkillDomain = z.infer<typeof SkillDomain>;
 
-export const GuidanceScenario = z.enum(["default", "spec", "orchestration", "companion", "browser", "computer"]);
+export const GuidanceScenario = z.enum([
+  "default",
+  "spec",
+  "orchestration",
+  "companion",
+  "browser",
+  "computer",
+  "computer_live",
+]);
 export type GuidanceScenario = z.infer<typeof GuidanceScenario>;
 
 export const BoundBrowserEnvSummary = z.object({
@@ -88,6 +96,7 @@ export const BoundComputerEnvSummary = z.object({
   targetLabel: z.string().min(1),
   targetKind: z.string().min(1),
   displayId: z.number().int().nullable().optional(),
+  mode: z.enum(["background", "live"]).optional(),
 });
 export type BoundComputerEnvSummary = z.infer<typeof BoundComputerEnvSummary>;
 
@@ -111,6 +120,7 @@ export const RamulusEnvContext = z.object({
   activeComputerCount: z.number().int().nonnegative().optional(),
   browserReady: z.boolean().optional(),
   computerReady: z.boolean().optional(),
+  computerLiveReady: z.boolean().optional(),
   boundBrowserSession: BoundBrowserEnvSummary.nullable().optional(),
   boundComputerSession: BoundComputerEnvSummary.nullable().optional(),
 });
@@ -122,11 +132,12 @@ const builtinSkillSlug = z
   .max(64)
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
 
-/** Canonical ordered list of the 12 user-configurable general built-in Ramulus capability skills. */
+/** Canonical ordered list of the 13 user-configurable general built-in Ramulus capability skills. */
 export const BUILTIN_GENERAL_SKILL_SLUGS = [
   "ramulus-genui",
   "ramulus-browser",
   "ramulus-computer",
+  "ramulus-computer-live",
   "ramulus-orchestration",
   "ramulus-worktree",
   "ramulus-spec",

@@ -1047,7 +1047,9 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number): Result | N
             const guidanceScenario =
               latest.scopeFence?.kind === "spec"
                 ? (prevAdoption?.guidanceScenario ?? "spec")
-                : prevAdoption?.guidanceScenario === "browser" || prevAdoption?.guidanceScenario === "computer"
+                : prevAdoption?.guidanceScenario === "browser" ||
+                    prevAdoption?.guidanceScenario === "computer" ||
+                    prevAdoption?.guidanceScenario === "computer_live"
                   ? prevAdoption.guidanceScenario
                   : next.suite || next.profile
                     ? "orchestration"
@@ -1066,6 +1068,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number): Result | N
                       terminals: ctx.terminals?.list(),
                       browserReady: ctx.browser?.cachedReadiness().ready,
                       computerReady: (ctx.computer?.capacityTags().length ?? 0) > 0,
+                      computerLiveReady: (ctx.computer?.capacityTags() ?? []).includes("computer:live"),
                     }),
                   }
                 : {}),

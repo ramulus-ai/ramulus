@@ -79,7 +79,7 @@ describe("NewAgentDraft", () => {
 
       expect(screen.getByRole("button", { name: /^Suite:/ })).toBeTruthy();
       expect(screen.getByRole("group", { name: "Orchestration and role options" })).toBeTruthy();
-      fireEvent.click(screen.getByRole("button", { name: /Start|Send/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
       await waitFor(() => {
         const createCall = commandSpy.mock.calls.find(([type]) => type === "agent.create");
         expect(createCall?.[1]).toMatchObject({ workspaceId: ws.id, text: prompt });
@@ -149,7 +149,7 @@ describe("NewAgentDraft", () => {
         </I18nProvider>,
       );
 
-      fireEvent.click(screen.getByRole("button", { name: /Start|Send/i }));
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
       await waitFor(() =>
         expect(commandSpy).toHaveBeenCalledWith("agent.create", expect.any(Object), expect.any(String)),
       );
@@ -300,9 +300,9 @@ describe("bare ? keyboard shortcut for Shortcuts Cheatsheet", () => {
         document.body.focus();
       });
 
-      // Bare ? opens Shortcuts Cheatsheet
+      // Bare ? opens a lazy dialog, like the command palette and Settings.
       fireEvent.keyDown(document.body, { key: "?" });
-      expect(await screen.findByRole("dialog", { name: "快捷键速查" })).toBeTruthy();
+      expect(await screen.findByRole("dialog", { name: "快捷键速查" }, { timeout: 4_000 })).toBeTruthy();
 
       // Bare ? again closes Shortcuts Cheatsheet
       fireEvent.keyDown(window, { key: "?" });

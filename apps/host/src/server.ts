@@ -210,6 +210,7 @@ import { registerSpecRoutes } from "./spec-routes.ts";
 import { AttachmentError, SAFE_INLINE_IMAGE_MIMES } from "./storage/attachments.ts";
 import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationError } from "./storage/genui.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
+import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
   commitChanges,
@@ -601,7 +602,7 @@ function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
 
 function jsonWithEtag(c: Context, data: unknown): Response {
   const body = JSON.stringify(data);
-  const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+  const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
   if (etagMatches(c.req.header("if-none-match"), etag)) {
     return c.body(null, 304, { etag, "cache-control": "private, no-cache", vary: "Accept-Encoding" });
   }
@@ -2943,7 +2944,7 @@ export function createApp(
           const commaIdx = body.indexOf(0x2c);
           const bodyRest =
             commaIdx > 7 && body.subarray(0, 7).toString("utf8") === '{"seq":' ? body.subarray(commaIdx) : null;
-          const baseHash = createHash("sha1")
+          const baseHash = createHash("sha256")
             .update(bodyRest ?? body)
             .digest("base64url")
             .slice(0, 20);
@@ -3043,7 +3044,7 @@ export function createApp(
             notifications: scoped.notifications ?? [],
           };
           const body = Buffer.from(JSON.stringify(deferredPayload), "utf8");
-          const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+          const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
           const built: DeferredSlicesCacheEntry = {
             seq: snapshot.seq,
             contentVersion,
@@ -3090,7 +3091,7 @@ export function createApp(
         if (exec.readiness.modelRevision) revisions[exec.id] = exec.readiness.modelRevision;
       }
       const body = Buffer.from(JSON.stringify({ executors, revisions }), "utf8");
-      const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+      const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
       cached = {
         contentVersion: stamp,
         seq: repo.lastSeq(),
@@ -5619,7 +5620,7 @@ export function createApp(
         limit ?? "",
         maxBytes ?? "",
       ].join("|");
-      convEtag = `W/"conv-${createHash("sha1").update(etagBasis).digest("base64url").slice(0, 16)}"`;
+      convEtag = `W/"conv-${createHash("sha256").update(etagBasis).digest("base64url").slice(0, 16)}"`;
       if (etagMatches(c.req.header("if-none-match"), convEtag)) {
         return c.body(null, 304, {
           etag: convEtag,
@@ -7018,7 +7019,7 @@ export function createApp(
     let encoded = changesResponseCache.get(changes);
     if (!encoded) {
       const body = JSON.stringify(changes);
-      const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+      const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
       encoded = { body, etag };
       changesResponseCache.set(changes, encoded);
     }
@@ -7088,7 +7089,7 @@ export function createApp(
     host.workspaceWatcher.touchWorkspace(wsId);
     const data = await readCommits(root, { limit, skip }, c.req.raw.signal, host.runtimeManager.resolveEnv());
     const body = JSON.stringify(data);
-    const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+    const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag, "cache-control": "private, no-cache" });
     }
@@ -7107,7 +7108,7 @@ export function createApp(
       host.runtimeManager.resolveEnv(),
     );
     const body = JSON.stringify(detail);
-    const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+    const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag, "cache-control": "private, max-age=300" });
     }
@@ -7127,7 +7128,7 @@ export function createApp(
       host.runtimeManager.resolveEnv(),
     );
     const body = JSON.stringify(diff);
-    const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+    const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag, "cache-control": "private, max-age=300" });
     }
@@ -7151,7 +7152,7 @@ export function createApp(
       host.runtimeManager.resolveEnv(),
     );
     const body = JSON.stringify(diff);
-    const etag = `W/"${createHash("sha1").update(body).digest("base64url").slice(0, 20)}"`;
+    const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag, "cache-control": "private, no-cache" });
     }
@@ -9353,8 +9354,42 @@ export function createApp(
   return app;
 }
 
-/** Attaches HTTP WebSocket upgrade handling for Computer, Browser, and Terminal streams. */
+/** Attaches HTTP WebSocket upgrade handling for Computer, Browser, Voice, and Terminal streams. */
 export function attachServerUpgrade(server: Pick<HttpServer, "on" | "off">, host: HostInstance): () => void {
+  const streamingVoice = new StreamingVoiceCoordinator({
+    voice: host.voice,
+    onBargeIn: (ev) => {
+      if (ev.computerSessionId) {
+        void host.computer
+          .triggerBargeIn(ev.computerSessionId, ev.reason, { kind: "local-operator", actorId: "voice_barge_in" })
+          .catch(() => {});
+      }
+    },
+    onAudioChunk: (ev) => {
+      if (ev.computerSessionId) {
+        host.computer.pushLiveAudioChunk(ev.computerSessionId, {
+          pcm16Base64: ev.pcm16Base64,
+          sampleRateHz: ev.sampleRate,
+          channels: 1,
+        });
+      }
+    },
+    onEvent: (ev) => {
+      if (ev.computerSessionId && (ev.type === "interim" || ev.type === "final")) {
+        host.computer.pushLiveTranscript(ev.computerSessionId, {
+          text: ev.text,
+          final: ev.type === "final",
+        });
+      }
+    },
+  });
+  const voiceStreamWs = createStreamingVoiceWsHandler({
+    coordinator: streamingVoice,
+    allowedOrigins: () => {
+      const cfg = host.remoteAccess.getConfig();
+      return cfg.tailscaleOrigin ? [cfg.tailscaleOrigin] : [];
+    },
+  });
   const upgraded = new Set<Duplex>();
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
     socket.on("error", () => {
@@ -9366,7 +9401,8 @@ export function attachServerUpgrade(server: Pick<HttpServer, "on" | "off">, host
         host.serviceProxy.handleUpgrade(req, socket, head) ||
         host.terminalWs.handleUpgrade(req, socket, head) ||
         host.mediaBroker.handleUpgrade(req, socket, head) ||
-        host.browser.handleUpgrade(req, socket, head);
+        host.browser.handleUpgrade(req, socket, head) ||
+        voiceStreamWs.handleUpgrade(req, socket, head);
     } catch (error) {
       host.health.record({
         subsystem: "transport",
@@ -9392,6 +9428,7 @@ export function attachServerUpgrade(server: Pick<HttpServer, "on" | "off">, host
   server.on("upgrade", onUpgrade);
   return () => {
     server.off("upgrade", onUpgrade);
+    void voiceStreamWs.close().finally(() => streamingVoice.close());
     // The HTTP server does not close upgraded sockets in closeAllConnections().
     // Retire the streams belonging to this listener so server.close() can finish.
     for (const socket of upgraded) socket.destroy();

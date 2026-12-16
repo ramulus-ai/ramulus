@@ -36,6 +36,11 @@ import {
   unwrapErrorPayload,
 } from "@ramulus/core";
 import { McpClientPool } from "@ramulus/mcp-client";
+import {
+  COMPUTER_ACTION_TOOL_DEFINITION,
+  createDirectComputerTransport,
+  hasDirectComputerContext,
+} from "./computer-tool.ts";
 import { EngineHookRunner } from "./hooks.ts";
 import { estimateContextWindow, isContextLengthFailure, probeProviderModels, streamProviderTurn } from "./providers.ts";
 import { ramulusToolsForSession } from "./ramulus-tools.ts";
@@ -56,6 +61,7 @@ import {
   toolRequiresPermission,
 } from "./tools.ts";
 import type {
+  DirectComputerTransport,
   EngineAdapterOptions,
   EngineDocumentPart,
   EngineImagePart,
@@ -66,6 +72,22 @@ import type {
 } from "./types.ts";
 
 export {
+  COMPUTER_ACTION_KINDS,
+  COMPUTER_ACTION_TOOL_DEFINITION,
+  COMPUTER_ACTION_TOOL_NAME,
+  createDirectComputerTransport,
+  type DirectComputerActionKind,
+  type DirectComputerHttpRequest,
+  type DirectComputerHttpResponse,
+  type DirectComputerToolResult,
+  type DirectComputerTransport,
+  type DirectComputerTransportOptions,
+  type ExecuteComputerActionOptions,
+  executeComputerAction,
+  hasDirectComputerContext,
+  isComputerActionReadOnlyArgs,
+} from "./computer-tool.ts";
+export {
   DEFAULT_HOOK_TIMEOUT_SEC,
   EngineHookRunner,
   hookMatchesSessionStart,
@@ -73,6 +95,36 @@ export {
   MAX_HOOK_TIMEOUT_SEC,
   resolveHookTimeoutMs,
 } from "./hooks.ts";
+export {
+  createRealtimeAdapter,
+  createWebSocketRealtimeTransport,
+  GeminiLiveAdapter,
+  isRealtimeProviderKind,
+  type LiveCapabilityNegotiationMode,
+  type LiveCapabilityNegotiationResult,
+  type LiveExecutorCapabilityInput,
+  listRealtimeAdapterKinds,
+  type NegotiateLiveCapabilityOptions,
+  negotiateLiveCapability,
+  OpenAiRealtimeAdapter,
+  OpenStreamingVlmAdapter,
+  REALTIME_PROVIDER_KINDS,
+  type RealtimeActionEvent,
+  type RealtimeActionPhase,
+  type RealtimeAudioChunk,
+  RealtimeEventQueue,
+  type RealtimeInterruptReason,
+  type RealtimeOutputEvent,
+  type RealtimeProviderKind,
+  type RealtimeSession,
+  type RealtimeSessionAdapter,
+  type RealtimeSessionConfig,
+  type RealtimeToolResultInput,
+  type RealtimeTransport,
+  type RealtimeTransportConnectOptions,
+  type RealtimeTransportFactory,
+  type RealtimeVideoFrame,
+} from "./realtime.ts";
 export {
   buildBwrapArgs,
   buildSeatbeltProfile,
@@ -420,6 +472,7 @@ export function inspectBuiltInSystemPrompt(input: {
   assistantMode?: AssistantMode | null | undefined;
   library?: Pick<NonNullable<StartOptions["library"]>, "skills" | "subagents" | "skillRouter"> | undefined;
   hasMcpServers?: boolean | undefined;
+  hasDirectComputer?: boolean | undefined;
 }): BuiltInSystemPromptInspection {
   const mode = resolveAssistantMode({
     cwd: input.cwd,
@@ -435,6 +488,9 @@ export function inspectBuiltInSystemPrompt(input: {
     : null;
 
   const tools: EngineToolDefinition[] = [...BUILTIN_TOOL_DEFINITIONS];
+  if (input.hasDirectComputer) {
+    tools.push(COMPUTER_ACTION_TOOL_DEFINITION);
+  }
   if ((input.library?.skills?.length ?? 0) > 0) {
     tools.push(LOAD_SKILL_TOOL_DEFINITION);
   }
@@ -828,6 +884,8 @@ class EngineSession implements AgentSession {
   readonly #resolveProviders: EngineAdapterOptions["resolveProviders"];
   readonly #onBeforeMutateFile: EngineAdapterOptions["onBeforeMutateFile"];
   readonly #onPublishGenui: EngineAdapterOptions["onPublishGenui"];
+  readonly #directComputerTransport: DirectComputerTransport | undefined;
+  readonly #ownsDirectComputerTransport: boolean;
   readonly #fetch: typeof globalThis.fetch | undefined;
   readonly #streamIdleTimeoutMs: number | undefined;
   readonly #maxRetries: number | undefined;
@@ -869,6 +927,7 @@ class EngineSession implements AgentSession {
     hooks?: {
       onBeforeMutateFile?: EngineAdapterOptions["onBeforeMutateFile"];
       onPublishGenui?: EngineAdapterOptions["onPublishGenui"];
+      directComputerTransport?: DirectComputerTransport | undefined;
       fetch?: typeof globalThis.fetch | undefined;
       streamIdleTimeoutMs?: number | undefined;
       maxRetries?: number | undefined;
@@ -883,6 +942,21 @@ class EngineSession implements AgentSession {
     this.#resolveProviders = resolveProviders;
     this.#onBeforeMutateFile = hooks?.onBeforeMutateFile;
     this.#onPublishGenui = hooks?.onPublishGenui;
+    if (hooks?.directComputerTransport) {
+      this.#directComputerTransport = hooks.directComputerTransport;
+      this.#ownsDirectComputerTransport = false;
+    } else if (hasDirectComputerContext(env)) {
+      this.#directComputerTransport = createDirectComputerTransport({
+        baseUrl: env.RAMULUS_HOST_URL,
+        token: env.RAMULUS_AGENT_TOKEN,
+        socketPath: env.RAMULUS_HOST_SOCKET,
+        fetch: hooks?.fetch,
+      });
+      this.#ownsDirectComputerTransport = true;
+    } else {
+      this.#directComputerTransport = undefined;
+      this.#ownsDirectComputerTransport = false;
+    }
     this.#fetch = hooks?.fetch;
     this.#streamIdleTimeoutMs = hooks?.streamIdleTimeoutMs;
     this.#maxRetries = hooks?.maxRetries;
@@ -1722,6 +1796,9 @@ class EngineSession implements AgentSession {
 
   #buildToolDefinitions(mcpToolDefs: EngineToolDefinition[]): EngineToolDefinition[] {
     const tools: EngineToolDefinition[] = [...BUILTIN_TOOL_DEFINITIONS];
+    if (hasDirectComputerContext(this.#env, this.#directComputerTransport)) {
+      tools.push(COMPUTER_ACTION_TOOL_DEFINITION);
+    }
     const ramulusTools = ramulusToolsForSession(this.#env, this.#mode);
     if (ramulusTools.length > 0) {
       tools.push(...ramulusTools);
@@ -2004,7 +2081,7 @@ class EngineSession implements AgentSession {
             continue;
           }
 
-          if (this.#mode === "read-only" && toolBlockedInReadOnly(tc.name)) {
+          if (this.#mode === "read-only" && toolBlockedInReadOnly(tc.name, safeArgs)) {
             planned.push({
               tc,
               status: "immediate",
@@ -2136,6 +2213,7 @@ class EngineSession implements AgentSession {
               attachments: [...this.#sessionAttachments.values()],
               onBeforeMutateFile: this.#onBeforeMutateFile,
               onPublishGenui: this.#onPublishGenui,
+              directComputerTransport: this.#directComputerTransport,
               onOutputDelta: (delta) => {
                 this.#queue.push({
                   type: "tool.updated",
@@ -2446,6 +2524,7 @@ class EngineSession implements AgentSession {
       : BUILTIN_TOOL_DEFINITIONS.filter((t) => t.name !== "ask_user" && t.name !== "spawn_subagent");
     const childTools: EngineToolDefinition[] = [
       ...baseBuiltins,
+      ...(hasDirectComputerContext(this.#env, this.#directComputerTransport) ? [COMPUTER_ACTION_TOOL_DEFINITION] : []),
       ...((this.#options.library?.skills?.length ?? 0) > 0 ? [LOAD_SKILL_TOOL_DEFINITION] : []),
       ...(depth + 1 < MAX_SUBAGENT_DEPTH ? [SPAWN_SUBAGENT_TOOL_DEFINITION] : []),
       ...scopedMcpDefs,
@@ -2607,7 +2686,7 @@ class EngineSession implements AgentSession {
             continue;
           }
 
-          if (this.#mode === "read-only" && toolBlockedInReadOnly(tc.name)) {
+          if ((readOnlyInferred || this.#mode === "read-only") && toolBlockedInReadOnly(tc.name, parsedChildArgs)) {
             childPlanned.push({
               tc,
               eventCallId,
@@ -2725,12 +2804,14 @@ class EngineSession implements AgentSession {
               signal: childSignal,
               sessionId: this.#sessionId,
               permissionMode: this.#mode,
+              readOnly: readOnlyInferred || this.#mode === "read-only",
               writableRoots: this.#options.writableRoots,
               providers,
               activeProvider: childTarget.provider,
               attachments: [...this.#sessionAttachments.values()],
               onBeforeMutateFile: this.#onBeforeMutateFile,
               onPublishGenui: this.#onPublishGenui,
+              directComputerTransport: this.#directComputerTransport,
               onOutputDelta: (delta) => {
                 this.#queue.push({
                   type: "tool.updated",
@@ -2891,6 +2972,9 @@ class EngineSession implements AgentSession {
     this.#queue.releaseProducer();
     await this.cancel();
     await this.#mcpPool.closeAll();
+    if (this.#ownsDirectComputerTransport) {
+      await Promise.resolve(this.#directComputerTransport?.close?.()).catch(() => undefined);
+    }
     this.#queue.end();
   }
 }
@@ -2956,6 +3040,7 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
       {
         onBeforeMutateFile: options.onBeforeMutateFile,
         onPublishGenui: options.onPublishGenui,
+        directComputerTransport: options.directComputerTransport,
         fetch: options.fetch,
         streamIdleTimeoutMs: options.streamIdleTimeoutMs,
         maxRetries: options.maxRetries,
