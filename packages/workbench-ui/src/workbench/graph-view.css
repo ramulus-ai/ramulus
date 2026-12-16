@@ -1812,7 +1812,6 @@
   inset: -11px;
   border-radius: var(--radius-round);
 }
-.graph-canvas-viewport.is-draft-stage .graph-node:hover .graph-port.is-connectable,
 .graph-canvas-viewport.is-draft-stage .graph-node.is-selected .graph-port.is-connectable {
   opacity: 1;
   background: var(--brand-accent);
@@ -1820,7 +1819,13 @@
   box-shadow: 0 0 0 3.5px color-mix(in oklab, var(--brand-accent) 24%, transparent);
 }
 @media (hover: hover) and (pointer: fine) {
-  .graph-port.is-connectable:hover {
+  .graph-canvas-viewport.is-draft-stage .graph-node:hover .graph-port.is-connectable {
+    opacity: 1;
+    background: var(--brand-accent);
+    border-color: var(--raised);
+    box-shadow: 0 0 0 3.5px color-mix(in oklab, var(--brand-accent) 24%, transparent);
+  }
+  .graph-canvas-viewport.is-draft-stage .graph-node .graph-port.is-connectable:hover {
     opacity: 1;
     background: var(--brand-accent);
     border-color: var(--raised);
@@ -1885,18 +1890,14 @@
   stroke-width: 2;
   stroke-linecap: round;
   stroke-dasharray: 6 4;
-  animation: graph-wire-dash 0.7s linear infinite;
+  opacity: 0.8;
+  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
 .graph-edge-wire.is-snapped {
   stroke: var(--status-accepted);
   stroke-width: 2.35;
   stroke-dasharray: none;
-  animation: none;
-}
-@keyframes graph-wire-dash {
-  to {
-    stroke-dashoffset: -20;
-  }
+  opacity: 1;
 }
 
 /* Minimalist frosted circular unlink control on editable depends_on midpoints */
@@ -2233,7 +2234,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .graph-edge-wire {
-    animation: none;
+    transition: none;
   }
   .graph-node-shimmer,
   .graph-node-shimmer::after,

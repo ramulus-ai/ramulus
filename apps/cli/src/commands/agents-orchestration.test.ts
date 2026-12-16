@@ -11,6 +11,7 @@ import { parseArgv } from "../framework/args.ts";
 import { waitUntilHostEvent } from "../framework/client.ts";
 import { EXIT_CONFLICT, EXIT_OK, EXIT_USAGE } from "../framework/envelope.ts";
 
+const fixtureRepoKey = "ab".repeat(8);
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   while (cleanups.length) {
@@ -114,7 +115,7 @@ function makeSnapshot(partial: Partial<Snapshot> = {}): Snapshot {
         archived: false,
         git: {
           gitCommonDir: "/repo/.git",
-          repoKey: "0123456789abcdef",
+          repoKey: fixtureRepoKey,
           primaryPath: "/repo",
           headCommit: "abc1234",
           detached: false,
@@ -143,7 +144,7 @@ async function startMockOrchestrationHost(options: {
   const receivedCommands: Record<string, unknown>[] = [];
   const sseStreams: ServerResponse[] = [];
   const sseWaiters: Array<() => void> = [];
-  const token = "tok-orch-test-12345678901234567890";
+  const token = "test-local";
 
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -183,7 +184,7 @@ async function startMockOrchestrationHost(options: {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          repoKey: "0123456789abcdef",
+          repoKey: fixtureRepoKey,
           baseWorkspaceId: url.searchParams.get("base") ?? "w-main",
           targetWorkspaceId: url.searchParams.get("target") ?? "w-wt",
           baseBranch: "main",
@@ -203,7 +204,7 @@ async function startMockOrchestrationHost(options: {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          repoKey: "0123456789abcdef",
+          repoKey: fixtureRepoKey,
           sourceWorkspaceId: "w-wt",
           targetWorkspaceId: "w-main",
           clean: true,
@@ -482,7 +483,7 @@ describe("CLI orchestration ergonomics & fault tolerance", () => {
                 workspaceName: "main",
                 workspacePath: "/repo",
                 branch: "main",
-                repoKey: "0123456789abcdef",
+                repoKey: fixtureRepoKey,
                 agentId: "a-archived",
                 title: "Archived",
                 executor: "codex",
@@ -777,6 +778,12 @@ describe("CLI orchestration ergonomics & fault tolerance", () => {
         "w-main",
         "--brief",
         "Verify new refs",
+        "--timeout-sec",
+        "120",
+        "--max-retries",
+        "2",
+        "--fallback-executor",
+        "codex",
         "--done-when",
         "All refs parsed",
         "--expected-output",
@@ -795,11 +802,12 @@ describe("CLI orchestration ergonomics & fault tolerance", () => {
     );
     expect(delOk.exitCode, delOk.stderr || delOk.stdout).toBe(EXIT_OK);
     const delCmd = host.receivedCommands[0] as { context: Record<string, unknown> };
+    expect(delCmd).toMatchObject({ timeoutSec: 120, retryPolicy: { maxRetries: 2, fallbackExecutor: "codex" } });
     expect(delCmd.context.objective).toBe("Verify new refs");
     expect(delCmd.context.acceptanceCriteria).toEqual(["All refs parsed"]);
     expect(delCmd.context.expectedReportFormat).toBe("JSON summary");
     expect(delCmd.context.refs).toEqual([
-      { kind: "commit", repoKey: "0123456789abcdef", rev: "abc1234" },
+      { kind: "commit", repoKey: fixtureRepoKey, rev: "abc1234" },
       { kind: "commit", repoKey: "custom-repo", rev: "def5678" },
       { kind: "diff", baseWorkspaceId: "w-main", targetWorkspaceId: "w-feat" },
       {
@@ -1131,7 +1139,7 @@ describe("CLI orchestration ergonomics & fault tolerance", () => {
           workspaceName: "main",
           workspacePath: "/repo",
           branch: "main",
-          repoKey: "0123456789abcdef",
+          repoKey: fixtureRepoKey,
           agentId: "a-coord",
           title: "Coord",
           executor: "codex",
