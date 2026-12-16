@@ -2384,8 +2384,10 @@ function AddWorkspaceDialog({
                         onChange={(e) => setCloneBranch(e.currentTarget.value)}
                       />
                     </label>
-                    <label className="wiz-field">
-                      <span className="wiz-field-lbl">{t("create.clone.depth")}</span>
+                    <div className="wiz-field">
+                      <label className="wiz-field-lbl" htmlFor={`${pathId}-clone-depth`}>
+                        {t("create.clone.depth")}
+                      </label>
                       <input
                         className="input mono"
                         inputMode="numeric"
@@ -2398,7 +2400,7 @@ function AddWorkspaceDialog({
                         }}
                       />
                       {cloneFeedback("depth")}
-                    </label>
+                    </div>
                   </div>
                 </Disclosure>
               </div>
