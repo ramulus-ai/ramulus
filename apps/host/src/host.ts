@@ -1530,6 +1530,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const browser = new BrowserCoordinator({
     repo,
     dataDir: config.dataDir,
+    isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
     excludeServerPorts: () => (boundPort > 0 ? new Set([boundPort]) : new Set()),
     ...(options.browserDrivers?.desktopBridge !== undefined
       ? { desktopBridge: options.browserDrivers.desktopBridge }
@@ -1542,6 +1543,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const computer = new ComputerCoordinator({
     repo,
     ipc: computerIpc,
+    isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.ensureComputerDaemon ? { ensureDaemon: options.ensureComputerDaemon } : {}),
     probeFallback: async (signal, opts) => {
