@@ -46,6 +46,7 @@ import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { useHoverCard } from "../ui/HoverCard.tsx";
 import { deferredSurface, lazyModule } from "../ui/lazy-chunk.tsx";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 
@@ -58,6 +59,7 @@ import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
 import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
+import { extractExecuteInput, LiveActivityHoverPeek, ThinkHoverPeek, ToolCallHoverPeek } from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
@@ -123,6 +125,17 @@ import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
+import { buildAttachmentMediaPreviewRequest, useMediaPreview } from "./rich/MediaPreviewOverlay.tsx";
+import {
+  canCopyFileNatively,
+  canSaveAsNatively,
+  copyMediaFile,
+  copyMediaFileText,
+  isTextLikeAttachment,
+  resolveDownloadFilename,
+  resolveLocalWorkspaceFilePath,
+  saveMediaFile,
+} from "./rich/media-actions.ts";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { useNow } from "./use-now.ts";
@@ -680,6 +693,7 @@ function UserBubble({
 }) {
   const api = useShell();
   const t = useT();
+  const mediaPreview = useMediaPreview();
   const sendKeyPref = useUi((s) => s.prefs.sendKey);
   const threadEntries = useContext(ThreadEntriesContext);
   const rowRef = useRef<HTMLDivElement>(null);
@@ -914,6 +928,151 @@ function UserBubble({
                             : mediaKind === "pdf"
                               ? "file"
                               : "clip";
+                    const downloadName = resolveDownloadFilename({
+                      fileName: att.name,
+                      sourcePath: att.sourcePath,
+                      mime: att.mime,
+                      fallbackBase: "attachment",
+                    });
+                    const localPath =
+                      att.sourcePath && actions.agent?.workspaceId
+                        ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
+                        : null;
+                    const createAttTicket = api.host.client.createAttachmentStreamTicket;
+                    const loadStreamUrl =
+                      typeof createAttTicket === "function"
+                        ? () =>
+                            createAttTicket(att.id, { download: true })
+                              .then((ticket) => ticket?.url ?? null)
+                              .catch(() => null)
+                        : undefined;
+                    const readAtt = api.host.client.readAttachment;
+                    const loadBlob =
+                      typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
+                    const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
+                    const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
+                    const openMediaAttachment = () => {
+                      const req = mediaPreview
+                        ? buildAttachmentMediaPreviewRequest(att, api.host.client, {
+                            platform: api.platform,
+                            onOpenFile: actions.openFile,
+                            onDownloadError: (err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }),
+                          })
+                        : null;
+                      if (mediaPreview && req) mediaPreview.open(req);
+                      else setPreviewAttachment(att);
+                    };
+                    const buildAttachmentMenu = (): MenuItem[] => {
+                      const items: MenuItem[] = [];
+                      if (att.selector && actions.focusPin) {
+                        items.push({
+                          label: t("media.lightbox.locate"),
+                          icon: "pin",
+                          run: () => actions.focusPin?.(att),
+                        });
+                      }
+                      if (mediaKind) {
+                        items.push({
+                          label: t("media.previewAttachment"),
+                          icon: "read",
+                          run: openMediaAttachment,
+                        });
+                      }
+                      if (att.sourcePath) {
+                        const sourcePath = att.sourcePath;
+                        items.push({
+                          label: t("file.view"),
+                          icon: "file",
+                          run: () => actions.openFile(sourcePath, att.lineStart ?? undefined),
+                        });
+                      }
+                      if (items.length > 0 && canReadAtt) {
+                        items.push({ sep: true });
+                      }
+                      if (canReadAtt) {
+                        if (canCopyFileNatively(api.platform)) {
+                          items.push({
+                            label: t("media.copyFile"),
+                            icon: "copy",
+                            run: () =>
+                              void copyMediaFile({
+                                filename: downloadName,
+                                mimeType: att.mime,
+                                localPath,
+                                loadStreamUrl,
+                                loadBlob,
+                                platform: api.platform,
+                                overlays: api.overlays,
+                                t,
+                              }),
+                          });
+                        }
+                        if (isTextAtt && loadBlob) {
+                          items.push({
+                            label: t("media.copyFileText"),
+                            icon: "copy",
+                            run: () =>
+                              void copyMediaFileText({
+                                loadBlob,
+                                platform: api.platform,
+                                overlays: api.overlays,
+                                t,
+                              }),
+                          });
+                        }
+                        items.push({
+                          label: t("media.downloadAttachment"),
+                          icon: "download",
+                          run: () =>
+                            void saveMediaFile({
+                              filename: downloadName,
+                              mimeType: att.mime,
+                              mode: "downloads",
+                              localPath,
+                              loadStreamUrl,
+                              loadBlob,
+                              platform: api.platform,
+                              overlays: api.overlays,
+                              t,
+                            }),
+                        });
+                        if (canSaveAsNatively(api.platform)) {
+                          items.push({
+                            label: t("media.saveAs"),
+                            icon: "download",
+                            run: () =>
+                              void saveMediaFile({
+                                filename: downloadName,
+                                mimeType: att.mime,
+                                mode: "save-as",
+                                localPath,
+                                loadStreamUrl,
+                                loadBlob,
+                                platform: api.platform,
+                                overlays: api.overlays,
+                                t,
+                              }),
+                          });
+                        }
+                      }
+                      if (localPath && api.platform.revealPath) {
+                        items.push({
+                          label: t("ws.reveal"),
+                          icon: "folder",
+                          run: () => api.platform.revealPath?.(localPath),
+                        });
+                      }
+                      if (actions.quoteAttachment) {
+                        const quoteAttachment = actions.quoteAttachment;
+                        if (items.length > 0) items.push({ sep: true });
+                        items.push({
+                          label: t("media.lightbox.quote"),
+                          icon: "reply",
+                          run: () => quoteAttachment(att),
+                        });
+                      }
+                      return items;
+                    };
                     return (
                       <button
                         key={att.id}
@@ -924,12 +1083,26 @@ function UserBubble({
                             ? `${att.name} (${att.selector})`
                             : mediaKind
                               ? `${t("media.previewAttachment")}: ${att.name}`
-                              : (att.sourcePath ?? att.name)
+                              : (att.sourcePath ?? `${att.name}${att.size ? ` · ${formatImageBytes(att.size)}` : ""}`)
                         }
-                        onClick={() => {
+                        onClick={(ev) => {
                           if (att.selector && actions.focusPin) actions.focusPin(att);
-                          else if (mediaKind) setPreviewAttachment(att);
-                          else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
+                          else if (mediaKind) {
+                            openMediaAttachment();
+                          } else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
+                          else {
+                            const items = buildAttachmentMenu();
+                            if (items.length > 0) {
+                              api.overlays.menu(ev.currentTarget, items, { align: "start" });
+                            }
+                          }
+                        }}
+                        onContextMenu={(ev) => {
+                          const items = buildAttachmentMenu();
+                          if (items.length === 0) return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
                         }}
                       >
                         <Icon name={iconName} />
@@ -941,7 +1114,7 @@ function UserBubble({
                               : `:${att.lineStart}`
                             : att.lineCount
                               ? ` · ${att.lineCount}L`
-                              : mediaKind
+                              : mediaKind || (!att.sourcePath && att.size > 0)
                                 ? ` · ${formatImageBytes(att.size)}`
                                 : ""}
                         </span>
@@ -1121,6 +1294,7 @@ const DiffRow = memo(function DiffRow({
   diffIndex,
   diff,
   allDiffs,
+  toolItem,
   detailOmitted,
   actions,
   fresh,
@@ -1130,6 +1304,7 @@ const DiffRow = memo(function DiffRow({
   diffIndex: number;
   diff: FileDiff;
   allDiffs?: readonly FileDiff[];
+  toolItem?: ToolCallItem | undefined;
   detailOmitted?: boolean | undefined;
   actions: ThreadActions;
   fresh?: boolean | undefined;
@@ -1143,6 +1318,15 @@ const DiffRow = memo(function DiffRow({
     false,
     autoExpandKey,
   );
+  const { triggerProps: diffHoverProps } = useHoverCard({
+    key: `diff-peek:${itemId}:${diffIndex}`,
+    disabled: open || !toolItem,
+    side: "auto",
+    size: "wide",
+    ariaLabel: diff.path,
+    render: (ctx) =>
+      toolItem ? <ToolCallHoverPeek item={toolItem} actions={actions} onExpandInline={toggle} ctx={ctx} /> : null,
+  });
   const detailHydration = useItemDetailHydration(
     itemId,
     Boolean(open && detailOmitted && actions.loadItemDetail),
@@ -1170,7 +1354,7 @@ const DiffRow = memo(function DiffRow({
   return (
     <div className="tool-wrap" data-fresh={fresh ? "true" : undefined}>
       <div className="tool-row-shell">
-        <button type="button" className="tool tool-diff" aria-expanded={open} onClick={toggle}>
+        <button type="button" className="tool tool-diff" aria-expanded={open} onClick={toggle} {...diffHoverProps}>
           <span className="tool-ico">
             <ThreadIcon kind={isCreate ? "write" : "edit"} />
           </span>
@@ -1181,7 +1365,7 @@ const DiffRow = memo(function DiffRow({
               <span>{resolvedTarget.workspaceLabel}</span>
             </span>
           ) : null}
-          <span className="tg diff-path" title={diff.path}>
+          <span className="tg diff-path" title={open ? diff.path : undefined}>
             <span className="diff-base">{base}</span>
             {dir ? <span className="diff-dir">{dir}</span> : null}
           </span>
@@ -1399,6 +1583,7 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
     actions.loadItemDetail,
   );
   const isExec = item.toolKind === "execute";
+  const executeInput = useMemo(() => (open && isExec ? extractExecuteInput(item) : null), [isExec, item, open]);
   const verb = isExec ? "" : t(verbKey(item.toolKind));
   const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
   const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
@@ -1406,6 +1591,16 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
     !running && item.completedAt && item.completedAt > item.createdAt
       ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
       : null;
+  const { triggerProps: toolHoverProps } = useHoverCard({
+    key: `tool-peek:${item.id}`,
+    disabled: open || isCodemode || rendersStandaloneDiffs,
+    side: "auto",
+    size: isExec ? "wide" : "default",
+    ariaLabel: item.title,
+    render: (ctx) => (
+      <ToolCallHoverPeek item={item} actions={actions} onExpandInline={expandable ? toggle : undefined} ctx={ctx} />
+    ),
+  });
 
   if (rendersStandaloneDiffs) {
     const grouped = groupDiffsByPath(item.diffs);
@@ -1418,6 +1613,7 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
             diffIndex={idx}
             diff={g.primary}
             allDiffs={g.all}
+            toolItem={item}
             detailOmitted={Boolean(item.detailOmitted)}
             actions={actions}
             fresh={fresh}
@@ -1532,6 +1728,7 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
         aria-expanded={expandable ? open : undefined}
         data-status={running ? "running" : failed ? "failed" : undefined}
         onClick={expandable ? toggle : undefined}
+        {...toolHoverProps}
       >
         <span className="tool-ico" data-running={running ? "true" : undefined}>
           <ThreadIcon kind={item.toolKind} live={running} failed={failed} />
@@ -1541,7 +1738,7 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
             <ActivityLabel active={running && live}>{verb}</ActivityLabel>
           </span>
         ) : null}
-        <span className={`tg${isExec ? " is-cmd" : ""}`} title={item.title}>
+        <span className={`tg${isExec ? " is-cmd" : ""}`} title={open ? item.title : undefined}>
           <ActivityLabel active={!showVerb && running && live}>{displayTitle}</ActivityLabel>
         </span>
         {argPreview ? <span className="tool-arg ell">{argPreview}</span> : null}
@@ -1624,6 +1821,12 @@ const ToolRowBody = memo(function ToolRowBody({ item, actions, live, fresh, find
                 })()}
               </div>
             ) : null}
+            {executeInput?.command ? (
+              <pre className="tool-in">
+                {executeInput.cwd ? `# ${executeInput.cwd}\n` : ""}$ {executeInput.command}
+              </pre>
+            ) : null}
+            {executeInput?.extraJson ? <ToolJsonInput text={executeInput.extraJson} /> : null}
             {formattedInput && !isExec ? <ToolJsonInput text={formattedInput} /> : null}
             {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
             {item.diffs.length > 0 && !running
@@ -1788,6 +1991,16 @@ const ThinkBody = memo(function ThinkBody({
     : e.seconds !== null
       ? t("think.doneDur", { dur: formatHumanDuration(t, e.seconds) })
       : t("think.doneShort");
+  const { triggerProps: thinkHoverProps } = useHoverCard({
+    key: `think-peek:${e.id}`,
+    disabled: o || !item.text.trim(),
+    side: "auto",
+    size: "default",
+    ariaLabel: heading,
+    render: (ctx) => (
+      <ThinkHoverPeek item={item} seconds={e.seconds} actions={actions} onExpandInline={toggle} ctx={ctx} />
+    ),
+  });
   return (
     <div
       className={nested ? "think-wrap" : "m tight"}
@@ -1802,6 +2015,7 @@ const ThinkBody = memo(function ThinkBody({
         className={`act-line${live ? " is-live" : ""}`}
         aria-expanded={o}
         onClick={toggle}
+        {...thinkHoverProps}
       >
         <span className="act-ico">
           <ThreadIcon kind="think" live={live} />
@@ -2505,12 +2719,20 @@ function CompactNote({
 }
 
 /** Rich single-line live execution strip: settled phase icon & label, active target, progress stats & 0s+ clock. */
-function Live({ e }: { e: Extract<Entry, { k: "live" }> }) {
+function Live({ e, actions }: { e: Extract<Entry, { k: "live" }>; actions?: ThreadActions | undefined }) {
   const t = useT();
   const a = useSettledActivity(e.activity);
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
+  const { triggerProps: liveHoverProps } = useHoverCard({
+    key: `live-peek:${e.turn.id}`,
+    disabled: Boolean(!actions || e.optimistic || replying),
+    side: "auto",
+    size: "wide",
+    ariaLabel: t("live.working"),
+    render: (ctx) => (actions ? <LiveActivityHoverPeek entry={e} actions={actions} ctx={ctx} /> : null),
+  });
 
   let verbLabel: string;
   let phaseIcon: ThreadIconKind;
@@ -2580,6 +2802,7 @@ function Live({ e }: { e: Extract<Entry, { k: "live" }> }) {
       data-optimistic={e.optimistic ? "true" : undefined}
       role="status"
       aria-label={ariaLabel}
+      {...liveHoverProps}
     >
       {waiting ? (
         <span className="live-beacon">
@@ -3835,7 +4058,7 @@ const EntryView = memo(
           />
         );
       case "live":
-        return <Live e={e} />;
+        return <Live e={e} actions={actions} />;
     }
   },
   (prev, next) =>
