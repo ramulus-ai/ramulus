@@ -26,7 +26,7 @@ import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { findExecutorByRawKey } from "../state/composer-memory.ts";
 import type { DraftMaterial } from "../state/draft-store.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
+import { isTabSwitchShortcut, resolveShortcutEvent } from "../state/shortcuts.ts";
 import { newId, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { type AgentPickerOptions, ExecChip, openAgentPicker } from "../workbench/AgentPicker.tsx";
 import { type AttachMenuAction, openComposerAttachMenu } from "../workbench/ComposerAttachMenu.tsx";
@@ -1888,6 +1888,7 @@ export const CompanionComposer = memo(function CompanionComposer({
               if (trigger && triggerData.flat.length > 0) {
                 const safeSel = Math.min(trigger.sel, triggerData.flat.length - 1);
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  if (isTabSwitchShortcut(e, api.ui.getState().prefs.shortcuts)) return false;
                   e.preventDefault();
                   const d = e.key === "ArrowDown" ? 1 : -1;
                   const nextSel = (safeSel + d + triggerData.flat.length) % triggerData.flat.length;
@@ -1899,7 +1900,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                   });
                   return true;
                 }
-                if (e.key === "Enter" || e.key === "Tab") {
+                if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
                   e.preventDefault();
                   const hit = triggerData.flat[safeSel];
                   if (hit) pickTriggerCandidate(hit);

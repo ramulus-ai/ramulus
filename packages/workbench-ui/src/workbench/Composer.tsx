@@ -65,7 +65,7 @@ import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../
 import { panes } from "../state/layout.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
+import { isTabSwitchShortcut, resolveShortcutEvent } from "../state/shortcuts.ts";
 import {
   type ComposerPrefs,
   composerOf,
@@ -2999,6 +2999,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               if (trigger && filtered.length) {
                 const safeSel = Math.min(trigger.sel, filtered.length - 1);
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  if (isTabSwitchShortcut(e, api.ui.getState().prefs.shortcuts)) return false;
                   e.preventDefault();
                   const d = e.key === "ArrowDown" ? 1 : -1;
                   const nextSel = (safeSel + d + filtered.length) % filtered.length;
@@ -3010,7 +3011,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   });
                   return true;
                 }
-                if (e.key === "Enter" || e.key === "Tab") {
+                if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
                   e.preventDefault();
                   const hit = filtered[safeSel];
                   if (hit) pickCandidate(hit);
