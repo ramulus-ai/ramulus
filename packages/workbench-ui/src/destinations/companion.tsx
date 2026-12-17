@@ -370,6 +370,11 @@ export const companionDestination: DestDef = {
       return [
         { label: t("companion.view.talk"), icon: "comment", run: () => openCompanionViewTab(api, "talk", { paneId }) },
         {
+          label: t("wb.newBrowser"),
+          icon: "globe",
+          run: () => api.actions.newBrowser(undefined, { paneId, dest: "companion" }),
+        },
+        {
           label: t("companion.view.matters"),
           icon: "goal",
           run: () => openCompanionViewTab(api, "matters", { paneId }),

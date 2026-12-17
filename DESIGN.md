@@ -131,7 +131,7 @@ The shared React Workbench ([packages/workbench-ui](packages/workbench-ui)) defi
 | Library | [destinations/library.tsx](packages/workbench-ui/src/destinations/library.tsx) |
 | Computer | [destinations/computer/index.tsx](packages/workbench-ui/src/destinations/computer/index.tsx) |
 
-The default Companion is named Ramulus. On a phone, Talk has a floating portrait and name, a navigation button on the left and a sidebar button for the inspector on the right. Open the drawer to switch Companions or destinations. The inspector has three main tabs (`Overview`, `Work`, `Files`). Open Workspaces or Memory from Overview and return in place. Ordinary detail views use the current pane. Users can still split panes and open linked Workbench sessions explicitly. Settings live under [settings/](packages/workbench-ui/src/settings), the shell under [shell/](packages/workbench-ui/src/shell) and shared controls under [ui/](packages/workbench-ui/src/ui).
+The default Companion is named Ramulus. On a phone, Talk has a floating portrait and name, a navigation button on the left and a sidebar button for the inspector on the right. Open the drawer to switch Companions or destinations. The inspector has three main tabs (`Overview`, `Work`, `Files`). Open Workspaces or Memory from Overview and return in place. Detail views follow the opening preference. Keep the conversation visible when space allows. Linked Workbench sessions can open beside the Companion without leaving this destination. Settings live under [settings/](packages/workbench-ui/src/settings), the shell under [shell/](packages/workbench-ui/src/shell) and shared controls under [ui/](packages/workbench-ui/src/ui).
 
 ## Clients
 

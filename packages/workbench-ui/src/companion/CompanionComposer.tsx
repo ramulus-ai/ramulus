@@ -62,6 +62,7 @@ import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "../workbench/VoiceDictationBar.tsx";
 import { useCompanionCapsuleMotion } from "./companion-capsule-motion.ts";
 import {
+  addCompanionAttachedRef,
   type CompanionStageContextItem,
   clearCompanionAttachedRefs,
   companionRefKey,
@@ -111,8 +112,7 @@ export interface CompanionComposerProps {
   replyQuote?: CompanionReplyQuote | null | undefined;
   onClearReplyQuote?: (() => void) | undefined;
   onClearMatter: () => void;
-  stageContext?: CompanionStageContextItem | null | undefined;
-  onDismissStageContext?: (() => void) | undefined;
+  stageContexts?: readonly CompanionStageContextItem[];
   onRegisterDropIngest?: ((ingest: ((files: FileList | readonly File[]) => void) | null) => void) | undefined;
   /** Fired when a resting compact/floating capsule expands so the Pet stream can lock to the latest turn. */
   onCompactExpand?: (() => void) | undefined;
@@ -168,8 +168,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   replyQuote = null,
   onClearReplyQuote,
   onClearMatter,
-  stageContext = null,
-  onDismissStageContext,
+  stageContexts = [],
   onRegisterDropIngest,
   onCompactExpand,
   onSend,
@@ -231,11 +230,10 @@ export const CompanionComposer = memo(function CompanionComposer({
   const storeDraft = useCompanionDraft(companion.companionId, draftProp === undefined);
   const draft = draftProp !== undefined ? draftProp : storeDraft;
   const attachedRefs = useCompanionAttachedRefs(companion.companionId);
-  const visibleStageContext = useMemo(() => {
-    if (!stageContext) return null;
-    if (attachedRefs.some((item) => item.key === stageContext.key)) return null;
-    return stageContext;
-  }, [attachedRefs, stageContext]);
+  // Pane contents are suggestions. Only an explicit attachment can enter the payload.
+  const suggestions = stageContexts.filter(
+    (item) => !attachedRefs.some((ref) => ref.key === companionRefKey(item.ref)),
+  );
 
   const companionTargetKey = `companion-main:${companion.companionId}`;
   const rawCompanionMaterials = useUi((s) => s.draftMaterials[companionTargetKey]);
@@ -874,7 +872,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       setSending(true);
       setComposerError(null);
       try {
-        // Resolve structured CompanionMessageRef[] from inline editor tokens, explicitly attached refs, and active side-pane context
+        // Resolve structured CompanionMessageRef[] from inline editor tokens, explicitly attached refs, and user-selected side-pane context
         const seenRefKeys = new Set<string>();
         const activeRefs: CompanionMessageRef[] = [];
         const pushRef = (mapped: CompanionMessageRef | undefined) => {
@@ -891,9 +889,7 @@ export const CompanionComposer = memo(function CompanionComposer({
         for (const item of attachedRefs) {
           pushRef(item.ref);
         }
-        if (visibleStageContext) {
-          pushRef(visibleStageContext.ref);
-        }
+
         const sendMode = overrideMode ?? (running ? primaryHow : "queue");
         const pending = onSend({
           text: composedText || (readyAttachments[0]?.name ?? "Attachment"),
@@ -963,7 +959,6 @@ export const CompanionComposer = memo(function CompanionComposer({
       t,
       text,
       uploading,
-      visibleStageContext,
       voiceDictation.finish,
       voiceDictation.phase,
     ],
@@ -1583,7 +1578,7 @@ export const CompanionComposer = memo(function CompanionComposer({
           ) : null}
 
           {activeMatter ||
-          visibleStageContext ||
+          suggestions.length > 0 ||
           attachedRefs.length > 0 ||
           chipAttachments.length > 0 ||
           snippets.length > 0 ? (
@@ -1606,35 +1601,21 @@ export const CompanionComposer = memo(function CompanionComposer({
                   </button>
                 </div>
               ) : null}
-              {visibleStageContext ? (
-                <div className="draft-material companion-stage-ctx-chip" data-status="ready">
-                  <span
-                    className="draft-material-open"
-                    title={
-                      visibleStageContext.sub
-                        ? `${t("companion.ws.contextLabel")} · ${visibleStageContext.sub} · ${visibleStageContext.label}`
-                        : `${t("companion.ws.contextLabel")} · ${visibleStageContext.label}`
-                    }
-                  >
-                    <span className="material-symbol">
-                      <Icon name={visibleStageContext.icon} />
-                    </span>
-                    <span className="companion-ctx-chip-tag">{t("companion.ws.contextLabel")}</span>
-                    <span className="material-name">{visibleStageContext.label}</span>
-                  </span>
-                  {onDismissStageContext ? (
-                    <button
-                      type="button"
-                      className="draft-material-remove"
-                      aria-label={t("companion.ws.contextDismiss")}
-                      data-tip={t("companion.ws.contextDismiss")}
-                      onClick={onDismissStageContext}
-                    >
-                      <Icon name="x" cls="xs" />
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
+              {suggestions.map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  className="draft-material companion-stage-ctx-chip"
+                  title={[item.sub, item.label].filter(Boolean).join(" · ")}
+                  aria-label={t("matter.attachPane", { name: item.label })}
+                  data-tip={t("matter.attachPane", { name: item.label })}
+                  onClick={() => addCompanionAttachedRef(companion.companionId, item)}
+                >
+                  <Icon name="plus" cls="xs" />
+                  <span className="companion-ctx-chip-tag">{t("companion.ws.contextLabel")}</span>
+                  <span className="material-name">{item.label}</span>
+                </button>
+              ))}
               {attachedRefs.map((item) => (
                 <div key={item.key} className="draft-material companion-attached-ref-chip" data-status="ready">
                   <span className="draft-material-open" title={item.sub ? `${item.label} · ${item.sub}` : item.label}>

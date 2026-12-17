@@ -39,7 +39,6 @@ import { Markdown } from "../markdown.tsx";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import type { SaveClientFileMode } from "../platform.ts";
-import { openExternalUrl } from "../platform-io.ts";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
@@ -49,6 +48,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
+import { openWebLink } from "../workbench/model/web-links.ts";
 import { type LightboxImageItem, useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
   canCopyFileNatively,
@@ -1679,7 +1679,7 @@ export const CompanionStream = memo(function CompanionStream({
         openFile(trimmed, { companionId: companion.companionId });
         return;
       }
-      void openExternalUrl(trimmed);
+      openWebLink(api, trimmed);
     },
     [api, openFile, companion.companionId],
   );
@@ -1695,7 +1695,7 @@ export const CompanionStream = memo(function CompanionStream({
     },
     [openFile, companion.companionId],
   );
-  const handleExternalLink = useCallback((href: string) => void openExternalUrl(href), []);
+  const handleExternalLink = useCallback((href: string) => openWebLink(api, href), [api]);
   const handleClipboardCopy = useCallback((txt: string) => void writeClipboardText(txt), []);
   const handleExpandRefs = useCallback((messageId: string) => {
     setExpandedRefs((prev) => ({ ...prev, [messageId]: true }));
@@ -2155,7 +2155,7 @@ export const CompanionStream = memo(function CompanionStream({
                       <div className="companion-msg-user-bubble is-pending" data-state={item.status}>
                         <UserMessageContent
                           text={payloadText}
-                          onLink={(href) => void openExternalUrl(href)}
+                          onLink={handleExternalLink}
                           onCopy={(txt) => void writeClipboardText(txt)}
                         />
                       </div>

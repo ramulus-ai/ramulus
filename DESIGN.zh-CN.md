@@ -131,7 +131,7 @@ macOS 主窗口使用原生毛玻璃时，第 3、4 层不再叠加 CSS 背景�
 | 能力库（Library） | [destinations/library.tsx](packages/workbench-ui/src/destinations/library.tsx) |
 | 电脑（Computer） | [destinations/computer/index.tsx](packages/workbench-ui/src/destinations/computer/index.tsx) |
 
-默认伙伴名为 Ramulus。手机对话页上方悬浮显示头像与名字，左侧按钮打开导航，右侧的分栏按钮打开详情面板。在左侧抽屉切换伙伴或功能区。详情面板保留概览、事项和文件三个主标签，从概览进入工作区或记忆，再原路返回。普通详情在当前栏打开，用户仍可主动分栏和打开工作台会话。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
+默认伙伴名为 Ramulus。手机对话页上方悬浮显示头像与名字，左侧按钮打开导航，右侧的分栏按钮打开详情面板。在左侧抽屉切换伙伴或功能区。详情面板保留概览、事项和文件三个主标签，从概览进入工作区或记忆，再原路返回。详情页遵循打开偏好，空间充足时保留对话。关联的工作台会话可直接在伙伴旁边打开。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
 
 ## 客户端
 

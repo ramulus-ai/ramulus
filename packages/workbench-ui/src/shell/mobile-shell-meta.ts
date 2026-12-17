@@ -37,6 +37,7 @@ export function mobileTopBarFloats(
   activeKey: string | null,
   isMobileSplit: boolean,
 ): boolean {
+  if (isMobileSplit && mobileTab === "companion") return false;
   if (mobileView === "hub") {
     return mobileHubCoversStage(mobileView, mobileTab) || mobileTab === "companion" || mobileTab === "computer";
   }
