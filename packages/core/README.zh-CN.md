@@ -10,6 +10,8 @@
 
 `RemoteAccessConfig.allowNatTraversal` 与 `RemoteHostBinding.allowNatTraversal` 分别控制 Host 和设备两端的应用自动直连，未设置时均默认开启。`PendingRedemption` 在注册期间保留本地选择，线上 `RedeemInvite` 格式不变。设备必须先在已验证的 Relay 会话中收到肯定的 `HostProof.natTraversal`，才能向 `HostAccessRoutes.directOffer` 提交仅含数据通道的 `DirectOffer`。
 
+`NotificationPushTarget` 为 Host 的精简推送载荷增加严格校验、与渠道无关的 Agent、Companion 或 Plan 目标。Mobile 会按接收应用的 URL Scheme 解析该目标。旧客户端和 Host 仍可使用原有的 `deepLink`、`hostId` 与 `agentId` 字段。
+
 Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Routes.events`，对应响应头 `RELAY_INITIAL_PROOF` 以无填充 base64url 编码 `HostProof` 的 UTF-8 JSON。旧 Host 返回独立的身份响应，旧客户端不发送该请求头。
 
 `HostMaintenanceCommand` 将 [Web 维护 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host) 限定为状态查询、检查更新、预览、确认和取消。`HostMaintenanceStatus` v1 不含路径、进程号、凭据和原始诊断信息。设备配对后才可通过授权记录开启 `hostMaintenance`。字段缺失或为假均表示关闭，并且始终需要完整范围和 `admin` 权限。
@@ -48,6 +50,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 纯领域规则、契约 Schema（zod）、身份标识与归属模型。
 
+`Host.compatibility` 可选地报告本机 Host 协议、最低客户端协议和支持的功能。`Host.buildSha` 可选地携带 40 或 64 位小写完整构建修订号；旧 Host 摘要可以省略这两个字段。CLI 安装状态会标明所选可执行文件是 `ramulus`、`ramulus-nightly` 还是 `ramulus-computer`。
+
 `permission-settings.ts` 定义 Host 的 Agent 默认权限（含 `agentProjectScope`：默认及 `smooth`/`unrestricted` 为 `"all_projects"`，`safe` 为 `"current_project"`，并投影至 `ActorContext.scope.projectScope` 与 `AgentAccessSummary.projectScope`）、工作区记忆、「完全访问」确认状态与版本化更新。客户端通过快照与事件解码读取这些设置；缺少 `agentProjectScope` 的旧存储记录默认回退为 `"all_projects"`。
 
 `HostWorktreeDiscoverySettings` 默认开启实时监听并自动纳管 Git 工作树，包括 HEAD 处于游离状态的工作树。Host 对缺失的字段使用默认值，并保留已保存的选择和忽略路径。
@@ -72,7 +76,11 @@ Computer 契约包含二进制媒体帧格式，以及用于限制接收窗口�
 
 Computer 统计信封可连同守护进程的输出帧率一起携带采集与编码器的测量数据。
 
+只有 Host 可以在会话控制通道上发送 `live.status.changed`。该消息不携带运行标识、转写或指标。查看者可使用自己的凭据重新获取当前状态。
+
 可选的实时运行字段用于区分电脑会话和某一次模型连接。`ComputerLiveInstruction` 将文字绑定到运行标识和命令标识。`live.audio.*` 控制消息携带通道标识和运行标识。音频包独立于视频编号。实时耗时统计显示近期样本数、P50 和 P95，没有样本时省略对应序列。可选的操作速度只影响自动操作间隔，逐次点击确认单独控制。
+
+可选的 `feedbackCoverage` 按本次运行统计输入。已匹配数 `matched` 减去估计数 `estimated` 即为准确关联数。其余输入分为待定、缺测和已取消。反馈耗时窗口保留最近 64 个匹配样本，包含估计值。查看分位数时应结合覆盖情况识别缺测。
 
 急停可以携带请求标识。只有 `ComputerEmergencyStopResult` 的请求、目标和确认状态都匹配时，才能确认停止。用户消息上的可选 `computerLiveInput` 标记用于阻止自动恢复重放受保护的回合。旧消息仍可读取。
 

@@ -22,6 +22,10 @@ The Voice API manages Host models for local offline speech-to-text (`transcribeV
 
 Client SDK: typed HTTP/SSE transport, direct/relay connections, commands, read models, projections, unified `ResourceCache`, local-first IndexedDB v2 caching, `ConnectionMonitor`, and receipt matching.
 
+The E2EE sync engine supports installation-scoped Nightly consent, category-filtered pulls with separate cursors, read-only first syncs, independent push authorization, and conflict confirmation tied to the exact remote version. With `distribution: "nightly"`, `createCloudClient` uses `/v1/nightly/sync` and `/v1/nightly/billing/status`. An unsupported server never redirects sync to the Stable/Beta vault. Nightly starts paused, preserves encrypted conflicts across restarts and requires upload consent before sending changes or deletion markers.
+
+Nightly pins the selected Host for preference reads and conditional writes. A PATCH carrying `baseRevision` cannot fall back to an unconditional PUT. A stale revision returns `409 preferences_changed`. The E2EE sync caller can recheck active consent before each pull, upload and conflict retry.
+
 `getUsageQuotas` reads account and subscription details for one Host. The Workbench caches the list for 30 seconds per Host and grant. Executor, profile and Vault events invalidate it.
 
 Does not perform authorized writes.
@@ -132,6 +136,8 @@ Snapshot, conversation, and durable SSE event decoding uses `@ramulus/core`'s re
 On Relay, `setPublicDirect` and `setManagedTurn` represent separate per-view consent. The SDK keeps HTTP until the control channel and first decoded frame are ready. Held keys and pending inputs finish on the current sender within the negotiation deadline. Failed or cancelled attempts leave HTTP active. If established direct media drops while the foreground viewer is idle, the SDK restores HTTP and can request one fresh direct ticket per opt-in. This recovery never requests managed TURN. See [Viewer streaming](../../docs/en/architecture/viewer-streaming.md).
 
 `client.computer` exposes Computer Control V2 REST APIs and 3-path adaptive streaming (`local_ws`, `webrtc`, `relay_abr`) with deterministic error/abort teardown of `RTCPeerConnection` and `WebSocket` handles, bounded compacted 32 MiB HTTP relay buffers with read timeouts, and ~20 Hz latest-wins cursor pose throttling on `relay_abr`.
+
+When opening a Computer or Live session through the Host directory, the selected Host and any scoped workspace and Agent IDs must agree. The primary Host is the default only when none is specified. After re-pairing, obtain a fresh `computerForHost(key)` client and select the target again.
 
 Live clients keep `sessionId` scoped to the owning Host and use the opaque `liveRunId` returned by `startLiveLoop`. Standard instructions use `agent.create` or `agent.send` with `computerSessionId` and `computerLiveRunId`. Realtime instructions use `sendLiveInstruction` with the original command ID on retries. Text and audio never fall back to a different Host. A missing run ID on an older Host leaves Live task submission unavailable. After a target change, reconnect with a fresh stream ticket. Audio uses the authenticated Computer control channel and closes on interruption of the connection.
 
