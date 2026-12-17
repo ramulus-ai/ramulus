@@ -23,6 +23,8 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.comp-live-model-picker .chip.model:hover {
-  background: var(--hover);
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-model-picker .chip.model:hover {
+    background: var(--hover);
+  }
 }

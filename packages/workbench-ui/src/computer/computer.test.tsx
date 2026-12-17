@@ -3354,6 +3354,13 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
   });
 
   it("chooses a Live model in place and creates a new Agent only on first send", async () => {
+    // The DOM fixture has no screen decoder. Deliver one real frame event
+    // so slow model selection cannot race the viewer's first-frame timeout.
+    const drawImage = vi.fn();
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage,
+    } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1440, height: 900, close: vi.fn() }));
     let api: ShellApi | undefined;
     let setSession!: (id: string) => void;
     function Stage() {
@@ -3363,6 +3370,22 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     }
     render(
       <TestHarness
+        customizeClient={(client) => {
+          vi.spyOn(client.computer, "connectStream").mockImplementation((_id, callbacks) => {
+            const timer = setTimeout(() => {
+              callbacks.onTransportChange?.("local_ws");
+              callbacks.onFrame(liveFixtureFrame(1));
+            }, 0);
+            return {
+              transport: "local_ws",
+              sendControl: vi.fn(async () => {}),
+              sendPose: vi.fn(),
+              reconfigure: vi.fn(async () => {}),
+              requestIdr: vi.fn(async () => {}),
+              close: () => clearTimeout(timer),
+            };
+          });
+        }}
         onReady={(s) => {
           api = s;
         }}
@@ -3385,6 +3408,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       });
       setSession(sess.id);
     });
+    await waitFor(() => expect(drawImage).toHaveBeenCalled());
     const launch = await screen.findByTestId<HTMLButtonElement>("computer-live-loop-toggle");
     const start = vi.spyOn(computer, "startLiveLoop");
     expect(launch.disabled).toBe(true);
