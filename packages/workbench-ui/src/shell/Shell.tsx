@@ -120,7 +120,7 @@ import {
 import { useNavigationSheet } from "./navigation-sheet.ts";
 import { beginShellResize, isShellResizing, subscribeShellResizing } from "./resize-phase.ts";
 import { Stage } from "./Stage.tsx";
-import { UpdateNotice } from "./UpdateNotice.tsx";
+import { UpdateNotice, useWebUpdateAttention } from "./UpdateNotice.tsx";
 
 const LazyPalette = deferredSurface(() => import("./Palette.tsx").then((m) => ({ default: m.Palette })));
 const LazyShortcutCheatsheet = deferredSurface(() =>
@@ -1954,7 +1954,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               !!cheatsheet ||
               sheet ||
               rightSheet ||
-              (seats.compact && (mobileView !== "hub" || mobileTab !== "workbench"))
+              (seats.compact && (mobileView !== "hub" || companionTalk || mobileTab === "create"))
             }
           />
           <SettingsOverlaySlot open={settingsOpen}>{settings}</SettingsOverlaySlot>
@@ -3044,11 +3044,13 @@ function AvatarButton({ placement = "rail", inert }: { placement?: AvatarPlaceme
   const t = useT();
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
+  const updateAttention = useWebUpdateAttention();
   const cls =
     (placement === "topbar" ? "avatar is-topbar" : placement === "dock" ? "avatar is-dock" : "avatar") +
     (cloudUser ? " is-signed-in" : "");
   const { side, align } = avatarPlacementCoords(placement);
-  const label = cloudUser ? `${cloudUser.displayName} · ${t("avatar.label")}` : t("avatar.label");
+  const baseLabel = cloudUser ? `${cloudUser.displayName} · ${t("avatar.label")}` : t("avatar.label");
+  const label = updateAttention ? `${baseLabel} · ${t("updater.ready")}` : baseLabel;
   return (
     <button
       type="button"
@@ -3080,6 +3082,7 @@ function AvatarButton({ placement = "rail", inert }: { placement?: AvatarPlaceme
       ) : (
         <Icon name="user" cls="sm" />
       )}
+      {updateAttention ? <i className="avatar-update-dot" aria-hidden="true" /> : null}
     </button>
   );
 }
@@ -3115,6 +3118,7 @@ function AvatarMenu({ close }: { close: () => void }) {
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
   const cloudDisabled = Boolean(cloudAcct.hostStatus && !cloudAcct.hostStatus.enabled);
+  const updateAttention = useWebUpdateAttention();
   const needsLoginCount = useHostTree(
     (s) => s.executors.filter((e) => e.kind === "external" && e.readiness.status === "needs-login").length,
   );
@@ -3506,6 +3510,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             <Icon name="gear" cls="sm" />
           </span>
           <span className="grow ell">{t("avatar.settings")}</span>
+          {updateAttention ? <i className="avm-update-dot" role="img" aria-label={t("updater.ready")} /> : null}
           {settingsKbd && showKbdHints ? <Kbd k={settingsKbd} /> : null}
         </button>
         {hasWebQuickActions ? (
