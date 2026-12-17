@@ -1367,6 +1367,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     ready: convReady || activeOptimistic !== null,
     isCached: Boolean(conv?.cached),
     windowTurns: threadConv?.turns,
+    pendingSend: hasNewTurnOptimistic,
     offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
 
