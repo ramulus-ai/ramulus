@@ -3328,7 +3328,12 @@ export function createApp(
     if (!isJson(c)) return fail(c, 400, "bad_request", "Request must be JSON");
     const body = UserPreferencesPatch.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Invalid preferences patch format");
-    const saved = repo.write(() => repo.patchUserPreferences(body.data));
+    const saved = repo.write(() => {
+      const { baseRevision } = body.data;
+      if (baseRevision !== undefined && (repo.userPreferences()?.revision ?? 0) !== baseRevision) return null;
+      return repo.patchUserPreferences(body.data);
+    });
+    if (!saved) return fail(c, 409, "preferences_changed", "Review the newer preferences before syncing");
     invalidateSnapshotCache();
     c.header("cache-control", "no-store");
     return c.json(saved);
@@ -9386,33 +9391,9 @@ export function createApp(
 
 /** Attaches HTTP WebSocket upgrade handling for Computer, Browser, Voice, and Terminal streams. */
 export function attachServerUpgrade(server: Pick<HttpServer, "on" | "off">, host: HostInstance): () => void {
-  const streamingVoice = new StreamingVoiceCoordinator({
-    voice: host.voice,
-    onBargeIn: (ev) => {
-      if (ev.computerSessionId) {
-        void host.computer
-          .triggerBargeIn(ev.computerSessionId, ev.reason, { kind: "local-operator", actorId: "voice_barge_in" })
-          .catch(() => {});
-      }
-    },
-    onAudioChunk: (ev) => {
-      if (ev.computerSessionId) {
-        host.computer.pushLiveAudioChunk(ev.computerSessionId, {
-          pcm16Base64: ev.pcm16Base64,
-          sampleRateHz: ev.sampleRate,
-          channels: 1,
-        });
-      }
-    },
-    onEvent: (ev) => {
-      if (ev.computerSessionId && (ev.type === "interim" || ev.type === "final")) {
-        host.computer.pushLiveTranscript(ev.computerSessionId, {
-          text: ev.text,
-          final: ev.type === "final",
-        });
-      }
-    },
-  });
+  // Dictation metadata is not an authorization grant. Live microphone input,
+  // interruption and playback use the authenticated Computer connection.
+  const streamingVoice = new StreamingVoiceCoordinator({ voice: host.voice });
   const voiceStreamWs = createStreamingVoiceWsHandler({
     coordinator: streamingVoice,
     allowedOrigins: () => {
