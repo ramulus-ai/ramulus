@@ -2,13 +2,19 @@
 
 [English](README.md)
 
+`companion.matter.update` 支持可选字段 `expectedVersion`，取自完整读取伙伴文件时返回的版本。支持该字段的 Host 会以 `conflict` 拒绝过期编辑。旧调用方可以省略此字段。`notes` 只包含 Markdown 正文。
+
 `EXECUTOR_DISPLAY_ORDER` 包含 `kilo`、`factory-droid` 和 `minimax-code`。`AgentCapabilities.readOnlyEnforcement` 描述适配器如何约束只读任务，缺失时视为未知。`AuthSessionView.requiresLogin` 表示保存网关后仍需登录原生账号。自定义 ACP 可选择启用 `isolateHome`。可选字段 `HostCredential.gatewayAuth` 区分匿名目录、网关密钥和 Agent 密钥，不暴露密钥内容。旧记录可以缺少这些字段。
 
 `question.requested` 和会话问题通过可选的 `QuestionMode` 区分阻塞式原生请求（默认）、`non_blocking` 非阻塞请求和 `message` 消息回复。消息回复由 Host 通过 `replyTo` 绑定原生会话。三者共用仅限人工操作的 `agent.answer` 命令。
 
 问题和阻塞式问题预览通过 `skipPolicy` 声明可跳过整组（`request`），或同时支持整组和逐题跳过（`individual`）。省略时保留原行为。`answers: null` 表示明确跳过整组，空对象仍表示提交空表单。部分作答时，`[]` 表示明确跳过该题。整组跳过在历史中记录为 `status: "cancelled"` 和 `skipped: true`，部分跳过则保留在答案映射中。
 
+只有 `RemoteAccessStatus.relaySetupPending` 明确为真时，客户端才可默认选择首次开通。`RelayProvisionInput.onlyIfPending` 要求 Host 拒绝已过时的开通请求。`RemoteAccessConfigUpdate.declineRelaySetup` 记录用户拒绝开通的选择，保留现有路径。旧版 Host 缺少该状态字段，沿用手动设置。
+
 `RemoteAccessConfig.allowNatTraversal` 与 `RemoteHostBinding.allowNatTraversal` 分别控制 Host 和设备两端的应用自动直连，未设置时均默认开启。`PendingRedemption` 在注册期间保留本地选择，线上 `RedeemInvite` 格式不变。设备必须先在已验证的 Relay 会话中收到肯定的 `HostProof.natTraversal`，才能向 `HostAccessRoutes.directOffer` 提交仅含数据通道的 `DirectOffer`。
+
+`NotificationPushTarget` 为 Host 的精简推送载荷增加严格校验、与渠道无关的 Agent、Companion 或 Plan 目标。Mobile 会按接收应用的 URL Scheme 解析该目标。旧客户端和 Host 仍可使用原有的 `deepLink`、`hostId` 与 `agentId` 字段。
 
 Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Routes.events`，对应响应头 `RELAY_INITIAL_PROOF` 以无填充 base64url 编码 `HostProof` 的 UTF-8 JSON。旧 Host 返回独立的身份响应，旧客户端不发送该请求头。
 
@@ -42,11 +48,15 @@ Companion 设置与 Host 调度共享 `companion.ts` 中的执行器选择规则
 
 语音契约涵盖 Host 本地离线语音转文字模型（`VoiceSttProvider`、`VoiceTranscribeResult`、`VoiceRoutes.transcribe`）以及回复语音合成。
 
+Host 可通过 `LocalVoiceStatus.incrementalDictation` 声明支持增量听写。客户端在此标志开启时可先调用 `VoiceRoutes.prepare`，再分段发送语音。旧版 Host 缺少该标志时仍可整段上传。
+
 加载配置时由 `VoiceConfig` 提供默认值。`VoiceConfigUpdate` 仅携带发生变更的字段，因此调整播放偏好不会覆盖当前启用的转写模型。
 
 Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen CustomVoice 使用共享预设列表中的具名音色，并支持保存在 Host 语音配置中的可选表达指令。当 Qwen 是当前选中且启用的本地模型时，可选的常驻预热偏好生效。Qwen 流式媒体类型约定为 24 kHz、单声道、有符号 16 位网络字节序采样。
 
 纯领域规则、契约 Schema（zod）、身份标识与归属模型。
+
+`Host.compatibility` 可选地报告本机 Host 协议、最低客户端协议和支持的功能。`Host.buildSha` 可选地携带 40 或 64 位小写完整构建修订号；旧 Host 摘要可以省略这两个字段。CLI 安装状态会标明所选可执行文件是 `ramulus`、`ramulus-nightly` 还是 `ramulus-computer`。
 
 `permission-settings.ts` 定义 Host 的 Agent 默认权限（含 `agentProjectScope`：默认及 `smooth`/`unrestricted` 为 `"all_projects"`，`safe` 为 `"current_project"`，并投影至 `ActorContext.scope.projectScope` 与 `AgentAccessSummary.projectScope`）、工作区记忆、「完全访问」确认状态与版本化更新。客户端通过快照与事件解码读取这些设置；缺少 `agentProjectScope` 的旧存储记录默认回退为 `"all_projects"`。
 
@@ -72,6 +82,14 @@ Computer 契约包含二进制媒体帧格式，以及用于限制接收窗口�
 
 Computer 统计信封可连同守护进程的输出帧率一起携带采集与编码器的测量数据。
 
+只有 Host 可以在会话控制通道上发送 `live.status.changed`。该消息不携带运行标识、转写或指标。查看者可使用自己的凭据重新获取当前状态。
+
+可选的实时运行字段用于区分电脑会话和某一次模型连接。`ComputerLiveInstruction` 将文字绑定到运行标识和命令标识。`live.audio.*` 控制消息携带通道标识和运行标识。音频包独立于视频编号。实时耗时统计显示近期样本数、P50 和 P95，没有样本时省略对应序列。可选的操作速度只影响自动操作间隔，逐次点击确认单独控制。
+
+可选的 `feedbackCoverage` 按本次运行统计输入。已匹配数 `matched` 减去估计数 `estimated` 即为准确关联数。其余输入分为待定、缺测和已取消。反馈耗时窗口保留最近 64 个匹配样本，包含估计值。查看分位数时应结合覆盖情况识别缺测。
+
+急停可以携带请求标识。只有 `ComputerEmergencyStopResult` 的请求、目标和确认状态都匹配时，才能确认停止。用户消息上的可选 `computerLiveInput` 标记用于阻止自动恢复重放受保护的回合。旧消息仍可读取。
+
 [Computer 录屏](src/computer.ts) 通过 `ComputerRecordingOptions` 定义 MP4 输出位置、帧率、编码和码率预设。`ComputerRecordingStats` 区分目标帧率、完整源帧数、编码帧数、实测帧率和编码丢帧数。实时查看器单独使用自己的预设。
 
 `probeSeq` 标识新的 RTT 样本。`allowPublicDirect` 与 `allowManagedTurn` 相互独立，默认都关闭。托管分配契约检查两份独立的短期凭据和仅限中继的 ICE 策略。
@@ -81,6 +99,10 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 归档控制既可查询单个 Agent，也可为完整 Agent 列表构建一份定时任务阻塞索引；两者均取最近一个未归档的定时后代，同级并列按输入顺序决胜。
 
 GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
+
+工作区、项目、编排、终端、浏览器、电脑会话、Spec、计划和运行记录的 URI 通过 `host` 查询参数保留显式指定的 `hostId`。未指定 Host 的链接格式不变。复制的资源 ID 属于对应 Host，共享链接不包含目录的数据版本或授权 ID。
+
+文件和差异链接保留工作区和可选的 Host。文件链接中的 `#L18C7-L26` 表示从第 18 行第 7 列到第 26 行。交付物链接保留 Companion ID。路径中的空格、括号和非 ASCII 字符经过编码后可还原。
 
 统一标识符与标记规则（`identifiers.ts`）定义内置执行器 ID、多 Host `<source>~<encoded>` 作用域辅助函数、Ramulus 与原生会话 ID 解析/格式化（支持 `custom:<slug>` 执行器及冒号/斜杠）、带前缀实体分类、规范 `ramulus://` / `artifact:` URI 解析/格式化、通用 `::directive{...}` 解析、代码块围栏安全的协议信封扫描（`<ramulus-*>`、`<carried_context>`、`<system-reminder>`、`<!-- ramulus:human:start -->`），以及单一来源的纯文本/朗读/预览/富文本导出降级规则。参见 [标识符与引用](../../docs/zh-CN/architecture/identifiers-and-references.md)。
 

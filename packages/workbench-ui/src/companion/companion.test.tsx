@@ -33,6 +33,7 @@ import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionList } from "./CompanionList.tsx";
+import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
@@ -126,6 +127,53 @@ function mountWithShell(
 
   return { ...utils, host, ui, fixture, go, openTab, openExternal, setRight, openSettings };
 }
+
+describe("Companion note ownership", () => {
+  it("keeps the body, including user dividers, and removes only the generated header", () => {
+    const body = "# One\n\n---\n\nTwo\n";
+    expect(matterBody(`---\nid: "1"\nslug: "a"\ntitle: "Original"\n---\n\n${body}`)).toBe(body);
+    expect(matterBody(body)).toBe(body);
+  });
+
+  it("keeps an edit pinned across both kinds of navigation, without retargeting the talk draft", async () => {
+    const { ui, host, container } = mountWithShell(() => <CompanionMattersView />);
+    ui.getState().set(() => ({
+      dest: "companion",
+      companionView: "matters",
+      companionTalkTargets: { "companion-ramulus": "release-readiness" },
+    }));
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    const edit = await screen.findByRole("button", { name: "编辑" }, { timeout: 5000 });
+    const update = vi.spyOn(host, "command");
+    fireEvent.click(edit);
+    const area = () => container.querySelector<HTMLTextAreaElement>(".companion-note-editor textarea");
+    const choices = () => container.querySelectorAll<HTMLButtonElement>(".companion-matter-item");
+    fireEvent.change(area()!, { target: { value: "Only for A" } });
+    fireEvent.click(choices()[0]!);
+    expect(area()?.value).toBe("Only for A");
+    fireEvent.click(choices()[1]!);
+    expect(area()).toBeNull();
+    expect(ui.getState().companionTalkTargets["companion-ramulus"]).toBe("release-readiness");
+    expect(update).not.toHaveBeenCalledWith("companion.matter.update", expect.anything(), expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "已归档" }));
+    expect(area()).toBeNull();
+    await act(async () => ui.getState().set(() => ({ matterPreview: { "companion-ramulus": "release-readiness" } })));
+    await waitFor(() => expect(area()?.value).toBe("Only for A"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(container.querySelector(".companion-matter-md-box")?.textContent).toContain("Only for A"),
+    );
+    const writes = update.mock.calls.filter(([type]) => type === "companion.matter.update");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.[1]).toMatchObject({
+      matterId: host.getState().companionMatters?.["companion-ramulus"]?.find((m) => m.slug === "release-readiness")
+        ?.matterId,
+      notes: "Only for A",
+      expectedVersion: expect.any(String),
+    });
+  });
+});
 
 describe("Companion executor settings", () => {
   it("saves a worker model independently and restores its inherited selection", async () => {
@@ -291,7 +339,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
   });
 
   it("replaces the name with the public phase and keeps tool details out of the conversation", async () => {
-    const openNavigation = vi.fn();
+    const backToInbox = vi.fn();
     const search = vi.fn();
     function Header() {
       const companion = useHostTree((s) => s.companions[0]);
@@ -324,7 +372,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
             quiet={false}
             voice={voice}
             messages={[]}
-            onOpenNavigation={openNavigation}
+            onBack={backToInbox}
             onSearch={search}
           />
         </>
@@ -338,8 +386,11 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(pill.textContent).toBe("思考中");
     expect(ctx.container.textContent).not.toMatch(/Private detail|A tool label/);
     expect(ctx.container.querySelector(".companion-mobile-portrait .companion-avatar")).not.toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "切换 Companion" }));
-    expect(openNavigation).toHaveBeenCalledOnce();
+    const back = screen.getByRole("button", { name: "返回" });
+    expect(back.querySelector('svg[data-ic="back"]')).toBeTruthy();
+    expect(back.getAttribute("aria-haspopup")).toBeNull();
+    fireEvent.click(back);
+    expect(backToInbox).toHaveBeenCalledOnce();
     const inspector = screen.getByRole("button", { name: "工作区与详情" });
     expect(inspector.getAttribute("data-act")).toBe("toggle-right");
     expect(inspector.querySelector('svg[data-ic="panelR"]')).not.toBeNull();
@@ -422,6 +473,65 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     });
   });
 
+  it("recovers a rejected inbox pin and keeps pinned search results unique", async () => {
+    const ctx = mountWithShell(() => <CompanionList inbox />);
+    const shelf = await screen.findByRole("list", { name: "已置顶" });
+    expect(shelf.querySelectorAll(".companion-pin-item")).toHaveLength(1);
+    const rowCount = () => ctx.container.querySelectorAll(".companion-row").length;
+    expect(rowCount()).toBe(2);
+    const command = vi.spyOn(ctx.host, "command").mockRejectedValueOnce(new Error("Pin rejected"));
+    const pin = async () => {
+      fireEvent.click(ctx.container.querySelector(".companion-row-touch-more")!);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "置顶伙伴" }));
+    };
+    await pin();
+    expect(await screen.findByText("切换置顶失败")).toBeTruthy();
+    expect(command).toHaveBeenCalledWith(
+      "companion.configure",
+      expect.objectContaining({ patch: { pinned: true } }),
+      undefined,
+    );
+    expect(rowCount()).toBe(2);
+    await pin();
+    await waitFor(() => expect(shelf.querySelectorAll(".companion-pin-item")).toHaveLength(2));
+    expect(rowCount()).toBe(1);
+    const name = shelf.querySelectorAll(".companion-pin-name")[1]!.textContent;
+    const search = screen.getByRole("textbox", { name: "搜索伙伴" });
+    fireEvent.change(search, { target: { value: name } });
+    expect(screen.queryByRole("list", { name: "已置顶" })).toBeNull();
+    expect(rowCount()).toBe(1);
+    expect(ctx.container.querySelector(".companion-row-name")?.textContent).toBe(name);
+    fireEvent.change(search, { target: { value: "nothing-matches" } });
+    expect(screen.getByText("无匹配").getAttribute("role")).toBe("status");
+    fireEvent.change(search, { target: { value: "" } });
+    expect(ctx.container.querySelectorAll(".companion-pin-item")).toHaveLength(2);
+    await waitFor(() => expect(ctx.host.getState().companions.find((c) => c.name === name)?.pinned).toBe(true));
+    fireEvent.click(ctx.container.querySelectorAll(".companion-pin-act.is-more")[1]!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "取消置顶" }));
+    await waitFor(() => expect(rowCount()).toBe(2));
+    expect(ctx.openTab).not.toHaveBeenCalled();
+  });
+
+  it("keeps the swipe action local to a conversation, including cancellation", async () => {
+    const ctx = mountWithShell(() => <CompanionList inbox />);
+    await screen.findByRole("list", { name: "已置顶" });
+    const row = ctx.container.querySelector<HTMLElement>(".companion-list .swipe-row")!;
+    const content = row.querySelector(".swipe-content")!;
+    function swipe(id: number, cancel: boolean) {
+      const p = { pointerId: id, pointerType: "touch", isPrimary: true, clientX: 235, clientY: 90 };
+      fireEvent.pointerDown(content, p);
+      fireEvent.pointerMove(content, { ...p, clientX: 163 });
+      fireEvent[cancel ? "pointerCancel" : "pointerUp"](content, { ...p, clientX: 163 });
+    }
+    swipe(32, true);
+    expect(row.dataset.swipeOpen).toBeUndefined();
+    swipe(33, false);
+    expect(row.dataset.swipeOpen).toBe("right");
+    fireEvent.click(within(row).getByRole("button", { name: "置顶伙伴" }));
+    await waitFor(() => expect(ctx.container.querySelectorAll(".companion-pin-item")).toHaveLength(2));
+    expect(ctx.openTab).not.toHaveBeenCalled();
+  });
+
   it("lists Companions by Host with status and previews, switches Companions, renders Workbench-native Crumb/TopActions, and reuses Workbench FilesPanel in CompanionPanel", async () => {
     const Crumb = companionDestination.Crumb;
     const TopActions = companionDestination.TopActions;
@@ -480,7 +590,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
     fireEvent.click(studioBtn);
-    expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion" });
+    expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
     // Extra details use the Overview stack rather than adding more tabs.
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "work", "files"]);
@@ -1111,13 +1221,15 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
               createdAt: Date.now(),
               updatedAt: Date.now(),
             }}
-            stageContext={{
-              key: "file:w-1:README.md",
-              tabKey: "file:w-1:README.md",
-              label: "README.md",
-              icon: "file",
-              ref: { kind: "file", workspaceId: "w-1", path: "README.md" },
-            }}
+            stageContexts={[
+              {
+                key: "file:w-1:README.md",
+                tabKey: "file:w-1:README.md",
+                label: "README.md",
+                icon: "file",
+                ref: { kind: "file", workspaceId: "w-1", path: "README.md" },
+              },
+            ]}
             isEmpty={isEmpty}
             draft={{
               companionId: companion.companionId,

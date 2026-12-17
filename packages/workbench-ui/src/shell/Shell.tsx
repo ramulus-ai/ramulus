@@ -24,7 +24,12 @@ import { ConnectionTag, LocalHostRecoveryBanner } from "../host/ConnectionContro
 import { useHostTree } from "../host.tsx";
 import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, Icon, Kbd } from "../icons.tsx";
-import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
+import {
+  activeCloudUser,
+  cloudUserInitials,
+  unlockedCloudSyncLabel,
+  useCloudAccountState,
+} from "../model/use-cloud-account.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { openExternalUrl } from "../platform-io.ts";
 import {
@@ -71,7 +76,7 @@ import {
   type FormTier,
   FormTierContext,
   getSidebarResizeBounds,
-  MobileCompanionNavigation,
+  MobileCompanionBack,
   RAIL,
   RB_FLOOR,
   resolveDisplayScale,
@@ -109,6 +114,7 @@ import {
   LazyMobileTopBar,
   preloadMobileShell,
 } from "./lazy-mobile-shell.tsx";
+import { createLiveShortcut } from "./live-shortcut.ts";
 import {
   isMobileCompanionTalk,
   MOBILE_CREATE_TARGET,
@@ -120,6 +126,7 @@ import { useNavigationSheet } from "./navigation-sheet.ts";
 import { beginShellResize, isShellResizing, subscribeShellResizing } from "./resize-phase.ts";
 import { Stage } from "./Stage.tsx";
 import { UpdateNotice, useWebUpdateAttention } from "./UpdateNotice.tsx";
+import { useWebLinks } from "./use-web-links.ts";
 
 const LazyPalette = deferredSurface(() => import("./Palette.tsx").then((m) => ({ default: m.Palette })));
 const LazyShortcutCheatsheet = deferredSurface(() =>
@@ -179,6 +186,7 @@ function useSeats(keyboardAware = false): Seats {
   const dockPriority = useUi((s) => s.dockPriority);
   const destId = useUi((s) => s.dest);
   const dest = api.dests[destId];
+  const split = useUi((s) => s.groups[api.scope(s)]?.root.kind === "split");
   const hasSidebar = !!dest.SidebarBody;
   const hasRight = !!dest.right;
   const prevTier = useRef<FormTier | undefined>(undefined);
@@ -186,6 +194,7 @@ function useSeats(keyboardAware = false): Seats {
   const kbStableH = kbOpen ? stableHeight / cssZoom : undefined;
   return useMemo(() => {
     const next = computeSeats(effW, effH, {
+      split,
       sbw,
       rbw,
       left,
@@ -200,7 +209,7 @@ function useSeats(keyboardAware = false): Seats {
     });
     prevTier.current = next.tier;
     return next;
-  }, [effW, effH, sbw, rbw, left, right, hasSidebar, hasRight, railVisible, dockPriority, kbOpen, kbStableH]);
+  }, [effW, effH, sbw, rbw, left, right, split, hasSidebar, hasRight, railVisible, dockPriority, kbOpen, kbStableH]);
 }
 
 function useActiveKey(): string | null {
@@ -290,15 +299,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   useSyncShellFormTier(api, seats.tier);
   const key = useActiveKey();
   const isMobileSplit = useUi((s) => (api.dests[s.dest].Single ? false : panes(api.group(s).root).length > 1));
-  const companionTalk = seats.compact && isMobileCompanionTalk({ dest: destId, mobileTab }, key, isMobileSplit);
-  // Restored groups can come from a different form factor. Align Back,
-  // gestures and the toolbar with the active tab before the first paint.
-  useLayoutEffect(() => {
-    if (!seats.compact || destId !== "companion" || mobileTab !== "companion" || isMobileSplit || !key) return;
-    const view = companionTalk || key.startsWith("companion-empty:") ? "hub" : "detail";
-    if (mobileView !== view) ui.getState().set(() => ({ mobileView: view }));
-  }, [seats.compact, destId, mobileTab, isMobileSplit, key, companionTalk, mobileView, ui]);
-  const hasLeftSheet = seats.left === "sheet" || companionTalk;
+  const companionTalk =
+    seats.compact && isMobileCompanionTalk({ dest: destId, mobileTab, mobileView }, key, isMobileSplit);
+  const hasLeftSheet = seats.left === "sheet";
   const { root, rememberOpener } = useNavigationSheet(
     hasLeftSheet && sheet,
     seats.right !== "dock" && !!dest.right && rightSheet,
@@ -313,10 +316,6 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const leftOn = seats.leftDocked;
   const rightOn = seats.right === "dock" ? seats.rightDocked : !!dest.right && rightSheet;
   const leftShown = seats.left === "dock" ? leftOn : hasLeftSheet && sheet;
-  const openCompanionNavigation = useCallback(() => {
-    rememberOpener();
-    ui.getState().set(() => ({ sheet: true, rightSheet: false, browsing: null }));
-  }, [rememberOpener, ui]);
   const showSidebarDock = !railVisible && !seats.compact && Boolean(sidebar.SidebarBody);
   const sidebarDockDocked = showSidebarDock && seats.left === "dock" && leftOn;
   const lastLeftWRef = useRef<number>(Math.max(SB_FLOOR, sbwPref));
@@ -725,9 +724,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     const wasCovered = prevMobileCoversStageRef.current;
     prevMobileCoversStageRef.current = mobileCoversStage;
     if (seats.compact && wasCovered && !mobileCoversStage && !swipingBack && !touchDrag) {
-      animateMobileDetailEnter(stageRef.current);
+      animateMobileDetailEnter(stageRef.current, key);
     }
-  }, [mobileCoversStage, seats.compact, swipingBack, touchDrag]);
+  }, [key, mobileCoversStage, seats.compact, swipingBack, touchDrag]);
 
   useLayoutEffect(() => {
     const cancel = () => {
@@ -933,15 +932,21 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     if (seats.right === "dock" && rightSheet) ui.getState().set(() => ({ rightSheet: false }));
   }, [seats.right, rightSheet, ui]);
 
-  useNavHistory(destId, key);
+  // The inbox owns one navigation entry. Opening individual chats uses the local detail stack.
+  useNavHistory(destId, seats.compact && destId === "companion" ? null : key);
   useShortcuts(seats, rightOn, rememberOpener);
+  useWebLinks(api);
 
   // Wire Desktop native menu actions, webview forwarded shortcuts & notification click deep-links.
   useEffect(() => {
     const de = api.platform.desktopEvents;
     if (!de) return;
+    const liveShortcut = createLiveShortcut(api);
     const unsubMenu = de.onMenuAction?.((action) => {
       switch (action) {
+        case "computer-live":
+          void liveShortcut.run();
+          return;
         case "open-settings":
           api.openSettings("general");
           return;
@@ -998,6 +1003,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       );
     });
     return () => {
+      liveShortcut.dispose();
       unsubMenu?.();
       unsubWebview?.();
     };
@@ -1129,7 +1135,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           planOverview: (destId === "plans" && (!key || key === "plans:overview")) || destId === "history",
           leftShown,
           rightShown: rightOn,
-          canOpenLeft: seats.compact ? companionTalk : !!dest.SidebarBody,
+          canOpenLeft: !seats.compact && !!dest.SidebarBody,
           canOpenRight: !!dest.right,
           start,
           fromRight,
@@ -1834,7 +1840,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               (!touchDrag &&
                 ((!seats.compact && (sheet || (seats.right === "sheet" && rightOn))) ||
                   mobileCoversStage ||
-                  (seats.compact && (rightOn || (companionTalk && sheet)))))
+                  (seats.compact && rightOn)))
                 ? true
                 : undefined
             }
@@ -1843,13 +1849,13 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               <ConnectionTag compact />
             ) : null}
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
-            <MobileCompanionNavigation.Provider value={companionTalk ? openCompanionNavigation : null}>
+            <MobileCompanionBack.Provider value={companionTalk ? api.goBackMobile : null}>
               <KeepAliveStage
                 animateModeSwitch={!seats.compact}
                 compact={seats.compact}
                 covered={seats.compact && mobileCoversStage && !swipingBack}
               />
-            </MobileCompanionNavigation.Provider>
+            </MobileCompanionBack.Provider>
           </main>
           {seats.compact ? (
             <>
@@ -2143,18 +2149,20 @@ function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boo
   const t = useT();
   const cur = useUi((s) => s.dest);
   const companionSummary = useCompanionChromeSummary(null);
+  const nightly = api.platform.distribution === "nightly";
+  const appName = nightly ? t("nightly.appName") : "Ramulus";
   if (railVisible) {
     return (
       <h2 className="app-name">
-        <BrandMark size={14} />
-        Ramulus
+        <BrandMark size={14} nightly={nightly} />
+        <span className="ell">{appName}</span>
       </h2>
     );
   }
   const companionLabel = companionSummary.configured
     ? companionSummary.name.trim() || t("rail.companion")
     : t("rail.companion");
-  const title = cur === "workbench" ? "Ramulus" : cur === "companion" ? companionLabel : t(api.dests[cur].label);
+  const title = cur === "workbench" ? appName : cur === "companion" ? companionLabel : t(api.dests[cur].label);
   return (
     <button
       type="button"
@@ -2173,7 +2181,7 @@ function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boo
         })
       }
     >
-      <BrandMark size={14} />
+      <BrandMark size={14} nightly={nightly} />
       <span className="ell">{title}</span>
       <Icon name="down" cls="xs dest-switcher-chev" />
     </button>
@@ -2424,7 +2432,7 @@ function toggleLeft(api: ReturnType<typeof useShell>, seats: Seats, onOpen: () =
     }
     return;
   }
-  if (seats.left === "hub" && !isMobileCompanionTalk(s, api.activeKey(), panes(api.group(s).root).length > 1)) {
+  if (seats.left === "hub") {
     s.set((x) => ({ mobileView: x.mobileView === "hub" ? "detail" : "hub", rightSheet: false }));
     return;
   }
@@ -2469,14 +2477,20 @@ function NavPair({ inert = false }: { inert?: boolean }) {
 }
 
 function useNavHistory(dest: DestId, key: string | null) {
+  const api = useShell();
   const ui = useUiStore();
+  const scope = useUi((s) => api.scope(s));
+  const paneId = useUi((s) => (api.dests[s.dest].Single ? undefined : api.group(s).focus));
   useEffect(() => {
     const s = ui.getState();
+    if (s.dest !== dest || api.scope(s) !== scope) return;
     const cur = s.nav.stack[s.nav.i];
-    if (cur && cur.dest === dest && cur.key === key) return;
-    const stack = [...s.nav.stack.slice(0, s.nav.i + 1), { dest, key }].slice(-50);
+    if (cur && cur.dest === dest && cur.key === key && cur.scope === scope && cur.paneId === paneId) return;
+    const stack = [...s.nav.stack.slice(0, s.nav.i + 1), { dest, key, scope, ...(paneId ? { paneId } : {}) }].slice(
+      -50,
+    );
     s.set(() => ({ nav: { stack, i: stack.length - 1 } }));
-  }, [dest, key, ui]);
+  }, [api, dest, key, scope, paneId, ui]);
 }
 
 function MultiTag() {
@@ -3207,7 +3221,7 @@ function AvatarMenu({ close }: { close: () => void }) {
   const settingsKbd = primaryChord("open-settings", prefs.shortcuts);
   const syncHint =
     cloudAcct.syncState === "unlocked"
-      ? t("cloudSync.unlockedBadge")
+      ? t(unlockedCloudSyncLabel(cloudAcct))
       : cloudAcct.syncState === "locked"
         ? t("cloudSync.lockedBadge")
         : cloudAcct.syncState === "error"
@@ -3535,7 +3549,9 @@ function AvatarMenu({ close }: { close: () => void }) {
                 }}
               >
                 <Icon name="download" cls="xs" />
-                <span className="ell">{t("webApp.install")}</span>
+                <span className="ell">
+                  {t(api.platform.distribution === "nightly" ? "webApp.installNightly" : "webApp.install")}
+                </span>
                 {installation.state === "insecure" ? <span className="avatar-quick-tag">HTTPS</span> : null}
               </button>
             ) : null}
@@ -3834,15 +3850,16 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
           }
           return;
         case "next-tab":
-          if (!dest.Single) {
-            handled();
-            api.cycleTab(1);
-          }
-          return;
         case "prev-tab":
           if (!dest.Single) {
             handled();
-            api.cycleTab(-1);
+            if (!focused || focused.tabs.length < 2) return;
+            // Release the old editor before its panel becomes inert and aria-hidden.
+            const active = document.activeElement;
+            if (active instanceof HTMLElement && active.closest('.pane[data-focus="true"] [data-tab-panel]')) {
+              active.blur();
+            }
+            api.cycleTab(action === "next-tab" ? 1 : -1);
           }
           return;
         case "focus-prev-group":

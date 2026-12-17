@@ -20,6 +20,8 @@ Host 在处理跳过操作前检查 `skipPolicy`。跳过消息问题只关闭�
 
 离线语音模型通过 Host 托管的 Sherpa-ONNX / whisper.cpp 运行时，为输入框本地听写（`POST /api/voice/transcribe`）与已上传音频附件提供离线转写。
 
+托管的 Sherpa 2.0.3 运行时分别用独立子进程识别和合成语音。每个进程只保留一个模型，在最后一次使用 60 秒后释放。Host 在各进程内依次处理请求，每段录音都使用独立的识别流。`POST /api/voice/prepare` 预加载当前识别模型，无需发送音频或下载模型，权限与转写相同。自定义可执行文件或缺少兼容 Node 桥接模块的环境仍使用命令行推理。
+
 在运行 macOS 14 及以上版本的 Apple Silicon Mac 上，「设置 › 语音」可通过 Host 托管或系统 `uv` 安装锁定版本的 Qwen3-TTS 1.7B CustomVoice MLX 4-bit 权重及独立 Python 环境。用户显式触发下载后将拉取运行时与 2.31 GB 模型文件；Host 支持权重断点续传，并在激活前校验两个权重文件的 SHA-256 摘要，随后全部合成均离线完成。选中 Qwen 启动 Host 或启用该音色时，后台会预备一个推理工作进程；该进程增量解码音频、顺序处理排队段落，并在空闲 60 秒后默认释放模型（开启「保持模型就绪」偏好则会在朗读间隙保持常驻）。主动取消合成会直接终止该进程。合成接口向流式调用方输出 24 kHz 单声道 L16，向文件调用方输出 WAV。
 
 Host 服务负责权限裁决、事务提交、资源所有权、执行编排与持久化存储。
@@ -36,7 +38,7 @@ Kilo、Factory Droid 和 MiniMax Code 显式绑定 Magpie 后，Host 通过回�
 pnpm host
 ```
 
-默认监听地址为 `http://127.0.0.1:4317`。可使用 `--port` 指定其他端口，并在 CLI 或 Desktop 中设置对应的 `RAMULUS_HOST_URL`。默认情况下，Ramulus 将隐藏的内部状态置于 `~/.ramulus`（`host/`、`runtimes/`、`models/`、`cache/`、`host-service/`、`desktop/`、`cli/`），与 `~/Ramulus` 下的可见用户空间（`Personal/`、`Companion/`、`Worktrees/`）分离。设置自定义 `RAMULUS_HOME` 时，用户空间会自动隔离至 `<RAMULUS_HOME>/spaces`（仅在需要单独重定向时才通过 `RAMULUS_SPACES_DIR` 覆盖空间根目录，或通过 `RAMULUS_PERSONAL_DIR` 单独覆盖个人空间）。
+默认监听地址为 `http://127.0.0.1:4317`。可使用 `--port` 指定其他端口，并在 CLI 或 Desktop 中设置对应的 `RAMULUS_HOST_URL`。默认情况下，Ramulus 将隐藏的内部状态置于 `~/.ramulus`（`host/`、`runtimes/`、`models/`、`cache/`、`host-service/`、`desktop/`、`cli/`），与 `~/Ramulus` 下的可见用户空间（`Personal/`、`Companion/`、`Worktrees/`）分离。Nightly 版本将私有状态保存在 `~/.ramulus-nightly`，用户空间放在 `<home>/spaces`，通过回环地址的 `24784` 端口监听，并使用独立的 `ramulus-nightly` 命令。在共享 PATH 目录中，Stable/Beta 安装 `ramulus-computer`，Nightly 安装 `ramulus-computer-nightly`；打包的可执行文件仍叫 `ramulus-computer`。启动修复与卸载会保留来源未知或属于其他渠道的旧 Computer 链接。Stable 与 Beta 继续使用现有的 `ramulus` 命令和 `4317` 端口。设置自定义 `RAMULUS_HOME` 时，用户空间会自动隔离至 `<RAMULUS_HOME>/spaces`（仅在需要单独重定向时才通过 `RAMULUS_SPACES_DIR` 覆盖空间根目录，或通过 `RAMULUS_PERSONAL_DIR` 单独覆盖个人空间）。
 
 使用 `pnpm dev:host` 启动两级 Host 热重载（`src/dev.ts`）：无状态 HTTP 路由、命令与工作区处理器的改动会在进程内热替换，不断开 SSE 连接、PTY 终端或运行中的 Agent 会话；有状态内核或工作区依赖包改动则触发防抖后的优雅重启，并复用预热的执行器发现缓存。传入 `--defer-busy`（或按 `p`）可等待活跃 Agent 轮次结束后再执行 L2 重启；按 `r` 立即重启，按 `h` 手动触发热替换。并行运行多个实例时，请使用各自独立的端口、产品主目录与个人工作区目录。
 
@@ -64,6 +66,8 @@ pnpm host
 
 配置私有 Tailscale HTTPS 地址时，可运行 `tailscale serve status` 并挑选空闲 HTTPS 端口。例如使用空闲的 `8443` 端口转发监听于 `4317` 的 Host，可执行 `tailscale serve --bg --https=8443 http://127.0.0.1:4317`——或由本机操作者在「设置 › Host」中一键开启（`POST /api/host/remote-access/tailscale/serve`，自动从 `8443` 起选取首个空闲 HTTPS 端口），并使用 Serve 输出的 HTTPS URL。Ramulus 会检测根路径转发到当前 Host 端口的 HTTPS 路由，在 Serve 尚未启用时给出空闲端口与命令建议，并将探测到的源地址保存供后续邀请使用。浏览器在每个源地址上独立配对。
 
+新 Host 启动时中继保持关闭。用户在手机配对或账号设置时确认允许跨网络访问后，Host 才会向官方中继注册。Host 在注册前和保存凭据前都会检查已存的选择。用户已关闭中继、旧设置缺少选择标记、已有自建地址或环境变量接管时，均不会自动开通。可在「远程访问」修改选择。
+
 如需启用 Relay，可将 Host 指向无状态自动签发的 [Relay 服务](../relay/README.zh-CN.md)（通过 `POST /api/host/remote-access/relay/provision`、「设置 › Host」或 `ramulus host relay --provision`），或通过 `RAMULUS_RELAY_URL`、`RAMULUS_RELAY_REGISTRATION_TOKEN` 与 `RAMULUS_RELAY_ACCESS_TOKEN` 注入静态凭据。启用 Relay 的邀请会包含公开 Noise 身份与该路由的访问令牌；当 Relay 同时托管 `@ramulus/web` 时，邀请可分享为通用 `https://<relay>/invite#<payload>` 二维码链接，供零安装手机浏览器与原生移动端应用直接接入。注册令牌仅保留在 Host 本机；请确保各令牌私密且互不复用。
 
 本机操作者创建邀请时选择三档访问范围之一：`full`（完整 Host 与文件系统权限）、`all_workspaces`（当前及未来所有工作区）或 `selected_workspaces`（显式指定 Workspace ID）。接收设备在注册前可先核查访问范围。邀请有效期为 10 分钟，注册成功即消耗；精确重试恢复注册会返回同一授权。设备授权有效期为 30 天。停止、应答、运行、终端、配置与注册权限均独立可选；`register` 必须搭配 `full` 访问范围。终端与原生 Agent 均在 Host 当前用户账号下运行，请仅向受信任设备授予对应执行权限。
@@ -87,6 +91,8 @@ Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID�
 默认情况下，各适配器仅在 Host 数据目录下生成按 Agent 隔离的启动文件，绝不改写工作区文件或用户 Agent 主目录。仅限操作者的全局原生文件端点（`GET /api/library/global-files`、`GET/PUT /api/library/global-files/:executor`、`POST /api/library/global-files/:executor/write-block`）支持对全部 21 个内置外部 Agent 的机器级全局指令文件进行显式查看、编辑（带写入前自动备份）与标记块写入，`GET /api/library/effective` 也会将对应执行器的全局原生指令文件排在工作区文件之前。当操作者显式开启 **Host 原生同步**（`src/application/library/native-sync/`）时，Host 会将全局作用域条目同步至所选外部 Agent 的原生路径，覆盖全部 21 个内置外部 Agent（并配合自定义 ACP Agent 支持；具备写入前滚动备份、所有权账本 `library_native_applied`、冲突保护、干净撤回、Skill 路由器折叠、覆盖指令/含 Goose YAML 的 MCP/含共享 `~/.agents/skills` 的 Skill/Hook/子 Agent 的只读原生资产盘点与导入，以及启动期去重）。历史修订可通过 `GET /api/library/entries/:id/revisions` 读取。
 
 便携式跨端 UI 偏好（`user_preferences` 表，服务端强制剥离 Host 策略与本机外观明暗/语言/通知/快捷键/硬件配置）通过 `GET/PATCH/PUT /api/preferences` 以 Host 单调 `revision` 同步，随操作者/设备的 `Snapshot.userPreferences` 下发（对 `Ramulus-Agent` 会话脱敏置为 `null`），并通过 SSE 广播 `preferences.updated`。Host 权威的断线/重启自动恢复策略独立持久化于 `host_kv`（`host.auto_resume`），提供 `GET/PUT /api/host/auto-resume`、随 `Snapshot.autoResumeSettings` 下发（对 Agent/Companion 会话脱敏）并通过 SSE 广播 `host.autoResume.updated`。跨设备持久化通知（`notifications` 表，`src/application/notifications.ts` 中的 `NotificationService`）经由 Host 统一的 `publishNotification()` 管道记录 Agent 审批/提问/完成/失败、Computer/Browser 人工交接、编排门禁/跨 Agent 提问、Companion 消息（遵循 Companion 的 `silent_inbox`/`urgent` 提醒节奏）与失败的计划运行，按 `groupKey` 合并去重，并在对应 Agent、Companion、交接、门禁、提问或计划运行被处理/恢复后自动消解。同时提供 `GET /api/notifications` 与 `POST /api/notifications/{:id/read,read-all,:id/dismiss,clear}`（支持 `agentId`、`companionId`、`scheduleId`、`groupKey`、`groupPrefix` 与 `kinds` 过滤，严格按 `DeviceGrant` 裁权并对 `Ramulus-Agent`/`CompanionTokenPrincipal` 脱敏），通过 `notification.upserted`/`notification.removed`/`notifications.cleared` SSE 事件同步，并统一扇出至本地化零泄露的移动端 APNs/FCM 推送（`src/connections/push.ts`，遵循各设备独立 `device_push_tokens` 语言、`mutedKinds` 与免打扰/勿扰时段规则并自动清理失效令牌）以及云端 Web Push / 邮件告警桥接（`src/connections/cloud-account.ts`）。
+
+移动端 APNs/FCM 载荷会为 Agent、Companion 与 Plan 通知携带严格校验、与渠道无关的目标，并为旧客户端保留规范 `ramulus://` 链接。Mobile 会将支持的内部目标解析为接收版本的 Scheme；云端 Web Push / Email 桥接仍走独立的跨渠道路径。
 
 Host SQLite 数据库（`host.db`，见 `src/storage/db.ts` 与 `src/storage/migrations.ts`）当前处于 schema 版本 `33`（`v33` `consolidate_spec_model` 将 9 张旧知识库/Spec/`doc_fts` 表收敛为单一 `specs` 表、将 `scopeFence` 简化为 `{ kind: "spec", specId, allowCodeWrite }` 并通过 `specfs_<specId>` 统一托管 Spec 文件读写，`v32` `add_account_pools` 新增 `account_pools` 与 `account_pool_member_health` 表以支持多账号池与跨重启成员冷却，`v31` `rename_pet_to_companion`，`v30` 移除跨设备草稿，`v29` 统一角色原型，`v28` 新增云端绑定表，`v27` 记录创建工作区的 Agent，`v26` `slim_contentless_fts_and_event_budget`：删除遗留外部原生历史表 `native_sessions_cache`/`native_fts_docs`/`native_fts`/`native_fts_aux`，将对话检索升级为轻量 `conv_fts_docs` + 双层无内容 `conv_fts`/`conv_fts_aux`，新增提权列 `agents.modified_files`，并对历史 `events` 表执行 32 MiB 字节预算裁剪；此前依次经历了 `v25` `retire_design_studio`、`v24` 退服 `mcp_bundles`、`v23` 退服 Wiki、`v22` 授权收敛、`v21` `remove_agent_grants` 与 `v20` `remove_goals`；同时包含 `schema_migrations`、内容寻址 HTML 存于 `<dataDir>/genui/<prefix>/<sha256>.html` 且带幂等 `op_id` 与 FTS5 标题/摘要索引的 Host 托管 `genui_surfaces`、`notifications`、`device_push_tokens`、Worktree/编排/Peer 表、内容寻址 `attachments`、Computer V2 会话/审计/配置表、`vault_credentials`、`agent_profiles`、`executor_bindings`、`account_pools`、`account_pool_member_health`、`turn_usage`、`library_entry_revisions`、`library_settings`、`library_native_applied`、`user_preferences`、`specs`，以及 `agents` 历史提权列与复合索引）。全新数据库会直接原子初始化至 `SCHEMA_VERSION`；`v17` 及以上的已有数据库在迁移前会自动通过 `VACUUM INTO` 生成单文件 WAL 一致性备份（检查两个位置的容量后，在 `<dataDir>` 或 `RAMULUS_DB_BACKUP_DIR` 以权限 `0600` 保存 `host.db.pre-v<N>.<owner>.<operation>.bak`。库外 `host.db.upgrades.json` 记录会跨重试保护验证通过的原始备份，直到核验和启动完成），随后在独占 `BEGIN IMMEDIATE` 事务中按 `v -> v+1` 顺序执行迁移：出错即完整回滚，涉及关闭外键重建表时强制执行 `PRAGMA foreign_key_check`，并严格拒绝降级打开（`user_version > SCHEMA_VERSION`）或早于 `v17` 的旧库。存在升级记录时，原库缺失或变空会阻止新建 Host。v17 必须具备旧版必要表。从 v18 起，预检和启动均要求从直接初始化或 v17 升级第一步开始的完整账本。[备份清理](src/storage/upgrade-backup.ts) 分块计算摘要，在删除已结算的快照前复核文件身份、升级记录、当前数据时间线和每个已提交步骤的备份路径。Host 关闭会取消清理。归属不明的文件保留供检查，显式离线清理也遵守这一限制。受管 Host 进程会通过 IPC 上报迁移进度（`{ type: "migrating", ... }`），使本机监督进程在大型数据库备份与迁移期间自动延长启动就绪超时。
 
@@ -145,6 +151,8 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 
 ## 命令与恢复语义
 
+更新伙伴事项时，Host 在替换文件前将可选的 `expectedVersion` 与当前 `MATTER.md` 的指纹对比。发生冲突时，重新读取最新文件并核对本地草稿。元数据文件头由 Host 生成。升级时已有文件保持原样。若要防止旧稿覆盖新内容，请使用配套版本的 Host 与工作台。
+
 Host 将每条命令回执保存在对应的 `commandId` 下，并与原始调用身份及归一化负载绑定。响应丢失后，可使用原始身份向原 Host 查询 `GET /api/receipts/:id`；匹配的操作者亦可查看已存储的设备回执。显式重试必须沿用原始 `commandId` 与原始负载。对于本地变更，状态、事件与回执在同一事务内原子提交；对于原生外部操作，Host 会在发起效果前先预留 `commandId`，一旦结果未明便记录 `outcome_unknown` 回执以保留未决事实。读模型展示元数据（`Assignment.blockerDetail`、`ComputerTarget`、`Agent.pendingNativeTitle` 与 Companion 流式阶段预览）及持久化的 Companion 配置记录（`CompanionInstanceConfig`、`HostCompanionDefaults`）在写入与 SQLite 读取两侧均会归一化，使超长或跨版本演进的历史行自愈而不破坏快照、轮次派发或 SSE 流。生成的 CLI 垫片（`<dataDir>/bin/ramulus` 与用户安装的 `ramulus` 垫片）在运行时动态解析 Node.js（依次尝试 `RAMULUS_NODE_BIN` -> `PATH` -> 稳定的非版本号工具链符号链接 -> 打包 Electron 回退），避免硬编码绑定特定版本的安装路径。
 
 ## 运行时容错与自愈
@@ -199,6 +207,32 @@ Host 在组合根中注册带版本的 Agent 与 Computer 扩展。在 macOS、W
 
 Computer 会话绑定已有目标。Host 不会在打开会话时创建屏幕或移动窗口，也不会把失效的目标恢复到其他显示器。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
+实时协同捕获窗口画面时，如果原生驱动未提供显示器标识，Host 会明确返回 `displayId: null`。在 macOS 上，Host 会在取帧和启动实时协同前复用驱动权限检查结果。缺少录屏权限时返回 `computer_permissions_required`。仅当旧驱动缺少取帧方法时才走兼容路径。取帧遭到拒绝后不会再次请求截图。
+
+当操作或标注指定已观察的画面时，Host 在执行前核对帧序号、目标几何信息和 15 秒有效期。画面失效时，应重新检查目标并获取新帧。Host 会在调用原生辅助功能工具之前完成这些检查。
+
+紧急停止的范围是指定会话，或该 Host 上操作者有权管理的全部未关闭会话。请求可附带长度为 1 至 128 个字符的 `requestId`。此时回执会返回相同的请求编号、原始会话编号 `sessionId` 或 `all`，以及表示已停止的 `stopped` 或表示未确认的 `unconfirmed` 状态。仅凭会话数量无法确认授权已撤销。只有在同一 Host 进程内重试同一请求时才复用编号。人工恢复后再次急停需要新编号。旧客户端仍只收到 `stoppedCount`。
+
+紧急停止会撤销尚未使用的媒体票据，断开查看连接，并阻止新的检查、等待和取图请求。用户仍可查询会话状态。恢复会话后，需要由操作者重新启动实时协同。
+
+可见的实时协同视图收到仅由 Host 发送的媒体控制消息 `live.status.changed` 后刷新状态。消息不携带会话数据。Host 合并 150 毫秒内的变化，排除画面和音频计数。每次读取都通过查看者有权访问的状态接口。旧客户端忽略此消息，遇到旧版 Host 或消息丢失时，客户端每 1.5 秒轮询一次。
+
+实时协同状态标明当前运行标识、实际服务及降级原因。标准模式下，操作者提交文字指令或最终转写时会附带一张受保护的画面。Host 在准备附件前及发送给原生执行器前检查工作区、Agent、目标、归属、图片能力和本次运行。图片保存在对话中。命令回执表示已受理，实际送达和首次回复单独计数。正在执行的回合通过引导消息接收纠偏，不会将迟到的纠偏静默排入后续队列。
+
+带受保护图片的回合沿用用户文字生成的本地标题，跳过可能携带图片的原生标题生成请求。新增画面计数衡量交给 Agent 的新图片数量。原生执行器向模型服务发送对话历史时，可能再次携带先前的图片。
+
+启用遮罩时，检查结果和操作后回执会略去与遮罩相交或缺少可靠边界的辅助功能元素。一个文本框可能包含整份文稿。未经筛选的差异和观察记录也不会返回。请逐个操作可见控件。由于批量操作和脚本的结果可能包含任意窗口文字，Host 会在这类目标上以 `blackout_blocked` 拒绝执行。受保护的录制要求驱动具备 `protectedRecording` 能力。
+
+实时模式等待服务方确认配置。只有发起者经过鉴权的一条电脑连接可以订阅模型语音和发送 16 kHz 单声道 PCM16。OpenAI 适配器会将输入转换为 24 kHz。听写会话元数据本身不授予电脑权限。插话时取消上一轮模型动作并清空播报，同时继续接收纠偏。手动接管后需要由人恢复。急停终止本次运行，恢复电脑后需要另行启动实时协同才能再次共享。
+
+实时视觉按每次开始采集的时间计算间隔。采集和发送共用这一周期。每个会话同时最多只有一次采集或发送，错过的周期会跳过。暂停或重连时，旧帧不能更新新一轮的状态。同一显示器和几何代次内，重复画面最多抑制三秒。画面持续变化时，提高更新频率可能增加带宽开销。
+
+Host 收到助手的首段非空文字、有效音频或开始执行工具时，记录首次反馈。标准模式采用执行器的首次回复回调。服务方回传的随机请求标识可将回复关联到具体文字输入。没有标识时，能够区分的串行回复记为估计。归属不明或过期的输入记为缺测。这些耗时不含渲染和扬声器播放。
+
+检查窗口时，数字版本和 `latest` 只会解析到同一会话、调用方、目标、视图及隐私设置下最近的兼容原生快照。缺少有效基线时重新读取完整树。仅含辅助功能信息的观察省略帧序号和采集时间，使屏幕操作继续以真实画面为准。
+
+实时模型按自动执行者获取控制租约。只有人可以授权操作模式或更换目标。切换窗口会撤销原有查看连接，工作台回到引导模式。后台续做指令会核对原 Agent、正在运行的回合和支持后台操作的窗口。切换成功本身不表示任务完成。
+
 Computer 录屏需要控制权限。Host 串行管理守护进程的录制器，并从已授权会话确定录制来源。macOS 驱动必须声明 `targetedRecording`，并能确认所选显示器或窗口的归属进程。目标不可用时会拒绝录制。紧急停止和关闭录制会话都会完成 MP4 写入。Host 正常退出时也会短暂等待写入完成。定向录制指定 MP4 文件名时，Host 会交付视频并清理临时清单。指定目录时则保留清单。
 
 WebRTC 视频要求守护进程声明支持 H.264；仅支持无损帧的守护进程则自动选择二进制 WebSocket 或 HTTP 媒体流。窗口审查要求已验证的窗口归属者，无法识别归属时直接返回错误。在 Linux 与 Windows 上，即使调用方请求 JPEG，窗口快照仍返回 PNG。
@@ -215,7 +249,7 @@ WebRTC 视频要求守护进程声明支持 H.264；仅支持无损帧的守护�
 
 同一执行器在启动、恢复和手动刷新时共享一次原生探测。Host 在启动时检查安装情况，优先处理记录缺失或过期的已安装执行器。Host 不定时轮询，也不在启动后追加全量扫描。每台 Host 根据自身和执行器的 ID 确定稳定的错峰间隔。手动刷新、二进制变更和默认账号变化可以跳过等待。用户单独刷新某个执行器时可直接越过启动队列，不影响其他执行器。
 
-- 安装匹配时，已有模型列表的运行状态可复用 12～24 小时。未安装、需要登录或空列表的复用窗口为 6～12 小时。账号详情和推理档位查询仍单独保留 15 分钟。
+- 安装匹配时，就绪的非空模型目录可复用 24～48 小时，部分就绪的目录可复用 12～24 小时。未安装、需要登录或空列表的复用窗口为 6～12 小时。账号详情仍仅保留 15 分钟。
 - 失败或未能确认的探测在重启时有 30～60 分钟冷却期。启动探测失败且没有可用列表时，在后台补试一次。补试逐个进行，每次等待 2～5 分钟，有前台任务时继续推迟。
 - 启动时，Host 找到已安装且没有缓存列表的 Agent 后，即可在查找其他可执行文件的同时开始探测。首次就绪或登录状态变化会在下一次事件循环推送，后续更新合并发送。未安装项无需额外等待。
 - 启动探测、安装与登录复查、全量刷新默认共用三个并发名额，受可用核心数限制。可用核心数达到八个且一分钟平均负载不超过核心数的一半时，Host 启用第四个名额。每核平均负载超过一时，多核 Host 使用两个名额。前台回合运行期间，Host 每次只运行一个探测，启动阶段的原生进程间隔 2.25～4.5 秒启动，并跳过可选的推理档位预热。系统支持时，后台原生子进程以较低优先级运行。预热一次只使用一个会话，最多检查八个候选模型，高负载时跳过大目录。
@@ -234,7 +268,7 @@ Host 为每个执行器保存最近一次确认的非空模型目录，以原子
 
 执行器发现通过 `executors.updated` 发布原生模型目录。切换模型或思考强度时会保存 Agent 的期望配置，并在下次派发轮次前应用最新设置；需要重启原生会话生效的配置会沿用原原生会话引用。处于待完成或失败状态的配参步骤绝不会带着陈旧配置派发轮次。
 
-模型思考强度查询端点针对单个 Workspace、执行器与模型解析可选项。由于查询需要启动一个短生命周期原生会话，远程设备必须对该工作区具备 `run` 权限。Host 会合并并发读取，并按原生工作区路径与模型将成功结果在内存中缓存一分钟；刷新执行器时缓存随即失效。
+模型思考强度查询端点针对单个 Workspace、执行器与模型解析可选项。由于查询需要启动一个短生命周期原生会话，远程设备必须对该工作区具备 `run` 权限。Host 按执行器、原生工作区路径、模型和启动配置合并并发读取，在内存中缓存最多 512 个成功结果，有效期为 24 小时。默认启动配置下已确认的档位（包括已确认无档位的结果）还会随目录写入磁盘。手动刷新模型选择器时，客户端会向思考强度端点发送 `refresh: true`，绕过缓存查询当前所选动态模型的档位。查询失败时保留上次成功的结果。旧版 Host 可能忽略该可选字段。
 
 `src/workspace/` 负责读取文件系统可用性与 Git 检出元数据；Host 组合根将该读取器注入 SQLite 仓储以物化 Workspace 视图。
 
