@@ -837,6 +837,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "tool.codemode.copyOutput": "Copiar saída",
   "tool.codemode.cancelled": "Cancelado",
   "tool.codemode.savedAs": "Salvo como {name}",
+  "taskDock.title": "Tarefas",
   "plan.title": "Plano",
   "plan.summary": "Plano {done}/{total}",
   "plan.allDone": "Todas as etapas concluídas",

@@ -54,6 +54,7 @@ import { EmptyState } from "../ui/EmptyState.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { ActivityDock } from "./ActivityDock.tsx";
 import {
   agentContextAndExportMenuItems,
   archiveBlockReason,
@@ -110,8 +111,8 @@ import {
 } from "./model/entries.ts";
 import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "./model/file-navigation.ts";
 import { fileMentions } from "./model/mentions.ts";
+import { taskCandidates } from "./model/native-tasks.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
-import { PlanDock } from "./PlanDock.tsx";
 import { copyRichMarkdown } from "./rich-copy.ts";
 import {
   OpeningPrompt,
@@ -1307,6 +1308,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       sendingOptimistically,
     ],
   );
+  const nativeTasks = useMemo(() => {
+    if (!agent || agent.archived || threadConv?.hasNewer) return undefined;
+    const tasks = taskCandidates(agent, threadConv?.items ?? EMPTY_ITEMS);
+    return tasks.length ? tasks : undefined;
+  }, [agent, threadConv?.items, threadConv?.hasNewer]);
   const activePlan = useMemo(
     () =>
       threadConv?.hasNewer
@@ -5395,7 +5401,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           aria-label={t("orch.subagent.badge")}
         >
           <div className="subagent-managed-stack">
-            {activePlan ? <PlanDock item={activePlan} executing={executing} embedded /> : null}
+            <ActivityDock
+              key={`activity:${agentId}`}
+              agentId={agentId}
+              live={live}
+              executing={executing}
+              candidates={nativeTasks ?? []}
+              plan={activePlan}
+              embedded
+            />
             <div className="subagent-managed-card">
               <div className="subagent-managed-copy">
                 <span
@@ -5566,6 +5580,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             pendingApprovals={pendingApprovalCount}
             followUps={followUpsNode}
             plan={activePlan}
+            nativeTasks={nativeTasks}
             onRetryOutbox={onRetryOutbox}
             autoResumeBar={autoResumeBar}
             blocked={blocked}
