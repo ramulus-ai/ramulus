@@ -10,6 +10,8 @@ The optional `QuestionMode` on `question.requested` and conversation questions d
 
 `RemoteAccessConfig.allowNatTraversal` and `RemoteHostBinding.allowNatTraversal` control the Host and device ends of the automatic application path. Each defaults to on when unset. `PendingRedemption` stores the local choice during registration. `RedeemInvite` stays unchanged on the wire. A device needs an affirmative `HostProof.natTraversal` inside its verified Relay session before sending a data-only `DirectOffer` to `HostAccessRoutes.directOffer`.
 
+`NotificationPushTarget` adds a strict channel-neutral Agent, Companion, or Plan destination to redacted Host push payloads. Mobile resolves it to the receiving app's URL scheme. The legacy `deepLink`, `hostId` and `agentId` fields remain for older clients and Hosts.
+
 On Relay, an identity request can specify `Routes.snapshot` or `Routes.events` in `RELAY_INITIAL_READ`. The response carries the UTF-8 JSON of `HostProof` as unpadded base64url in `RELAY_INITIAL_PROOF`. Older Hosts send a standalone proof. Older clients omit the request header.
 
 `HostMaintenanceCommand` limits [Host maintenance](../../docs/en/architecture/host-continuity.md#web-host-maintenance) to status, release lookup, review, confirmation and cancellation. `HostMaintenanceStatus` v1 omits paths, process IDs, credentials and raw diagnostics. A device grant can carry `hostMaintenance` only after pairing. Missing or false means disabled. Full scope and `admin` remain mandatory.
@@ -48,6 +50,8 @@ The Host advertises supported offline TTS models in `LocalVoiceStatus.ttsModels`
 
 Pure domain rules, contract schemas (zod), identity and ownership model.
 
+`Host.compatibility` optionally reports the local Host protocol, minimum client protocol and supported features. `Host.buildSha` optionally carries the full lowercase 40- or 64-character build revision; older Host summaries may omit both fields. CLI install status identifies its selected executable as `ramulus`, `ramulus-nightly` or `ramulus-computer`.
+
 `permission-settings.ts` defines Host Agent permission defaults (including `agentProjectScope`: `"all_projects"` by default and in `smooth`/`unrestricted`, or `"current_project"` in `safe`, exposed on `ActorContext.scope.projectScope` and `AgentAccessSummary.projectScope`), workspace memory, Full access confirmation state, and revisioned updates. The snapshot and event decoders carry those settings to consumers, and older stored settings omitting `agentProjectScope` default to `"all_projects"`.
 
 `HostWorktreeDiscoverySettings` defaults to live discovery and automatic registration of Git worktrees, including those with a detached HEAD. The Host uses these defaults for missing fields and preserves saved choices and ignored paths.
@@ -71,6 +75,14 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 Computer contracts include binary media framing and the direct WebSocket frame acknowledgment used to bound the receive window. An acknowledgment can carry the viewer's 60 or 90 FPS playback limit.
 
 The Computer statistics envelope can carry capture and encoder measurements alongside the daemon's outgoing frame rate.
+
+Only the Host sends `live.status.changed` on the session’s control channel. It carries no run ID, transcript or metrics. The viewer can refresh the current status with its own credentials.
+
+The optional Live generation fields distinguish a Computer session from a specific model connection. `ComputerLiveInstruction` binds text to a run and command ID. The `live.audio.*` control messages carry a channel ID and run ID. Audio packet sequences are independent of video. Measured Live timings report recent sample counts, P50 and P95. A missing series means there were no samples. The optional action speed controls automated pacing independently of per-click confirmation.
+
+Optional `feedbackCoverage` counts inputs over the current run. Subtract `estimated` from `matched` to count exact matches. The other inputs are pending, missing or cancelled. The feedback timing window contains the last 64 matches, including estimates. Read coverage alongside the percentiles to identify incomplete samples.
+
+A stop can include a request ID. Only a matching request, target and confirmed state in `ComputerEmergencyStopResult` establish success. The optional `computerLiveInput` marker on a user message prevents automatic recovery from replaying a protected turn. Older messages remain readable.
 
 [Computer recording](src/computer.ts) defines `ComputerRecordingOptions` for the MP4 destination, frame rate, codec and bitrate preset. `ComputerRecordingStats` separates the requested frame rate from complete source frames, encoded frames, measured FPS and encoder drops. Live viewer presets are independent.
 
