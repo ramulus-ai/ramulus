@@ -38,6 +38,7 @@ import {
   refreshCloudDirectoryAndHeal,
   setCloudHostStatusSnapshot,
   signOutCloudAccount,
+  unlockedCloudSyncLabel,
   useCloudAccountState,
 } from "../../model/use-cloud-account.ts";
 import { isRemoteOnlyPlatform } from "../../platform.ts";
@@ -56,6 +57,7 @@ import {
   openCloudSignInDialog,
   startCloudOAuthProvider,
 } from "./CloudSignInDialog.tsx";
+import { canOfferDefaultRelay, hasRelayRoute, primeRemoteAccessStatus } from "./remote-access-resource.ts";
 
 function readPendingDeviceCode(): string {
   try {
@@ -132,8 +134,13 @@ export function RamulusAccountCard({
 
   const controlPlaneUrl = hostStatus?.controlPlaneUrl ?? providers?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
   const cloud = useMemo(
-    () => injectedClient ?? createCloudClient({ controlPlaneUrl }),
-    [injectedClient, controlPlaneUrl],
+    () =>
+      injectedClient ??
+      createCloudClient({
+        controlPlaneUrl,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
+      }),
+    [api.platform.distribution, injectedClient, controlPlaneUrl],
   );
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -213,14 +220,17 @@ export function RamulusAccountCard({
     }
     setLoadingHosts(true);
     try {
-      const list = await refreshCloudDirectoryAndHeal(api.host, { cloudClient: cloud });
+      const list = await refreshCloudDirectoryAndHeal(api.host, {
+        cloudClient: cloud,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
+      });
       setHosts(list);
     } catch {
       // Keep cached hosts cleanly on transient offline errors
     } finally {
       setLoadingHosts(false);
     }
-  }, [api.host, cloud, hostStatus?.bound, session]);
+  }, [api.host, api.platform.distribution, cloud, hostStatus?.bound, session]);
 
   useEffect(() => {
     void loadHostStatus();
@@ -571,6 +581,7 @@ export function RamulusAccountCard({
       await signOutCloudAccount(hasHostBindingApi ? api.host.client : undefined, {
         revokeRemoteHost: true,
         cloudClient: cloud,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
       });
       setSession(null);
       setHosts([]);
@@ -591,7 +602,11 @@ export function RamulusAccountCard({
       const fresh = await ensureValidSession();
       if (!fresh) throw new Error("Sign in again to delete your account");
       await cloud.deleteAccount(fresh.accessToken);
-      saveStoredSyncKey(fresh.user.id, null);
+      saveStoredSyncKey(
+        fresh.user.id,
+        null,
+        api.platform.distribution === "nightly" ? { distribution: "nightly" } : undefined,
+      );
       if (hostStatus?.bound && api.host.client.unbindCloudAccount) {
         const st = await api.host.client.unbindCloudAccount({ revokeRemote: false }).catch(() => null);
         if (st) {
@@ -652,7 +667,7 @@ export function RamulusAccountCard({
 
   const syncBadgeLabel =
     acct.syncState === "unlocked"
-      ? t("cloudSync.unlockedBadge")
+      ? t(unlockedCloudSyncLabel(acct))
       : acct.syncState === "locked"
         ? t("cloudSync.lockedBadge")
         : acct.syncState === "error"
@@ -1463,7 +1478,27 @@ export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string
     setError(null);
     setEnablingRelay(true);
     try {
-      await api.host.client.provisionRelay({ relayMode: "official" });
+      // The directory can lag behind local changes, especially during reconnection.
+      const current = await api.host.client.getRemoteAccess?.();
+      if (
+        !current ||
+        current.config.relayMode !== "off" ||
+        current.config.relayUrl ||
+        current.envLocked.relay ||
+        current.officialRelayAvailable === false
+      ) {
+        api.openSettings("host");
+        return;
+      }
+      const next = await api.host.client.provisionRelay({
+        relayMode: "official",
+        ...(canOfferDefaultRelay(api.host, current) ? { onlyIfPending: true } : {}),
+      });
+      primeRemoteAccessStatus(api.host, next);
+      if (next.config.relayMode !== "official" || !hasRelayRoute(next)) {
+        setError(t("remoteAccess.relayStatusError"));
+        return;
+      }
       void api.host.client.refreshCloudAccount?.().catch(() => {});
       await refreshCloudDirectoryAndHeal(api.host);
       api.overlays.toast(t("cloudAccount.reachabilityDoneRelay"), { kind: "ok" });

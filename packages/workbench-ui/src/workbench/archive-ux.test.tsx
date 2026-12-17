@@ -95,29 +95,27 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
     } as unknown as Parameters<typeof agentMenuItems>[0];
 
     const runningItems = agentMenuItems(fakeApi, running);
-    const stopIdx = runningItems.findIndex((it) => it.label === i18n.t("agent.stop"));
     const archiveIdx = runningItems.findIndex((it) => it.label === i18n.t("agent.archive"));
-    const exportChat = runningItems.find((it) => it.label === i18n.t("chat.export"));
-    expect(stopIdx).toBeGreaterThan(-1);
-    expect(archiveIdx).toBeGreaterThan(stopIdx);
+    const exportChat = runningItems.find((it) => it.label === i18n.t("agent.menu.exportCopy"));
+    expect(runningItems.some((it) => it.label === i18n.t("agent.stop"))).toBe(false);
+    expect(archiveIdx).toBeGreaterThan(-1);
     expect(runningItems[archiveIdx]?.disabled).toBeFalsy();
     expect(runningItems[archiveIdx]?.sub).toBe(i18n.t("agent.archiveSubActive"));
-    // Inspect full context and Copy Context live on the outer menu; Export chat holds only the 4 export formats,
-    // while developer IDs & links converge into topbar/inspector.
+    // Identity actions stay directly available while work is running.
     expect(runningItems.some((it) => it.label === i18n.t("context.inspectAction"))).toBe(true);
     expect(runningItems.some((it) => it.label === i18n.t("agent.copyContext"))).toBe(true);
-    expect(runningItems.some((it) => it.label === i18n.t("agent.copyAgentId"))).toBe(false);
+    expect(runningItems.some((it) => it.label === i18n.t("agent.copyAgentId"))).toBe(true);
+    expect(runningItems.some((it) => it.label === i18n.t("sessions.copyUri"))).toBe(true);
     expect(runningItems.some((it) => it.label === i18n.t("agent.copyNativeSessionId"))).toBe(false);
     const exportSub = typeof exportChat?.submenu === "function" ? exportChat.submenu() : exportChat?.submenu;
-    expect(exportSub?.some((it) => it.label === i18n.t("agent.copyNativeSessionId"))).toBe(false);
+    expect(exportSub?.find((it) => it.label === i18n.t("agent.copyNativeSessionId"))?.preview).toBe("thread-1");
     expect(exportSub?.some((it) => it.label === i18n.t("agent.copyAgentId"))).toBe(false);
     expect(exportSub?.some((it) => it.label === i18n.t("context.inspectAction"))).toBe(false);
     expect(exportSub?.some((it) => it.label === i18n.t("agent.copyContext"))).toBe(false);
     const inspectorItems = agentMenuItems(fakeApi, running, { surface: "inspector" });
-    const idLinkMenu = inspectorItems.find((it) => it.label === i18n.t("agent.menu.copyIdLink"));
-    const idLinkSub = typeof idLinkMenu?.submenu === "function" ? idLinkMenu.submenu() : idLinkMenu?.submenu;
-    expect(idLinkSub?.some((it) => it.label === i18n.t("agent.copyAgentId"))).toBe(true);
-    expect(idLinkSub?.some((it) => it.label === i18n.t("agent.copyNativeSessionId"))).toBe(true);
+    for (const key of ["agent.copyAgentId", "agent.copyNativeSessionId", "sessions.copyUri"] as const) {
+      expect(inspectorItems.find((it) => it.label === i18n.t(key))?.run).toBeDefined();
+    }
 
     // Idle agents omit Stop and verbose idle archive subline.
     const idleItems = agentMenuItems(fakeApi, idle);
@@ -245,7 +243,7 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
 
       // Topbar has one-click Archive button inside the Agent window
       const topArchive = document.querySelector<HTMLButtonElement>('[data-act="agent-archive"]');
-      expect(topArchive).not.toBeNull();
+      expect(topArchive?.dataset.kbd).toBe("⇧⌘X");
 
       // Right-clicking inside the Conversation window shows Archive with its shortcut
       const conv = document.querySelector<HTMLDivElement>(".conv");
@@ -259,21 +257,21 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
         );
         expect(archiveMenuItem).toBeTruthy();
         expect(archiveMenuItem?.getAttribute("aria-disabled")).toBeNull();
-        expect(archiveMenuItem?.querySelector(".kbd-sr")?.textContent).toBe(formatChordText("⌥⌘A", mac));
+        expect(archiveMenuItem?.querySelector(".kbd-sr")?.textContent).toBe(formatChordText("⇧⌘X", mac));
       });
 
-      const pressArchive = ({ repeat = false, altGraph = false } = {}) => {
+      const pressArchive = ({ repeat = false, composing = false, altGraph = false } = {}) => {
         const event = new KeyboardEvent("keydown", {
           bubbles: true,
           cancelable: true,
-          key: "a",
-          code: "KeyA",
-          altKey: true,
+          key: "X",
+          code: "KeyX",
+          shiftKey: true,
+          isComposing: composing,
           metaKey: mac,
           ctrlKey: !mac,
           repeat,
         });
-        // Happy DOM reports ordinary Alt as AltGraph, unlike this chord in Chromium.
         vi.spyOn(event, "getModifierState").mockImplementation((key) => key === "AltGraph" && altGraph);
         fireEvent(document.body, event);
       };
@@ -287,6 +285,7 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
       fireEvent.keyDown(document.body, { key: "Escape" });
       await waitFor(() => expect(document.querySelector('[role="menu"]')).toBeNull());
       pressArchive({ repeat: true });
+      pressArchive({ composing: true });
       if (!mac) pressArchive({ altGraph: true });
       expect(command.mock.calls.filter(([type]) => type === "agent.archive")).toHaveLength(0);
 

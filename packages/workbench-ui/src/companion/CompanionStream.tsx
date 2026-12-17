@@ -1695,7 +1695,7 @@ export const CompanionStream = memo(function CompanionStream({
     },
     [openFile, companion.companionId],
   );
-  const handleExternalLink = useCallback((href: string) => void openExternalUrl(href), []);
+  const handlePendingLink = useCallback((href: string) => handleMarkdownLink(href, []), [handleMarkdownLink]);
   const handleClipboardCopy = useCallback((txt: string) => void writeClipboardText(txt), []);
   const handleExpandRefs = useCallback((messageId: string) => {
     setExpandedRefs((prev) => ({ ...prev, [messageId]: true }));
@@ -2088,7 +2088,6 @@ export const CompanionStream = memo(function CompanionStream({
                     onJumpToMessage={jumpToMessageById}
                     onMarkdownLink={handleMarkdownLink}
                     onOpenCompanionFile={handleOpenCompanionFile}
-                    onExternalLink={handleExternalLink}
                     onClipboardCopy={handleClipboardCopy}
                     onExpandRefs={handleExpandRefs}
                     onToggleRawUserMsg={handleToggleRawUserMsg}
@@ -2156,8 +2155,11 @@ export const CompanionStream = memo(function CompanionStream({
                       <div className="companion-msg-user-bubble is-pending" data-state={item.status}>
                         <UserMessageContent
                           text={payloadText}
-                          onLink={(href) => void openExternalUrl(href)}
-                          onCopy={(txt) => void writeClipboardText(txt)}
+                          workspaceId={companionFsWorkspaceId(companion.companionId)}
+                          workspacePath={companion.workspacePath}
+                          onOpenFile={handleOpenCompanionFile}
+                          onLink={handlePendingLink}
+                          onCopy={handleClipboardCopy}
                         />
                       </div>
                     </div>
@@ -2312,7 +2314,6 @@ interface CompanionMessageRowProps {
     line?: number,
     opts?: { endLine?: number | undefined; workspaceId?: string | undefined },
   ) => void;
-  onExternalLink: (href: string) => void;
   onClipboardCopy: (txt: string) => void;
   onExpandRefs: (messageId: string) => void;
   onToggleRawUserMsg: (messageId: string) => void;
@@ -2367,7 +2368,6 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   onJumpToMessage,
   onMarkdownLink,
   onOpenCompanionFile,
-  onExternalLink,
   onClipboardCopy,
   onExpandRefs,
   onToggleRawUserMsg,
@@ -2544,7 +2544,10 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                     <UserMessageContent
                       text={msgBodyText}
                       rawMode={isRawUserMsg}
-                      onLink={onExternalLink}
+                      workspaceId={companionFsWorkspaceId(companionId)}
+                      workspacePath={companionWorkspacePath}
+                      onOpenFile={onOpenCompanionFile}
+                      onLink={handleLink}
                       onCopy={onClipboardCopy}
                     />
                   ) : null}

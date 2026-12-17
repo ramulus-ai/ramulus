@@ -11,6 +11,7 @@ import {
   classifyApprovalRisk,
   isBlockingQuestion,
   resolveProjectGitHub,
+  titleFromText,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
@@ -41,7 +42,7 @@ import {
 } from "../host/use-connection-state.ts";
 import { runCommand, useConversation, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { AgentMark, Icon } from "../icons.tsx";
+import { AgentMark, ExecMark, Icon } from "../icons.tsx";
 import {
   agentForList,
   agentStatusFilter,
@@ -52,7 +53,12 @@ import {
   visibleKids,
   workspacesOf,
 } from "../model/tree.ts";
-import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
+import {
+  activeCloudUser,
+  cloudUserInitials,
+  unlockedCloudSyncLabel,
+  useCloudAccountState,
+} from "../model/use-cloud-account.ts";
 import {
   GitHubMark,
   GoogleMark,
@@ -115,6 +121,7 @@ import {
   type RuntimeSessionView,
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
+import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";
 import type { ShellApi } from "./api.ts";
 import { useCssZoom, useShell, useStageSplitCapability } from "./context.ts";
@@ -122,6 +129,7 @@ import { triggerHaptic, useDeviceEnvironment } from "./environment.ts";
 import { keyboardVisible, useKeyboardValue } from "./keyboard.ts";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
 import type { DestDef, TabsDef } from "./types.ts";
+import { useWebUpdateAttention } from "./UpdateNotice.tsx";
 import { useFullscreenAction } from "./window-actions.ts";
 
 const MORE_DESTS: { id: DestId; desc: MessageKey }[] = [
@@ -807,6 +815,7 @@ function MobileHubTopBar({
   const mobileTab = useUi((s) => s.mobileTab);
   const mobileScopeAll = useUi((s) => s.mobileScopeAll);
   const wsId = useUi((s) => s.ws);
+  const submission = useAuthorizedSubmission(MOBILE_CREATE_TARGET);
   const createWsPref = useUi((s) => s.comp[MOBILE_CREATE_TARGET]?.workspaceId ?? null);
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
@@ -859,6 +868,35 @@ function MobileHubTopBar({
       : createBaseName;
   const showHostPill = fleet.total >= 2;
   const floatingHub = floating ?? mobileTopBarFloats("hub", mobileTab, null, false);
+  if (mobileTab === "create" && submission?.sending && submission.command.type === "agent.create") {
+    const { text, executor, workspaceId } = submission.command;
+    const target = workspaces.find((w) => w.id === workspaceId);
+    return (
+      <MobileDetailTopBar
+        dest={dest}
+        activeKey={null}
+        rightShown={rightShown}
+        floating={floatingHub}
+        openingTitle={
+          <div className="mob-title-btn" aria-busy="true">
+            <ExecMark executor={executor} />
+            <span className="mob-title-copy">
+              <b className="ell">{text.trim() ? titleFromText(text) : t("mobile.tab.create")}</b>
+              {target ? (
+                <span className="mob-title-subrow">
+                  <small className="ell">
+                    {target.branch && !sameCrumbName(target.name, target.branch)
+                      ? `${target.name} · ${target.branch}`
+                      : target.name}
+                  </small>
+                </span>
+              ) : null}
+            </span>
+          </div>
+        }
+      />
+    );
+  }
   return (
     <header className="mob-top" data-mode="hub" data-floating={floatingHub ? "true" : undefined}>
       {mobileTab === "workbench" ? (
@@ -1039,11 +1077,13 @@ function MobileHostButton({
 // Keep the connection action reachable without covering messages or moving
 // the tab switcher when a transport comes and goes.
 function MobileConversationHeader({
+  openingTitle,
   back,
   dest,
   tabs,
   tabKey,
 }: {
+  openingTitle?: ReactNode;
   back: ReactNode;
   dest: DestDef;
   tabs: TabsDef;
@@ -1063,22 +1103,26 @@ function MobileConversationHeader({
         {back}
         <MobileHostButton conn={conn} dotTone={tone} />
       </div>
-      <MobileDetailTitle
-        dest={dest}
-        tabs={tabs}
-        tabKey={tabKey}
-        connectionLabel={degraded && active ? conn.statusText : null}
-      />
+      {openingTitle ?? (
+        <MobileDetailTitle
+          dest={dest}
+          tabs={tabs}
+          tabKey={tabKey}
+          connectionLabel={degraded && active ? conn.statusText : null}
+        />
+      )}
     </>
   );
 }
 
 const MobileDetailTopBar = memo(function MobileDetailTopBar({
+  openingTitle,
   dest,
   activeKey,
   rightShown,
   floating,
 }: {
+  openingTitle?: ReactNode;
   dest: DestDef;
   activeKey: string | null;
   rightShown: boolean;
@@ -1087,6 +1131,7 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
   const api = useShell();
   const t = useT();
   const mobileReturnTab = useUi((s) => s.mobileReturnTab);
+  const updateAttention = useWebUpdateAttention();
   const otherAttention = useHostTree((s) =>
     s.agents.some((a) => !a.archived && a.attention !== null && (!activeKey || activeKey !== agentKey(a.id))),
   );
@@ -1102,22 +1147,31 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
     api.goBackMobile();
   };
 
-  const conversation = activeKey?.startsWith("agent:");
+  const conversation = !!openingTitle || activeKey?.startsWith("agent:");
   const back = (
     <button
       type="button"
       className={conversation ? "mob-ibtn mob-back" : "mob-ibtn glass mob-back"}
       aria-label={isFromMore ? t("mobile.backToMore") : t("mobile.back")}
+      aria-description={updateAttention ? t("updater.ready") : undefined}
       onClick={goBack}
     >
       <Icon name="back" cls="sm" />
-      {otherAttention ? <span className="mob-att-dot" aria-hidden="true" /> : null}
+      {otherAttention || updateAttention ? (
+        <span className="mob-att-dot" data-tone={otherAttention ? "att" : "update"} aria-hidden="true" />
+      ) : null}
     </button>
   );
   return (
     <header className="mob-top" data-mode="detail" data-floating={floating ? "true" : undefined}>
       {conversation && dest.tabs ? (
-        <MobileConversationHeader back={back} dest={dest} tabs={dest.tabs} tabKey={activeKey ?? ""} />
+        <MobileConversationHeader
+          back={back}
+          dest={dest}
+          tabs={dest.tabs}
+          tabKey={activeKey ?? ""}
+          openingTitle={openingTitle}
+        />
       ) : (
         <>
           {back}
@@ -1149,7 +1203,16 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
             ) : null}
           </button>
         ) : null}
-        {dest.TopActions ? (
+        {openingTitle ? (
+          <button
+            type="button"
+            className="mob-ibtn"
+            aria-label={t("shell.search")}
+            onClick={() => api.openPalette("command")}
+          >
+            <Icon name="search" cls="sm" />
+          </button>
+        ) : dest.TopActions ? (
           <div className="mob-top-actions">
             <dest.TopActions tabKey={activeKey} />
           </div>
@@ -3244,6 +3307,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
   const moreCloudAcct = useCloudAccountState();
   const moreCloudUser = activeCloudUser(moreCloudAcct);
   const moreCloudDisabled = Boolean(moreCloudAcct.hostStatus && !moreCloudAcct.hostStatus.enabled);
+  const updateAttention = useWebUpdateAttention();
 
   const activeBackdropMeta = AMBIENT_BACKDROP_META.find((m) => m.id === prefs.backdrop) ?? AMBIENT_BACKDROP_META[0];
   const settingsSummary = [t("set.agents"), t("set.providers"), t("set.voice"), t("set.notifications")].join(" · ");
@@ -3307,7 +3371,10 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
                     <small className="ell">
                       {moreCloudUser
                         ? moreCloudAcct.syncState === "unlocked"
-                          ? `${moreCloudUser.email ?? ""} · ${t("cloudSync.unlockedBadge")}`.replace(/^\s*·\s*/, "")
+                          ? `${moreCloudUser.email ?? ""} · ${t(unlockedCloudSyncLabel(moreCloudAcct))}`.replace(
+                              /^\s*·\s*/,
+                              "",
+                            )
                           : moreCloudAcct.syncState === "locked"
                             ? t("cloudSync.lockedBadge")
                             : (moreCloudUser.email ?? t("set.rootSub.account"))
@@ -3430,6 +3497,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
               <b>{t("avatar.settings")}</b>
               <small className="ell">{settingsSummary}</small>
             </span>
+            {updateAttention ? <i className="mob-settings-dot" role="img" aria-label={t("updater.ready")} /> : null}
             <Icon name="chev" cls="sm" />
           </button>
         </div>
@@ -3728,12 +3796,10 @@ export function MobileBottomNav({ hidden }: { hidden: boolean }) {
   // avoiding unnecessary React updates whenever the keyboard toggles inside Conversation Detail.
   const kbVisible = useKeyboardValue(env.keyboardAware && !hidden, cssZoom, keyboardVisible);
   const mobileTab = useUi((s) => s.mobileTab);
-  const sendingFromCreate = useUi((s) => s.mobileTab === "create" && !!s.submissions[MOBILE_CREATE_TARGET]?.sending);
-  // Keyboard dismissal can arrive before the first-send receipt. Keep the dock tucked until that send resolves.
-  const [keyboardHidNav, setKeyboardHidNav] = useState(false);
-  const keyboardHidesNav = kbVisible || (keyboardHidNav && sendingFromCreate);
-  if (keyboardHidesNav !== keyboardHidNav) setKeyboardHidNav(keyboardHidesNav);
-  const effectiveHidden = hidden || keyboardHidesNav;
+  const submission = useAuthorizedSubmission(MOBILE_CREATE_TARGET);
+  const sendingFromCreate = mobileTab === "create" && !!submission?.sending;
+  // Make room for the reply composer immediately, including when the keyboard was already closed.
+  const effectiveHidden = hidden || kbVisible || sendingFromCreate;
   // The selection stays with the outgoing Hub until the dock comes back into view.
   const [lastVisibleTab, setLastVisibleTab] = useState(mobileTab);
   if (!effectiveHidden && lastVisibleTab !== mobileTab) setLastVisibleTab(mobileTab);
@@ -3769,6 +3835,7 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
   const companionSummary = useCompanionSummary(null);
   const agents = useHostTree((s) => s.agents);
   const workspaces = useHostTree((s) => s.workspaces);
+  const updateAttention = useWebUpdateAttention();
   const moreHasAttention = useHostTree((s) =>
     s.runs.some((r) => r.status === "held" || (r.status === "unknown" && r.releasedAt === null)),
   );
@@ -3892,11 +3959,14 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
         type="button"
         className="mob-btab"
         aria-current={selectedTab === "more" ? "page" : undefined}
+        aria-description={updateAttention ? t("updater.ready") : undefined}
         onClick={() => selectTab("more")}
       >
         <span className="mob-btab-ic">
           <Icon name="more" cls="sm" />
-          {moreHasAttention ? <span className="mob-btab-dot" data-tone="att" aria-hidden="true" /> : null}
+          {moreHasAttention || updateAttention ? (
+            <span className="mob-btab-dot" data-tone={moreHasAttention ? "att" : "update"} aria-hidden="true" />
+          ) : null}
         </span>
         <span>{t("mobile.tab.more")}</span>
       </button>

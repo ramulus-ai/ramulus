@@ -1,6 +1,7 @@
 // Companion sidebar and phone inbox: ramulbot-inspired Pinned Companion portrait showcase
 // with optimistic FLIP pin-switching choreography + serene Host-grouped rows,
 // preserving each Companion's scoped Workbench window group (`companion@<companionId>`) on switch.
+import { companionCopyItems } from "../model/entity-copy.ts";
 import "./companion-dest-styles.ts";
 import { resolveCompanionPalette } from "@ramulus/companion";
 import type { CompanionSummary } from "@ramulus/core";
@@ -180,7 +181,7 @@ function usePreview(companion: CompanionSummary, hostName: string, inbox: boolea
 }
 
 function rowMenu(
-  t: ReturnType<typeof useT>,
+  api: ReturnType<typeof useShell>,
   companion: CompanionSummary,
   isPinned: boolean,
   pinBusy: boolean,
@@ -198,6 +199,7 @@ function rowMenu(
     deleteCompanion: (companion: CompanionSummary) => void;
   },
 ): MenuItem[] {
+  const { t } = api;
   const items: MenuItem[] = [];
   if (companion.unreadCount > 0) {
     items.push({
@@ -220,6 +222,8 @@ function rowMenu(
     });
   }
   items.push(
+    { sep: true },
+    ...companionCopyItems(api, companion),
     { sep: true },
     ...foldSubmenu(t("companion.menu.openView"), "panels", [
       { label: t("companion.studio.title"), icon: "palette", run: () => open("studio") },
@@ -361,7 +365,7 @@ function CompanionPinTile({
   const openTileMenu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
       anchor,
-      rowMenu(t, companion, true, pinBusy, (view, panel) => open(companion, view, panel), {
+      rowMenu(api, companion, true, pinBusy, (view, panel) => open(companion, view, panel), {
         setPrimary: (id) => void setPrimary(id),
         togglePin: onTogglePin,
         pauseCompanion: (id) => void pauseCompanion(id),
@@ -533,7 +537,7 @@ function CompanionRow({
   const menu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
       anchor,
-      rowMenu(t, companion, isPinned, pinBusy, (view, panel) => open(companion, view, panel), {
+      rowMenu(api, companion, isPinned, pinBusy, (view, panel) => open(companion, view, panel), {
         setPrimary: (id) => void setPrimary(id),
         togglePin: onTogglePin,
         pauseCompanion: (id) => void pauseCompanion(id),

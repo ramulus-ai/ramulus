@@ -1,8 +1,10 @@
 import type { CompanionPublicMessage, CompanionStreamPhase, CompanionSummary, CompanionTurn } from "@ramulus/core";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { companionCopyItems } from "../model/entity-copy.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
+import { useWebUpdateAttention } from "../shell/UpdateNotice.tsx";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
@@ -44,6 +46,7 @@ export function MobileCompanionHeader({
   const t = useT();
   const locale = useLocale();
   const { companionId, appearance, name } = companion;
+  const updateAttention = useWebUpdateAttention();
   const status = resolveCompanionDisplayStatus(companion, { phase, online, quiet, pendingPermissions });
   const inspectorOpen = useUi((s) => s.rightSheet);
   const pose = useLiveCompanionPose(companionId, status.pose, turns);
@@ -81,6 +84,7 @@ export function MobileCompanionHeader({
         run: () => openCompanionViewTab(api, "settings", { companionId }),
       },
     );
+    items.push({ sep: true }, ...companionCopyItems(api, companion), { sep: true });
     const last = messages.findLast((msg) => msg.role === "companion" && msg.text.trim());
     if (voice.speakingMessageId) {
       items.push({ label: t("companion.voice.stop"), icon: "stop", run: voice.stopSpeaking });
@@ -103,6 +107,7 @@ export function MobileCompanionHeader({
       <button
         type="button"
         className="companion-mobile-control"
+        aria-description={updateAttention ? t("updater.ready") : undefined}
         data-act="companion-back"
         aria-label={t("mobile.back")}
         onClick={() => {
@@ -110,6 +115,7 @@ export function MobileCompanionHeader({
           onBack();
         }}
       >
+        {updateAttention ? <span className="mob-att-dot" data-tone="update" aria-hidden="true" /> : null}
         <Icon name="back" />
       </button>
 
