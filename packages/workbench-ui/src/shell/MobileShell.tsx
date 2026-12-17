@@ -53,7 +53,12 @@ import {
   visibleKids,
   workspacesOf,
 } from "../model/tree.ts";
-import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
+import {
+  activeCloudUser,
+  cloudUserInitials,
+  unlockedCloudSyncLabel,
+  useCloudAccountState,
+} from "../model/use-cloud-account.ts";
 import {
   GitHubMark,
   GoogleMark,
@@ -125,6 +130,7 @@ import { triggerHaptic, useDeviceEnvironment } from "./environment.ts";
 import { keyboardVisible, useKeyboardValue } from "./keyboard.ts";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
 import type { DestDef, TabsDef } from "./types.ts";
+import { useWebUpdateAttention } from "./UpdateNotice.tsx";
 import { useFullscreenAction } from "./window-actions.ts";
 
 const MORE_DESTS: { id: DestId; desc: MessageKey }[] = [
@@ -1133,6 +1139,7 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
   const api = useShell();
   const t = useT();
   const mobileReturnTab = useUi((s) => s.mobileReturnTab);
+  const updateAttention = useWebUpdateAttention();
   const otherAttention = useHostTree((s) =>
     s.agents.some((a) => !a.archived && a.attention !== null && (!activeKey || activeKey !== agentKey(a.id))),
   );
@@ -1154,10 +1161,13 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
       type="button"
       className={conversation ? "mob-ibtn mob-back" : "mob-ibtn glass mob-back"}
       aria-label={isFromMore ? t("mobile.backToMore") : t("mobile.back")}
+      aria-description={updateAttention ? t("updater.ready") : undefined}
       onClick={goBack}
     >
       <Icon name="back" cls="sm" />
-      {otherAttention ? <span className="mob-att-dot" aria-hidden="true" /> : null}
+      {otherAttention || updateAttention ? (
+        <span className="mob-att-dot" data-tone={otherAttention ? "att" : "update"} aria-hidden="true" />
+      ) : null}
     </button>
   );
   return (
@@ -3301,6 +3311,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
   const moreCloudAcct = useCloudAccountState();
   const moreCloudUser = activeCloudUser(moreCloudAcct);
   const moreCloudDisabled = Boolean(moreCloudAcct.hostStatus && !moreCloudAcct.hostStatus.enabled);
+  const updateAttention = useWebUpdateAttention();
 
   const activeBackdropMeta = AMBIENT_BACKDROP_META.find((m) => m.id === prefs.backdrop) ?? AMBIENT_BACKDROP_META[0];
   const settingsSummary = [t("set.agents"), t("set.providers"), t("set.voice"), t("set.notifications")].join(" · ");
@@ -3364,7 +3375,10 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
                     <small className="ell">
                       {moreCloudUser
                         ? moreCloudAcct.syncState === "unlocked"
-                          ? `${moreCloudUser.email ?? ""} · ${t("cloudSync.unlockedBadge")}`.replace(/^\s*·\s*/, "")
+                          ? `${moreCloudUser.email ?? ""} · ${t(unlockedCloudSyncLabel(moreCloudAcct))}`.replace(
+                              /^\s*·\s*/,
+                              "",
+                            )
                           : moreCloudAcct.syncState === "locked"
                             ? t("cloudSync.lockedBadge")
                             : (moreCloudUser.email ?? t("set.rootSub.account"))
@@ -3487,6 +3501,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
               <b>{t("avatar.settings")}</b>
               <small className="ell">{settingsSummary}</small>
             </span>
+            {updateAttention ? <i className="mob-settings-dot" role="img" aria-label={t("updater.ready")} /> : null}
             <Icon name="chev" cls="sm" />
           </button>
         </div>
@@ -3824,6 +3839,7 @@ function MobileNavActions({ selectedTab, drawer = false }: { selectedTab: Mobile
   const companionSummary = useCompanionSummary(null);
   const agents = useHostTree((s) => s.agents);
   const workspaces = useHostTree((s) => s.workspaces);
+  const updateAttention = useWebUpdateAttention();
   const moreHasAttention = useHostTree((s) =>
     s.runs.some((r) => r.status === "held" || (r.status === "unknown" && r.releasedAt === null)),
   );
@@ -3940,11 +3956,14 @@ function MobileNavActions({ selectedTab, drawer = false }: { selectedTab: Mobile
         type="button"
         className="mob-btab"
         aria-current={selectedTab === "more" ? "page" : undefined}
+        aria-description={updateAttention ? t("updater.ready") : undefined}
         onClick={() => selectTab("more")}
       >
         <span className="mob-btab-ic">
           <Icon name="more" cls="sm" />
-          {moreHasAttention ? <span className="mob-btab-dot" data-tone="att" aria-hidden="true" /> : null}
+          {moreHasAttention || updateAttention ? (
+            <span className="mob-btab-dot" data-tone={moreHasAttention ? "att" : "update"} aria-hidden="true" />
+          ) : null}
         </span>
         <span>{t("mobile.tab.more")}</span>
       </button>

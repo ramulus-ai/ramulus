@@ -6280,6 +6280,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   };
 
   let fixtureRemoteAccess: RemoteAccessStatus = {
+    relaySetupPending: true,
     config: {
       lanEnabled: true,
       lanOrigin: null,
@@ -7145,6 +7146,12 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       const nextLanEnabled = patch.lanEnabled ?? prev.lanEnabled;
       fixtureRemoteAccess = {
         ...fixtureRemoteAccess,
+        relaySetupPending: Boolean(
+          fixtureRemoteAccess.relaySetupPending &&
+            !patch.declineRelaySetup &&
+            patch.relayMode === undefined &&
+            patch.relayUrl === undefined,
+        ),
         config: {
           lanEnabled: nextLanEnabled,
           lanOrigin: patch.lanOrigin !== undefined ? patch.lanOrigin : prev.lanOrigin,
@@ -7183,6 +7190,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         .replace(/\/v1\/relay$/i, "");
       fixtureRemoteAccess = {
         ...fixtureRemoteAccess,
+        relaySetupPending: false,
         config: {
           ...fixtureRemoteAccess.config,
           relayMode: input.relayMode,
@@ -9433,11 +9441,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             emit({ type: "computer.session.upserted", session: clone(sess) });
           }
         },
-        async emergencyStop(sessionId = "all") {
+        async emergencyStop(sessionId = "all", _reason, _signal, requestId) {
           await wait(20);
           let stoppedCount = 0;
           for (const sess of state.computerSessions) {
-            if (sessionId === "all" || sess.id === sessionId) {
+            if (sess.state !== "closed" && (sessionId === "all" || sess.id === sessionId)) {
               sess.state = "stopped";
               sess.controller = { kind: "none", actorId: null, leaseId: null, expiresAt: null };
               const prevLoop = fixtureLiveLoops.get(sess.id);
@@ -9449,7 +9457,14 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
               stoppedCount += 1;
             }
           }
-          return { stoppedCount };
+          return requestId
+            ? {
+                stoppedCount,
+                requestId,
+                sessionId,
+                state: sessionId === "all" || stoppedCount === 1 ? "stopped" : "unconfirmed",
+              }
+            : { stoppedCount };
         },
         async inspect(sessionId) {
           await wait(30);
@@ -9654,6 +9669,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         async updateSettings(next) {
           await wait(20);
           state.computerSettings = clone(next);
+          if (!next.live.enabled) fixtureLiveLoops.clear();
           emit({ type: "computer.settings.upserted", settings: clone(state.computerSettings) });
           return clone(state.computerSettings);
         },
@@ -9683,6 +9699,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         async transferMode(sessionId: string, req: ComputerLiveModeTransferRequest) {
           await wait(20);
           const sess = findSess(sessionId);
+          if (req.targetId && req.targetId !== sess.targetId) {
+            const target = state.computerTargets.find((t) => t.id === req.targetId);
+            if (!target) throw new HostRequestError(404, "target_lost", "Target unavailable");
+            sess.target = clone(target);
+            sess.targetId = target.id;
+            fixtureLiveLoops.delete(sessionId);
+          }
           sess.mode = req.mode;
           if (req.mode === "live") {
             sess.liveSubMode = req.liveSubMode ?? state.computerSettings.live.defaultSubMode ?? "guide";
@@ -9702,6 +9725,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         async triggerBargeIn(sessionId: string, reason?: string) {
           await wait(10);
           const sess = findSess(sessionId);
+          if (reason === "vad_speech_onset") return { ok: true as const, sessionId, paused: false };
           sess.preempted = true;
           sess.preemptReason = reason ?? "voice_barge_in";
           sess.updatedAt = Date.now();
@@ -9783,6 +9807,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
 
           const next: ComputerLiveRunnerStatus = {
             sessionId,
+            liveRunId: uid("live"),
             running: true,
             state: "listening",
             requestedProvider: requested,
@@ -9791,8 +9816,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             model,
             activeKeySlot,
             startedAt: Date.now(),
-            lastFrameSeq: 1,
-            framesSent: 1,
+            lastFrameSeq: effectiveProvider === "standard_agent" ? null : 1,
+            framesCaptured: effectiveProvider === "standard_agent" ? 0 : 1,
+            framesSent: effectiveProvider === "standard_agent" ? 0 : 1,
+            instructionsSent: 0,
             audioChunksSent: 0,
             actionsExecuted: 0,
             lastTranscript: null,

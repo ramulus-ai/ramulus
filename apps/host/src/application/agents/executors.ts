@@ -22,18 +22,23 @@ import { binaryMatches, ExecutorCache } from "./executor-cache.ts";
 
 const PROBE_TIMEOUT_MS = 45_000;
 // A probe may start both a version process and a protocol session, plus auth helpers.
-const MAX_PROBE_CONCURRENCY = 3;
+const DEFAULT_PROBE_CONCURRENCY = 3;
+const MAX_PROBE_CONCURRENCY = 4;
 const MAX_PREWARM_CONCURRENCY = 1;
 const PREWARM_MODEL_LIMIT = 8;
 
 function probeCapacity(): number {
-  const load = (loadavg()[0] ?? 0) / availableParallelism();
-  if (load > 2) return 1;
-  return load > 1 ? 2 : MAX_PROBE_CONCURRENCY;
+  // A slow handshake can spend most of its deadline waiting for I/O. Keep a
+  // second slot on loaded multicore hosts so one CLI can't block all peers.
+  const cores = availableParallelism();
+  const load = loadavg()[0] ?? 0;
+  if (cores >= 8 && load <= cores / 2) return MAX_PROBE_CONCURRENCY;
+  return Math.min(cores, load > cores ? 2 : DEFAULT_PROBE_CONCURRENCY);
 }
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
-const AUTH_AND_EFFORT_TTL_MS = 15 * MINUTE;
+const AUTH_TTL_MS = 15 * MINUTE;
+const DAY = 24 * HOUR;
 
 // Stable across restarts. Two Hosts with the same set of CLIs should not run in lockstep.
 function spread(seed: string, id: string, min: number, max: number): number {
@@ -345,6 +350,7 @@ export class Executors {
     cwd: string,
     model: string,
     callOptions?: ExecutorProbeOptions,
+    refresh = false,
   ): Promise<ModelEffortOptions> {
     const adapter = this.adapter(executor);
     if (!adapter?.modelEffortOptions)
@@ -354,7 +360,7 @@ export class Executors {
     if (this.closed || (status !== "ready" && status !== "partial")) {
       throw new AgentFailure("unsupported", "This Agent is currently unavailable");
     }
-    if (!callOptions) {
+    if (!refresh && !callOptions) {
       const existingModel = info?.readiness.models.find((m) => m.id === model);
       if (existingModel && modelHasKnownEfforts(existingModel)) {
         return {
@@ -377,10 +383,12 @@ export class Executors {
             ...(binaryOverride !== undefined ? { binaryOverride } : {}),
           }
         : undefined;
-    const key = JSON.stringify([executor, model, extraArgs ?? null, binaryOverride ?? null]);
+    // Workspace launches can differ only by credential. Keep the fingerprint in memory.
+    const binding = callOptions && createHash("sha256").update(JSON.stringify(callOptions)).digest("hex");
+    const key = JSON.stringify([executor, model, cwd, binding, this.cacheScope(executor)]);
     const now = this.now();
     const cached = this.effortOptions.get(key);
-    if (cached && cached.expires > now) return cached.result;
+    if (cached && (cached.expires === Infinity || (!refresh && cached.expires > now))) return cached.result;
     if (this.effortReads >= 4) throw new AgentFailure("internal", "Model effort lookup is busy; retry shortly", true);
     this.effortReads++;
     const snapshotIdentity = executorIdentityKey(info ?? undefined);
@@ -388,13 +396,19 @@ export class Executors {
       effortOptions ? adapter.modelEffortOptions(cwd, model, effortOptions) : adapter.modelEffortOptions(cwd, model)
     )
       .then((resolvedEffort) => {
+        const current = this.effortOptions.get(key);
+        if (current?.result !== result) return resolvedEffort;
+        current.expires = this.now() + DAY;
         if (!callOptions && !this.closed && executorIdentityKey(this.infos.get(executor)) === snapshotIdentity) {
           this.applyModelEffortUpdates(executor, { [model]: resolvedEffort }, true);
         }
         return resolvedEffort;
       })
       .catch((error: unknown) => {
-        if (this.effortOptions.get(key)?.result === result) this.effortOptions.delete(key);
+        if (this.effortOptions.get(key)?.result === result) {
+          if (cached && cached.expires > this.now()) this.effortOptions.set(key, cached);
+          else this.effortOptions.delete(key);
+        }
         throw error;
       })
       .finally(() => {
@@ -405,7 +419,7 @@ export class Executors {
       const oldest = this.effortOptions.keys().next();
       if (!oldest.done) this.effortOptions.delete(oldest.value);
     }
-    this.effortOptions.set(key, { expires: now + AUTH_AND_EFFORT_TTL_MS, result });
+    this.effortOptions.set(key, { expires: Infinity, result });
     return result;
   }
 
@@ -549,7 +563,7 @@ export class Executors {
     const next = this.reconcileExecutorInfo(prev, buildInfo(adapter, readiness, this.resolveManifest), scope);
     next.readiness.modelRevision = modelRevision(next.readiness.models);
     if (next.readiness.models.length && !next.readiness.catalogFallback) {
-      next.readiness.catalogExpiresAt = this.now() + this.catalogLifetime(adapter.id);
+      next.readiness.catalogExpiresAt = this.now() + this.catalogLifetime(adapter.id, next.readiness.status);
     }
     if (executorIdentityKey(prev) !== executorIdentityKey(next)) {
       this.abortPrewarm(adapter.id);
@@ -597,11 +611,12 @@ export class Executors {
     return stableExecutorFingerprint(prev) !== stableExecutorFingerprint(next);
   }
 
-  private catalogLifetime(id: string) {
-    return this.cacheTtlMs ?? spread(this.seed, id, 12 * HOUR, 24 * HOUR);
+  private catalogLifetime(id: string, status: Readiness["status"]) {
+    const min = status === "ready" ? DAY : 12 * HOUR;
+    return this.cacheTtlMs ?? spread(this.seed, id, min, 2 * min);
   }
 
-  private async installations() {
+  private async installations(onInstalled?: (adapter: AgentAdapter) => void) {
     const paths = new Map<AgentAdapter, string | null>();
     const locate = this.locateBinary;
     if (!locate) return paths;
@@ -626,6 +641,7 @@ export class Executors {
         } finally {
           clearTimeout(timer);
         }
+        if (paths.get(adapter)) onInstalled?.(adapter);
       }
     };
     await Promise.all(Array.from({ length: Math.min(probeCapacity(), queue.length) }, scan));
@@ -663,13 +679,11 @@ export class Executors {
       else if (info.readiness.status === "needs-login" && this.now() >= (this.loginCheckAfter.get(adapter) ?? 0))
         signedOut.push(adapter);
     }
-    for (const adapter of [...changed, ...signedOut]) {
-      if (this.closed) return;
-      if (before.get(adapter.id) !== this.infos.get(adapter.id)) continue;
+    await this.runProbeQueue([...changed, ...signedOut], before, (adapter) => {
       if (before.get(adapter.id)?.readiness.status === "needs-login")
         this.loginCheckAfter.set(adapter, this.now() + MINUTE);
-      await withDiscoveryPriority(() => this.refreshOne(adapter.id, { recover: true }));
-    }
+      return this.refreshOne(adapter.id, { recover: true });
+    });
   }
 
   /** User interest promotes the selected adapter ahead of the startup queue. */
@@ -938,7 +952,7 @@ export class Executors {
       if (!info.capabilities.modelEffortOptions) continue;
       // Long catalogs are resolved on selection under pressure. Otherwise warm a small
       // prefix (default first) so opening an Agent never starts hundreds of model switches.
-      if (info.readiness.models.length > PREWARM_MODEL_LIMIT && probeCapacity() < MAX_PROBE_CONCURRENCY) continue;
+      if (info.readiness.models.length > PREWARM_MODEL_LIMIT && probeCapacity() < DEFAULT_PROBE_CONCURRENCY) continue;
       const unknownModels = info.readiness.models
         .filter((m) => !modelHasKnownEfforts(m))
         .sort((a, b) => Number(b.isDefault) - Number(a.isDefault))
@@ -999,7 +1013,7 @@ export class Executors {
       const limit = status === "not-installed" ? this.notInstalledCacheTtlMs : this.cacheTtlMs;
       const base = status === "needs-login" || !models.length ? 6 * HOUR : 12 * HOUR;
       const ttl = models.length
-        ? this.catalogLifetime(adapter.id)
+        ? this.catalogLifetime(adapter.id, status)
         : (limit ?? spread(this.seed, adapter.id, base, base * 2));
       // Pre-upgrade records lack a session id. Never apply an old negative result
       // or its backoff to a login with fresh Keychain, XPC and network access.
@@ -1015,7 +1029,7 @@ export class Executors {
         // Do not report a pending check when no background work is scheduled.
         info.readiness = {
           ...info.readiness,
-          status: attempt.probeFailure === "timeout" && age > AUTH_AND_EFFORT_TTL_MS ? "error" : attempt.status,
+          status: attempt.probeFailure === "timeout" && age > AUTH_TTL_MS ? "error" : attempt.status,
           message: null,
           binary: entry.readiness.binary,
           version: entry.readiness.version,
@@ -1024,11 +1038,11 @@ export class Executors {
           ...(attempt.probeFailure ? { probeFailure: attempt.probeFailure } : {}),
           ...(models.length ? { catalogFallback: { reason: attempt.reason, verifiedAt: entry.probedAt } } : {}),
         };
-      } else if (reusable && !entry.recheck && age <= ttl && binaryMatches(entry)) {
+      } else if (reusable && !entry.recheck && age < ttl && binaryMatches(entry)) {
         const readiness = { ...entry.readiness, modelRevision: modelRevision(models) };
         if (models.length) readiness.catalogExpiresAt = entry.probedAt + ttl;
         // Catalog reuse must not extend the lifetime of account details.
-        if (changedLogin || age > AUTH_AND_EFFORT_TTL_MS) delete readiness.auth;
+        if (changedLogin || age > AUTH_TTL_MS) delete readiness.auth;
         info = { ...buildInfo(adapter, readiness, this.resolveManifest), capabilities: entry.capabilities };
         this.hydrated = true;
       } else if (models.length && (status === "ready" || status === "partial")) {
@@ -1051,9 +1065,9 @@ export class Executors {
     this.repo.write(() => this.repo.executorsChanged({ type: "executors.updated", executors }));
   }
 
-  // One shared start gate across workers. A manual sweep or shutdown releases all waiters.
+  // Only pace native startup work during an interactive turn.
   private paceNextStart(id: string) {
-    const wait = spread(this.seed, id, 750, 1_500) * (this.hasInteractiveWork() ? 3 : 1);
+    const wait = spread(this.seed, id, 2_250, 4_500);
     let resolve!: () => void;
     const done = new Promise<void>((finish) => {
       resolve = finish;
@@ -1067,9 +1081,47 @@ export class Executors {
     this.startGap = { done, release };
   }
 
+  /** Inventory and full scans share the Host's native probe budget. A targeted
+   * refresh can still jump the queue and replace a queued observation. */
+  private async runProbeQueue(
+    queue: AgentAdapter[],
+    observed: ReadonlyMap<string, ExecutorInfo>,
+    check: (adapter: AgentAdapter) => Promise<void>,
+    startupPaths?: ReadonlyMap<AgentAdapter, string | null>,
+  ) {
+    const worker = async () => {
+      while (!this.closed) {
+        const adapter = queue[0];
+        if (!adapter) return;
+        if (this.infos.get(adapter.id) !== observed.get(adapter.id)) {
+          queue.shift();
+          continue;
+        }
+        if (startupPaths && this.startGap) {
+          await this.startGap.done;
+          continue;
+        }
+        const busy = this.hasInteractiveWork();
+        if (this.probes.size >= (busy ? 1 : probeCapacity()) && !this.probes.has(adapter)) {
+          await Promise.race([...this.probes.values()].map(({ result }) => result));
+          continue;
+        }
+        queue.shift();
+        // Confirmed misses still go through the adapter, but don't launch a CLI.
+        const next = queue[0];
+        if (startupPaths && busy && !this.forcePublish && next && startupPaths.get(next) !== null)
+          this.paceNextStart(adapter.id);
+        await withDiscoveryPriority(() => check(adapter));
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(MAX_PROBE_CONCURRENCY, queue.length) }, worker));
+  }
+
   private async probeAll(startup: boolean) {
     let dirty = false;
     let publishedInPass = false;
+    let firstStatus = true;
+    let publishAt = 0;
     const flushIncremental = () => {
       this.publishTimer = null;
       if (this.closed || !dirty) return;
@@ -1081,24 +1133,76 @@ export class Executors {
         console.error("[executors] incremental publish failed:", error);
       }
     };
-    const schedulePublish = () => {
-      if (this.closed || this.publishTimer) return;
-      // When executors are already hydrated from disk cache, batch probe updates more coarsely so
-      // `probeAll()` doesn't persist 5-15 copies of a ~500 KB `executors.updated` event into SQLite.
-      const delayMs =
-        this.hydrated && !this.hasProbing() ? Math.max(this.publishDebounceMs, 1_500) : this.publishDebounceMs;
+    const schedulePublish = (statusChanged: boolean) => {
+      if (this.closed) return;
+      // Reveal the first actionable change on the next tick, even if a catalog
+      // update already scheduled a slower write. Coalesce simultaneous results.
+      let delayMs = this.publishDebounceMs;
+      if (statusChanged && firstStatus) {
+        firstStatus = false;
+        delayMs = 0;
+      } else if (!statusChanged && this.hydrated && !this.hasProbing()) {
+        delayMs = Math.max(delayMs, 1_500);
+      }
+      const due = this.now() + delayMs;
+      if (this.publishTimer && publishAt <= due) return;
+      if (this.publishTimer) clearTimeout(this.publishTimer);
+      publishAt = due;
       this.publishTimer = setTimeout(flushIncremental, delayMs);
       this.publishTimer.unref?.();
     };
 
     // A startup pass is a one-shot reconciliation. No periodic or post-start fleet scan.
     const atStart = new Map(this.infos);
-    const paths = startup && this.locateBinary ? await this.installations() : new Map<AgentAdapter, string | null>();
+    const checked = new Set<string>();
+    const check = async (adapter: AgentAdapter) => {
+      checked.add(adapter.id);
+      const changed = await this.probeOnce(adapter);
+      const result = this.infos.get(adapter.id);
+      if (changed && result) {
+        dirty = true;
+        const before = atStart.get(adapter.id)?.readiness.status;
+        const status = result.readiness.status;
+        const initialMiss = before === "probing" && (status === "not-installed" || status === "unsupported");
+        schedulePublish(status !== before && !initialMiss);
+      }
+      if (
+        startup &&
+        !this.forcePublish &&
+        !this.recoveries.has(adapter) &&
+        !this.singleRefreshes.has(adapter) &&
+        result?.readiness.probeFailure &&
+        !result.readiness.models.length
+      ) {
+        this.retries.set(adapter, result);
+      }
+    };
+
+    // Start installed, uncatalogued Agents while the remaining PATH lookups
+    // run. Busy Hosts keep the paced queue and its installation ordering.
+    const early: Promise<void>[] = [];
+    const onInstalled = (adapter: AgentAdapter) => {
+      const info = atStart.get(adapter.id);
+      if (
+        info?.readiness.status !== "probing" ||
+        info.readiness.models.length ||
+        this.infos.get(adapter.id) !== info ||
+        this.hasInteractiveWork() ||
+        this.probes.size >= probeCapacity()
+      )
+        return;
+      const task = withDiscoveryPriority(() => check(adapter));
+      // Observe rejections until the inventory finishes and joins these tasks.
+      void task.catch(() => {});
+      early.push(task);
+    };
+    const paths =
+      startup && this.locateBinary ? await this.installations(onInstalled) : new Map<AgentAdapter, string | null>();
     const skipped: AgentAdapter[] = [];
     const queue = [...this.adapters.values()]
       .filter((adapter) => {
         const info = this.infos.get(adapter.id);
-        if (!info) return false;
+        if (!info || checked.has(adapter.id)) return false;
         if (!startup || info.readiness.status === "probing" || this.installationChanged(info, paths.get(adapter)))
           return true;
         skipped.push(adapter);
@@ -1114,46 +1218,10 @@ export class Executors {
         };
         return rank(a) - rank(b);
       });
-    const checked = new Set<string>();
-    const check = async (adapter: AgentAdapter) => {
-      if (await withDiscoveryPriority(() => this.probeOnce(adapter))) {
-        dirty = true;
-        schedulePublish();
-      }
-    };
-    const runQueue = async () => {
-      const limit = () => (this.hasInteractiveWork() ? 1 : probeCapacity());
-      await Promise.all(
-        Array.from({ length: Math.min(limit(), queue.length) }, async (_, worker) => {
-          while (!this.closed && queue.length && (worker === 0 || worker < limit())) {
-            while (this.startGap && queue.length) await this.startGap.done;
-            if (this.closed || worker >= limit()) break;
-            const adapter = queue.shift();
-            if (!adapter) break;
-            if (this.infos.get(adapter.id) !== atStart.get(adapter.id)) continue;
-            if (startup && !this.forcePublish && queue.length) this.paceNextStart(adapter.id);
-            checked.add(adapter.id);
-            await check(adapter);
-            const result = this.infos.get(adapter.id);
-            if (
-              startup &&
-              !this.forcePublish &&
-              !this.recoveries.has(adapter) &&
-              !this.singleRefreshes.has(adapter) &&
-              result?.readiness.probeFailure &&
-              !result.readiness.models.length
-            ) {
-              this.retries.set(adapter, result);
-            }
-          }
-        }),
-      );
-    };
-    await runQueue();
+    await Promise.all([...early, this.runProbeQueue(queue, atStart, check, startup ? paths : undefined)]);
     // A manual full refresh joining the startup pass must include skipped adapters.
     if (this.forcePublish && skipped.length) {
-      queue.push(...skipped);
-      await runQueue();
+      await this.runProbeQueue(skipped, atStart, check);
     }
 
     if (this.publishTimer) {
@@ -1205,7 +1273,7 @@ export class Executors {
     if (next.readiness.binary && old.binary && old.binary !== next.readiness.binary) return next;
     if (cached.hidden && old.binary && !next.readiness.binary) return next;
     const sameInstallation = old.binary === next.readiness.binary && old.version === next.readiness.version;
-    const recent = this.now() - cached.probedAt <= Math.min(this.cacheTtlMs ?? Infinity, AUTH_AND_EFFORT_TTL_MS);
+    const recent = this.now() - cached.probedAt <= Math.min(this.cacheTtlMs ?? Infinity, AUTH_TTL_MS);
     const reconciled =
       sameInstallation && nextAuthIndeterminate && prev.auth?.state === "authenticated" && recent
         ? { ...next, auth: prev.auth }

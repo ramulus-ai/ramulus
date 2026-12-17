@@ -7,7 +7,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import type { T } from "../i18n.tsx";
-import { resolvePreferencesSyncTarget } from "../model/use-prefs-sync.ts";
+import { needsPreferenceReview, resolvePreferencesSyncTarget } from "../model/use-prefs-sync.ts";
 import { webPlatform } from "../platform.ts";
 import { clearWorkbenchCustomBackdrop, loadWorkbenchCustomBackdrop } from "../state/ambient-backdrop.ts";
 import { OUTBOX_STORAGE_KEY, outboxStore, setOutboxStorageKey } from "../state/outbox-store.ts";
@@ -571,6 +571,139 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(localAnchored.live).toBe(true);
     expect(localAnchored.scope.hostPrefix).toBeNull();
     expect(localAnchored.remotePrefs?.data.theme).toBe("iris");
+
+    const mixed = {
+      connection: "live" as const,
+      host: localSource.host,
+      hostSources: [localSource, linuxSource] as never,
+      userPreferencesByHost: {
+        "host-linux": { version: 1 as const, revision: 9, updatedAt: 9000, data: { theme: "rose" } },
+      },
+    };
+    const chosen = resolvePreferencesSyncTarget(mixed, "host-linux", true);
+    expect(chosen.hostId).toBe("host-linux");
+    expect(chosen.scope.hostPrefix).toBe(linuxSource.reference);
+    expect(chosen.remotePrefs?.data.theme).toBe("rose");
+    for (const hostSources of [[localSource], []]) {
+      const disconnected = resolvePreferencesSyncTarget(
+        { ...mixed, hostSources: hostSources as never },
+        "host-linux",
+        true,
+      );
+      expect(disconnected).toMatchObject({
+        hostId: "host-linux",
+        live: false,
+        supportsContinuousSync: false,
+        remotePrefs: null,
+      });
+    }
+  });
+
+  it("keeps official preference sync compatible while Nightly requires preferences-v1", () => {
+    const host = { id: "host-v1", name: "Host" } as never;
+    const state = { connection: "live" as const, host };
+    const official = resolvePreferencesSyncTarget(state, null);
+    const nightlyLegacy = resolvePreferencesSyncTarget(state, null, true);
+    const nightlySupported = resolvePreferencesSyncTarget(
+      {
+        ...state,
+        host: {
+          id: "host-v1",
+          name: "Host",
+          compatibility: { protocol: 1, minClientProtocol: 1, features: ["preferences-v1"] },
+        } as never,
+      },
+      null,
+      true,
+    );
+
+    const nightlyRemoteLegacy = resolvePreferencesSyncTarget(
+      {
+        connection: "live",
+        host: null,
+        hostSources: [
+          {
+            key: "remote:legacy",
+            reference: "legacy",
+            name: "Legacy Host",
+            local: false,
+            enabled: true,
+            connection: "live",
+            host: { id: "host-legacy", name: "Legacy Host" },
+          },
+        ] as never,
+      },
+      null,
+      true,
+    );
+    const nightlyRemoteSupported = resolvePreferencesSyncTarget(
+      {
+        connection: "live",
+        host: null,
+        hostSources: [
+          {
+            key: "remote:v1",
+            reference: "v1",
+            name: "Compatible Host",
+            local: false,
+            enabled: true,
+            connection: "live",
+            host: {
+              id: "host-v1",
+              name: "Compatible Host",
+              compatibility: { protocol: 1, minClientProtocol: 1, features: ["preferences-v1"] },
+            },
+          },
+        ] as never,
+      },
+      null,
+      true,
+    );
+
+    expect(official.supportsContinuousSync).toBe(true);
+    expect(nightlyLegacy.supportsContinuousSync).toBe(false);
+    expect(nightlySupported.supportsContinuousSync).toBe(true);
+    expect(nightlyRemoteLegacy.supportsContinuousSync).toBe(false);
+    expect(nightlyRemoteSupported.supportsContinuousSync).toBe(true);
+    const incompatible = resolvePreferencesSyncTarget(
+      {
+        ...state,
+        host: {
+          id: "host-v1",
+          compatibility: { protocol: 2, minClientProtocol: 2, features: ["preferences-v1"] },
+        } as never,
+      },
+      null,
+      true,
+    );
+    expect(incompatible.supportsContinuousSync).toBe(false);
+    const readOnly = resolvePreferencesSyncTarget(
+      {
+        ...state,
+        hostSources: [
+          {
+            local: false,
+            enabled: true,
+            connection: "live",
+            key: "other",
+            capabilities: ["read"],
+            host: { id: "other", compatibility: { protocol: 1, minClientProtocol: 1, features: ["preferences-v1"] } },
+          },
+        ] as never,
+      },
+      null,
+      true,
+    );
+    expect(readOnly.supportsContinuousSync).toBe(false);
+  });
+
+  it("protects pending local edits when a paired Host advances while offline", () => {
+    const local = { ...defaultPrefs(), prefsUpdatedAt: 200, prefsSyncAcknowledgedAt: 100 };
+    const incoming = { version: 1 as const, revision: 7, updatedAt: 300, data: { theme: "iris" } };
+    const scope = { hostPrefix: null };
+    expect(needsPreferenceReview(local, incoming, scope)).toBe(true);
+    expect(needsPreferenceReview({ ...local, prefsSyncAcknowledgedAt: 200 }, incoming, scope)).toBe(false);
+    expect(needsPreferenceReview({ ...local, theme: "iris" }, incoming, scope)).toBe(false);
   });
 
   it("merges dirty keys per tab on flush and isolates per-window layout/zoom across storage events", () => {
@@ -690,7 +823,46 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
+  it("applies only the last selected preference groups when a switch and Apply arrive together", async () => {
+    const app = mountWorkbench();
+    try {
+      const dialog = await openGeneralSettings();
+      fireEvent.click(within(dialog).getByRole("button", { name: "同步与数据" }));
+      await within(dialog).findByRole("heading", { name: "同步与数据" });
+      const input = dialog.querySelector<HTMLInputElement>('input[accept=".json,application/json"]');
+      if (!input) throw new Error("missing file picker");
+      fireEvent.change(input, {
+        target: {
+          files: [
+            {
+              name: "portable.json",
+              text: async () =>
+                JSON.stringify({
+                  format: "ramulus-preferences",
+                  version: 1,
+                  prefs: { theme: "iris", editor: { wordWrap: true }, unknownField: "skip" },
+                }),
+            },
+          ],
+        },
+      });
+      const preview = await within(dialog).findByRole("region", { name: "核对偏好设置" });
+      expect(within(preview).getByText(/unknownField/)).toBeTruthy();
+      const toggle = within(preview).getByRole("switch", { name: "外观" });
+      const apply = within(preview).getByRole("button", { name: "导入并应用" });
+      act(() => {
+        toggle.click();
+        apply.click();
+      });
+      expect(await within(dialog).findByText("撤销上次导入")).toBeTruthy();
+      expect(document.documentElement.dataset.theme).toBe("neutral");
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("reveals Sync now only when preference sync is enabled", async () => {
+    localStorage.clear();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     await client.updatePreferences!({
       version: 1,
@@ -845,6 +1017,27 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
+  it("starts with a solid canvas and keeps palette mist available as an explicit choice", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      const root = document.documentElement;
+      const choices = within(within(dlg).getByRole("group", { name: "氛围底布" }));
+      const solid = choices.getByRole("button", { name: "纯色" });
+      expect(solid.getAttribute("aria-pressed")).toBe("true");
+      expect(root.dataset.backdrop).toBe("none");
+      expect(root.dataset.backdropActive).toBeUndefined();
+      fireEvent.click(choices.getByRole("button", { name: "色板柔雾" }));
+      await waitFor(() => expect(root.dataset.backdropActive).toBe("true"));
+      expect(root.dataset.backdrop).toBe("palette");
+      fireEvent.click(solid);
+      await waitFor(() => expect(root.dataset.backdropActive).toBeUndefined());
+      expect(root.dataset.backdrop).toBe("none");
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("keeps the macOS desktop visible while switching optional ambient tints", async () => {
     const app = mountWorkbench(null, { ...webPlatform(), window: { translucency: true } });
     try {
@@ -860,7 +1053,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(root.dataset.backdropActive).toBeUndefined();
       expect(dlg.querySelector(".disp-prev-desk")?.getAttribute("data-backdrop-preview")).toBe("native");
       fireEvent.click(desktop);
-      await waitFor(() => expect(root.dataset.backdrop).toBe("palette"));
+      await waitFor(() => expect(root.dataset.backdrop).toBe("none"));
     } finally {
       app.dispose();
     }
@@ -884,7 +1077,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       await waitFor(() => expect(photo.hasAttribute("disabled")).toBe(false));
       fireEvent.click(photo);
       expect(pick).toHaveBeenCalledOnce();
-      expect(root.dataset.backdrop).toBe("palette");
+      expect(root.dataset.backdrop).toBe("none");
       const upload = () =>
         fireEvent.change(input, { target: { files: [new File(["photo"], "a.jpg", { type: "image/jpeg" })] } });
       upload();
@@ -918,7 +1111,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 图片不透明度" }));
       expect(canvas()?.style.opacity).toBe("0.7");
       fireEvent.click(within(dlg).getByRole("button", { name: "移除" }));
-      await waitFor(() => expect(root.dataset.backdrop).toBe("palette"));
+      await waitFor(() => expect(root.dataset.backdrop).toBe("none"));
       expect(canvas()).toBeNull();
       expect(await loadWorkbenchCustomBackdrop()).toBeNull();
       expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:photo-2");
