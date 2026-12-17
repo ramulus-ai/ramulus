@@ -31,7 +31,11 @@ Site decisions live in private per-profile files under `browser-permissions/`. F
 
 Desktop attempts to register `CommandOrControl+Shift+Space` for Live. If available, this shortcut opens the Guide target picker or focuses the active capsule's text field. The shortcut never selects a screen or starts the microphone. Capsule presentation uses an inactive window. Explicit text entry temporarily enables focus. Submission, dismissal, blur and stop relinquish it. Typed instructions and microphone actions go only to the owning Workbench renderer for the current run. The emergency shortcut remains independent.
 
-The capsule appears during Live sharing. Check the window title and microphone indicator before speaking. When you stop the session, the capsule shows the result briefly and closes after confirmation. If confirmation is missing, the retry action stays available.
+During sharing, click the prompt to type or the microphone to speak. If the session needs an Agent, click **Choose an Agent** to return to the matching Workbench pane. The context line under the prompt shows the mode and shared window. Click it for Guide, Act or Move to Background. The menu opens above the capsule, or below it near the top edge of the screen. The prompt, window name and Stop button stay in place. While typing, press Esc to close the menu and return to your draft. A confirmed stop briefly shows the result. If confirmation is missing, the retry action stays available.
+
+The capsule starts near the bottom of the display and tries to avoid a local shared window. Drag its grip to move it. The capsule and its menu follow the active palette and the light or dark **Translucency** setting. Their tint keeps controls legible over other windows. Zero translucency and Reduce Transparency use solid fills.
+
+Submitting text waits for a matching receipt from the owning Workbench. A newer edit survives an earlier acknowledgement. If delivery is uncertain, return to Workbench to check it. The draft and pending receipt belong to the current Live run.
 
 ![Live capsule showing a shared sample window in Guide mode with the microphone muted](docs/live-capsule.png)
 

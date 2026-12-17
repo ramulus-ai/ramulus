@@ -61,6 +61,7 @@ import {
   createLiveCapsuleController,
   LIVE_CAPSULE_RENDERER_CHANNELS,
   type LiveCapsuleStatePatch,
+  type LiveCapsuleSubmission,
 } from "./live-capsule.ts";
 import { invokeDesktopStop, liveTarget } from "./live-stop.ts";
 import { buildDesktopMenuTemplate } from "./menu.ts";
@@ -531,9 +532,14 @@ const liveCapsuleController = createLiveCapsuleController({
       return;
     }
     const owner = liveCapsuleOwner;
-    if (owner && !owner.isDestroyed() && renderers.has(owner.webContents)) {
-      owner.webContents.send(LIVE_CAPSULE_RENDERER_CHANNELS.action, action);
+    if (!owner || owner.isDestroyed() || !renderers.has(owner.webContents)) return false;
+    if (action.kind === "open-task") {
+      if (owner.isMinimized()) owner.restore();
+      owner.show();
+      owner.focus();
     }
+    owner.webContents.send(LIVE_CAPSULE_RENDERER_CHANNELS.action, action);
+    return true;
   },
 });
 
@@ -1134,6 +1140,10 @@ handle(LIVE_CAPSULE_RENDERER_CHANNELS.hide, (win, sessionId?: unknown) => {
   liveCapsuleOwner = null;
   liveCapsuleController.hide();
 });
+handle(LIVE_CAPSULE_RENDERER_CHANNELS.submitted, (win, raw: unknown) => {
+  if (win !== liveCapsuleOwner) return;
+  liveCapsuleController.resolveSubmission(raw as LiveCapsuleSubmission);
+});
 handle(LIVE_CAPSULE_RENDERER_CHANNELS.update, (win, rawPatch: unknown) => {
   const patch = rawPatch as LiveCapsuleStatePatch;
   if (
@@ -1729,6 +1739,7 @@ handle("ramulus:desktop-tray-state", (_win, raw: unknown) => {
   trayController?.updateState(lastTrayState);
   trayPanelController?.updateState(lastTrayState, updaterController.status());
   quickEntryController.updateState(quickEntryThemePatchFromTray(lastTrayState));
+  liveCapsuleController.setTheme(lastTrayState);
 });
 
 handle("ramulus:desktop-set-locale", (_win, locale: unknown) => {

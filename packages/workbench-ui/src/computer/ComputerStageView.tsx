@@ -1598,7 +1598,7 @@ export function ComputerStageView({
       setLocalCaption({ sessionId, text });
       // Realtime providers already receive PCM. A second text turn would
       // repeat the instruction and could execute the same action twice.
-      if (task.standard) void task.submit(text);
+      if (task.standard) void task.submit(text, "voice");
     },
     onBargeIn: () => {
       if (!canUseLiveMic || realtimeAudio) return;
@@ -1864,17 +1864,13 @@ export function ComputerStageView({
       : t(`computer.liveBar.state.${liveRunnerState}`);
   const liveEngineTier: "standard" | "realtime" =
     liveLoop?.effectiveProvider && liveLoop.effectiveProvider !== "standard_agent" ? "realtime" : "standard";
-  const liveTranscriptSnippet = (
-    voice.interimText ||
-    (canUseLiveMic && localCaption?.sessionId === sessionId && localCaption.text) ||
-    task.reply ||
-    liveLoop?.lastTranscript ||
-    ""
-  )
+  const liveSpeech = voice.interimText || (canUseLiveMic && localCaption?.sessionId === sessionId && localCaption.text);
+  const liveTranscriptSnippet = (liveSpeech || task.reply || (!task.progressLabel && liveLoop?.lastTranscript) || "")
     .split("\n")
     .map(stripMarkdownLine)
     .filter(Boolean)
     .join(" ");
+  const displayedCaption = liveTranscriptSnippet || (!task.panel && task.progressLabel);
   const liveWarning = statusUnknown
     ? t("computer.liveTask.lost")
     : liveLoop?.state === "error"
@@ -1934,8 +1930,11 @@ export function ComputerStageView({
   const capsuleTargetLabel = session?.target.label
     ? [isRemoteHost ? hostSource?.name : null, session.target.label].filter(Boolean).join(" · ")
     : null;
-  const capsuleDisplayId = session?.target.displayId ?? null;
-  const capsuleTranscript = stopped ? null : liveTranscriptSnippet || null;
+  const capsuleDisplayId = isRemoteHost ? null : (session?.target.displayId ?? null);
+  const capsuleAvoidBounds =
+    !isRemoteHost && session?.target.kind === "window" ? (session.target.bounds ?? null) : null;
+  const capsuleProgress = stopped || session?.preempted ? null : liveWarning || task.progressLabel;
+  const capsuleTranscript = stopped || liveWarning ? null : liveTranscriptSnippet || null;
   const capsuleProviderLabel = stopped
     ? emergencyReceipt || t("computer.state.stopped")
     : liveWarning || (session?.preempted ? t("computer.liveBar.preempted") : liveStatusLabel);
@@ -1958,6 +1957,7 @@ export function ComputerStageView({
       sessionId,
       liveRunId: liveLoop?.liveRunId ?? null,
       canSubmit: task.ready,
+      canSelectAgent: task.canSelectAgent,
       canTalk: capsuleCanTalk,
       micOpen: capsuleMicOpen,
       status: capsuleStatus,
@@ -1967,6 +1967,8 @@ export function ComputerStageView({
       label: capsuleTargetLabel,
       locale,
       displayId: capsuleDisplayId,
+      avoidBounds: capsuleAvoidBounds,
+      progressLabel: capsuleProgress,
       transcript: capsuleTranscript,
       providerLabel: capsuleProviderLabel,
     };
@@ -1980,9 +1982,12 @@ export function ComputerStageView({
     capsuleActive,
     liveLoop?.liveRunId,
     task.ready,
+    task.canSelectAgent,
     capsuleCanTalk,
     capsuleMicOpen,
     capsuleDisplayId,
+    capsuleAvoidBounds,
+    capsuleProgress,
     capsuleProviderLabel,
     capsuleStatus,
     capsuleTargetLabel,
@@ -2003,10 +2008,14 @@ export function ComputerStageView({
       if (action.sessionId && action.sessionId !== sessionIdRef.current) return;
       const current = capsuleActionRef.current;
       if (!current.capsuleActive) return;
-      if (action.kind === "submit" || action.kind === "microphone") {
+      if (action.kind === "submit" || action.kind === "microphone" || action.kind === "open-task") {
         if (current.run !== action.liveRunId) return;
-        if (action.kind === "submit" && current.task.ready) void current.task.submit(action.text);
-        if (action.kind === "microphone" && current.capsuleCanTalk) void current.voice.toggle();
+        if (action.kind === "open-task") {
+          setDiagHudOpen(false);
+          current.task.openTask();
+        } else if (action.kind === "submit") {
+          current.task.submitCapsule(action.text, action.submissionId);
+        } else if (current.capsuleCanTalk) void current.voice.toggle();
         return;
       }
       if (action.kind === "toggle-submode") {
@@ -3509,18 +3518,18 @@ export function ComputerStageView({
                   {liveWarning}
                 </div>
               ) : null}
-              {!liveWarning && liveTranscriptSnippet ? (
+              {!liveWarning && displayedCaption ? (
                 <button
                   type="button"
                   className="comp-live-whisper"
                   aria-expanded={captionExpanded}
                   onClick={() => setCaptionExpanded((value) => !value)}
                   data-testid="computer-live-whisper"
-                  title={liveTranscriptSnippet}
+                  title={displayedCaption}
                 >
                   <span className="comp-live-whisper-dot" aria-hidden="true" />
                   <span className="comp-live-whisper-text" aria-live="polite">
-                    {liveTranscriptSnippet}
+                    {displayedCaption}
                   </span>
                 </button>
               ) : null}

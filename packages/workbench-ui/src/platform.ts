@@ -855,16 +855,25 @@ export type ComputerLiveCapsuleStatus = "guide" | "act" | "preempted" | "stoppin
 export type ComputerLiveCapsuleSubMode = "guide" | "act";
 
 export type ComputerLiveCapsuleAction =
-  | { kind: "submit"; sessionId: string; liveRunId: string; text: string }
+  | { kind: "submit"; sessionId: string; liveRunId: string; text: string; submissionId?: string }
+  | { kind: "open-task"; sessionId: string; liveRunId: string }
   | { kind: "microphone"; sessionId: string; liveRunId: string }
   | { kind: "toggle-submode"; targetSubMode: ComputerLiveCapsuleSubMode; sessionId?: string | null }
   | { kind: "handoff-bg"; sessionId?: string | null }
   | { kind: "emergency-stop"; sessionId?: string | null };
 
+export interface ComputerLiveCapsuleSubmission {
+  sessionId: string;
+  liveRunId: string;
+  submissionId: string;
+  status: "accepted" | "rejected" | "unknown" | "discarded";
+}
+
 export interface ComputerLiveCapsuleState {
   sessionId: string | null;
   liveRunId?: string | null;
   canSubmit?: boolean;
+  canSelectAgent?: boolean;
   canTalk?: boolean;
   micOpen?: boolean;
   status: ComputerLiveCapsuleStatus;
@@ -876,6 +885,8 @@ export interface ComputerLiveCapsuleState {
   displayId: number | null;
   transcript?: string | null;
   providerLabel?: string | null;
+  progressLabel?: string | null;
+  avoidBounds?: { x: number; y: number; width: number; height: number } | null;
 }
 
 export type ComputerLiveCapsuleStatePatch = Partial<ComputerLiveCapsuleState>;
@@ -903,6 +914,7 @@ export interface WorkbenchComputerLiveAdapter {
   updateCapsuleState(patch: ComputerLiveCapsuleStatePatch): Promise<ComputerLiveCapsuleState>;
   setEmergencyShortcut(accelerator: string): Promise<ComputerLiveEmergencyShortcutResult>;
   getLaunchShortcut?(): Promise<string | null>;
+  resolveCapsuleSubmission?(result: ComputerLiveCapsuleSubmission): Promise<void>;
   onCapsuleAction(listener: (action: ComputerLiveCapsuleAction) => void): () => void;
   onEmergencyStop(listener: (event: ComputerLiveEmergencyStopPayload) => void): () => void;
 }

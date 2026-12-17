@@ -3823,7 +3823,7 @@ button.comp-hud-stop {
   overflow-wrap: anywhere;
 }
 
-.comp-live-task-field button:not(:disabled) {
+.comp-live-task-field button[type="submit"]:not(:disabled) {
   background: var(--text);
   color: var(--raised);
 }

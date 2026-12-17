@@ -1,15 +1,27 @@
-import { type ComputerClient, newCommandId } from "@ramulus/client";
-import type { ComputerLiveRunnerStatus, ComputerSession } from "@ramulus/core";
+import { type ComputerClient, HostRequestError, newCommandId } from "@ramulus/client";
+import type { CommandOf, ComputerLiveRunnerStatus, ComputerSession } from "@ramulus/core";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { formatUserError } from "../errors.ts";
-import { runCommand, useConversation, useHostTree } from "../host.tsx";
+import { useConversation, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import type { ComputerLiveCapsuleSubmission } from "../platform.ts";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { agentKey, computerKey } from "../workbench/keys.ts";
 import { openComputerWizard } from "./ComputerWizard.tsx";
+
+type Delivery = ComputerLiveCapsuleSubmission["status"];
+type Draft = { text: string; source: "field" | "voice" | "capsule" };
+type Instruction = {
+  draft: Draft;
+  at: number;
+  sentBefore: number;
+  submissionId?: string;
+  commandId: string;
+  command?: CommandOf<"agent.create" | "agent.send">;
+};
 
 type TaskContext = {
   session: ComputerSession | null | undefined;
@@ -42,14 +54,26 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
   const draft = useComputerDestStore((s) => (id ? s.liveDrafts[id] : undefined));
   const template = draft && draft.workspaceId === workspaceId ? draft : null;
   const [picked, setPicked] = useState<string | null>(null);
-  const [accepted, setAccepted] = useState<{ agentId: string; turnId?: string; at: number } | null>(null);
-  const [text, setText] = useState("");
+  const [accepted, setAccepted] = useState<{ agentId: string; turnId?: string; at: number; sentBefore: number } | null>(
+    null,
+  );
+  // Each edit gets a new identity, even if its text matches the previous request.
+  // Consecutive microphone finals can arrive before React renders a new field.
+  const inbox = useRef<Draft[]>([]);
+  const [drafts, setDrafts] = useState<Draft[]>([]);
+  function replaceDrafts(next: Draft[]) {
+    inbox.current = next;
+    setDrafts(next);
+  }
+  const text = drafts[0]?.text ?? "";
+  const submissions = useRef(new Set<string>());
+  const pickButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState("");
   const [open, setOpen] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
-  const current = useRef(run);
+  const current = useRef({ run, id });
   const pending = useRef<string | null>(null);
-  const retry = useRef<{ id: string; key: string } | null>(null);
+  const retry = useRef<Instruction | null>(null);
   const field = useRef<HTMLInputElement>(null);
   const agents = useHostTree((s) => (standard ? s.agents : null));
   const bound = session?.agentId ?? accepted?.agentId;
@@ -79,67 +103,133 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
       (item) =>
         item.kind === "agent_message" &&
         !item.subagentId &&
-        (accepted.turnId ? item.turnId === accepted.turnId : item.createdAt >= accepted.at),
+        item.createdAt >= accepted.at &&
+        (!accepted.turnId || item.turnId === accepted.turnId),
     );
   const reply = message?.kind === "agent_message" ? message.text.trim().slice(-2000) : null;
   useLayoutEffect(() => {
-    current.current = run;
+    current.current = { run, id };
     pending.current = null;
     retry.current = null;
     setPicked(null);
     setAccepted(null);
-    setText("");
+    inbox.current = [];
+    setDrafts([]);
+    submissions.current.clear();
     setError("");
     setBusy(false);
     setOpen(null);
     return () => {
-      current.current = undefined;
+      current.current = { run: undefined, id: undefined };
+      pending.current = null;
     };
-  }, [run]);
+  }, [run, id]);
 
-  const submit = async (raw: string) => {
+  function resolveCapsule(submissionId: string | undefined, status: Delivery) {
+    if (!id || !run || !submissionId || current.current.id !== id || current.current.run !== run) return;
+    void api.platform.computerLive
+      ?.resolveCapsuleSubmission?.({ sessionId: id, liveRunId: run, submissionId, status })
+      .catch(() => {});
+  }
+
+  function advance(status: Exclude<Delivery, "unknown">) {
+    // Resolving an unknown outcome in the Workbench must release that exact
+    // capsule submission, even when the next draft contains identical text.
+    resolveCapsule(retry.current?.submissionId, status);
+    const tail = inbox.current.slice(1);
+    replaceDrafts(tail);
+    setOpen(tail.length > 0);
+    setError("");
+    retry.current = null;
+  }
+
+  const submit = async (raw: string, source: Draft["source"], submissionId?: string): Promise<Delivery> => {
     const instruction = raw.trim();
-    if (!instruction || !run || !id || current.current !== run || !active) return false;
-    if (!ready || pending.current) {
-      // Keep the correction visible if the transport is still acknowledging
-      // the previous turn. Never replay it into a later run.
-      setText((previous) => [previous, instruction].filter(Boolean).join(" ").slice(-4000));
-      setOpen(true);
-      return false;
+    if (!instruction || !run || !id || current.current.run !== run || current.current.id !== id || !active)
+      return "rejected";
+    const original = retry.current;
+    if (
+      (!ready && !(original?.command && api.host.recoverReceipt)) ||
+      pending.current ||
+      (source === "voice" && (original || error || inbox.current.length))
+    ) {
+      if (source === "voice") {
+        replaceDrafts([...inbox.current.filter((item) => item.text.trim()), { text: instruction, source }]);
+        setOpen(true);
+      }
+      return "rejected";
     }
-    const key = JSON.stringify([run, selected, instruction]);
-    const commandId = retry.current?.key === key ? retry.current.id : newCommandId();
+    if (
+      original &&
+      (original.draft.text.trim() !== instruction || (source === "capsule" && original.draft.source !== "capsule"))
+    )
+      return "rejected";
+    const draft = original?.draft ?? (source === "field" ? inbox.current[0] : { text: instruction, source });
+    if (!draft) return "rejected";
+    const commandId = original?.commandId ?? newCommandId();
+    const attempt: Instruction = original ?? {
+      draft,
+      commandId,
+      at: Date.now(),
+      ...(submissionId ? { submissionId } : {}),
+      sentBefore: loop?.instructionsSent ?? 0,
+    };
     pending.current = commandId;
     setBusy(true);
     setError("");
-    const at = Date.now();
+    const valid = () => current.current.run === run && current.current.id === id && pending.current === commandId;
+    const retain = (status: "unknown" | "rejected", reason: string): Delivery => {
+      if (!valid()) return "unknown";
+      if (status === "rejected" && original?.submissionId) {
+        // The capsule restores its rejected draft. Keep a later Workbench
+        // edit in place rather than offering two copies for submission.
+        advance("rejected");
+        return status;
+      }
+      retry.current = status === "unknown" ? attempt : null;
+      // A definite capsule rejection restores the input in its own window.
+      // Unknown delivery also exposes a way to check the original in Workbench.
+      if (status === "unknown" || source !== "capsule") {
+        if (inbox.current[0] !== draft) replaceDrafts([draft, ...inbox.current]);
+        setOpen(true);
+      }
+      setError(reason);
+      return status;
+    };
+    const unknown = () => retain("unknown", t("computer.liveTask.unknown"));
     try {
       if (standard) {
         const context = { computerSessionId: id, computerLiveRunId: run, text: instruction, mentions: [] };
-        const result = agent
-          ? await runCommand(api.host, "agent.send", { ...context, agentId: agent.id, mode: "steer" }, commandId)
-          : template
-            ? await runCommand(
-                api.host,
-                "agent.create",
-                { ...template, ...context, guidanceScenario: "computer_live" },
-                commandId,
-              )
-            : null;
-        if (current.current !== run) return false;
-        if (!result || result.receipt?.status !== "accepted") {
-          if (result?.receipt && result.receipt.error?.code !== "outcome_unknown") retry.current = null;
-          else retry.current = { id: commandId, key };
-          throw new Error(
-            retry.current?.key === key ? t("computer.liveTask.unknown") : (result?.error ?? t("host.operation.failed")),
-          );
+        const command: CommandOf<"agent.send" | "agent.create"> | undefined =
+          original?.command ??
+          (agent
+            ? { ...context, type: "agent.send", commandId, agentId: agent.id, mode: "steer" }
+            : template
+              ? { ...template, ...context, type: "agent.create", commandId, guidanceScenario: "computer_live" }
+              : undefined);
+        if (!command || (original && !original.command)) return unknown();
+        attempt.command = command;
+        // Look up the exact original. A later draft can supersede that intent,
+        // so a missing receipt is never permission to retransmit it.
+        let receipt = original ? await api.host.recoverReceipt?.(command) : null;
+        if (!valid()) return "unknown";
+        if (!receipt) {
+          if (original && (inbox.current.length > 1 || api.host.recoverReceipt || original.draft.source === "capsule"))
+            return unknown();
+          const { type, commandId: cid, ...input } = command;
+          receipt = await api.host.command(type, input, cid);
+          if (!valid()) return "unknown";
         }
-        const agentId = result.receipt.result?.agentId ?? agent?.id;
+        if (!receipt || receipt.commandId !== commandId || receipt.error?.code === "outcome_unknown") return unknown();
+        if (receipt.status !== "accepted")
+          return retain("rejected", formatUserError(receipt.error ?? t("host.operation.failed"), t));
+        const agentId = receipt.result?.agentId ?? (command.type === "agent.send" ? command.agentId : undefined);
         if (agentId) {
-          const turnId = result.receipt.result?.turnId;
+          const turnId = receipt.result?.turnId;
           setAccepted((previous) => ({
             agentId,
-            at,
+            at: attempt.at,
+            sentBefore: attempt.sentBefore,
             ...(turnId
               ? { turnId }
               : previous?.agentId === agentId && previous.turnId
@@ -150,30 +240,47 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
           void api.host.loadConversation(agentId, { silent: true, reuseCurrent: true }).catch(() => {});
         }
       } else {
-        if (!computer.sendLiveInstruction) return false;
-        retry.current = { id: commandId, key };
+        if (!computer.sendLiveInstruction || original?.command || (original && inbox.current.length > 1))
+          return unknown();
         const next = await computer.sendLiveInstruction(id, { liveRunId: run, commandId, text: instruction });
-        if (current.current !== run) return false;
+        if (!valid() || next.liveRunId !== run || next.sessionId !== id) return unknown();
         onStatus(next);
       }
-      retry.current = null;
-      setText((previous) => (previous.trim() === instruction ? "" : previous));
-      setOpen(false);
-      return true;
+      if (inbox.current[0] === draft) advance("accepted");
+      return "accepted";
     } catch (err) {
-      if (current.current === run) {
-        setText((previous) => previous || instruction);
-        setError(formatUserError(err, t));
-        setOpen(true);
-      }
-      return false;
+      if (
+        !original &&
+        err instanceof HostRequestError &&
+        err.code !== "outcome_unknown" &&
+        [400, 401, 403, 404, 409, 413, 422, 429].includes(err.status)
+      )
+        return retain("rejected", formatUserError(err, t));
+      return unknown();
     } finally {
-      if (pending.current === commandId) {
+      if (valid()) {
         pending.current = null;
         setBusy(false);
       }
     }
   };
+
+  function submitCapsule(raw: string, submissionId?: string) {
+    if (submissionId) {
+      if (submissions.current.has(submissionId)) return;
+      submissions.current.add(submissionId);
+    }
+    void submit(raw, "capsule", submissionId).then((status) => resolveCapsule(submissionId, status));
+  }
+
+  function openTask() {
+    setOpen(true);
+    requestAnimationFrame(() => {
+      if (current.current.run !== run || current.current.id !== id) return;
+      if (standard && !ready && pickButton.current && !pickButton.current.disabled) pickButton.current.focus();
+      else field.current?.focus();
+    });
+  }
 
   function selectAgent(anchor: HTMLElement) {
     const available = workspaceId
@@ -202,7 +309,7 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
                 agentId: a.id,
                 hostKey: api.host.directory?.sourceForWorkspace(workspaceId)?.key ?? null,
                 onOpened: (next) => {
-                  if (current.current === run)
+                  if (current.current.run === run && current.current.id === id)
                     void computer
                       .stopLiveLoop?.(id)
                       .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
@@ -248,6 +355,18 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
       !accepted &&
       !loop?.instructionsSent &&
       (!compact || !!text || !!error || fallback || unavailable || missing));
+  const uncertain = retry.current !== null;
+  const checkOnly =
+    uncertain &&
+    standard &&
+    (drafts.length > 1 || !!api.host.recoverReceipt || retry.current?.draft.source === "capsule");
+  const canSend =
+    (ready || (active && checkOnly && !!api.host.recoverReceipt)) &&
+    !busy &&
+    !!text.trim() &&
+    !(uncertain && !standard && drafts.length > 1);
+  const discardLabel = [t("draft.discardSaved"), text].filter(Boolean).join(" · ");
+  const sendLabel = checkOnly ? t("queue.checkReceipt") : uncertain ? t("common.retry") : t("common.send");
   const panel =
     expanded && loop?.running && enabled && !session?.preempted && loop.state !== "paused" ? (
       <form
@@ -255,7 +374,7 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
         data-testid="computer-live-task"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!pending.current && ready) void submit(text);
+          if (canSend) void submit(text, "field");
         }}
       >
         <div className="comp-live-task-head">
@@ -265,8 +384,9 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
           {standard ? (
             <button
               type="button"
+              ref={pickButton}
               className="pill"
-              disabled={busy}
+              disabled={busy || uncertain}
               onClick={(e) => {
                 if (bound && !unavailable && !missing) api.openTab(agentKey(bound), { dest: "workbench" });
                 else selectAgent(e.currentTarget);
@@ -290,10 +410,21 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
             onFocus={() => setOpen(true)}
             value={text}
             maxLength={4000}
-            disabled={!active || busy}
+            disabled={!active}
+            readOnly={uncertain}
             placeholder={t("computer.liveTask.placeholder")}
             aria-label={t("computer.liveTask.placeholder")}
-            onChange={(e) => setText(e.currentTarget.value)}
+            onChange={(e) => {
+              if (uncertain) return;
+              setOpen(true);
+              const value = e.currentTarget.value;
+              replaceDrafts(
+                !value && inbox.current.length <= 1
+                  ? []
+                  : [{ text: value, source: "field" }, ...inbox.current.slice(1)],
+              );
+              setError("");
+            }}
             onKeyDown={(e) => {
               e.stopPropagation();
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -303,15 +434,48 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
               }
             }}
           />
+          {drafts.length > 1 || uncertain ? (
+            <button
+              type="button"
+              className="comp-live-icon-btn"
+              disabled={busy}
+              aria-label={discardLabel}
+              data-tip={discardLabel}
+              onClick={() => {
+                if (pending.current || inbox.current[0] !== drafts[0]) return;
+                advance("discarded");
+                if (inbox.current.length) field.current?.focus();
+              }}
+            >
+              <Icon name="x" cls="xs" />
+            </button>
+          ) : null}
           <button
             className="comp-live-icon-btn"
             type="submit"
-            disabled={!text.trim() || !ready || busy}
-            aria-label={t("common.send")}
+            disabled={!canSend}
+            title={sendLabel}
+            aria-label={sendLabel}
           >
-            {busy ? <span className="spin" /> : <Icon name="up" cls="sm" />}
+            {busy ? (
+              <span className="spin" />
+            ) : (
+              <Icon name={checkOnly ? "search" : uncertain ? "reload" : "up"} cls="sm" />
+            )}
           </button>
         </div>
+        {drafts[1] ? (
+          <div className="comp-live-task-head" data-testid="live-held-drafts">
+            <span className="ell" role="status" title={drafts[1].text}>
+              {t("queue.headerHeld", { n: drafts.length - 1 })} · {drafts[1].text}
+            </span>
+          </div>
+        ) : null}
+        {error ? (
+          <div role="alert" className="comp-live-task-error">
+            {error}
+          </div>
+        ) : null}
         <div className="comp-live-task-info" role="status">
           {fallback ? `${t("computer.liveTask.fallback")} ` : ""}
           {explanation}
@@ -348,11 +512,6 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
             </dl>
           </Disclosure>
         ) : null}
-        {error ? (
-          <div role="alert" className="comp-live-task-error">
-            {error}
-          </div>
-        ) : null}
       </form>
     ) : null;
   const handoff =
@@ -364,22 +523,39 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, compac
     !session?.preempted
       ? { agentId: agent.id, turnId: accepted.turnId }
       : null;
-  const feedback =
-    agent?.state === "failed" || loop?.sendFailures
-      ? t("computer.liveTask.deliveryFailed")
-      : (loop?.instructionsSent ?? 0) > 0
-        ? t("computer.liveTask.sent")
-        : t("computer.liveTask.submitted");
+  // Never attribute a pre-existing running Agent or an earlier send counter to this request.
+  const turn = accepted?.turnId ? conversation?.turns.find((item) => item.id === accepted.turnId) : undefined;
+  const failed = turn?.status === "failed" || turn?.status === "interrupted";
+  function progress() {
+    if (busy) return t(uncertain ? "recovery.checking" : "live.sending");
+    if (uncertain) return t("state.unknown");
+    if (error) return t("computer.liveTask.deliveryFailed");
+    if (failed) return t(turn?.status === "failed" ? "state.failed" : "state.interrupted");
+    if (reply) return null;
+    if (turn?.status === "running") return t(agent?.state === "waiting" ? "state.waiting" : "state.running");
+    if (turn?.status === "completed") return t("state.done");
+    if (turn?.status === "unknown") return t("state.unknown");
+    if (accepted)
+      return t(
+        (loop?.instructionsSent ?? 0) > accepted.sentBefore ? "computer.liveTask.sent" : "computer.liveTask.submitted",
+      );
+    return null;
+  }
+  const progressLabel = progress();
   return {
     ready,
+    canSelectAgent: active && standard && !ready,
     standard,
     expanded,
     toggle,
     panel,
     submit,
+    submitCapsule,
+    openTask,
+    progressLabel,
     agentId: bound,
     model,
     handoff,
-    reply: reply || (accepted ? feedback : null),
+    reply: busy || error || failed ? null : reply,
   };
 }

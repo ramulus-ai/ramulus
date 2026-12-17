@@ -144,6 +144,8 @@ New shares start in Guide. The target picker preserves the selected mode while c
 
 Standard mode sends a protected image with each explicit instruction and saves it in the selected chat. A missing Agent or an executor without image input needs a new selection. For realtime providers the microphone sends audio directly, so the transcript never generates a duplicate instruction. Tap a caption to expand it. Open the keyboard control for text or delivery details. Changing windows retains the task in Guide. Moving to the background can steer the same running Act turn on a supported window. Check the conversation for the actual result.
 
+A reply to an earlier Live instruction cannot clear newer drafts. Speech that arrives while a request is pending stays in separate editable drafts. Each needs an explicit send. If a standard request has an unknown outcome, check its original receipt before continuing or discard the local draft. Discarding a draft does not cancel an action already received by the Host.
+
 A later instruction can include earlier images as part of native conversation history. Stopping Live prevents further Live input. Existing conversation attachments remain in the chat.
 
 Emergency Stop blocks input and clears the local picture immediately. While confirmation is pending, the view cannot resume. If the Host does not confirm, retry the stop. After confirmation, Resume session restores viewing without restarting Live or turning on the microphone.

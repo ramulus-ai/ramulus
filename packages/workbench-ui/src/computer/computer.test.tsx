@@ -13,6 +13,7 @@ import {
   DEFAULT_COMPUTER_SETTINGS,
   encodeComputerRoiPayload,
   type ItemOf,
+  type Receipt,
 } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -3361,13 +3362,13 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         error: { code: "outcome_unknown", message: "Retry" },
         at: Date.now(),
       })
-      .mockResolvedValueOnce({
-        commandId: "accepted",
+      .mockImplementationOnce(async (_type, _args, cid) => ({
+        commandId: cid!,
         status: "accepted",
         result: { agentId: "a-scroll" },
         error: null,
         at: Date.now(),
-      });
+      }));
     fireEvent.change(field, { target: { value: "Point to the chart" } });
     fireEvent.click(send);
     expect(await within(panel).findByRole("alert")).toBeTruthy();
@@ -3387,6 +3388,326 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       expect.any(String),
     );
     expect(screen.getByTestId("computer-live-whisper").textContent).toContain("Waiting for the Agent");
+  });
+
+  function pendingReceipt() {
+    let resolve!: (value: Receipt) => void;
+    const promise = new Promise<Receipt>((done) => {
+      resolve = done;
+    });
+    return { resolve, promise };
+  }
+
+  async function capsuleHarness(canReceiveImages = true) {
+    let api: ShellApi | undefined;
+    const listeners = new Set<(action: ComputerLiveCapsuleAction) => void>();
+    const resolve = vi.fn<NonNullable<WorkbenchComputerLiveAdapter["resolveCapsuleSubmission"]>>(async () => {});
+    const push = vi.fn<WorkbenchComputerLiveAdapter["updateCapsuleState"]>(async (patch) => ({
+      status: "guide",
+      subMode: "guide",
+      voiceLevel: 0,
+      voiceActive: false,
+      label: null,
+      locale: "en",
+      displayId: null,
+      ...patch,
+      sessionId: "cs-fx-1",
+    }));
+    const bridge: WorkbenchComputerLiveAdapter = {
+      showCapsule: (state) => push(state ?? {}),
+      updateCapsuleState: push,
+      hideCapsule: async () => {},
+      resolveCapsuleSubmission: resolve,
+      setEmergencyShortcut: async () => ({ registered: true, accelerator: null, error: null }),
+      onCapsuleAction: (listener) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      onEmergencyStop: () => () => {},
+    };
+    render(
+      <TestHarness
+        onReady={(next) => {
+          api = next;
+        }}
+        platformOverrides={{ computerLive: bridge }}
+        customizeClient={(client) => {
+          if (canReceiveImages) return;
+          const snapshot = client.snapshot.bind(client);
+          client.snapshot = async (...args) => {
+            const data = await snapshot(...args);
+            return {
+              ...data,
+              executors: data.executors.map((e) => ({ ...e, capabilities: { ...e.capabilities, imageInput: false } })),
+            };
+          };
+        }}
+      >
+        <ComputerTabView sessionId="cs-fx-1" />
+      </TestHarness>,
+    );
+    await waitFor(() => expect(api?.host.getState().connection).toBe("live"));
+    const host = api!.host;
+    const computer = host.client.computer;
+    const sessionId = "cs-fx-1";
+    await act(async () => {
+      await computer.updateSettings({
+        ...DEFAULT_COMPUTER_SETTINGS,
+        live: { ...DEFAULT_COMPUTER_SETTINGS.live, enabled: true },
+      });
+      await computer.transferMode(sessionId, { mode: "live", liveSubMode: "guide" });
+    });
+    fireEvent.click(await screen.findByTestId("computer-live-loop-toggle"));
+    const panel = await screen.findByTestId("computer-live-task");
+    const field = within(panel).getByRole<HTMLInputElement>("textbox");
+    const { liveRunId } = await computer.getLiveLoopStatus!(sessionId);
+    const scope = { sessionId, liveRunId: liveRunId! };
+    const dispatch = (action: ComputerLiveCapsuleAction) =>
+      act(() => {
+        for (const listener of listeners) listener(action);
+      });
+    return { host, push, dispatch, resolve, field, scope };
+  }
+
+  it("opens the Agent selector from the capsule when the active Agent cannot receive pictures", async () => {
+    const { host, dispatch, scope, resolve } = await capsuleHarness(false);
+    const command = vi.spyOn(host, "command");
+    fireEvent.click(screen.getByTestId("computer-live-engine-status"));
+    dispatch({ ...scope, kind: "open-task" });
+    const choose = await screen.findByRole("button", { name: "Choose an Agent" });
+    await waitFor(() => expect(document.activeElement).toBe(choose));
+    dispatch({ ...scope, kind: "submit", submissionId: "not-ready", text: "Old submission" });
+    await waitFor(() =>
+      expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "not-ready", status: "rejected" }),
+    );
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("acknowledges a capsule submission once per gesture and leaves matching and newer workbench drafts independent", async () => {
+    const { host, push, dispatch, resolve, field, scope } = await capsuleHarness();
+    const gate = pendingReceipt();
+    const command = vi.spyOn(host, "command").mockReturnValueOnce(gate.promise);
+    fireEvent.change(field, { target: { value: "Point here" } });
+    const action = { ...scope, kind: "submit" as const, text: "Point here", submissionId: "one" };
+    dispatch({ ...action, liveRunId: "retired" });
+    dispatch({ ...action, sessionId: "other" });
+    expect(command).not.toHaveBeenCalled();
+    dispatch(action);
+    dispatch(action);
+    expect(command).toHaveBeenCalledOnce();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(push).toHaveBeenCalledWith(expect.objectContaining({ progressLabel: "Sending" }));
+    fireEvent.change(field, { target: { value: "Another question" } });
+    await act(async () =>
+      gate.resolve({
+        commandId: command.mock.calls[0]![2]!,
+        status: "accepted",
+        result: { agentId: "a-scroll" },
+        error: null,
+        at: Date.now(),
+      }),
+    );
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "one", status: "accepted" });
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe("Another question");
+    expect(push).toHaveBeenCalledWith(expect.objectContaining({ progressLabel: "Waiting for the Agent…" }));
+    command.mockImplementationOnce(async (_type, _args, cid) => ({
+      commandId: cid!,
+      status: "rejected",
+      result: null,
+      error: { code: "forbidden", message: "Denied" },
+      at: Date.now(),
+    }));
+    dispatch({ ...action, submissionId: "two", text: "Changed" });
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "two", status: "rejected" }));
+    expect(field.value).toBe("Another question");
+    expect(push).toHaveBeenCalledWith(
+      expect.objectContaining({ progressLabel: "Delivery failed. Check the conversation." }),
+    );
+  });
+
+  it("does not mark an unrelated Host receipt as a successful capsule submission", async () => {
+    const { host, dispatch, resolve, scope, field } = await capsuleHarness();
+    vi.spyOn(host, "command").mockResolvedValueOnce({
+      commandId: "unrelated",
+      status: "accepted",
+      result: { agentId: "a-scroll" },
+      error: null,
+      at: Date.now(),
+    });
+    dispatch({ ...scope, kind: "submit", text: "Keep this", submissionId: "first" });
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "first", status: "unknown" }));
+    expect(field.value).toBe("Keep this");
+    expect(field.readOnly).toBe(true);
+  });
+
+  it("keeps the original capsule command recoverable without re-sending when a new draft is present", async () => {
+    const { host, dispatch, resolve, scope, field } = await capsuleHarness();
+    const getReceipt = vi.fn<NonNullable<typeof host.recoverReceipt>>().mockResolvedValue(null);
+    host.recoverReceipt = getReceipt;
+    const command = vi.spyOn(host, "command").mockRejectedValueOnce(new Error("offline"));
+    fireEvent.change(field, { target: { value: "Second question" } });
+    dispatch({ ...scope, kind: "submit", text: "First question", submissionId: "unknown" });
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "unknown", status: "unknown" }));
+    const commandId = command.mock.calls[0]![2]!;
+    expect(field.value).toBe("First question");
+    expect(screen.getByTestId("live-held-drafts").textContent).toContain("Second question");
+    const check = screen.getByRole("button", { name: "Check receipt" });
+    const saved = {
+      commandId,
+      status: "accepted" as const,
+      result: { agentId: "a-scroll" },
+      error: null,
+      at: Date.now(),
+    };
+    getReceipt
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ...saved, commandId: "other" })
+      .mockResolvedValueOnce(saved);
+    for (let i = 1; i <= 2; i++) {
+      await act(async () => {
+        fireEvent.click(check);
+      });
+      expect(getReceipt).toHaveBeenCalledTimes(i);
+      expect(field.value).toBe("First question");
+      expect(command).toHaveBeenCalledOnce();
+      expect(resolve).toHaveBeenCalledOnce();
+    }
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(getReceipt).toHaveBeenLastCalledWith(
+      expect.objectContaining({ commandId, text: "First question", computerLiveRunId: scope.liveRunId }),
+    );
+    expect(field.value).toBe("Second question");
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(resolve).toHaveBeenLastCalledWith({ ...scope, submissionId: "unknown", status: "accepted" });
+    dispatch({ ...scope, kind: "submit", text: "First question", submissionId: "unknown" });
+    expect(command).toHaveBeenCalledOnce();
+    command.mockImplementationOnce(async (_type, _args, cid) => ({ ...saved, commandId: cid! }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(command).toHaveBeenCalledTimes(2));
+    expect(command.mock.calls[1]![2]).not.toBe(commandId);
+  });
+
+  it.each(["discarded", "rejected"] as const)(
+    "releases exactly the original unresolved capsule input when %s and keeps the next edit",
+    async (status) => {
+      const { host, dispatch, resolve, scope, field } = await capsuleHarness();
+      const command = vi.spyOn(host, "command").mockRejectedValueOnce(new Error("offline"));
+      const recover = vi.fn<NonNullable<typeof host.recoverReceipt>>();
+      host.recoverReceipt = recover;
+      const submission = { ...scope, kind: "submit" as const, submissionId: "pending", text: "Find the last result" };
+      fireEvent.change(field, { target: { value: "Change the heading" } });
+      dispatch(submission);
+      await waitFor(() =>
+        expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "pending", status: "unknown" }),
+      );
+      const discard = screen.getByRole<HTMLButtonElement>("button", {
+        name: "Discard saved draft · Find the last result",
+      });
+      expect(discard.closest(".comp-live-task-field")?.querySelector("input")).toBe(field);
+      expect(screen.getByTestId("live-held-drafts").textContent).toContain("Change the heading");
+      expect(screen.getByTestId("live-held-drafts").querySelector("button")).toBeNull();
+      dispatch(submission);
+      if (status === "discarded") {
+        fireEvent.click(discard);
+        expect(recover).not.toHaveBeenCalled();
+        expect(document.activeElement).toBe(field);
+      } else {
+        const gate = pendingReceipt();
+        recover.mockReturnValueOnce(gate.promise);
+        fireEvent.click(screen.getByRole("button", { name: "Check receipt" }));
+        expect(discard.disabled).toBe(true);
+        await act(async () =>
+          gate.resolve({
+            commandId: command.mock.calls[0]![2]!,
+            status: "rejected",
+            result: null,
+            error: { code: "forbidden", message: "Denied" },
+            at: Date.now(),
+          }),
+        );
+        expect(recover).toHaveBeenCalledOnce();
+      }
+      expect(resolve).toHaveBeenCalledTimes(2);
+      expect(resolve).toHaveBeenLastCalledWith({ ...scope, submissionId: "pending", status });
+      expect(field.value).toBe("Change the heading");
+      expect(field.readOnly).toBe(false);
+      fireEvent.change(field, { target: { value: "Change only the first heading" } });
+      dispatch(submission);
+      expect(command).toHaveBeenCalledOnce();
+      command.mockImplementationOnce(async (_type, _args, cid) => ({
+        commandId: cid!,
+        status: "accepted",
+        result: { agentId: "a-scroll" },
+        error: null,
+        at: Date.now(),
+      }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      });
+      expect(command).toHaveBeenCalledTimes(2);
+      expect(command.mock.calls[1]![1]).toMatchObject({ text: "Change only the first heading" });
+      expect(resolve).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it("does not unlock a new Live run with a delayed recovery receipt", async () => {
+    const { host, dispatch, resolve, scope } = await capsuleHarness();
+    const gate = pendingReceipt();
+    host.recoverReceipt = vi.fn<NonNullable<typeof host.recoverReceipt>>().mockReturnValueOnce(gate.promise);
+    const command = vi.spyOn(host, "command").mockRejectedValueOnce(new Error("offline"));
+    dispatch({ ...scope, kind: "submit", submissionId: "old", text: "Find original result" });
+    await waitFor(() => expect(resolve).toHaveBeenCalledWith({ ...scope, submissionId: "old", status: "unknown" }));
+    fireEvent.click(screen.getByRole("button", { name: "Check receipt" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop Live" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start Live" }));
+    const fresh = within(await screen.findByTestId("computer-live-task")).getByRole<HTMLInputElement>("textbox");
+    fireEvent.change(fresh, { target: { value: "New task" } });
+    await act(async () =>
+      gate.resolve({
+        commandId: command.mock.calls[0]![2]!,
+        status: "accepted",
+        result: { agentId: "a-scroll" },
+        error: null,
+        at: Date.now(),
+      }),
+    );
+    expect(resolve).toHaveBeenCalledOnce();
+    expect(fresh.value).toBe("New task");
+    expect(command).toHaveBeenCalledOnce();
+  });
+
+  it("focuses the requested task without sending and ignores a late receipt after restart", async () => {
+    const { host, dispatch, resolve, scope } = await capsuleHarness();
+    const gate = pendingReceipt();
+    const command = vi.spyOn(host, "command").mockReturnValueOnce(gate.promise);
+    fireEvent.click(screen.getByTestId("computer-live-engine-status"));
+    expect(screen.queryByTestId("computer-live-task")).toBeNull();
+    dispatch({ ...scope, kind: "open-task" });
+    const field = within(await screen.findByTestId("computer-live-task")).getByRole("textbox");
+    await waitFor(() => expect(document.activeElement).toBe(field));
+    expect(command).not.toHaveBeenCalled();
+    dispatch({ ...scope, kind: "submit", text: "Previous task", submissionId: "late" });
+    expect(command).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Stop Live" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Start Live" }));
+    const fresh = within(await screen.findByTestId("computer-live-task")).getByRole<HTMLInputElement>("textbox");
+    fireEvent.change(fresh, { target: { value: "New task" } });
+    await act(async () =>
+      gate.resolve({
+        commandId: "previous",
+        status: "accepted",
+        result: { agentId: "a-scroll" },
+        error: null,
+        at: Date.now(),
+      }),
+    );
+    expect(resolve).not.toHaveBeenCalled();
+    expect(fresh.value).toBe("New task");
+    expect(command).toHaveBeenCalledOnce();
   });
 
   it("retries an unknown Live status without starting a runner, then notices a start from another client", async () => {
@@ -4010,7 +4331,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     const socket = createdSockets.find((s) => s.url.includes("computerSessionId=cs-fx-1"));
     expect(socket).toBeDefined();
     sendControl.mockClear();
-    const sendInstruction = vi.spyOn(api!.host, "command");
+    const gate = pendingReceipt();
+    const sendInstruction = vi.spyOn(api!.host, "command").mockReturnValueOnce(gate.promise);
     act(() => socket?.onmessage?.({ data: JSON.stringify({ type: "final", text: "Which button?" }) }));
     expect(sendInstruction).toHaveBeenCalledWith(
       "agent.send",
@@ -4018,6 +4340,26 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       expect.any(String),
     );
     expect(screen.getByTestId("computer-live-whisper").textContent).toBe("Which button?");
+    act(() => {
+      for (const text of ["Show the next row", "Show the next row"])
+        socket?.onmessage?.({ data: JSON.stringify({ type: "final", text }) });
+    });
+    await act(async () =>
+      gate.resolve({
+        commandId: sendInstruction.mock.calls[0]![2]!,
+        status: "accepted",
+        result: { agentId: "a-scroll" },
+        error: null,
+        at: Date.now(),
+      }),
+    );
+    const activeField = within(screen.getByTestId("computer-live-task")).getByRole<HTMLInputElement>("textbox");
+    expect(activeField.value).toBe("Show the next row");
+    expect(screen.getByTestId("live-held-drafts").textContent).toContain("Show the next row");
+    expect(sendInstruction).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole("button", { name: "Discard saved draft · Show the next row" }));
+    expect(activeField.value).toBe("Show the next row");
+    expect(screen.queryByTestId("live-held-drafts")).toBeNull();
     expect(sendControl).not.toHaveBeenCalledWith(expect.objectContaining({ type: "input" }));
     fireEvent.click(screen.getByRole("button", { name: "Stop Live" }));
     const restart = await screen.findByRole("button", { name: "Start Live" });
