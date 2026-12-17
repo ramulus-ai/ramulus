@@ -25,6 +25,7 @@ export interface ComputerHudBarProps {
   session: ComputerSession | null;
   sessionState: ComputerSessionState;
   stopUnresolved?: boolean;
+  liveAction?: ReactNode;
   statusTone: "accent" | "run" | "att" | "err" | "muted";
   hostSource: HostSourceSummary | undefined;
   allSources: readonly HostSourceSummary[];
@@ -542,6 +543,7 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
           <Icon name="down" cls="xs" />
         </button>
 
+        {p.liveAction}
         {showControl ? (
           <button
             type="button"

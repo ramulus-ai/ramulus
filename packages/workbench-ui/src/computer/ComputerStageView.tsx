@@ -231,6 +231,7 @@ export function ComputerStageView({
         : null;
   const [captionExpanded, setCaptionExpanded] = useState(false);
   const [statusUnknown, setStatusUnknown] = useState(false);
+  const retryLiveStatus = useRef<(() => void) | null>(null);
   const [busyControl, setBusyControl] = useState(false);
   const [busyHandoff, setBusyHandoff] = useState(false);
   const [busyRecord, setBusyRecord] = useState(false);
@@ -1492,6 +1493,7 @@ export function ComputerStageView({
   // reads "idle". Keep one request at a time while this Live view is visible.
   useEffect(() => {
     if (!isLiveSession || stopped) {
+      setStatusUnknown(false);
       setLiveLoop(null);
       return;
     }
@@ -1499,7 +1501,11 @@ export function ComputerStageView({
     if (!streamActive || busyLiveLoop || typeof getStatus !== "function") return;
     const ac = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
     const pull = async () => {
+      if (reading || ac.signal.aborted) return;
+      reading = true;
+      clearTimeout(timer);
       try {
         const next = await getStatus(sessionId, ac.signal);
         if (!ac.signal.aborted) {
@@ -1512,11 +1518,15 @@ export function ComputerStageView({
         // Do not keep issuing unsupported or unauthorized requests.
         const status = (err as { status?: number } | null)?.status;
         if (status === 401 || status === 403 || status === 404 || status === 501) return;
+      } finally {
+        reading = false;
       }
       if (!ac.signal.aborted) timer = setTimeout(pull, LIVE_LOOP_POLL_MS);
     };
+    retryLiveStatus.current = () => void pull();
     void pull();
     return () => {
+      retryLiveStatus.current = null;
       ac.abort();
       clearTimeout(timer);
     };
@@ -1527,6 +1537,7 @@ export function ComputerStageView({
     hostName: hostSource?.name || t("computer.route.local"),
     computer,
     loop: liveLoop,
+    compact: viewport.h <= 520,
     enabled: !!(
       isLiveSession &&
       canControl &&
@@ -1831,9 +1842,19 @@ export function ComputerStageView({
   }, [api.overlays, api.platform, api.ui, busyGuideTest, canControl, computer, markGuideSent, sessionId, stopped, t]);
 
   const showBargeInBadge = voice.bargeInActive || streamBargeInActive;
-  const showLiveModeBar = Boolean(
-    !stopped && session && session.state !== "closed" && (isLiveSession || (liveSettings.enabled && canControl)),
-  );
+  // A Live-capable desktop may be open solely for viewing. Reserve the
+  // call controls for a running stream and leave recovery in the frame.
+  const sharing = isLiveSession && Boolean(liveLoop?.running);
+  const showLiveModeBar = sharing && !stopped && session?.state !== "closed" && canView;
+  const showLiveStart =
+    !sharing &&
+    streamActive &&
+    !recovering &&
+    streamStatus !== "preview" &&
+    canControl &&
+    (isLiveSession
+      ? typeof liveClient.startLiveLoop === "function"
+      : liveSettings.enabled && typeof computer.transferMode === "function");
   const liveRunnerState = session?.preempted ? "paused" : (liveLoop?.state ?? "idle");
   // The runner's "listening" state also covers a screen-only session.
   // Only describe the microphone as listening while it is actually active.
@@ -1882,7 +1903,12 @@ export function ComputerStageView({
   voiceCancelRef.current = activeVoice.cancel;
 
   const capsuleActive = Boolean(
-    platformComputerLive && isLiveSession && session && session.state !== "closed" && !isHidden,
+    platformComputerLive &&
+      isLiveSession &&
+      session &&
+      session.state !== "closed" &&
+      !isHidden &&
+      (sharing || (stopped && capsuleShownSessionRef.current === sessionId)),
   );
   const capsuleStatus: ComputerLiveCapsuleStatus = stopPending
     ? "stopping"
@@ -1910,7 +1936,9 @@ export function ComputerStageView({
     : null;
   const capsuleDisplayId = session?.target.displayId ?? null;
   const capsuleTranscript = stopped ? null : liveTranscriptSnippet || null;
-  const capsuleProviderLabel = stopped ? emergencyReceipt || t("computer.state.stopped") : task.model || null;
+  const capsuleProviderLabel = stopped
+    ? emergencyReceipt || t("computer.state.stopped")
+    : liveWarning || (session?.preempted ? t("computer.liveBar.preempted") : liveStatusLabel);
   const capsuleCanTalk = canUseLiveMic && !busyModeTransfer && !busyLiveLoop && (!realtimeAudio || livePicture);
   const capsuleMicOpen = voice.phase === "listening";
   const capsuleActionRef = useRef({ run: liveLoop?.liveRunId, task, voice, capsuleCanTalk, capsuleActive });
@@ -2290,7 +2318,44 @@ export function ComputerStageView({
       ) : null}
     </>
   );
+  const startLabel = statusUnknown
+    ? t("common.retry")
+    : t(isLiveSession ? "computer.liveBar.startLive" : "computer.liveBar.promoteToLive");
+  const liveLaunch = showLiveStart ? (
+    <button
+      type="button"
+      className="pill comp-l1-pill comp-live-launch"
+      data-testid={isLiveSession ? "computer-live-loop-toggle" : "computer-live-promote"}
+      data-running="false"
+      aria-label={startLabel}
+      data-tip={liveWarning || startLabel}
+      aria-busy={busyModeTransfer || busyLiveLoop || undefined}
+      disabled={busyModeTransfer || busyLiveLoop}
+      aria-description={liveWarning ?? undefined}
+      onClick={() => {
+        if (statusUnknown) {
+          retryLiveStatus.current?.();
+          return;
+        }
+        if (isLiveSession) void handleToggleLiveLoop();
+        else void handleTransferMode({ mode: "live", liveSubMode: "guide", reason: "promote_to_live" });
+      }}
+    >
+      {busyModeTransfer || busyLiveLoop ? (
+        <span className="spin" />
+      ) : (
+        <Icon name={statusUnknown ? "reload" : "sparkles"} cls="xs" />
+      )}
+      <span className="ell">{startLabel}</span>
+    </button>
+  ) : null;
   const mediaActions: { label: string; run: () => void }[] = [];
+  if (isLiveSession && !stopped && canControl && !busyModeTransfer && !sharing) {
+    mediaActions.push({
+      label: t("computer.liveBar.moveToBackground"),
+      run: () => void handleTransferMode({ mode: "background", reason: "handoff_to_background" }),
+    });
+  }
   // Live already has a status indicator in the dock. Keep the lower corner
   // available for controls inside the shared window.
   const diagnosticsInMenu = isLiveSession && streamStatus !== "preview" && !stopped;
@@ -2761,8 +2826,9 @@ export function ComputerStageView({
               </div>
             ) : null}
 
-            {/* Whisper-quiet click/tap-to-control prompt while observing an idle live session */}
-            {!interactive &&
+            {showHint &&
+            !isLiveSession &&
+            !interactive &&
             !annotating &&
             canControl &&
             localPrefs.autoTakeOver &&
@@ -2791,6 +2857,7 @@ export function ComputerStageView({
                     session={session}
                     sessionState={sessionState}
                     stopUnresolved={stopPending || stopUnconfirmed}
+                    liveAction={liveLaunch}
                     statusTone={statusTone}
                     hostSource={hostSource}
                     allSources={allSources}
@@ -2974,6 +3041,7 @@ export function ComputerStageView({
                         </span>
                       </button>
 
+                      {liveLaunch}
                       {interactive ? (
                         <button
                           type="button"
@@ -3432,16 +3500,16 @@ export function ComputerStageView({
           {!annotating && showLiveModeBar ? (
             <div
               className="comp-live-dock-anchor"
-              data-live-mode={isLiveSession ? "live" : "background"}
+              data-live-mode="live"
               data-touch={useTouchHud ? "true" : "false"}
               data-computer-swipe-lock="true"
             >
-              {isLiveSession && liveWarning ? (
+              {liveWarning ? (
                 <div className="comp-live-whisper" role="alert">
                   {liveWarning}
                 </div>
               ) : null}
-              {isLiveSession && !liveWarning && liveLoop?.running && liveTranscriptSnippet ? (
+              {!liveWarning && liveTranscriptSnippet ? (
                 <button
                   type="button"
                   className="comp-live-whisper"
@@ -3456,215 +3524,170 @@ export function ComputerStageView({
                   </span>
                 </button>
               ) : null}
-              {isLiveSession && !diagHudOpen ? task.panel : null}
+              {!diagHudOpen && !recovering ? task.panel : null}
               <div
                 className="comp-live-bar"
                 role="toolbar"
                 aria-label={t("computer.liveBar.aria")}
                 data-testid="computer-live-bar"
-                data-live-mode={isLiveSession ? "live" : "background"}
+                data-live-mode="live"
                 data-runner-state={liveRunnerState}
                 data-computer-swipe-lock="true"
               >
-                {isLiveSession ? (
-                  <>
+                <button
+                  type="button"
+                  className="comp-live-orb"
+                  data-state={liveOrbState}
+                  data-testid="computer-live-mic"
+                  aria-label={t("sysPerm.item.microphone")}
+                  data-tip={t("sysPerm.item.microphone")}
+                  aria-pressed={voice.phase === "listening"}
+                  aria-busy={voice.phase === "starting" || undefined}
+                  disabled={
+                    !canUseLiveMic ||
+                    busyLiveLoop ||
+                    busyModeTransfer ||
+                    (realtimeAudio && (!livePicture || !liveLoop?.liveRunId))
+                  }
+                  onClick={() => {
+                    if (realtimeAudio || voice.phase === "idle" || voice.phase === "error") void voice.toggle();
+                    else voice.cancel();
+                  }}
+                  style={{ ["--comp-orb-level" as string]: String(capsuleVoiceLevel) }}
+                >
+                  <Icon name={voice.phase === "listening" ? "stop" : "mic"} cls="sm" />
+                </button>
+                <button
+                  type="button"
+                  className={`comp-live-engine-pill is-${liveEngineTier}`}
+                  data-testid="computer-live-engine-status"
+                  aria-expanded={!diagHudOpen && Boolean(task.panel)}
+                  aria-label={t("computer.liveTask.placeholder")}
+                  data-tip={t("computer.liveTask.placeholder")}
+                  aria-description={t(
+                    liveEngineTier === "realtime" ? "computer.liveBar.tierRealtime" : "computer.liveBar.tierStandard",
+                  )}
+                  disabled={!canControl || !liveLoop?.running || stopped || session?.preempted}
+                  onClick={() => {
+                    setDiagHudOpen(false);
+                    if (!diagHudOpen || !task.panel) task.toggle();
+                  }}
+                  data-tier={liveEngineTier}
+                  data-runner-state={liveRunnerState}
+                >
+                  <span
+                    className={`comp-status-dot is-${
+                      liveRunnerState === "error"
+                        ? "err"
+                        : liveRunnerState === "paused"
+                          ? "att"
+                          : liveLoop?.running
+                            ? "run"
+                            : "muted"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="comp-live-engine-state" aria-live="polite">
+                    {liveStatusLabel}
+                  </span>
+                  <Icon name="keyboard" cls="xs" />
+                </button>
+                <fieldset className="comp-live-seg" aria-label={t("computer.settings.live.defaultSubMode")}>
+                  {(["guide", "act"] as const).map((sub) => (
                     <button
+                      key={sub}
                       type="button"
-                      className="comp-live-orb"
-                      data-state={liveOrbState}
-                      data-testid="computer-live-mic"
-                      aria-label={t("sysPerm.item.microphone")}
-                      data-tip={t("sysPerm.item.microphone")}
-                      aria-pressed={voice.phase === "listening"}
-                      aria-busy={voice.phase === "starting" || undefined}
-                      disabled={
-                        !canUseLiveMic ||
-                        busyLiveLoop ||
-                        busyModeTransfer ||
-                        (realtimeAudio && (!livePicture || !liveLoop?.liveRunId))
-                      }
+                      className={`comp-live-seg-btn${currentLiveSubMode === sub ? " is-active" : ""}`}
+                      aria-pressed={currentLiveSubMode === sub}
+                      disabled={busyModeTransfer || !canControl || stopped}
                       onClick={() => {
-                        if (realtimeAudio || voice.phase === "idle" || voice.phase === "error") void voice.toggle();
-                        else voice.cancel();
+                        if (currentLiveSubMode === sub) return;
+                        void handleTransferMode({ mode: "live", liveSubMode: sub });
                       }}
-                      style={{ ["--comp-orb-level" as string]: String(capsuleVoiceLevel) }}
                     >
-                      <Icon name={voice.phase === "listening" ? "stop" : "mic"} cls="sm" />
+                      {t(`computer.liveBar.${sub}`)}
                     </button>
-                    {typeof liveClient.startLiveLoop === "function" ? (
-                      <button
-                        type="button"
-                        className={`comp-live-action-btn ${liveLoop?.running ? "is-loop-stop" : "is-loop-start"}`}
-                        data-testid="computer-live-loop-toggle"
-                        data-running={liveLoop?.running ? "true" : "false"}
-                        disabled={busyLiveLoop || !canControl || stopped}
-                        aria-busy={busyLiveLoop || undefined}
-                        onClick={() => void handleToggleLiveLoop()}
-                      >
-                        {busyLiveLoop ? (
-                          <span className="spin" aria-hidden="true" />
-                        ) : (
-                          <Icon name={liveLoop?.running ? "stop" : "play"} cls="xs" />
-                        )}
-                        <span>{t(liveLoop?.running ? "computer.liveBar.stopLive" : "computer.liveBar.startLive")}</span>
-                      </button>
-                    ) : (
-                      <span className="comp-live-pill-badge">
-                        <span className="comp-status-dot is-run" aria-hidden="true" />
-                        <span>{t("computer.liveBar.badge")}</span>
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      className={`comp-live-engine-pill is-${liveEngineTier}`}
-                      data-testid="computer-live-engine-status"
-                      aria-expanded={!diagHudOpen && Boolean(task.panel)}
-                      aria-label={t("computer.liveTask.placeholder")}
-                      data-tip={t("computer.liveTask.placeholder")}
-                      disabled={!canControl || !liveLoop?.running || stopped || session?.preempted}
-                      onClick={() => {
-                        setDiagHudOpen(false);
-                        if (!diagHudOpen || !task.panel) task.toggle();
-                      }}
-                      data-tier={liveEngineTier}
-                      data-runner-state={liveRunnerState}
-                    >
-                      <span
-                        className={`comp-status-dot is-${
-                          liveRunnerState === "error"
-                            ? "err"
-                            : liveRunnerState === "paused"
-                              ? "att"
-                              : liveLoop?.running
-                                ? "run"
-                                : "muted"
-                        }`}
-                        aria-hidden="true"
-                      />
-                      <span className="comp-live-engine-tier">
-                        {t(
-                          liveEngineTier === "realtime"
-                            ? "computer.liveBar.tierRealtime"
-                            : "computer.liveBar.tierStandard",
-                        )}
-                      </span>
-                      <span className="comp-live-engine-sep" aria-hidden="true">
-                        ·
-                      </span>
-                      <span className="comp-live-engine-state" aria-live="polite">
-                        {liveStatusLabel}
-                      </span>
-                      <Icon name="keyboard" cls="xs" />
-                    </button>
-                    <fieldset className="comp-live-seg" aria-label={t("computer.settings.live.defaultSubMode")}>
-                      {(["guide", "act"] as const).map((sub) => (
-                        <button
-                          key={sub}
-                          type="button"
-                          className={`comp-live-seg-btn${currentLiveSubMode === sub ? " is-active" : ""}`}
-                          aria-pressed={currentLiveSubMode === sub}
-                          disabled={busyModeTransfer || !canControl || stopped}
-                          onClick={() => {
-                            if (currentLiveSubMode === sub) return;
-                            void handleTransferMode({ mode: "live", liveSubMode: sub });
-                          }}
-                        >
-                          {t(`computer.liveBar.${sub}`)}
-                        </button>
-                      ))}
-                    </fieldset>
-                    {session?.preempted ? (
-                      <span
-                        className="comp-live-status-pill is-preempted"
-                        data-testid="computer-live-preempted"
-                        title={session.preemptReason ?? undefined}
-                      >
-                        <Icon name="hand" cls="xs" />
-                        <span>{t("computer.liveBar.preempted")}</span>
-                      </span>
-                    ) : null}
-                    {showBargeInBadge ? (
-                      <span className="comp-live-status-pill is-barge" data-testid="computer-live-barge-in">
-                        <Icon name="mic" cls="xs" />
-                        <span>{t("computer.liveBar.bargeIn")}</span>
-                      </span>
-                    ) : null}
-                    <span className="comp-live-sep" aria-hidden="true" />
-                    {realtimeAudio && liveLoop?.running ? (
-                      <button
-                        type="button"
-                        className="comp-live-icon-btn is-guide-test"
-                        data-testid="computer-live-speaker"
-                        aria-pressed={audio.speaker}
-                        aria-label={t("computer.liveTask.speaker")}
-                        data-tip={t("computer.liveTask.speaker")}
-                        disabled={!canUseLiveMic || !livePicture || !liveLoop.liveRunId}
-                        onClick={audio.toggleSpeaker}
-                      >
-                        <Icon name={audio.speaker ? "volume" : "mute"} cls="sm" />
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="comp-live-icon-btn is-guide-test"
-                        data-testid="computer-live-test-guide"
-                        aria-label={t("computer.liveBar.testGuide")}
-                        data-tip={t("computer.liveBar.testGuide")}
-                        title={t("computer.liveBar.testGuide")}
-                        disabled={busyGuideTest || !canControl || stopped}
-                        aria-busy={busyGuideTest || undefined}
-                        onClick={() => void handleTestGuideCircle()}
-                      >
-                        {busyGuideTest ? (
-                          <span className="spin" aria-hidden="true" />
-                        ) : (
-                          <Icon name={guideSent === sessionId ? "check" : "target"} cls="xs" />
-                        )}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="comp-live-action-btn is-ghost"
-                      aria-label={t("computer.liveBar.moveToBackground")}
-                      data-tip={t("computer.liveBar.moveToBackground")}
-                      disabled={busyModeTransfer || !canControl}
-                      aria-busy={busyModeTransfer || undefined}
-                      onClick={() => void handleTransferMode({ mode: "background", reason: "handoff_to_background" })}
-                    >
-                      {busyModeTransfer ? (
-                        <span className="spin" aria-hidden="true" />
-                      ) : (
-                        <Icon name="monitor" cls="xs" />
-                      )}
-                      <span className="comp-live-background-label">{t("computer.liveBar.moveToBackground")}</span>
-                    </button>
-                  </>
+                  ))}
+                </fieldset>
+                {session?.preempted ? (
+                  <span
+                    className="comp-live-status-pill is-preempted"
+                    data-testid="computer-live-preempted"
+                    title={session.preemptReason ?? undefined}
+                  >
+                    <Icon name="hand" cls="xs" />
+                    <span>{t("computer.liveBar.preempted")}</span>
+                  </span>
+                ) : null}
+                {showBargeInBadge ? (
+                  <span className="comp-live-status-pill is-barge" data-testid="computer-live-barge-in">
+                    <Icon name="mic" cls="xs" />
+                    <span>{t("computer.liveBar.bargeIn")}</span>
+                  </span>
+                ) : null}
+                <span className="comp-live-sep" aria-hidden="true" />
+                {realtimeAudio && liveLoop?.running ? (
+                  <button
+                    type="button"
+                    className="comp-live-icon-btn is-guide-test"
+                    data-testid="computer-live-speaker"
+                    aria-pressed={audio.speaker}
+                    aria-label={t("computer.liveTask.speaker")}
+                    data-tip={t("computer.liveTask.speaker")}
+                    disabled={!canUseLiveMic || !livePicture || !liveLoop.liveRunId}
+                    onClick={audio.toggleSpeaker}
+                  >
+                    <Icon name={audio.speaker ? "volume" : "mute"} cls="sm" />
+                  </button>
                 ) : (
-                  <>
-                    <span className="comp-live-orb" data-state="idle" aria-hidden="true">
-                      <span className="comp-live-orb-core" />
-                    </span>
-                    <button
-                      type="button"
-                      className="comp-live-action-btn is-promote"
-                      disabled={busyModeTransfer || !canControl}
-                      aria-busy={busyModeTransfer || undefined}
-                      onClick={() =>
-                        void handleTransferMode({
-                          mode: "live",
-                          liveSubMode: liveSettings.defaultSubMode ?? "guide",
-                          reason: "promote_to_live",
-                        })
-                      }
-                    >
-                      {busyModeTransfer ? (
-                        <span className="spin" aria-hidden="true" />
-                      ) : (
-                        <Icon name="sparkles" cls="xs" />
-                      )}
-                      <span>{t("computer.liveBar.promoteToLive")}</span>
-                    </button>
-                  </>
+                  <button
+                    type="button"
+                    className="comp-live-icon-btn is-guide-test"
+                    data-testid="computer-live-test-guide"
+                    aria-label={t("computer.liveBar.testGuide")}
+                    data-tip={t("computer.liveBar.testGuide")}
+                    title={t("computer.liveBar.testGuide")}
+                    disabled={busyGuideTest || !canControl || stopped}
+                    aria-busy={busyGuideTest || undefined}
+                    onClick={() => void handleTestGuideCircle()}
+                  >
+                    {busyGuideTest ? (
+                      <span className="spin" aria-hidden="true" />
+                    ) : (
+                      <Icon name={guideSent === sessionId ? "check" : "target"} cls="xs" />
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="comp-live-action-btn is-ghost"
+                  aria-label={t("computer.liveBar.moveToBackground")}
+                  data-tip={t("computer.liveBar.moveToBackground")}
+                  disabled={busyModeTransfer || !canControl}
+                  aria-busy={busyModeTransfer || undefined}
+                  onClick={() => void handleTransferMode({ mode: "background", reason: "handoff_to_background" })}
+                >
+                  {busyModeTransfer ? <span className="spin" aria-hidden="true" /> : <Icon name="monitor" cls="xs" />}
+                  <span className="comp-live-background-label">{t("computer.liveBar.moveToBackground")}</span>
+                </button>
+                {typeof liveClient.stopLiveLoop === "function" ? (
+                  <button
+                    type="button"
+                    className="comp-live-action-btn is-loop-stop"
+                    data-testid="computer-live-loop-toggle"
+                    data-running="true"
+                    disabled={busyLiveLoop || !canControl || stopped}
+                    aria-busy={busyLiveLoop || undefined}
+                    onClick={() => void handleToggleLiveLoop()}
+                  >
+                    {busyLiveLoop ? <span className="spin" aria-hidden="true" /> : <Icon name="stop" cls="xs" />}
+                    <span>{t("computer.liveBar.stopLive")}</span>
+                  </button>
+                ) : (
+                  <span className="comp-live-pill-badge">
+                    <span className="comp-status-dot is-run" aria-hidden="true" />
+                    <span>{t("computer.liveBar.badge")}</span>
+                  </span>
                 )}
               </div>
             </div>

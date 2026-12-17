@@ -150,7 +150,7 @@ Emergency Stop blocks input and clears the local picture immediately. While conf
 
 Starting or restarting sharing leaves the microphone off. Enable it from the Live toolbar for speech and captions. A pause, hidden tab or background transfer releases the microphone. Only the keyboard dictation control can type a transcript into the target.
 
-The Live toolbar, captions and instruction field occupy their own space below the shared window. The microphone indicator reflects actual capture. Sharing a window alone leaves it muted.
+While viewing, use **Start Live** in the top controls. The Live toolbar, captions and instruction field appear below the window only during sharing. On short screens, use the keyboard button to open the instruction field. **Stop Live** returns to viewing and removes the toolbar. During recovery the last frame stays available for reference. Retry checks the connection without starting Live.
 
 During Live sharing, open **Controls → Connection & quality → Live stream telemetry** on desktop or **More actions** in the touch gesture dock. Diagnostics temporarily make room by hiding the instruction field and collapsing the gesture dock. Emergency stop clears the last frame and the loading indicator. Inspecting the session status remains possible.
 

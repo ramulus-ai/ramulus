@@ -1,6 +1,6 @@
 // Floating Live Capsule for Ramulus Computer. Only explicit text entry takes focus.
 // Uses `focusable: false`, `alwaysOnTop: true`, `transparent: true`, `frame: false`, `skipTaskbar: true`,
-// `hasShadow: true`, isolated ephemeral partition, strict nonce CSP, and sender-pinned IPC so users can
+// `hasShadow: false`, isolated ephemeral partition, strict nonce CSP, and sender-pinned IPC so users can
 // monitor Live status + organic voice orb + waveform + live whisper captions, switch Guide ↔ Act,
 // move a session to Background (`handoff-bg`), or trigger Emergency Stop (`Esc × 2`).
 import { randomBytes } from "node:crypto";
@@ -342,100 +342,82 @@ export function buildLiveCapsuleHtml(options: {
     --voice-level: 0;
 
     /* Warm alabaster liquid glass (light) */
-    --surface: rgba(252, 250, 246, 0.84);
-    --surface-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.74) 0%, rgba(255, 255, 255, 0.16) 44%, rgba(242, 237, 229, 0.08) 100%);
+    --surface: rgba(253, 252, 249, 0.94);
+    --surface-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.44), transparent);
     --whisper-surface: rgba(252, 250, 246, 0.82);
     --whisper-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.68) 0%, rgba(255, 255, 255, 0.1) 100%);
     --text: #191816;
     --secondary: #5c5952;
     --border: rgba(28, 25, 21, 0.11);
     --rim: rgba(255, 255, 255, 0.94);
-    --rim-bottom: rgba(28, 25, 21, 0.055);
-    --inner-edge: rgba(255, 255, 255, 0.45);
     --divider: rgba(28, 25, 21, 0.1);
 
     /* Segmented mode control */
     --seg-track: rgba(28, 25, 21, 0.06);
-    --seg-border: rgba(28, 25, 21, 0.075);
-    --seg-inset-shadow: rgba(28, 25, 21, 0.06);
-    --seg-thumb-guide: rgba(255, 255, 255, 0.94);
-    --seg-thumb-guide-border: rgba(16, 148, 104, 0.28);
+    --seg-thumb-guide: #ffffff;
     --seg-thumb-guide-text: #116248;
-    --seg-thumb-act: rgba(255, 255, 255, 0.94);
-    --seg-thumb-act-border: rgba(224, 108, 34, 0.32);
+    --seg-thumb-act: #ffffff;
     --seg-thumb-act-text: #a5430d;
-    --seg-thumb-shadow: 0 1px 3px rgba(24, 21, 17, 0.1), 0 0 0 0.5px rgba(255, 255, 255, 0.8) inset;
+    --seg-thumb-shadow: 0 1px 3px rgba(24, 21, 17, 0.12);
 
     /* Icon buttons */
     --icon-bg: rgba(28, 25, 21, 0.055);
-    --icon-border: rgba(28, 25, 21, 0.08);
     --icon-hover: rgba(28, 25, 21, 0.11);
 
     /* Organic Voice Orb palettes */
     --orb-bright: #5eead4;
     --orb-mid: #10b981;
     --orb-deep: #0f766e;
-    --orb-glow: rgba(16, 185, 129, 0.42);
     --orb-halo: rgba(20, 184, 166, 0.34);
     --orb-accent: #138a63;
 
     --wave-idle: rgba(25, 24, 22, 0.2);
 
     /* Signature crimson stop circle */
-    --stop-bg: linear-gradient(180deg, #ef4444 0%, #dc2626 100%);
-    --stop-hover: linear-gradient(180deg, #dc2626 0%, #b91c1c 100%);
+    --stop-bg: #d83240;
+    --stop-hover: #be2534;
     --stop-text: #ffffff;
-    --stop-shadow: 0 2px 8px rgba(220, 38, 38, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 
-    --shadow: 0 2px 7px rgba(24, 21, 17, 0.08), 0 10px 24px -6px rgba(24, 21, 17, 0.2);
+    --shadow: 0 3px 9px -2px rgba(24, 21, 17, 0.16);
     --whisper-shadow: 0 2px 6px rgba(24, 21, 17, 0.07), 0 6px 16px -4px rgba(24, 21, 17, 0.14);
   }
 
   :root[data-appearance="dark"] {
     color-scheme: dark;
     /* Rich obsidian frosted glass (dark) */
-    --surface: rgba(19, 21, 26, 0.82);
-    --surface-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.13) 0%, rgba(255, 255, 255, 0.025) 42%, rgba(0, 0, 0, 0.22) 100%);
+    --surface: rgba(30, 31, 34, 0.94);
+    --surface-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.04), transparent);
     --whisper-surface: rgba(20, 22, 28, 0.82);
     --whisper-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.11) 0%, rgba(255, 255, 255, 0.015) 100%);
     --text: #f3f4f7;
     --secondary: #9fa6b5;
     --border: rgba(255, 255, 255, 0.14);
     --rim: rgba(255, 255, 255, 0.24);
-    --rim-bottom: rgba(0, 0, 0, 0.34);
-    --inner-edge: rgba(255, 255, 255, 0.06);
     --divider: rgba(255, 255, 255, 0.12);
 
-    --seg-track: rgba(255, 255, 255, 0.07);
-    --seg-border: rgba(255, 255, 255, 0.09);
-    --seg-inset-shadow: rgba(0, 0, 0, 0.28);
-    --seg-thumb-guide: rgba(52, 211, 153, 0.2);
-    --seg-thumb-guide-border: rgba(74, 222, 128, 0.38);
+    --seg-track: rgba(255, 255, 255, 0.08);
+    --seg-thumb-guide: rgba(255, 255, 255, 0.12);
     --seg-thumb-guide-text: #86efac;
-    --seg-thumb-act: rgba(251, 146, 60, 0.22);
-    --seg-thumb-act-border: rgba(251, 191, 36, 0.4);
+    --seg-thumb-act: rgba(255, 255, 255, 0.12);
     --seg-thumb-act-text: #fdba74;
-    --seg-thumb-shadow: 0 1px 4px rgba(0, 0, 0, 0.34), 0 1px 0 rgba(255, 255, 255, 0.12) inset;
+    --seg-thumb-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
 
     --icon-bg: rgba(255, 255, 255, 0.075);
-    --icon-border: rgba(255, 255, 255, 0.1);
     --icon-hover: rgba(255, 255, 255, 0.14);
 
     --orb-bright: #6ee7b7;
     --orb-mid: #10b981;
     --orb-deep: #0d9488;
-    --orb-glow: rgba(52, 211, 153, 0.46);
     --orb-halo: rgba(52, 211, 153, 0.34);
     --orb-accent: #4ade80;
 
     --wave-idle: rgba(243, 244, 247, 0.22);
 
-    --stop-bg: linear-gradient(180deg, #f04b4b 0%, #dc2626 100%);
-    --stop-hover: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%);
+    --stop-bg: #ec4853;
+    --stop-hover: #d83240;
     --stop-text: #ffffff;
-    --stop-shadow: 0 2px 10px rgba(239, 68, 68, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 
-    --shadow: 0 3px 10px rgba(0, 0, 0, 0.44), 0 12px 26px -6px rgba(0, 0, 0, 0.65);
+    --shadow: 0 3px 9px -2px rgba(0, 0, 0, 0.38);
     --whisper-shadow: 0 2px 8px rgba(0, 0, 0, 0.36), 0 6px 16px -4px rgba(0, 0, 0, 0.52);
   }
 
@@ -444,7 +426,6 @@ export function buildLiveCapsuleHtml(options: {
     --orb-bright: #fde68a;
     --orb-mid: #f97316;
     --orb-deep: #c2410c;
-    --orb-glow: rgba(249, 115, 22, 0.46);
     --orb-halo: rgba(251, 146, 60, 0.36);
     --orb-accent: #ea580c;
   }
@@ -456,24 +437,11 @@ export function buildLiveCapsuleHtml(options: {
     --orb-bright: #fde68a;
     --orb-mid: #d97706;
     --orb-deep: #92400e;
-    --orb-glow: rgba(217, 119, 6, 0.3);
     --orb-halo: rgba(245, 158, 11, 0.22);
     --orb-accent: #b45309;
   }
   :root[data-appearance="dark"][data-status="preempted"] {
     --orb-accent: #fbbf24;
-  }
-
-  :root[data-status="stopped"] {
-    --orb-bright: #fca5a5;
-    --orb-mid: #dc2626;
-    --orb-deep: #991b1b;
-    --orb-glow: rgba(220, 38, 38, 0.34);
-    --orb-halo: rgba(239, 68, 68, 0.22);
-    --orb-accent: #dc2626;
-  }
-  :root[data-appearance="dark"][data-status="stopped"] {
-    --orb-accent: #f87171;
   }
 
   @media (prefers-reduced-transparency: reduce) {
@@ -483,8 +451,6 @@ export function buildLiveCapsuleHtml(options: {
       --whisper-surface: #faf8f4;
       --whisper-sheen: none;
       --rim: transparent;
-      --rim-bottom: transparent;
-      --inner-edge: transparent;
       --border: rgba(28, 25, 21, 0.22);
     }
     :root[data-appearance="dark"] {
@@ -493,8 +459,6 @@ export function buildLiveCapsuleHtml(options: {
       --whisper-surface: #16181d;
       --whisper-sheen: none;
       --rim: transparent;
-      --rim-bottom: transparent;
-      --inner-edge: transparent;
       --border: rgba(255, 255, 255, 0.22);
     }
     .capsule, .whisper {
@@ -574,17 +538,13 @@ export function buildLiveCapsuleHtml(options: {
     display: flex;
     align-items: center;
     gap: 9px;
-    padding: 0 10px 0 11px;
+    padding: 0 9px;
     border-radius: 9999px;
     background: var(--surface-sheen), var(--surface);
     backdrop-filter: blur(28px) saturate(1.75);
     -webkit-backdrop-filter: blur(28px) saturate(1.75);
     border: 1px solid var(--border);
-    box-shadow:
-      inset 0 1px 0 var(--rim),
-      inset 0 -1px 0 var(--rim-bottom),
-      inset 0 0 0 1px var(--inner-edge),
-      var(--shadow);
+    box-shadow: var(--shadow);
     -webkit-app-region: drag;
   }
 
@@ -614,24 +574,16 @@ export function buildLiveCapsuleHtml(options: {
     height: 34px;
     border-radius: 9999px;
     overflow: hidden;
-    background:
-      radial-gradient(circle at 31% 27%, rgba(255, 255, 255, 0.78) 0%, rgba(255, 255, 255, 0.22) 22%, transparent 50%),
-      radial-gradient(circle at 68% 72%, var(--orb-deep) 0%, var(--orb-mid) 52%, var(--orb-bright) 100%);
-    box-shadow:
-      inset 0 1px 2px rgba(255, 255, 255, 0.62),
-      inset 0 -3px 6px rgba(0, 0, 0, 0.22),
-      0 0 14px var(--orb-glow);
-    transform: scale(calc(1 + var(--voice-level, 0) * 0.12));
-    filter: brightness(calc(1 + var(--voice-level, 0) * 0.22));
+    background: radial-gradient(circle at 30% 15%, var(--orb-mid), var(--orb-deep) 85%);
+    transform: scale(calc(1 + var(--voice-level, 0) * 0.08));
+    filter: brightness(calc(0.88 + var(--voice-level, 0) * 0.08));
     transition: transform 85ms var(--ease-standard), filter 110ms var(--ease-standard), box-shadow 180ms var(--ease-standard);
   }
   .orb-core {
     position: absolute;
     inset: 3px;
     border-radius: 9999px;
-    background:
-      radial-gradient(circle at 36% 32%, rgba(255, 255, 255, 0.56) 0%, transparent 48%),
-      radial-gradient(circle at 70% 68%, rgba(255, 255, 255, 0.24) 0%, transparent 54%);
+    background: radial-gradient(circle at 25% 18%, var(--orb-bright), transparent 42%);
     animation: orb-shimmer 4.2s ease-in-out infinite;
     pointer-events: none;
   }
@@ -646,15 +598,6 @@ export function buildLiveCapsuleHtml(options: {
     animation: none;
     opacity: 0.65;
   }
-  :root[data-status="stopped"] .orb-halo {
-    animation: none;
-    opacity: 0.4;
-  }
-  :root[data-status="stopped"] .orb-core {
-    animation: none;
-    opacity: 0.5;
-  }
-
   /* Status + sub-caption */
   .status-meta {
     flex: 1;
@@ -675,8 +618,8 @@ export function buildLiveCapsuleHtml(options: {
     text-overflow: ellipsis;
   }
   .status-sub {
-    font-size: 10.5px;
-    font-weight: 500;
+    font-size: 11px;
+    font-weight: 450;
     line-height: 1.2;
     letter-spacing: 0.005em;
     color: var(--secondary);
@@ -708,8 +651,35 @@ export function buildLiveCapsuleHtml(options: {
   .waveform[data-active="false"],.waveform[data-active="false"] + .divider {
     display: none;
   }
-  .status-meta { min-width: 68px; }
-  .mode-seg { min-width: 0; }
+  .status-sub::before {
+    content: "";
+    display: inline-block;
+    margin-right: 5px;
+    vertical-align: 0.12em;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--orb-accent);
+  }
+  :root:is([data-status="stopped"], [data-status="unconfirmed"], [data-status="stopping"]) .status-sub::before { display: none; }
+  :root:is([data-status="stopping"], [data-status="unconfirmed"], [data-status="stopped"]) :is(.orb-wrap, .mode-seg, .btn-bg),
+  :root[data-status="stopped"] .actions { display: none; }
+  :root:is([data-status="stopping"], [data-status="unconfirmed"], [data-status="stopped"]) .status-meta {
+    padding-inline-start: 10px;
+  }
+  :root:is([data-status="stopping"], [data-status="stopped"]) .capsule {
+    width: fit-content;
+    max-width: 100%;
+    padding-inline-end: 19px;
+  }
+  :root[data-status="unconfirmed"] .btn-stop {
+    width: auto;
+    border-radius: 9999px;
+    padding: 0 12px;
+    background: var(--stop-hover);
+  }
+  :root[data-status="unconfirmed"] .btn-stop::after { content: attr(aria-label); }
+  :root[data-status="unconfirmed"] .btn-stop svg { display: none; }
 
   .divider {
     width: 1px;
@@ -723,22 +693,20 @@ export function buildLiveCapsuleHtml(options: {
     display: inline-flex;
     align-items: center;
     justify-content: flex-end;
-    gap: 6px;
+    gap: 5px;
     flex-shrink: 0;
     -webkit-app-region: no-drag;
   }
 
   /* Segmented 2-choice mode pill */
   .mode-seg {
-    height: 36px;
+    height: 34px;
     padding: 3px;
     border-radius: 9999px;
     display: inline-flex;
     align-items: center;
     gap: 2px;
     background: var(--seg-track);
-    border: 1px solid var(--seg-border);
-    box-shadow: inset 0 1px 2px var(--seg-inset-shadow);
     flex-shrink: 0;
   }
 
@@ -788,27 +756,24 @@ export function buildLiveCapsuleHtml(options: {
   }
   .seg-btn[data-target-submode="guide"][aria-pressed="true"] {
     background: var(--seg-thumb-guide);
-    border-color: var(--seg-thumb-guide-border);
     color: var(--seg-thumb-guide-text);
     box-shadow: var(--seg-thumb-shadow);
   }
   .seg-btn[data-target-submode="act"][aria-pressed="true"] {
     background: var(--seg-thumb-act);
-    border-color: var(--seg-thumb-act-border);
     color: var(--seg-thumb-act-text);
     box-shadow: var(--seg-thumb-shadow);
   }
 
-  /* True-circle 36x36px icon buttons */
+  /* Compact controls around the mode switch */
   .btn-circle {
-    width: 36px;
-    height: 36px;
+    width: 34px;
+    height: 34px;
     padding: 0;
-    border-radius: 9999px;
+    border-radius: 50%;
   }
   .btn-bg {
-    background: var(--icon-bg);
-    border-color: var(--icon-border);
+    background: transparent;
     color: var(--secondary);
   }
   .btn-bg:hover:not(:disabled) {
@@ -822,23 +787,29 @@ export function buildLiveCapsuleHtml(options: {
 
   .btn-stop {
     background: var(--stop-bg);
-    border-color: rgba(255, 255, 255, 0.14);
     color: var(--stop-text);
-    box-shadow: var(--stop-shadow);
   }
   .btn-stop:hover:not(:disabled) {
     background: var(--stop-hover);
   }
   .btn-stop svg {
-    width: 13px;
-    height: 13px;
+    width: 16px;
+    height: 16px;
   }
 
   .orb-wrap, .write { -webkit-app-region: no-drag; }
   button.orb-wrap { background: transparent; padding: 0; border: 0; }
-  button.orb-wrap[aria-pressed="true"] { outline: 2px solid var(--orb-accent); outline-offset: 2px; }
   .mic-symbol { position: absolute; width: 16px; height: 16px; color: white; pointer-events: none; }
-  .orb-wrap[aria-pressed="false"] .orb { filter: saturate(0.12) brightness(0.78); }
+  .orb-wrap[aria-pressed="false"] .orb {
+    background: var(--icon-bg);
+    box-shadow: none;
+    transform: none;
+    filter: none;
+  }
+  .orb-wrap[aria-pressed="false"]:hover:not(:disabled) .orb { background: var(--icon-hover); }
+  .orb-wrap[aria-pressed="false"] .mic-symbol { color: var(--text); }
+  #btn-write:disabled { display: none; }
+  .orb-wrap[aria-pressed="false"] .orb-core,
   .orb-wrap[aria-pressed="false"] .orb-halo,
   .orb-wrap[aria-pressed="false"] .mic-on,
   .orb-wrap[aria-pressed="true"] .mic-off { display: none; }
@@ -878,8 +849,8 @@ export function buildLiveCapsuleHtml(options: {
     50% { opacity: 0.96; }
   }
   @keyframes orb-shimmer {
-    0%, 100% { transform: translate(0, 0) scale(1); opacity: 0.82; }
-    50% { transform: translate(-1.5px, 1px) scale(1.06); opacity: 1; }
+    0%, 100% { transform: translate(0, 0) scale(1); opacity: 0.28; }
+    50% { transform: translate(-1.5px, 1px) scale(1.06); opacity: 0.48; }
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -958,7 +929,7 @@ export function buildLiveCapsuleHtml(options: {
       </div>
       <span class="divider" aria-hidden="true"></span>
       <div class="actions">
-        <button type="button" class="btn-circle btn-bg" id="btn-write" aria-label="${escapeHtmlAttr(copy.instruction)}">
+        <button type="button" class="btn-circle btn-bg" id="btn-write" ${!initialSanitized.canSubmit || isInitStopped ? "disabled" : ""} aria-label="${escapeHtmlAttr(copy.instruction)}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8"/></svg>
         </button>
         <div class="mode-seg" id="btn-toggle-submode" role="group" aria-label="${escapeHtmlAttr(copy.modeGroupAria)}" data-submode="${initSubMode}">
@@ -1249,6 +1220,12 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   let editing = false;
   let disposed = false;
   let state: LiveCapsuleState = defaultLiveCapsuleState(normalizeDesktopLocale(options.initialLocale));
+  let dismissTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function cancelDismiss() {
+    clearTimeout(dismissTimer);
+    dismissTimer = undefined;
+  }
 
   const isTrustedCapsuleSender = (e: { sender: unknown; senderFrame: unknown }): boolean => {
     if (disposed || options.isQuitting()) return false;
@@ -1392,7 +1369,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       maximizable: false,
       fullscreenable: false,
       skipTaskbar: true,
-      hasShadow: true,
+      // A transparent macOS window adds its own shadow around the CSS
+      // shadow, leaving a second outline beneath the rounded capsule.
+      hasShadow: false,
       show: false,
       webPreferences: {
         preload: options.preloadPath,
@@ -1493,10 +1472,19 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       patch.canSubmit === false
     )
       finishEditing();
-    if (patch.sessionId !== undefined && patch.sessionId !== state.sessionId)
+    if (patch.sessionId !== undefined && patch.sessionId !== state.sessionId) {
+      cancelDismiss();
       state = defaultLiveCapsuleState(state.locale);
+    }
     const prevDisplayId = state.displayId;
     const nextStatus = patch.status ?? state.status;
+    // Desktop also receives the receipt if the Workbench can't render.
+    // Pending and unconfirmed stops must stay visible for recovery.
+    if (nextStatus !== "stopped") {
+      cancelDismiss();
+    } else if (wantsVisible && dismissTimer === undefined) {
+      dismissTimer = setTimeout(hide, 1600);
+    }
     let nextSubMode = patch.subMode ?? state.subMode;
     if (patch.subMode === undefined && (patch.status === "guide" || patch.status === "act")) {
       nextSubMode = patch.status;
@@ -1539,6 +1527,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   }
 
   function hide(): void {
+    cancelDismiss();
     wantsVisible = false;
     stopEvent = null;
     if (!capsuleWin || capsuleWin.isDestroyed?.()) return;
@@ -1598,6 +1587,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   }
 
   function destroy(): void {
+    cancelDismiss();
     wantsVisible = false;
     stopEvent = null;
     const win = capsuleWin;

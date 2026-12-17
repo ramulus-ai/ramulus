@@ -3389,9 +3389,11 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(screen.getByTestId("computer-live-whisper").textContent).toContain("Waiting for the Agent");
   });
 
-  it("shows a runner started by another client after the visible Live view initially hydrated as idle", async () => {
+  it("retries an unknown Live status without starting a runner, then notices a start from another client", async () => {
     let api: ShellApi | undefined;
     const observedIdle = vi.fn();
+    let unavailable = true;
+    const launch = vi.fn();
     render(
       <TestHarness
         onReady={(next) => {
@@ -3400,7 +3402,13 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         customizeClient={(client) => {
           const read = client.computer.getLiveLoopStatus?.bind(client.computer);
           if (!read) throw new Error("Missing fixture status");
+          const start = client.computer.startLiveLoop!.bind(client.computer);
+          client.computer.startLiveLoop = (...args) => {
+            launch();
+            return start(...args);
+          };
           client.computer.getLiveLoopStatus = async (id, signal) => {
+            if (unavailable) throw Object.assign(new Error("Unavailable"), { status: 501 });
             const status = await read(id, signal);
             if (status.state === "idle" && !signal?.aborted) observedIdle();
             return status;
@@ -3419,8 +3427,17 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       });
       await computer.transferMode("cs-fx-1", { mode: "live", liveSubMode: "guide" });
     });
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(retry.getAttribute("aria-description")).toMatch(/Live status unavailable/);
+    unavailable = false;
+    fireEvent.click(retry);
     await waitFor(() => expect(observedIdle).toHaveBeenCalled());
-    expect(screen.getByTestId("computer-live-loop-toggle").getAttribute("data-running")).toBe("false");
+    expect(launch).not.toHaveBeenCalled();
+    const start = screen.getByTestId("computer-live-loop-toggle");
+    expect(start.getAttribute("data-running")).toBe("false");
+    expect(start.closest(".comp-l1-bar, .comp-mob-pill")).toBeTruthy();
+    expect(document.querySelector(".comp-observe-hint, .comp-live-dock-anchor")).toBeNull();
+    expect(screen.queryByTestId("computer-live-bar")).toBeNull();
     await computer.startLiveLoop?.("cs-fx-1", { provider: "standard_agent" });
     await waitFor(
       () => expect(screen.getByTestId("computer-live-loop-toggle").getAttribute("data-running")).toBe("true"),
@@ -3534,7 +3551,11 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       ),
     );
 
-    // Entering Live mode automatically opens the Desktop focusless floating capsule
+    const start = await screen.findByTestId("computer-live-loop-toggle");
+    expect(start.closest(".comp-l1-bar, .comp-mob-pill")).toBeTruthy();
+    expect(showCapsuleSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("computer-live-bar")).toBeNull();
+    fireEvent.click(start);
     await waitFor(() =>
       expect(showCapsuleSpy).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -3542,12 +3563,12 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
           status: "guide",
           subMode: "guide",
           transcript: null,
-          providerLabel: null,
+          providerLabel: "Sharing",
         }),
       ),
     );
 
-    // Live dock shows Living Orb, Start Live, Engine tier status (Standard Live), Guide/Act switcher, circular Test Guide button, and Move to Background
+    // Sharing, not the session mode, makes the dock and capsule visible.
     const liveBar = await screen.findByTestId("computer-live-bar");
     await waitFor(() => expect(liveBar.getAttribute("data-live-mode")).toBe("live"));
     expect(liveBar.closest(".comp-stage-frame")).toBeNull();
@@ -3560,13 +3581,18 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
 
     // Standard Live shares the screen without opening a microphone.
     const loopToggleBtn = within(liveBar).getByTestId("computer-live-loop-toggle");
-    fireEvent.click(loopToggleBtn);
     await waitFor(() => expect(startLoopSpy).toHaveBeenCalledWith("cs-fx-1", expect.any(Object)));
     await waitFor(() => expect(loopToggleBtn.getAttribute("data-running")).toBe("true"));
     expect(within(liveBar).getByText("Stop Live")).toBeTruthy();
     expect(engineStatus.getAttribute("data-runner-state")).toBe("listening");
     expect(within(engineStatus).getByText("Sharing")).toBeTruthy();
     expect(within(engineStatus).queryByText("Listening")).toBeNull();
+    expect(engineStatus.getAttribute("aria-description")).toBe("Standard Live");
+    expect(engineStatus.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(engineStatus);
+    expect(screen.queryByTestId("computer-live-task")).toBeNull();
+    fireEvent.click(engineStatus);
+    expect(screen.getByTestId("computer-live-task")).toBeTruthy();
     expect(liveOrb?.getAttribute("data-state")).toBe("idle");
     expect(liveOrb?.getAttribute("aria-pressed")).toBe("false");
 
@@ -3585,11 +3611,6 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
         }),
       ),
     );
-
-    // Stop Live loop
-    fireEvent.click(loopToggleBtn);
-    await waitFor(() => expect(stopLoopSpy).toHaveBeenCalledWith("cs-fx-1"));
-    await waitFor(() => expect(loopToggleBtn.getAttribute("data-running")).toBe("false"));
 
     // Switch Guide -> Act updates Desktop floating capsule state
     const guideBtn = within(liveBar).getByRole("button", { name: "Guide" });
@@ -3639,7 +3660,19 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     // Promote back to Live and verify Desktop global emergency-stop event stops session and unmount hides capsule
     const goLiveAgain = await screen.findByRole("button", { name: "Go Live" });
     fireEvent.click(goLiveAgain);
-    await waitFor(() => expect(liveBar.getAttribute("data-live-mode")).toBe("live"));
+    const restart = await screen.findByRole("button", { name: "Start Live" });
+    expect(screen.queryByTestId("computer-live-bar")).toBeNull();
+    fireEvent.click(restart);
+    await screen.findByTestId("computer-live-bar");
+    fireEvent.click(screen.getByRole("button", { name: "Stop Live" }));
+    await waitFor(() => expect(stopLoopSpy).toHaveBeenCalledWith("cs-fx-1"));
+    await waitFor(() =>
+      expect(screen.getByTestId("computer-live-loop-toggle").getAttribute("data-running")).toBe("false"),
+    );
+    expect(screen.queryByTestId("computer-live-bar")).toBeNull();
+    expect(hideCapsuleSpy).toHaveBeenLastCalledWith("cs-fx-1");
+    fireEvent.click(await screen.findByRole("button", { name: "Start Live" }));
+    await screen.findByTestId("computer-live-bar");
 
     act(() => {
       for (const listener of capsuleActionListeners) {
@@ -3962,10 +3995,13 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       });
       await computer.transferMode("cs-fx-1", { mode: "live", liveSubMode: "guide" });
     });
-    const mic = await screen.findByRole("button", { name: "Microphone" });
-    const loop = screen.getByTestId("computer-live-loop-toggle");
-    fireEvent.click(loop);
+    // The handoff strip starts compact. Use the same expand path as the operator.
+    fireEvent.click(await screen.findByRole("button", { name: "Expand toolbar" }));
+    const start = await screen.findByRole("button", { name: "Start Live" });
+    expect(screen.queryByRole("button", { name: "Microphone" })).toBeNull();
+    fireEvent.click(start);
     await screen.findByText("Sharing");
+    const mic = await screen.findByRole("button", { name: "Microphone" });
     expect(getUserMedia).not.toHaveBeenCalled();
     expect(mic.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(mic);
@@ -3983,21 +4019,23 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     );
     expect(screen.getByTestId("computer-live-whisper").textContent).toBe("Which button?");
     expect(sendControl).not.toHaveBeenCalledWith(expect.objectContaining({ type: "input" }));
-    fireEvent.click(loop);
-    await waitFor(() => expect(loop.getAttribute("data-running")).toBe("false"));
+    fireEvent.click(screen.getByRole("button", { name: "Stop Live" }));
+    const restart = await screen.findByRole("button", { name: "Start Live" });
+    expect(screen.queryByTestId("computer-live-bar")).toBeNull();
     expect(stop).toHaveBeenCalled();
     expect(socket?.readyState).toBe(3);
-    fireEvent.click(loop);
+    fireEvent.click(restart);
     await screen.findByText("Sharing");
     expect(screen.queryByTestId("computer-live-whisper")).toBeNull();
     expect(getUserMedia).toHaveBeenCalledTimes(1);
-    fireEvent.click(mic);
-    await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("true"));
+    const newMic = screen.getByRole("button", { name: "Microphone" });
+    fireEvent.click(newMic);
+    await waitFor(() => expect(newMic.getAttribute("aria-pressed")).toBe("true"));
     await act(async () => {
       await computer.triggerBargeIn("cs-fx-1", "manual");
     });
-    await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("false"));
-    expect(mic.hasAttribute("disabled")).toBe(true);
+    await waitFor(() => expect(newMic.getAttribute("aria-pressed")).toBe("false"));
+    expect(newMic.hasAttribute("disabled")).toBe(true);
     expect(createdSockets.at(-1)?.readyState).toBe(3);
   });
 

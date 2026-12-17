@@ -269,7 +269,7 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
         maximizable: false,
         fullscreenable: false,
         skipTaskbar: true,
-        hasShadow: true,
+        hasShadow: false,
         show: false,
         webPreferences: expect.objectContaining({
           preload: "/app/out/preload/index.cjs",
@@ -402,6 +402,49 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
           marginTop: 14,
         }),
       ).toEqual({ x: 486, y: 39 });
+    });
+
+    it("dismisses only a confirmed stop, including without a Workbench update", () => {
+      vi.useFakeTimers();
+      const ctrl = createLiveCapsuleController({
+        preloadPath: "/app/out/preload/index.cjs",
+        platform: "darwin",
+        initialLocale: "en",
+        isQuitting: () => false,
+        onAction: vi.fn(),
+      });
+      try {
+        ctrl.show({ sessionId: "s-1", status: "guide" });
+        const first = {
+          source: "live_capsule" as const,
+          sessionId: "s-1",
+          triggeredAt: 1,
+          reason: "stop",
+          requestId: "one",
+        };
+        ctrl.applyEmergencyStop({ ...first, delivery: "pending" });
+        vi.advanceTimersByTime(2000);
+        expect(ctrl.isVisible()).toBe(true);
+        ctrl.applyEmergencyStop({ ...first, delivery: "unknown" });
+        vi.advanceTimersByTime(2000);
+        expect(ctrl.isVisible()).toBe(true);
+        const retry = { ...first, triggeredAt: 2, requestId: "two" };
+        ctrl.applyEmergencyStop({ ...retry, delivery: "pending" });
+        ctrl.applyEmergencyStop({ ...retry, delivery: "confirmed" });
+        vi.advanceTimersByTime(1200);
+        expect(ctrl.isVisible()).toBe(true);
+        ctrl.updateState({ status: "stopped" });
+        vi.advanceTimersByTime(400);
+        expect(ctrl.isVisible()).toBe(false);
+        ctrl.show({ sessionId: "s-1", status: "guide" });
+        ctrl.updateState({ status: "stopped" });
+        ctrl.show({ sessionId: "s-2", status: "act" });
+        vi.advanceTimersByTime(2000);
+        expect(ctrl.isVisible()).toBe(true);
+      } finally {
+        ctrl.dispose();
+        vi.useRealTimers();
+      }
     });
 
     it("supports full show, updateState, voice level clamping, scoped stops, hide, destroy, and dispose lifecycle", () => {
@@ -641,6 +684,9 @@ describe("Desktop Focusless Live Capsule (#T13) & Global Emergency Stop (#T5)", 
       expect(enHtml).toContain('lang="en"');
       expect(enHtml).toContain('data-appearance="light"');
       expect(enHtml).toContain("height: 56px");
+      expect(enHtml).toContain("box-shadow: var(--shadow)");
+      expect(enHtml).not.toContain("--stop-shadow");
+      expect(enHtml).toContain("#btn-write:disabled { display: none; }");
       expect(enHtml).toContain("border-radius: 9999px");
       expect(enHtml).toContain("prefers-reduced-motion: reduce");
       expect(enHtml).toContain("prefers-reduced-transparency: reduce");

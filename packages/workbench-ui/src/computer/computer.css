@@ -193,6 +193,53 @@
   color: var(--text);
 }
 
+.comp-live-launch {
+  color: var(--text);
+  background: color-mix(in oklab, var(--brand-accent) 7%, var(--raised));
+  border-color: color-mix(in oklab, var(--brand-accent) 15%, var(--hairline));
+  max-width: 150px;
+  flex: none;
+  font-weight: var(--weight-medium);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+.comp-live-launch .i {
+  color: var(--brand-accent);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-launch:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--brand-accent) 14%, var(--raised));
+  }
+}
+
+.comp-mob-pill .comp-live-launch {
+  position: relative;
+  height: 28px;
+  min-width: 34px;
+  max-width: 110px;
+  padding: 0 9px;
+  font-size: var(--text-caption);
+}
+
+.comp-mob-pill .comp-live-launch::after {
+  content: "";
+  position: absolute;
+  inset: -8px 0;
+}
+
+@container comp-pane (max-width: 620px) {
+  .comp-l1-bar .comp-live-launch,
+  .comp-mob-pill .comp-live-launch {
+    width: var(--comp-hud-target, 36px);
+    padding: 0;
+    justify-content: center;
+  }
+  .comp-live-launch .ell {
+    display: none;
+  }
+}
+
 .comp-l1-control {
   font-weight: var(--weight-semibold);
 }
@@ -2851,17 +2898,16 @@ button.comp-hud-stop {
   overflow: hidden;
 }
 
-@container comp-pane (max-width: 620px) {
+@container comp-pane (max-width: 720px) {
+  .comp-hud-grip {
+    display: none;
+  }
   .comp-l1-target-label {
-    max-width: 78px;
+    max-width: 62px;
   }
 }
 
-@container comp-pane (max-width: 520px) {
-  .comp-l1-target-label {
-    max-width: 66px;
-  }
-  .comp-hud-grip,
+@container comp-pane (max-width: 530px) {
   .comp-l1-stop > span {
     display: none;
   }
@@ -3739,8 +3785,7 @@ button.comp-hud-stop {
   border-radius: var(--radius-pill);
 }
 
-.comp-live-task-field:focus-within,
-.comp-live-engine-pill[aria-expanded="true"] {
+.comp-live-task-field:focus-within {
   box-shadow: inset 0 0 0 1px var(--brand-accent);
 }
 
@@ -3851,10 +3896,7 @@ button.comp-hud-stop {
   -webkit-backdrop-filter: blur(22px) saturate(1.45);
   backdrop-filter: blur(22px) saturate(1.45);
   border: 1px solid var(--glass-border);
-  box-shadow:
-    0 16px 38px -12px color-mix(in oklab, var(--text) 22%, transparent),
-    0 2px 10px -2px color-mix(in oklab, var(--text) 10%, transparent),
-    var(--glass-highlight);
+  box-shadow: var(--elevation-raised), var(--glass-highlight);
   contain: layout style;
   transition:
     background var(--motion-surface) var(--ease-standard),
@@ -3862,7 +3904,6 @@ button.comp-hud-stop {
     box-shadow var(--motion-surface) var(--ease-standard);
 }
 
-:root[data-appearance="dark"] .comp-live-bar,
 :root[data-appearance="dark"] .comp-live-whisper {
   background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 82%, var(--raised));
   box-shadow:
@@ -3950,18 +3991,10 @@ button.comp-hud-stop {
   pointer-events: none;
 }
 
-.comp-live-orb-core {
-  width: 11px;
-  height: 11px;
-  border-radius: var(--radius-round);
-  background: radial-gradient(circle at 36% 32%, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.14) 72%);
-  opacity: 0.78;
-}
-
 .comp-live-orb[aria-pressed="false"][data-state="idle"] {
   background: var(--inset);
   color: var(--text);
-  box-shadow: inset 0 0 0 1px var(--glass-border);
+  box-shadow: none;
 }
 
 .comp-live-orb:disabled {
@@ -4091,30 +4124,27 @@ button.comp-hud-stop {
 .comp-live-engine-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 26px;
+  gap: 6px;
+  min-height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--inset) 82%, transparent);
-  border: 1px solid var(--hairline);
-  font-size: var(--text-micro);
-  font-weight: var(--weight-semibold);
+  background: transparent;
+  border: 0;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
   color: var(--text);
   white-space: nowrap;
+  transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.comp-live-engine-pill.is-realtime {
-  border-color: color-mix(in oklab, var(--brand-accent) 34%, var(--hairline));
-  background: color-mix(in oklab, var(--brand-accent) 9%, var(--inset));
+.comp-live-engine-pill[aria-expanded="true"] {
+  background: var(--inset);
 }
 
-.comp-live-engine-sep {
-  color: var(--muted);
-}
-
-.comp-live-engine-state {
-  color: var(--secondary);
-  font-weight: var(--weight-medium);
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-engine-pill:hover:not(:disabled) {
+    background: var(--hover);
+  }
 }
 
 .comp-live-pill-badge {
@@ -4135,8 +4165,8 @@ button.comp-hud-stop {
   margin: 0;
   padding: 2px;
   border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--inset) 84%, transparent);
-  border: 1px solid var(--hairline);
+  background: var(--inset);
+  border: 0;
 }
 
 .comp-live-seg-btn {
@@ -4153,8 +4183,9 @@ button.comp-hud-stop {
 }
 
 .comp-live-seg-btn.is-active {
-  background: var(--button);
-  color: var(--button-text);
+  background: var(--raised);
+  color: var(--text);
+  box-shadow: var(--elevation-raised);
   font-weight: var(--weight-semibold);
 }
 
@@ -4204,9 +4235,14 @@ button.comp-hud-stop {
 }
 
 .comp-live-icon-btn.is-guide-test {
-  border-color: color-mix(in oklab, var(--status-accepted) 34%, var(--hairline));
-  background: color-mix(in oklab, var(--status-accepted) 10%, var(--raised));
-  color: var(--status-accepted);
+  border-color: transparent;
+  background: transparent;
+  color: var(--secondary);
+}
+
+.comp-live-icon-btn.is-guide-test[aria-pressed="true"] {
+  background: var(--inset);
+  color: var(--text);
 }
 
 .comp-live-action-btn {
@@ -4240,20 +4276,6 @@ button.comp-hud-stop {
   padding: 0 10px;
 }
 
-.comp-live-action-btn.is-promote {
-  border-color: transparent;
-  background: var(--button);
-  color: var(--button-text);
-  font-weight: var(--weight-semibold);
-}
-
-.comp-live-action-btn.is-loop-start {
-  border-color: transparent;
-  background: var(--button);
-  color: var(--button-text);
-  font-weight: var(--weight-semibold);
-}
-
 .comp-live-action-btn.is-loop-stop {
   border-color: transparent;
   background: var(--status-error);
@@ -4270,11 +4292,6 @@ button.comp-hud-stop {
     background: var(--hover);
     border-color: transparent;
     color: var(--text);
-  }
-  .comp-live-action-btn.is-promote:hover:not(:disabled),
-  .comp-live-action-btn.is-loop-start:hover:not(:disabled) {
-    background: var(--btn-primary-hover, color-mix(in oklab, var(--button) 88%, var(--text)));
-    border-color: transparent;
   }
   .comp-live-action-btn.is-loop-stop:hover:not(:disabled) {
     background: color-mix(in oklab, var(--status-error) 88%, var(--text));
@@ -4302,9 +4319,7 @@ button.comp-hud-stop {
     gap: 5px;
   }
   .comp-live-sep,
-  .comp-live-background-label,
-  .comp-live-engine-tier,
-  .comp-live-engine-sep {
+  .comp-live-background-label {
     display: none;
   }
   .comp-live-bar .comp-live-action-btn.is-ghost {
@@ -4368,6 +4383,7 @@ button.comp-hud-stop {
 
 @media (pointer: coarse) {
   .comp-live-seg-btn,
+  .comp-live-engine-pill,
   .comp-live-action-btn {
     min-height: 44px;
     height: auto;
@@ -4380,9 +4396,8 @@ button.comp-hud-stop {
   }
 }
 
-:root[data-pointer="coarse"] .comp-live-seg-btn,
-:root[data-pointer="coarse"] .comp-live-action-btn,
-.comp-live-dock-anchor[data-touch="true"] :is(.comp-live-seg-btn, .comp-live-action-btn) {
+:is(:root[data-pointer="coarse"], .comp-live-dock-anchor[data-touch="true"])
+  :is(.comp-live-seg-btn, .comp-live-action-btn, .comp-live-engine-pill) {
   min-height: 44px;
   height: auto;
   padding: 0 13px;

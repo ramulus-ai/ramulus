@@ -17,12 +17,13 @@ type TaskContext = {
   computer: ComputerClient;
   loop: ComputerLiveRunnerStatus | null;
   enabled: boolean;
+  compact: boolean;
   onStatus(status: ComputerLiveRunnerStatus): void;
 };
 
 /** Draft and receipt recovery stay in memory and belong to one Live run.
  * Never feed a dictated instruction to the remote keyboard. */
-export function useLiveTask({ session, hostName, computer, loop, enabled, onStatus }: TaskContext) {
+export function useLiveTask({ session, hostName, computer, loop, enabled, compact, onStatus }: TaskContext) {
   const api = useShell();
   const t = useT();
   const id = session?.id;
@@ -71,7 +72,6 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, onStat
     : loop?.model;
   const ready =
     active && (standard ? Boolean((agent || (!selected && template)) && !unavailable) : !!computer.sendLiveInstruction);
-  const expanded = open ?? (standard && !accepted && !loop?.instructionsSent);
   const conversation = useConversation(accepted && standard && active ? accepted.agentId : null);
   const message =
     accepted &&
@@ -241,6 +241,13 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, onStat
     degraded === "realtime_connect_failed_using_standard_mode" ||
     degraded === "realtime_direct_disabled_by_policy" ||
     (standard && loop?.requestedProvider !== "auto" && loop?.requestedProvider !== "standard_agent");
+  // Keep a draft, a user-opened field and recovery messages visible across rotation.
+  const expanded =
+    open ??
+    (standard &&
+      !accepted &&
+      !loop?.instructionsSent &&
+      (!compact || !!text || !!error || fallback || unavailable || missing));
   const panel =
     expanded && loop?.running && enabled && !session?.preempted && loop.state !== "paused" ? (
       <form
@@ -280,6 +287,7 @@ export function useLiveTask({ session, hostName, computer, loop, enabled, onStat
         <div className="comp-live-task-field">
           <input
             ref={field}
+            onFocus={() => setOpen(true)}
             value={text}
             maxLength={4000}
             disabled={!active || busy}
