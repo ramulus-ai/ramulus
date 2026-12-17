@@ -307,6 +307,7 @@ export interface PairHostFlowProps {
   onPaired?: ((key: string) => void) | undefined;
   onClose?: (() => void) | undefined;
   onSkip?: (() => void) | undefined;
+  confirmationNotice?: string | undefined;
 }
 
 function isAbortError(err: unknown): boolean {
@@ -528,6 +529,7 @@ export function PairHostFlow({
   onPairingChange,
   onClose,
   onSkip,
+  confirmationNotice,
 }: PairHostFlowProps) {
   const api = useShell();
   const remote = api.platform.remoteHosts;
@@ -1533,6 +1535,12 @@ export function PairHostFlow({
               ))}
             </div>
           </div>
+          {confirmationNotice ? (
+            <div className="notice att" role="alert">
+              <Icon name="info" cls="sm" />
+              <span>{confirmationNotice}</span>
+            </div>
+          ) : null}
 
           {inspected.invitation.routes.some((route) => route.kind === "relay") ? (
             <WizardToggleList>
@@ -2055,6 +2063,7 @@ export interface PairRemoteHostDialogOptions {
   initialInvite?: string;
   repairHostKey?: string;
   repairHostName?: string;
+  confirmationNotice?: string;
 }
 
 export function openPairRemoteHostDialog(
@@ -2075,6 +2084,7 @@ export function openPairRemoteHostDialog(
         initialInvite={opts.initialInvite}
         repairHostKey={opts.repairHostKey}
         repairHostName={opts.repairHostName}
+        confirmationNotice={opts.confirmationNotice}
         onPaired={(key) => opts.onPaired?.(key)}
         onClose={close}
       />

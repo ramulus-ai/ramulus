@@ -38,6 +38,7 @@ import {
   refreshCloudDirectoryAndHeal,
   setCloudHostStatusSnapshot,
   signOutCloudAccount,
+  unlockedCloudSyncLabel,
   useCloudAccountState,
 } from "../../model/use-cloud-account.ts";
 import { isRemoteOnlyPlatform } from "../../platform.ts";
@@ -133,8 +134,13 @@ export function RamulusAccountCard({
 
   const controlPlaneUrl = hostStatus?.controlPlaneUrl ?? providers?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
   const cloud = useMemo(
-    () => injectedClient ?? createCloudClient({ controlPlaneUrl }),
-    [injectedClient, controlPlaneUrl],
+    () =>
+      injectedClient ??
+      createCloudClient({
+        controlPlaneUrl,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
+      }),
+    [api.platform.distribution, injectedClient, controlPlaneUrl],
   );
 
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -214,14 +220,17 @@ export function RamulusAccountCard({
     }
     setLoadingHosts(true);
     try {
-      const list = await refreshCloudDirectoryAndHeal(api.host, { cloudClient: cloud });
+      const list = await refreshCloudDirectoryAndHeal(api.host, {
+        cloudClient: cloud,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
+      });
       setHosts(list);
     } catch {
       // Keep cached hosts cleanly on transient offline errors
     } finally {
       setLoadingHosts(false);
     }
-  }, [api.host, cloud, hostStatus?.bound, session]);
+  }, [api.host, api.platform.distribution, cloud, hostStatus?.bound, session]);
 
   useEffect(() => {
     void loadHostStatus();
@@ -572,6 +581,7 @@ export function RamulusAccountCard({
       await signOutCloudAccount(hasHostBindingApi ? api.host.client : undefined, {
         revokeRemoteHost: true,
         cloudClient: cloud,
+        ...(api.platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
       });
       setSession(null);
       setHosts([]);
@@ -592,7 +602,11 @@ export function RamulusAccountCard({
       const fresh = await ensureValidSession();
       if (!fresh) throw new Error("Sign in again to delete your account");
       await cloud.deleteAccount(fresh.accessToken);
-      saveStoredSyncKey(fresh.user.id, null);
+      saveStoredSyncKey(
+        fresh.user.id,
+        null,
+        api.platform.distribution === "nightly" ? { distribution: "nightly" } : undefined,
+      );
       if (hostStatus?.bound && api.host.client.unbindCloudAccount) {
         const st = await api.host.client.unbindCloudAccount({ revokeRemote: false }).catch(() => null);
         if (st) {
@@ -653,7 +667,7 @@ export function RamulusAccountCard({
 
   const syncBadgeLabel =
     acct.syncState === "unlocked"
-      ? t("cloudSync.unlockedBadge")
+      ? t(unlockedCloudSyncLabel(acct))
       : acct.syncState === "locked"
         ? t("cloudSync.lockedBadge")
         : acct.syncState === "error"

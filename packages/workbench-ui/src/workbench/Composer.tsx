@@ -66,7 +66,7 @@ import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../
 import { panes } from "../state/layout.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
+import { isTabSwitchShortcut, resolveShortcutEvent } from "../state/shortcuts.ts";
 import {
   type ComposerPrefs,
   composerOf,
@@ -758,7 +758,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     execId ?? executors[0]?.id,
   );
   const catalog = useActiveExecutorCatalog(exec, !hidden, {
-    hydrate: (!!model.modelId && !model.model) || trigger?.kind === "/" || /^\s*\/model\b/i.test(draft),
+    hydrate: true,
   });
   useEnsureDeferredSnapshot(!hidden && (trigger?.kind === "/" || /^\s*\//.test(draft)));
 
@@ -2368,8 +2368,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const hasBlockedBanner = Boolean(
     p.blocked || showReadiness || (submission.pending && !sending) || submission.error || configureError,
   );
+  const hasReference = editorText.includes("ramulus://");
   const visuallyCompact =
-    compact && !goalMode && voiceDictation.phase === "idle" && !hasBlockedBanner && materials.length === 0;
+    compact &&
+    !goalMode &&
+    !hasReference &&
+    voiceDictation.phase === "idle" &&
+    !hasBlockedBanner &&
+    materials.length === 0;
   compactExpandStateRef.current = {
     visuallyCompact,
     restingCapsule: visuallyCompact && !expanded && !hardBlocked,
@@ -2505,7 +2511,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
           data-compact={compact && !goalMode && voiceDictation.phase === "idle" ? "auto" : "off"}
-          data-expanded={compact && expanded ? "true" : undefined}
+          data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
           data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
           data-has-draft={draft.trim().length > 0 ? "true" : undefined}
           data-has-materials={imageMaterials.length > 0 || chipMaterials.length > 0 ? "true" : undefined}
@@ -2948,6 +2954,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
           <ComposerEditor
             ref={editorRef}
+            workspaceId={p.workspaceId}
             value={editorText}
             tokens={editorMentions}
             className={editorExpanded && previewMode ? "is-hidden" : undefined}
@@ -3015,6 +3022,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               if (trigger && filtered.length) {
                 const safeSel = Math.min(trigger.sel, filtered.length - 1);
                 if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  if (isTabSwitchShortcut(e, api.ui.getState().prefs.shortcuts)) return false;
                   e.preventDefault();
                   const d = e.key === "ArrowDown" ? 1 : -1;
                   const nextSel = (safeSel + d + filtered.length) % filtered.length;
@@ -3026,7 +3034,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   });
                   return true;
                 }
-                if (e.key === "Enter" || e.key === "Tab") {
+                if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
                   e.preventDefault();
                   const hit = filtered[safeSel];
                   if (hit) pickCandidate(hit);
