@@ -147,8 +147,8 @@ function isScrollerPinned(scroller: HTMLElement, sh: number, ch: number, top: nu
   return maxTop - top <= 24;
 }
 
-// Guard GPU `.scrollInner` translation against large distances from the tail (e.g. sending from
-// a history window in a virtualized thread): translating `.col` by thousands
+// Guard GPU `.scrollInner` translation against large distances from the tail (e.g. sending
+// while scrolled far up in a virtualized thread): translating `.col` by thousands
 // of pixels would push mounted rows off-screen into blank void, whereas `finishDockSession` still
 // commits `scroller.scrollTop = maxTop` atomically once the keyboard settles.
 function isWithinScrollTrackRange(sh: number, ch: number, top: number): boolean {
@@ -353,6 +353,12 @@ interface CapturedSurface {
   trackScrollGpu: boolean;
   userScrolled: boolean;
   onUserScroll: (() => void) | null;
+}
+
+// A drag can detach the thread before the first scroll event, including
+// during the grace period for programmatic keyboard or virtualizer writes.
+function stillPinned(surface: CapturedSurface): boolean {
+  return surface.wasPinned && !surface.userScrolled && surface.scroller?.dataset.pin !== "reading";
 }
 
 function createDockSurfaceEntry({
@@ -917,9 +923,10 @@ export function createKeyboardMotionController({
       const threadWrittenAt = Number(ds?.threadScrollWriteAt || 0);
       const virtWrittenAt = Number(ds?.virtScrollWriteAt || 0);
       if (
-        (kbWrittenAt && now - kbWrittenAt < 120) ||
-        (threadWrittenAt && now - threadWrittenAt < 120) ||
-        (virtWrittenAt && now - virtWrittenAt < 120)
+        ds?.pin !== "reading" &&
+        ((kbWrittenAt && now - kbWrittenAt < 120) ||
+          (threadWrittenAt && now - threadWrittenAt < 120) ||
+          (virtWrittenAt && now - virtWrittenAt < 120))
       ) {
         return;
       }
@@ -1040,9 +1047,7 @@ export function createKeyboardMotionController({
     }
 
     const pinnedScrollers = syncPinnedScroll
-      ? cur.surfaces
-          .filter((s) => s.scroller && s.wasPinned && s.scroller.dataset.pin !== "reading" && !s.userScrolled)
-          .map((s) => s.scroller as HTMLElement)
+      ? cur.surfaces.filter((s) => s.scroller && stillPinned(s)).map((s) => s.scroller as HTMLElement)
       : [];
 
     if (commitKb) commitAndTrack(commitKb);
@@ -1242,7 +1247,7 @@ export function createKeyboardMotionController({
         }
       }
 
-      if (s.scrollInner && s.trackScrollGpu && !s.userScrolled) {
+      if (s.scrollInner && s.trackScrollGpu && stillPinned(s)) {
         const scrollShift = scrollShiftFor(s, deltaLift);
         const startScrollY = fromScrollYs[i] ?? 0;
         const endScrollY = -scrollShift;
@@ -1318,7 +1323,7 @@ export function createKeyboardMotionController({
         s.paneClipEl.style.clipPath =
           clip > 0 ? `inset(0px 0px ${clip.toFixed(2)}px 0px round var(--radius-card))` : "";
       }
-      if (s.scrollInner && s.trackScrollGpu && !s.userScrolled) {
+      if (s.scrollInner && s.trackScrollGpu && stillPinned(s)) {
         const shift = scrollShiftFor(s, deltaLift);
         const scrollShift = closing ? Math.min(Math.abs(cur.closeScrollDeltas[i] ?? 0), shift) : shift;
         s.scrollInner.style.transform = scrollShift > 0 ? `translate3d(0, ${-scrollShift}px, 0)` : "";
@@ -1381,7 +1386,7 @@ export function createKeyboardMotionController({
       if (s.scroller && s.scrollInner) {
         const newCh = s.scroller.clientHeight;
         const newSh = s.scroller.scrollHeight;
-        if (s.wasPinned) {
+        if (stillPinned(s)) {
           const nextTop = Math.max(0, newSh - newCh);
           s.scroller.dataset.kbScrollWriteAt = nowStr;
           s.scroller.scrollTop = nextTop;
@@ -1391,7 +1396,7 @@ export function createKeyboardMotionController({
         s.ch0 = newCh;
         s.sh0 = contentExtent(s.scroller, s.scrollInner, newCh);
         s.top0 = newScrollTop;
-        s.trackScrollGpu = s.wasPinned && isWithinScrollTrackRange(s.sh0, s.ch0, s.top0);
+        s.trackScrollGpu = stillPinned(s) && isWithinScrollTrackRange(s.sh0, s.ch0, s.top0);
       }
       scrollDeltas.push(scrollDelta);
       if (Math.abs(dockDelta) >= 1 || s.draft?.trim) anyMoved = true;

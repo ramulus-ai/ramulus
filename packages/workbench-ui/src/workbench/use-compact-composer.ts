@@ -293,7 +293,8 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       setCompact(true);
       return;
     }
-    const pane = composer.closest<HTMLElement>(".pane-body");
+    // Create lives outside Stage. Its preview must follow the same short-pane threshold as the thread.
+    const pane = composer.closest<HTMLElement>(".pane-body, .mob-create-stage");
     const app = composer.closest<HTMLElement>(".app");
     const measure = () => {
       const width = composer.clientWidth;
@@ -566,6 +567,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     const shift = Math.max(0, growth - gap);
     const layoutPreShift = Math.max(0, growth - shift);
     composer.dataset.morphing = "true";
+    composer.style.setProperty("--composer-morph-height", `${fullHeight / zoom}px`);
     shiftTarget.style.marginTop = `${baseMarginTop - shift}px`;
     const scrollTopAfter = scroller?.scrollTop ?? 0;
     const layout = expanded ? to : reuseFold ? from : measureShape(composer);
@@ -805,6 +807,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       middle.remove();
       surface.style.clipPath = originalClip;
       shiftTarget.style.marginTop = margin;
+      composer.style.removeProperty("--composer-morph-height");
       delete composer.dataset.morphing;
       if (
         !opts?.aborted &&

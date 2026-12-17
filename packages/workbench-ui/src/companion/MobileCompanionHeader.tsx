@@ -1,6 +1,7 @@
 import type { CompanionPublicMessage, CompanionStreamPhase, CompanionSummary, CompanionTurn } from "@ramulus/core";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { companionCopyItems } from "../model/entity-copy.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { useWebUpdateAttention } from "../shell/UpdateNotice.tsx";
@@ -24,7 +25,7 @@ interface MobileCompanionHeaderProps {
   quiet: boolean;
   voice: ReturnType<typeof useCompanionVoice>;
   messages: readonly CompanionPublicMessage[];
-  onOpenNavigation: () => void;
+  onBack: () => void;
   onSearch: () => void;
 }
 
@@ -38,7 +39,7 @@ export function MobileCompanionHeader({
   quiet,
   voice,
   messages,
-  onOpenNavigation,
+  onBack,
   onSearch,
 }: MobileCompanionHeaderProps) {
   const api = useShell();
@@ -46,7 +47,6 @@ export function MobileCompanionHeader({
   const locale = useLocale();
   const { companionId, appearance, name } = companion;
   const updateAttention = useWebUpdateAttention();
-  const drawerOpen = useUi((s) => s.sheet);
   const status = resolveCompanionDisplayStatus(companion, { phase, online, quiet, pendingPermissions });
   const inspectorOpen = useUi((s) => s.rightSheet);
   const pose = useLiveCompanionPose(companionId, status.pose, turns);
@@ -84,6 +84,7 @@ export function MobileCompanionHeader({
         run: () => openCompanionViewTab(api, "settings", { companionId }),
       },
     );
+    items.push({ sep: true }, ...companionCopyItems(api, companion), { sep: true });
     const last = messages.findLast((msg) => msg.role === "companion" && msg.text.trim());
     if (voice.speakingMessageId) {
       items.push({ label: t("companion.voice.stop"), icon: "stop", run: voice.stopSpeaking });
@@ -106,28 +107,16 @@ export function MobileCompanionHeader({
       <button
         type="button"
         className="companion-mobile-control"
-        data-act="toggle-left"
-        aria-expanded={drawerOpen}
-        aria-haspopup="dialog"
-        aria-controls={drawerOpen ? "companion-navigation" : undefined}
-        aria-label={t("companion.switcher.label")}
         aria-description={updateAttention ? t("updater.ready") : undefined}
+        data-act="companion-back"
+        aria-label={t("mobile.back")}
         onClick={() => {
           triggerHaptic(api.platform, api.ui, "selection");
-          onOpenNavigation();
+          onBack();
         }}
       >
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeLinecap="round"
-          strokeWidth="2.1"
-        >
-          <path d="M4 8h16M4 16h11" />
-        </svg>
         {updateAttention ? <span className="mob-att-dot" data-tone="update" aria-hidden="true" /> : null}
+        <Icon name="back" />
       </button>
 
       <div className="companion-mobile-person">

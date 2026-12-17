@@ -155,6 +155,7 @@ const REQUIRED_BRAND_ICONS = [
   "ramulus-tray-light-offline.png",
 ] as const;
 const OPTIONAL_BRAND_ICONS = ["ramulus-mark-light.png", "ramulus-app-obsidian.png"] as const;
+const NIGHTLY_BRAND_ICON = "ramulus-app-nightly.png";
 
 export function stageBrandIcons(resourcesDir: string): string[] {
   const brandDir = resolve(repoRoot, "design/assets/brand");
@@ -174,6 +175,13 @@ export function stageBrandIcons(resourcesDir: string): string[] {
     const src = join(brandDir, filename);
     if (!existsSync(src)) continue;
     const dest = join(resourcesDir, filename);
+    copyFileSync(src, dest);
+    staged.push(dest);
+  }
+  if (process.env.RAMULUS_DISTRIBUTION === "nightly") {
+    const src = join(brandDir, NIGHTLY_BRAND_ICON);
+    if (!existsSync(src)) throw new Error(`Required Nightly icon not found at ${src}`);
+    const dest = join(resourcesDir, NIGHTLY_BRAND_ICON);
     copyFileSync(src, dest);
     staged.push(dest);
   }
@@ -638,6 +646,7 @@ function writeHostBuildManifest(
     schemaVersion: 1,
     distribution,
     releaseVersion,
+    ...(process.env.RAMULUS_BUILD_SHA ? { buildSha: process.env.RAMULUS_BUILD_SHA } : {}),
     desktopHostProtocol: DESKTOP_HOST_PROTOCOL,
     hostEntry: hashFile(hostEntryOut),
     supervisor: hashFile(join(hostOutDir, "supervisor.mjs")),
@@ -674,9 +683,23 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
   mkdirSync(hostOutDir, { recursive: true });
   mkdirSync(cliOutDir, { recursive: true });
 
-  const esmRequireBanner =
-    'import { createRequire as __ramulusCreateRequire } from "node:module"; const require = __ramulusCreateRequire(import.meta.url);';
   const releaseVersion = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
+  const nightly = releaseVersion.includes("-nightly.");
+  const buildSha = process.env.RAMULUS_BUILD_SHA;
+  if (nightly && !/^[a-f0-9]{40}$/.test(buildSha ?? ""))
+    throw new Error("Nightly Host packaging requires a full build SHA");
+  // The bundled CLI and Host can be launched directly, outside the Desktop process.
+  // Seed their runtime environment before any bundled module reads paths or identity.
+  const stamp = nightly
+    ? JSON.stringify({
+        RAMULUS_RELEASE_VERSION: releaseVersion,
+        RAMULUS_DISTRIBUTION: "nightly",
+        RAMULUS_BUILD_SHA: buildSha,
+      })
+    : null;
+  const esmRequireBanner =
+    'import { createRequire as __ramulusCreateRequire } from "node:module"; const require = __ramulusCreateRequire(import.meta.url);' +
+    (stamp ? `Object.assign(process.env, ${stamp});` : "");
   const releaseDefines = { "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion) };
 
   esbuild.buildSync({
@@ -765,6 +788,15 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
   mkdirSync(hostNodeModules, { recursive: true });
   for (const pkgName of NATIVE_HOST_PACKAGES) {
     copyHostNativePackage(pkgName, hostRequire, hostNodeModules);
+  }
+  // Ship just the Node bridge. Voice models and shared libraries stay in the managed runtime.
+  const voicePackage = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
+  if (JSON.parse(readFileSync(join(hostRoot, "package.json"), "utf8")).optionalDependencies?.[voicePackage]) {
+    const target = join(hostNodeModules, voicePackage);
+    mkdirSync(target, { recursive: true });
+    for (const file of ["package.json", "sherpa-onnx.node"]) {
+      copyFileSync(hostRequire.resolve(`${voicePackage}/${file}`), join(target, file));
+    }
   }
 
   if (existsSync(join(cliRoot, "src/main.ts"))) {
@@ -961,6 +993,7 @@ export function assembleLocalMacApp(
     process.env.RAMULUS_DESKTOP_BUNDLE_OUT?.trim() || join(desktopRoot, "dist", `mac-${process.arch}`),
   );
   const appPath = join(outBase, "Ramulus.app");
+  const previousSigning = inspectBundleSigningRequirement(appPath);
   rmSync(appPath, { recursive: true, force: true });
   mkdirSync(outBase, { recursive: true });
   cpSync(electronApp, appPath, { recursive: true, verbatimSymlinks: true });
@@ -1077,6 +1110,7 @@ export function assembleLocalMacApp(
   const resolvedSigning = resolveMacSigningIdentity({
     env: process.env,
     platform: process.platform,
+    previousRequirement: previousSigning?.designatedRequirement,
     matchingTeamId: installedSigning?.developerIdTeamId ?? undefined,
   });
   const entitlementsPath = resolve(desktopRoot, "build/entitlements.mac.plist");
@@ -1099,7 +1133,7 @@ export function assembleLocalMacApp(
       installedSigning.designatedRequirement !== signed.designatedRequirement
     ) {
       console.warn(
-        `[bundle-computer] warning: local bundle Designated Requirement differs from installed ${installedAppPath}; replacing it will invalidate existing macOS TCC grants until re-authorized. Set APPLE_SIGNING_IDENTITY to match if you want to preserve grants.`,
+        `[bundle-computer] Local signing differs from ${installedAppPath}. macOS may request permission when switching builds. Use a consistent signing identity for both when possible.`,
       );
     }
     result = {

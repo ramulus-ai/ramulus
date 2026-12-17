@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
+import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import { outboxStore } from "../state/outbox-store.ts";
@@ -20,6 +21,54 @@ afterEach(() => {
 });
 
 describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock convergence", () => {
+  it.each(["w-main", "companionfs_companion-ramulus"])(
+    "pastes references into %s and restores them without rewriting code",
+    async (workspaceId) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client);
+      const onChange = vi.fn();
+      const view = (value: string) => (
+        <HostProvider store={store}>
+          <ComposerEditor
+            value={value}
+            workspaceId={workspaceId}
+            ariaLabel="Input"
+            placeholder="Type"
+            onChange={onChange}
+          />
+        </HostProvider>
+      );
+      const { container, rerender, unmount } = render(view(""));
+      try {
+        store.start();
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        const editor = container.querySelector(".composer-editor")!;
+        const paste = (text: string) => {
+          const event = new Event("paste", { bubbles: true, cancelable: true });
+          Object.defineProperty(event, "clipboardData", {
+            value: { files: [], items: [], getData: (type: string) => (type === "text/plain" ? text : "") },
+          });
+          fireEvent(editor, event);
+        };
+        fireEvent.focus(editor);
+        paste("a-wiki");
+        paste("ramulus://file/w-main/README.md#L2C3-L7");
+        expect(editor.querySelectorAll(".inline-material")).toHaveLength(2);
+        const text = onChange.mock.lastCall?.[0] as string;
+        expect(text.trim()).toBe("ramulus://agent/a-wiki ramulus://file/w-main/README.md#L2C3-L7");
+        expect(onChange.mock.lastCall?.[1]).toContainEqual(expect.objectContaining({ kind: "agent", ref: "a-wiki" }));
+        rerender(view("other"));
+        rerender(view(`${text}\n\`ramulus://agent/a-wiki\`\n~~~\nramulus://agent/a-wiki\n~~~`));
+        expect(editor.querySelectorAll(".inline-material")).toHaveLength(2);
+        expect(editor.textContent).toContain("README.md:2:3-7");
+      } finally {
+        unmount();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("keeps mentions in unchanged paragraphs isolated from callers while editing and deduplicating later text", () => {
     const ref = createRef<ComposerEditorHandle>();
     const onChange = vi.fn();
@@ -125,7 +174,40 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(miss).toBe(-1);
   });
 
-  it("keeps phone tools in a single strip with voice, queue and stop alongside the draft", async () => {
+  it("opens a compact draft without leaving the message being read", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      const composer = input.closest<HTMLElement>(".composer")!;
+      const scroller = composer.closest(".conv")!.querySelector<HTMLElement>(".scroll")!;
+      Object.defineProperty(composer, "clientWidth", { configurable: true, value: 350 });
+      Object.defineProperties(scroller, {
+        clientHeight: { configurable: true, value: 500 },
+        scrollHeight: { configurable: true, value: 1800 },
+      });
+      composer.closest<HTMLElement>(".app")!.dataset.tier = "mobile";
+      await waitFor(() => expect(composer.dataset.compact).toBe("auto"));
+      act(() => input.blur());
+      await waitFor(() => expect(composer.dataset.expanded).toBeUndefined());
+      fireEvent.wheel(scroller, { deltaY: -400 });
+      scroller.scrollTop = 900;
+      fireEvent.scroll(scroller);
+      expect(scroller.dataset.pin).toBe("reading");
+      act(() => input.focus());
+      await waitFor(() => expect(composer.dataset.expanded).toBe("true"));
+      expect(scroller.dataset.pin).toBe("reading");
+      expect(scroller.scrollTop).toBe(900);
+    } finally {
+      cleanup();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps phone tools in a single strip with voice, Live, queue and stop alongside the draft", async () => {
     const prevWidth = window.innerWidth;
     const prevHeight = window.innerHeight;
     const viewport = (width: number, height: number) => {
@@ -165,11 +247,16 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
 
       act(() => store.stop());
       await waitFor(() => expect(composer.querySelector(".is-preparing")).toBeTruthy());
+      expect(composer.querySelector(".composer-live-btn")).toBeNull();
       expect(composer.querySelectorAll(".voice-btn")).toHaveLength(1);
       expect(composer.querySelector(".cbar > .r .voice-btn")).toBeTruthy();
       expect(composer.querySelector(".send-alt, .stopb")).toBeNull();
       act(() => store.start());
       await waitFor(() => expect(composer.querySelector(".send-alt")).toBeTruthy());
+      expect(composer.querySelector(".composer-live-btn")).toBeNull();
+      fireEvent.click(composer.querySelector<HTMLButtonElement>("[data-composer-add]")!);
+      expect(await screen.findByRole("menuitem", { name: "实时协同" })).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
       expect(composer.querySelector(".cbar > .r .voice-btn")).toBeTruthy();
       expect(composer.querySelectorAll(".voice-btn")).toHaveLength(1);
       expect(composer.querySelector(".composer-editor")).toBe(input);

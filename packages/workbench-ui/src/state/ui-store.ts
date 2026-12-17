@@ -558,6 +558,7 @@ export interface Prefs {
   locale: LocalePreference;
   /** Default opening behavior for Workbench jumps and auxiliary views (`split` vs `tab`, Settings › General). */
   openMode: OpenMode;
+  webLinks: "auto" | "internal" | "external";
   /** Maximum visible rows in each pane's tab strip on this device. */
   tabRows: 1 | 2 | 3;
   /** Close Workbench conversation tabs when their Agent is archived. */
@@ -588,6 +589,9 @@ export interface Prefs {
   prefsSyncRevision: number;
   /** Host ID whose `prefsSyncRevision` is tracked locally (prevents cross-Host revision collisions). */
   prefsSyncHostId: string | null;
+  /** Local edit time covered by the last acknowledged Host revision. */
+  prefsSyncAcknowledgedAt: number;
+  prefsSyncNeedsReview: boolean;
 }
 
 /** Per-composer target (a draft tab key or `agent:<id>`): settings chosen before sending. */
@@ -836,6 +840,8 @@ export type ComputerHudAnchor = "left" | "center" | "right";
 type ComputerModifierMapMode = "smart" | "raw";
 
 export interface ComputerLocalPrefs {
+  /** Explicit, device-local notes only. Scoped to Host, epoch, grant and workspace. */
+  liveNotes?: Record<string, { instructions: string; memory: string }>;
   touchMode: ComputerTouchMode | null;
   hintSeen: boolean;
   dockSide: "left" | "right";
@@ -989,7 +995,10 @@ export interface UiState {
   selectedCompanionRef: CompanionRef | null;
   /** Session-only: turn whose detail page is open in the Companion right sidebar. */
   companionPeekRunId: string | null;
-  companionActiveMatterSlug: string | null;
+  /** Addressed by the same Host-scoped companion ID as its conversation draft. */
+  companionTalkTargets: Record<string, string | null>;
+  /** Browsing the notes never retargets a conversation. */
+  matterPreview: Record<string, string | null>;
   /** Plans destination source filter (`all` | `workbench` | `companion`). */
   plansSourceFilter: PlansSourceFilter;
   /** Persisted: whether the user has finished or skipped the first-run onboarding walkthrough. */
@@ -997,7 +1006,7 @@ export interface UiState {
   /** Persisted: one-time contextual coach-mark hints already acknowledged by the user. */
   seenHints: Record<string, boolean>;
   /** Session-only: back/forward history. */
-  nav: { stack: { dest: DestId; key: string | null }[]; i: number };
+  nav: { stack: { dest: DestId; key: string | null; scope?: string; paneId?: string }[]; i: number };
   /** Session-only: the left tree is open as a temporary sheet (`medium-sheet`). */
   sheet: boolean;
   /** Session-only: the right inspector is open as a temporary sheet (`medium-sheet` / `mobile`). */
@@ -1066,6 +1075,7 @@ export function defaultPrefs(): Prefs {
     lowBandwidthMode: "auto",
     locale: DEFAULT_LOCALE_PREFERENCE,
     openMode: "split",
+    webLinks: "auto",
     tabRows: 2,
     closeTabsOnArchive: true,
     sendBusy: "steer",
@@ -1081,6 +1091,8 @@ export function defaultPrefs(): Prefs {
     prefsUpdatedAt: 0,
     prefsSyncRevision: 0,
     prefsSyncHostId: null,
+    prefsSyncAcknowledgedAt: 0,
+    prefsSyncNeedsReview: false,
   };
 }
 
@@ -1364,6 +1376,7 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
     lowBandwidthMode: isLowBandwidthMode(p.lowBandwidthMode) ? p.lowBandwidthMode : fallback.lowBandwidthMode,
     locale,
     openMode: isOpenMode(p.openMode) ? p.openMode : fallback.openMode,
+    webLinks: p.webLinks === "external" || p.webLinks === "internal" ? p.webLinks : "auto",
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
     sendBusy,
@@ -1390,6 +1403,13 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
       typeof p.prefsSyncRevision === "number" && Number.isFinite(p.prefsSyncRevision) && p.prefsSyncRevision >= 0
         ? Math.floor(p.prefsSyncRevision)
         : fallback.prefsSyncRevision,
+    prefsSyncAcknowledgedAt:
+      typeof p.prefsSyncAcknowledgedAt === "number" &&
+      Number.isSafeInteger(p.prefsSyncAcknowledgedAt) &&
+      p.prefsSyncAcknowledgedAt >= 0
+        ? p.prefsSyncAcknowledgedAt
+        : 0,
+    prefsSyncNeedsReview: p.prefsSyncNeedsReview === true,
     prefsSyncHostId:
       p.prefsSyncHostId === null
         ? null
@@ -1426,7 +1446,7 @@ export function syncedPrefsEqual(a: Prefs, b: Prefs): boolean {
 /**
  * Extracts strictly portable preferences into a Host-syncable document.
  * Excludes all device/OS/viewport-local settings: appearance (light/dark), locale, notifications/DND,
- * shortcuts, openMode, sendKey, tabRows, zoom/glass/textScale/cornerFit/fontSmoothing, rail.visible/showGuide,
+ * shortcuts, openMode, webLinks, sendKey, tabRows, zoom/glass/textScale/cornerFit/fontSmoothing, rail.visible/showGuide,
  * typography sizes/density/readingWidth/custom OS fonts, editor sizes/diffLayout, terminal OS/sizes/scrollback,
  * per-device Full-Access confirmations & remote-host protection, and Host-authoritative autoResume.
  */
@@ -1661,6 +1681,7 @@ export function exportPreferencesBundle(prefs: Prefs, browserSettings?: BrowserS
 }
 
 export interface ParsedPreferencesBundle {
+  skippedFields: string[];
   prefs: Prefs;
   browserSettings: BrowserSettings | null;
   summary: {
@@ -1675,7 +1696,11 @@ export interface ParsedPreferencesBundle {
   };
 }
 
-export function parsePreferencesBundle(rawText: string, base: Prefs): ParsedPreferencesBundle | null {
+export function parsePreferencesBundle(
+  rawText: string,
+  base: Prefs,
+  browserBase = defaultBrowserSettings(),
+): ParsedPreferencesBundle | null {
   try {
     const parsed = JSON.parse(rawText) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
@@ -1686,7 +1711,35 @@ export function parsePreferencesBundle(rawText: string, base: Prefs): ParsedPref
         : rec.data && typeof rec.data === "object" && !Array.isArray(rec.data)
           ? rec.data
           : null;
-    if (!rawPrefs) return null;
+    if (!rawPrefs || (rec.version !== undefined && rec.version !== 1)) return null;
+    const skippedFields: string[] = [];
+    const reportUnknown = (value: object, fields: object, prefix = "") => {
+      for (const key of Object.keys(value)) if (!Object.hasOwn(fields, key)) skippedFields.push(prefix + key);
+    };
+    reportUnknown(rec, {
+      format: true,
+      version: true,
+      exportedAt: true,
+      prefs: true,
+      data: true,
+      updatedAt: true,
+      browserSettings: true,
+    });
+    const supported = extractSyncedPrefs(defaultPrefs(), 0).data;
+    reportUnknown(rawPrefs, supported);
+    for (const [key, value] of Object.entries(rawPrefs)) {
+      const shape = supported[key];
+      if (
+        Object.hasOwn(supported, key) &&
+        shape &&
+        typeof shape === "object" &&
+        !Array.isArray(shape) &&
+        value &&
+        typeof value === "object"
+      ) {
+        reportUnknown(value, shape, `${key}.`);
+      }
+    }
     const merged = applySyncedPrefs(base, {
       version: 1,
       updatedAt: Date.now(),
@@ -1694,12 +1747,14 @@ export function parsePreferencesBundle(rawText: string, base: Prefs): ParsedPref
     });
     let browserSettings: BrowserSettings | null = null;
     if (rec.browserSettings && typeof rec.browserSettings === "object" && !Array.isArray(rec.browserSettings)) {
-      browserSettings = sanitizeBrowserSettings(rec.browserSettings);
+      reportUnknown(rec.browserSettings, browserBase, "browserSettings.");
+      browserSettings = sanitizeBrowserSettings({ ...browserBase, ...rec.browserSettings });
     }
     const customShortcutsCount = Object.keys(merged.shortcuts.bindings).length;
     const hasRailCustomization = isRailCustomized(merged.rail);
     const hasTypographyCustomization = isTypographyCustomized(merged.typography);
     return {
+      skippedFields,
       prefs: merged,
       browserSettings,
       summary: {
@@ -1798,7 +1853,8 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   computerPrefs: true,
   companionView: true,
   selectedCompanionRef: true,
-  companionActiveMatterSlug: true,
+  companionTalkTargets: true,
+  matterPreview: true,
   plansSourceFilter: true,
   onboarded: true,
   seenHints: true,
@@ -1862,6 +1918,16 @@ function extractPersistedUiState(state: UiState): PersistedUiState {
     out[k] = k === "open" ? boundOpenMap(state.open) : state[k];
   }
   return out as PersistedUiState;
+}
+
+function restoreTalkTargets(saved: Partial<UiState>): UiState["companionTalkTargets"] {
+  if (saved.companionTalkTargets)
+    return Object.fromEntries(
+      Object.entries(saved.companionTalkTargets).filter(([, v]) => typeof v === "string" || v === null),
+    );
+  // Older clients kept a single target. Unscoped selections belonged to the primary Companion.
+  const legacy = "companionActiveMatterSlug" in saved ? saved.companionActiveMatterSlug : null;
+  return typeof legacy === "string" ? { [saved.selectedCompanionRef?.companionId ?? "-"]: legacy } : {};
 }
 
 function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiState): UiState {
@@ -2025,7 +2091,10 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           }
         : null,
     companionPeekRunId: null,
-    companionActiveMatterSlug: typeof p.companionActiveMatterSlug === "string" ? p.companionActiveMatterSlug : null,
+    matterPreview: Object.fromEntries(
+      Object.entries(p.matterPreview ?? {}).filter(([, v]) => typeof v === "string" || v === null),
+    ),
+    companionTalkTargets: restoreTalkTargets(persisted),
     plansSourceFilter:
       p.plansSourceFilter === "workbench" || p.plansSourceFilter === "companion" || p.plansSourceFilter === "all"
         ? p.plansSourceFilter
@@ -2126,7 +2195,8 @@ export function createUiStore(
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
-    companionActiveMatterSlug: null,
+    companionTalkTargets: {},
+    matterPreview: {},
     plansSourceFilter: "all",
     onboarded: false,
     seenHints: {},
@@ -2292,6 +2362,7 @@ export function createUiStore(
         cornerFit: cur.prefs.cornerFit,
         fontSmoothing: cur.prefs.fontSmoothing,
         openMode: cur.prefs.openMode,
+        webLinks: cur.prefs.webLinks,
         tabRows: cur.prefs.tabRows,
         rail: {
           ...merged.prefs.rail,

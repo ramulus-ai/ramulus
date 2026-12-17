@@ -25,6 +25,7 @@ import { createBrowserFullscreen } from "./browser-fullscreen.ts";
 export type PlatformKind = "web" | "desktop" | "mobile";
 
 export type DesktopMenuAction =
+  | "computer-live"
   | "new-agent"
   | "new-terminal"
   | "new-browser"
@@ -175,10 +176,37 @@ export interface DesktopUpdateStatus {
   /** The current release will install automatically only when Desktop actually quits. */
   installOnQuit?: boolean;
   message?: string | null;
-  channel: "stable" | "beta";
+  channel: "stable" | "beta" | "nightly";
   urgency?: "normal" | "important";
   releaseSummary?: string;
+  /** Source SHA for the selected immutable Nightly update, when available. */
+  availableBuildSha?: string;
+  /** Durable local confirmation for the most recent Nightly Desktop install attempt. */
+  upgradeAttempt?: DesktopUpgradeAttempt;
   shouldNotify?: boolean;
+}
+
+export type DesktopUpgradeResult = "pending" | "success" | "unchanged" | "unexpected" | "unknown";
+export type DesktopUpgradeHostHealth = "healthy" | "unavailable" | "not-applicable" | "unknown";
+export type DesktopUpgradeChannel = "stable" | "beta" | "nightly";
+
+export interface DesktopUpgradeIdentity {
+  version: string;
+  sha: string;
+  channel: DesktopUpgradeChannel;
+  architecture: string;
+}
+
+export interface DesktopUpgradeAttempt {
+  result: DesktopUpgradeResult;
+  source: DesktopUpgradeIdentity;
+  target: DesktopUpgradeIdentity;
+  validatedDigest: { sha256: string; sha512: string };
+  attemptedAt: number;
+  completedAt?: number;
+  hostHealth?: DesktopUpgradeHostHealth;
+  /** Localized for the current session when sent to the renderer; never persisted. */
+  message?: string;
 }
 
 export interface DesktopScreenCaptureResult {
@@ -468,7 +496,14 @@ export interface HostedWebRelease {
 
 export interface WebUpdateStatus {
   state: "idle" | "checking" | "current" | "checkFailed" | "ready" | "applying" | "applyFailed";
-  release?: { version: string; summary: string; important: boolean; hosted?: HostedWebRelease };
+  release?: {
+    version: string;
+    summary: string;
+    important: boolean;
+    channel?: "stable" | "beta" | "nightly";
+    revision?: string;
+    hosted?: HostedWebRelease;
+  };
   deferred?: boolean;
 }
 
@@ -850,16 +885,31 @@ export interface WorkbenchSandboxFrameAdapter {
   release(id: string): Promise<void>;
 }
 
-export type ComputerLiveCapsuleStatus = "guide" | "act" | "preempted" | "stopped";
+export type ComputerLiveCapsuleStatus = "guide" | "act" | "preempted" | "stopping" | "unconfirmed" | "stopped";
 export type ComputerLiveCapsuleSubMode = "guide" | "act";
 
 export type ComputerLiveCapsuleAction =
+  | { kind: "submit"; sessionId: string; liveRunId: string; text: string; submissionId?: string }
+  | { kind: "open-task"; sessionId: string; liveRunId: string }
+  | { kind: "microphone"; sessionId: string; liveRunId: string }
   | { kind: "toggle-submode"; targetSubMode: ComputerLiveCapsuleSubMode; sessionId?: string | null }
   | { kind: "handoff-bg"; sessionId?: string | null }
   | { kind: "emergency-stop"; sessionId?: string | null };
 
+export interface ComputerLiveCapsuleSubmission {
+  sessionId: string;
+  liveRunId: string;
+  submissionId: string;
+  status: "accepted" | "rejected" | "unknown" | "discarded";
+}
+
 export interface ComputerLiveCapsuleState {
   sessionId: string | null;
+  liveRunId?: string | null;
+  canSubmit?: boolean;
+  canSelectAgent?: boolean;
+  canTalk?: boolean;
+  micOpen?: boolean;
   status: ComputerLiveCapsuleStatus;
   subMode: ComputerLiveCapsuleSubMode;
   voiceLevel: number;
@@ -869,6 +919,8 @@ export interface ComputerLiveCapsuleState {
   displayId: number | null;
   transcript?: string | null;
   providerLabel?: string | null;
+  progressLabel?: string | null;
+  avoidBounds?: { x: number; y: number; width: number; height: number } | null;
 }
 
 export type ComputerLiveCapsuleStatePatch = Partial<ComputerLiveCapsuleState>;
@@ -880,6 +932,8 @@ export interface ComputerLiveEmergencyShortcutResult {
 }
 
 export interface ComputerLiveEmergencyStopPayload {
+  requestId?: string;
+  delivery?: "pending" | "confirmed" | "unknown";
   sessionId: string | "all";
   reason: string;
   source: "global_shortcut" | "live_capsule";
@@ -890,15 +944,25 @@ export interface ComputerLiveEmergencyStopPayload {
 /** Focusless floating Live Capsule & OS-level global emergency shortcut bridge supplied by Desktop shell. */
 export interface WorkbenchComputerLiveAdapter {
   showCapsule(state?: ComputerLiveCapsuleStatePatch): Promise<ComputerLiveCapsuleState>;
-  hideCapsule(): Promise<void>;
+  hideCapsule(sessionId?: string): Promise<void>;
   updateCapsuleState(patch: ComputerLiveCapsuleStatePatch): Promise<ComputerLiveCapsuleState>;
   setEmergencyShortcut(accelerator: string): Promise<ComputerLiveEmergencyShortcutResult>;
+  getLaunchShortcut?(): Promise<string | null>;
+  resolveCapsuleSubmission?(result: ComputerLiveCapsuleSubmission): Promise<void>;
   onCapsuleAction(listener: (action: ComputerLiveCapsuleAction) => void): () => void;
   onEmergencyStop(listener: (event: ComputerLiveEmergencyStopPayload) => void): () => void;
 }
 
 export interface WorkbenchPlatform {
   kind: PlatformKind;
+  /** Build channel for isolated Nightly installations. Stable and Beta retain their existing update preferences. */
+  distribution?: "nightly";
+  /** Full source commit associated with this client build. */
+  buildSha?: string;
+  /** ISO UTC build timestamp associated with this client build. */
+  buildDate?: string;
+  /** Single-line summary associated with this client build. */
+  buildSummary?: string;
   /** Native folder picker on the Host machine. Absent → remote Host directory browser or manual path input. */
   pickFolder?: () => Promise<string | null>;
   /** Native multi-folder picker on Desktop. Absent → fall back to single pickFolder or RemoteDirBrowser. */
@@ -1168,8 +1232,16 @@ export function webPlatform(): WorkbenchPlatform {
           await navigator.share(data);
         }
       : null;
+  const distribution = import.meta.env?.VITE_RAMULUS_DISTRIBUTION === "nightly" ? "nightly" : undefined;
+  const buildSha = readBuildFlag(import.meta.env?.VITE_RAMULUS_BUILD_SHA);
+  const buildDate = readBuildFlag(import.meta.env?.VITE_RAMULUS_BUILD_DATE);
+  const buildSummary = readBuildFlag(import.meta.env?.VITE_RAMULUS_BUILD_SUMMARY);
   return {
     kind: "web",
+    ...(distribution ? { distribution } : {}),
+    ...(buildSha ? { buildSha } : {}),
+    ...(buildDate ? { buildDate } : {}),
+    ...(buildSummary ? { buildSummary } : {}),
     openExternal: (url) => {
       globalThis.open?.(url, "_blank", "noopener,noreferrer");
     },
@@ -1183,4 +1255,8 @@ export function webPlatform(): WorkbenchPlatform {
       ...(fullscreen ? { fullscreen } : {}),
     },
   };
+}
+
+function readBuildFlag(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }

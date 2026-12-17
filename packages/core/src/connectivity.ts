@@ -28,6 +28,8 @@ export const RemoteAccessConfigUpdate = z.object({
   lanOrigin: z.string().trim().max(512).nullable().optional(),
   tailscaleOrigin: z.string().trim().max(512).nullable().optional(),
   relayMode: RelayMode.optional(),
+  /** Dismiss first-use setup without disabling a concurrently configured Relay. */
+  declineRelaySetup: z.literal(true).optional(),
   allowNatTraversal: z.boolean().optional(),
   relayUrl: z.string().trim().max(512).nullable().optional(),
   relayRegistrationToken: z.string().trim().max(256).nullable().optional(),
@@ -39,6 +41,8 @@ export type RemoteAccessConfigUpdate = z.infer<typeof RemoteAccessConfigUpdate>;
 
 export const RelayProvisionInput = z.object({
   relayMode: z.enum(["official", "self_hosted"]),
+  /** Only provision the managed default while first-use setup is still pending. */
+  onlyIfPending: z.literal(true).optional(),
   relayUrl: z.string().trim().max(512).nullable().optional(),
   enrollmentKey: z.string().trim().max(256).nullable().optional(),
 });
@@ -111,6 +115,8 @@ export const RemoteAccessStatus = z.object({
   relay: RelayRuntimeStatus.optional(),
   /** Whether the official managed Relay service is enabled/live on this Host. */
   officialRelayAvailable: z.boolean().optional(),
+  /** Only an affirmative value permits default enrollment on confirmed pairing. */
+  relaySetupPending: z.boolean().optional(),
 });
 export type RemoteAccessStatus = z.infer<typeof RemoteAccessStatus>;
 
@@ -124,6 +130,29 @@ export type PushEventKind = z.infer<typeof PushEventKind>;
 
 export const PushCategory = z.enum(["approval", "question", "task", "companion", "plan"]);
 export type PushCategory = z.infer<typeof PushCategory>;
+
+const NotificationPushTargetId = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9_][A-Za-z0-9._~-]*$/);
+
+/** Channel-neutral target for internal Agent, Companion, or Plan push notifications. */
+export const NotificationPushTarget = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("agent"), hostId: NotificationPushTargetId, agentId: NotificationPushTargetId }).strict(),
+  z
+    .object({ kind: z.literal("companion"), hostId: NotificationPushTargetId, companionId: NotificationPushTargetId })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("plan"),
+      hostId: NotificationPushTargetId,
+      scheduleId: NotificationPushTargetId,
+      agentId: NotificationPushTargetId.optional(),
+    })
+    .strict(),
+]);
+export type NotificationPushTarget = z.infer<typeof NotificationPushTarget>;
 
 export const PushTokenRegistration = z.object({
   platform: PushPlatform,
@@ -148,6 +177,7 @@ export const RedactedPushPayload = z.object({
   timestamp: z.number().int(),
   badge: z.number().int().nonnegative().max(9999).optional(),
   category: PushCategory.optional(),
+  target: NotificationPushTarget.optional(),
 });
 export type RedactedPushPayload = z.infer<typeof RedactedPushPayload>;
 

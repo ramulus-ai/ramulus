@@ -33,6 +33,8 @@ export interface MenuItem {
   kbd?: string | undefined;
   /** Right-aligned hint (e.g. a count). */
   r?: string;
+  /** Full, wrapping value shown alongside an action without changing its accessible name. */
+  preview?: string;
   run?: () => void;
   /** true, or the reason it is unavailable (shown as the item's subline). */
   disabled?: boolean | string;
@@ -847,6 +849,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
             aria-haspopup={hasSubmenu ? "menu" : undefined}
             aria-disabled={it.disabled ? true : undefined}
             title={reason || undefined}
+            aria-description={it.preview}
             onKeyDown={(e) => {
               if (trail.length > 0 && (e.key === "ArrowLeft" || e.key === "Backspace")) {
                 e.preventDefault();
@@ -872,16 +875,25 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
             }}
           >
             {it.icon ? <Icon name={it.icon} cls="sm" /> : it.mark}
-            <span className={sub ? "ot" : "grow ell"}>
-              {sub ? (
-                <>
-                  <b>{it.label}</b>
-                  <small>{sub}</small>
-                </>
-              ) : (
-                it.label
-              )}
-            </span>
+            {it.preview ? (
+              <span className="mi-value">
+                <span>{it.label}</span>
+                <code dir="ltr" aria-hidden="true">
+                  {it.preview}
+                </code>
+              </span>
+            ) : (
+              <span className={sub ? "ot" : "grow ell"}>
+                {sub ? (
+                  <>
+                    <b>{it.label}</b>
+                    <small>{sub}</small>
+                  </>
+                ) : (
+                  it.label
+                )}
+              </span>
+            )}
             {it.kbd ? <Kbd k={it.kbd} /> : null}
             {it.checked !== undefined ? <Icon name="check" cls="sm ck" /> : null}
             {it.r ? <span className="r">{it.r}</span> : null}
@@ -988,7 +1000,16 @@ const Dialog = memo(function Dialog({
 
     return () => {
       const virtualKbd = document.documentElement.dataset.kbdMode === "virtual";
-      if (ret && document.contains(ret) && !(virtualKbd && isEditableElement(ret))) {
+      if (!ret || !ret.isConnected || (virtualKbd && isEditableElement(ret))) return;
+      // The app stays inert until OverlayProvider runs its effect. Returning
+      // focus synchronously in that interval has no effect in Chromium.
+      if (ret.closest(".app[inert]")) {
+        requestAnimationFrame(() => {
+          if (ret.isConnected && document.activeElement === document.body && !ret.closest("[inert]")) {
+            ret.focus({ preventScroll: true });
+          }
+        });
+      } else {
         ret.focus({ preventScroll: true });
       }
     };
@@ -1449,6 +1470,22 @@ function Tooltips() {
       lastTouchAt = Date.now();
       clear();
     };
+    let alt = false;
+    let shift = false;
+    const modifierText = (el: HTMLElement) =>
+      (alt && el.dataset.tipAlt) || (shift && el.dataset.tipShift) || el.dataset.tip || "";
+    const modifier = (e: KeyboardEvent) => {
+      alt = e.altKey;
+      shift = e.shiftKey;
+      if (
+        activeEl &&
+        (activeEl.dataset.tipAlt || activeEl.dataset.tipShift) &&
+        (e.key === "Alt" || e.key === "Shift")
+      ) {
+        const text = modifierText(activeEl);
+        if (tipVisible) setTip((prev) => (prev ? { ...prev, text } : prev));
+      } else if (e.type === "keydown") clear();
+    };
     const schedule = (target: EventTarget | null) => {
       if (lastPointerType === "touch" || Date.now() - lastTouchAt < 800) {
         clear();
@@ -1475,7 +1512,7 @@ function Tooltips() {
         () => {
           timer = 0;
           if (!el.isConnected || lastPointerType === "touch" || activeEl !== el) return;
-          const text = el.dataset.tip ?? "";
+          const text = modifierText(el);
           const path = el.dataset.tipFile;
           if (!text && !path) return;
           tipVisible = true;
@@ -1491,6 +1528,8 @@ function Tooltips() {
       );
     };
     const onPointerOver = (e: PointerEvent) => {
+      alt = e.altKey;
+      shift = e.shiftKey;
       if (e.pointerType === "touch") {
         markTouch();
         return;
@@ -1541,7 +1580,8 @@ function Tooltips() {
     document.addEventListener("touchstart", markTouch, { passive: true });
     // A tooltip caches its anchor rect. Nested scrollers do not bubble scroll events.
     document.addEventListener("scroll", clear, { capture: true, passive: true });
-    document.addEventListener("keydown", clear);
+    document.addEventListener("keydown", modifier);
+    document.addEventListener("keyup", modifier);
     return () => {
       clearTimeout(timer);
       document.removeEventListener("focusin", onFocus);
@@ -1554,7 +1594,8 @@ function Tooltips() {
       document.removeEventListener("mousedown", clear);
       document.removeEventListener("touchstart", markTouch);
       document.removeEventListener("scroll", clear, true);
-      document.removeEventListener("keydown", clear);
+      document.removeEventListener("keydown", modifier);
+      document.removeEventListener("keyup", modifier);
     };
   }, []);
   useLayoutEffect(() => {
@@ -1842,7 +1883,13 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
     return {
       popover,
       menu: (anchor, items, opts = {}) =>
-        popover(anchor, (close) => <MenuBody items={items} close={close} />, { ...opts, role: "menu" }),
+        popover(anchor, (close) => <MenuBody items={items} close={close} />, {
+          ...(items.some((it) => it.preview)
+            ? { cls: "menu-with-previews", ...(opts.point ? { side: "right" as const } : {}) }
+            : {}),
+          ...opts,
+          role: "menu",
+        }),
       dialog: (render, opts) => {
         const id = ids.current++;
         setStack((s) => [...s, { kind: "dlg", id, opts, render }]);

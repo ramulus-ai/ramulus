@@ -1,6 +1,7 @@
 // Agent conversation tab: streamlined thread without redundant pinned header bar,
 // optimistic send + immediate 0s timing, critically-damped auto-follow scroll with floating
 // jump-to-latest pill, and composer dock. Reads through the store; writes only through commands.
+
 import { cacheScopeKey, newCommandId } from "@ramulus/client";
 import type {
   Agent,
@@ -36,6 +37,7 @@ import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecMark, Icon, ProviderLogo } from "../icons.tsx";
+import { agentCopyItems } from "../model/entity-copy.ts";
 import { permissionHostKey, rememberHostPermission } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
@@ -43,7 +45,6 @@ import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths 
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
-import { animateMobileCreateComposer } from "../shell/stage-motion.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
 import { outboxStore } from "../state/outbox-store.ts";
@@ -678,6 +679,10 @@ function collectLocalFindHits(
     }
   }
   return out;
+}
+
+function linkedDestination(api: ReturnType<typeof useShell>) {
+  return api.ui.getState().dest === "companion" ? ("companion" as const) : ("workbench" as const);
 }
 
 export const Conversation = memo(function Conversation({ agentId, paneId }: { agentId: string; paneId: string }) {
@@ -1389,6 +1394,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     ready: convReady || activeOptimistic !== null,
     isCached: Boolean(conv?.cached),
     windowTurns: threadConv?.turns,
+    pendingSend: hasNewTurnOptimistic,
     offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
 
@@ -1705,22 +1711,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const tier = useFormTier();
   const { allowRow: canSplitRight, allowCol: canSplitDown, maxPanes } = useStageSplitCapability();
   const mobile = tier === "mobile";
-  const conversationRef = useCallback(
-    (element: HTMLDivElement | null) => {
-      if (!element || !mobile || hidden) return;
-      let mounted = true;
-      let animation: Animation | null = null;
-      // The Stage attaches its tab portals during commit. Measure after layout effects, before paint.
-      queueMicrotask(() => {
-        if (mounted) animation = animateMobileCreateComposer(element, agentId);
-      });
-      return () => {
-        mounted = false;
-        animation?.cancel();
-      };
-    },
-    [agentId, hidden, mobile],
-  );
   const eagerPrewarm = canPrewarm && isLocalConvHost && !mobile;
   const warmExecutor = agent?.executor ?? "";
   const warmNativeId = agent?.nativeRef?.nativeId ?? "";
@@ -2239,7 +2229,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       setReturningLatest(false);
     }
   }, [agentId, api.host, cancelWindowJump, pinToLatest, returningLatest, t]);
-
   useEffect(() => {
     if (returningLatest && convReady && !conv?.hasNewer) pinToLatest();
   }, [conv?.hasNewer, convReady, pinToLatest, returningLatest]);
@@ -3166,8 +3155,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               });
             },
             openDiff: (path, targetWsId) =>
-              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), { beside: { paneId } }),
-            openGoalEditor: () => api.openTab(goalKey(agentId), { dest: "workbench", beside: { paneId } }),
+              api.openTab(diffKey(targetWsId ?? wsId, "unstaged", path), {
+                dest: linkedDestination(api),
+                beside: { paneId },
+              }),
+            openGoalEditor: () =>
+              api.openTab(goalKey(agentId), {
+                dest: linkedDestination(api),
+                beside: { paneId },
+              }),
             readToolOutput: (itemId, offset, limit, signal) => {
               if (!api.host.client.readToolOutput) {
                 return Promise.resolve({ itemId, offset, text: "", totalBytes: 0, hasMore: false });
@@ -3411,18 +3407,32 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
-            openAgent: (targetId) => api.openTab(agentKey(targetId), { dest: "workbench", beside: { paneId } }),
+            openAgent: (targetId) =>
+              api.openTab(agentKey(targetId), {
+                dest: linkedDestination(api),
+                beside: { paneId },
+              }),
             openGraph: (coordinationId) =>
-              api.openTab(graphKey(coordinationId), { dest: "workbench", beside: { paneId } }),
+              api.openTab(graphKey(coordinationId), {
+                dest: linkedDestination(api),
+                beside: { paneId },
+              }),
             openWorkspace: (targetWsId) => {
               const targetAgent = api.host
                 .getState()
                 .agents.find((a) => a.workspaceId === targetWsId && !a.archived && !a.parentId);
-              if (targetAgent) api.openTab(agentKey(targetAgent.id), { dest: "workbench", beside: { paneId } });
+              if (targetAgent)
+                api.openTab(agentKey(targetAgent.id), {
+                  dest: linkedDestination(api),
+                  beside: { paneId },
+                });
               else api.actions.newAgent(targetWsId);
             },
             compareWorktree: (baseWsId, targetWsId) => {
-              api.openTab(wtDiffKey(baseWsId, targetWsId), { dest: "workbench", beside: { paneId } });
+              api.openTab(wtDiffKey(baseWsId, targetWsId), {
+                dest: linkedDestination(api),
+                beside: { paneId },
+              });
             },
             openWorktreeDelivery: (targetWsId) => {
               const targetWs = api.host.getState().workspaces.find((w) => w.id === targetWsId);
@@ -3801,7 +3811,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     (sibling: Agent | null, newTab: boolean) => {
       if (!sibling) return;
       if (newTab) {
-        api.openTab(agentKey(sibling.id), { dest: "workbench" });
+        api.openTab(agentKey(sibling.id), { dest: linkedDestination(api) });
       } else {
         api.replaceKey(agentKey(agentId), agentKey(sibling.id));
       }
@@ -4139,6 +4149,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
       const buildConversationItems = (includeFind: boolean, inSubmenu = false): MenuItem[] => [
         ...(includeFind ? [findItem] : []),
+        ...(!inSubmenu ? [...agentCopyItems(api, cur), { sep: true as const }] : []),
         ...(isSub && cur.parentId
           ? (() => {
               const parentId = cur.parentId;
@@ -4146,7 +4157,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 {
                   label: t("orch.subagent.openParent"),
                   icon: "tree" as const,
-                  run: () => api.openTab(agentKey(parentId), { dest: "workbench", beside: { paneId } }),
+                  run: () =>
+                    api.openTab(agentKey(parentId), {
+                      dest: linkedDestination(api),
+                      beside: { paneId },
+                    }),
                 },
               ];
             })()
@@ -4264,6 +4279,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               icon: "lock",
               run: () => {
                 void createQuickEncryptedShare({
+                  distribution: api.platform.distribution,
                   kind: "turn",
                   title: cur.title || t("cloudSync.shareDefaultTitle"),
                   content: msgText,
@@ -4302,6 +4318,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             icon: "copyContext",
             run: () => void copyContextUpToTurn(msgTurnId),
           },
+          { sep: true },
+          ...agentCopyItems(api, cur),
           { sep: true },
           findItem,
           {
@@ -4851,13 +4869,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   return (
     /* biome-ignore lint/a11y/noStaticElementInteractions: delegates Cmd/Ctrl+ArrowUp/Down turn jumping, Cmd/Ctrl+F find, and 5-group conversation context menu */
-    <div
-      ref={conversationRef}
-      className="conv"
-      data-executing={executing}
-      onKeyDown={onThreadKeyDown}
-      onContextMenu={onConvContextMenu}
-    >
+    <div className="conv" data-executing={executing} onKeyDown={onThreadKeyDown} onContextMenu={onConvContextMenu}>
       <div
         className="scroll-stage"
         data-shell-swipe="reading"
@@ -5114,8 +5126,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                             className="btn xs"
                             onClick={() =>
                               api.openTab(agentKey(activeWorkerAgentId), {
-                                dest: "workbench",
-                                ...(mobile ? {} : { beside: { paneId } }),
+                                dest: linkedDestination(api),
+                                ...(mobile ? {} : { beside: { paneId, force: true } }),
                               })
                             }
                           >
@@ -5143,7 +5155,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   <button
                     type="button"
                     className="pill conv-lineage-chip"
-                    onClick={() => api.openTab(agentKey(parent.id), { dest: "workbench", beside: { paneId } })}
+                    onClick={() =>
+                      api.openTab(agentKey(parent.id), {
+                        dest: linkedDestination(api),
+                        beside: { paneId },
+                      })
+                    }
                   >
                     <Icon name={isNativeSubagent ? "child" : "tree"} cls="xs" />
                     <span>
@@ -5221,7 +5238,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                     type="button"
                     className="pill conv-lineage-chip"
                     data-fork-mode={agent.forkMode ?? undefined}
-                    onClick={() => api.openTab(agentKey(forkSrc.id), { beside: { paneId } })}
+                    onClick={() =>
+                      api.openTab(agentKey(forkSrc.id), { dest: linkedDestination(api), beside: { paneId } })
+                    }
                   >
                     <Icon name="branch" cls="xs" />
                     <span>
@@ -5238,7 +5257,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                       key={tr.id}
                       type="button"
                       className="pill conv-lineage-chip conv-lineage-transfer"
-                      onClick={() => api.openTab(agentKey(tr.id), { dest: "workbench", beside: { paneId } })}
+                      onClick={() =>
+                        api.openTab(agentKey(tr.id), {
+                          dest: linkedDestination(api),
+                          beside: { paneId },
+                        })
+                      }
                     >
                       <Icon name="fwd" cls="xs" />
                       <span>{trWs?.branch || tr.title}</span>
@@ -5458,7 +5482,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   <button
                     type="button"
                     className={`btn sm${parent.attention ? " primary" : ""}`}
-                    onClick={() => api.openTab(agentKey(parent.id), { dest: "workbench", beside: { paneId } })}
+                    onClick={() =>
+                      api.openTab(agentKey(parent.id), { dest: linkedDestination(api), beside: { paneId } })
+                    }
                   >
                     <Icon name="tree" cls="xs" />
                     <span>{t("orch.subagent.openParent")}</span>

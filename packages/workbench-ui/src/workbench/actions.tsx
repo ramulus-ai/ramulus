@@ -1,4 +1,5 @@
 // Workbench creation flows and object menus.
+
 import { type HostSourceSummary, type HostState, newCommandId } from "@ramulus/client";
 import {
   type Agent,
@@ -10,7 +11,6 @@ import {
   type DeviceCapability,
   type ExecutorInfo,
   extractGenuiDirectives,
-  formatRamulusUri,
   type GenuiSurfaceDocument,
   type GuidanceScenario,
   getAgentArchiveBlocker,
@@ -27,6 +27,7 @@ import { resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { formatUserError } from "../errors.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
+import { agentCopyItems, agentNativeCopyItem, entityCopyItems, entityUri } from "../model/entity-copy.ts";
 import { findWorktreeParent, resolveLatestCoordinationId, resolveParentAgentId } from "../model/tree.ts";
 import { copyClientText } from "../platform-io.ts";
 import {
@@ -41,7 +42,7 @@ import { buildDeviceEnvironment, getInputModality } from "../shell/environment.t
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../state/draft-store.ts";
 import { allKeys, findPane, focusedPane, panes } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
-import { composerOf, newId } from "../state/ui-store.ts";
+import { composerOf, defaultBrowserTab, newId } from "../state/ui-store.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "./AgentPicker.tsx";
@@ -53,6 +54,7 @@ import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-
 import { usePendingForks } from "./model/pending-forks.ts";
 import { agentContainerKey, promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime } from "./model/terminal.ts";
+import { browserLocation } from "./model/web-links.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -139,6 +141,7 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
 
 export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
   const t = api.t;
+  const openingLinks = new Set<string>();
   function focusOpenedDraft(tab: string) {
     const env = buildDeviceEnvironment(getShellFormTier(api) ?? "wide", api.platform.kind, getInputModality());
     if (env.keyboardAware || env.input.keyboardMode === "virtual") return;
@@ -301,54 +304,54 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
       });
     },
     newBrowser(ws, opts) {
-      const target = ws === undefined ? currentWs(api, opts?.paneId) : ws;
-      const targetPaneId = resolveCreationTargetPaneId(api, opts?.paneId);
-      const openOpts = {
-        dest: "workbench" as const,
-        ...(targetPaneId ? { paneId: targetPaneId } : { beside: true as const }),
+      const origin = api.ui.getState();
+      const dest = opts?.dest ?? (origin.dest === "companion" ? "companion" : "workbench");
+      const location = ws === undefined && dest === "companion" ? browserLocation(api, opts ?? {}) : null;
+      const target = location ? location.ws : ws === undefined ? currentWs(api, opts?.paneId) : ws;
+      const hostKey = opts?.hostKey ?? location?.source?.key;
+      const scope = api.scope(origin, dest);
+      const targetPaneId =
+        opts?.paneId ?? (!opts?.beside && dest === "workbench" ? resolveCreationTargetPaneId(api) : undefined);
+      const openOpts = { dest, ...(targetPaneId ? { paneId: targetPaneId } : { beside: opts?.beside ?? true }) };
+      const show = (key: string) => {
+        const current = api.ui.getState();
+        if (current.dest !== origin.dest || api.scope(current, dest) !== scope) return;
+        api.openTab(key, openOpts);
       };
       const browserClient = api.host.client.browser;
+      const url = opts?.url?.trim();
+      const profileId = origin.browserData.activeProfileId;
       if (browserClient) {
-        const url = opts?.url?.trim();
+        // A repeated click can arrive before the Host publishes the new session.
+        const request = url && JSON.stringify([scope, target, hostKey, profileId, url]);
+        if (request && openingLinks.has(request)) return;
+        if (request) openingLinks.add(request);
         void browserClient
           .openSession({
-            profileId: api.ui.getState().browserData.activeProfileId,
-            ...(target ? { workspaceId: target } : {}),
+            profileId,
+            ...(target ? { workspaceId: target } : hostKey ? { hostKey } : {}),
             ...(url ? { url } : {}),
             ...(opts?.name ? { name: opts.name } : {}),
             lazy: !url || Boolean(api.platform.browser?.nativeWebview),
           })
-          .then((session) => {
-            api.openTab(browserKey(session.id), openOpts);
-          })
+          .then((session) => show(browserKey(session.id)))
           .catch((err) => {
             api.overlays.toast(formatUserError(err, t), { kind: "err" });
-            const fallbackKey = `browser:${target ?? ""}:${newId("b")}`;
-            if (url) {
-              api.ui.getState().set((s) => ({
-                browsers: {
-                  ...s.browsers,
-                  [fallbackKey]: {
-                    ...(s.browsers[fallbackKey] ?? {
-                      url,
-                      title: url,
-                      favicon: null,
-                      profileId: s.browserData.activeProfileId,
-                      zoom: 1,
-                      viewport: "responsive",
-                      appearance: "system",
-                      annotations: [],
-                    }),
-                    url,
-                  },
-                },
-              }));
-            }
-            api.openTab(fallbackKey, openOpts);
+          })
+          .finally(() => {
+            if (request) openingLinks.delete(request);
           });
         return;
       }
-      api.openTab(`browser:${target ?? ""}:${newId("b")}`, openOpts);
+      const key = `browser:${target ?? ""}:${newId("b")}`;
+      if (url)
+        origin.set((s) => ({
+          browsers: {
+            ...s.browsers,
+            [key]: { ...defaultBrowserTab(profileId, s.browserData.settings), url, title: url },
+          },
+        }));
+      show(key);
     },
     createProject() {
       void import("./CreationDialogs.tsx").then((m) => m.openCreateProjectDialog(api));
@@ -613,64 +616,19 @@ function exportAgentMenuItems(api: ShellApi, agent: Agent): MenuItem[] {
   ];
 }
 
-export function agentExportAndCopyMenuItem(api: ShellApi, agent: Agent): MenuItem {
+function agentExportMenuItem(api: ShellApi, agent: Agent, nativeAction?: MenuItem): MenuItem {
   const t = api.t;
   return {
-    label: t("chat.export"),
+    label: t(nativeAction ? "agent.menu.exportCopy" : "chat.export"),
     icon: "download",
-    submenu: () => exportAgentMenuItems(api, agent),
-  };
-}
-
-export function agentCopyIdAndLinkMenuItem(api: ShellApi, agent: Agent): MenuItem {
-  const t = api.t;
-  const rawAgentId = unscopeIdentifier(agent.id);
-  const agentUri = formatRamulusUri({ kind: "agent", agentId: rawAgentId });
-  return {
-    label: t("agent.menu.copyIdLink"),
-    icon: "copyId",
-    submenu: () => [
-      {
-        label: t("agent.copyAgentId"),
-        icon: "copyId" as const,
-        run: () => {
-          void writeClipboardText(rawAgentId).then((ok) => {
-            if (ok) api.overlays.toast(t("agent.copiedAgentId"), { kind: "ok" });
-          });
-        },
-      },
-      ...(agent.nativeRef?.nativeId
-        ? [
-            {
-              label: t("agent.copyNativeSessionId"),
-              icon: "copyId" as const,
-              run: () => {
-                const nativeId = agent.nativeRef?.nativeId;
-                if (!nativeId) return;
-                void writeClipboardText(nativeId).then((ok) => {
-                  if (ok) api.overlays.toast(t("agent.copiedSessionId"), { kind: "ok" });
-                });
-              },
-            },
-          ]
-        : []),
-      {
-        label: t("entityChip.copyLink"),
-        icon: "link" as const,
-        run: () => {
-          void writeClipboardText(agentUri).then((ok) => {
-            if (ok) api.overlays.toast(agentUri, { kind: "ok" });
-          });
-        },
-      },
-    ],
+    submenu: () => [...exportAgentMenuItems(api, agent), ...(nativeAction ? [{ sep: true }, nativeAction] : [])],
   };
 }
 
 export function agentContextAndExportMenuItems(
   api: ShellApi,
   agent: Agent,
-  opts?: { paneId?: string; includeDeveloperIds?: boolean },
+  opts?: { paneId?: string; foldedNativeAction?: MenuItem | undefined },
 ): MenuItem[] {
   const t = api.t;
   return [
@@ -690,8 +648,7 @@ export function agentContextAndExportMenuItems(
       icon: "copyContext",
       run: () => void copyAgentContext(api, agent),
     },
-    agentExportAndCopyMenuItem(api, agent),
-    ...(opts?.includeDeveloperIds ? [agentCopyIdAndLinkMenuItem(api, agent)] : []),
+    agentExportMenuItem(api, agent, opts?.foldedNativeAction),
   ];
 }
 
@@ -1157,6 +1114,7 @@ export function agentMenuItems(
 ): MenuItem[] {
   const t = api.t;
   const surface = from?.surface ?? "sidebar";
+  const isSidebar = surface === "sidebar";
   const hostState = api.host.getState();
   const exec = hostState.executors.find((e) => e.id === a.executor);
   const archiveWhy = archiveBlockReason(t, a, hostState);
@@ -1301,10 +1259,6 @@ export function agentMenuItems(
   ]);
 
   const isDetailedSurface = surface === "topbar" || surface === "inspector";
-  const contextAndExportItems = agentContextAndExportMenuItems(api, a, {
-    ...(from?.paneId ? { paneId: from.paneId } : {}),
-    includeDeveloperIds: isDetailedSurface,
-  });
 
   const autoResumeItem: MenuItem | null = !isSubagent
     ? {
@@ -1338,7 +1292,7 @@ export function agentMenuItems(
     : null;
 
   const stopItem: MenuItem | null =
-    !isSubagent && isActiveAgentState(a.state)
+    !isSidebar && !isSubagent && isActiveAgentState(a.state)
       ? {
           label: t("agent.stop"),
           icon: "stop",
@@ -1368,64 +1322,73 @@ export function agentMenuItems(
     run: () => void toggleArchive(api, a),
   };
 
+  const identity = agentCopyItems(api, a, !isSidebar);
   if (surface === "tab") {
     return [
       ...(parentItem ? [parentItem] : []),
       renameItem,
-      ...(switchAgentItem ? [switchAgentItem] : []),
-      forkItem,
       pinItem,
       { sep: true },
+      ...identity,
+      { sep: true },
+      ...(switchAgentItem ? [switchAgentItem] : []),
+      forkItem,
       {
         label: t("agent.copyContext"),
         icon: "copyContext",
         run: () => void copyAgentContext(api, a),
       },
-      agentExportAndCopyMenuItem(api, a),
+      agentExportMenuItem(api, a),
       { sep: true },
       ...(stopItem ? [stopItem] : []),
       archiveItem,
     ];
   }
 
-  const bringToCompanionEntry = !a.archived
-    ? bringToCompanionMenuItems(api, {
-        hostId: ws?.hostId ?? null,
-        onPick: (companionId) => {
-          api.openTab(`companion-talk:${companionId}`, { dest: "companion" });
-          api.openTab(agentKey(a.id), { dest: "companion", beside: true });
-          void import("../companion/companion-composer-refs.ts").then(({ attachRefToCompanionComposer }) => {
-            attachRefToCompanionComposer(api, companionId, {
-              ref: {
-                kind: "agent",
-                hostId: ws?.hostId ?? hostState.host?.id ?? "local",
-                agentId: unscopeIdentifier(a.id),
+  const bringToCompanionEntry =
+    !isSidebar && !a.archived
+      ? bringToCompanionMenuItems(api, {
+          hostId: ws?.hostId ?? null,
+          onPick: (companionId) => {
+            api.openTab(`companion-talk:${companionId}`, { dest: "companion" });
+            api.openTab(agentKey(a.id), { dest: "companion", beside: true });
+            void import("../companion/companion-composer-refs.ts").then(({ attachRefToCompanionComposer }) => {
+              attachRefToCompanionComposer(api, companionId, {
+                ref: {
+                  kind: "agent",
+                  hostId: ws?.hostId ?? hostState.host?.id ?? "local",
+                  agentId: unscopeIdentifier(a.id),
+                  workspaceId: a.workspaceId,
+                  title: a.title,
+                },
+                label: a.title,
+                sub: ws?.branch ? `${ws.name} (${ws.branch})` : ws?.name,
+                icon: "agent",
                 workspaceId: a.workspaceId,
-                title: a.title,
-              },
-              label: a.title,
-              sub: ws?.branch ? `${ws.name} (${ws.branch})` : ws?.name,
-              icon: "agent",
-              workspaceId: a.workspaceId,
+              });
             });
-          });
-        },
-      })
-    : [];
+          },
+        })
+      : [];
 
   return [
     ...(openBesideItem ? [openBesideItem] : []),
     ...(parentItem ? [parentItem] : []),
     pinItem,
     renameItem,
-    forkItem,
     { sep: true },
+    ...identity,
+    { sep: true },
+    forkItem,
     ...collaborateEntry,
     ...(isDetailedSurface && authItem ? [authItem] : []),
     ...(isDetailedSurface && autoResumeItem ? [autoResumeItem] : []),
     ...bringToCompanionEntry,
     { sep: true },
-    ...contextAndExportItems,
+    ...agentContextAndExportMenuItems(api, a, {
+      ...(from?.paneId ? { paneId: from.paneId } : {}),
+      foldedNativeAction: isSidebar ? agentNativeCopyItem(api, a) : undefined,
+    }),
     { sep: true },
     ...(stopItem ? [stopItem] : []),
     archiveItem,
@@ -1613,13 +1576,14 @@ export function workspaceMenuItems(api: ShellApi, w: Workspace): MenuItem[] {
         void import("../computer/ComputerWizard.tsx").then((m) => m.openComputerWizard(api, { workspaceId: w.id })),
     },
     { sep: true },
-    ...gitWorktreeEntry,
+    ...entityCopyItems(api, { kind: "workspace", workspaceId: w.id }),
     {
       label: t("ws.copyPath"),
+      preview: w.path,
       icon: "copyFullPath",
       run: () => {
         void copyClientText(w.path, api.platform).then((ok) => {
-          api.overlays.toast(ok ? t("ws.pathCopied") : w.path);
+          api.overlays.toast(ok ? t("ws.pathCopied") : t("common.copyFailed"), { kind: ok ? "ok" : "err" });
         });
       },
     },
@@ -1633,6 +1597,7 @@ export function workspaceMenuItems(api: ShellApi, w: Workspace): MenuItem[] {
         ]
       : []),
     { sep: true },
+    ...gitWorktreeEntry,
     renameWsItem,
     ...manageEntry,
     ...(isDerivedWorktree
@@ -1800,6 +1765,9 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
       icon: "info",
       run: () => api.openTab(`project:${p.id}`, { dest: "workbench", beside: true }),
     },
+    { sep: true },
+    ...entityCopyItems(api, { kind: "project", projectId: p.id }),
+    { sep: true },
     ...(!p.personal
       ? [
           {
@@ -2053,9 +2021,7 @@ export function terminalMenuItems(
   const running = ctrl ? runtime.status.kind === "running" : Boolean(hostTerm?.running);
   const canGive = !!ctrl && (runtime.hasSelection || runtime.hasOutput) && !!ws && !ws.archived;
   const splitCap = currentStageSplitCapability(undefined, api);
-  const terminalUri = terminalId
-    ? formatRamulusUri({ kind: "terminal", terminalId: unscopeIdentifier(terminalId) })
-    : null;
+  const terminalUri = terminalId ? entityUri({ kind: "terminal", terminalId: terminalId }) : null;
 
   const openOwnerItem = ownerAgentMenuItem(api, hostTerm?.agentId, opts?.paneId);
 
@@ -2078,16 +2044,7 @@ export function terminalMenuItems(
     disabled: !tab && !hostTerm,
     run: () => renameTerminal(api, localId),
   };
-  const copyUriItem: MenuItem | null = terminalUri
-    ? {
-        label: t("sessions.copyUri"),
-        icon: "link",
-        run: () =>
-          void writeClipboardText(terminalUri).then((ok) => {
-            if (ok) api.overlays.toast(t("sessions.uriCopied"), { kind: "ok" });
-          }),
-      }
-    : null;
+  const identity = terminalId ? entityCopyItems(api, { kind: "terminal", terminalId }) : [];
   const refInAgentItem: MenuItem | null =
     terminalUri && ws && !ws.archived
       ? {
@@ -2138,6 +2095,7 @@ export function terminalMenuItems(
       ...(openBesideItem ? [openBesideItem] : []),
       ...(openOwnerItem ? [openOwnerItem] : []),
       renameItem,
+      ...identity,
       ...(refInAgentItem ? [refInAgentItem] : []),
       { sep: true },
       restartItem,
@@ -2146,7 +2104,16 @@ export function terminalMenuItems(
   }
 
   if (surface === "tab") {
-    return [...(openOwnerItem ? [openOwnerItem] : []), renameItem, clearItem, { sep: true }, restartItem, killItem];
+    return [
+      ...(openOwnerItem ? [openOwnerItem] : []),
+      renameItem,
+      clearItem,
+      { sep: true },
+      ...identity,
+      { sep: true },
+      restartItem,
+      killItem,
+    ];
   }
 
   const items: MenuItem[] = [];
@@ -2175,9 +2142,9 @@ export function terminalMenuItems(
 
   if (surface === "canvas") {
     items.push(
+      ...identity,
       ...foldSubmenu(t("term.menu.session"), "term", [
         renameItem,
-        ...(copyUriItem ? [copyUriItem] : []),
         ...(splitNewItem ? [splitNewItem] : []),
         { sep: true },
         restartItem,
@@ -2187,14 +2154,7 @@ export function terminalMenuItems(
     return items;
   }
 
-  items.push(
-    renameItem,
-    ...(copyUriItem ? [copyUriItem] : []),
-    ...(splitNewItem ? [splitNewItem] : []),
-    { sep: true },
-    restartItem,
-    killItem,
-  );
+  items.push(renameItem, ...identity, ...(splitNewItem ? [splitNewItem] : []), { sep: true }, restartItem, killItem);
   return items;
 }
 
@@ -2208,7 +2168,7 @@ export function browserSessionMenuItems(
   const splitCap = currentStageSplitCapability(undefined, api);
   const hostState = api.host.getState();
   const activeWorkspaces = hostState.workspaces.filter((w) => !w.archived && !w.unavailable);
-  const uri = formatRamulusUri({ kind: "browser", sessionId: unscopeIdentifier(session.id) });
+  const uri = entityUri({ kind: "browser", sessionId: session.id });
   const targetWs = session.workspaceId ?? currentWs(api);
 
   const openBesideItem: MenuItem | null =
@@ -2311,18 +2271,8 @@ export function browserSessionMenuItems(
           },
         ]
       : []),
-    ...(surface === "topbar"
-      ? [
-          {
-            label: t("sessions.copyUri"),
-            icon: "link" as const,
-            run: () =>
-              void writeClipboardText(uri).then((ok) => {
-                if (ok) api.overlays.toast(t("sessions.uriCopied"), { kind: "ok" });
-              }),
-          },
-        ]
-      : []),
+    { sep: true },
+    ...entityCopyItems(api, { kind: "browser", sessionId: session.id }),
     { sep: true },
     {
       label: t("sessions.endSession"),
@@ -2347,7 +2297,7 @@ export function computerSessionMenuItems(
   const splitCap = currentStageSplitCapability(undefined, api);
   const hostState = api.host.getState();
   const activeWorkspaces = hostState.workspaces.filter((w) => !w.archived && !w.unavailable);
-  const uri = formatRamulusUri({ kind: "computer", sessionId: unscopeIdentifier(session.id) });
+  const uri = entityUri({ kind: "computer", sessionId: session.id });
   const targetWs = session.workspaceId ?? currentWs(api);
 
   const openBesideItem: MenuItem | null =
@@ -2464,18 +2414,8 @@ export function computerSessionMenuItems(
           },
         ]
       : []),
-    ...(surface === "topbar"
-      ? [
-          {
-            label: t("sessions.copyUri"),
-            icon: "link" as const,
-            run: () =>
-              void writeClipboardText(uri).then((ok) => {
-                if (ok) api.overlays.toast(t("sessions.uriCopied"), { kind: "ok" });
-              }),
-          },
-        ]
-      : []),
+    { sep: true },
+    ...entityCopyItems(api, { kind: "computer", sessionId: session.id }),
     { sep: true },
     {
       label: t("sessions.endSession"),
