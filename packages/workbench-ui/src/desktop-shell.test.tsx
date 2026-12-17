@@ -242,7 +242,8 @@ describe("Desktop Live shortcut", () => {
       await screen.findByRole("radio", { name: /Ramulus Preview/ }, { timeout: 5000 });
       await live.press();
       expect(screen.getAllByRole("dialog")).toHaveLength(1);
-      fireEvent.click(screen.getByRole("button", { name: "取消" }));
+      const picker = screen.getByRole("dialog", { name: "实时协同" });
+      fireEvent.click(within(picker).getByRole("button", { name: "取消" }));
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(live.start).not.toHaveBeenCalled();
       await live.press();
