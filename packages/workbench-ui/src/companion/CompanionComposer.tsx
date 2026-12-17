@@ -114,8 +114,6 @@ export interface CompanionComposerProps {
   stageContext?: CompanionStageContextItem | null | undefined;
   onDismissStageContext?: (() => void) | undefined;
   onRegisterDropIngest?: ((ingest: ((files: FileList | readonly File[]) => void) | null) => void) | undefined;
-  /** Fired when a resting compact/floating capsule expands so the Pet stream can lock to the latest turn. */
-  onCompactExpand?: (() => void) | undefined;
   onSend: (input: {
     text: string;
     matterId: string | null;
@@ -171,7 +169,6 @@ export const CompanionComposer = memo(function CompanionComposer({
   stageContext = null,
   onDismissStageContext,
   onRegisterDropIngest,
-  onCompactExpand,
   onSend,
 }: CompanionComposerProps) {
   const api = useShell();
@@ -198,12 +195,10 @@ export const CompanionComposer = memo(function CompanionComposer({
     mobileVisuallyCompact: boolean;
     restingCapsule: boolean;
     text: string;
-    onCompactExpand: (() => void) | undefined;
   }>({
     mobileVisuallyCompact: false,
     restingCapsule: false,
     text: "",
-    onCompactExpand,
   });
   const foldedCaretLock = useFoldedDraftCaretLock({
     isRestingCapsule: () => capsuleExpandStateRef.current.restingCapsule,
@@ -212,11 +207,6 @@ export const CompanionComposer = memo(function CompanionComposer({
   });
   const handleMobileCompactExpand = useCallback(() => {
     if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
-    capsuleExpandStateRef.current.onCompactExpand?.();
-    foldedCaretLock.onExpand();
-  }, [foldedCaretLock]);
-  const handleDesktopCapsuleExpand = useCallback(() => {
-    capsuleExpandStateRef.current.onCompactExpand?.();
     foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
   const {
@@ -774,7 +764,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     enabled: companionCapsuleEnabled,
     forceExpanded: companionCapsuleForceExpanded,
     resetKey: companion.companionId,
-    onExpand: handleDesktopCapsuleExpand,
+    onExpand: foldedCaretLock.onExpand,
   });
   const mobileVisuallyCompact =
     isMobile && compact && voiceDictation.phase === "idle" && !hasExplicitMaterials && !composerError;
@@ -785,7 +775,6 @@ export const CompanionComposer = memo(function CompanionComposer({
       ((mobileVisuallyCompact && !compactExpanded) ||
         (companionCapsuleEnabled && !companionCapsuleExpanded && !companionCapsuleForceExpanded)),
     text,
-    onCompactExpand,
   };
 
   const uploading = attachments.some((a) => a.status === "uploading");

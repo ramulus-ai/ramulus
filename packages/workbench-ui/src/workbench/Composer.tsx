@@ -295,8 +295,6 @@ export interface ComposerProps {
     | undefined;
   onAnswer?: (item: ItemOf<"question">, answers: Record<string, string[]> | null) => Promise<string | null>;
   onEditorFocus?: () => void;
-  /** Fired when a resting compact composer capsule expands so the thread can lock to the latest message. */
-  onCompactExpand?: () => void;
   autoFocus?: boolean;
 }
 
@@ -837,12 +835,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     visuallyCompact: boolean;
     restingCapsule: boolean;
     editorText: string;
-    onCompactExpand: (() => void) | undefined;
   }>({
     visuallyCompact: false,
     restingCapsule: false,
     editorText: "",
-    onCompactExpand: p.onCompactExpand,
   });
   const foldedCaretLock = useFoldedDraftCaretLock({
     isRestingCapsule: () => compactExpandStateRef.current.restingCapsule,
@@ -851,7 +847,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   });
   const handleCompactExpand = useCallback(() => {
     if (!compactExpandStateRef.current.visuallyCompact) return;
-    compactExpandStateRef.current.onCompactExpand?.();
     foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
   const { box, compact, expanded } = useCompactComposer(
@@ -2358,7 +2353,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     visuallyCompact,
     restingCapsule: visuallyCompact && !expanded && !hardBlocked,
     editorText,
-    onCompactExpand: p.onCompactExpand,
   };
   const showExpandToggle = editorExpanded || draft.split("\n").length >= 4 || draft.length > 260;
   const primaryKbd = sendKeyPref === "mod-enter" ? "⌘↵" : "↵";
