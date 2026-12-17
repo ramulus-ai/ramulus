@@ -23,8 +23,10 @@
   color: var(--text);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
-.vs-quick-summary:hover:not(:disabled) {
-  background: color-mix(in oklab, var(--brand-accent) 13%, var(--raised));
+@media (hover: hover) and (pointer: fine) {
+  .vs-quick-summary:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--brand-accent) 13%, var(--raised));
+  }
 }
 .vs-quick-summary > span:first-of-type {
   display: flex;

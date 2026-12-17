@@ -22,8 +22,10 @@
   filter: drop-shadow(0 2px 2px color-mix(in oklab, var(--text) 25%, transparent));
   transition: transform var(--motion-feedback) var(--ease-standard);
 }
-.vse-pointer-styles button:hover {
-  background: var(--raised);
+@media (hover: hover) and (pointer: fine) {
+  .vse-pointer-styles button:hover {
+    background: var(--raised);
+  }
 }
 .vse-pointer-styles button[aria-pressed="true"] {
   border-color: var(--brand-accent);

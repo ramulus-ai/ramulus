@@ -142,7 +142,7 @@ import { Repo } from "./storage/repo.ts";
 import { SchedulingRepo } from "./storage/scheduling.ts";
 import { ToolOutputStore } from "./storage/tool-outputs.ts";
 import { runMaintenanceCheckpoint, startWalCheckpoints } from "./storage/wal-checkpoints.ts";
-import { studioFor } from "./studio/service.ts";
+import { studioRuntime } from "./studio/runtime.ts";
 import { CachedFetcher } from "./util/cached-fetcher.ts";
 import { ensureHostCliShim, resolveCliEntry } from "./util/cli-shim.ts";
 import { newId } from "./util/ids.ts";
@@ -3172,7 +3172,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeItem: (agentId, itemId) => runtime.getItem(agentId, itemId),
     runtimeLiveItems: (agentId) => runtime.liveItems(agentId),
     async close() {
-      await studioFor(this).shutdown();
+      await studioRuntime(this).shutdown();
       if (startupGcTimer) {
         clearTimeout(startupGcTimer);
         startupGcTimer = null;

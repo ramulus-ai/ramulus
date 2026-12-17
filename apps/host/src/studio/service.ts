@@ -23,20 +23,12 @@ import { applyStudioMarkers } from "./markers.ts";
 import { encode, fileInput, probe, waveform } from "./media.ts";
 import { type Point, readPointer } from "./pointer.ts";
 import { inspectStudio, renderStudio } from "./render.ts";
+import { studioRuntime } from "./runtime.ts";
 import { issue, StudioStore } from "./store.ts";
 import { parseStudioSubtitles } from "./subtitles.ts";
 
-type Job = { controller: AbortController; done: Promise<void>; ownerAgentId: string | null };
 // Inbox imports can intentionally have the same deterministic ID in two workspaces.
 const jobKey = (store: StudioStore, id: string) => join(store.directory, id);
-type Recording = {
-  actor: ComputerActor;
-  session: string;
-  dir: string;
-  start: number;
-  capture: StudioCapture;
-  take: string;
-};
 function reason(e: unknown) {
   return e instanceof Error && /^studio_[a-z_]+$/.test(e.message) ? e.message : "studio_processing_failed";
 }
@@ -68,32 +60,27 @@ export function studioFor(host: HostInstance) {
 
 export class StudioService {
   private host: HostInstance;
-  private recordings = new Map<string, Recording>();
-  private jobs = new Map<string, Job>();
-  private busy = new Set<string>();
-  private disposed = false;
+  private readonly runtime: ReturnType<typeof studioRuntime>;
   constructor(host: HostInstance) {
     this.host = host;
+    this.runtime = studioRuntime(host);
   }
-  async shutdown() {
-    this.disposed = true;
-    const jobs = Array.from(this.jobs.values());
-    for (const job of jobs) job.controller.abort();
-    await Promise.allSettled(jobs.map((j) => j.done));
+  shutdown() {
+    return this.runtime.shutdown();
   }
   private async transaction<T>(id: string, fn: () => Promise<T>) {
-    if (this.disposed || this.busy.has(id)) issue("studio_busy");
-    this.busy.add(id);
+    if (this.runtime.disposed || this.runtime.busy.has(id)) issue("studio_busy");
+    this.runtime.busy.add(id);
     try {
       return await fn();
     } finally {
-      this.busy.delete(id);
+      this.runtime.busy.delete(id);
     }
   }
   private async current(store: StudioStore, id: string) {
     const p = await store.get(id);
-    if (this.busy.has(id)) return p;
-    if (p.status === "processing" && !this.jobs.has(jobKey(store, id))) {
+    if (this.runtime.busy.has(id)) return p;
+    if (p.status === "processing" && !this.runtime.jobs.has(jobKey(store, id))) {
       return store.save({ ...p, status: "failed", progress: undefined, error: "studio_interrupted" });
     }
     if (p.progress === "codex" && Date.now() - p.updatedAt > 30000 && p.agentId) {
@@ -103,9 +90,9 @@ export class StudioService {
       }
     }
     if (p.status === "recording") {
-      const live = this.recordings.get(id);
+      const live = this.runtime.recordings.get(id);
       if (!live || !this.host.repo.computerSession(live.session)?.recordingPath) {
-        this.recordings.delete(id);
+        this.runtime.recordings.delete(id);
         // Reattach a finalized take after a Host restart or emergency stop. Never dispatch post-production on recovery.
         return this.transaction(id, async () => {
           const disk = await store.get(id);
@@ -185,7 +172,7 @@ export class StudioService {
           );
           if (input.autoEdit) {
             await this.enqueue(store, item, actor, "analyze");
-            await this.jobs.get(jobKey(store, projectId))?.done;
+            await this.runtime.jobs.get(jobKey(store, projectId))?.done;
           }
           return item.id;
         });
@@ -228,14 +215,14 @@ export class StudioService {
     const result = await this.transaction(id, async () => {
       const p = "id" in input ? await store.get(input.id) : fresh(workspace, input.title);
       if (input.action === "cancel") {
-        const job = this.jobs.get(jobKey(store, p.id));
+        const job = this.runtime.jobs.get(jobKey(store, p.id));
         if (!job) issue("studio_not_processing");
         if (agent && job.ownerAgentId !== agent.agentId) issue("studio_forbidden", 403);
         job.controller.abort();
         await job.done;
         return store.get(p.id);
       }
-      if (this.jobs.has(jobKey(store, p.id))) issue("studio_busy");
+      if (this.runtime.jobs.has(jobKey(store, p.id))) issue("studio_busy");
       if (input.action === "resume" && p.warnings.includes("studio_camera_pending")) issue("studio_track_missing");
       if ("agentId" in input && input.agentId && input.action !== "stop") this.checkAgent(workspace, input.agentId);
       switch (input.action) {
@@ -359,7 +346,7 @@ export class StudioService {
       issue("studio_agent_unavailable", 403);
   }
   private active(p: StudioProject, actor: ComputerActor) {
-    const r = this.recordings.get(p.id);
+    const r = this.runtime.recordings.get(p.id);
     if (!r || r.actor.actorId !== actor.actorId || p.status !== "recording") issue("studio_not_recording");
     return r;
   }
@@ -443,7 +430,7 @@ export class StudioService {
         },
         actor,
       );
-      this.recordings.set(p.id, { dir, start, capture, session: session.id, actor, take });
+      this.runtime.recordings.set(p.id, { dir, start, capture, session: session.id, actor, take });
       const saved = await store.save({
         ...p,
         status: "recording",
@@ -456,7 +443,7 @@ export class StudioService {
       return saved;
     } finally {
       if (!started) {
-        this.recordings.delete(p.id);
+        this.runtime.recordings.delete(p.id);
         await computer.closeSession(session.id, actor);
       }
     }
@@ -464,7 +451,7 @@ export class StudioService {
   private async finish(store: StudioStore, p: StudioProject, actor: ComputerActor) {
     const r = this.active(p, actor);
     const result = await this.host.computer.record(r.session, { action: "stop" }, actor);
-    this.recordings.delete(p.id);
+    this.runtime.recordings.delete(p.id);
     await this.host.computer.closeSession(r.session, actor);
     if (result.path !== join(r.dir, "recording.mp4")) issue("studio_missing_screen");
     const media = await inspectStudio(result.path);
@@ -699,9 +686,13 @@ export class StudioService {
         /* Disk failure leaves a recoverable interrupted state. */
       })
       .finally(() => {
-        this.jobs.delete(jobKey(store, p.id));
+        this.runtime.jobs.delete(jobKey(store, p.id));
       });
-    this.jobs.set(jobKey(store, p.id), { controller, done, ownerAgentId: actor.agentPrincipal?.agentId ?? null });
+    this.runtime.jobs.set(jobKey(store, p.id), {
+      controller,
+      done,
+      ownerAgentId: actor.agentPrincipal?.agentId ?? null,
+    });
     return running;
   }
 }

@@ -94,8 +94,10 @@
   background: var(--inset);
   border-radius: var(--radius-control);
 }
-.vs-studio .vs-projects > button:hover {
-  background: var(--hover);
+@media (hover: hover) and (pointer: fine) {
+  .vs-studio .vs-projects > button:hover {
+    background: var(--hover);
+  }
 }
 .vs-studio .vs-modes {
   display: grid;
@@ -498,8 +500,10 @@
   border-radius: var(--radius-card);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
-.vs-card:hover {
-  background: var(--hover);
+@media (hover: hover) and (pointer: fine) {
+  .vs-card:hover {
+    background: var(--hover);
+  }
 }
 .vs-card .vs-poster {
   position: relative;
@@ -572,8 +576,10 @@
   color: inherit;
   padding-inline: var(--space-2);
 }
-.vs-files button:hover {
-  background: var(--hover);
+@media (hover: hover) and (pointer: fine) {
+  .vs-files button:hover {
+    background: var(--hover);
+  }
 }
 .vs-processing {
   flex: 1;

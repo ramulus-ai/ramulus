@@ -40,8 +40,7 @@
 .vse-grid .vse-play::before {
   content: none;
 }
-.vse-grid .ibtn[aria-pressed="true"],
-.vse-grid .ibtn[aria-pressed="true"]:hover:not(:disabled) {
+.vse-grid .ibtn[aria-pressed="true"] {
   color: var(--button-text);
   background: var(--button);
   box-shadow: var(--elevation-raised);

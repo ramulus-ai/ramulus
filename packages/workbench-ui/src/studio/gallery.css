@@ -28,10 +28,15 @@
     background var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.vse-collections button:hover,
 .vse-collections button[aria-pressed="true"] {
   background: var(--raised);
   color: var(--text);
+}
+@media (hover: hover) and (pointer: fine) {
+  .vse-collections button:hover {
+    background: var(--raised);
+    color: var(--text);
+  }
 }
 .vse-collections button[aria-pressed="true"] {
   border-color: color-mix(in oklab, var(--brand-accent) 55%, var(--border));
