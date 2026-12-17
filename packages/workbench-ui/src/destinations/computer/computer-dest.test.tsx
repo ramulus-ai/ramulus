@@ -138,7 +138,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
     store.stop();
   });
 
-  it("opens Live from a device in Guide and leaves sharing and settings unchanged on cancellation", async () => {
+  it("opens Live from a device in Act and leaves sharing and settings unchanged on cancellation", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const start = vi.spyOn(client.computer, "openSession");
     const settings = vi.spyOn(client.computer, "updateSettings");
@@ -154,7 +154,8 @@ describe("Dedicated Computer Destination and touch viewer", () => {
       const target = await screen.findByRole("radio", { name: /Ramulus Preview/ }, DEVICE_READY);
       expect(screen.getByTestId("computer-live-context").textContent).toContain("长文写作 · 书稿");
       fireEvent.click(target);
-      expect(screen.getByRole("button", { name: "共享并开始引导" })).toBeTruthy();
+      expect(screen.getByRole("button", { name: "共享" })).toBeTruthy();
+      expect(screen.queryByText("引导")).toBeNull();
       expect(start).not.toHaveBeenCalled();
       fireEvent.click(screen.getByRole("button", { name: "取消" }));
       expect(settings).not.toHaveBeenCalled();
@@ -163,22 +164,23 @@ describe("Dedicated Computer Destination and touch viewer", () => {
       await chooseBookWorkspace();
       fireEvent.click(await screen.findByRole("radio", { name: /Ramulus Preview/ }, DEVICE_READY));
       expect(screen.getByRole("dialog").textContent).toContain("在这台电脑上启用实时协同");
-      fireEvent.click(screen.getByRole("button", { name: "共享并开始引导" }));
+      fireEvent.click(screen.getByRole("button", { name: "共享" }));
       await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
       expect(start).toHaveBeenCalledWith(
         "win:101",
         expect.objectContaining({
           hostKey: "local",
           mode: "live",
-          liveSubMode: "guide",
+          liveSubMode: "act",
           workspaceId: "w-book",
         }),
       );
       await waitFor(
-        () => expect(screen.getByTestId("computer-live-loop-toggle").getAttribute("data-running")).toBe("true"),
+        () => expect(screen.getByTestId<HTMLButtonElement>("computer-live-loop-toggle").disabled).toBe(true),
         { timeout: 4000 },
       );
-      expect(view.container.querySelectorAll(".comp-live-task-field input")).toHaveLength(1);
+      expect(screen.queryByTestId("computer-live-mic")).toBeNull();
+      expect(view.container.querySelectorAll(".comp-live-task-field input")).toHaveLength(0);
       expect(screen.getAllByText("选择 Agent")).toHaveLength(1);
     } finally {
       view.unmount();
@@ -272,7 +274,7 @@ describe("Dedicated Computer Destination and touch viewer", () => {
       probe.mockResolvedValue(ready);
       fireEvent.focus(window);
       fireEvent.click(await within(dlg).findByRole("radio", { name: /Ramulus Preview/ }, DEVICE_READY));
-      expect(within(dlg).getByRole("button", { name: "共享并开始引导" })).toBeTruthy();
+      expect(within(dlg).getByRole("button", { name: "共享" })).toBeTruthy();
       fireEvent.click(within(dlg).getByRole("button", { name: "取消" }));
       expect(start).not.toHaveBeenCalled();
       expect(update).not.toHaveBeenCalled();
