@@ -7,6 +7,7 @@ import {
   hostFsAbsolutePath,
   nativeGoalSupportsAction,
   requiredDeviceManagementCapability,
+  titleFromText,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
@@ -71,6 +72,7 @@ import {
   WorktreeDiffView,
 } from "./lazy-surfaces.ts";
 import { resolveWorkbenchCrumb } from "./model/crumb.ts";
+import { pendingFirstPrompt } from "./model/entries.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace } from "./model/file-navigation.ts";
 import { prefetchWorkbenchTab, scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
 import { clearFileSession, describeDirtyFileKey, dirtyFileKeysOf, useFileDirty } from "./model/file-sessions.ts";
@@ -260,7 +262,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
     });
   });
   switch (type) {
-    case "agent":
+    case "agent": {
       if (agent) {
         const wsSrc = api.host.directory?.sourceForWorkspace(agent.workspaceId);
         const remoteTag = wsSrc && !wsSrc.local ? wsSrc.name : null;
@@ -278,10 +280,15 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           menu: (api, paneId) => agentMenuItems(api, agent, { ...(paneId ? { paneId } : {}), surface: "tab" }),
         };
       }
+      // A create receipt can precede the Agent row in the Host projection.
+      const opening = pendingFirstPrompt(arg);
+      if (opening)
+        return { title: opening.text.trim() ? titleFromText(opening.text) : t("wb.newAgent"), icon: "agent" };
       if (awaitingAgentSnapshot) {
         return { title: t("history.seg.agent"), icon: "agent" };
       }
       return { title: t("tab.agentGone"), icon: "info" };
+    }
     case "new":
       return { title: t("wb.newAgent"), icon: "edit" };
     case "file": {
