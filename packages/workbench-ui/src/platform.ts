@@ -25,6 +25,7 @@ import { createBrowserFullscreen } from "./browser-fullscreen.ts";
 export type PlatformKind = "web" | "desktop" | "mobile";
 
 export type DesktopMenuAction =
+  | "computer-live"
   | "new-agent"
   | "new-terminal"
   | "new-browser"
@@ -850,16 +851,22 @@ export interface WorkbenchSandboxFrameAdapter {
   release(id: string): Promise<void>;
 }
 
-export type ComputerLiveCapsuleStatus = "guide" | "act" | "preempted" | "stopped";
+export type ComputerLiveCapsuleStatus = "guide" | "act" | "preempted" | "stopping" | "unconfirmed" | "stopped";
 export type ComputerLiveCapsuleSubMode = "guide" | "act";
 
 export type ComputerLiveCapsuleAction =
+  | { kind: "submit"; sessionId: string; liveRunId: string; text: string }
+  | { kind: "microphone"; sessionId: string; liveRunId: string }
   | { kind: "toggle-submode"; targetSubMode: ComputerLiveCapsuleSubMode; sessionId?: string | null }
   | { kind: "handoff-bg"; sessionId?: string | null }
   | { kind: "emergency-stop"; sessionId?: string | null };
 
 export interface ComputerLiveCapsuleState {
   sessionId: string | null;
+  liveRunId?: string | null;
+  canSubmit?: boolean;
+  canTalk?: boolean;
+  micOpen?: boolean;
   status: ComputerLiveCapsuleStatus;
   subMode: ComputerLiveCapsuleSubMode;
   voiceLevel: number;
@@ -880,6 +887,8 @@ export interface ComputerLiveEmergencyShortcutResult {
 }
 
 export interface ComputerLiveEmergencyStopPayload {
+  requestId?: string;
+  delivery?: "pending" | "confirmed" | "unknown";
   sessionId: string | "all";
   reason: string;
   source: "global_shortcut" | "live_capsule";
@@ -890,9 +899,10 @@ export interface ComputerLiveEmergencyStopPayload {
 /** Focusless floating Live Capsule & OS-level global emergency shortcut bridge supplied by Desktop shell. */
 export interface WorkbenchComputerLiveAdapter {
   showCapsule(state?: ComputerLiveCapsuleStatePatch): Promise<ComputerLiveCapsuleState>;
-  hideCapsule(): Promise<void>;
+  hideCapsule(sessionId?: string): Promise<void>;
   updateCapsuleState(patch: ComputerLiveCapsuleStatePatch): Promise<ComputerLiveCapsuleState>;
   setEmergencyShortcut(accelerator: string): Promise<ComputerLiveEmergencyShortcutResult>;
+  getLaunchShortcut?(): Promise<string | null>;
   onCapsuleAction(listener: (action: ComputerLiveCapsuleAction) => void): () => void;
   onEmergencyStop(listener: (event: ComputerLiveEmergencyStopPayload) => void): () => void;
 }

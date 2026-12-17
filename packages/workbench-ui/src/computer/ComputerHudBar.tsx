@@ -24,6 +24,7 @@ export interface ComputerHudBarProps {
   surface: "destination" | "workbench";
   session: ComputerSession | null;
   sessionState: ComputerSessionState;
+  stopUnresolved?: boolean;
   statusTone: "accent" | "run" | "att" | "err" | "muted";
   hostSource: HostSourceSummary | undefined;
   allSources: readonly HostSourceSummary[];
@@ -653,7 +654,13 @@ export function ComputerHudBar(p: ComputerHudBarProps) {
                 data-tip={controlLabel}
               >
                 <span className={`comp-status-dot is-${p.statusTone}`} aria-hidden="true" />
-                <span>{isRemote ? hostName : t(`computer.state.${p.sessionState}`)}</span>
+                <span>
+                  {isRemote
+                    ? hostName
+                    : p.stopUnresolved
+                      ? t("computer.inputPaused")
+                      : t(`computer.state.${p.sessionState}`)}
+                </span>
                 {p.recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
               </button>
               <span className="comp-hud-notch-sep" aria-hidden="true" />

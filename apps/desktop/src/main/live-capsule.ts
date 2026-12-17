@@ -1,13 +1,14 @@
-// Focusless floating Live Capsule window for Ramulus Computer Live mode.
+// Floating Live Capsule for Ramulus Computer. Only explicit text entry takes focus.
 // Uses `focusable: false`, `alwaysOnTop: true`, `transparent: true`, `frame: false`, `skipTaskbar: true`,
 // `hasShadow: true`, isolated ephemeral partition, strict nonce CSP, and sender-pinned IPC so users can
 // monitor Live status + organic voice orb + waveform + live whisper captions, switch Guide ↔ Act,
-// move a session to Background (`handoff-bg`), or trigger Emergency Stop (`Esc × 2`) without ever
-// stealing focus from their active application.
+// move a session to Background (`handoff-bg`), or trigger Emergency Stop (`Esc × 2`).
 import { randomBytes } from "node:crypto";
 import { isLocale, type Locale } from "@ramulus/i18n/locales";
 import { BrowserWindow, ipcMain, nativeTheme, type Rectangle, screen } from "electron";
+import type { ComputerEmergencyStopPayload } from "./computer-live-safety.ts";
 import { LIVE_CAPSULE_COPY, normalizeDesktopLocale } from "./i18n.ts";
+import { liveTarget } from "./live-stop.ts";
 
 export const LIVE_CAPSULE_WIDTH = 468;
 export const LIVE_CAPSULE_HEIGHT = 112;
@@ -29,16 +30,22 @@ export const LIVE_CAPSULE_RENDERER_CHANNELS = {
   action: "computer:live-capsule-action",
 } as const;
 
-export type LiveCapsuleStatus = "guide" | "act" | "preempted" | "stopped";
+export type LiveCapsuleStatus = "guide" | "act" | "preempted" | "stopping" | "unconfirmed" | "stopped";
 export type LiveCapsuleSubMode = "guide" | "act";
 
 export type LiveCapsuleAction =
+  | { kind: "submit"; sessionId: string; liveRunId: string; text: string }
+  | { kind: "microphone"; sessionId: string; liveRunId: string }
   | { kind: "toggle-submode"; targetSubMode: LiveCapsuleSubMode; sessionId?: string | null }
   | { kind: "handoff-bg"; sessionId?: string | null }
-  | { kind: "emergency-stop"; sessionId?: string | null };
+  | { kind: "emergency-stop"; sessionId: string };
 
 export interface LiveCapsuleState {
   sessionId: string | null;
+  liveRunId?: string | null;
+  canSubmit?: boolean;
+  canTalk?: boolean;
+  micOpen?: boolean;
   status: LiveCapsuleStatus;
   subMode: LiveCapsuleSubMode;
   voiceLevel: number;
@@ -54,6 +61,7 @@ export type LiveCapsuleStatePatch = Partial<LiveCapsuleState>;
 
 export interface LiveCapsuleRenderPayload {
   state: LiveCapsuleState;
+  editing?: boolean;
   dark: boolean;
   platform: NodeJS.Platform;
 }
@@ -70,9 +78,10 @@ export interface LiveCapsuleControllerOptions {
 
 export interface LiveCapsuleController {
   show(initialState?: LiveCapsuleStatePatch): LiveCapsuleState;
+  focusInput(): boolean;
   hide(): void;
   updateState(patch: LiveCapsuleStatePatch): LiveCapsuleState;
-  markEmergencyStopped(reason?: string | null): LiveCapsuleState;
+  applyEmergencyStop(event: ComputerEmergencyStopPayload): void;
   setLocale(locale: Locale): void;
   getState(): LiveCapsuleState;
   isVisible(): boolean;
@@ -107,15 +116,25 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const rec = raw as Record<string, unknown>;
   const patch: LiveCapsuleStatePatch = {};
+  if (rec.liveRunId === null) patch.liveRunId = null;
+  else if (typeof rec.liveRunId === "string" && rec.liveRunId.length <= 128)
+    patch.liveRunId = rec.liveRunId.trim() || null;
+  for (const k of ["canSubmit", "canTalk", "micOpen"] as const) if (typeof rec[k] === "boolean") patch[k] = rec[k];
 
   if (rec.sessionId === null) {
     patch.sessionId = null;
   } else if (typeof rec.sessionId === "string") {
-    const trimmed = rec.sessionId.trim().slice(0, 128);
-    patch.sessionId = trimmed || null;
+    patch.sessionId = liveTarget(rec.sessionId)?.sessionId ?? null;
   }
 
-  if (rec.status === "guide" || rec.status === "act" || rec.status === "preempted" || rec.status === "stopped") {
+  if (
+    rec.status === "guide" ||
+    rec.status === "act" ||
+    rec.status === "preempted" ||
+    rec.status === "stopping" ||
+    rec.status === "unconfirmed" ||
+    rec.status === "stopped"
+  ) {
     patch.status = rec.status;
   }
 
@@ -174,31 +193,34 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
 export function sanitizeLiveCapsuleAction(raw: unknown): LiveCapsuleAction | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const rec = raw as Record<string, unknown>;
-  const sessionId =
-    rec.sessionId === null
-      ? null
-      : typeof rec.sessionId === "string"
-        ? rec.sessionId.trim().slice(0, 128) || null
-        : undefined;
+  const sessionId = liveTarget(rec.sessionId)?.sessionId;
+  if (!sessionId) return null;
 
+  if (rec.kind === "submit" || rec.kind === "microphone") {
+    if (typeof rec.liveRunId !== "string" || !rec.liveRunId.trim() || rec.liveRunId.length > 128) return null;
+    const liveRunId = rec.liveRunId.trim();
+    if (rec.kind === "microphone") return { kind: "microphone", sessionId, liveRunId };
+    if (typeof rec.text !== "string" || !rec.text.trim() || rec.text.length > 4000) return null;
+    return { kind: "submit", sessionId, liveRunId, text: rec.text.trim() };
+  }
   if (rec.kind === "toggle-submode") {
     if (rec.targetSubMode !== "guide" && rec.targetSubMode !== "act") return null;
     return {
       kind: "toggle-submode",
       targetSubMode: rec.targetSubMode,
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      sessionId,
     };
   }
   if (rec.kind === "handoff-bg") {
     return {
       kind: "handoff-bg",
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      sessionId,
     };
   }
   if (rec.kind === "emergency-stop") {
     return {
       kind: "emergency-stop",
-      ...(sessionId !== undefined ? { sessionId } : {}),
+      sessionId,
     };
   }
   return null;
@@ -243,6 +265,8 @@ function resolveInitialStatusText(
   label: string | null | undefined,
   copy: (typeof LIVE_CAPSULE_COPY)[Locale],
 ): string {
+  if (status === "stopping") return copy.statusStopping;
+  if (status === "unconfirmed") return copy.statusUnconfirmed;
   if (label && !(status === "stopped" && /^[a-z0-9]+(?:_[a-z0-9]+)+$/u.test(label))) {
     return label;
   }
@@ -276,9 +300,14 @@ export function buildLiveCapsuleHtml(options: {
   const initVoiceLevel = initialSanitized.voiceLevel;
   const initVoiceActive = Boolean(initialSanitized.voiceActive || initVoiceLevel > 0.03);
   const initStatusText = resolveInitialStatusText(initStatus, initialSanitized.label, copy);
-  const initSubCaption = initialSanitized.providerLabel || copy.stopCaption;
+  const initSubCaption =
+    initStatus === "stopped"
+      ? copy.statusStopped
+      : initStatus === "stopping" || initStatus === "unconfirmed"
+        ? initialSanitized.label || copy.stopCaption
+        : initialSanitized.providerLabel || copy.stopCaption;
   const initTranscript = initialSanitized.transcript ?? "";
-  const isInitStopped = initStatus === "stopped";
+  const isInitStopped = initStatus !== "guide" && initStatus !== "act";
 
   const csp = [
     "default-src 'none'",
@@ -676,6 +705,11 @@ export function buildLiveCapsuleHtml(options: {
   .waveform[data-active="true"] .wf-bar {
     background: var(--orb-accent);
   }
+  .waveform[data-active="false"],.waveform[data-active="false"] + .divider {
+    display: none;
+  }
+  .status-meta { min-width: 68px; }
+  .mode-seg { min-width: 0; }
 
   .divider {
     width: 1px;
@@ -800,6 +834,45 @@ export function buildLiveCapsuleHtml(options: {
     height: 13px;
   }
 
+  .orb-wrap, .write { -webkit-app-region: no-drag; }
+  button.orb-wrap { background: transparent; padding: 0; border: 0; }
+  button.orb-wrap[aria-pressed="true"] { outline: 2px solid var(--orb-accent); outline-offset: 2px; }
+  .mic-symbol { position: absolute; width: 16px; height: 16px; color: white; pointer-events: none; }
+  .orb-wrap[aria-pressed="false"] .orb { filter: saturate(0.12) brightness(0.78); }
+  .orb-wrap[aria-pressed="false"] .orb-halo,
+  .orb-wrap[aria-pressed="false"] .mic-on,
+  .orb-wrap[aria-pressed="true"] .mic-off { display: none; }
+  .write {
+    display: none;
+    gap: 5px;
+    width: calc(100% - 26px);
+    padding: 2px 3px 2px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-capsule);
+    background: var(--whisper-sheen), var(--whisper-surface);
+    box-shadow: var(--whisper-shadow);
+  }
+  .write input {
+    font: 13px var(--font-sans);
+    color: var(--text);
+    flex: 1;
+    min-width: 0;
+    outline: none;
+    border: 0;
+    background: transparent;
+    user-select: text;
+  }
+  .write button {
+    color: var(--surface);
+    background: var(--text);
+    width: 25px;
+    height: 25px;
+    padding: 0;
+  }
+  .write svg { width: 14px; height: 14px; }
+  :root[data-editing="true"] .write { display: flex; }
+  :root[data-editing="true"] .whisper { display: none; }
+
   @keyframes orb-breathe {
     0%, 100% { opacity: 0.48; }
     50% { opacity: 0.96; }
@@ -847,11 +920,22 @@ export function buildLiveCapsuleHtml(options: {
     >
       <span class="whisper-text" id="whisper-text">${escapeHtmlText(initTranscript)}</span>
     </div>
+    <div class="write">
+      <input id="instruction" autocomplete="off" maxlength="4000" spellcheck="false" aria-label="${escapeHtmlAttr(copy.instruction)}"/>
+      <button type="button" id="btn-send" aria-label="${escapeHtmlAttr(copy.send)}">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+      </button>
+    </div>
     <div class="capsule" id="capsule-root" role="region" aria-label="${escapeHtmlAttr(copy.regionAria)}">
-      <div class="orb-wrap" aria-hidden="true">
+      <button class="orb-wrap" id="btn-mic" type="button" aria-label="${escapeHtmlAttr(copy.microphone)}" aria-pressed="${Boolean(initialSanitized.micOpen)}">
         <span class="orb-halo"></span>
         <span class="orb" id="voice-orb"><span class="orb-core"></span></span>
-      </div>
+        <svg class="mic-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <g class="mic-on"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0014 0"/></g>
+          <path class="mic-off" d="M3 3l18 18M9 5a3 3 0 016 0v5M9 9v2a3 3 0 004.9 2.3M5 10a7 7 0 0011.9 5M19 10c0 .7-.1 1.3-.3 2"/>
+          <path d="M12 17v4M8 21h8"/>
+        </svg>
+      </button>
       <div class="status-meta" id="status-pill" aria-live="polite">
         <span class="status-text" id="status-label">${escapeHtmlText(initStatusText)}</span>
         <span class="status-sub" id="status-sub">${escapeHtmlText(initSubCaption)}</span>
@@ -874,6 +958,9 @@ export function buildLiveCapsuleHtml(options: {
       </div>
       <span class="divider" aria-hidden="true"></span>
       <div class="actions">
+        <button type="button" class="btn-circle btn-bg" id="btn-write" aria-label="${escapeHtmlAttr(copy.instruction)}">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M6 12h.1m3.9 0h.1m3.9 0h.1m3.9 0h.1M8 15h8"/></svg>
+        </button>
         <div class="mode-seg" id="btn-toggle-submode" role="group" aria-label="${escapeHtmlAttr(copy.modeGroupAria)}" data-submode="${initSubMode}">
           <button
             type="button"
@@ -945,6 +1032,10 @@ export function buildLiveCapsuleHtml(options: {
       const modeActLabelEl = document.getElementById("lbl-mode-act");
       const handoffBtn = document.getElementById("btn-handoff-bg");
       const stopBtn = document.getElementById("btn-emergency-stop");
+      const field = document.getElementById("instruction");
+      const sendBtn = document.getElementById("btn-send");
+      const writeBtn = document.getElementById("btn-write");
+      const micBtn = document.getElementById("btn-mic");
 
       let currentState = ${safeInitialStateJson};
 
@@ -953,6 +1044,8 @@ export function buildLiveCapsuleHtml(options: {
       }
 
       function resolveStatusLabel(status, label, c) {
+        if(status === "stopping") return c.statusStopping;
+        if(status === "unconfirmed") return c.statusUnconfirmed;
         if (typeof label === "string" && label.trim()) {
           const clean = label.trim();
           if (!(status === "stopped" && /^[a-z0-9]+(?:_[a-z0-9]+)+$/.test(clean))) {
@@ -970,6 +1063,8 @@ export function buildLiveCapsuleHtml(options: {
 
       function renderState(state) {
         if (!state || typeof state !== "object") return;
+        if (currentState.liveRunId !== state.liveRunId || currentState.sessionId !== state.sessionId ||
+            (state.status !== "guide" && state.status !== "act")) field.value = "";
         currentState = state;
         const loc = COPY[state.locale] ? state.locale : "en";
         const c = resolveCopy(loc);
@@ -1003,9 +1098,12 @@ export function buildLiveCapsuleHtml(options: {
 
         if (statusLabelEl) {
           statusLabelEl.textContent = resolveStatusLabel(status, state.label, c);
+          statusLabelEl.title = statusLabelEl.textContent;
         }
         if (statusSubEl) {
-          statusSubEl.textContent = providerLabel || c.stopCaption;
+          statusSubEl.textContent = status === "stopped" ? c.statusStopped :
+            status === "stopping" || status === "unconfirmed" ? state.label || c.stopCaption : providerLabel || c.stopCaption;
+          statusSubEl.title = statusSubEl.textContent;
         }
 
         if (waveformEl) {
@@ -1023,7 +1121,16 @@ export function buildLiveCapsuleHtml(options: {
           bar.style.height = Math.max(4, Math.min(18, scaled)) + "px";
         }
 
-        const isStopped = status === "stopped";
+        const isStopped = status !== "guide" && status !== "act";
+        field.placeholder = c.instruction;
+        field.setAttribute("aria-label", c.instruction);
+        for (const [btn, label] of [[writeBtn, c.instruction], [sendBtn, c.send], [micBtn, c.microphone]]) {
+          btn.title = label;
+          btn.setAttribute("aria-label", label);
+        }
+        writeBtn.disabled = isStopped || !state.canSubmit;
+        micBtn.disabled = isStopped || !state.canTalk;
+        micBtn.setAttribute("aria-pressed",String(!!state.micOpen));
         if (modeGroupEl) {
           modeGroupEl.setAttribute("aria-label", c.modeGroupAria);
           modeGroupEl.dataset.submode = subMode;
@@ -1049,8 +1156,9 @@ export function buildLiveCapsuleHtml(options: {
         }
 
         if (stopBtn) {
-          stopBtn.title = c.emergencyStopTitle;
-          stopBtn.setAttribute("aria-label", c.emergencyStopTitle);
+          stopBtn.disabled = status === "stopping" || status === "stopped";
+          stopBtn.title = status === "unconfirmed" ? c.retryStop : c.emergencyStopTitle;
+          stopBtn.setAttribute("aria-label", stopBtn.title);
         }
       }
 
@@ -1060,6 +1168,11 @@ export function buildLiveCapsuleHtml(options: {
           document.documentElement.dataset.appearance = payload.dark ? "dark" : "light";
         }
         if (payload.state) renderState(payload.state);
+        if (typeof payload.editing === "boolean") {
+          document.documentElement.dataset.editing = String(payload.editing);
+          writeBtn.setAttribute("aria-expanded",String(payload.editing));
+          if (payload.editing && document.activeElement !== field) field.focus();
+        }
       }
 
       function dispatchSubMode(targetSubMode) {
@@ -1069,9 +1182,28 @@ export function buildLiveCapsuleHtml(options: {
           kind: "toggle-submode",
           targetSubMode,
           sessionId: currentState.sessionId ?? null,
+          liveRunId: currentState.liveRunId ?? null,
         });
       }
 
+      const dispatch = (kind,extra={}) => api?.dispatchAction?.({
+        kind,sessionId:currentState.sessionId,liveRunId:currentState.liveRunId,...extra,
+      });
+      const submit = async () => {
+        const text = field.value.trim();
+        if (!text || !currentState.canSubmit || sendBtn.disabled) return;
+        sendBtn.disabled = true;
+        try {if (await dispatch("submit",{text}))field.value="";}
+        finally {sendBtn.disabled=false;}
+      };
+      field.addEventListener("keydown",e=>{
+        if(e.isComposing||e.keyCode===229)return;
+        if(e.key==="Escape"){e.preventDefault();void dispatch("dismiss");}
+        if(e.key==="Enter"){e.preventDefault();void submit();}
+      });
+      sendBtn.addEventListener("click",()=>void submit());
+      writeBtn.addEventListener("click",()=>void dispatch(document.documentElement.dataset.editing==="true"?"dismiss":"edit"));
+      micBtn.addEventListener("click",()=>void dispatch("microphone"));
       modeGuideBtn?.addEventListener("click", () => dispatchSubMode("guide"));
       modeActBtn?.addEventListener("click", () => dispatchSubMode("act"));
 
@@ -1080,6 +1212,7 @@ export function buildLiveCapsuleHtml(options: {
         void api.dispatchAction({
           kind: "handoff-bg",
           sessionId: currentState.sessionId ?? null,
+          liveRunId: currentState.liveRunId ?? null,
         });
       });
 
@@ -1088,6 +1221,7 @@ export function buildLiveCapsuleHtml(options: {
         void api.dispatchAction({
           kind: "emergency-stop",
           sessionId: currentState.sessionId ?? null,
+          liveRunId: currentState.liveRunId ?? null,
         });
       });
 
@@ -1110,6 +1244,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
   let capsuleWin: BrowserWindow | null = null;
   let capsuleReady = false;
+  let wantsVisible = false;
+  let stopEvent: ComputerEmergencyStopPayload | null = null;
+  let editing = false;
   let disposed = false;
   let state: LiveCapsuleState = defaultLiveCapsuleState(normalizeDesktopLocale(options.initialLocale));
 
@@ -1122,6 +1259,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
   const buildPayload = (): LiveCapsuleRenderPayload => ({
     state: { ...state },
+    editing,
     dark: Boolean(nativeTheme?.shouldUseDarkColors),
     platform,
   });
@@ -1130,6 +1268,34 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     if (!capsuleWin || capsuleWin.isDestroyed?.()) return;
     capsuleWin.webContents.send?.(LIVE_CAPSULE_INTERNAL_CHANNELS.statePush, buildPayload());
   };
+
+  function finishEditing() {
+    if (!editing) return;
+    editing = false;
+    if (capsuleWin && !capsuleWin.isDestroyed?.()) {
+      if (capsuleWin.isFocused?.()) capsuleWin.blur?.();
+      capsuleWin.setFocusable?.(false);
+    }
+    pushState();
+  }
+
+  function focusInput() {
+    const win = capsuleWin;
+    if (
+      !win ||
+      win.isDestroyed?.() ||
+      !win.isVisible?.() ||
+      !state.canSubmit ||
+      !state.liveRunId ||
+      (state.status !== "guide" && state.status !== "act")
+    )
+      return false;
+    editing = true;
+    win.setFocusable?.(true);
+    win.focus?.();
+    pushState();
+    return true;
+  }
 
   if (typeof ipcMain?.handle === "function") {
     ipcMain.handle(LIVE_CAPSULE_INTERNAL_CHANNELS.getState, (e) => {
@@ -1143,8 +1309,30 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       if (!isTrustedCapsuleSender(e)) {
         throw new Error("untrusted sender");
       }
+      const rec = rawAction as { kind?: unknown; sessionId?: unknown; liveRunId?: unknown } | null;
+      if (rec?.kind === "edit" || rec?.kind === "dismiss") {
+        if (rec.sessionId !== state.sessionId || rec.liveRunId !== state.liveRunId) return false;
+        if (rec.kind === "edit") return focusInput();
+        finishEditing();
+        return true;
+      }
       const action = sanitizeLiveCapsuleAction(rawAction);
       if (!action) return false;
+      if (
+        !wantsVisible ||
+        !capsuleWin?.isVisible?.() ||
+        !state.sessionId ||
+        action.sessionId !== state.sessionId ||
+        (rec?.liveRunId ?? null) !== (state.liveRunId ?? null)
+      )
+        return false;
+      if (state.status === "stopping" || state.status === "stopped") return false;
+      if (action.kind !== "emergency-stop" && (state.status === "preempted" || state.status === "unconfirmed"))
+        return false;
+      if (action.kind === "microphone" || action.kind === "submit") {
+        if (action.kind === "microphone" ? !state.canTalk : !editing || !state.canSubmit) return false;
+      }
+      finishEditing();
       options.onAction(action);
       return true;
     });
@@ -1220,6 +1408,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     });
 
     capsuleWin = win;
+    win.on?.("blur", () => {
+      if (capsuleWin === win) finishEditing();
+    });
 
     if (isMac) {
       // Keep `skipTransformProcessType: true` so macOS never hides the main Desktop app's Dock icon.
@@ -1295,6 +1486,15 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
   function applyPatch(rawPatch?: LiveCapsuleStatePatch): { displayChanged: boolean } {
     const patch = sanitizeLiveCapsuleStatePatch(rawPatch);
+    if (
+      (patch.sessionId !== undefined && patch.sessionId !== state.sessionId) ||
+      (patch.liveRunId !== undefined && patch.liveRunId !== state.liveRunId) ||
+      (patch.status !== undefined && patch.status !== "guide" && patch.status !== "act") ||
+      patch.canSubmit === false
+    )
+      finishEditing();
+    if (patch.sessionId !== undefined && patch.sessionId !== state.sessionId)
+      state = defaultLiveCapsuleState(state.locale);
     const prevDisplayId = state.displayId;
     const nextStatus = patch.status ?? state.status;
     let nextSubMode = patch.subMode ?? state.subMode;
@@ -1302,6 +1502,8 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       nextSubMode = patch.status;
     }
     state = {
+      ...state,
+      ...patch,
       sessionId: patch.sessionId !== undefined ? patch.sessionId : state.sessionId,
       status: nextStatus,
       subMode: nextSubMode,
@@ -1318,6 +1520,8 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
   function show(initialState?: LiveCapsuleStatePatch): LiveCapsuleState {
     if (disposed || options.isQuitting()) return { ...state };
+    wantsVisible = true;
+    if (initialState?.sessionId !== state.sessionId) stopEvent = null;
     const { displayChanged } = applyPatch(initialState);
     const wasVisible = Boolean(capsuleWin && !capsuleWin.isDestroyed?.() && capsuleWin.isVisible?.());
     const win = ensureWindow();
@@ -1326,7 +1530,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     const isLoading = !capsuleReady && typeof win.webContents?.isLoading === "function" && win.webContents.isLoading();
     if (isLoading && typeof win.once === "function") {
       win.once("ready-to-show", () => {
-        if (capsuleWin === win) revealFocusless(win, shouldReposition);
+        if (capsuleWin === win && wantsVisible) revealFocusless(win, shouldReposition);
       });
     } else {
       revealFocusless(win, shouldReposition);
@@ -1335,11 +1539,21 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   }
 
   function hide(): void {
+    wantsVisible = false;
+    stopEvent = null;
     if (!capsuleWin || capsuleWin.isDestroyed?.()) return;
+    finishEditing();
     capsuleWin.hide?.();
   }
 
   function updateState(patch: LiveCapsuleStatePatch): LiveCapsuleState {
+    if (stopEvent) {
+      // Delayed renderer projections must not turn a pending stop into success
+      // or make the stopped window interactive again.
+      const resumed = stopEvent.delivery === "confirmed" && (patch.status === "guide" || patch.status === "act");
+      if (resumed) stopEvent = null;
+      else if (patch.status !== state.status || stopEvent.delivery === "pending") return { ...state };
+    }
     const { displayChanged } = applyPatch(patch);
     if (capsuleWin && !capsuleWin.isDestroyed?.()) {
       if (displayChanged && capsuleWin.isVisible?.()) {
@@ -1350,13 +1564,30 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     return { ...state };
   }
 
-  function markEmergencyStopped(reason?: string | null): LiveCapsuleState {
-    return updateState({
-      status: "stopped",
+  function applyEmergencyStop(event: ComputerEmergencyStopPayload): void {
+    const target = liveTarget(state.sessionId);
+    if (!target || !wantsVisible) return;
+    if (
+      event.sessionId === "all"
+        ? target.grantId !== null || event.source !== "global_shortcut"
+        : event.sessionId !== target.sessionId
+    )
+      return;
+    if (event.delivery === "pending") {
+      if (stopEvent && event.triggeredAt <= stopEvent.triggeredAt) return;
+    } else if (event.requestId !== stopEvent?.requestId || stopEvent.delivery !== "pending") return;
+    stopEvent = event;
+    applyPatch({
+      status: event.delivery === "confirmed" ? "stopped" : event.delivery === "pending" ? "stopping" : "unconfirmed",
+      canSubmit: false,
+      canTalk: false,
+      micOpen: false,
       voiceActive: false,
       voiceLevel: 0,
-      ...(typeof reason === "string" && reason.trim() ? { label: reason.trim().slice(0, 80) } : {}),
+      transcript: null,
+      providerLabel: null,
     });
+    pushState();
   }
 
   function setLocale(locale: Locale): void {
@@ -1367,6 +1598,8 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   }
 
   function destroy(): void {
+    wantsVisible = false;
+    stopEvent = null;
     const win = capsuleWin;
     capsuleWin = null;
     capsuleReady = false;
@@ -1396,9 +1629,10 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
   return {
     show,
+    focusInput,
     hide,
     updateState,
-    markEmergencyStopped,
+    applyEmergencyStop,
     setLocale,
     getState: () => ({ ...state }),
     isVisible: () => Boolean(capsuleWin && !capsuleWin.isDestroyed?.() && capsuleWin.isVisible?.()),
