@@ -752,3 +752,11 @@ test("both Nightly Workers reject index redirects with the pinned workerd compat
   });
   await assert.rejects(store.get(indexKey), /Nightly index unavailable/);
 });
+
+test("website Nightly links send users to the isolated downloads page", async () => {
+  for (const url of ["https://ramulus.dev/nightly", "https://ramulus.dev/nightly/"]) {
+    const response = await worker.fetch(new Request(url), {});
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get("location"), nightlyOrigin);
+  }
+});
