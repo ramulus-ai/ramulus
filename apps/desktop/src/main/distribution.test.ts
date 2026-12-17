@@ -1,3 +1,4 @@
+import { normalize } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   compareNightlyVersions,
@@ -41,7 +42,7 @@ describe("Desktop distribution identity", () => {
     expect(resolveDesktopRuntimeEnvironment({ PATH: "/usr/bin" }, nightly, "/users/tester")).toEqual({
       PATH: "/usr/bin",
       RAMULUS_DISTRIBUTION: "nightly",
-      RAMULUS_HOME: "/users/tester/.ramulus-nightly",
+      RAMULUS_HOME: normalize("/users/tester/.ramulus-nightly"),
     });
     expect(
       resolveDesktopRuntimeEnvironment(

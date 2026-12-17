@@ -225,8 +225,10 @@ describe("Nightly first-run setup", () => {
         "Nightly will connect to this Host’s live data. Review the listed workspace scope and capabilities; conversations, edits and commands affect the original Host.",
       ),
     ).toBeTruthy();
+    const deviceName = "Nightly test phone";
+    fireEvent.change(screen.getByRole("textbox", { name: "This device name" }), { target: { value: deviceName } });
     fireEvent.click(screen.getByRole("button", { name: "Register device" }));
-    await waitFor(() => expect(pair).toHaveBeenCalledWith(inspected, "Windows"));
+    await waitFor(() => expect(pair).toHaveBeenCalledWith(inspected, deviceName));
     expect(await screen.findByText("Mac Studio is ready")).toBeTruthy();
     expect(localStorage.getItem(FIRST_RUN_STORAGE_KEY)).toBe("pair");
   });
