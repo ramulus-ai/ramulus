@@ -1,6 +1,7 @@
 // Agent conversation tab: streamlined thread without redundant pinned header bar,
 // optimistic send + immediate 0s timing, critically-damped auto-follow scroll with floating
 // jump-to-latest pill, and composer dock. Reads through the store; writes only through commands.
+
 import { cacheScopeKey, newCommandId } from "@ramulus/client";
 import type {
   Agent,
@@ -36,6 +37,7 @@ import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecMark, Icon, ProviderLogo } from "../icons.tsx";
+import { agentCopyItems } from "../model/entity-copy.ts";
 import { permissionHostKey, rememberHostPermission } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
@@ -43,7 +45,6 @@ import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths 
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
-import { animateMobileCreateComposer } from "../shell/stage-motion.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { panes } from "../state/layout.ts";
 import { outboxStore } from "../state/outbox-store.ts";
@@ -1677,22 +1678,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const tier = useFormTier();
   const { allowRow: canSplitRight, allowCol: canSplitDown, maxPanes } = useStageSplitCapability();
   const mobile = tier === "mobile";
-  const conversationRef = useCallback(
-    (element: HTMLDivElement | null) => {
-      if (!element || !mobile || hidden) return;
-      let mounted = true;
-      let animation: Animation | null = null;
-      // The Stage attaches its tab portals during commit. Measure after layout effects, before paint.
-      queueMicrotask(() => {
-        if (mounted) animation = animateMobileCreateComposer(element, agentId);
-      });
-      return () => {
-        mounted = false;
-        animation?.cancel();
-      };
-    },
-    [agentId, hidden, mobile],
-  );
   const eagerPrewarm = canPrewarm && isLocalConvHost && !mobile;
   const warmExecutor = agent?.executor ?? "";
   const warmNativeId = agent?.nativeRef?.nativeId ?? "";
@@ -4118,6 +4103,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
       const buildConversationItems = (includeFind: boolean, inSubmenu = false): MenuItem[] => [
         ...(includeFind ? [findItem] : []),
+        ...(!inSubmenu ? [...agentCopyItems(api, cur), { sep: true as const }] : []),
         ...(isSub && cur.parentId
           ? (() => {
               const parentId = cur.parentId;
@@ -4243,6 +4229,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               icon: "lock",
               run: () => {
                 void createQuickEncryptedShare({
+                  distribution: api.platform.distribution,
                   kind: "turn",
                   title: cur.title || t("cloudSync.shareDefaultTitle"),
                   content: msgText,
@@ -4281,6 +4268,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             icon: "copyContext",
             run: () => void copyContextUpToTurn(msgTurnId),
           },
+          { sep: true },
+          ...agentCopyItems(api, cur),
           { sep: true },
           findItem,
           {
@@ -4830,13 +4819,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   return (
     /* biome-ignore lint/a11y/noStaticElementInteractions: delegates Cmd/Ctrl+ArrowUp/Down turn jumping, Cmd/Ctrl+F find, and 5-group conversation context menu */
-    <div
-      ref={conversationRef}
-      className="conv"
-      data-executing={executing}
-      onKeyDown={onThreadKeyDown}
-      onContextMenu={onConvContextMenu}
-    >
+    <div className="conv" data-executing={executing} onKeyDown={onThreadKeyDown} onContextMenu={onConvContextMenu}>
       <div
         className="scroll-stage"
         data-shell-swipe="reading"

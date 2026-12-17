@@ -39,7 +39,7 @@ Desktop、Tablet 和 Phone 共享同一套形状语法（[base.css](packages/wor
 
 ### 四层通透材质与景深架构
 
-浅色和深色分别在本机保存透明度，默认均为 **30%**。自动跟随时主区为 **10%**。两项都为 `0%` 或系统开启「降低透明度」时使用实色。macOS 默认透出真实桌面，可选晨雾极光、暮色丝绒、植物淡彩或暖亚麻。原生磨砂只叠加这些预设的淡色渐变，保留窗口背后的光影。Web/H5、Capacitor 以及 Windows 和 Linux 使用离线[氛围底布](packages/workbench-ui/src/state/ambient-backdrop.ts)，默认跟随色板柔雾，也可选择上述四种配色、本地照片或纯色。所有平台都可以在「自定义」中选取一张不超过 12 MiB 的图片，保存在本机 IndexedDB。图片位于窗框和主区下方，在 macOS 上与系统磨砂桌面叠加。图片不透明度在 macOS 上默认为 70%，其他平台默认为 90%。模糊度默认为 20px，可在 0 至 40px 之间调节。两项设置都只保存在本机。窗口与预览为照片叠加相同的主题底色，保持文字清晰。模糊仅作用于照片，滚动内容不参与采样。四层材质均定义在 [base.css](packages/workbench-ui/src/styles/base.css)。
+浅色和深色分别在本机保存透明度，默认均为 **30%**。自动跟随时主区为 **10%**。两项都为 `0%` 或系统开启「降低透明度」时使用实色。所有客户端的氛围底布默认为 `none`。macOS 透过原生磨砂显示真实桌面，可选晨雾极光、暮色丝绒、植物淡彩或暖亚麻。原生磨砂只叠加这些预设的淡色渐变，保留窗口背后的光影。Web/H5、Capacitor 以及 Windows 和 Linux 使用离线[氛围底布](packages/workbench-ui/src/state/ambient-backdrop.ts)，默认为纯色，也可选择色板柔雾、上述四种配色或本地照片。移除照片后恢复默认底布。所有平台都可以在「自定义」中选取一张不超过 12 MiB 的图片，保存在本机 IndexedDB。图片位于窗框和主区下方，在 macOS 上与系统磨砂桌面叠加。图片不透明度在 macOS 上默认为 70%，其他平台默认为 90%。模糊度默认为 20px，可在 0 至 40px 之间调节。两项设置都只保存在本机。窗口与预览为照片叠加相同的主题底色，保持文字清晰。模糊仅作用于照片，滚动内容不参与采样。四层材质均定义在 [base.css](packages/workbench-ui/src/styles/base.css)。
 
 | 层级 | 对应界面 | 核心 Token | 材质策略 |
 | --- | --- | --- | --- |
@@ -131,7 +131,7 @@ macOS 主窗口使用原生毛玻璃时，第 3、4 层不再叠加 CSS 背景�
 | 能力库（Library） | [destinations/library.tsx](packages/workbench-ui/src/destinations/library.tsx) |
 | 电脑（Computer） | [destinations/computer/index.tsx](packages/workbench-ui/src/destinations/computer/index.tsx) |
 
-默认伙伴名为 Ramulus。手机对话页上方悬浮显示头像与名字，左侧按钮打开导航，右侧的分栏按钮打开详情面板。在左侧抽屉切换伙伴或功能区。详情面板保留概览、事项和文件三个主标签，从概览进入工作区或记忆，再原路返回。普通详情在当前栏打开，用户仍可主动分栏和打开工作台会话。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
+默认伙伴名为 Ramulus。手机底栏的 Companion 标签先打开会话列表，即使只有一位伙伴也一样。置顶头像在前，最近会话在后。点头像或会话行进入聊天，顶部悬浮显示头像与名字。左上角的返回箭头回到原来的列表位置并保留搜索条件，右上角的分栏按钮打开详情面板。详情面板保留概览、事项和文件三个主标签，从概览进入工作区或记忆，再原路返回。普通详情在当前栏打开，用户仍可主动分栏和打开工作台会话。设置页位于 [settings/](packages/workbench-ui/src/settings)，外壳与导航框架位于 [shell/](packages/workbench-ui/src/shell)，共享控件位于 [ui/](packages/workbench-ui/src/ui)。
 
 ## 客户端
 

@@ -42,6 +42,7 @@ import {
   DEFAULT_LIBRARY_SETTINGS,
   type ExecutorBinding,
   type ExecutorInfo,
+  executorCatalogNeedsRefresh,
   type GitCloneProgressEvent,
   type Host,
   type HostCapacitySnapshot,
@@ -55,6 +56,7 @@ import {
   type LibraryEntry,
   type LibrarySettings,
   type McpOAuthStreamEvent,
+  ModelOption,
   mergeExecutorModels,
   type NotificationRecord,
   normalizeBuiltinSkillsPolicy,
@@ -374,6 +376,8 @@ export interface HostStore {
   reconcileCompanionOutbox?(companionId: string, commandId?: string): Promise<CompanionOutboxItem[]>;
   retryCompanionOutboxItem?(companionId: string, commandId: string): Promise<CompanionOutboxItem>;
   dismissCompanionOutboxItem?(companionId: string, commandId: string): Promise<void>;
+  /** Restore only the local draft for an inbox preview, without opening or observing a thread. */
+  restoreCachedCompanionDraft?(companionId: string): void;
   saveCompanionDraft?(
     companionId: string,
     draft: Omit<CompanionLocalDraft, "companionId" | "updatedAt"> & { updatedAt?: number },
@@ -4453,6 +4457,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   }
 
   function applyEventInvalidations(e: HostEvent, next: HostState, prev: HostState) {
+    if (
+      e.type === "vault.updated" ||
+      e.type === "profiles.updated" ||
+      e.type === "pools.updated" ||
+      e.type === "bindings.updated"
+    ) {
+      invalidateResource("effort:", { hard: true });
+    }
     switch (e.type) {
       case "item.upserted": {
         if (e.item.kind === "note" || e.item.kind === "carried_context") {
@@ -6709,7 +6721,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   // These local reads can outlive the HTTP page or a same-scope snapshot.
   // New reads, cancellation and scope purges invalidate the previous owner.
-  function hydrateCompanionDetails(companionId: string, scope: CacheScope) {
+  function hydrateCompanionDetails(companionId: string, scope: CacheScope, draftOnly = false) {
     const read = { draftChanged: false };
     companionDetailReads.set(companionId, read);
     const hydrate = async <T>(value: T | Promise<T | null> | null | undefined, project: (v: T) => HostState) => {
@@ -6736,7 +6748,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ? state
               : { ...state, companionDrafts: { ...state.companionDrafts, [companionId]: draft } },
         ),
-      !state.companionMatters?.[companionId] &&
+      !draftOnly &&
+        !state.companionMatters?.[companionId] &&
         hydrate(
           cache.peekCompanionMatters?.(scope, companionId) ?? cache.getCompanionMatters?.(scope, companionId),
           (data) =>
@@ -6744,7 +6757,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ? state
               : { ...state, companionMatters: { ...state.companionMatters, [companionId]: data.matters } },
         ),
-      !state.companionHotMemory?.[companionId] &&
+      !draftOnly &&
+        !state.companionHotMemory?.[companionId] &&
         hydrate(
           cache.peekCompanionHotMemory?.(scope, companionId) ?? cache.getCompanionHotMemory?.(scope, companionId),
           (memory) =>
@@ -7396,6 +7410,21 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
+  // Use the bounded, scope-purged document store, outside the frequently rewritten tree.
+  // Only reuse lists whose entire contents (including tiers) were fingerprinted by the Host.
+  const catalogKey = ({ id, readiness }: ExecutorInfo) =>
+    readiness.modelRevision && `executor-models:${JSON.stringify([id, readiness.version, readiness.modelRevision])}`;
+  function rememberCatalog(scope: CacheScope, info: ExecutorInfo) {
+    const key = catalogKey(info);
+    if (
+      key &&
+      !info.readiness.modelsOmitted &&
+      info.readiness.models.length &&
+      options.isCurrentCacheScope?.() !== false
+    )
+      void cache.putKnowledge?.(scope, key, info.readiness.models).catch(() => {});
+  }
+
   const executorRefreshes = new Map<string, Promise<ExecutorInfo | null>>();
   // A menu opened immediately after selection can reuse the same observation.
   // A new Host event, account or projection makes the previous entry unreachable.
@@ -7443,6 +7472,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         const executors = state.executors.slice();
         executors[index] = updated;
         if (mode === "auto") recentAutomaticChecks.set(updated, Date.now() + 5_000);
+        rememberCatalog(scope, updated);
         set({ ...state, executors }, { treeChanged: true });
         return updated;
       });
@@ -7467,38 +7497,52 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (pending) return pending;
     }
     const req = (async () => {
+      const generation = cacheReadGeneration;
+      const stillCurrent = () => {
+        const current = currentScope();
+        return (
+          !disposed &&
+          !signal?.aborted &&
+          generation === cacheReadGeneration &&
+          !!current &&
+          cacheScopeKey(current) === scopeKey &&
+          state.connection !== "unauthorized" &&
+          options.isCurrentCacheScope?.() !== false
+        );
+      };
+      const selected = executor && state.executors.find((entry) => entry.id === executor);
+      const doc = selected && catalogKey(selected);
+      if (doc && cache.getKnowledge) {
+        const saved = await cache.getKnowledge<unknown>(scope, doc).catch(() => null);
+        if (!stillCurrent()) return;
+        const latest = state.executors.find((entry) => entry.id === executor);
+        if (!latest?.readiness.modelsOmitted) return;
+        if (catalogKey(latest) === doc && Array.isArray(saved) && saved.length === latest.readiness.modelCount) {
+          const parsed = ModelOption.array().safeParse(saved);
+          if (parsed.success) {
+            const executors = mergeExecutorModels(state.executors, { [latest.id]: parsed.data });
+            set({ ...state, executors }, { treeChanged: true });
+            return;
+          }
+        }
+      }
       // The compact event can win the race with a POST that already returns the full list.
       if (executor && !signal) {
         const refreshing =
           executorRefreshes.get(JSON.stringify([scopeKey, executor, "manual"])) ??
-          executorRefreshes.get(JSON.stringify([scopeKey, executor, "auto"]));
+          (selected && !executorCatalogNeedsRefresh(selected, Date.now())
+            ? executorRefreshes.get(JSON.stringify([scopeKey, executor, "auto"]))
+            : undefined);
         if (refreshing) {
           await refreshing.catch(() => null);
-          const current = currentScope();
-          if (
-            disposed ||
-            !current ||
-            cacheScopeKey(current) !== scopeKey ||
-            state.connection === "unauthorized" ||
-            !state.executors.find((e) => e.id === executor)?.readiness.modelsOmitted
-          )
-            return;
+          if (!stillCurrent() || !state.executors.find((e) => e.id === executor)?.readiness.modelsOmitted) return;
         }
       }
       // A compact event can supersede an in-flight read without changing the
       // model count. Only fill matching omissions, then catch up once.
       for (let attempt = 0; attempt < 2; attempt++) {
         const catalog = await client.executorModels?.(executor, signal);
-        const current = currentScope();
-        if (
-          !catalog ||
-          disposed ||
-          signal?.aborted ||
-          state.connection === "unauthorized" ||
-          !current ||
-          cacheScopeKey(current) !== scopeKey
-        )
-          return;
+        if (!catalog || !stillCurrent()) return;
         let outdated = false;
         const models: typeof catalog.executors = {};
         for (const { id, readiness } of state.executors) {
@@ -7511,7 +7555,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           models[id] = list;
         }
         const merged = mergeExecutorModels(state.executors, models);
-        if (merged !== state.executors) set({ ...state, executors: merged }, { treeChanged: true });
+        if (merged !== state.executors) {
+          for (const info of merged) if (Object.hasOwn(models, info.id)) rememberCatalog(scope, info);
+          set({ ...state, executors: merged }, { treeChanged: true });
+        }
         if (!outdated) break;
       }
     })();
@@ -7864,6 +7911,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const scope = currentScope();
       if (scope) await cache.deleteCompanionOutboxItem?.(scope, commandId);
       setCompanionOutboxInState(companionId, null, commandId);
+    },
+    restoreCachedCompanionDraft(companionId) {
+      const scope = currentScope();
+      if (!scope || disposed || options.isCurrentCacheScope?.() === false) return;
+      if (state.companionDrafts?.[companionId] || companionDetailReads.has(companionId)) return;
+      if (!state.companions.some((item) => item.companionId === companionId)) return;
+      hydrateCompanionDetails(companionId, scope, true);
     },
     async saveCompanionDraft(companionId, draft) {
       const pending = companionDetailReads.get(companionId);

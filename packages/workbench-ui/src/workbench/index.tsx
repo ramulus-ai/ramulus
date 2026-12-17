@@ -1,5 +1,6 @@
 // Workbench destination: tabs are Agent conversations, New-Agent drafts, files,
 // terminals and framework placeholders, in one window group per Workspace.
+
 import type { HostState } from "@ramulus/client";
 import {
   agentArchiveHasActiveWork,
@@ -7,6 +8,7 @@ import {
   hostFsAbsolutePath,
   nativeGoalSupportsAction,
   requiredDeviceManagementCapability,
+  titleFromText,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
@@ -16,6 +18,8 @@ import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { AgentMark, FileIcon, Icon, SafeFavicon, syncCustomExecutorIcons } from "../icons.tsx";
+import { agentCopyItems, entityCopyItems, fileCopyItems } from "../model/entity-copy.ts";
+import { absoluteFilePath } from "../model/file-reference.ts";
 import { buildWorktreeForest, findWorktreeParent, formatWorkspacePath } from "../model/tree.ts";
 import { draftKey, type ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
@@ -40,7 +44,6 @@ import {
   switchWorkspace,
   terminalMenuItems,
   toggleArchive,
-  writeClipboardText,
 } from "./actions.tsx";
 import {
   agentKey,
@@ -71,6 +74,7 @@ import {
   WorktreeDiffView,
 } from "./lazy-surfaces.ts";
 import { resolveWorkbenchCrumb } from "./model/crumb.ts";
+import { pendingFirstPrompt } from "./model/entries.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace } from "./model/file-navigation.ts";
 import { prefetchWorkbenchTab, scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
 import { clearFileSession, describeDirtyFileKey, dirtyFileKeysOf, useFileDirty } from "./model/file-sessions.ts";
@@ -259,8 +263,12 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
       return Boolean(otherWs && otherWs !== fileWs && familyIds.has(otherWs));
     });
   });
+  const ownerMenu = (api: ShellApi) => {
+    const owner = api.host.getState().agents.find((a) => a.id === arg);
+    return owner ? agentCopyItems(api, owner) : [];
+  };
   switch (type) {
-    case "agent":
+    case "agent": {
       if (agent) {
         const wsSrc = api.host.directory?.sourceForWorkspace(agent.workspaceId);
         const remoteTag = wsSrc && !wsSrc.local ? wsSrc.name : null;
@@ -278,10 +286,15 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           menu: (api, paneId) => agentMenuItems(api, agent, { ...(paneId ? { paneId } : {}), surface: "tab" }),
         };
       }
+      // A create receipt can precede the Agent row in the Host projection.
+      const opening = pendingFirstPrompt(arg);
+      if (opening)
+        return { title: opening.text.trim() ? titleFromText(opening.text) : t("wb.newAgent"), icon: "agent" };
       if (awaitingAgentSnapshot) {
         return { title: t("history.seg.agent"), icon: "agent" };
       }
       return { title: t("tab.agentGone"), icon: "info" };
+    }
     case "new":
       return { title: t("wb.newAgent"), icon: "edit" };
     case "file": {
@@ -317,14 +330,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
                   );
                 },
               },
-              {
-                label: t("file.copyFullPath"),
-                icon: "copyFullPath",
-                run: () =>
-                  void writeClipboardText(hostFsPath).then((ok) => {
-                    api.overlays.toast(ok ? t("ws.pathCopied") : t("common.copyFailed"), { kind: ok ? "ok" : "err" });
-                  }),
-              },
+              ...fileCopyItems(api, { kind: "file", workspaceId: ws, path: rest }),
               ...(reveal
                 ? [{ label: t("ws.reveal"), icon: "revealFolder" as const, run: () => reveal(hostFsPath) }]
                 : []),
@@ -353,7 +359,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         menu: (api, paneId) => {
           const allWs = api.host.getState().workspaces;
           const workspace = allWs.find((w) => w.id === ws);
-          const fullPath = workspace ? `${workspace.path.replace(/\/+$/, "")}/${rest}` : rest;
+          const fullPath = absoluteFilePath(ws, workspace?.path, rest);
           const reveal = api.host.isLocalWorkspace?.(ws) === false ? undefined : api.platform.revealPath;
           const sibs = findWorktreeFamily(workspace, allWs).filter((sib) => sib.id !== ws);
           return [
@@ -386,23 +392,8 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
                 )
               : []),
             { sep: true },
-            {
-              label: t("file.copyPath"),
-              icon: "copyPath",
-              run: () =>
-                void writeClipboardText(rest).then((ok) => {
-                  api.overlays.toast(ok ? t("ws.pathCopied") : t("common.copyFailed"), { kind: ok ? "ok" : "err" });
-                }),
-            },
-            {
-              label: t("file.copyFullPath"),
-              icon: "copyFullPath",
-              run: () =>
-                void writeClipboardText(fullPath).then((ok) => {
-                  api.overlays.toast(ok ? t("ws.pathCopied") : t("common.copyFailed"), { kind: ok ? "ok" : "err" });
-                }),
-            },
-            ...(reveal
+            ...fileCopyItems(api, { kind: "file", workspaceId: ws, path: rest }, workspace?.path),
+            ...(reveal && fullPath
               ? [
                   {
                     label: t("ws.reveal"),
@@ -431,6 +422,9 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           .filter(Boolean)
           .join(" · "),
         icon: "commit",
+        ...(!commit
+          ? { menu: (api: ShellApi) => fileCopyItems(api, { kind: "diff", workspaceId: ws, path, area }, wsObj?.path) }
+          : {}),
       };
     }
     case "wtdiff": {
@@ -557,6 +551,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title: contextAgentTitle ? t("context.tabFor", { title: contextAgentTitle }) : t("tab.context"),
         ...(contextAgentTitle ? { tip: t("context.tabFor", { title: contextAgentTitle }) } : {}),
         icon: "context",
+        menu: ownerMenu,
       };
     }
     case "goal": {
@@ -565,6 +560,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title,
         tip: goalAgentTitle ? `${title} · ${goalAgentTitle}` : title,
         icon: "goal",
+        menu: ownerMenu,
       };
     }
     case "graph":
@@ -572,10 +568,12 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title: graphRootTitle ? `${t("tab.graph")} · ${graphRootTitle}` : t("tab.graph"),
         ...(graphRootTitle ? { tip: t("tab.graphFor", { title: graphRootTitle }) } : {}),
         icon: "diagram",
+        menu: (api) => entityCopyItems(api, { kind: "coordination", coordinationId: arg }),
       };
     case "project":
       return {
         title: t("tab.project", { name: project?.name ?? "" }),
+        menu: (api) => (project ? entityCopyItems(api, { kind: "project", projectId: project.id }) : []),
         ...(project
           ? { mark: <ProjectAvatar project={project} workspaces={projectWorkspaces} size="xs" /> }
           : { icon: "tree" }),
@@ -946,6 +944,7 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
   const t = useT();
   const tier = useFormTier();
   const hideInlineArchive = tier === "mobile" || tier === "medium-sheet";
+  const archiveKbd = useShortcutChord("archive-agent");
   const agent = useHostTree((s) =>
     tabKey && keyType(tabKey) === "agent" ? s.agents.find((a) => a.id === keyArg(tabKey)) : undefined,
   );
@@ -967,6 +966,7 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
           data-act="agent-archive"
           aria-label={archiveLabel}
           data-tip={archiveTip}
+          data-kbd={agent.archived || archiveWhy ? undefined : archiveKbd}
           aria-disabled={archiveWhy ? true : undefined}
           onClick={() => {
             triggerHaptic(api.platform, api.ui, agent.archived ? "light" : "warning");

@@ -1708,6 +1708,7 @@ export interface HostClient {
     executor: string,
     model: string,
     signal?: AbortSignal,
+    refresh?: boolean,
   ): Promise<ModelEffortOptions>;
   slashCommands?(
     workspaceId: string,
@@ -5438,11 +5439,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
         body: JSON.stringify(input),
       }),
-    modelEffortOptions: (ws, executor, model, signal) =>
+    modelEffortOptions: (ws, executor, model, signal, refresh) =>
       json(ModelEffortOptions, Routes.modelEffortOptions(ws), {
         method: "POST",
         signal: signal ?? null,
-        body: JSON.stringify({ executor, model }),
+        body: JSON.stringify({ executor, model, refresh }),
       }),
     slashCommands: (ws, opts, signal) => {
       const qs = new URLSearchParams({ executor: opts.executor });

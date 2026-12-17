@@ -10,7 +10,7 @@ import { I18nProvider } from "../i18n.tsx";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
-import { UpdateNotice } from "../shell/UpdateNotice.tsx";
+import { hasWebUpdateAttention, UpdateNotice } from "../shell/UpdateNotice.tsx";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
@@ -20,7 +20,9 @@ import { AboutPage } from "./AboutPage.tsx";
 
 afterEach(() => {
   cleanup();
+  document.documentElement.removeAttribute("data-kb-open");
   resetFileSessionsForTest();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -28,10 +30,12 @@ function AboutHarness({
   locale,
   platform,
   floating = false,
+  slot = null,
 }: {
   locale: Locale;
   platform: WorkbenchPlatform;
   floating?: boolean;
+  slot?: HTMLSpanElement | null;
 }) {
   const i18n = createI18n(locale);
   const rawClient = createFixtureClient({ latencyMs: 0, script: false });
@@ -59,7 +63,7 @@ function AboutHarness({
     });
     return (
       <ShellContext.Provider value={api}>
-        {floating ? <UpdateNotice placement="floating" /> : <AboutPage />}
+        {floating ? <UpdateNotice placement="floating" slot={slot} /> : <AboutPage />}
         <OverlayLayer />
       </ShellContext.Provider>
     );
@@ -150,6 +154,7 @@ describe("AboutPage official cross-links", () => {
       defer: vi.fn(),
       apply: vi.fn(),
     };
+    expect(hasWebUpdateAttention(state)).toBe(visible);
     render(<AboutHarness locale="en" floating platform={{ ...webPlatform(), webUpdates }} />);
     expect(!!screen.queryByText(hosted.notes[0]!.en)).toBe(visible);
     if (!visible) return;
@@ -223,5 +228,102 @@ describe("AboutPage official cross-links", () => {
     expect(openExternal).toHaveBeenNthCalledWith(2, "https://ramulus.dev/zh-CN/docs/");
     expect(openExternal).toHaveBeenNthCalledWith(3, "https://ramulus.dev/zh-CN/cloud/");
     expect(openExternal).toHaveBeenNthCalledWith(4, "https://ramulus.dev/zh-CN/security/");
+  });
+
+  it("shows Nightly build details, a fixed updater channel and separate installer links", async () => {
+    const openExternal = vi.fn();
+    const prefs = {
+      closeToTray: false,
+      launchAtLogin: false,
+      quickEntryShortcut: "",
+      updateChannel: "stable" as const,
+      updateMode: "notify" as const,
+      updatePausedUntil: 0,
+    };
+    const desktop = {
+      getPreferences: vi.fn(async () => prefs),
+      setPreferences: vi.fn(async () => ({ prefs })),
+      updater: {
+        status: vi.fn(async () => ({
+          state: "idle" as const,
+          currentVersion: "0.1.3-nightly.8",
+          channel: "nightly" as const,
+        })),
+        onStatus: vi.fn(() => () => {}),
+      },
+    } as unknown as NonNullable<WorkbenchPlatform["desktop"]>;
+    const platform = {
+      ...webPlatform(),
+      kind: "desktop" as const,
+      distribution: "nightly" as const,
+      buildSha: "a".repeat(40),
+      buildDate: "2026-12-13T03:23:00.000Z",
+      buildSummary: "Improve Nightly pairing",
+      desktop,
+      openExternal,
+    };
+    render(<AboutHarness locale="en" platform={platform} />);
+
+    expect(await screen.findByText(/v0\.1\.3-nightly\.8/)).toBeTruthy();
+    expect(screen.getByText("a".repeat(40))).toBeTruthy();
+    expect(screen.getByText("Improve Nightly pairing")).toBeTruthy();
+    expect(screen.getByText(/UTC/)).toBeTruthy();
+    expect(screen.getByText(/This Host does not report compatibility details yet/)).toBeTruthy();
+    const nightlyInstaller = await screen.findByRole("button", { name: "Ramulus Nightly" });
+    expect(screen.queryByText("Beta")).toBeNull();
+
+    fireEvent.click(nightlyInstaller);
+    expect(openExternal).toHaveBeenCalledWith("https://releases.ramulus.dev/nightly/");
+    fireEvent.click(screen.getByRole("button", { name: "Ramulus Stable" }));
+    expect(openExternal).toHaveBeenCalledWith("https://ramulus.dev/download/");
+    fireEvent.click(screen.getByText("nightly.ramulus.app"));
+    expect(openExternal).toHaveBeenCalledWith("https://nightly.ramulus.app");
+    fireEvent.click(screen.getByRole("button", { name: createI18n("en").t("updater.notes") }));
+    expect(openExternal).toHaveBeenCalledWith(`https://github.com/ramulus-ai/ramulus/commit/${"a".repeat(40)}`);
+  });
+
+  it("pauses floating update auto-collapse while the virtual keyboard is open", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const hosted = {
+      version: "2026.12.17.1",
+      previous: "a".repeat(40),
+      revision: "b".repeat(40),
+      level: "feature" as const,
+      notes: [{ en: "Fresh build ready", "zh-CN": "新版本已就绪" }],
+    };
+    const state = {
+      state: "ready" as const,
+      deferred: false,
+      release: { version: hosted.version, summary: "", important: false, hosted },
+    };
+    const slot = document.createElement("span");
+    document.body.append(slot);
+    const webUpdates = {
+      getState: () => state,
+      subscribe: () => () => {},
+      check: vi.fn(),
+      defer: vi.fn(),
+      apply: vi.fn(),
+    };
+    try {
+      document.documentElement.setAttribute("data-kb-open", "true");
+      render(<AboutHarness locale="en" platform={{ ...webPlatform(), webUpdates }} floating slot={slot} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(25_000);
+      });
+      expect(screen.getByText("Fresh build ready")).toBeTruthy();
+
+      await act(async () => {
+        document.documentElement.removeAttribute("data-kb-open");
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+      expect(screen.queryByText("Fresh build ready")).toBeNull();
+      expect(slot.querySelector(".update-entry")).toBeTruthy();
+    } finally {
+      slot.remove();
+    }
   });
 });
