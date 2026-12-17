@@ -114,8 +114,8 @@ export interface CompanionComposerProps {
   stageContext?: CompanionStageContextItem | null | undefined;
   onDismissStageContext?: (() => void) | undefined;
   onRegisterDropIngest?: ((ingest: ((files: FileList | readonly File[]) => void) | null) => void) | undefined;
-  /** Fired when a resting compact/floating capsule expands so the Pet stream can lock to the latest turn. */
-  onCompactExpand?: (() => void) | undefined;
+  /** On phones, follow the latest turn when sending so opening the keyboard preserves history. */
+  onJumpToLatest?: (() => void) | undefined;
   onSend: (input: {
     text: string;
     matterId: string | null;
@@ -171,7 +171,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   stageContext = null,
   onDismissStageContext,
   onRegisterDropIngest,
-  onCompactExpand,
+  onJumpToLatest,
   onSend,
 }: CompanionComposerProps) {
   const api = useShell();
@@ -198,12 +198,10 @@ export const CompanionComposer = memo(function CompanionComposer({
     mobileVisuallyCompact: boolean;
     restingCapsule: boolean;
     text: string;
-    onCompactExpand: (() => void) | undefined;
   }>({
     mobileVisuallyCompact: false,
     restingCapsule: false,
     text: "",
-    onCompactExpand,
   });
   const foldedCaretLock = useFoldedDraftCaretLock({
     isRestingCapsule: () => capsuleExpandStateRef.current.restingCapsule,
@@ -212,13 +210,12 @@ export const CompanionComposer = memo(function CompanionComposer({
   });
   const handleMobileCompactExpand = useCallback(() => {
     if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
-    capsuleExpandStateRef.current.onCompactExpand?.();
     foldedCaretLock.onExpand();
   }, [foldedCaretLock]);
   const handleDesktopCapsuleExpand = useCallback(() => {
-    capsuleExpandStateRef.current.onCompactExpand?.();
+    onJumpToLatest?.();
     foldedCaretLock.onExpand();
-  }, [foldedCaretLock]);
+  }, [foldedCaretLock, onJumpToLatest]);
   const {
     box: composerRef,
     compact,
@@ -785,7 +782,6 @@ export const CompanionComposer = memo(function CompanionComposer({
       ((mobileVisuallyCompact && !compactExpanded) ||
         (companionCapsuleEnabled && !companionCapsuleExpanded && !companionCapsuleForceExpanded)),
     text,
-    onCompactExpand,
   };
 
   const uploading = attachments.some((a) => a.status === "uploading");
@@ -895,6 +891,7 @@ export const CompanionComposer = memo(function CompanionComposer({
           pushRef(visibleStageContext.ref);
         }
         const sendMode = overrideMode ?? (running ? primaryHow : "queue");
+        if (isMobile) onJumpToLatest?.();
         const pending = onSend({
           text: composedText || (readyAttachments[0]?.name ?? "Attachment"),
           matterId: activeMatter?.matterId ?? null,
@@ -947,7 +944,9 @@ export const CompanionComposer = memo(function CompanionComposer({
       clearDraft,
       disabled,
       composerVersion,
+      isMobile,
       onClearReplyQuote,
+      onJumpToLatest,
       onSend,
       companion.companionId,
       editorExpanded,
