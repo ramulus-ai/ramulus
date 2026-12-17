@@ -5,7 +5,7 @@ import type { Agent, HostCapacitySnapshot } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
-import { formatWorkspacePath, indexAgents, workspaceSignals } from "../model/tree.ts";
+import { agentForList, formatWorkspacePath, indexAgents, workspaceSignals } from "../model/tree.ts";
 import { webPlatform } from "../platform.ts";
 import { chooseDestinationMenuItem } from "../shell/navigation.test-support.ts";
 import { buildRowRails } from "../shell/rails.ts";
@@ -38,6 +38,16 @@ function makeAgent(overrides: Partial<Agent> & Pick<Agent, "id" | "title">): Age
 }
 
 describe("sidebar tree model", () => {
+  it("clears the completed green checkmark on child agents once read while keeping unread children marked done", () => {
+    const unreadChild = makeAgent({ id: "sub-1", title: "Sub 1", parentId: "root", state: "done", unread: true });
+    const readChild = makeAgent({ id: "sub-2", title: "Sub 2", parentId: "root", state: "done", unread: false });
+    const topDone = makeAgent({ id: "top-1", title: "Top Done", parentId: null, state: "done", unread: false });
+
+    expect(agentForList(unreadChild).state).toBe("done");
+    expect(agentForList(readChild).state).toBe("idle");
+    expect(agentForList(topDone).state).toBe("done");
+  });
+
   it("defaults to created order and supports recent, attention, created, name and settled recent maps while keeping pinned items first", () => {
     const list: Agent[] = [
       makeAgent({ id: "a", title: "Charlie", createdAt: 10, updatedAt: 500, state: "idle" }),

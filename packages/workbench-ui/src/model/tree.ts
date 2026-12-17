@@ -268,6 +268,8 @@ function agentListState(agent: Agent): AgentState {
   if (agent.attention) return "waiting";
   // A successful conversation turn returns to idle with an unread reply.
   if (agent.state === "idle" && agent.unread && !agent.archived) return "done";
+  // A completed child/subagent clears its green checkmark once read.
+  if (agent.state === "done" && agent.parentId && !agent.unread) return "idle";
   return agent.state;
 }
 
