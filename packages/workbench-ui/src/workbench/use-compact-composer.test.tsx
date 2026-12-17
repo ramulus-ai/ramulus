@@ -369,65 +369,78 @@ describe("useCompactComposer responsive sizing", () => {
   });
 
   it.each([
-    ["latest", 980, 40],
-    ["latest", 680, 20],
-    ["latest", 500, 0],
-    ["reading", 980, 0],
-  ] as const)("composes %s scroll motion with a keyboard lift for %ipx of messages", (pin, height, shift) => {
-    const original = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
-    const animations = new Map<Element, { keys: Keyframe[]; onfinish?: () => void }>();
-    Object.defineProperty(Element.prototype, "animate", {
-      configurable: true,
-      value(this: Element, keys: Keyframe[]) {
-        const animation = { keys, cancel: vi.fn() };
-        animations.set(this, animation);
-        return animation;
-      },
-    });
-    try {
-      const { getByTestId } = render(<Harness tier="mobile" alwaysCompact />);
-      const composer = getByTestId("composer");
-      const stage = composer.parentElement!;
-      stage.classList.add("conv");
-      stage.insertAdjacentHTML(
-        "afterbegin",
-        '<div class="scroll-stage"><div class="scroll"><div class="col"></div></div></div>',
-      );
-      const col = stage.querySelector<HTMLElement>(".col")!;
-      const scroll = col.parentElement!;
-      scroll.dataset.pin = pin;
-      setBoxSize(scroll, { width: 360, height: 660 });
-      Object.defineProperty(col, "offsetHeight", { value: height });
-      Object.defineProperty(scroll, "scrollHeight", { value: Math.max(660, height) });
-      col.style.transform = "translate3d(0, -180px, 0)";
-      composer.style.cssText = "--motion-sheet: 300ms";
-      const surface = document.createElement("span");
-      surface.className = "composer-surface";
-      composer.prepend(surface);
-      surface.getBoundingClientRect = () => {
-        const h = composer.dataset.expanded === "true" ? 100 : 60;
-        return new DOMRect(0, 800 - h, 360, h);
-      };
-      act(() => getByTestId("editor").focus());
-      const last = animations.get(col)?.keys.at(-1);
-      expect(last?.translate).toBe(shift ? `0 -${shift}px` : undefined);
-      expect(last?.transform).toBeUndefined();
-      setKeyboardMotionCount(1);
-      animations.get(composer.querySelector(".composer-surface-top")!)?.onfinish?.();
-      if (shift) {
-        expect(composer.style.marginTop).toBe(`-${shift}px`);
-        expect(scroll.dataset.kbScrollWriteAt).toBeUndefined();
+    ["chat", "latest", 980, 40],
+    ["chat", "latest", 680, 20],
+    ["chat", "latest", 500, 0],
+    ["chat", "reading", 980, 0],
+    ["companion", "latest", 980, 40],
+    ["companion", "latest", 560, 20],
+    ["companion", "latest", 500, 0],
+    ["companion", "reading", 980, 0],
+  ] as const)(
+    "composes %s %s scroll motion with a keyboard lift for %ipx of messages",
+    (surfaceKind, pin, height, shift) => {
+      const original = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+      const animations = new Map<Element, { keys: Keyframe[]; onfinish?: () => void }>();
+      Object.defineProperty(Element.prototype, "animate", {
+        configurable: true,
+        value(this: Element, keys: Keyframe[]) {
+          const animation = { keys, cancel: vi.fn() };
+          animations.set(this, animation);
+          return animation;
+        },
+      });
+      try {
+        const { getByTestId } = render(<Harness tier="mobile" alwaysCompact />);
+        const composer = getByTestId("composer");
+        const stage = composer.parentElement!;
+        const talk = surfaceKind === "companion";
+        stage.classList.add(talk ? "companion-talk-stage" : "conv");
+        stage.insertAdjacentHTML(
+          "afterbegin",
+          talk
+            ? '<div class="companion-stream-host"><div class="companion-stream-wrap"><div class="companion-stream-scroll" style="padding:100px 0 20px"><div class="companion-stream-inner"></div></div><div class="jump-dock"></div></div></div>'
+            : '<div class="scroll-stage"><div class="scroll"><div class="col"></div></div><div class="jump-dock"></div></div>',
+        );
+        const col = stage.querySelector<HTMLElement>(".col, .companion-stream-inner")!;
+        const scroll = col.parentElement!;
+        scroll.dataset.pin = pin;
+        setBoxSize(scroll, { width: 360, height: 660 });
+        Object.defineProperty(col, "offsetHeight", { value: height });
+        Object.defineProperty(scroll, "scrollHeight", { value: Math.max(660, height) });
+        col.style.transform = "translate3d(0, -180px, 0)";
+        composer.style.cssText = "--motion-sheet: 300ms";
+        const surface = document.createElement("span");
+        surface.className = "composer-surface";
+        composer.prepend(surface);
+        surface.getBoundingClientRect = () => {
+          const h = composer.dataset.expanded === "true" ? 100 : 60;
+          return new DOMRect(0, 800 - h, 360, h);
+        };
+        act(() => getByTestId("editor").focus());
+        const last = animations.get(col)?.keys.at(-1);
+        expect(last?.translate).toBe(shift ? `0 -${shift}px` : undefined);
+        expect(last?.transform).toBeUndefined();
+        const jump = stage.querySelector<HTMLElement>(".jump-dock")!;
+        const dockShift = pin === "reading" ? 40 : shift;
+        expect(animations.get(jump)?.keys.at(-1)?.translate).toBe(`0 ${(-dockShift).toFixed(2)}px`);
+        setKeyboardMotionCount(1);
+        animations.get(composer.querySelector(".composer-surface-top")!)?.onfinish?.();
+        if (shift) {
+          expect(composer.style.marginTop).toBe(`-${shift}px`);
+          expect(scroll.dataset.kbScrollWriteAt).toBeUndefined();
+        }
+        setKeyboardMotionCount(0);
+        expect(composer.style.marginTop).toBe("");
+        expect(col.style.transform).toContain("-180px");
+        expect(Boolean(scroll.dataset.kbScrollWriteAt)).toBe(shift > 0);
+      } finally {
+        setKeyboardMotionCount(0);
+        if (original) Object.defineProperty(Element.prototype, "animate", original);
+        else Reflect.deleteProperty(Element.prototype, "animate");
       }
-      setKeyboardMotionCount(0);
-      expect(composer.style.marginTop).toBe("");
-      expect(col.style.transform).toContain("-180px");
-      expect(Boolean(scroll.dataset.kbScrollWriteAt)).toBe(shift > 0);
-    } finally {
-      setKeyboardMotionCount(0);
-      if (original) Object.defineProperty(Element.prototype, "animate", original);
-      else Reflect.deleteProperty(Element.prototype, "animate");
-    }
-  });
+    },
+  );
 
   it("keeps the reply focused between Safari's layout and visual viewport rotation frames", () => {
     vi.useFakeTimers();
@@ -752,6 +765,7 @@ describe("useCompactComposer responsive sizing", () => {
       expect(isComposerMorphing()).toBe(true);
       // Margin hold belongs to `.dock` (NOT `.composer`) so `.queue-strip` & `.goal-dock` are never overlapped.
       expect(dock.style.marginTop).toBe("-56px");
+      expect(composer.style.getPropertyValue("--composer-morph-height")).toBe("100px");
       expect(composer.style.marginTop).toBe("");
       // Middle surface slice suppresses boxShadow so drop shadows never triple-stack during morph.
       const surfaces = composer.querySelectorAll<HTMLElement>(".composer-surface");
@@ -777,6 +791,7 @@ describe("useCompactComposer responsive sizing", () => {
       act(() => animations.get(upper)?.onfinish?.());
       expect(isComposerMorphing()).toBe(false);
       expect(dock.style.marginTop).toBe("");
+      expect(composer.style.getPropertyValue("--composer-morph-height")).toBe("");
     } finally {
       if (original) Object.defineProperty(Element.prototype, "animate", original);
       else Reflect.deleteProperty(Element.prototype, "animate");

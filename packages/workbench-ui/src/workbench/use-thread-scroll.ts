@@ -8,6 +8,7 @@ import { ShellContext, useTabHidden } from "../shell/context.ts";
 import { getKeyboardState } from "../shell/keyboard.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { isTabSwitchShortcut } from "../state/shortcuts.ts";
+import { canNestedScrollConsumeY, observeThreadTouch } from "./thread-touch.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
 
 const REATTACH_PX = 24;
@@ -30,6 +31,49 @@ const UPWARD_KEYS = new Set(["PageUp", "ArrowUp", "Home"]);
 const DOWNWARD_KEYS = new Set(["PageDown", "ArrowDown", "End"]);
 const EMPTY_FRESH_SET = new Set<string>();
 
+interface PreviewSpace {
+  height: number;
+  limit: number;
+  space: number;
+}
+
+function setPreviewSpace(preview: PreviewSpace, scroller: HTMLElement, requested: number) {
+  const space = Math.max(0, Math.min(requested, scroller.clientHeight - STREAM_ANCHOR_MIN_PX, STREAM_ANCHOR_MAX_PX));
+  if (space === preview.space) return;
+  preview.space = space;
+  if (space) scroller.style.setProperty("--thread-preview-space", `${space}px`);
+  else scroller.style.removeProperty("--thread-preview-space");
+}
+
+// A closing log or parallel steps finishing out of order can briefly shorten the
+// thread. Hold at most the visible preview's height, outside the measured column.
+function updatePreviewSpace(
+  preview: PreviewSpace,
+  column: HTMLElement,
+  scroller: HTMLElement,
+  height: number,
+  following: boolean,
+  reset: boolean,
+) {
+  if (reset || (!following && !preview.space) || preview.height - height > preview.limit + 1) {
+    preview.height = 0;
+  } else if (height >= preview.height) {
+    const auto = following && column.querySelector<HTMLElement>(".proc-spotlight, .tool-tail, .think-peek");
+    // A manual close can briefly render the full output and its preview together.
+    const closing = auto
+      ? column.querySelector<HTMLElement>(':is(.tool-out-collapse, .act-collapse)[data-open="false"]')
+      : null;
+    if (auto && !closing?.offsetHeight && !auto.querySelector('[aria-expanded="true"]')) {
+      preview.height = height;
+      // Include the preview's own margins, but never retain an entire expanded panel.
+      preview.limit = auto.parentElement?.offsetHeight ?? auto.offsetHeight;
+    } else {
+      preview.height = 0;
+    }
+  }
+  setPreviewSpace(preview, scroller, Math.min(scroller.clientHeight / 2, preview.height - height));
+}
+
 /**
  * Incremental streaming growth (line wraps, bursts, opening a code block) anchors synchronously
  * before paint so the scrollbar thumb stays locked to the bottom without sawtooth up-down jumping,
@@ -49,32 +93,6 @@ function computeJumpThresholds(clientHeight: number): { showPx: number; hidePx: 
   const showPx = clientHeight > 0 ? Math.min(140, Math.max(72, Math.round(clientHeight * 0.2))) : 120;
   const hidePx = Math.min(40, Math.max(28, Math.round(showPx * 0.35)));
   return { showPx, hidePx };
-}
-
-/**
- * Returns true if a nested scrollable element inside `scroller` (such as a tool output log,
- * code block, or table) can still scroll in the requested vertical direction and will consume
- * the gesture before it reaches the outer thread scroller.
- */
-export function canNestedScrollConsumeY(target: EventTarget | null, scroller: HTMLElement, deltaY: number): boolean {
-  if (typeof Element === "undefined" || typeof getComputedStyle !== "function") return false;
-  let node: Element | null =
-    target instanceof Element
-      ? target
-      : target && "parentElement" in target
-        ? ((target as Node).parentElement ?? null)
-        : null;
-  while (node && node !== scroller) {
-    if (node.scrollHeight > node.clientHeight + 1) {
-      const ovY = getComputedStyle(node).overflowY;
-      if (ovY === "auto" || ovY === "scroll" || ovY === "overlay") {
-        if (deltaY < 0 && node.scrollTop > 0.5) return true;
-        if (deltaY > 0 && node.scrollTop + node.clientHeight < node.scrollHeight - 0.5) return true;
-      }
-    }
-    node = node.parentElement;
-  }
-  return false;
 }
 
 interface ScrollBookmark {
@@ -186,12 +204,14 @@ export function useThreadScroll({
   agentId,
   ready,
   isCached = false,
+  pendingSend = false,
   windowTurns,
   offsetForAnchor,
 }: {
   agentId: string;
   ready: boolean;
   isCached?: boolean | undefined;
+  pendingSend?: boolean;
   windowTurns?: readonly Turn[] | undefined;
   offsetForAnchor?: (anchor: ThreadReadingAnchor) => number | undefined;
 }): ThreadScrollController {
@@ -231,11 +251,6 @@ export function useThreadScroll({
   const prependRafRef = useRef<number | null>(null);
   const jumpShowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const prependAnchorRef = useRef<PrependAnchor | null>(null);
-  const touchYRef = useRef<number | null>(null);
-  const touchXRef = useRef<number | null>(null);
-  const touchStartYRef = useRef<number | null>(null);
-  const touchStartXRef = useRef<number | null>(null);
-  const touchDismissedKbRef = useRef(false);
   const lastUpwardIntentRef = useRef(0);
   const lastDownwardIntentRef = useRef(0);
   const programmaticWriteAtRef = useRef(0);
@@ -246,6 +261,8 @@ export function useThreadScroll({
   const previousWindowRef = useRef(windowTurns);
   const scrollbarDraggingRef = useRef(false);
   const disclosureRef = useRef<{ limit: number; until: number } | "paused" | null>(null);
+  const previewRef = useRef<PreviewSpace | null>(null);
+  const running = pendingSend || windowTurns?.at(-1)?.status === "running";
 
   const isCollapsed = useCallback((el: HTMLDivElement | null): boolean => {
     if (!el) return true;
@@ -381,6 +398,16 @@ export function useThreadScroll({
         bookmarkTimerRef.current = null;
         const el = scrollRef.current;
         if (!el || tabHiddenRef.current || stickyRef.current) return;
+        // Once even the jump button would stay visible without the reserve,
+        // discard it while idle. This cannot clamp the reader or interrupt a drag.
+        const preview = previewRef.current;
+        if (preview?.space && !scrollbarDraggingRef.current) {
+          const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+          if (gap > preview.space + computeJumpThresholds(el.clientHeight).showPx) {
+            preview.height = 0;
+            setPreviewSpace(preview, el, 0);
+          }
+        }
         recordBookmark(false, el.scrollTop);
       }, 120);
     },
@@ -409,6 +436,36 @@ export function useThreadScroll({
     },
     [],
   );
+
+  useLayoutEffect(() => {
+    // A keep-alive tab must retain its scroll range until the reading anchor
+    // has been restored. A detached reader can still be inside that range.
+    if (tabHidden) return;
+    if (ready && scrollEl && running) {
+      // An optimistic send should use the previous turn's space immediately,
+      // without animating it away during the wait for the Host event.
+      scrollEl.dataset.holdPreview = "true";
+      previewRef.current ??= { height: 0, limit: 0, space: 0 };
+      return;
+    }
+    if (ready && scrollEl && !pinned) return;
+    const preview = previewRef.current;
+    if (ready && scrollEl && preview?.height && !restorePendingRef.current && !prefersReducedMotion()) {
+      // Stop may remove the live strip and a preview simultaneously. Include
+      // both in one release instead of snapping to the shorter column first.
+      const top = lastScrollTopRef.current;
+      const lost = top + scrollEl.clientHeight - scrollEl.scrollHeight;
+      if (lost > 1 && lost <= STREAM_ANCHOR_MAX_PX && !scrollbarDraggingRef.current) {
+        setPreviewSpace(preview, scrollEl, preview.space + lost);
+        writeScrollTop(scrollEl, top);
+      }
+    }
+    previewRef.current = null;
+    if (scrollEl) {
+      delete scrollEl.dataset.holdPreview;
+      scrollEl.style.removeProperty("--thread-preview-space");
+    }
+  }, [ready, running, pinned, scrollEl, tabHidden, writeScrollTop]);
 
   const cancelChase = useCallback(() => {
     if (chaseRafRef.current !== null) {
@@ -831,13 +888,63 @@ export function useThreadScroll({
       scrollEl.dataset.scrollSettling = "true";
       settleFallbackTimer = setTimeout(clearSettlingPaintGate, SCROLL_SETTLING_FALLBACK_MS);
     }
-    const onResize = () => {
+    let resizeFrame: number | null = null;
+    const releaseResizeAnchor = () => {
+      resizeFrame = null;
+      delete scrollEl.dataset.restoringAnchor;
+    };
+    // Stopping can remove both the preview and the live strip in one commit.
+    // Keep only enough space for the reading position and a short scroll back
+    // to the tail. The browser may already have clamped scrollTop during layout.
+    const keepReaderInRange = (preview: PreviewSpace, height: number, ch: number, restoring: boolean) => {
+      const bookmark = liveBookmarkRef.current;
+      const top = scrollEl.scrollTop;
+      const clamped = top >= height + preview.space - ch - 1 && bookmark.scrollTop > top + 0.5;
+      let target: number | undefined;
+      if (clamped || restoring) {
+        const anchor = bookmark.anchor;
+        target = (anchor && offsetForAnchorRef.current?.(anchor)) ?? bookmark.scrollTop;
+      }
+      // A smaller viewport can temporarily hide the entire reserve (e.g.
+      // opening the keyboard). Only new content can consume it, otherwise
+      // closing the keyboard would clamp the reader against the shorter tail.
+      const remaining = Math.min(preview.space, preview.height - height);
+      const gap = Math.max(
+        0,
+        lastScrollHeightRef.current - Math.max(ch, lastClientHeightRef.current) - bookmark.scrollTop,
+      );
+      const end = (target ?? top) + ch + Math.min(gap, REATTACH_PX);
+      setPreviewSpace(preview, scrollEl, Math.max(remaining, end - height));
+      preview.height = preview.space ? height + preview.space : 0;
+      return target;
+    };
+    const onResize = (entries?: ResizeObserverEntry[]) => {
       if (tabHiddenRef.current || !readyRef.current) return;
       const ch = scrollEl.clientHeight;
       if (ch <= 0) return;
       const resized = lastClientWidthRef.current !== scrollEl.clientWidth || ch !== lastClientHeightRef.current;
       lastClientWidthRef.current = scrollEl.clientWidth;
       hadPositiveViewportRef.current = true;
+      const preview = previewRef.current;
+      const box = preview && entries?.find((entry) => entry.target === colEl)?.borderBoxSize?.[0];
+      let readerTop: number | undefined;
+      if (preview && colEl && (box || resized)) {
+        const reset = !!disclosureRef.current || (stickyRef.current && isKeyboardAnimating());
+        if (!reset && !stickyRef.current && !scrollbarDraggingRef.current && preview.height > 0) {
+          // A wider shell can resize the scroller without changing the reading column.
+          const height = box?.blockSize ?? preview.height - preview.space;
+          readerTop = keepReaderInRange(preview, height, ch, resized || restorePendingRef.current);
+        } else if (box) {
+          updatePreviewSpace(
+            preview,
+            colEl,
+            scrollEl,
+            box.blockSize,
+            stickyRef.current && !scrollbarDraggingRef.current,
+            resized || reset,
+          );
+        }
+      }
       const sh = scrollEl.scrollHeight;
       if (restorePendingRef.current) {
         restorePendingRef.current = false;
@@ -846,7 +953,7 @@ export function useThreadScroll({
         updatePinned(pinned);
         if (pinned) initialSettleUntilRef.current = Date.now() + INITIAL_SETTLE_MS;
         const anchor = liveBookmarkRef.current.anchor;
-        const anchoredTop = anchor && offsetForAnchorRef.current?.(anchor);
+        const anchoredTop = readerTop ?? (anchor && offsetForAnchorRef.current?.(anchor));
         const top = writeScrollTop(
           scrollEl,
           pinned ? sh - ch : (anchoredTop ?? liveBookmarkRef.current.scrollTop),
@@ -905,17 +1012,41 @@ export function useThreadScroll({
         }
         const delta = maxTop - scrollEl.scrollTop;
         const settlingInitial = Date.now() < initialSettleUntilRef.current;
-        const incrementalAnchor = chaseRafRef.current === null && delta > 0 && delta <= computeStreamAnchorPx(ch);
+        const incrementalAnchor =
+          chaseRafRef.current === null &&
+          delta > 0 &&
+          delta <= Math.max(computeStreamAnchorPx(ch), Math.ceil(preview?.space ?? 0));
         const kbWriteAt = Number(scrollEl.dataset.kbScrollWriteAt || 0);
         const keyboardResize =
           prevCh > 0 && ch !== prevCh && (getKeyboardState().phase !== "closed" || Date.now() - kbWriteAt <= 160);
         chaseToBottom(settlingInitial || incrementalAnchor || keyboardResize, false, sh, ch);
         syncJumpVisibility(scrollEl);
       } else {
-        const anchor = liveBookmarkRef.current.anchor;
-        const anchoredTop = resized && anchor ? offsetForAnchorRef.current?.(anchor) : undefined;
+        const bookmark = liveBookmarkRef.current;
+        const anchor = bookmark.anchor;
+        // Late media above a settled reader can move the row without resizing
+        // the viewport. Virtual rows already compensate their own measurements.
+        const contentShift =
+          sh !== prevSh &&
+          scrollEl.dataset.threadVirtualized !== "true" &&
+          !scrollbarDraggingRef.current &&
+          Math.abs(scrollEl.scrollTop - bookmark.scrollTop) <= 0.5;
+        const anchoredTop =
+          readerTop ?? (anchor && (resized || contentShift) ? offsetForAnchorRef.current?.(anchor) : undefined);
+        // The DOM anchor includes both the new inset and all reflowed rows.
+        // Row observers delivered later in this frame should cache their new
+        // sizes without moving the reader by the same row deltas again.
+        if (
+          resized &&
+          anchoredTop !== undefined &&
+          scrollEl.dataset.threadVirtualized === "true" &&
+          resizeFrame === null
+        ) {
+          scrollEl.dataset.restoringAnchor = "true";
+          resizeFrame = requestAnimationFrame(releaseResizeAnchor);
+        }
         let effectiveTop: number | undefined;
-        if (anchoredTop !== undefined) {
+        if (anchoredTop !== undefined && (resized || Math.abs(anchoredTop - scrollEl.scrollTop) > 0.5)) {
           effectiveTop = writeScrollTop(scrollEl, anchoredTop, sh, ch);
           recordBookmark(false, effectiveTop, anchor);
         }
@@ -965,6 +1096,10 @@ export function useThreadScroll({
     return () => {
       stopKeyboardAnim();
       clearSettlingPaintGate();
+      if (resizeFrame !== null) {
+        cancelAnimationFrame(resizeFrame);
+        releaseResizeAnchor();
+      }
       ro?.disconnect();
       cancelPinRaf();
       cancelChase();
@@ -1006,6 +1141,13 @@ export function useThreadScroll({
       restorePendingRef.current = false;
       lastDownwardIntentRef.current = Date.now();
       lastUpwardIntentRef.current = 0;
+      // A very short viewport can exhaust the reserve. A downward gesture at
+      // the physical end will not produce a scroll event to reattach us.
+      if (!stickyRef.current && previewRef.current?.space && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
+        stickyRef.current = true;
+        updatePinned(true);
+        recordBookmark(true, el.scrollTop);
+      }
     };
 
     const detachByUser = () => {
@@ -1052,62 +1194,6 @@ export function useThreadScroll({
       } else if (e.deltaY > 0) {
         markDownwardIntent();
       }
-    };
-
-    const onTouchStart = (e: TouchEvent) => {
-      const touch = e.touches[0];
-      touchYRef.current = touch?.clientY ?? null;
-      touchXRef.current = touch?.clientX ?? null;
-      touchStartYRef.current = touch?.clientY ?? null;
-      touchStartXRef.current = touch?.clientX ?? null;
-      touchDismissedKbRef.current = false;
-    };
-
-    const onTouchMove = (e: TouchEvent) => {
-      const touch = e.touches[0];
-      const y = touch?.clientY;
-      const x = touch?.clientX;
-      if (y === undefined || touchYRef.current === null) return;
-      const dy = y - touchYRef.current;
-      const dx = x !== undefined && touchXRef.current !== null ? x - touchXRef.current : 0;
-      // Ignore horizontal-dominant gestures (table/code swipe or edge swipe-back) and nested scrollers.
-      if (Math.abs(dy) >= Math.abs(dx)) {
-        // Dragging finger down (dy > 0) scrolls viewport up (scrollDeltaY < 0); dragging up scrolls down.
-        const scrollDeltaY = -dy;
-        if (!canNestedScrollConsumeY(e.target, el, scrollDeltaY)) {
-          if (dy > 2) detachByUser();
-          else if (dy < -2) markDownwardIntent();
-        }
-      }
-      // Interactive scroll-down-to-dismiss-keyboard when dragging downward through messages.
-      if (
-        !touchDismissedKbRef.current &&
-        touchStartYRef.current !== null &&
-        touchStartXRef.current !== null &&
-        x !== undefined
-      ) {
-        const scrollDismiss = shellRef.current?.ui?.getState?.().prefs.scrollDismissKeyboard ?? true;
-        if (scrollDismiss && getKeyboardState().open) {
-          const dyFromStart = y - touchStartYRef.current;
-          const dxFromStart = Math.abs(x - touchStartXRef.current);
-          const hasSelection = Boolean(globalThis.getSelection?.()?.toString().trim());
-          if (!hasSelection && dyFromStart > 28 && dyFromStart > dxFromStart * 1.3) {
-            touchDismissedKbRef.current = true;
-            const active = document.activeElement as HTMLElement | null;
-            active?.blur?.();
-          }
-        }
-      }
-      touchYRef.current = y;
-      if (x !== undefined) touchXRef.current = x;
-    };
-
-    const onTouchEnd = () => {
-      touchYRef.current = null;
-      touchXRef.current = null;
-      touchStartYRef.current = null;
-      touchStartXRef.current = null;
-      touchDismissedKbRef.current = false;
     };
 
     const onPointerDown = (e: PointerEvent) => {
@@ -1216,13 +1302,15 @@ export function useThreadScroll({
       const prevSh = lastScrollHeightRef.current;
       const prevCh = lastClientHeightRef.current;
       const prevMaxTop = Math.max(0, prevSh - prevCh);
-      lastScrollTopRef.current = top;
-      lastScrollHeightRef.current = sh;
-      lastClientHeightRef.current = ch;
-
       // Browser clamping when maxTop shrinks (turn fold, composer shrink, window grow) is not upward scrolling.
       const maxTopShrank = prevCh > 0 && maxTop < prevMaxTop - 0.5;
       const clampedByShrink = maxTopShrank && top < prevTop - 0.5 && top >= maxTop - 2;
+      // A layout read can deliver this scroll before the column observer.
+      // Keep its pre-clamp bookmark and distance from the bottom intact.
+      if (clampedByShrink && !stickyRef.current && previewRef.current?.height && !scrollbarDraggingRef.current) return;
+      lastScrollTopRef.current = top;
+      lastScrollHeightRef.current = sh;
+      lastClientHeightRef.current = ch;
 
       const movedUp = !clampedByShrink && top < prevTop - 0.5;
       const movedDown = top > prevTop + 0.5;
@@ -1250,6 +1338,20 @@ export function useThreadScroll({
         (scrollbarDraggingRef.current && !movedUp) || now - lastDownwardIntentRef.current <= USER_SCROLL_INTENT_MS;
 
       if (!stickyRef.current) {
+        // Rotation can deliver a delayed virtualizer scroll in the new layout
+        // before ResizeObserver restores the row. Keep the pre-rotation anchor
+        // through that event, even if the programmatic write window expired.
+        if (
+          !upwardIntent &&
+          !downwardIntent &&
+          !scrollbarDraggingRef.current &&
+          liveBookmarkRef.current.anchor &&
+          el.dataset.threadVirtualized === "true" &&
+          lastClientWidthRef.current > 0 &&
+          lastClientWidthRef.current !== el.clientWidth
+        ) {
+          return;
+        }
         if (fitsInViewport) {
           stickyRef.current = true;
           updatePinned(true);
@@ -1271,26 +1373,36 @@ export function useThreadScroll({
           updatePinned(true);
         }
       } else if (chaseRafRef.current === null) {
-        const userMovedUp = upwardIntent || (scrollbarDraggingRef.current && movedUp) || (!isProgrammatic && movedUp);
+        // A preview can fold and be replaced between scroll events. Only the
+        // distance from the previous bottom can be attributed to an unobserved
+        // gesture. Wheel, touch, keyboard and scrollbar intent still win immediately.
+        const layoutMoving = isKeyboardAnimating() || isComposerMorphing();
+        const inferredUp = movedUp && !isProgrammatic && !layoutMoving && prevMaxTop - top > DETACH_PX;
+        const userMovedUp = upwardIntent || (scrollbarDraggingRef.current && movedUp) || inferredUp;
         if (userMovedUp && (gap > DETACH_PX || (upwardIntent && gap > REATTACH_PX))) {
           stickyRef.current = false;
           updatePinned(false);
-        } else if (!userMovedUp && !isKeyboardAnimating() && (gap > DETACH_PX || contentGrew)) {
+        } else if (!userMovedUp && !layoutMoving && (gap > DETACH_PX || contentGrew)) {
           const incrementalAnchor = gap > 0 && gap <= computeStreamAnchorPx(ch);
           chaseToBottom(incrementalAnchor, false, sh, ch);
         }
       }
 
       syncJumpVisibility(el, { knownSh: sh, knownCh: ch, knownTop: top });
+      // A read-back of our own anchor write has already been bookmarked.
+      // Recapturing it at a rounded scrollTop accumulates drift across resizes.
+      const bookmark = liveBookmarkRef.current;
+      if (!stickyRef.current && isProgrammatic && bookmark.anchor && Math.abs(top - bookmark.scrollTop) <= 0.5) return;
       scheduleScrollBookmark(stickyRef.current, top);
     };
 
     el.addEventListener("click", onDisclosure, true);
     el.addEventListener("wheel", onWheel, { passive: true });
-    el.addEventListener("touchstart", onTouchStart, { passive: true });
-    el.addEventListener("touchmove", onTouchMove, { passive: true });
-    el.addEventListener("touchend", onTouchEnd, { passive: true });
-    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    const stopTouch = observeThreadTouch(el, {
+      dismissKeyboard: () => shellRef.current?.ui?.getState?.().prefs.scrollDismissKeyboard ?? true,
+      onUp: detachByUser,
+      onDown: markDownwardIntent,
+    });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     el.addEventListener("scroll", onScroll, { passive: true });
     keyHost.addEventListener("keydown", onKeyDown, { passive: true });
@@ -1302,10 +1414,7 @@ export function useThreadScroll({
       disclosureRef.current = null;
       el.removeEventListener("click", onDisclosure, true);
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchstart", onTouchStart);
-      el.removeEventListener("touchmove", onTouchMove);
-      el.removeEventListener("touchend", onTouchEnd);
-      el.removeEventListener("touchcancel", onTouchEnd);
+      stopTouch();
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("scroll", onScroll);
       keyHost.removeEventListener("keydown", onKeyDown);

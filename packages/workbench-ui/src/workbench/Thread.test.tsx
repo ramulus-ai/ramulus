@@ -679,6 +679,59 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
+  it("keeps a detached Chat reader in place when the compact editor expands and follows on send", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0, streamIntervalMs: 2 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientWidth")?.get;
+    const measure = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.classList.contains("composer") ? 360 : (width?.call(this) ?? 0);
+    });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByRole("treeitem", { name: /复核主题预设对比度，Codex/ }));
+      await waitFor(() => expect(store.getState().conversations["a-theme"]?.status).toBe("ready"));
+      const editor = await screen.findByRole("textbox", { name: "消息输入" });
+      const thread = editor.closest<HTMLElement>(".conv")!;
+      const scroll = thread.querySelector<HTMLElement>(".scroll")!;
+      const jump = thread.querySelector<HTMLButtonElement>(".jump-target")!;
+      const composer = editor.closest<HTMLElement>(".composer")!;
+      expect(composer.dataset.compact).toBe("auto");
+      Object.defineProperties(scroll, { clientHeight: { value: 400 }, scrollHeight: { value: 1200 } });
+      scroll.scrollTop = 800;
+      fireEvent.wheel(scroll, { deltaY: -355 });
+      scroll.scrollTop = 445;
+      fireEvent.scroll(scroll);
+      expect(scroll.dataset.pin).toBe("reading");
+      expect(jump.disabled).toBe(false);
+      act(() => editor.focus());
+      await waitFor(() => expect(composer.dataset.expanded).toBe("true"));
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Follow up" }));
+      expect(scroll.dataset.pin).toBe("reading");
+      expect(scroll.scrollTop).toBe(445);
+      expect(fireEvent.pointerDown(jump)).toBe(false);
+      expect(document.activeElement).toBe(editor);
+      // A different client adds a turn. Its streaming reply counts once and leaves our draft in place.
+      await act(async () => {
+        await client.command("agent.send", { agentId: "a-theme", text: "Remote turn", mentions: [], mode: "queue" });
+      });
+      await waitFor(() => expect(jump.textContent).toContain("1 条新消息"));
+      await waitFor(() => expect(store.getState().conversations["a-theme"]?.turns.at(-1)?.status).toBe("completed"));
+      expect(jump.textContent).toContain("1 条新消息");
+      expect(scroll.scrollTop).toBe(445);
+      expect(scroll.dataset.pin).toBe("reading");
+      fireEvent.click(within(thread).getByRole("button", { name: "发送" }));
+      await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
+      expect(jump.disabled).toBe(true);
+    } finally {
+      measure.mockRestore();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("shows optimistic user bubble and 0s live timer immediately on Send before Host responds", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const command = client.command.bind(client);
@@ -1125,12 +1178,40 @@ describe("Conversation stream surface", () => {
       });
       expect(container.querySelector(".live .ti-chrono-rotor")).toBe(rotor);
       expect(container.querySelector(".live .shine")).toBe(label);
+      const reply: Extract<Item, { kind: "agent_message" }> = {
+        id: "reply",
+        agentId: agent.id,
+        turnId: turn.id,
+        order: 4,
+        createdAt: 1400,
+        kind: "agent_message",
+        text: "Ready to review.",
+        streaming: true,
+      };
+      // The first line replaces the automatic preview in the same layout pass.
+      renderItems([...idleItems, reply]);
+      expect(container.querySelector('[data-msg-entry-id="reply"]')).toBeTruthy();
+      expect(container.querySelector(".proc-spotlight")).toBeNull();
+      renderItems(idleItems);
       const runningTool = toolItems.find((it) => it.kind === "tool_call");
       if (!runningTool) throw new Error("Expected running tool");
-      const secondCall = { ...runningTool, id: "tc2", callId: "call-2", order: 3 };
+      const secondCall = {
+        ...runningTool,
+        id: "tc2",
+        callId: "call-2",
+        order: 3,
+        createdAt: Date.now(),
+        output: "indexing",
+      };
       renderItems([...idleItems, secondCall]);
       // Spotlight shifts cleanly to the newly running tool tc2 while the group stays compact.
       expect(container.querySelector('.proc-spotlight .tool-wrap[data-find-entry="tc2"]')).toBeTruthy();
+      expect(container.querySelector(".tool-tail")).toBeNull();
+      act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS + 50));
+      expect(container.querySelector(".tool-tail")?.textContent).toBe("indexing");
+      renderItems([...idleItems, { ...secondCall, status: "completed" }]);
+      expect(container.querySelector(".tool-tail")).toBeNull();
+      renderItems([...idleItems, secondCall]);
       const header = container.querySelector<HTMLButtonElement>(".turn-group > .work-head");
       if (!header) throw new Error("Expected process group header");
       // First click expands full flat timeline; second click explicitly collapses (hiding spotlight too).
@@ -1144,16 +1225,6 @@ describe("Conversation stream surface", () => {
       renderItems([...idleItems, secondCall]);
       expect(header.getAttribute("aria-expanded")).toBe("false");
 
-      const reply: Extract<Item, { kind: "agent_message" }> = {
-        id: "reply",
-        agentId: agent.id,
-        turnId: turn.id,
-        order: 4,
-        createdAt: 1400,
-        kind: "agent_message",
-        text: "Ready to review.",
-        streaming: true,
-      };
       renderItems([...idleItems, reply]);
       const replyStatus = screen.getByRole("status", { name: "正在回复" });
       expect(replyStatus.querySelector(".live-digest, .el, .shine")).toBeNull();

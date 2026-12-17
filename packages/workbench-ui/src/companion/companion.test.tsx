@@ -33,6 +33,7 @@ import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionList } from "./CompanionList.tsx";
+import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
@@ -126,6 +127,53 @@ function mountWithShell(
 
   return { ...utils, host, ui, fixture, go, openTab, openExternal, setRight, openSettings };
 }
+
+describe("Companion note ownership", () => {
+  it("keeps the body, including user dividers, and removes only the generated header", () => {
+    const body = "# One\n\n---\n\nTwo\n";
+    expect(matterBody(`---\nid: "1"\nslug: "a"\ntitle: "Original"\n---\n\n${body}`)).toBe(body);
+    expect(matterBody(body)).toBe(body);
+  });
+
+  it("keeps an edit pinned across both kinds of navigation, without retargeting the talk draft", async () => {
+    const { ui, host, container } = mountWithShell(() => <CompanionMattersView />);
+    ui.getState().set(() => ({
+      dest: "companion",
+      companionView: "matters",
+      companionTalkTargets: { "companion-ramulus": "release-readiness" },
+    }));
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    const edit = await screen.findByRole("button", { name: "编辑" }, { timeout: 5000 });
+    const update = vi.spyOn(host, "command");
+    fireEvent.click(edit);
+    const area = () => container.querySelector<HTMLTextAreaElement>(".companion-note-editor textarea");
+    const choices = () => container.querySelectorAll<HTMLButtonElement>(".companion-matter-item");
+    fireEvent.change(area()!, { target: { value: "Only for A" } });
+    fireEvent.click(choices()[0]!);
+    expect(area()?.value).toBe("Only for A");
+    fireEvent.click(choices()[1]!);
+    expect(area()).toBeNull();
+    expect(ui.getState().companionTalkTargets["companion-ramulus"]).toBe("release-readiness");
+    expect(update).not.toHaveBeenCalledWith("companion.matter.update", expect.anything(), expect.anything());
+    fireEvent.click(screen.getByRole("button", { name: "已归档" }));
+    expect(area()).toBeNull();
+    await act(async () => ui.getState().set(() => ({ matterPreview: { "companion-ramulus": "release-readiness" } })));
+    await waitFor(() => expect(area()?.value).toBe("Only for A"));
+    await waitFor(() => expect(screen.getByRole("button", { name: "保存" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() =>
+      expect(container.querySelector(".companion-matter-md-box")?.textContent).toContain("Only for A"),
+    );
+    const writes = update.mock.calls.filter(([type]) => type === "companion.matter.update");
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.[1]).toMatchObject({
+      matterId: host.getState().companionMatters?.["companion-ramulus"]?.find((m) => m.slug === "release-readiness")
+        ?.matterId,
+      notes: "Only for A",
+      expectedVersion: expect.any(String),
+    });
+  });
+});
 
 describe("Companion executor settings", () => {
   it("saves a worker model independently and restores its inherited selection", async () => {
@@ -542,7 +590,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
     fireEvent.click(studioBtn);
-    expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion" });
+    expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
     // Extra details use the Overview stack rather than adding more tabs.
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "work", "files"]);
@@ -1173,13 +1221,15 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
               createdAt: Date.now(),
               updatedAt: Date.now(),
             }}
-            stageContext={{
-              key: "file:w-1:README.md",
-              tabKey: "file:w-1:README.md",
-              label: "README.md",
-              icon: "file",
-              ref: { kind: "file", workspaceId: "w-1", path: "README.md" },
-            }}
+            stageContexts={[
+              {
+                key: "file:w-1:README.md",
+                tabKey: "file:w-1:README.md",
+                label: "README.md",
+                icon: "file",
+                ref: { kind: "file", workspaceId: "w-1", path: "README.md" },
+              },
+            ]}
             isEmpty={isEmpty}
             draft={{
               companionId: companion.companionId,
@@ -1681,6 +1731,80 @@ describe("Companion mode UX overhaul regressions", () => {
     const menu = await screen.findByRole("menu");
     fireEvent.click(within(menu).getByRole("menuitemradio", { name: /自动判断/ }));
     await waitFor(() => expect(onConfigPerm).toHaveBeenCalledWith("auto"));
+  });
+
+  it("stays in Companion history on phone focus and follows the new message on send", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const ctx = mountWithShell(() => (
+      <FormTierContext.Provider value="mobile">
+        <CompanionTalkView />
+      </FormTierContext.Provider>
+    ));
+    await waitFor(() => {
+      const companionId = ctx.host.getState().companions[0]?.companionId;
+      expect(companionId && ctx.host.getState().companionConversations?.[companionId]?.messages.length).toBeGreaterThan(
+        0,
+      );
+    });
+    expect(ctx.container.querySelector(".companion-composer[data-compact=auto]")).toBeTruthy();
+    const scroll = ctx.container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const editor = ctx.container.querySelector<HTMLElement>(".composer-editor")!;
+    Object.defineProperties(scroll, {
+      clientHeight: { configurable: true, value: 500 },
+      scrollHeight: { configurable: true, value: 1800 },
+    });
+    await waitFor(() => {
+      scroll.scrollTop = 900;
+      fireEvent.scroll(scroll);
+      expect(scroll.dataset.pin).toBe("reading");
+    });
+    act(() => editor.focus());
+    await waitFor(() => expect(editor.closest(".composer")?.getAttribute("data-expanded")).toBe("true"));
+    expect(scroll.dataset.pin).toBe("reading");
+    expect(scroll.scrollTop).toBe(900);
+    fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "接着检查" }));
+    await waitFor(() => expect(editor.textContent).toBe("接着检查"));
+    fireEvent.click(ctx.container.querySelector(".composer .send.morph")!);
+    await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
+    expect(scroll.scrollTop).toBeGreaterThanOrEqual(1300);
+  });
+
+  it("keeps the Companion reading position through focus and draft edits, then follows a submitted message", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const { host } = mountWithShell(() => <CompanionTalkView />);
+    await waitFor(() => expect(host.getState().companionConversations?.["companion-ramulus"]?.status).toBe("ready"));
+    const scroll = document.querySelector<HTMLElement>(".companion-stream-host .companion-stream-scroll")!;
+    const editor = document.querySelector<HTMLElement>(".companion-composer .composer-editor")!;
+    const jump = document.querySelector<HTMLButtonElement>(".companion-stream-wrap .jump-target")!;
+    let top = 800;
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 1200 },
+      scrollTop: {
+        get: () => top,
+        set: (value: number) => {
+          top = Math.min(value, 800);
+        },
+      },
+    });
+    fireEvent.scroll(scroll);
+    top = 445;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    expect(jump.disabled).toBe(false);
+    act(() => editor.focus());
+    fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Follow up about that earlier answer" }));
+    await waitFor(() =>
+      expect(document.querySelector(".companion-composer")?.getAttribute("data-companion-expanded")).toBe("true"),
+    );
+    expect(fireEvent.pointerDown(jump)).toBe(false);
+    expect(document.activeElement).toBe(editor);
+    expect(scroll.scrollTop).toBe(445);
+    expect(scroll.dataset.pin).toBe("reading");
+    fireEvent.click(document.querySelector<HTMLButtonElement>(".companion-composer .send.morph")!);
+    await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
+    expect(scroll.scrollTop).toBe(800);
+    expect(jump.disabled).toBe(true);
   });
 
   it("omits the floating top-right search/export toolbar in CompanionTalkView while preserving Cmd+F search", async () => {

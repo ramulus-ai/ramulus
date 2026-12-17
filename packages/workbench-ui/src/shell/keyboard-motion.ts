@@ -11,6 +11,7 @@
 // 4. Seamless mid-flight retargeting, reversals, and `waapi <-> stream` handoffs with zero snap-to-0 glitches.
 // 5. Supports discrete WAAPI curves (iOS native UIKit spring / Web H5 jump / pre-API-30 Android) and
 //    frame-synced streaming (Android API 30+ WindowInsetsAnimationCompat / streaming H5 visualViewport).
+import { findDockThread, threadContentHeight } from "./dock-thread.ts";
 import { isEditableElement, type KeyboardState } from "./keyboard.ts";
 import {
   bumpKeyboardMotionCount,
@@ -146,8 +147,8 @@ function isScrollerPinned(scroller: HTMLElement, sh: number, ch: number, top: nu
   return maxTop - top <= 24;
 }
 
-// Guard GPU `.scrollInner` translation against large distances from the tail (e.g. expanding a
-// compact composer while scrolled far up in a virtualized thread): translating `.col` by thousands
+// Guard GPU `.scrollInner` translation against large distances from the tail (e.g. sending
+// while scrolled far up in a virtualized thread): translating `.col` by thousands
 // of pixels would push mounted rows off-screen into blank void, whereas `finishDockSession` still
 // commits `scroller.scrollTop = maxTop` atomically once the keyboard settles.
 function isWithinScrollTrackRange(sh: number, ch: number, top: number): boolean {
@@ -160,13 +161,8 @@ function isWithinScrollTrackRange(sh: number, ch: number, top: number): boolean 
 function contentExtent(scroller: HTMLElement, inner: HTMLElement | null, height: number): number {
   const extent = scroller.scrollHeight;
   if (!inner || extent > height) return extent;
-  const content = inner.offsetHeight;
-  if (!content) return extent;
-  const style = getComputedStyle(scroller);
-  return Math.min(
-    height,
-    content + (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0),
-  );
+  if (!inner.offsetHeight) return extent;
+  return Math.min(height, threadContentHeight(scroller, inner));
 }
 
 // The New Agent editor sits in a centered, scrollable welcome page. Track that
@@ -359,6 +355,12 @@ interface CapturedSurface {
   onUserScroll: (() => void) | null;
 }
 
+// A drag can detach the thread before the first scroll event, including
+// during the grace period for programmatic keyboard or virtualizer writes.
+function stillPinned(surface: CapturedSurface): boolean {
+  return surface.wasPinned && !surface.userScrolled && surface.scroller?.dataset.pin !== "reading";
+}
+
 function createDockSurfaceEntry({
   dock,
   parent,
@@ -516,31 +518,7 @@ function findDockSurfaces(
   const out: CapturedSurface[] = [];
   for (const dock of docks) {
     const parent = dock.parentElement;
-    let scroller: HTMLElement | null = null;
-    let scrollInner: HTMLElement | null = null;
-    let floatingPills: HTMLElement[] = [];
-    let scrollClipEl: HTMLElement | null = null;
-    if (parent?.classList.contains("conv")) {
-      const scrollStage = parent.querySelector<HTMLElement>(":scope > .scroll-stage");
-      scroller = scrollStage?.querySelector<HTMLElement>(":scope > .scroll") ?? null;
-      scrollInner = scroller?.querySelector<HTMLElement>(":scope > .col") ?? null;
-      floatingPills = scrollStage
-        ? [...scrollStage.querySelectorAll<HTMLElement>(":scope > :is(.jump-dock, .conv-fork-dock, .conv-history-bar)")]
-        : [];
-      scrollClipEl = scrollStage ?? scroller;
-    } else if (parent?.classList.contains("companion-talk-stage")) {
-      scroller = parent.querySelector<HTMLElement>(".companion-stream-scroll");
-      scrollInner = scroller?.querySelector<HTMLElement>(":scope > .companion-stream-inner") ?? null;
-      floatingPills = [...parent.querySelectorAll<HTMLElement>(".companion-stream-jump-pill")];
-      scrollClipEl = parent.querySelector<HTMLElement>(".companion-stream-wrap") ?? scroller;
-    } else if (parent?.classList.contains("mob-create-stage")) {
-      scroller = parent.querySelector<HTMLElement>(":scope > .mob-create-scroll");
-      scrollInner = scroller?.querySelector<HTMLElement>(":scope > .mob-create-body") ?? null;
-      scrollClipEl = scroller;
-    } else if (parent?.classList.contains("ds-chat")) {
-      scroller = parent.querySelector<HTMLElement>(":scope > .ds-chat-scroll");
-      scrollClipEl = scroller;
-    }
+    const { scroller, scrollInner, floatingPills, scrollClipEl } = findDockThread(parent);
 
     const paneBody = dock.closest<HTMLElement>(".pane-body");
     const paneEl = fitViewport && !isMobile ? dock.closest<HTMLElement>(".pane") : null;
@@ -945,9 +923,10 @@ export function createKeyboardMotionController({
       const threadWrittenAt = Number(ds?.threadScrollWriteAt || 0);
       const virtWrittenAt = Number(ds?.virtScrollWriteAt || 0);
       if (
-        (kbWrittenAt && now - kbWrittenAt < 120) ||
-        (threadWrittenAt && now - threadWrittenAt < 120) ||
-        (virtWrittenAt && now - virtWrittenAt < 120)
+        ds?.pin !== "reading" &&
+        ((kbWrittenAt && now - kbWrittenAt < 120) ||
+          (threadWrittenAt && now - threadWrittenAt < 120) ||
+          (virtWrittenAt && now - virtWrittenAt < 120))
       ) {
         return;
       }
@@ -1068,7 +1047,7 @@ export function createKeyboardMotionController({
     }
 
     const pinnedScrollers = syncPinnedScroll
-      ? cur.surfaces.filter((s) => s.scroller && s.wasPinned && !s.userScrolled).map((s) => s.scroller as HTMLElement)
+      ? cur.surfaces.filter((s) => s.scroller && stillPinned(s)).map((s) => s.scroller as HTMLElement)
       : [];
 
     if (commitKb) commitAndTrack(commitKb);
@@ -1268,7 +1247,7 @@ export function createKeyboardMotionController({
         }
       }
 
-      if (s.scrollInner && s.trackScrollGpu && !s.userScrolled) {
+      if (s.scrollInner && s.trackScrollGpu && stillPinned(s)) {
         const scrollShift = scrollShiftFor(s, deltaLift);
         const startScrollY = fromScrollYs[i] ?? 0;
         const endScrollY = -scrollShift;
@@ -1344,7 +1323,7 @@ export function createKeyboardMotionController({
         s.paneClipEl.style.clipPath =
           clip > 0 ? `inset(0px 0px ${clip.toFixed(2)}px 0px round var(--radius-card))` : "";
       }
-      if (s.scrollInner && s.trackScrollGpu && !s.userScrolled) {
+      if (s.scrollInner && s.trackScrollGpu && stillPinned(s)) {
         const shift = scrollShiftFor(s, deltaLift);
         const scrollShift = closing ? Math.min(Math.abs(cur.closeScrollDeltas[i] ?? 0), shift) : shift;
         s.scrollInner.style.transform = scrollShift > 0 ? `translate3d(0, ${-scrollShift}px, 0)` : "";
@@ -1407,7 +1386,7 @@ export function createKeyboardMotionController({
       if (s.scroller && s.scrollInner) {
         const newCh = s.scroller.clientHeight;
         const newSh = s.scroller.scrollHeight;
-        if (s.wasPinned) {
+        if (stillPinned(s)) {
           const nextTop = Math.max(0, newSh - newCh);
           s.scroller.dataset.kbScrollWriteAt = nowStr;
           s.scroller.scrollTop = nextTop;
@@ -1417,7 +1396,7 @@ export function createKeyboardMotionController({
         s.ch0 = newCh;
         s.sh0 = contentExtent(s.scroller, s.scrollInner, newCh);
         s.top0 = newScrollTop;
-        s.trackScrollGpu = s.wasPinned && isWithinScrollTrackRange(s.sh0, s.ch0, s.top0);
+        s.trackScrollGpu = stillPinned(s) && isWithinScrollTrackRange(s.sh0, s.ch0, s.top0);
       }
       scrollDeltas.push(scrollDelta);
       if (Math.abs(dockDelta) >= 1 || s.draft?.trim) anyMoved = true;
