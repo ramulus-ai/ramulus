@@ -7213,7 +7213,11 @@ export function createApp(
   });
   app.post("/api/workspaces/:id/model-effort-options", limitBody(CONTROL_BODY_BYTES), async (c) => {
     const input = z
-      .object({ executor: z.string().min(1).max(128), model: z.string().min(1).max(1024) })
+      .object({
+        executor: z.string().min(1).max(128),
+        model: z.string().min(1).max(1024),
+        refresh: z.boolean().optional(),
+      })
       .safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", "Invalid model selection");
     const grant = grantOf(c);
@@ -7234,7 +7238,7 @@ export function createApp(
             }
           : undefined;
       c.header("cache-control", "no-store");
-      return c.json(await host.executors.modelEffortOptions(executor, cwd, model, effortOpts));
+      return c.json(await host.executors.modelEffortOptions(executor, cwd, model, effortOpts, input.data.refresh));
     } catch (error) {
       if (error instanceof AgentFailure) {
         const status = error.code === "model_unavailable" ? 409 : 503;
