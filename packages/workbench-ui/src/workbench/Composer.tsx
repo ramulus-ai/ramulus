@@ -2,6 +2,7 @@
 // image & file attachment upload (hash dedupe + paste + drag-drop + paste-collapse chips),
 // executor / model + reasoning / permission / context ring, send · queue / steer · stop,
 // and question dock. Every control follows the executor's native capabilities.
+
 import { cacheScopeKey, newCommandId } from "@ramulus/client";
 import type {
   Agent,
@@ -76,6 +77,7 @@ import {
   useShortcutChord,
   useUi,
 } from "../state/ui-store.ts";
+import { openVideoStudio } from "../studio/entry.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { hoverCard } from "../ui/HoverCard.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
@@ -3171,6 +3173,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             const attachNode = (
               <AttachChip
                 gates={gates}
+                studio={
+                  liveOrigin && (!api.host.directory || source?.local)
+                    ? () =>
+                        void openVideoStudio(
+                          api,
+                          p.workspaceId,
+                          p.agentId,
+                          () => mountedRef.current && liveOriginRef.current === liveOrigin,
+                        )
+                    : undefined
+                }
                 liveEntry={
                   liveOrigin
                     ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
@@ -3750,6 +3763,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 });
 
 function AttachChip(p: {
+  studio?: (() => void) | undefined;
   liveEntry?:
     | { origin: string; count: number; busy: boolean; open: (anchor: HTMLElement) => Promise<void> }
     | undefined;
@@ -3850,6 +3864,8 @@ function AttachChip(p: {
         ]
       : [];
 
+    if (p.studio)
+      capture.push({ id: "video-studio", icon: "film", label: t("studio.title"), hasPopup: "dialog", run: p.studio });
     if (p.liveEntry) {
       capture.push({
         id: "computer-live",
