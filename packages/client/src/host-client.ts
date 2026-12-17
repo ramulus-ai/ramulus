@@ -1484,6 +1484,7 @@ export interface HostClient {
   ): Promise<CheckpointRevertResult>;
   // Wave 5 — Local Offline Voice, .mcpb Bundles, Usage & Data Portability
   getVoiceStatus?(signal?: AbortSignal): Promise<LocalVoiceStatus>;
+  prepareVoiceDictation?(signal?: AbortSignal): Promise<boolean>;
   updateVoiceConfig?(patch: VoiceConfigUpdate, signal?: AbortSignal): Promise<VoiceConfig>;
   installVoiceRuntime?(
     mirror?: VoiceDownloadMirror,
@@ -1707,6 +1708,7 @@ export interface HostClient {
     executor: string,
     model: string,
     signal?: AbortSignal,
+    refresh?: boolean,
   ): Promise<ModelEffortOptions>;
   slashCommands?(
     workspaceId: string,
@@ -4258,6 +4260,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
       }),
     getVoiceStatus: (signal) => json(LocalVoiceStatus, VoiceRoutes.status, operator(signal)),
+    prepareVoiceDictation: async (signal) =>
+      (await json(OkResponse, VoiceRoutes.prepare, operator(signal, "POST", {}))).ok,
     updateVoiceConfig: (patch, signal) => json(VoiceConfigResponse, VoiceRoutes.config, operator(signal, "PUT", patch)),
     installVoiceRuntime: (mirror, signal, opts) =>
       json(SherpaRuntimeStatus, VoiceRoutes.installRuntime, {
@@ -5435,11 +5439,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
         body: JSON.stringify(input),
       }),
-    modelEffortOptions: (ws, executor, model, signal) =>
+    modelEffortOptions: (ws, executor, model, signal, refresh) =>
       json(ModelEffortOptions, Routes.modelEffortOptions(ws), {
         method: "POST",
         signal: signal ?? null,
-        body: JSON.stringify({ executor, model }),
+        body: JSON.stringify({ executor, model, refresh }),
       }),
     slashCommands: (ws, opts, signal) => {
       const qs = new URLSearchParams({ executor: opts.executor });

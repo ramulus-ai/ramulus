@@ -320,34 +320,6 @@
   font-weight: 600;
 }
 
-/* Release mobile hub bottom-nav clearance cleanly as the keyboard opens (GPU glide handled by keyboard-motion.ts).
-   Computer hub scrolls full-bleed beneath the floating bottom dock with its own bottom scroll padding. */
-.app[data-tier="mobile"][data-mobile-view="hub"]:not(
-  [data-mobile-hub-cover="true"],
-  [data-mobile-tab="computer"],
-  [data-companion-talk]
-) {
-  --hub-clearance: max(
-    0px,
-    calc(
-      var(--mob-bnav-h) +
-      18px +
-      var(--sab-eff) -
-      max(var(--sab-eff), var(--kb-inset) + var(--kb-viewport-loss, 0px))
-    )
-  );
-  & .pane-body {
-    padding-bottom: var(--hub-clearance);
-  }
-  /* The dock belongs to the whole split. Only its bottom edge needs clearance. */
-  & .grp[data-mobile-pair] {
-    padding-bottom: calc(6px + var(--sab-eff) + var(--hub-clearance));
-    & .pane-body {
-      padding-bottom: 0;
-    }
-  }
-}
-
 /* Float ConnectionTag as an overlay pill on mobile stage so cellular flaps cause 0px vertical CLS. */
 .app[data-tier="mobile"] .stage > .conn-tag {
   position: absolute;
@@ -469,7 +441,7 @@
     inset 0 0 0 1px var(--mob-glass-edge),
     inset 0 -1px 0 var(--mob-glass-rim-bottom);
 }
-.mob-top[data-mode="detail"][data-floating="true"] .mob-title-btn:active {
+.mob-top[data-mode="detail"][data-floating="true"] button.mob-title-btn:active {
   background: var(--mob-glass-bg-strong);
   transform: scale(0.975);
 }
@@ -1053,7 +1025,7 @@
   z-index: -1;
 }
 
-.mob-title-btn:active {
+button.mob-title-btn:active {
   background: var(--hover);
 }
 
@@ -2310,7 +2282,6 @@
   display: flex;
   flex-direction: column;
   position: relative;
-  background: var(--surface);
 }
 
 .mob-create-scroll {
@@ -2331,6 +2302,8 @@
 }
 
 .mob-create-stage.is-sending > .mob-create-scroll {
+  /* Match the thread's pane queries so a receipt cannot rewrap the first bubble. */
+  container: pane / inline-size;
   padding: 0;
 }
 
@@ -2475,7 +2448,7 @@
   box-shadow: var(--elevation-raised);
 }
 
-.app[data-tier="mobile"] .mob-create-stage > .dock {
+.app[data-tier="mobile"] .mob-create-stage:not([data-sending]) > .dock {
   flex: none;
   padding-bottom: max(
     calc(
@@ -2843,6 +2816,14 @@
 .mob-settings-copy > small {
   font-size: var(--text-caption);
   color: var(--secondary);
+}
+
+.mob-settings-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-round);
+  background: var(--brand-accent);
+  flex: none;
 }
 
 .mob-settings-card > .i:last-child {
@@ -3511,6 +3492,18 @@
   padding-inline: 2px;
 }
 
+.mob-companion-label > :last-child {
+  display: none;
+}
+@media (max-width: 356px) {
+  .mob-companion-label > :first-child {
+    display: none;
+  }
+  .mob-companion-label > :last-child {
+    display: inline;
+  }
+}
+
 .mob-btab:active {
   transform: scale(0.94);
 }
@@ -3628,7 +3621,9 @@
   background: var(--status-accepted);
 }
 
-.mob-btab-dot[data-tone="companion"] {
+.mob-btab-dot[data-tone="companion"],
+.mob-btab-dot[data-tone="update"],
+.mob-att-dot[data-tone="update"] {
   background: var(--brand-accent);
 }
 
@@ -4649,7 +4644,7 @@
     max(calc(10px + var(--sab)), calc(4px + var(--sab-corner)), calc(10px + var(--kb-inset, 0px)))
     calc(var(--sal) + max(12px, var(--corner-bl-x)));
 }
-.app[data-tier="mobile"]:where([data-keyboard-viewport]) .dock:not(.mob-create-stage > .dock) {
+.app[data-tier="mobile"]:where([data-keyboard-viewport]) .dock:not(.mob-create-stage:not([data-sending]) > .dock) {
   padding-bottom: max(
     calc(10px + var(--sab) - var(--kb-viewport-loss, 0px)),
     calc(4px + var(--sab-corner) - var(--kb-viewport-loss, 0px)),
@@ -5260,7 +5255,7 @@
       max(calc(6px + var(--sab)), calc(2px + var(--sab-corner)), calc(6px + var(--kb-inset, 0px)))
       calc(var(--sal) + max(10px, var(--corner-bl-x)));
   }
-  .app[data-tier="mobile"]:where([data-keyboard-viewport]) .dock:not(.mob-create-stage > .dock) {
+  .app[data-tier="mobile"]:where([data-keyboard-viewport]) .dock:not(.mob-create-stage:not([data-sending]) > .dock) {
     padding-bottom: max(
       calc(6px + var(--sab) - var(--kb-viewport-loss, 0px)),
       calc(2px + var(--sab-corner) - var(--kb-viewport-loss, 0px)),
@@ -5296,7 +5291,7 @@
   .mob-create-stage > .dock {
     --create-keyboard-gap: 6px;
   }
-  .mob-create-stage .composer:not(.is-tall),
+  .mob-create-stage:not([data-sending]) .composer:not(.is-tall),
   .grp[data-mobile-pair="row"] .newwrap .composer:not(.is-tall),
   .conv
     .composer:not(
@@ -5316,7 +5311,7 @@
       min-width: 0;
     }
   }
-  .mob-create-stage .composer:not(.is-tall) :is(textarea, .composer-editor) {
+  .mob-create-stage:not([data-sending]) .composer:not(.is-tall) :is(textarea, .composer-editor) {
     max-height: calc(2lh + 4px);
   }
 }

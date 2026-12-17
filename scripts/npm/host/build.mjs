@@ -21,8 +21,8 @@ import {
   verifyPackagedResources,
 } from "../../../apps/desktop/scripts/verify-packaged-host.mjs";
 import { npmNotices, toolVersions } from "../../distribution-notices.mjs";
-import { releaseVersion } from "../../release-version.mjs";
-import { target } from "./start.mjs";
+import { buildVersion } from "../../release-version.mjs";
+import { resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
 
 const read = (file) => readFileSync(file, "utf8");
 const json = (file) => JSON.parse(read(file));
@@ -188,8 +188,15 @@ async function stage(root, temp, version) {
   }
 }
 
-export async function buildHost({ root, dir, version, runtime }) {
-  releaseVersion(`v${version}`);
+export async function buildHost({
+  root,
+  dir,
+  version,
+  runtime,
+  buildSha: configuredBuildSha = process.env.RAMULUS_BUILD_SHA,
+}) {
+  buildVersion(version);
+  const buildSha = resolveBuildSha(configuredBuildSha, version);
   const platform = target();
   if (!platform) throw new Error("Unsupported Host platform");
   mkdirSync(dir, { recursive: true });
@@ -201,19 +208,31 @@ export async function buildHost({ root, dir, version, runtime }) {
     const dependencies = {};
     for (const name of ["better-sqlite3", "node-pty"])
       dependencies[name] = stageAddon(root, source, dir, name, platform);
+    const voice = `sherpa-onnx-${process.platform === "win32" ? "win" : process.platform}-${process.arch}`;
+    const bridge = join(source, "host/node_modules", voice);
+    if (existsSync(bridge)) {
+      const { name, version, license } = json(join(bridge, "package.json"));
+      if (name !== voice || version !== json(join(root, "apps/host/node_modules", voice, "package.json")).version)
+        throw new Error("Stale Host voice bridge");
+      const dest = join(dir, "node_modules", voice);
+      nativeFile(join(bridge, "sherpa-onnx.node"), join(dest, "sherpa-onnx.node"));
+      write(join(dest, "package.json"), { name, version, license, main: "sherpa-onnx.node" });
+      dependencies[voice] = version;
+    }
     notices(root, dir);
     for (const name of ["start.mjs", "README.md", "README.zh-CN.md"])
       copyFileSync(join(import.meta.dirname, name), join(dir, name));
     const manifest = {
       ...platform,
       version,
+      ...(buildSha ? { buildSha } : {}),
       description: "Local Ramulus Host, browser workbench and CLI",
       license: "Apache-2.0",
       homepage: "https://ramulus.dev/",
       repository: { type: "git", url: "git+https://github.com/ramulus-ai/ramulus.git", directory: "apps/host" },
       type: "module",
       engines: { node: ">=24.22.2 <25" },
-      bin: { "ramulus-host": "./start.mjs" },
+      bin: { [standaloneIdentity(version).bin]: "./start.mjs" },
       private: true,
       dependencies,
       bundleDependencies: Object.keys(dependencies),
