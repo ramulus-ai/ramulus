@@ -24,6 +24,10 @@ Host 目录在工作区树、Agent 详情和会话读取中，为当前会话、
 
 Client SDK：类型化 HTTP/SSE 传输层、直连与 Relay 连接、命令发送、读模型与投影、统一 `ResourceCache`、本地优先 IndexedDB v2 缓存、`ConnectionMonitor` 以及回执匹配。
 
+E2EE 同步引擎支持按安装隔离的 Nightly 授权、按分类筛选并使用独立游标拉取、只读首次同步、单独授权推送，以及绑定确切远端版本的冲突确认。传入 `distribution: "nightly"` 后，`createCloudClient` 使用 `/v1/nightly/sync` 和 `/v1/nightly/billing/status`。服务器不支持时，客户端不会回退到 Stable/Beta 同步库。Nightly 默认暂停，重启后保留加密的冲突记录，获得上传授权后才会发送更改或删除标记。
+
+Nightly 读取偏好和条件写入时会固定所选 Host。带 `baseRevision` 的 PATCH 不会降级为无条件 PUT。版本过期时返回 `409 preferences_changed`。加密同步的调用方可在每次拉取、上传和冲突重试前重新检查授权。
+
 `getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。
 
 本包本身不执行授权写入操作。
@@ -132,6 +136,12 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 走 Relay 时，`setPublicDirect` 和 `setManagedTurn` 分别表示本次观看的两种授权。SDK 等待控制通道和首帧解码就绪后才替换 HTTP。协商期限内，按键释放和待确认的输入仍走原链路。尝试失败或取消时继续使用原 HTTP 链路。若已建立的直连视频在前台且没有未结束的输入时断开，SDK 先恢复 HTTP，再尝试申请新直连票据。每次观看授权最多自动恢复一次，不会自动申请托管 TURN。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
 
 `client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
+
+通过 Host 目录打开电脑控制或实时协同会话时，所选 Host 必须与工作区和 Agent 标识中的 Host 一致。只有未指定任何归属时才默认使用主 Host。重新配对后，请重新获取 `computerForHost(key)` 客户端并再次选择目标。
+
+实时协同客户端保留归属 Host 范围内的 `sessionId`，并使用 `startLiveLoop` 返回的 `liveRunId`。标准模式通过带有 `computerSessionId` 和 `computerLiveRunId` 的 `agent.create` 或 `agent.send` 提交指令。实时模式通过 `sendLiveInstruction` 提交指令，重试时沿用原命令标识。文字和音频不会降级到其他 Host。旧 Host 缺少运行标识时，实时任务提交不可用。切换目标后需要新的串流票据。音频使用经过鉴权的电脑控制通道，连接中断时关闭。
+
+调用 `computer.emergencyStop` 时可通过第四个参数 `requestId` 将回执关联到本次操作。停止整台设备时使用该 Host 的客户端。旧 Host 可能只返回数量，此时保持未确认状态。再次发起急停需使用新的标识。
 
 通过 `client.computer.listTargets()` 选择已有目标，把准确的 ID 传给 `client.computer.openSession()`。浏览器登录在原会话中交接。请同步升级 Client 和 Host；[已停用的会话类型](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)不会改用其他目标重新打开。
 
