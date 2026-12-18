@@ -1341,6 +1341,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     const command = vi.spyOn(client, "command");
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
       fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
       const input = await screen.findByRole("textbox", { name: "消息输入" });
       const tier = () => input.closest(".composer")?.querySelector(".chip.model")?.getAttribute("data-effort-tier");

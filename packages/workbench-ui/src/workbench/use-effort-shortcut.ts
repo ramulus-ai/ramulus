@@ -30,6 +30,10 @@ export function useEffortShortcut(
   const latest = useRef({ effort, apply });
   latest.current = { effort, apply };
   const scope = JSON.stringify([target, workspaceId, executor?.id, modelId, native.key, enabled]);
+  const position = useRef({ scope, effort });
+  useLayoutEffect(() => {
+    position.current = { scope, effort };
+  }, [scope, effort]);
   useLayoutEffect(() => {
     return () => {
       if (pending.current?.scope === scope) pending.current = null;
@@ -48,7 +52,7 @@ export function useEffortShortcut(
       if (!tiers || pending.current !== request || latest.current.effort !== effort) return;
       const { efforts, defaultEffort } = tiers;
       if (efforts.length < 2) return;
-      const active = matchCatalogEffort(efforts, effort) ?? defaultEffort ?? "";
+      const active = matchCatalogEffort(efforts, position.current.effort) ?? defaultEffort ?? "";
       let index = Math.max(0, efforts.indexOf(active));
       while (request.steps && pending.current === request) {
         const next = (index + request.steps) % efforts.length;
@@ -56,7 +60,9 @@ export function useEffortShortcut(
         const value = efforts[next];
         if (!value || next === index) return;
         const result = await latest.current.apply(value);
-        if (result && typeof result === "object" && "error" in result && result.error) return;
+        if (pending.current !== request || (result && typeof result === "object" && "error" in result && result.error))
+          return;
+        position.current.effort = value;
         index = next;
       }
     } catch (error) {

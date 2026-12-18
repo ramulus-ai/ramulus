@@ -1138,8 +1138,13 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       }));
     });
     expect(document.querySelector(".composer .chip.model")?.getAttribute("data-kbd")).toBe("F8");
-    fireEvent.keyDown(document.querySelector(".composer-editor")!, { key: "F8" });
+    const editor = document.querySelector<HTMLElement>(".composer .composer-editor")!;
+    await act(async () => {
+      fireEvent.keyDown(editor, { key: "F8" });
+    });
     expect(onConfigureExec).toHaveBeenCalledWith(expect.objectContaining({ mode: "override", effort: "high" }));
+    fireEvent.keyDown(editor, { key: "F8" });
+    expect(onConfigureExec).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "override", effort: "low" }));
 
     // Clicking @ opens shared ComposerTriggerPop with Matters, Workspaces & sibling Companions
     fireEvent.click(document.querySelector(".composer .chip.mention-toggle")!);
@@ -1169,7 +1174,6 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
     await waitFor(() => expect(document.querySelector(".composer .stopb")).not.toBeNull());
     expect(document.querySelector(".composer .send-split")).toBeNull();
 
-    const editor = document.querySelector<HTMLElement>(".composer .composer-editor")!;
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "先聚焦移动端断点" }));
     await waitFor(() => {
       expect(document.querySelector(".composer .send-split.has-alt")).not.toBeNull();
