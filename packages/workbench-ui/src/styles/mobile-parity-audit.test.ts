@@ -48,6 +48,29 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
   });
 
+  it("uses the stage slider for cards and the master slider for controls and overlays", () => {
+    for (const [token, curve] of [
+      ["--stage-card", "--stage-tl-curve"],
+      ["--stage-panel", "--stage-tl-curve"],
+      ["--control-fill", "--glass-surface-curve"],
+    ] as const) {
+      const fills = baseCss
+        .split(`${token}: `)
+        .slice(1)
+        .map((s) => s.split(";")[0]);
+      expect(fills).toHaveLength(2);
+      for (const fill of fills) expect(fill).toContain(`var(${curve})`);
+    }
+    for (const group of ["pop", "sheet"]) {
+      expect(baseCss).toContain(`--glass-sheen-${group}: linear-gradient(`);
+    }
+    expect(baseCss).not.toContain("--glass-highlight: none");
+    const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
+    expect(mobile).toMatch(/\.mob-bnav\s*\{[^}]*var\(--glass-sheen-pop\), var\(--mob-glass-bg\)/);
+    expect(baseCss).toMatch(/:root:is\(\.tab-dragging[^}]*--glass-bnav: var\(--raised\) !important/);
+    expect(mobile).toMatch(/\.is-swiping-back\s*\{[^}]*--mob-glass-blur: none;[^}]*--mob-glass-bg: var\(--raised\)/);
+  });
+
   it("anchors one reading tint to the third grid column and retires outgoing content on glass", () => {
     const shell = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
     const settings = readFileSync(resolve(STYLES_DIR, "settings.css"), "utf8");
@@ -81,6 +104,31 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(shell).toMatch(
       /(?:^|\})\s*\.stage\s*>\s*\[data-mode-layer\]\[data-stage-active="false"\]\s*\{[^}]*content-visibility: hidden;[^}]*opacity: 0;/,
     );
+  });
+
+  it("uses the reading slider for new drafts without stacking the tray under the editor", () => {
+    const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
+    const tray = readFileSync(resolve(SRC_ROOT, "workbench/new-agent-orchestration.css"), "utf8");
+    const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
+    const drops = (token: string) =>
+      Array.from(
+        baseCss.matchAll(new RegExp(`${token}: calc\\(100% - var\\(--stage-tl-curve\\) \\* (\\d+)%`, "g")),
+        (m) => Number(m[1]),
+      );
+    const writing = drops("--draft-density");
+    const controls = drops("--draft-control-density");
+    expect(writing).toHaveLength(2);
+    expect(controls).toHaveLength(2);
+    for (const [i, drop] of writing.entries()) {
+      expect(drop).toBeGreaterThan(0);
+      expect(drop).toBeLessThan(controls[i]!);
+      expect(controls[i]).toBeLessThan(100);
+    }
+    expect(thread).toContain("background: var(--draft-fill, var(--glass-composer))");
+    expect(thread).toMatch(/\.new-target-location\s*\{[^}]*background: var\(--draft-control,/);
+    expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
+    expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
+    for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
   });
 
   it("keeps the window tint between rounded panes and paints each stage edge once", () => {
@@ -368,15 +416,18 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
   });
 
-  it("defaults both appearances to 50% and preserves saved values including opaque", () => {
+  it("defaults both appearances to 80% and preserves saved values including opaque", () => {
     const cases = [
-      { prefs: { appearance: "dark" }, expected: "0.5" },
+      { prefs: { appearance: "dark" }, expected: "0.8" },
       { prefs: { appearance: "dark", glass: 45 }, expected: "0.45" },
-      { prefs: { appearance: "dark", glass: 75 }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
+      { prefs: { appearance: "dark", glass: 75 }, expected: "0.75" },
+      { prefs: { appearance: "dark", glass: 95 }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
       { prefs: { appearance: "dark", glass: 0 }, expected: "0" },
       { prefs: { appearance: "dark", glass: 45, darkGlass: 25 }, expected: "0.25" },
-      { prefs: { appearance: "light" }, expected: "0.5" },
+      { prefs: { appearance: "light" }, expected: "0.8" },
       { prefs: { appearance: "light", glass: 30 }, expected: "0.3" },
+      { prefs: { appearance: "light", glass: 50 }, expected: "0.5" },
+      { prefs: { appearance: "dark", darkGlass: 50 }, expected: "0.5" },
     ];
     for (const c of cases) {
       const root = document.createElement("html");

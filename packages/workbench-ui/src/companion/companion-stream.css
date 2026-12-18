@@ -1280,7 +1280,7 @@
   padding: 5px 15px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--border) 92%, transparent);
-  background: var(--raised);
+  background: var(--control-fill);
   box-shadow:
     var(--elevation-raised),
     inset 0 1px 0 var(--glass-pill-rim);
@@ -1398,7 +1398,7 @@
   padding: 6px 8px 6px 6px;
   border-radius: var(--radius-card);
   border: 1px solid var(--border);
-  background: var(--raised);
+  background: var(--stage-card);
   box-shadow: var(--elevation-raised);
   transition:
     border-color var(--motion-feedback) var(--ease-standard),
@@ -2912,7 +2912,7 @@
   padding: 12px 14px;
   border-radius: var(--radius-card);
   border: 1px solid var(--border);
-  background: var(--raised);
+  background: var(--stage-card);
   box-shadow: var(--elevation-raised);
   transition:
     border-color var(--motion-feedback) var(--ease-standard),
