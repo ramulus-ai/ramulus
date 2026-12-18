@@ -29,6 +29,8 @@ export interface FileSession {
   truncated: boolean;
   draftText: string;
   dirty: boolean;
+  /** Require a new edit or explicit save after recovery or a conflict decision. */
+  holdSave?: boolean;
   saving: boolean;
   saveError: string | null;
   savedAt: number | null;
@@ -375,11 +377,50 @@ export function setFileDraft(ws: string, path: string, text: string, options?: {
     ...existing,
     draftText: text,
     dirty: nextDirty,
+    holdSave: false,
     saveError: null,
     ...(options?.syncEditor ? { syncSeq: existing.syncSeq + 1 } : {}),
   };
   setSession(key, next);
   emitKey(key, dirtyChanged);
+}
+
+export function restoreMarkdownDraft(ws: string, path: string, text: string, version: string) {
+  const key = fileKey(ws, path);
+  const session = sessions.get(key);
+  if (!session || session.dirty || session.truncated || session.saving) return;
+  const conflict =
+    version === session.diskVersion
+      ? null
+      : { path, text: session.diskText, version: session.diskVersion, size: session.diskSize, truncated: false };
+  setSession(key, {
+    ...session,
+    draftText: text,
+    dirty: text !== session.diskText,
+    holdSave: true,
+    diskVersion: version,
+    conflict,
+    syncSeq: session.syncSeq + 1,
+  });
+  emitKey(key, true);
+}
+
+export function keepMarkdownDraft(ws: string, path: string, version: string) {
+  const key = fileKey(ws, path);
+  const session = sessions.get(key);
+  const disk = session?.conflict;
+  if (!session || !disk || disk.version !== version || disk.text === null || disk.truncated || session.saving) return;
+  setSession(key, {
+    ...session,
+    diskText: disk.text,
+    diskSize: disk.size,
+    diskVersion: disk.version,
+    dirty: session.draftText !== disk.text,
+    conflict: null,
+    saveError: null,
+    holdSave: true,
+  });
+  emitKey(key, true);
 }
 
 export function discardFileDraft(ws: string, path: string) {
@@ -504,6 +545,7 @@ export async function saveFileSession(
         ...latest,
         diskText: saved.text ?? textToSave,
         diskVersion: saved.version,
+        holdSave: false,
         diskSize: saved.size,
         truncated: saved.truncated,
         dirty: stillDirty,

@@ -20,7 +20,7 @@ import {
 import { type ReactNode, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { FileIcon, Icon } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
@@ -32,10 +32,12 @@ import { resolveShortcutEvent } from "../state/shortcuts.ts";
 import { useShortcutChord, useUi } from "../state/ui-store.ts";
 import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
+import { recoverableLazy } from "../ui/lazy-chunk.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { useReloadFeedback } from "../ui/ReloadButton.tsx";
 import { openAgentDraftWithContext, switchWorkspace, writeClipboardText } from "./actions.tsx";
 import { fileKey, wtDiffKey } from "./keys.ts";
+import type { Entry } from "./markdown-editor/MarkdownEditor.tsx";
 import { findWorktreeFamily, hostFsDraftWorkspace, openWorkspaceFile } from "./model/file-navigation.ts";
 import {
   FILE_RESOURCE_STALE_MS,
@@ -50,9 +52,11 @@ import {
   type FileJumpRequest,
   type FileViewMode,
   type FileViewState,
+  getFileSession,
   getFileViewMode,
   getFileViewState,
   hydrateFileSession,
+  keepMarkdownDraft,
   notifyWorkspaceFilesChanged,
   reloadFileSession,
   removeFileSessions,
@@ -75,6 +79,7 @@ import {
   formatSelectionCopyRef,
   resolveHandoffTargets,
 } from "./model/selection-handoff.ts";
+import { delays, useMarkdownSave } from "./model/use-markdown-save.ts";
 import {
   FileNameCopyButton,
   type PreviewSkeletonKind,
@@ -110,6 +115,8 @@ import {
 import { mediaUrlPool } from "./rich/media-pool.ts";
 import { prepareSvgTextBlob } from "./rich/svg-utils.ts";
 import { splitColonLocation } from "./rich/workspace-href.ts";
+
+const MarkdownEditor = recoverableLazy(() => import("./markdown-editor/MarkdownEditor.tsx"));
 
 function formatSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -161,6 +168,7 @@ export function FileView({
   const api = useShell();
   const hidden = useTabHidden();
   const tier = useFormTier();
+  const locale = useLocale();
   const splitCap = useStageSplitCapability();
   const env = useDeviceEnvironment();
   const t = useT();
@@ -762,9 +770,10 @@ export function FileView({
     canWrite &&
     !isArchived;
 
+  const documentFile = !!workspace && !embedded && /\.(md|markdown)$/i.test(path);
   const handleSave = useCallback(
-    async (force = false) => {
-      if (!session || session.truncated || !canWrite) return;
+    async (force = false, automatic = false) => {
+      if (!session || !editable || session.saving || (documentFile && session.conflict)) return;
       if (disconnected) {
         api.overlays.toast(t("file.offlineSaveHint"), { kind: "info" });
         return;
@@ -777,18 +786,42 @@ export function FileView({
           staleTimeMs: FILE_RESOURCE_STALE_MS,
           sizeOf: fileResourceBytes,
         });
-        api.overlays.toast(t("file.savedToast", { name: path.split("/").at(-1) ?? path }), { kind: "ok" });
+        if (!automatic)
+          api.overlays.toast(t("file.savedToast", { name: path.split("/").at(-1) ?? path }), { kind: "ok" });
         embedded?.onSaved?.();
-      } else if (!result.conflict) {
+      } else if (!result.conflict && !automatic) {
         api.overlays.toast(result.error, { kind: "err" });
       }
     },
-    [api.overlays, canWrite, disconnected, embedded, host, path, resourceKey, resourceTags, session, t, ws],
+    [
+      api.overlays,
+      editable,
+      documentFile,
+      disconnected,
+      embedded,
+      host,
+      path,
+      resourceKey,
+      resourceTags,
+      session,
+      t,
+      ws,
+    ],
   );
 
   // Intercept configurable editor save shortcut (default ⌘S / Ctrl+S) inside this FileView.
+  const autosave = useMarkdownSave(
+    host,
+    ws,
+    path,
+    session,
+    documentFile && editable,
+    !disconnected,
+    () => void handleSave(false, true),
+  );
   const saveKbd = useShortcutChord("file-save");
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["editor"] }) === "file-save") {
       e.preventDefault();
       e.stopPropagation();
@@ -847,7 +880,10 @@ export function FileView({
         try {
           const previewOpts = allowLargeOverRelay ? { allowLarge: true } : undefined;
           if (isTextBacked) {
+            const before = getFileSession(ws, path);
             const fresh = await host.client.readFile(ws, path, controller.signal);
+            // A reload can finish after the user has resumed typing.
+            if (before?.draftText !== getFileSession(ws, path)?.draftText) return false;
             if (controller.signal.aborted || !mountedRef.current) return false;
             if (fresh.text !== null) {
               reloadFileSession(ws, fresh);
@@ -1280,19 +1316,35 @@ export function FileView({
           label: t("file.save"),
           icon: "check",
           ...(isVirtualKb ? {} : { kbd: "⌘S" }),
-          disabled: !editable || session.saving || disconnected,
+          disabled: !editable || session.saving || disconnected || (documentFile && !!session.conflict),
           run: () => void handleSave(false),
         },
         {
           label: t("file.discardChanges"),
           icon: "undo",
           danger: true,
-          run: () => discardFileDraft(ws, path),
+          disabled: session.saving,
+          run: () => {
+            if (documentFile && session.conflict) void reloadFromDisk(false);
+            else discardFileDraft(ws, path);
+          },
         },
         { sep: true },
       );
     }
 
+    if (documentFile && editable)
+      items.push({
+        label: t("md.autosave"),
+        icon: "check",
+        submenu: delays.map((ms) => ({
+          label: ms
+            ? new Intl.NumberFormat(locale, { style: "unit", unit: "second", unitDisplay: "short" }).format(ms / 1000)
+            : t("md.off"),
+          checked: ms === autosave.delay,
+          run: () => autosave.changeDelay(ms),
+        })),
+      });
     const viewerItems = headerHost.getMenuItems();
     const extraViewItems: MenuItem[] = [];
     if (allowSplit) {
@@ -1551,7 +1603,15 @@ export function FileView({
   return (
     <PreviewHeaderProvider value={headerHost.contextValue}>
       {/* biome-ignore lint/a11y/noStaticElementInteractions: handles scoped ⌘S save inside active file pane */}
-      <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
+      <div
+        ref={rootRef}
+        className="file-preview"
+        onKeyDown={handleKeyDown}
+        onCompositionStartCapture={() => {
+          if (documentFile) autosave.setComposing(true);
+        }}
+        onCompositionEndCapture={() => autosave.setComposing(false)}
+      >
         {resource.refreshing || reloading ? <div className="swr-bar" aria-hidden="true" /> : null}
         <div className={`fv-head${embedded ? " is-embedded" : ""}`}>
           {embedded?.headerLeading ? <div className="fv-embedded-lead">{embedded.headerLeading}</div> : null}
@@ -1603,7 +1663,7 @@ export function FileView({
             <button
               type="button"
               className="btn sm primary fv-save"
-              disabled={!editable || session.saving || disconnected}
+              disabled={!editable || session.saving || disconnected || (documentFile && !!session.conflict)}
               data-tip={disconnected ? t("file.offlineSaveHint") : undefined}
               data-kbd={isVirtualKb ? undefined : saveKbd}
               onClick={() => void handleSave(false)}
@@ -1671,7 +1731,9 @@ export function FileView({
                     onFocus={() => warmMode("preview")}
                     onClick={() => setMode("preview")}
                   >
-                    {t("file.preview")}
+                    {documentFile && editable && (session?.diskSize ?? 0) <= 512 * 1024
+                      ? t("md.document")
+                      : t("file.preview")}
                   </button>
                   <button
                     type="button"
@@ -1708,19 +1770,32 @@ export function FileView({
         {session?.conflict ? (
           <div className="preview-banner preview-conflict" role="alert">
             <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{t("file.conflictNotice")}</span>
+            <span className="preview-banner-text">{documentFile ? t("md.conflict") : t("file.conflictNotice")}</span>
             <div className="preview-banner-acts">
               <button
                 type="button"
                 className="btn xs ghost"
                 onClick={() => {
-                  if (session.conflict) reloadFileSession(ws, session.conflict);
+                  if (documentFile) void reloadFromDisk(false);
+                  else if (session.conflict) reloadFileSession(ws, session.conflict);
                 }}
               >
                 {t("file.conflictReload")}
               </button>
-              <button type="button" className="btn xs primary" onClick={() => void handleSave(true)}>
-                {t("file.conflictOverwrite")}
+              <button
+                type="button"
+                className="btn xs primary"
+                disabled={
+                  documentFile &&
+                  (!editable || session.saving || session.conflict.truncated || session.conflict.text === null)
+                }
+                onClick={() => {
+                  if (documentFile) {
+                    if (session.conflict) keepMarkdownDraft(ws, path, session.conflict.version);
+                  } else void handleSave(true);
+                }}
+              >
+                {documentFile ? t("md.keep") : t("file.conflictOverwrite")}
               </button>
             </div>
           </div>
@@ -1858,6 +1933,8 @@ export function FileView({
                 paneId={paneId}
                 name={name}
                 mode={mode}
+                documentFile={documentFile && !hidden}
+                onComposition={autosave.setComposing}
                 markdown={markdown}
                 markup={markup}
                 delimited={delimited}
@@ -1990,6 +2067,8 @@ function TextSurface({
   paneId,
   name,
   mode,
+  documentFile,
+  onComposition,
   markdown,
   markup,
   delimited,
@@ -2032,6 +2111,8 @@ function TextSurface({
   paneId?: string | undefined;
   name: string;
   mode: FileViewMode;
+  documentFile: boolean;
+  onComposition: (busy: boolean) => void;
   markdown: boolean;
   markup: boolean;
   delimited: boolean;
@@ -2069,6 +2150,18 @@ function TextSurface({
   retry?: (() => void) | undefined;
 }) {
   const t = useT();
+  const [entry, setEntry] = useState<Entry | null>(null);
+  const [top, setTop] = useState<number>();
+  const canEdit = documentFile && editable && mode === "preview" && file.size <= 512 * 1024;
+  useEffect(() => {
+    if (!canEdit || pendingLine) setEntry(null);
+  }, [canEdit, pendingLine]);
+  useEffect(() => {
+    if (canEdit) {
+      const id = setTimeout(() => void MarkdownEditor.preload().catch(() => {}), 300);
+      return () => clearTimeout(id);
+    }
+  }, [canEdit]);
   const activeTextRef = useRef(activeText);
   activeTextRef.current = activeText;
   const supportsSplit = markdown || markup || svg;
@@ -2099,7 +2192,7 @@ function TextSurface({
   // Freeze secondary preview inputs while hidden in pure Source mode so keystrokes never re-parse hidden DOM.
   const lastMarkdownSourceRef = useRef<string | null>(null);
   const liveMarkdownSource =
-    markdown && mode !== "source"
+    markdown && mode !== "source" && !entry
       ? mode === "split"
         ? debouncedText
         : (activeText ?? "")
@@ -2177,24 +2270,40 @@ function TextSurface({
 
   const secondaryPreviewNode =
     markdown && parsedMarkdown ? (
-      <DocumentPreview
-        html={parsedMarkdown.html}
-        ws={ws}
-        path={path}
-        paneId={paneId}
-        rawSource={liveMarkdownSource ?? activeText}
-        fullPath={fullPath}
-        sourceBranch={sourceBranch}
-        canSendSelection={canSendSelection}
-        frontmatter={parsedMarkdown.frontmatter}
-        headings={parsedMarkdown.headings}
-        words={parsedMarkdown.words}
-        readingMinutes={parsedMarkdown.readingMinutes}
-        onToggleTask={handleToggleTask}
-        scrollSyncRef={mode === "split" ? previewScrollSyncRef : undefined}
-        pendingAnchor={pendingAnchor}
-        onAnchorConsumed={onLineConsumed}
-      />
+      canEdit && entry ? (
+        <MarkdownEditor
+          key={visitKey}
+          entry={entry}
+          value={activeText}
+          onComposition={onComposition}
+          onChange={onChangeSync}
+          onExit={(scroll) => {
+            setTop(scroll);
+            setEntry(null);
+          }}
+        />
+      ) : (
+        <DocumentPreview
+          onEditDocument={canEdit ? setEntry : undefined}
+          initialScroll={top}
+          html={parsedMarkdown.html}
+          ws={ws}
+          path={path}
+          paneId={paneId}
+          rawSource={liveMarkdownSource ?? activeText}
+          fullPath={fullPath}
+          sourceBranch={sourceBranch}
+          canSendSelection={canSendSelection}
+          frontmatter={parsedMarkdown.frontmatter}
+          headings={parsedMarkdown.headings}
+          words={parsedMarkdown.words}
+          readingMinutes={parsedMarkdown.readingMinutes}
+          onToggleTask={handleToggleTask}
+          scrollSyncRef={mode === "split" ? previewScrollSyncRef : undefined}
+          pendingAnchor={pendingAnchor}
+          onAnchorConsumed={onLineConsumed}
+        />
+      )
     ) : markup ? (
       <HtmlPreview
         html={liveHtml}

@@ -79,6 +79,11 @@ catalog:
   i18next-icu: 2.7.0
   intl-messageformat: 12.1.5
   '@tiptap/core': 3.31.3
+  '@tiptap/extension-image': 3.31.3
+  '@tiptap/extension-list': 3.31.3
+  '@tiptap/extension-table': 3.31.3
+  '@tiptap/markdown': 3.31.3
+  '@tiptap/starter-kit': 3.31.3
   '@tiptap/pm': 3.31.3
   mermaid: 12.4.1
   chart.js: 4.6.2

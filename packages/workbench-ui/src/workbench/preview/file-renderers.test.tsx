@@ -745,7 +745,7 @@ describe("performance & virtualization regressions", () => {
       });
 
       // Switch back to Preview -> keeps the exact same CodeMirror host DOM mounted (hidden via layout).
-      fireEvent.click(screen.getByRole("button", { name: "预览" }));
+      fireEvent.click(screen.getByRole("button", { name: "文档" }));
       await waitFor(() =>
         expect(document.querySelector(".preview-split")?.getAttribute("data-layout")).toBe("secondary"),
       );
@@ -846,7 +846,7 @@ describe("performance & virtualization regressions", () => {
       await waitFor(() => expect(document.querySelector(".preview-document")).toBeTruthy());
       expect(document.querySelector(".file-preview .preview-tools")).toBeNull();
       const modeButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".preview-mode > button"));
-      expect(modeButtons.map((b) => b.textContent)).toEqual(["预览", "源码"]);
+      expect(modeButtons.map((b) => b.textContent)).toEqual(["文档", "源码"]);
       expect(modeButtons[0]?.getAttribute("aria-pressed")).toBe("true");
 
       // Split mode is folded cleanly inside the overflow menu

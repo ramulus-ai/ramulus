@@ -325,6 +325,8 @@ export default function DocumentPreview({
   scrollSyncRef,
   pendingAnchor,
   onAnchorConsumed,
+  onEditDocument,
+  initialScroll,
   compactToolbar = false,
 }: {
   html: string;
@@ -344,6 +346,8 @@ export default function DocumentPreview({
   scrollSyncRef?: MutableRefObject<((ratio: number) => void) | null> | undefined;
   pendingAnchor?: { anchor: string; seq: number } | null | undefined;
   onAnchorConsumed?: ((seq: number) => void) | undefined;
+  onEditDocument?: ((entry: import("../markdown-editor/MarkdownEditor.tsx").Entry) => void) | undefined;
+  initialScroll?: number | undefined;
   compactToolbar?: boolean | undefined;
 }) {
   const api = useShell();
@@ -386,6 +390,9 @@ export default function DocumentPreview({
   const rootRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const docRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scrollRef.current && initialScroll !== undefined) scrollRef.current.scrollTop = initialScroll;
+  }, [initialScroll]);
   const docImagesRef = useRef<Array<{ el: HTMLImageElement; item: LightboxImageItem }>>([]);
   const headingNodesRef = useRef<Array<{ id: string; el: HTMLElement }>>([]);
   const activeHeadingRef = useRef<string | null>(null);
@@ -1482,6 +1489,7 @@ export default function DocumentPreview({
             <div
               ref={docRef}
               className="doc-content-body"
+              style={onEditDocument && !safeHtml.trim() ? { minHeight: "40vh", cursor: "text" } : undefined}
               // biome-ignore lint/security/noDangerouslySetInnerHtml: safeHtml is produced by sanitizeDocumentHtml
               dangerouslySetInnerHTML={{ __html: safeHtml }}
               onMouseUp={syncDocumentSelection}
@@ -1685,6 +1693,24 @@ export default function DocumentPreview({
               }}
               onClick={(event) => {
                 const target = event.target as Element;
+                if (
+                  onEditDocument &&
+                  !target.closest("input,a,button,img,video,summary,[role=button],.md-alert,.doc-math-block") &&
+                  !window.getSelection()?.toString() &&
+                  !event.metaKey &&
+                  !event.ctrlKey &&
+                  !event.shiftKey
+                ) {
+                  onEditDocument({
+                    x: event.clientX,
+                    y: event.clientY,
+                    scroll: scrollRef.current?.scrollTop ?? 0,
+                    touch:
+                      matchMedia("(pointer:coarse)").matches ||
+                      ("pointerType" in event.nativeEvent && event.nativeEvent.pointerType === "touch"),
+                  });
+                  return;
+                }
                 const checkbox = target.closest<HTMLInputElement>('input[type="checkbox"][data-task-index]');
                 if (checkbox && onToggleTaskRef.current) {
                   const idx = Number(checkbox.getAttribute("data-task-index"));

@@ -1,0 +1,196 @@
+.md-editor {
+  position: relative;
+  border: 0;
+  margin: 0;
+  padding: 0 0 var(--md-inset, 0px);
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+}
+.md-editor .doc-content-body {
+  outline: none;
+  min-height: 40vh;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  caret-color: var(--brand-accent);
+  user-select: text;
+  -webkit-user-select: text;
+}
+.md-editor .doc-scroll {
+  scroll-padding-block: 24px;
+}
+.md-editor .preview-document {
+  padding-bottom: 100px;
+}
+.md-editor ul[data-type="taskList"] {
+  list-style: none;
+  padding-inline-start: 0;
+}
+.md-editor ul[data-type="taskList"] > li {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+}
+.md-editor li > div {
+  flex: 1;
+  min-width: 0;
+}
+.md-editor li p {
+  margin-block: 0;
+}
+.md-editor input[type="checkbox"] {
+  accent-color: var(--brand-accent);
+}
+.md-editor li[data-checked="true"] > div > p {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+.md-editor .md-literal,
+.md-editor .md-picture {
+  white-space: pre-wrap;
+  background: var(--hover);
+  color: var(--muted);
+  border-radius: var(--radius-control);
+  padding: 6px;
+}
+.md-editor .tableWrapper {
+  overflow: auto;
+}
+.md-editor td,
+.md-editor th {
+  min-width: 5em;
+  border: 1px solid var(--hairline);
+}
+.md-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  max-height: 45%;
+  z-index: 2;
+  gap: 4px;
+}
+.md-bar,
+.md-format,
+.md-options {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.md-bar,
+.md-options {
+  max-width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--elevation-pop);
+  border-radius: var(--radius-pill);
+  padding: 4px;
+}
+.md-editor[data-touch="false"] .md-controls {
+  position: absolute;
+  bottom: 10px;
+  left: 8px;
+  right: 8px;
+  pointer-events: none;
+}
+.md-controls > * {
+  pointer-events: auto;
+}
+.md-format {
+  min-width: 0;
+  overflow: auto;
+  scrollbar-width: none;
+  overscroll-behavior: contain;
+}
+.md-controls button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  border-radius: var(--radius-round);
+  width: 36px;
+  height: 36px;
+  font-size: 16px;
+  color: var(--text);
+  cursor: pointer;
+}
+.md-controls button:is(:hover, :active) {
+  background: var(--hover);
+}
+.md-controls button[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--brand-accent) 16%, transparent);
+  color: var(--brand-accent);
+}
+.md-controls button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.md-options {
+  padding: 8px;
+  gap: 4px;
+  flex-wrap: wrap;
+  overflow: auto;
+  border-radius: var(--radius-card);
+}
+.md-options button {
+  font-size: 14px;
+  width: auto;
+  min-width: 36px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+}
+.md-options input {
+  flex: 1;
+  min-width: 120px;
+  font-size: 16px;
+}
+.md-editor[data-touch="true"] .md-bar {
+  width: 100%;
+  justify-content: center;
+  border-radius: 0;
+  border-width: 1px 0 0;
+  box-shadow: none;
+  padding: 2px 4px;
+}
+.md-editor[data-touch="true"] button {
+  height: 44px;
+  min-width: 42px;
+}
+.md-editor[data-touch="true"] .md-format {
+  mask-image: linear-gradient(to left, transparent, #000 14px);
+  padding-right: 14px;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .md-editor[data-touch="true"] .md-format {
+    mask-image: none;
+  }
+}
+.md-editor .md-format .i {
+  height: 19px;
+  width: 19px;
+}
+.md-editor .md-bar button:focus-visible {
+  outline-offset: -3px;
+}
+.md-editor .doc-content-body pre {
+  background: var(--hover);
+  border-radius: var(--radius-card);
+  padding: 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.md-editor .doc-content-body pre code {
+  background: none;
+  padding: 0;
+}
+@media (max-width: 719px) {
+  .file-preview:has(.md-editor) .fv-head :is(.fv-path, .fv-icon, .fv-wt-pill) {
+    display: none;
+  }
+  .md-editor[data-touch="true"] .md-bar button {
+    min-width: 40px;
+  }
+  .md-editor[data-touch="true"] .md-bar {
+    padding-bottom: max(2px, var(--sab-eff, 0px));
+  }
+}

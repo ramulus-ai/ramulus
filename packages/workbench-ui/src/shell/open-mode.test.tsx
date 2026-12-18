@@ -256,7 +256,7 @@ describe("Workbench default split opening (openMode)", () => {
       const copy = document.querySelector<HTMLElement>('.stage .pane[data-focus="true"]')!;
       expect(copy).not.toBe(original);
       fireEvent.click(await within(copy).findByRole("button", { name: "源码" }));
-      expect(within(original).getByRole("button", { name: "预览" }).getAttribute("aria-pressed")).toBe("true");
+      expect(within(original).getByRole("button", { name: "文档" }).getAttribute("aria-pressed")).toBe("true");
       expect(within(copy).getByRole("button", { name: "源码" }).getAttribute("aria-pressed")).toBe("true");
     } finally {
       host.stop();
