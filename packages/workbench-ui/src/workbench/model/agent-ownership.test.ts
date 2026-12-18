@@ -56,7 +56,7 @@ function makeAgent(overrides: Partial<Agent> & Pick<Agent, "id" | "title">): Age
 describe("agent-ownership index", () => {
   it("shows explicit sibling links without duplicating a conversation or changing its checkout", () => {
     const git = {
-      repoKey: "0123456789abcdef",
+      repoKey: "1".repeat(16),
       gitCommonDir: "/repo/.git",
       primaryPath: "/repo",
       headCommit: null,
@@ -82,9 +82,8 @@ describe("agent-ownership index", () => {
     );
     expect(sidebarAgentWorktrees(agents, [home, older, { ...newer, archived: true }]).get(agent.id)).toBe(older.id);
     expect(sidebarAgentWorktrees(agents, [home, { ...older, linkedAgentId: null }]).size).toBe(0);
-    expect(sidebarAgentWorktrees(agents, [home, { ...older, git: { ...git, repoKey: "fedcba9876543210" } }]).size).toBe(
-      0,
-    );
+    const unrelated = { ...older, git: { ...git, repoKey: "2".repeat(16) } };
+    expect(sidebarAgentWorktrees(agents, [home, unrelated]).size).toBe(0);
     expect(agent.workspaceId).toBe(home.id);
   });
 
