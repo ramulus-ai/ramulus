@@ -54,6 +54,22 @@ function encode(frames, out) {
   }
 }
 
+// document.fonts.ready also resolves when every ideograph has fallen back to the same missing glyph.
+export function hasChineseGlyphs(doc) {
+  const canvas = doc.createElement("canvas");
+  canvas.width = canvas.height = 48;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return false;
+  ctx.font = `32px ${doc.defaultView.getComputedStyle(doc.body).fontFamily}`;
+  const shapes = new Set();
+  for (const ch of "中文库") {
+    ctx.clearRect(0, 0, 48, 48);
+    ctx.fillText(ch, 2, 36);
+    shapes.add(canvas.toDataURL());
+  }
+  return shapes.size === 3;
+}
+
 export async function capture(url, out, scenario) {
   validate("visual", scenario);
   mkdirSync(out, { recursive: true });
@@ -127,6 +143,14 @@ export async function capture(url, out, scenario) {
         if (driver.endReplay) {
           await sleep(400);
           replay = encode(await driver.endReplay(), out);
+        }
+      }
+      if (locale === "zh-CN") {
+        await driver.eval("document.fonts.ready.then(()=>true)");
+        if (!(await driver.eval(`(${hasChineseGlyphs.toString()})(document)`))) {
+          throw new Error(
+            "Chinese text failed the glyph check. Install a Simplified Chinese font before capturing H5.",
+          );
         }
       }
       for (const name of ["shell", "library"]) {

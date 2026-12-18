@@ -73,8 +73,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - if: startsWith(matrix.task, 'host-') || matrix.task == 'visual'
+      - if: startsWith(matrix.task, 'host-')
         run: bash scripts/ci/install-ffmpeg.sh
+      - if: matrix.task == 'visual'
+        run: bash scripts/ci/prepare-browser.sh --video
+      - if: matrix.task == 'acceptance'
+        run: bash scripts/ci/prepare-browser.sh
       - name: Run selected check
         env:
           TASK: ${{ matrix.task }}

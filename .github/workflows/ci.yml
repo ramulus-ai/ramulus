@@ -236,6 +236,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
+      - name: Prepare fonts and navigation replay for H5
+        if: fromJSON(needs.plan.outputs.plan).tabletAudit
+        run: bash scripts/ci/prepare-browser.sh --video
       - name: Run isolated Host/H5 recovery, headless browser, tablet CDP, and multi-Host smoke
         env:
           TABLET_AUDIT: ${{ fromJSON(needs.plan.outputs.plan).tabletAudit }}
@@ -255,9 +258,6 @@ jobs:
           path: ${{ runner.temp }}/acceptance.json
           if-no-files-found: error
           retention-days: 3
-      - name: Prepare the browser replay encoder
-        if: fromJSON(needs.plan.outputs.plan).tabletAudit
-        run: bash scripts/ci/install-ffmpeg.sh
       - name: Capture shell and Library on isolated H5
         if: fromJSON(needs.plan.outputs.plan).tabletAudit
         run: node scripts/accept-visual.mjs "$RUNNER_TEMP/evidence"

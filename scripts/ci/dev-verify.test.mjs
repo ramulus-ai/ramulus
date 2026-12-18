@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { hasChineseGlyphs } from "../accept-visual.mjs";
 import { assertReceipt, selectRun } from "../verify-remote.mjs";
 import { devPlan, scopes, validate } from "./dev-plan.mjs";
 import { commands } from "./dev-task.mjs";
@@ -368,4 +369,27 @@ test("report records the tested merge tree separately from the PR head and retai
   results.check.result = "cancelled";
   assert.equal(report().status, 1);
   assert.equal(receipt().ok, false);
+});
+
+test("visual verification rejects a missing-glyph fallback even when fonts finished loading", () => {
+  let shape;
+  const doc = {
+    defaultView: { getComputedStyle: () => ({ fontFamily: "sans-serif" }) },
+    createElement: () => ({
+      getContext: () => ({
+        clearRect() {},
+        fillText(ch) {
+          shape = ch;
+        },
+      }),
+      toDataURL: () => "missing",
+    }),
+  };
+  assert.equal(hasChineseGlyphs(doc), false);
+  const canvas = doc.createElement();
+  doc.createElement = () => ({ ...canvas, toDataURL: () => shape });
+  assert.equal(hasChineseGlyphs(doc), true);
+  for (const name of ["ci", "nightly", "dev-verify"]) {
+    assert.match(file(`.github/workflows/${name}.yml`), /bash scripts\/ci\/prepare-browser\.sh/);
+  }
 });
