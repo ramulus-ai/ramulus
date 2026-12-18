@@ -35,7 +35,7 @@ import {
   type Workspace,
 } from "@ramulus/core";
 import { CommandError } from "../command-error.ts";
-import { restoresGlobalTarget } from "../library.ts";
+import { restoresGlobalTarget } from "../library/target-policy.ts";
 import type { CommandStore } from "../ports.ts";
 import { computeWorktreeDepth } from "./env-context.ts";
 

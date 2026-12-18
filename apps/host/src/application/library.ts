@@ -14,6 +14,7 @@ import {
 } from "@ramulus/core";
 import { newId } from "../util/ids.ts";
 import { CommandError } from "./command-error.ts";
+import { restoresGlobalTarget } from "./library/target-policy.ts";
 import type { CommandStore } from "./ports.ts";
 
 export type LibraryCommand = CommandOf<
@@ -48,15 +49,6 @@ function checkProfileTarget(repo: CommandStore, id: string) {
   if (!profile || repo.agentProfile(profile.profileId)?.executor !== profile.executor) {
     throw new CommandError("not_found", "Agent profile unavailable");
   }
-}
-
-/** A reset can remove an explicit workspace denial even when the caller sets enabled=false. */
-export function restoresGlobalTarget(entry: LibraryEntry, workspaceId: string | null, executor: string): boolean {
-  return (
-    workspaceId !== null &&
-    entry.targets.some((t) => t.workspaceId === workspaceId && t.executor === executor) &&
-    resolveLibraryTarget({ targets: entry.targets }, null, executor).enabled
-  );
 }
 
 function applyTargetChange(
