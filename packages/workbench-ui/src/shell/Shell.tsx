@@ -1774,6 +1774,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                             onKeyDown={isActive ? treeKeyDown : undefined}
                           >
                             <d.SidebarBody />
+                            {isActive && showSidebarDock ? <div aria-hidden="true" ref={observeFadeEnd} /> : null}
                           </div>
                         ) : null}
                       </TabVisibilityContext.Provider>
@@ -2849,6 +2850,27 @@ function Resizer({
   );
 }
 
+function observeFadeEnd(end: HTMLElement | null) {
+  const root = end?.parentElement;
+  if (!end || !root || typeof IntersectionObserver === "undefined") return;
+  const observer = new IntersectionObserver(
+    (entries) => {
+      const entry = entries.at(-1);
+      if (entry?.isIntersecting && entry.intersectionRatio === 1 && entry.boundingClientRect.width > 0) {
+        root.dataset.fadeClear = "true";
+      } else {
+        delete root.dataset.fadeClear;
+      }
+    },
+    { root, rootMargin: "0px 0px -28px 0px", threshold: 1 },
+  );
+  observer.observe(end);
+  return () => {
+    observer.disconnect();
+    delete root.dataset.fadeClear;
+  };
+}
+
 const Rail = memo(function Rail({
   compact,
   sheet,
@@ -2884,6 +2906,7 @@ const Rail = memo(function Rail({
             <RailDestButton
               key={id}
               id={id}
+              last={id === orderedVisible.at(-1)}
               label={t(d.railLabel ?? d.label)}
               fullLabel={fullLabel}
               tip={t(d.tip ?? d.label)}
@@ -2925,6 +2948,7 @@ function OnboardingRailButton() {
 
 function RailDestButton({
   id,
+  last,
   label,
   fullLabel,
   tip,
@@ -2934,6 +2958,7 @@ function RailDestButton({
   onClick,
 }: {
   id: DestId;
+  last: boolean;
   label: string;
   fullLabel: string;
   tip: string;
@@ -2956,6 +2981,7 @@ function RailDestButton({
     <button
       type="button"
       className="ritem"
+      ref={last ? observeFadeEnd : undefined}
       data-dest={id}
       data-browsing={browsing ? "true" : undefined}
       aria-current={current ? "page" : undefined}
