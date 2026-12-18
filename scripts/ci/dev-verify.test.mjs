@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { hasChineseGlyphs } from "../accept-visual.mjs";
-import { assertReceipt, selectRun } from "../verify-remote.mjs";
+import { assertReceipt, evidenceNames, selectRun } from "../verify-remote.mjs";
 import { devPlan, scopes, validate } from "./dev-plan.mjs";
 import { commands } from "./dev-task.mjs";
 import { plan as planForIntegration } from "./plan.mjs";
@@ -392,4 +392,45 @@ test("visual verification rejects a missing-glyph fallback even when fonts finis
   for (const name of ["ci", "nightly", "dev-verify"]) {
     assert.match(file(`.github/workflows/${name}.yml`), /bash scripts\/ci\/prepare-browser\.sh/);
   }
+});
+
+test("partial reruns keep the current gate receipt and only inherit evidence for unchanged successful jobs", () => {
+  const selected = { smoke: true, tabletAudit: true };
+  const list = ["visual", "acceptance"].map((kind) => ({
+    name: `${kind}-42-1`,
+    workflow_run: { id: 42, head_sha: tree.head },
+  }));
+  const producer = {
+    name: "Host, H5, tablet and multi-Host smoke",
+    run_id: 42,
+    head_sha: tree.head,
+    runner_name: "runner",
+    started_at: "2026-01-01T01:00:00Z",
+    completed_at: "2026-01-01T01:02:00Z",
+    conclusion: "success",
+  };
+  const jobs = (attempt, change = {}) => [
+    { ...producer, id: attempt * 10, run_attempt: attempt, ...(attempt === 2 ? change : {}) },
+  ];
+  assert.deepEqual(evidenceNames(run, selected, list, jobs), { visual: "visual-42-1", acceptance: "acceptance-42-1" });
+  for (const change of [
+    { runner_name: "other" },
+    { head_sha: tree.base },
+    { run_id: 43 },
+    { completed_at: null },
+    { started_at: "2026-01-01T03:00:00Z" },
+    { conclusion: "failure" },
+  ])
+    assert.throws(() => evidenceNames(run, selected, list, (n) => jobs(n, change)), /Missing visual/);
+  assert.throws(
+    () => evidenceNames(run, selected, [list[0], { ...list[1], expired: true }], jobs),
+    /Missing acceptance/,
+  );
+  const current = { ...list[0], name: "visual-42-2" };
+  assert.deepEqual(
+    evidenceNames(run, { tasks: ["visual", "acceptance"] }, [...list, current], (n) =>
+      jobs(n).map((j) => ({ ...j, name: "tasks (acceptance)" })),
+    ),
+    { visual: "visual-42-2", acceptance: "acceptance-42-1" },
+  );
 });

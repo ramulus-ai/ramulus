@@ -79,20 +79,75 @@ function download(run, artifact, root) {
   gh(["run", "download", String(run.id), "--repo", repo, "--name", artifact.name, "--dir", dir]);
   return dir;
 }
+// GitHub copies successful jobs into a partial rerun with new job IDs but original execution times.
+// Only reuse an earlier artifact when both attempts identify the exact same successful producer.
+export function evidenceNames(run, plan, list, loadJobs) {
+  const jobs = new Map();
+  function producer(kind, attempt) {
+    if (!jobs.has(attempt)) jobs.set(attempt, loadJobs(attempt));
+    const name = plan.tasks ? `tasks (${kind})` : "Host, H5, tablet and multi-Host smoke";
+    const matches = jobs
+      .get(attempt)
+      .filter(
+        (j) =>
+          j.name === name &&
+          j.run_id === run.id &&
+          j.run_attempt === attempt &&
+          j.head_sha === run.head_sha &&
+          j.conclusion === "success",
+      );
+    return matches.length === 1 ? matches[0] : null;
+  }
+  const evidence = {};
+  for (const kind of ["visual", "acceptance"]) {
+    if (!(plan.tasks ? plan.tasks.includes(kind) : kind === "visual" ? plan.tabletAudit : plan.smoke)) continue;
+    const prefix = `${kind}-${run.id}-`;
+    const candidates = list.filter(
+      (a) =>
+        !a.expired &&
+        a.workflow_run?.id === run.id &&
+        a.workflow_run.head_sha === run.head_sha &&
+        a.name.startsWith(prefix),
+    );
+    const current = prefix + run.run_attempt;
+    if (candidates.some((a) => a.name === current)) {
+      evidence[kind] = current;
+      continue;
+    }
+    const earlier = candidates
+      .map((a) => Number(a.name.slice(prefix.length)))
+      .filter((n) => Number.isSafeInteger(n) && n > 0 && n < run.run_attempt);
+    if (earlier.length) {
+      const attempt = Math.max(...earlier);
+      const prior = producer(kind, attempt),
+        retained = producer(kind, run.run_attempt);
+      if (
+        prior &&
+        retained &&
+        ["runner_name", "started_at", "completed_at"].every((key) => prior[key] && prior[key] === retained[key])
+      ) {
+        evidence[kind] = prefix + attempt;
+        continue;
+      }
+    }
+    throw new Error(`Missing ${kind} evidence for this execution. Check the producer and its attempt.`);
+  }
+  return evidence;
+}
+
 function receiptFor(run, list, dir) {
   const item = list.find((a) => a.name === summaryName(run));
   if (!item) throw new Error("No current verification receipt. Check the run and its attempt.");
   const file = join(download(run, item, dir), "summary.json");
   const receipt = JSON.parse(readFileSync(file, "utf8"));
   assertReceipt(run, receipt);
-  if (receipt.plan.tasks?.includes("visual") || receipt.plan?.tabletAudit) {
-    if (!list.some((a) => a.name === `visual-${run.id}-${run.run_attempt}`)) throw new Error("Missing visual evidence");
-  }
-  if (receipt.plan.tasks?.includes("acceptance") || receipt.plan.smoke) {
-    if (!list.some((a) => a.name === `acceptance-${run.id}-${run.run_attempt}`))
-      throw new Error("Missing acceptance evidence");
-  }
-  return receipt;
+  const evidence = evidenceNames(
+    run,
+    receipt.plan,
+    list,
+    (attempt) => api(`actions/runs/${run.id}/attempts/${attempt}/jobs?per_page=100`).jobs,
+  );
+  return { ...receipt, evidence };
 }
 
 function find(tree, p) {
@@ -215,17 +270,17 @@ async function inspect(id, values, collect) {
     result.artifacts = list.map((a) => ({ name: a.name, bytes: a.size_in_bytes }));
     const root = mkdtempSync(join(tmpdir(), `ramulus-verify-${id}-`));
     result.directory = root;
+    if (run.conclusion === "success") result.receipt = receiptFor(run, list, root);
+    const evidence = result.receipt?.evidence ?? {
+      visual: `visual-${id}-${run.run_attempt}`,
+      acceptance: `acceptance-${id}-${run.run_attempt}`,
+    };
     if (values.media || run.conclusion !== "success") {
       for (const a of list)
-        if (
-          a.name === `visual-${id}-${run.run_attempt}` ||
-          a.name === `acceptance-${id}-${run.run_attempt}` ||
-          /^(vitest|rust)-junit-/.test(a.name)
-        )
+        if (a.name === evidence.visual || a.name === evidence.acceptance || /^(vitest|rust)-junit-/.test(a.name))
           download(run, a, root);
     }
-    if (run.conclusion === "success") result.receipt = receiptFor(run, list, root);
-    else if (list.some((a) => a.name === summaryName(run)))
+    if (run.conclusion !== "success" && list.some((a) => a.name === summaryName(run)))
       download(
         run,
         list.find((a) => a.name === summaryName(run)),
@@ -233,8 +288,8 @@ async function inspect(id, values, collect) {
       );
     if (values.media && result.receipt) {
       const scenario = result.receipt.plan.scenario ?? "all";
-      const current = join(root, `visual-${id}-${run.run_attempt}`);
-      if (existsSync(current)) {
+      if (evidence.visual) {
+        const current = join(root, evidence.visual);
         result.checkedImages = indexVisuals(current, scenario).size;
         if (values.baseline) result.comparison = compareVisuals(current, resolve(values.baseline), scenario, root);
       } else if (values.baseline) throw new Error("This run did not capture visuals");
