@@ -1,4 +1,6 @@
 // @vitest-environment happy-dom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   type ComputerTarget,
   type StudioProject,
@@ -65,6 +67,15 @@ const target = {
   geometryEpoch: 1,
 } as ComputerTarget;
 const i18n = createI18n("en");
+const studioCss = readFileSync(resolve(import.meta.dirname, "studio.css"), "utf8");
+
+describe("Studio dialog layout", () => {
+  it("allows the content area to shrink and scroll inside a short dialog", () => {
+    expect(studioCss).toMatch(
+      /\.studio-dialog\s*>\s*\.dlg-b\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-height:\s*0;/,
+    );
+  });
+});
 
 describe("Studio edit mapping", () => {
   it("carries the zoom interval into the right-hand clip and drops fully cut effects", () => {
@@ -616,7 +627,11 @@ it("keeps a rendering project accessible without blocking other work or cancelli
     capabilities: {},
   }));
   const api = {
-    host: { client: { studio }, subscribe: () => () => {}, getState: () => state },
+    host: {
+      client: { studio, studioAssets: vi.fn(async () => []) },
+      subscribe: () => () => {},
+      getState: () => state,
+    },
     overlays: { toast: vi.fn() },
     go: vi.fn(),
   } as unknown as ShellApi;
@@ -658,7 +673,11 @@ it.each([true, false])("ends a live take exactly once and only edits on Stop (ed
     capabilities: {},
   }));
   const api = {
-    host: { client: { studio }, subscribe: () => () => {}, getState: () => state },
+    host: {
+      client: { studio, studioAssets: vi.fn(async () => []) },
+      subscribe: () => () => {},
+      getState: () => state,
+    },
     overlays: { toast: vi.fn() },
     go: vi.fn(),
   } as unknown as ShellApi;
@@ -697,7 +716,7 @@ function mountRecorder(studio: ReturnType<typeof vi.fn>, studioCamera = vi.fn())
   const listTargets = vi.fn(async () => [target]);
   const api = {
     host: {
-      client: { studio, studioCamera, computer: { listTargets } },
+      client: { studio, studioCamera, studioAssets: vi.fn(async () => []), computer: { listTargets } },
       subscribe: () => () => {},
       getState: () => state,
     },

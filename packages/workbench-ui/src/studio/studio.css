@@ -1,6 +1,10 @@
 .dlg.wiz.studio-dialog {
   --dlg-max-w: 870px;
 }
+.studio-dialog > .dlg-b {
+  flex: 1 1 auto;
+  min-height: 0;
+}
 .studio-dialog .vs-studio {
   container: studio / inline-size;
   display: flex;
