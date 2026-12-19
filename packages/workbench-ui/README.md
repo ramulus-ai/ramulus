@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
+
 In Settings → Agents, Kilo, Factory Droid and MiniMax Code offer an explicit local Magpie connection. Factory sign-in can remain pending after models appear. MiniMax Code offers separate global and mainland China logins. Read-only tasks show a warning when they rely on approval prompts. The Custom ACP wizard can isolate HOME and XDG paths.
 
 `QuestionDock` shows one question at a time. Blocking prompts take priority over non-blocking requests and message questions. Each request keeps its own unsent drafts in memory across interruptions, collapse and temporary disconnects. The header shows the current question and, for a group, its position. A queue count indicates other pending requests. Search, direct navigation and read-only views keep their inline question entries.

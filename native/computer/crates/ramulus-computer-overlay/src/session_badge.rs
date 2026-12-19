@@ -12,7 +12,7 @@ use crate::{
     DeliveryModifier, TargetModifier,
 };
 use fontdue::layout::{CoordinateSystem, Layout, LayoutSettings, TextStyle};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use tiny_skia::{
     Color, GradientStop, LinearGradient, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Point, Rect, SpreadMode,
     Stroke, Transform,
@@ -96,23 +96,68 @@ pub const fn session_badge_extents() -> BadgeExtents {
 
 fn font() -> Option<&'static fontdue::Font> {
     static FONT: OnceLock<Option<fontdue::Font>> = OnceLock::new();
-    FONT.get_or_init(|| {
-        for path in SYSTEM_FONT_PATHS {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(loaded) = fontdue::Font::from_bytes(
-                    bytes,
-                    fontdue::FontSettings {
-                        scale: 40.0,
-                        ..Default::default()
-                    },
-                ) {
-                    return Some(loaded);
-                }
-            }
-        }
-        None
+    FONT.get_or_init(|| load_font(SYSTEM_FONT_PATHS)).as_ref()
+}
+
+fn load_font(paths: &[&str]) -> Option<fontdue::Font> {
+    paths.iter().find_map(|path| {
+        fontdue::Font::from_bytes(
+            std::fs::read(path).ok()?,
+            fontdue::FontSettings {
+                scale: 40.0,
+                ..Default::default()
+            },
+        )
+        .ok()
     })
-    .as_ref()
+}
+
+static FALLBACK: OnceLock<Option<fontdue::Font>> = OnceLock::new();
+
+fn load_fallback() -> Option<fontdue::Font> {
+    load_font(&[
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+        #[cfg(target_os = "macos")]
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\msyh.ttc",
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        #[cfg(target_os = "linux")]
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ])
+}
+
+pub(crate) fn prepare_label_font(text: &str) -> bool {
+    if text.is_ascii()
+        || FALLBACK.get().is_some()
+        || font().is_none_or(|primary| text.chars().all(|character| primary.has_glyph(character)))
+    {
+        return false;
+    }
+    static START: Once = Once::new();
+    START.call_once(|| {
+        if std::thread::Builder::new()
+            .name("cursor-font".into())
+            .spawn(|| {
+                FALLBACK.get_or_init(load_fallback);
+            })
+            .is_err()
+        {
+            let _ = FALLBACK.set(None);
+        }
+    });
+    FALLBACK.get().is_none()
+}
+
+fn label_font(text: &str) -> Option<&'static fontdue::Font> {
+    let primary = font()?;
+    if text.is_ascii() || text.chars().all(|character| primary.has_glyph(character)) {
+        return Some(primary);
+    }
+    prepare_label_font(text);
+    Some(FALLBACK.get()?.as_ref().unwrap_or(primary))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -324,7 +369,6 @@ fn paint_diffuse_glow(
 }
 
 pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadgeLayout> {
-    let font = font()?;
     let scale = input.backing_scale.max(1.0);
     let label_alpha = input.label_alpha.clamp(0.0, 1.0);
     let chip_alpha = input.chip_alpha.clamp(0.0, 1.0);
@@ -336,6 +380,7 @@ pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadge
         return None;
     }
 
+    let font = label_font(input.label.unwrap_or_default())?;
     let font_size = FONT_SIZE * scale;
     let chip_width = match chip_count {
         0 => 0.0,
@@ -437,7 +482,7 @@ pub fn session_badge_layout(input: SessionBadgeInput<'_>) -> Option<SessionBadge
 
 /// Paint the badge below the cursor without rotating it with cursor heading.
 pub fn paint_session_badge(pixmap: &mut Pixmap, layout: &SessionBadgeLayout, session_fill: [u8; 4], alpha_scale: f32) {
-    let Some(font) = font() else {
+    let Some(font) = label_font(layout.label.as_ref().map_or("", |label| &label.text)) else {
         return;
     };
     let rect = layout.rect;
@@ -564,6 +609,16 @@ pub fn paint_session_badge(pixmap: &mut Pixmap, layout: &SessionBadgeLayout, ses
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn chinese_task_label_has_distinct_glyphs() {
+        let label = "核对订单";
+        FALLBACK.get_or_init(load_fallback);
+        let selected = label_font(label).unwrap();
+        assert!(label.chars().all(|character| selected.has_glyph(character)));
+        assert_ne!(selected.lookup_glyph_index('核'), selected.lookup_glyph_index('单'));
+    }
 
     #[test]
     fn sanitizes_public_labels() {
