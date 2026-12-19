@@ -2073,7 +2073,7 @@
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-start;
   gap: 6px;
   padding-top: 6px;
   border-top: 1px solid var(--glass-divider);
@@ -2081,13 +2081,26 @@
 .orch-studio-foot-left {
   display: inline-flex;
   align-items: center;
+  flex: none;
   gap: 4px;
   min-width: 0;
+}
+.orch-studio-foot-mode {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 1 1 156px;
+  max-width: 156px;
+  min-width: 0;
+}
+.orch-studio-foot-mode .orch-launch-seg {
+  width: 100%;
 }
 .orch-studio-foot-right {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  margin-left: auto;
   flex: none;
 }
 .orch-foot-link {
@@ -2717,15 +2730,12 @@
   display: none;
 }
 
-.orch-launch-mode-row {
-  padding: 4px 12px 10px;
-}
 .orch-launch-seg {
   position: relative;
   display: grid;
   grid-template-columns: 1fr 1fr;
   align-items: center;
-  width: 100%;
+  width: min(100%, 188px);
   margin: 0;
   padding: 3px;
   border-radius: var(--radius-pill);
@@ -2755,9 +2765,9 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 3px;
   height: 27px;
-  padding: 0 10px;
+  padding: 0 4px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
@@ -2785,7 +2795,7 @@
 }
 @media (pointer: coarse) {
   .orch-launch-seg-btn {
-    height: 32px;
+    min-height: 44px;
   }
 }
 
