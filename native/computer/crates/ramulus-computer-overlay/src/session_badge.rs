@@ -152,12 +152,25 @@ pub(crate) fn prepare_label_font(text: &str) -> bool {
 }
 
 fn label_font(text: &str) -> Option<&'static fontdue::Font> {
+    select_label_font(text, || {
+        prepare_label_font(text);
+        FALLBACK.get().and_then(Option::as_ref)
+    })
+}
+
+fn select_label_font(
+    text: &str,
+    fallback: impl FnOnce() -> Option<&'static fontdue::Font>,
+) -> Option<&'static fontdue::Font> {
     let primary = font()?;
     if text.is_ascii() || text.chars().all(|character| primary.has_glyph(character)) {
         return Some(primary);
     }
-    prepare_label_font(text);
-    Some(FALLBACK.get()?.as_ref().unwrap_or(primary))
+    Some(
+        fallback()
+            .filter(|candidate| text.chars().all(|character| candidate.has_glyph(character)))
+            .unwrap_or(primary),
+    )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -611,6 +624,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pending_fallback_keeps_the_primary_badge_font() {
+        let primary = font().unwrap();
+        let text = "Review \u{10ffff}";
+        assert!(!primary.has_glyph('\u{10ffff}'));
+        let selected = select_label_font(text, || None).unwrap();
+        assert!(std::ptr::eq(selected, primary));
+    }
+
+    #[test]
     #[cfg(target_os = "macos")]
     fn chinese_task_label_has_distinct_glyphs() {
         let label = "核对订单";
@@ -726,8 +748,8 @@ mod tests {
     /// Painted ink box of a badge label, `(left, top, right, bottom)` in
     /// device pixels, using the same rounding as `paint_session_badge`.
     fn label_ink(layout: &SessionBadgeLayout) -> (f32, f32, f32, f32) {
-        let font = font().unwrap();
         let label = layout.label.as_ref().unwrap();
+        let font = label_font(&label.text).unwrap();
         let text = text_layout(font, &label.text, FONT_SIZE * layout.scale);
         let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for glyph in text.glyphs() {
