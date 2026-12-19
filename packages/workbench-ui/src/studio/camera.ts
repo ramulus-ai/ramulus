@@ -1,4 +1,5 @@
 import type { ComputerTarget } from "@ramulus/core";
+import { startPreview } from "./camera-preview.ts";
 
 export const isStudioDesktop = () =>
   (window as Window & { ramulusStudio?: { local?: boolean } }).ramulusStudio?.local === true;
@@ -10,6 +11,7 @@ type CameraSource = {
   track: MediaStreamTrack;
   video: HTMLVideoElement;
   resolution: number;
+  fps: 30 | 60;
   id: string;
 };
 
@@ -56,16 +58,12 @@ function firstFrame({ track, video, stream }: CameraSource, signal: AbortSignal)
   });
 }
 
-function showPreview(active: boolean) {
-  window.dispatchEvent(new CustomEvent("ramulus:studio-camera", { detail: { active } }));
-}
-
 // A take never includes the microphone here. Host records it on the screen clock.
 export type CameraFile = { blob: Blob; offsetMs: number };
 export class CameraTrack {
   private source: CameraSource | undefined;
   private opening: AbortController | undefined;
-  private timer: number | undefined;
+  private cancelPreview?: (() => void) | undefined;
   private visible = false;
   private end: (() => Promise<CameraFile>) | undefined;
   private onIssue: () => void;
@@ -81,45 +79,54 @@ export class CameraTrack {
   get device() {
     if (!this.source) return undefined;
     const { id, track, video, resolution } = this.source;
-    return { id, label: track.label, resolution, actual: `${video.videoWidth} × ${video.videoHeight}` };
+    return {
+      id,
+      label: track.label,
+      resolution,
+      frameRate: track.getSettings().frameRate,
+      actual: `${video.videoWidth} × ${video.videoHeight}`,
+    };
   }
   preview(active: boolean) {
     if (!this.source || active === this.visible) return;
     this.visible = active;
-    showPreview(active);
-    window.clearInterval(this.timer);
-    if (!active) return;
-    const bridge = (window as Window & { ramulusStudio?: { previewFrame?(url: string): void } }).ramulusStudio;
-    if (!bridge?.previewFrame) return;
-    const canvas = document.createElement("canvas");
-    canvas.width = 480;
-    canvas.height = 360;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const draw = () => {
-      const video = this.source?.video;
-      if (!this.visible || !video || !hasFrame(video)) return;
-      const factor = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
-      const w = video.videoWidth * factor,
-        h = video.videoHeight * factor;
-      try {
-        ctx.drawImage(video, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-        bridge.previewFrame?.(canvas.toDataURL("image/jpeg", 0.8));
-      } catch {
-        // A closed preview window must never interrupt a recording.
+    if (active) this.bindPreview(this.source.video);
+    else {
+      this.cancelPreview?.();
+      this.cancelPreview = undefined;
+      window.dispatchEvent(new CustomEvent("ramulus:studio-camera", { detail: { active: false } }));
+    }
+  }
+  portrait = false;
+  private bindPreview(video: HTMLVideoElement) {
+    this.cancelPreview?.();
+    this.cancelPreview = startPreview(
+      video,
+      () => this.portrait,
+      () => {
         this.preview(false);
         window.dispatchEvent(new Event("ramulus:studio-preview-hide"));
-      }
-    };
-    this.timer = window.setInterval(draw, 1000 / 15);
-    draw();
+      },
+    );
   }
   private interrupted(source: CameraSource) {
     if (this.source !== source) return;
     this.release();
     this.onIssue();
   }
-  async open(id = "", resolution = 1080, visible = true) {
+  // Studio serializes setup changes with start/resume. Keep the working
+  // camera and its negotiated rate if a driver rejects a live format change.
+  async setFrameRate(fps: 30 | 60) {
+    const source = this.source;
+    if (!source || this.end || source.fps === fps) return;
+    try {
+      await source.track.applyConstraints({ ...source.track.getConstraints(), frameRate: { ideal: fps, max: fps } });
+      source.fps = fps;
+    } catch {
+      // getSettings() remains authoritative for the device readout.
+    }
+  }
+  async open(id = "", resolution = 1080, visible = true, fps: 30 | 60 = 30) {
     if (this.end || !cameraHeights.some((h) => h === resolution)) throw Error();
     if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported("video/webm")) throw Error();
     this.opening?.abort();
@@ -134,7 +141,7 @@ export class CameraTrack {
           ...(id ? { deviceId: { exact: id } } : {}),
           width: { ideal: width, max: width },
           height: { ideal: resolution, max: resolution },
-          frameRate: { ideal: 30 },
+          frameRate: { ideal: fps },
         },
       });
       const track = stream.getVideoTracks()[0];
@@ -142,7 +149,7 @@ export class CameraTrack {
         for (const item of stream.getTracks()) item.stop();
         throw Error();
       }
-      candidate = { stream, track, video: document.createElement("video"), resolution, id };
+      candidate = { stream, track, video: document.createElement("video"), resolution, id, fps };
       await firstFrame(candidate, request.signal);
       if (request.signal.aborted || track.readyState !== "live") throw Error();
       // Keep the old source (and the small window's position and visibility)
@@ -153,8 +160,10 @@ export class CameraTrack {
       if (id && replacement.id !== id) throw Error();
       this.source = replacement;
       track.addEventListener("ended", () => this.interrupted(replacement), { once: true });
-      if (old) closeSource(old);
-      else this.preview(visible);
+      if (old) {
+        if (this.visible) this.bindPreview(replacement.video);
+        closeSource(old);
+      } else this.preview(visible);
       return true;
     } catch (error) {
       if (request.signal.aborted) return false;
