@@ -154,6 +154,7 @@ import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 import { type LinkedControlState, type TriggerCandidate, useComposerTriggers } from "./use-composer-triggers.ts";
 import { useDraftSubmission } from "./use-draft-submission.ts";
+import { useEffortShortcut } from "./use-effort-shortcut.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useNow } from "./use-now.ts";
 import { useSlashCommands } from "./use-slash-commands.ts";
@@ -503,8 +504,11 @@ function AutoResumeBar({
   );
 }
 
+import { windowStorageKey } from "../windows.ts";
 export const Composer = memo(function Composer(p: ComposerProps) {
   const api = useShell();
+  const windowId = api.platform.desktop?.windows?.identity.id;
+  const blobPrefix = windowId ? `${windowStorageKey(windowId)}:` : "";
   const tier = useFormTier();
   const env = useDeviceEnvironment();
   const hidden = useTabHidden();
@@ -1011,7 +1015,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       uploadControllersRef.current.set(matId, controller);
       const { signal } = controller;
       const active = () => !signal.aborted && current();
-      const blobKey = mat.kind === "capture" ? null : (mat.blobKey ?? `${p.target}:${matId}`);
+      const blobKey = mat.kind === "capture" ? null : (mat.blobKey ?? `${blobPrefix}${p.target}:${matId}`);
       let releaseTransfer: (() => void) | undefined;
       let missing = false;
       try {
@@ -1174,7 +1178,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         if (uploadControllersRef.current.get(matId) === controller) uploadControllersRef.current.delete(matId);
       }
     },
-    [api.host, api.platform.kind, p.target, p.workspaceId, submission.live, t, tier, ui, updateMaterials],
+    [api.host, api.platform.kind, blobPrefix, p.target, p.workspaceId, submission.live, t, tier, ui, updateMaterials],
   );
 
   const ingestFiles = useCallback(
@@ -1199,7 +1203,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           continue;
         }
         const id = newId("mat");
-        const blobKey = `${p.target}:${id}`;
+        const blobKey = `${blobPrefix}${p.target}:${id}`;
         // The source must already be recoverable when the user switches tabs
         // while this file is still waiting for its first slot.
         void draftBlobStore.put(p.target, blobKey, file);
@@ -1237,6 +1241,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       gates.fileAttachment.enabled,
       gates.fileAttachment.reason,
       gates.imageInput.enabled,
+      blobPrefix,
       p.target,
       t,
       updateMaterials,
@@ -2159,6 +2164,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           }
         }
       }
+      return outcome;
     } else {
       const nextFast = Boolean(c.fast !== undefined ? c.fast : prefs.fast);
       setPrefs({
@@ -2200,6 +2206,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
     }
   };
+
+  const effortShortcut = useEffortShortcut(
+    p.target,
+    p.workspaceId,
+    gates.models && !hardBlocked && !switchingExecutor ? exec : null,
+    model,
+    (effort) => configure({ effort }),
+  );
 
   const handlePickExecutor = (e: ExecutorInfo) => {
     const preferred = resolvePreferredModelConfig({
@@ -2307,6 +2321,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       target: p.target,
       getElement: () => box.current,
       getDropLabel: (mention) => t("shell.dropMention", { label: mention.label }),
+      previewMention: (active) => setDragOverKind(active ? "mention" : null),
       onDrop: (mention) => {
         insertDroppedMention(mention);
         return true;
@@ -2963,6 +2978,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
           <ComposerEditor
             ref={editorRef}
+            selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
             workspaceId={p.workspaceId}
             value={editorText}
             tokens={editorMentions}
@@ -3018,11 +3034,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               }, 150);
             }}
             onKeyDown={(e) => {
-              // Toggle tall expanded editor via configurable conversation shortcut (default ⇧⌘E / Ctrl+Shift+E)
-              if (
-                resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] }) ===
-                "expand-composer"
-              ) {
+              const shortcut = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
+              if (shortcut === "cycle-effort") return effortShortcut.handle(e);
+              if (shortcut === "expand-composer") {
                 e.preventDefault();
                 toggleEditorExpanded();
                 return true;
@@ -3444,6 +3458,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             const modelNode = gates.models ? (
               <ModelChip
                 ref={modelChipRef}
+                effortShortcut={effortShortcut.hint}
                 loading={catalog.loading}
                 exec={exec as ExecutorInfo}
                 workspaceId={p.workspaceId}

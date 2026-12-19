@@ -225,6 +225,7 @@ export interface DesktopDiagnosticsExportResult {
 }
 
 export interface WorkbenchDesktopShellAdapter {
+  windows?: import("./windows.ts").DesktopWindows;
   getPreferences(): Promise<DesktopShellPreferences>;
   setPreferences(patch: Partial<DesktopShellPreferences>): Promise<{
     prefs: DesktopShellPreferences;
@@ -846,6 +847,7 @@ export interface WorkbenchDeviceAdapter {
 }
 
 export interface WorkbenchNotificationPayload {
+  updatedAt?: number;
   id: string;
   title: string;
   body: string;
