@@ -1,5 +1,5 @@
 {
   "level": "quiet",
-  "en": "The account page shows the active route and flags delayed Host updates. Paired devices can learn the Host’s Tailscale HTTPS address without pairing again. Model and Agent search fields stay in place as results narrow.",
-  "zh-CN": "账号页显示当前连接路径，并提示 Host 目录更新延迟。已授权设备可自动同步 Host 的 Tailscale HTTPS 地址，无需重新配对。筛选模型或 Agent 时，搜索框不再随结果数量跳动。"
+  "en": "See the active route and delayed Host updates. Authorized devices can get Tailscale addresses without pairing again. Model and Agent searches stay in place.",
+  "zh-CN": "账号页显示当前连接路径和 Host 更新延迟。已授权设备可同步 Tailscale 地址，无需重新配对。筛选模型或 Agent 时，搜索框保持原位。"
 }
