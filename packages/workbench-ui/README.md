@@ -36,7 +36,7 @@ Only the native iOS shell offers a single device-wide AI sharing choice in the p
 
 Choose Goal in **+** or the slash picker to edit just the objective. Click the Goal chip or press Escape to leave the mode and keep the text. Typed commands retain their native arguments and management shortcuts.
 
-The Tasks row above the composer lists confirmed background jobs. Expand it to locate a linked tool call in the current conversation. Native children keep their own conversation cards. Only confirmed native activity is shown. Command duration and input flags do not establish background execution. Tasks and Plan share one expanded panel at a time.
+Confirmed background jobs appear beside the original tool call. A collapsed group summarizes jobs hidden inside it. Jobs without a loaded call appear at the start of the conversation window until the call loads or the native session clears the job. Native children keep their own conversation cards.
 
 The composer renders a collapsible [native goal](../../docs/en/architecture/native-capabilities.md#session-goals) above the editor when the current Agent reports one. It keeps the objective and usage readable offline and disables changes until reconnection. Command-only runtimes keep their own syntax in the picker, editor and conversation history.
 
@@ -126,7 +126,7 @@ Conversation readers keep their first visible message and its offset during hist
 
 Conversation find scrolls to matching text when it is present in the rendered message. A viewport resize keeps a previously visible match in the reading area. Text highlights refresh when mounted rows change.
 
-The Agent sidebar builds archive and hierarchy indexes once for sibling rows and mounts child rows when their branches expand. Status and text filters match only top-level Agents (excluding level-2+ child Agents) using the same state as the row badges, and the phone hub filters and counts top-level Agents consistently across every status tab.
+The Agent sidebar builds archive and hierarchy indexes once for sibling rows and mounts child rows when their branches expand. Status and text filters match only top-level Agents. The sidebar and phone hub both include unarchived idle Agents in **Done**. Reading a reply clears its unread styling and completion badge while keeping the conversation in the list and the phone count unchanged.
 
 The sidebar and phone hub show the first five native subagents in each expanded list. **Show more** reveals up to five more at a time. Pinned, active, in-progress and attention rows stay visible in their original order. The sidebar also keeps branches with children or mounted sessions visible. New work respects a manually collapsed parent. Hover previews and selection apply to individual rows.
 
