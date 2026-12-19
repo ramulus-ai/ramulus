@@ -22,7 +22,7 @@ export async function copyDraftAttachments(
   return Promise.all(
     materials.map(async (material) => {
       if (!needsAttachmentCopy(material, workspaceId)) return material;
-      const { id, ...metadata } = material.ref;
+      const { id, kind, name, mime, sha256 } = material.ref;
       if (!client.uploadAttachment || splitHostScope(id).sourceKey !== splitHostScope(workspaceId).sourceKey) {
         throw new Error(missingMessage);
       }
@@ -34,7 +34,27 @@ export async function copyDraftAttachments(
         const data = local ?? (await client.readAttachment?.(id, { variant: "full", signal }));
         if (!data) throw new Error(missingMessage);
         signal.throwIfAborted();
-        const ref = await client.uploadAttachment(workspaceId, { ...metadata, data }, signal);
+        const ref = await client.uploadAttachment(
+          workspaceId,
+          {
+            kind,
+            name,
+            mime,
+            sha256,
+            data,
+            width: material.ref.width ?? null,
+            height: material.ref.height ?? null,
+            lqip: material.ref.lqip ?? null,
+            sourcePath: material.ref.sourcePath ?? null,
+            lineStart: material.ref.lineStart ?? null,
+            lineEnd: material.ref.lineEnd ?? null,
+            lineCount: material.ref.lineCount ?? null,
+            language: material.ref.language ?? null,
+            url: material.ref.url ?? null,
+            selector: material.ref.selector ?? null,
+          },
+          signal,
+        );
         return { ...material, ref, refWorkspaceId: workspaceId };
       } finally {
         release();
