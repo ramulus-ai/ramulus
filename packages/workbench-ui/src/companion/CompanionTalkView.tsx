@@ -30,10 +30,16 @@ import { computerKey } from "../workbench/keys.ts";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
+import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { useCompanionBackdrop } from "./companion-backdrop.ts";
 import { deriveStageContextRef } from "./companion-composer-refs.ts";
 import type { CompanionReplyQuote } from "./companion-reply-quote.ts";
-import { filterVisibleStreamMessages, findCompanionMessageMatches } from "./companion-transcript.ts";
+import {
+  companionProgressLabel,
+  filterVisibleStreamMessages,
+  findCompanionMessageMatches,
+} from "./companion-transcript.ts";
+import { companionWorkPose } from "./display-status.ts";
 import { companionTalkKey, isBorrowedWorkbenchTabKey } from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
 
@@ -425,8 +431,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [stream.sendMessage],
   );
 
-  // The device can lose Internet access while its loopback Host is still live.
-  const deviceOffline = conn.phase === "device_offline";
+  const deviceOffline = !conn.online && conn.phase !== "live";
   const hasNotices = deviceOffline || isPaused || isWorkspaceUnavailable;
   const notices = useMemo(() => {
     if (!hasNotices || !resolvedCompanionId) return null;
@@ -478,12 +483,16 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     return null;
   }
 
-  const hostState = connectionForHost(companion.hostId);
+  const online = connectionForHost(companion.hostId).connection === "live";
   const replying =
-    hostState.connection === "live" &&
+    online &&
+    !isPaused &&
+    !isWorkspaceUnavailable &&
+    permissions.length === 0 &&
     effectivePhase &&
     effectivePhase.phase !== "queued" &&
-    effectivePhase.phase !== "waiting";
+    effectivePhase.phase !== "waiting" &&
+    (!activeMatterId || stream.messages.some((m) => m.turnId === effectivePhase.turnId));
 
   return (
     <section
@@ -527,7 +536,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           companion={companion}
           turns={turns}
           phase={effectivePhase}
-          hostState={hostState}
+          online={online}
           pendingPermissions={permissions.length}
           quiet={summaryState.quiet}
           voice={voice}
@@ -675,6 +684,17 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       ) : null}
 
       <div className="companion-stream-host">
+        {!backToInbox && !isEmptyChat ? (
+          <CompanionTalkCapsule
+            companion={companion}
+            turns={turns}
+            phase={effectivePhase}
+            online={online}
+            pendingPermissions={permissions.length}
+            quiet={summaryState.quiet}
+            onSearch={openSearchBar}
+          />
+        ) : null}
         <CompanionStream
           hostId={companion.hostId}
           companion={companion}
@@ -694,7 +714,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           reload={stream.reload}
           scrollAnchorSeq={stream.scrollAnchorSeq}
           setScrollAnchorSeq={stream.setScrollAnchorSeq}
-          activity={replying ? "replying" : activeTurnId ? "pending" : null}
+          activity={replying ? companionWorkPose(effectivePhase) : activeTurnId ? "pending" : null}
+          progress={replying ? companionProgressLabel(effectivePhase, stream.messages) : ""}
           mobileHeader={mobileHeader}
           outbox={stream.outbox}
           disconnectNoticeVisible={stream.disconnectNoticeVisible}

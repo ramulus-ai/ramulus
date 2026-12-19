@@ -3867,6 +3867,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           quietHoursOverride: cmd.quietHoursOverride ?? base.quietHoursOverride,
           workspaceGrants: cmd.workspaceGrants ? clone(cmd.workspaceGrants) : base.workspaceGrants,
           libraryBindings: cmd.libraryBindings ? clone(cmd.libraryBindings) : base.libraryBindings,
+          computerScope: cmd.computerScope === undefined ? base.computerScope : cmd.computerScope,
         });
         state.companions.push(next);
         state.companionMessages[next.companionId] = [];

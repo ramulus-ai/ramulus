@@ -6,14 +6,9 @@ import { parseCompanionFsWorkspaceId } from "@ramulus/core";
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { useMemo } from "react";
 import { attachRefToCompanionComposer } from "../companion/companion-composer-refs.ts";
-import {
-  computeCompanionPose,
-  useCompanionChromeSummary,
-  useCompanionPhase,
-  useCompanionSlice,
-} from "../companion/companion-ref.ts";
+import { resolveCompanionFromList, useCompanionPresence, useCompanionSlice } from "../companion/companion-ref.ts";
 import { resolveCompanionWorkspaceAccess } from "../companion/companion-workspaces-model.ts";
-import { resolveCompanionDisplayStatus } from "../companion/display-status.ts";
+import { turnActionKey } from "../companion/display-status.ts";
 import {
   COMPANION_EMPTY_KEY,
   COMPANION_FLEX_TYPES,
@@ -53,7 +48,7 @@ const CompanionCrumb = companionViews.pick("CompanionCrumb", null);
 const CompanionTopActions = companionViews.pick("CompanionTopActions", null);
 const CompanionPanel = companionViews.pick("CompanionPanel", null);
 const LazyCompanionAvatar = deferredSurface(
-  () => import("../companion/CompanionAvatar.tsx").then((m) => ({ default: m.CompanionAvatar })),
+  () => import("../companion/CompanionAvatar.tsx").then((m) => ({ default: m.LiveCompanionAvatar })),
   null,
 );
 
@@ -63,62 +58,44 @@ export function preloadCompanionDestination(): Promise<void> {
 
 const COMPANION_PANEL_TABS: RightDef["tabs"] = [
   { id: "overview", icon: "inbox", title: "companion.panel.overview" },
-  { id: "work", icon: "goal", title: "companion.panel.work" },
-  { id: "files", icon: "folder", title: "companion.panel.filesComputer" },
+  { id: "workspaces", icon: "branch", title: "companion.panel.workspaces", shortTitle: "mob.projectsShort" },
+  { id: "files", icon: "folder", title: "companion.panel.files" },
 ];
 
 function useCompanionPanelCount(tab: string): number {
   const selected = useUi((s) => s.selectedCompanionRef);
-  const { companion, primaryCompanion } = useCompanionChromeSummary(selected);
-  const activeCompanion = companion ?? primaryCompanion;
+  const activeCompanion = useHostTree((s) =>
+    resolveCompanionFromList(s.allCompanions ?? s.companions ?? [], selected, s.primaryCompanionId),
+  );
   const companionId = activeCompanion?.companionId ?? null;
-  const companionHostId = activeCompanion?.hostId ?? null;
-  const pendingPermissions = useCompanionSlice(companionId, (s) =>
-    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
-  );
-  const pendingMemoryConflicts = useCompanionSlice(companionId, (s) =>
-    companionId
-      ? (s.companionMemoryRuns?.[companionId] ?? []).reduce(
-          (sum, run) =>
-            sum +
-            (run.status === "needs_confirmation" ? run.conflicts.filter((c) => c.status === "pending").length : 0),
-          0,
-        )
-      : 0,
-  );
-  const activeWorkCount = (activeCompanion?.activeWorkerCount ?? 0) + (activeCompanion?.activeDelegationCount ?? 0);
-  const companionGrants = useCompanionSlice(companionId, (s) =>
-    companionId ? (s.companionConfigs?.[companionId]?.workspaceGrants ?? null) : null,
-  );
-  const defaultPolicy = useHostTree((s) => s.companionDefaults?.defaultWorkspacePolicy ?? "readonly_all");
-  const workspaceAlertCount = useHostTree((s) => {
-    if (tab !== "overview" || !companionHostId) return 0;
-    const accessibleWsIds = new Set<string>();
-    for (const w of s.workspaces) {
-      if (w.archived || w.role === "companion") continue;
-      if (w.hostId && w.hostId !== companionHostId) continue;
-      if (resolveCompanionWorkspaceAccess(w, companionGrants, defaultPolicy).effective !== "none") {
-        accessibleWsIds.add(w.id);
-      }
-    }
-    if (accessibleWsIds.size === 0) return 0;
-    let count = 0;
-    for (const a of s.agents) {
-      if (!a.archived && accessibleWsIds.has(a.workspaceId) && agentStatusFilter(a) === "needs") {
-        count += 1;
-      }
-    }
-    return count;
+  const overviewId = tab === "overview" || tab === "activity" ? companionId : null;
+  const overviewAlerts = useCompanionSlice(overviewId, (s) => {
+    if (!overviewId) return 0;
+    const permissions = s.companionPermissions?.[overviewId]?.length ?? 0;
+    return (s.companionMemoryRuns?.[overviewId] ?? []).reduce(
+      (sum, run) =>
+        sum + (run.status === "needs_confirmation" ? run.conflicts.filter((c) => c.status === "pending").length : 0),
+      permissions,
+    );
   });
-  const computerAlertCount = useHostTree(
-    (s) =>
-      (s.computerSessions ?? []).filter((sess) => sess.state === "handoff_waiting" || sess.state === "agent_acting")
-        .length,
+  const projectsId = tab === "workspaces" ? companionId : null;
+  const grants = useCompanionSlice(projectsId, (s) =>
+    projectsId ? s.companionConfigs?.[projectsId]?.workspaceGrants : null,
   );
-  if (tab === "overview" || tab === "activity")
-    return (activeCompanion?.blockingCount ?? 0) + pendingPermissions + pendingMemoryConflicts + workspaceAlertCount;
-  if (tab === "work") return activeWorkCount;
-  if (tab === "files" || tab === "computer") return computerAlertCount;
+  const projectAlerts = useHostTree((s) => {
+    if (!projectsId || !activeCompanion?.hostId) return 0;
+    const policy = s.companionDefaults?.defaultWorkspacePolicy ?? "all_workspaces";
+    const allowed = new Set<string>();
+    for (const ws of s.workspaces) {
+      if (ws.archived || ws.role === "companion" || (ws.hostId && ws.hostId !== activeCompanion.hostId)) continue;
+      if (resolveCompanionWorkspaceAccess(ws, grants ?? null, policy).effective !== "none") allowed.add(ws.id);
+    }
+    return s.agents.filter(
+      (agent) => !agent.archived && allowed.has(agent.workspaceId) && agentStatusFilter(agent) === "needs",
+    ).length;
+  });
+  if (tab === "workspaces") return projectAlerts;
+  if (tab === "overview" || tab === "activity") return (activeCompanion?.blockingCount ?? 0) + overviewAlerts;
   return 0;
 }
 
@@ -128,19 +105,13 @@ function openCompanionCreateWizardLazy(api: ShellApi, opts?: { onCreated?: () =>
 
 const COMPANION_VIEW_NAV = [
   { id: "talk", icon: "comment", labelKey: "companion.view.talk" },
-  { id: "matters", icon: "goal", labelKey: "companion.view.matters" },
   { id: "triggers", icon: "bolt", labelKey: "companion.view.triggers" },
   { id: "workspace", icon: "read", labelKey: "companion.view.workspace" },
   { id: "settings", icon: "sliders", labelKey: "companion.view.settings" },
 ] as const satisfies ReadonlyArray<{
   id: CompanionViewId;
   icon: IconName;
-  labelKey:
-    | "companion.view.talk"
-    | "companion.view.matters"
-    | "companion.view.triggers"
-    | "companion.view.workspace"
-    | "companion.view.settings";
+  labelKey: "companion.view.talk" | "companion.view.triggers" | "companion.view.workspace" | "companion.view.settings";
 }>;
 
 function resolveCompanionIdForGroup(host: HostState, targetCompanionId: string | null): string | null {
@@ -185,12 +156,12 @@ export function useCompanionTabInfo(key: string): TabInfo {
     return list.find((p) => p.companionId === s.primaryCompanionId) ?? list[0];
   });
   const companionId = companion?.companionId ?? null;
-  const effectivePhase = useCompanionPhase(companionId);
-  const quiet = useCompanionSlice(companionId, (s) =>
-    companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
-  );
-  const pendingPermissions = useCompanionSlice(companionId, (s) =>
-    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
+  const { status, pendingPermissions } = useCompanionPresence(type === "companion-talk" ? companion : null);
+  const inspectedTurnId = type === "companion-turn" ? companionTurnTarget(key).turnId : null;
+  const inspectedStatus = useCompanionSlice(inspectedTurnId ? companionId : null, (s) =>
+    inspectedTurnId && companionId
+      ? s.companionTurns?.[companionId]?.find((turn) => turn.turnId === inspectedTurnId)?.status
+      : undefined,
   );
   const fileDirty = useFileDirty(type === "file" && !isBorrowed ? key : "");
 
@@ -211,12 +182,6 @@ export function useCompanionTabInfo(key: string): TabInfo {
 
   switch (type) {
     case "companion-talk": {
-      const pose = computeCompanionPose(companion ?? null, effectivePhase, quiet);
-      const status = resolveCompanionDisplayStatus(companion ?? null, {
-        phase: effectivePhase,
-        quiet,
-        pendingPermissions,
-      });
       return {
         title: companion?.name || t("companion.view.talk"),
         tip: companion ? `${companion.name} · ${t(status.labelKey)}` : t("companion.view.talk"),
@@ -228,7 +193,12 @@ export function useCompanionTabInfo(key: string): TabInfo {
               menu: (api) => companionCopyItems(api, companion),
               mark: (
                 <span className="companion-tab-av" aria-hidden="true">
-                  <LazyCompanionAvatar appearance={companion.appearance} state={pose} size={18} />
+                  <LazyCompanionAvatar
+                    companionId={companion.companionId}
+                    appearance={companion.appearance}
+                    state={status.pose}
+                    size={18}
+                  />
                 </span>
               ),
             }
@@ -246,11 +216,12 @@ export function useCompanionTabInfo(key: string): TabInfo {
     case "companion-studio":
       return { title: t("companion.studio.title"), icon: "palette" };
     case "companion-turn": {
-      const { turnId } = companionTurnTarget(key);
+      const turnId = inspectedTurnId;
+      const title = t(turnActionKey(inspectedStatus));
       return {
-        title: t("companion.turn.detail"),
+        title,
         ...(turnId ? { badge: turnId.slice(-6) } : {}),
-        tip: turnId ? `${t("companion.turn.detail")} · ${turnId}` : t("companion.turn.detail"),
+        tip: turnId ? `${title} · ${turnId}` : title,
         icon: "inspect",
       };
     }
@@ -369,11 +340,6 @@ export const companionDestination: DestDef = {
           label: t("wb.newBrowser"),
           icon: "globe",
           run: () => api.actions.newBrowser(undefined, { paneId, dest: "companion" }),
-        },
-        {
-          label: t("companion.view.matters"),
-          icon: "goal",
-          run: () => openCompanionViewTab(api, "matters", { paneId }),
         },
         {
           label: t("companion.view.triggers"),

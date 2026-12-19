@@ -469,6 +469,32 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     expect(hostA.host.repo.companionDelegation(delegationId)?.status).toBe("completed");
   });
 
+  it("limits global Plan forecasts to writable Companion Main turns with access to the target workspace", async () => {
+    const { host, agentApp } = await setupHost("PlanForecast");
+    const { primaryCompanionId, workspaces } = host.snapshot();
+    const workspaceId = workspaces[0]!.id;
+    const forecast = (role: "main" | "worker" | "delegate", scopeId: string, readOnly = false) => {
+      const { token } = host.agentAccess.issueCompanionToken({
+        companionId: primaryCompanionId!,
+        turnId: `cturn_forecast_${role}`,
+        role,
+        readOnly,
+        workspaceGrants: [{ scopeKind: "workspace", scopeId, access: "workspace" }],
+      });
+      return agentApp.request(Routes.scheduleForecast(workspaceId), {
+        method: "POST",
+        headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" },
+        body: JSON.stringify({ cadence: { kind: "daily", hour: 10, minute: 0 }, timeZone: "UTC" }),
+      });
+    };
+    expect((await forecast("main", workspaceId)).status).toBe(200);
+    expect((await forecast("main", "other-workspace")).status).toBe(403);
+    expect((await forecast("main", workspaceId, true)).status).toBe(403);
+    expect((await forecast("worker", workspaceId)).status).toBe(403);
+    expect((await forecast("delegate", workspaceId)).status).toBe(403);
+    expect(host.scheduler.schedules()).toHaveLength(0);
+  });
+
   it("exercises all declarative trigger channels, 5-stage anti-storm pipeline, Relay webhooks, readonly_triage, turn silence, and redacted NotificationDelivery", async () => {
     const pushRequests: Array<Record<string, unknown>> = [];
     const webhookRequests: Array<{ url: string; sig: string | null; body: string }> = [];
@@ -740,6 +766,42 @@ describe("Stage 3 Companion Subsystems (M2A)", () => {
     expect(schedRes.status).toBe("accepted");
     const schedTrig = host.repo.companionTrigger(schedRes.result!.triggerId!)!;
     expect(schedTrig.source.type === "schedule" && schedTrig.source.scheduleId).toBeTruthy();
+
+    if (schedTrig.source.type !== "schedule") throw new Error("Expected schedule");
+    const originalId = schedTrig.source.scheduleId;
+    const schedules = () => host.scheduler.schedules().filter((s) => s.triggerId === schedTrig.triggerId);
+    const revised = {
+      slug: schedTrig.slug,
+      title: "Later standup",
+      source: { ...schedTrig.source, scheduleId: null, cadence: { kind: "daily", hour: 10, minute: 15 } },
+    };
+    const changeSchedule = (enabled: boolean) =>
+      cmd("companion.trigger.upsert", { companionId: primaryId, trigger: { ...revised, enabled } });
+    expect((await changeSchedule(true)).result?.triggerId).toBe(schedTrig.triggerId);
+    expect(schedules()).toMatchObject([
+      {
+        id: originalId,
+        workspaceId: null,
+        cadence: revised.source.cadence,
+        target: { kind: "companion_trigger", companionId: primaryId },
+      },
+    ]);
+    expect((await changeSchedule(false)).status).toBe("accepted");
+    expect(schedules()).toHaveLength(0);
+    expect((await changeSchedule(true)).status).toBe("accepted");
+    expect(schedules()).toMatchObject([{ id: originalId }]);
+    const invalidZone = await cmd("companion.trigger.upsert", {
+      companionId: primaryId,
+      trigger: { ...revised, source: { ...revised.source, timeZone: "Bad/Zone" } },
+    });
+    expect(invalidZone.status).toBe("rejected");
+    expect(schedules()).toMatchObject([{ id: originalId, timeZone: "UTC" }]);
+    const changedSource = await cmd("companion.trigger.upsert", {
+      companionId: primaryId,
+      trigger: { ...revised, source: { type: "ramulus_event", eventTypes: ["schedule.missed"] } },
+    });
+    expect(changedSource.status).toBe("accepted");
+    expect(schedules()).toHaveLength(0);
 
     // 5. ramulus_event trigger fires on repo event + filesystem & connector triggers wire cleanly
     const evTrig = await cmd("companion.trigger.upsert", {

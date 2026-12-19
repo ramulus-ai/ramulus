@@ -5,8 +5,8 @@
 import { createHostStore } from "@ramulus/client";
 import type { Agent, CompanionWorkspaceGrant, Project, Workspace } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import type { ReactNode } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { type ReactNode, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
 import { createFixtureClient } from "../fixtures/index.ts";
@@ -241,7 +241,10 @@ function mountCompanionWorkspaces(locale: "en" | "zh-CN" = "en", extra?: ReactNo
     return <output data-testid="attached-refs">{refs.map((r) => r.key).join(",")}</output>;
   }
 
+  let changeKey: (key: string) => void;
   function Inner() {
+    const [activeKey, setActiveKey] = useState("companion-talk:companion-ramulus");
+    changeKey = setActiveKey;
     const overlays = useOverlays();
     const api = {
       host,
@@ -263,13 +266,13 @@ function mountCompanionWorkspaces(locale: "en" | "zh-CN" = "en", extra?: ReactNo
       setWs,
       focusComposer,
       openSettings: vi.fn(),
-      activeKey: () => "companion-talk:companion-ramulus",
+      activeKey: () => activeKey,
       group: () => createGroup(["companion-talk:companion-ramulus"]),
       dests: { workbench: {}, companion: companionDestination },
     } as unknown as ShellApi;
     return (
       <ShellContext.Provider value={api}>
-        <CompanionPanel tab="workspaces" activeKey="companion-talk:companion-ramulus" seat="dock" visible />
+        <CompanionPanel tab="workspaces" activeKey={activeKey} seat="dock" visible />
         <AttachedRefsProbe />
         {extra}
         <OverlayLayer />
@@ -295,26 +298,71 @@ function mountCompanionWorkspaces(locale: "en" | "zh-CN" = "en", extra?: ReactNo
     fixture.dispose();
   });
 
-  return { ...utils, host, ui, openTab, setRtab, setRight, go, focusComposer };
+  return {
+    ...utils,
+    host,
+    ui,
+    openTab,
+    setRtab,
+    setRight,
+    go,
+    focusComposer,
+    setWs,
+    focusTab: (key: string) => act(() => changeKey(key)),
+  };
 }
 
 describe("Companion inspector workspace navigation", () => {
-  it("keeps workspace and memory detail pages out of the top-level tab bar", () => {
-    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "work", "files"]);
+  it("puts Projects beside Overview and keeps memory inside Overview", () => {
+    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "workspaces", "files"]);
+  });
+
+  it("tracks the focused pane across worktrees without overriding Back or navigating the Workbench", async () => {
+    const ctx = mountCompanionWorkspaces();
+    await screen.findByRole("region", { name: /Ramulus['’]s workspace access/i });
+    const state = ctx.host.getState();
+    const workspaces = state.workspaces.filter(
+      (w) =>
+        !w.archived &&
+        !w.unavailable &&
+        w.role !== "companion" &&
+        (!w.hostId || w.hostId === state.companions[0]?.hostId),
+    );
+    const agent = state.agents.find((a) => !a.archived && workspaces.some((w) => w.id === a.workspaceId))!;
+    const other = workspaces.find((w) => w.id !== agent.workspaceId)!;
+    const selected = () => document.querySelector('.companion-ws-subtabs-seg [aria-pressed="true"]')?.textContent;
+    ctx.focusTab(`agent:${agent.id}`);
+    await waitFor(() => expect(selected()).toContain("Agents"));
+    expect(document.querySelector(".companion-ws-agent-row.is-active")).toBeTruthy();
+    ctx.focusTab(`file:${other.id}:README.md`);
+    await waitFor(() => expect(selected()).toContain("Files"));
+    expect(document.querySelector(".companion-ws-drill-id b")?.textContent).toBe(other.name);
+    ctx.focusTab(`diff:${other.id}:unstaged:README.md`);
+    await waitFor(() => expect(selected()).toContain("Changes"));
+    ctx.focusTab("companion-talk:companion-ramulus");
+    expect(selected()).toContain("Changes");
+    ctx.focusTab(`agent:${agent.id}`);
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(document.querySelector('.companion-ws-row-main[aria-current="location"]')).toBeTruthy();
+    ctx.focusTab("file:companionfs_companion-ramulus:MEMORY.md");
+    expect(selected()).toBeUndefined();
+    expect(ctx.go).not.toHaveBeenCalled();
+    expect(ctx.setWs).not.toHaveBeenCalled();
+    expect(ctx.setRtab).not.toHaveBeenCalled();
   });
 
   it("renders grouped workspaces, drills into Agents/Files/Changes, opens Agents in Companion Stage, and attaches refs", async () => {
     const ctx = mountCompanionWorkspaces("en");
 
     // Wait for fixture snapshot & Companion config hydration
-    await screen.findByText(/Ramulus['’]s workspace access/i);
+    await screen.findByRole("region", { name: /Ramulus['’]s workspace access/i });
 
-    // Grouped access section should render with Read-only default
-    const roGroup = await screen.findByRole("region", { name: "Read-only" });
-    expect(roGroup).toBeTruthy();
+    // The default view exposes the complete worktree with read & write access.
+    const rwGroup = await screen.findByRole("region", { name: "Read & write" });
+    expect(rwGroup).toBeTruthy();
 
-    // Find a workspace row inside the Read-only group and click to drill in
-    const firstWsRowBtn = roGroup.querySelector<HTMLButtonElement>(".companion-ws-row-main");
+    // Find a workspace row inside the read & write group and click to drill in
+    const firstWsRowBtn = rwGroup.querySelector<HTMLButtonElement>(".companion-ws-row-main");
     expect(firstWsRowBtn).toBeTruthy();
     fireEvent.click(firstWsRowBtn!);
 
@@ -350,10 +398,9 @@ describe("Companion inspector workspace navigation", () => {
 
     // Back button returns cleanly to Territory Overview
     fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    await screen.findByText(/Ramulus['’]s workspace access/i);
+    await screen.findByRole("region", { name: /Ramulus['’]s workspace access/i });
     expect(ctx.setRtab).not.toHaveBeenCalledWith("overview");
-    fireEvent.click(screen.getByRole("button", { name: "Back" }));
-    expect(ctx.setRtab).toHaveBeenCalledWith("overview");
+    expect(screen.queryByRole("button", { name: "Back" })).toBeNull();
   });
 
   it("keeps openRamulusUri navigation inside Companion Stage when currently in dest === 'companion'", async () => {
@@ -397,20 +444,20 @@ describe("Companion inspector workspace navigation", () => {
     );
   });
 
-  it("promotes a workspace to Read & write inline via the access pill menu", async () => {
+  it("can still change a workspace access tier inline", async () => {
     mountCompanionWorkspaces("en");
-    await screen.findByText(/Ramulus['’]s workspace access/i);
+    await screen.findByRole("region", { name: /Ramulus['’]s workspace access/i });
 
-    const roGroup = await screen.findByRole("region", { name: "Read-only" });
-    const accessPill = roGroup.querySelector<HTMLButtonElement>(".companion-ws-access-pill");
+    const rwGroup = await screen.findByRole("region", { name: "Read & write" });
+    const accessPill = rwGroup.querySelector<HTMLButtonElement>(".companion-ws-access-pill");
     expect(accessPill).toBeTruthy();
     fireEvent.click(accessPill!);
 
-    const rwOption = await screen.findByRole("menuitemradio", { name: /Read & write/i });
-    fireEvent.click(rwOption);
+    const roOption = await screen.findByRole("menuitemradio", { name: /Read-only/i });
+    fireEvent.click(roOption);
 
-    const rwGroup = await screen.findByRole("region", { name: "Read & write" });
-    expect(rwGroup.querySelectorAll(".companion-ws-row").length).toBeGreaterThanOrEqual(1);
+    const roGroup = await screen.findByRole("region", { name: "Read-only" });
+    expect(roGroup.querySelectorAll(".companion-ws-row").length).toBeGreaterThanOrEqual(1);
   });
 
   it.each(["attach", "remove", "ignore"])("only sends side-pane references on explicit consent (%s)", async (mode) => {

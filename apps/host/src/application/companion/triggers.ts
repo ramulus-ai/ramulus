@@ -24,7 +24,7 @@ import type {
   CompanionTriggerRunOutcome,
   HostEvent,
 } from "@ramulus/core";
-import { CompanionTriggerRuleInput, resolveCompanionWorkspaceAccess } from "@ramulus/core";
+import { CompanionTriggerRuleInput, canonicalScheduleTimeZone, resolveCompanionWorkspaceAccess } from "@ramulus/core";
 import type { PushNotificationService } from "../../connections/push.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import { newId } from "../../util/ids.ts";
@@ -186,6 +186,11 @@ export class CompanionTriggerService {
         continue;
       }
       for (const trigger of this.#deps.repo.companionTriggers(companion.companionId)) {
+        // The scheduler restores its own durable rows, including operator pauses,
+        // revoked execution grants and tombstones. Only repair a missing schedule.
+        const { source } = trigger;
+        if (source.type === "schedule" && source.scheduleId && this.#deps.scheduler?.schedule(source.scheduleId))
+          continue;
         this.armTriggerRuntime(trigger);
       }
     }
@@ -299,7 +304,7 @@ export class CompanionTriggerService {
     if (workspaceId) {
       const ws = this.#deps.repo.workspace(workspaceId);
       if (!ws) throw new CommandError("not_found", `Workspace not found: ${workspaceId}`);
-      const defaultPolicy = this.#deps.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
+      const defaultPolicy = this.#deps.repo.companionDefaults()?.defaultWorkspacePolicy ?? "all_workspaces";
       const access = resolveCompanionWorkspaceAccess(
         companion.workspaceGrants,
         { workspaceId, projectId: ws.projectId },
@@ -336,7 +341,7 @@ export class CompanionTriggerService {
   }
 
   private armTriggerRuntime(rule: CompanionTriggerRule): void {
-    this.disarmTriggerRuntime(rule.triggerId, rule.companionId);
+    this.clearTriggerListeners(rule.triggerId);
     if (!rule.enabled) return;
 
     if (rule.source.type === "schedule" && this.#deps.scheduler) {
@@ -468,7 +473,7 @@ export class CompanionTriggerService {
     }
   }
 
-  private disarmTriggerRuntime(triggerId: string, companionId: string): void {
+  private clearTriggerListeners(triggerId: string): void {
     this.unindexRamulusEventTrigger(triggerId);
     const watcher = this.#fsWatchers.get(triggerId);
     if (watcher) {
@@ -502,11 +507,12 @@ export class CompanionTriggerService {
       });
       pendingDebounce.resolve(cancelledRun);
     }
-    const existing = this.#deps.repo.companionTrigger(triggerId);
-    if (existing?.source.type === "schedule" && existing.source.scheduleId && this.#deps.scheduler) {
-      this.#deps.scheduler.removeCompanionTriggerSchedule(existing.source.scheduleId);
-    } else {
-      void companionId;
+  }
+
+  private disarmTriggerRuntime(rule: CompanionTriggerRule): void {
+    this.clearTriggerListeners(rule.triggerId);
+    if (rule.source.type === "schedule" && rule.source.scheduleId) {
+      this.#deps.scheduler?.removeCompanionTriggerSchedule(rule.source.scheduleId);
     }
   }
 
@@ -527,6 +533,20 @@ export class CompanionTriggerService {
     }
     const triggerId = parsedTriggerInput.triggerId ?? existingBySlug?.triggerId ?? newId("trig");
     const existing = this.#deps.repo.companionTrigger(triggerId) ?? existingBySlug;
+    if (existing && existing.companionId !== cmd.companionId) {
+      throw new CommandError("not_found", "Trigger not found on this Companion");
+    }
+    // The backing schedule belongs to this trigger. A slug-based edit need not know its ID.
+    const scheduleId = existing?.source.type === "schedule" ? existing.source.scheduleId : null;
+    if (parsedTriggerInput.source.type === "schedule") {
+      const source = parsedTriggerInput.source;
+      try {
+        canonicalScheduleTimeZone(source.timeZone);
+      } catch {
+        throw new CommandError("invalid_schedule", "Expected an IANA time zone");
+      }
+      source.scheduleId = scheduleId;
+    }
     const baseRule = buildTriggerRuleFromInput({
       triggerId,
       companionId: cmd.companionId,
@@ -547,7 +567,12 @@ export class CompanionTriggerService {
       if (existsSync(oldCheck.absPath)) rmSync(oldCheck.absPath, { force: true });
     }
     this.writeTriggerYaml(rule);
-    this.#deps.repo.write(() => this.#deps.repo.saveCompanionTrigger(rule));
+    this.#deps.repo.write(() => {
+      this.#deps.repo.saveCompanionTrigger(rule);
+      if (scheduleId && (!rule.enabled || rule.source.type !== "schedule")) {
+        this.#deps.scheduler?.removeCompanionTriggerSchedule(scheduleId);
+      }
+    });
     this.armTriggerRuntime(rule);
     return this.#deps.repo.companionTrigger(triggerId) ?? rule;
   }
@@ -573,7 +598,7 @@ export class CompanionTriggerService {
     if (updated.enabled) {
       this.armTriggerRuntime(updated);
     } else {
-      this.disarmTriggerRuntime(updated.triggerId, updated.companionId);
+      this.disarmTriggerRuntime(updated);
     }
     return updated;
   }
@@ -584,7 +609,7 @@ export class CompanionTriggerService {
       throw new CommandError("not_found", `Trigger not found: ${cmd.triggerId}`);
     }
     const companion = this.#deps.registry.getCompanion(cmd.companionId);
-    this.disarmTriggerRuntime(existing.triggerId, existing.companionId);
+    this.disarmTriggerRuntime(existing);
     if (companion) {
       const absCheck = assertCompanionPathContained(companion.workspacePath, existing.yamlRelPath, {
         allowMissing: true,
@@ -1666,7 +1691,7 @@ export class CompanionTriggerService {
     const companion = this.#deps.registry.getCompanion(companionId);
     const triggers = this.#deps.repo.companionTriggers(companionId);
     for (const trig of triggers) {
-      this.disarmTriggerRuntime(trig.triggerId, companionId);
+      this.disarmTriggerRuntime(trig);
       if (companion) {
         const absCheck = assertCompanionPathContained(companion.workspacePath, trig.yamlRelPath, {
           allowMissing: true,

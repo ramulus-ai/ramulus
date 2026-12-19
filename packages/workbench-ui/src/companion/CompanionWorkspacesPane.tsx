@@ -12,7 +12,7 @@ import {
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -31,12 +31,14 @@ import { KeepAlivePanels } from "../ui/KeepAlivePanels.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { agentKey, wsAndRest } from "../workbench/keys.ts";
+import { agentKey, wsAndRest, wsOfKey } from "../workbench/keys.ts";
 import { useAgentLabel } from "../workbench/labels.ts";
 import { ChangesPanel } from "../workbench/lazy-surfaces.ts";
 import { findWorktreeFamily } from "../workbench/model/file-navigation.ts";
 import { FilesPanel } from "../workbench/Right.tsx";
+import { LiveCompanionAvatar } from "./CompanionAvatar.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
+import { useCompanionPresence } from "./companion-ref.ts";
 import {
   buildCompanionWorkspacesModel,
   type CompanionAccessGroup,
@@ -76,7 +78,6 @@ function policyShortLabelKey(policy: CompanionDefaultWorkspacePolicy) {
 }
 
 export interface CompanionWorkspacesPaneProps {
-  listHeader?: ReactNode;
   companion: CompanionSummary;
   activeKey?: string | null | undefined;
   overlay: boolean;
@@ -84,7 +85,6 @@ export interface CompanionWorkspacesPaneProps {
 }
 
 export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
-  listHeader,
   companion,
   activeKey,
   overlay,
@@ -94,6 +94,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
   const host = useHostStore();
   const t = useT();
   const agentLabel = useAgentLabel();
+  const { status } = useCompanionPresence(companion);
   const { config, hostDefaults, refresh: refreshConfig } = useSelectedCompanionConfig(companion.companionId);
   const { grantWorkspace, setView } = useCompanionActions();
 
@@ -108,15 +109,39 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
   const [query, setQuery] = useState("");
   const [grantBusyWsId, setGrantBusyWsId] = useState<string | null>(null);
 
-  const prevCompanionIdRef = useRef(companion.companionId);
-  // Reset drill-in selection when switching Companions
+  const type = activeKey ? keyType(activeKey) : null;
+  const stageTab: WsDetailTab | null =
+    type === "file"
+      ? "files"
+      : type === "diff" || type === "wtdiff"
+        ? "changes"
+        : type && ["agent", "new", "context", "goal", "graph"].includes(type)
+          ? "agents"
+          : null;
+  const draftWs = useUi((s) => (type === "new" && activeKey ? s.comp[activeKey]?.workspaceId : null));
+  const targetWs = useHostTree((s) => (activeKey && stageTab ? (draftWs ?? wsOfKey(activeKey, s)) : null));
+  const stageWs = workspaces.find(
+    (w) =>
+      w.id === targetWs &&
+      !w.archived &&
+      !w.unavailable &&
+      w.role !== "companion" &&
+      (!w.hostId || w.hostId === companion.hostId),
+  )?.id;
+  // Follow each change of stage context once. A refresh or reopening the inspector
+  // must not undo a manual Back, a search, or a different choice of detail tab.
+  const followed = useRef<string | null>(null);
   useEffect(() => {
-    if (prevCompanionIdRef.current === companion.companionId) return;
-    prevCompanionIdRef.current = companion.companionId;
-    setSelectedWsId(null);
-    setSubTab("agents");
-    setQuery("");
-  }, [companion.companionId]);
+    if (!stageTab || !stageWs) {
+      followed.current = null;
+      return;
+    }
+    const target = JSON.stringify([activeKey, stageWs]);
+    if (!visible || followed.current === target) return;
+    followed.current = target;
+    setSelectedWsId(stageWs);
+    setSubTab(stageTab);
+  }, [activeKey, stageTab, stageWs, visible]);
 
   const model = useMemo(
     () =>
@@ -411,7 +436,10 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
     const ws = selectedWs;
     const access = selectedEntry.access;
     const tone = accessBadgeTone(access.effective);
-    const wtFamily = findWorktreeFamily(ws, workspaces);
+    const wtFamily = findWorktreeFamily(
+      ws,
+      workspaces.filter((w) => !w.archived && w.role !== "companion" && (!w.hostId || w.hostId === companion.hostId)),
+    );
     const wsAgents = agents
       .filter((a) => a.workspaceId === ws.id && !a.archived && !a.parentId)
       .sort((a, b) => compareAgents(a, b, "attention"));
@@ -743,15 +771,20 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
 
   return (
     <div className="companion-activity companion-ws-pane">
-      {listHeader}
       <div className="companion-activity-body">
-        <section className="companion-panel-card companion-ws-policy-card" aria-label={t("companion.panel.workspaces")}>
+        <section
+          className="companion-panel-card companion-ws-policy-card"
+          aria-label={t("companion.ws.policyTitle", { name: companion.name })}
+        >
           <div className="companion-ws-policy-head">
-            <span className="companion-ws-policy-ic" aria-hidden="true">
-              <Icon name="branch" cls="sm" />
-            </span>
+            <LiveCompanionAvatar
+              companionId={companion.companionId}
+              appearance={companion.appearance}
+              state={status.pose}
+              size={34}
+            />
             <div className="companion-ws-policy-copy">
-              <b className="ell">{t("companion.ws.policyTitle", { name: companion.name })}</b>
+              <b className="ell">{companion.name}</b>
               <span className="companion-ws-policy-sub ell">{t(policyKey)}</span>
             </div>
             <div className="companion-ws-policy-acts">
@@ -794,7 +827,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
               {model.attentionAgents.slice(0, 4).map(({ agent: rawAgent, workspace: ws }) => {
                 const ag = agentForList(rawAgent);
                 return (
-                  <div key={rawAgent.id} className="companion-ws-agent-row is-needs">
+                  <div key={rawAgent.id} className="companion-ws-agent-row">
                     <button
                       type="button"
                       className="companion-ws-agent-main"
@@ -858,6 +891,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
             <CompanionAccessGroupCard
               key={group.tier}
               group={group}
+              stageWs={stageWs}
               defaultOpen={Boolean(query.trim()) || group.tier !== "none" || model.authorizedCount === 0}
               allWorkspaces={workspaces}
               grantBusyWsId={grantBusyWsId}
@@ -879,6 +913,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
 
 function CompanionAccessGroupCard({
   group,
+  stageWs,
   defaultOpen,
   allWorkspaces,
   grantBusyWsId,
@@ -889,6 +924,7 @@ function CompanionAccessGroupCard({
   onOpenWsMenu,
 }: {
   group: CompanionAccessGroup;
+  stageWs: string | undefined;
   defaultOpen: boolean;
   allWorkspaces: readonly Workspace[];
   grantBusyWsId: string | null;
@@ -969,6 +1005,7 @@ function CompanionAccessGroupCard({
                       <button
                         type="button"
                         className="companion-ws-row-main"
+                        aria-current={ws.id === stageWs ? "location" : undefined}
                         onClick={() => onSelectWs(ws.id)}
                         onContextMenu={(e) => {
                           e.preventDefault();

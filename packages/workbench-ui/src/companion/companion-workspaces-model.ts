@@ -87,7 +87,7 @@ function defaultPolicyAccess(policy: CompanionDefaultWorkspacePolicy): Effective
 export function resolveCompanionWorkspaceAccess(
   ws: Pick<Workspace, "id" | "projectId">,
   grants: readonly CompanionWorkspaceGrant[] | null | undefined,
-  defaultPolicy: CompanionDefaultWorkspacePolicy = "readonly_all",
+  defaultPolicy: CompanionDefaultWorkspacePolicy = "all_workspaces",
 ): ResolvedCompanionWorkspaceAccess {
   let workspaceGrant: CompanionWorkspaceAccess | null = null;
   let projectGrant: CompanionWorkspaceAccess | null = null;
@@ -147,7 +147,7 @@ export function buildCompanionWorkspacesModel(input: {
   workspaceOrder?: Readonly<Record<string, readonly string[]>>;
   query?: string;
 }): CompanionWorkspacesModel {
-  const defaultPolicy: CompanionDefaultWorkspacePolicy = input.hostDefaults?.defaultWorkspacePolicy ?? "readonly_all";
+  const defaultPolicy: CompanionDefaultWorkspacePolicy = input.hostDefaults?.defaultWorkspacePolicy ?? "all_workspaces";
   const needle = (input.query ?? "").trim().toLowerCase();
 
   // Filter to non-archived, non-companion workspaces belonging to this Companion's owning Host.

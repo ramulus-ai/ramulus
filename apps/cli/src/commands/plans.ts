@@ -1,37 +1,15 @@
 // Plan & WorkRun CLI commands.
-import { permissionModeAvailable, ScheduleCadence, ScheduleSpec } from "@ramulus/core";
+import { permissionModeAvailable, ScheduleSpec } from "@ramulus/core";
 import { flagBool, flagInt, flagStr, readTextOption } from "../framework/args.ts";
 import { requireHostMethod, resolveSingleTarget } from "../framework/client.ts";
 import { assertReceiptAccepted, CliError, EXIT_NOT_FOUND, EXIT_USAGE } from "../framework/envelope.ts";
 import { listing, preview } from "../framework/output.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
+import { cliText } from "../i18n.ts";
+import { buildScheduleCadence, cadenceFlags, missedFlag } from "./schedule-options.ts";
 
 export function registerPlanRunCommands(registry: CommandRegistry): void {
   // ── plan & run ──
-  const buildScheduleCadence = (parsed: Parameters<typeof flagStr>[0]) => {
-    const kind = flagStr(parsed, "cadence") ?? "daily";
-    const minute = flagInt(parsed, "minute") ?? 0;
-    const hour = flagInt(parsed, "hour") ?? 9;
-    const weekday = flagInt(parsed, "weekday") ?? 1;
-    const raw =
-      kind === "hourly"
-        ? { kind: "hourly" as const, minute }
-        : kind === "weekdays"
-          ? { kind: "weekdays" as const, hour, minute }
-          : kind === "weekly"
-            ? { kind: "weekly" as const, weekday, hour, minute }
-            : { kind: kind as "daily", hour, minute };
-    const checked = ScheduleCadence.safeParse(raw);
-    if (!checked.success) {
-      throw new CliError({
-        exitCode: EXIT_USAGE,
-        code: "invalid_cadence",
-        message: checked.error.issues.map((i) => `${i.path.join(".") || "cadence"}: ${i.message}`).join("; "),
-      });
-    }
-    return checked.data;
-  };
-
   registry.register({
     family: "plan",
     subcommand: "list",
@@ -71,8 +49,16 @@ export function registerPlanRunCommands(registry: CommandRegistry): void {
     view: "summary",
     summary: "Create a scheduled Plan in a Workspace",
     usage:
-      "ramulus plan create --title <title> --prompt <text> [--workspace <wsId>] [--cadence hourly|daily|weekdays|weekly] [--hour 9] [--minute 0] [--weekday 1] [--timezone <iana>] [--missed skip|catchup] [--executor <id> | --agent <agentId>] [--disabled]",
+      "ramulus plan create --title <title> --prompt <text> [--workspace <wsId>] [--global] [--cadence hourly|daily|weekdays|weekly] [--hour 9] [--minute 0] [--weekday 1] [--timezone <iana>] [--missed skip|catchup] [--executor <id> | --agent <agentId>] [--disabled]",
     flags: [
+      {
+        name: "global",
+        type: "boolean",
+        description: cliText(
+          "In Companion, use only when the user explicitly requests global Workbench Plans",
+          "在伙伴中，仅当用户明确要求在工作台全局定时任务中创建时使用",
+        ),
+      },
       { name: "workspace", type: "string", description: "Target Workspace ID (defaults to RAMULUS_WORKSPACE_ID)" },
       { name: "title", type: "string", required: true, description: "Plan display title" },
       {
@@ -84,21 +70,8 @@ export function registerPlanRunCommands(registry: CommandRegistry): void {
       },
       { name: "text-file", type: "string", description: "Read prompt text from file (or - for stdin)" },
       { name: "stdin", type: "boolean", description: "Read prompt text from stdin" },
-      {
-        name: "cadence",
-        type: "string",
-        description: "Schedule cadence: hourly | daily (default) | weekdays | weekly",
-      },
-      { name: "hour", type: "integer", description: "Hour of day (0-23, default 9)" },
-      { name: "minute", type: "integer", description: "Minute of hour (0-59, default 0)" },
-      { name: "weekday", type: "integer", description: "Weekday for weekly cadence (0=Sun..6=Sat, default 1)" },
-      { name: "timezone", type: "string", description: "IANA time zone (defaults to local system time zone)" },
-      {
-        name: "missed",
-        aliases: ["missed-policy"],
-        type: "string",
-        description: "Missed occurrence policy: skip (default) | catchup",
-      },
+      ...cadenceFlags,
+      missedFlag,
       { name: "agent", type: "string", description: "Existing Agent ID to reuse (mutually exclusive with --executor)" },
       { name: "executor", type: "string", description: "Executor ID for new-agent target (default codex)" },
       { name: "model", type: "string", description: "Model ID for new-agent target" },
@@ -115,6 +88,17 @@ export function registerPlanRunCommands(registry: CommandRegistry): void {
     mutating: true,
     requiredCapabilities: ["schedule.manage"],
     handler: async ({ parsed, args, env }) => {
+      // An explicit workspace identifies the subject of a task, not where the user wants it scheduled.
+      const inCompanion = env.RAMULUS_COMPANION_ID?.trim() || env.RAMULUS_COMPANION_ROLE?.trim();
+      const global = parsed.flags.get("global")?.at(-1);
+      if (inCompanion && global !== true && global !== "true") {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "companion_schedule_default",
+          message: "Schedules requested in Companion belong to the current Companion by default.",
+          hint: "Use companion trigger upsert --type schedule. Use plan create --global only if the user explicitly requested global Workbench Plans.",
+        });
+      }
       const workspaceId = flagStr(parsed, "workspace") ?? env.RAMULUS_WORKSPACE_ID;
       const title = flagStr(parsed, "title") ?? args[0];
       const text = readTextOption(parsed, flagStr(parsed, "prompt", "text") ?? args.slice(1).join(" ").trim());
@@ -256,15 +240,7 @@ export function registerPlanRunCommands(registry: CommandRegistry): void {
       "ramulus plan forecast [--workspace <wsId>] [--cadence hourly|daily|weekdays|weekly] [--hour 9] [--minute 0] [--weekday 1] [--timezone <iana>] [--json]",
     flags: [
       { name: "workspace", type: "string", description: "Workspace ID (defaults to RAMULUS_WORKSPACE_ID)" },
-      {
-        name: "cadence",
-        type: "string",
-        description: "Schedule cadence: hourly | daily (default) | weekdays | weekly",
-      },
-      { name: "hour", type: "integer", description: "Hour of day (0-23, default 9)" },
-      { name: "minute", type: "integer", description: "Minute of hour (0-59, default 0)" },
-      { name: "weekday", type: "integer", description: "Weekday for weekly cadence (0=Sun..6=Sat, default 1)" },
-      { name: "timezone", type: "string", description: "IANA time zone (defaults to local system time zone)" },
+      ...cadenceFlags,
     ],
     requiredCapabilities: ["schedule.read"],
     handler: async ({ parsed, args, env }) => {

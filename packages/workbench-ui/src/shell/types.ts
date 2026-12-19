@@ -53,7 +53,7 @@ export interface TabsDef {
 }
 
 export interface RightDef {
-  tabs: { id: string; icon: IconName; title: MessageKey; preload?: () => void }[];
+  tabs: { id: string; icon: IconName; title: MessageKey; shortTitle?: MessageKey; preload?: () => void }[];
   Render: ComponentType<{ tab: string; activeKey: string | null; seat: Seats["right"]; visible?: boolean }>;
   useCount?: (tab: string) => number;
 }

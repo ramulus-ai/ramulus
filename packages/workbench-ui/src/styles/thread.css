@@ -7792,14 +7792,25 @@ section[data-activity] {
   width: 100%;
   max-width: none;
 }
-/* leads read as quiet, hushed resume lines — clean whitespace without divider lines */
+/* The centered composer must stay put as attention and resume suggestions come and go. */
 .starters {
   width: 100%;
   max-width: min(100%, calc(var(--new-measure) - 32px));
   margin-top: 20px;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  --starter-min-height: 32px;
+  grid-template-rows: repeat(2, minmax(max(var(--starter-min-height), calc(1.45em + 12px)), auto));
+  font-size: var(--text-caption);
   gap: 2px;
+}
+.starter[data-slot="resume"] {
+  grid-row: 2;
+}
+@media (pointer: coarse) {
+  .starters {
+    --starter-min-height: 44px;
+  }
 }
 .starter {
   display: flex;

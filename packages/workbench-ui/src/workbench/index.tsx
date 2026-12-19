@@ -27,7 +27,7 @@ import { triggerHaptic } from "../shell/environment.ts";
 import type { DestDef, PaletteItem, TabInfo } from "../shell/types.ts";
 import { activeKey, allKeys, findPane } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
-import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
+import { useShortcutChord, useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
@@ -53,6 +53,7 @@ import {
   keyType,
   termKey,
   wsAndRest,
+  wsOfKey,
   wtDiffKey,
   wtDiffTarget,
 } from "./keys.ts";
@@ -97,31 +98,6 @@ function seedFor(host: HostState, ws: string | null): string[] {
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0];
   // Deterministic fallback key so reading an unseeded empty workspace inside useSyncExternalStore selectors stays referentially stable.
   return [first ? agentKey(first.id) : `new:${ws}:initial`];
-}
-
-function wsOfKey(key: string, host: HostState, ui?: UiState): string | null {
-  const type = keyType(key);
-  const arg = keyArg(key);
-  if (type === "agent" || type === "goal") return host.agents.find((a) => a.id === arg)?.workspaceId ?? null;
-  if (type === "context") {
-    return host.agents.find((a) => a.id === arg)?.workspaceId ?? host.workspaces.find((w) => w.id === arg)?.id ?? null;
-  }
-  if (type === "graph") {
-    const asgn = host.assignments?.find((a) => a.coordinationId === arg);
-    return asgn?.rootAgent.workspaceId ?? asgn?.targetWorkspaceId ?? null;
-  }
-  if (type === "new") return ui?.comp[key]?.workspaceId ?? wsAndRest(key).ws;
-  if (type === "file" || type === "diff") return wsAndRest(key).ws;
-  if (type === "wtdiff") return wtDiffTarget(key).targetWs || wtDiffTarget(key).baseWs || null;
-  if (type === "browser")
-    return (
-      host.browserSessions?.find((b) => b.id === arg)?.workspaceId ??
-      (arg.includes(":") ? wsAndRest(key).ws || null : null)
-    );
-  if (type === "computer") return host.computerSessions?.find((s) => s.id === arg)?.workspaceId ?? null;
-  if (type === "term")
-    return ui?.terms[arg]?.workspaceId ?? host.terminals?.find((t) => t.id === arg)?.workspaceId ?? null;
-  return null;
 }
 
 type TerminalMarkState = "idle" | "starting" | "running" | "working" | "unread" | "exited" | "attention" | "error";

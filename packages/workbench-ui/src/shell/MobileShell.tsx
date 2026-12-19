@@ -27,7 +27,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
+import { LiveCompanionAvatar } from "../companion/CompanionAvatar.tsx";
 import { companionIdOfTabKey, openCompanionViewTab } from "../companion/keys.ts";
 import { useCompanionSummary } from "../companion/use-companion.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
@@ -3930,7 +3930,12 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
       >
         <span className="mob-btab-ic mob-btab-companion">
           {companionSummary.configured ? (
-            <CompanionAvatar appearance={companionSummary.appearance} state={companionPose} size={22} />
+            <LiveCompanionAvatar
+              companionId={companionSummary.companion?.companionId}
+              appearance={companionSummary.appearance}
+              state={companionPose}
+              size={22}
+            />
           ) : (
             <Icon name="companion" cls="sm" />
           )}
@@ -4029,7 +4034,12 @@ export function MobileInspectorSheet({
 
   const header = (
     <div className="mob-insp-head" style={{ flex: 1, minWidth: 0, padding: 0, borderBottom: 0 }}>
-      <div ref={tabsThumb.trackRef} className="mob-insp-tabs" role="tablist">
+      <div
+        ref={tabsThumb.trackRef}
+        className="mob-insp-tabs"
+        data-compact={right.tabs.some((tab) => tab.shortTitle) || undefined}
+        role="tablist"
+      >
         <span ref={tabsThumb.thumbRef} className="mob-insp-thumb" aria-hidden="true" />
         {right.tabs.map((tab) => (
           <MobileRightTabButton
@@ -4112,7 +4122,8 @@ function MobileRightTabButton({
   const count = dest.right?.useCount?.(tab.id) ?? 0;
   return (
     <button ref={buttonRef} type="button" className="mob-rtab" data-act="rtab" aria-pressed={pressed} onClick={onClick}>
-      <span>{t(tab.title)}</span>
+      {tab.shortTitle ? <span className="sr-only">{t(tab.title)}</span> : null}
+      <span aria-hidden={tab.shortTitle ? true : undefined}>{t(tab.shortTitle ?? tab.title)}</span>
       {count > 0 ? <span className="num">{count}</span> : null}
     </button>
   );

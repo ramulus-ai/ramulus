@@ -7,6 +7,8 @@ ramulus plan forecast --workspace <wsId> --cadence daily --hour 2 --json
 ```
 
 ## Creating or Updating a Plan (when `schedule.manage` is granted)
+The example below applies to Workbench sessions. In Companion, default to `companion trigger upsert --type schedule` even for nightly tests. Only an explicit request for global Workbench Plans calls for `plan create --global`.
+
 For new Agents, omit `--permission-mode` to use the first supported mode in the order `auto`, `ask`, `read-only`. Explicit modes must be supported by the executor. Use `--agent <agentId>` to wake an existing Agent with its current settings.
 
 ```sh

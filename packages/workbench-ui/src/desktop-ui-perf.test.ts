@@ -146,8 +146,17 @@ describe("workbench UI performance invariants", () => {
     expect(keyframeBlock(read("workbench/graph-view.css"), "graph-shimmer")).toContain("translate3d(");
     expect(keyframeBlock(read("workbench/graph-view.css"), "graph-shimmer")).not.toContain("background-position");
     expect(keyframeBlock(read("styles/settings.css"), "kb-pulse")).not.toContain("background");
+    const companionListCss = read("companion/companion-shell.css");
+    expect(companionListCss).not.toContain("companion-work-orbit");
+    const companionAvatarCss = read("companion/companion-avatar.css");
+    for (const pose of ["companion-think-sway", "companion-focus-nod"]) {
+      expect(companionAvatarCss).toContain(`--portrait-motion: ${pose}`);
+      expect(keyframeBlock(companionAvatarCss, pose)).toContain("transform:");
+    }
     const companionStreamCss = read("companion/companion-stream.css");
-    expect(companionStreamCss).not.toMatch(/\.companion-(phase-row|typing-bubble|typing-dots)/);
+    const dots = keyframeBlock(companionStreamCss, "companion-stream-dot");
+    expect(dots).toContain("transform:");
+    expect(dots).not.toMatch(/background|box-shadow|filter|margin|height|width/);
     expect(companionStreamCss).not.toMatch(
       /\.companion-stream-wrap\.has-backdrop\s+\.companion-msg-bubble\s*\{[^}]*backdrop-filter/,
     );
@@ -521,10 +530,11 @@ describe("workbench UI performance invariants", () => {
     expect(read("styles/touch.css")).not.toContain(":has(.blocked-note)");
 
     // Pass 2 structural regressions:
-    // 1. CompanionAvatar keeps running work dots in an HTML overlay (zero inner-SVG running animations).
+    // 1. Busy portraits move on compositor layers without external work indicators.
     const companionAvatarSrc = read("companion/CompanionAvatar.tsx");
-    expect(companionAvatarSrc).toContain('className="companion-work-dots"');
-    expect(companionAvatarSrc).not.toContain('<circle className="companion-work-dot');
+    expect(companionAvatarSrc).not.toContain("companion-work-dot");
+    expect(companionAvatarSrc).not.toContain("companion-think-pearl");
+    expect(read("companion/companion-avatar.css")).toContain("animation: companion-focus-nod");
 
     // 2. CompanionStream debounces scroll-anchor persistence, freezes virtual rows across KeepAliveStage hides,
     //    and isolates rows in memo(CompanionMessageRow) with stable Markdown callbacks.

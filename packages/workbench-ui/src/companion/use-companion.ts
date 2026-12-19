@@ -64,6 +64,7 @@ function companionLocalMsg(key: MessageKey): string {
 
 import type { OpenBesideOption } from "../shell/api.ts";
 import { useShell, useTabHidden } from "../shell/context.ts";
+import { paneOfKey } from "../state/layout.ts";
 import { type CompanionViewId, useUi } from "../state/ui-store.ts";
 import { openWorkspaceFile } from "../workbench/model/file-navigation.ts";
 import { mediaUrlPool } from "../workbench/rich/media-pool.ts";
@@ -77,7 +78,7 @@ import type { CompanionPoseState } from "./CompanionAvatar.tsx";
 import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
-export type CompanionPanelTab = "overview" | "workspaces" | "work" | "memory" | "files";
+export type CompanionPanelTab = "overview" | "workspaces" | "work" | "memory" | "files" | "computer";
 
 const EMPTY_COMPANIONS: readonly CompanionSummary[] = [];
 const EMPTY_MESSAGES: readonly CompanionPublicMessage[] = [];
@@ -151,7 +152,7 @@ import {
   resolveCompanionFromList,
   sameCompanionRef,
   toCompanionRef,
-  useCompanionPhase,
+  useCompanionPresence,
   useCompanionSlice,
 } from "./companion-ref.ts";
 import { foregroundCompanionTurn } from "./display-status.ts";
@@ -279,11 +280,11 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
     );
   }, [allCompanions, primaryCompanion, primaryCompanionId, selectedRef, targetRef]);
 
-  const effectiveCompanionId = effectiveCompanion?.companionId ?? null;
-  const config = useCompanionSlice(effectiveCompanionId, (s) =>
-    effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null,
-  );
-  const livePhase = useCompanionPhase(effectiveCompanionId);
+  const {
+    config,
+    phase: livePhase,
+    status: { pose },
+  } = useCompanionPresence(effectiveCompanion);
 
   return useMemo(() => {
     const appearance = effectiveCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE;
@@ -297,7 +298,6 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
     );
     const species = getCompanionSpecies(appearance.speciesId);
     const colorway = getCompanionColorway(appearance.speciesId, appearance.colorwayId);
-    const pose = computeCompanionPose(effectiveCompanion, livePhase, quiet);
 
     const owningSource = effectiveCompanion
       ? hostSources?.find((s) => s.host?.id === effectiveCompanion.hostId)
@@ -350,6 +350,7 @@ export function useCompanionSummary(targetRef?: CompanionRef | null): CompanionS
     host?.name,
     hostSources,
     livePhase,
+    pose,
     localConnection,
     locale,
     primaryCompanion,
@@ -1057,7 +1058,8 @@ export function useCompanionMatters(companionId: string | null | undefined) {
     dest === "companion" &&
     (companionView !== "talk" ||
       companionActiveMatterSlug !== null ||
-      (rightOpen && (companionPanelTab === "activity" || companionPanelTab === "work")));
+      (rightOpen &&
+        (companionPanelTab === "overview" || companionPanelTab === "activity" || companionPanelTab === "work")));
 
   useEffect(() => {
     if (!companionId || !shouldAutoFetch) return;
@@ -2351,7 +2353,10 @@ export function useCompanionActions() {
       if (companionPeekRunId) {
         const targetCompanionId = resolveActiveCompanionId(companionId);
         if (targetCompanionId) {
-          api.openTab(companionTurnKey(targetCompanionId, companionPeekRunId), { dest: "companion", beside: true });
+          const key = companionTurnKey(targetCompanionId, companionPeekRunId);
+          // A progress tab may already be behind the chat in this pane.
+          const existing = paneOfKey(api.group(api.ui.getState(), "companion"), key);
+          api.openTab(key, { dest: "companion", beside: !existing });
         }
       }
     },

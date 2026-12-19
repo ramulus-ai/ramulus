@@ -37,6 +37,37 @@ async function pickExecutorInActiveNew(name: string) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
+  it("keeps the resume button mounted when the attention row clears", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(
+      <Workbench store={store} platform={webPlatform()} storageKey="ramulus.test.draft-leads" synthetic />,
+    );
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const main = (await screen.findAllByRole("button", { name: /新建 Agent/ })).find((b) =>
+        b.closest(".row")?.textContent?.includes("主检出"),
+      );
+      if (!main) throw new Error("Expected main checkout action");
+      fireEvent.click(main);
+      await waitFor(() => expect(activeNewWrap()?.querySelector(".starter")).toBeTruthy());
+      const wrap = activeNewWrap()!;
+      const resume = wrap.querySelector<HTMLButtonElement>('.starter[data-slot="resume"]');
+      expect(resume).toBeTruthy();
+      expect(wrap.querySelector('.starter[data-slot="attention"] .amark')?.getAttribute("data-state")).toBe("waiting");
+      for (const agent of store
+        .getState()
+        .agents.filter((a) => a.workspaceId === "w-main" && a.attention && !a.parentId)) {
+        await client.command("agent.archive", { agentId: agent.id, archived: true });
+      }
+      await waitFor(() => expect(wrap.querySelector('.starter[data-slot="attention"]')).toBeNull());
+      expect(wrap.querySelector('.starter[data-slot="resume"]')).toBe(resume);
+    } finally {
+      view.unmount();
+      client.dispose();
+    }
+  });
+
   it("persists Agent, model, effort, Suite/Profile/Grant, and draft text across tab switches, reload, and fresh drafts", async () => {
     const storageKey = "ramulus.test.new-agent-memory.v1";
     const client = createFixtureClient({ script: false, latencyMs: 0 });

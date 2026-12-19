@@ -3843,7 +3843,7 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
     {
       scopeKind: "workspace",
       scopeId: "w-renderer",
-      access: "read-only",
+      access: "workspace",
       grantedAt: now - 30 * MIN,
       grantedBy: "local-operator",
     },
@@ -5421,7 +5421,7 @@ function fixtureCompanionEcosystem(
     ],
     effectiveGrants: {
       permissionMode: companion.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE,
-      defaultWorkspacePolicy: "readonly_all",
+      defaultWorkspacePolicy: "all_workspaces",
       workspaceGrants: companion.workspaceGrants,
       readOnly: companion.permissionMode === "read-only",
     },

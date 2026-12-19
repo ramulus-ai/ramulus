@@ -34,12 +34,12 @@ import { ServiceBrandIcon } from "../ui/ServiceBrandIcon.tsx";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { PermissionModeCards } from "../workbench/PermPicker.tsx";
-import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { LiveCompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionExecutorSettings } from "./CompanionExecutorSettings.tsx";
 import { PinStarIcon } from "./CompanionList.tsx";
 import { COMPANION_BACKDROP_PRESETS, useCompanionBackdrop } from "./companion-backdrop.ts";
-import { resolveCompanionDisplayStatus } from "./display-status.ts";
+import { useCompanionPresence } from "./companion-ref.ts";
 import {
   rawCompanionId,
   resolveCompanionFromList,
@@ -163,15 +163,12 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
     return map;
   }, [config?.workspaceGrants]);
 
+  const { status: displayStatus } = useCompanionPresence(companion);
   if (!companion) return null;
 
   const hostOnline = source ? source.enabled && source.connection === "live" : conn.online;
   const colorway = getCompanionColorway(companion.appearance.speciesId, companion.appearance.colorwayId);
   const tintColor = companion.appearance.customCoatColor ?? colorway.palette.coat;
-  const displayStatus = resolveCompanionDisplayStatus(companion, {
-    phase: summaryState.phase,
-    connection: source && !source.enabled ? "offline" : (source?.connection ?? conn.dotState),
-  });
 
   const saveOutcome = async (promise: Promise<{ error?: string | null }>, toastMessage?: string) => {
     setSaving(true);
@@ -197,7 +194,7 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
   const permOverride = config?.permissionMode ?? null;
   const effectivePerm: PermissionMode =
     permOverride ?? hostDefaults?.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE;
-  const defaultWsPolicy: CompanionDefaultWorkspacePolicy = hostDefaults?.defaultWorkspacePolicy ?? "readonly_all";
+  const defaultWsPolicy: CompanionDefaultWorkspacePolicy = hostDefaults?.defaultWorkspacePolicy ?? "all_workspaces";
   const activeBackdropPreset: CompanionBackdropPreset = config?.appearance.backdropPreset ?? "none";
   const activeBackdropEntry = COMPANION_BACKDROP_PRESETS.find((p) => p.id === activeBackdropPreset);
 
@@ -375,7 +372,12 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
             >
               <div className="companion-cfg-look-left">
                 <span className="companion-cfg-hero-av">
-                  <CompanionAvatar appearance={companion.appearance} state={displayStatus.pose} size={60} />
+                  <LiveCompanionAvatar
+                    companionId={companion.companionId}
+                    appearance={companion.appearance}
+                    state={displayStatus.pose}
+                    size={60}
+                  />
                 </span>
                 <div className="companion-cfg-hero-copy">
                   <div className="companion-cfg-look-title">
@@ -1551,7 +1553,7 @@ function HostDefaultsSections({
   };
 
   const perm: PermissionMode = defaults?.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE;
-  const wsPolicy: CompanionDefaultWorkspacePolicy = defaults?.defaultWorkspacePolicy ?? "readonly_all";
+  const wsPolicy: CompanionDefaultWorkspacePolicy = defaults?.defaultWorkspacePolicy ?? "all_workspaces";
   const WS_POLICIES: readonly CompanionDefaultWorkspacePolicy[] = ["all_workspaces", "readonly_all", "deny_all"];
 
   const handleSelectHostPerm = async (mode: PermissionMode) => {

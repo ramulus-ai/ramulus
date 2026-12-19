@@ -47,6 +47,8 @@ Nightly 版本使用独立的 `ramulus-nightly` 命令、`~/.ramulus-nightly` �
 
 ## 定时计划
 
+让伙伴定期发送简报可用 `ramulus companion trigger upsert --type schedule --slug morning-brief --title "晨报" --brief "发送今天的重点事项" --cadence weekdays --hour 9 --timezone Asia/Singapore --json`。每个伙伴内的规则短名应唯一，复用短名会替换该规则。使用 `companion trigger list` 查看规则，使用 `companion trigger disable <slug>` 暂停。在伙伴对话中，项目巡检、CI 检查等定时任务默认由当前伙伴管理。只有用户明确指定工作台全局定时任务时才使用 `plan create --global`。伙伴调用 `plan create` 时若缺少此标记，会在发送命令前返回 `companion_schedule_default`。其他场景下 `plan create` 的用法不变。
+
 使用 `ramulus plan forecast --workspace <id> --cadence daily --hour 9 --timezone Asia/Singapore` 预览未来三次运行。支持的周期有每小时（`hourly`）、每天（`daily`）、工作日（`weekdays`）和每周（`weekly`）。使用 `ramulus plan run <id>` 可立即触发已启用的计划。
 
 计划每次新建 Agent 时，`ramulus plan create` 按 `auto`、`ask`、`read-only` 的顺序选择执行器支持的第一个权限模式。可用 `--permission-mode` 明确指定模式。完全访问必须显式选择。唤醒已有 Agent 的计划沿用该 Agent 的设置。

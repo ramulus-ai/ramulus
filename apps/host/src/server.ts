@@ -1094,7 +1094,7 @@ const allowedWorkspace = (c: Context<HostEnv>, host: HostInstance, id: string) =
     const access = resolveCompanionWorkspaceAccess(
       companionPrincipal.workspaceGrants,
       { workspaceId: ws.id, projectId: ws.projectId },
-      host.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all",
+      host.repo.companionDefaults()?.defaultWorkspacePolicy ?? "all_workspaces",
     );
     if (access === "none") return false;
   }

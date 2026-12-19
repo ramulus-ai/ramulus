@@ -47,6 +47,8 @@ Nightly builds use the separate `ramulus-nightly` command, the `~/.ramulus-night
 
 ## Scheduled Plans
 
+For a recurring Companion briefing, use `ramulus companion trigger upsert --type schedule --slug morning-brief --title "Morning brief" --brief "Publish today’s priorities" --cadence weekdays --hour 9 --timezone Asia/Singapore --json`. Choose a unique slug per Companion. Reusing it replaces the rule. Check `companion trigger list` and pause it with `companion trigger disable <slug>`. In Companion sessions, create schedules here by default, including project and CI checks. Use `plan create --global` only when the user explicitly chooses global Workbench Plans. Companion calls without this flag now return `companion_schedule_default` before sending a command. Outside Companion, `plan create` is unchanged.
+
 Use `ramulus plan forecast --workspace <id> --cadence daily --hour 9 --timezone Asia/Singapore` to preview the next three runs. The supported cadences are `hourly`, `daily`, `weekdays` and `weekly`. Use `ramulus plan run <id>` to trigger an enabled Plan immediately.
 
 For a new Agent, `ramulus plan create` defaults to the first supported permission mode in the order `auto`, `ask`, `read-only`. Use `--permission-mode` to choose an explicit mode. Full access always requires an explicit choice. A Plan targeting an existing Agent uses that Agent's settings.

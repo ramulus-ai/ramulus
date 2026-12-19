@@ -53,11 +53,11 @@ const COMPUTER_PERM_ITEMS = [
   },
 ] as const;
 
-export function useComputerReadiness(): ComputerReadinessState {
+export function useComputerReadiness(enabled = true): ComputerReadinessState {
   const api = useShell();
   const connection = useHostTree((s) => s.connection);
-  const sysPerm = api.platform.systemPermissions;
-  const computerClient = api.host.client.computer;
+  const sysPerm = enabled ? api.platform.systemPermissions : undefined;
+  const computerClient = enabled ? api.host.client.computer : undefined;
 
   const [snapshot, setSnapshot] = useState<SystemPermissionsSnapshot | null>(null);
   const [computerStatus, setComputerStatus] = useState<ComputerStatus | null>(null);
@@ -87,6 +87,7 @@ export function useComputerReadiness(): ComputerReadinessState {
   );
 
   useEffect(() => {
+    if (!enabled) return;
     void recheck();
     const onFocus = () => void recheck();
     const onVis = () => {
@@ -99,7 +100,7 @@ export function useComputerReadiness(): ComputerReadinessState {
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [recheck]);
+  }, [enabled, recheck]);
 
   const reconciled = reconcileSystemPermissions(snapshot, computerStatus);
   const entryFor = useCallback(
@@ -144,13 +145,20 @@ export function useComputerReadiness(): ComputerReadinessState {
   };
 }
 
-export function ComputerPermissionsCard({ compact = false, hideWhenReady = false }: ComputerPermissionsCardProps) {
+export function ComputerPermissionsCard(props: ComputerPermissionsCardProps) {
+  const state = useComputerReadiness();
+  return <ComputerPermissionsView {...props} state={state} />;
+}
+
+export function ComputerPermissionsView({
+  compact = false,
+  hideWhenReady = false,
+  state,
+}: ComputerPermissionsCardProps & { state: ComputerReadinessState }) {
   const api = useShell();
   const t = useT();
   const sysPerm = api.platform.systemPermissions;
   const nativeGuide = useNativePermissionGuide(sysPerm);
-  const state = useComputerReadiness();
-
   const [pendingId, setPendingId] = useState<SystemPermissionId | null>(null);
   const [refreshingRuntime, setRefreshingRuntime] = useState(false);
 

@@ -6,6 +6,8 @@
 
 `BrowserCursorEvent` describes an Agent action at normalized viewport coordinates for one session and control lease. `agentCursorLabel` prefers an explicit task title and excludes default prompt-derived Agent titles. `ComputerCursorSettings.idle` is optional. Omission means 30 seconds, `short` means 15 seconds and `control` keeps the cursor visible until control ends.
 
+New Companions start with background-only computer access and the default sensitive-app and password protections. Passing an explicit `computerScope: null` disables it. Loading existing configurations preserves disabled access, including legacy records without a scope. Host policy, role restrictions and system permissions still apply.
+
 `companion.matter.update` accepts an optional `expectedVersion` from a complete Companion file read. A supporting Host rejects a stale edit with `conflict`. Existing callers may omit the field. The `notes` field contains the Markdown body only.
 
 Library assignments are keyed by executor and optional workspace. The `library.assign` command commits multiple changes to a single entry in one revision. Hook approval still requires the current revision. The `changeLibraryTarget` projection preserves unrelated assignments. The optional `shared` flag in native write records distinguishes files in shared directories from direct assignments.

@@ -206,6 +206,7 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(cmds).toContain("companion memory rollback");
     expect(cmds).toContain("companion watch add");
     expect(cmds).toContain("companion trigger history");
+    expect(cmds).toContain("companion trigger upsert");
     expect(cmds).toContain("companion poke");
   });
 
@@ -998,6 +999,56 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
     expect(cmds.some((c) => c.type === "companion.memory.rollback" && c.runId === "mrun_1")).toBe(true);
   });
 
+  it("requires explicit global Plans selection only for Companion turns, even with a workspace and Agent", async () => {
+    const commands: unknown[] = [];
+    const mock = await startMockCompanionHost((_req, path, _query, body) => {
+      if (path !== "/api/commands") throw new Error(`Unexpected request to ${path}`);
+      commands.push(body);
+      return {
+        body: {
+          commandId: (body as { commandId: string }).commandId,
+          status: "accepted",
+          result: { scheduleId: "s-nightly" },
+          error: null,
+          at: 1,
+        },
+      };
+    });
+    const args = [
+      "plan",
+      "create",
+      "--workspace",
+      "w-ci",
+      "--agent",
+      "a-ci",
+      "--title",
+      "Nightly CI",
+      "--prompt",
+      "Report test failures",
+      "--json",
+    ];
+    const companion = mock.companionTurnEnv();
+    for (const extra of [[], ["--global=false"], ["--global=unknown"]]) {
+      const blocked = await runCli([...args, ...extra], companion);
+      expect(blocked.exitCode).toBe(EXIT_USAGE);
+      expect(blocked.stdout).toContain("companion_schedule_default");
+      expect(blocked.stdout).toContain("companion trigger upsert --type schedule");
+    }
+    expect(commands).toHaveLength(0);
+    const global = await runCli([...args, "--global"], companion);
+    expect(global.exitCode, global.stderr + global.stdout).toBe(EXIT_OK);
+    const ordinary = await runCli(args, mock.opEnv);
+    expect(ordinary.exitCode, ordinary.stderr + ordinary.stdout).toBe(EXIT_OK);
+    expect(commands).toHaveLength(2);
+    for (const command of commands) {
+      expect(command).toMatchObject({
+        type: "schedule.create",
+        workspaceId: "w-ci",
+        spec: { target: { kind: "agent", agentId: "a-ci" } },
+      });
+    }
+  });
+
   it("handles watch & trigger suite, list/status/capabilities/send/poke, Pinned Agent Mode & exit codes 2/3/6", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "ramulus-cli-trig-"));
     tempDirs.push(tmp);
@@ -1145,6 +1196,57 @@ describe("ramulus companion v2.0 full CLI command suite", () => {
       text: "Check status",
       mode: "queue",
     });
+
+    // Scheduling a Companion turn uses the current Companion, even inside a workspace.
+    const schedule = [
+      "companion",
+      "trigger",
+      "upsert",
+      "--type",
+      "schedule",
+      "--slug",
+      "morning-news",
+      "--title",
+      "每日简报",
+      "--brief",
+      "Summarize the news",
+      "--cadence",
+      "weekdays",
+      "--minute",
+      "15",
+      "--json",
+    ];
+    const scoped = mock.companionTurnEnv({ RAMULUS_WORKSPACE_ID: "unrelated" });
+    const saved = await runCli([...schedule, "--hour", "8", "--timezone", "Asia/Singapore"], scoped);
+    expect(saved.exitCode, saved.stderr + saved.stdout).toBe(EXIT_OK);
+    expect(cmds.at(-1)).toMatchObject({
+      type: "companion.trigger.upsert",
+      companionId: "companion_primary",
+      trigger: {
+        slug: "morning-news",
+        title: "每日简报",
+        instructionBrief: "Summarize the news",
+        grantCap: "readonly_triage",
+        enabled: true,
+        source: {
+          type: "schedule",
+          scheduleId: null,
+          cadence: { kind: "weekdays", hour: 8, minute: 15 },
+          timeZone: "Asia/Singapore",
+          missedPolicy: "skip",
+        },
+      },
+    });
+    expect(cmds.at(-1)).not.toHaveProperty("workspaceId");
+    const count = cmds.length;
+    for (const invalid of [
+      ["--hour", "24"],
+      ["--timezone", "Bad/Zone"],
+      ["--missed", "always"],
+    ]) {
+      expect((await runCli([...schedule, ...invalid], scoped)).exitCode).toBe(EXIT_USAGE);
+    }
+    expect(cmds).toHaveLength(count);
 
     // Watches & Triggers
     expect((await runCli(["companion", "watch", "list", "--json"], mock.opEnv)).exitCode).toBe(EXIT_OK);

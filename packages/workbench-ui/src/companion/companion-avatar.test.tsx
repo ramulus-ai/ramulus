@@ -112,7 +112,7 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
     expect(root?.dataset.temperament).toBe("floaty");
     expect(root?.classList.contains("is-puppet")).toBe(true);
 
-    // Independent sibling GPU head layers + HTML cushion shadow + HTML thinking dots
+    // Independent sibling GPU head layers + HTML cushion shadow with local thinking feedback
     expect(container.querySelector(".companion-layer-shadow")).not.toBeNull();
     expect(container.querySelector("svg.companion-layer-ear-l")).not.toBeNull();
     expect(container.querySelector("svg.companion-layer-ear-r")).not.toBeNull();
@@ -120,7 +120,7 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
     expect(container.querySelector("svg.companion-layer-face")).not.toBeNull();
     expect(container.querySelector("svg.companion-layer-eyes")).not.toBeNull();
     expect(container.querySelector("svg.companion-layer-acc")).not.toBeNull();
-    expect(container.querySelector(".companion-work-dots")).not.toBeNull();
+    expect(container.querySelectorAll(".companion-think-pearl")).toHaveLength(3);
 
     // Multi-slot head-native accessories render stacked inside the accessory layer
     expect(container.querySelector(".companion-acc-beret")).not.toBeNull();

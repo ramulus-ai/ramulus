@@ -133,7 +133,7 @@ const LazyShortcutCheatsheet = deferredSurface(() =>
   import("./ShortcutCheatsheet.tsx").then((m) => ({ default: m.ShortcutCheatsheet })),
 );
 const LazyCompanionAvatar = deferredSurface(
-  () => import("../companion/CompanionAvatar.tsx").then((m) => ({ default: m.CompanionAvatar })),
+  () => import("../companion/CompanionAvatar.tsx").then((m) => ({ default: m.LiveCompanionAvatar })),
   null,
 );
 
@@ -2250,7 +2250,12 @@ function SidebarModeSwitch({ mode }: { mode: "workbench" | "companion" | null })
       onPreload={(target) => api.dests[target].preload?.()}
       companionMark={
         companion.configured ? (
-          <LazyCompanionAvatar appearance={companion.appearance} state={companion.pose} size={17} />
+          <LazyCompanionAvatar
+            companionId={companion.companion?.companionId}
+            appearance={companion.appearance}
+            state={companion.pose}
+            size={17}
+          />
         ) : (
           <Icon name="companion" cls="sm" />
         )
@@ -2282,7 +2287,12 @@ function TopbarModeButton({ mode, inert = false }: { mode: "workbench" | "compan
       {target === "workbench" ? (
         <Icon name="panels" cls="sm" />
       ) : companion.configured ? (
-        <LazyCompanionAvatar appearance={companion.appearance} state={companion.pose} size={18} />
+        <LazyCompanionAvatar
+          companionId={companion.companion?.companionId}
+          appearance={companion.appearance}
+          state={companion.pose}
+          size={18}
+        />
       ) : (
         <Icon name="companion" cls="sm" />
       )}
@@ -2348,7 +2358,12 @@ function DestinationMenu({ close }: { close: () => void }) {
       >
         {companionReady ? (
           <span className="dest-mi-companion" aria-hidden="true">
-            <LazyCompanionAvatar appearance={companionSummary.appearance} state={companionSummary.pose} size={18} />
+            <LazyCompanionAvatar
+              companionId={companionSummary.companion?.companionId}
+              appearance={companionSummary.appearance}
+              state={companionSummary.pose}
+              size={18}
+            />
           </span>
         ) : (
           <Icon name="companion" cls="sm" />
@@ -2619,7 +2634,7 @@ const RightHead = memo(function RightHead({
         ))}
       </div>
       <span className="rtitle" key={tab}>
-        {cur ? t(cur.title) : ""}
+        {cur ? t(cur.shortTitle ?? cur.title) : ""}
       </span>
       {panelAction}
     </>
@@ -2656,7 +2671,7 @@ function RightTabButton({
       onClick={onClick}
     >
       <Icon name={tab.icon} cls="sm" />
-      <span className="rtab-label">{t(tab.title)}</span>
+      <span className="rtab-label">{t(tab.shortTitle ?? tab.title)}</span>
       {count > 0 ? <span className="n num">{count > 99 ? "99+" : count}</span> : null}
     </button>
   );

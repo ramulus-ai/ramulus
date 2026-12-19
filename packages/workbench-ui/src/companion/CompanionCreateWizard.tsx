@@ -8,7 +8,7 @@ import type {
   ExecutorInfo,
   PermissionMode,
 } from "@ramulus/core";
-import { DEFAULT_COMPANION_PERMISSION_MODE } from "@ramulus/core";
+import { ComputerScope, DEFAULT_COMPANION_PERMISSION_MODE } from "@ramulus/core";
 import { useId, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
@@ -280,6 +280,7 @@ function CompanionCreateWizard({
           isPrimary: willBePrimary,
           ...(pinCompanion ? { pinned: true } : {}),
           workspacePath: dirMode === "custom" ? customPath.trim() : null,
+          computerScope: ComputerScope.parse({}),
           appearance: previewAppearance,
           persona: {
             name: resolvedName,
@@ -734,6 +735,10 @@ function CompanionCreateWizard({
                     execMode === "inherit"
                       ? t("set.companion.inheritHost")
                       : (executors.find((e) => e.id === mainExecutor)?.name ?? mainExecutor),
+                },
+                {
+                  label: t("companion.panel.computer"),
+                  value: t("companion.computer.perm.readyBadge"),
                 },
                 {
                   label: t("companion.primary.badge"),

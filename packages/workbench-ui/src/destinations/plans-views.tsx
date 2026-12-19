@@ -12,8 +12,9 @@ import {
 import { useCallback, useMemo, useState } from "react";
 import { openCompanionViewTab } from "../companion/keys.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
-import { type T, useLocale, useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { ExecLogo, Glyph, Icon } from "../icons.tsx";
+import { cadenceText, formatCompactPlanDate } from "../model/schedule-format.ts";
 import { sortProjects, workspacesOf } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
@@ -30,21 +31,11 @@ import { EntityIdChip } from "../workbench/EntityIdChip.tsx";
 import { agentKey, keyArg, keyType } from "../workbench/keys.ts";
 import { effortLabel } from "../workbench/ModelPicker.tsx";
 import { MobileDestToolbar, RightEmpty, Section, StaticRow } from "./common.tsx";
-import { PlanEditor, scheduleKey, scheduleTime, weekName } from "./plans-editor.tsx";
+import { PlanEditor, scheduleKey, scheduleTime } from "./plans-editor.tsx";
 import { canManagePlansWorkspace, type PlanInput, PlanMutationStatus, usePlanMutation } from "./plans-mutation.tsx";
 
 const overviewKey = "plans:overview";
 const runKey = (id: string) => `run:${id}`;
-const pad = (time: number) => String(time).padStart(2, "0");
-
-function cadenceText(schedule: Schedule, t: T, locale: string) {
-  const { cadence } = schedule;
-  if (cadence.kind === "hourly") return t("plans.cadence.hourlyTime", { minute: pad(cadence.minute) });
-  const time = `${pad(cadence.hour)}:${pad(cadence.minute)}`;
-  return cadence.kind === "weekly"
-    ? t("plans.cadence.weeklyTime", { time, day: weekName(cadence.weekday, locale) })
-    : t(`plans.cadence.${cadence.kind}Time`, { time });
-}
 
 function planState(schedule: Schedule, last?: WorkRun) {
   if (!schedule.executionAuthorized) return "revoked";
@@ -391,7 +382,13 @@ function PlansBody() {
           <StaticRow
             icon="calendarClock"
             title={t("plans.title")}
-            meta={String(schedules.length)}
+            meta={String(
+              sourceFilter === "all"
+                ? schedules.length
+                : sourceFilter === "companion"
+                  ? companionSchedules.length
+                  : schedules.length - companionSchedules.length,
+            )}
             current={current === overviewKey}
             onOpen={() => api.openTab(overviewKey, { dest: "plans" })}
           />
@@ -651,25 +648,6 @@ function formatSidebarPlanTime(locale: string, timeZone: string | undefined, ts:
   return fmt.format(ts);
 }
 
-const compactDateFmtCache = new Map<string, Intl.DateTimeFormat>();
-function formatCompactPlanDate(locale: string, timeZone: string | undefined, ts: number): string {
-  const key = `${locale}|${timeZone ?? ""}`;
-  let fmt = compactDateFmtCache.get(key);
-  if (!fmt) {
-    if (compactDateFmtCache.size > 32) compactDateFmtCache.clear();
-    fmt = new Intl.DateTimeFormat(locale, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-      ...(timeZone ? { timeZone } : {}),
-    });
-    compactDateFmtCache.set(key, fmt);
-  }
-  return fmt.format(ts);
-}
-
 const shortDateTimeFmtCache = new Map<string, Intl.DateTimeFormat>();
 function formatShortDateTime(locale: string, ts: number): string {
   let fmt = shortDateTimeFmtCache.get(locale);
@@ -891,9 +869,10 @@ function Overview() {
     schedules.length === 0 &&
     queue.length === 0 &&
     !hasPendingSubmissions &&
-    sourceFilter === "all" &&
+    !hasCompanionItems &&
+    sourceFilter !== "companion" &&
     hostFilter === null;
-  const showSourceFilter = hasCompanionItems || sourceFilter !== "all";
+  const showSourceFilter = hasCompanionItems || sourceFilter === "companion";
   const showHostFilter = hostCards.length > 1 || hostFilter !== null;
   const activeHostCard = hostFilter ? (hostCards.find((c) => c.id === hostFilter) ?? null) : null;
 
@@ -1075,7 +1054,7 @@ function Overview() {
             surface="section"
             scene="plans"
             title={t(
-              statusFilter === "all" && hostFilter === null && sourceFilter === "all"
+              statusFilter === "all" && hostFilter === null && (sourceFilter === "all" || !showSourceFilter)
                 ? "plans.noAutomations"
                 : "plans.noMatch",
             )}

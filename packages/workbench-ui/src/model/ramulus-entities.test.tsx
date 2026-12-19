@@ -465,6 +465,21 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     ]);
   });
 
+  it("opens a scheduled Companion reminder in the owning Companion even from a plan link", () => {
+    const openTab = vi.fn();
+    const schedule = {
+      id: "s-brief",
+      target: { kind: "companion_trigger", companionId: "c-news", triggerId: "t-brief" },
+    };
+    const api = {
+      host: { getState: () => ({ ...sampleState, schedules: [schedule] }) },
+      ui: { getState: () => ({ dest: "companion", selectedCompanionRef: { companionId: "other" }, set: vi.fn() }) },
+      openTab,
+    } as unknown as ShellApi;
+    expect(openRamulusUri(api, "ramulus://plan/s-brief", { beside: false })).toBe(true);
+    expect(openTab).toHaveBeenCalledExactlyOnceWith("companion-triggers:c-news", { dest: "companion", beside: false });
+  });
+
   it("renders clickable entity & native session chips in UserMessageContent and routes plan/run URIs", () => {
     const openTab = vi.fn();
     const go = vi.fn();

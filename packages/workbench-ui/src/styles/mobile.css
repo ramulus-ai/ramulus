@@ -3745,6 +3745,12 @@ button.mob-title-btn:active {
   box-shadow: none;
 }
 
+.mob-insp-tabs[data-compact="true"] .mob-rtab {
+  min-width: 42px;
+  padding-inline: 6px;
+  gap: 3px;
+}
+
 .mob-rtab .num {
   font-size: var(--text-micro);
   opacity: 0.78;

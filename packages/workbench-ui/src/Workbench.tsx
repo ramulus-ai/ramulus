@@ -40,7 +40,12 @@ import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
 import { purgeGitHubAvatars } from "./model/github-avatar.ts";
-import { findDeepLinkCompanion, findDeepLinkSchedule, openRamulusUri } from "./model/ramulus-navigation.ts";
+import {
+  findDeepLinkCompanion,
+  findDeepLinkSchedule,
+  openRamulusUri,
+  openScheduleTarget,
+} from "./model/ramulus-navigation.ts";
 import {
   bindLocalHostToCloudOnce,
   broadcastCloudAuthUpdated,
@@ -1038,7 +1043,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     (scheduleId) => {
       if (scheduleId) {
         const matched = findDeepLinkSchedule(store, scheduleId);
-        api.openTab(`schedule:${matched?.id ?? scheduleId}`, { dest: "plans" });
+        openScheduleTarget(api, scheduleId, matched);
       } else {
         api.go("plans");
       }
@@ -1368,7 +1373,7 @@ function Root({
             return;
           }
           const resolvedId = matched?.id ?? detail.scheduleId;
-          api.openTab(`schedule:${resolvedId}`, { dest: "plans" });
+          openScheduleTarget(api, resolvedId, matched);
           void platform.notifications?.dismissByTag?.(`ramulus:plan:${resolvedId}`).catch(() => {});
         } else {
           api.go("plans");

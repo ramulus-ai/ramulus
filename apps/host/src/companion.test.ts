@@ -63,6 +63,68 @@ describe("Stage 1 Companion Core (M1A)", () => {
     return { dir, host, app, agentApp, adapter, cmd, http, operatorHeaders };
   }
 
+  async function restart(host: ReturnType<typeof createHost>, dir: string, adapter: ControlledAdapter) {
+    await host.close();
+    const restarted = createHost(
+      {
+        home: dir,
+        dataDir: join(dir, "host"),
+        personalDir: join(dir, "personal"),
+        companionsDir: join(dir, "companions"),
+        host: "127.0.0.1",
+        port: 0,
+        webDist: null,
+        hostName: "Test Mac",
+      },
+      { adapters: [adapter], probeOnStart: false },
+    );
+    cleanups.push(async () => {
+      await restarted.close();
+    });
+    await restarted.executors.refresh();
+    return restarted;
+  }
+
+  it("preserves operator schedule decisions and disabled computer access across Companion restart", async () => {
+    const { dir, host, adapter, cmd } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    expect((await cmd("companion.configure", { companionId, patch: { computerScope: null } })).status).toBe("accepted");
+    for (const [slug, type, patch] of [
+      ["paused", "schedule.enable", { enabled: false }],
+      ["revoked", "schedule.setExecution", { allowed: false }],
+      ["removed", "schedule.remove", {}],
+      ["active", null, {}],
+    ] as const) {
+      const receipt = await cmd("companion.trigger.upsert", {
+        companionId,
+        trigger: {
+          slug,
+          title: slug,
+          enabled: true,
+          source: {
+            type: "schedule",
+            scheduleId: null,
+            cadence: { kind: "weekly", weekday: 3, hour: 10, minute: 15 },
+            timeZone: "UTC",
+            missedPolicy: "skip",
+          },
+        },
+      });
+      expect(receipt.status).toBe("accepted");
+      const schedule = host.scheduler.schedules().find((s) => s.triggerId === receipt.result?.triggerId)!;
+      expect(schedule).toBeDefined();
+      if (type)
+        expect((await cmd(type, { scheduleId: schedule.id, revision: schedule.revision, ...patch })).status).toBe(
+          "accepted",
+        );
+    }
+    const saved = host.scheduler.schedules();
+    expect(saved).toHaveLength(3);
+    const restarted = await restart(host, dir, adapter);
+    expect(restarted.companion.getCompanion(companionId)?.computerScope).toBeNull();
+    expect(restarted.scheduler.schedules()).toEqual(saved);
+  });
+
   it("keeps Ask when a legacy Host has no permission field or needs to recover its defaults", async () => {
     const { host } = await setup();
     const { repo } = host;
@@ -88,6 +150,9 @@ describe("Stage 1 Companion Core (M1A)", () => {
     expect(primary.slug).toBe("ramulus");
     expect(primary.isPrimary).toBe(true);
     expect(primary.configured).toBe(false);
+    const background = host.companion.getCompanion(primary.companionId)?.computerScope;
+    expect(background).toMatchObject({ isolationMode: "background_only", blockPasswordFields: true });
+    expect(background?.blockedApps.length).toBeGreaterThan(0);
     // Zero legacy workspace pollution + zero Agent table pollution
     expect(snap.workspaces.map((w) => w.role)).toEqual(["home"]);
     expect(snap.agents).toEqual([]);
@@ -107,15 +172,20 @@ describe("Stage 1 Companion Core (M1A)", () => {
     expect(created.status).toBe("accepted");
     const secondId = created.result!.companionId!;
     expect(host.companion.getCompanion(secondId)?.permissionMode).toBeNull();
+    expect(host.companion.getCompanion(secondId)?.computerScope).toEqual(background);
+    await cmd("companion.configure", { companionId: secondId, patch: { computerScope: null } });
+    expect(host.companion.getCompanion(secondId)?.computerScope).toBeNull();
     expect(existsSync(join(dir, "companions", "research-fox", "AGENTS.md"))).toBe(true);
 
     const pinnedCreated = await cmd("companion.create", {
       name: "Pinned Owl",
       slug: "pinned-owl",
+      computerScope: null,
       pinned: true,
     });
     expect(pinnedCreated.status).toBe("accepted");
     const pinnedId = pinnedCreated.result!.companionId!;
+    expect(host.companion.getCompanion(pinnedId)?.computerScope).toBeNull();
 
     // Defaults update invalid reserved slot check
     const badDefaults = await cmd("companion.defaults.update", {
@@ -156,24 +226,7 @@ describe("Stage 1 Companion Core (M1A)", () => {
 
     // Restart Host against the exact same dataDir: MUST remain at 0 Companions (no forced re-bootstrap)
     expect((await cmd("companion.defaults.update", { patch: { permissionMode: "ask" } })).status).toBe("accepted");
-    await host.close();
-    const restarted = createHost(
-      {
-        home: dir,
-        dataDir: join(dir, "host"),
-        personalDir: join(dir, "personal"),
-        companionsDir: join(dir, "companions"),
-        host: "127.0.0.1",
-        port: 0,
-        webDist: null,
-        hostName: "Test Mac",
-      },
-      { adapters: [adapter], probeOnStart: false },
-    );
-    cleanups.push(async () => {
-      await restarted.close();
-    });
-    await restarted.executors.refresh();
+    const restarted = await restart(host, dir, adapter);
     expect(restarted.snapshot().companions).toEqual([]);
     expect(restarted.snapshot().primaryCompanionId).toBeNull();
     expect(restarted.snapshot().companionDefaults?.permissionMode).toBe("ask");

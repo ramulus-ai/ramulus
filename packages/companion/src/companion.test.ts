@@ -108,6 +108,12 @@ describe("@ramulus/companion workspace files, managed AGENTS.md block & collisio
     expect(inserted.content).toContain("Keep personal notes untouched.");
     expect(inserted.content).toContain(COMPANION_MANAGED_BEGIN);
     expect(inserted.content).toContain(COMPANION_MANAGED_END);
+    expect(inserted.content).toContain("companion trigger upsert --type schedule");
+    expect(inserted.content).toContain("Default every new schedule to this Companion");
+    expect(inserted.content).toContain(
+      "`plan create --global` only when the user explicitly requests global Workbench Plans",
+    );
+    expect(inserted.content).toContain("companion watch add");
     expect(inserted.content).toContain("ramulus-genui");
     expect(inserted.content).toContain("fenced `genui` HTML block");
 

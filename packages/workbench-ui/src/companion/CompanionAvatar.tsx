@@ -23,7 +23,8 @@ import { type CSSProperties, memo, useId, useMemo } from "react";
 import { AccessoryGradientDefs, CompanionAccessoriesLayer, DEFAULT_CUSTOM_ANCHORS } from "./accessories.tsx";
 import { useCompanionGaze } from "./companion-attention.ts";
 import { useCompanionAvatarAssetUrls } from "./companion-avatar-assets.ts";
-import { useOrganicBlink } from "./companion-motion.ts";
+import { companionMotionPhaseMs, useLiveCompanionPose, useOrganicBlink } from "./companion-motion.ts";
+import { useCompanionSlice } from "./companion-ref.ts";
 import { PortraitSurface } from "./PortraitSurface.tsx";
 import { preparedSubject, useSubjectMask } from "./portrait-subject.ts";
 import { SPECIES_RIG_META, SpeciesArtwork } from "./species.tsx";
@@ -47,9 +48,9 @@ export interface CompanionAvatarProps {
   squished?: boolean;
   /**
    * Motion tier:
-   * - `"calm"` (default): single-SVG zero-idle-loop rendering for chrome, sidebar lists, message streams,
-   *   and studio grids; uses GPU-composited whole-surface motion only on `running`, `thinking`, `wave`,
-   *   `celebrate`, `patted`, or hover.
+   * - `"calm"` (default): single-SVG rendering for chrome, sidebar lists, message streams, and studio grids;
+   *   compact portraits stay quiet while visible larger portraits keep a restrained idle breath, with richer
+   *   GPU-composited motion on `running`, `thinking`, `wave`, `celebrate`, `patted`, or hover.
    * - `"hero"`: focal showcase stage promoted to a multi-layer GPU-composited head puppet with independent
    *   cushion shadow, left/right ear choreography, 3D head rotation and independent pupil tracking, organic blink, and accessory inertia.
    */
@@ -175,6 +176,15 @@ function resolveSpriteRow(customAvatar: CompanionCustomAvatar, pose: CompanionPo
 
 const defaultSubjectCrop: CompanionAvatarCrop = { mask: "subject", scale: 1, offsetX: 0, offsetY: 0 } as const;
 
+/** Live portraits follow only their owner's turns. Studio previews stay explicitly pose-driven. */
+export const LiveCompanionAvatar = memo(function LiveCompanionAvatar(props: CompanionAvatarProps) {
+  const id = props.companionId;
+  const turns = useCompanionSlice(id, (s) => (id ? s.companionTurns?.[id] : undefined));
+  const pose = useLiveCompanionPose(id ?? "", props.state ?? "idle", turns ?? EMPTY_TURNS);
+  return <CompanionAvatar {...props} state={pose} />;
+});
+const EMPTY_TURNS = [] as const;
+
 export const CompanionAvatar = memo(function CompanionAvatar({
   appearance,
   state = "idle",
@@ -223,7 +233,12 @@ export const CompanionAvatar = memo(function CompanionAvatar({
     [customAvatar?.kind, customAvatar?.hasThumb, presentation, previewUrls?.idle, crop, portraitEyes],
   );
   const compactThumb =
-    compact && !previewUrls?.idle && customAvatar?.hasThumb && !crop.subjectThumb && (crop.sourceThumb || !crop.mask);
+    compact &&
+    (effectivePose === "idle" || customAvatar?.kind === "still") &&
+    !previewUrls?.idle &&
+    customAvatar?.hasThumb &&
+    !crop.subjectThumb &&
+    (crop.sourceThumb || !crop.mask);
   const canBlink =
     active &&
     !patted &&
@@ -255,7 +270,7 @@ export const CompanionAvatar = memo(function CompanionAvatar({
     customAvatar,
     slots: neededSlots,
     previewOverrides: previewUrls,
-    progressive: !compact && !previewUrls && !crop.subjectThumb,
+    progressive: (!compact || !compactThumb) && !previewUrls && !crop.subjectThumb,
   });
 
   const activeSlot = customAvatar ? resolveCustomPoseSlot(effectivePose, customAvatar.slots) : null;
@@ -297,6 +312,7 @@ export const CompanionAvatar = memo(function CompanionAvatar({
   const baseStyle = {
     "--pw": `${size}px`,
     "--companion-glow": palette.glow,
+    "--companion-motion-phase": `${companionMotionPhaseMs(companionId)}ms`,
   } as CSSProperties;
 
   const wrapperClasses = (modeClass: string) =>
@@ -574,6 +590,7 @@ export const CompanionAvatar = memo(function CompanionAvatar({
         <span
           {...heroProps}
           className={wrapperClasses("is-sprite")}
+          data-temperament={motionStyle}
           data-state={effectivePose}
           data-motion={motion}
           data-compact={compact ? "true" : undefined}

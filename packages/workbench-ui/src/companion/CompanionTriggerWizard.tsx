@@ -10,10 +10,12 @@ import type {
   Workspace,
 } from "@ramulus/core";
 import { useState } from "react";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
+import { cadenceText } from "../model/schedule-format.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
+import { newId } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import {
   WizardFacts,
@@ -110,11 +112,18 @@ function defaultCadence(trigger?: CompanionTriggerRule | null): ScheduleCadence 
 interface CompanionTriggerWizardProps {
   companionId: string;
   initialTrigger?: CompanionTriggerRule | null | undefined;
+  initialSource?: SourceType | undefined;
   onCancel: () => void;
   onSaved: () => void;
 }
 
-function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved }: CompanionTriggerWizardProps) {
+function CompanionTriggerWizard({
+  companionId,
+  initialTrigger,
+  initialSource,
+  onCancel,
+  onSaved,
+}: CompanionTriggerWizardProps) {
   const api = useShell();
   const t = useT();
   const { upsertTrigger } = useCompanionTriggers(companionId);
@@ -125,13 +134,20 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
       entry.resource.kind === "mcp",
   );
 
-  const [step, setStep] = useState(0);
+  const locale = useLocale();
+  const newSchedule = !initialTrigger && initialSource === "schedule";
+  const firstStep = newSchedule ? 1 : 0;
+  const [step, setStep] = useState(firstStep);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // The Host upserts by slug. Distinct non-Latin names can otherwise both normalize to "trigger".
+  const [slug] = useState(() => initialTrigger?.slug ?? newId("trigger-"));
   const [title, setTitle] = useState(initialTrigger?.title ?? "");
   const [enabled, setEnabled] = useState(initialTrigger?.enabled ?? true);
-  const [sourceType, setSourceType] = useState<SourceType>(initialTrigger?.source.type ?? "ramulus_event");
+  const [sourceType, setSourceType] = useState<SourceType>(
+    initialTrigger?.source.type ?? initialSource ?? "ramulus_event",
+  );
 
   // Schedule state
   const initCadence = defaultCadence(initialTrigger);
@@ -209,7 +225,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
 
   const steps = [
     { id: "kind", label: t("companion.trigger.step.kind") },
-    { id: "source", label: t("companion.trigger.step.source") },
+    { id: "source", label: t(newSchedule ? "companion.trigger.channel.schedule" : "companion.trigger.step.source") },
     { id: "policy", label: t("companion.trigger.step.policy") },
     { id: "review", label: t("companion.create.stepReview") },
   ];
@@ -319,6 +335,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
 
     const payload: CompanionTriggerRuleInput = {
       ...(initialTrigger?.triggerId ? { triggerId: initialTrigger.triggerId } : {}),
+      slug,
       title: title.trim(),
       enabled,
       source: buildSource(),
@@ -354,9 +371,20 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
     );
   };
 
+  const nameField = (
+    <WizardSection title={t("common.name")}>
+      <input
+        className="input"
+        value={title}
+        aria-label={t("common.name")}
+        placeholder={t(newSchedule ? "companion.triggers.starter.digest.title" : "companion.trigger.new")}
+        onChange={(e) => setTitle(e.target.value)}
+      />
+    </WizardSection>
+  );
   return (
     <div className="companion-wiz-shell">
-      <WizardRail steps={steps} current={step} />
+      <WizardRail steps={steps.slice(firstStep)} current={step - firstStep} />
 
       <WizardStep stepKey={step}>
         {step === 0 && (
@@ -404,14 +432,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
                 </WizardOptionGroup>
               </WizardSection>
             ) : null}
-            <WizardSection title={t("common.name")}>
-              <input
-                className="input"
-                value={title}
-                placeholder={t("companion.trigger.new")}
-                onChange={(e) => setTitle(e.target.value)}
-              />
-            </WizardSection>
+            {nameField}
             <WizardSection title={t("companion.cfg.sources")}>
               <WizardOptionGroup label={t("companion.cfg.sources")}>
                 {SOURCE_TYPES.map((opt) => (
@@ -431,7 +452,7 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
 
         {step === 1 && (
           <>
-            <WizardHead title={t(`companion.trigger.channel.${sourceType}`)} sub={title} />
+            {newSchedule ? nameField : <WizardHead title={t(`companion.trigger.channel.${sourceType}`)} sub={title} />}
 
             {sourceType === "schedule" && (
               <>
@@ -778,6 +799,15 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
               items={[
                 { label: t("common.name"), value: title.trim() || "-" },
                 { label: t("companion.cfg.sources"), value: t(`companion.trigger.channel.${sourceType}`) },
+                ...(sourceType === "schedule"
+                  ? [
+                      {
+                        label: t("companion.trigger.cadence"),
+                        value: cadenceText({ cadence: buildCadence() }, t, locale),
+                      },
+                      { label: t("companion.trigger.timeZone"), value: timeZone },
+                    ]
+                  : []),
                 { label: t("companion.cfg.grants"), value: t(`companion.trigger.grantCap.${grantCap}`) },
                 { label: t("companion.trigger.overlap"), value: t(`companion.trigger.overlap.${overlap}`) },
               ]}
@@ -794,12 +824,12 @@ function CompanionTriggerWizard({ companionId, initialTrigger, onCancel, onSaved
       </WizardStep>
 
       <WizardFooter
-        stepLabel={`${step + 1} / ${steps.length}`}
-        backLabel={step > 0 ? t("companion.wizard.prev") : undefined}
-        onBack={step > 0 ? () => goStep(step - 1) : undefined}
+        stepLabel={`${step - firstStep + 1} / ${steps.length - firstStep}`}
+        backLabel={step > firstStep ? t("companion.wizard.prev") : undefined}
+        onBack={step > firstStep ? () => goStep(step - 1) : undefined}
         backDisabled={saving}
-        cancelLabel={step === 0 ? t("common.cancel") : undefined}
-        onCancel={step === 0 ? onCancel : undefined}
+        cancelLabel={step === firstStep ? t("common.cancel") : undefined}
+        onCancel={step === firstStep ? onCancel : undefined}
         primaryType="button"
         primaryLabel={step < steps.length - 1 ? t("companion.wizard.next") : t("common.save")}
         primaryArrow={step < steps.length - 1}
@@ -816,6 +846,7 @@ export function openCompanionTriggerWizard(
     companionId: string;
     trigger?: CompanionTriggerRule | null;
     initialTrigger?: CompanionTriggerRule | null;
+    initialSource?: SourceType;
     onSaved?: () => void;
   },
 ) {
@@ -825,6 +856,7 @@ export function openCompanionTriggerWizard(
       <CompanionTriggerWizard
         companionId={opts.companionId}
         initialTrigger={existing}
+        initialSource={opts.initialSource}
         onCancel={close}
         onSaved={() => {
           opts.onSaved?.();
@@ -833,7 +865,9 @@ export function openCompanionTriggerWizard(
       />
     ),
     {
-      title: existing ? api.t("companion.trigger.edit") : api.t("companion.trigger.new"),
+      title: existing
+        ? api.t("companion.trigger.edit")
+        : api.t(opts.initialSource === "schedule" ? "companion.panel.newSchedule" : "companion.trigger.new"),
       cls: "wiz",
     },
   );

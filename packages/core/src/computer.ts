@@ -730,7 +730,7 @@ export const DEFAULT_SENSITIVE_APP_BLOCKLIST = [
 
 export const ComputerScope = z
   .object({
-    isolationMode: ComputerIsolationMode.default("background_only"),
+    isolationMode: ComputerIsolationMode.default("allow_foreground"),
     allowedApps: z.array(z.string()).default([]),
     allowedAppsRestricted: z.boolean().default(false),
     blockedApps: z.array(z.string()).default([...DEFAULT_SENSITIVE_APP_BLOCKLIST]),

@@ -2210,7 +2210,7 @@ export function createUiStore(
     companionPeekRunId: null,
     companionTalkTargets: {},
     matterPreview: {},
-    plansSourceFilter: "all",
+    plansSourceFilter: "workbench",
     onboarded: false,
     seenHints: {},
     nav: { stack: [], i: -1 },

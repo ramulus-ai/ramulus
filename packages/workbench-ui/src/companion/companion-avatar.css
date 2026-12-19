@@ -658,7 +658,6 @@
   background: var(--companion-dot-3, var(--brand-accent));
 }
 
-/* Thinking pearls: calm rising porcelain dots */
 .companion-avatar .companion-think-pearl {
   position: absolute;
   display: block;
@@ -954,31 +953,28 @@
     animation: companion-layer-acc-lag 3s ease-in-out -0.25s infinite;
   }
 
-  /* ── 4. RUNNING / WORKING: Composed rhythmic groove nod + alternating ear bounce ── */
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
+  /* The head leads the beat. The ears and accessories settle just after it. */
+  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"]) {
     .companion-puppet-rig {
-    animation: companion-work-groove 1.12s ease-in-out infinite;
-    will-change: transform;
-  }
+      animation: companion-work-groove var(--motion-activity) ease-in-out infinite;
+      will-change: transform;
+    }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
     .companion-layer-ear-l {
-    animation: companion-ear-groove-l 1.12s ease-in-out -0.08s infinite;
-  }
+      animation: companion-ear-groove-l var(--motion-activity) ease-in-out -80ms infinite;
+    }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
     .companion-layer-ear-r {
-    animation: companion-ear-groove-r 1.12s ease-in-out -0.64s infinite;
-  }
+      animation: companion-ear-groove-r var(--motion-activity) ease-in-out -640ms infinite;
+    }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
     .companion-layer-acc {
-    animation: companion-layer-acc-lag 1.12s ease-in-out -0.15s infinite;
-  }
+      animation: companion-layer-acc-lag var(--motion-activity) ease-in-out -150ms infinite;
+    }
 
-  .companion-avatar.is-puppet[data-motion="hero"][data-state="running"]:not([data-temperament="still"])
     .companion-layer-shadow {
-    animation: companion-layer-shadow-work 1.12s ease-in-out infinite;
+      animation: companion-layer-shadow-work var(--motion-activity) ease-in-out infinite;
+    }
   }
 
   /* ── 5. WAITING: Iconic curious head-cock + asymmetric inquisitive ear lift ── */
@@ -1060,14 +1056,54 @@
     animation: companion-acc-bounce 0.76s var(--ease-spring) 1;
   }
 
-  /* ── Calm single-SVG avatars (chrome, lists, stream, studio grids): zero idle loops ── */
+  /* Compact portraits and still images move one surface. Idle chrome stays quiet,
+     while visible non-compact portraits keep a small breathing rhythm. */
+  .companion-avatar:is(
+    .is-still:not([data-state="idle"]),
+    .is-svg[data-motion="calm"],
+    .is-layered-custom[data-motion="calm"]
+  ):not([data-temperament="still"]) {
+    & > :is(.companion-svg, .companion-puppet-rig),
+    & > .companion-portrait-turn > .companion-custom-frame {
+      animation: var(--portrait-motion, none);
+    }
+    &[data-state="idle"]:not([data-compact="true"]) {
+      --portrait-motion: companion-calm-idle 5.6s ease-in-out infinite;
+    }
+    &[data-state="running"] {
+      --portrait-motion: companion-still-bob var(--motion-activity) ease-in-out infinite;
+    }
+    &[data-state="thinking"] {
+      --portrait-motion: companion-think-sway 3s ease-in-out infinite;
+    }
+    &[data-state="listening"] {
+      --portrait-motion: companion-listen-poise var(--motion-activity) ease-in-out both;
+    }
+    &[data-state="waiting"] {
+      --portrait-motion: companion-head-cock-wait calc(2 * var(--motion-activity)) ease-in-out both;
+    }
+    &[data-state="failed"] {
+      --portrait-motion: companion-head-sigh var(--motion-activity) ease-in-out both;
+    }
+    &[data-state="sleeping"][data-motion="hero"] {
+      --portrait-motion: companion-sleep-breathe calc(3 * var(--motion-activity)) ease-in-out infinite;
+    }
+    &:is(.is-patted, [data-state="wave"], [data-state="celebrate"]) {
+      --portrait-motion: companion-still-hop var(--motion-activity) var(--ease-spring) 1;
+    }
+  }
+
+  /* Reserve compositor layers only while work is in progress. */
+  .companion-avatar.is-svg[data-motion="calm"][data-state="thinking"] .companion-svg,
   .companion-avatar.is-svg[data-motion="calm"][data-state="running"] .companion-svg {
-    animation: companion-still-bob 1.2s ease-in-out infinite;
     will-change: transform;
   }
 
-  .companion-avatar.is-svg[data-motion="calm"][data-state="thinking"] .companion-svg {
-    animation: companion-still-bob 1.85s ease-in-out infinite;
+  .companion-avatar.is-svg[data-motion="calm"][data-state="idle"]:not([data-compact="true"]):not(
+      [data-temperament="still"]
+    )
+    .companion-svg {
+    animation-delay: var(--companion-motion-phase, 0ms);
     will-change: transform;
   }
 
@@ -1246,6 +1282,29 @@
   }
   50% {
     transform: translate3d(0, -3.5px, 0) rotate(2.4deg);
+  }
+}
+
+@keyframes companion-calm-idle {
+  0%,
+  100% {
+    transform: translate3d(0, 0.25px, 0) rotate(-0.35deg) scale(1.002, 0.998);
+  }
+  38% {
+    transform: translate3d(0, -1.15px, 0) rotate(0.2deg) scale(0.998, 1.004);
+  }
+  68% {
+    transform: translate3d(0, -0.45px, 0) rotate(0.5deg) scale(1.001, 1);
+  }
+}
+
+@keyframes companion-work-groove {
+  0%,
+  100% {
+    transform: translate3d(0, 1px, 0) rotate(-2.4deg) scale(1.026, 0.974);
+  }
+  50% {
+    transform: translate3d(0, -3%, 0) rotate(2.6deg) scale(0.982, 1.024);
   }
 }
 
@@ -1557,17 +1616,7 @@
     transform: translate3d(0, 0, 0) rotate(-2.8deg);
   }
   50% {
-    transform: translate3d(0, -3px, 0) rotate(4.4deg);
-  }
-}
-
-@keyframes companion-work-groove {
-  0%,
-  100% {
-    transform: translate3d(0, 1px, 0) rotate(-2.4deg) scale(1.026, 0.974);
-  }
-  50% {
-    transform: translate3d(0, -3%, 0) rotate(2.6deg) scale(0.982, 1.024);
+    transform: translate3d(0, -4%, 0) rotate(4.4deg);
   }
 }
 
@@ -1748,6 +1797,7 @@
   }
 }
 
+.companion-avatar[data-motion][data-state][data-temperament="still"] .companion-svg,
 .companion-avatar[data-motion][data-state][data-temperament="still"] :is(span, svg, img, canvas),
 .companion-avatar[data-motion][data-state][data-temperament="still"]::before {
   animation: none;
@@ -1764,8 +1814,6 @@
   .companion-avatar .companion-layer-shadow,
   .companion-avatar .companion-custom-frame,
   .companion-avatar .companion-custom-sheet,
-  .companion-avatar .companion-work-dot,
-  .companion-avatar .companion-think-pearl,
   .companion-avatar .companion-wait-badge,
   .companion-avatar .companion-sleep-z,
   .companion-avatar .companion-fx-spark,

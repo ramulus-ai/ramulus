@@ -1346,6 +1346,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(updateListening);
     };
+    updateListening();
     el.addEventListener("focusin", updateListening);
     el.addEventListener("focusout", onFocusOut);
     return () => {

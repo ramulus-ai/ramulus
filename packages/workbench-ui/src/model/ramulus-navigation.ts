@@ -12,6 +12,7 @@ import {
   isCompanionFsWorkspaceId,
   parseRamulusUri,
   type RamulusUriTarget,
+  type Schedule,
   splitHostScope,
   unscopeIdentifier,
 } from "@ramulus/core";
@@ -59,6 +60,18 @@ export function findDeepLinkCompanion(store: HostStore, companionId: string, hos
 export function findDeepLinkSchedule(store: HostStore, scheduleId: string, hostId?: string) {
   const state = store.getState();
   return state.schedules?.find((s) => matchesId(s.id, scheduleId, hostId, state.host?.id));
+}
+
+/** A shared scheduler ID can identify a Companion rule or a Workspace automation. */
+export function openScheduleTarget(api: ShellApi, scheduleId: string, schedule?: Schedule, beside?: OpenBesideOption) {
+  if (schedule?.target.kind === "companion_trigger") {
+    const { companionId } = schedule.target;
+    const owner = findDeepLinkCompanion(api.host, companionId);
+    if (owner) api.ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(owner) }));
+    openCompanionViewTab(api, "triggers", { companionId, beside: beside ?? false });
+    return;
+  }
+  api.openTab(`schedule:${schedule?.id ?? scheduleId}`, { dest: "plans", ...(beside !== undefined ? { beside } : {}) });
 }
 
 function openFileTabDirect(
@@ -303,7 +316,7 @@ export function openRamulusUri(
       if (target.scheduleId) {
         const matched = findDeepLinkSchedule(store, unscopeIdentifier(target.scheduleId), target.hostId);
         if (target.hostId && !matched) return missingTarget();
-        api.openTab(`schedule:${matched?.id ?? target.scheduleId}`, { dest: "plans", beside: besideOpt });
+        openScheduleTarget(api, target.scheduleId, matched, besideOpt);
       } else {
         api.go("plans");
       }

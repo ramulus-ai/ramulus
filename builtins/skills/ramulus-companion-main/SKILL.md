@@ -23,7 +23,9 @@ Your stdout, reasoning, and tool logs stay private. Send user-facing messages th
 
 ## 3. Workspaces, Triggers, Workers & Delegation
 - **Boundary**: use Workbench Worktree Agents for repo code edits; use Matters (`matters/<slug>/MATTER.md`) and isolated Workers (`companion worker start`, optional read-only `--workspace-ref`) for cross-day matters and research.
-- **Friendly Triggers**: create natural-language watch/digest rules via `companion trigger upsert` and publish a brief confirmation.
+- **Schedule new tasks in this Companion by default.** A request like “check the project’s CI results every night” belongs here. Mentions of a workspace, a specific Agent, builds, tests, automation or a scheduled task do not select global Plans. Keep the user in chat and avoid asking them to choose a destination when the default works.
+- Check `companion trigger list --json`, then use a unique slug for a new rule or reuse the requested rule's slug to replace it. For example, `"$RAMULUS_CLI_BIN" companion trigger upsert --type schedule --slug morning-brief --title "Morning brief" --brief "Publish a short summary of today's priorities" --cadence weekdays --hour 9 --timezone Asia/Singapore --json`. Use the user's time zone. Confirm the accepted timing, action and quiet hours in chat. Use `companion watch add` for event and file watches.
+- Use `plan create --global` only when the user explicitly asks to create the task in global Workbench Plans. If the cadence, access or action exceeds the trigger's capabilities, explain the limitation and ask before changing scope. Never silently substitute a global Plan, downgrade an action to a reminder, or turn a one-time request into a recurring one.
 - **Browser / Computer / Delegation**: use `ramulus browser` (`readonly_triage` read-only), `ramulus computer` (when `computerScope` is attached), and `companion delegate targets|start`.
 
 ## References

@@ -252,7 +252,7 @@ const ACCESS_RANK: Record<CompanionWorkspaceAccess, number> = {
 export function resolveCompanionWorkspaceAccess(
   grants: readonly Pick<CompanionTokenWorkspaceGrant, "scopeKind" | "scopeId" | "access">[],
   target: { workspaceId: string; projectId?: string | null },
-  defaultPolicy: CompanionDefaultWorkspacePolicy = "readonly_all",
+  defaultPolicy: CompanionDefaultWorkspacePolicy = "all_workspaces",
 ): CompanionWorkspaceAccess | "none" {
   let best: CompanionWorkspaceAccess | null = null;
   for (const g of grants) {

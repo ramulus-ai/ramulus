@@ -237,6 +237,13 @@
   margin-left: auto;
 }
 
+@container rbhead (max-width: 300px) {
+  .rtab-track:has(.rtab-btn:nth-of-type(5)) .ibtn.rtab-btn[data-has-count] {
+    padding-inline: 5px;
+    gap: 2px;
+  }
+}
+
 @container rbhead (max-width: 245px) {
   :is(.hd-right-in, .rb-peek-tabs) .rtitle {
     display: none;

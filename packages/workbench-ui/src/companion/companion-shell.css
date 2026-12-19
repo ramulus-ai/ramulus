@@ -46,7 +46,6 @@
 .companion-activity-label[data-tone="error"] .companion-activity-word {
   color: var(--status-error);
 }
-.companion-crumb-companion .companion-work-dots,
 .companion-crumb-companion .companion-wait-badge {
   display: none;
 }
@@ -143,7 +142,7 @@
   flex: none;
 }
 
-.companion-status-dot.is-live::after {
+.companion-status:not([data-tone="working"]) .companion-status-dot.is-live::after {
   content: "";
   position: absolute;
   inset: 0;
@@ -234,8 +233,18 @@
 
 .companion-pin-item {
   position: relative;
-  width: 102px;
-  flex: 0 0 102px;
+  /* One or two pins share the same footprint, even while pinning a second. */
+  flex: 0 0 clamp(102px, calc(50% - 4px), 116px);
+  min-width: 0;
+}
+
+.sbb .companion-pin-item {
+  container: companion-pin / inline-size;
+}
+
+/* The status below the portrait already explains why the Companion is waiting. */
+.companion-pin-face .companion-wait-badge {
+  display: none;
 }
 
 .companion-pin-tile {
@@ -291,7 +300,8 @@
     inset 0 1px 0 var(--chrome-rim);
 }
 
-.companion-pin-tile:focus-visible {
+.companion-pin-tile:focus-visible,
+.sbb .row.companion-row:focus-visible {
   outline: var(--focus-ring-width) solid var(--focus);
   outline-offset: -2px;
 }
@@ -314,6 +324,7 @@
 
 .companion-pin-corner-star {
   position: absolute;
+  z-index: 1;
   right: -2px;
   bottom: -2px;
   width: 19px;
@@ -345,13 +356,16 @@
 
 .companion-pin-unread-badge {
   position: absolute;
-  top: -3px;
-  right: -5px;
+  top: -6px;
+  right: 2px;
   border: 2px solid var(--chrome-dot-ring);
 }
 
-.companion-pin-tile[aria-current="page"] .companion-pin-unread-badge {
-  border-color: var(--chrome-dot-ring);
+/* Keep the count clear of the upper-right menu in a narrow sidebar. */
+@container companion-pin (width < 116px) {
+  .companion-pin-unread-badge {
+    right: 9px;
+  }
 }
 
 .companion-pin-copy {
@@ -377,14 +391,14 @@
   font-weight: 600;
   line-height: 1.25;
   color: var(--text);
-  max-width: 86px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .companion-pin-sub {
-  max-width: 86px;
+  max-width: 100%;
   font-size: var(--text-micro);
   line-height: 1.2;
   color: var(--secondary);
@@ -394,7 +408,7 @@
 }
 
 .companion-pin-status {
-  max-width: 88px;
+  max-width: 100%;
 }
 
 .companion-pin-act {
@@ -463,6 +477,8 @@
 
 :root[data-pointer="coarse"] .companion-pin-act.is-more {
   opacity: 0.72;
+  pointer-events: auto;
+  transform: none;
 }
 
 :root[data-pointer="coarse"] .companion-pin-act.is-more::after {
@@ -506,14 +522,19 @@
 }
 
 .companion-host .sh .t {
-  flex: 0 1 auto;
+  flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
 }
 
-.companion-host .sh .companion-status {
+.sbb .companion-host .sh .companion-status {
+  max-width: 42%;
+  margin-inline: 4px;
+  padding: 4px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--chrome-pill);
   letter-spacing: 0;
   font-weight: 500;
 }
@@ -560,30 +581,16 @@
   place-items: center;
 }
 
-/* Hover action overlay with gradient fade (keeps row text rock-steady like ramulbot) */
+/* Keep actions on the same selection surface. Reserve their space only while exposed. */
 .companion-row-acts {
-  --row-act-bg: var(--hover);
   position: absolute;
-  inset-block: 1px;
-  right: 1px;
-  z-index: 2;
+  right: 8px;
   display: flex;
   align-items: center;
-  gap: 2px;
-  padding: 0 6px 0 20px;
-  border-radius: 0 calc(var(--radius-control) - 1px) calc(var(--radius-control) - 1px) 0;
-  background: linear-gradient(to right, transparent 0%, var(--row-act-bg) 20px, var(--row-act-bg) 100%);
+  gap: 4px;
   opacity: 0;
   pointer-events: none;
   transition: opacity var(--motion-feedback) var(--ease-standard);
-}
-
-.companion-row-acts[data-active="true"] {
-  --row-act-bg: var(--chrome-float);
-}
-
-:root[data-appearance="dark"] .companion-row-acts[data-active="true"] {
-  --row-act-bg: var(--chrome-float);
 }
 
 .companion-row-pin-btn {
@@ -609,11 +616,14 @@
     opacity: 1;
     pointer-events: auto;
   }
-  .companion-row-wrap:hover .companion-row-status,
-  .companion-row-wrap:focus-within .companion-row-status,
-  .companion-row-wrap:hover .companion-row-time,
-  .companion-row-wrap:focus-within .companion-row-time {
-    opacity: 0;
+  :root:not([data-pointer="coarse"]) .sbb .companion-row-wrap:is(:hover, :focus-within) .companion-row-copy {
+    padding-right: 56px;
+  }
+  :root:not([data-pointer="coarse"])
+    .sbb
+    .companion-row-wrap:is(:hover, :focus-within)
+    :is(.companion-row-status, .companion-row-time) {
+    display: none;
   }
   .companion-row-pin-btn:hover {
     background: var(--surface);
@@ -623,41 +633,6 @@
     background: var(--surface);
     color: var(--text);
   }
-}
-
-@media (hover: none), (pointer: coarse) {
-  .companion-row-acts {
-    display: none;
-  }
-  .companion-row-touch-more {
-    display: inline-grid;
-    min-width: 36px;
-    min-height: 44px;
-  }
-}
-
-:root[data-pointer="coarse"] .companion-row-acts {
-  display: none;
-}
-
-:root[data-pointer="coarse"] .companion-row-touch-more {
-  display: inline-grid;
-  min-width: 36px;
-  min-height: 44px;
-}
-
-@media (hover: none), (pointer: coarse) {
-  .sbb .row.companion-row {
-    padding-right: 40px;
-  }
-}
-
-:root[data-pointer="coarse"] .sbb .row.companion-row {
-  padding-right: 40px;
-}
-
-.companion-row-status {
-  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
 
 .sbb .row.companion-row {
@@ -673,6 +648,46 @@
     background var(--motion-feedback) var(--ease-standard),
     border-color var(--motion-feedback) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-spring);
+}
+
+@media (hover: none), (pointer: coarse) {
+  .companion-row-acts {
+    display: none;
+  }
+  .companion-row-touch-more {
+    display: inline-grid;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+:root[data-pointer="coarse"] .companion-row-acts {
+  display: none;
+}
+
+:root[data-pointer="coarse"] .companion-row-touch-more {
+  display: inline-grid;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .sbb .companion-host .sh .companion-host-add {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .sbb .row.companion-row {
+    padding-right: 50px;
+  }
+}
+
+:root[data-pointer="coarse"] .sbb .row.companion-row {
+  padding-right: 50px;
+}
+
+:root[data-pointer="coarse"] .sbb .companion-host .sh .companion-host-add {
+  min-width: 44px;
+  min-height: 44px;
 }
 
 .sbb .row.companion-row[aria-current="page"] {
@@ -716,7 +731,7 @@
 }
 
 .companion-row-top .companion-status {
-  max-width: 56%;
+  max-width: 46%;
 }
 
 .companion-row-preview {
@@ -729,6 +744,10 @@
 }
 
 .companion-row-preview b {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   flex: none;
   font-weight: 600;
   color: var(--text);
@@ -740,10 +759,6 @@
 
 .companion-row-preview[data-tone="queued"] {
   color: var(--status-attention);
-}
-
-.companion-row-preview[data-tone="empty"] {
-  color: var(--tertiary);
 }
 
 .companion-row-preview .i {

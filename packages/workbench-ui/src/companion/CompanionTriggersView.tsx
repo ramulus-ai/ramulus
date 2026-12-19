@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { cadenceText } from "../model/schedule-format.ts";
 import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -32,15 +33,14 @@ function formatShortDate(ts: number, locale?: string): string {
   }
 }
 
-function formatTriggerSourceDetail(source: CompanionTriggerRule["source"]): string {
-  const pad2 = (n: number) => String(n).padStart(2, "0");
+function formatTriggerSourceDetail(
+  source: CompanionTriggerRule["source"],
+  t: ReturnType<typeof useT>,
+  locale: string,
+): string {
   switch (source.type) {
-    case "schedule": {
-      const c = source.cadence;
-      const clock = "hour" in c ? `${pad2(c.hour)}:${pad2(c.minute)}` : `:${pad2(c.minute)}`;
-      const base = c.kind === "weekly" ? `weekly(d${c.weekday}) ${clock}` : `${c.kind} ${clock}`;
-      return `${base} · ${source.timeZone}`;
-    }
+    case "schedule":
+      return `${cadenceText(source, t, locale)} · ${source.timeZone}`;
     case "filesystem":
       return `${source.basePath} (${source.globs.join(", ")})`;
     case "ramulus_event":
@@ -114,8 +114,8 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
       else webhook.push(rule);
     }
     return [
+      { key: "schedule", label: t("companion.panel.schedules"), items: schedule },
       { key: "watch", label: t("companion.triggers.group.watch"), items: watch },
-      { key: "schedule", label: t("companion.trigger.channel.schedule"), items: schedule },
       { key: "webhook", label: t("companion.triggers.group.webhook"), items: webhook },
     ];
   }, [t, triggers]);
@@ -197,10 +197,9 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
           <div>
             <div className="eyebrow">
               <Icon name="bolt" cls="xs" />
-              <span>{t("companion.view.triggers")}</span>
+              <span>{companion.name}</span>
             </div>
             <h1>{t("companion.triggers")}</h1>
-            <p className="lead">{t("companion.triggers.plansBoundary")}</p>
           </div>
           <div className="companion-page-head-acts">
             <button type="button" className="btn sm" onClick={() => void refresh()}>
@@ -268,7 +267,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
                   ) : (
                     group.items.map((rule) => {
                       const testerOpen = openTesterId === rule.triggerId;
-                      const sourceDetail = formatTriggerSourceDetail(rule.source);
+                      const sourceDetail = formatTriggerSourceDetail(rule.source, t, locale);
 
                       return (
                         <article key={rule.triggerId} className="companion-trigger-card">
@@ -459,7 +458,7 @@ export function CompanionTriggersView({ companionRef }: CompanionTriggersViewPro
             </button>
           </div>
           {runs.length === 0 ? (
-            <div className="empty-note">{t("companion.trigger.empty")}</div>
+            <div className="empty-note">{t("plans.noRuns")}</div>
           ) : (
             <div className="companion-audit-list">
               {runs.slice(0, 20).map((run: CompanionTriggerRun) => (

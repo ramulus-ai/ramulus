@@ -4,6 +4,7 @@ import "./new-agent-orchestration.css";
 import type { HostStore } from "@ramulus/client";
 import {
   type AccountPool,
+  type Agent,
   type AgentProfile,
   type BuiltinSkillsPolicy,
   builtinSkillsPoliciesEqual,
@@ -28,7 +29,7 @@ import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { AgentMark, BrandEmblem, ExecLogo, Icon } from "../icons.tsx";
 import { permissionHostKey, useHostPermissionPrefs } from "../model/host-permission-settings.ts";
-import { isRemote } from "../model/tree.ts";
+import { agentForList, isRemote } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { canManageAgentAuth, canManageAgentSoftware } from "../settings/agents/use-agent-software.ts";
 import { useShell, useTabHidden } from "../shell/context.ts";
@@ -160,6 +161,15 @@ function firstPromptFromSubmission(submission: DraftSubmission | undefined, tabK
     ...(attachments ? { attachments } : {}),
     startedAt: submission.sentAt ?? Date.now(),
   };
+}
+
+// Host snapshots and incremental events can deliver the same candidates in different orders.
+function newerLead(current: Agent | undefined, candidate: Agent) {
+  return !current ||
+    candidate.createdAt > current.createdAt ||
+    (candidate.createdAt === current.createdAt && candidate.id < current.id)
+    ? candidate
+    : current;
 }
 
 const EMPTY_PROFILES: readonly AgentProfile[] = [];
@@ -622,21 +632,25 @@ export function NewAgentDraft({
   };
 
   // leads read from this Workspace's own state; a lead about an existing Agent opens it
-  const here = agents.filter((a) => a.workspaceId === ws.id && !a.archived);
-  const need = here.find((a) => a.attention);
-  const idle = here.find((a) => a.state === "idle" && !a.parentId && a.id !== need?.id);
+  let need: Agent | undefined;
+  let idle: Agent | undefined;
+  for (const agent of agents) {
+    if (agent.workspaceId !== ws.id || agent.archived) continue;
+    if (agent.attention) need = newerLead(need, agent);
+    else if (agent.state === "idle" && !agent.parentId) idle = newerLead(idle, agent);
+  }
   const leads = [
     need
       ? {
-          key: `n-${need.id}`,
-          mark: need,
+          slot: "attention",
+          mark: agentForList(need),
           html: t(`draft.lead.${need.attention ?? "approval"}` as "draft.lead.approval", { title: need.title }),
           open: need.id,
         }
       : null,
     idle
       ? {
-          key: `i-${idle.id}`,
+          slot: "resume",
           mark: idle,
           html: t("draft.lead.idle", { title: idle.title, exec: label.execName(idle.executor) }),
           open: idle.id,
@@ -1339,10 +1353,16 @@ export function NewAgentDraft({
   );
 
   const leadsEl =
-    !openingPrompt && leads.length ? (
-      <fieldset className="starters" aria-label={t("draft.starters")}>
+    !openingPrompt && (!isMobileHub || leads.length > 0) ? (
+      <fieldset className="starters" aria-hidden={leads.length === 0 || undefined} aria-label={t("draft.starters")}>
         {leads.map((l) => (
-          <button key={l.key} type="button" className="starter" onClick={() => api.openTab(agentKey(l.open))}>
+          <button
+            key={l.open}
+            data-slot={l.slot}
+            type="button"
+            className="starter"
+            onClick={() => api.openTab(agentKey(l.open))}
+          >
             <AgentMark agent={l.mark} label={label.mark(l.mark)} stateLabel={label.state(l.mark)} />
             <span className="ell">{l.html}</span>
             <Icon name="arrowDiag" cls="sm go" />

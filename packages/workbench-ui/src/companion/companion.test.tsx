@@ -22,6 +22,7 @@ import { plansDestination } from "../destinations/plans.tsx";
 import { createFixtureClient, type FixtureClient } from "../fixtures/index.ts";
 import { HostProvider, useHostTree } from "../host.tsx";
 import { I18nProvider, type T } from "../i18n.tsx";
+import { cadenceText } from "../model/schedule-format.ts";
 import { isSettingPageId, searchSettings } from "../settings/registry.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { FormTierContext, ShellContext } from "../shell/context.ts";
@@ -38,12 +39,30 @@ import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
+import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
+import { setCompanionComposerListening } from "./companion-motion.ts";
+import { isCompanionComputerSession } from "./companion-ref.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
 import { companionProgressLabel, filterVisibleStreamMessages } from "./companion-transcript.ts";
-import { foregroundCompanionTurn, resolveCompanionDisplayStatus, resolveForegroundPhase } from "./display-status.ts";
+import {
+  foregroundCompanionTurn,
+  resolveCompanionDisplayStatus,
+  resolveForegroundPhase,
+  turnActionKey,
+} from "./display-status.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
-import { useCompanionStream, useCompanionVoice } from "./use-companion.ts";
+import { useCompanionActions, useCompanionStream, useCompanionVoice } from "./use-companion.ts";
+
+it("isolates Companion computer sessions by Host and owner while keeping manual sessions available", () => {
+  const visible = (id: string, agentId: string | null) => isCompanionComputerSession({ id, agentId }, "remote~owl");
+  expect(visible("remote~s", "remote~companion%3Aowl")).toBe(true);
+  expect(visible("remote~s", null)).toBe(true);
+  expect(visible("remote~s", "remote~companion%3Aotter")).toBe(false);
+  expect(visible("remote~s", "remote~a-scroll")).toBe(false);
+  expect(visible("s", null)).toBe(false);
+  expect(visible("other~s", "other~companion%3Aowl")).toBe(false);
+});
 
 const disposers: (() => void)[] = [];
 
@@ -230,6 +249,18 @@ describe("CompanionAvatar layered SVG engine", () => {
   });
 });
 
+it("formats a scheduled Companion reminder with its weekday and time in the current locale", () => {
+  const source = { cadence: { kind: "weekly", weekday: 3, hour: 10, minute: 0 } } as const;
+  for (const [locale, expected] of [
+    ["zh-CN", "每周三 10:00"],
+    ["en", "Wednesday at 10:00"],
+  ] as const) {
+    const i18n = createI18n(locale);
+    const t: T = (key, values) => translate(i18n, key, values);
+    expect(cadenceText(source, t, locale)).toBe(expected);
+  }
+});
+
 describe("Plans destination All / Workbench / Companion source filter", () => {
   it("renders Companion schedules and filters between All, Workbench, and Companion cleanly", async () => {
     // Load the lazy Plans module before mounting the source-filter interaction.
@@ -255,7 +286,9 @@ describe("Plans destination All / Workbench / Companion source filter", () => {
     await waitFor(() => expect(ctx.host.getState().schedules.length).toBeGreaterThanOrEqual(2));
     const main = screen.getByTestId("plans-main");
     await waitFor(() => expect(within(main).getByText("夜间主分支回归巡检")).toBeTruthy());
-    expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
+    expect(ctx.ui.getState().plansSourceFilter).toBe("workbench");
+    expect(within(main).queryByText("Ramulus 每日晨报简报")).toBeNull();
+    expect(within(screen.getByTestId("plans-sidebar")).queryByText("Ramulus 每日晨报简报")).toBeNull();
 
     // Filter to Companion only
     fireEvent.click(within(main).getByRole("button", { name: "Companion" }));
@@ -339,6 +372,90 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(compactActivity("Checking the last detail", "Working")).toBe("Working");
   });
 
+  it("labels queued and running work as progress and keeps past messages inspectable", () => {
+    for (const status of ["queued", "running"] as const) expect(turnActionKey(status)).toBe("companion.turn.progress");
+    for (const status of ["completed", "failed", "cancelled", "unknown", undefined] as const) {
+      expect(turnActionKey(status)).toBe("companion.turn.detail");
+    }
+  });
+
+  it("reuses an existing progress tab when revisiting the same reply", () => {
+    const key = "companion-turn:one|first";
+    const group = createGroup(["companion-talk:one", key]);
+    function History() {
+      const { peekRun } = useCompanionActions();
+      return (
+        <>
+          <button type="button" onClick={() => peekRun("first", "one")}>
+            Revisit
+          </button>
+          <button type="button" onClick={() => peekRun("second", "one")}>
+            Open another
+          </button>
+        </>
+      );
+    }
+    const ctx = mountWithShell(({ api }) => {
+      api.group = () => group;
+      return <History />;
+    });
+    fireEvent.click(screen.getByText("Revisit"));
+    expect(ctx.openTab).toHaveBeenLastCalledWith(key, { dest: "companion", beside: false });
+    fireEvent.click(screen.getByText("Open another"));
+    expect(ctx.openTab).toHaveBeenLastCalledWith("companion-turn:one|second", { dest: "companion", beside: true });
+  });
+
+  it("opens the current pane's conversation menu from the portrait and scopes details to the active turn", async () => {
+    const search = vi.fn();
+    function Talk() {
+      const companion = useHostTree((s) => s.companions[0]);
+      const [busy, setBusy] = useState(false);
+      if (!companion) return null;
+      return (
+        <>
+          <CompanionTalkCapsule
+            companion={{ ...companion, blockingCount: 0, activeWorkerCount: 0, activeDelegationCount: 0 }}
+            turns={[]}
+            phase={
+              busy
+                ? {
+                    type: "companion.phase",
+                    phase: "thinking",
+                    companionId: companion.companionId,
+                    turnId: "turn-capsule",
+                    startedAt: Date.now(),
+                  }
+                : null
+            }
+            online
+            quiet={false}
+            pendingPermissions={0}
+            onSearch={search}
+          />
+          <button type="button" onClick={() => setBusy(true)}>
+            start
+          </button>
+        </>
+      );
+    }
+    const ctx = mountWithShell(() => <Talk />);
+    const capsule = await screen.findByRole("button", { name: /Ramulus/ });
+    expect(capsule.getAttribute("aria-haspopup")).toBe("menu");
+    expect(capsule.textContent).toContain("Ramulus");
+    const eyes = capsule.querySelector(".companion-layer-eyes");
+    expect(eyes).toBeTruthy();
+    fireEvent.click(capsule.querySelector(".companion-avatar")!);
+    const find = await screen.findByRole("menuitem", { name: "搜索对话" });
+    expect(screen.queryByRole("menuitem", { name: /查看进度/ })).toBeNull();
+    fireEvent.click(find);
+    expect(search).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByText("start"));
+    expect(capsule.querySelector('.companion-avatar[data-state="thinking"] .companion-layer-eyes')).toBe(eyes);
+    fireEvent.click(capsule);
+    fireEvent.click(await screen.findByRole("menuitem", { name: /查看进度/ }));
+    expect(ctx.openTab).toHaveBeenCalledWith(expect.stringContaining("turn-capsule"), { dest: "companion" });
+  });
+
   it("replaces the name with the public phase and keeps tool details out of the conversation", async () => {
     const backToInbox = vi.fn();
     const search = vi.fn();
@@ -368,7 +485,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
                   }
                 : null
             }
-            hostState={{ connection: "live" }}
+            online
             pendingPermissions={0}
             quiet={false}
             voice={voice}
@@ -438,6 +555,17 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       updatedAt: 0,
     };
 
+    expect(
+      resolveCompanionDisplayStatus(base, {
+        phase: {
+          type: "companion.phase",
+          companionId: base.companionId,
+          turnId: "queued",
+          phase: "queued",
+          startedAt: 1,
+        },
+      }),
+    ).toMatchObject({ labelKey: "companion.phase.queued", pose: "idle", live: false });
     expect(resolveCompanionDisplayStatus(base)).toMatchObject({ tone: "ready", announce: false, pose: "idle" });
     expect(resolveCompanionDisplayStatus(base, { quiet: true })).toMatchObject({
       tone: "ready",
@@ -545,6 +673,33 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(ctx.openTab).not.toHaveBeenCalled();
   });
 
+  it("creates distinct Chinese schedules directly from Overview and stays in Companion", async () => {
+    const ctx = mountWithShell(() => (
+      <CompanionPanel tab="overview" activeKey="companion-talk:companion-ramulus" seat="dock" />
+    ));
+    expect(await screen.findByText("定时任务")).toBeTruthy();
+    const titles = ["晨间项目进度", "下午进度回顾"];
+    for (const title of titles) {
+      fireEvent.click(await screen.findByRole("button", { name: "新建定时任务" }));
+      const name = await screen.findByRole("textbox", { name: "名称" });
+      const wizard = within(name.closest<HTMLElement>(".companion-wiz-shell")!);
+      expect(wizard.getByText("触发频率")).toBeTruthy();
+      expect(wizard.queryByText("Webhook")).toBeNull();
+      fireEvent.change(name, { target: { value: title } });
+      fireEvent.click(wizard.getByText("下一步"));
+      fireEvent.click(wizard.getByText("下一步"));
+      expect(wizard.getByText(/每天 09:00/)).toBeTruthy();
+      fireEvent.click(wizard.getByText("保存"));
+      await waitFor(() => expect(document.querySelector(".companion-wiz-shell")).toBeNull());
+    }
+    await waitFor(() => {
+      const triggers = ctx.host.getState().companionTriggers?.["companion-ramulus"] ?? [];
+      const created = triggers.filter((rule) => titles.includes(rule.title) && rule.source.type === "schedule");
+      expect(new Set(created.map((rule) => rule.slug)).size).toBe(2);
+    });
+    expect(ctx.go).not.toHaveBeenCalledWith("plans");
+  });
+
   it("lists Companions by Host with status and previews, switches Companions, renders Workbench-native Crumb/TopActions, and reuses Workbench FilesPanel in CompanionPanel", async () => {
     const Crumb = companionDestination.Crumb;
     const TopActions = companionDestination.TopActions;
@@ -574,8 +729,18 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(pinnedTile).toBeTruthy();
     expect(document.querySelector(".companion-pin-shelf")).not.toBeNull();
     const owlRow = await screen.findByRole("button", { name: "Owl · 代码审阅 · 处理中" });
+    expect(owlRow.querySelector('.companion-avatar[data-state="running"][data-motion="calm"]')).not.toBeNull();
+    expect(owlRow.querySelectorAll(".companion-work-dot")).toHaveLength(3);
     expect(owlRow.querySelector(".companion-row-preview-text")?.textContent?.trim()).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Otter · 值守官" })).toBeTruthy();
+    const otterRow = screen.getByRole("button", { name: "Otter · 值守官" });
+    act(() => setCompanionComposerListening("companion-otter", true));
+    try {
+      expect(otterRow.querySelector('.companion-avatar[data-state="listening"]')).toBeTruthy();
+      expect(owlRow.querySelector('.companion-avatar[data-state="running"]')).toBeTruthy();
+    } finally {
+      act(() => setCompanionComposerListening("companion-otter", false));
+    }
+    expect(otterRow.querySelector('.companion-avatar[data-state="idle"]')).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Owl · 代码审阅 · 更多操作" }).length).toBeGreaterThanOrEqual(1);
 
     // 1-click pinning promotes any Companion into the top showcase; Primary Companion can also unpin freely.
@@ -597,31 +762,39 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl"));
     expect(ctx.ui.getState().companionPeekRunId).toBeNull();
     expect(owlRowAgain.getAttribute("aria-current")).toBe("page");
+    expect(owlRowAgain.querySelector('[data-state="running"] .companion-puppet-rig')).not.toBeNull();
+    expect(pinnedRamulus.querySelector(".companion-layer-eyes")).not.toBeNull();
+    fireEvent.click(otterRow);
+    await waitFor(() => expect(otterRow.getAttribute("aria-current")).toBe("page"));
+    expect(otterRow.querySelector('[data-state="idle"] .companion-layer-eyes')).not.toBeNull();
     fireEvent.click(pinnedRamulus);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-ramulus"));
+    expect(owlRowAgain.querySelector(".companion-puppet-rig")).toBeNull();
 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
     fireEvent.click(studioBtn);
     expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
-    // Extra details use the Overview stack rather than adding more tabs.
-    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "work", "files"]);
+    // The inspector keeps Overview, Projects, and Files. Matters and Computer stay in Overview.
+    expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual(["overview", "workspaces", "files"]);
 
     // Overview: Compact Companion header + Needs you leads (with live Delegation Handoff Card), then In progress with Workers.
     await screen.findByText("需要你");
-    await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
-
-    // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
-    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
-    await screen.findByText("发出的委派");
+    expect(screen.queryByText("工作区 Diff 归纳")).toBeNull();
+    expect(screen.getByRole("button", { name: "新建定时任务" })).toBeTruthy();
+    expect(screen.getByText("电脑操控")).toBeTruthy();
+    fireEvent.click(screen.getByText("电脑操控"));
+    expect(ctx.go).toHaveBeenCalledWith("computer");
+    fireEvent.click(await screen.findByText("审阅发布前中英文文档对齐"));
+    expect(await screen.findByText("前往 Owl · 代码审阅")).toBeTruthy();
 
     // Memory & Watches tab exposes strictly private Memory + 4 KiB budget + friendly Watches directly.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "memory" } }));
     await screen.findByText("仅此伙伴私有");
 
-    // Files & Computer: reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
+    // Files reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
     await screen.findByText("AGENTS.md");
     await screen.findByText("SOUL.md");
@@ -638,14 +811,6 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       "file:companionfs_companion-ramulus:AGENTS.md",
       expect.objectContaining({ dest: "companion" }),
     );
-
-    // Computer subtab inside Files & Computer: session-first visual thumbnails, single switch toggle, and zero static rate-limit clutter.
-    fireEvent.click(screen.getByRole("button", { name: "电脑操控" }));
-    const compSwitch = await screen.findByRole("switch", { name: /电脑操控/ });
-    expect(document.querySelector(".companion-comp-thumb")).not.toBeNull();
-    fireEvent.click(compSwitch);
-    await waitFor(() => expect(compSwitch.getAttribute("aria-checked")).toBe("true"));
-    expect(screen.queryByText(/次\/分/)).toBeNull();
 
     // Legacy persisted `capabilities` tab falls back cleanly to Overview without exposing workspace grant clutter.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "capabilities" } }));
@@ -863,7 +1028,8 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
               reload={stream.reload}
               scrollAnchorSeq={null}
               setScrollAnchorSeq={stream.setScrollAnchorSeq}
-              activity="replying"
+              activity="thinking"
+              progress="Checking reports"
               outbox={outboxItems}
               disconnectNoticeVisible={showDisconnect}
               voice={voice}
@@ -885,6 +1051,11 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
       expect(document.querySelector(".companion-stream-wrap .jump.is-live")?.textContent).toBe(
         "Replying · jump to latest",
       );
+      const feedback = document.querySelector(".companion-reply-status");
+      expect(feedback?.querySelector(".companion-avatar")).toBeNull();
+      expect(feedback?.querySelectorAll(".companion-typing-bubble .companion-stream-dots > span")).toHaveLength(3);
+      expect(feedback?.textContent).toBe("Checking reports");
+      expect(feedback?.closest(".companion-vrow")).toBeNull();
       expect(document.querySelector(".companion-milestones")).toBeNull();
       expect(document.querySelector(".companion-milestones-toggle")).toBeNull();
       expect(document.querySelector('[data-row-key="pm-ram-2"]')).toBeNull();
@@ -915,11 +1086,14 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
         startedAt: 1,
       };
       const progress = { ...baseMessages[1]!, text: "**Checking**\nreports" };
-      expect(companionProgressLabel(phase, progress)).toBe("Checking reports");
-      expect(companionProgressLabel({ ...phase, turnId: "other" }, progress)).toBe("");
-      expect(companionProgressLabel({ ...phase, phase: "waiting" }, progress)).toBe("");
-      expect(companionProgressLabel(phase, question)).toBe("");
-      expect(companionProgressLabel(phase, baseMessages[2])).toBe("");
+      const followUp = { ...baseMessages[0]!, turnId: "next", seq: 6 };
+      expect(companionProgressLabel(phase, [baseMessages[1]!, progress, followUp])).toBe("Checking reports");
+      expect(companionProgressLabel({ ...phase, phase: "queued" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, companionId: "other" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, turnId: "other" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, phase: "waiting" }, [progress])).toBe("");
+      expect(companionProgressLabel(phase, [progress, question])).toBe("");
+      expect(companionProgressLabel(phase, [progress, baseMessages[2]!, followUp])).toBe("");
 
       // Outbox card exposes Reconcile, Retry, and Dismiss actions
       expect(screen.getByText("Queued follow-up check")).toBeTruthy();
@@ -938,7 +1112,7 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
       ).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "trigger-reconnect-notice" }));
       expect(screen.getByText("Reconnecting to Host… showing cached messages")).toBeTruthy();
-      expect(document.querySelector(".companion-typing-row, .companion-phase-row")).toBeNull();
+      expect(document.querySelector(".companion-reply-status")).toBeNull();
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
@@ -1630,7 +1804,8 @@ describe("Companion mode UX overhaul regressions", () => {
     // Compact Companion Header + ZERO 2x2 Bento tiles + Recent Turns card
     expect(document.querySelector(".companion-hero-card.is-compact")).not.toBeNull();
     expect(document.querySelectorAll(".companion-bento-tile")).toHaveLength(0);
-    expect(document.querySelector(".companion-turns-card")).not.toBeNull();
+    expect(await screen.findByRole("button", { name: /Schedules/ })).toBeTruthy();
+    expect(document.querySelector(".companion-orow-spin")).toBeNull();
 
     cleanup();
 
@@ -1667,7 +1842,8 @@ describe("Companion mode UX overhaul regressions", () => {
     expect(document.querySelectorAll(".companion-cfg-nav-pill")).toHaveLength(0);
     expect(screen.getAllByRole("button", { name: "Reset session" })).toHaveLength(1);
     expect(screen.getByText("Workspace access")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Allow all workspaces" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Allow all workspaces" })).toBeNull();
+    expect(screen.getByText("All workspaces")).toBeTruthy();
 
     // Reuses shared PermissionModeCards radio group (read-only / ask / auto / full)
     const permGroup = screen.getByRole("radiogroup", { name: "Default permission mode" });

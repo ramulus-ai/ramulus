@@ -7,6 +7,8 @@ domain: plans
 
 # Ramulus Plans & Scheduled Runs
 
+In Companion, create new schedules with `companion trigger upsert --type schedule` by default, including project and CI tasks. Use `plan create --global` only when the user explicitly requests global Workbench Plans. If the Companion trigger cannot fulfill the request, explain the limitation before proposing a change of scope.
+
 Plans support hourly, daily, weekday and weekly schedules. An enabled Plan can also be run immediately. There is no one-time future cadence.
 
 ## Choose one action

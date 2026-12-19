@@ -8,7 +8,9 @@ import {
   type CompanionStreamPhase,
   type CompanionSummary,
   type CompanionTurn,
+  type ComputerSession,
   DEFAULT_COMPANION_APPEARANCE,
+  splitHostScope,
 } from "@ramulus/core";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
@@ -22,6 +24,15 @@ const EMPTY_TURNS: readonly CompanionTurn[] = [];
 export function rawCompanionId(companionId: string): string {
   const split = companionId.indexOf("~");
   return split >= 0 ? decodeURIComponent(companionId.slice(split + 1)) : companionId;
+}
+
+/** Include manual sessions on this Host and sessions explicitly owned by this Companion. */
+export function isCompanionComputerSession(session: Pick<ComputerSession, "id" | "agentId">, companionId: string) {
+  const owner = splitHostScope(companionId);
+  if (splitHostScope(session.id).sourceKey !== owner.sourceKey) return false;
+  if (!session.agentId) return true;
+  const actor = splitHostScope(session.agentId);
+  return actor.sourceKey === owner.sourceKey && actor.rawId === `companion:${owner.rawId}`;
 }
 
 /** Builds a canonical `CompanionRef` from a `CompanionSummary` or `CompanionInstanceConfig`. */
@@ -120,6 +131,28 @@ export function useCompanionPhase(companionId: string | null | undefined) {
   return useMemo(() => resolveForegroundPhase(turn, phase), [turn, phase]);
 }
 
+/** Keep chrome, conversation and inspector on the same Host and permission state. */
+export function useCompanionPresence(companion: CompanionSummary | null | undefined) {
+  const id = companion?.companionId;
+  const config = useCompanionSlice(id, (s) => (id ? (s.companionConfigs?.[id] ?? null) : null));
+  const pendingPermissions = useCompanionSlice(id, (s) => (id ? (s.companionPermissions?.[id]?.length ?? 0) : 0));
+  const phase = useCompanionPhase(id);
+  const online = useHostTree((s) => {
+    if (!companion) return true;
+    const source = s.hostSources?.find((item) => item.host?.id === companion.hostId || item.key === companion.hostId);
+    return source
+      ? source.enabled && source.connection === "live"
+      : s.host?.id === companion.hostId && s.connection === "live";
+  });
+  const status = resolveCompanionDisplayStatus(companion, {
+    phase,
+    connection: online ? "live" : "offline",
+    quiet: Boolean(config?.quiet),
+    pendingPermissions,
+  });
+  return { config, pendingPermissions, phase, status };
+}
+
 export interface CompanionChromeSummary {
   companion: CompanionSummary | null;
   primaryCompanion: CompanionSummary | null;
@@ -156,11 +189,10 @@ export function useCompanionChromeSummary(targetRef?: CompanionRef | null): Comp
     );
   }, [allCompanions, primaryCompanion, primaryCompanionId, selectedRef, targetRef]);
 
-  const effectiveCompanionId = effectiveCompanion?.companionId ?? null;
-  const config = useCompanionSlice(effectiveCompanionId, (s) =>
-    effectiveCompanionId ? (s.companionConfigs?.[effectiveCompanionId] ?? null) : null,
-  );
-  const livePhase = useCompanionPhase(effectiveCompanionId);
+  const {
+    config,
+    status: { pose },
+  } = useCompanionPresence(effectiveCompanion);
 
   return useMemo(() => {
     const appearance = effectiveCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE;
@@ -172,7 +204,6 @@ export function useCompanionChromeSummary(targetRef?: CompanionRef | null): Comp
       effectiveCompanion &&
         (effectiveCompanion.configured !== false || effectiveCompanion.name !== "Ramulus" || config?.configured),
     );
-    const pose = computeCompanionPose(effectiveCompanion, livePhase, quiet);
     return {
       companion: effectiveCompanion,
       primaryCompanion,
@@ -188,5 +219,5 @@ export function useCompanionChromeSummary(targetRef?: CompanionRef | null): Comp
       unreadCount: effectiveCompanion?.unreadCount ?? 0,
       blockingCount: effectiveCompanion?.blockingCount ?? 0,
     };
-  }, [allCompanions, config, effectiveCompanion, livePhase, primaryCompanion]);
+  }, [allCompanions, config, effectiveCompanion, pose, primaryCompanion]);
 }

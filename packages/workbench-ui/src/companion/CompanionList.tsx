@@ -13,13 +13,13 @@ import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarFilter } from "../shell/TreeRow.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { closeAllSwipeableRows, type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
-import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { LiveCompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
-import { useLiveCompanionPose } from "./companion-motion.ts";
-import { useCompanionPhase } from "./companion-ref.ts";
-import { type CompanionDisplayStatus, resolveCompanionDisplayStatus } from "./display-status.ts";
+import { useCompanionPresence } from "./companion-ref.ts";
+import type { CompanionDisplayStatus } from "./display-status.ts";
 import { openCompanionViewTab } from "./keys.ts";
 import {
+  type CompanionPanelTab,
   type HostCompanionGroup,
   sameCompanionRef,
   toCompanionRef,
@@ -64,17 +64,7 @@ function companionMotionKey(companion: Pick<CompanionSummary, "hostId" | "compan
 
 /** Live status of one Companion, subscribing granularly via `subscribeCompanion` so status & phases never go stale. */
 export function useCompanionStatus(companion: CompanionSummary | null | undefined): CompanionDisplayStatus {
-  const { connectionForHost } = useCompanionsDirectory();
-  const companionId = companion?.companionId ?? null;
-  const phase = useCompanionPhase(companionId);
-  const quiet = useCompanionSlice(companionId, (s) =>
-    companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
-  );
-  const pendingPermissions = useCompanionSlice(companionId, (s) =>
-    companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
-  );
-  const hostState = companion ? connectionForHost(companion.hostId) : undefined;
-  return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions });
+  return useCompanionPresence(companion).status;
 }
 
 function formatCompactActivityTime(ts: number | null | undefined, locale: string, t: ReturnType<typeof useT>): string {
@@ -130,8 +120,7 @@ export function CompanionStatusLabel({
 function HostStatusLabel({ group }: { group: HostCompanionGroup }) {
   const t = useT();
   if (group.connection !== "live") {
-    if (group.connection === "connecting" || group.silentReconnectGrace) return null;
-    const reconnecting = group.connection === "reconnecting";
+    const reconnecting = group.connection === "connecting" || group.connection === "reconnecting";
     return (
       <span className="companion-status" data-tone={reconnecting ? "muted" : "offline"}>
         <span className={`companion-status-dot${reconnecting ? " is-live" : ""}`} aria-hidden="true" />
@@ -188,10 +177,7 @@ function rowMenu(
   companion: CompanionSummary,
   isPinned: boolean,
   pinBusy: boolean,
-  open: (
-    view?: "talk" | "settings" | "studio" | null,
-    panel?: "overview" | "workspaces" | "work" | "memory" | "files",
-  ) => void,
+  open: (view?: "talk" | "settings" | "studio" | null, panel?: CompanionPanelTab) => void,
   actions: {
     setPrimary: (companionId: string) => void;
     togglePin: (companion: CompanionSummary, nextPinned: boolean) => void;
@@ -243,9 +229,8 @@ function rowMenu(
       { label: t("companion.studio.title"), icon: "palette", run: () => open("studio") },
       { label: t("companion.panel.overview"), icon: "inbox", run: () => open(null, "overview") },
       { label: t("companion.panel.workspaces"), icon: "branch", run: () => open(null, "workspaces") },
-      { label: t("companion.panel.work"), icon: "goal", run: () => open(null, "work") },
       { label: t("companion.panel.memoryTriggers"), icon: "read", run: () => open(null, "memory") },
-      { label: t("companion.panel.filesComputer"), icon: "folder", run: () => open(null, "files") },
+      { label: t("companion.panel.files"), icon: "folder", run: () => open(null, "files") },
     ]),
     { label: t("companion.view.settings"), icon: "sliders", run: () => open("settings") },
     { sep: true },
@@ -286,11 +271,7 @@ function useCompanionOpener(inbox: boolean) {
   const api = useShell();
   const { selectCompanion } = useCompanionsDirectory();
   const { openPanel } = useCompanionActions();
-  return (
-    companion: CompanionSummary,
-    view?: "talk" | "settings" | "studio" | null,
-    panel?: "overview" | "workspaces" | "work" | "memory" | "files",
-  ) => {
+  return (companion: CompanionSummary, view?: "talk" | "settings" | "studio" | null, panel?: CompanionPanelTab) => {
     triggerHaptic(api.platform, api.ui, "selection");
     selectCompanion(toCompanionRef(companion));
     if (inbox) closeAllSwipeableRows();
@@ -324,6 +305,7 @@ function CompanionBadge({ companion, className = "" }: { companion: CompanionSum
 /** Portrait tile inside the top Pinned Showcase shelf (inspired by ramulbot's starred showcase). */
 function CompanionPinTile({
   inbox,
+  single,
   companion,
   hostName,
   showHost,
@@ -333,6 +315,7 @@ function CompanionPinTile({
 }: {
   companion: CompanionSummary;
   inbox: boolean;
+  single: boolean;
   hostName: string;
   showHost: boolean;
   active: boolean;
@@ -343,10 +326,6 @@ function CompanionPinTile({
   const t = useT();
   const locale = useLocale();
   const status = useCompanionStatus(companion);
-  const turns = useCompanionSlice(active ? companion.companionId : null, (state) =>
-    active ? state.companionTurns?.[companion.companionId] : undefined,
-  );
-  const pose = useLiveCompanionPose(companion.companionId, status.pose, turns ?? []);
   const open = useCompanionOpener(inbox);
   const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, deleteCompanion } =
     useCompanionActions();
@@ -415,12 +394,12 @@ function CompanionPinTile({
         }}
       >
         <span className="companion-pin-face">
-          <CompanionAvatar
+          <LiveCompanionAvatar
             companionId={companion.companionId}
             followWork
-            motion={active ? "hero" : "calm"}
+            motion={active || single ? "hero" : "calm"}
             appearance={companion.appearance}
-            state={active ? pose : status.pose}
+            state={status.pose}
             glow={inbox}
             size={inbox ? 80 : 58}
           />
@@ -595,8 +574,10 @@ function CompanionRow({
         }}
       >
         <span className="companion-row-av">
-          <CompanionAvatar
+          <LiveCompanionAvatar
             companionId={companion.companionId}
+            followWork
+            motion={active ? "hero" : "calm"}
             appearance={companion.appearance}
             state={status.pose}
             size={inbox ? 56 : 34}
@@ -634,7 +615,7 @@ function CompanionRow({
         </span>
       </button>
 
-      <div className="companion-row-acts" data-active={active ? "true" : undefined}>
+      <div className="companion-row-acts">
         <button
           type="button"
           className={`ibtn sm companion-row-pin-btn${isPinned ? " is-pinned" : ""}`}
@@ -1001,6 +982,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
           {pinnedCompanions.map(({ companion: p, hostName }) => (
             <CompanionPinTile
               inbox={inbox}
+              single={pinnedCompanions.length === 1}
               key={`pin:${companionMotionKey(p)}`}
               companion={p}
               hostName={hostName}
@@ -1022,7 +1004,9 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
         >
           {showHostHeader ? (
             <div className="sh">
-              <span className="t">{group.hostName}</span>
+              <span className="t" title={group.hostName}>
+                {group.hostName}
+              </span>
               <HostStatusLabel group={group} />
               <button
                 type="button"

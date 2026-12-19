@@ -19,6 +19,7 @@ import {
   type CompanionSummary,
   type CompanionTriggerRuleInput,
   type CompanionTriggerSource,
+  canonicalScheduleTimeZone,
 } from "@ramulus/core";
 import {
   flagBool,
@@ -43,6 +44,7 @@ import {
   optimizeAppearance,
   saveAvatarFile,
 } from "./companion-avatar.ts";
+import { buildScheduleCadence, cadenceFlags, missedFlag } from "./schedule-options.ts";
 
 const MIME_BY_EXT: Record<string, string> = {
   ".md": "text/markdown",
@@ -2315,6 +2317,129 @@ export function registerCompanionCommands(registry: CommandRegistry): void {
           "companion watch remove",
         );
         return { data: receipt.result ?? { triggerId: trig.triggerId, removed: true }, receipt };
+      } finally {
+        target.close();
+      }
+    },
+  });
+
+  registry.register({
+    family: "companion",
+    subcommand: "trigger upsert",
+    summary: cliText(
+      "Create or replace a recurring Companion reminder or briefing by slug",
+      "按短名创建或替换伙伴的定时提醒或简报",
+    ),
+    usage:
+      "ramulus companion trigger upsert --type schedule --slug <slug> --title <title> --brief <text> [--cadence hourly|daily|weekdays|weekly] [--hour 9] [--minute 0] [--weekday 1] [--timezone <iana>] [--missed skip|catchup] [--disabled] [--companion <id>] [--json]",
+    flags: [
+      COMPANION_FLAG,
+      {
+        name: "type",
+        type: "string",
+        required: true,
+        choices: ["schedule"],
+        description: cliText("Schedule a Companion turn", "定时唤醒当前伙伴"),
+      },
+      {
+        name: "slug",
+        type: "string",
+        required: true,
+        description: cliText(
+          "Stable rule name using lowercase letters, digits and hyphens",
+          "规则短名，使用小写英文字母、数字和连字符",
+        ),
+      },
+      {
+        name: "title",
+        type: "string",
+        required: true,
+        description: cliText("Reminder or briefing title", "提醒或简报标题"),
+      },
+      {
+        name: "brief",
+        type: "string",
+        required: true,
+        description: cliText("Instructions for the scheduled Companion turn", "触发时交给伙伴的指令"),
+      },
+      ...cadenceFlags,
+      missedFlag,
+      { name: "disabled", type: "boolean", description: cliText("Save without enabling", "保存并保持停用") },
+    ],
+    mutating: true,
+    requiredCapabilities: ["companion.trigger"],
+    handler: async ({ parsed, env }) => {
+      const slug = flagStr(parsed, "slug")?.trim();
+      const title = flagStr(parsed, "title")?.trim();
+      const instructionBrief = flagStr(parsed, "brief")?.trim();
+      if (flagStr(parsed, "type") !== "schedule" || !slug || !title || !instructionBrief) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "missing_argument",
+          message: "Provide --type schedule, --slug, --title and --brief",
+        });
+      }
+      if (slug.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_argument",
+          message: "Use a lowercase ASCII slug with digits and single hyphens (up to 64 characters)",
+        });
+      }
+      const cadence = buildScheduleCadence(parsed);
+      const missedPolicy = flagStr(parsed, "missed", "missed-policy") ?? "skip";
+      if (missedPolicy !== "skip" && missedPolicy !== "catchup") {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_argument",
+          message: "--missed must be skip or catchup",
+        });
+      }
+      let timeZone: string;
+      try {
+        timeZone = canonicalScheduleTimeZone(
+          flagStr(parsed, "timezone") ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+        );
+      } catch {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_argument",
+          message: "Provide an IANA time zone with --timezone",
+        });
+      }
+      const trigger: CompanionTriggerRuleInput = {
+        slug,
+        title,
+        instructionBrief,
+        enabled: !flagBool(parsed, "disabled"),
+        source: { type: "schedule", scheduleId: null, cadence, timeZone, missedPolicy },
+        fields: ["scheduledAt"],
+        debounceMs: 0,
+        coalesceWindowSec: 0,
+        cooldownSec: 0,
+        overlap: "merge",
+        quietHoursPolicy: "defer_digest",
+        untrustedSource: false,
+        grantCap: "readonly_triage",
+        notificationMode: "inherit",
+      };
+      const target = await resolveSingleTarget(parsed, env);
+      try {
+        const companionId = await resolveCompanionId(target.client, parsed, env);
+        const receipt = assertReceiptAccepted(
+          await target.client.command(
+            "companion.trigger.upsert",
+            { companionId, trigger },
+            flagStr(parsed, "command-id"),
+          ),
+          "companion trigger upsert",
+        );
+        return {
+          data: receipt.result,
+          receipt,
+          renderText: () =>
+            `${cliText("Saved Companion trigger", "已保存伙伴触发器", env)} · ${title} (${slug}) · ${timeZone}`,
+        };
       } finally {
         target.close();
       }

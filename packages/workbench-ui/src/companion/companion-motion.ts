@@ -8,6 +8,17 @@ import { useTabHidden } from "../shell/context.ts";
 import { usePageHidden } from "../workbench/use-now.ts";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 
+/** Stable negative phase for looping motion so visible Companions do not move in lockstep. */
+export function companionMotionPhaseMs(companionId: string | null | undefined): number {
+  if (!companionId) return 0;
+  let hash = 2166136261;
+  for (let i = 0; i < companionId.length; i += 1) {
+    hash ^= companionId.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return -(Math.abs(hash) % 1200);
+}
+
 /**
  * Visibility-gated organic blink controller.
  * Schedules natural irregular blink intervals (3.1s–6.5s) with a 15% soft double-blink chance,

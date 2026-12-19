@@ -1873,7 +1873,7 @@ export class AgentAccessService {
   }
 
   private companionDefaultWorkspacePolicy() {
-    return this.repo.companionDefaults()?.defaultWorkspacePolicy ?? "readonly_all";
+    return this.repo.companionDefaults()?.defaultWorkspacePolicy ?? "all_workspaces";
   }
 
   companionAgentVisible(principal: CompanionTokenPrincipal, agentId: string): boolean {
@@ -2548,6 +2548,15 @@ export class AgentAccessService {
       return false;
     }
 
+    // Calendar previews use POST. Keep them within the same scope as creating a Workspace Plan.
+    const forecast = /^\/api\/workspaces\/([^/]+)\/schedule-forecast$/.exec(path);
+    if (forecast) {
+      return (
+        method === "POST" &&
+        isMainWritable &&
+        this.companionWorkspaceAccessFor(principal, decodeURIComponent(forecast[1] ?? "")) === "workspace"
+      );
+    }
     const wsMatch =
       /^\/api\/workspaces\/([^/]+)\/(files(\/(create|rename))?|file|tree|changes|diff|worktrees|terminals)$/.exec(path);
     if (wsMatch) {
@@ -2628,7 +2637,7 @@ export class AgentAccessService {
               resolveCompanionWorkspaceAccess(
                 principal.workspaceGrants,
                 { workspaceId: ws.id, projectId: ws.projectId },
-                snapshot.companionDefaults?.defaultWorkspacePolicy ?? "readonly_all",
+                snapshot.companionDefaults?.defaultWorkspacePolicy ?? "all_workspaces",
               ) !== "none",
           );
     const wsIds = new Set(visibleWorkspaces.map((w) => w.id));
