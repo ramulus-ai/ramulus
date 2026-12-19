@@ -273,6 +273,57 @@ describe("sidebar tree model", () => {
 });
 
 describe("rebuilt destination sidebars", () => {
+  it("previews projects, workspaces and sessions with status counts and readable model labels", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const executor = "%5B%22demo%22%2C%22epoch%22%2Cnull%5D~claude";
+    const agents = snapshot.agents.map((a) => (a.id === "a-review" ? { ...a, executor, effort: "high" } : a));
+    const executors = snapshot.executors.map((e) => (e.id === "claude" ? { ...e, id: executor } : e));
+    vi.spyOn(client, "snapshot").mockResolvedValue({ ...snapshot, agents, executors });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await screen.findByRole("treeitem", { name: /^主检出，Ramulus/ });
+      vi.useFakeTimers();
+      const peek = async (node: string) => {
+        const row = document.querySelector<HTMLElement>(`[data-node="${node}"]`)!;
+        fireEvent.pointerEnter(row, { pointerType: "mouse" });
+        await act(async () => vi.advanceTimersByTimeAsync(520));
+        const card = document.querySelector<HTMLElement>(".sb-preview")!;
+        expect(card).toBeTruthy();
+        fireEvent.pointerLeave(row, { pointerType: "mouse" });
+        return card;
+      };
+      const project = await peek("p:p-ramulus");
+      expect(within(project).getByRole("img", { name: "3 个工作区" }).textContent).toBe("3");
+      expect(within(project).getByRole("img", { name: "14 个 Agent" }).textContent).toBe("14");
+      expect(within(project).getByRole("img", { name: /进行中/ }).textContent).toBe("2");
+      expect(within(project).getByRole("img", { name: /需要你/ }).textContent).toBe("5");
+      expect(project.querySelectorAll(".sb-preview-stat svg")).toHaveLength(4);
+      expect(within(project).getByRole("button", { name: "项目详情" })).toBeTruthy();
+      const workspace = await peek("w:w-main");
+      expect(within(workspace).getByRole("img", { name: "7 个 Agent" })).toBeTruthy();
+      expect(within(workspace).getByRole("img", { name: /需要你/ }).textContent).toBe("3");
+      expect(within(workspace).queryByRole("img", { name: /进行中/ })).toBeNull();
+      expect(workspace.textContent).toContain("main");
+      expect(workspace.textContent).toContain("~/dev/ramulus");
+      expect(within(workspace).getByRole("button", { name: "打开工作区" })).toBeTruthy();
+      const session = await peek("a:a-review");
+      expect(session.textContent).toContain("审阅渲染器订阅清理");
+      expect(session.textContent).toContain("Claude Sonnet 4.5");
+      expect(session.querySelector('.ef[data-tier="high"]')?.textContent).toBe("高");
+      expect(session.textContent).not.toMatch(/%5B|~claude|claude-sonnet|a-review|~\/dev|Ramulus/);
+      fireEvent.click(within(session).getByRole("button", { name: "打开会话" }));
+      expect(document.querySelector(".sb-preview")).toBeNull();
+      await act(async () => vi.advanceTimersByTimeAsync(50));
+      expect(document.querySelector('.tab[data-key="agent:a-review"][aria-selected="true"]')).toBeTruthy();
+    } finally {
+      vi.useRealTimers();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("waits for a confirmed empty tree and recovers a failed cold start without offering a false create action", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const fail = vi.spyOn(client, "snapshot").mockRejectedValue(new Error("offline"));
@@ -293,7 +344,7 @@ describe("rebuilt destination sidebars", () => {
     }
   });
 
-  it("filters an Agent by its running and completion marks until its reply is read", async () => {
+  it("keeps an Agent in Done after reading its reply and removes it while running", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0, streamIntervalMs: 1 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const title = "完善仓库 Wiki 工作台 · 另一版";
@@ -303,7 +354,7 @@ describe("rebuilt destination sidebars", () => {
       expect(idleRow.querySelector(".amark .chk")).toBeNull();
       const filters = within(screen.getByRole("group", { name: "按状态筛选" }));
       fireEvent.click(filters.getByRole("button", { name: "已完成" }));
-      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
+      expect(screen.getByRole("treeitem", { name: `${title}，Codex，空闲` })).toBeTruthy();
 
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       await act(async () => {
@@ -316,6 +367,7 @@ describe("rebuilt destination sidebars", () => {
         await vi.advanceTimersByTimeAsync(1);
         expect((await receipt).status).toBe("accepted");
       });
+      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
       fireEvent.click(filters.getByRole("button", { name: "进行中" }));
       const runningRow = screen.getByRole("treeitem", { name: `${title}，Codex，运行中` });
       expect(runningRow.querySelector(".amark .chk")).toBeNull();
@@ -329,8 +381,6 @@ describe("rebuilt destination sidebars", () => {
 
       fireEvent.click(unreadRow);
       await act(async () => vi.advanceTimersByTimeAsync(16));
-      expect(screen.queryByRole("treeitem", { name: new RegExp(title) })).toBeNull();
-      fireEvent.click(filters.getByRole("button", { name: "全部" }));
       const readRow = screen.getByRole("treeitem", { name: `${title}，Codex，空闲` });
       expect(readRow.classList.contains("is-unread")).toBe(false);
       expect(readRow.querySelector(".amark .chk")).toBeNull();
@@ -338,6 +388,137 @@ describe("rebuilt destination sidebars", () => {
       store.stop();
       client.dispose();
       vi.useRealTimers();
+    }
+  });
+
+  it("keeps visible worktrees when folding conversations and restores manual disclosures after filtering", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const row = (node: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="${node}"]`);
+      await waitFor(() => expect(row("a:a-scroll")).toBeTruthy());
+      fireEvent.click(row("a:a-scroll")!);
+      await waitFor(() => expect(row("a:a-scroll")?.hasAttribute("aria-current")).toBe(true));
+      fireEvent.click(row("p:p-personal")!);
+      const button = screen.getByRole("button", { name: "收拢项目树" });
+      fireEvent.click(button);
+      expect(button.getAttribute("aria-label")).toBe("摊开项目树");
+      expect(row("p:p-personal")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("p:p-essay")?.getAttribute("aria-expanded")).toBe("true");
+      expect(row("w:w-book")).toBeTruthy();
+      expect(row("w:w-linux")).toBeTruthy();
+      expect(row("w:w-main")).toBeTruthy();
+      expect(row("w:w-renderer")).toBeTruthy();
+      expect(row("a:a-scroll")).toBeTruthy();
+      await waitFor(() => expect(row("a:a-theme")).toBeNull());
+      expect(row("a:a-composer")).toBeNull();
+      expect(row("w:w-book")?.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(row("w:w-renderer")!);
+      expect(row("a:a-composer")).toBeTruthy();
+      fireEvent.click(row("p:p-personal")!);
+      expect(row("w:w-home")).toBeTruthy();
+      const filters = within(screen.getByRole("group", { name: "按状态筛选" }));
+      fireEvent.click(filters.getByRole("button", { name: "需要你" }));
+      expect(button.hasAttribute("disabled")).toBe(true);
+      expect(row("a:a-wiki")).toBeTruthy();
+      fireEvent.click(filters.getByRole("button", { name: "全部" }));
+      fireEvent.click(button);
+      expect(row("p:p-personal")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("p:p-essay")?.getAttribute("aria-expanded")).toBe("true");
+      expect(row("a:a-theme")).toBeTruthy();
+      expect(row("a:a-scroll")?.hasAttribute("aria-current")).toBe(true);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps active roots visible while folding their child conversations and tasks", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0, streamIntervalMs: 1 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const row = (node: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="${node}"]`);
+      await waitFor(() => expect(row("a:a-theme")).toBeTruthy());
+      fireEvent.click(row("a:a-theme")!);
+      await waitFor(() => expect(row("a:a-theme")?.hasAttribute("aria-current")).toBe(true));
+      fireEvent.click(screen.getByRole("button", { name: "收拢项目树" }));
+      await waitFor(() => {
+        expect(row("a:a-composer")).toBeNull();
+        expect(row("a:a-sub2")).toBeNull();
+        expect(document.querySelector(".sb-wb-tree .sb-sess-row")).toBeNull();
+        expect(row("a:a-ch3")).toBeNull();
+      });
+      expect(row("a:a-scroll")).toBeTruthy();
+      expect(row("a:a-review")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("a:a-scroll")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("sess:w-main")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("host-sessions")?.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(row("a:a-review")!.querySelector(".row-chev")!);
+      expect(row("a:a-sub2")).toBeTruthy();
+      expect(row("a:a-sub3")).toBeNull();
+      fireEvent.click(row("sess:w-main")!);
+      const sessions = Array.from(document.querySelectorAll(".sb-wb-tree .sb-sess-row"), (row) => row.textContent);
+      expect(sessions.filter((text) => text?.includes("vitest"))).toHaveLength(1);
+      expect(sessions.some((text) => text?.includes("dev-server"))).toBe(true);
+      expect(row("w:w-main")?.getAttribute("aria-expanded")).toBe("false");
+      expect(row("a:a-theme")?.hasAttribute("aria-current")).toBe(true);
+      expect(row("w:w-renderer")?.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(row("w:w-renderer")!);
+      expect(row("a:a-composer")).toBeTruthy();
+      expect(row("w:w-main")?.getAttribute("aria-expanded")).toBe("false");
+
+      expect(row("a:a-fork")).toBeNull();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      await act(async () => {
+        const receipt = store.command("agent.send", {
+          agentId: "a-fork",
+          text: "Check folded activity",
+          mentions: [],
+          mode: "queue",
+        });
+        await vi.advanceTimersByTimeAsync(1);
+        expect((await receipt).status).toBe("accepted");
+      });
+      expect(row("a:a-fork")).toBeTruthy();
+      await act(async () => vi.advanceTimersByTimeAsync(1000));
+      expect(row("a:a-fork")).toBeNull();
+      expect(row("a:a-theme")?.hasAttribute("aria-current")).toBe(true);
+    } finally {
+      vi.useRealTimers();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps a linked Agent's deep active path and can reverse a fold before the exit settles", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const row = (node: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="${node}"]`);
+      await waitFor(() => expect(row("a:a-sub3")).toBeTruthy());
+      fireEvent.click(row("a:a-sub3")!);
+      await waitFor(() => expect(row("a:a-sub3")?.hasAttribute("aria-current")).toBe(true));
+      const button = screen.getByRole("button", { name: "收拢项目树" });
+      fireEvent.click(button);
+      fireEvent.click(button);
+      expect(row("a:a-sub2b")).toBeTruthy();
+      fireEvent.click(button);
+      await waitFor(() => {
+        expect(row("a:a-sub2b")).toBeNull();
+        expect(document.querySelector(".sb-wb-tree .sb-sess-row")).toBeNull();
+      });
+      expect(row("w:w-renderer")).toBeTruthy();
+      expect(row("a:a-review")).toBeTruthy();
+      expect(row("a:a-sub2")).toBeTruthy();
+      expect(row("a:a-sub3")?.hasAttribute("aria-current")).toBe(true);
+      fireEvent.click(button);
+      expect(row("a:a-sub2b")).toBeTruthy();
+    } finally {
+      store.stop();
+      client.dispose();
     }
   });
 
@@ -353,7 +534,7 @@ describe("rebuilt destination sidebars", () => {
         render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
         const row = await screen.findByRole("treeitem", { name: /^渲染器实验/ });
         const mainRow = screen.getByRole("treeitem", { name: /^主检出，Ramulus/ });
-        expect(mainRow.getAttribute("data-tip")).toContain("main");
+        expect(mainRow.hasAttribute("data-tip")).toBe(false);
         const group = row.closest(".sb-ws-group")!;
         expect(group.querySelector('[data-node="a:a-scroll"]')).toBeTruthy();
         expect(group.querySelector('[data-node="a:a-composer"]')).toBeTruthy();

@@ -40,13 +40,15 @@ Kilo、Factory Droid 和 MiniMax Code 显式绑定 Magpie 后，Host 通过回�
 
 ## 视频工作室
 
+录制显示器或区域时，Host 会检查预览、提词器和控制条的窗口 ID 互不重复，再交给原生排除过滤器。macOS 上选择人物抠像的片段在初剪时使用抠像布局，保留摄像头原片供切换布局。Host 声明 `cameraMp4`，将分片 MP4 或 WebM 人像轨重新封装为可定位播放的文件，无需重新编码。新录制的时间线、MP4 成片和轻量预览沿用录制帧率。继续录制时，工程保留各段中最高的帧率。轻量预览与成片检查共用一次解码，预览文件小于 22 MiB。即使预览编码失败，Host 也会完整检查成片。
+
 操作者重新打开中断的录制时，工作室会检查屏幕文件，并在画面可用时逐条检查现有音轨。工作室保留可读取的轨道，对无法读取的音轨给出提示，原文件保持不变。恢复后仍显示录制中断，须复核后再处理。
 
 Agent 读取已存快照，不触发恢复写入。Agent 只能取消自己在同一工作区发起且仍在运行的任务。转交 Codex 时必须匹配可写会话资格和当前工程版本。录制、摄像头上传和再次转交均由操作者控制。
 
-视频工作室通过工作区接口 `POST /api/workspaces/:id/studio` 接收请求。Host 验证工作区、身份、轨道、源路径和剪辑版本。工程元数据与历史版本保存在 Host 数据目录，原始录制与各版导出保存在工作区的 `Video Studio/<工程标识>`。请避免将私人录制放入共享仓库。导入会引用工作区原文件，请保留原路径。正常停录后可启动本地处理或将剪辑请求发送至选定的可写 Codex 对话。中断的任务须复核。收件箱扫描不会启动采集设备。
+视频工作室通过工作区接口 `POST /api/workspaces/:id/studio` 接收请求。Host 验证工作区、身份、轨道、源路径和剪辑版本。工程元数据按工程保存于 Host 私有数据目录，不再增加工作树这一层。自动生成的录制、摄像头轨道、壁纸、导出文件和导入素材也都保存在 Host 私有 Studio 存储中，Workbench 通过受限的 `.ramulus-studio/...` 媒体路径访问它们。请避免将私人录制放入共享仓库。用户仍可选择保留工作区原文件并使用工作区相对路径导入。正常停录后可启动本地处理或将剪辑请求发送至选定的可写 Codex 对话。中断的任务须复核。收件箱扫描不会启动采集设备。
 
-本机操作者可向现有工程导入 PNG、JPEG 或 WebP 壁纸，图片上限为 32 MiB 和 4800 万像素。Host 在工程内新建文件，渲染时在工作区内解析相对路径。导出采用居中铺满裁切，可选背景虚化。
+本机操作者可向现有工程导入 PNG、JPEG 或 WebP 壁纸，图片上限为 32 MiB 和 4800 万像素。Host 在私有 Studio 目录中新建文件，渲染时通过受限媒体路径解析。Studio 素材可以从本机导入并被其他工程复用，只有没有工程引用的素材才能删除。导出采用居中铺满裁切，可选背景虚化。
 
 新建草稿默认使用 Lagoon 背景，已有草稿沿用原背景和缺省规则。内置壁纸由渲染器本地绘制。独立鼠标轨道支持五种样式、轨迹平滑和静止一秒后隐藏。已嵌入录屏的指针保留在原画面中。
 
@@ -83,6 +85,10 @@ pnpm host
 将 `RAMULUS_LAN_ORIGIN` 和/或 `RAMULUS_TAILSCALE_ORIGIN` 设为客户端可达的受信任 HTTPS 源地址。通过反向代理或 Tailscale Serve 终结 TLS，并将 Host API 与流式响应转发至 Host 的 HTTP 监听端口。请使用客户端信任的证书、为同源 Web/H5 会话保留原始请求源、将明文 HTTP 监听器限定在回环或显式受信任接口上，并关闭流式响应缓冲。Tailscale 源地址直接沿用现有 tailnet 及其访问控制策略。
 
 配置私有 Tailscale HTTPS 地址时，可运行 `tailscale serve status` 并挑选空闲 HTTPS 端口。例如使用空闲的 `8443` 端口转发监听于 `4317` 的 Host，可执行 `tailscale serve --bg --https=8443 http://127.0.0.1:4317`——或由本机操作者在「设置 › Host」中一键开启（`POST /api/host/remote-access/tailscale/serve`，自动从 `8443` 起选取首个空闲 HTTPS 端口），并使用 Serve 输出的 HTTPS URL。Ramulus 会检测根路径转发到当前 Host 端口的 HTTPS 路由，在 Serve 尚未启用时给出空闲端口与命令建议，并将探测到的源地址保存供后续邀请使用。浏览器在每个源地址上独立配对。
+
+桌面端与 Host 共用同一次登录时，由 Host 统一续期，新刷新令牌仅保存在凭据库中。已绑定的 Host 会在启动两秒后发送心跳。临时故障会在 30 秒、60 秒后重试，之后每 120 秒重试，直至恢复。登录失效时需在 Host 上重新登录。心跳状态变化日志不包含令牌或上游错误原文。
+
+配置 Tailscale HTTPS 后，通过账号连接的设备会在下次已认证的路径检查时同步地址。若旧邀请未包含 Tailscale，可打开「设备配对 › 已授权设备 › 编辑权限」，开启「使用 Tailscale HTTPS」并保存。此操作更新现有授权，保留凭据、到期时间和工作区范围，不会启动 Serve。两端都需要支持地址更新。
 
 新 Host 启动时中继保持关闭。用户在手机配对或账号设置时确认允许跨网络访问后，Host 才会向官方中继注册。Host 在注册前和保存凭据前都会检查已存的选择。用户已关闭中继、旧设置缺少选择标记、已有自建地址或环境变量接管时，均不会自动开通。可在「远程访问」修改选择。
 
@@ -176,7 +182,7 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 浏览器的登录接管状态会在原会话页面跳转后保留。接管期间 Agent 无法取得输入租约。参见[通行密钥登录](../../docs/zh-CN/architecture/browser.md#通行密钥登录)。
 
 - **统一 Agent 权限与最小硬红线拦截（`src/application/agents/access.ts`）**：每个派生的 Agent 都会获得 Host 签发的 `Ramulus-Agent` 会话令牌，其实时 `AgentPrincipal` 直接派生自 `Agent` 记录（`permissionMode: "read-only" | "ask" | "auto" | "full"`、`allowedPeerHostIds`、可选内部 `scopeFence`：`spec`、工作区/仓库族拓扑以及 `parentId`/`spawnedByAgentId` 委派谱系），不再存在独立的 `agent_grants` 表或 `GrantPreset` 层。常规交互工作区会话（`ask` / `auto` / `full`）默认拥有完整的工作区级能力（涵盖 Worktree、编排、Spec、GenUI、计划、非 Hook 能力库管理与 `computer.*`），同时 `AgentAccessService` 严格执行最小硬红线：仅限人类操作者的审批与控制面路由（`agent.answer`、Hook/计划执行治理、能力库设置/原生同步、知识提升/Spec 批准、`project.delete`、Computer `emergencyStop`/`handoff.resume`/`settings.update` 以及 Host 管理/Vault/Peer 管理）、Pinned Agent Mode、工作区/仓库族可见性（同样由 `ComputerCoordinator.assertSessionVisible` 强制执行）、统一 `read-only` 只读拦截、内部领域栅栏（`spec`）、零信任 `allowedPeerHostIds`、Companion 角色/非受信任隔离（`CompanionTokenPrincipal`）以及子代权限继承（权限模式不可提权、允许 Peer 列表取交集）。`GET /api/skills` 向任意 `Ramulus-Agent` 调用方返回全部非 Companion 内置 Skill；`GET /api/companions` 允许已认证 Agent 列出 Companion。撤销会立即终止子 Agent 权限，并阻断跨 Host 或跨工作区越权。
-- **Git Worktree 引擎（`src/workspace/worktree.ts`）**：跨工作区计算共享 `repoKey` 拓扑（`gitCommonDir`），通过 `git merge-tree --write-tree` 在不修改仓库的前提下检查分支可合并性，并在按仓库互斥锁与持久化 `WorktreeOperation` 目的地栅栏保护下执行 Worktree 创建、合并、变基、删除与清理。被中断的变更会如实上报为 `outcome_unknown`，并可通过 `workspace.reconcile` / `worktree.reconcile` 显式对账修复。
+- **Git Worktree 引擎（`src/workspace/worktree.ts`）**：跨工作区计算共享 `repoKey` 拓扑（`gitCommonDir`），通过 `git merge-tree --write-tree` 在不修改仓库的前提下检查分支可合并性，并在按仓库互斥锁与持久化 `WorktreeOperation` 目的地栅栏保护下执行 Worktree 创建、合并、变基、删除与清理。被中断的变更会如实上报为 `outcome_unknown`，并可通过 `workspace.reconcile` / `worktree.reconcile` 显式对账修复。Host 启动时还会在 Git 标记为 `prunable` 后，自动清理托管根目录下已消失的工作树注册记录，同时保留分支，并跳过有活动任务或依赖子树的情况。
 - **递归编排与图谱查询（`src/application/agents/orchestration.ts`）**：在 SQLite 事务内管理 `Coordination`、`Assignment`、`AgentReport` 与 `CrossAgentQuestion` 状态，检测循环依赖并校验 Suite 拓扑和审批门禁，向对话流注入结构化条目（`delegation`、`agent_report`、`cross_question`、`worktree_op`），并提供图谱端点（`/api/graph/dag`、`/api/graph/tree`、`/api/graph/lineage`、`/api/graph/impact`）以及 `/api/agents/:id/context` 与 `/api/skills`。
 - **统一对话分叉、复制上下文与会话中途切换执行器（`src/application/agents/fork.ts`、`src/application/agents/executor-switch.ts`、`src/application/agents/context-bundle.ts`）**：在支持的执行器上提供头部与指定轮次的原生分叉（含针对 Claude Code 免疫父会话漂移的延迟原生落盘方案）；当原生分叉不可用时确定性回退至 `context_carry` 分叉（支持发送前切换执行器、`agent.carriedContext.update` 以及首轮一次性 `<carried_context>` 注入）；支持就地会话中途切换执行器（`agent.switchExecutor`、按执行器持久化 `agent_native_sessions` 与历史去重、按需暂存、支持过期会话自动回退的 `fresh`/`resume_delta`/`resume_exact` 模式、`skipContext` 以及零成本 `item.removed` 撤销），并提供零 LLM 消耗的 `GET /api/agents/:id/context-bundle`（`compact`/`standard`/`full`）。详见[对话分叉与复制上下文架构设计](../../docs/zh-CN/architecture/fork-and-context-carry.md)。
 - **上下文透视与同步压缩（`src/application/agents/context-detail.ts`、`src/application/agents/runtime.ts`）**：`GET /api/agents/:id/context-detail` 汇总启动冻结的 `LibraryAdoption`、工作区与全局规则（含 `.claude/rules/*.md` 与 `.clinerules/*.md`）、MCP/Hook 状态、SQLite `turn_usage`，并诚实标注各外部执行器的 `instructionDelivery` 注入通道。`agent.compact` 拦截 0 轮空会话；在空闲时标记 `Agent.compacting`、等待适配器压缩完成与事件泵事务落盘（`context.compacted` 记录与更新后的 `usage`）并在命令回执中返回结构化的 `{ compacted, tokensBefore?, tokensAfter?, summary? }` 指标；在运行中调用时则原子追加持久化 `follow_up`（`action: "compact"`）并返回 `{ queued: "true", followUpId }`，在当前回合正常结束后自动优先于后续排队消息执行压缩（停止、失败或重启时安全暂挂，可通过 `agent.followUp.continue` 继续）。

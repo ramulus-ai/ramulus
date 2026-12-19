@@ -906,7 +906,6 @@ button.rm-session-badge-main {
   height: 14px;
   flex: none;
   overflow: hidden;
-  border-radius: var(--radius-round);
 }
 .rm-session-badge-ico .logo,
 .rm-session-badge-ico svg,
@@ -1027,9 +1026,6 @@ button.rm-session-badge-main {
 .rm-session-badge.is-row .rm-session-badge-ico {
   width: 26px;
   height: 26px;
-  border-radius: var(--radius-mark);
-  background: var(--chrome-track);
-  border: 1px solid color-mix(in oklab, var(--chrome-border) 60%, transparent);
 }
 .rm-session-badge.is-row .rm-session-badge-ico .logo,
 .rm-session-badge.is-row .rm-session-badge-ico svg,
@@ -2301,7 +2297,7 @@ button.compact-pill:active {
   }
 }
 
-/* ── Unified 2-Level Process Group (`Worked for ...` / live spotlight) ── */
+/* ── Unified 2-Level Process Group (`Worked for ...` / active timeline) ── */
 .turn-group {
   margin-bottom: 12px;
   contain: layout style;
@@ -2317,7 +2313,26 @@ button.compact-pill:active {
 .turn-group[data-open="true"] > .work-head {
   color: var(--text);
   background: color-mix(in oklab, var(--text) 3.5%, transparent);
-  margin-bottom: 4px;
+}
+/* Clip a single track. Keep the images and text at full size and move the
+   header gap with the body so neither edge jumps on a direction change. */
+.turn-group > .act-collapse {
+  opacity: 1;
+  transition: grid-template-rows var(--motion-sheet) var(--ease-theme);
+}
+.turn-group > .act-collapse:not([data-settled]) {
+  overflow: clip;
+}
+.turn-group > .act-collapse > .collapsible-inner {
+  /* Stretch would apply the fractional row a second time to the clip edge. */
+  align-self: start;
+  transform: none;
+  transition: none;
+}
+@starting-style {
+  .turn-group > .act-collapse[data-open="true"]:not([data-settled]) {
+    grid-template-rows: 0fr;
+  }
 }
 .work-dur {
   flex: 0 1 auto;
@@ -2380,29 +2395,20 @@ button.compact-pill:active {
 .work-head .chv {
   opacity: 0.56;
 }
-.proc-spotlight {
-  min-width: 0;
-  max-width: 100%;
-  margin: 2px 0 6px 7px;
-  padding: 2px 0 2px 15px;
-  border-left: 1px solid color-mix(in oklab, var(--status-running) 30%, var(--hairline));
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+@media (prefers-reduced-motion: no-preference) {
+  .work-head .chv {
+    transition:
+      opacity var(--motion-feedback) var(--ease-standard),
+      transform var(--motion-sheet) var(--ease-theme);
+  }
 }
-/* Share the three-line preview budget across parallel steps. Expanded output
-   remains available on each step, including while its siblings finish. */
-.proc-spotlight:has(> :nth-child(2)) :is(.tool-tail, .think-peek-lines) {
-  -webkit-mask-image: none;
-  mask-image: none;
-}
-.proc-spotlight:has(> :nth-child(2)) :is(.tool-tail, .think-peek-lines) > :not(:last-child) {
-  display: none;
+.tool-artifacts .inline-img-tile.in-gallery > img {
+  object-fit: contain;
 }
 .proc-body {
   min-width: 0;
   max-width: 100%;
-  margin: 2px 0 6px 7px;
+  margin: 6px 0 6px 7px;
   padding-left: 15px;
   border-left: 1px solid color-mix(in oklab, var(--hairline) 82%, transparent);
   display: flex;
@@ -2570,6 +2576,15 @@ button.compact-pill:active {
   flex: 0 1 220px;
   font: var(--text-caption) var(--font-mono);
   color: color-mix(in oklab, var(--secondary) 72%, transparent);
+}
+.tool-background {
+  flex: none;
+  white-space: nowrap;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.tool-background[data-live="true"] {
+  color: var(--status-running);
 }
 .tool .tm {
   font: var(--text-caption) var(--font-mono);
@@ -3237,7 +3252,7 @@ button.compact-pill:active {
 }
 .card.ask {
   border-color: color-mix(in oklab, var(--status-attention) 28%, var(--border));
-  background: color-mix(in oklab, var(--status-attention) 3.2%, var(--raised));
+  background: color-mix(in oklab, var(--status-attention) 3.2%, var(--stage-card));
 }
 .card.ask[data-fresh="true"] {
   animation:
@@ -3249,11 +3264,11 @@ button.compact-pill:active {
 }
 @keyframes ask-arrive-tint {
   0% {
-    background: color-mix(in oklab, var(--status-attention) 7.5%, var(--raised));
+    background: color-mix(in oklab, var(--status-attention) 7.5%, var(--stage-card));
     border-color: color-mix(in oklab, var(--status-attention) 48%, var(--border));
   }
   100% {
-    background: color-mix(in oklab, var(--status-attention) 3.2%, var(--raised));
+    background: color-mix(in oklab, var(--status-attention) 3.2%, var(--stage-card));
     border-color: color-mix(in oklab, var(--status-attention) 28%, var(--border));
   }
 }
@@ -3267,7 +3282,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--err-tone) 28%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--err-tone) 7.5%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.fail.is-attention {
   --err-tone: var(--status-attention);
@@ -3280,7 +3295,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--status-attention) 30%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--status-attention) 8%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.fail h5 .i {
   color: var(--status-error);
@@ -3294,7 +3309,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--status-accepted) 30%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--status-accepted) 8.5%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.recovered h5 .i {
   color: var(--status-accepted);
@@ -3649,7 +3664,7 @@ button.compact-pill:active {
 /* Living execution stage: persistent orbital presence mark, gentle icon crossfade,
    quiet activity ticker, silk-soft luminance sweep and smooth log-tail disclosure.
    Offset -4.5px so the 24px halo/beacon centers on the same 7.5px spine as `.act-ico`,
-   `.act-body`, `.proc-body`, `.proc-spotlight`, `.think-peek` and `.activity-stack` connectors.
+   `.act-body`, `.proc-body`, `.think-peek` and `.activity-stack` connectors.
    Under reduced motion, loops pause while keeping crisp static/color state feedback. */
 .live-mark {
   position: relative;
@@ -4850,17 +4865,11 @@ button.compact-pill:active {
   & :is(.goal-summary .goal-mark, .plan-dock-ico) {
     width: 18px;
     height: 18px;
+    margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
   & :is(.goal-summary .goal-mark .i, .goal-toggle .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
-  }
-  & :is(.goal-status, .plan-dock-label) {
-    min-inline-size: 2.25em;
-    margin-inline-start: calc(var(--shelf-label-gap) - var(--shelf-gap));
-  }
-  &:lang(en):has(> .task-dock) :is(.goal-status, .plan-dock-label) {
-    min-inline-size: 2.85em;
   }
   /* The list glyph sits slightly below the center of its viewBox. */
   & .plan-dock .plan-dock-ico {
@@ -4883,13 +4892,11 @@ button.compact-pill:active {
   }
   /* Center the readings in one column. Let a lone row use its full
      width, and keep the Plan hit area intact above the composer's rim. */
-  & .task-dock + .goal-dock .goal-timer,
   & .goal-dock:has(+ .plan-dock) .goal-timer,
-  & :is(.goal-dock, .task-dock) + .plan-dock .plan-dock-count {
+  & .goal-dock + .plan-dock .plan-dock-count {
     min-inline-size: 3.75em;
     margin-inline-end: calc(-1 * var(--shelf-gap));
   }
-  & .task-dock + .plan-dock .plan-dock-head,
   & .goal-dock + .plan-dock .plan-dock-head {
     padding-block-end: 4px;
   }
@@ -4913,12 +4920,12 @@ button.compact-pill:active {
   --shelf-end: 6px;
   --shelf-label-gap: 9px;
 }
-.dock-in > :is(.goal-dock[data-state], .plan-dock, .task-dock) {
+.dock-in > :is(.goal-dock[data-state], .plan-dock) {
   font-size: var(--shelf-font, var(--text-nav));
 }
 /* Only the first row can extend into free space above the dock. Otherwise
    clip the hit padding to protect the queue, questions or Goal above it. */
-.dock-in > :is(.goal-dock[data-state], .plan-dock, .task-dock):first-child {
+.dock-in > :is(.goal-dock[data-state], .plan-dock):first-child {
   overflow: visible;
 }
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head) {
@@ -4936,25 +4943,35 @@ button.compact-pill:active {
 }
 /* A resting capsule has 36px controls. Limit their upper hit padding to its
    4px inset so tapping the bottom of the summary cannot stop a running turn. */
-.dock-in > :is(.goal-dock, .plan-dock, .task-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
+.dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
   & :is(.send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
 }
-.dock-in > :is(.goal-dock, .plan-dock, .task-dock):has(+ .composer) {
-  /* A negative margin would show a second band through the editor. */
-  margin: 0 var(--shelf-inset);
-  border-bottom: 0;
-  border-radius: var(--radius-menu) var(--radius-menu) 0 0;
+/* Keep both rows tucked just inside the editor corners without overlapping
+   the translucent fill. The compact capsule has its own horizontal inset. */
+.dock-in:has(> [data-activity] + .composer) > [data-activity] {
+  --shelf-inset: calc(var(--space-5) - var(--space-1));
+  --shelf-bg: color-mix(in oklab, var(--glass-composer) 90%, var(--sidebar));
+  --goal-bg: var(--shelf-bg);
+  --plan-bg: var(--shelf-bg);
+  border-color: color-mix(in oklab, var(--stage-border) 75%, transparent);
+
+  & :is(.goal-title, .goal-timer, .goal-count),
+  &:not([data-complete]) :is(.plan-dock-step, .plan-dock-count) {
+    color: var(--draft-label, var(--secondary));
+  }
 }
-.dock-in > .task-dock:has(+ :is(.goal-dock, .plan-dock)),
+.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {
+  --shelf-inset: var(--space-5);
+}
+.dock-in > :is(.goal-dock, .plan-dock):has(+ .composer),
 .dock-in > .goal-dock:has(+ .plan-dock) {
   margin: 0 var(--shelf-inset);
   border-bottom: 0;
   border-radius: var(--radius-menu) var(--radius-menu) 0 0;
 }
-.dock-in > .task-dock + :is(.goal-dock, .plan-dock),
 .dock-in > .goal-dock + .plan-dock {
   margin-inline: var(--shelf-inset);
   border-top: 0;
@@ -5017,8 +5034,7 @@ section[data-activity] {
       grid-template-rows var(--motion-overlay) var(--ease-standard),
       opacity var(--motion-surface) var(--ease-standard);
   }
-  /* Begin the new grid track on the same paint as its sibling's exit.
-     The shared disclosure still controls mounting and focus isolation. */
+  /* The shared disclosure controls mounting and focus isolation. */
   .activity-body > .plan-dock-collapse[inert] {
     grid-template-rows: 0fr;
     opacity: 0;
@@ -5039,16 +5055,11 @@ section[data-activity] {
       transform var(--motion-overlay) var(--ease-standard),
       color var(--motion-feedback) var(--ease-standard);
   }
-  .activity-body .task-dock-row {
-    transition:
-      background var(--motion-feedback) var(--ease-standard),
-      color var(--motion-feedback) var(--ease-standard);
-  }
 }
 
 /* Align the queue with the top edge of the composer without painting underneath it. */
 .queue-strip {
-  --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--raised));
+  --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--stage-card));
   container-type: inline-size;
   container-name: queue;
   position: relative;
@@ -5072,7 +5083,7 @@ section[data-activity] {
   margin: 0 22px;
 }
 :root[data-appearance="dark"] .queue-strip {
-  --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--raised));
+  --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--stage-card));
   border-color: color-mix(in oklab, var(--border) 92%, transparent);
 }
 .queue-dock[data-held="true"] {
@@ -5837,9 +5848,7 @@ section[data-activity] {
 }
 /* Paint the same reading surface once, on either the editor or its moving shell. */
 .composer {
-  --composer-halo:
-    inset 0 1px 0 var(--stage-rim), var(--elevation-raised),
-    0 4px 16px -5px color-mix(in oklab, var(--text) 10%, transparent);
+  --composer-halo: var(--elevation-raised), 0 4px 16px -5px color-mix(in oklab, var(--text) 10%, transparent);
   position: relative;
   z-index: 1;
   min-width: 0;
@@ -5854,7 +5863,7 @@ section[data-activity] {
   transition: border-color var(--motion-feedback);
 }
 :root[data-appearance="dark"] .composer {
-  --composer-halo: inset 0 1px 0 var(--stage-rim), var(--elevation-raised), 0 6px 18px -6px rgb(0 0 0 / 0.28);
+  --composer-halo: var(--elevation-raised), 0 6px 18px -6px rgb(0 0 0 / 0.28);
 }
 .composer[data-compact="auto"] {
   --composer-rest-control: 30px;
@@ -6247,7 +6256,7 @@ section[data-activity] {
   fill: color-mix(in oklab, var(--fast-c) 35%, transparent);
   stroke: var(--fast-c);
 }
-.chip.model .ef {
+:is(.chip.model, .sb-preview-model) .ef {
   display: inline-flex;
   align-items: center;
   gap: 3.5px;
@@ -6265,12 +6274,12 @@ section[data-activity] {
     background var(--motion-surface) var(--ease-standard),
     color var(--motion-surface) var(--ease-standard);
 }
-.chip.model .ef-txt {
+:is(.chip.model, .sb-preview-model) .ef-txt {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.chip.model .ef-dot {
+:is(.chip.model, .sb-preview-model) .ef-dot {
   width: 5.5px;
   height: 5.5px;
   border-radius: var(--radius-round);
@@ -7081,9 +7090,7 @@ section[data-activity] {
   border-radius: var(--radius-pill);
   background: var(--draft-control, color-mix(in oklab, var(--raised) 78%, var(--surface)));
   border: 1px solid var(--stage-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-rim),
-    0 1px 2px color-mix(in oklab, var(--text) 4%, transparent);
+  box-shadow: 0 1px 2px color-mix(in oklab, var(--text) 4%, transparent);
   transition:
     border-color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
@@ -7092,9 +7099,7 @@ section[data-activity] {
 :root[data-appearance="dark"] .new-target-location {
   background: var(--draft-control, color-mix(in oklab, var(--raised) 74%, var(--surface)));
   border-color: color-mix(in oklab, var(--border) 88%, transparent);
-  box-shadow:
-    inset 0 1px 0 color-mix(in oklab, #ffffff 6%, transparent),
-    0 2px 6px -2px rgba(0, 0, 0, 0.28);
+  box-shadow: 0 2px 6px -2px rgba(0, 0, 0, 0.28);
 }
 .new-target-location.is-unav {
   border-color: color-mix(in oklab, var(--status-error) 34%, var(--border));
@@ -7575,18 +7580,6 @@ section[data-activity] {
   place-items: center;
   flex: none;
 }
-.tpk-tile .eav:not(.is-brand) {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, #ffffff 55%, transparent),
-    inset 0 0 0 1px var(--av-ring),
-    0 1px 2.5px color-mix(in srgb, var(--text) 8%, transparent);
-}
-:root[data-appearance="dark"] .tpk-tile .eav:not(.is-brand) {
-  box-shadow:
-    inset 0 1px 0 color-mix(in srgb, #ffffff 12%, transparent),
-    inset 0 0 0 1px var(--av-ring),
-    0 1px 3px #00000038;
-}
 .tpk-tile.is-unav {
   filter: saturate(0.45);
 }
@@ -7882,6 +7875,7 @@ section[data-activity] {
   .act-line .chv,
   .q-answered-sum .chv,
   .collapsible,
+  .turn-group > .act-collapse,
   .collapsible-inner,
   .jump-target,
   .jump,
@@ -8378,9 +8372,6 @@ button.fv-wt-pill:active {
   }
   .m {
     margin-bottom: 14px;
-  }
-  .proc-spotlight {
-    margin-bottom: 2px;
   }
   .m.user {
     margin-top: 18px;
@@ -9219,7 +9210,8 @@ button.fv-wt-pill:active {
   border-radius: var(--radius-card);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* Revealing a row must not scroll the popover sideways during the view slide. */
+  overflow: clip;
   transform-origin: center bottom;
   animation: model-pop-in 190ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -9429,14 +9421,7 @@ button.fv-wt-pill:active {
   place-items: center;
   width: 32px;
   height: 32px;
-  border-radius: 9px;
-  background: var(--stage-card);
-  border: 1px solid color-mix(in oklab, var(--border) 72%, transparent);
-  box-shadow: 0 1px 2px color-mix(in oklab, var(--text) 6%, transparent);
   flex: none;
-  transition:
-    border-color var(--motion-feedback) var(--ease-standard),
-    background var(--motion-feedback) var(--ease-standard);
 }
 .ap-tile .logo {
   width: 18px;
@@ -9446,21 +9431,12 @@ button.fv-wt-pill:active {
   width: 18px;
   height: 18px;
 }
-.ap-tile.is-checked {
-  border-color: color-mix(in oklab, var(--brand-accent) 34%, transparent);
-}
-.ap-tile.is-muted {
-  background: color-mix(in oklab, var(--text) 4%, transparent);
-  border-color: transparent;
-  box-shadow: none;
-}
 .ap-tile.is-muted .logo {
   opacity: 0.76;
 }
 .ap-tile.is-lg {
   width: 38px;
   height: 38px;
-  border-radius: 11px;
 }
 .ap-tile.is-lg .logo {
   width: 22px;

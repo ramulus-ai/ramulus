@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, stat, statfs, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type Command,
   isBuiltinSkillEnabled,
   probeImageDimensionsFromBytes,
+  type StudioAsset,
   type StudioCapture,
   type StudioProject,
   type StudioRequest,
@@ -153,9 +154,12 @@ export class StudioService {
       recording: !!caps?.targetedRecording,
       microphone: support,
       camera: !!caps?.targetedRecording,
+      cameraMp4: !!caps?.targetedRecording,
       systemAudio: support && this.host.computer.canRecordStudioSystemAudio(),
       applicationAudio: support && !!caps?.studioApplicationAudio && this.host.computer.canRecordStudioAppAudio(),
       region: support,
+      controlsExclusion: support,
+      cameraCutout: !!caps?.targetedRecording && process.platform === "darwin",
     };
   }
   async request(workspace: string, root: string, input: StudioRequest, actor: ComputerActor): Promise<StudioResult> {
@@ -393,7 +397,11 @@ export class StudioService {
           !computer.canRecordStudioAppAudio())
       )
         issue("studio_invalid_target", 400);
-      const excluded = [capture.cameraWindowId, capture.notesWindowId].filter((id): id is number => id !== undefined);
+      if (capture.cameraCutout && (!capture.camera || process.platform !== "darwin"))
+        issue("studio_invalid_target", 400);
+      const excluded = [capture.cameraWindowId, capture.notesWindowId, capture.controlsWindowId].filter(
+        (id): id is number => id !== undefined,
+      );
       if (
         excluded.length &&
         (!caps.studioRecording || target.kind !== "display" || new Set(excluded).size !== excluded.length)
@@ -450,6 +458,7 @@ export class StudioService {
       const saved = await store.save({
         ...p,
         status: "recording",
+        timeline: { ...p.timeline, fps: p.takes.length && p.timeline.fps === 60 ? 60 : capture.fps },
         captureStartedAt: start,
         pendingRecording: await store.path(join(dir, "recording.mp4")),
         sessionId: session.id,
@@ -480,6 +489,7 @@ export class StudioService {
       cursorEmbedded: meta?.cursorEmbedded ?? true,
       ...media,
       id: r.take,
+      ...(r.capture.cameraCutout ? { cameraCutout: true } : {}),
       screen: await store.path(result.path),
       markers: p.markers.map((ms) => Math.max(0, Math.min(media.durationMs, ms + r.start - screenStart))),
     };
@@ -509,15 +519,86 @@ export class StudioService {
     await store.get(id);
     if (!blob.byteLength || blob.byteLength > 32 * 1024 * 1024) issue("studio_invalid_wallpaper", 400);
     const data = new Uint8Array(blob);
-    const kind = ["jpeg", "webp", "png"].find((k) => {
-      const dim = probeImageDimensionsFromBytes(data, `image/${k}`);
-      return dim && dim.width * dim.height <= 48_000_000 && Math.min(dim.width, dim.height) >= 2;
+    const match = ["jpeg", "webp", "png"]
+      .map((kind) => ({ kind, dimensions: probeImageDimensionsFromBytes(data, `image/${kind}`) }))
+      .find(
+        (candidate) =>
+          candidate.dimensions &&
+          candidate.dimensions.width * candidate.dimensions.height <= 48_000_000 &&
+          Math.min(candidate.dimensions.width, candidate.dimensions.height) >= 2,
+      );
+    if (!match?.dimensions) issue("studio_invalid_wallpaper", 400);
+    const asset = await store.createAsset({
+      name: `wallpaper-${id}.${match.kind}`,
+      mime: `image/${match.kind}`,
+      size: data.byteLength,
+      kind: "image",
+      width: match.dimensions.width,
+      height: match.dimensions.height,
+      bytes: data,
     });
-    if (!kind) issue("studio_invalid_wallpaper", 400);
-    const dir = await store.createDir(id, `background-${randomUUID()}`);
-    const path = join(dir, `wallpaper.${kind}`);
-    await writeFile(path, data, { flag: "wx", mode: 0o600 });
-    return { path: await store.path(path) };
+    return { path: asset.path };
+  }
+  async listAssets(workspace: string, root: string) {
+    return new StudioStore(this.host.config.dataDir, workspace, root).listAssets();
+  }
+  async importAsset(
+    workspace: string,
+    root: string,
+    name: string,
+    mime: string,
+    blob: ArrayBuffer,
+  ): Promise<StudioAsset> {
+    const store = new StudioStore(this.host.config.dataDir, workspace, root);
+    const bytes = new Uint8Array(blob);
+    if (!bytes.byteLength || bytes.byteLength > 512 * 1024 * 1024) issue("studio_asset_too_large", 413);
+    const normalizedMime =
+      (mime || "application/octet-stream").split(";")[0]?.trim().toLowerCase() || "application/octet-stream";
+    const kind: StudioAsset["kind"] = normalizedMime.startsWith("image/")
+      ? "image"
+      : normalizedMime.startsWith("video/")
+        ? "video"
+        : normalizedMime.startsWith("audio/")
+          ? "audio"
+          : "other";
+    let width: number | undefined;
+    let height: number | undefined;
+    let durationMs: number | undefined;
+    let hasAudio: boolean | undefined;
+    if (kind === "image") {
+      const dimensions = probeImageDimensionsFromBytes(bytes, normalizedMime);
+      if (!dimensions || dimensions.width * dimensions.height > 80_000_000) issue("studio_invalid_media", 400);
+      width = dimensions.width;
+      height = dimensions.height;
+    } else if (kind === "video" || kind === "audio") {
+      const temp = await mkdtemp(join(this.host.config.dataDir, "studio-probe-"));
+      const probePath = join(temp, "probe");
+      try {
+        await writeFile(probePath, bytes, { flag: "wx", mode: 0o600 });
+        const result = await probe({ cwd: temp, signal: undefined }, probePath).catch(importProbeError);
+        durationMs = result.durationMs;
+        width = result.width || undefined;
+        height = result.height || undefined;
+        hasAudio = !!result.audio;
+        if (kind === "video" && !result.video) issue("studio_invalid_media", 400);
+      } finally {
+        await rm(temp, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+    return store.createAsset({
+      name,
+      mime: normalizedMime,
+      size: bytes.byteLength,
+      kind,
+      ...(width !== undefined ? { width } : {}),
+      ...(height !== undefined ? { height } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}),
+      ...(hasAudio !== undefined ? { hasAudio } : {}),
+      bytes,
+    });
+  }
+  async deleteAsset(workspace: string, root: string, id: string) {
+    return new StudioStore(this.host.config.dataDir, workspace, root).removeAsset(id);
   }
   async camera(workspace: string, root: string, id: string, takeId: string, blob: ArrayBuffer, offsetMs: number) {
     if (!Number.isInteger(offsetMs) || Math.abs(offsetMs) > 120000 || !blob.byteLength)
@@ -535,10 +616,13 @@ export class StudioService {
       )
         issue("studio_camera_invalid");
       const dir = await store.createDir(id, `camera-${randomUUID()}`);
-      const path = join(dir, "camera.webm");
+      // The binary route carries no filename. MediaRecorder starts an MP4
+      // with an ftyp box. Use that hint only to select the remux container.
+      const ext = blob.byteLength >= 12 && Buffer.from(blob, 4, 4).toString("latin1") === "ftyp" ? "mp4" : "webm";
+      const path = join(dir, `camera.${ext}`);
       await writeFile(path, new Uint8Array(blob), { flag: "wx", mode: 0o600 });
-      // MediaRecorder WebM often omits segment duration. Remux to write a seekable track.
-      const final = join(dir, "seekable.webm");
+      // Finalize fragmented MP4 or duration-less WebM without re-encoding.
+      const final = join(dir, `seekable.${ext}`);
       const job = { cwd: dir, signal: undefined };
       await encode(job, [...fileInput, "-i", path, "-map", "0:v:0", "-c", "copy", final]);
       await inspectStudio(final);

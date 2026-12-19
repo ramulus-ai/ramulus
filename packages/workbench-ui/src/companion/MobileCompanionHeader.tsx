@@ -1,4 +1,4 @@
-import type { CompanionPublicMessage, CompanionStreamPhase, CompanionSummary, CompanionTurn } from "@ramulus/core";
+import type { CompanionPublicMessage } from "@ramulus/core";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { companionCopyItems } from "../model/entity-copy.ts";
@@ -11,22 +11,15 @@ import type { MenuItem } from "../ui/overlays.tsx";
 import { stripMarkdownForSpeech } from "../workbench/rich-copy.ts";
 import { CompanionActivityLabel, turnActivityItems } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { type CompanionTalkCapsuleProps, talkMenuItems } from "./CompanionTalkCapsule.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { resolveCompanionDisplayStatus } from "./display-status.ts";
-import { openCompanionViewTab } from "./keys.ts";
 import { type useCompanionVoice, usePatReaction } from "./use-companion.ts";
 
-interface MobileCompanionHeaderProps {
-  companion: CompanionSummary;
-  turns: readonly CompanionTurn[];
-  phase: CompanionStreamPhase | null;
-  online: boolean;
-  pendingPermissions: number;
-  quiet: boolean;
+interface MobileCompanionHeaderProps extends CompanionTalkCapsuleProps {
   voice: ReturnType<typeof useCompanionVoice>;
   messages: readonly CompanionPublicMessage[];
   onBack: () => void;
-  onSearch: () => void;
 }
 
 /** Keep the active speaker and the current public activity in one stable touch target. */
@@ -34,7 +27,7 @@ export function MobileCompanionHeader({
   companion,
   turns,
   phase,
-  online,
+  hostState,
   pendingPermissions,
   quiet,
   voice,
@@ -47,7 +40,7 @@ export function MobileCompanionHeader({
   const locale = useLocale();
   const { companionId, appearance, name } = companion;
   const updateAttention = useWebUpdateAttention();
-  const status = resolveCompanionDisplayStatus(companion, { phase, online, quiet, pendingPermissions });
+  const status = resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions });
   const inspectorOpen = useUi((s) => s.rightSheet);
   const pose = useLiveCompanionPose(companionId, status.pose, turns);
   const { pat, patTier, patted, squished, pressHandlers } = usePatReaction(
@@ -71,19 +64,7 @@ export function MobileCompanionHeader({
           }),
       });
     }
-    items.push(
-      { label: t("companion.search.label"), icon: "search", run: onSearch },
-      {
-        label: t("companion.studio.title"),
-        icon: "palette",
-        run: () => openCompanionViewTab(api, "studio", { companionId }),
-      },
-      {
-        label: t("companion.view.settings"),
-        icon: "sliders",
-        run: () => openCompanionViewTab(api, "settings", { companionId }),
-      },
-    );
+    items.push(...talkMenuItems(api, companionId, onSearch));
     items.push({ sep: true }, ...companionCopyItems(api, companion), { sep: true });
     const last = messages.findLast((msg) => msg.role === "companion" && msg.text.trim());
     if (voice.speakingMessageId) {
@@ -150,6 +131,7 @@ export function MobileCompanionHeader({
           onClick={(e) => openActions(e.currentTarget)}
         >
           <CompanionActivityLabel name={name} status={status} phase={phase} />
+          <Icon name="chev" cls="xs companion-talk-chevron" />
         </button>
       </div>
 

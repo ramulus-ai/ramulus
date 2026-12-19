@@ -20,6 +20,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -30,7 +31,7 @@ import { sourceDisplayName, useConnectionOverview } from "../host/use-connection
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { AgentMark, Icon, Kbd } from "../icons.tsx";
+import { AgentMark, ExecLogo, Icon, Kbd } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { agentMatchesNativeSession } from "../model/native-sessions.ts";
 import {
@@ -73,7 +74,6 @@ import {
   useUi,
 } from "../state/ui-store.ts";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
-import { hoverCard } from "../ui/HoverCard.tsx";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
@@ -92,7 +92,6 @@ import {
   toggleArchive,
   workspaceMenuItems,
 } from "./actions.tsx";
-import { AgentSidebarHoverPeek } from "./HoverPeeks.tsx";
 import { agentKey, graphKey, keyArg, keyType, termKey } from "./keys.ts";
 import { useAgentLabel } from "./labels.ts";
 import {
@@ -128,7 +127,9 @@ import {
   workspaceMoveFlags,
 } from "./model/sidebar-order.ts";
 import { useWorktreeDiscovery } from "./model/worktree-telemetry.ts";
+import { AgentExcerpt, AgentModel, PreviewStat, SidebarPreviewRow } from "./SidebarPreviewRow.tsx";
 import { useSettledRecentTimestamps } from "./use-settled-recent.ts";
+import { prefersReducedMotion } from "./use-smooth-stream.ts";
 
 const SIDEBAR_DRAG_TYPE = "application/x-ramulus-sidebar-item";
 
@@ -528,6 +529,8 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
   const sidebarOrder = useUi((s) => s.prefs.sidebarOrder);
   const showArchived = useUi((s) => s.showArchived);
   const open = useUi(useShallow(selectWorkbenchOpen));
+  // Temporary disclosures never replace the user's saved tree, even on reload.
+  const [folds, setFolds] = useState<Record<string, boolean> | null>(null);
   const current = useUi((s) => (s.dest === "workbench" ? activeKey(api.group(s)) : null));
   const selectedWsId = useUi((s) => (s.dest === "workbench" ? s.ws : null));
   const activeTerminalHostId = useUi((s) => {
@@ -886,15 +889,63 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
     return [...items, { sep: true }, ...reorderEntry];
   };
 
-  const isOpen = (id: string, dflt = true) => (filtering ? true : (open[`workbench:${id}`] ?? dflt));
-  const toggle = (id: string, dflt = true) =>
+  const folded = folds !== null && !filtering;
+  // Workspaces with visible activity stay open while their other rows disappear.
+  // Animate those height changes alongside the normal disclosure transitions.
+  const resizing = useRef<{ list: HTMLElement; height: number }[]>([]);
+  const toggleTree = (button: HTMLButtonElement) => {
+    if (typeof button.animate === "function" && !prefersReducedMotion()) {
+      const lists = button
+        .closest(".sbb")
+        ?.querySelectorAll<HTMLElement>('.sb-ws-group > .sb-collapse[data-open="true"] > .sb-collapse-inner');
+      resizing.current = Array.from(lists ?? [], (list) => ({ list, height: list.offsetHeight }));
+    }
+    setFolds((prev) => (prev ? null : {}));
+  };
+  useLayoutEffect(() => {
+    const before = resizing.current;
+    resizing.current = [];
+    if (!before.length) return;
+    const style = getComputedStyle(document.documentElement);
+    const duration = Number.parseFloat(style.getPropertyValue(folded ? "--motion-surface" : "--motion-overlay"));
+    if (!(duration > 0)) return;
+    const easing = style.getPropertyValue("--ease-expo").trim();
+    const changes = before.map(({ list, height }) => ({ list, height, target: list.offsetHeight }));
+    const animations = changes
+      .filter(({ list, height, target }) => list.isConnected && height !== target)
+      .map(({ list, height, target }) =>
+        list.animate({ height: [`${height}px`, `${target}px`] }, { duration, easing }),
+      );
+    return () => {
+      for (const animation of animations) animation.cancel();
+    };
+  }, [folded]);
+  const toggle = (id: string, dflt = true) => {
+    if (filtering) return;
+    if (folds) {
+      setFolds({ ...folds, [id]: !isOpen(id, dflt) });
+      return;
+    }
     api.ui.getState().set((s) => ({ open: { ...s.open, [`workbench:${id}`]: !(s.open[`workbench:${id}`] ?? dflt) } }));
+  };
 
   const sortLabel = t(`wb.sort.${sort}`);
+  const foldLabel = t(folds ? "wb.restoreTree" : "wb.foldTree");
 
   const head = (
     <div className="sh sb-proj-head">
       <span className="t">{t("wb.projects")}</span>
+      <button
+        type="button"
+        className="ibtn sb-fold-tree"
+        data-folded={!!folds}
+        aria-label={foldLabel}
+        data-tip={foldLabel}
+        disabled={filtering || !orderedProjects.length}
+        onClick={(e) => toggleTree(e.currentTarget)}
+      >
+        <Icon name="collapseAll" cls="sm" />
+      </button>
       <button
         type="button"
         className="ibtn sb-sort-btn"
@@ -984,18 +1035,22 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
               {
                 label: t("wb.expandAll"),
                 icon: "down",
-                run: () =>
+                run: () => {
+                  setFolds(null);
                   api.ui.getState().set((s) => ({
                     open: Object.fromEntries(Object.entries(s.open).filter(([k]) => !k.startsWith("workbench:"))),
-                  })),
+                  }));
+                },
               },
               {
                 label: t("wb.collapseAll"),
                 icon: "minus",
-                run: () =>
+                run: () => {
+                  setFolds(null);
                   api.ui.getState().set((s) => ({
                     open: { ...s.open, ...Object.fromEntries(agents.map((a) => [`workbench:a:${a.id}`, false])) },
-                  })),
+                  }));
+                },
               },
             ],
             { align: "end" },
@@ -1206,11 +1261,81 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
       ? displayWorktrees.get(keyArg(current))
       : sessionKey && mountedWorkspaceByTab.get(sessionKey);
   const activeWsId = displayedWsId ?? selectedWsId;
-
   const standaloneUnboundSessions = useMemo(
     () => visibleUnboundSessions.filter((s) => !mountedWorkspaceByTab.has(s.tabKey)),
     [mountedWorkspaceByTab, visibleUnboundSessions],
   );
+  const keepSession = useCallback(
+    (session: RuntimeSessionView) => session.active || isRuntimeSessionActive(session),
+    [isRuntimeSessionActive],
+  );
+  // Activity keeps a root visible. Only the selected conversation or session
+  // opens the path beneath it, including across linked worktrees.
+  const foldView = useMemo(() => {
+    const expanded = new Set<string>();
+    const keptRoots = new Set<string>();
+    const keptWorkspaces = new Set<string>();
+    if (folded) {
+      const visit = (agent: Agent): "selected" | "running" | null => {
+        const sessions = getMountedSessions(agent.id);
+        const selectedSession = sessions.some(isRuntimeSessionActive);
+        let revealChild = selectedSession;
+        let running = agentStatusFilter(agent) === "progress" || sessions.some(keepSession);
+        for (const child of visibleKids(idx, agent.id, showArchived)) {
+          const state = visit(child);
+          if (state === "selected") revealChild = true;
+          if (state === "running") running = true;
+        }
+        if (revealChild) expanded.add(`a:${agent.id}`);
+        if (revealChild || agentKey(agent.id) === current) return "selected";
+        return running ? "running" : null;
+      };
+      for (const { project, workspaces } of visibleProjects) {
+        for (const { ws, roots } of workspaces) {
+          const sessions = runtimeSessionsByWs.get(ws.id) ?? [];
+          let keep = sessions.some((s) => !mountedWorkspaceByTab.has(s.tabKey) && keepSession(s));
+          if (sessions.some((s) => !mountedWorkspaceByTab.has(s.tabKey) && isRuntimeSessionActive(s))) {
+            expanded.add(`sess:${ws.id}`);
+          }
+          for (const root of roots) {
+            if (!visit(root)) continue;
+            keptRoots.add(root.id);
+            keep = true;
+          }
+          if (keep) keptWorkspaces.add(ws.id);
+          if (keep || ws.id === activeWsId) {
+            expanded.add(`p:${project.id}`);
+            if (project.groupKey) expanded.add(`cp:group:${project.groupKey.trim()}`);
+          }
+        }
+      }
+      if (standaloneUnboundSessions.some(isRuntimeSessionActive)) expanded.add("host-sessions");
+    }
+    return { expanded, keptRoots, keptWorkspaces };
+  }, [
+    folded,
+    activeWsId,
+    visibleProjects,
+    current,
+    idx,
+    showArchived,
+    getMountedSessions,
+    keepSession,
+    isRuntimeSessionActive,
+    runtimeSessionsByWs,
+    mountedWorkspaceByTab,
+    standaloneUnboundSessions,
+  ]);
+
+  function isOpen(id: string, dflt = true) {
+    if (filtering) return true;
+    const saved = open[`workbench:${id}`] ?? dflt;
+    if (!folds) return saved;
+    const project = id.startsWith("p:") || id.startsWith("cp:");
+    return folds[id] ?? (foldView.expanded.has(id) || (project && saved));
+  }
+  const onSelectedPath = (agent: Agent) => agentKey(agent.id) === current || foldView.expanded.has(`a:${agent.id}`);
+  const onlySelection = (id: string) => folded && foldView.expanded.has(id) && folds?.[id] === undefined;
 
   if (!orderedProjects.length) {
     const hasLiveSource =
@@ -1334,12 +1459,15 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
     ancestors: readonly AncestorGuide[];
     flat: boolean;
   }) => {
-    const kids = flat ? [] : visibleKids(idx, agent.id, showArchived);
+    const compact = onlySelection(`a:${agent.id}`);
+    const allKids = flat ? [] : visibleKids(idx, agent.id, showArchived);
+    const kids = compact ? allKids.filter(onSelectedPath) : allKids;
     const childPendingForks =
-      flat || filtering
+      flat || filtering || compact
         ? []
         : pendingForks.filter((pf) => pf.workspaceId === agent.workspaceId && pf.parentId === agent.id);
-    const ownedSessions = getMountedSessions(agent.id);
+    const sessions = getMountedSessions(agent.id);
+    const ownedSessions = compact ? sessions.filter(isRuntimeSessionActive) : sessions;
     const hasAttachedChildren = kids.length > 0 || ownedSessions.length > 0 || childPendingForks.length > 0;
     const expanded = isOpen(`a:${agent.id}`);
     const isForkingSource = pendingForks.some((pf) => pf.sourceAgentId === agent.id);
@@ -1649,7 +1777,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
             aria-hidden="true"
           />
         ) : null}
-        <TreeRow
+        <SidebarPreviewRow
           d={d}
           index={index}
           leaf
@@ -1663,29 +1791,29 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
           branchActive={childrenContainActive}
           onToggle={() => toggle(`a:${agent.id}`)}
           onOpen={() => api.openTab(key, { dest: "workbench" })}
-          onPointerEnter={(event) => {
+          preview={() => ({
+            icon: <ExecLogo executor={agent.executor} />,
+            summary: (
+              <span className="sb-preview-state" data-s={displayAgent.state}>
+                {label.state(displayAgent)}
+              </span>
+            ),
+            detail: (
+              <>
+                <AgentModel agent={agent} />
+                <AgentExcerpt id={agent.id} title={agent.title} />
+              </>
+            ),
+            action: { label: t("hover.openSession"), open: () => api.openTab(key, { dest: "workbench" }) },
+          })}
+          onPointerEnter={() => {
             if (!isSelfActive) scheduleAgentPrefetch(agent.id);
-            if (event.pointerType === "touch") return;
-            hoverCard.schedule({
-              pointer: event,
-              key: `sb-agent-peek:${agent.id}`,
-              anchor: event.currentTarget,
-              side: "right",
-              size: "compact",
-              ariaLabel: agent.title,
-              group: "navigation",
-              render: (ctx) => (
-                <AgentSidebarHoverPeek agent={agent} onOpen={() => api.openTab(key, { dest: "workbench" })} ctx={ctx} />
-              ),
-            });
           }}
-          onPointerLeave={(event) => {
+          onPointerLeave={() => {
             if (!isSelfActive) cancelAgentPrefetch();
-            if (event.pointerType !== "touch") hoverCard.scheduleClose(`sb-agent-peek:${agent.id}`);
           }}
-          onPointerDown={(event) => {
+          onPointerDown={() => {
             if (!isSelfActive) scheduleAgentPrefetch(agent.id, true);
-            if (event.pointerType !== "touch") hoverCard.close(`sb-agent-peek:${agent.id}`);
           }}
           id={
             <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
@@ -1930,6 +2058,50 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
     );
   };
 
+  const previewStats = (workspaceIds: string[], project = false) => {
+    const ids = new Set(workspaceIds);
+    let total = 0;
+    let progress = 0;
+    let needs = 0;
+    for (const agent of agents) {
+      if (agent.archived || !ids.has(displayWorktrees.get(agent.id) ?? agent.workspaceId)) continue;
+      total++;
+      const status = agentStatusFilter(agent);
+      if (status === "progress") progress++;
+      if (status === "needs") needs++;
+    }
+    return (
+      <>
+        {project ? (
+          <PreviewStat icon="panelL" count={ids.size} label={t("host.workspaceCount", { n: ids.size })} />
+        ) : null}
+        <PreviewStat icon="agent" count={total} label={t("project.agentCount", { n: total })} />
+        {progress ? (
+          <PreviewStat
+            icon="bolt"
+            count={progress}
+            label={joinLocalizedClauses([t("wb.status.progress"), progress.toLocaleString(locale)], locale)}
+          />
+        ) : null}
+        {needs ? (
+          <PreviewStat
+            icon="bell"
+            count={needs}
+            label={joinLocalizedClauses([t("wb.status.needs"), needs.toLocaleString(locale)], locale)}
+          />
+        ) : null}
+      </>
+    );
+  };
+  const projectPreview = (project: Project, workspaceIds: string[]) => ({
+    icon: <ProjectAvatar project={project} workspaces={workspaces} size="lg" />,
+    summary: previewStats(workspaceIds, true),
+    action: {
+      label: t("project.detail"),
+      open: () => api.openTab(`project:${project.id}`, { dest: "workbench", beside: true }),
+    },
+  });
+
   const renderProjectGroup = (
     entry: (typeof visibleProjects)[number],
     projectIdx: number,
@@ -2011,7 +2183,8 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
           />
         ) : null}
         {opts?.hideProjectHeader ? null : (
-          <TreeRow
+          <SidebarPreviewRow
+            preview={() => projectPreview(project, visibleWsIds)}
             d={0}
             title={project.name}
             node={`p:${project.id}`}
@@ -2117,12 +2290,22 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                     const wtTreeMeta = wsEntries.map((entry, wi) => {
                       const d0 = entry.depth;
                       const wsD = 1 + d0;
-                      const entryItems = entry.filteredRows ?? entry.roots;
+                      const allItems = entry.filteredRows ?? entry.roots;
                       const entryExpanded = isOpen(`w:${entry.ws.id}`);
+                      const compact = folded && !entryExpanded && foldView.keptWorkspaces.has(entry.ws.id);
+                      const entryItems = compact
+                        ? allItems.filter((agent) => foldView.keptRoots.has(agent.id))
+                        : allItems;
                       const allWsSessions = filterSessionList(runtimeSessionsByWs.get(entry.ws.id) ?? []);
-                      const entrySessions = allWsSessions.filter((s) => !mountedWorkspaceByTab.has(s.tabKey));
-                      const ownSessionActive = entryExpanded && entrySessions.some(isRuntimeSessionActive);
-                      const ownActiveIdx = entryExpanded
+                      const standalone = allWsSessions.filter((s) => !mountedWorkspaceByTab.has(s.tabKey));
+                      const entrySessions = onlySelection(`sess:${entry.ws.id}`)
+                        ? standalone.filter(isRuntimeSessionActive)
+                        : compact
+                          ? standalone.filter(keepSession)
+                          : standalone;
+                      const showContents = entryExpanded || compact;
+                      const ownSessionActive = showContents && entrySessions.some(isRuntimeSessionActive);
+                      const ownActiveIdx = showContents
                         ? entryItems.findIndex((item) =>
                             subtreeHasActive(
                               idx,
@@ -2151,6 +2334,9 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                       }
                       return {
                         wsD,
+                        showContents,
+                        hasSessions: standalone.length > 0,
+                        totalItems: allItems.length,
                         entryItems,
                         entrySessions,
                         entryExpanded,
@@ -2189,7 +2375,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                       return false;
                     };
 
-                    return wsEntries.map(({ ws, isFamilyChild, depth, parentBranch, filteredRows, roots }, wi) => {
+                    return wsEntries.map(({ ws, isFamilyChild, depth, parentBranch, filteredRows }, wi) => {
                       const meta = wtTreeMeta[wi];
                       if (!meta) return null;
                       const wsD = meta.wsD;
@@ -2199,28 +2385,29 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                         remote && !opts?.hideWorkspaceHostPrefix ? sourceDisplayName(source) || ws.hostId : null;
                       const expanded = meta.entryExpanded;
                       const signals = workspaceSignals(idx, ws.id);
-                      const items = meta.entryItems;
+                      const roots = meta.entryItems;
                       const wsSessions = meta.entrySessions;
                       const activeItemIdx = meta.ownActiveIdx;
                       const ownSessionActive = meta.ownSessionActive;
                       const sessNodeId = `sess:${ws.id}`;
                       const sessDefaultOpen = wsSessions.length <= 5;
                       const sessExpanded = isOpen(sessNodeId, sessDefaultOpen);
-                      const wsPendingForks = filtering
-                        ? []
-                        : pendingForks.filter((pf) => pf.workspaceId === ws.id && pf.parentId === null);
+                      const wsPendingForks =
+                        filtering || (folded && !expanded)
+                          ? []
+                          : pendingForks.filter((pf) => pf.workspaceId === ws.id && pf.parentId === null);
                       const showEmptyRow =
                         !isFamilyChild &&
                         !filtering &&
-                        !roots.length &&
+                        !meta.totalItems &&
                         !wsPendingForks.length &&
-                        !wsSessions.length &&
+                        !meta.hasSessions &&
                         !ws.unavailable;
                       const wsOwnChildren = Boolean(
                         ws.unavailable ||
-                          items.length > 0 ||
+                          meta.totalItems > 0 ||
                           wsPendingForks.length > 0 ||
-                          wsSessions.length > 0 ||
+                          meta.hasSessions ||
                           showEmptyRow,
                       );
                       const descendantWtActive =
@@ -2245,7 +2432,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                         hasNextSibling: meta.hasNextWtSibling,
                         isSelfOnPath: Boolean(subtreeActiveFlags[wi]),
                         isAboveActiveSibling: laterSelfActive,
-                        hasExpandedChildren: (expanded && wsOwnChildren) || meta.hasDirectChildWt,
+                        hasExpandedChildren: (meta.showContents && wsOwnChildren) || meta.hasDirectChildWt,
                         childrenContainActive: activeItemIdx >= 0 || ownSessionActive || descendantWtActive,
                         ancestors: wtAncestors,
                       });
@@ -2255,7 +2442,6 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                       const wsCollapsedAtt = !expanded && (signals.attention > 0 || sessHasAttention);
                       const hasMountedInWs = (mountedCountByWs.get(ws.id) ?? 0) > 0;
                       const wtOwner = ws.worktree && !ws.primary ? ownership.worktreeInfo.get(ws.id) : undefined;
-                      const wtOwnerTip = formatWorktreeOwnershipTooltip(wtOwner, t);
                       const creator = wtOwner?.linkedAgent ?? wtOwner?.creatorAgent;
                       const creatorTip = creator
                         ? `${wtOwner?.linkedAgent ? t("wt.owner.linked", { name: creator.title }) : formatWorktreeCreator(creator, t)} · ${t("orch.openAgent")}`
@@ -2278,7 +2464,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                       ) : null;
 
                       const unavHasNext =
-                        items.length > 0 || wsPendingForks.length > 0 || wsSessions.length > 0 || meta.hasDirectChildWt;
+                        roots.length > 0 || wsPendingForks.length > 0 || wsSessions.length > 0 || meta.hasDirectChildWt;
                       const unavRails = ws.unavailable
                         ? buildRowRails({
                             d: childDepth,
@@ -2394,7 +2580,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                               aria-hidden="true"
                             />
                           ) : null}
-                          <TreeRow
+                          <SidebarPreviewRow
                             d={wsD}
                             rails={wsRails}
                             title={ws.name}
@@ -2417,16 +2603,39 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                             onDragEnd={clearDrag}
                             onMove={canReorderWs ? moveWorkspace : undefined}
                             aria={joinLocalizedClauses([ws.name, project.name, hostName], locale)}
-                            tip={[
-                              wtOwnerTip,
-                              ws.branch && ws.name !== ws.branch ? ws.branch : null,
-                              depth >= 2 && parentBranch ? t("wt.lineageFrom", { branch: parentBranch }) : null,
-                              ws.path,
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
+                            preview={() => ({
+                              icon: <WorkspaceAvatar workspace={ws} size="lg" />,
+                              summary: (
+                                <>
+                                  {ws.unavailable ? <span>{t("ws.unavailableTag")}</span> : previewStats([ws.id])}
+                                  {ws.branch && ws.branch !== ws.name ? (
+                                    <span className="sb-preview-branch" data-tip={ws.branch}>
+                                      <Icon name="branch" cls="xs" />
+                                      <span className="ell">{ws.branch}</span>
+                                    </span>
+                                  ) : null}
+                                </>
+                              ),
+                              detail: compactPath ? (
+                                <div
+                                  className="sb-preview-path"
+                                  data-tip={[
+                                    formatWorktreeOwnershipTooltip(wtOwner, t),
+                                    depth >= 2 && parentBranch ? t("wt.lineageFrom", { branch: parentBranch }) : null,
+                                    ws.path,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" · ")}
+                                >
+                                  {compactPath}
+                                </div>
+                              ) : null,
+                              action: ws.unavailable
+                                ? undefined
+                                : { label: t("project.openWorkspace"), open: () => switchWorkspace(api, ws.id) },
+                            })}
                             signals={creatorShortcut}
-                            meta={items.length ? String(items.length) : ""}
+                            meta={meta.totalItems ? String(meta.totalItems) : ""}
                             metaCls={wsCollapsedAtt ? "ws-count is-att" : "ws-count"}
                             onContextMenu={(e) => {
                               e.preventDefault();
@@ -2475,7 +2684,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                                       {t("wt.lineageFrom", { branch: parentBranch })}
                                     </span>
                                   ) : ws.branch && (!ws.worktree || ws.name !== ws.branch) ? (
-                                    <span className="ws-br" title={ws.branch}>
+                                    <span className="ws-br">
                                       <Icon name="branch" />
                                       <span className="br">{ws.branch}</span>
                                     </span>
@@ -2527,7 +2736,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                             }
                           />
                           {wsOwnChildren ? (
-                            <SidebarCollapse open={expanded} instant={filtering}>
+                            <SidebarCollapse open={meta.showContents} instant={filtering}>
                               {() => (
                                 <>
                                   {ws.unavailable ? (
@@ -2573,7 +2782,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                                       {filteredRows.map((agent, ri) =>
                                         renderAgentBranch({
                                           agent,
-                                          siblings: items,
+                                          siblings: roots,
                                           containerKey: agentContainerKey(ws.id, null, false),
                                           d: childDepth,
                                           index: ri,
@@ -2622,7 +2831,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                                           }
                                         />
                                       ) : null}
-                                      <FlipList orderKey={roots.map((a) => a.id).join("|")}>
+                                      <FlipList orderKey={wsEntries[wi]?.roots.map((a) => a.id).join("|") ?? ""}>
                                         {roots.map((a, ri) =>
                                           renderAgentBranch({
                                             agent: a,
@@ -2847,7 +3056,10 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
     standaloneUnboundSessions.length > 0
       ? (() => {
           const hostGroupOpen = isOpen("host-sessions", true);
-          const hasActive = standaloneUnboundSessions.some(isRuntimeSessionActive);
+          const hostSessions = onlySelection("host-sessions")
+            ? standaloneUnboundSessions.filter(isRuntimeSessionActive)
+            : standaloneUnboundSessions;
+          const hasActive = hostSessions.some(isRuntimeSessionActive);
           const hasAtt = standaloneUnboundSessions.some((s) => s.needsAttention);
           return (
             <div className="sb-host-sessions-group">
@@ -2866,13 +3078,13 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
                     <Icon name="server" cls="sm" />
                   </span>
                 }
-                meta={String(standaloneUnboundSessions.length)}
+                meta={String(hostSessions.length)}
                 metaCls={!hostGroupOpen && hasAtt ? "ws-count is-att" : "ws-count"}
               />
               <SidebarCollapse open={hostGroupOpen} instant={filtering}>
                 {() => (
                   <SidebarPresenceList
-                    items={standaloneUnboundSessions}
+                    items={hostSessions}
                     getKey={(sess) => sess.tabKey}
                     enabled={!filtering}
                     renderItem={(entry) => {
@@ -3045,7 +3257,13 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
               );
               return (
                 <div key={bucket.key} className="sb-proj-group is-composite">
-                  <TreeRow
+                  <SidebarPreviewRow
+                    preview={() =>
+                      projectPreview(
+                        lead,
+                        bucket.members.flatMap((m) => m.entry.visibleWsIds),
+                      )
+                    }
                     d={0}
                     title={lead.name}
                     node={openKey}

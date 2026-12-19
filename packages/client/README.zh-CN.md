@@ -20,6 +20,10 @@ Host 目录根据条目所属的 Host 路由 Library 命令，包括 `library.ed
 
 使用 `defaultRouteFetch` 的已配对前台会话在自动模式下可将应用请求与 SSE 从 Relay 切换到已验证的 WebRTC 数据通道。双方默认允许打洞。`directory.setNatTraversal(key, false)` 可为单个 Host 关闭打洞，并保留 LAN 和 Tailscale 自动选路。手动选择 Relay 也会跳过打洞。授权路径仍是 `relay`，`HostSourceSummary.directState` 标记验证中、重试中、不可用或已直连。SDK 在切换前验证双方 Noise 身份、Host 签名、数据代次、运行实例和授权。普通读取在收到响应头前失败可重试一次，命令仍以原 ID 恢复回执。参见[Relay 路由](../../docs/zh-CN/architecture/relay-modernization.md)。
 
+本机回环操作端通过 `localCloudAccess` 获取同一次桌面登录的访问凭据。本地持久化的 `hostManaged` 标记防止将原始登录凭据再次用于直接向云端续期。独立登录的浏览器和移动端仍分别续期。
+
+连接和已认证的复查会按当前设备授权校验 Host 签名的 Tailscale HTTPS 地址。目录先保存变更再探测，保留手动选路偏好，地址不可达时仍可使用 Relay。`RemoteHostBinding.syncedTailscaleOrigin` 区分自动同步和邀请中手动指定的地址，防止延迟的云端目录覆盖同步结果。
+
 通过 `directory.clientForHost(key)?.maintenance` 维护[指定的 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)。保留原 Host 身份、数据纪元和授权。确认响应丢失后，使用预览 ID 调用 `maintenance({ type: "status", id })`。禁止向其他路径或默认 Host 重放写请求。旧 Host 可能拒绝此接口或未实现它。
 
 `dispatchPushNotification` 测试推送时不会发送邮件。任务邮件只发往已验证的邮箱，且须当前套餐支持、账号持有人已主动开启。
@@ -117,6 +121,8 @@ SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试�
 
 每个 Host 的存储最多预取两个会话，另保留最多两个历史页，包含在途读取。历史页从调度起 30 秒后主动释放，名额满时先淘汰最早的一页。受限网络或按流量计费的 Relay 跳过两类预取。断流时取消未完成的预取，已完成的页面保留至过期。用户主动打开会话或翻页时立即接管匹配的请求，不再受预取限制。分页按每个会话估算 8 MiB 软上限（`maxRamConversationBytes`）。超出后从远端逐轮回收，目标为预算的 80%，保留连续窗口和双向重读游标。新读入页、相邻页、阅读锚点、活跃选区、流式轮次和待确认操作受到保护。存在保护项或断线时允许超过预算。独立持久化的最新会话片段不会被历史窗口覆盖。
 
+事件流断开后，客户端按退避策略重试，持续断开 5 秒后才显示断连提示。回到前台时，如果事件流已重新建立，或在探测期间收到了心跳或事件，健康检查失败不会再中断这条连接。自动刷新遇到短暂网络故障时，保留当前 Companion 的消息，并在重连或返回对话时重新校验。手动重试失败仍会显示错误。
+
 重连时收到有效事件、心跳或连接稳定 200 毫秒后才重置退避。刚打开就结束的流保留累计中断时间。Relay 按 110 秒心跳使用 125 秒空闲阈值。Host 目录在启动、恢复、复查和批量加载时每批最多调度 3 台 Host，优先主 Host 和可见会话。首次尝试完成或等待达到 6.5 秒后释放启动名额。
 
 自动会话与 Changes 读取遇到瞬态传输失败时，会保留最近一次成功的投影。在断连期间跳过或在缓存刷新中途被打断的被观察会话，会在重连后重新获得校验资格。前台主动读取与重试则会直接暴露其失败。对于已启用的远程 Host，重连会更新其连接摘要，同时每个 Workspace 保留各自上报的可用状态。
@@ -201,6 +207,6 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 ## 视频工作室
 
-使用 `client.studio(workspaceId, request, signal)` 操作本地工程，使用 `client.studioCamera` 附加独立的 WebM 人像轨。目录把工作区、录制目标和可选 Agent 解析到同一 Host。响应丢失时先读取工程再重试。使用文件预览票据读取工作区媒体。
+使用 `client.studio(workspaceId, request, signal)` 操作本地工程，使用 `client.studioCamera` 附加独立的 WebM 人像轨。目录把工作区、录制目标和可选 Agent 解析到同一 Host。响应丢失时先读取工程再重试。使用 `studioAssets`、`studioImportAsset` 和 `studioDeleteAsset` 管理 Host 级 Studio 素材库。文件预览票据同时读取工作区源媒体和受限的 `.ramulus-studio/...` 自动生成媒体。
 
-通过 `client.studioWallpaper(workspaceId, projectId, file, signal)` 上传选定的位图，结果包含工作区相对路径。
+通过 `client.studioWallpaper(workspaceId, projectId, file, signal)` 上传选定的位图，结果包含受限的 Studio 媒体路径。

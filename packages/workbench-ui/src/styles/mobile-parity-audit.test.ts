@@ -127,6 +127,15 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(baseCss).toMatch(/--glass-composer: color-mix\([^;]*var\(--draft-density\)/);
     expect(thread).toMatch(/\.composer\s*\{[^}]*background: var\(--glass-composer/);
     expect(thread).toMatch(/\.composer-surface\s*\{[^}]*background: var\(--glass-composer/);
+    const shelf = thread.split(".dock-in:has(> [data-activity] + .composer) > [data-activity] {")[1]?.split("\n}")[0];
+    expect(shelf).toContain("--shelf-inset: calc(var(--space-5) - var(--space-1))");
+    const compactShelf = thread.split(
+      '.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {',
+    )[1];
+    expect(compactShelf?.split("}")[0]).toContain("--shelf-inset: var(--space-5)");
+    expect(shelf).toContain("var(--glass-composer)");
+    expect(shelf).toContain("--goal-bg: var(--shelf-bg)");
+    expect(shelf).toContain("--plan-bg: var(--shelf-bg)");
     expect(thread).not.toMatch(/\.queue-strip:has\(\+ \.composer[^}]*margin:[^;]* -/);
     for (const [file, selector] of [
       ["rich", ".q-edit-composer"],
@@ -139,6 +148,33 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
     expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
     for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
+  });
+
+  it("uses one palette preview for the account swatches and Settings in either appearance", () => {
+    expect(baseCss).toMatch(/\.dots button\s*\{[^}]*background: var\(--tp-ac,/);
+    for (const palette of BOOT_PALETTES) {
+      const swatch = `.dots button[data-tv="${palette}"]`;
+      for (const prefix of ["", ':root[data-appearance="dark"] ']) {
+        const rule = palettesCss.split(`\n${prefix}${swatch},`)[1]?.split("}")[0];
+        expect(rule).toContain(`.theme-prev[data-tv="${palette}"]`);
+        const appearance = prefix ? "dark" : "light";
+        const variant = palettesCss
+          .split(`:root[data-theme="${palette}"][data-appearance="${appearance}"] {`)[1]
+          ?.split("}")[0];
+        const button = /--button: (#[\da-f]+);/i.exec(variant ?? "")?.[1];
+        expect(rule).toContain(`--tp-ac: ${button};`);
+      }
+    }
+  });
+
+  it("keeps the stage visible through split headers on desktop and phone", () => {
+    const shell = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
+    const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
+    expect(shell).toMatch(/\.tabs\s*\{[^}]*background: var\(--pane-header\)/);
+    expect(mobile).toMatch(/\.mob-pane-bar\s*\{[^}]*background: var\(--pane-header-muted\)/);
+    for (const css of [shell, mobile]) {
+      expect(css).not.toMatch(/(?:\.tabs|\.mob-pane-bar)[^{]*\{[^}]*background:[^;]*var\(--stage-fill\)/);
+    }
   });
 
   it("tints only message backgrounds and preserves both Companion bubble colors", () => {
@@ -181,6 +217,28 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
         /var\(--stage-shadow\),\s*inset 0 1px 0 var\(--stage-rim\)/,
       );
     }
+  });
+
+  it("keeps the outline on the control or row and leaves the icon inside it unframed", () => {
+    const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
+    const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
+    const avatar = readFileSync(resolve(STYLES_DIR, "avatar.css"), "utf8");
+    const shell = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
+    for (const [css, selectors] of [
+      [thread, [".ap-tile", ".rm-session-badge.is-row .rm-session-badge-ico"]],
+      [mobile, [".mob-agent-mark", ".mob-subagent-mark", ".mob-create-qic"]],
+      [shell, [".tabs .tacts"]],
+    ] as const) {
+      for (const selector of selectors) {
+        const rule = css.split(`\n${selector} {`)[1]?.split("}")[0];
+        expect(rule, selector).toBeDefined();
+        expect(rule, selector).not.toMatch(/\b(?:background|border|box-shadow):/);
+      }
+    }
+    expect(avatar).not.toMatch(/\.eav(?:\.[\w-]+)?\s*\{[^}]*box-shadow:\s*inset/);
+    expect(thread).not.toMatch(/\.tpk-tile \.eav[^{]*\{[^}]*box-shadow:/);
+    expect(baseCss).not.toMatch(/--chrome-(?:pill|selection)-shadow:[^;]*inset 0 0 0/);
+    expect(thread).not.toMatch(/--composer-halo:[^;]*inset/);
   });
 
   it("keeps empty-state actions visible when background windows pause animations", () => {

@@ -721,8 +721,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       return (
         <div ref={ctrl.scrollRef}>
           <div ref={ctrl.colRef}>
-            <div className="turn-group">
-              <div className="proc-spotlight" />
+            <div className="tool-wrap">
+              <div className="tool-tail" />
             </div>
           </div>
         </div>
@@ -753,6 +753,26 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     resize(1440);
     return { column, scroller, metrics, resize, view, rerender, controller: () => ctrl };
   }
+
+  it("lets a closing tool group absorb a new reply without bouncing a pinned conversation", () => {
+    const { column, metrics, resize, controller } = renderPreviewThread();
+    const track = document.createElement("div");
+    track.className = "proc-closing";
+    Object.defineProperty(track, "offsetHeight", { value: 80 });
+    column.replaceChildren(track);
+    metrics.set({ scrollHeight: 1462 });
+    resize(1462);
+    expect(metrics.getTop()).toBe(1000);
+    expect(controller().pinned).toBe(true);
+    // A reply taller than the remaining track must still be followed.
+    metrics.set({ scrollHeight: 1530 });
+    resize(1530);
+    expect(metrics.getTop()).toBe(1090);
+    track.classList.remove("proc-closing");
+    metrics.set({ scrollHeight: 1550 });
+    resize(1550);
+    expect(metrics.getTop()).toBe(1110);
+  });
 
   it("uses automatic preview space for incoming lines without saving manual close animations", () => {
     const { column, scroller, metrics, resize, view, rerender } = renderPreviewThread();
@@ -2130,7 +2150,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(liveEntry).toBeTruthy();
 
     const liveProcEst = estimateUnitHeight({ kind: "single", key: procEntry!.id, entry: procEntry! }, 390);
-    expect(liveProcEst).toBeGreaterThanOrEqual(72);
+    expect(liveProcEst).toBeGreaterThanOrEqual(36 * runningTools.length);
     expect(estimateUnitHeight({ kind: "single", key: "live:t1", entry: liveEntry! }, 390)).toBe(42);
 
     const actions: ThreadActions = {

@@ -187,6 +187,7 @@ export const StudioTake = z.object({
   screen: path,
   mic: path.optional(),
   camera: path.optional(),
+  cameraCutout: z.boolean().optional(),
   cameraOffsetMs: z.number().int().min(-120000).max(120000).optional(),
   system: path.optional(),
   events: path.optional(),
@@ -200,6 +201,27 @@ export const StudioTake = z.object({
   waveform: z.array(z.number()).optional(),
 });
 export type StudioTake = z.infer<typeof StudioTake>;
+export const StudioAsset = z.object({
+  id: key,
+  name: z.string().min(1).max(255),
+  mime: z.string().min(1).max(160),
+  sha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional(),
+  size: z.number().int().nonnegative(),
+  importedAt: z.number().finite(),
+  kind: z.enum(["image", "video", "audio", "other"]),
+  path: path,
+  width: z.number().int().positive().optional(),
+  height: z.number().int().positive().optional(),
+  durationMs: ms.optional(),
+  hasAudio: z.boolean().optional(),
+  referencedBy: z.number().int().nonnegative(),
+});
+export type StudioAsset = z.infer<typeof StudioAsset>;
+export const StudioAssetList = z.object({ assets: z.array(StudioAsset) });
+export type StudioAssetList = z.infer<typeof StudioAssetList>;
 export const StudioSpeech = z.object({ take: key, startMs: ms, endMs: ms, text: z.string() });
 export type StudioSpeech = z.infer<typeof StudioSpeech>;
 const version = z.number().int().nonnegative();
@@ -242,6 +264,8 @@ export const StudioCapture = z
     camera: z.boolean(),
     applicationAudio: z.boolean().optional(),
     notesWindowId: z.number().int().positive().max(4294967295).optional(),
+    cameraCutout: z.boolean().optional(),
+    controlsWindowId: z.number().int().positive().max(4294967295).optional(),
     cameraWindowId: z.number().int().positive().max(4294967295).optional(),
     systemAudio: z.boolean(),
     fps,
@@ -277,6 +301,9 @@ export const StudioResult = z.object({
   projects: z.array(StudioProject),
   scan: z.object({ skipped: z.number(), failed: z.number() }).optional(),
   capabilities: z.object({
+    controlsExclusion: z.boolean().optional(),
+    cameraCutout: z.boolean().optional(),
+    cameraMp4: z.boolean().optional(),
     applicationAudio: z.boolean().optional(),
     cursorEvents: z.boolean().optional(),
     microphone: z.boolean(),
@@ -289,6 +316,8 @@ export const StudioResult = z.object({
 export type StudioResult = z.infer<typeof StudioResult>;
 
 export const studioRoute = (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/studio`;
+export const studioAssetsRoute = (workspaceId: string) =>
+  `/api/workspaces/${encodeURIComponent(workspaceId)}/studio/assets`;
 export function studioDuration(t: StudioTimeline) {
   return t.clips.reduce((s, c) => s + (c.endMs - c.startMs) / c.rate, 0);
 }

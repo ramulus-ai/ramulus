@@ -3,9 +3,10 @@
 // and the right sidebar header, so they never disagree. Status always pairs a word with a glyph.
 import type { CompanionStreamPhase, CompanionSummary, CompanionTurn } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
+import type { HostDotState } from "../host/use-connection-state.ts";
 import type { CompanionPoseState } from "./species.tsx";
 
-/** `ready` is the calm state and stays quiet; every other tone is announced with a dot and a word. */
+/** Ready and brief reconnects stay quiet. Announced states pair a dot with a word. */
 type CompanionStatusTone = "ready" | "working" | "attention" | "error" | "muted" | "offline";
 
 export interface CompanionDisplayStatus {
@@ -21,8 +22,9 @@ export interface CompanionDisplayStatus {
 }
 
 export interface CompanionStatusInput {
-  /** Whether the Host that owns this Companion is reachable. */
-  online?: boolean;
+  /** Connection of the Host that owns this Companion. */
+  connection?: HostDotState;
+  silentReconnectGrace?: boolean;
   /** An active stream phase (thinking, tool call, replying…) for this Companion. */
   phase?: CompanionStreamPhase | null;
   /** Pending native permission approvals for this Companion. */
@@ -74,6 +76,10 @@ export function resolveForegroundPhase(
   };
 }
 
+export function companionWorkPose(phase: CompanionStreamPhase | null): "thinking" | "running" {
+  return phase?.phase === "thinking" || phase?.phase === "reading_memory" ? "thinking" : "running";
+}
+
 function status(
   tone: CompanionStatusTone,
   labelKey: MessageKey,
@@ -88,14 +94,18 @@ export function resolveCompanionDisplayStatus(
   input: CompanionStatusInput = {},
 ): CompanionDisplayStatus {
   const {
-    online = true,
+    connection = "live",
     phase = null,
     pendingPermissions = 0,
     quiet = false,
     listening = false,
     celebrating = false,
   } = input;
-  if (!online) return status("offline", "companion.displayStatus.offline", "sleeping");
+  if (connection === "connecting" || connection === "reconnecting") {
+    const pending = status("muted", "companion.host.reconnecting", "idle");
+    return connection === "connecting" || input.silentReconnectGrace ? { ...pending, announce: false } : pending;
+  }
+  if (connection !== "live") return status("offline", "companion.displayStatus.offline", "sleeping");
   if (!companion) return status("ready", "companion.displayStatus.ready", "idle");
   switch (companion.status) {
     case "workspace_unavailable":
@@ -112,9 +122,11 @@ export function resolveCompanionDisplayStatus(
   if ((!phase && companion.blockingCount > 0) || pendingPermissions > 0 || phase?.phase === "waiting") {
     return status("attention", "companion.displayStatus.needsYou", "waiting", { live: true });
   }
+  if (phase?.phase === "queued" && !companion.activeWorkerCount && !companion.activeDelegationCount) {
+    return status("muted", "companion.phase.queued", "idle");
+  }
   const activeWork = companion.activeWorkerCount + companion.activeDelegationCount + (phase ? 1 : 0);
-  const workingPose: CompanionPoseState =
-    phase?.phase === "thinking" || phase?.phase === "reading_memory" ? "thinking" : "running";
+  const workingPose = companionWorkPose(phase);
   if (activeWork > 1) {
     return status("working", "companion.displayStatus.workingCount", workingPose, {
       labelValues: { n: activeWork },
@@ -131,6 +143,10 @@ export function resolveCompanionDisplayStatus(
     return status("ready", "companion.displayStatus.ready", "listening");
   }
   return status("ready", "companion.displayStatus.ready", quiet ? "sleeping" : "idle");
+}
+
+export function turnActionKey(status: CompanionTurn["status"] | undefined) {
+  return status === "running" || status === "queued" ? "companion.turn.progress" : "companion.turn.detail";
 }
 
 export function turnStatusKey(status: CompanionTurn["status"]): MessageKey {

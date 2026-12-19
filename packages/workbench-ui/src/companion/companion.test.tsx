@@ -2,7 +2,7 @@
 // Comprehensive Companion v2.0 UI integration tests:
 // CompanionAvatar SVG engine, Unified Marketplace (fuzzy search, categories, icons, preflight/conflict, install, export, drag-drop),
 // Plans All/Workbench/Companion source filter, Companion list, right sidebar panel,
-// Outbox & 1.2s reconnect grace, CompanionStream virtualizer & progress retirement, and Settings registry boundaries.
+// Outbox & silent reconnect grace, CompanionStream virtualizer & progress retirement, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
 import { createHostStore } from "@ramulus/client";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
@@ -38,12 +38,18 @@ import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
+import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
 import { companionProgressLabel, filterVisibleStreamMessages } from "./companion-transcript.ts";
-import { foregroundCompanionTurn, resolveCompanionDisplayStatus, resolveForegroundPhase } from "./display-status.ts";
+import {
+  foregroundCompanionTurn,
+  resolveCompanionDisplayStatus,
+  resolveForegroundPhase,
+  turnActionKey,
+} from "./display-status.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
-import { useCompanionStream, useCompanionVoice } from "./use-companion.ts";
+import { useCompanionActions, useCompanionStream, useCompanionVoice } from "./use-companion.ts";
 
 const disposers: (() => void)[] = [];
 
@@ -339,6 +345,88 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(compactActivity("Checking the last detail", "Working")).toBe("Working");
   });
 
+  it("labels queued and running work as progress and keeps past messages inspectable", () => {
+    for (const status of ["queued", "running"] as const) expect(turnActionKey(status)).toBe("companion.turn.progress");
+    for (const status of ["completed", "failed", "cancelled", "unknown", undefined] as const) {
+      expect(turnActionKey(status)).toBe("companion.turn.detail");
+    }
+  });
+
+  it("reuses an existing progress tab when revisiting the same reply", () => {
+    const key = "companion-turn:one|first";
+    const group = createGroup(["companion-talk:one", key]);
+    function History() {
+      const { peekRun } = useCompanionActions();
+      return (
+        <>
+          <button type="button" onClick={() => peekRun("first", "one")}>
+            Revisit
+          </button>
+          <button type="button" onClick={() => peekRun("second", "one")}>
+            Open another
+          </button>
+        </>
+      );
+    }
+    const ctx = mountWithShell(({ api }) => {
+      api.group = () => group;
+      return <History />;
+    });
+    fireEvent.click(screen.getByText("Revisit"));
+    expect(ctx.openTab).toHaveBeenLastCalledWith(key, { dest: "companion", beside: false });
+    fireEvent.click(screen.getByText("Open another"));
+    expect(ctx.openTab).toHaveBeenLastCalledWith("companion-turn:one|second", { dest: "companion", beside: true });
+  });
+
+  it("opens the current pane's conversation menu from the portrait and scopes details to the active turn", async () => {
+    const search = vi.fn();
+    function Talk() {
+      const companion = useHostTree((s) => s.companions[0]);
+      const [busy, setBusy] = useState(false);
+      if (!companion) return null;
+      return (
+        <>
+          <CompanionTalkCapsule
+            companion={{ ...companion, blockingCount: 0, activeWorkerCount: 0, activeDelegationCount: 0 }}
+            turns={[]}
+            phase={
+              busy
+                ? {
+                    type: "companion.phase",
+                    phase: "thinking",
+                    companionId: companion.companionId,
+                    turnId: "turn-capsule",
+                    startedAt: Date.now(),
+                  }
+                : null
+            }
+            hostState={{ connection: "live" }}
+            quiet={false}
+            pendingPermissions={0}
+            onSearch={search}
+          />
+          <button type="button" onClick={() => setBusy(true)}>
+            start
+          </button>
+        </>
+      );
+    }
+    const ctx = mountWithShell(() => <Talk />);
+    const capsule = await screen.findByRole("button", { name: /Ramulus/ });
+    expect(capsule.getAttribute("aria-haspopup")).toBe("menu");
+    expect(capsule.textContent).toContain("Ramulus");
+    fireEvent.click(capsule.querySelector(".companion-avatar")!);
+    const find = await screen.findByRole("menuitem", { name: "搜索对话" });
+    expect(screen.queryByRole("menuitem", { name: /查看进度/ })).toBeNull();
+    fireEvent.click(find);
+    expect(search).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByText("start"));
+    expect(capsule.querySelector('.companion-avatar[data-state="thinking"]')).toBeTruthy();
+    fireEvent.click(capsule);
+    fireEvent.click(await screen.findByRole("menuitem", { name: /查看进度/ }));
+    expect(ctx.openTab).toHaveBeenCalledWith(expect.stringContaining("turn-capsule"), { dest: "companion" });
+  });
+
   it("replaces the name with the public phase and keeps tool details out of the conversation", async () => {
     const backToInbox = vi.fn();
     const search = vi.fn();
@@ -368,7 +456,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
                   }
                 : null
             }
-            online
+            hostState={{ connection: "live" }}
             pendingPermissions={0}
             quiet={false}
             voice={voice}
@@ -438,13 +526,36 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
       updatedAt: 0,
     };
 
+    expect(
+      resolveCompanionDisplayStatus(base, {
+        phase: {
+          type: "companion.phase",
+          companionId: base.companionId,
+          turnId: "queued",
+          phase: "queued",
+          startedAt: 1,
+        },
+      }),
+    ).toMatchObject({ labelKey: "companion.phase.queued", pose: "idle", live: false });
     expect(resolveCompanionDisplayStatus(base)).toMatchObject({ tone: "ready", announce: false, pose: "idle" });
     expect(resolveCompanionDisplayStatus(base, { quiet: true })).toMatchObject({
       tone: "ready",
       announce: false,
       pose: "sleeping",
     });
-    expect(resolveCompanionDisplayStatus(base, { online: false })).toMatchObject({
+    for (const connection of ["connecting", "reconnecting"] as const) {
+      expect(resolveCompanionDisplayStatus(base, { connection })).toMatchObject({
+        tone: "muted",
+        labelKey: "companion.host.reconnecting",
+        pose: "idle",
+      });
+    }
+    expect(
+      resolveCompanionDisplayStatus(base, { connection: "reconnecting", silentReconnectGrace: true }),
+    ).toMatchObject({
+      announce: false,
+    });
+    expect(resolveCompanionDisplayStatus(base, { connection: "offline" })).toMatchObject({
       tone: "offline",
       announce: true,
       pose: "sleeping",
@@ -562,6 +673,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(pinnedTile).toBeTruthy();
     expect(document.querySelector(".companion-pin-shelf")).not.toBeNull();
     const owlRow = await screen.findByRole("button", { name: "Owl · 代码审阅 · 处理中" });
+    expect(owlRow.querySelector('.companion-avatar[data-state="running"][data-motion="calm"]')).not.toBeNull();
     expect(owlRow.querySelector(".companion-row-preview-text")?.textContent?.trim()).toBeTruthy();
     expect(screen.getByRole("button", { name: "Otter · 值守官" })).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "Owl · 代码审阅 · 更多操作" }).length).toBeGreaterThanOrEqual(1);
@@ -585,8 +697,10 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl"));
     expect(ctx.ui.getState().companionPeekRunId).toBeNull();
     expect(owlRowAgain.getAttribute("aria-current")).toBe("page");
+    expect(owlRowAgain.querySelector('[data-state="running"] .companion-puppet-rig')).not.toBeNull();
     fireEvent.click(pinnedRamulus);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-ramulus"));
+    expect(owlRowAgain.querySelector(".companion-puppet-rig")).toBeNull();
 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
@@ -710,8 +824,8 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
   });
 });
 
-describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s reconnect grace", () => {
-  it("renders virtualized public rows, retires superseded progress updates cleanly, and displays Outbox & 1.2s reconnect grace banner", async () => {
+describe("CompanionStream virtualizer, progress retirement & Outbox / silent reconnect grace", () => {
+  it("renders virtualized public rows, retires superseded progress updates cleanly, and displays Outbox & silent reconnect grace banner", async () => {
     const origRect = HTMLElement.prototype.getBoundingClientRect;
     const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
     const origOffsetH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetHeight");
@@ -851,7 +965,8 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
               reload={stream.reload}
               scrollAnchorSeq={null}
               setScrollAnchorSeq={stream.setScrollAnchorSeq}
-              activity="replying"
+              activity="thinking"
+              progress="Checking reports"
               outbox={outboxItems}
               disconnectNoticeVisible={showDisconnect}
               voice={voice}
@@ -873,6 +988,11 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       expect(document.querySelector(".companion-stream-wrap .jump.is-live")?.textContent).toBe(
         "Replying · jump to latest",
       );
+      const feedback = document.querySelector(".companion-reply-status");
+      expect(feedback?.querySelector(".companion-avatar")).toBeNull();
+      expect(feedback?.querySelectorAll(".companion-typing-bubble .companion-stream-dots > span")).toHaveLength(3);
+      expect(feedback?.textContent).toBe("Checking reports");
+      expect(feedback?.closest(".companion-vrow")).toBeNull();
       expect(document.querySelector(".companion-milestones")).toBeNull();
       expect(document.querySelector(".companion-milestones-toggle")).toBeNull();
       expect(document.querySelector('[data-row-key="pm-ram-2"]')).toBeNull();
@@ -903,11 +1023,14 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
         startedAt: 1,
       };
       const progress = { ...baseMessages[1]!, text: "**Checking**\nreports" };
-      expect(companionProgressLabel(phase, progress)).toBe("Checking reports");
-      expect(companionProgressLabel({ ...phase, turnId: "other" }, progress)).toBe("");
-      expect(companionProgressLabel({ ...phase, phase: "waiting" }, progress)).toBe("");
-      expect(companionProgressLabel(phase, question)).toBe("");
-      expect(companionProgressLabel(phase, baseMessages[2])).toBe("");
+      const followUp = { ...baseMessages[0]!, turnId: "next", seq: 6 };
+      expect(companionProgressLabel(phase, [baseMessages[1]!, progress, followUp])).toBe("Checking reports");
+      expect(companionProgressLabel({ ...phase, phase: "queued" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, companionId: "other" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, turnId: "other" }, [progress])).toBe("");
+      expect(companionProgressLabel({ ...phase, phase: "waiting" }, [progress])).toBe("");
+      expect(companionProgressLabel(phase, [progress, question])).toBe("");
+      expect(companionProgressLabel(phase, [progress, baseMessages[2]!, followUp])).toBe("");
 
       // Outbox card exposes Reconcile, Retry, and Dismiss actions
       expect(screen.getByText("Queued follow-up check")).toBeTruthy();
@@ -918,7 +1041,7 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
       expect(onDismiss).toHaveBeenCalledWith("cmd-outbox-1");
 
-      // 1.2s reconnect grace: hidden during brief disconnect, shown when disconnectNoticeVisible becomes true
+      // silent reconnect grace: hidden during brief disconnect, shown when disconnectNoticeVisible becomes true
       expect(screen.queryByText("Reconnecting to Host… showing cached messages")).toBeNull();
       expect(typeof ctx.host.getState().silentReconnectGrace).toBe("boolean");
       expect(
@@ -926,7 +1049,7 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / 1.2s recon
       ).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "trigger-reconnect-notice" }));
       expect(screen.getByText("Reconnecting to Host… showing cached messages")).toBeTruthy();
-      expect(document.querySelector(".companion-typing-row, .companion-phase-row")).toBeNull();
+      expect(document.querySelector(".companion-reply-status")).toBeNull();
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);
@@ -1784,6 +1907,30 @@ describe("Companion mode UX overhaul regressions", () => {
     fireEvent.click(ctx.container.querySelector(".composer .send.morph")!);
     await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
     expect(scroll.scrollTop).toBeGreaterThanOrEqual(1300);
+  });
+
+  it("keeps a live loopback Companion usable when the device loses Internet access", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const { host, container } = mountWithShell(
+      () => <CompanionTalkView />,
+      "zh-CN",
+      (fixture) => {
+        Object.defineProperty(fixture, "baseUrl", { value: "http://127.0.0.1:4317" });
+      },
+    );
+    await waitFor(() => expect(container.querySelector(".companion-talk-stage")).toBeTruthy());
+    await waitFor(() => expect(host.getState().connection).toBe("live"));
+    const original = Object.getOwnPropertyDescriptor(navigator, "onLine");
+    try {
+      Object.defineProperty(navigator, "onLine", { value: false, configurable: true });
+      fireEvent(window, new Event("offline"));
+      expect(host.getState().connection).toBe("live");
+      expect(container.querySelector(".companion-offline-banner")).toBeNull();
+    } finally {
+      if (original) Object.defineProperty(navigator, "onLine", original);
+      else Reflect.deleteProperty(navigator, "onLine");
+      fireEvent(window, new Event("online"));
+    }
   });
 
   it("keeps the Companion reading position through focus and draft edits, then follows a submitted message", async () => {

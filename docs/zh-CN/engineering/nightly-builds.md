@@ -56,7 +56,9 @@ flowchart TD
 3. **复用打包。** 把平台构建、原生冒烟、签名校验和校验和生成抽到仅供 `workflow_call` 调用的 `package.yml`。调用方传入已核验的提交、版本、应用身份、目标矩阵和签名策略。从锁定源码重建，避免在有签名权限的任务中执行回归上传的文件。按任务授予所需权限。分发和创建草稿由各自调用方负责。
 4. **独立重试。** 分开记录回归与打包的运行链接、提交和失败阶段。打包失败后可引用原回归运行重试，主线没有新提交时也能补打。若原始证据已过期，重新跑完整回归。打包失败不改变回归结论，也不阻塞正式发版。
 
-macOS Nightly 打包时，Computer 驱动使用 ThinLTO 和 8 个代码生成单元。工作流在查询 Rust 缓存前设置这两个选项。Stable 和 Beta 沿用标准发布配置。比较构建结果时，分别检查 arm64 和 x64 的驱动构建耗时和二进制文件大小，并区分冷缓存和热缓存。
+自动触发的 Nightly 打包会在预留版本号前检查是否有全量发版任务正在等待 macOS 运行器。如果有，每 20 秒复查一次，最多等待两分钟。排队结束、等待期满或无法读取队列时继续打包。手动触发的构建直接预留版本号。该检查不会取消任何运行。
+
+Nightly 和 [Stable、Beta](releases.md#发布范围scope) 使用相同的 macOS Computer 驱动编译配置。比较构建结果时，请按 arm64 和 x64 分别查看任务摘要中的构建耗时、签名前体积和 Rust 缓存命中情况。
 
 ## 版本与正式版的关系
 
@@ -115,7 +117,9 @@ Desktop 和 Host 首次启动时在 `<RAMULUS_HOME>/.ramulus-distribution` 写�
 | :---: | :---: | :---: |
 | ![浅色图标](../../../design/assets/brand/ramulus-app-alabaster.png) | ![深色图标](../../../design/assets/brand/ramulus-app-obsidian.png) | ![Nightly 图标](../../../design/assets/brand/ramulus-app-nightly.png) |
 
-[SVG 源稿](../../../design/assets/brand/ramulus-app-nightly.svg) · [1024 像素 PNG](../../../design/assets/brand/ramulus-app-nightly.png)。桌面端还使用 [macOS 图标](../../../design/assets/brand/ramulus-nightly.icns)和 [Windows 图标](../../../design/assets/brand/ramulus-nightly.ico)。
+在 macOS 上运行 `pnpm --filter @ramulus/mobile generate:icons`，重新生成 PNG、ICNS、ICO 和 Android 资源。月牙与双叶共用同一套坐标。桌面图标保留留白，Apple 触控图标和 PWA 可遮罩图标铺满画布，由系统裁切外形。PWA 还需要独立的透明背景图标和单色图标。
+
+[浏览器 SVG 图标](../../../design/assets/brand/ramulus-app-nightly.svg) · [1024 像素 PNG](../../../design/assets/brand/ramulus-app-nightly.png)。桌面端还使用 [macOS 图标](../../../design/assets/brand/ramulus-nightly.icns)和 [Windows 图标](../../../design/assets/brand/ramulus-nightly.ico)。
 
 ### 迁移与同步
 

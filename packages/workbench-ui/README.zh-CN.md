@@ -18,7 +18,13 @@
 
 在设备配对确认页和「我的 Host → 路由与诊断 → 自动」中，可为单个 Host 关闭打洞。本地操作员可在远程访问中控制 Host 端开关。两端默认开启。应用通道验证并切换后才显示「直连」和直连延迟，Relay 行仍显示备用地址及其自身的测量结果。参见[Relay 路由](../../docs/zh-CN/architecture/relay-modernization.md)。授权失效后，侧栏可直接打开对应 Host 的重新配对向导。
 
+当前路径与延迟取自设备的实际连接。目录更新滞后时会显示最后更新时间。本机账号卡片展示心跳故障，并在登录失效时提供重新登录入口，保留已有设备授权。
+
+当云端目录滞后时，账号页显示已连接设备的路径。在「我的主机 › 路径与诊断」中点击「测试所有路径」可发起已认证的复查。如果原邀请未包含 Tailscale，Host 操作者可在「已授权设备」中补充授权，无需再次邀请。
+
 `preloadSavedConversation(store, storageKey)` 让 Web 和移动端在 Workbench 挂载前预取一个会话。它按选中工作区（`workbench@…`）或 Companion（`companion@…`）的焦点窗格查找当前标签页，兼容分屏布局和旧版未分组标签页。在其他页面或选中非会话标签页时跳过预取。
+
+连接指示器为自动重试预留 5 秒。本机 Host 状态未确认时，客户端会先复查一次。持续断开 15 秒后显示恢复操作，已确认的端口冲突和授权失效仍会立即提示。
 
 应用主动在后台挂起后，连接指示器从页面重新可见时开始计算重试时间。挂起前就已发生的连接故障保留原来的计时。
 
@@ -34,7 +40,7 @@ Nightly Workbench 不会自动打开常规引导，而会在首次启动时提�
 
 从 **+** 菜单或斜杠命令列表选择「会话目标」后，输入框只显示目标正文。点击「目标」标签或按 Esc 可退出并保留正文。直接输入命令时仍可使用原生参数和管理快捷操作。
 
-输入框上方的“任务”行汇总后台作业。展开后可定位已加载会话里的关联工具调用。原生子 Agent 保留独立的会话卡片。这里只显示原生事件确认的活动，不根据命令耗时或输入参数推断后台状态。“任务”和“计划”同一时间只展开一项。
+原生会话确认的后台任务显示在对应的工具调用旁。折叠步骤时，摘要会提示其中仍在后台运行的任务。暂时找不到对应调用的任务显示在当前对话窗口的开头，直到调用加载或原生会话清除任务。原生子 Agent 保留独立的会话卡片。
 
 当前 Agent 上报目标时，输入框上方会显示可折叠的[原生目标](../../docs/zh-CN/architecture/native-capabilities.md#会话目标)。离线时仍可查看目标和用量，重连后可恢复操作。仅提供命令的运行时在候选列表、编辑器和会话历史中保留自己的命令语法。
 
@@ -60,7 +66,9 @@ Nightly 更新卡片在重新连接时保留已接收的数据量，传输完成
 
 桌面端和 Web 在右下角弹出更新卡片。Web 会话页将卡片放在标签栏下方，避免遮挡发送按钮。软键盘展开时会暂停自动收起计时。手机端在不含输入栏的根标签页（工作台、同伴列表、电脑与更多）显示。收起后可从顶栏重新展开，待处理的非静默 Web 更新同时会在桌面/平板头像按钮及设置菜单项、手机「更多」标签与设置卡片上显示提示点。手机会话页在返回按钮或同伴导航按钮上显示提示点，避免遮挡输入栏。选择「稍后」会隐藏本次提醒。设置页集中显示版本、状态、更新说明和更新操作。编辑器有未保存的更改时，卡片会阻止刷新或重启。托管 Web 从 `WorkbenchPlatform.webRelease` 读取当前版本和本地化更新亮点，单独展示待更新说明，静默更新仅在设置页显示。Web 外壳通过 `WorkbenchPlatform.webUpdates` 提供 Worker 状态和激活操作。详见[发版指南](../../docs/zh-CN/engineering/releases.md)。
 
-文件与媒体预览（`workbench/FileView.tsx`、`workbench/preview/`、`workbench/rich/`）在 `FileView`、挂载于 `Workbench.tsx` 顶层的全局按需懒加载 `MediaPreviewProvider`/`MediaPreviewOverlayModal`（供聊天附件、GenUI 媒体卡片及任意视图通过 `useMediaPreview()` 拉起视频/音频/PDF 浮层）、`AttachmentPreviewModal` 与 `CompanionArtifactPreviewModal` 之间共享统一的单行顶栏槽位与溢出菜单注册表（`workbench/preview/header-slot.tsx`），使所有阅读器与编辑器都仅挂载单一顶栏，避免冗余的二级工具栏与编辑器底部状态栏（以轻量的浮动 `⌃G` 跳转行浮层替代状态栏，将 `Preview`/`Source` 保持为二态切换器，并把 `Split` 及次要操作收拢进 `⋯`）。预览体系通过签名 HTTP Range 票据直接流式播放视频、音频与 PDF（绕过 32 MiB `ResourceCache`），提供带 MP4/运行时无音轨自动隐藏静音控件、播放进度接力与切后台自动暂停的 Ramulus Tier-4 玻璃态音视频播放器（`MediaPreview`）以及全局音视频/PDF 浮层模态框，以混合式 120fps GPU 缩放/平移手势配合静止后清晰原生布局光栅化驱动 `ImageStage`/`ImageLightbox`（限制光栅适配 `<= 100%`），通过共享离屏 `image-decode-cache.ts` + `mediaUrlPool` 预解码、零闪屏双缓冲驻留与方向性 WAAPI 滑动过渡（遵循 `prefers-reduced-motion`）、本地 Host 原始无损直读（`image-policy.ts`）与远程 DPR 缩略图提升观感，在模式切换时保持 `Preview`/`Split`/`Source` 面板常驻挂载，在 Markdown 预览中渲染 Mermaid/KaTeX/Lightbox 图库，并将大体积 CSV/Office 解析卸载至 Web Worker 池，辅以电子表格横向虚拟化与第 0 帧 Lezer 语法高亮。
+文件与媒体预览（`workbench/FileView.tsx`、`workbench/preview/`、`workbench/rich/`）在 `FileView`、挂载于 `Workbench.tsx` 顶层的全局按需懒加载 `MediaPreviewProvider`/`MediaPreviewOverlayModal`（供聊天附件、GenUI 媒体卡片及任意视图通过 `useMediaPreview()` 拉起视频/音频/PDF 浮层）、`AttachmentPreviewModal` 与 `CompanionArtifactPreviewModal` 之间共享统一的单行顶栏槽位与溢出菜单注册表（`workbench/preview/header-slot.tsx`），使所有阅读器与编辑器都仅挂载单一顶栏，避免冗余的二级工具栏与编辑器底部状态栏（以轻量的浮动 `⌃G` 跳转行浮层替代状态栏，将 `Preview`/`Source` 保持为二态切换器，并把 `Split` 及次要操作收拢进 `⋯`）。预览体系通过签名 HTTP Range 票据直接流式播放视频、音频与 PDF（绕过 32 MiB `ResourceCache`），提供带 MP4/运行时无音轨自动隐藏静音控件、播放进度接力与切后台自动暂停的 Ramulus 音视频播放器（`MediaPreview`）以及全局音视频/PDF 浮层模态框，以混合式 120fps GPU 缩放/平移手势配合静止后清晰原生布局光栅化驱动 `ImageStage`/`ImageLightbox`（限制光栅适配 `<= 100%`），通过共享离屏 `image-decode-cache.ts` + `mediaUrlPool` 预解码、零闪屏双缓冲驻留与方向性 WAAPI 滑动过渡（遵循 `prefers-reduced-motion`）、本地 Host 原始无损直读（`image-policy.ts`）与远程 DPR 缩略图提升观感，在模式切换时保持 `Preview`/`Split`/`Source` 面板常驻挂载，在 Markdown 预览中渲染 Mermaid/KaTeX/Lightbox 图库，并将大体积 CSV/Office 解析卸载至 Web Worker 池，辅以电子表格横向虚拟化与第 0 帧 Lezer 语法高亮。
+
+视频控制条位于画面下方。放大 GenUI 视频再关闭时，会保留进度、倍速、循环与声音设置。当 Host 支持分段播放且浏览器支持 MediaSource 时，离线沙箱通过工作台按需读取大视频的分段。工作台将流媒体访问凭据保留在沙箱外。文件大小符合 Host 预览限制时，也可直接预览原始 Blob。
 
 原图与原附件的下载和复制操作在会话图片与附件标签、`ImageLightbox`、`AttachmentPreviewModal`、`FileView`、`MediaPreview`、`DocumentPreview`、`InlineGenui`、Companion 产物流/弹窗以及文件/变更侧栏中统一复用 `workbench/rich/media-actions.ts` 链路。下载始终保留真实文件名、后缀与原始未改写字节（含原始 SVG 与 GIF 动图），优先走桌面端本地工作区零拷贝或强制下载模式的 `/media-stream/` 流式票据（`{ download: true }`）再回退 Blob；桌面端默认点击下载直接原子写入系统下载目录并自动去重命名，同时弹出带「在文件夹中显示」操作按钮的 Toast，按住 `⌥` 点击、`⇧⌘S` 或右键选择**另存为…**可唤起原生保存对话框。桌面端复制图片默认写入「原文件引用（`text/uri-list`）+ PNG 位图」复合剪贴板，使 Finder/IM/邮件粘贴为完整原文件、位图编辑器粘贴为 PNG，并在右键菜单中显式区分**复制图片**、**复制原图文件**、**复制 SVG 源码**、**复制原文件**与**复制文本内容**。
 
@@ -124,7 +132,7 @@ Workbench 标签页与 Computer 目标页共用舞台并一起加载查看器布
 
 会话内查找会在匹配文本位于已渲染消息中时平滑滚动定位；视口尺寸变化后会尽量让原先可见的匹配项留在阅读区，挂载行变化时自动刷新高亮标记。
 
-Agent 侧边栏会为同级行一次性构建归档与层级索引，并在分支展开时挂载子行。状态筛选与文本筛选仅匹配一级 Agent（不显示二级及更深层级子 Agent），并与行徽章采用同一状态来源；手机端 Hub 在全部与各状态筛选标签下同样仅展示并统计一级 Agent。
+Agent 侧边栏会为同级行一次性构建归档与层级索引，并在分支展开时挂载子行。状态筛选与文本筛选仅匹配一级 Agent。侧边栏和手机端 Hub 的**已完成**列表都包含未归档的空闲 Agent。查看回复后，未读样式和完成徽章会消失，会话仍在列表中，手机端的计数也保持不变。
 
 侧边栏和手机端 Hub 展开的列表默认显示前 5 个原生子 Agent。点击「显示更多」每次最多再显示 5 个。已置顶、当前选中、进行中和需要处理的行会按原顺序保留。侧边栏也会保留有下级或挂载会话的分支。新任务不会自动展开手动收起的父节点。悬停预览和选中效果只作用于当前行。
 
@@ -229,7 +237,7 @@ Library 按可复用资源与原生命令、规则、环境变量引用，编排
 - **Nightly E2EE 同步**：`CloudSyncCard` 在用户选择分类并确认首次拉取前保持同步关闭；每个安装独立保存分类游标与授权。上传需要再次确认，冲突会按分类、记录 ID 和确切云端版本列出后再合并。暂停会保留云端记录。推迟处理的冲突会加密保存，重启后仍可审阅。清空或重置 Nightly 同步库需要确认，且仅影响该账号的 Nightly 同步库。账号状态显示已暂停、仅拉取或双向同步。云端接管偏好时，锁定加密库仍会暂停 Host 偏好同步。切换账号、暂停或更改分类后，旧同步任务会在下次写入前终止。
 - **国际化与语言协商（`i18n.tsx`、`ui/LanguagePicker.tsx`、`theme-chrome.ts`、`destinations/library/builtin-l10n.ts`）**：覆盖 10 种全球主流语言（`zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`es`、`fr`、`de`、`pt-BR`、`ru`），`prefs.locale` 默认使用 `"system"`（未支持系统语言回退 `"en"`），通过 `useSystemLocale` 与 `useResolvedLocale` 实时响应操作系统/浏览器的 `languagechange` 事件，经由 `@ramulus/i18n/runtime` 零闪屏按需水合当前激活语言词库分块并切换分文字 CJK 字体栈，在 Settings › General（`LanguagePickerSheet`）、引导流、账号浮层、手机「更多」中心（`LanguageBottomSheet`）与 `⌘K` 命令面板提供一致的母语自称优先语言选择器，并通过 `builtin-l10n.ts` 本地化内置 Profile 与 Suite 的展示元数据。
 - **外观、显示缩放与导航栏定制**：支持双亮/暗调色板（`theme` + `darkTheme`）、带 WCAG 对比度文字与 OKLCH 暗色提亮的自定义强调色（`accentColor`）、Desktop 上原生 Electron 窗口缩放（`webFrame.setZoomFactor` + macOS 红绿灯按钮重新居中）与 Web/H5 和 Capacitor 上带缩放补偿 `--vp-w`/`--vp-h` 视口边界及浮层/滑块几何的 `:root` CSS 缩放（跨全部响应式档位生效并广播 `ramulus:zoom-change`）、桌面与平板档位独立的设备本地主区内容大小（`stageScale` `75%–150%`，经 `--stage-scale` 驱动并透出在头像菜单与设置 › 外观）与浅/深色独立的主区透明度覆盖（`stageGlass`/`darkStageGlass`，默认取总透明度的 55% 并按 5 个百分点取整，并在设置 › 外观通过 `DisplayAppearancePreview` 提供实时微缩预览）、`@media (prefers-contrast: more)`，以及完整的目标导航栏定制（`prefs.rail`：桌面与平板默认隐藏，配套顶栏目标菜单、左下角将账号按钮与 Workbench/Companion 模式切换组合在一起的静谧侧边栏底座，以及侧边栏收起或抽屉态时的顶栏回退；支持 `full`/`focused`/`none` 预设、Companion 与引导入口显隐、保持 `workbench` 固定的目标显隐与排序、头像菜单切换、`toggle-rail` 快捷键及命令面板指令）。
-- **排版工作室、编辑器、终端与统一通知系统**：`TypographyPage`（`settings/TypographyPage.tsx`）与 Tier-3 `.set-sheet` `FontPickerSheet`（`settings/FontPickerSheet.tsx`）构成四角色字体系统（`--font-sans`、`--font-prose`、`--font-mono`、`--font-terminal`）的一等入口，支持按需懒加载离线 `@fontsource-variable/*` 字体（`inter`、`newsreader`、`jetbrains-mono`、`fira-code`，见 `state/font-loader.ts`）、本地已安装字体枚举（`window.queryLocalFonts()` + `state/local-fonts.ts` Canvas 探测回退）、经净化的自定义字体输入、三场景实时预览工作室（会话与文档 / 编辑器与差异 / 终端与界面）、5 套整体风格预设、代码连字、Nerd Font 回退、设备局部字体平滑（`data-font-smoothing`）与 5 档 `--text-scale`（`compact` 至 `xlarge`）、正文/编辑器/终端字号与行高（代码字号可联动或独立）、界面密度（`data-density`）以及 4 档阅读宽度（`narrow 680px` / `standard 780px` / `wide 980px` / `full 100%`），通过 `theme-chrome.ts` 与 Desktop `boot.ts` 在首帧前完成水合实现零闪屏。`EditorTerminalPage` 专注 CodeMirror 6（`fontSize`、`lineHeight`、`indent` 含 `2`/`4`/`tab`、`wordWrap`、`lineNumbers`、`showWhitespace`、`diffLayout`）、xterm.js（`fontSize`、`lineHeight`、`cursorStyle`、`cursorBlink`、`scrollback`、`macOptionIsMeta`、`copyOnSelect`、字体加载后实时刷新 WebGL 图集）以及浏览器默认项（`searchEngine`、`defaultZoom`、`defaultAppearance`、`discoverLocalServers`、`autoCopyOnGrab`、活跃配置档与历史清理），并附带直达排版页的联动横幅；`model/use-notifications.ts` 消费权威的 Host 通知流（`notifications`）与 Host 断连/鉴权告警，内置智能默认行为（始终抑制当前活跃视图打扰同时放行前台其他会话提醒、前台抑制非紧急 Host 断连告警、前沿突发合并、消除 Web Audio 与系统提示音双重响铃的单音提醒、查看 Agent/Companion/Plan 时自动已读并撤回系统横幅、免打扰与勿扰时段、`mutedKinds` 推送同步、统一角标模式与 Desktop 菜单栏计数同步，以及 `⌘K` 一键全部已读），而 `settings/NotificationsPage.tsx` 则将本地提醒、角标与菜单栏计数、Host 移动端 APNs/FCM 推送以及云端 Web Push / 邮件提醒收敛至同一设置页。
+- **排版工作室、编辑器、终端与统一通知系统**：`TypographyPage`（`settings/TypographyPage.tsx`）与 Tier-3 `.set-sheet` `FontPickerSheet`（`settings/FontPickerSheet.tsx`）构成四角色字体系统（`--font-sans`、`--font-prose`、`--font-mono`、`--font-terminal`）的一等入口，支持按需懒加载离线 `@fontsource-variable/*` 字体（`inter`、`newsreader`、`jetbrains-mono`、`fira-code`，见 `state/font-loader.ts`）、本地已安装字体枚举（`window.queryLocalFonts()` + `state/local-fonts.ts` Canvas 探测回退）、经净化的自定义字体输入、三场景实时预览工作室（会话与文档 / 编辑器与差异 / 终端与界面）、5 套整体风格预设、代码连字、Nerd Font 回退、设备局部字体平滑（`data-font-smoothing`）与 5 档 `--text-scale`（`compact` 至 `xlarge`）、正文/编辑器/终端字号与行高（代码字号可联动或独立）、界面密度（`data-density`）以及 4 档阅读宽度（`narrow 680px` / `standard 780px` / `wide 980px` / `full 100%`），通过 `theme-chrome.ts` 与 Desktop `boot.ts` 在首帧前完成水合实现零闪屏。`EditorTerminalPage` 专注 CodeMirror 6（`fontSize`、`lineHeight`、`indent` 含 `2`/`4`/`tab`、`wordWrap`、`lineNumbers`、`showWhitespace`、`diffLayout`）、xterm.js（`fontSize`、`lineHeight`、`cursorStyle`、`cursorBlink`、`scrollback`、`macOptionIsMeta`、`copyOnSelect`、字体加载后实时刷新 WebGL 图集）以及浏览器默认项（`searchEngine`、`defaultZoom`、`defaultAppearance`、`discoverLocalServers`、`autoCopyOnGrab`、活跃配置档与历史清理），并附带直达排版页的联动横幅；`model/use-notifications.ts` 消费权威的 Host 通知流（`notifications`）与 Host 断连/鉴权告警，内置智能默认行为（始终抑制当前活跃视图打扰同时放行前台其他会话提醒、前台抑制非紧急 Host 断连告警、前沿突发合并、消除 Web Audio 与系统提示音双重响铃的单音提醒、查看 Agent/Companion/Plan 时自动已读并撤回系统横幅、免打扰与勿扰时段、`mutedKinds` 推送同步、移动端和 PWA 角标、桌面托盘活动，以及 `⌘K` 一键全部已读），而 `settings/NotificationsPage.tsx` 则将本地提醒、移动端和 PWA 角标、Host 移动端 APNs/FCM 推送以及云端 Web Push / 邮件提醒收敛至同一设置页。
 - **作用域快捷键引擎与速查表**：`state/shortcuts.ts` 将 `global`/`tabs` 与窗格级操作（`conversation`、`editor`、`browser`、`terminal`、`computer`）解耦，使各窗格组合键互不冲突，提供 `ramulus`/`web-safe`/`vscode` 预设、交换/替换冲突解决、按住修饰键实时预览、录制按键搜索、Web/系统保留键警告、自定义终端优先放行芯片、跨平台 `<Kbd>` 渲染（macOS 使用 `⌘`/`⇧`，Windows/Linux 使用 `Ctrl`/`Alt`/`Shift`），以及上下文感知的 `⌘/` 快捷键速查浮层。
 - **切换标签页与归档对话**。在当前窗格中，按 `Ctrl+Tab` 切到下一个标签页，按 `Ctrl+Shift+Tab` 切回上一个。macOS 上可用 `⇧⌘[` 和 `⇧⌘]`，将 `Fn+Control` 加方向键留给系统平铺窗口。各桌面平台也可用 `Ctrl+PageUp` 和 `Ctrl+PageDown` 独立翻页键切换标签。若浏览器占用了这些按键，可在「设置 → 快捷键」选择「浏览器安全」方案，改用 `⌥⌘[` 和 `⌥⌘]`（Windows 和 Linux 为 `Ctrl+Alt+[` 和 `Ctrl+Alt+]`）。按 `⇧⌘X` 或 `Ctrl+Shift+X` 归档当前对话。归档会停止正在执行的任务，点击「撤销」可恢复对话。
 - **桌面端快捷键分发**。桌面菜单和内嵌网页通过 `@ramulus/workbench-ui/shortcuts` 共享工作台当前的快捷键配置。浏览器历史记录在 macOS 上使用 `⌘Y`，在 Windows 和 Linux 上使用 `Ctrl+H`，将 `Ctrl+Y` 留给重做操作。
@@ -270,9 +278,9 @@ Companion 在查看头像的设备上计算视线。可见头像共用一次动�
 
 伙伴功能（`destinations/companion.tsx` 与 `companion/`）使用 Host 保存的档案，支持 17 种分层动物头像、自定义头像与独立草稿。手机底栏的 Companion 标签先显示会话列表，沿用桌面端的置顶头像区。最近会话按 Host 分组，组内按最近消息时间倒序排列。自动已读只在打开聊天后生效。通知和直接链接打开对应会话。手机单栏聊天返回列表时保留滚动位置和搜索条件。头像保留自然轮廓。右上角的分栏按钮打开详情面板。点名字可查看当前任务、搜索对话、朗读最近的回复或进入设置。启用听写后，可从输入框开启。手机上，收起的单行输入框可直接打开模型列表。点入后展开工作台编辑器，文字下方显示当前模型和推理档位。点加号也可以选择执行器和模型。高屏手机打字时头像位置保持稳定，高度不足时使用紧凑顶栏。
 
-`companion-ref.ts` 优先选取正在执行的聊天或 CLI 轮次，再处理排队的追问，后台任务单独管理。`CompanionActivityLabel` 用简短的公开进度或当前阶段替换名字，保持名字的排版，完整进度可在动态菜单中查看。阅读与搜索共用 `companion-transcript.ts` 提供的有序消息。常规进度不进入虚拟化消息列表，需要决定的事项、产物、紧急提醒和错误恢复操作仍可见。停止按钮位于输入区，取消请求绑定到具体轮次。Host 回执先到时，界面会在内存中短暂保留已发气泡，等待消息事件接替。
+`companion-ref.ts` 优先选取正在执行的聊天或 CLI 轮次，再处理排队的追问，后台任务单独管理。`CompanionActivityLabel` 用简短的公开进度或当前阶段替换名字，保持名字的排版，完整进度可在动态菜单中查看。阅读与搜索共用 `companion-transcript.ts` 提供的有序消息。桌面端的 `CompanionTalkCapsule` 在各对话窗格的滚动区上方居中显示。胶囊菜单和手机端顶部共用搜索、形象工坊和设置操作。回复期间，头像留在顶部，临时气泡显示三个点和当前前台轮次最近一条公开进度。这条临时状态不进入虚拟化消息列表，需要决定的事项、产物、紧急提醒和错误恢复操作仍可见。停止按钮位于输入区，取消请求绑定到具体轮次。Host 回执先到时，界面会在内存中短暂保留已发气泡，等待消息事件接替。
 
-详情面板保留概览、事项与文件三个主标签，工作区和私有记忆收进概览，原有直达链接继续可用。设置、事项、触发器、记忆、形象工坊和轮次详情遵循打开偏好。空间不足时，设置和形象工坊会占满当前栏。也可主动分栏。`CompanionTurnDetailView` 保留完整执行时间线，`CompanionDelegationCard` 处理委派提问，创建、委派和触发器向导沿用共享流程组件。
+详情面板保留概览、事项与文件三个主标签，工作区和私有记忆收进概览，原有直达链接继续可用。设置、事项、触发器、记忆、形象工坊和执行记录遵循打开偏好。任务排队或运行时，点击顶部胶囊可选择「查看进度」。任务结束后，在消息菜单中选择「查看执行过程」。空间不足时，设置和形象工坊会占满当前栏。也可主动分栏。`CompanionTurnDetailView` 保留完整执行时间线，`CompanionDelegationCard` 处理委派提问，创建、委派和触发器向导沿用共享流程组件。
 
 全窗口新手引导（`onboarding/Onboarding.tsx`、`onboarding/OnboardingArt.tsx`、`onboarding/onboarding.css`）将步骤条（`role="tablist"`）居中放在页头。操作区固定在卡片内的滚动内容下方，左侧可跳过或退出引导，右侧可切换步骤。
 
@@ -332,14 +340,22 @@ Computer 查看器会立即呈现准时到达的 WebCodecs 帧；当多帧在同
 
 ## 视频工作室
 
+macOS 桌面版的背景面板显示本地 Raycast 和 macOS 图库、“图片”目录下 `Ramulus/Wallpapers` 中的其他命名相册和内置预设。只加载当前相册的预览图，切换相册不会改变画面。应用壁纸后，工程会保存一份图片副本，即使后来移除原图也能预览和导出。收藏只记录本地标识。
+
+在本地工作区点击搜索旁的胶片图标可打开工程列表。工程卡片优先显示成片封面，还没有封面时会尝试显示已保存的壁纸缩略图。收起工作室会保留当前编辑状态，分析和渲染在后台继续。后台渲染完成后，点击状态卡即可加载成片预览。关闭卡片后 Host 任务仍会运行，在工程详情中点击「取消」可停止处理。
+
+收起录制设置会取消倒计时。人像轨保存失败时，保持工作室打开或收起即可保留内存中的副本。重试会先核对工程。若只想保留录屏，可以先下载独立的 MP4 或 WebM 人像文件，再结束录制。在编辑器里重试失败的轨道会保留草稿和播放位置。
+
 音视频预览失败时，共享播放器会通过小范围读取或本地 Blob 切片，检查 MP4 索引或 WAV 文件头是否尚未写完。若仍在录制，请停录后重试。若录制意外中断，请保留原文件。读取失败也可能是主机连接中断或流票据已过期。
 
 工作区音视频优先直连播放。没有直连地址时，支持媒体源扩展和 H.264/AAC 的客户端可按需播放由 Host 分段转码的文件，适用于超过 5 MiB 的媒体。免费中继仍需用户确认。设备解码失败时，播放器也会尝试这种兼容格式。拖动进度会取消过时请求，播放时最多向前预读两段。下载保留原文件。
 
-可一次选择多张本地壁纸。编辑器在本地生成缩略图，只将点选应用的图片上传到工程。预览列表在工作室对话框打开期间按工程保留。清空列表或关闭工作室会释放这些预览。已应用的图片保留在工作区，方便旧版本重新渲染。
+可一次选择多张本地壁纸。编辑器在本地生成缩略图，只将点选应用的图片上传到 Studio 私有存储。预览列表在工作室对话框打开期间按工程保留。清空列表或关闭工作室会释放这些预览。已应用的图片保留在 Host 私有 Studio 存储中，方便旧版本重新渲染，也不会把媒体加入工作区。
 
-从添加菜单或命令面板打开视频工作室。可导入工作区相对路径的录屏、独立轨道和纯文本 SRT 或 WebVTT 字幕。选择本地处理或可写的 Codex 对话。精调可裁剪、按转写删段、调整人像布局、缩放和遮罩。可通过撤销、时间线 JSON 或历史版本修改草稿。草稿预览近似呈现构图，分享前请检查实际导出。
+从添加菜单或命令面板打开视频工作室。可把本机素材导入 Host 级 Studio 素材库，在多个工程间复用，也可以为已有文件填写工作区相对路径。选择本地处理或可写的 Codex 对话。精调可裁剪、按转写删段、调整人像布局、缩放和遮罩。可通过撤销、时间线 JSON 或历史版本修改草稿。草稿预览近似呈现构图，分享前请检查实际导出。
 
-工程列表显示封面和时长。编辑器在画面、运镜、人像、字幕轨上方保留一个预览区。点选轨道切换工具，拖动片段或运镜区间两端调整时间，在画布中拖动人像。背景面板提供六组共 36 款内置壁纸、收藏、随机选择、纯色、工作区图片和本地文件选择。
+设备提供帧率信息时，摄像头设置会显示协商得到的帧率。仅支持 30 帧的摄像头也可以与 60 帧录屏一起使用。隐藏浮窗预览后仍会录制人像轨。
 
-有音频采样时，时间线显示连续波形。拖动裁剪边缘和运镜时会实时更新预览，松手后写入一次编辑历史。桌面选区和工作台通过 `@ramulus/workbench-ui/studio-region` 共用几何计算。
+工程列表显示封面和时长。编辑器在画面、运镜、人像、字幕轨上方保留一个预览区。点选轨道切换工具，拖动片段或运镜区间两端调整时间，在画布中拖动人像。背景面板将本机壁纸、36 款内置背景、纯色和图片导入分开。浏览分类不会改变画布，可通过相册菜单切换到未显示的分类。壁纸和内置背景均可收藏或随机选择。
+
+有音频采样时，时间线显示连续波形。连续拖动裁剪边缘、运镜区间或面板滑块会实时更新预览，一次撤销即可还原。桌面选区和工作台通过 `@ramulus/workbench-ui/studio-region` 共用几何计算。

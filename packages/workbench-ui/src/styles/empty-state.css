@@ -225,6 +225,8 @@
    the thin refresh indicator instead. A fast import finishes before reveal. */
 .stage-empty.surface-pending {
   pointer-events: none;
+  box-sizing: border-box;
+  width: 100%;
   padding: 0;
   min-width: 0;
 }
@@ -631,20 +633,8 @@
   display: grid;
   place-items: center;
   flex: none;
-  filter: drop-shadow(0 6px 14px color-mix(in srgb, var(--text) 6%, transparent));
-}
-
-:root[data-appearance="dark"] .newwrap-mascot {
-  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.36));
-}
-
-.newwrap-mascot-halo {
-  position: absolute;
-  inset: -4px -10px -4px;
-  width: calc(100% + 20px);
-  height: calc(100% + 8px);
-  pointer-events: none;
-  overflow: visible;
+  /* Feather the reading tint behind the branch without a second icon tile. */
+  background: radial-gradient(ellipse closest-side, var(--glass-composer), transparent);
 }
 
 :is(.newwrap, .mob-create-hero) .newwrap-mascot .ramulus {

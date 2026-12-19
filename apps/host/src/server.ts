@@ -43,6 +43,7 @@ import {
   CloudBindRequest,
   CloudClaimRequest,
   CloudDevicePollRequest,
+  CloudLocalSessionRequest,
   CloudUnbindRequest,
   Command,
   type CompanionStreamPhase,
@@ -150,6 +151,7 @@ import {
   TERMINAL_WS_PING_PACKET,
   TERMINAL_WS_PONG_PACKET,
   TerminalActivityState,
+  tailscaleRoutePayload,
   UpdateDeviceGrant,
   UsageRoutes,
   UserPreferencesDocument,
@@ -228,6 +230,7 @@ import { AttachmentError, SAFE_INLINE_IMAGE_MIMES } from "./storage/attachments.
 import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationError } from "./storage/genui.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
 import { studioFor } from "./studio/service.ts";
+import { StudioStore } from "./studio/store.ts";
 import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
@@ -459,7 +462,7 @@ const isBinaryAvatarUpload = (c: Context) => {
 const isAttachmentUploadPath = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/attachments$/.test(path) || /^\/api\/companions\/[^/]+\/attachments$/.test(path);
 const isCompanionAvatarUploadPath = (path: string) => /^\/api\/companions\/[^/]+\/avatar$/.test(path);
-const isStudioUpload = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/(camera|wallpaper)$/.test(path);
+const isStudioUpload = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera|wallpaper)$/.test(path);
 const isVoiceTranscribePath = (path: string) => path === VoiceRoutes.transcribe;
 
 function isLoopbackOrigin(origin: string | undefined): boolean {
@@ -1115,6 +1118,10 @@ export function createApp(
   const mediaStream = new MediaStreamTicketService({
     isGrantActive: (grantId) => Boolean(host.devices.liveGrant(grantId)),
   });
+  const resolveStudioFile = (c: Context<HostEnv>, root: string, rel: string) => {
+    if (rel !== ".ramulus-studio" && !rel.startsWith(".ramulus-studio/")) return { root, rel };
+    return new StudioStore(host.config.dataDir, c.req.param("id") ?? "", root).virtualFile(rel) ?? { root, rel };
+  };
 
   const hasProxyForwardingHeaders = (c: Context): boolean =>
     ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "cf-visitor"].some(
@@ -2003,15 +2010,28 @@ export function createApp(
       const identityHeaderOk =
         (headerHost === undefined || headerHost === host.hostId) &&
         (headerEpoch === undefined || headerEpoch === host.identity.identity.dataEpoch);
-      const sessionOk = Boolean(
-        authorization.startsWith("Ramulus-Device ") && identityHeaderOk && host.devices.check(authorization, relay),
-      );
+      const grant =
+        authorization.startsWith("Ramulus-Device ") && identityHeaderOk
+          ? host.devices.check(authorization, relay)
+          : null;
+      const sessionOk = Boolean(grant);
+      const origin =
+        grant?.paths.includes("tailscale") && c.req.query("routes") === "1"
+          ? host.devices.tailscaleHttpsOrigin()
+          : undefined;
       const natAllowed = Boolean(
         relay && sessionOk && c.env?.relayPeer && !host.remoteAccess.natTraversalSignal.aborted,
       );
       payload = {
         ...proof,
         sessionOk,
+        ...(grant &&
+          origin !== undefined && {
+            tailscale: {
+              origin,
+              signature: host.identity.signRaw(tailscaleRoutePayload(proof, nonce.data, grant.id, origin)),
+            },
+          }),
         ...(relay && sessionOk && c.env?.relayPeer
           ? {
               natTraversal: !host.remoteAccess.natTraversalSignal.aborted,
@@ -2043,6 +2063,7 @@ export function createApp(
         target.pathname = first;
         target.searchParams.delete("nonce");
         target.searchParams.delete("initialRead");
+        target.searchParams.delete("routes");
         const headers = new Headers(c.req.raw.headers);
         headers.delete(RELAY_INITIAL_READ);
         const read = new Request(target, { headers, signal: c.req.raw.signal });
@@ -2208,9 +2229,16 @@ export function createApp(
     return status.success ? c.json(status.data) : fail(c, 503, "maintenance_unavailable", "Supervisor unavailable");
   });
 
-  app.get(HostAccessRoutes.devices, (c) =>
-    c.json(host.devices.list().map((grant) => ({ ...grant, hostMaintenance: grant.hostMaintenance ?? false }))),
-  );
+  app.get(HostAccessRoutes.devices, (c) => {
+    const available = Boolean(host.devices.tailscaleHttpsOrigin());
+    return c.json(
+      host.devices.list().map((grant) => ({
+        ...grant,
+        hostMaintenance: grant.hostMaintenance ?? false,
+        ...(available && !grant.paths.includes("tailscale") && { canAddTailscale: true }),
+      })),
+    );
+  });
   app.get(HostAccessRoutes.sessionGrant, (c) => {
     const grant = grantOf(c);
     c.header("cache-control", "no-store");
@@ -2266,6 +2294,9 @@ export function createApp(
     const id = c.req.param("id");
     const grant = host.devices.liveGrant(id);
     if (!grant) return fail(c, 404, "not_found", "Device authorization is no longer active");
+    if (parsed.data.addTailscale && !host.devices.tailscaleHttpsOrigin()) {
+      return fail(c, 409, "tailscale_unavailable", "Tailscale HTTPS is no longer configured");
+    }
     const capabilities = parsed.data.capabilities;
     if (grant.scope !== "full" && capabilities.includes("admin")) {
       return fail(c, 400, "bad_request", "Host administration requires full access scope");
@@ -2369,6 +2400,22 @@ export function createApp(
     }
     c.header("cache-control", "no-store");
     return c.json(await host.cloudAccount.unbind(parsed.data));
+  });
+  app.post(CloudAccountRoutes.localAccess, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const access = c.get("access");
+    if (
+      relay ||
+      !isLoopback(c) ||
+      access?.actorKind !== "local-operator" ||
+      access.externalPrincipal ||
+      !auth.checkOperator(c.req.header("authorization"))
+    ) {
+      return fail(c, 403, "operator_required", "Requires the local Host operator");
+    }
+    const input = CloudLocalSessionRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "bad_request", "Invalid local session request");
+    c.header("cache-control", "no-store");
+    return c.json(await host.cloudAccount.localAccess(input.data));
   });
   app.post(CloudAccountRoutes.refresh, limitBody(CONTROL_BODY_BYTES), async (c) => {
     c.header("cache-control", "no-store");
@@ -6151,6 +6198,39 @@ export function createApp(
       }),
     );
   });
+  app.get("/api/workspaces/:id/studio/assets", async (c) => {
+    const a = c.get("access");
+    if (!a || a.externalPrincipal || a.companionPrincipal || a.grant)
+      return fail(c, 403, "studio_forbidden", "Studio requires a local workspace");
+    return c.json({ assets: await studioFor(host).listAssets(c.req.param("id"), workspaceRoot(c)) });
+  });
+  app.post("/api/workspaces/:id/studio/assets", limitBody(512 * 1024 * 1024), async (c) => {
+    const a = c.get("access");
+    if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
+      return fail(c, 403, "studio_forbidden", "Studio asset import requires a local operator");
+    const form = await c.req.formData().catch(() => null);
+    if (!form) return fail(c, 400, "bad_request", "Unable to parse Studio asset upload");
+    const file = form.get("file");
+    if (!(file instanceof Blob)) return fail(c, 400, "bad_request", "Missing Studio asset file");
+    const name = "name" in file && typeof file.name === "string" && file.name ? file.name : "asset";
+    return c.json(
+      await studioFor(host).importAsset(
+        c.req.param("id"),
+        writableWorkspaceRoot(c),
+        name,
+        file.type || "application/octet-stream",
+        await file.arrayBuffer(),
+      ),
+      201,
+    );
+  });
+  app.delete("/api/workspaces/:id/studio/assets/:assetId", async (c) => {
+    const a = c.get("access");
+    if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
+      return fail(c, 403, "studio_forbidden", "Studio asset deletion requires a local operator");
+    await studioFor(host).deleteAsset(c.req.param("id"), writableWorkspaceRoot(c), c.req.param("assetId"));
+    return c.body(null, 204);
+  });
   app.post("/api/workspaces/:id/studio/wallpaper", limitBody(32 * 1024 * 1024), async (c) => {
     const a = c.get("access");
     if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
@@ -7005,8 +7085,9 @@ export function createApp(
   });
 
   app.on(["GET", "HEAD"], "/api/workspaces/:id/file-preview", async (c) => {
-    const root = fileSystemRoot(c);
-    const rel = c.req.query("path") ?? "";
+    const target = resolveStudioFile(c, fileSystemRoot(c), c.req.query("path") ?? "");
+    const root = target.root;
+    const rel = target.rel;
     const ifNoneMatch = c.req.header("if-none-match") ?? null;
     const rangeHeader = c.req.header("range") ?? null;
     const headOnly = c.req.method === "HEAD";
@@ -7140,21 +7221,23 @@ export function createApp(
       .object({ path: z.string().min(1), download: z.boolean().optional() })
       .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "bad_request", "Provide a valid file path");
-    const root = fileSystemRoot(c);
+    const target = resolveStudioFile(c, fileSystemRoot(c), parsed.data.path);
+    const root = target.root;
+    const rel = target.rel;
     const wantsDownload = parsed.data.download === true || c.req.query("download") === "1";
-    const format = binaryFilePreview(parsed.data.path);
+    const format = binaryFilePreview(rel);
     if (!format && !wantsDownload) {
       return fail(c, 400, "invalid_preview", "No dedicated preview is available for this file format");
     }
     const maxBytes = wantsDownload || !format ? MAX_WORKSPACE_DOWNLOAD_BYTES : binaryFileStreamMaxBytes(format.kind);
-    const probed = await openPreviewRange(root, parsed.data.path, c.req.raw.signal, {
+    const probed = await openPreviewRange(root, rel, c.req.raw.signal, {
       headOnly: true,
       maxBytesOverride: maxBytes,
       allowAnyFormat: wantsDownload,
     });
     const ticket = mediaStream.issueWorkspaceTicket({
       root,
-      rel: parsed.data.path,
+      rel,
       mime: format?.mime ?? "application/octet-stream",
       maxBytes,
       size: probed.size,

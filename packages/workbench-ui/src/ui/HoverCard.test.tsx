@@ -8,6 +8,7 @@ import { I18nProvider } from "../i18n.tsx";
 import { Workbench, webPlatform } from "../index.tsx";
 import { FormTierContext } from "../shell/context.ts";
 import { FileChipHoverPeek } from "../workbench/FileChipPeek.tsx";
+import { ToolCallHoverPeek } from "../workbench/HoverPeeks.tsx";
 import { HoverCardShell, hoverCard, useHoverCard } from "./HoverCard.tsx";
 import { OverlayLayer, OverlayProvider } from "./overlays.tsx";
 
@@ -113,6 +114,126 @@ describe("HoverCard preview intent", () => {
     expect(hoverCard.activeKey()).toBe("item-b");
   });
 
+  it("keeps a preview under the pointer through external scroll and live updates until the reader leaves", () => {
+    const { trigA } = renderTriggers();
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    const card = document.querySelector<HTMLElement>(".hcard")!;
+    const top = card.style.top;
+    fireEvent.pointerLeave(trigA, mouse);
+    fireEvent.pointerEnter(card, mouse);
+    fireEvent.scroll(trigA.parentElement!);
+    fireEvent.wheel(card, { deltaY: 50 });
+    vi.spyOn(trigA, "getBoundingClientRect").mockReturnValue(new DOMRect(5, 300, 50, 20));
+    act(() => hoverCard.update("item-a", () => <span>New output</span>));
+    fireEvent(window, new Event("resize"));
+    expect(card.style.top).toBe(top);
+    act(() => hoverCard.release("item-a"));
+    advance(550);
+    expect(document.querySelector(".hcard")).toBe(card);
+    expect(card.textContent).toBe("New output");
+    fireEvent.pointerLeave(card, mouse);
+    advance(200);
+    expect(hoverCard.isOpen()).toBe(false);
+  });
+
+  it("keeps the same preview as auto-follow moves rows under a stationary pointer, but honors wheel intent", () => {
+    const { trigA, trigB } = renderTriggers();
+    const scroller = trigA.parentElement!;
+    scroller.dataset.autoScroll = "true";
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    fireEvent.scroll(scroller);
+    fireEvent.pointerLeave(trigA, mouse);
+    fireEvent.pointerEnter(trigB, mouse);
+    advance(600);
+    expect(hoverCard.activeKey()).toBe("item-a");
+    fireEvent.pointerMove(trigB, { ...mouse, clientX: 25 });
+    advance(200);
+    expect(hoverCard.activeKey()).toBe("item-b");
+    fireEvent.wheel(scroller, { deltaY: 50 });
+    expect(hoverCard.activeKey()).toBeNull();
+  });
+
+  it("places tall previews above the trigger when the space below would cover it", () => {
+    const { trigA } = renderTriggers();
+    const y = window.innerHeight - 305;
+    vi.spyOn(trigA, "getBoundingClientRect").mockReturnValue(new DOMRect(20, y, window.innerWidth - 40, 24));
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    const card = document.querySelector<HTMLElement>(".hcard")!;
+    Object.defineProperty(card, "offsetHeight", { configurable: true, value: 350 });
+    fireEvent(window, new Event("resize"));
+    expect(card.dataset.side).toBe("top");
+    expect(Number.parseFloat(card.style.top) + card.offsetHeight).toBeLessThan(y);
+  });
+
+  it("skips the exit transition with reduced motion", () => {
+    const { trigA } = renderTriggers();
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    expect(hoverCard.isOpen()).toBe(true);
+    const media = vi.spyOn(window, "matchMedia").mockReturnValue({ matches: true } as MediaQueryList);
+    try {
+      fireEvent.pointerLeave(trigA, mouse);
+      fireEvent.pointerMove(document.body, { ...mouse, clientX: 300 });
+      expect(document.querySelector(".hcard")).toBeNull();
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it("releases input on a confirmed departure and lets the same row reverse the fade", () => {
+    const { trigA } = renderTriggers();
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    const card = document.querySelector<HTMLElement>(".hcard")!;
+    fireEvent.pointerLeave(trigA, mouse);
+    fireEvent.pointerEnter(card, mouse);
+    fireEvent.pointerMove(card, { ...mouse, clientX: 40 });
+    expect(card.hasAttribute("inert")).toBe(false);
+    fireEvent.pointerLeave(card, mouse);
+    fireEvent.pointerMove(document.body, { ...mouse, clientX: 400 });
+    expect(hoverCard.isOpen()).toBe(false);
+    expect(card.hasAttribute("inert")).toBe(true);
+    advance(40);
+    fireEvent.pointerEnter(trigA, mouse);
+    expect(card.hasAttribute("inert")).toBe(false);
+    advance(250);
+    expect(document.querySelector(".hcard")).toBe(card);
+    expect(hoverCard.activeKey()).toBe("item-a");
+  });
+
+  it("finishes an interrupted exit without cancelling the next warm preview", () => {
+    const { trigA, trigB } = renderTriggers();
+    fireEvent.pointerEnter(trigA, mouse);
+    advance(550);
+    fireEvent.pointerLeave(trigA, mouse);
+    fireEvent.pointerMove(document.body, { ...mouse, clientX: 300 });
+    expect(hoverCard.activeKey()).toBeNull();
+    fireEvent.pointerEnter(trigB, mouse);
+    advance(170);
+    expect(document.querySelector(".hcard")).toBeNull();
+    advance(10);
+    expect(hoverCard.activeKey()).toBe("item-b");
+  });
+
+  it.each(["scroll-first", "leave-first"])("waits for real movement after auto-follow (%s)", (order) => {
+    const { trigA } = renderTriggers();
+    const scroller = trigA.parentElement!;
+    scroller.dataset.autoScroll = "true";
+    fireEvent.pointerEnter(trigA, { ...mouse, clientX: 20 });
+    advance(550);
+    if (order === "scroll-first") fireEvent.scroll(scroller);
+    fireEvent.pointerLeave(trigA, mouse);
+    if (order === "leave-first") fireEvent.scroll(scroller);
+    fireEvent.pointerMove(document.body, { ...mouse, clientX: 20 });
+    advance(250);
+    expect(hoverCard.activeKey()).toBe("item-a");
+    fireEvent.pointerMove(document.body, { ...mouse, clientX: 50 });
+    expect(hoverCard.activeKey()).toBeNull();
+  });
+
   it("keeps the original close deadline when passing through a second row", () => {
     const { trigA, trigB } = renderTriggers();
     fireEvent.pointerEnter(trigA, mouse);
@@ -170,6 +291,7 @@ describe("HoverCard preview intent", () => {
 
     fireEvent.pointerLeave(trigA, mouse);
     fireEvent.pointerEnter(trigB, mouse);
+    fireEvent.pointerMove(trigB, mouse);
     advance(179);
     expect(hoverCard.activeKey()).toBe("item-a");
     advance(1);
@@ -191,6 +313,7 @@ describe("HoverCard preview intent", () => {
     if (pinBtn) fireEvent.click(pinBtn);
     expect(document.querySelector<HTMLElement>(".hcard")?.dataset.pinned).toBe("true");
     if (cardB) fireEvent.pointerLeave(cardB, { pointerType: "mouse" });
+    fireEvent.pointerMove(document.body, { ...mouse, clientX: 400 });
     act(() => {
       vi.advanceTimersByTime(400);
     });
@@ -223,6 +346,68 @@ describe("HoverCard preview intent", () => {
 });
 
 describe("Workbench integrated HoverCard cases", () => {
+  it("silently hydrates tool previews while keeping the command and available output visible", () => {
+    vi.useFakeTimers();
+    const loadItemDetail = vi.fn(() => new Promise<void>(() => {}));
+    const copy = vi.fn();
+    const actions = {
+      agent: { id: "agent", workspaceId: "w1", executor: "codex" as const, title: "Demo" },
+      openFile: vi.fn(),
+      openDiff: vi.fn(),
+      answerPermission: vi.fn(),
+      focusQuestion: vi.fn(),
+      stop: vi.fn(),
+      canStop: true,
+      inspectTurn: vi.fn(),
+      checkTurn: vi.fn(),
+      restoreInput: vi.fn(),
+      copy,
+      onLink: vi.fn(),
+      loadItemDetail,
+    };
+    const view = (omitted: boolean, output = "") => (
+      <I18nProvider i18n={i18n}>
+        <ToolCallHoverPeek
+          actions={actions}
+          ctx={{ close: vi.fn(), togglePin: vi.fn(), pinned: false, isSheet: false }}
+          item={{
+            kind: "tool_call",
+            toolKind: "execute",
+            id: "tool",
+            order: 1,
+            agentId: "agent",
+            turnId: "turn",
+            callId: "call_123",
+            createdAt: 1000,
+            input: { command: "echo 测试", cwd: "/repo" },
+            title: "echo 测试",
+            output,
+            detailOmitted: omitted,
+            exitCode: 0,
+            status: "completed",
+            locations: [],
+            diffs: [],
+          }}
+        />
+      </I18nProvider>
+    );
+    const { container, rerender } = render(view(true));
+    expect(container.querySelector(".hcard-loading")).toBeNull();
+    advance(5000);
+    expect(container.querySelector(".hcard-command pre")?.textContent).toBe("echo 测试");
+    expect(container.querySelector(".hcard-loading, .hcard-empty, .hcard-output")).toBeNull();
+    rerender(view(true, "测"));
+    expect(container.querySelector(".hcard-output")?.textContent).toBe("测");
+    expect(container.querySelector(".hcard-loading")).toBeNull();
+    rerender(view(false, "测试\n"));
+    expect(loadItemDetail).toHaveBeenCalledTimes(1);
+    expect(container.querySelector(".hcard-loading")).toBeNull();
+    expect(container.querySelector(".hcard-output")?.textContent).toBe("测试\n");
+    expect(container.querySelector(".hcard-sec-meta")?.textContent).toContain("1 行 · 7 B");
+    fireEvent.click(container.querySelector(".hcard-command button")!);
+    expect(copy).toHaveBeenCalledWith("echo 测试");
+  });
+
   it("highlights the referenced line and never substitutes the last line for a missing one", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -305,6 +490,14 @@ describe("Workbench integrated HoverCard cases", () => {
       expect(execCard?.textContent).toContain("--reporter=verbose");
       expect(execCard?.textContent).toContain("packages/core");
       expect(execCard?.textContent).toContain("src/items.test.ts");
+      expect(execCard?.querySelector(".hcard-cwd")?.textContent).toContain("packages/core");
+      expect(execCard?.querySelector(".hcard-command pre")?.textContent).toContain("--reporter=verbose");
+      expect(execCard?.querySelector(".hcard-output")?.textContent).toContain("src/items.test.ts");
+      const wrap = execCard?.querySelector<HTMLButtonElement>(".hcard-sec-btn[aria-pressed]");
+      if (!wrap) throw new Error("Missing wrap control");
+      fireEvent.click(wrap);
+      expect(wrap.getAttribute("aria-pressed")).toBe("false");
+      expect(execCard?.querySelector(".hcard-output.is-nowrap")).toBeTruthy();
 
       // Expanding the `execute` ToolRow inline also shows the full command (fixing `!isExec` hiding).
       if (execRow) fireEvent.click(execRow);
@@ -336,7 +529,7 @@ describe("Workbench integrated HoverCard cases", () => {
       expect(document.querySelector(".tip-file")).toBeNull();
       fireEvent.pointerOut(link, mouse);
 
-      // 4. Hovering a Sidebar Agent row previews its full title, workspace, and branch.
+      // 4. The session card shows model settings without repeating sidebar ancestry or internal IDs.
       const agentNode = container.querySelector<HTMLElement>('.sb-agent-node[data-flip-key="a-scroll"] > .row');
       expect(agentNode).toBeTruthy();
       if (agentNode) fireEvent.pointerEnter(agentNode, { pointerType: "mouse" });
@@ -347,8 +540,10 @@ describe("Workbench integrated HoverCard cases", () => {
       advance(1);
       const agentCard = document.querySelector(".hcard");
       expect(agentCard).toBeTruthy();
-      expect(agentCard?.textContent).toContain("a-scroll");
-      expect(agentCard?.textContent).toContain("rebuild-desktop-renderer");
+      expect(agentCard?.textContent).toContain("验证虚拟列表滚动修复");
+      expect(agentCard?.querySelector(".sb-preview-model")?.textContent).toContain("GPT-5-Codex");
+      expect(agentCard?.querySelector('.ef[data-tier="medium"]')).toBeTruthy();
+      expect(agentCard?.textContent).not.toMatch(/a-scroll|rebuild-desktop-renderer/);
     } finally {
       vi.useRealTimers();
       store.stop();

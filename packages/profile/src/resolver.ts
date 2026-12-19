@@ -478,6 +478,9 @@ function scenarioGuidanceLine(
     }
     case "companion": {
       const companionSkill = companionRole ? COMPANION_SKILL_BY_ROLE[companionRole] : "ramulus-companion-*";
+      if (companionRole === "main" && capabilities.hasBuiltin(companionSkill)) {
+        return `- Respect Companion grants. Follow \`"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/${companionSkill}/SKILL.md"\` or \`load_skill\`.`;
+      }
       return `- Companion session: strictly follow \`${companionSkill}\` via \`ramulus-env\` (\`"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"\` or \`load_skill\`) and respect active Companion role and grant boundaries.`;
     }
   }
@@ -516,7 +519,11 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     options.scenario !== "orchestration"
       ? '- Video edits only → `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/ramulus-video-studio/SKILL.md"`. For Studio vs-* use `"$RAMULUS_CLI_BIN" computer studio` get first. No raw FFmpeg, uploads or capture.'
       : null;
-  const scenarioLine = [guidance, studioHint].filter(Boolean).join("\n");
+  const sessionHint =
+    options.scenario === "default" && !options.isReadOnly && enabledBuiltinSet?.has("ramulus-orchestration")
+      ? "- Asked to compact or start fresh? Run `agent compact` or `agent handoff` now."
+      : null;
+  const scenarioLine = [guidance, sessionHint, studioHint].filter(Boolean).join("\n");
   const readOnlyLine = options.isReadOnly
     ? "- Read-only role: inspect, analyze, and report without mutating repository files or Host state."
     : null;
@@ -629,9 +636,12 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     ? `- Additional skills: ${customSkills.map((s) => `\`${s.name}\``).join(", ")}`
     : null;
   const refsLine = hasBuiltin("ramulus-core") ? "- Refs: `[Title](ramulus://<kind>/<id>)` (`ramulus-core`)." : null;
-  const cliLine = hasAnyBuiltin
-    ? '- CLI `"$RAMULUS_CLI_BIN"` · `<command> --help` · summaries `--json --output-version 2`. Exit 6: check `receipt get <command-id> --json` before retrying.'
-    : null;
+  const cliLine =
+    options.scenario === "companion" && options.companionRole === "main" && hasBuiltin("ramulus-companion-main")
+      ? '- Chat: use `"$RAMULUS_CLI_BIN" companion publish --intent answer --text "…"` directly. For long tasks send `--intent progress` first. Skip help for known flags. Exit 6: check `companion publish receipt --id <opId>`.'
+      : hasAnyBuiltin
+        ? '- CLI `"$RAMULUS_CLI_BIN"` · `<command> --help` · summaries `--json --output-version 2`. Exit 6: check `receipt get <command-id> --json` before retrying.'
+        : null;
 
   const assemble = (...lines: Array<string | null | undefined>) => {
     const body = lines.filter(Boolean);
