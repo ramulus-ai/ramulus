@@ -71,9 +71,7 @@ const studioCss = readFileSync(resolve(import.meta.dirname, "studio.css"), "utf8
 
 describe("Studio dialog layout", () => {
   it("allows the content area to shrink and scroll inside a short dialog", () => {
-    expect(studioCss).toMatch(
-      /\.studio-dialog\s*>\s*\.dlg-b\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-height:\s*0;/,
-    );
+    expect(studioCss).toMatch(/\.studio-dialog\s*>\s*\.dlg-b\s*\{[\s\S]*?flex:\s*1 1 auto;[\s\S]*?min-height:\s*0;/);
   });
 });
 
