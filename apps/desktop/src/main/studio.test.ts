@@ -238,6 +238,32 @@ it("reuses the live palette and follows system appearance without recreating the
   }
 });
 
+it("connects the latest camera session when the popup finishes loading before did-stop-loading", async () => {
+  const ui = createStudioWindows({ locale: () => "en", preload: "preload", open: vi.fn(), stopLost: vi.fn() });
+  const post = vi.fn();
+  const owner = Object.assign(new EventEmitter(), {
+    getBounds: () => ({ x: 0, y: 0, width: 100, height: 100 }),
+    isDestroyed: () => false,
+    webContents: Object.assign(new EventEmitter(), { send: vi.fn(), postMessage: post }),
+  }) as unknown as BrowserWindow;
+  try {
+    ui.camera(owner, true, "11111111-1111-1111-1111-111111111111");
+    const face = harness.spawn.mock.calls[0]![0] as BrowserWindow;
+    Object.assign(face.webContents, { isLoadingMainFrame: () => true });
+    const latest = "22222222-2222-2222-2222-222222222222";
+    ui.camera(owner, true, latest);
+    ui.portrait(owner, false, true);
+    expect(post).not.toHaveBeenCalled();
+    expect(face.webContents.send).not.toHaveBeenCalledWith("studio:portrait", false, true);
+    expect(await ui.previewId(owner)).toBe(883);
+    expect(face.webContents.send).toHaveBeenCalledWith("studio:portrait", false, process.platform === "darwin");
+    expect(post).toHaveBeenCalledExactlyOnceWith("studio:preview-port", latest, [expect.anything()]);
+    expect(face.webContents.postMessage).toHaveBeenCalledTimes(1);
+  } finally {
+    ui.dispose();
+  }
+});
+
 it("keeps the same excluded camera window through preview hide and restore on a display", async () => {
   const ui = createStudioWindows({ locale: () => "en", preload: "preload", open: vi.fn(), stopLost: vi.fn() });
   const owner = Object.assign(new EventEmitter(), {

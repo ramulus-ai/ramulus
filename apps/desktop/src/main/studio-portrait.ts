@@ -14,7 +14,9 @@ function run() {
   const options = $.NSDictionary.alloc.init;
   const context = $.CIContext.contextWithOptions(options);
   const request = $.VNGeneratePersonSegmentationRequest.alloc.init;
-  request.qualityLevel = $.VNGeneratePersonSegmentationRequestQualityLevelFast;
+  // JXA can omit the enum symbols. Assigning undefined silently selects
+  // accurate (0). Use Vision's balanced (1) for video without losing detail.
+  request.qualityLevel = $.VNGeneratePersonSegmentationRequestQualityLevelBalanced ?? 1;
   const requests = $.NSArray.arrayWithObject(request);
   const mask = $.NSMutableData.dataWithLength(${size * size});
   for (;;) {
@@ -70,7 +72,9 @@ export function previewMatte(onMask: (mask: Uint8Array | null) => void) {
   return {
     offer(frame: ArrayBuffer) {
       if (stopped || pending || frame.byteLength > bytes || Date.now() < next) return;
-      next = Date.now() + 80;
+      // The direct sender already samples. Cap the JPEG fallback too, but
+      // leave room for IPC jitter and never queue behind a busy prediction.
+      next = Date.now() + 33;
       pending = setTimeout(fail, 10000);
       const jpeg = Buffer.alloc(bytes);
       jpeg.set(new Uint8Array(frame));

@@ -338,7 +338,7 @@ The macOS Desktop background inspector shows local Raycast and macOS wallpapers,
 
 Open the project shelf from the film icon beside Search in a local workspace. Cards show the rendered cover or a thumbnail of the saved wallpaper when available. Minimizing keeps an open editor mounted. Analysis and rendering continue in the background. When a render finishes in the background, opening its status card loads the preview. Closing the card leaves the Host job running. Use Cancel in the project to stop processing.
 
-Minimizing setup cancels the countdown. If the camera track cannot be attached, keep Studio open or minimized to retain the in-memory copy. Retry checks the project first. Download saves a separate WebM before you choose to finish with the screen recording alone. In the editor, retrying a failed track keeps the draft and playhead in place.
+Minimizing setup cancels the countdown. If the camera track cannot be attached, keep Studio open or minimized to retain the in-memory copy. Retry checks the project first. Download saves a separate MP4 or WebM file before you choose to finish with the screen recording alone. In the editor, retrying a failed track keeps the draft and playhead in place.
 
 If an audio or video preview fails, the shared player checks for an unfinished MP4 or WAV header using a small byte range or a local Blob slice. Stop an active recording before retrying. Keep the originals if recording was interrupted. A read failure can also indicate a lost Host connection or an expired stream ticket.
 

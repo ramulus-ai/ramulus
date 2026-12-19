@@ -168,10 +168,10 @@ export function createStudioWindows(opts: {
   let portrait = false;
   let editable = false;
   let throttled = false;
-  let cameraReady: Promise<void> | undefined;
+  let cameraLoading: Promise<void> | undefined;
   let previewSession: string | undefined;
   function connectPreview() {
-    if (!camera?.isVisible() || !owner || owner.isDestroyed() || camera.webContents.isLoadingMainFrame?.()) return;
+    if (cameraLoading || !camera?.isVisible() || !owner || owner.isDestroyed()) return;
     if (previewSession) {
       // A camera switch keeps the native window, but never its old mask.
       matte?.stop();
@@ -193,6 +193,7 @@ export function createStudioWindows(opts: {
     throttled = false;
   }
   function syncPortrait() {
+    if (cameraLoading) return;
     camera?.webContents.send("studio:portrait", portrait, editable);
     if (!portrait || !camera?.isVisible()) {
       matte?.stop();
@@ -303,6 +304,7 @@ export function createStudioWindows(opts: {
     popup.on("closed", () => {
       if (camera === popup) {
         endPreview();
+        cameraLoading = undefined;
         camera = null;
       }
       if (controls === popup) {
@@ -319,7 +321,10 @@ export function createStudioWindows(opts: {
     const loaded = popup
       .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(studioDocument(kind, opts.locale()))}`)
       .then(() => {
-        if (popup.isDestroyed()) return;
+        if (popup.isDestroyed() || (face && camera !== popup)) return;
+        // The preload listeners are ready when loadURL resolves. Electron can
+        // still report isLoadingMainFrame() until the later did-stop-loading.
+        if (face) cameraLoading = undefined;
         if (kind === "notes") {
           popup.webContents.send("studio:script", script);
           if (active) popup.webContents.send("studio:rolling", !active.paused);
@@ -331,7 +336,7 @@ export function createStudioWindows(opts: {
       .catch(() => {
         if (!popup.isDestroyed()) popup.destroy();
       });
-    if (face) cameraReady = loaded;
+    if (face) cameraLoading = loaded;
     if (kind === "controls") controlsReady = loaded;
     return popup;
   }
@@ -370,7 +375,7 @@ export function createStudioWindows(opts: {
     // window we waited for, never a replacement from a later session.
     const panel = camera;
     if (!panel || owner !== win) return null;
-    await cameraReady;
+    await cameraLoading;
     return camera === panel ? windowId(win, panel) : null;
   }
   function notesId(win: BrowserWindow, canExclude: boolean) {
@@ -638,7 +643,7 @@ export function createStudioWindows(opts: {
         return;
       }
       if (!camera) camera = spawn("camera", win, picker.workArea());
-      else {
+      else if (!cameraLoading) {
         camera.showInactive();
         connectPreview();
       }

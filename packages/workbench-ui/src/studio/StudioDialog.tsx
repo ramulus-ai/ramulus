@@ -533,7 +533,7 @@ function StudioDialog({
       }
       if (next.camera && mounted.current) {
         try {
-          camera.start(Math.max(0, Date.now() - (p.captureStartedAt ?? p.updatedAt)));
+          camera.start(Math.max(0, Date.now() - (p.captureStartedAt ?? p.updatedAt)), result.capabilities.cameraMp4);
         } catch {
           await finish(p, false, false);
           throw new Error(t("studio.cameraLost"));
@@ -904,7 +904,7 @@ function StudioDialog({
                               className="btn"
                               onClick={() =>
                                 void saveMediaFile({
-                                  filename: `${pending.take}-camera.webm`,
+                                  filename: `${pending.take}-camera.${pending.file.blob.type === "video/mp4" ? "mp4" : "webm"}`,
                                   blob: pending.file.blob,
                                   // Use the shared Blob download path. Desktop byte IPC
                                   // caps at 100 MiB and would copy the entire recording.

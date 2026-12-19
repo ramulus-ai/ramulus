@@ -282,6 +282,7 @@ export const StudioResult = z.object({
   capabilities: z.object({
     controlsExclusion: z.boolean().optional(),
     cameraCutout: z.boolean().optional(),
+    cameraMp4: z.boolean().optional(),
     applicationAudio: z.boolean().optional(),
     cursorEvents: z.boolean().optional(),
     microphone: z.boolean(),

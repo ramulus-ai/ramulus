@@ -48,7 +48,7 @@ export function startPreview(video: HTMLVideoElement, portrait: () => boolean, f
   // thumbnail. Never queue a second encode behind the first one.
   function sample(maskOnly: boolean) {
     if (encoding) return;
-    const size = maskOnly ? 192 : 360;
+    const size = maskOnly ? 256 : 360;
     jpeg ??= document.createElement("canvas");
     if (jpeg.width !== size) jpeg.width = jpeg.height = size;
     const ctx = jpeg.getContext("2d");
@@ -100,7 +100,9 @@ export function startPreview(video: HTMLVideoElement, portrait: () => boolean, f
     try {
       if (!port) sample(false);
       else if (portrait() && now >= nextMask) {
-        nextMask = now + 80;
+        // Sample at most 20 times per second. The popup can reuse the last
+        // mask on intervening frames without slowing the video clock.
+        nextMask = now + 50;
         sample(true);
       }
     } catch {

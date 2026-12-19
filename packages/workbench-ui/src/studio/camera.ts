@@ -60,6 +60,7 @@ function firstFrame({ track, video, stream }: CameraSource, signal: AbortSignal)
 
 // A take never includes the microphone here. Host records it on the screen clock.
 export type CameraFile = { blob: Blob; offsetMs: number };
+const avc = "video/mp4;codecs=avc1";
 export class CameraTrack {
   private source: CameraSource | undefined;
   private opening: AbortController | undefined;
@@ -173,16 +174,27 @@ export class CameraTrack {
       if (this.opening === request) this.opening = undefined;
     }
   }
-  start(offsetMs: number) {
+  start(offsetMs: number, cameraMp4 = false) {
     const source = this.source;
     if (!source || !this.ready || this.opening || this.end) throw Error();
+    if (cameraMp4 && MediaRecorder.isTypeSupported(avc)) {
+      try {
+        return this.record(source, offsetMs, avc);
+      } catch {
+        // A supported encoder can still reject this device's negotiated
+        // dimensions. Only retry before recording has started.
+      }
+    }
+    this.record(source, offsetMs, "video/webm");
+  }
+  private record(source: CameraSource, offsetMs: number, mimeType: typeof avc | "video/webm") {
     const pixels = source.video.videoWidth * source.video.videoHeight;
     const videoBitsPerSecond = pixels > 1920 * 1080 ? 8_000_000 : 2_000_000;
-    const recorder = new MediaRecorder(source.stream, { mimeType: "video/webm", videoBitsPerSecond });
+    const recorder = new MediaRecorder(source.stream, { mimeType, videoBitsPerSecond });
     const chunks: Blob[] = [];
     let size = 0;
     let stopped = false;
-    // Finish early enough for a final WebM cluster to fit in the Host's 256 MiB limit.
+    // Leave space for the final chunk within the Host's 256 MiB limit.
     recorder.ondataavailable = ({ data }) => {
       if (!data.size) return;
       chunks.push(data);
@@ -193,7 +205,8 @@ export class CameraTrack {
       }
     };
     const file = new Promise<CameraFile>((resolve) => {
-      recorder.onstop = () => resolve({ blob: new Blob(chunks, { type: "video/webm" }), offsetMs });
+      const type = mimeType === avc ? "video/mp4" : "video/webm";
+      recorder.onstop = () => resolve({ blob: new Blob(chunks, { type }), offsetMs });
     });
     recorder.onerror = () => this.interrupted(source);
     recorder.start(1000);

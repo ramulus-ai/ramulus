@@ -261,7 +261,7 @@ describe("Studio camera", () => {
     const drawImage = vi.fn();
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
       drawImage,
-      canvas: { width: 192, height: 192 },
+      canvas: { width: 256, height: 256 },
     } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => done(new Blob(["sample"])));
     vi.stubGlobal("ramulusStudio", { previewFrame: jpeg, directPreview: true });
@@ -302,19 +302,23 @@ describe("Studio camera", () => {
     expect(port.postMessage).toHaveBeenCalledTimes(61);
     expect(jpeg).not.toHaveBeenCalled();
     camera.portrait = true;
-    for (const ms of [1017, 1034, 1051, 1068]) {
+    for (const ms of [1017, 1034, 1051, 1066]) {
       port.onmessage({ data: "painted" });
       tick(start + ms);
       await Promise.resolve();
     }
     expect(jpeg).toHaveBeenCalledExactlyOnceWith(expect.any(ArrayBuffer), true);
-    expect(port.postMessage).toHaveBeenCalledTimes(65);
+    port.onmessage({ data: "painted" });
+    tick(start + 1067);
+    await Promise.resolve();
+    expect(jpeg).toHaveBeenCalledTimes(2);
+    expect(port.postMessage).toHaveBeenCalledTimes(66);
     const stale = tick;
     await camera.open("USB", 720, true, 60);
     expect(cancel).toHaveBeenCalledWith(17);
     expect(port.close).toHaveBeenCalledOnce();
     stale(start + 1200);
-    expect(port.postMessage).toHaveBeenCalledTimes(65);
+    expect(port.postMessage).toHaveBeenCalledTimes(66);
     camera.preview(false);
     expect(cancel).toHaveBeenCalledTimes(2);
     camera.release();
@@ -448,6 +452,43 @@ describe("Studio camera", () => {
     await camera.finish();
     expect(first.track.stop).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    { host: false, encoder: "available", attempts: ["video/webm"] },
+    { host: true, encoder: "unsupported", attempts: ["video/webm"] },
+    { host: true, encoder: "busy", attempts: ["video/mp4;codecs=avc1", "video/webm"] },
+    { host: true, encoder: "available", attempts: ["video/mp4;codecs=avc1"] },
+  ])(
+    "negotiates the camera format with Host MP4 support $host and a $encoder encoder",
+    async ({ host, encoder, attempts }) => {
+      const { camera, issue, first } = mockCameras();
+      const started: string[] = [];
+      vi.stubGlobal(
+        "MediaRecorder",
+        class {
+          static isTypeSupported = (type: string) => type === "video/webm" || encoder !== "unsupported";
+          onstop = () => {};
+          constructor(stream: MediaStream, { mimeType }: MediaRecorderOptions) {
+            expect(stream).toBe(first.stream);
+            started.push(mimeType!);
+          }
+          start() {
+            if (encoder === "busy" && started.at(-1)?.startsWith("video/mp4")) throw Error("busy");
+          }
+          stop() {
+            this.onstop();
+          }
+        },
+      );
+      await camera.open("Laptop", 1080, false);
+      camera.start(90, host);
+      const file = await camera.finish();
+      expect(started).toEqual(attempts);
+      expect(file?.blob.type).toBe(host && encoder === "available" ? "video/mp4" : "video/webm");
+      expect(file?.offsetMs).toBe(90);
+      expect(issue).not.toHaveBeenCalled();
+    },
+  );
 
   it("keeps existing footage and ignores stale recorder failures after stopping the camera", async () => {
     const { camera, first, second, issue, mediaDevices } = mockCameras();
@@ -756,7 +797,7 @@ it.each(["attached", "discard", "empty"])(
                       : project.takes,
               },
             ],
-      capabilities: { camera: true, recording: true },
+      capabilities: { camera: true, recording: true, cameraMp4: mode === "discard" },
     }));
     const { confirm } = mountRecorder(studio, studioCamera);
     fireEvent.click(await screen.findByRole("radio", { name: "Record" }));
@@ -777,7 +818,9 @@ it.each(["attached", "discard", "empty"])(
     } else {
       const download = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
       fireEvent.click(screen.getByRole("button", { name: "Download" }));
-      expect((download.mock.instances[0] as HTMLAnchorElement).download).toBe("take1-camera.webm");
+      expect((download.mock.instances[0] as HTMLAnchorElement).download).toBe(
+        mode === "discard" ? "take1-camera.mp4" : "take1-camera.webm",
+      );
       const retry = screen.getByRole("button", { name: "Retry" });
       if (mode === "attached") {
         fireEvent.click(retry);

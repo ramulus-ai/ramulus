@@ -153,6 +153,7 @@ export class StudioService {
       recording: !!caps?.targetedRecording,
       microphone: support,
       camera: !!caps?.targetedRecording,
+      cameraMp4: !!caps?.targetedRecording,
       systemAudio: support && this.host.computer.canRecordStudioSystemAudio(),
       applicationAudio: support && !!caps?.studioApplicationAudio && this.host.computer.canRecordStudioAppAudio(),
       region: support,
@@ -543,10 +544,13 @@ export class StudioService {
       )
         issue("studio_camera_invalid");
       const dir = await store.createDir(id, `camera-${randomUUID()}`);
-      const path = join(dir, "camera.webm");
+      // The binary route carries no filename. MediaRecorder starts an MP4
+      // with an ftyp box. Use that hint only to select the remux container.
+      const ext = blob.byteLength >= 12 && Buffer.from(blob, 4, 4).toString("latin1") === "ftyp" ? "mp4" : "webm";
+      const path = join(dir, `camera.${ext}`);
       await writeFile(path, new Uint8Array(blob), { flag: "wx", mode: 0o600 });
-      // MediaRecorder WebM often omits segment duration. Remux to write a seekable track.
-      const final = join(dir, "seekable.webm");
+      // Finalize fragmented MP4 or duration-less WebM without re-encoding.
+      const final = join(dir, `seekable.${ext}`);
       const job = { cwd: dir, signal: undefined };
       await encode(job, [...fileInput, "-i", path, "-map", "0:v:0", "-c", "copy", final]);
       await inspectStudio(final);

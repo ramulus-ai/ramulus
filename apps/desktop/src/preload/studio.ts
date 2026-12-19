@@ -70,7 +70,9 @@ export function attachStudioPopup() {
         valid = false;
         if (warning) warning.hidden = !cutout || !!alpha;
         if (!cutout || !pixels || !plane || !alpha || alpha.length !== 160 * 160 || !alpha.some((a) => a > 127)) return;
-        for (let i = 0; i < alpha.length; i++) pixels.data[i * 4 + 3] = alpha[i] ?? 0;
+        // Suppress the low-confidence fringe while keeping feathered edges.
+        // ImageData clamps the stretched confidence range to [0, 255].
+        for (let i = 0; i < alpha.length; i++) pixels.data[i * 4 + 3] = ((alpha[i] ?? 0) - 55) * (255 / (240 - 55));
         plane.putImageData(pixels, 0, 0);
         valid = true;
       });
