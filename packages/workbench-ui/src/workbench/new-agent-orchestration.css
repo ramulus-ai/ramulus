@@ -2090,7 +2090,7 @@
   align-items: center;
   justify-content: center;
   flex: 1 1 156px;
-  max-width: 156px;
+  max-width: 144px;
   min-width: 0;
 }
 .orch-studio-foot-mode .orch-launch-seg {
@@ -2737,17 +2737,17 @@
   align-items: center;
   width: min(100%, 188px);
   margin: 0;
-  padding: 3px;
+  padding: 1px;
   border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--text) 4.5%, var(--surface));
   border: 1px solid color-mix(in oklab, var(--hairline) 80%, transparent);
 }
 .orch-launch-seg-thumb {
   position: absolute;
-  top: 3px;
-  bottom: 3px;
-  left: 3px;
-  width: calc(50% - 3px);
+  top: 1px;
+  bottom: 1px;
+  left: 1px;
+  width: calc(50% - 1px);
   border-radius: var(--radius-pill);
   background: var(--raised);
   box-shadow:
@@ -2766,13 +2766,13 @@
   align-items: center;
   justify-content: center;
   gap: 3px;
-  height: 27px;
+  height: 21px;
   padding: 0 4px;
   border: 0;
   border-radius: var(--radius-pill);
   background: transparent;
   color: var(--tertiary);
-  font-size: var(--text-caption);
+  font-size: var(--text-micro);
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
