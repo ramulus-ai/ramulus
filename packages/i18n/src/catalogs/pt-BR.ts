@@ -698,6 +698,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "wb.add": "Novo",
   "wb.addMenu": "Novo projeto ou abrir pasta",
   "wb.showArchived": "Mostrar agentes arquivados",
+  "wb.foldTree": "Recolher árvore de projetos",
+  "wb.restoreTree": "Restaurar árvore de projetos",
   "wb.expandAll": "Expandir tudo",
   "wb.collapseAll": "Recolher para espaços de trabalho",
   "wb.noAgents": "Nenhum agente ainda",
@@ -4938,6 +4940,11 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "computer.settings.cursor.badge.compact": "Compacto",
   "computer.settings.cursor.badge.detailed": "Detalhado",
   "computer.settings.cursor.badge.hidden": "Oculto",
+  "computer.settings.cursor.idle": "Visibilidade após a ação",
+  "computer.settings.cursor.control": "Durante o controle",
+  "computer.cursor.example": "Verificar acesso",
+  "computer.cursor.action":
+    "{action, select, move {Mover} click {Clicar} type {Digitar} drag {Arrastar} observe {Ver} scroll {Rolar} other {Aguardar}}",
   "computer.settings.cursor.captureExclusion": "Excluir sobreposição da captura de vídeo",
   "computer.settings.cursor.previewTitle": "Pré-visualização interativa do cursor",
   "computer.settings.cursor.previewHint":

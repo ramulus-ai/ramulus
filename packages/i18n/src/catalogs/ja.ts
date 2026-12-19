@@ -695,6 +695,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "wb.add": "新規",
   "wb.addMenu": "新規プロジェクトまたはフォルダーを開く",
   "wb.showArchived": "アーカイブ済みの Agent を表示",
+  "wb.foldTree": "プロジェクトツリーを折りたたむ",
+  "wb.restoreTree": "プロジェクトツリーを元に戻す",
   "wb.expandAll": "すべて展開",
   "wb.collapseAll": "ワークスペースごとに折りたたむ",
   "wb.noAgents": "Agent はまだありません",
@@ -4878,6 +4880,11 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "computer.settings.cursor.badge.compact": "コンパクト",
   "computer.settings.cursor.badge.detailed": "詳細",
   "computer.settings.cursor.badge.hidden": "非表示",
+  "computer.settings.cursor.idle": "操作後のカーソル表示",
+  "computer.settings.cursor.control": "操作中は常に表示",
+  "computer.cursor.example": "ログイン確認",
+  "computer.cursor.action":
+    "{action, select, move {移動} click {クリック} type {入力} drag {ドラッグ} observe {確認} scroll {スクロール} other {待機}}",
   "computer.settings.cursor.captureExclusion": "オーバーレイをビデオキャプチャから除外",
   "computer.settings.cursor.previewTitle": "インタラクティブカーソルプレビュー",
   "computer.settings.cursor.previewHint":

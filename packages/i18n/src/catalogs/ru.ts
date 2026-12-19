@@ -702,6 +702,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "wb.add": "Создать",
   "wb.addMenu": "Новый проект или открыть папку",
   "wb.showArchived": "Показать архивных агентов",
+  "wb.foldTree": "Свернуть дерево проектов",
+  "wb.restoreTree": "Восстановить дерево проектов",
   "wb.expandAll": "Развернуть все",
   "wb.collapseAll": "Свернуть до рабочих областей",
   "wb.noAgents": "Агентов пока нет",
@@ -4771,6 +4773,11 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.settings.cursor.badge.compact": "Компактный",
   "computer.settings.cursor.badge.detailed": "Подробный",
   "computer.settings.cursor.badge.hidden": "Скрытый",
+  "computer.settings.cursor.idle": "Видимость после действия",
+  "computer.settings.cursor.control": "При управлении",
+  "computer.cursor.example": "Проверка входа",
+  "computer.cursor.action":
+    "{action, select, move {Перемещение} click {Щелчок} type {Ввод} drag {Перетаскивание} observe {Просмотр} scroll {Прокрутка} other {Ожидание}}",
   "computer.settings.cursor.captureExclusion": "Исключить оверлей из видеозахвата",
   "computer.settings.cursor.previewTitle": "Интерактивный предпросмотр курсора",
   "computer.settings.cursor.previewHint":
