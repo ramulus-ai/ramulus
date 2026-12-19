@@ -2317,7 +2317,26 @@ button.compact-pill:active {
 .turn-group[data-open="true"] > .work-head {
   color: var(--text);
   background: color-mix(in oklab, var(--text) 3.5%, transparent);
-  margin-bottom: 4px;
+}
+/* Clip a single track. Keep the images and text at full size and move the
+   header gap with the body so neither edge jumps on a direction change. */
+.turn-group > .act-collapse {
+  opacity: 1;
+  transition: grid-template-rows var(--motion-sheet) var(--ease-theme);
+}
+.turn-group > .act-collapse:not([data-settled]) {
+  overflow: clip;
+}
+.turn-group > .act-collapse > .collapsible-inner {
+  /* Stretch would apply the fractional row a second time to the clip edge. */
+  align-self: start;
+  transform: none;
+  transition: none;
+}
+@starting-style {
+  .turn-group > .act-collapse[data-open="true"]:not([data-settled]) {
+    grid-template-rows: 0fr;
+  }
 }
 .work-dur {
   flex: 0 1 auto;
@@ -2380,13 +2399,20 @@ button.compact-pill:active {
 .work-head .chv {
   opacity: 0.56;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .work-head .chv {
+    transition:
+      opacity var(--motion-feedback) var(--ease-standard),
+      transform var(--motion-sheet) var(--ease-theme);
+  }
+}
 .tool-artifacts .inline-img-tile.in-gallery > img {
   object-fit: contain;
 }
 .proc-body {
   min-width: 0;
   max-width: 100%;
-  margin: 2px 0 6px 7px;
+  margin: 6px 0 6px 7px;
   padding-left: 15px;
   border-left: 1px solid color-mix(in oklab, var(--hairline) 82%, transparent);
   display: flex;
@@ -3221,7 +3247,7 @@ button.compact-pill:active {
 }
 .card.ask {
   border-color: color-mix(in oklab, var(--status-attention) 28%, var(--border));
-  background: color-mix(in oklab, var(--status-attention) 3.2%, var(--raised));
+  background: color-mix(in oklab, var(--status-attention) 3.2%, var(--stage-card));
 }
 .card.ask[data-fresh="true"] {
   animation:
@@ -3233,11 +3259,11 @@ button.compact-pill:active {
 }
 @keyframes ask-arrive-tint {
   0% {
-    background: color-mix(in oklab, var(--status-attention) 7.5%, var(--raised));
+    background: color-mix(in oklab, var(--status-attention) 7.5%, var(--stage-card));
     border-color: color-mix(in oklab, var(--status-attention) 48%, var(--border));
   }
   100% {
-    background: color-mix(in oklab, var(--status-attention) 3.2%, var(--raised));
+    background: color-mix(in oklab, var(--status-attention) 3.2%, var(--stage-card));
     border-color: color-mix(in oklab, var(--status-attention) 28%, var(--border));
   }
 }
@@ -3251,7 +3277,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--err-tone) 28%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--err-tone) 7.5%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.fail.is-attention {
   --err-tone: var(--status-attention);
@@ -3264,7 +3290,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--status-attention) 30%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--status-attention) 8%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.fail h5 .i {
   color: var(--status-error);
@@ -3278,7 +3304,7 @@ button.compact-pill:active {
   border-color: color-mix(in oklab, var(--status-accepted) 30%, var(--border));
   background:
     radial-gradient(85% 110% at 0% 0%, color-mix(in oklab, var(--status-accepted) 8.5%, transparent), transparent 66%),
-    var(--raised);
+    var(--stage-card);
 }
 .card.recovered h5 .i {
   color: var(--status-accepted);
@@ -5032,7 +5058,7 @@ section[data-activity] {
 
 /* Align the queue with the top edge of the composer without painting underneath it. */
 .queue-strip {
-  --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--raised));
+  --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--stage-card));
   container-type: inline-size;
   container-name: queue;
   position: relative;
@@ -5056,7 +5082,7 @@ section[data-activity] {
   margin: 0 22px;
 }
 :root[data-appearance="dark"] .queue-strip {
-  --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--raised));
+  --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--stage-card));
   border-color: color-mix(in oklab, var(--border) 92%, transparent);
 }
 .queue-dock[data-held="true"] {
@@ -6231,7 +6257,7 @@ section[data-activity] {
   fill: color-mix(in oklab, var(--fast-c) 35%, transparent);
   stroke: var(--fast-c);
 }
-.chip.model .ef {
+:is(.chip.model, .sb-preview-model) .ef {
   display: inline-flex;
   align-items: center;
   gap: 3.5px;
@@ -6249,12 +6275,12 @@ section[data-activity] {
     background var(--motion-surface) var(--ease-standard),
     color var(--motion-surface) var(--ease-standard);
 }
-.chip.model .ef-txt {
+:is(.chip.model, .sb-preview-model) .ef-txt {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.chip.model .ef-dot {
+:is(.chip.model, .sb-preview-model) .ef-dot {
   width: 5.5px;
   height: 5.5px;
   border-radius: var(--radius-round);
@@ -7866,6 +7892,7 @@ section[data-activity] {
   .act-line .chv,
   .q-answered-sum .chv,
   .collapsible,
+  .turn-group > .act-collapse,
   .collapsible-inner,
   .jump-target,
   .jump,
@@ -9200,7 +9227,8 @@ button.fv-wt-pill:active {
   border-radius: var(--radius-card);
   display: flex;
   flex-direction: column;
-  overflow: hidden;
+  /* Revealing a row must not scroll the popover sideways during the view slide. */
+  overflow: clip;
   transform-origin: center bottom;
   animation: model-pop-in 190ms cubic-bezier(0.16, 1, 0.3, 1);
 }
