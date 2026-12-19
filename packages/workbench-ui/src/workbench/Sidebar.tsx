@@ -31,6 +31,7 @@ import { useLocalHostControl } from "../host/use-local-host.ts";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, Icon, Kbd } from "../icons.tsx";
+import { useStableAgents } from "../model/agent-projection.ts";
 import { agentMatchesNativeSession } from "../model/native-sessions.ts";
 import {
   type AgentIndex,
@@ -130,6 +131,10 @@ import { useWorktreeDiscovery } from "./model/worktree-telemetry.ts";
 import { useSettledRecentTimestamps } from "./use-settled-recent.ts";
 
 const SIDEBAR_DRAG_TYPE = "application/x-ramulus-sidebar-item";
+
+function useSidebarAgents(): readonly Agent[] {
+  return useStableAgents();
+}
 
 function WaitingForProjects() {
   const connection = useConnectionOverview();
@@ -252,7 +257,7 @@ function matchesWorkbenchQuery(agent: Agent, ws: Workspace, project: Project, te
 export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
   const api = useShell();
   const t = useT();
-  const agents = useHostTree((s) => s.agents);
+  const agents = useSidebarAgents();
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
   const terminals = useHostTree((s) => s.terminals);
@@ -437,7 +442,7 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
   const locale = useLocale();
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
-  const agents = useHostTree((s) => s.agents);
+  const agents = useSidebarAgents();
   const terminals = useHostTree((s) => s.terminals);
   const browserSessions = useHostTree((s) => s.browserSessions);
   const computerSessions = useHostTree((s) => s.computerSessions);
