@@ -3421,7 +3421,7 @@ button.set-row.hit:focus-visible {
 
 .set-nav-acct-main {
   display: flex;
-  flex: 1 1 128px;
+  flex: 1 1 max-content;
   min-width: 0;
   align-items: center;
   gap: 8px;
@@ -3512,7 +3512,7 @@ button.set-row.hit:focus-visible {
 }
 
 .set-nav-acct-cta {
-  flex: 0 0 auto;
+  flex: 1 0 auto;
   max-width: 100%;
   color: var(--brand-accent);
   justify-content: center;
