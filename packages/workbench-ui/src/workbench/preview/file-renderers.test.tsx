@@ -12,14 +12,23 @@ import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext, TabVisibilityContext, useTabHidden } from "../../shell/context.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { Workbench } from "../../Workbench.tsx";
+import { fileKey } from "../keys.ts";
 import {
+  clearFileSession,
+  clearFileSessions,
+  discardFileDraft,
+  fileWindowState,
   getFileSession,
   hydrateFileSession,
+  releaseClosedSnapshots,
   requestFileLine,
   resetFileSessionsForTest,
+  restoreFileWindowState,
   saveFileSession,
   setFileDraft,
+  toggleFileLock,
   useFileSession,
+  windowFileWorkspaces,
 } from "../model/file-sessions.ts";
 import { attachmentPreviewKind } from "../rich/AttachmentPreviewModal.tsx";
 import { MediaPreviewProvider, preloadMediaPreviewModal, useMediaPreview } from "../rich/MediaPreviewOverlay.tsx";
@@ -146,7 +155,37 @@ describe("json helpers", () => {
 });
 
 describe("file sessions & optimistic concurrency", () => {
-  it("tracks dirty drafts, detects external conflicts on save, and supports forced overwrite", async () => {
+  it("keeps a copied dirty file read-only even after a reload, unlock, discard or forced save", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    const original = await client.readFile("w-main", "AGENTS.md");
+    const key = fileKey("w-main", "AGENTS.md");
+    hydrateFileSession("w-main", original);
+    setFileDraft("w-main", "AGENTS.md", "unpublished");
+    const copy = fileWindowState(key, true);
+    clearFileSession(key);
+    restoreFileWindowState(key, structuredClone(copy));
+    clearFileSessions({ preserveWindowEdits: true });
+    expect(windowFileWorkspaces()).toEqual(new Set(["w-main"]));
+    hydrateFileSession("w-main", { ...original, text: "changed remotely" });
+    toggleFileLock("w-main", "AGENTS.md");
+    setFileDraft("w-main", "AGENTS.md", "changed locally");
+    discardFileDraft("w-main", "AGENTS.md");
+    expect(getFileSession("w-main", "AGENTS.md")).toMatchObject({
+      snapshot: true,
+      locked: true,
+      dirty: false,
+      draftText: "unpublished",
+    });
+    expect(await saveFileSession(store, "w-main", "AGENTS.md", { force: true })).toMatchObject({ ok: false });
+    expect((await client.readFile("w-main", "AGENTS.md")).text).toBe(original.text);
+    releaseClosedSnapshots(new Set());
+    expect(getFileSession("w-main", "AGENTS.md")).toBeFalsy();
+    store.stop();
+    client.dispose();
+  });
+
+  it("moves a dirty draft, detects external conflicts on save, and supports forced overwrite", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     store.start();
@@ -155,6 +194,11 @@ describe("file sessions & optimistic concurrency", () => {
     const original = await client.readFile("w-main", "AGENTS.md");
     hydrateFileSession("w-main", original);
     setFileDraft("w-main", "AGENTS.md", "# Edited locally\n");
+    const key = fileKey("w-main", "AGENTS.md");
+    const moved = fileWindowState(key);
+    clearFileSession(key);
+    restoreFileWindowState(key, structuredClone(moved));
+    clearFileSessions({ preserveWindowEdits: true });
     expect(getFileSession("w-main", "AGENTS.md")?.dirty).toBe(true);
 
     // Simulate external disk edit before saving.
@@ -802,9 +846,9 @@ describe("performance & virtualization regressions", () => {
     );
     expect(pauseSpy).toHaveBeenCalledTimes(1);
 
-    // Media error surfaces helpful codec recovery guidance + download CTA.
+    Object.defineProperty(video!, "error", { value: { code: 2 }, configurable: true });
     fireEvent.error(video!);
-    expect(document.body.textContent).toContain("HEVC");
+    expect(document.body.textContent).toContain("Could not read the media");
     expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
 
     // Audio player renders custom Ramulus acoustic card.
@@ -824,6 +868,10 @@ describe("performance & virtualization regressions", () => {
     );
     expect(document.querySelector(".preview-audio-card")).toBeTruthy();
     expect(document.querySelector(".preview-scrub.is-audio")).toBeTruthy();
+    const audio = document.querySelector("audio")!;
+    Object.defineProperty(audio, "error", { value: { code: 1 }, configurable: true });
+    fireEvent.error(audio);
+    expect(document.querySelector("audio")).toBe(audio);
 
     // Chat attachment classification routes video/audio/PDF to modal preview.
     const baseAtt = { id: "a1", kind: "file" as const, size: 123, sha256: "a".repeat(64) };
@@ -1022,6 +1070,14 @@ describe("performance & virtualization regressions", () => {
     await waitFor(() => expect(document.querySelector("video.preview-video-el")).toBeTruthy());
     expect(document.querySelector('button[aria-label="Mute"]')).toBeNull();
     expect(document.querySelector(".preview-hud-pill")?.textContent).toBe("2×");
+
+    const failedVideo = document.querySelector("video.preview-video-el")!;
+    Object.defineProperty(failedVideo, "error", { value: { code: 2 }, configurable: true });
+    fireEvent.error(failedVideo);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const retriedVideo = document.querySelector("video.preview-video-el");
+    expect(retriedVideo).not.toBe(failedVideo);
+    expect(retriedVideo?.getAttribute("src")).toBe("http://127.0.0.1:4312/media-stream/global-demo");
 
     // Clicking Open closes modal and triggers callback.
     fireEvent.click(screen.getByRole("button", { name: "Open" }));

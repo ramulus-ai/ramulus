@@ -130,7 +130,7 @@ Agent 侧边栏会为同级行一次性构建归档与层级索引，并在分�
 
 macOS 下的 Workbench、设置、引导流与图片查看器在窗口模式下为窗口控制按钮预留空间，进入原生全屏后自动回收该区域。
 
-包入口负责将平台适配层与 Host 绑定组合到 Workbench 中。`shell/` 掌管导航、窗组（针对上下文跳转与辅助视图默认采用智能分屏打开，可在 Settings › General 的 `openMode` 中配置）、有界的保活舞台/标签页池（`MAX_KEEP_ALIVE_TABS = 3`、`MAX_KEEP_ALIVE_BROWSERS = 6`，在切换期间保留当前与近期的 `agent:*`/`file:*`/`diff:*`/`term:*`/`computer:*` 与 `browser:*` 标签页，在 `KeepAliveStage` 中优先保留含浏览器标签的作用域，并将桌面端窗格常驻于由 CSS 定位的扁平 `.grp-panes` 层且结合浏览器粘性槽位继承，确保分屏、合并、互换与标签重排都不会重挂载或重载 Electron `<webview>`，同时在跨过 720px 移动端断点时保留分屏窗格）以及槽位。`workbench/`、`destinations/` 与 `settings/` 中的各功能模块提供各自的视图与交互规则，通过 `useHostTree` 订阅结构化 Host 更新（将流式增量严格隔离到活跃的 `useConversation` 视图与记忆化的 `<Composer>` 中），并通过 `model/use-host-resource.ts` 读取按需 Host 资源（带同步 `peek()` 的 `host.resources` SWR）。UI 状态持久化（`state/ui-store.ts`）采用脏检查 + 300ms 防抖的 `localStorage` 写入（指针拖拽调整尺寸期间仅操作 DOM，在 `pointerup` 时一次性提交，并自动清理孤立标签页元数据）。投影与布局规则保留在功能模块或其纯模型内。`ui/` 提供共享控件、浮层、统一的 `<Disclosure>` 原语（`ui/Disclosure.tsx`）、引导式向导原语（`ui/Wizard.tsx`、`ui/form-dialog.tsx`）以及共享的零闪屏/动效原语（`ui/KeepAlivePanels.tsx` 的有界 LRU `content-visibility: hidden` 面板栈及 `PanelVisibilityContext`、滚动位置保存/恢复与方向性 WAAPI 显现；`ui/use-sliding-thumb.ts` 严格按激活键变化触发、基于布局盒测量的 GPU 滑动胶囊指示器；`ui/use-delayed-pending.ts` 的 150ms 快速加载骨架屏/微调器抑制；`ui/use-presence.ts` 为 Settings/BottomSheet/Inspector 关闭退场保留挂载；以及跨键切换时平滑驻留的 `useHostResource({ keepPreviousData })`）。`styles/` 提供设计 Token、六套亮/暗调色板（`ramulus`、`paper`、`rose`、`iris`、`slate`、`neutral`）、四层半透明材质系统（应用内材质与原生窗口外框默认透明度为 50%，主区为 30%）、运行时分层、历史记录中合为单张静态 SVG 的 `ThreadIcons`，以及只改变变换和透明度的循环动画（页面隐藏或原生窗口隐藏、最小化时暂停，窗口失焦但仍可见时继续播放）、径向主题切换过渡（`theme-transition.ts`）与壳层样式，具体功能样式按其服务界面局部归属。视觉语言、半透明层级与交互界面文法详见 [DESIGN.zh-CN.md](../../DESIGN.zh-CN.md)。
+包入口负责将平台适配层与 Host 绑定组合到 Workbench 中。`shell/` 掌管导航、窗组（针对上下文跳转与辅助视图默认采用智能分屏打开，可在 Settings › General 的 `openMode` 中配置）、有界的保活舞台/标签页池（`MAX_KEEP_ALIVE_TABS = 3`、`MAX_KEEP_ALIVE_BROWSERS = 6`，在切换期间保留当前与近期的 `agent:*`/`file:*`/`diff:*`/`term:*`/`computer:*` 与 `browser:*` 标签页，在 `KeepAliveStage` 中优先保留含浏览器标签的作用域，并将桌面端窗格常驻于由 CSS 定位的扁平 `.grp-panes` 层且结合浏览器粘性槽位继承，确保分屏、合并、互换与标签重排都不会重挂载或重载 Electron `<webview>`，同时在跨过 720px 移动端断点时保留分屏窗格）以及槽位。`workbench/`、`destinations/` 与 `settings/` 中的各功能模块提供各自的视图与交互规则，通过 `useHostTree` 订阅结构化 Host 更新（将流式增量严格隔离到活跃的 `useConversation` 视图与记忆化的 `<Composer>` 中），并通过 `model/use-host-resource.ts` 读取按需 Host 资源（带同步 `peek()` 的 `host.resources` SWR）。UI 状态持久化（`state/ui-store.ts`）采用脏检查 + 300ms 防抖的 `localStorage` 写入（指针拖拽调整尺寸期间仅操作 DOM，在 `pointerup` 时一次性提交，并自动清理孤立标签页元数据）。投影与布局规则保留在功能模块或其纯模型内。`ui/` 提供共享控件、浮层、统一的 `<Disclosure>` 原语（`ui/Disclosure.tsx`）、引导式向导原语（`ui/Wizard.tsx`、`ui/form-dialog.tsx`）以及共享的零闪屏/动效原语（`ui/KeepAlivePanels.tsx` 的有界 LRU `content-visibility: hidden` 面板栈及 `PanelVisibilityContext`、滚动位置保存/恢复与方向性 WAAPI 显现；`ui/use-sliding-thumb.ts` 严格按激活键变化触发、基于布局盒测量的 GPU 滑动胶囊指示器；`ui/use-delayed-pending.ts` 的 150ms 快速加载骨架屏/微调器抑制；`ui/use-presence.ts` 为 Settings/BottomSheet/Inspector 关闭退场保留挂载；以及跨键切换时平滑驻留的 `useHostResource({ keepPreviousData })`）。`styles/` 提供设计 Token、六套亮/暗调色板（`ramulus`、`paper`、`rose`、`iris`、`slate`、`neutral`）、四层半透明材质系统（应用内材质与原生窗口外框默认透明度为 75%，主区为 40%）、运行时分层、历史记录中合为单张静态 SVG 的 `ThreadIcons`，以及只改变变换和透明度的循环动画（页面隐藏或原生窗口隐藏、最小化时暂停，窗口失焦但仍可见时继续播放）、径向主题切换过渡（`theme-transition.ts`）与壳层样式，具体功能样式按其服务界面局部归属。视觉语言、半透明层级与交互界面文法详见 [DESIGN.zh-CN.md](../../DESIGN.zh-CN.md)。
 
 输入框（`workbench/Composer.tsx`、`workbench/ComposerEditor.tsx`、`workbench/ComposerTriggerPop.tsx`、`workbench/PermPicker.tsx`、`workbench/use-slash-commands.ts`、`workbench/use-composer-triggers.ts`、`workbench/model/slash-router.ts`、`workbench/ContextRing.tsx`）基于极简的单层 `@tiptap/core` 编辑器，支持 5 种语义原子胶囊（带 Git 状态点的 `@file` / `#diff`、`@agent`、`@worktree`、`/skill` 与句首 `/command`）、用于高亮活跃触发符与 IME 感知的幽灵参数提示（Ghost Argument Hints）的 ProseMirror 装饰器、50ms Safari/iOS WebKit `compositionend` IME 防抖、统一的 Tier-4 磨砂玻璃 `@`/`/`/`#` 触发浮层（支持快捷切换标签页、子串匹配高亮、关联 `/model`/`/effort`/`/fast`/`/permissions` 控件上的实时当前值徽章）、本地优先 SWR 原生斜杠命令水合（`GET /api/workspaces/:id/slash-commands` + SSE `commands`）、带哈希去重的剪贴板图片粘贴与拖拽上传、超过 25 行或 1500 字符的粘贴折叠芯片、300ms 防抖草稿持久化（`state/draft-store.ts`）+ IndexedDB `DraftBlobStore` + 按 Workspace 隔离的新建 Agent 草稿暂存恢复（`newDraftStash`）、分层且经 Host 同步的 Agent/模型/推理深度/Fast 档位记忆（`state/composer-memory.ts`、`settings/ComposerMemorySection.tsx` —— 记住每个 Workspace 的首选执行器并回退到全局默认、通过 `rawExecutorKey` 跨 Host 记住各执行器的首选模型、按 `(executor, model)` 记住推理深度与 Fast 档位、可选的对话驱动模型/档位学习且不劫持默认执行器、支持在 `AgentPicker`/`ModelPicker`/`DraftOrchPickers` 中显式固定，以及按草稿持久化 Suite/Profile/权限状态，同时让全新草稿默认使用标准全能力 Workspace 会话，除非显式指定）、可展开至 55vh 的编辑区（`⇧⌘E`）、可配置的 `Enter`/`⌘Enter` 发送键、空输入框按 `↑` 回溯历史输入、点击紧凑纯图标权限芯片打开的 Tier-4 磨砂玻璃 `PermPicker` 浮层（由 Settings › Agent Permissions 的 `settings/PermissionsPage.tsx` 与 `state/permissions.ts` 支撑，支持即时生效的在线切换并自动批准新覆盖的待审请求、Host 默认权限、可配置的完全访问确认，以及按工作区与所属 Host 保存的权限记忆），以及真实的 `agent.usage` 上下文占用环。未发送的文本保存在本机。若关闭的新建 Agent 草稿需要手动恢复，可在空输入框的「＋」菜单中使用[本机恢复](../../docs/zh-CN/architecture/retire-draft-sync.md)。在收到 Host 回执前，本地草稿旁始终保留原始命令 ID 与负载；若响应丢失，恢复操作会向来源 Host 查询该回执；若查无回执，可通过独立确认提交完全一致的原始请求；返回未知 Agent 结果的回执则会单独明确提示。
 
@@ -251,6 +251,8 @@ Host 复核旧目录，或因探测失败、结果为空、模型减少而保留
 
 输入框依据各 Host 的执行器目录提供模型搜索与可用推理深度控制。对已有 Agent 切换权限模式会立即作用于实时会话（并自动批准新覆盖的待审请求；涉及原生启动标志的切换会在空闲会话上立即生效，或等待当前进行中回合结束后生效），模型与推理深度变更则在下一回合生效。Agents 设置页支持刷新目录并展示各执行器的认证状态。
 
+在工作台或 Companion 的消息输入框中，按 **Option+Command+E**（macOS）或 **Ctrl+Alt+E**（Windows 和 Linux）可按顺序切换当前模型支持的推理强度。模型按钮显示新档位，草稿保持不变。到达最后一档后再按一次即可回到第一档。在「设置 → 键盘快捷键」中可修改或清除「循环切换推理强度」的按键绑定。
+
 在模型选择器与 Plan 编辑器中，选择 OpenCode 模型会为所选 Workspace 动态加载该模型的推理深度选项；选择器在保留 Agent 显式配置的同时呈现加载、重试与原生默认状态。
 
 History 目标页（`destinations/history/`）提供统一的只读浏览、多维分面筛选（`time`、`project`、`workspace`、`executor`、多 Host `sources`、`lifecycle` 与特征标签）以及横跨活跃与已归档 Ramulus 会话的全文搜索，具备 UTF-16 安全的 `<mark>` 高亮片段、批量归档/恢复（`agent.archiveBatch`）、主从只读预览（桌面分屏、平板 `.set-sheet`、手机主从栈）、直接复用操作（在指定回合打开、恢复、Fork、复制上下文、交接与 Markdown/JSON 导出），以及显式按需的**导入本地会话**能力（`QuickHistoryImport.tsx`，可从 `HistoryFilterBar`、`HistorySidebar` 来源菜单、空态引导及新建对话历史弹窗打开，支持单工作区/本机全部目录浏览、执行器筛选与手动输入 Session ID + `sourceCwd` 导入，完整保留 `outcome_unknown` 回执恢复）。在新建对话栏点击**历史对话**直接打开基于 `history.sessions` / `history.search` 的 `WorkspaceHistoryDialog.tsx`，实现毫秒级工作区/项目历史检索、活跃/已归档筛选、键盘导航与一键前往完整 History 页。会话内查找（`conversation-find`，`⌘F`）借助 `searchConversation` + `loadConversationAroundTurn` / `loadNewerTurns` / `returnToLatestTurns` 搜索完整多页对话，通过 `ThreadViewHandle.scrollToEntry` 在虚拟化线程中精准跳转、匹配时自动展开折叠的活动/工具/思考行，并使用零 DOM 变更的 `CSS.highlights` 实现词级高亮；命令面板（`⌘K`）追加防抖的历史与消息命中结果，`search-history`（`⇧⌘F`）直达 History 搜索。
@@ -269,9 +271,19 @@ Companion 在查看头像的设备上计算视线。可见头像共用一次动�
 
 详情面板保留概览、事项与文件三个主标签，工作区和私有记忆收进概览，原有直达链接继续可用。设置、事项、触发器、记忆、形象工坊和轮次详情遵循打开偏好。空间不足时，设置和形象工坊会占满当前栏。也可主动分栏。`CompanionTurnDetailView` 保留完整执行时间线，`CompanionDelegationCard` 处理委派提问，创建、委派和触发器向导沿用共享流程组件。
 
-全窗口沉浸式工作室引导流（`onboarding/Onboarding.tsx`、`onboarding/OnboardingArt.tsx`、`onboarding/onboarding.css`）采用统一的顶部工作室标头配居中磨砂玻璃胶囊步骤条（`role="tablist"`）、连贯抬升的建筑感舞台画布以及对应的居中悬浮磨砂玻璃底部胶囊，引导新老用户完成 Ramulus 核心路径（欢迎与 AI 就绪度，配建筑感 Workbench 透视图与 10 个 Agent 的无边框悬浮展示；手机与平板上的内联远程 Host 连接，支持扫码与邀请码粘贴；外观与伙伴步骤，配径向主题切换过渡、默认 50% 的实时环境半透明预览及通过 `companion.configure` 同步的 Companion 定制；独立的 **Typography & Reading** 步骤，配 Token 驱动的正文/代码/密度实时预览、5 套精选排版预设、全设备 5 档 `--text-scale`、正文字号步进器、桌面缩放与密度控制；桌面与平板上的交互式导航与侧栏展示，配自包含线框预设卡片、实时动画侧栏收放、`full`/`focused`/`none` 预设、按项 Companion/目标/引导芯片以及无侧栏模式下顶栏目标菜单与侧栏模式切换的交互预览；以及均衡的两栏 Bento 就绪仪表盘，提供按 4 类用户画像适配的快捷入口或交互式触控手势卡片）。引导流在启用 `autoOnboard` 的壳层首次运行时自动打开一次，将完成状态持久化在本地 UI 状态（`onboarded`）中，并可随时通过桌面/平板侧栏左下角引导按钮（`.rail-guide`）、移动端一次性可关闭欢迎横幅 + `MobileMoreHub`、头像菜单或命令面板（`⌘K`）重新唤起；其外框、控件、预览与提示会随 `desktop`（Electron）、`web-desktop`、`tablet`（触控 + 外接键盘混合）与 `phone` 自适应调整。
+全窗口新手引导（`onboarding/Onboarding.tsx`、`onboarding/OnboardingArt.tsx`、`onboarding/onboarding.css`）将步骤条（`role="tablist"`）居中放在页头。操作区固定在卡片内的滚动内容下方，左侧可跳过或退出引导，右侧可切换步骤。
+
+引导流程带新老用户了解 Ramulus 的核心功能（欢迎与 AI 就绪度，配建筑感 Workbench 透视图与 10 个 Agent 的无边框悬浮展示；手机与平板上的内联远程 Host 连接，支持扫码与邀请码粘贴；外观与伙伴步骤，配径向主题切换过渡、默认 75% 的实时环境半透明预览及通过 `companion.configure` 同步的 Companion 定制；独立的 **Typography & Reading** 步骤，配 Token 驱动的正文/代码/密度实时预览、5 套精选排版预设、全设备 5 档 `--text-scale`、正文字号步进器、桌面缩放与密度控制；桌面与平板上的交互式导航与侧栏展示，配自包含线框预设卡片、实时动画侧栏收放、`full`/`focused`/`none` 预设、按项 Companion/目标/引导芯片以及无侧栏模式下顶栏目标菜单与侧栏模式切换的交互预览；以及均衡的两栏 Bento 就绪仪表盘，提供按 4 类用户画像适配的快捷入口或交互式触控手势卡片）。引导流在启用 `autoOnboard` 的壳层首次运行时自动打开一次，将完成状态持久化在本地 UI 状态（`onboarded`）中，并可随时通过桌面/平板侧栏左下角引导按钮（`.rail-guide`）、移动端一次性可关闭欢迎横幅 + `MobileMoreHub`、头像菜单或命令面板（`⌘K`）重新唤起；其外框、控件、预览与提示会随 `desktop`（Electron）、`web-desktop`、`tablet`（触控 + 外接键盘混合）与 `phone` 自适应调整。
 
 历史列表与搜索页与其当前查询共享请求生命周期；修改查询会自动中止先前的分页读取。只读预览窗口复用共享 Host 资源缓存 30 秒，按来源、授权范围、会话与回合锚点分键。传输中断期间热缓存预览仍可读，权限失效时立即移除已渲染内容。
+
+## 桌面窗口状态
+
+可选适配器 `platform.desktop.windows` 提供固定的启动身份以及带类型的命令和事件。完整工作台保留原有响应式分级。浮窗复用 Stage 与标签组件，采用精简标题栏，隐藏手机导航。网页和移动客户端不提供该适配器。
+
+`windowStorageKey` 将旧键 `ramulus.workbench.v1` 专门分配给初始窗口，原有草稿和 `ramulus.outbox.v1` 队列留在原处。其余窗口从启动到销毁始终使用独立键。共享偏好记录排除窗口局部显示设置。附件回收时检查可恢复窗口和交接记录中的引用。
+
+`state/window-transfer.ts` 暂存视图快照，核验授权和附件，记录唯一的归属决定后才清理来源。重启时核对待处理记录。副本不携带输入状态和排队命令。未保存文件的副本为只读快照。文件版本、权限回答和命令回执仍以 Host 为准。
 
 ## 窗口和背景图片偏好
 
@@ -316,6 +328,10 @@ Computer 查看器会立即呈现准时到达的 WebCodecs 帧；当多帧在同
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
 
 ## 视频工作室
+
+音视频预览失败时，共享播放器会通过小范围读取或本地 Blob 切片，检查 MP4 索引或 WAV 文件头是否尚未写完。若仍在录制，请停录后重试。若录制意外中断，请保留原文件。读取失败也可能是主机连接中断或流票据已过期。
+
+工作区音视频优先直连播放。没有直连地址时，支持媒体源扩展和 H.264/AAC 的客户端可按需播放由 Host 分段转码的文件，适用于超过 5 MiB 的媒体。免费中继仍需用户确认。设备解码失败时，播放器也会尝试这种兼容格式。拖动进度会取消过时请求，播放时最多向前预读两段。下载保留原文件。
 
 可一次选择多张本地壁纸。编辑器在本地生成缩略图，只将点选应用的图片上传到工程。预览列表在工作室对话框打开期间按工程保留。清空列表或关闭工作室会释放这些预览。已应用的图片保留在工作区，方便旧版本重新渲染。
 
