@@ -254,10 +254,12 @@
      Tier 4 (float):   popovers, menus, toasts, pills (.pop, .toast, .jump) and porcelain-crisp dialogs (.dlg) */
   --tl: 0;
   --tl-curve: calc(var(--tl) * (2 - var(--tl)));
-  --glass-surface: 0.8;
+  --glass-surface: 0.75;
   --glass-surface-curve: calc(var(--glass-surface) * (2 - var(--glass-surface)));
-  --stage-tl: 0.45;
+  --stage-tl: 0.4;
   --stage-tl-curve: calc(var(--stage-tl) * (2 - var(--stage-tl)));
+  --message-density: 100%;
+  --message-fill: color-mix(in srgb, var(--surface-user-message) var(--message-density), transparent);
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 38%);
   --overlay-stage-lift: calc(var(--stage-tl-curve) * 4%);
   --glass-opacity: calc(100% - var(--tl-curve) * 100%);
@@ -362,8 +364,8 @@
 }
 :root[data-appearance="dark"] {
   --tl: 0;
-  --glass-surface: 0.8;
-  --stage-tl: 0.45;
+  --glass-surface: 0.75;
+  --stage-tl: 0.4;
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 26%);
   --overlay-stage-lift: calc(var(--stage-tl-curve) * 3%);
   --brand-mark-fg: var(--button-text);
@@ -986,22 +988,29 @@ html[data-native-translucency][data-appearance="dark"] {
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 70%);
   --stage-border: color-mix(in oklab, #ffffff calc(8.5% + var(--stage-tl-curve) * 3.5%), transparent);
 }
-/* The draft sits on the reading tint with no text behind it. Let its controls
-   reveal more of that tint than the writing surface. Keep menus and sheets solid. */
-:root:is([data-native-translucency], [data-backdrop-active="true"]):not(
-  [data-tier="mobile"],
-  [data-stage-glass="off"]
-) {
-  --draft-density: calc(100% - var(--stage-tl-curve) * 60%);
+/* Inline messages and editors share the reading tint. Only their backgrounds
+   fade. Keep enough pigment for colored bubbles and a stronger base over photos. */
+:root:is([data-native-translucency], [data-backdrop-active="true"]):not([data-stage-glass="off"]) {
+  --draft-density: calc(100% - var(--stage-tl-curve) * 68%);
   --draft-control-density: calc(100% - var(--stage-tl-curve) * 78%);
+  --message-density: calc(100% - var(--stage-tl-curve) * 56%);
   &[data-appearance="dark"] {
-    --draft-density: calc(100% - var(--stage-tl-curve) * 50%);
+    --draft-density: calc(100% - var(--stage-tl-curve) * 56%);
     --draft-control-density: calc(100% - var(--stage-tl-curve) * 68%);
+    --message-density: calc(100% - var(--stage-tl-curve) * 46%);
   }
-  --draft-fill: color-mix(in srgb, var(--raised) var(--draft-density), transparent);
-  --draft-control: color-mix(in srgb, var(--raised) var(--draft-control-density), transparent);
+  &[data-backdrop="custom"] {
+    --reading-floor: 78%;
+    --message-density: max(var(--reading-floor), calc(100% - var(--stage-tl-curve) * 32%));
+  }
+  --glass-composer: color-mix(in srgb, var(--raised) max(var(--reading-floor, 0%), var(--draft-density)), transparent);
+  --draft-control: color-mix(
+    in srgb,
+    var(--raised) max(var(--reading-floor, 0%), var(--draft-control-density)),
+    transparent
+  );
   --stage-selection: color-mix(in srgb, var(--selection) calc(100% - var(--stage-tl-curve) * 42%), transparent);
-  --draft-label: color-mix(in oklab, var(--text) calc(var(--stage-tl-curve) * 32%), var(--secondary));
+  --draft-label: color-mix(in oklab, var(--text) calc(var(--stage-tl-curve) * 36%), var(--secondary));
 }
 /* ── Ambient Backdrop Canvas (Web/H5, Capacitor Mobile, Windows/Linux) ───────
    Supplies a calm, zero-GPU-readback luminous backdrop behind translucent chrome & stages
@@ -2020,6 +2029,7 @@ button.pill:active:not(:disabled) {
   border-radius: var(--radius-pill);
   border: 1px solid var(--border);
   background: var(--control-fill);
+  box-shadow: inset 0 1px 0 var(--glass-pill-rim);
   width: 100%;
   transition:
     border-color var(--motion-feedback),
@@ -2110,6 +2120,7 @@ select.input.sm {
   border: 1px solid var(--border);
   border-radius: var(--radius-pill);
   background: var(--control-fill);
+  box-shadow: inset 0 1px 0 var(--glass-pill-rim);
   transition:
     border-color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard);
@@ -2136,6 +2147,10 @@ select.input.sm {
   background: none;
   height: 100%;
   min-width: 0;
+}
+.input::placeholder,
+.input-wrap input::placeholder {
+  color: var(--draft-label, var(--secondary));
 }
 .input-wrap input:focus {
   outline: none;

@@ -678,7 +678,7 @@ export function NewAgentDraft({
             <stop offset="100%" stopColor="var(--brand-accent)" stopOpacity="0" />
           </radialGradient>
           <linearGradient id={`${uid}-tile`} x1="58" y1="14" x2="58" y2="72" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--draft-fill, var(--raised))" stopOpacity="0.96" />
+            <stop offset="0%" stopColor="var(--glass-composer, var(--raised))" stopOpacity="0.96" />
             <stop offset="100%" stopColor="var(--draft-control, var(--surface))" stopOpacity="0.88" />
           </linearGradient>
         </defs>

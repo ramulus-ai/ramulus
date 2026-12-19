@@ -1171,7 +1171,7 @@
   min-width: 0;
   padding: 10px 15px;
   border-radius: var(--radius-message);
-  background: var(--surface-user-message);
+  background: var(--message-fill);
   color: var(--text);
   font-family: var(--font-prose);
   font-size: var(--text-control);

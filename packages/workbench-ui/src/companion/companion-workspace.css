@@ -508,7 +508,7 @@
   height: auto;
   border-radius: var(--radius-card);
   border: 1px solid var(--border);
-  background: var(--surface);
+  background: var(--stage-panel);
   box-shadow: var(--elevation-raised);
   overflow: hidden;
 }

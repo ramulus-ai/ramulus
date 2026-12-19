@@ -4882,7 +4882,7 @@ button.mob-title-btn:active {
   max-height: var(--expanded-limit);
 }
 
-/* Tier 2 interactive stage surface (DESIGN.md): crisp opaque composer with specular rim & elevation,
+/* Tier 2 interactive stage surface (DESIGN.md): tinted composer with specular rim & elevation,
    zero backdrop-filter blur pass so mobile IME & expand motion stay locked at 60/120fps. */
 .app[data-tier="mobile"] .composer:not([data-compact="auto"]),
 .app[data-tier="mobile"] .composer[data-compact="auto"] > .composer-surface {

@@ -100,8 +100,8 @@ function renderInWorkbench(ui: React.ReactNode, client = createFixtureClient({ s
 describe("ramulus-genui Workbench rendering, live theme kit, security invariants & bridge", () => {
   it.each(["light", "dark"] as const)("uses Workbench defaults before %s CSS is ready", (appearance) => {
     const snapshot = readRamulusVisualSnapshot({ appearance });
-    expect(snapshot.glassSurface).toBe(0.8);
-    expect(snapshot.tokens["--stage-tl"]).toBe("0.45");
+    expect(snapshot.glassSurface).toBe(0.75);
+    expect(snapshot.tokens["--stage-tl"]).toBe("0.4");
   });
 
   it("updates embedded cards when native transparency or the backdrop changes without inline style edits", async () => {
@@ -125,7 +125,7 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       delete root.dataset.nativeReducedTransparency;
       await waitFor(() =>
         expect(notify).toHaveBeenLastCalledWith(
-          expect.objectContaining({ glassSurface: 0.8, reducedTransparency: false }),
+          expect.objectContaining({ glassSurface: 0.75, reducedTransparency: false }),
         ),
       );
     } finally {

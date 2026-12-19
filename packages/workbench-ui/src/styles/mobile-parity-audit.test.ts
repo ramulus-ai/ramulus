@@ -106,7 +106,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     );
   });
 
-  it("uses the reading slider for new drafts without stacking the tray under the editor", () => {
+  it("uses one reading tint for drafts, replies and edits without stacking the tray under the editor", () => {
     const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
     const tray = readFileSync(resolve(SRC_ROOT, "workbench/new-agent-orchestration.css"), "utf8");
     const mobile = readFileSync(resolve(STYLES_DIR, "mobile.css"), "utf8");
@@ -124,11 +124,42 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
       expect(drop).toBeLessThan(controls[i]!);
       expect(controls[i]).toBeLessThan(100);
     }
-    expect(thread).toContain("background: var(--draft-fill, var(--glass-composer))");
+    expect(baseCss).toMatch(/--glass-composer: color-mix\([^;]*var\(--draft-density\)/);
+    expect(thread).toMatch(/\.composer\s*\{[^}]*background: var\(--glass-composer/);
+    expect(thread).toMatch(/\.composer-surface\s*\{[^}]*background: var\(--glass-composer/);
+    expect(thread).not.toMatch(/\.queue-strip:has\(\+ \.composer[^}]*margin:[^;]* -/);
+    for (const [file, selector] of [
+      ["rich", ".q-edit-composer"],
+      ["workbench", ".user-edit-box"],
+    ] as const) {
+      const css = readFileSync(resolve(STYLES_DIR, `${file}.css`), "utf8");
+      expect(css.split(`${selector} {`)[1]?.split("}")[0]).toContain("background: var(--glass-composer)");
+    }
     expect(thread).toMatch(/\.new-target-location\s*\{[^}]*background: var\(--draft-control,/);
     expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
     expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
     for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
+  });
+
+  it("tints only message backgrounds and preserves both Companion bubble colors", () => {
+    const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
+    const companion = readFileSync(resolve(SRC_ROOT, "companion/companion-stream.css"), "utf8");
+    expect(baseCss).toContain("--message-density: 100%;");
+    expect(baseCss).toMatch(/--message-density: calc\(100% - var\(--stage-tl-curve\)/);
+    expect(baseCss).toMatch(/--message-fill: [^;]*var\(--surface-user-message\) var\(--message-density\)/);
+    expect(thread).toMatch(/\.bubble\s*\{[^}]*background: var\(--message-fill\)/);
+    for (const [selector, tone] of [
+      [".companion-msg-user-bubble", "--companion-user-bg"],
+      [".companion-msg-bubble", "--companion-reply-bg"],
+    ] as const) {
+      const rule = companion.split(`${selector} {`)[1]?.split("}")[0];
+      expect(rule).toContain(`var(${tone}) var(--message-density)`);
+      expect(rule).not.toMatch(/backdrop-filter:|\bopacity:/);
+    }
+    expect(companion).toMatch(/\.companion-search-bar\s*\{[^}]*background: var\(--glass-composer\)/);
+    expect(companion).toMatch(
+      /\.companion-composer[^{}]+> \.composer-surface\s*\{[^}]*background: var\(--glass-composer/,
+    );
   });
 
   it("keeps the window tint between rounded panes and paints each stage edge once", () => {
@@ -416,15 +447,17 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
   });
 
-  it("defaults both appearances to 80% and preserves saved values including opaque", () => {
+  it("defaults both appearances to 75% and preserves saved values including opaque", () => {
     const cases = [
-      { prefs: { appearance: "dark" }, expected: "0.8" },
+      { prefs: { appearance: "dark" }, expected: "0.75", stage: "0.4" },
+      { prefs: { appearance: "dark", darkGlass: 80 }, expected: "0.8", stage: "0.45" },
       { prefs: { appearance: "dark", glass: 45 }, expected: "0.45" },
       { prefs: { appearance: "dark", glass: 75 }, expected: "0.75" },
       { prefs: { appearance: "dark", glass: 95 }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
       { prefs: { appearance: "dark", glass: 0 }, expected: "0" },
       { prefs: { appearance: "dark", glass: 45, darkGlass: 25 }, expected: "0.25" },
-      { prefs: { appearance: "light" }, expected: "0.8" },
+      { prefs: { appearance: "light" }, expected: "0.75", stage: "0.4" },
+      { prefs: { appearance: "light", glass: 80 }, expected: "0.8", stage: "0.45" },
       { prefs: { appearance: "light", glass: 30 }, expected: "0.3" },
       { prefs: { appearance: "light", glass: 50 }, expected: "0.5" },
       { prefs: { appearance: "dark", darkGlass: 50 }, expected: "0.5" },
@@ -438,6 +471,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
         navigator: { language: "en" },
       });
       expect(root.style.getPropertyValue("--glass-surface"), JSON.stringify(c.prefs)).toBe(c.expected);
+      if (c.stage) expect(root.style.getPropertyValue("--stage-tl"), JSON.stringify(c.prefs)).toBe(c.stage);
     }
   });
 

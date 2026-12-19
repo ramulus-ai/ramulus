@@ -927,7 +927,7 @@
   max-width: 82%;
   padding: 4px 8px;
   border-radius: 10px;
-  background: var(--surface-user-message);
+  background: var(--message-fill);
   color: var(--text);
   font-size: calc(9.5px * var(--dp-stage-scale, 1));
   line-height: 1.4;
@@ -944,7 +944,7 @@
   margin: 0 8px 7px;
   padding: 4px 6px 4px 9px;
   border-radius: var(--radius-pill);
-  background: var(--draft-fill, var(--glass-composer, var(--raised)));
+  background: var(--glass-composer, var(--raised));
   border: 1px solid var(--border);
   display: flex;
   align-items: center;
