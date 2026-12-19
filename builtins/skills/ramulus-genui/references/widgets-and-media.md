@@ -50,11 +50,11 @@ GenUI runs in `sandbox="allow-scripts allow-forms"` (`img-src`/`media-src: data:
   <div data-rm-video="/abs/recording.mp4" data-title="Computer replay" data-caption="End-to-end (12s)" data-poster="/abs/thumb.png"></div>
   <div data-rm-audio="/abs/sample.mp3" data-title="Voice check"></div>
   ```
-  Use absolute paths. Prefer `data-rm-video` for large recordings. It can request seekable parts through the Host without giving the sandbox network access. Expanding and closing the player preserves the time, playback speed, loop and sound settings.
+  Use absolute paths. For large recordings, use `data-rm-video` to stream seekable Host parts without sandbox network access. The player preserves playback state across open and close.
 
 ## Persistent state, workspace data & media RPCs
 - `window.ramulus.state`: `{ get(key, fallback?), set(key, value), remove(key), all(), clear(), onChange(fn) }` — persisted in Workbench storage (120 surfaces × 32 KiB LRU), live-synced inline ↔ Fullscreen. `localStorage` delegates here transparently.
 - `window.ramulus.readFile(path, { startLine?, endLine?, maxBytes? })`, `readDiff(path, { area?: "unstaged"|"staged" })`, `readJson(path)`: workspace-scoped read-only RPCs (64 KiB / 400 lines).
 - `window.ramulus.loadImage(path, { maxEdge?: 960 })`: Host-authorized RPC loader for workspace, worktree, `genui-asset:...`, and Host-FS images (`png/jpg/webp/gif/avif/svg`, 240–1600px, cached; full P0 in Lightbox).
-- `window.ramulus.loadMedia(path)` returns a temporary `blob:` URL for a Host-authorized video or audio preview. Host file preview limits apply. Each frame supports eight distinct media paths and revokes its URLs on teardown.
-- **Archival & Validation**: `ramulus genui publish` / `create_genui` auto-archive referenced local media into Host storage (`genui-asset:<sha256>.<ext>` via `GET /api/genui/:id/assets/:key`) so History & mobile keep working after temp cleanup (`--no-bundle-assets` / `bundle_assets: false` opts out). Media larger than 25 MiB retains its file reference. Keep that source accessible for future playback. Validate offline with `ramulus genui validate --file <path> --json`.
+- `window.ramulus.loadMedia(path)` returns a temporary `blob:` URL for a Host-authorized video/audio preview. Preview limits apply. A frame supports eight media paths, with teardown revocation.
+- **Archival & Validation**: `ramulus genui publish` / `create_genui` auto-archive referenced local media into Host storage (`genui-asset:<sha256>.<ext>` via `GET /api/genui/:id/assets/:key`) so History & mobile keep working after temp cleanup (`--no-bundle-assets` / `bundle_assets: false` opts out). Media over 25 MiB keeps its source reference. Keep it for playback. Validate offline with `ramulus genui validate --file <path> --json`.

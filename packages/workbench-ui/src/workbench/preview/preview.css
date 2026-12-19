@@ -1800,11 +1800,13 @@
   border-radius: var(--radius-pill);
   box-shadow: var(--focus-glow);
 }
-.preview-video-shell[data-hud="hidden"] .preview-video-hud:not(:hover, :has(:focus-visible)) {
-  opacity: 0.52;
-}
-.preview-video-shell[data-hud="hidden"] .preview-scrub:not(:focus-visible, :hover) .preview-scrub-thumb {
-  transform: translate(-50%, -50%) scale(0);
+@media (hover: hover) and (pointer: fine) {
+  .preview-video-shell[data-hud="hidden"] .preview-video-hud:not(:hover, :has(:focus-visible)) {
+    opacity: 0.52;
+  }
+  .preview-video-shell[data-hud="hidden"] .preview-scrub:not(:focus-visible, :hover) .preview-scrub-thumb {
+    transform: translate(-50%, -50%) scale(0);
+  }
 }
 :root[data-glass="off"] .preview-video-center-play,
 :root[data-theme-transition="radial"] .preview-video-center-play {
