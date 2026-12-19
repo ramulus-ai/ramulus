@@ -151,12 +151,11 @@ export function contentWindows(options: {
     session.activate(record);
     if (record.pinned) win.setAlwaysOnTop?.(true);
     win.on?.("focus", () => {
-      if (!entries.has(contents)) return;
-      const reordered = ordered()[0] !== entry;
+      if (!entries.has(contents) || ordered()[0] === entry) return;
       entries.delete(contents);
       entries.set(contents, entry);
       session.activate(record);
-      if (reordered) options.changed();
+      options.changed();
     });
     return {
       reset: () => reset(entry),

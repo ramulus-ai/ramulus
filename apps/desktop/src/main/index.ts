@@ -99,6 +99,7 @@ import {
 import { createDesktopTrayController, type DesktopTrayController, type DesktopTrayLocalHostNotice } from "./tray.ts";
 import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts";
 import { createDesktopUpdaterController } from "./updater.ts";
+import { createWindowMaterial, MAC_WINDOW_VIBRANCY } from "./window-material.ts";
 import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
 
 // A locally packaged preview shares the app identity, but must leave the
@@ -1471,9 +1472,6 @@ handle("ramulus:copy-file", async (_win, payload: unknown) => fileIo.copyFileToC
 handle("ramulus:copy-image", async (_win, payload: unknown) => fileIo.copyImageToClipboard(payload));
 
 const WINDOW_CHROME_FILE = join(desktopData, "window-chrome.json");
-// The renderer already tints the frame and stage. Keep the native blur light
-// enough to show desktop colors through both tints without losing text contrast.
-const MAC_WINDOW_VIBRANCY = "popover" as const;
 interface WindowChromePrefs {
   appearance: "system" | "light" | "dark";
   bgColor: string;
@@ -1482,8 +1480,7 @@ interface WindowChromePrefs {
 }
 let windowChromeLoaded = false;
 let savedWindowChrome: WindowChromePrefs | null = null;
-const vibrancy = new WeakMap<WebContents, boolean>();
-const opaqueBackgrounds = new WeakMap<WebContents, string>();
+const windowMaterials = new WeakMap<BrowserWindow, ReturnType<typeof createWindowMaterial>>();
 const lastWindowButtonY = new WeakMap<BrowserWindow, number>();
 const lastWindowBgColor = new WeakMap<BrowserWindow, string>();
 
@@ -1552,46 +1549,22 @@ function persistWindowChrome(next: WindowChromePrefs): void {
   flush();
 }
 
-function applyMacWindowTranslucency(win: BrowserWindow, enabled: boolean, opaqueBg: string): void {
-  if (process.platform !== "darwin" || win.isDestroyed?.()) return;
-  if (enabled) {
-    if (vibrancy.get(win.webContents) !== true) {
-      // Attach the vibrancy view before clearing the opaque canvas so the window never
-      // paints an unbacked transparent frame during the transition.
-      win.setVibrancy?.(MAC_WINDOW_VIBRANCY);
-      win.setBackgroundColor?.("#00000000");
-      vibrancy.set(win.webContents, true);
-      opaqueBackgrounds.delete(win.webContents);
-    }
-    return;
-  }
-  if (vibrancy.get(win.webContents) !== false) {
-    // Restore the opaque palette canvas before removing vibrancy to prevent a 1-frame flash.
-    win.setBackgroundColor?.(opaqueBg);
-    win.setVibrancy?.(null);
-    vibrancy.set(win.webContents, false);
-    opaqueBackgrounds.set(win.webContents, opaqueBg);
-  } else if (opaqueBackgrounds.get(win.webContents) !== opaqueBg) {
-    win.setBackgroundColor?.(opaqueBg);
-    opaqueBackgrounds.set(win.webContents, opaqueBg);
-  }
-}
-
 handle("ramulus:set-appearance", (win, mode: unknown, bgColor?: unknown) => {
   if (mode !== "system" && mode !== "light" && mode !== "dark") throw new Error("Invalid window appearance");
   if (nativeTheme.themeSource !== mode) {
     nativeTheme.themeSource = mode;
   }
   const resolved = nativeTheme.shouldUseDarkColors ? "dark" : "light";
-  const nextBg = validHexColor(bgColor) ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor(resolved === "dark");
+  const material = windowMaterials.get(win);
+  const nextBg = validHexColor(bgColor) ?? material?.background ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor();
   const translucency = savedWindowChrome?.translucency ?? true;
   if (process.platform !== "darwin") {
     if (lastWindowBgColor.get(win) !== nextBg) {
       lastWindowBgColor.set(win, nextBg);
       win.setBackgroundColor?.(nextBg);
     }
-  } else if (vibrancy.get(win.webContents) === false) {
-    applyMacWindowTranslucency(win, false, nextBg);
+  } else {
+    material?.update(nativeTheme.prefersReducedTransparency, { bgColor: nextBg });
   }
   if (
     !savedWindowChrome ||
@@ -1617,10 +1590,10 @@ handle("ramulus:toggle-window-fullscreen", (win) => {
 handle("ramulus:set-translucency", (win, enabled: unknown, bgColor?: unknown) => {
   if (typeof enabled !== "boolean") throw new Error("Invalid window translucency");
   if (bgColor !== undefined && !validHexColor(bgColor)) throw new Error("Invalid window background color");
-  const nextBg =
-    validHexColor(bgColor) ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
+  const material = windowMaterials.get(win);
+  const nextBg = validHexColor(bgColor) ?? material?.background ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor();
   const appearance = savedWindowChrome?.appearance ?? nativeTheme.themeSource ?? "system";
-  applyMacWindowTranslucency(win, enabled, nextBg);
+  material?.update(nativeTheme.prefersReducedTransparency, { enabled, bgColor: nextBg });
   if (
     !savedWindowChrome ||
     savedWindowChrome.appearance !== appearance ||
@@ -2131,7 +2104,9 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
   const savedBounds = visibleBounds(record.bounds, displays);
   const { id, kind, parent, compact, pinned } = record;
   const initialBg = savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
-  const initialTranslucency = !nativeTheme.prefersReducedTransparency && (savedWindowChrome?.translucency ?? true);
+  const requested = savedWindowChrome?.translucency ?? true;
+  const reduced = nativeTheme.prefersReducedTransparency;
+  const initialTranslucency = requested && !reduced;
   const isMac = process.platform === "darwin";
   const isWin = process.platform === "win32";
   const baseWindowOptions: Electron.BrowserWindowConstructorOptions = {
@@ -2191,8 +2166,7 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     win.setTitle(previewName);
   }
   if (isMac) {
-    vibrancy.set(contents, initialTranslucency);
-    if (!initialTranslucency) opaqueBackgrounds.set(contents, initialBg);
+    windowMaterials.set(win, createWindowMaterial(win, requested, initialBg, reduced));
   }
   if (savedBounds.maximized) {
     win.maximize?.();
@@ -2254,10 +2228,28 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     };
     sessionStore().save();
   };
+  // A new display or a zoom transition can change the backing surface without
+  // changing the renderer's glass preference. Reassert the existing material
+  // once after geometry settles, without ever detaching it or clearing the canvas.
+  let materialDisplay = isMac ? screen.getDisplayMatching(win.getBounds()).id : null;
+  let materialMaximized = isMac && win.isMaximized();
+  let materialFullscreen = isMac && win.isFullScreen();
+  const refreshMacMaterial = () => {
+    if (!isMac || win.isDestroyed()) return;
+    const display = screen.getDisplayMatching(win.getBounds()).id;
+    const maximized = win.isMaximized();
+    const fullscreen = win.isFullScreen();
+    if (display === materialDisplay && maximized === materialMaximized && fullscreen === materialFullscreen) return;
+    materialFullscreen = fullscreen;
+    materialDisplay = display;
+    materialMaximized = maximized;
+    windowMaterials.get(win)?.refresh(nativeTheme.prefersReducedTransparency);
+  };
   const scheduleBoundsSave = () => {
     if (boundsTimer) clearTimeout(boundsTimer);
     boundsTimer = setTimeout(() => {
       boundsTimer = null;
+      refreshMacMaterial();
       persistBounds();
     }, 300);
   };
@@ -2352,6 +2344,7 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
   renderers.set(win.webContents, 0);
   const publishFullscreen = () => {
     clearResizePhaseImmediately();
+    refreshMacMaterial();
     if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
       win.webContents.send("ramulus:window-fullscreen-changed", win.isFullScreen());
     }
@@ -2808,6 +2801,12 @@ if (gotSingleInstanceLock) {
   app.whenReady().then(async () => {
     await webAuthnReady;
     if (quitting) return;
+    if (process.platform === "darwin") {
+      nativeTheme.on("updated", () => {
+        const reduced = nativeTheme.prefersReducedTransparency;
+        for (const { win } of content.ordered()) windowMaterials.get(win)?.update(reduced);
+      });
+    }
     if (typeof protocol?.handle === "function") {
       try {
         protocol.handle(SANDBOX_FRAME_SCHEME, (request) => sandboxFrames.handleRequest(request));

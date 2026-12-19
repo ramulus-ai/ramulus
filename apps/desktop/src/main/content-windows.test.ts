@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BrowserWindow } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { contentWindows } from "./content-windows.ts";
+import { createWindowMaterial } from "./window-material.ts";
 import { newRecord, visibleBounds, type WindowRecord, windowSession } from "./window-session.ts";
 
 const display = { x: 0, y: 0, width: 1440, height: 900 };
@@ -44,6 +45,52 @@ afterEach(() => {
 });
 
 describe("independent content windows", () => {
+  it("keeps each window's requested material and palette across a system transparency override", () => {
+    const workbench = { setVibrancy: vi.fn(), setBackgroundColor: vi.fn() };
+    const floating = { setVibrancy: vi.fn(), setBackgroundColor: vi.fn() };
+    const first = createWindowMaterial(workbench, true, "#123456", false);
+    const second = createWindowMaterial(floating, false, "#abcdef", false);
+    first.update(true);
+    second.update(true);
+    first.update(true, { enabled: true, bgColor: "#223344" });
+    second.update(true, { bgColor: "#ddeeff" });
+    first.refresh(true);
+    expect(workbench.setVibrancy.mock.calls).toEqual([[null]]);
+    expect(workbench.setBackgroundColor.mock.calls).toEqual([["#123456"], ["#223344"]]);
+    first.update(false);
+    second.update(false);
+    first.update(false);
+    second.refresh(false);
+    expect(workbench.setVibrancy.mock.calls).toEqual([[null], ["popover"]]);
+    expect(workbench.setBackgroundColor).toHaveBeenLastCalledWith("#00000000");
+    expect(floating.setVibrancy).not.toHaveBeenCalled();
+    expect(floating.setBackgroundColor).toHaveBeenCalledExactlyOnceWith("#ddeeff");
+  });
+  it("only persists a focus change when another window becomes most recent", () => {
+    const { first, next, store } = fixture();
+    const activate = vi.spyOn(store, "activate");
+    next.emit("focus");
+    expect(activate).not.toHaveBeenCalled();
+    first.emit("focus");
+    first.emit("focus");
+    expect(activate).toHaveBeenCalledOnce();
+    expect(store.session.open[0]?.id).toBe("initial");
+    store.flush();
+  });
+  it("imports legacy bounds once and writes subsequent moves only to the multi-window session", () => {
+    const directory = mkdtempSync(join(tmpdir(), "legacy-window-"));
+    folders.push(directory);
+    const file = join(directory, "window-bounds.json");
+    const bounds = { x: 30, y: 40, width: 940, height: 720 };
+    writeFileSync(file, JSON.stringify(bounds));
+    const store = windowSession(directory, [display]);
+    const initial = store.launch()[0]!;
+    expect(initial).toMatchObject({ id: "initial", bounds });
+    initial.bounds.x = 100;
+    expect(store.flush()).toBe(true);
+    expect(windowSession(directory, [display]).launch()[0]?.bounds.x).toBe(100);
+    expect(JSON.parse(readFileSync(file, "utf8"))).toEqual(bounds);
+  });
   it("allows only the pointed-at composer to finish a reference without committing ownership", () => {
     const { registry, first, next } = fixture();
     registry.handle(next, { type: "ready" });

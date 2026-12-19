@@ -45,6 +45,7 @@ export type ShortcutId =
   | "archive-agent"
   | "next-attention"
   | "expand-composer"
+  | "cycle-effort"
   | "conversation-find"
   | "prev-turn"
   | "next-turn"
@@ -202,6 +203,13 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     scope: "conversation",
     label: "keys.expandComposer",
     defaults: ["⇧⌘E"],
+  },
+  {
+    id: "cycle-effort",
+    group: "conversation",
+    scope: "conversation",
+    label: "keys.cycleEffort",
+    defaults: ["⌥⌘E"],
   },
   {
     id: "conversation-find",
