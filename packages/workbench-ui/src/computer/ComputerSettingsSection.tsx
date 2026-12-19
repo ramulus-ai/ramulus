@@ -284,18 +284,29 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
     persistNow(next, seq);
   };
 
-  const patchIsolation = (p: Partial<ComputerSettings["isolation"]>) =>
-    commit({ ...settingsRef.current, isolation: { ...settingsRef.current.isolation, ...p } });
-  const patchStreaming = (p: Partial<ComputerSettings["streaming"]>) =>
-    commit({ ...settingsRef.current, streaming: { ...settingsRef.current.streaming, ...p } });
+  // The SDK applies Host events before notifying React in a batch. An edit in that
+  // interval must preserve the newer snapshot, including privacy and access rules.
+  const settingsForEdit = () => {
+    if (pendingDebouncedRef.current || inFlightCountRef.current > 0) return settingsRef.current;
+    const latest = api.host.getState().computerSettings;
+    return latest && latest !== storeSettings ? latest : settingsRef.current;
+  };
+  const patchGroup = <K extends keyof ComputerSettings>(
+    key: K,
+    patch: Partial<ComputerSettings[K]>,
+    opts?: { debounce?: boolean },
+  ) => {
+    const current = settingsForEdit();
+    commit({ ...current, [key]: { ...(current[key] ?? DEFAULT_COMPUTER_SETTINGS[key]), ...patch } }, opts);
+  };
+  const patchIsolation = (p: Partial<ComputerSettings["isolation"]>) => patchGroup("isolation", p);
+  const patchStreaming = (p: Partial<ComputerSettings["streaming"]>) => patchGroup("streaming", p);
   const patchMobile = (p: Partial<ComputerSettings["mobile"]>, opts?: { debounce?: boolean }) =>
-    commit({ ...settingsRef.current, mobile: { ...settingsRef.current.mobile, ...p } }, opts);
+    patchGroup("mobile", p, opts);
   const patchSafety = (p: Partial<ComputerSettings["safety"]>, opts?: { debounce?: boolean }) =>
-    commit({ ...settingsRef.current, safety: { ...settingsRef.current.safety, ...p } }, opts);
-  const patchCursor = (p: Partial<ComputerSettings["cursor"]>) =>
-    commit({ ...settingsRef.current, cursor: { ...settingsRef.current.cursor, ...p } });
-  const patchLive = (p: Partial<ComputerSettings["live"]>) =>
-    commit({ ...settingsRef.current, live: { ...(settingsRef.current.live ?? DEFAULT_COMPUTER_SETTINGS.live), ...p } });
+    patchGroup("safety", p, opts);
+  const patchCursor = (p: Partial<ComputerSettings["cursor"]>) => patchGroup("cursor", p);
+  const patchLive = (p: Partial<ComputerSettings["live"]>) => patchGroup("live", p);
   const live = settings.live ?? DEFAULT_COMPUTER_SETTINGS.live;
 
   // Keep Desktop's OS-level global emergency shortcut synced with Host ComputerSettings on load & update.
@@ -337,7 +348,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
 
   const openLiveSetupWizard = () => {
     openComputerLiveWizard(api, {
-      settings: settingsRef.current,
+      settings: settingsForEdit(),
       onConfirm: (next) => {
         commit(next);
         const client = api.host.client.computer as typeof api.host.client.computer & ComputerLiveCredentialsClientExt;
@@ -788,7 +799,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                   aria-label={`${t("common.delete")} ${app}`}
                   onClick={() =>
                     patchSafety({
-                      sensitiveAppBlocklist: settings.safety.sensitiveAppBlocklist.filter((a) => a !== app),
+                      sensitiveAppBlocklist: settingsForEdit().safety.sensitiveAppBlocklist.filter((a) => a !== app),
                     })
                   }
                 >
@@ -802,8 +813,9 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
             onSubmit={(e) => {
               e.preventDefault();
               const trimmed = newBlockedApp.trim();
-              if (!connected || !trimmed || settings.safety.sensitiveAppBlocklist.includes(trimmed)) return;
-              patchSafety({ sensitiveAppBlocklist: [...settings.safety.sensitiveAppBlocklist, trimmed] });
+              const blocked = settingsForEdit().safety.sensitiveAppBlocklist;
+              if (!connected || !trimmed || blocked.includes(trimmed)) return;
+              patchSafety({ sensitiveAppBlocklist: [...blocked, trimmed] });
               setNewBlockedApp("");
             }}
           >
@@ -1355,7 +1367,7 @@ export function ComputerSettingsSection({ connected }: { connected: boolean }) {
                   type="button"
                   className="btn sm"
                   disabled={!connected}
-                  onClick={() => commit(recommendedTuning(settingsRef.current))}
+                  onClick={() => commit(recommendedTuning(settingsForEdit()))}
                 >
                   <Icon name="reset" cls="xs" />
                   <span>{t("computer.settings.advanced.reset")}</span>

@@ -2108,11 +2108,14 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       live: { ...defaults.live, enabled: true, voiceBargeIn: false, aiVisionMaxFps: 3 },
       safety: { ...defaults.safety, allowQuickJsScript: false, sensitiveAppBlocklist: ["Private Notes"] },
     };
+    fireEvent.click(screen.getByText("Quality and remote access").closest("summary")!);
+    const saver = screen.getByRole("button", { name: "Saver" });
     await act(async () => {
       await host.client.computer.updateSettings(saved);
     });
-    fireEvent.click(screen.getByText("Quality and remote access").closest("summary")!);
-    fireEvent.click(screen.getByRole("button", { name: "Saver" }));
+    // Edit as soon as the Host projection updates, even if the UI has not repainted yet.
+    await waitFor(() => expect(host.getState().computerSettings).toEqual(saved));
+    fireEvent.click(saver);
     await waitFor(() =>
       expect(host.getState().computerSettings).toEqual({
         ...saved,
