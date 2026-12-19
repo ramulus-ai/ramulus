@@ -45,11 +45,11 @@ macOS 桌面端将锁定版本的 Sherpa 和 ONNX Runtime 动态库与语音桥�
 
 浮窗只急停当前显示的会话。独立的全局急停快捷键会停止本机 Host 上所有未关闭的会话，包括后台会话。工作台无响应时，主进程仍可发起这两种操作。停止配对设备上的会话前会核对当前授权，失败时不会转发到其他 Host。
 
-桌面端客户端挂载 `@ramulus/workbench-ui`，仅其自身渲染进程的主帧可调用 preload 桥接。沙箱化的 GenUI 与带脚本 HTML 预览 iframe 通过独立的主进程自定义协议 `ramulus-sandbox://frame/<token>`（`src/main/sandbox-frame.ts`）提供服务，具备不可预测的 192 位令牌、有界 LRU 内存缓存、活跃令牌 `will-frame-navigate` 白名单以及不可绕过的上限 CSP（`connect-src 'none'; object-src 'none'; frame-src 'none'`），确保打包构建中的非受信任预览脚本与 `<base href>` 正常工作，同时不削弱主渲染进程严格的 `script-src 'self'; base-uri 'none'` CSP。preload 桥接提供本机 Host 连接、受限的本机服务管理操作、系统目录选择器、已注册本地 Workspace 目录的 Finder 定位、HTTP(S) 外链打开、通过 `systemPermissions` 探测/申请/局域网探测桥接（`src/main/system-permissions.ts`）跳转白名单内的 macOS 隐私与通知设置面板（`microphone` / `camera` / `screen_recording` / `accessibility` / `full_disk_access` / `automation` / `local_network` / `notifications`），并配合内置原生 SwiftUI/AppKit 悬浮拖入授权助手（`native/macos/permission-guide/main.swift`、`src/main/permission-guide.ts`，macOS 上经 `scripts/build-permission-guide.ts` 编译并签名标识为 `dev.ramulus.desktop.permission-guide`），无需任何前置系统权限即可停靠在系统设置列表下方辅助完成辅助功能、屏幕录制与完全磁盘访问授权、内嵌 Computer 守护进程管理与刷新（`refreshComputerRuntime`、`src/main/computer.ts`）及干净重启；提供中英双语（`en` / `zh-CN`）原生外壳界面，完整覆盖应用程序菜单（`src/main/menu.ts`，将 `⌘W`/`⌘R`/`⌘+`/`⌘-`/`⌘0` 的归属权保留给 Workbench 而不劫持用户自定义快捷键）、多 DPI 自适应托盘图标（macOS 使用 `ramulus-tray*-template.png` / `@2x.png`，Windows 使用浅/深自适应图标及任务栏 `setOverlayIcon` / `flashFrame`，Linux 使用 AppIndicator 菜单）搭配左键第 4 层毛玻璃托盘浮窗（`src/main/tray-panel.ts`）与右键本地化原生菜单（`src/main/tray.ts`）、悬浮快捷入口伴随窗口（`src/main/quick-entry.ts`）、原生对话框与更新状态（主进程通过 `app.getPreferredSystemLanguages()` / `app.getLocale()` 在渲染进程水合前预解析系统语言，并与 Workbench 语言实时同步；macOS 系统权限文案则由 `build/en.lproj/InfoPlist.strings` 与 `build/zh-Hans.lproj/InfoPlist.strings` 提供双语本地化）；支持基于 `webFrame.setZoomFactor` 的原生显示缩放并联动主进程重排 macOS 窗口红绿灯位置（`ramulus:set-window-zoom`，启动挂载前预应用）、多显示器窗口几何状态持久化（`src/main/window-bounds.ts`）、带标签去重、紧急提醒弹跳/闪烁以及点击直达 Agent/Companion/计划深链的原生系统通知，以及经过加固的内嵌 Browser 控制器（`src/main/browser.ts`），锁死沙箱化 `<webview>` 客体（`persist:ramulus-browser-*` 分区、剥离客体 preload、禁止 Node 访问、校验受控客体 IPC，并将非编辑类快捷键安全转发回 Workbench），用于实时页面捕获、隔离世界元素审查、外观模拟、Cookie/扩展管理及本地开发服务发现。
+桌面端客户端挂载 `@ramulus/workbench-ui`，仅其自身渲染进程的主帧可调用 preload 桥接。沙箱化的 GenUI 与带脚本 HTML 预览 iframe 通过独立的主进程自定义协议 `ramulus-sandbox://frame/<token>`（`src/main/sandbox-frame.ts`）提供服务，具备不可预测的 192 位令牌、有界 LRU 内存缓存、活跃令牌 `will-frame-navigate` 白名单以及不可绕过的上限 CSP（`connect-src 'none'; object-src 'none'; frame-src 'none'`），确保打包构建中的非受信任预览脚本与 `<base href>` 正常工作，同时不削弱主渲染进程严格的 `script-src 'self'; base-uri 'none'` CSP。preload 桥接提供本机 Host 连接、受限的本机服务管理操作、系统目录选择器、已注册本地 Workspace 目录的 Finder 定位、HTTP(S) 外链打开、通过 `systemPermissions` 探测/申请/局域网探测桥接（`src/main/system-permissions.ts`）跳转白名单内的 macOS 隐私与通知设置面板（`microphone` / `camera` / `screen_recording` / `accessibility` / `full_disk_access` / `automation` / `local_network` / `notifications`），并配合内置原生 SwiftUI/AppKit 悬浮拖入授权助手（`native/macos/permission-guide/main.swift`、`src/main/permission-guide.ts`，macOS 上经 `scripts/build-permission-guide.ts` 编译并签名标识为 `dev.ramulus.desktop.permission-guide`），无需任何前置系统权限即可停靠在系统设置列表下方辅助完成辅助功能、屏幕录制与完全磁盘访问授权、内嵌 Computer 守护进程管理与刷新（`refreshComputerRuntime`、`src/main/computer.ts`）及干净重启；提供中英双语（`en` / `zh-CN`）原生外壳界面，完整覆盖应用程序菜单（`src/main/menu.ts`，将 `⌘W`/`⌘R`/`⌘+`/`⌘-`/`⌘0` 的归属权保留给 Workbench 而不劫持用户自定义快捷键）、多 DPI 自适应托盘图标（macOS 使用 `ramulus-tray*-template.png` / `@2x.png`，Windows 使用浅/深自适应图标及任务栏 `flashFrame`，Linux 使用 AppIndicator 菜单）搭配左键第 4 层毛玻璃托盘浮窗（`src/main/tray-panel.ts`）与右键本地化原生菜单（`src/main/tray.ts`）、悬浮快捷入口伴随窗口（`src/main/quick-entry.ts`）、原生对话框与更新状态（主进程通过 `app.getPreferredSystemLanguages()` / `app.getLocale()` 在渲染进程水合前预解析系统语言，并与 Workbench 语言实时同步；macOS 系统权限文案则由 `build/en.lproj/InfoPlist.strings` 与 `build/zh-Hans.lproj/InfoPlist.strings` 提供双语本地化）；支持基于 `webFrame.setZoomFactor` 的原生显示缩放并联动主进程重排 macOS 窗口红绿灯位置（`ramulus:set-window-zoom`，启动挂载前预应用）、多显示器窗口几何状态持久化（`src/main/window-bounds.ts`）、带标签去重、紧急提醒弹跳/闪烁以及点击直达 Agent/Companion/计划深链的原生系统通知，以及经过加固的内嵌 Browser 控制器（`src/main/browser.ts`），锁死沙箱化 `<webview>` 客体（`persist:ramulus-browser-*` 分区、剥离客体 preload、禁止 Node 访问、校验受控客体 IPC，并将非编辑类快捷键安全转发回 Workbench），用于实时页面捕获、隔离世界元素审查、外观模拟、Cookie/扩展管理及本地开发服务发现。
 
 在仓库根目录运行 `pnpm dev` 启动桌面端（同时为开发态托管 Host 开启进程内 L1 HTTP/命令热替换）。如需连同 L1 + L2 Host 自动重载一并运行，请执行 `pnpm dev:all`（或传入 `pnpm dev:all --takeover` 接管空闲的托管 Host）。
 
-左键托盘浮窗跟随当前外观的透明度（默认 `75%`），在 macOS 上使用原生 `under-window` 毛玻璃。设为 `0%` 或系统开启「降低透明度」时使用实色。浮窗与全部六套 Workbench 主题配色及浅色/深色外观保持同步，且无需联网即可渲染内置执行器图标、实时运行状态指示、相对时间戳与项目上下文。在 macOS 上，菜单栏图标在空闲或正常运行时保持纯粹的 Ramulus 剪影，仅在存在待用户处理事项时叠加克制的提醒圆点（离线时则调暗）。
+左键托盘浮窗跟随当前外观的透明度（默认 `75%`），在 macOS 上使用原生 `under-window` 毛玻璃。设为 `0%` 或系统开启「降低透明度」时使用实色。浮窗与全部六套 Workbench 主题配色及浅色/深色外观保持同步，且无需联网即可渲染内置执行器图标、实时运行状态指示、相对时间戳与项目上下文。托盘逐项列出任务与通知。程序坞、任务栏与托盘均不显示通知角标和计数。离线时，macOS 菜单栏图标会调暗。
 
 桌面端可独立于本机 Host 挂载。发行包使用 Electron 内置的 Node 运行监督进程和受管 Host，外部工具和 Agent 仍使用用户的 PATH。退出桌面端不会停止受管 Host。「设置」提供服务变更审查、确认与原始操作查询。显式停止后将抑制后续自动启动，直至再次显式启动成功。外部独立启动的 Host 会作为外部实例呈现在 Workbench 中。
 
@@ -57,7 +57,7 @@ macOS 桌面端将锁定版本的 Sherpa 和 ONNX Runtime 动态库与语音桥�
 
 在 macOS 上，桌面端会在启动、系统唤醒和屏幕解锁时检查受管监督进程的登录会话。如果会话失效，桌面端会等运行中和排队中的 Agent 及后台任务结束，再替换监督进程与 Host。关闭自动升级不会禁用唤醒时的会话检查。用户主动停止的 Host 会保持停止状态。
 
-默认开启「关闭窗口时保持在托盘 / 菜单栏常驻」。选择「退出工作台」（macOS 为 `⌘Q`，Windows 和 Linux 为 `Ctrl+Q`）会关闭当前内容窗口，其他窗口继续运行。关闭最后一窗后，如果平台支持托盘，仍可通过托盘菜单打开工作台、设置或快捷入口。重新打开工作台后，实时活动计数和桌面通知会恢复。「退出 Ramulus 桌面端」会退出托盘和桌面进程。可在「设置」中通过服务控件停止受管 Host。
+默认开启「关闭窗口时保持在托盘 / 菜单栏常驻」。选择「退出工作台」（macOS 为 `⌘Q`，Windows 和 Linux 为 `Ctrl+Q`）会关闭当前内容窗口，其他窗口继续运行。关闭最后一窗后，如果平台支持托盘，仍可通过托盘菜单打开工作台、设置或快捷入口。重新打开工作台后，实时活动更新和桌面通知会恢复。「退出 Ramulus 桌面端」会退出托盘和桌面进程。可在「设置」中通过服务控件停止受管 Host。
 
 如需使用其他端口，请将 `RAMULUS_HOST_URL` 设为对应的回环 HTTP 源地址；复用已运行实例时，将 `RAMULUS_HOME` 设为与该 Host 一致的主目录。桌面端会先校验回环监听端口身份，再携带本机操作者凭据请求 Host 数据。
 
@@ -109,11 +109,13 @@ macOS 主窗口的浅色和深色透明度默认均为 `75%`，主区自动跟�
 
 ## 视频工作室
 
+macOS 工作室会索引本机已安装的系统壁纸原图，包括可用的 Tahoe 和 Sonoma Horizon。可在“图片”目录的 `Ramulus/Wallpapers` 下按相册名称建立子文件夹，存放 JPEG、PNG 或 HEIC 图片。除 `Raycast` 和 `macOS` 两个专用相册外，还可读取最多 12 个其他相册。每个文件夹最多读取 64 张图片，每张不超过 32 MiB。受信任的工作台先获取名称和不含路径的版本标识，再按需加载当前相册的缩略图，每批最多 12 张。选中后，工作室会将长边不超过 4096 像素的 JPEG 导入工程。应用不会下载或随包分发这些图库。
+
 录前浮条和录制控件共用 Live 胶囊的配色、表面材质和动效参数。已打开的控件会跟随明暗主题、自定义颜色、透明度和系统降低透明度偏好。选择窗口时会压暗周围区域，空间足够时将目标标签放在窗口外。浮条按目标显示器的可用范围调整，并为确认框留出空间。
 
 通过文件菜单、托盘、新建标签菜单、电脑页、命令面板或输入区打开视频工作室。全局快捷键 `Cmd/Ctrl+Shift+9` 注册成功后，可用它唤起录制浮条，或停止当前录制并请求剪辑。主窗口已关闭时会先打开工作台。从列表选取目标，也可直接指向窗口、屏幕或拖选区域。按录制前请确认描边范围、工作区和设备。设置菜单里可选倒计时、帧率和 Codex 剪辑。打开工程和导入会回到工作台。
 
-独立摄像头预览、提词卡和录制控制使用沙箱窗口。小框接收摄像头流的本地 JPEG 帧，隐藏预览不会停止人像轨。摄像头支持单独窗口、显示器和区域。原生显示器录制会排除当前摄像头和提词器窗口。驱动无法排除时，桌面端在录制前隐藏预览。人像轨在内存中暂存，单段接近 248 MiB 时结束采集，长录制可分段暂停。控制条显示累计时长，支持停止、暂停、打点、保留上一段并重录或仅保存。录制显示器时，控制条尽量放在另一个已确认的显示器上，否则可使用菜单或快捷键。请将工作台移到录制范围外。
+独立摄像头预览、提词卡和录制控制使用沙箱窗口。摄像头按录制设置请求帧率，预览跟随设备实际出帧。录制器和 Host 均支持时，工作室优先使用 MP4 封装的 H.264 录制人像轨。编码器无法启动时，自动回退到 WebM。独立通道将裁剪后的位图直接传给浮窗，最多同时传输两帧。本地 JPEG 缩略图供人物识别使用，直传不可用时也可用于预览。镜像默认关闭，仅影响预览。在支持的 Mac 上，录制前可打开「人物抠像」，使用本机 Vision 预览人物遮罩，并在初剪时启用抠像。隐藏预览会暂停遮罩计算，人像轨继续录制。摄像头支持单独窗口、显示器和区域。原生显示器录制会排除当前摄像头和提词器窗口，兼容的 Host 还会排除录制控制条。驱动无法排除时，桌面端在录制前隐藏预览。人像轨在内存中暂存，单段接近 248 MiB 时结束采集，长录制可分段暂停。控制条显示累计时长，支持停止、暂停、打点、保留上一段并重录或仅保存。两条浮条均提供「工作台」入口。录制时点「停止」会请求剪辑，点关闭按钮会保存原片并退出。未支持控制条排除时，可使用另一台显示器、菜单或快捷键。请将工作台移到录制范围外。
 
 录前浮条紧贴可见边缘。选好目标后会出现独立的录制确认框。拖选区域后，可用八个手柄调整，也可输入尺寸和位置或锁定比例。确认选区后按「录制」。点击摄像头图标打开预览，点设备名选择摄像头或请求 720p、1080p、4K，菜单显示设备实际提供的分辨率。麦克风使用系统默认输入。受保护的显示器无法录制整机声音。在支持的 Mac 上选「窗口」并开启「应用声」，可录制该应用所有窗口的声音。可从录前浮条打开提词器，粘贴讲稿、调速、改字号、镜像或回到开头。确认选区后默认不保留边框，可在设置中开启。隐藏预览会继续录制人像，从录制菜单关闭摄像头则保留已录部分。
 
