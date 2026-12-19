@@ -370,6 +370,27 @@ describe("<ModelChip> & ModelPopover", () => {
     expect(onPick).toHaveBeenLastCalledWith({ model: "gemini-4-hydrogen", effort: "medium" });
   });
 
+  it("holds the unfiltered height through empty results and preserves search focus on clear", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByRole("button", { name: /Gemini 4 Hydrogen/ }));
+    fireEvent.click(screen.getByTitle("Gemini 4 Hydrogen · router"));
+    const input = screen.getByRole("textbox");
+    const list = document.querySelector<HTMLElement>(".mv-list")!;
+    const measure = vi.spyOn(list, "offsetHeight", "get").mockReturnValue(212);
+    input.focus();
+    fireEvent.change(input, { target: { value: "c" } });
+    measure.mockReturnValue(64);
+    fireEvent.change(input, { target: { value: "no-such-result" } });
+    expect(list.style.height).toBe("212px");
+    const clear = document.querySelector<HTMLButtonElement>(".mv-clear")!;
+    expect(fireEvent.mouseDown(clear)).toBe(false);
+    clear.focus();
+    fireEvent.click(clear);
+    expect(document.activeElement).toBe(input);
+    expect(list.style.height).toBe("");
+    measure.mockRestore();
+  });
+
   it("supports searchable, keyboard-navigable model browsing and Escape back to effort", () => {
     const onPick = vi.fn();
     render(<Harness onPick={onPick} />);
@@ -827,6 +848,52 @@ describe("<ModelChip> & ModelPopover", () => {
     } finally {
       store.stop();
       client.dispose();
+    }
+  });
+
+  it("positions the selection on entry and clearing search, but not when a refresh reorders it", async () => {
+    const reordered = {
+      ...CODEX_EXEC,
+      readiness: { ...CODEX_EXEC.readiness, models: [...CODEX_EXEC.readiness.models].reverse() },
+    };
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(
+      { ...client, refreshExecutor: async () => reordered },
+      { cachedTree: { ...(await client.snapshot()), executors: [CODEX_EXEC] } },
+    );
+    const reveal = vi.spyOn(HTMLElement.prototype, "scrollIntoView");
+    try {
+      render(
+        <I18nProvider i18n={createI18n("en")}>
+          <HostProvider store={store}>
+            <OverlayProvider>
+              <ModelChip
+                exec={CODEX_EXEC}
+                workspaceId="ws-1"
+                modelId="gpt-5-codex"
+                effort="medium"
+                initialView="browse"
+                onPick={vi.fn()}
+              />
+              <OverlayLayer />
+            </OverlayProvider>
+          </HostProvider>
+        </I18nProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: /GPT-5-Codex/ }));
+      expect(reveal).toHaveBeenCalledTimes(1);
+      const search = screen.getByRole("textbox");
+      const list = screen.getByRole("radiogroup");
+      fireEvent.change(search, { target: { value: "GPT" } });
+      fireEvent.change(search, { target: { value: "" } });
+      expect(reveal).toHaveBeenCalledTimes(2);
+      list.scrollTop = 420;
+      fireEvent.click(screen.getByRole("button", { name: "Refresh models" }));
+      await waitFor(() => expect(list.firstElementChild?.getAttribute("aria-checked")).toBe("true"));
+      expect(list.scrollTop).toBe(420);
+    } finally {
+      reveal.mockRestore();
+      store.dispose?.();
     }
   });
 

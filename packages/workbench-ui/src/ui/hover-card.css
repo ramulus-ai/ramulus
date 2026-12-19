@@ -21,7 +21,9 @@
   color: var(--text);
   contain: layout style;
   overscroll-behavior: contain;
-  animation: hcard-in var(--motion-feedback) var(--ease-standard);
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-surface) var(--ease-expo);
 }
 
 .hcard[data-size="compact"] {
@@ -40,20 +42,36 @@
     0 0 0 1px color-mix(in oklab, var(--brand-accent) 16%, transparent);
 }
 
-/* Warm-switch suppresses re-playing the entrance slide when gliding between sibling rows. */
-.hcard[data-warm="true"] {
-  animation: none;
+/* A short translation keeps code at its native scale. CSS transitions also
+   reverse in place if the pointer returns before the preview has faded. */
+.hcard[data-side="top"] {
+  --peek-y: 3px;
+}
+.hcard[data-side="bottom"] {
+  --peek-y: -3px;
+}
+.hcard[data-side="left"] {
+  --peek-x: 3px;
+}
+.hcard[data-side="right"] {
+  --peek-x: -3px;
 }
 
-@keyframes hcard-in {
-  from {
+@starting-style {
+  .hcard:not([data-warm]) {
     opacity: 0;
-    transform: translate3d(0, 4px, 0) scale(0.985);
+    transform: translate(var(--peek-x, 0), var(--peek-y, 0));
   }
-  to {
-    opacity: 1;
-    transform: none;
-  }
+}
+
+.hcard[inert] {
+  opacity: 0;
+  transform: translate(var(--peek-x, 0), var(--peek-y, 0));
+  transition-duration: var(--motion-feedback);
+}
+.hcard[inert],
+.hcard[inert]::before {
+  pointer-events: none;
 }
 
 /* Invisible hover bridge spanning the optical gap back toward the trigger anchor
@@ -109,7 +127,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .hcard {
-    animation: none;
+    transition: none;
   }
 }
 
@@ -621,34 +639,6 @@ button.hcard-step {
   display: flex;
   flex-wrap: wrap;
   gap: 5px;
-}
-
-/* Metadata grid (Sidebar Agent / Commit card) */
-.hcard-meta-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-
-.hcard-meta-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  max-width: 100%;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--hairline);
-  background: color-mix(in oklab, var(--inset) 55%, transparent);
-  font-size: var(--text-micro);
-  color: var(--secondary);
-}
-
-.hcard-meta-pill > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 /* Footer bar */

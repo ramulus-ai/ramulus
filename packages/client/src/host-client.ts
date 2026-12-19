@@ -55,6 +55,8 @@ import {
   CloudDeviceFlowPollResult,
   CloudDeviceFlowStart,
   CloudHostDirectoryEntry,
+  CloudLocalAccess,
+  type CloudLocalSessionRequest,
   CloudMeshSyncResult,
   CloudProvidersDiscovery,
   type CloudUnbindRequest,
@@ -594,7 +596,8 @@ export interface ObserveOptions {
   onSnapshotUnchanged?: (seq: number, etag: string | null) => void;
 }
 
-export const SILENT_RECONNECT_GRACE_MS = 1200;
+/** Allow a foreground probe or several automatic reconnect attempts before showing a notice. */
+export const SILENT_RECONNECT_GRACE_MS = 5_000;
 
 export function isCursorExpiredError(err: unknown): boolean {
   return err instanceof HostRequestError && err.status === 410;
@@ -1451,6 +1454,7 @@ export interface HostClient {
   getCloudAccountProviders?(signal?: AbortSignal): Promise<CloudProvidersDiscovery>;
   bindCloudAccount?(input: CloudBindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
   unbindCloudAccount?(input?: CloudUnbindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
+  localCloudAccess?(input: CloudLocalSessionRequest, signal?: AbortSignal): Promise<CloudLocalAccess | null>;
   refreshCloudAccount?(signal?: AbortSignal): Promise<CloudBindingStatus>;
   listCloudAccountHosts?(signal?: AbortSignal): Promise<CloudHostDirectoryEntry[]>;
   setCloudMeshOptIn?(
@@ -1792,7 +1796,7 @@ export interface HostClient {
     input: { state: "idle" | "running" | "needs-input"; source?: string | null; summary?: string | null },
   ): Promise<void>;
   markTerminalActivityRead?(terminalId: string): Promise<void>;
-  /** Lightweight 3s foreground liveness probe (`GET /api/health`); returns false when unreachable or stalled. */
+  /** Lightweight foreground liveness probe (`GET /api/health`); returns false when unreachable or stalled. */
   probeLiveness?(signal?: AbortSignal): Promise<boolean>;
   createTerminalStreamTicket?(terminalId: string, signal?: AbortSignal): Promise<TerminalStreamTicket>;
   connectTerminal?(
@@ -4178,6 +4182,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
       json(CloudBindingStatus, CloudAccountRoutes.bind, operator(signal, "POST", input)),
     unbindCloudAccount: (input, signal) =>
       json(CloudBindingStatus, CloudAccountRoutes.unbind, operator(signal, "POST", input ?? {})),
+    ...(operatorAvailable &&
+      !options.device && {
+        localCloudAccess: (input: CloudLocalSessionRequest, signal?: AbortSignal) =>
+          json(CloudLocalAccess.nullable(), CloudAccountRoutes.localAccess, operator(signal, "POST", input)),
+      }),
     refreshCloudAccount: (signal) => json(CloudBindingStatus, CloudAccountRoutes.refresh, operator(signal, "POST", {})),
     listCloudAccountHosts: async (signal) => {
       const payload = await json(
@@ -5698,16 +5707,13 @@ export function createHostClient(options: HostClientOptions): HostClient {
       void res.body?.cancel().catch(() => {});
     },
     async probeLiveness(signal) {
-      const localAbort = new AbortController();
-      const onParent = () => localAbort.abort();
-      signal?.addEventListener("abort", onParent, { once: true });
-      const timer = setTimeout(() => localAbort.abort(), 3_000);
+      const deadline = AbortSignal.timeout(SILENT_RECONNECT_GRACE_MS);
       try {
         const res = await request("/api/health", {
           method: "GET",
-          signal: localAbort.signal,
+          signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
           retry: false,
-          timeoutMs: 3_000,
+          timeoutMs: 0, // The probe deadline includes time waiting for a read slot.
         });
         void res.body?.cancel().catch(() => {});
         return res.ok;
@@ -5718,9 +5724,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
           if (err.status < 500 && err.status > 0) return true;
         }
         return false;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onParent);
       }
     },
     createTerminalStreamTicket: (id, signal) =>

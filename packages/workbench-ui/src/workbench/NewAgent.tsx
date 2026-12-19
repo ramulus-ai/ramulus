@@ -19,7 +19,7 @@ import {
   type SuitePackage,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { openConnectionPopover } from "../host/ConnectionControls.tsx";
 import { buildConnectionGuidance, useConnectionOverview } from "../host/use-connection-state.ts";
@@ -130,11 +130,10 @@ function AgentPeerPermissions({
 
 type DraftFirstPrompt = OptimisticSend & { workspaceId: string };
 
-/** The receipt and the Agent row travel independently. Keep the interactive Create
- * preview across that gap, with a bounded fallback to Conversation's opening state
- * if the stream is delayed. The normal command and authority checks still run after it. */
-function waitForCreatedAgent(host: HostStore, agentId: string) {
-  const present = () => host.getState().agents.some((agent) => agent.id === agentId);
+/** A creation receipt can arrive before its tree row. Keep the draft mounted across
+ * that gap, with a bounded fallback when the stream is delayed. */
+function waitForCreatedRow(host: HostStore, collection: "agents" | "workspaces", id: string) {
+  const present = () => host.getState()[collection].some((row) => row.id === id);
   if (present()) return;
   return new Promise<void>((resolve) => {
     const finish = () => {
@@ -425,7 +424,6 @@ export function NewAgentDraft({
     }
   }, [acceptedRun, api, openCreatedConversation, t, waitingRun]);
 
-  const uid = `nw${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [wtDraft, setWtDraft] = useState<{ workspaceId: string; state: DraftWorktreeState } | null>(null);
   const [creatingWt, setCreatingWt] = useState(false);
   const wsDirtyCount = useHostTree((s) => (wsId ? (s.changesByWorkspace[wsId]?.data?.files.length ?? 0) : 0));
@@ -670,42 +668,6 @@ export function NewAgentDraft({
 
   const mascotEl = (
     <div className="newwrap-mascot">
-      <svg className="newwrap-mascot-halo" viewBox="0 0 116 86" fill="none" aria-hidden="true" focusable="false">
-        <defs>
-          <radialGradient id={`${uid}-aura`} cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stopColor="var(--brand-accent)" stopOpacity="0.13" />
-            <stop offset="58%" stopColor="var(--brand-accent)" stopOpacity="0.04" />
-            <stop offset="100%" stopColor="var(--brand-accent)" stopOpacity="0" />
-          </radialGradient>
-          <linearGradient id={`${uid}-tile`} x1="58" y1="14" x2="58" y2="72" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="var(--glass-composer, var(--raised))" stopOpacity="0.96" />
-            <stop offset="100%" stopColor="var(--draft-control, var(--surface))" stopOpacity="0.88" />
-          </linearGradient>
-        </defs>
-        <ellipse cx="58" cy="43" rx="52" ry="35" fill={`url(#${uid}-aura)`} />
-        <rect
-          x="29"
-          y="14"
-          width="58"
-          height="58"
-          rx="19"
-          fill={`url(#${uid}-tile)`}
-          stroke="var(--border)"
-          strokeOpacity="0.85"
-          strokeWidth="1"
-        />
-        <rect
-          x="30"
-          y="15"
-          width="56"
-          height="56"
-          rx="18"
-          fill="none"
-          stroke="var(--glass-rim, #ffffff)"
-          strokeOpacity="0.72"
-          strokeWidth="1"
-        />
-      </svg>
       <span className="ramulus" aria-hidden="true">
         <BrandEmblem size={isMobileHub ? 32 : 34} variant="hero" />
       </span>
@@ -1298,12 +1260,14 @@ export function NewAgentDraft({
                 includeUntracked: true,
                 runBootstrap: true,
               });
-              setCreatingWt(false);
               if (res.error || !res.receipt?.result?.workspaceId) {
+                setCreatingWt(false);
                 api.overlays.toast(res.error ?? t("host.operation.failed"), { kind: "err" });
                 return { cancel: true };
               }
               const newWsId = res.receipt.result.workspaceId;
+              await waitForCreatedRow(api.host, "workspaces", newWsId);
+              setCreatingWt(false);
               setWtDraft(null);
               // Keep the draft tab mounted until the Agent receipt replaces it in its pane.
               selectTargetWorkspace(newWsId);
@@ -1354,7 +1318,7 @@ export function NewAgentDraft({
           ? async (receipt) => {
               const id = receipt.result?.agentId;
               if (!id) return;
-              await Promise.all([sendMotion.current?.finished, waitForCreatedAgent(api.host, id)]);
+              await Promise.all([sendMotion.current?.finished, waitForCreatedRow(api.host, "agents", id)]);
             }
           : undefined
       }

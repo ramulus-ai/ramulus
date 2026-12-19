@@ -18,7 +18,13 @@ For first-time phone or tablet pairing, **Allow access across networks** is pres
 
 In the device pairing review and in **My Hosts → Routes & Diagnostics → Automatic**, you can disable NAT traversal for one Host. The local operator controls the Host end in Remote access. Both switches default to on. **Direct** and its latency appear only after a verified application handoff. The Relay row still reports the fallback address and its own measurement. See [Relay routing](../../docs/en/architecture/relay-modernization.md). After authorization expires, the sidebar opens the pairing wizard for that Host.
 
+The active route and latency come from the device connection. A delayed directory entry shows its last update time. The local account card reports heartbeat failures and offers sign-in recovery without revoking paired devices.
+
+The account page uses the connected device’s routes when cloud discovery lags. In **My Hosts › Routes & Diagnostics**, **Test all routes** requests an authenticated check. If the original invitation omitted Tailscale, the Host operator can add it under **Authorized devices** without issuing another invitation.
+
 `preloadSavedConversation(store, storageKey)` lets Web and Mobile start a single conversation read before the Workbench mounts. It follows the focused pane in the selected workspace (`workbench@…`) or Companion (`companion@…`), including split layouts and legacy unscoped tabs. Other destinations and non-conversation tabs skip the read.
+
+The connection indicator allows five seconds for an automatic retry. An inconclusive local observation gets a second check before recovery actions appear. A sustained outage reaches the retry prompt after 15 seconds. Confirmed conflicts and authorization failures remain actionable immediately.
 
 After a deliberate background suspension, the connection indicator starts its retry window when the page becomes visible. A connection failure that began before suspension keeps its original timer.
 
@@ -34,7 +40,7 @@ Only the native iOS shell offers a single device-wide AI sharing choice in the p
 
 Choose Goal in **+** or the slash picker to edit just the objective. Click the Goal chip or press Escape to leave the mode and keep the text. Typed commands retain their native arguments and management shortcuts.
 
-The Tasks row above the composer lists confirmed background jobs. Expand it to locate a linked tool call in the current conversation. Native children keep their own conversation cards. Only confirmed native activity is shown. Command duration and input flags do not establish background execution. Tasks and Plan share one expanded panel at a time.
+Confirmed background jobs appear beside the original tool call. A collapsed group summarizes jobs hidden inside it. Jobs without a loaded call appear at the start of the conversation window until the call loads or the native session clears the job. Native children keep their own conversation cards.
 
 The composer renders a collapsible [native goal](../../docs/en/architecture/native-capabilities.md#session-goals) above the editor when the current Agent reports one. It keeps the objective and usage readable offline and disables changes until reconnection. Command-only runtimes keep their own syntax in the picker, editor and conversation history.
 
@@ -124,7 +130,7 @@ Conversation readers keep their first visible message and its offset during hist
 
 Conversation find scrolls to matching text when it is present in the rendered message. A viewport resize keeps a previously visible match in the reading area. Text highlights refresh when mounted rows change.
 
-The Agent sidebar builds archive and hierarchy indexes once for sibling rows and mounts child rows when their branches expand. Status and text filters match only top-level Agents (excluding level-2+ child Agents) using the same state as the row badges, and the phone hub filters and counts top-level Agents consistently across every status tab.
+The Agent sidebar builds archive and hierarchy indexes once for sibling rows and mounts child rows when their branches expand. Status and text filters match only top-level Agents. The sidebar and phone hub both include unarchived idle Agents in **Done**. Reading a reply clears its unread styling and completion badge while keeping the conversation in the list and the phone count unchanged.
 
 The sidebar and phone hub show the first five native subagents in each expanded list. **Show more** reveals up to five more at a time. Pinned, active, in-progress and attention rows stay visible in their original order. The sidebar also keeps branches with children or mounted sessions visible. New work respects a manually collapsed parent. Hover previews and selection apply to individual rows.
 
