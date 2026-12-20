@@ -419,6 +419,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     const capsule = await screen.findByRole("button", { name: /Ramulus/ });
     expect(capsule.getAttribute("aria-haspopup")).toBe("menu");
     expect(capsule.textContent).toContain("Ramulus");
+    expect(capsule.querySelector(".companion-avatar")?.getAttribute("style")).toContain("--pw: 26px");
     fireEvent.click(capsule.querySelector(".companion-avatar")!);
     const find = await screen.findByRole("menuitem", { name: "搜索对话" });
     expect(screen.queryByRole("menuitem", { name: /查看进度/ })).toBeNull();

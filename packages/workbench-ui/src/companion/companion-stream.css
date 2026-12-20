@@ -460,16 +460,16 @@
   align-self: center;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   max-width: calc(100% - 32px);
-  min-height: 38px;
-  margin: 10px 0 0;
-  padding: 3px 12px 3px 6px;
+  min-height: 32px;
+  margin: 8px 0 0;
+  padding: 2px 10px 2px 5px;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--text) 6%, var(--surface));
   color: var(--text);
-  font-size: var(--text-nav);
+  font-size: var(--text-caption);
   font-weight: var(--weight-medium);
   cursor: pointer;
   transition:
