@@ -8254,7 +8254,9 @@ button.fv-wt-pill:active {
   max-width: 45%;
   padding: 0 6px 0 0;
   color: color-mix(in oklab, var(--brand-accent) 82%, var(--text));
+  font-size: inherit;
   font-weight: var(--weight-medium);
+  line-height: inherit;
 }
 @keyframes doc-heading-highlight {
   0% {
