@@ -97,6 +97,7 @@ const uiWaiting = new Map();
 let streaming = false;
 let abortId = null;
 let queuedPrompt = null;
+let followUpBusyRemaining = Math.max(0, Number(process.env.FAKE_PI_BUSY_FOLLOW_UP_COUNT ?? 0) || 0);
 
 const respond = (id, command, data) =>
   send({ id, type: "response", command, success: true, ...(data === undefined ? {} : { data }) });
@@ -350,6 +351,14 @@ onFrames((frame) => {
     case "set_thinking_level":
       return respond(id, type);
     case "prompt":
+      if (frame.streamingBehavior === "followUp" && followUpBusyRemaining > 0) {
+        followUpBusyRemaining -= 1;
+        return fail(
+          id,
+          type,
+          "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.",
+        );
+      }
       if (streaming && frame.streamingBehavior === "followUp") {
         queuedPrompt = frame.message;
         return respond(id, type, { disposition: "queued" });
