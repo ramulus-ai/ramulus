@@ -506,7 +506,9 @@
 @media (hover: hover) and (pointer: fine) {
   .companion-talk-capsule:hover {
     background: var(--glass-sheen-pop), var(--glass-pop);
-    box-shadow: var(--elevation-raised), inset 0 1px 0 var(--glass-pill-rim);
+    box-shadow:
+      var(--elevation-raised),
+      inset 0 1px 0 var(--glass-pill-rim);
   }
 }
 .companion-talk-capsule:focus-visible {
