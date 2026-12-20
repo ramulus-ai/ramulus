@@ -58,6 +58,77 @@ function cssVar(name: string, fallback: string): string {
   return v || fallback;
 }
 
+type TerminalFrameWork = {
+  atlas?: boolean;
+  refresh?: boolean;
+  resize?: boolean;
+};
+
+type TerminalFrameScheduler = {
+  schedule: (work: TerminalFrameWork) => void;
+  flush: () => void;
+  cancel: () => void;
+};
+
+function createTerminalFrameScheduler(
+  canRun: () => boolean,
+  run: (work: Required<TerminalFrameWork>) => void,
+): TerminalFrameScheduler {
+  let rafId: number | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let pending: Required<TerminalFrameWork> = {
+    atlas: false,
+    refresh: false,
+    resize: false,
+  };
+
+  const hasPending = () => pending.atlas || pending.refresh || pending.resize;
+  const clearHandle = () => {
+    if (rafId !== null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (timeoutId !== null) {
+      clearTimeout(timeoutId);
+      timeoutId = null;
+    }
+  };
+  const flushScheduled = () => {
+    rafId = null;
+    timeoutId = null;
+    if (!hasPending() || !canRun()) return;
+    const work = pending;
+    pending = { atlas: false, refresh: false, resize: false };
+    run(work);
+  };
+  const arm = () => {
+    if (!hasPending() || !canRun() || rafId !== null || timeoutId !== null) return;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(flushScheduled);
+    } else {
+      timeoutId = setTimeout(flushScheduled, 16);
+    }
+  };
+
+  return {
+    schedule(work) {
+      pending.atlas ||= work.atlas === true;
+      pending.refresh ||= work.refresh === true;
+      pending.resize ||= work.resize === true;
+      arm();
+    },
+    flush() {
+      if (!canRun() || !hasPending()) return;
+      clearHandle();
+      flushScheduled();
+    },
+    cancel() {
+      clearHandle();
+      pending = { atlas: false, refresh: false, resize: false };
+    },
+  };
+}
+
 function excerpt(term: Terminal): string {
   const buffer = term.buffer.active;
   const lines: string[] = [];
@@ -164,6 +235,7 @@ function TerminalSession({
   const webglRef = useRef<WebglAddon | null>(null);
   const webglTokenRef = useRef<symbol | null>(null);
   const atlasDirtyRef = useRef(false);
+  const frameSchedulerRef = useRef<TerminalFrameScheduler | null>(null);
   const prevHiddenRef = useRef(hidden);
   const connRef = useRef<TerminalConnection | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
@@ -393,6 +465,7 @@ function TerminalSession({
     const initFontSize = Math.max(9, Math.min(28, Math.round(initTermPrefs.fontSize * initStageScale)));
     const term = new Terminal({
       allowProposedApi: true,
+      allowTransparency: true,
       disableStdin: true,
       scrollback: initTermPrefs.scrollback,
       fontFamily: resolveTerminalFontStack(initPrefs.typography) || TERMINAL_FONT_FAMILY,
@@ -407,7 +480,7 @@ function TerminalSession({
       rescaleOverlappingGlyphs: true,
       macOptionIsMeta: initTermPrefs.macOptionIsMeta,
       rightClickSelectsWord: false,
-      theme: buildTerminalTheme(appearanceRef.current, cssVar, "--surface"),
+      theme: buildTerminalTheme(appearanceRef.current, cssVar, "--terminal-fill"),
     });
     termRef.current = term;
 
@@ -614,6 +687,18 @@ function TerminalSession({
       });
     };
     resizeRef.current = resize;
+    const frameScheduler = createTerminalFrameScheduler(
+      () => !disposed && !hiddenRef.current,
+      (work) => {
+        if (work.atlas) {
+          atlasDirtyRef.current = false;
+          term.clearTextureAtlas();
+        }
+        if (work.resize) resize();
+        if (work.refresh && term.rows > 0) term.refresh(0, term.rows - 1);
+      },
+    );
+    frameSchedulerRef.current = frameScheduler;
 
     const claimOnInteraction = () => {
       if (disposed || (api.platform.desktop?.windows && !document.hasFocus())) return;
@@ -691,9 +776,7 @@ function TerminalSession({
         atlasDirtyRef.current = true;
         return;
       }
-      webglRef.current?.clearTextureAtlas();
-      term.clearTextureAtlas();
-      resize();
+      frameScheduler.schedule({ atlas: true, resize: true });
     });
 
     // xterm reflows its scrollback and resizes the remote PTY. Fit once at the
@@ -707,30 +790,22 @@ function TerminalSession({
     const flushDeferredFit = () => {
       if (!pendingFit || isDeferringFit()) return;
       pendingFit = false;
-      resize();
+      frameScheduler.schedule({ resize: true });
     };
     const ro = new ResizeObserver(() => {
       if (hiddenRef.current) return;
       pendingFit = isDeferringFit();
-      if (!pendingFit) resize();
+      if (!pendingFit) frameScheduler.schedule({ resize: true });
     });
     const stopKeyboard = subscribeKeyboard(flushDeferredFit);
     const stopShellResize = subscribeShellResizing(flushDeferredFit);
     ro.observe(el);
-    let zoomRaf: number | null = null;
     const onZoomChange = () => {
       if (hiddenRef.current) {
         atlasDirtyRef.current = true;
         return;
       }
-      if (zoomRaf !== null) cancelAnimationFrame(zoomRaf);
-      zoomRaf = requestAnimationFrame(() => {
-        zoomRaf = null;
-        if (disposed || hiddenRef.current) return;
-        webglRef.current?.clearTextureAtlas();
-        term.clearTextureAtlas();
-        resize();
-      });
+      frameScheduler.schedule({ atlas: true, resize: true });
     };
     window.addEventListener("ramulus:zoom-change", onZoomChange);
     const initialPane = el.closest<HTMLElement>(".pane");
@@ -752,8 +827,9 @@ function TerminalSession({
         replayGuardTimerRef.current = null;
       }
       if (scrollRaf !== null) cancelAnimationFrame(scrollRaf);
-      if (zoomRaf !== null) cancelAnimationFrame(zoomRaf);
       window.removeEventListener("ramulus:zoom-change", onZoomChange);
+      frameScheduler.cancel();
+      if (frameSchedulerRef.current === frameScheduler) frameSchedulerRef.current = null;
       ro.disconnect();
       stopKeyboard();
       stopShellResize();
@@ -834,13 +910,12 @@ function TerminalSession({
         );
       }
     }
-    if (atlasDirtyRef.current) {
-      atlasDirtyRef.current = false;
-      webglRef.current?.clearTextureAtlas();
-      term.clearTextureAtlas();
-    }
-    resizeRef.current();
-    if (term.rows > 0) term.refresh(0, term.rows - 1);
+    const needsFullRefresh = wasHidden || atlasDirtyRef.current;
+    frameSchedulerRef.current?.schedule({
+      atlas: atlasDirtyRef.current,
+      refresh: needsFullRefresh,
+      resize: true,
+    });
     updateScrollStateRef.current();
 
     const visibleTermId = terminalIdRef.current;
@@ -893,9 +968,8 @@ function TerminalSession({
     term.options.scrollback = termPrefs.scrollback;
     term.options.macOptionIsMeta = termPrefs.macOptionIsMeta;
     if (layoutChanged) {
-      webglRef.current?.clearTextureAtlas();
-      term.clearTextureAtlas();
-      resizeRef.current();
+      if (hidden) atlasDirtyRef.current = true;
+      frameSchedulerRef.current?.schedule({ atlas: true, resize: true });
     }
   }, [hidden, termPrefs, typography, effectiveTermFontSize]);
 
@@ -908,9 +982,7 @@ function TerminalSession({
         atlasDirtyRef.current = true;
         return;
       }
-      webglRef.current?.clearTextureAtlas();
-      term.clearTextureAtlas();
-      resizeRef.current();
+      frameSchedulerRef.current?.schedule({ atlas: true, resize: true });
     };
     window.addEventListener(FONTS_LOADED_EVENT, onFontsLoaded);
     return () => window.removeEventListener(FONTS_LOADED_EVENT, onFontsLoaded);
@@ -1184,13 +1256,45 @@ function TerminalSession({
     }
   }, [hostConnection, status.kind]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: rebuild xterm theme from CSS variables whenever resolvedTheme palette changes
+  // Rebuild xterm's rasterized background when the palette or glass mode changes.
+  // Root inline styles also carry viewport, zoom, font and keyboard-inset updates.
+  // They must stay out of this observer because rebuilding the WebGL atlas is expensive.
   useEffect(() => {
-    const term = termRef.current;
-    if (!term) return;
-    term.options.theme = buildTerminalTheme(appearance, cssVar, "--surface");
-    webglRef.current?.clearTextureAtlas();
-    term.clearTextureAtlas();
+    let previousSignature = "";
+    const applyTerminalTheme = () => {
+      const term = termRef.current;
+      if (!term) return;
+      const signature = [
+        resolvedTheme,
+        appearance,
+        cssVar("--terminal-fill", ""),
+        cssVar("--text", ""),
+        cssVar("--brand-accent", ""),
+      ].join("|");
+      if (signature === previousSignature) return;
+      previousSignature = signature;
+      term.options.theme = buildTerminalTheme(appearance, cssVar, "--terminal-fill");
+      if (hiddenRef.current) atlasDirtyRef.current = true;
+      frameSchedulerRef.current?.schedule({ atlas: true });
+    };
+
+    applyTerminalTheme();
+    if (typeof MutationObserver === "undefined") return;
+    const observer = new MutationObserver(applyTerminalTheme);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [
+        "style",
+        "data-glass",
+        "data-stage-glass",
+        "data-native-reduced-transparency",
+        "data-custom-theme",
+        "data-custom-theme-rev",
+        "data-accent-custom",
+        "data-accent-mono",
+      ],
+    });
+    return () => observer.disconnect();
   }, [resolvedTheme, appearance]);
 
   const canGive = (hasSelection || hasOutput) && !!ws && !ws.archived;
