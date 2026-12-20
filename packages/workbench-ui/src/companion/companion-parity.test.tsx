@@ -197,6 +197,9 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(companionStreamCss).toContain("border-radius: var(--radius-pill);");
     expect(companionStreamCss).toContain("--companion-col-width: var(--reading-width, 780px);");
     expect(companionStreamCss).toContain('.companion-talk-stage[data-empty="true"]');
+    expect(companionStreamCss).toMatch(
+      /\.composer\.companion-composer\[data-companion-capsule="true"\]:not\(\[data-companion-expanded="true"\]\)\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*var\(--companion-capsule-max-w\);/,
+    );
     expect(companionCapsuleMotionTs).toContain("translate3d(");
     expect(companionCapsuleMotionTs).not.toContain("borderRadius:");
 

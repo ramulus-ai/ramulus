@@ -1970,8 +1970,11 @@
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) {
-  width: calc(100% - 12px);
-  max-width: min(calc(100% - 12px), var(--companion-capsule-max-w));
+  /* Share the stream column's exact inline edges. The capsule's surface still
+     supplies its own rim, so an extra inset here would make the composer drift
+     away from the conversation text on both sides. */
+  width: 100%;
+  max-width: var(--companion-capsule-max-w);
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
