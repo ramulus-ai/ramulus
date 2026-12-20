@@ -403,9 +403,7 @@ function CompanionPinTile({
         className="companion-pin-tile"
         aria-current={active ? "page" : undefined}
         aria-label={[companion.name, t("companion.list.pinned"), statusText].filter(Boolean).join(" · ")}
-        aria-description={
-          [showHost ? hostName : null].filter(Boolean).join(" · ") || undefined
-        }
+        aria-description={[showHost ? hostName : null].filter(Boolean).join(" · ") || undefined}
         onClick={() => open(companion)}
         onContextMenu={(e) => {
           e.preventDefault();
