@@ -1845,7 +1845,7 @@ describe("Companion mode UX overhaul regressions", () => {
     expect(screen.queryByRole("button", { name: "5 min" })).toBeNull();
   });
 
-  it("reuses shared PermChip in CompanionComposer and shared ApprovalRequestCard in CompanionPermissionCard", async () => {
+  it("keeps permission approval cards separate from the streamlined Companion composer", async () => {
     const onConfigPerm = vi.fn().mockResolvedValue(undefined);
     const onAnswerPerm = vi.fn().mockResolvedValue(undefined);
     const { CompanionPermissionCard } = await import("./CompanionPermissionCard.tsx");
@@ -1901,13 +1901,9 @@ describe("Companion mode UX overhaul regressions", () => {
     fireEvent.click(within(card!).getByRole("button", { name: "仅允许本次" }));
     await waitFor(() => expect(onAnswerPerm).toHaveBeenCalledWith("turn-1", "req-1", "allow"));
 
-    // Shared icon-only PermChip renders inside CompanionComposer and triggers onConfigurePermission
-    const permChip = await screen.findByRole("button", { name: /^权限：/ });
-    expect(permChip.classList.contains("icon")).toBe(true);
-    fireEvent.click(permChip);
-    const menu = await screen.findByRole("menu");
-    fireEvent.click(within(menu).getByRole("menuitemradio", { name: /自动判断/ }));
-    await waitFor(() => expect(onConfigPerm).toHaveBeenCalledWith("auto"));
+    // Permission changes stay in Companion settings and approval cards, keeping the Composer row focused on editing.
+    expect(screen.queryByRole("button", { name: /^权限：/ })).toBeNull();
+    expect(onConfigPerm).not.toHaveBeenCalled();
   });
 
   it("stays in Companion history on phone focus and follows the new message on send", async () => {

@@ -55,15 +55,17 @@ function Harness({
   tier = "wide",
   surface = "pane-body",
   alwaysCompact = false,
+  forceExpanded = false,
   resetKey,
 }: {
   enabled?: boolean;
   tier?: string;
   surface?: string;
   alwaysCompact?: boolean;
+  forceExpanded?: boolean;
   resetKey?: string;
 }) {
-  const { box, compact, expanded } = useCompactComposer(enabled, { alwaysCompact, resetKey });
+  const { box, compact, expanded } = useCompactComposer(enabled, { alwaysCompact, forceExpanded, resetKey });
   return (
     <div className="app" data-tier={tier}>
       <div className={surface}>
@@ -175,6 +177,19 @@ describe("useCompactComposer responsive sizing", () => {
     rerender(<Harness tier="mobile" alwaysCompact resetKey="companion-b" />);
     expect(composer.dataset.compact).toBe("auto");
     expect(composer.dataset.expanded).toBe("false");
+  });
+
+  it("keeps a forced multiline draft expanded after focus leaves the editor", () => {
+    const { getByTestId } = render(<Harness tier="mobile" alwaysCompact forceExpanded />);
+    const composer = getByTestId("composer");
+    const editor = getByTestId("editor");
+
+    expect(composer.dataset.expanded).toBe("true");
+    act(() => {
+      editor.focus();
+      editor.blur();
+    });
+    expect(composer.dataset.expanded).toBe("true");
   });
 
   it("collapses coarse-pointer phone panes into a sleek single-line Liquid Glass pill at rest", () => {

@@ -119,6 +119,8 @@ function measureShape(box: HTMLElement) {
 export interface UseCompactComposerOptions {
   /** Keep the composer in compact capsule mode across all container dimensions whenever `enabled` is true. */
   alwaysCompact?: boolean | undefined;
+  /** Keep a multiline draft expanded after it has outgrown the resting capsule. */
+  forceExpanded?: boolean | undefined;
   /** Reset expansion back to the resting capsule whenever this key changes (e.g. switching Companions). */
   resetKey?: string | undefined;
   /** Fired once whenever a resting compact capsule transitions into its expanded state. */
@@ -261,6 +263,7 @@ export function useFoldedDraftCaretLock({
 
 export function useCompactComposer(enabled: boolean, options?: UseCompactComposerOptions) {
   const alwaysCompact = Boolean(options?.alwaysCompact);
+  const forceExpanded = Boolean(options?.forceExpanded);
   const resetKey = options?.resetKey;
   const onExpandRef = useRef(options?.onExpand);
   onExpandRef.current = options?.onExpand;
@@ -384,7 +387,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     };
     const reconcile = (sync = false) => {
       clearBlurTimer();
-      const next = wantsEditor(composer);
+      const next = forceExpanded || wantsEditor(composer);
       // Blur often precedes the first keyboard callback. Join the dismissal
       // once confirmed, without collapsing on a switch to another input/menu.
       if (!next && wantsExpansion.current) {
@@ -404,7 +407,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
             kbBlurTimer = null;
             if (!deferredCollapse || isKeyboardAnimating()) return;
             deferredCollapse = false;
-            animate(wantsEditor(composer));
+            animate(forceExpanded || wantsEditor(composer));
           }, KB_BLUR_DEFER_MS);
           return;
         }
@@ -481,7 +484,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       foldedRow.current = null;
       motion.current?.stop({ aborted: true });
     };
-  }, [compact]);
+  }, [compact, forceExpanded]);
 
   useLayoutEffect(() => {
     const from = before.current;

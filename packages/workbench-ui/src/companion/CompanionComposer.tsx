@@ -15,18 +15,12 @@ import type {
   PermissionMode,
   Workspace,
 } from "@ramulus/core";
-import {
-  companionFsWorkspaceId,
-  DEFAULT_COMPANION_PERMISSION_MODE,
-  rawExecutorKey,
-  unscopeIdentifier,
-} from "@ramulus/core";
+import { companionFsWorkspaceId, rawExecutorKey } from "@ramulus/core";
 import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
 import { ExecMark, FileIcon, Icon } from "../icons.tsx";
-import { confirmHostFullAccess, permissionHostKey } from "../model/host-permission-settings.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { findExecutorByRawKey } from "../state/composer-memory.ts";
@@ -39,12 +33,11 @@ import { ComposerEditor, type ComposerEditorHandle, type ComposerTrigger } from 
 import { ComposerModeBar, useExpandedSurfaceMotion } from "../workbench/ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "../workbench/ComposerTriggerPop.tsx";
 import { ModelChip, type ModelChipProps, modelDisplayName, openModelPicker } from "../workbench/ModelPicker.tsx";
-import { composerGates, defaultModel, modelSupportsFast, resolveModel } from "../workbench/model/composer.ts";
+import { defaultModel, modelSupportsFast, resolveModel } from "../workbench/model/composer.ts";
 import { formatSnippetForPrompt, type LongPasteClassification } from "../workbench/model/composer-snippet.ts";
 import { openWorkspaceFile } from "../workbench/model/file-navigation.ts";
 import { fuzzyScore } from "../workbench/model/mentions.ts";
 import { isDraftMaterialPulsed, useDraftMaterialPulseVersion } from "../workbench/model/selection-handoff.ts";
-import { PermChip, type PermChipProps } from "../workbench/PermPicker.tsx";
 import { dataUrlToFile } from "../workbench/rich/data-url.ts";
 import { useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
@@ -91,6 +84,14 @@ interface CompanionDraftAttachment {
   file?: File;
   ref?: AttachmentRef;
   error?: string;
+}
+
+function shortenComposerLabel(value: string, maxCharacters: number): string {
+  const trimmed = value.trim();
+  if (!trimmed) return value;
+  const characters = Array.from(trimmed);
+  if (characters.length <= maxCharacters) return trimmed;
+  return `${characters.slice(0, Math.max(1, maxCharacters - 1)).join("")}…`;
 }
 
 export interface CompanionComposerProps {
@@ -157,11 +158,9 @@ export const CompanionComposer = memo(function CompanionComposer({
   config,
   hostDefaults,
   runningTurnId = null,
-  pendingApprovals = 0,
   isEmpty = false,
   onStop,
   onConfigureExec,
-  onConfigurePermission,
   historyPrompts,
   notices,
   draft: draftProp,
@@ -210,19 +209,6 @@ export const CompanionComposer = memo(function CompanionComposer({
     getText: () => capsuleExpandStateRef.current.text,
     focusEnd: () => editorRef.current?.focus(),
   });
-  const handleMobileCompactExpand = useCallback(() => {
-    if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
-    foldedCaretLock.onExpand();
-  }, [foldedCaretLock]);
-  const {
-    box: composerRef,
-    compact,
-    expanded: compactExpanded,
-  } = useCompactComposer(isMobile, {
-    alwaysCompact: true,
-    resetKey: companion.companionId,
-    onExpand: handleMobileCompactExpand,
-  });
   const storeDraft = useCompanionDraft(companion.companionId, draftProp === undefined);
   const draft = draftProp !== undefined ? draftProp : storeDraft;
   const attachedRefs = useCompanionAttachedRefs(companion.companionId);
@@ -262,6 +248,21 @@ export const CompanionComposer = memo(function CompanionComposer({
     [api.ui, companionTargetKey],
   );
   const [text, setText] = useState(draft?.text ?? "");
+  const hasMultilineDraft = text.includes("\n") || text.length > 260;
+  const handleMobileCompactExpand = useCallback(() => {
+    if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
+    foldedCaretLock.onExpand();
+  }, [foldedCaretLock]);
+  const {
+    box: composerRef,
+    compact,
+    expanded: compactExpanded,
+  } = useCompactComposer(isMobile, {
+    alwaysCompact: true,
+    forceExpanded: hasMultilineDraft,
+    resetKey: companion.companionId,
+    onExpand: handleMobileCompactExpand,
+  });
   const [attachments, setAttachments] = useState<CompanionDraftAttachment[]>([]);
   const [sending, setSending] = useState(false);
   // Once a text-only draft enters the outbox it has one visible home. Keep
@@ -270,7 +271,6 @@ export const CompanionComposer = memo(function CompanionComposer({
   const [stoppingTurnId, setStoppingTurnId] = useState<string | null>(null);
   const running = runningTurnId !== null;
   const stopping = running && stoppingTurnId === runningTurnId;
-  const [permBusy, setPermBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
   const [editorExpanded, setEditorExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
@@ -765,6 +765,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   const companionCapsuleForceExpanded = Boolean(
     hasExplicitMaterials ||
       hasReference ||
+      hasMultilineDraft ||
       composerError ||
       editorExpanded ||
       dragging ||
@@ -1225,49 +1226,6 @@ export const CompanionComposer = memo(function CompanionComposer({
     </button>
   ) : null;
 
-  const gates = useMemo(() => composerGates(activeExec ?? undefined, { running }), [activeExec, running]);
-  const permScopeKey = `companion:${unscopeIdentifier(companion.companionId)}`;
-  const effectivePerm = config?.permissionMode ?? hostDefaults?.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE;
-  const hasPermOverride = Boolean(config?.permissionMode);
-
-  const confirmFullAccessIfNeeded = useCallback(
-    () => confirmHostFullAccess(api, t, permissionHostKey(api.host, { hostId: companion.hostId }), permScopeKey),
-    [api, companion.hostId, permScopeKey, t],
-  );
-
-  const applyPermissionMode = useCallback(
-    async (mode: PermissionMode | null) => {
-      if (!onConfigurePermission || permBusy) return;
-      setPermBusy(true);
-      try {
-        await onConfigurePermission(mode);
-        const targetMode = mode ?? hostDefaults?.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE;
-        api.overlays.toast(t("perm.appliedNow", { label: t(`perm.${targetMode}`) }), { kind: "ok" });
-      } catch (err) {
-        api.overlays.toast(formatUserError(err, t), { kind: "err" });
-      } finally {
-        setPermBusy(false);
-      }
-    },
-    [api.overlays, hostDefaults?.permissionMode, onConfigurePermission, permBusy, t],
-  );
-
-  const permPicker: PermChipProps | null =
-    !isMobile && onConfigurePermission
-      ? {
-          gates,
-          perm: effectivePerm,
-          resolved: null,
-          isConversation: true,
-          pendingApprovals,
-          busy: permBusy,
-          showMemoryActions: false,
-          confirmFull: confirmFullAccessIfNeeded,
-          onPick: (mode) => void applyPermissionMode(mode),
-          onResetToDefault: hasPermOverride ? () => void applyPermissionMode(null) : undefined,
-          resetToDefaultLabel: hasPermOverride ? t("set.companion.inheritHost") : undefined,
-        }
-      : null;
   const execPicker: AgentPickerOptions | null =
     onConfigureExec && executors.length > 0
       ? {
@@ -1357,6 +1315,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   }, [composerRef, disabled, companion.companionId]);
 
   const modelName = modelDisplayName(currentModelOption, resolvedModel.modelId, t("model.defaultBadge"));
+  const compactModelName = shortenComposerLabel(modelName, 12);
   const phoneModel =
     mobileVisuallyCompact && modelPicker && !showFollowUp && hostOnline ? (
       <button
@@ -2023,16 +1982,9 @@ export const CompanionComposer = memo(function CompanionComposer({
               {attachNode}
               {isMobile ? (
                 <div className="cbar-strip">
-                  {execPicker ? <ExecChip {...execPicker} /> : null}
+                  {execPicker ? <ExecChip {...execPicker} className="chip prof companion-exec-chip" /> : null}
                   {modelPicker ? (
-                    <ModelChip
-                      {...modelPicker}
-                      compactLabel={
-                        resolvedModel.modelId && modelName.length > resolvedModel.modelId.length
-                          ? resolvedModel.modelId
-                          : undefined
-                      }
-                    />
+                    <ModelChip {...modelPicker} className="companion-model-chip" compactLabel={compactModelName} />
                   ) : null}
                   {expandNode}
                 </div>
@@ -2047,9 +1999,10 @@ export const CompanionComposer = memo(function CompanionComposer({
             <div className="r">
               {!isMobile ? (
                 <>
-                  {permPicker ? <PermChip {...permPicker} /> : null}
-                  {execPicker ? <ExecChip {...execPicker} /> : null}
-                  {modelPicker ? <ModelChip {...modelPicker} /> : null}
+                  {execPicker ? <ExecChip {...execPicker} className="chip prof companion-exec-chip" /> : null}
+                  {modelPicker ? (
+                    <ModelChip {...modelPicker} className="companion-model-chip" compactLabel={compactModelName} />
+                  ) : null}
                 </>
               ) : null}
               {voiceNode}
