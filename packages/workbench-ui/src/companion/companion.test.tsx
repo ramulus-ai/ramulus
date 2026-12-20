@@ -1350,7 +1350,7 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
     await waitFor(() => expect(onStop).toHaveBeenCalledTimes(1));
   });
 
-  it("defaults CompanionComposer to resting capsule across empty, active-matter, split-context, draft, and Companion switches, blooming on focus and folding on Escape", async () => {
+  it("defaults CompanionComposer to a resting capsule and keeps it single-line on focus", async () => {
     function CapsuleHarness() {
       const companions = useHostTree((s) => s.companions);
       const [companionIdx, setCompanionIdx] = useState(0);
@@ -1448,15 +1448,33 @@ describe("CompanionStream virtualizer, progress retirement & Outbox / silent rec
     expect(composer.dataset.companionCapsule).toBe("true");
     expect(composer.dataset.companionExpanded).toBeUndefined();
 
-    // Focusing the editor blooms the capsule
+    // Focusing the editor keeps the capsule resting. Content overflow is the
+    // signal that promotes it into the multiline composer.
     const editor = composer.querySelector<HTMLElement>(".composer-editor")!;
     fireEvent.focusIn(editor);
+    expect(composer.dataset.companionExpanded).toBeUndefined();
+
+    // A line that exceeds the editor's real available width promotes the
+    // composer. The measurement includes the space left after right-side
+    // controls because it reads the editor's rendered clientWidth.
+    const line = editor.querySelector<HTMLElement>("p")!;
+    Object.defineProperties(line, {
+      clientWidth: { configurable: true, value: 120 },
+      scrollWidth: { configurable: true, value: 130 },
+    });
+    Object.defineProperties(editor, {
+      clientHeight: { configurable: true, value: 30 },
+      scrollHeight: { configurable: true, value: 30 },
+    });
+    expect(line.clientWidth).toBe(120);
+    expect(line.scrollWidth).toBe(130);
+    fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "This line needs another row" }));
+    fireEvent.input(editor);
     await waitFor(() => expect(composer.dataset.companionExpanded).toBe("true"));
 
-    // Pressing Escape blurs and folds back to the resting capsule even with draft text present
-    fireEvent.focus(editor);
-    fireEvent.keyDown(composer, { key: "Escape" });
-    fireEvent.focusOut(composer);
+    // Clearing the draft releases the automatic promotion and returns to the
+    // quiet resting capsule.
+    fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "" }));
     await waitFor(() => expect(composer.dataset.companionExpanded).toBeUndefined());
 
     // Clicking Send directly on the resting capsule does not prematurely jolt/expand it
@@ -1933,7 +1951,7 @@ describe("Companion mode UX overhaul regressions", () => {
       expect(scroll.dataset.pin).toBe("reading");
     });
     act(() => editor.focus());
-    await waitFor(() => expect(editor.closest(".composer")?.getAttribute("data-expanded")).toBe("true"));
+    expect(editor.closest(".composer")?.getAttribute("data-expanded")).toBeNull();
     expect(scroll.dataset.pin).toBe("reading");
     expect(scroll.scrollTop).toBe(900);
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "接着检查" }));
@@ -1994,7 +2012,7 @@ describe("Companion mode UX overhaul regressions", () => {
     act(() => editor.focus());
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Follow up about that earlier answer" }));
     await waitFor(() =>
-      expect(document.querySelector(".companion-composer")?.getAttribute("data-companion-expanded")).toBe("true"),
+      expect(document.querySelector(".companion-composer")?.getAttribute("data-companion-expanded")).toBeNull(),
     );
     expect(fireEvent.pointerDown(jump)).toBe(false);
     expect(document.activeElement).toBe(editor);

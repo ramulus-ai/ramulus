@@ -23,10 +23,10 @@ const openOverlay = '[aria-expanded="true"]:not([data-composer-rest-action])';
 
 // A shortcut exclusive to the folded row must keep its focus and its anchor
 // while the picker is open. Expanding here would hide the focused button.
-function wantsEditor(composer: HTMLElement) {
+function wantsEditor(composer: HTMLElement, expandOnFocus: boolean) {
   const active = document.activeElement;
   return (
-    (active && composer.contains(active) && !active.closest("[data-composer-rest-action]")) ||
+    (expandOnFocus && active && composer.contains(active) && !active.closest("[data-composer-rest-action]")) ||
     !!composer.querySelector(openOverlay)
   );
 }
@@ -119,6 +119,8 @@ function measureShape(box: HTMLElement) {
 export interface UseCompactComposerOptions {
   /** Keep the composer in compact capsule mode across all container dimensions whenever `enabled` is true. */
   alwaysCompact?: boolean | undefined;
+  /** Expand when an editor/control receives focus. Set false for composers that expand from content overflow instead. */
+  expandOnFocus?: boolean | undefined;
   /** Keep a multiline draft expanded after it has outgrown the resting capsule. */
   forceExpanded?: boolean | undefined;
   /** Reset expansion back to the resting capsule whenever this key changes (e.g. switching Companions). */
@@ -263,6 +265,7 @@ export function useFoldedDraftCaretLock({
 
 export function useCompactComposer(enabled: boolean, options?: UseCompactComposerOptions) {
   const alwaysCompact = Boolean(options?.alwaysCompact);
+  const expandOnFocus = options?.expandOnFocus !== false;
   const forceExpanded = Boolean(options?.forceExpanded);
   const resetKey = options?.resetKey;
   const onExpandRef = useRef(options?.onExpand);
@@ -387,7 +390,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     };
     const reconcile = (sync = false) => {
       clearBlurTimer();
-      const next = forceExpanded || wantsEditor(composer);
+      const next = forceExpanded || wantsEditor(composer, expandOnFocus);
       // Blur often precedes the first keyboard callback. Join the dismissal
       // once confirmed, without collapsing on a switch to another input/menu.
       if (!next && wantsExpansion.current) {
@@ -407,7 +410,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
             kbBlurTimer = null;
             if (!deferredCollapse || isKeyboardAnimating()) return;
             deferredCollapse = false;
-            animate(forceExpanded || wantsEditor(composer));
+            animate(forceExpanded || wantsEditor(composer, expandOnFocus));
           }, KB_BLUR_DEFER_MS);
           return;
         }
@@ -484,7 +487,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       foldedRow.current = null;
       motion.current?.stop({ aborted: true });
     };
-  }, [compact, forceExpanded]);
+  }, [compact, expandOnFocus, forceExpanded]);
 
   useLayoutEffect(() => {
     const from = before.current;

@@ -16,7 +16,17 @@ import type {
   Workspace,
 } from "@ramulus/core";
 import { companionFsWorkspaceId, rawExecutorKey } from "@ramulus/core";
-import { type DragEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type DragEvent,
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
@@ -248,7 +258,9 @@ export const CompanionComposer = memo(function CompanionComposer({
     [api.ui, companionTargetKey],
   );
   const [text, setText] = useState(draft?.text ?? "");
-  const hasMultilineDraft = text.includes("\n") || text.length > 260;
+  const [autoExpandForContent, setAutoExpandForContent] = useState(false);
+  const hasMultilineDraft = text.includes("\n") || autoExpandForContent;
+
   const handleMobileCompactExpand = useCallback(() => {
     if (!capsuleExpandStateRef.current.mobileVisuallyCompact) return;
     foldedCaretLock.onExpand();
@@ -259,10 +271,66 @@ export const CompanionComposer = memo(function CompanionComposer({
     expanded: compactExpanded,
   } = useCompactComposer(isMobile, {
     alwaysCompact: true,
+    expandOnFocus: false,
     forceExpanded: hasMultilineDraft,
     resetKey: companion.companionId,
     onExpand: handleMobileCompactExpand,
   });
+
+  // The resting capsule intentionally clips the editor to one line. Measure that
+  // clipped editor instead of estimating from character count so Agent, model,
+  // effort, voice, and send controls all reduce the available width naturally.
+  // Once content needs a second line, keep the expanded state for this draft to
+  // avoid an expand/collapse flicker while the user edits around the boundary.
+  useLayoutEffect(() => {
+    if (text.length === 0) {
+      setAutoExpandForContent((current) => (current ? false : current));
+      return;
+    }
+    if (text.includes("\n") || autoExpandForContent) return;
+
+    const composer = composerRef.current;
+    const editor = composer?.querySelector<HTMLElement>(".composer-editor");
+    if (!composer || !editor) return;
+    const line = editor.querySelector<HTMLElement>("p");
+    const overflowTarget = line ?? editor;
+
+    let frame = 0;
+    const cancelCheck = () => {
+      if (frame) {
+        cancelAnimationFrame(frame);
+        frame = 0;
+      }
+    };
+    const checkOverflow = () => {
+      frame = 0;
+      if (text.length === 0 || text.includes("\n") || autoExpandForContent) return;
+      if (overflowTarget.clientWidth <= 0) return;
+      const overflowsHorizontally = overflowTarget.scrollWidth > overflowTarget.clientWidth + 1;
+      const overflowsVertically = editor.scrollHeight > editor.clientHeight + 1;
+      if (overflowsHorizontally || overflowsVertically) {
+        setAutoExpandForContent(true);
+      }
+    };
+    const scheduleCheck = () => {
+      cancelCheck();
+      frame = requestAnimationFrame(checkOverflow);
+    };
+
+    scheduleCheck();
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(scheduleCheck);
+    resizeObserver?.observe(composer);
+    resizeObserver?.observe(editor);
+    const mutationObserver = new MutationObserver(scheduleCheck);
+    mutationObserver.observe(editor, { childList: true, subtree: true, characterData: true });
+
+    return () => {
+      cancelCheck();
+      resizeObserver?.disconnect();
+      mutationObserver.disconnect();
+    };
+  }, [autoExpandForContent, composerRef, text]);
+
   const [attachments, setAttachments] = useState<CompanionDraftAttachment[]>([]);
   const [sending, setSending] = useState(false);
   // Once a text-only draft enters the outbox it has one visible home. Keep
@@ -335,6 +403,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       revokeAttachmentUrls(attachmentsRef.current);
       setText(incoming);
       setAttachments([]);
+      setAutoExpandForContent(false);
       tokenRefMapRef.current.clear();
       setTrigger(null);
       setEditorExpanded(false);
@@ -774,6 +843,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   );
   const { expanded: companionCapsuleExpanded } = useCompanionCapsuleMotion(composerRef, {
     enabled: companionCapsuleEnabled,
+    expandOnFocus: false,
     forceExpanded: companionCapsuleForceExpanded,
     resetKey: companion.companionId,
     onExpand: foldedCaretLock.onExpand,

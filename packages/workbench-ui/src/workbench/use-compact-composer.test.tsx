@@ -55,6 +55,7 @@ function Harness({
   tier = "wide",
   surface = "pane-body",
   alwaysCompact = false,
+  expandOnFocus = true,
   forceExpanded = false,
   resetKey,
 }: {
@@ -62,10 +63,16 @@ function Harness({
   tier?: string;
   surface?: string;
   alwaysCompact?: boolean;
+  expandOnFocus?: boolean;
   forceExpanded?: boolean;
   resetKey?: string;
 }) {
-  const { box, compact, expanded } = useCompactComposer(enabled, { alwaysCompact, forceExpanded, resetKey });
+  const { box, compact, expanded } = useCompactComposer(enabled, {
+    alwaysCompact,
+    expandOnFocus,
+    forceExpanded,
+    resetKey,
+  });
   return (
     <div className="app" data-tier={tier}>
       <div className={surface}>
@@ -146,6 +153,16 @@ describe("useCompactComposer responsive sizing", () => {
     shortcut.removeAttribute("aria-expanded");
     act(() => getByTestId("editor").focus());
     expect(composer.dataset.expanded).toBe("true");
+  });
+
+  it("keeps the capsule resting on editor focus when focus expansion is disabled", () => {
+    const { getByTestId } = render(<Harness tier="mobile" alwaysCompact expandOnFocus={false} />);
+    const composer = getByTestId("composer");
+    const editor = getByTestId("editor");
+
+    act(() => editor.focus());
+
+    expect(composer.dataset.expanded).toBe("false");
   });
 
   it("collapses narrow fine-pointer windows even when shell tier is mobile", () => {

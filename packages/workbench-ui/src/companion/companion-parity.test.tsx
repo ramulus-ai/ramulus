@@ -191,6 +191,8 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     // 3. Companion composer always defaults to capsule form across Desktop, Tablet, and Mobile (pure-GPU FLIP bloom/fold)
     expect(companionComposerTsx).toContain('data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}');
     expect(companionComposerTsx).toContain("alwaysCompact: true");
+    expect(companionComposerTsx).toContain("expandOnFocus: false");
+    expect(companionComposerTsx).toContain("overflowTarget.scrollWidth > overflowTarget.clientWidth + 1");
     expect(companionStreamCss).toContain(
       '.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])',
     );
