@@ -278,6 +278,37 @@ describe("UsagePage", () => {
     }
   });
 
+  it("keeps detailed quota errors readable inside the account card", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = await fixture.getUsageSummary!("30d");
+    const detail = "Unknown: Devin's model list couldn't be read (provider returned an invalid response)";
+    const client: HostClient = {
+      ...fixture,
+      getUsageSummary: async () => ({
+        ...base,
+        quotas: [
+          {
+            ...base.quotas[0],
+            id: "error:devin",
+            executor: "devin",
+            executorLabel: "Devin",
+            status: "error" as const,
+            statusDetail: detail,
+            windows: [],
+          },
+        ],
+      }),
+    };
+    const view = renderUsagePage(client);
+    try {
+      expect(await screen.findByText(detail)).toBeTruthy();
+      expect(view.container.querySelector(".usage-quota-note.has-detail")).not.toBeNull();
+    } finally {
+      view.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("shows a calm read-only notice on HTTP 403", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const client: HostClient = {
