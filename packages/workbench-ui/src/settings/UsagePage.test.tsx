@@ -225,7 +225,7 @@ describe("UsagePage", () => {
     const pastTs = Date.now() - 2 * 86_400_000;
     const client: HostClient = {
       ...fixture,
-      getUsageSummary: async () => ({
+      getUsageSummary: async (_query, _signal) => ({
         ...base,
         quotas: [
           {
@@ -288,13 +288,29 @@ describe("UsagePage", () => {
         ...base,
         quotas: [
           {
-            ...base.quotas[0],
             id: "error:devin",
             executor: "devin",
             executorLabel: "Devin",
-            status: "error" as const,
+            accountLabel: null,
+            email: null,
+            orgOrWorkspace: null,
+            provider: null,
+            authKind: "unknown",
+            plan: null,
+            profileId: null,
+            profileName: null,
+            gatewayLabel: null,
+            isActive: true,
+            status: "error",
             statusDetail: detail,
+            ordinaryUsageAllowed: null,
+            spendControlReached: null,
+            resetCreditsAvailable: null,
+            balanceDisplay: null,
             windows: [],
+            source: "live_probe",
+            stale: false,
+            updatedAt: null,
           },
         ],
       }),
