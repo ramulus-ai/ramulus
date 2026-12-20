@@ -89,8 +89,10 @@
   cursor: pointer;
   transition: color var(--motion-feedback) var(--ease-standard);
 }
-.lib-companions-path-link:hover {
-  color: var(--text);
+@media (hover: hover) and (pointer: fine) {
+  .lib-companions-path-link:hover {
+    color: var(--text);
+  }
 }
 .lib-companions-path-link:focus-visible {
   border-radius: var(--radius-pill);

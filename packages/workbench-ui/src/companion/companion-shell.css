@@ -2711,8 +2711,10 @@
   transition: color var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-capabilities-path button:hover {
-  color: var(--text);
+@media (hover: hover) and (pointer: fine) {
+  .companion-capabilities-path button:hover {
+    color: var(--text);
+  }
 }
 
 .companion-capabilities-path button:focus-visible {
