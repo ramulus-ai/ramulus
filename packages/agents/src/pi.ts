@@ -326,6 +326,11 @@ function piModelId(model: JsonObject): string {
   return `${str(model.provider)}/${str(model.id)}`;
 }
 
+function isPiBusyPromptError(error: unknown): boolean {
+  const message = errorMessage(error);
+  return /agent is already processing/i.test(message) && /streamingBehavior/i.test(message);
+}
+
 const PI_AUTH_CHECK_CONCURRENCY = 3;
 
 const PI_ENV_PROVIDER_MAP: ReadonlyArray<readonly [string, string]> = [
@@ -1442,7 +1447,17 @@ class PiSession implements AgentSession {
         this.#core.endTurn("interrupted", null, { undelivered: true });
         return;
       }
-      const reply = await this.#channel.command(cmd, 60_000);
+      let reply: JsonObject;
+      try {
+        reply = await this.#channel.command(cmd, 60_000);
+      } catch (error) {
+        // Pi can briefly remain in its native processing state after the Host has
+        // observed the previous turn as settled. The RPC explicitly asks callers
+        // to queue input with `followUp` in that window. Retry the rejected input
+        // once because the first request was rejected before it was admitted.
+        if (!isPiBusyPromptError(error)) throw error;
+        reply = await this.#channel.command({ ...cmd, streamingBehavior: "followUp" }, 60_000);
+      }
       // An extension handles its own input and can start a separate run via sendUserMessage.
       if (reply.disposition === "handled" && turn === this.#turn && this.#core.turnActive) {
         await this.#refreshSessionName();

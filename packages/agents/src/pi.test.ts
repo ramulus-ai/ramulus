@@ -389,6 +389,27 @@ describe("pi adapter", () => {
     expect(events.of("text.done")).toEqual([{ type: "text.done", key: "2:1:1", text: "Hi!" }]);
   });
 
+  it("retries a prompt as a follow-up when Pi is still processing the previous native run", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_DELAYED_HANDLED_RUN: "1" });
+    const adapter = createPiAdapter({ env: fx.env });
+    const session = await adapter.start(startOptions(fx.dir, { permissionMode: "auto" }));
+    sessions.push(session);
+    const events = new EventLog(session);
+
+    await session.send(text("/handled-delayed"));
+    await events.waitFor("turn.done");
+    await events.waitFor("text.delta");
+
+    await expect(session.send(text("hello"))).resolves.toBeUndefined();
+    expect(
+      fx.inbound().find((frame) => frame.type === "prompt" && frame.streamingBehavior === "followUp"),
+    ).toMatchObject({
+      type: "prompt",
+      message: "hello",
+      streamingBehavior: "followUp",
+    });
+  });
+
   it.each([
     ["confirm", { type: "extension_ui_response", id: "ui-1", confirmed: true }, "completed"],
     ["reject", { type: "extension_ui_response", id: "ui-1", confirmed: false }, "failed"],
