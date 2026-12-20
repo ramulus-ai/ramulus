@@ -30,10 +30,8 @@ Default **1 card/reply** (max 8) + 1–2 sentences. **Visual media:** prefer a s
    <script>window.ramulus.chart("c",{type:"bar",data:{labels:["US","EU"],datasets:[{label:"P95 ms",data:[42,68]}]}});</script>
    ```
    ````
-2. **Engine (`create_genui`)**: persists & archives media (`bundle_assets: true`); emit the returned `::genui{id="..." title="..."}` reference on a bare Markdown line.
-3. **CLI**: `"$RAMULUS_CLI_BIN" genui validate --file card.html --json`, then `genui publish --title "..." --kind report --summary "..." --file card.html` (`--no-bundle-assets` opts out). Paste the returned reference on a bare Markdown line too.
-
-The `::genui{...}` reference is a renderer directive, not a code sample. Keep it outside all `text`/`html` fences, blockquotes, and inline-code spans, or it will be shown as plain text instead of rendering the card. Keep explanatory prose after the reference concise and complementary.
+2. **Engine (`create_genui`)**: persists & archives media (`bundle_assets: true`); emit the returned `::genui{id="..." title="..."}` on a bare Markdown line.
+3. **CLI**: `"$RAMULUS_CLI_BIN" genui validate --file card.html --json`, then `genui publish --title "..." --kind report --summary "..." --file card.html` (`--no-bundle-assets` opts out). Put the returned ref on a bare Markdown line.
 
 ## Primitives, paths & sandbox
 - Use `.rm-card`, tokens & `data-rm-*` widgets.
