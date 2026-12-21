@@ -15,21 +15,6 @@ Ramulus is a fully open-source, local-first workbench for managing workspaces an
   </picture>
 </p>
 
-## Project tree and split panes
-
-- **Left sidebar** — Each project lists its workspaces and Git worktrees. Expand an agent to see its child agents, browser sessions and terminals.
-- **Multi-pane layout** — On desktops, tablets and wide browser windows, split the view horizontally or vertically. Drag tabs between panes to compare conversations, diffs, terminals and browser previews.
-- **Two panes on phones** — Panes stack in portrait and sit side by side in wide landscape. A conversation can stay open alongside a diff.
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-panes-obsidian.webp" />
-    <img src="design/assets/brand/ramulus-panes-alabaster.webp" alt="The relay worktree expands into agents, a browser and a terminal. Three panes show the conversation, diff and test output together." width="100%" />
-  </picture>
-</p>
-
-[Workspaces and Git worktrees](docs/site/en/guides/workbench-and-worktrees.md) · [Client layouts](docs/en/architecture/clients.md)
-
 ## Multi-agent orchestration
 
 - **Recursive delegation** — Agents can assign subtasks to child agents, which can delegate further within the permissions of their parent.
@@ -44,6 +29,21 @@ Ramulus is a fully open-source, local-first workbench for managing workspaces an
 </p>
 
 [Orchestration and dependencies](docs/site/en/guides/orchestration.md) · [Scheduled tasks](apps/host/README.md#scheduling)
+
+## Project tree and split panes
+
+- **Left sidebar** — Each project lists its workspaces and Git worktrees. Expand an agent to see its child agents, browser sessions and terminals.
+- **Multi-pane layout** — On desktops, tablets and wide browser windows, split the view horizontally or vertically. Drag tabs between panes to compare conversations, diffs, terminals and browser previews.
+- **Two panes on phones** — Panes stack in portrait and sit side by side in wide landscape. A conversation can stay open alongside a diff.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-panes-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-panes-alabaster.webp" alt="The relay worktree expands into agents, a browser and a terminal. Three panes show the conversation, diff and test output together." width="100%" />
+  </picture>
+</p>
+
+[Workspaces and Git worktrees](docs/site/en/guides/workbench-and-worktrees.md) · [Client layouts](docs/en/architecture/clients.md)
 
 ## Native integrations and extensions
 

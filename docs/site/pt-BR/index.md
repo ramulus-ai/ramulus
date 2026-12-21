@@ -15,9 +15,9 @@ Você pode [iniciar um PWA local com npm](getting-started/quickstart.md#npm), pa
 
 ## Recursos do ambiente de trabalho
 
+- **Orquestração** — Os agentes podem delegar tarefas de forma recursiva entre espaços de trabalho. O grafo de orquestração define a ordem de execução de acordo com as dependências. Ramos independentes podem ser executados em paralelo.
 - **Árvore de projetos** — A barra lateral esquerda agrupa os espaços e as árvores de trabalho do Git por projeto. Cada agente exibe seus subagentes, sessões do navegador e terminais.
 - **Tela dividida** — É possível acompanhar a conversa, as alterações e os testes ao mesmo tempo. No celular, os dois painéis ficam um acima do outro na vertical ou lado a lado na horizontal, se houver espaço.
-- **Orquestração** — Os agentes podem delegar tarefas de forma recursiva entre espaços de trabalho. O grafo de orquestração define a ordem de execução de acordo com as dependências. Ramos independentes podem ser executados em paralelo.
 - **Integrações nativas** — O Ramulus integra pelo menos 21 agentes, como Codex, Claude Code e Gemini CLI, por meio das interfaces de linha de comando e dos protocolos de cada um. As contas e os fluxos de aprovação são mantidos.
 - **Extensões** — Por padrão, as habilidades integradas são carregadas de diretórios privados de cada sessão. A biblioteca permite atribuir habilidades, servidores MCP e instruções por agente e espaço de trabalho.
 - **Sincronização nativa** — Vem ativada por padrão e grava as entradas gerenciadas nos arquivos de configuração das ferramentas. É possível visualizar as atribuições, verificar conflitos, restaurar backups e desativar a sincronização.

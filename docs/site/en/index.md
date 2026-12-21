@@ -15,9 +15,9 @@ Start with [npm and a local PWA](getting-started/quickstart.md#npm), open [ramul
 
 ## Workbench features
 
+- **Orchestration** — Agents can delegate recursively across workspaces. The Orchestration graph schedules tasks by dependency. Independent branches can run in parallel.
 - **Project tree** — The left sidebar groups workspaces and Git worktrees by project. Each agent lists its child agents, browser sessions and terminals.
 - **Split panes** — Conversations, diffs and test output can stay open together. Phones support two panes, stacked in portrait or side by side in wide landscape.
-- **Orchestration** — Agents can delegate recursively across workspaces. The Orchestration graph schedules tasks by dependency. Independent branches can run in parallel.
 - **Native integrations** — Ramulus uses the CLIs and protocols of 21+ agents, including Codex, Claude Code and Gemini CLI. Existing accounts and approvals still apply.
 - **Extension scope** — Built-in skills load from private session directories by default. Skills, MCP servers and instructions can be assigned to individual agents and workspaces.
 - **Native Sync** — Enabled by default, it writes managed entries to native configuration files. Assignment previews, conflict checks, backups and a switch to disable sync are available.

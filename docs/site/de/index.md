@@ -15,9 +15,9 @@ Sie können [eine lokale PWA mit npm starten](getting-started/quickstart.md#npm)
 
 ## Funktionen der Arbeitsumgebung
 
+- **Orchestrierung** — Agenten können Teilaufgaben über Arbeitsbereiche hinweg weiterdelegieren. Der Orchestrierungsgraph legt die Reihenfolge anhand von Abhängigkeiten fest. Unabhängige Zweige können parallel laufen.
 - **Projektbaum** — Die linke Seitenleiste ordnet Arbeitsbereiche und Git-Worktrees nach Projekt. Unter jedem Agenten stehen seine Unteragenten, Browsersitzungen und Terminals.
 - **Geteilte Ansicht** — Gespräch, Diff und Testergebnisse lassen sich gleichzeitig anzeigen. Auf dem Smartphone stehen zwei Bereiche im Hochformat untereinander und bei ausreichender Breite im Querformat nebeneinander.
-- **Orchestrierung** — Agenten können Teilaufgaben über Arbeitsbereiche hinweg weiterdelegieren. Der Orchestrierungsgraph legt die Reihenfolge anhand von Abhängigkeiten fest. Unabhängige Zweige können parallel laufen.
 - **Native Anbindung** — Ramulus unterstützt mindestens 21 Agenten wie Codex, Claude Code und Gemini CLI über ihre eigenen Kommandozeilen und Protokolle. Bestehende Konten und Freigabeverfahren bleiben erhalten.
 - **Erweiterungen** — Integrierte Skills werden standardmäßig aus privaten Sitzungsverzeichnissen geladen. In der Bibliothek lassen sich Skills, MCP-Server und Anweisungen nach Arbeitsbereich und Agent zuweisen.
 - **Native Synchronisierung** — Die standardmäßig aktive Funktion schreibt verwaltete Einträge in die Konfigurationsdateien der Werkzeuge. Sie unterstützt Vorschau, Konfliktprüfung und Wiederherstellung von Sicherungen und lässt sich abschalten.

@@ -15,21 +15,6 @@ Ramulus 是一个本地优先、完全开源的编程工作台，用于管理工
   </picture>
 </p>
 
-## 项目树与分屏
-
-- **左侧项目树**　按项目列出工作区和 Git 工作树。展开 Agent，可以看到它的子 Agent、浏览器会话和终端。
-- **多窗格**　桌面、平板和宽屏浏览器支持横向、纵向拆分。标签页可在窗格间拖动，对话、代码差异、终端和网页预览可同时显示。
-- **手机双窗格**　竖屏上下排列。横屏宽度足够时左右并排，可以一边查看对话，一边核对改动。
-
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-panes-obsidian.webp" />
-    <img src="design/assets/brand/ramulus-panes-alabaster.webp" alt="左侧项目树展开限流功能的工作树、Agent、浏览器和终端。右侧分屏显示对话、代码差异和测试输出。" width="100%" />
-  </picture>
-</p>
-
-[工作区与 Git 工作树](docs/site/zh-CN/guides/workbench-and-worktrees.md) · [各端布局](docs/zh-CN/architecture/clients.md)
-
 ## 多 Agent 编排
 
 - **递归委派**　Agent 可以拆分任务并委派给子 Agent。子 Agent 可继续分工，权限受上级限制。
@@ -44,6 +29,21 @@ Ramulus 是一个本地优先、完全开源的编程工作台，用于管理工
 </p>
 
 [任务编排与依赖关系](docs/site/zh-CN/guides/orchestration.md) · [定时任务](apps/host/README.zh-CN.md#任务调度)
+
+## 项目树与分屏
+
+- **左侧项目树**　按项目列出工作区和 Git 工作树。展开 Agent，可以看到它的子 Agent、浏览器会话和终端。
+- **多窗格**　桌面、平板和宽屏浏览器支持横向、纵向拆分。标签页可在窗格间拖动，对话、代码差异、终端和网页预览可同时显示。
+- **手机双窗格**　竖屏上下排列。横屏宽度足够时左右并排，可以一边查看对话，一边核对改动。
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-panes-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-panes-alabaster.webp" alt="左侧项目树展开限流功能的工作树、Agent、浏览器和终端。右侧分屏显示对话、代码差异和测试输出。" width="100%" />
+  </picture>
+</p>
+
+[工作区与 Git 工作树](docs/site/zh-CN/guides/workbench-and-worktrees.md) · [各端布局](docs/zh-CN/architecture/clients.md)
 
 ## 原生接入与扩展管理
 

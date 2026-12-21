@@ -15,9 +15,9 @@ Vous pouvez [lancer une PWA locale avec npm](getting-started/quickstart.md#npm),
 
 ## Fonctionnalités
 
+- **Orchestration** — Un agent peut déléguer une tâche à un autre espace de travail, puis le destinataire peut la subdiviser. Le graphe d’orchestration ordonne les tâches selon leurs dépendances. Les branches indépendantes peuvent s’exécuter en parallèle.
 - **Arborescence** — La barre latérale gauche regroupe les espaces et arbres de travail Git par projet. Chaque agent donne accès à ses sous-agents, ses sessions de navigation et ses terminaux.
 - **Affichage fractionné** — La conversation, les modifications et les résultats des tests peuvent rester visibles ensemble. Sur téléphone, les deux volets sont empilés en portrait et juxtaposés en paysage si la largeur le permet.
-- **Orchestration** — Un agent peut déléguer une tâche à un autre espace de travail, puis le destinataire peut la subdiviser. Le graphe d’orchestration ordonne les tâches selon leurs dépendances. Les branches indépendantes peuvent s’exécuter en parallèle.
 - **Intégrations natives** — Ramulus prend en charge au moins 21 agents, dont Codex, Claude Code et Gemini CLI, via leurs propres interfaces en ligne de commande et protocoles. Les comptes et procédures d’approbation restent les mêmes.
 - **Extensions** — Par défaut, les compétences intégrées se chargent depuis des répertoires privés propres à chaque session. La bibliothèque permet d’attribuer des compétences, des serveurs MCP et des instructions par agent et par espace de travail.
 - **Synchronisation native** — Activée par défaut, elle écrit les éléments gérés dans les fichiers de configuration des outils. Les attributions sont consultables à l’avance. Il est possible de vérifier les conflits, de restaurer une sauvegarde ou de désactiver la synchronisation.
