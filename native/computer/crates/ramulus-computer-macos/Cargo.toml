@@ -34,7 +34,7 @@ libc = "0.2"
 block2 = "0.5"
 # objc2 and its AppKit/CoreFoundation bindings
 objc2 = "0.5"
-objc2-foundation = { version = "0.2", features = [
+objc2-foundation = { version = "0.3", features = [
     "NSArray", "NSString", "NSDictionary", "NSRunLoop",
     "NSThread", "NSObject", "NSValue",
     "NSAppleEventDescriptor", "NSNotification", "NSOperation",
