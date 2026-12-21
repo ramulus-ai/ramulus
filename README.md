@@ -1,58 +1,97 @@
 # Ramulus
 
-[简体中文](README.zh-CN.md) · [Website](https://ramulus.dev) · [Docs](https://ramulus.dev/docs/) · [Open ramulus.app](https://ramulus.app) · [Cloud](https://ramulus.dev/cloud/) · [Architecture](ARCHITECTURE.md) · [Design](DESIGN.md)
+[简体中文](README.zh-CN.md) · [Website](https://ramulus.dev) · [Docs](https://ramulus.dev/docs/) · [Try the demo](https://ramulus.app/?demo=1) · [Download](https://ramulus.dev/download/) · [Get started](#get-started)
 
-**Your coding Agents, on every device.**
+**One workbench for your coding agents. Pick up on any screen.**
 
-Start a task on your laptop, review the changes on your tablet, and approve the next step from your phone. Ramulus is a local-first workbench for Codex, Claude Code, Gemini CLI and more.
+Ramulus is a fully open-source, local-first workbench for Codex, Claude Code, Gemini CLI and more. Organize your agents in one project tree and follow parallel tasks in split panes.
+
+Start a task on your phone, review the diff in a browser and pick up the same conversation on your desktop. Your files stay on the computer you connect to, and your terminals and agents keep running there.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-connected-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-connected-alabaster.webp" alt="The laptop shows a new agent session. A tablet and phone show code changes and test results in the same workspace." width="100%" />
+  </picture>
+</p>
+
+Desktop, iOS, Android and the web share the same core tools. On a phone, tablet or computer, you can start agents, split work across workspaces, browse files, run commands, review changes and answer approval requests. [How devices connect](docs/en/architecture/clients.md)
+
+## One project tree, multiple panes
+
+The left sidebar groups workspaces and Git worktrees by project. Expand an agent to see its subtasks, browser sessions and terminals. Select a session to return to the exact page or command the agent was working on.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-panes-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-panes-alabaster.webp" alt="The relay worktree expands into agents, a browser and a terminal. Three panes show the conversation, diff and test output together." width="100%" />
+  </picture>
+</p>
+
+On desktop, tablet and the web, split the workbench horizontally or vertically. Keep the conversation on the left and stack a diff above the test output on the right. Or open a browser preview beside another agent. On a phone, start from the task list and use two panes, stacked in portrait or side by side in wide landscape. [Explore split views and worktrees](docs/site/en/guides/workbench-and-worktrees.md)
 
 ## Get started
 
-- **npm + local PWA** — Run the command below to open the local Workbench. Choose **Settings → General → Install Ramulus** and confirm in the browser to launch it from its own icon.
-- **[ramulus.app](https://ramulus.app) + npm** — Open the web app or install its PWA first. Then [start and connect this computer with npm](scripts/npm/README.md#connect-this-computer-from-ramulusapp). If Ramulus is already running, choose **Pair a computer** and use its invitation.
-- **[Download Desktop or Android](https://ramulus.dev/download/)** — Desktop includes the Host and CLI. Android pairs with your computer.
-
-Run this on a computer with Node.js 24.x (24.22.2 or later) and `tar`.
+[Download Desktop](https://ramulus.dev/download/) for a bundled Host and CLI, or run this on the computer that holds your projects. You’ll need Node.js 24.x (24.22.2 or later) and `tar`.
 
 ```sh
 npx --yes --ignore-scripts ramulus-ai
 ```
 
-Keep the terminal open while the Host runs in the foreground. Projects, terminals and Agents run on your computer.
+Keep the terminal open while the Host runs in the foreground. To install the local PWA, choose **Settings → General → Install Ramulus**. On another device, open [ramulus.app](https://ramulus.app), choose **Pair a computer** and follow the invitation from your Host.
 
-[PWA and background setup](scripts/npm/README.md#install-the-workbench-as-a-pwa) · [Headless Linux](https://ramulus.dev/download/#portable-linux) · [Run from source](#develop-locally) · [Browser demo](https://ramulus.app/?demo=1)
+[Connect from the web app](scripts/npm/README.md#connect-this-computer-from-ramulusapp) · [PWA and background setup](scripts/npm/README.md#install-the-workbench-as-a-pwa) · [Headless Linux](https://ramulus.dev/download/#portable-linux) · [Run from source](#develop-locally)
 
-<p>
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-connected-obsidian.webp" />
-    <img src="design/assets/brand/ramulus-connected-alabaster.webp" alt="A sprout links coding Agents and the terminal to Ramulus on a laptop, tablet and phone." width="100%" />
-  </picture>
-</p>
+## Why Ramulus
 
-**One task can branch into many.**
+### Orchestrate a release across workspaces
 
-One Agent coordinates a release. Two child Agents handle testing and release notes. The testing Agent can delegate again, one Agent per platform. [Follow every branch](docs/en/product/work-model.md) in the same workbench.
+Ask Codex to coordinate a release. Claude Code runs tests while Gemini CLI drafts the release notes. Delegation is recursive. Claude Code can split the tests by platform and give each agent its own workspace.
 
 <p>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-branches-obsidian.webp" />
-    <img src="design/assets/brand/ramulus-branches-alabaster.webp" alt="One Ramulus window branches into two smaller windows. One of those branches again." width="100%" />
+    <img src="design/assets/brand/ramulus-branches-alabaster.webp" alt="Codex coordinates five workspaces. Gemini CLI writes release notes while Claude Code assigns desktop tests to Copilot CLI and mobile tests to OpenCode." width="100%" />
   </picture>
 </p>
 
-## Why Ramulus
+In the **Orchestration graph**, connect the two test runs to a final review. Ramulus schedules independent tasks in parallel and waits for both results before starting the review. Open any node to follow its conversation. For parallel edits, give each agent a separate Git worktree. [Orchestration](docs/site/en/guides/orchestration.md)
 
-- **Pick up where you left off.** Use the desktop app on macOS, Windows or Linux, the mobile app on iOS or Android, the browser or PWA at [ramulus.app](https://ramulus.app), or the CLI. Each connects to the same Host. Review diffs, browse files, respond to approvals and interact with GenUI cards on any screen. [Clients](docs/en/architecture/clients.md)
-- **Native, low-intrusion integration with 21+ Agents.** Attaches directly to each external CLI's native wire protocol (`Codex`, `Claude Code`, `Antigravity`, `Pi`, `Oh My Pi (omp)`, `OpenCode`, `Gemini CLI`, `Kimi Code`, `Copilot CLI`, `Kilo`, `Factory Droid`, `MiniMax Code`, and Custom ACP / ACP Registry) without hijacking your subscriptions, prompt caches, or `~/.claude` / `~/.codex`. [Agent integration](docs/en/architecture/agent-integration.md)
-- **Recursive Agent orchestration, automation & visibility.** Organize parallel engineering under **Project → Workspace / Worktree → Agent** with recursive child delegation, DAG dependencies visualized live in the Coordination Graph, cross-Host delegation, unattended **Plans** & webhooks, plus built-in **Browser** and MIT-licensed Rust **Computer** control for existing windows and displays—keeping every tool call, approval, diff, and run trace transparent. [Work model](docs/en/product/work-model.md) · [Skill + CLI & orchestration](docs/en/architecture/skill-cli-system.md)
-- **Crafted UI/UX & Generative UI (GenUI) exploration.** Calm Alabaster & Obsidian themes, 6 OKLCH palettes, responsive touch & desktop choreography, and inline sandboxed **Generative UI (`GenUI`)** cards so Agents can present interactive charts, comparisons, and decision controls directly inside conversations across desktop, tablet, and mobile. [Product design](DESIGN.md)
-- **Fast E2EE multi-Client × multi-Host today, Cloud scheduling ahead.** Connect multiple clients and multiple Hosts right now via **LAN (Bonjour)**, **Tailscale**, or a one-command self-hosted **Noise E2EE Relay** (zero plaintext at the relay). Optional [Ramulus Cloud](https://ramulus.dev/cloud/) removes VPS/TLS/push setup and is planning managed cloud scheduling and always-on hosted Hosts.
+### Native agents, scoped extensions
+
+Ramulus connects to 21+ coding agents through their native CLIs and protocols. You can also add custom ACP agents. Keep your existing sign-ins, subscriptions and approval flows. You can still use the same tools from your terminal.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-agents-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-agents-alabaster.webp" alt="Six agents connect to Ramulus. In the QA workspace, the release checklist, issue tracker and project instructions each have their own agent assignments." width="100%" />
+  </picture>
+</p>
+
+Ramulus loads its built-in tools and skills from private session directories by default, leaving your repository and global agent settings alone. In **Library**, assign your own skills, MCP servers and instructions globally or to specific workspaces and agents. **Native Sync is on by default** and can write those assignments to native configuration files. Preview what each agent receives, review conflicts, restore a backup or turn sync off. [Native integrations](docs/en/architecture/agent-integration.md) · [Library and sync](docs/site/en/guides/library-and-skills.md)
+
+### Watch a test run and explore the results in chat
+
+With built-in **Computer Use**, an agent can operate an authorized desktop window while you watch and take over when needed. **Ramulus Browser** lets it check the web app too.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="design/assets/brand/ramulus-computer-genui-obsidian.webp" />
+    <img src="design/assets/brand/ramulus-computer-genui-alabaster.webp" alt="A demo desktop session beside a GenUI card showing sample test results, a load selector and a latency comparison." width="100%" />
+  </picture>
+</p>
+
+With **Generative UI (GenUI)**, an agent can turn a test report into a sandboxed, interactive card right in the conversation. Switch the simulated load, compare latency and open the relevant diff without leaving the thread. [Browser and Computer](docs/site/en/guides/browser-and-computer.md) · [Workbench](packages/workbench-ui/README.md)
+
+### Run the whole stack yourself
+
+The Host, clients and relay are open source under [Apache 2.0](LICENSE). The native Computer driver uses the [MIT license](native/computer/LICENSE.md). Connect multiple computers over LAN, Tailscale or a self-hosted, end-to-end encrypted relay. [Self-hosting guide](docs/site/en/guides/multi-host-and-relay.md) · [Ramulus Cloud](https://ramulus.dev/cloud/)
 
 ## Status
 
-Phase 1 is in active development. The authoritative Host, Client SDK, CLI, shared multi-device Workbench (Desktop, Mobile, Web/H5/PWA), 21 built-in external Agent adapters, Custom ACP Agent support, recursive orchestration & Coordination Graph, Plans/Spec/Companion/Library, Browser & MIT Rust Computer control, and sandboxed GenUI cards are implemented. The built-in `ramulus` Agent harness (`packages/engine`) is currently disconnected from all product surfaces and preserved in-repo as a dormant package for potential future reactivation. The [Phase 1 scope](docs/en/product/phase-1.md) covers each client surface and the native capabilities available on each Agent.
+Ramulus is in active development. [Phase 1](docs/en/product/phase-1.md) lists support by client and agent. The built-in executor in `packages/engine` remains in the repository but is disconnected from product surfaces.
 
-Desktop, Mobile, Web/H5/PWA and CLI can pair with multiple Hosts and connect through LAN, Tailscale and a self-hosted Relay. Desktop manages the local Host independently of its Workbench window. Plans and run history reside on the Host that executes the work. [Host connections](docs/en/architecture/clients.md#desktop-and-cli-host-connections) · [Scheduling](apps/host/README.md#scheduling)
+Desktop can keep the Host running after the window closes. Scheduled Plans and their run history stay on the Host that executes them. [Host connections](docs/en/architecture/clients.md#desktop-and-cli-host-connections) · [Scheduling](apps/host/README.md#scheduling)
 
 Ramulus is a public open-source project maintained for the long term by a community of contributors and maintainers. [Contributions are welcome](CONTRIBUTING.md). We favor compatible changes to published interfaces, configuration and data. Breaking changes need an impact assessment, migration instructions and recovery steps. Since schema `v17`, Host upgrades migrate `host.db` sequentially with WAL-consistent rolling backups.
 
@@ -106,7 +145,7 @@ See [source organization](docs/en/architecture/source-organization.md) for every
 
 - [Ask a question or share an idea](https://github.com/ramulus-ai/ramulus/discussions) · [Report a bug](https://github.com/ramulus-ai/ramulus/issues/new/choose)
 - [Official website (`ramulus.dev`)](https://ramulus.dev) · [Online user docs](https://ramulus.dev/docs/) · [Instant Web / PWA (`ramulus.app`)](https://ramulus.app) · [Ramulus Cloud](https://ramulus.dev/cloud/)
-- [Developer & architecture docs](docs/en/index.md) · [Contributing guide](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Developer & architecture docs](docs/en/index.md) · [Architecture](ARCHITECTURE.md) · [Design](DESIGN.md) · [Contributing guide](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 - [Security policy](SECURITY.md) — report vulnerabilities privately instead of opening public issues
 - [Brand policy](TRADEMARKS.md) · [Independent builds](docs/en/engineering/publication.md#independent-builds) — commercial use and self-hosting are welcome. Use your own brand for independent distribution.
 
