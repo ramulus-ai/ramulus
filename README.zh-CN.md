@@ -2,11 +2,11 @@
 
 [English](README.md) · [官网](https://ramulus.dev/zh-CN/) · [文档](https://ramulus.dev/zh-CN/docs/) · [在线演示](https://ramulus.app/?demo=1) · [下载](https://ramulus.dev/zh-CN/download/) · [开始使用](#开始使用)
 
-**一个工作台，调度多个编程 Agent。换个屏幕，接着做。**
+Ramulus 是一个本地优先、完全开源的编程工作台，用于管理工作区和编排多个编程 Agent。
 
-Ramulus 是完全开源、本地优先的编程工作台。把 Codex、Claude Code、Gemini CLI 等 Agent 放在同一棵项目树里，分屏跟进并行任务。
-
-用手机发起任务，在浏览器里审阅改动，回到桌面就能接着刚才的对话。项目文件留在你连接的电脑上，终端和 Agent 也一直在那里运行。
+- **多端互通**　桌面端、手机和平板（iOS、Android）及浏览器连接同一台 Host，访问相同的项目、对话和运行中的任务。
+- **核心能力对等**　各端都能启动和调度 Agent、操作文件、运行命令、审阅 Git 差异和处理审批。
+- **本地运行**　项目文件、终端和 Agent 都在 Host 上。切换设备或关闭客户端窗口不影响正在运行的任务。
 
 <p>
   <picture>
@@ -15,11 +15,11 @@ Ramulus 是完全开源、本地优先的编程工作台。把 Codex、Claude Co
   </picture>
 </p>
 
-桌面端、iOS、Android 和 Web 端互通，核心能力对等。无论用电脑、平板还是手机，你都可以启动 Agent、跨工作区分派任务、浏览文件、运行命令、审阅代码和处理审批。[了解多端连接](docs/zh-CN/architecture/clients.md)
+## 项目树与分屏
 
-## 一棵树看清项目，分屏跟进任务
-
-左侧边栏按项目列出工作区和 Git 工作树。展开其中一个 Agent，它分派的子任务、打开的浏览器会话和运行测试的终端都挂在同一条分支下。
+- **左侧项目树**　按项目列出工作区和 Git 工作树。展开 Agent，可以看到它的子 Agent、浏览器会话和终端。
+- **多窗格**　桌面、平板和宽屏浏览器支持横向、纵向拆分。标签页可在窗格间拖动，对话、代码差异、终端和网页预览可同时显示。
+- **手机双窗格**　竖屏上下排列。横屏宽度足够时左右并排，可以一边查看对话，一边核对改动。
 
 <p>
   <picture>
@@ -28,25 +28,13 @@ Ramulus 是完全开源、本地优先的编程工作台。把 Codex、Claude Co
   </picture>
 </p>
 
-桌面、平板和 Web 端都能横向或纵向分屏。把对话放在左边，右边上方看代码差异，下方盯测试输出。也可以把浏览器预览和另一个 Agent 并排打开。手机上从任务列表进入，竖屏上下分，横屏宽度足够时左右分。[了解分屏和工作树](docs/site/zh-CN/guides/workbench-and-worktrees.md)
+[工作区与 Git 工作树](docs/site/zh-CN/guides/workbench-and-worktrees.md) · [各端布局](docs/zh-CN/architecture/clients.md)
 
-## 开始使用
+## 多 Agent 编排
 
-[下载桌面版](https://ramulus.dev/zh-CN/download/)即可使用自带的 Host 和 CLI。也可以在存放项目的电脑上运行下面的命令。需要 Node.js 24.x（最低 24.22.2）和 `tar`。
-
-```sh
-npx --yes --ignore-scripts ramulus-ai
-```
-
-Host 在前台运行时，请保留终端窗口。在「设置 → 通用」里选择「安装 Ramulus」即可安装本地 PWA。要从另一台设备接入，打开 [ramulus.app](https://ramulus.app)，选择「配对电脑」，按 Host 发出的邀请完成配对。
-
-[从网页版连接电脑](scripts/npm/README.zh-CN.md#从-ramulusapp-连接本机) · [安装 PWA 与后台运行](scripts/npm/README.zh-CN.md#把工作台安装为-pwa) · [无头 Linux](https://ramulus.dev/zh-CN/download/#portable-linux) · [从源码启动](#本地开发)
-
-## 核心特点
-
-### 一次发版，多个 Agent 跨工作区协作
-
-让 Codex 统筹发版，Claude Code 跑测试，Gemini CLI 同时撰写发布说明。任务还可以递归拆分，Claude Code 把桌面端和移动端测试再分给两个 Agent，让它们在各自的工作区里并行验证。
+- **递归委派**　Agent 可以拆分任务并委派给子 Agent。子 Agent 可继续分工，权限受上级限制。
+- **依赖调度**　在编排图谱中连接任务节点，设置依赖关系。无依赖的任务可并行执行，下游任务等待前置条件满足。点击节点可查看对应对话。
+- **并行开发**　任务可分配到不同工作区。多个 Agent 同时修改同一仓库时，可以用独立的 Git 工作树隔离改动。
 
 <p>
   <picture>
@@ -55,11 +43,14 @@ Host 在前台运行时，请保留终端窗口。在「设置 → 通用」里�
   </picture>
 </p>
 
-在**编排图谱**里，把两项测试连到最终审查节点。Ramulus 会按依赖关系调度，先并行跑测试，等两端都返回结果再启动审查。点开任一节点就能跟进对话。多个 Agent 同时改代码时，可以用独立的 Git 工作树隔离改动。[多 Agent 编排](docs/site/zh-CN/guides/orchestration.md)
+[任务编排与依赖关系](docs/site/zh-CN/guides/orchestration.md) · [定时任务](apps/host/README.zh-CN.md#任务调度)
 
-### 沿用熟悉的 Agent，自己决定共享哪些扩展
+## 原生接入与扩展管理
 
-Ramulus 通过原生 CLI 和协议接入 21+ 款编程 Agent，也支持自定义 ACP Agent。已有的登录、订阅和审批流程都可以沿用。你随时可以回到终端，照常使用这些工具。
+- **Agent 接入**　原生支持 Codex、Claude Code、Gemini CLI 等 21 款以上的编程 Agent，也支持自定义 ACP Agent。通过各自的 CLI 和协议接入，沿用已有账号、订阅和审批流程。
+- **内置扩展**　内置技能和命令行工具默认从会话私有目录加载，不写入用户仓库或 Agent 全局配置。
+- **资源库**　技能、MCP 服务器和指令可按工作区、Agent 或全局范围分配。
+- **配置写入**　原生同步默认开启，会把托管条目写入相应的配置文件。支持预览分配结果、检查冲突、恢复备份和关闭同步。
 
 <p>
   <picture>
@@ -68,11 +59,13 @@ Ramulus 通过原生 CLI 和协议接入 21+ 款编程 Agent，也支持自定�
   </picture>
 </p>
 
-Ramulus 的内置工具和技能默认从会话私有目录加载，不改写你的仓库或 Agent 全局配置。对于自己添加的技能、MCP 服务器和指令，你可以在**资源库**（Library）里选择全局共享，或只分配给指定工作区和 Agent。**原生同步默认开启**，会根据分配结果写入相应的原生配置文件。你可以预览每个 Agent 会收到什么、检查冲突、恢复备份，也可以关闭同步。[原生接入](docs/zh-CN/architecture/agent-integration.md) · [资源库与同步](docs/site/zh-CN/guides/library-and-skills.md)
+[原生接入](docs/zh-CN/architecture/agent-integration.md) · [资源库与配置同步](docs/site/zh-CN/guides/library-and-skills.md)
 
-### 看 Agent 操作应用，在对话里检验结果
+## 浏览器、Computer Use 与生成式界面
 
-借助内置的 **Computer Use**，Agent 可以操作已获授权的桌面窗口，你可以实时查看，随时接手。检查网页时，Agent 也可以直接使用内置的 **Ramulus Browser**。
+- **Browser Use**　Agent 可以打开网页、检查页面元素和操作本地开发服务器上的应用。浏览器会话可从项目树打开。
+- **Computer Use**　Agent 可以操作已授权的桌面窗口。用户可实时查看、接管或停止操作。
+- **GenUI**　对话中可直接显示交互式图表、对比表和表单。卡片在沙箱内运行，图中示例为不同负载下的延迟对比。
 
 <p>
   <picture>
@@ -81,11 +74,26 @@ Ramulus 的内置工具和技能默认从会话私有目录加载，不改写你
   </picture>
 </p>
 
-借助**生成式界面**（GenUI），Agent 可以把测试报告做成对话里的沙箱交互卡片。像图中这样，切换模拟负载、比较延迟，再打开对应的代码差异，整个过程都能在同一段对话里完成。[浏览器与电脑操作](docs/site/zh-CN/guides/browser-and-computer.md) · [工作台](packages/workbench-ui/README.zh-CN.md)
+[浏览器与电脑操作](docs/site/zh-CN/guides/browser-and-computer.md) · [工作台与 GenUI](packages/workbench-ui/README.zh-CN.md)
 
-### 从客户端到中继，整套系统都能自己部署
+## 开源与自部署
 
-Host、客户端和中继服务按 [Apache 2.0](LICENSE) 开源，原生电脑操作驱动采用 [MIT 许可证](native/computer/LICENSE.md)。通过局域网、Tailscale 或自建的端到端加密中继，可以同时连接多台电脑。[自部署指南](docs/site/zh-CN/guides/multi-host-and-relay.md) · [Ramulus Cloud](https://ramulus.dev/zh-CN/cloud/)
+- Host、客户端和中继服务采用 [Apache 2.0](LICENSE) 许可证，原生电脑操作驱动采用 [MIT](native/computer/LICENSE.md) 许可证。
+- 支持通过局域网、Tailscale 或[自建端到端加密中继](docs/site/zh-CN/guides/multi-host-and-relay.md)连接多台 Host。
+
+## 开始使用
+
+[桌面版](https://ramulus.dev/zh-CN/download/)自带 Host 和 CLI。也可以在项目所在的电脑上用 npm 启动，需要 Node.js 24.x（最低 24.22.2）和 `tar`。
+
+```sh
+npx --yes --ignore-scripts ramulus-ai
+```
+
+- Host 在前台运行时，请保留终端窗口。
+- 安装本地 PWA 时，在「设置 → 通用」里选择「安装 Ramulus」。
+- 其他设备可打开 [ramulus.app](https://ramulus.app)，选择「配对电脑」，通过 Host 发出的邀请连接。
+
+[从网页版连接电脑](scripts/npm/README.zh-CN.md#从-ramulusapp-连接本机) · [安装 PWA 与后台运行](scripts/npm/README.zh-CN.md#把工作台安装为-pwa) · [无头 Linux](https://ramulus.dev/zh-CN/download/#portable-linux) · [从源码启动](#本地开发)
 
 ## 状态
 

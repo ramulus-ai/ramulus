@@ -1,6 +1,6 @@
 ---
 title: Einführung in Ramulus
-description: "Nutzen Sie Ramulus auf allen Geräten. Behalten Sie im Projektbaum den Überblick und koordinieren Sie mehrere Coding-Agenten in geteilten Ansichten."
+description: "Ramulus ist eine quelloffene Arbeitsumgebung für Coding-Agenten, Arbeitsbereiche und Git-Worktrees auf mehreren Geräten."
 section: getting-started
 order: 1
 ---
@@ -9,17 +9,20 @@ order: 1
 
 [English](../en/index.md)
 
-**Ramulus ist eine Arbeitsumgebung für Coding-Agenten auf Ihrem eigenen Rechner.** Starten Sie eine Aufgabe am Smartphone, prüfen Sie die Änderungen im Browser und setzen Sie das Gespräch am Desktop fort. Unter iOS und Android, am Desktop und im Web können Sie Befehle ausführen, mit Dateien arbeiten, Aufgaben verteilen und Aktionen freigeben.
+**Ramulus** führt Agenten und Terminals auf dem eigenen Rechner aus. Desktop, iOS, Android und Web teilen Projekte und Gespräche. Alle vier unterstützen Befehle, Dateizugriff, Git-Diffs und Freigaben.
 
 Sie können [eine lokale PWA mit npm starten](getting-started/quickstart.md#npm), einen Computer auf [ramulus.app](https://ramulus.app) koppeln oder die Desktop-App herunterladen. Projekte und Agents laufen auf dem verbundenen Computer.
 
-## Warum Ramulus
+## Funktionen der Arbeitsumgebung
 
-- **Ein Projektbaum, mehrere Ansichten.** In der linken Seitenleiste sind Arbeitsbereiche und Git-Worktrees nach Projekt geordnet. Klappen Sie einen Agenten auf, um Teilaufgaben, Browsersitzungen und Terminals zu sehen. Ordnen Sie Gespräch, Diff und Testergebnisse nebeneinander an. Auf dem Smartphone stehen zwei Bereiche im Hochformat untereinander und bei ausreichender Breite im Querformat nebeneinander.
-- **Aufgaben nach Abhängigkeiten planen.** Ein Agent koordiniert das Release und verteilt Tests und Versionshinweise auf getrennte Arbeitsbereiche. Der Testagent kann die Arbeit nach Plattform weiter aufteilen. Verbinden Sie im Orchestrierungsgraphen beide Testläufe mit der Abschlussprüfung. Diese beginnt, sobald beide Ergebnisse vorliegen. Separate Worktrees halten parallele Änderungen auseinander.
-- **Vertraute Werkzeuge behalten.** Ramulus bindet mehr als 20 Agenten wie Codex, Claude Code und Gemini CLI über ihre eigenen Kommandozeilen und Protokolle ein. Konten und Freigabeabläufe bleiben erhalten. Integrierte Skills werden standardmäßig aus privaten Sitzungsverzeichnissen geladen.
-- **Erweiterungen gezielt zuweisen.** In der Bibliothek weisen Sie Skills, MCP-Server und Anweisungen einzelnen Agenten und Arbeitsbereichen zu. Die native Synchronisierung ist standardmäßig aktiv und schreibt verwaltete Einträge in die Konfigurationsdateien der Werkzeuge. Sie können die Zuweisungen vorab prüfen, Konflikte lösen, Sicherungen wiederherstellen und die Synchronisierung abschalten.
-- **Zusehen und bei Bedarf übernehmen.** Mit Computer Use bedienen Agenten freigegebene Fenster. Ramulus Browser prüft Webseiten. Mit Generative UI (GenUI) erkunden Sie Testergebnisse und vergleichen Optionen direkt in interaktiven Karten, die im Chat in einer Sandbox laufen.
+- **Projektbaum** — Die linke Seitenleiste ordnet Arbeitsbereiche und Git-Worktrees nach Projekt. Unter jedem Agenten stehen seine Unteragenten, Browsersitzungen und Terminals.
+- **Geteilte Ansicht** — Gespräch, Diff und Testergebnisse lassen sich gleichzeitig anzeigen. Auf dem Smartphone stehen zwei Bereiche im Hochformat untereinander und bei ausreichender Breite im Querformat nebeneinander.
+- **Orchestrierung** — Agenten können Teilaufgaben über Arbeitsbereiche hinweg weiterdelegieren. Der Orchestrierungsgraph legt die Reihenfolge anhand von Abhängigkeiten fest. Unabhängige Zweige können parallel laufen.
+- **Native Anbindung** — Ramulus unterstützt mindestens 21 Agenten wie Codex, Claude Code und Gemini CLI über ihre eigenen Kommandozeilen und Protokolle. Bestehende Konten und Freigabeverfahren bleiben erhalten.
+- **Erweiterungen** — Integrierte Skills werden standardmäßig aus privaten Sitzungsverzeichnissen geladen. In der Bibliothek lassen sich Skills, MCP-Server und Anweisungen nach Arbeitsbereich und Agent zuweisen.
+- **Native Synchronisierung** — Die standardmäßig aktive Funktion schreibt verwaltete Einträge in die Konfigurationsdateien der Werkzeuge. Sie unterstützt Vorschau, Konfliktprüfung und Wiederherstellung von Sicherungen und lässt sich abschalten.
+- **Browser und Computer Use** — Agenten können Webseiten prüfen und freigegebene Fenster bedienen. Nutzer können die Steuerung übernehmen.
+- **Generative UI (GenUI)** — Interaktive Diagramme, Vergleiche und Formulare laufen in isolierten Karten im Gespräch.
 
 ## Wählen Sie Ihren Einstieg
 

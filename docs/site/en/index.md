@@ -1,6 +1,6 @@
 ---
 title: Introduction to Ramulus
-description: "Start coding on any device, follow one project tree and split the work across agents with Ramulus, an open-source workbench."
+description: "Ramulus is an open-source workbench for managing coding agents, workspaces and Git worktrees across devices."
 section: getting-started
 order: 1
 ---
@@ -9,17 +9,20 @@ order: 1
 
 [简体中文](../zh-CN/index.md)
 
-**Ramulus is a local-first workbench for coding agents.** Start a task on your phone, review a diff in a browser and continue on your desktop. Desktop, iOS, Android and the web share the same core tools for running commands, working with files, directing agents and approving actions.
+**Ramulus** runs agents and terminals on a computer you control. Desktop, iOS, Android and web clients share the same projects, conversations, commands, file access, Git diffs and approvals.
 
 Start with [npm and a local PWA](getting-started/quickstart.md#npm), open [ramulus.app](https://ramulus.app) to connect a computer, or download Desktop. Projects and Agents run on the computer you connect.
 
-## What makes Ramulus different
+## Workbench features
 
-- **One tree, multiple panes.** The left sidebar groups workspaces and Git worktrees by project. Expand an agent to find its subtasks, browser sessions and terminals. Split the view to follow a conversation, diff and test run together. On a phone, stack two panes in portrait or place them side by side in wide landscape.
-- **Schedule work by dependency.** Let one agent plan a release and delegate testing and release notes to separate workspaces. The testing agent can delegate again by platform. In the Orchestration graph, connect both runs to a final review so it waits for both results. Use separate worktrees for parallel edits.
-- **Keep your native tools.** Ramulus integrates with 21+ agents, including Codex, Claude Code and Gemini CLI, through their native CLIs and protocols. Keep your existing accounts and approvals. Built-in skills load from private session directories by default.
-- **Choose what to share.** In Library, assign skills, MCP servers and instructions by agent and workspace. Native Sync is on by default and writes managed entries to native configuration files. You can preview assignments, resolve conflicts, restore backups or turn sync off.
-- **Watch and take over.** Built-in Computer Use lets agents operate authorized windows. Ramulus Browser checks web pages. With Generative UI (GenUI), you can explore a test report or compare options in an interactive, sandboxed card in the conversation.
+- **Project tree** — The left sidebar groups workspaces and Git worktrees by project. Each agent lists its child agents, browser sessions and terminals.
+- **Split panes** — Conversations, diffs and test output can stay open together. Phones support two panes, stacked in portrait or side by side in wide landscape.
+- **Orchestration** — Agents can delegate recursively across workspaces. The Orchestration graph schedules tasks by dependency. Independent branches can run in parallel.
+- **Native integrations** — Ramulus uses the CLIs and protocols of 21+ agents, including Codex, Claude Code and Gemini CLI. Existing accounts and approvals still apply.
+- **Extension scope** — Built-in skills load from private session directories by default. Skills, MCP servers and instructions can be assigned to individual agents and workspaces.
+- **Native Sync** — Enabled by default, it writes managed entries to native configuration files. Assignment previews, conflict checks, backups and a switch to disable sync are available.
+- **Browser and Computer Use** — Agents can inspect web pages and operate authorized desktop windows. You can take over a session.
+- **Generative UI (GenUI)** — Sandboxed cards display interactive charts, comparisons and forms in the conversation.
 
 ## Choose your path
 

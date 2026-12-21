@@ -1,6 +1,6 @@
 ---
 title: Introdução ao Ramulus
-description: "Use o Ramulus em todos os seus dispositivos. Organize os agentes de programação na árvore de projetos e acompanhe várias tarefas em painéis lado a lado."
+description: "O Ramulus é um ambiente de desenvolvimento de código aberto para gerenciar agentes de programação, espaços de trabalho e árvores do Git em vários dispositivos."
 section: getting-started
 order: 1
 ---
@@ -9,17 +9,20 @@ order: 1
 
 [English](../en/index.md)
 
-**O Ramulus é um ambiente de trabalho local para agentes de programação.** Inicie uma tarefa no celular, revise as alterações no navegador e retome a conversa no computador. No aplicativo para desktop, no iOS, no Android e na web, você pode executar comandos, trabalhar com arquivos, distribuir tarefas e aprovar ações.
+**O Ramulus** executa agentes e terminais no seu computador. Os aplicativos para desktop, iOS, Android e web compartilham projetos e conversas. Todos permitem executar comandos, trabalhar com arquivos, revisar alterações do Git e aprovar ações.
 
 Você pode [iniciar um PWA local com npm](getting-started/quickstart.md#npm), parear um computador em [ramulus.app](https://ramulus.app) ou baixar o aplicativo para desktop. Os projetos e Agents são executados no computador conectado.
 
-## Por que o Ramulus
+## Recursos do ambiente de trabalho
 
-- **Uma árvore de projetos, vários painéis.** A barra lateral esquerda agrupa espaços de trabalho e árvores de trabalho do Git por projeto. Expanda um agente para ver suas subtarefas, sessões do navegador e terminais. Divida a tela para acompanhar a conversa, as alterações no código e os resultados dos testes ao mesmo tempo. No celular, os dois painéis ficam um acima do outro na vertical ou lado a lado na horizontal, se houver espaço.
-- **Agendamento por dependências.** Um agente coordena o lançamento e distribui os testes e a redação das notas da versão entre espaços de trabalho distintos. O agente de testes pode delegar as tarefas por plataforma. No grafo de orquestração, conecte os dois testes à revisão final para que ela aguarde ambos os resultados. Use árvores de trabalho separadas para isolar as alterações em paralelo.
-- **Suas ferramentas de sempre.** O Ramulus integra pelo menos 21 agentes, entre eles Codex, Claude Code e Gemini CLI, por meio das interfaces de linha de comando e dos protocolos de cada um. Você mantém suas contas e seus fluxos de aprovação. Por padrão, as habilidades integradas são carregadas de diretórios privados de cada sessão.
-- **Você escolhe onde usar as extensões.** Na biblioteca, atribua habilidades, servidores MCP e instruções por agente e espaço de trabalho. A sincronização nativa vem ativada e grava as entradas gerenciadas nos arquivos de configuração das ferramentas. Você pode visualizar as atribuições, resolver conflitos, restaurar backups ou desativar a sincronização.
-- **Acompanhe e assuma o controle.** Com o Computer Use, os agentes operam as janelas autorizadas. O Ramulus Browser permite verificar páginas da web. Com a interface generativa (GenUI), explore relatórios de testes e compare opções em cartões interativos executados em um ambiente isolado na própria conversa.
+- **Árvore de projetos** — A barra lateral esquerda agrupa os espaços e as árvores de trabalho do Git por projeto. Cada agente exibe seus subagentes, sessões do navegador e terminais.
+- **Tela dividida** — É possível acompanhar a conversa, as alterações e os testes ao mesmo tempo. No celular, os dois painéis ficam um acima do outro na vertical ou lado a lado na horizontal, se houver espaço.
+- **Orquestração** — Os agentes podem delegar tarefas de forma recursiva entre espaços de trabalho. O grafo de orquestração define a ordem de execução de acordo com as dependências. Ramos independentes podem ser executados em paralelo.
+- **Integrações nativas** — O Ramulus integra pelo menos 21 agentes, como Codex, Claude Code e Gemini CLI, por meio das interfaces de linha de comando e dos protocolos de cada um. As contas e os fluxos de aprovação são mantidos.
+- **Extensões** — Por padrão, as habilidades integradas são carregadas de diretórios privados de cada sessão. A biblioteca permite atribuir habilidades, servidores MCP e instruções por agente e espaço de trabalho.
+- **Sincronização nativa** — Vem ativada por padrão e grava as entradas gerenciadas nos arquivos de configuração das ferramentas. É possível visualizar as atribuições, verificar conflitos, restaurar backups e desativar a sincronização.
+- **Navegador e Computer Use** — Os agentes podem verificar páginas da web e operar janelas autorizadas. O usuário pode assumir o controle.
+- **Interface generativa (GenUI)** — Cartões interativos em ambiente isolado exibem gráficos, comparações e formulários na conversa.
 
 ## Escolha seu caminho
 
