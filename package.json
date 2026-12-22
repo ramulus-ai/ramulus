@@ -14,7 +14,13 @@
   "packageManager": "pnpm@10.28.1",
   "pnpm": {
     "overrides": {
-      "electron-updater>semver": "7.8.6"
+      "electron-updater>semver": "7.8.6",
+      "@capacitor/cli>plist": "5.2.2",
+      "native-run>plist": "5.2.2",
+      "simple-plist>plist": "5.2.2"
+    },
+    "patchedDependencies": {
+      "plist@5.2.2": "patches/plist@5.2.2.patch"
     }
   },
   "engines": {
