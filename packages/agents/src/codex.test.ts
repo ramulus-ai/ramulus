@@ -945,6 +945,7 @@ rl.on("line", (line) => {
       fork: true,
       forkFromTurn: true,
       forkMaterialization: "eager",
+      warmFork: false,
     });
 
     // Head fork sends excludeTurns: true and deferGoalContinuation: true without lastTurnId.

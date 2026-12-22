@@ -106,6 +106,9 @@ const codexCapabilities: AgentCapabilities = {
   fork: true,
   forkFromTurn: true,
   forkMaterialization: "eager",
+  // Codex keeps the forked thread writer in the creating app-server until that process closes.
+  // Host must use the detached fork path and await shutdown before another session resumes it.
+  warmFork: false,
   portableCwdFork: true,
   modelCatalog: true,
   skillInjectionMode: "native-root",
