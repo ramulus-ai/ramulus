@@ -15,9 +15,7 @@
   "pnpm": {
     "overrides": {
       "electron-updater>semver": "7.8.6",
-      "@capacitor/cli>plist": "5.2.2",
-      "native-run>plist": "5.2.2",
-      "simple-plist>plist": "5.2.2"
+      "plist@3": "5.2.2"
     },
     "patchedDependencies": {
       "plist@5.2.2": "patches/plist@5.2.2.patch"
