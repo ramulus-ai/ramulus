@@ -150,9 +150,9 @@ export function VoiceSettingsPage({
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [savedKey, setSavedKey] = useState<string | null>(null);
   const [installingRuntime, setInstallingRuntime] = useState(false);
-  const [downloadingId, setDownloadingId] = useState<LocalSttModelId | null>(null);
+  const [downloadingIds, setDownloadingIds] = useState<Set<LocalSttModelId>>(() => new Set());
   const [deletingId, setDeletingId] = useState<LocalSttModelId | null>(null);
-  const [downloadingTtsId, setDownloadingTtsId] = useState<LocalTtsModelId | null>(null);
+  const [downloadingTtsIds, setDownloadingTtsIds] = useState<Set<LocalTtsModelId>>(() => new Set());
   const [deletingTtsId, setDeletingTtsId] = useState<LocalTtsModelId | null>(null);
   const [voices, setVoices] = useState<SystemVoiceOption[]>(() => readSpeechVoices());
   const [qwenStyleDraft, setQwenStyleDraft] = useState<string>(() => status?.config.ttsQwenStyle ?? "");
@@ -169,6 +169,8 @@ export function VoiceSettingsPage({
       qwenStyleHostRef.current = effectiveKey;
       qwenStyleFocusedRef.current = false;
       trackedTasksRef.current.clear();
+      setDownloadingIds(new Set());
+      setDownloadingTtsIds(new Set());
       setSttTestResult(null);
     }
     if (!qwenStyleFocusedRef.current) setQwenStyleDraft(serverQwenStyle);
@@ -256,7 +258,12 @@ export function VoiceSettingsPage({
           const model = next.models.find((m) => m.id === modelId);
           if (model && !model.downloading) {
             tracked.delete(key);
-            setDownloadingId((cur) => (cur === modelId ? null : cur));
+            setDownloadingIds((current) => {
+              if (!current.has(modelId as LocalSttModelId)) return current;
+              const next = new Set(current);
+              next.delete(modelId as LocalSttModelId);
+              return next;
+            });
             if (model.installed) {
               api.overlays.toast(t("voice.downloadDone", { name: task.label }), { kind: "ok" });
             } else if (model.error) {
@@ -273,7 +280,12 @@ export function VoiceSettingsPage({
           const model = next.ttsModels.find((m) => m.id === modelId);
           if (model && !model.downloading) {
             tracked.delete(key);
-            setDownloadingTtsId((cur) => (cur === modelId ? null : cur));
+            setDownloadingTtsIds((current) => {
+              if (!current.has(modelId as LocalTtsModelId)) return current;
+              const next = new Set(current);
+              next.delete(modelId as LocalTtsModelId);
+              return next;
+            });
             if (model.installed) {
               api.overlays.toast(t("voice.downloadDone", { name: task.label }), { kind: "ok" });
             } else if (model.error) {
@@ -340,8 +352,8 @@ export function VoiceSettingsPage({
 
   const anyBusy = Boolean(
     installingRuntime ||
-      downloadingId ||
-      downloadingTtsId ||
+      downloadingIds.size > 0 ||
+      downloadingTtsIds.size > 0 ||
       status?.sherpaRuntime.installing ||
       status?.models.some((m) => m.downloading) ||
       status?.ttsModels.some((m) => m.downloading),
@@ -455,9 +467,13 @@ export function VoiceSettingsPage({
   };
 
   const handleDownload = async (model: LocalSttModelStatus) => {
-    if (!targetClient.downloadVoiceModel || downloadingId || !canEdit) return;
+    if (!targetClient.downloadVoiceModel || downloadingIds.has(model.id) || model.downloading || !canEdit) return;
     const label = t(`voice.model.${model.id}.name`);
-    setDownloadingId(model.id);
+    setDownloadingIds((current) => {
+      const next = new Set(current);
+      next.add(model.id);
+      return next;
+    });
     setStatus((prev) =>
       prev
         ? {
@@ -486,13 +502,21 @@ export function VoiceSettingsPage({
         return;
       }
       api.overlays.toast(t("voice.downloadDone", { name: label }), { kind: "ok" });
-      setDownloadingId(null);
+      setDownloadingIds((current) => {
+        const next = new Set(current);
+        next.delete(model.id);
+        return next;
+      });
       void loadStatus(true);
     } catch (err) {
       if (!mountedRef.current) return;
       const reason = formatUserError(err, t);
       api.overlays.toast(t("voice.downloadFailed", { name: label, message: reason }), { kind: "err" });
-      setDownloadingId(null);
+      setDownloadingIds((current) => {
+        const next = new Set(current);
+        next.delete(model.id);
+        return next;
+      });
       void loadStatus(true);
     }
   };
@@ -527,9 +551,13 @@ export function VoiceSettingsPage({
   };
 
   const handleDownloadTts = async (model: LocalTtsModelStatus) => {
-    if (!targetClient.downloadTtsModel || downloadingTtsId || !canEdit) return;
+    if (!targetClient.downloadTtsModel || downloadingTtsIds.has(model.id) || model.downloading || !canEdit) return;
     const label = t(`voice.ttsModel.${model.id}.name`);
-    setDownloadingTtsId(model.id);
+    setDownloadingTtsIds((current) => {
+      const next = new Set(current);
+      next.add(model.id);
+      return next;
+    });
     setStatus((prev) =>
       prev
         ? {
@@ -560,12 +588,20 @@ export function VoiceSettingsPage({
         return;
       }
       api.overlays.toast(t("voice.downloadDone", { name: label }), { kind: "ok" });
-      setDownloadingTtsId(null);
+      setDownloadingTtsIds((current) => {
+        const next = new Set(current);
+        next.delete(model.id);
+        return next;
+      });
       void loadStatus(true);
     } catch (err) {
       if (!mountedRef.current) return;
       api.overlays.toast(t("voice.downloadFailed", { name: label, message: formatUserError(err, t) }), { kind: "err" });
-      setDownloadingTtsId(null);
+      setDownloadingTtsIds((current) => {
+        const next = new Set(current);
+        next.delete(model.id);
+        return next;
+      });
       void loadStatus(true);
     }
   };
@@ -681,14 +717,14 @@ export function VoiceSettingsPage({
           ? "hotwords"
           : "normalize";
   const recommendedSttModel = models.find((m) => m.recommended) ?? models[0] ?? null;
-  const anySttDownloading = Boolean(downloadingId) || models.some((m) => m.downloading);
+  const anySttDownloading = downloadingIds.size > 0 || models.some((m) => m.downloading);
 
   const installedTtsModels = ttsModels.filter((m) => m.installed);
   const installedTtsCount = installedTtsModels.length;
   const activeTtsModel =
     installedTtsModels.find((m) => m.id === config.ttsLocalModelId) ?? installedTtsModels[0] ?? null;
   const recommendedTtsModel = ttsModels.find((m) => m.recommended) ?? ttsModels[0] ?? null;
-  const anyTtsDownloading = Boolean(downloadingTtsId) || ttsModels.some((m) => m.downloading);
+  const anyTtsDownloading = downloadingTtsIds.size > 0 || ttsModels.some((m) => m.downloading);
 
   const effectiveLocalTtsModelId = activeTtsModel?.id ?? config.ttsLocalModelId;
   const hasLocalSpeakers =
@@ -1126,7 +1162,7 @@ export function VoiceSettingsPage({
               >
                 <div className="voice-models-list">
                   {models.map((model) => {
-                    const isBusyDownloading = downloadingId === model.id || model.downloading;
+                    const isBusyDownloading = downloadingIds.has(model.id) || model.downloading;
                     const isDeleting = deletingId === model.id;
                     const pct = Math.max(0, Math.min(100, Math.round(model.progressPercent)));
                     return (
@@ -1193,7 +1229,7 @@ export function VoiceSettingsPage({
                             <button
                               type="button"
                               className="btn sm"
-                              disabled={!canEdit || Boolean(downloadingId) || isBusyDownloading}
+                              disabled={!canEdit || isBusyDownloading}
                               onClick={() => void handleDownload(model)}
                             >
                               {isBusyDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
@@ -1215,7 +1251,7 @@ export function VoiceSettingsPage({
                               <button
                                 type="button"
                                 className="btn sm danger ghost"
-                                disabled={!canEdit || isDeleting || Boolean(downloadingId)}
+                                disabled={!canEdit || isDeleting || anySttDownloading}
                                 onClick={() => void handleDelete(model)}
                               >
                                 <Icon name="trash" cls="xs" />
@@ -1555,7 +1591,7 @@ export function VoiceSettingsPage({
                   >
                     <div className="voice-models-list">
                       {ttsModels.map((model) => {
-                        const isBusyDownloading = downloadingTtsId === model.id || model.downloading;
+                        const isBusyDownloading = downloadingTtsIds.has(model.id) || model.downloading;
                         const isDeleting = deletingTtsId === model.id;
                         const pct = Math.max(0, Math.min(100, Math.round(model.progressPercent)));
                         return (
@@ -1618,7 +1654,7 @@ export function VoiceSettingsPage({
                                 <button
                                   type="button"
                                   className="btn sm"
-                                  disabled={!canEdit || Boolean(downloadingTtsId) || isBusyDownloading}
+                                  disabled={!canEdit || isBusyDownloading}
                                   onClick={() => void handleDownloadTts(model)}
                                 >
                                   {isBusyDownloading ? <span className="spin" /> : <Icon name="download" cls="xs" />}
@@ -1640,7 +1676,7 @@ export function VoiceSettingsPage({
                                   <button
                                     type="button"
                                     className="btn sm danger ghost"
-                                    disabled={!canEdit || isDeleting || Boolean(downloadingTtsId)}
+                                    disabled={!canEdit || isDeleting || anyTtsDownloading}
                                     onClick={() => void handleDeleteTts(model)}
                                   >
                                     <Icon name="trash" cls="xs" />

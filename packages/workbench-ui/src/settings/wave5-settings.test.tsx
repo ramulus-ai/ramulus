@@ -173,6 +173,50 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
     }
   });
 
+  it("allows multiple offline STT model downloads to run at the same time", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    if (!fixture.downloadVoiceModel) throw new Error("Expected voice download method on fixture client");
+
+    let releaseDownloads!: () => void;
+    const downloadsReleased = new Promise<void>((resolve) => {
+      releaseDownloads = resolve;
+    });
+    const downloadSpy = vi.fn(async (...args: Parameters<NonNullable<HostClient["downloadVoiceModel"]>>) => {
+      await downloadsReleased;
+      return fixture.downloadVoiceModel!(...args);
+    });
+    const client: HostClient = { ...fixture, downloadVoiceModel: downloadSpy };
+    const app = mountWithClient(client);
+    try {
+      const dlg = await openSettingsPage("语音与朗读");
+      await within(dlg).findByText(/离线语音引擎就绪/);
+
+      const tinyCard = dlg.querySelector<HTMLElement>('[data-voice-model="whisper-tiny"]');
+      const baseCard = dlg.querySelector<HTMLElement>('[data-voice-model="whisper-base"]');
+      if (!tinyCard || !baseCard) throw new Error("Expected Whisper model cards");
+
+      fireEvent.click(within(tinyCard).getByRole("button", { name: "下载" }));
+      await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(1));
+
+      const baseDownload = within(baseCard).getByRole("button", { name: "下载" }) as HTMLButtonElement;
+      expect(baseDownload.disabled).toBe(false);
+      fireEvent.click(baseDownload);
+      await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(2));
+
+      const tinyDownloading = within(tinyCard).getByRole("button", { name: "下载中…" }) as HTMLButtonElement;
+      const baseDownloading = within(baseCard).getByRole("button", { name: "下载中…" }) as HTMLButtonElement;
+      expect(tinyDownloading.disabled).toBe(true);
+      expect(baseDownloading.disabled).toBe(true);
+      releaseDownloads();
+      await waitFor(() => expect(within(tinyCard).queryByText("未下载")).toBeNull());
+      await waitFor(() => expect(within(baseCard).queryByText("未下载")).toBeNull());
+    } finally {
+      releaseDownloads();
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("shows a calm read-only notice on HTTP 403 in VoiceSettingsPage", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const client: HostClient = {
