@@ -2,8 +2,6 @@
 
 [English](README.md)
 
-Android 投屏使用 Host 已安装的 Android Platform Tools。`/api/adb` 只接受回环连接上的本机操作员或同源浏览器操作员会话。工作区授权、配对设备、Agent 和 Relay 均无法访问连接的手机。Host 执行有时限的 ADB 命令，无需在手机上安装软件。旋转会关闭自动旋转，亮度调整会保留在设备上。
-
 已认证的非计量 Relay 会话启用穿透时，可在符合条件的附件和工作区预览区间 GET 上发送 `Want-Repr-Digest: sha-256=10`。Host 返回整个文件的 [RFC 9530 表示摘要](https://www.rfc-editor.org/rfc/rfc9530#section-3)。附件使用入库时的摘要。工作区预览按需从已授权的文件句柄分块读取，每块 64 KiB，发送前再次检查文件元数据和授权。普通读取不增加文件扫描。
 
 Node Host 可在已认证的 WebSocket 身份应答中声明支持更小的上传回补批次。对每个明确提出请求的文件流，Host 在开始读取请求体时检查当前 Relay 计量策略。计量链路、无法判断或旧客户端使用普通回补。此优化不更改文件大小上限、授权、撤权或存储校验。
@@ -103,6 +101,8 @@ pnpm host
 升级时，只有本 Host 已记录且未过期的会话可以从 `ramulus_session` 迁移。通过验证的同源请求将获得新名称的 Cookie，保留原会话身份和剩余有效期。浏览器回传新 Cookie 前，启动时的并行请求仍可完成。确认迁移、退出或撤权后，该会话的旧名称失效。若已提供的新 Cookie 无效，Host 不会回退到旧名称。
 
 ## 设备访问
+
+Android 投屏使用 Host 已安装的 Android Platform Tools。`/api/adb` 只接受回环连接上的本机操作员或同源浏览器操作员会话。工作区授权、配对设备、Agent 和 Relay 均无法访问连接的手机。Host 执行有时限的 ADB 命令，无需在手机上安装软件。旋转会关闭自动旋转，亮度调整会保留在设备上。
 
 [维护接口](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host) 允许本机操作者、已提权的同源浏览器，或明确授予 `hostMaintenance` 的完整范围管理员设备使用。设备请求需要校验 Host ID 和数据纪元，切换前再核对实时授权。普通 `Bearer`、Agent 和 Companion 令牌不能用于维护。已有设备默认关闭，移除 `admin` 时自动关闭。可选字段保存在现有授权 JSON 中，无需修改数据库结构。
 

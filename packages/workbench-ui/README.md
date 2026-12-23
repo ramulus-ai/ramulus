@@ -2,8 +2,6 @@
 
 [简体中文](README.zh-CN.md)
 
-Open **Device** from Sessions or the new tab menu on the local Host. Install Android Platform Tools and authorize USB or wireless debugging on the phone, then refresh. The viewer uses H.264 with a PNG fallback and pauses capture when hidden. Screenshots can reach the clipboard and a single visible chat composer.
-
 Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
 
 Streaming rows stop listening for text and tool-output deltas while their tab, page or native window is hidden. The client continues to collect updates. On return, the row displays the latest content immediately and animates new arrivals at the existing display cadence. A visible window keeps animating when another window has focus. Streaming code blocks release incremental parser state while hidden. Markdown stabilization and visual fence detection reuse complete lines, including ordinary code, and recheck partial delimiters and rewritten prefixes.
@@ -133,6 +131,8 @@ Tablet splits share the space above the keyboard. In a short vertical split, the
 Opening a named Settings destination through the shell starts its page and styles alongside the dialog import. The default Settings menu on a phone skips the General page preload. Navigation, focus and hover share the same module promise.
 
 Settings › Accounts and Usage & Budget share account cards with plan, identity, source, availability and reset windows. Opening Accounts from Usage keeps the selected Host and reuses its quota data. CLI sign-in, switching and logout remain scoped to native accounts. Settings › Accounts also runs silent file-only local multi-account discovery (`ProfileImportWizards.tsx`) with guided batch adoption and safe RT/setup-token import (including an Import card inside `AuthWizard`), manages heterogeneous Account Pools & Auto-Failover (`AccountPoolsSection.tsx`, with live quota bars, cooldown countdowns, probe and manual cooldown reset), and exposes active sticky pool leases and one-click `agent.switchAccount` controls in conversations and New Chat (`workbench/model/agent-auth.ts`).
+
+Open **Device** from Sessions or the new tab menu on the local Host. Install Android Platform Tools and authorize USB or wireless debugging on the phone, then refresh. The viewer uses H.264 with a PNG fallback and pauses capture when hidden. Screenshots can reach the clipboard and a single visible chat composer.
 
 The Computer Viewer uses the SDK's automatic route selection. It prefers WebRTC on remote direct routes and binary WebSocket on loopback when WebCodecs is available. A renderer without a working video decoder requests a WebRTC video track where available. The network menu offers separately authorized public direct and TURN trials. See [Viewer streaming](../../docs/en/architecture/viewer-streaming.md).
 

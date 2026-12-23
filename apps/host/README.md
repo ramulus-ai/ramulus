@@ -2,8 +2,6 @@
 
 [简体中文](README.zh-CN.md)
 
-Android mirroring uses an existing Android Platform Tools installation on the Host. The operator-only `/api/adb` routes require a loopback connection and a local operator or same-origin operator browser session. Workspace grants, paired devices, Agents and Relay cannot access attached phones. The Host launches bounded ADB commands without installing software on the phone. Rotation turns off automatic rotation and brightness changes persist on the device.
-
 On authenticated, unmetered Relay sessions with traversal enabled, a suffix GET for an eligible attachment or workspace preview can request `Want-Repr-Digest: sha-256=10`. The Host returns the complete file's [RFC 9530 representation digest](https://www.rfc-editor.org/rfc/rfc9530#section-3). Attachments use their stored hash. Workspace previews read the authorized file handle in 64 KiB chunks on demand and recheck its metadata and the grant before sending the response. Ordinary reads incur no extra file scan.
 
 A Node Host can advertise smaller upload credit batches in its authenticated WebSocket identity reply. For each file stream that requests them, the Host samples Relay metering when opening the request body. Metered links, unavailable policy and older clients retain ordinary credits. File size limits, authorization, revocation and storage validation still apply.
@@ -103,6 +101,8 @@ Browser pairing uses a host-only, HttpOnly, SameSite=Lax cookie whose name follo
 On upgrade, only unexpired sessions already recorded by this Host can migrate from `ramulus_session`. A successful same-origin request reissues the cookie with its remaining lifetime and the same session identity. Parallel startup requests can finish before the browser confirms the new cookie. Confirmation, logout or revocation retires the old name for that session. An invalid scoped cookie never falls back to the old name.
 
 ## Device access
+
+Android mirroring uses an existing Android Platform Tools installation on the Host. The operator-only `/api/adb` routes require a loopback connection and a local operator or same-origin operator browser session. Workspace grants, paired devices, Agents and Relay cannot access attached phones. The Host launches bounded ADB commands without installing software on the phone. Rotation turns off automatic rotation and brightness changes persist on the device.
 
 The [maintenance API](../../docs/en/architecture/host-continuity.md#web-host-maintenance) accepts a local operator, elevated same-origin browser or verified full-scope administrator device with an explicit `hostMaintenance` grant. It checks the Host ID and data epoch on device requests and checks live access again before switching. `Bearer`, Agent and Companion tokens do not authorize maintenance. Existing grants default to off. Removing `admin` clears the opt-in. The optional field lives in the existing grant JSON and requires no schema change.
 

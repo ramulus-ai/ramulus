@@ -2,8 +2,6 @@
 
 [English](README.md)
 
-可选的 `client.adb` 接口用于列出 Android 设备、读取 PNG 帧、打开可取消的 H.264 流并发送单次操作。客户端不会重放操作，Host 要求本机操作员权限。
-
 Node 对等 Host 通过 `RouteFetch.nativeDirect` 复用浏览器的候选交换、Host 身份验证、重试和选路逻辑。适配器负责 ICE 实现，并提供已认证的 Relay 身份用于绑定通道。即使对端收集完毕，本地仍可发送迟到的候选。ICE 停滞至少 3.2 秒且已等待八个参考往返时间后，每分钟最多提前重试一次。验证过的 UDP 中继可以支持这次重试。只有 WebSocket 时，双方还须完成候选交换，拥有同一地址族的映射或公网 IPv6 候选，且至少 2.5 秒没有新增候选。ICE 已接通时保留原协商时限。非流式 GET 或 HEAD 等待响应且多路复用回显也无应答时，SDK 可提前发起备用读取。不同通道的计量状态分别维护。
 
 增量候选交换每次只发一个请求。新候选可以提前唤起空轮询，不能跳过失败退避或 `Retry-After`。权限或实例不符时终止本次直连。若对端声明增量支持却没有返回会话标识，或候选接口返回 404、405、501，先保留初始候选继续尝试。若检查停滞，可在重新验证授权后按同一提前重试额度改用非增量提议。换网或更换连接时重新判断支持情况。单次缺少 STUN 映射时，前台在约 30 秒后再检查一次，连续失败才进入十分钟退避。
@@ -216,6 +214,8 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 `listHostExtensions()` 读取 Host 注册的版本化 Agent 与 Computer 扩展。`getSystemDoctor()` 与 `installManagedRuntime()` 用于检查 Host 环境诊断并触发托管运行时安装（`SystemDoctorRoutes`）。令牌客户端同时暴露 `agentSoftware`、`agentAuth`、`vault`、`profiles` 与 `bindings`。`modelEffortOptions()` 读取单个 Workspace 与模型的原生推理深度选项，将两个标识符路由至所属 Host 并转发中止信号。
 
 走 Relay 时，`setPublicDirect` 和 `setManagedTurn` 分别表示本次观看的两种授权。SDK 等待控制通道和首帧解码就绪后才替换 HTTP。协商期限内，按键释放和待确认的输入仍走原链路。尝试失败或取消时继续使用原 HTTP 链路。若已建立的直连视频在前台且没有未结束的输入时断开，SDK 先恢复 HTTP，再尝试申请新直连票据。每次观看授权最多自动恢复一次，不会自动申请托管 TURN。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
+
+可选的 `client.adb` 接口用于列出 Android 设备、读取 PNG 帧、打开可取消的 H.264 流并发送单次操作。客户端不会重放操作，Host 要求本机操作员权限。
 
 `client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
 

@@ -2,8 +2,6 @@
 
 [简体中文](README.zh-CN.md)
 
-The optional `client.adb` interface lists Android devices, reads PNG frames, opens a cancellable H.264 stream and sends individual actions without replay. The Host enforces local operator access.
-
 Node Peer Hosts supply `RouteFetch.nativeDirect` to run the same candidate exchange, Host verification, retry and selection logic as browsers. The adapter owns its ICE implementation and supplies the authenticated Relay identity for the channel binding. Local candidates can still arrive after the remote gathering phase ends. A stalled ICE search can retry early once per minute after at least 3.2 seconds and eight reference round trips. A verified UDP fallback allows this retry. With only WebSocket, both sides must also have finished exchanging candidates, have compatible mapped or global IPv6 addresses and have seen no new candidate for 2.5 seconds. A connected ICE pair keeps its normal negotiation deadline. An unanswered mux echo can advance the standby read for a pending non-streaming GET or HEAD. The SDK keeps the metering state of each verified channel separate.
 
 The SDK sends one candidate request at a time. New candidates can preempt an empty poll but respect backoff and `Retry-After`. Authorization or instance rejection ends the attempt. If a Host advertises trickle ICE but omits the session ID or returns 404, 405 or 501 on the candidate endpoint, initial candidates remain eligible. A stalled attempt can use the same early retry allowance for a non-trickle offer after reauthorization. A new connection or network change resets this preference. A missing STUN mapping gets one foreground recheck after about 30 seconds before the ten-minute backoff.
@@ -216,6 +214,8 @@ Snapshot, conversation, and durable SSE event decoding uses `@ramulus/core`'s re
 `listHostExtensions()` reads the Host's versioned Agent and Computer registrations. `getSystemDoctor()` and `installManagedRuntime()` inspect Host environment diagnostics and trigger managed runtime installations (`SystemDoctorRoutes`). The token client also exposes `agentSoftware`, `agentAuth`, `vault`, `profiles`, and `bindings`. `modelEffortOptions()` reads native options for one Workspace and model, routing both identifiers to their owning Host and forwarding the abort signal.
 
 On Relay, `setPublicDirect` and `setManagedTurn` represent separate per-view consent. The SDK keeps HTTP until the control channel and first decoded frame are ready. Held keys and pending inputs finish on the current sender within the negotiation deadline. Failed or cancelled attempts leave HTTP active. If established direct media drops while the foreground viewer is idle, the SDK restores HTTP and can request one fresh direct ticket per opt-in. This recovery never requests managed TURN. See [Viewer streaming](../../docs/en/architecture/viewer-streaming.md).
+
+The optional `client.adb` interface lists Android devices, reads PNG frames, opens a cancellable H.264 stream and sends individual actions without replay. The Host enforces local operator access.
 
 `client.computer` exposes Computer Control V2 REST APIs and 3-path adaptive streaming (`local_ws`, `webrtc`, `relay_abr`) with deterministic error/abort teardown of `RTCPeerConnection` and `WebSocket` handles, bounded compacted 32 MiB HTTP relay buffers with read timeouts, and ~20 Hz latest-wins cursor pose throttling on `relay_abr`.
 
