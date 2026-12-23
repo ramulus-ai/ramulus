@@ -106,6 +106,8 @@ On upgrade, only unexpired sessions already recorded by this Host can migrate fr
 
 ## Device access
 
+Android mirroring uses an existing Android Platform Tools installation on the Host. The operator-only `/api/adb` routes require a loopback connection and a local operator or same-origin operator browser session. Workspace grants, paired devices, Agents and Relay cannot access attached phones. The Host launches bounded ADB commands without installing software on the phone. Rotation turns off automatic rotation and brightness changes persist on the device.
+
 The [maintenance API](../../docs/en/architecture/host-continuity.md#web-host-maintenance) accepts a local operator, elevated same-origin browser or verified full-scope administrator device with an explicit `hostMaintenance` grant. It checks the Host ID and data epoch on device requests and checks live access again before switching. `Bearer`, Agent and Companion tokens do not authorize maintenance. Existing grants default to off. Removing `admin` clears the opt-in. The optional field lives in the existing grant JSON and requires no schema change.
 
 `--preflight-host-db` also reports the Host release version and Desktop compatibility protocol. The supervisor checks these values against the chosen build before stopping the live Host. A previous build must pass the same database check before recovery.

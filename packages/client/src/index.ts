@@ -1,4 +1,5 @@
 // Public entry for @ramulus/client. Responsibilities and boundaries: ../README.md
+export type { AdbClient, AdbDeviceAction, AdbDeviceInfo } from "./adb-client.ts";
 export * from "./browser-client.ts";
 export * from "./cloud-client.ts";
 export * from "./computer-client.ts";

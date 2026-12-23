@@ -219,6 +219,8 @@ Snapshot, conversation, and durable SSE event decoding uses `@ramulus/core`'s re
 
 On Relay, `setPublicDirect` and `setManagedTurn` represent separate per-view consent. The SDK keeps HTTP until the control channel and first decoded frame are ready. Held keys and pending inputs finish on the current sender within the negotiation deadline. Failed or cancelled attempts leave HTTP active. If established direct media drops while the foreground viewer is idle, the SDK restores HTTP and can request one fresh direct ticket per opt-in. This recovery never requests managed TURN. See [Viewer streaming](../../docs/en/architecture/viewer-streaming.md).
 
+The optional `client.adb` interface lists Android devices, reads PNG frames, opens a cancellable H.264 stream and sends individual actions without replay. The Host enforces local operator access.
+
 `client.computer` exposes Computer Control V2 REST APIs and 3-path adaptive streaming (`local_ws`, `webrtc`, `relay_abr`) with deterministic error/abort teardown of `RTCPeerConnection` and `WebSocket` handles, bounded compacted 32 MiB HTTP relay buffers with read timeouts, and ~20 Hz latest-wins cursor pose throttling on `relay_abr`.
 
 When opening a Computer or Live session through the Host directory, the selected Host and any scoped workspace and Agent IDs must agree. The primary Host is the default only when none is specified. After re-pairing, obtain a fresh `computerForHost(key)` client and select the target again.

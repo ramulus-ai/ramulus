@@ -229,6 +229,7 @@ import {
   visibleSpec,
   visibleWorkspace,
 } from "./connections/scope.ts";
+import { deviceHttpRoutes } from "./device/http.ts";
 import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extensions/policy-guard.ts";
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
@@ -506,6 +507,7 @@ function isOperatorOnlyRoute(path: string, method?: string): boolean {
     return true;
   }
   return [
+    "/api/adb",
     HostAccessRoutes.invitations,
     HostAccessRoutes.devices,
     HostAccessRoutes.connections,
@@ -5805,6 +5807,23 @@ export function createApp(
   app.use(`${BrowserRoutes.base}/*`, enforceRoutePolicy);
   app.route(ComputerRoutes.base, computerHttpRoutes(host, { relay }));
   app.route(BrowserRoutes.base, browserHttpRoutes(host, relay));
+  // ADB controls the Host's attached devices independently of any workspace grant.
+  app.use("/api/adb/*", enforceRoutePolicy);
+  app.use("/api/adb/*", async (c, next) => {
+    const access = c.get("access");
+    if (
+      relay ||
+      !isLoopback(c) ||
+      !access ||
+      access.externalPrincipal ||
+      (access.actorKind !== "local-operator" && access.actorKind !== "browser")
+    ) {
+      return auditDeny(c, 403, "operator_required", "Android device access requires a local Host operator");
+    }
+    return next();
+  });
+  app.post("/api/adb/:serial/action", limitBody(32 * 1024));
+  app.route("/api/adb", deviceHttpRoutes({ fail }));
   app.get("/api/workspaces/:id/dev-servers", async (c) => {
     const ws = localWorkspace(c.req.param("id"));
     if (!ws || !allowedWorkspace(c, host, ws.id)) return fail(c, 404, "not_found", "Workspace not found");

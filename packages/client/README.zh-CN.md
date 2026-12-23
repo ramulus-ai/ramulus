@@ -219,6 +219,8 @@ Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通�
 
 走 Relay 时，`setPublicDirect` 和 `setManagedTurn` 分别表示本次观看的两种授权。SDK 等待控制通道和首帧解码就绪后才替换 HTTP。协商期限内，按键释放和待确认的输入仍走原链路。尝试失败或取消时继续使用原 HTTP 链路。若已建立的直连视频在前台且没有未结束的输入时断开，SDK 先恢复 HTTP，再尝试申请新直连票据。每次观看授权最多自动恢复一次，不会自动申请托管 TURN。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
 
+可选的 `client.adb` 接口用于列出 Android 设备、读取 PNG 帧、打开可取消的 H.264 流并发送单次操作。客户端不会重放操作，Host 要求本机操作员权限。
+
 `client.computer` 暴露 Computer Control V2 REST API 以及三路径自适应流媒体（`local_ws`、`webrtc`、`relay_abr`），具备确定性的 `RTCPeerConnection` 与 `WebSocket` 错误/中止销毁机制、带读超时的有界压缩 32 MiB HTTP Relay 缓冲区，以及在 `relay_abr` 上约 20 Hz 的最新值优先光标位姿节流。
 
 通过 Host 目录打开电脑控制或实时协同会话时，所选 Host 必须与工作区和 Agent 标识中的 Host 一致。只有未指定任何归属时才默认使用主 Host。重新配对后，请重新获取 `computerForHost(key)` 客户端并再次选择目标。

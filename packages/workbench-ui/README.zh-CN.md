@@ -136,6 +136,8 @@ Agent 详情中，同一执行器的每个原生会话只显示一次，当前�
 
 Settings › Accounts 与 Usage & Budget 共享账号卡片，展示套餐、身份、来源、可用状态与重置周期。从 Usage 打开 Accounts 会保留当前选中的 Host 并复用其额度数据。CLI 登录、切换与登出保持限定于原生账号作用域。Settings › Accounts 同时内置仅扫文件目录的本机多账号静默发现、引导式批量纳管与安全 RT/长效令牌导入（`ProfileImportWizards.tsx`，并在 `AuthWizard` 中提供导入入口），提供异构账号池与自动切号管理（`AccountPoolsSection.tsx`，展示成员实时额度条、冷却倒计时、额度探测与解除冷却），并在对话页与新建会话中透出粘性账号池租约胶囊及一键 `agent.switchAccount` 切号菜单（`workbench/model/agent-auth.ts`）。
 
+在本机 Host 的会话面板或新建标签菜单中选择**设备**。安装 Android Platform Tools，在手机上授权 USB 或无线调试后刷新。查看器优先使用 H.264，必要时切换到 PNG，隐藏时暂停采集。截图可写入剪贴板并附加到唯一可见的对话输入框。
+
 Computer 查看器使用 SDK 自动选路。远程直连优先 WebRTC，回环地址在 WebCodecs 可用时优先二进制 WebSocket。渲染器无法解码视频时，会在支持 WebRTC 的环境请求视频轨道。网络菜单可分别授权公网直连与 TURN 试点，详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
 
 Computer 查看器绘制原尺寸画面后释放解码表面。降采样时保留一份源画面供缩放和截图，局部更新使用匹配的合成画面。短暂重连时保留末帧，并在画面边缘提示恢复状态。当前流绘制新帧、且控制租约有效后，才会恢复输入。撤权或切换目标会清空保留的画面。

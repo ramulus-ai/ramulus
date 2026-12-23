@@ -106,6 +106,8 @@ pnpm host
 
 ## 设备访问
 
+Android 投屏使用 Host 已安装的 Android Platform Tools。`/api/adb` 只接受回环连接上的本机操作员或同源浏览器操作员会话。工作区授权、配对设备、Agent 和 Relay 均无法访问连接的手机。Host 执行有时限的 ADB 命令，无需在手机上安装软件。旋转会关闭自动旋转，亮度调整会保留在设备上。
+
 [维护接口](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host) 允许本机操作者、已提权的同源浏览器，或明确授予 `hostMaintenance` 的完整范围管理员设备使用。设备请求需要校验 Host ID 和数据纪元，切换前再核对实时授权。普通 `Bearer`、Agent 和 Companion 令牌不能用于维护。已有设备默认关闭，移除 `admin` 时自动关闭。可选字段保存在现有授权 JSON 中，无需修改数据库结构。
 
 `--preflight-host-db` 还会报告 Host 发布版本和桌面兼容协议。监督进程会在停止当前 Host 前将其与所选构建核对。恢复前，上一个构建也必须通过数据库检查。
