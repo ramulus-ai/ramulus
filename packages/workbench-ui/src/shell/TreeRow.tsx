@@ -114,6 +114,30 @@ export function TreeRails({ rails }: { rails?: readonly Rail[] | undefined }) {
   );
 }
 
+export function treeRowKeyDown(
+  e: KeyboardEvent<HTMLDivElement>,
+  p: Pick<TreeRowProps, "onMove" | "onOpen" | "onToggle" | "expandable" | "open">,
+) {
+  if (e.target !== e.currentTarget) return;
+  if (e.altKey && p.onMove && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    e.preventDefault();
+    e.stopPropagation();
+    p.onMove(e.key === "ArrowUp" ? "up" : "down");
+    return;
+  }
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    if (p.onOpen) p.onOpen();
+    else p.onToggle?.();
+  } else if (e.key === "ArrowRight" && p.expandable && !p.open) {
+    e.preventDefault();
+    p.onToggle?.();
+  } else if (e.key === "ArrowLeft" && p.expandable && p.open) {
+    e.preventDefault();
+    p.onToggle?.();
+  }
+}
+
 export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   const t = useT();
   const shell = useContext(ShellContext);
@@ -164,26 +188,6 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     if (target.closest(".idtw button,.idtw[role=button],.hov,.tw,.row-chev")) return;
     if (p.onOpen) p.onOpen();
     else p.onToggle?.();
-  };
-  const key = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return;
-    if (e.altKey && p.onMove && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-      e.preventDefault();
-      e.stopPropagation();
-      p.onMove(e.key === "ArrowUp" ? "up" : "down");
-      return;
-    }
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      if (p.onOpen) p.onOpen();
-      else p.onToggle?.();
-    } else if (e.key === "ArrowRight" && p.expandable && !p.open) {
-      e.preventDefault();
-      p.onToggle?.();
-    } else if (e.key === "ArrowLeft" && p.expandable && p.open) {
-      e.preventDefault();
-      p.onToggle?.();
-    }
   };
   const toggleLabel = `${p.open ? t("tree.collapse") : t("tree.expand")}${p.title}`;
   const hasMeta = p.meta !== undefined && p.meta !== "" && p.meta !== null;
@@ -274,7 +278,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
       : undefined,
     onDragEnd: isDraggable ? p.onDragEnd : undefined,
     onClick: click,
-    onKeyDown: key,
+    onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => treeRowKeyDown(event, p),
     onContextMenu: p.onContextMenu,
     onPointerEnter: p.onPointerEnter,
     onPointerLeave: p.onPointerLeave,

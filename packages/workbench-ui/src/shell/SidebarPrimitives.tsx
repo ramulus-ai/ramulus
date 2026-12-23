@@ -4,10 +4,10 @@ import {
   Component,
   type CSSProperties,
   createRef,
+  memo,
   type ReactNode,
   useEffect,
   useLayoutEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -20,6 +20,17 @@ import { TreeRails } from "./TreeRow.tsx";
 const COLLAPSE_FALLBACK_MS = 250;
 const MAX_SLIDE_PX = 480;
 
+type BranchContent = ReactNode | (() => ReactNode);
+
+// A closing branch is inert. Keep its last committed rows in place through
+// the exit animation, then use fresh data if the user reverses the fold.
+const CollapseContent = memo(
+  function CollapseContent({ children }: { open: boolean; children: BranchContent }) {
+    return <div className="sb-collapse-inner">{typeof children === "function" ? children() : children}</div>;
+  },
+  (previous, next) => !next.open || previous.children === next.children,
+);
+
 /** Interruptible CSS-grid disclosure (`0fr` ↔ `1fr`) for sidebar tree branches. */
 export function SidebarCollapse({
   open,
@@ -29,7 +40,7 @@ export function SidebarCollapse({
   animateOnMount = false,
 }: {
   open: boolean;
-  children: ReactNode | (() => ReactNode);
+  children: BranchContent;
   className?: string;
   /** Skip the 2-rAF grid expand/collapse animation (used for bulk search/filter expansion bursts). */
   instant?: boolean;
@@ -85,11 +96,6 @@ export function SidebarCollapse({
     return () => clearTimeout(timer);
   }, [instant, mounted, open, shown]);
 
-  // Advancing the disclosure animation must not rebuild the whole branch.
-  const content = useMemo(
-    () => (!mounted ? null : typeof children === "function" ? children() : children),
-    [children, mounted],
-  );
   if (!mounted) return null;
 
   return (
@@ -104,7 +110,7 @@ export function SidebarCollapse({
         }
       }}
     >
-      <div className="sb-collapse-inner">{content}</div>
+      <CollapseContent open={open}>{children}</CollapseContent>
     </div>
   );
 }

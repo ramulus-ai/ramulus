@@ -136,6 +136,7 @@ function renderSidebar(
   seedAgents: Agent[],
   seedBrowsers: BrowserSession[] = [],
   workspaces = (root: Workspace) => [root],
+  onMount?: (list: HTMLDivElement | null) => void,
 ) {
   const project: Project = { id: "p-1", name: "Ramulus", personal: false, createdAt: 10 };
   const workspace: Workspace = {
@@ -183,7 +184,7 @@ function renderSidebar(
       <ShellContext.Provider value={api}>
         <div id="destination-sidebar">
           <WorkbenchSidebarTop />
-          <div className="sbb">
+          <div className="sbb" ref={onMount}>
             <WorkbenchSidebarBody />
           </div>
         </div>
@@ -438,6 +439,37 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     } finally {
       mark.mockRestore();
     }
+  });
+
+  it("paints long branches in two passes without losing titles, focus or the active ordering", () => {
+    const agents = Array.from({ length: 64 }, (_, i) =>
+      makeAgent({ id: String(i), title: `Task ${i}`, createdAt: 100 - i }),
+    );
+    agents.push(makeAgent({ id: "child", title: "Child", parentId: "62" }));
+    const onMount = vi.fn((list: HTMLDivElement | null) => {
+      if (!list) return;
+      const rows = list.querySelectorAll(".row.agent");
+      expect(rows).toHaveLength(65);
+      expect(list.querySelector('[data-node="a:0"] .amark')).toBeTruthy();
+      expect(list.querySelector('[data-node="a:62"] .row-chev')).toBeTruthy();
+      const tail = list.querySelector<HTMLElement>('[data-node="a:63"]')!;
+      expect(tail.querySelector(".amark")).toBeNull();
+      expect(tail.getAttribute("aria-label")).toContain("Task 63");
+      expect(tail.querySelector(".lbl")?.textContent).toBe("Task 63");
+      tail.tabIndex = 0;
+      tail.focus();
+    });
+    const { container, setAgents, rootAgentIds } = renderSidebar(agents, [], undefined, onMount);
+    expect(onMount).toHaveBeenCalled();
+    const tail = container.querySelector<HTMLElement>('[data-node="a:63"]')!;
+    expect(tail.querySelector(".amark")).toBeTruthy();
+    expect(tail.querySelector(".hov button")).toBeTruthy();
+    expect(document.activeElement).toBe(tail);
+    expect(tail.tabIndex).toBe(0);
+    act(() => setAgents(agents.map((a) => (a.id === "63" ? { ...a, pinned: true } : a))));
+    expect(rootAgentIds()[0]).toBe("63");
+    expect(container.querySelector('[data-node="a:63"]')).toBe(tail);
+    expect(document.activeElement).toBe(tail);
   });
 
   it("keeps unaffected sibling rows mounted and memoized when a late conversation is pinned", () => {

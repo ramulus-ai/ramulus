@@ -487,6 +487,9 @@ export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
   return <WorkspaceTree agents={sameRows ? deferred : agents} />;
 });
 
+// Cover a desktop sidebar at compact density before deferring offscreen leaf controls.
+const EAGER_AGENT_ROWS = 32;
+
 const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly Agent[] }) {
   const api = useShell();
   const t = useT();
@@ -1733,6 +1736,15 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
         ) : null}
         <SidebarAgentRow
           agent={agent}
+          deferDetails={
+            bucketPos >= EAGER_AGENT_ROWS &&
+            !filtering &&
+            !isSelfActive &&
+            !hasAttachedChildren &&
+            !agent.pinned &&
+            !agent.attention &&
+            !isFreshFork
+          }
           actions={agentRowActions}
           d={d}
           ancestors={ancestors}

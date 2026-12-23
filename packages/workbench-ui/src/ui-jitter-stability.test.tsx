@@ -134,6 +134,18 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
     }
   });
 
+  it("keeps the last branch inert during exit and picks up new children when the fold is reversed", () => {
+    const pending = vi.fn(() => <span>Pending</span>);
+    const { container, rerender } = render(<SidebarCollapse open>{() => <span>Before</span>}</SidebarCollapse>);
+    rerender(<SidebarCollapse open={false}>{pending}</SidebarCollapse>);
+    expect(pending).not.toHaveBeenCalled();
+    expect(container.textContent).toBe("Before");
+    expect(container.querySelector(".sb-collapse")?.hasAttribute("inert")).toBe(true);
+    rerender(<SidebarCollapse open>{() => <span>After</span>}</SidebarCollapse>);
+    expect(container.textContent).toBe("After");
+    expect(container.querySelector(".sb-collapse")?.hasAttribute("inert")).toBe(false);
+  });
+
   it("reads FLIP positions only for reorders and animates rows crossing the viewport", () => {
     const original = Element.prototype.animate;
     const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);

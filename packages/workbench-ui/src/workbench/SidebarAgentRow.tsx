@@ -1,11 +1,21 @@
 import type { Agent } from "@ramulus/core";
-import { type DragEvent, memo, useCallback, useLayoutEffect, useRef } from "react";
+import {
+  type CSSProperties,
+  type DragEvent,
+  memo,
+  type RefObject,
+  useCallback,
+  useDeferredValue,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { shallow } from "zustand/vanilla/shallow";
 import type { T } from "../i18n.tsx";
 import { AgentMark, ExecLogo, Icon } from "../icons.tsx";
 import { agentForList } from "../model/tree.ts";
 import { useShell } from "../shell/context.ts";
 import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
+import { treeRowKeyDown } from "../shell/TreeRow.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { agentMenuItems, forkLineageLabel } from "./actions.tsx";
 import { agentKey, graphKey } from "./keys.ts";
@@ -61,10 +71,14 @@ interface AgentRowProps {
   moveAgent: (dir: "up" | "down") => void;
 }
 
-// Sibling changes can affect keyboard moves without changing this row. Forward
-// commands to the committed tree, even while a deferred update is rendering.
-export function SidebarAgentRow(props: AgentRowProps) {
+export function SidebarAgentRow({ deferDetails, ...props }: AgentRowProps & { deferDetails: boolean }) {
+  // Yield the rest of a long branch after the first screen. This only affects
+  // the initial mount. An existing row never loses its controls on reorder.
+  const ready = useDeferredValue(true, deferDetails ? false : undefined);
+  const pending = deferDetails && !ready;
+  const restoreFocus = useRef<HTMLElement | null>(null);
   const { toggle, moveAgent, ancestors, collapsedSessions } = props;
+  // Move commands must use the committed sibling order, even during a deferred render.
   const committed = useRef({ toggle, moveAgent, ancestors, collapsedSessions });
   // Live title and URL changes are invisible in a collapsed session badge.
   const badge =
@@ -81,10 +95,80 @@ export function SidebarAgentRow(props: AgentRowProps) {
       : ancestors;
   useLayoutEffect(() => {
     committed.current = { toggle, moveAgent, ancestors: guides, collapsedSessions: badge };
+    // Arrow navigation can reach a title before its buttons have mounted.
+    if (restoreFocus.current && !pending) {
+      const row = restoreFocus.current.querySelector<HTMLElement>(":scope > .row");
+      restoreFocus.current = null;
+      if (row && document.activeElement === document.body) {
+        row.tabIndex = 0;
+        row.focus({ preventScroll: true });
+      }
+    }
   });
   const onToggle = useCallback((id: string) => committed.current.toggle(id), []);
   const onMove = useCallback((dir: "up" | "down") => committed.current.moveAgent(dir), []);
+  if (pending)
+    return (
+      <PendingLeaf
+        agent={props.agent}
+        d={props.d}
+        actions={props.actions}
+        attentionCount={props.attentionCount}
+        moveAgent={onMove}
+        restoreFocus={restoreFocus}
+      />
+    );
   return <AgentRowView {...props} collapsedSessions={badge} ancestors={guides} toggle={onToggle} moveAgent={onMove} />;
+}
+
+// Preserve the row pitch, accessible name and keyboard position without
+// constructing the preview, tree rails, status artwork or action buttons.
+function PendingLeaf({
+  agent,
+  d,
+  actions,
+  attentionCount,
+  moveAgent,
+  restoreFocus,
+}: Pick<AgentRowProps, "agent" | "d" | "actions" | "attentionCount" | "moveAgent"> & {
+  restoreFocus: RefObject<HTMLElement | null>;
+}) {
+  const api = useShell();
+  const open = () => api.openTab(agentKey(agent.id), { dest: "workbench" });
+  return (
+    <div
+      role="treeitem"
+      className={`row agent${d >= 3 ? " is-child" : ""}${d >= 4 ? " is-deep" : ""}`}
+      tabIndex={-1}
+      data-d={d}
+      data-node={`a:${agent.id}`}
+      data-leaf=""
+      aria-level={d + 1}
+      aria-label={actions.label.row(agentForList(agent), attentionCount)}
+      style={{ "--d": d } as CSSProperties}
+      onFocus={(event) => {
+        restoreFocus.current = event.currentTarget.parentElement;
+      }}
+      onBlur={() => {
+        restoreFocus.current = null;
+      }}
+      onClick={open}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        api.overlays.menu(event.currentTarget, agentMenuItems(api, agent), {
+          point: { x: event.clientX, y: event.clientY },
+        });
+      }}
+      onKeyDown={(event) => treeRowKeyDown(event, { onMove: moveAgent, onOpen: open })}
+    >
+      <span className="row-pill">
+        <span className="idtw" aria-hidden="true" />
+        <span className="lbl">
+          <span className="t">{agent.title}</span>
+        </span>
+      </span>
+    </div>
+  );
 }
 
 const AgentRowView = memo(function AgentRowView({
