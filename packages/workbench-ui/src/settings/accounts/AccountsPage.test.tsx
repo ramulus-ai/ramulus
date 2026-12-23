@@ -6,7 +6,13 @@ import {
   HostRequestError,
   type VaultClient,
 } from "@ramulus/client";
-import type { AgentProfile, ExecutorBinding, HostCredential, HostEvent } from "@ramulus/core";
+import {
+  type AgentProfile,
+  ConversationAssistanceSettings,
+  type ExecutorBinding,
+  type HostCredential,
+  type HostEvent,
+} from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/index.ts";
@@ -62,6 +68,151 @@ describe("Accounts, Vault, Local Service Discovery, Bindings & Isolated Profiles
       expect(getUsageSummary).not.toHaveBeenCalled();
     } finally {
       view.unmount();
+      base.dispose();
+    }
+  });
+
+  it("selects title and suggestion models from shared gateway catalogs and clears stale selections", async () => {
+    const base = createFixtureClient({ script: false, latencyMs: 0 });
+    const credentials: HostCredential[] = ["one", "two"].map((id) => ({
+      id,
+      label: id,
+      provider: "openai",
+      kind: "custom_gateway",
+      hint: "",
+      region: null,
+      headerNames: [],
+      verifyStatus: "ok",
+      lastVerifiedAt: 0,
+      createdAt: 0,
+      updatedAt: 0,
+      usedBy: [],
+      baseUrl: "http://127.0.0.1:9/v1",
+    }));
+    const models = vi.fn(async (id: string) =>
+      id === "one" ? ["provider/title", "provider/suggest", "模型/中文"] : ["other"],
+    );
+    const saveAssistance = vi.fn(async (value: ConversationAssistanceSettings) => value);
+    const vault = {
+      ...base.vault!,
+      getAssistance: async () => ConversationAssistanceSettings.parse({}),
+      saveAssistance,
+      list: async () => credentials,
+      models,
+    };
+    const store = createHostStore(
+      { ...base, vault, snapshot: async () => ({ ...(await base.snapshot()), vaultCredentials: credentials }) },
+      { treeCacheKey: null },
+    );
+    const view = render(<Workbench store={store} platform={{ kind: "desktop" }} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.keyDown(window, { key: ",", ctrlKey: true });
+      await vi.dynamicImportSettled();
+      fireEvent.click(await screen.findByText("会话标题与输入建议"));
+      const picker = within(view.container.querySelector<HTMLElement>('[data-setting="set.assistance"]')!);
+      const [title, suggest] = await picker.findAllByRole("combobox");
+      expect(models).not.toHaveBeenCalled();
+      fireEvent.change(title!, { target: { value: "one" } });
+      const option = await picker.findByRole("option", { name: "provider/title" });
+      fireEvent.change(option.closest("select")!, { target: { value: "provider/title" } });
+      const filter = picker.getByRole("searchbox", { name: /标题模型/ });
+      fireEvent.change(filter, { target: { value: " TitLe " } });
+      expect(picker.getByRole("combobox", { name: "标题模型" })).toBe(option.closest("select"));
+      expect(picker.getByRole("button", { name: "刷新模型列表" })).toBeTruthy();
+      expect(picker.getByText("1 个")).toBeTruthy();
+      expect(picker.getByRole("button", { name: "provider/title" }).getAttribute("aria-pressed")).toBe("true");
+      expect(picker.queryByRole("button", { name: "provider/suggest" })).toBeNull();
+      fireEvent.change(filter, { target: { value: "unknown" } });
+      expect(picker.getByText("没有匹配的模型")).toBeTruthy();
+      fireEvent.keyDown(filter, { key: "Escape" });
+      expect(picker.getByDisplayValue("provider/title")).toBeTruthy();
+      fireEvent.change(filter, { target: { value: "中文" } });
+      fireEvent.keyDown(filter, { key: "Enter", isComposing: true, keyCode: 229 });
+      expect(picker.getByRole("button", { name: "模型/中文" }).getAttribute("aria-pressed")).toBe("false");
+      fireEvent.keyDown(filter, { key: "Enter" });
+      expect(picker.getByDisplayValue("模型/中文")).toBeTruthy();
+      fireEvent.change(filter, { target: { value: "provider" } });
+      fireEvent.keyDown(filter, { key: "ArrowDown" });
+      const first = picker.getByRole("button", { name: "provider/title" });
+      expect(document.activeElement).toBe(first);
+      fireEvent.keyDown(first, { key: "ArrowDown" });
+      const secondMatch = picker.getByRole("button", { name: "provider/suggest" });
+      expect(document.activeElement).toBe(secondMatch);
+      fireEvent.keyDown(secondMatch, { key: "Escape" });
+      expect(document.activeElement).toBe(filter);
+      expect(picker.queryByRole("button", { name: "provider/title" })).toBeNull();
+      fireEvent.change(filter, { target: { value: "provider" } });
+      fireEvent.keyDown(filter, { key: "ArrowDown" });
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      fireEvent.keyDown(document.activeElement!, { key: "Enter" });
+      expect(picker.getByDisplayValue("provider/suggest")).toBeTruthy();
+      expect(document.activeElement).toBe(filter);
+      fireEvent.change(filter, { target: { value: "provider" } });
+      fireEvent.click(picker.getByRole("button", { name: "provider/title" }));
+      expect(picker.getByDisplayValue("provider/title")).toBeTruthy();
+      fireEvent.change(suggest!, { target: { value: "one" } });
+      await waitFor(() => expect(picker.getAllByRole("option", { name: "provider/suggest" })).toHaveLength(2));
+      expect(models).toHaveBeenCalledTimes(1);
+      const second = picker.getAllByRole("option", { name: "provider/suggest" })[1]!.closest("select")!;
+      fireEvent.change(second, { target: { value: "provider/suggest" } });
+      const prompts = picker.getAllByText("内置提示词");
+      for (const prompt of prompts) fireEvent.click(prompt);
+      expect(picker.getByText(/沿用用户最近一条消息的语言/)).toBeTruthy();
+      expect(picker.getByText(/生成 4 条/)).toBeTruthy();
+      const count = picker.getByRole("spinbutton", { name: /气泡数/ });
+      const more = picker.getByRole("button", { name: /气泡数.*[+]1/ });
+      fireEvent.click(more);
+      expect(picker.getByText(/生成 5 条/)).toBeTruthy();
+      fireEvent.change(count, { target: { value: "6" } });
+      expect(more.hasAttribute("disabled")).toBe(true);
+      fireEvent.change(count, { target: { value: "0" } });
+      expect(picker.getByRole("button", { name: /气泡数.*−1/ }).hasAttribute("disabled")).toBe(true);
+      expect(picker.getByText(/生成 1 条/)).toBeTruthy();
+      const context = picker.getByRole("spinbutton", { name: /最近消息/ });
+      fireEvent.change(context, { target: { value: "" } });
+      expect(context.getAttribute("aria-invalid")).toBe("true");
+      fireEvent.click(picker.getByRole("button", { name: "保存" }));
+      expect(saveAssistance).not.toHaveBeenCalled();
+      fireEvent.change(context, { target: { value: "5" } });
+      fireEvent.change(count, { target: { value: "3" } });
+      fireEvent.change(picker.getByRole("textbox", { name: "自定义标题提示词" }), {
+        target: { value: "标题用简体中文" },
+      });
+      fireEvent.change(filter, { target: { value: "title" } });
+      fireEvent.change(title!, { target: { value: "two" } });
+      const other = (await picker.findByRole("option", { name: "other" })).closest("select")!;
+      expect(other.value).toBe("");
+      expect(picker.queryAllByRole("option", { name: "provider/title" })).toHaveLength(1);
+      fireEvent.change(other, { target: { value: "other" } });
+      const section = picker.getByText("会话标题与输入建议");
+      fireEvent.click(section);
+      await waitFor(() => expect(section.closest("details")?.open).toBe(false));
+      fireEvent.click(section);
+      expect(await picker.findByDisplayValue("标题用简体中文")).toBeTruthy();
+      expect(other.value).toBe("other");
+      fireEvent.click(picker.getByRole("button", { name: "保存" }));
+      await waitFor(() =>
+        expect(saveAssistance).toHaveBeenCalledWith(
+          expect.objectContaining({
+            titleModel: { credentialId: "two", model: "other" },
+            titlePrompt: "标题用简体中文",
+            suggestionModel: { credentialId: "one", model: "provider/suggest" },
+          }),
+        ),
+      );
+      expect(picker.queryByPlaceholderText("模型 ID")).toBeNull();
+      models.mockResolvedValueOnce(["replacement"]);
+      fireEvent.click(picker.getAllByRole("button", { name: "刷新模型列表" })[0]!);
+      await picker.findByRole("option", { name: "replacement" });
+      expect(other.selectedOptions[0]?.disabled).toBe(true);
+      fireEvent.click(picker.getByRole("button", { name: "保存" }));
+      expect(saveAssistance).toHaveBeenCalledTimes(1);
+      fireEvent.change(other, { target: { value: "replacement" } });
+      fireEvent.click(picker.getByRole("button", { name: "保存" }));
+      await waitFor(() => expect(saveAssistance).toHaveBeenCalledTimes(2));
+    } finally {
+      store.stop();
       base.dispose();
     }
   });

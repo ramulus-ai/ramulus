@@ -1,5 +1,6 @@
 // Settings › General & Settings › Appearance:
 // Streamlined device/interface defaults, conversation input habits, palettes, translucency, scale, and navigation rail.
+
 import { getLocaleMeta } from "@ramulus/i18n/runtime";
 import { useEffect, useId, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
@@ -44,6 +45,7 @@ import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { StageTranslucencySlider } from "../ui/StageTranslucencySlider.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
+import { AssistanceSettings } from "./AssistanceSettings.tsx";
 import { CustomThemesSection } from "./CustomThemeStudio.tsx";
 import { PageHead, Row, Seg, SetSection, useSavedFlash } from "./controls.tsx";
 import { DesktopSettingsSection } from "./DesktopSettingsSection.tsx";
@@ -350,6 +352,7 @@ export function General() {
       <WorktreeDiscoverySection />
 
       <SetSection setting="set.general.conversation" title={t("set.general.conversation")}>
+        <AssistanceSettings />
         <Row
           setting="set.general.closeTabsOnArchive"
           title={t("set.general.closeTabsOnArchive")}

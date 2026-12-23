@@ -88,7 +88,7 @@ export type Activity =
   | { kind: "sending" }
   | { kind: "thinking"; preview: string | null }
   | { kind: "replying" }
-  | { kind: "tool"; title: string; toolKind: ToolKind; detail: string | null }
+  | { kind: "tool"; title: string; toolKind: ToolKind; detail: string | null; input?: unknown }
   | { kind: "approval"; title: string | null }
   | { kind: "question"; prompt: string | null }
   | { kind: "retrying"; message: string; attempt?: number | null; maxAttempts?: number | null }
@@ -420,7 +420,13 @@ function activeToolActivity(item: ToolCallItem): Activity {
       };
     }
   }
-  return { kind: "tool", title: item.title, toolKind: item.toolKind, detail: toolInputPreview(item) };
+  return {
+    kind: "tool",
+    title: item.title,
+    toolKind: item.toolKind,
+    detail: toolInputPreview(item),
+    input: item.input,
+  };
 }
 
 export function activityOf(items: readonly Item[], turn?: Pick<Turn, "retryNotice">): Activity {
@@ -1332,7 +1338,7 @@ function sameActivity(a: Activity, b: Activity): boolean {
       return a.preview === (b as typeof a).preview;
     case "tool": {
       const o = b as typeof a;
-      return a.title === o.title && a.toolKind === o.toolKind && a.detail === o.detail;
+      return a.title === o.title && a.toolKind === o.toolKind && a.detail === o.detail && a.input === o.input;
     }
     case "approval":
       return a.title === (b as typeof a).title;

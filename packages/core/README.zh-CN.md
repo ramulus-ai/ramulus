@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+`ConversationAssistanceSettings` 定义各自独立的标题及建议模型、共用的消息条数（默认 5，范围 1 至 50）和额外气泡数（默认 3，范围 0 至 6）。每条非空用户消息或助手回复各计一条。
+
+`ConversationAssistanceRequest` 仅在请求建议时接受 `refresh: true`。省略该字段可复用同一轮的缓存。
+
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。

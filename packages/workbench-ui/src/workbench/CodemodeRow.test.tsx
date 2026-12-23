@@ -235,7 +235,9 @@ describe("CodemodeRow thread rendering", () => {
         { ...runningCm, turnId: "t-run" },
       ],
     );
-    expect(container.querySelector(".cm-live-peek")?.textContent).toContain("pnpm test");
+    expect(container.querySelector(".cm-row")?.textContent).not.toContain("pnpm test");
+    fireEvent.click(container.querySelector<HTMLButtonElement>(".cm-row")!);
+    expect(container.querySelector(".cm-card")?.textContent).toContain("pnpm test");
     expect(container.querySelector(".cm-count-pill.is-run")?.textContent).toContain("1 进行中");
 
     // Failed codemode separates Script error into an alert section.

@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+`ConversationAssistanceSettings` defines independent title and suggestion models, a shared message count (default 5, range 1–50), and extra suggestion count (default 3, range 0–6). Count each nonempty user message or assistant reply separately.
+
+`ConversationAssistanceRequest` accepts `refresh: true` for suggestions only. Omit it to reuse a cached result for the same turn.
+
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.

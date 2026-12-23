@@ -2982,6 +2982,133 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
 }
 
 /* ── Rich Composer (@tiptap/core), Live Markdown Decorations, Scroll Fades, Expandable Mode & Preview ── */
+.assist-choices {
+  /* Reserve a single action row while only the suggestions wrap and scroll. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 4px;
+  border: 0;
+  margin: 0;
+  min-width: 0;
+  padding: 0;
+  color: var(--secondary);
+}
+.assist-bubbles,
+.assist-actions {
+  display: flex;
+  align-items: center;
+}
+.assist-bubbles {
+  flex-wrap: wrap;
+  padding: 4px;
+  /* Two complete rows stay in reach without cutting through a third. */
+  max-height: min(28dvh, 102px);
+  scroll-padding-block: 4px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.assist-actions {
+  --ibtn-size: 44px;
+  margin: 4px 0;
+  background: var(--control-fill);
+  border-radius: var(--radius-pill);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+}
+.assist-bubbles [role="status"] {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  gap: 8px;
+  padding-inline: 10px;
+  font-size: var(--text-nav);
+}
+.assist-choices > [role="alert"] {
+  grid-column: 1 / -1;
+  font-size: var(--text-nav);
+  padding: 0 10px 4px;
+  color: var(--status-error);
+  overflow-wrap: anywhere;
+}
+.assist-choices > .btn {
+  justify-self: start;
+}
+.assist-choices .btn {
+  flex: 0 0 auto;
+  min-height: 44px;
+  min-width: 44px;
+  max-width: min(100%, 44ch);
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  height: auto;
+  padding: 6px 12px;
+  border-radius: var(--radius-card);
+  line-height: var(--leading-control);
+}
+.assist-choices .btn:not(.ghost) {
+  background: var(--stage-card);
+  box-shadow: var(--elevation-raised);
+  color: var(--text);
+}
+.assist-choices .btn.assist-accept {
+  background: var(--selection);
+  color: var(--selection-text);
+}
+.assist-choices .assist-accept .kbd {
+  color: inherit;
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* Stagger new suggestions without shifting the row or its refresh controls. */
+  .assist-shelf .btn {
+    animation: assist-arrive var(--motion-overlay) var(--ease-soft) backwards;
+  }
+  .assist-shelf .assist-actions,
+  .assist-shelf [role="alert"] {
+    animation: fade var(--motion-surface) var(--ease-standard);
+  }
+  .assist-shelf .assist-accept .i {
+    animation: assist-spark var(--motion-sheet) var(--ease-spring);
+  }
+  /* Trace the editor edge on acceptance without moving its text, caret or focus ring. */
+  .composer[data-assist-accepted]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border: 2px solid var(--brand-accent);
+    border-radius: inherit;
+    pointer-events: none;
+    opacity: 0;
+    animation: assist-accepted calc(var(--motion-sheet) + var(--motion-overlay)) var(--ease-soft);
+  }
+}
+@keyframes assist-arrive {
+  from {
+    opacity: 0.18;
+    translate: 0 3px;
+    scale: 0.97;
+  }
+}
+@keyframes assist-spark {
+  from {
+    rotate: -32deg;
+    scale: 0.62;
+  }
+}
+@keyframes assist-accepted {
+  22% {
+    opacity: 0.68;
+  }
+}
+@media (hover: hover) and (pointer: fine) {
+  .assist-choices .btn:hover:not(:disabled) {
+    border-color: var(--secondary);
+    background: var(--raised);
+    color: var(--text);
+  }
+}
 .composer-editor-wrap {
   position: relative;
   width: 100%;

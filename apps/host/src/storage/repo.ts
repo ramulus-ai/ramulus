@@ -1,5 +1,6 @@
 // Durable state and the event log. Every state change and the event describing it commit in
 // one transaction; subscribers are notified after the commit.
+import { isDeepStrictEqual } from "node:util";
 import {
   type AccountPool,
   type AccountPoolMemberHealth,
@@ -36,6 +37,7 @@ import {
   ComputerScope,
   type ComputerSession,
   ComputerSettings,
+  ConversationAssistanceSettings,
   type CrossAgentQuestion,
   clampText,
   companionMessagePreview,
@@ -73,6 +75,7 @@ import {
   type StreamDelta,
   sanitizeAutoResumeSettings,
   sanitizeHostWorktreeDiscoverySettings,
+  stripInjectedPromptEnvelopes,
   type Turn,
   type TurnUsage,
   toCompanionSummary,
@@ -658,6 +661,57 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return parsed;
   }
 
+  conversationAssistance() {
+    const settings = ConversationAssistanceSettings.safeParse(this.getKv("conversation.assistance") ?? {});
+    return settings.success ? settings.data : ConversationAssistanceSettings.parse({});
+  }
+
+  assistanceRevision(purpose: "title" | "suggestions") {
+    const key = purpose === "title" ? "conversation.assistance.titleRevision" : "conversation.assistance.revision";
+    return this.getKv<number>(key) ?? 0;
+  }
+
+  assistanceAvailability() {
+    const settings = this.conversationAssistance();
+    return {
+      title: !!settings.titleModel,
+      suggestions: !!settings.suggestionModel,
+      revision: this.assistanceRevision("suggestions"),
+    };
+  }
+
+  invalidateSuggestions() {
+    this.setKv("conversation.assistance.revision", this.assistanceRevision("suggestions") + 1);
+    this.emit({ type: "host.assistance.updated", assistance: this.assistanceAvailability() });
+  }
+
+  saveConversationAssistance(settings: ConversationAssistanceSettings) {
+    const next = ConversationAssistanceSettings.parse(settings);
+    const previous = this.conversationAssistance();
+    if (isDeepStrictEqual(next, previous)) return next;
+    this.setKv("conversation.assistance", next);
+    const contextChanged = next.contextCount !== previous.contextCount;
+    if (
+      contextChanged ||
+      next.automaticTitle !== previous.automaticTitle ||
+      next.titlePrompt !== previous.titlePrompt ||
+      next.replacePrompt !== previous.replacePrompt ||
+      !isDeepStrictEqual(next.titleModel, previous.titleModel)
+    ) {
+      this.setKv("conversation.assistance.titleRevision", this.assistanceRevision("title") + 1);
+    }
+    if (
+      contextChanged ||
+      next.bubbleCount !== previous.bubbleCount ||
+      !isDeepStrictEqual(next.suggestionModel, previous.suggestionModel)
+    ) {
+      this.invalidateSuggestions();
+    } else if (!!next.titleModel !== !!previous.titleModel) {
+      this.emit({ type: "host.assistance.updated", assistance: this.assistanceAvailability() });
+    }
+    return next;
+  }
+
   worktreeDiscoverySettings(): HostWorktreeDiscoverySettings {
     if (this.cachedWorktreeDiscoverySettings) return this.cachedWorktreeDiscoverySettings;
     const stored = this.getKv<unknown>(HOST_WORKTREE_DISCOVERY_KV_KEY);
@@ -976,6 +1030,29 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       userText: pick("user_message"),
       assistantText: pick("agent_message"),
     };
+  }
+
+  recentConversationMessages(agentId: string, limit: number) {
+    const messages: { role: "user" | "assistant"; text: string }[] = [];
+    const rows = this.db
+      .stmt<[string], DataRow>(
+        `SELECT i.data FROM turns t CROSS JOIN items i ON i.turn_id = t.id AND i.agent_id = t.agent_id
+       WHERE t.agent_id = ? AND t.idx > 0 AND t.status <> 'running' AND json_extract(t.data, '$.nativeDispatched') IS NOT 0
+         AND i.kind IN ('user_message','agent_message')
+       ORDER BY t.idx DESC, json_extract(i.data, '$.order') DESC`,
+      )
+      .iterate(agentId);
+    for (const row of rows) {
+      const item = JSON.parse(row.data) as Item;
+      if (item.kind === "user_message" && item.computerLiveInput) continue;
+      if (item.kind === "agent_message" && (item.computerLiveInputId || item.subagentId || item.streaming)) continue;
+      if (item.kind !== "user_message" && item.kind !== "agent_message") continue;
+      if (typeof item.text !== "string") continue;
+      const text = stripInjectedPromptEnvelopes(item.text).trim();
+      if (text) messages.push({ role: item.kind === "user_message" ? "user" : "assistant", text: text.slice(0, 2000) });
+      if (messages.length >= limit) break;
+    }
+    return messages.reverse();
   }
 
   // ── projects ──

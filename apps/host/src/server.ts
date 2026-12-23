@@ -53,6 +53,8 @@ import {
   ComputerRoutes,
   ConnectivityRoutes,
   ContextCarryPreset,
+  ConversationAssistanceRequest,
+  ConversationAssistanceSettings,
   CustomAcpAgentCreateInput,
   CustomAcpAgentId,
   CustomAcpAgentUpdateInput,
@@ -151,6 +153,7 @@ import {
   StreamProfile,
   StudioRequest,
   SystemDoctorRoutes,
+  supportsConversationModel,
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
@@ -3040,6 +3043,7 @@ export function createApp(
                   userPreferences: null,
                   autoResumeSettings: undefined,
                   permissionSettings: undefined,
+                  assistance: undefined,
                   worktreeDiscoverySettings: undefined,
                 }
               : companionPrincipal
@@ -3052,6 +3056,7 @@ export function createApp(
                     userPreferences: null,
                     autoResumeSettings: undefined,
                     permissionSettings: undefined,
+                    assistance: undefined,
                     worktreeDiscoverySettings: undefined,
                   }
                 : snapshot;
@@ -5167,6 +5172,25 @@ export function createApp(
       return fail(c, 404, "not_found", "Agent not found");
     }
     return c.json(host.orchestration.agentContextDetail(id));
+  });
+
+  app.post("/api/agents/:id/assistance", limitBody(4096), async (c) => {
+    const grant = grantOf(c);
+    if (agentPrincipalOf(c) || companionPrincipalOf(c) || (grant && !grant.capabilities.includes("operate"))) {
+      return fail(c, 403, "forbidden", "Conversation assistance requires an operator");
+    }
+    const id = c.req.param("id");
+    const agent = repo.agent(id);
+    if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
+    if (!isJson(c)) return fail(c, 400, "bad_request", "Request must be JSON");
+    const body = ConversationAssistanceRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "invalid", "Invalid assistance request");
+    c.header("cache-control", "no-store");
+    try {
+      return c.json(await host.assistance.request(id, body.data));
+    } catch {
+      return fail(c, 502, "assistance_unavailable", "Conversation model unavailable or turn changed");
+    }
   });
 
   app.post("/api/agents/:id/warm", (c) => {
@@ -8103,6 +8127,26 @@ export function createApp(
   });
 
   // ── accounts, vault, isolated profiles, bindings ──
+  app.get(AccountVaultRoutes.conversationAssistance, (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(repo.conversationAssistance());
+  });
+  app.put(AccountVaultRoutes.conversationAssistance, limitBody(16 * 1024), async (c) => {
+    if (!isJson(c)) return fail(c, 400, "bad_request", "Request must be JSON");
+    const body = ConversationAssistanceSettings.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "invalid", "Invalid conversation assistance settings");
+    const settings = body.data;
+    for (const target of [settings.titleModel, settings.suggestionModel]) {
+      if (!target) continue;
+      const credential = repo.vaultCredential(target.credentialId);
+      if (!credential || !supportsConversationModel(credential))
+        return fail(c, 400, "invalid", "Unsupported conversation model");
+    }
+    const saved = repo.write(() => repo.saveConversationAssistance(settings));
+    invalidateSnapshotCache();
+    c.header("cache-control", "no-store");
+    return c.json(saved);
+  });
   app.get(AccountVaultRoutes.vaultStatus, async (c) => {
     const localServices = await discoverLocalServices(host.executors.runtimeEnv()).catch(() => []);
     const credentialCount =
@@ -8153,6 +8197,11 @@ export function createApp(
     host.accountPools.handleCredentialRemoved(id);
     for (const [executor, affectsDefault] of affected) invalidateBinding(executor, affectsDefault);
     return c.json({ ok: true });
+  });
+
+  app.get(`${AccountVaultRoutes.vaultCredentials}/:id/models`, async (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(await host.vault.models(c.req.param("id"), c.req.raw.signal));
   });
 
   app.post(`${AccountVaultRoutes.vaultCredentials}/:id/verify`, async (c) => {

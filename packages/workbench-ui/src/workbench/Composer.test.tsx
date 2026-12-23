@@ -38,6 +38,149 @@ function pressEffort(input: HTMLElement, overrides: KeyboardEventInit = {}, altG
 }
 
 describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock convergence", () => {
+  it("refreshes suggestions once, keeps old choices after failure and leaves drafts untouched", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = client.snapshot.bind(client);
+    client.snapshot = async () => ({
+      ...(await snapshot()),
+      assistance: { title: true, suggestions: true, revision: 1 },
+    });
+    const generate = vi.fn(async () => ({ title: null, suggestions: ["首选", "原建议"] }));
+    client.agentAssistance = generate;
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByText("双语链接对齐"));
+      const editor = await screen.findByRole("textbox", { name: "消息输入" });
+      await screen.findByText("原建议");
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "原稿" }));
+      const refresh = screen.getByRole("button", { name: "换一组" });
+      const bubbles = screen.getByText("原建议").parentElement!;
+      bubbles.scrollTop = 50;
+      generate.mockRejectedValueOnce(new Error("timeout"));
+      fireEvent.click(refresh);
+      await screen.findByRole("alert");
+      expect(screen.getByText("原建议")).toBeTruthy();
+      expect(bubbles.scrollTop).toBe(50);
+      expect(generate).toHaveBeenLastCalledWith(
+        "a-zh",
+        expect.objectContaining({ refresh: true }),
+        expect.any(AbortSignal),
+      );
+      generate.mockResolvedValueOnce({ title: null, suggestions: ["新首选", "新建议"] });
+      fireEvent.click(refresh);
+      const updated = await screen.findByText("新建议");
+      expect(updated.parentElement?.scrollTop).toBe(0);
+      expect(screen.queryByText("原建议")).toBeNull();
+      expect(generate).toHaveBeenCalledTimes(3);
+      expect(editor.textContent).toBe("原稿");
+      let finish!: (result: { title: null; suggestions: string[] }) => void;
+      generate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      fireEvent.click(refresh);
+      expect(refresh.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(screen.getByText("新建议"));
+      await act(async () => finish({ title: null, suggestions: ["迟到首选", "迟到气泡"] }));
+      expect(editor.textContent).toBe("新建议");
+      fireEvent.click(screen.getByText("还原草稿"));
+      expect(editor.textContent).toBe("原稿");
+      expect(screen.queryByText("迟到气泡")).toBeNull();
+      expect(generate).toHaveBeenCalledTimes(4);
+      expect((await client.conversation("a-zh")).turns).toHaveLength(1);
+      const matchMedia = window.matchMedia.bind(window);
+      const media = vi
+        .spyOn(window, "matchMedia")
+        .mockImplementation((query) =>
+          query.includes("prefers-reduced-motion") ? ({ matches: true } as MediaQueryList) : matchMedia(query),
+        );
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "忽略建议" }));
+        expect(document.querySelector(".assist-shelf")).toBeNull();
+        expect(editor.textContent).toBe("原稿");
+      } finally {
+        media.mockRestore();
+      }
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("accepts a distinct inline suggestion, replaces and restores a draft without sending", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    let changeSettings!: () => void;
+    const changed = new Promise<void>((resolve) => {
+      changeSettings = resolve;
+    });
+    const observe = client.observe.bind(client);
+    client.observe = async function* (since, signal, onOpen) {
+      onOpen?.();
+      await changed;
+      yield {
+        type: "host.assistance.updated",
+        seq: since + 1,
+        assistance: { title: true, suggestions: true, revision: 2 },
+      };
+      yield* observe(since + 1, signal);
+    };
+    const snapshot = client.snapshot.bind(client);
+    client.snapshot = async () => ({
+      ...(await snapshot()),
+      assistance: { title: true, suggestions: true, revision: 1 },
+    });
+    client.agentAssistance = vi.fn(async () => ({
+      title: null,
+      suggestions: ["运行检查", "查看结果", "打开日志", "Retest layout"],
+    }));
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByText("双语链接对齐"));
+      const editor = await screen.findByRole("textbox", { name: "消息输入" });
+      await waitFor(() => expect(editor.getAttribute("data-placeholder")).toBe("运行检查"));
+      expect(document.querySelectorAll(".assist-choices .btn:not(.ghost)")).toHaveLength(3);
+      fireEvent.keyDown(editor, { key: "Tab", isComposing: true, keyCode: 229 });
+      expect(editor.textContent).toBe("");
+      fireEvent.keyDown(editor, { key: "Tab" });
+      await waitFor(() => expect(editor.textContent).toBe("运行检查"));
+      expect(editor.closest(".composer")?.hasAttribute("data-assist-accepted")).toBe(true);
+      fireEvent.click(await screen.findByText("还原草稿"));
+      expect(editor.closest(".composer")?.hasAttribute("data-assist-accepted")).toBe(false);
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Draft" }));
+      const root = editor.closest(".composer")!;
+      const picker = root.querySelector<HTMLInputElement>('input[type="file"]:not([accept])')!;
+      const file = new File(["Note"], "context.txt", { type: "text/plain" });
+      Object.defineProperty(picker, "files", { value: [file], configurable: true });
+      fireEvent.change(picker);
+      const attachment = () => root.querySelector('.draft-material[data-status="ready"]');
+      await waitFor(() => expect(attachment()).not.toBeNull());
+      fireEvent.click(await screen.findByText("打开日志"));
+      await waitFor(() => expect(editor.textContent).toBe("打开日志"));
+      expect(attachment()?.textContent).toContain("context.txt");
+      expect(client.agentAssistance).toHaveBeenCalledTimes(1);
+      changeSettings();
+      await waitFor(() => expect(store.getState().assistance?.revision).toBe(2));
+      fireEvent.click(await screen.findByText("还原草稿"));
+      await waitFor(() => expect(editor.textContent).toBe("Draft"));
+      expect(attachment()?.textContent).toContain("context.txt");
+      await screen.findByText("Retest layout");
+      expect(client.agentAssistance).toHaveBeenCalledTimes(2);
+      const shelf = screen.getByText("Retest layout").closest("section[data-activity]");
+      fireEvent.keyDown(editor, { key: "Escape" });
+      expect(shelf?.getAttribute("data-activity")).toBe("closing");
+      expect(shelf?.hasAttribute("inert")).toBe(true);
+      await waitFor(() => expect(screen.queryByText("Retest layout")).toBeNull());
+      expect((await client.conversation("a-zh")).turns).toHaveLength(1);
+      expect(editor.textContent).toBe("Draft");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
   it.each(["w-main", "companionfs_companion-ramulus"])(
     "pastes references into %s and restores them without rewriting code",
     async (workspaceId) => {

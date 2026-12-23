@@ -18,13 +18,14 @@ import { primaryModifier } from "../shell/navigation.test-support.ts";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
+import { hoverCard } from "../ui/HoverCard.tsx";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { preloadOnboarding, preloadSettings, Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { buildInlineDiffRows } from "./InlineDiff.tsx";
 import { workbenchDest } from "./index.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
-import { formatCompactDuration } from "./labels.ts";
+import { formatCompactDuration, operationTitle } from "./labels.ts";
 import { buildEntries, sameEntry, tailLines } from "./model/entries.ts";
 import {
   type ThreadActions,
@@ -1027,6 +1028,39 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
+  it("labels wrapped commands and script bodies without echoing parameters", () => {
+    const i18n = createI18n("zh-CN");
+    const label = (command: string, description?: string) =>
+      operationTitle((k, v) => translate(i18n, k, v), {
+        toolKind: "execute",
+        title: command,
+        input: { command, description },
+      });
+    expect(label("/bin/zsh -lc 'git status --short --branch'")).toBe("检查 Git 状态");
+    expect(label("cat src/EntityAvatar.tsx")).toBe("查看 EntityAvatar.tsx");
+    expect(label("/bin/zsh -lc 'cd src; sed -n 1,3p ui/Avatar.tsx; head -21 host.tsx'")).toBe(
+      "读取 2 个文件（含 Avatar.tsx 等）",
+    );
+    expect(label("/bin/zsh -lc 'sed -n 1,3p host.tsx; sed -n 9,12p host.tsx'")).toBe("查看 host.tsx");
+    expect(label(`/bin/zsh -lc '"$RAMULUS_CLI_BIN" browser viewport br-demo --width 1440'`)).toBe("视口尺寸");
+    expect(label("cat > src/project-chat.ts <<'EOF'\nraw body\nEOF")).toBe("写入 project-chat.ts");
+    expect(label("pnpm run test -- --verbose")).toBe("运行测试 · pnpm test");
+    expect(label("cd web && pnpm --filter @project/ui build && npm test")).toBe(
+      "构建项目 · pnpm build · 运行测试 · npm test",
+    );
+    expect(label("pnpm exec vitest run src/form.test.ts --verbose")).toBe("运行测试 · form.test.ts");
+    expect(label("pnpm test src/first.test.ts src/second.test.ts")).toBe("运行测试 · pnpm test");
+    expect(label("sed -i 's/foo/bar/' src/首页.tsx")).toBe("编辑 首页.tsx");
+    expect(label("sed --in-place 's/foo/bar/' src/app.ts")).toBe("编辑 app.ts");
+    expect(label("echo ok > docs/结果.md")).toBe("写入 结果.md");
+    expect(label("git status --short && git diff --stat")).toBe("检查 Git 状态 · 查看 Git 改动");
+    expect(label("apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: src/main.ts\n*** End Patch")).toBe(
+      "编辑 main.ts",
+    );
+    expect(label("node -e 'console.log(1); console.log(2)'")).toBe("运行 node 脚本");
+    expect(label("node -e 'console.log(1)'", "Check output")).toBe("Check output");
+  });
+
   it("formats compact durations and builds inline diff hunks cleanly", () => {
     expect(formatCompactDuration(0)).toBe("0s");
     expect(formatCompactDuration(59)).toBe("59s");
@@ -1244,7 +1278,7 @@ describe("Conversation stream surface", () => {
 
     const failedToolBtn = container.querySelector<HTMLButtonElement>('.proc-body .tool[data-status="failed"]');
     expect(failedToolBtn).toBeTruthy();
-    expect(failedToolBtn?.querySelector(".tm.bad")?.textContent).toBe("exit 1");
+    expect(failedToolBtn?.querySelector(".tm.bad")?.textContent).toBe("失败");
     expect(failedToolBtn?.querySelector(".ti.is-failed")).toBeTruthy();
     expect(container.querySelector(".proc-body .copy-btn")).toBeNull();
 
@@ -1484,15 +1518,10 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector('.proc-body .tool-wrap[data-find-entry="tc2"]')).toBeTruthy();
       expect(container.querySelector(".tool-tail")).toBeNull();
       act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS + 50));
-      expect(container.querySelector(".tool-tail")?.textContent).toBe("indexing");
+      expect(container.querySelector('.tool-wrap[data-find-entry="tc2"]')?.textContent).not.toContain("indexing");
       renderItems([...idleItems, { ...secondCall, status: "completed" }]);
-      const closingTail = container.querySelector(".tail-collapse")!;
-      expect(closingTail.getAttribute("aria-hidden")).toBe("true");
-      expect(closingTail.getAttribute("data-open")).toBe("false");
-      fireEvent(
-        closingTail,
-        Object.assign(new Event("transitionend", { bubbles: true }), { propertyName: "grid-template-rows" }),
-      );
+      expect(container.querySelector(".tail-collapse")).toBeNull();
+      act(() => vi.advanceTimersByTime(300));
       expect(container.querySelector(".tool-tail")).toBeNull();
       renderItems([...idleItems, secondCall]);
       // Later calls must not evict earlier images or hide finished steps behind the running command.
@@ -1732,7 +1761,7 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
-  it("hides .tool-tail when expanding a running tool_call and restores it on collapse", async () => {
+  it("keeps commands and output inside the individual operation disclosure", async () => {
     const readPath = vi.fn(() => "docs/cli.md");
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -1841,15 +1870,22 @@ describe("Conversation stream surface", () => {
     const row = container.querySelector<HTMLElement>('.tool-wrap[data-find-entry="tc-tail"]')!;
     expect(row).toBeTruthy();
     expect(readPath).not.toHaveBeenCalled();
-    expect(row.querySelector(".tail-collapse")?.getAttribute("data-open")).toBe("true");
+    const liveTitle = container.querySelector<HTMLButtonElement>(".live-activity button")!;
+    expect(liveTitle?.textContent).toContain("ramulus agent");
+    expect(liveTitle.textContent).not.toContain("--help");
+    fireEvent.click(liveTitle);
+    expect(hoverCard.getSnapshot()?.anchor).toBe(liveTitle);
+    expect(hoverCard.getSnapshot()?.pinned).toBe(true);
+    hoverCard.close();
+    expect(row.textContent).not.toMatch(/--help|header line/);
     expect(row.querySelector(".tool-detail")).toBeNull();
 
     const toggleBtn = row.querySelector<HTMLButtonElement>("button.tool")!;
     fireEvent.click(toggleBtn);
     expect(row.querySelector(".tool-out-collapse")?.getAttribute("data-open")).toBe("true");
-    expect(row.querySelector(".tail-collapse")?.getAttribute("data-open")).toBe("false");
+    expect(row.querySelector(".tail-collapse")).toBeNull();
     await waitFor(() => {
-      expect(row.querySelector(".tail-collapse")).toBeNull();
+      expect(row.querySelector(".tool-in")?.textContent).toContain("ramulus agent --help");
       expect(row.querySelector(".tool-detail .out")?.textContent).toContain("ramulus agent — header line");
     });
     expect(row.querySelector(".tool-detail .tool-in")?.textContent).toContain("ramulus agent --help");
@@ -1859,10 +1895,20 @@ describe("Conversation stream surface", () => {
     expect(actions.openFile).toHaveBeenCalledWith("docs/cli.md", 12);
 
     fireEvent.click(toggleBtn);
-    expect(row.querySelector(".tail-collapse")?.getAttribute("data-open")).toBe("true");
-    expect(row.querySelector(".tool-out-collapse")?.getAttribute("data-open")).toBe("false");
+    const detail = row.querySelector(".tool-out-collapse")!;
+    expect(detail.getAttribute("aria-hidden")).toBe("true");
+    expect(detail.getAttribute("data-open")).toBe("false");
+    expect(row.querySelector(".tool-out-collapse[inert] .tool-in")?.textContent).toContain("ramulus agent --help");
+    fireEvent.click(toggleBtn);
+    expect(row.querySelector(".tool-out-collapse")?.hasAttribute("inert")).toBe(false);
+    fireEvent.click(toggleBtn);
+    expect(row.querySelector(".tool-out-collapse")).toBe(detail);
+    fireEvent(
+      detail,
+      Object.assign(new Event("transitionend", { bubbles: true }), { propertyName: "grid-template-rows" }),
+    );
     await waitFor(() => {
-      expect(row.querySelector(".tail-collapse")?.getAttribute("data-open")).toBe("true");
+      expect(row.textContent).not.toMatch(/--help|header line/);
       expect(row.querySelector(".tool-detail")).toBeNull();
     });
 
@@ -2810,7 +2856,7 @@ describe("Conversation stream surface", () => {
         callId: "c-read",
         toolKind: "read",
         title: "Read Shell.tsx",
-        input: null,
+        input: { command: "cat Shell.tsx", cwd: "/workspace", timeout: 3000 },
         output: "ok",
         status: "completed",
         exitCode: null,
@@ -2981,6 +3027,13 @@ describe("Conversation stream surface", () => {
     expect(foldHead.querySelector(".work-diff .p")?.textContent).toBe("+3");
     expect(container.querySelector(".proc-body .think-wrap")).toBeTruthy();
 
+    const read = container.querySelector<HTMLElement>('[data-find-entry="tc-read"]')!;
+    expect(read.textContent).not.toContain("cat Shell.tsx");
+    fireEvent.click(read.querySelector(".tool")!);
+    expect(read.querySelector(".tool-in")?.textContent).toBe("# /workspace\n$ cat Shell.tsx");
+    expect(read.textContent).toContain("3000");
+    expect(read.querySelector(".out")?.textContent).toContain("ok");
+
     // The running group opens independently from the history group.
     const liveProcHead = container.querySelector<HTMLButtonElement>('.turn-group[data-active="true"] > .work-head')!;
     expect(liveProcHead.getAttribute("aria-expanded")).toBe("true");
@@ -3133,8 +3186,9 @@ describe("Conversation stream surface", () => {
     // Failed tool with diffs renders as a failed ToolRow (not swallowed by standalone DiffRow) and opens both error output and InlineDiff.
     const failedBtn = container.querySelector<HTMLButtonElement>('.proc-body .tool[data-status="failed"]')!;
     expect(failedBtn).toBeTruthy();
-    expect(failedBtn.querySelector(".tm.bad")?.textContent).toBe("exit 1");
+    expect(failedBtn.querySelector(".tm.bad")?.textContent).toBe("Failed");
     fireEvent.click(failedBtn);
+    expect(failedBtn.parentElement?.querySelector(".tool-detail")?.textContent).toContain("Exit code 1");
     expect(container.querySelector(".tool-detail .out")?.textContent).toContain("hunk mismatch");
     expect(container.querySelector(".tool-detail .inline-diff")).toBeTruthy();
 
@@ -3166,6 +3220,32 @@ describe("Conversation stream surface", () => {
     const settledHead = container.querySelector<HTMLButtonElement>(".turn-group > .work-head")!;
     expect(settledHead.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".proc-body .tool-detail .out")?.textContent).toContain("hunk mismatch");
+
+    const command = "pnpm run format -- src/config.ts";
+    const formatted = {
+      ...failedDiffTool,
+      toolKind: "execute" as const,
+      status: "completed" as const,
+      title: command,
+      input: { command },
+      output: "Formatted one file",
+      exitCode: 0,
+    };
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Harness curTurn={runningTurn} curItems={[...items.slice(0, 2), formatted]} />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    const completed = container.querySelector<HTMLButtonElement>(".proc-body .tool")!;
+    expect(completed.textContent).toContain("Completed");
+    if (completed.getAttribute("aria-expanded") !== "true") fireEvent.click(completed);
+    expect(container.querySelector(".tool-detail .tool-in")?.textContent).toContain(command);
+    expect(container.querySelector(".tool-detail .out")?.textContent).toContain("Formatted one file");
+    expect(container.querySelector(".tool-detail .inline-diff")).toBeTruthy();
 
     store.stop();
     client.dispose();

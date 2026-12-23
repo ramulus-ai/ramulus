@@ -262,6 +262,7 @@ export interface HostState {
   userPreferencesByHost?: Readonly<Record<string, UserPreferencesDocument | null>>;
   permissionSettings?: HostPermissionSettings | undefined;
   permissionSettingsByHost?: Readonly<Record<string, HostPermissionSettings | undefined>>;
+  assistance?: import("@ramulus/core").AssistanceAvailability | undefined;
   autoResumeSettings?: AutoResumeSettings | undefined;
   autoResumeSettingsByHost?: Readonly<Record<string, AutoResumeSettings | undefined>>;
   worktreeDiscoverySettings?: HostWorktreeDiscoverySettings | undefined;
@@ -1200,6 +1201,8 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       return { ...s, permissionSettings: e.settings };
     case "host.autoResume.updated":
       return { ...s, autoResumeSettings: e.settings };
+    case "host.assistance.updated":
+      return { ...s, assistance: e.assistance };
     case "host.worktreeDiscovery.updated":
       return { ...s, worktreeDiscoverySettings: e.settings };
     case "executors.updated":
@@ -5586,6 +5589,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,
+        assistance: snap.assistance,
         ...(snap.autoResumeSettings !== undefined ? { autoResumeSettings: snap.autoResumeSettings } : {}),
         ...(snap.worktreeDiscoverySettings !== undefined
           ? { worktreeDiscoverySettings: snap.worktreeDiscoverySettings }
