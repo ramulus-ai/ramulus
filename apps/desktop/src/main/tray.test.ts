@@ -307,28 +307,26 @@ describe("Desktop tray controller visual state", () => {
     mockTrayPanelWin.setVibrancy.mockClear();
     mockTrayPanelWin.setBackgroundColor.mockClear();
     const panel = createTrayPanelController({
+      platform: "darwin",
       preloadPath: "/tmp/preload.cjs",
       isQuitting: () => false,
       onCommand: vi.fn(),
     });
-    panel.updateState(makeState({ glass: 0 }), null);
-    panel.open({ x: 1200, y: 0, width: 28, height: 24 });
     panel.updateState(makeState(), null);
-    if (process.platform === "darwin") {
-      expect(mockTrayPanelWin.setVibrancy).toHaveBeenLastCalledWith("under-window");
-      expect(mockTrayPanelWin.setBackgroundColor).toHaveBeenLastCalledWith("#00000000");
-      expect(mockTrayPanelWin.setVibrancy.mock.invocationCallOrder.at(-1)).toBeLessThan(
-        mockTrayPanelWin.setBackgroundColor.mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY,
-      );
-    }
+    panel.open({ x: 1200, y: 0, width: 28, height: 24 });
+    expect(createWindow).toHaveBeenLastCalledWith(expect.objectContaining({ backgroundColor: "#ffffff" }));
+    panel.updateState(makeState({ glass: 75 }), null);
+    expect(mockTrayPanelWin.setVibrancy).toHaveBeenLastCalledWith("under-window");
+    expect(mockTrayPanelWin.setBackgroundColor).toHaveBeenLastCalledWith("#00000000");
+    expect(mockTrayPanelWin.setVibrancy.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      mockTrayPanelWin.setBackgroundColor.mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY,
+    );
     panel.updateState(makeState({ glass: 0 }), null);
-    if (process.platform === "darwin") {
-      expect(mockTrayPanelWin.setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
-      expect(mockTrayPanelWin.setVibrancy).toHaveBeenLastCalledWith(null);
-      expect(mockTrayPanelWin.setBackgroundColor.mock.invocationCallOrder.at(-1)).toBeLessThan(
-        mockTrayPanelWin.setVibrancy.mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY,
-      );
-    }
+    expect(mockTrayPanelWin.setBackgroundColor).toHaveBeenLastCalledWith("#ffffff");
+    expect(mockTrayPanelWin.setVibrancy).toHaveBeenLastCalledWith(null);
+    expect(mockTrayPanelWin.setBackgroundColor.mock.invocationCallOrder.at(-1)).toBeLessThan(
+      mockTrayPanelWin.setVibrancy.mock.invocationCallOrder.at(-1) ?? Number.POSITIVE_INFINITY,
+    );
     panel.dispose();
   });
 });
