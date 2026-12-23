@@ -2,10 +2,12 @@
 
 [English](README.md)
 
+Host 通过 `@ramulus/engine/providers` 生成标题及建议，调用时禁用工具。内置 Agent 执行器仍处于断开状态。
+
 内置直连 Provider 的 Agent 执行器（`id: "ramulus"`）。
 
 > [!NOTE]
-> **产品状态：当前已断开（仓库内保留）。** 内置 Agent Harness（`@ramulus/engine`）目前已在产品层面从 `apps/host` 及全部交互表面（Workbench、Onboarding、设置、账号与凭据、Library、CLI 与测试夹具）彻底断开，不对外展示或透出。Ramulus 当前专注于原生外部 Agent CLI 与自定义 ACP Agent（`@ramulus/agents`）。本包代码与单元测试继续完整保留在仓库中，以便未来按需重新接入。
+> 产品目前使用原生外部 Agent CLI 和自定义 ACP Agent（`@ramulus/agents`）。仓库保留内置执行器及其单元测试。
 
 实现共享的 `AgentAdapter` / `AgentSession` 契约，零外部 CLI 依赖。接入后在 Host 内部运行，使用从 Host `SecretVault` 解析的凭据（遵循按 Workspace/Project/Agent 优先级的 `authBindingOverride`）或本地网关（如 Magpie、Ollama、LM Studio）；本包本身不拥有授权决策权。
 

@@ -26,6 +26,11 @@ function trimSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
+function apiBase(url: string, version = "v1"): string {
+  const base = trimSlash(url);
+  return /\/v\d+(?:alpha|beta)?$/i.test(base) ? base : `${base}/${version}`;
+}
+
 const CONTEXT_LENGTH_BODY_RE =
   /\b(context[_\s-]?length[_\s-]?exceeded|maximum context length|prompt is too long|too many tokens|input is too long|exceeds the maximum number of tokens|request too large)\b/i;
 
@@ -325,8 +330,7 @@ export async function probeProviderModels(
 
   try {
     if (provider.kind === "openai-compatible") {
-      const base = trimSlash(provider.baseUrl);
-      const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+      const url = `${apiBase(provider.baseUrl)}/models`;
       const res = await fetchImpl(url, {
         headers: {
           ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
@@ -362,8 +366,8 @@ export async function probeProviderModels(
     }
 
     if (provider.kind === "anthropic") {
-      const base = trimSlash(provider.baseUrl || "https://api.anthropic.com");
-      const res = await fetchImpl(`${base}/v1/models`, {
+      const base = apiBase(provider.baseUrl || "https://api.anthropic.com");
+      const res = await fetchImpl(`${base}/models`, {
         headers: {
           "x-api-key": provider.apiKey,
           "anthropic-version": "2023-06-01",
@@ -398,8 +402,8 @@ export async function probeProviderModels(
     }
 
     if (provider.kind === "gemini") {
-      const base = trimSlash(provider.baseUrl || "https://generativelanguage.googleapis.com");
-      const res = await fetchImpl(`${base}/v1beta/models?key=${encodeURIComponent(provider.apiKey)}`, {
+      const base = apiBase(provider.baseUrl || "https://generativelanguage.googleapis.com", "v1beta");
+      const res = await fetchImpl(`${base}/models?key=${encodeURIComponent(provider.apiKey)}`, {
         headers: { ...(provider.headers ?? {}) },
         signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
       });
@@ -540,7 +544,7 @@ export function toOpenAiMessages(
 
 async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const base = trimSlash(req.provider.baseUrl);
-  const url = base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+  const url = `${apiBase(base)}/chat/completions`;
   const preserveReasoningContent =
     !/^https?:\/\/api\.openai\.com(\/|$)/i.test(base) || /deepseek|reasoner/i.test(req.model);
 
@@ -867,7 +871,7 @@ export function toAnthropicMessages(
 
 async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const base = trimSlash(req.provider.baseUrl || "https://api.anthropic.com");
-  const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+  const url = `${apiBase(base)}/messages`;
   const thinking = anthropicThinkingBudget(req.effort);
   const maxTokens = thinking ? thinking.maxTokens : 16_384;
 
@@ -1209,8 +1213,8 @@ export function toGeminiContents(messages: EngineMessage[]): Record<string, unkn
 }
 
 async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
-  const base = trimSlash(req.provider.baseUrl || "https://generativelanguage.googleapis.com");
-  const url = `${base}/v1beta/models/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(req.provider.apiKey)}`;
+  const base = apiBase(req.provider.baseUrl || "https://generativelanguage.googleapis.com", "v1beta");
+  const url = `${base}/models/${encodeURIComponent(req.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(req.provider.apiKey)}`;
   const thinkingBudget = geminiThinkingBudget(req.effort);
 
   const payload: Record<string, unknown> = {
