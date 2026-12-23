@@ -1136,7 +1136,9 @@ describe("FileView, DocumentPreview, Thread & WorktreeDiffView cross-worktree in
     );
 
     // Expand the tool row to inspect locations
-    fireEvent.click(screen.getByRole("button", { name: /Read sibling file/ }));
+    const tool = screen.getByRole("button", { name: "读取 sibling file 已完成", expanded: false });
+    fireEvent.click(tool);
+    expect(tool.getAttribute("aria-expanded")).toBe("true");
     const locBtn = await screen.findByRole("button", { name: /feat\/cross-tree.*src\/shared\.ts:34/ });
     expect((locBtn as HTMLButtonElement).disabled).toBe(false);
     fireEvent.click(locBtn);

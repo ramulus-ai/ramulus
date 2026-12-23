@@ -24,6 +24,7 @@ import {
   type Project,
   resolveProviderBaseUrl,
   resolveProviderProtocol,
+  supportsConversationModel,
   type VaultSecurityLevel,
   type Workspace,
 } from "@ramulus/core";
@@ -425,10 +426,10 @@ function loadOrCreateMasterKey(
 }
 
 export class SecretVaultError extends Error {
-  readonly status: 400 | 404 | 409;
+  readonly status: 400 | 404 | 409 | 502;
   readonly code: string;
   readonly usedBy: CredentialUsageRef[] | undefined;
-  constructor(status: 400 | 404 | 409, code: string, message: string, usedBy?: CredentialUsageRef[]) {
+  constructor(status: 400 | 404 | 409 | 502, code: string, message: string, usedBy?: CredentialUsageRef[]) {
     super(message);
     this.status = status;
     this.code = code;
@@ -822,7 +823,12 @@ export class SecretVault {
     };
     this.#secrets[id] = nextSecrets;
     this.#persistEncrypted();
-    this.#repo.write(() => this.#repo.saveVaultCredential(next));
+    this.#repo.write(() => {
+      this.#repo.saveVaultCredential(next);
+      if (configChanged && this.#repo.conversationAssistance().suggestionModel?.credentialId === id) {
+        this.#repo.invalidateSuggestions();
+      }
+    });
     return this.get(id) ?? next;
   }
 
@@ -847,15 +853,34 @@ export class SecretVault {
           this.#repo.deleteExecutorBinding(binding.id);
         }
       }
+      const settings = this.#repo.conversationAssistance();
+      if (settings.titleModel?.credentialId === id || settings.suggestionModel?.credentialId === id) {
+        this.#repo.saveConversationAssistance({
+          ...settings,
+          ...(settings.titleModel?.credentialId === id ? { titleModel: null, automaticTitle: false } : {}),
+          ...(settings.suggestionModel?.credentialId === id ? { suggestionModel: null } : {}),
+        });
+      }
       this.#repo.deleteVaultCredential(id);
     });
     return true;
   }
 
-  async verify(id: string, signal?: AbortSignal): Promise<CredentialVerifyResult> {
+  // Reading the picker must not change verification state or publish vault events.
+  async models(id: string, signal?: AbortSignal): Promise<string[]> {
     const cred = this.#repo.vaultCredential(id);
-    if (!cred) throw new SecretVaultError(404, "not_found", "Credential not found");
-    const stored = this.#secrets[id];
+    if (!cred || !supportsConversationModel(cred))
+      throw new SecretVaultError(404, "not_found", "Model gateway unavailable");
+    const result = await this.probeCredential(cred, signal);
+    const current = this.#repo.vaultCredential(id);
+    if (!current || current.configRevision !== cred.configRevision)
+      throw new SecretVaultError(409, "credential_changed", "Gateway changed");
+    if (!result.ok) throw new SecretVaultError(502, "models_unavailable", "Model list unavailable");
+    return [...new Set(result.models.map((model) => model.trim()).filter(Boolean))];
+  }
+
+  private async probeCredential(cred: HostCredential, signal?: AbortSignal): Promise<CredentialVerifyResult> {
+    const stored = this.#secrets[cred.id];
     const checkedAt = Date.now();
     const apiKey = stored?.secrets.apiKey ?? stored?.secrets.token ?? stored?.secrets.bearerToken ?? "";
     const headers = stored?.headers ?? {};
@@ -908,15 +933,13 @@ export class SecretVault {
         );
         const url = /\/v\d+$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
         const res = await fetch(url, {
+          redirect: "error",
           headers: { "x-api-key": apiKey, "anthropic-version": "2023-06-01", ...headers },
           signal: sig,
         });
         if (res.ok) {
           const data = (await res.json()) as { data?: Array<{ id?: string }> };
-          const models = (data.data ?? [])
-            .map((m) => m.id ?? "")
-            .filter(Boolean)
-            .slice(0, 30);
+          const models = (data.data ?? []).map((m) => m.id ?? "").filter((id) => typeof id === "string" && id.trim());
           result = {
             ok: true,
             status: "ok",
@@ -941,13 +964,12 @@ export class SecretVault {
         const url = /\/v1(?:beta)?$/i.test(base)
           ? `${base}/models?key=${encodeURIComponent(apiKey)}`
           : `${base}/v1beta/models?key=${encodeURIComponent(apiKey)}`;
-        const res = await fetch(url, { headers, signal: sig });
+        const res = await fetch(url, { headers, signal: sig, redirect: "error" });
         if (res.ok) {
           const data = (await res.json()) as { models?: Array<{ name?: string }> };
           const models = (data.models ?? [])
             .map((m) => (m.name ?? "").replace(/^models\//, ""))
-            .filter(Boolean)
-            .slice(0, 30);
+            .filter((id) => typeof id === "string" && id.trim());
           result = {
             ok: true,
             status: "ok",
@@ -1022,15 +1044,13 @@ export class SecretVault {
         );
         const url = /\/v\d+(?:alpha|beta)?$/i.test(base) ? `${base}/models` : `${base}/v1/models`;
         const res = await fetch(url, {
+          redirect: "error",
           headers: { ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...headers },
           signal: sig,
         });
         if (res.ok) {
           const data = (await res.json()) as { data?: Array<{ id?: string }> };
-          const models = (data.data ?? [])
-            .map((m) => m.id ?? "")
-            .filter(Boolean)
-            .slice(0, 40);
+          const models = (data.data ?? []).map((m) => m.id ?? "").filter((id) => typeof id === "string" && id.trim());
           result = {
             ok: true,
             status: "ok",
@@ -1059,6 +1079,14 @@ export class SecretVault {
       };
     }
 
+    return result;
+  }
+
+  async verify(id: string, signal?: AbortSignal): Promise<CredentialVerifyResult> {
+    const cred = this.#repo.vaultCredential(id);
+    if (!cred) throw new SecretVaultError(404, "not_found", "Credential not found");
+    const result = await this.probeCredential(cred, signal);
+    const { checkedAt } = result;
     this.#repo.write(() => {
       const current = this.#repo.vaultCredential(id);
       if (!current || current.configRevision !== cred.configRevision) return;

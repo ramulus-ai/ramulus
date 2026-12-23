@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+`agentAssistance` routes each generation request to the conversation’s Host. Check the optional `assistance` projection before requesting suggestions. The Vault client reads and saves operator settings. Its optional `models` method lists the selected gateway’s models without changing credential verification status.
+
+For a user-requested new set, pass `refresh: true` with `purpose: "suggestions"`. Keep the previous set if the Host rejects the refresh.
+
 Node Peer Hosts supply `RouteFetch.nativeDirect` to run the same candidate exchange, Host verification, retry and selection logic as browsers. The adapter owns its ICE implementation and supplies the authenticated Relay identity for the channel binding. Local candidates can still arrive after the remote gathering phase ends. A stalled ICE search can retry early once per minute after at least 3.2 seconds and eight reference round trips. A verified UDP fallback allows this retry. With only WebSocket, both sides must also have finished exchanging candidates, have compatible mapped or global IPv6 addresses and have seen no new candidate for 2.5 seconds. A connected ICE pair keeps its normal negotiation deadline. An unanswered mux echo can advance the standby read for a pending non-streaming GET or HEAD. The SDK keeps the metering state of each verified channel separate.
 
 The SDK sends one candidate request at a time. New candidates can preempt an empty poll but respect backoff and `Retry-After`. Authorization or instance rejection ends the attempt. If a Host advertises trickle ICE but omits the session ID or returns 404, 405 or 501 on the candidate endpoint, initial candidates remain eligible. A stalled attempt can use the same early retry allowance for a non-trickle offer after reauthorization. A new connection or network change resets this preference. A missing STUN mapping gets one foreground recheck after about 30 seconds before the ten-minute backoff.

@@ -95,6 +95,7 @@ import {
   extractPreviewLines,
   formatCarriedContextEnvelope,
 } from "./context-bundle.ts";
+import type { ConversationAssistance } from "./conversation-assistance.ts";
 import {
   findResumableNativeSessionByTarget,
   markNativeSessionUnresumable,
@@ -359,6 +360,7 @@ export interface CommandOutputSink {
 }
 
 export interface RuntimeOptions {
+  assistance?: ConversationAssistance;
   libraryRoot?: string;
   /** Optional path to persist a clean-shutdown marker so restart recovery distinguishes graceful restart from crash. */
   shutdownMarkerPath?: string;
@@ -418,6 +420,7 @@ export class AgentRuntime {
   private readonly executors: Executors;
   private readonly attachments: AttachmentStore | undefined;
   private readonly toolOutputs: ToolOutputStore | undefined;
+  private readonly assistance: ConversationAssistance | undefined;
   private readonly commandOutputs: CommandOutputSink | undefined;
   private readonly checkpoints: CheckpointService | undefined;
   private readonly runs = new Map<string, Run>();
@@ -475,6 +478,7 @@ export class AgentRuntime {
     this.shutdownMarkerPath = options.shutdownMarkerPath;
     this.attachments = options.attachments;
     this.toolOutputs = options.toolOutputs;
+    this.assistance = options.assistance;
     this.commandOutputs = options.commandOutputs;
     this.checkpoints = options.checkpoints;
     this.executors = executors;
@@ -6121,9 +6125,8 @@ export class AgentRuntime {
         if (Object.keys(patch).length > 0) this.updateAgent(agentId, patch, { touchUpdatedAt: false });
         return false;
       }
-      if (agent.titleSource === "user") {
-        if (agent.pendingNativeTitle || source !== "user") return false;
-      }
+      if (agent.titleSource === "user" && (agent.pendingNativeTitle || source !== "user")) return false;
+      if (source !== "user" && this.assistance && this.assistance.titleMode() !== "native") return false;
       this.updateAgent(
         agentId,
         {
@@ -7619,7 +7622,52 @@ export class AgentRuntime {
         .catch((err: unknown) => console.error("[runtime] turn checkpoint finalize error:", err));
       if (shuttingDown) return;
       if (!advance) this.touchIdle(agentId);
-      if (sessionForTitle && !this.closing && !this.draining) {
+      const titleMode = this.assistance?.titleMode() ?? "native";
+      if (
+        titleMode === "model" &&
+        finished.index === 1 &&
+        status === "completed" &&
+        !t.protectedInput &&
+        !t.liveSteers &&
+        !this.closing &&
+        !this.draining
+      ) {
+        const initial = this.repo.agent(agentId);
+        if (
+          initial &&
+          !initial.archived &&
+          !isNativeSubagent(initial) &&
+          initial.titleSource !== "user" &&
+          !initial.pendingNativeTitle
+        ) {
+          void this.assistance
+            ?.request(agentId, { purpose: "title", turnId: finished.id })
+            .then(({ title }) => {
+              if (!title || this.closing || this.draining) return;
+              this.repo.write(() => {
+                const latest = this.repo.agent(agentId);
+                if (
+                  !latest ||
+                  latest.archived ||
+                  latest.titleSource === "user" ||
+                  latest.pendingNativeTitle ||
+                  latest.title === title
+                )
+                  return;
+                this.updateAgent(
+                  agentId,
+                  { title, titleSource: "native", pendingNativeTitle: title },
+                  { touchUpdatedAt: false },
+                );
+                this.repo.afterCommit(() => {
+                  void this.syncNativeTitle(agentId, title);
+                });
+              });
+            })
+            .catch(() => console.warn("[runtime] Conversation title generation unavailable"));
+        }
+      }
+      if (titleMode === "native" && sessionForTitle && !this.closing && !this.draining) {
         const latest = this.repo.agent(agentId);
         if (
           latest &&

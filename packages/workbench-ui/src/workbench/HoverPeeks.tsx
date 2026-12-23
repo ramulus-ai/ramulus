@@ -45,6 +45,20 @@ export interface ParsedExecuteInput {
   extraJson: string | null;
 }
 
+// Codex classifies some shell calls by purpose but keeps the original command in the input.
+export function hasShellInput(item: ToolCallItem) {
+  if (item.toolKind === "execute") return true;
+  if (item.toolKind !== "read" && item.toolKind !== "search") return false;
+  const input = item.input;
+  return (
+    !!input &&
+    typeof input === "object" &&
+    "command" in input &&
+    typeof input.command === "string" &&
+    !!input.command.trim()
+  );
+}
+
 /** Extracts the complete untruncated shell command, cwd, and extra options from an `execute` tool_call. */
 export function extractExecuteInput(item: Pick<ToolCallItem, "input" | "title">): ParsedExecuteInput {
   const raw = item.input;
@@ -216,7 +230,7 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
 
   const running = item.status === "running";
   const failed = item.status === "failed";
-  const isExec = item.toolKind === "execute";
+  const isExec = hasShellInput(item);
   const isCodemode = isCodemodeToolCall(item);
 
   const detail = useItemDetailHydration(item.id, Boolean(item.detailOmitted && !running), actions.loadItemDetail);

@@ -686,6 +686,7 @@ export function scopeSnapshot(host: HostInstance, grant: DeviceGrant, snapshot: 
     executorBindings: canAdmin ? (snapshot.executorBindings ?? []) : [],
     accountPools: canAdmin ? (snapshot.accountPools ?? []) : [],
     specs,
+    ...(snapshot.assistance ? { assistance: snapshot.assistance } : {}),
     ...(snapshot.worktreeDiscoverySettings ? { worktreeDiscoverySettings: snapshot.worktreeDiscoverySettings } : {}),
     notifications: (snapshot.notifications ?? []).filter((n) => visibleNotification(host, grant, n)),
   };
@@ -793,6 +794,7 @@ export function visibleEvent(
     case "preferences.updated":
     case "host.autoResume.updated":
     case "host.permissions.updated":
+    case "host.assistance.updated":
     case "host.worktreeDiscovery.updated":
       return true;
     case "assignment.upserted":

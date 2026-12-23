@@ -19,6 +19,7 @@ export * from "./commands.ts";
 export * from "./companion.ts";
 export * from "./computer.ts";
 export * from "./connectivity.ts";
+export * from "./conversation-assistance.ts";
 export * from "./custom-acp.ts";
 export * from "./data-portability.ts";
 export * from "./dev-server-discovery.ts";

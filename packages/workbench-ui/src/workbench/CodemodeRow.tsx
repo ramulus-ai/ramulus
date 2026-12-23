@@ -13,7 +13,6 @@ import { formatCompactDuration } from "./labels.ts";
 import {
   compactNestedToolName,
   extractCodemodeInput,
-  extractScriptSummary,
   formatNestedCost,
   formatNestedDuration,
   formatWallTimeSec,
@@ -30,7 +29,6 @@ import { useNow } from "./use-now.ts";
 
 const SCRIPT_PREVIEW_LINES = 8;
 const CALLS_PREVIEW_LIMIT = 6;
-const LIVE_PEEK_LIMIT = 3;
 
 function LiveClock({ since }: { since: number }) {
   const now = useNow(true, 1000);
@@ -204,10 +202,6 @@ export const CodemodeRow = memo(function CodemodeRow({
     () => (nestedCalls.length > 0 ? summarizeNestedCallsForHeader(nestedCalls, running) : null),
     [nestedCalls, running],
   );
-  const scriptPreview = useMemo(
-    () => (callsSummary ? null : extractScriptSummary(parsedInput.code)),
-    [callsSummary, parsedInput.code],
-  );
 
   const diffTotals = useMemo(() => {
     if (!item.diffs.length) return null;
@@ -220,17 +214,6 @@ export const CodemodeRow = memo(function CodemodeRow({
     }
     return add > 0 || del > 0 ? { add, del } : null;
   }, [item.diffs]);
-
-  const livePeekCalls = useMemo(() => {
-    if (!running || !live || open || nestedCalls.length === 0) return [];
-    const active = nestedCalls.filter((c) => c.status === "running");
-    if (active.length > 0) return active.slice(-LIVE_PEEK_LIMIT);
-    return nestedCalls.slice(-LIVE_PEEK_LIMIT);
-  }, [live, nestedCalls, open, running]);
-
-  const lastPeekRef = useRef(livePeekCalls);
-  if (livePeekCalls.length > 0) lastPeekRef.current = livePeekCalls;
-  const shownPeek = livePeekCalls.length > 0 ? livePeekCalls : lastPeekRef.current;
 
   const scriptLines = useMemo(() => (parsedInput.code ? parsedInput.code.split("\n") : []), [parsedInput.code]);
   const scriptFoldable = scriptLines.length > SCRIPT_PREVIEW_LINES;
@@ -254,11 +237,10 @@ export const CodemodeRow = memo(function CodemodeRow({
       : null;
 
   const timingLabel = useMemo(() => {
-    if (failed) return t("tool.failed");
     if (parsedOutput.wallTimeSec !== null) return formatWallTimeSec(parsedOutput.wallTimeSec);
     if (durationSecs !== null && durationSecs >= 1) return formatCompactDuration(durationSecs);
     return "";
-  }, [durationSecs, failed, parsedOutput.wallTimeSec, t]);
+  }, [durationSecs, parsedOutput.wallTimeSec]);
 
   const hasDetailContent = Boolean(
     item.detailOmitted ||
@@ -274,7 +256,7 @@ export const CodemodeRow = memo(function CodemodeRow({
       showLoadMore,
   );
 
-  const primarySummary = callsSummary?.primary ?? scriptPreview ?? item.title;
+  const primarySummary = callsSummary?.primary ?? t("assist.toolScript", { name: "JavaScript" });
   const secondarySummary = callsSummary?.secondary ?? null;
   const fullTooltip = secondarySummary ? `${primarySummary} · ${secondarySummary}` : primarySummary;
   const { triggerProps: cmHoverProps } = useHoverCard({
@@ -328,7 +310,6 @@ export const CodemodeRow = memo(function CodemodeRow({
         </span>
         <span className="tg cm-summary" title={open ? fullTooltip : undefined}>
           <span className="cm-summary-primary">{primarySummary}</span>
-          {secondarySummary ? <span className="cm-summary-arg">{secondarySummary}</span> : null}
         </span>
         {callsSummary && callsSummary.totalCount > 1 ? (
           <span className={`cm-count-pill num${running && callsSummary.runningCount > 0 ? " is-run" : ""}`}>
@@ -344,6 +325,9 @@ export const CodemodeRow = memo(function CodemodeRow({
           </span>
         ) : null}
         {background}
+        <span className={failed ? "bad" : ""}>
+          {t(failed ? "tool.failed" : running ? "assist.toolRunning" : "assist.toolDone")}
+        </span>
         {running ? (
           <LiveClock since={item.createdAt} />
         ) : timingLabel ? (
@@ -351,24 +335,6 @@ export const CodemodeRow = memo(function CodemodeRow({
         ) : null}
         {hasDetailContent ? <Icon name="chev" cls="chv xs" /> : null}
       </button>
-
-      <Collapsible open={livePeekCalls.length > 0} className="tail-collapse">
-        {shownPeek.length > 0 ? (
-          <div className="cm-live-peek" aria-live="off">
-            {shownPeek.map((call) => {
-              const dur = formatNestedDuration(call.durationMs);
-              return (
-                <div key={call.id} className="cm-peek-row" data-status={call.status}>
-                  <NestedCallStatusMark status={call.status} />
-                  <span className="cm-peek-name mono">{compactNestedToolName(call.name)}</span>
-                  {call.summary ? <span className="cm-peek-arg ell mono">{call.summary}</span> : null}
-                  {dur ? <span className="cm-peek-dur num mono">{dur}</span> : null}
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-      </Collapsible>
 
       {renderImages ? renderImages() : null}
 

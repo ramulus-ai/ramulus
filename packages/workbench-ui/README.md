@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+In Settings > General > Conversation, choose a gateway from Accounts & models and pick a model from its catalog for each task. Both pickers share the catalog for the selected Host and gateway for one minute. Refresh to fetch changes immediately. Title instructions can extend or replace the built-in prompt. Suggestions use the built-in prompt and show one inline completion plus three alternatives by default. Tab accepts the inline text, Escape hides suggestions and tapping an alternative replaces the draft with an undo option. Open an operation title to inspect the command, status and available output.
+
+Type part of a model ID to filter that gateway locally. Pick a result or press Enter for a single match. Escape clears the search. The reload button requests new suggestions. Only the bubbles scroll, keeping reload and dismiss within reach.
+
 Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
 
 Streaming rows stop listening for text and tool-output deltas while their tab, page or native window is hidden. The client continues to collect updates. On return, the row displays the latest content immediately and animates new arrivals at the existing display cadence. A visible window keeps animating when another window has focus. Streaming code blocks release incremental parser state while hidden. Markdown stabilization and visual fence detection reuse complete lines, including ordinary code, and recheck partial delimiters and rewritten prefixes.

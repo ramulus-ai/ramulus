@@ -8,6 +8,7 @@ import { AutoResumeSettings } from "./auto-resume.ts";
 import { BrowserSession } from "./browser.ts";
 import { CompanionPendingPermission, CompanionSummary, HostCompanionDefaults } from "./companion.ts";
 import { ComputerSession, ComputerSettings } from "./computer.ts";
+import { AssistanceAvailability } from "./conversation-assistance.ts";
 import {
   AgentPendingPreview,
   type Conversation,
@@ -864,6 +865,16 @@ export function parseSnapshotResilient(raw: unknown, now = Date.now()): Resilien
     now,
   });
   if (autoResumeSettings !== undefined) snapshot.autoResumeSettings = autoResumeSettings;
+
+  const assistance = decodeOptionalField({
+    scope,
+    slice: "assistance",
+    schema: AssistanceAvailability,
+    raw: raw.assistance,
+    issues,
+    now,
+  });
+  if (assistance !== undefined) snapshot.assistance = assistance;
 
   const worktreeDiscoverySettings = decodeOptionalField({
     scope,
