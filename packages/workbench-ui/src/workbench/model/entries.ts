@@ -26,6 +26,7 @@ import {
   isCodemodeToolCall,
   summarizeNestedCallsForHeader,
 } from "./codemode.ts";
+import { shellCommand } from "./command-summary.ts";
 
 const HIDDEN_SYSTEM_NOTES = new Set(["Stop requested"]);
 
@@ -88,7 +89,7 @@ export type Activity =
   | { kind: "sending" }
   | { kind: "thinking"; preview: string | null }
   | { kind: "replying" }
-  | { kind: "tool"; title: string; toolKind: ToolKind; detail: string | null }
+  | { kind: "tool"; title: string; toolKind: ToolKind; detail: string | null; command?: string }
   | { kind: "approval"; title: string | null }
   | { kind: "question"; prompt: string | null }
   | { kind: "retrying"; message: string; attempt?: number | null; maxAttempts?: number | null }
@@ -409,7 +410,8 @@ function statsOfItems(items: readonly Item[]): WorkStats {
 }
 
 function activeToolActivity(item: ToolCallItem): Activity {
-  if (isCodemodeToolCall(item) && item.nestedCalls?.length) {
+  const isCodemode = isCodemodeToolCall(item);
+  if (isCodemode && item.nestedCalls?.length) {
     const runningNested = item.nestedCalls.findLast((c) => c.status === "running");
     if (runningNested) {
       return {
@@ -420,7 +422,14 @@ function activeToolActivity(item: ToolCallItem): Activity {
       };
     }
   }
-  return { kind: "tool", title: item.title, toolKind: item.toolKind, detail: toolInputPreview(item) };
+  const command = isCodemode ? null : shellCommand(item);
+  return {
+    kind: "tool",
+    title: item.title,
+    toolKind: item.toolKind,
+    detail: command === null ? toolInputPreview(item) : null,
+    ...(command !== null ? { command } : {}),
+  };
 }
 
 export function activityOf(items: readonly Item[], turn?: Pick<Turn, "retryNotice">): Activity {
@@ -1332,7 +1341,7 @@ function sameActivity(a: Activity, b: Activity): boolean {
       return a.preview === (b as typeof a).preview;
     case "tool": {
       const o = b as typeof a;
-      return a.title === o.title && a.toolKind === o.toolKind && a.detail === o.detail;
+      return a.title === o.title && a.toolKind === o.toolKind && a.detail === o.detail && a.command === o.command;
     }
     case "approval":
       return a.title === (b as typeof a).title;

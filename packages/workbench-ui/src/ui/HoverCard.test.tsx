@@ -478,15 +478,17 @@ describe("Workbench integrated HoverCard cases", () => {
 
       // 2. Hovering the multiline `execute` ToolRow shows full untruncated command, cwd & output.
       const execRow = Array.from(container.querySelectorAll<HTMLButtonElement>("button.tool")).find((b) =>
-        b.textContent?.includes("pnpm --filter @ramulus/core test"),
+        b.textContent?.includes("pnpm test"),
       );
       expect(execRow).toBeTruthy();
+      expect(execRow?.textContent).not.toContain("--filter");
       if (execRow) fireEvent.pointerEnter(execRow, { pointerType: "mouse" });
       act(() => {
         vi.advanceTimersByTime(550);
       });
       const execCard = document.querySelector(".hcard");
       expect(execCard).toBeTruthy();
+      expect(execCard?.textContent).toContain("pnpm --filter @ramulus/core test");
       expect(execCard?.textContent).toContain("--reporter=verbose");
       expect(execCard?.textContent).toContain("packages/core");
       expect(execCard?.textContent).toContain("src/items.test.ts");

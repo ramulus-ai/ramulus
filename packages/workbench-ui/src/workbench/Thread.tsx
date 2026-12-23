@@ -88,6 +88,7 @@ import {
   localizePermissionOption,
 } from "./model/approval-guidance.ts";
 import { isCodemodeToolCall } from "./model/codemode.ts";
+import { commandSummary, shellCommand } from "./model/command-summary.ts";
 import {
   buildEntries,
   diffCounts,
@@ -1620,7 +1621,9 @@ const ToolRowBody = memo(function ToolRowBody({
   if (tail.length > 0) lastTailRef.current = tail;
   const shownTail = tail.length > 0 ? tail : lastTailRef.current;
   const isCodemode = useMemo(() => isCodemodeToolCall(item), [item]);
-  const argPreview = useMemo(() => (isCodemode ? null : toolInputPreview(item)), [isCodemode, item]);
+  const command = isCodemode ? null : shellCommand(item);
+  const isExec = command !== null;
+  const argPreview = useMemo(() => (isCodemode || isExec ? null : toolInputPreview(item)), [isCodemode, isExec, item]);
   const imageArtifactSources = useMemo<InlineImageSource[]>(() => {
     if (running || item.diffs.length || !item.locations.length) return [];
     const seen = new Set<string>();
@@ -1646,32 +1649,33 @@ const ToolRowBody = memo(function ToolRowBody({
     return out;
   }, [actions, item.diffs.length, item.locations, running, workspaces]);
   const expandable = !!(
+    command ||
     item.detailOmitted ||
     item.output ||
     item.input != null ||
     item.locations.length > 0 ||
     item.diffs.length > 0
   );
-  const rendersStandaloneDiffs = !isCodemode && item.diffs.length > 0 && !running && !failed;
+  const rendersStandaloneDiffs = !isCodemode && !isExec && item.diffs.length > 0 && !running && !failed;
   const detailHydration = useItemDetailHydration(
     item.id,
     Boolean(open && !running && !rendersStandaloneDiffs && item.detailOmitted && actions.loadItemDetail),
     actions.loadItemDetail,
   );
-  const isExec = item.toolKind === "execute";
   const verb = isExec ? "" : t(verbKey(item.toolKind));
-  const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
+  const displayTitle = isExec ? commandSummary(t, command, item) : stripLeadingVerb(item.title, verb);
   const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
   const durationSecs =
     !running && item.completedAt && item.completedAt > item.createdAt
       ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
       : null;
+  const showExit = item.exitCode !== null && (failed || (isExec && item.exitCode !== 0));
   const { triggerProps: toolHoverProps } = useHoverCard({
     key: `tool-peek:${item.id}`,
     disabled: open || isCodemode || rendersStandaloneDiffs,
     side: "auto",
     size: isExec ? "wide" : "default",
-    ariaLabel: item.title,
+    ariaLabel: isExec ? displayTitle : item.title,
     render: (ctx) => (
       <ToolCallHoverPeek item={item} actions={actions} onExpandInline={expandable ? toggle : undefined} ctx={ctx} />
     ),
@@ -1825,15 +1829,15 @@ const ToolRowBody = memo(function ToolRowBody({
           <Elapsed since={item.createdAt} cls="tm run" />
         ) : (
           <span className={`tm ${failed ? "bad" : ""}`}>
-            {failed
-              ? item.exitCode !== null
-                ? t("tool.exitCompact", { code: item.exitCode })
-                : t("tool.failed")
-              : item.exitCode !== null && isExec
-                ? t("tool.exitCompact", { code: item.exitCode })
-                : durationSecs !== null && durationSecs >= 1
-                  ? formatCompactDuration(durationSecs)
-                  : ""}
+            {showExit
+              ? t("tool.exitCompact", { code: item.exitCode })
+              : failed
+                ? t("tool.failed")
+                : isExec
+                  ? t("hover.completed")
+                  : durationSecs !== null && durationSecs >= 1
+                    ? formatCompactDuration(durationSecs)
+                    : ""}
           </span>
         )}
         {expandable ? <Icon name="chev" cls="chv xs" /> : null}
@@ -1857,6 +1861,12 @@ const ToolRowBody = memo(function ToolRowBody({
           <div className="tool-detail">
             {item.locations.length > 0 ? <ToolLocations locations={item.locations} actions={actions} /> : null}
             <ToolInput execute={isExec} input={item.input} title={item.title} />
+            {isExec && !running && (durationSecs !== null || item.exitCode !== null) && (
+              <div className="tool-timing">
+                {durationSecs !== null && <span>{formatCompactDuration(durationSecs)}</span>}
+                {item.exitCode !== null && <span>{t("tool.exit", { code: item.exitCode })}</span>}
+              </div>
+            )}
             {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
             {item.diffs.length > 0 && !running
               ? groupDiffsByPath(item.diffs).map((g) => {
@@ -2791,6 +2801,10 @@ function Live({
       break;
     case "tool": {
       phaseIcon = a.toolKind;
+      if (a.command !== undefined) {
+        verbLabel = commandSummary(t, a.command, a);
+        break;
+      }
       verbLabel = t(verbKey(a.toolKind));
       if (showDetail) {
         const stripped = stripLeadingVerb(a.title, verbLabel);

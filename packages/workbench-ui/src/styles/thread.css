@@ -2705,6 +2705,13 @@ button.compact-pill:active {
 }
 .tool .tg.is-cmd {
   color: var(--text);
+  font: var(--text-meta) var(--font-sans);
+}
+.tool-timing {
+  display: flex;
+  gap: 12px;
+  color: var(--secondary);
+  font: var(--text-caption) var(--font-mono);
 }
 .tool .tg.diff-path {
   display: inline-flex;
@@ -3884,7 +3891,9 @@ button.compact-pill:active {
   white-space: nowrap;
 }
 .live .live-activity > b {
-  flex: none;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 /* A cached tool or reasoning row may still carry its last live status. */
 .conv[data-executing="false"] .shine > [data-label],
