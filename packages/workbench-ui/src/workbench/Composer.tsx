@@ -41,7 +41,7 @@ import { formatUserError } from "../errors.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { FileIcon, Icon, type IconName } from "../icons.tsx";
+import { FileIcon, Icon, type IconName, Kbd } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import {
   confirmHostFullAccess,
@@ -83,8 +83,9 @@ import { openVideoStudio } from "../studio/entry.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { hoverCard } from "../ui/HoverCard.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
+import { ReloadButton } from "../ui/ReloadButton.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
-import { ActivitySlot } from "./ActivitySection.tsx";
+import { ActivitySection, ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
@@ -192,6 +193,8 @@ export interface SendRequest {
 }
 
 export interface ComposerProps {
+  suggestionTurnId?: string | null;
+  suggestionRevision?: number;
   target: string;
   /** Optional pane ID when mounted inside a Stage pane (used for smart split jumps). */
   paneId?: string;
@@ -2326,6 +2329,84 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     }
   };
 
+  const suggestionKey =
+    p.agentId && p.suggestionTurnId ? JSON.stringify([p.agentId, p.suggestionTurnId, p.suggestionRevision]) : null;
+  const suggestionList = useRef<HTMLDivElement>(null);
+  const [suggestions, setSuggestions] = useState<{
+    key: string;
+    messages: string[];
+    phase?: "refreshing" | "failed";
+  } | null>(null);
+  const [dismissed, setDismissed] = useState<string | null>(null);
+  const [replacement, setReplacement] = useState<{
+    target: string;
+    value: string;
+    text: string;
+    tokens: typeof draftTokens;
+  } | null>(null);
+  // Undo belongs to the draft, even if the suggestion model changes in another window.
+  const canRestore = replacement?.target === p.target && replacement.value === draft;
+  useEffect(() => {
+    if (replacement && !canRestore) setReplacement(null);
+  }, [replacement, canRestore]);
+  const generate = api.host.client.agentAssistance;
+  const refreshing = suggestions?.key === suggestionKey && suggestions?.phase === "refreshing";
+  useEffect(() => {
+    // Reopening a hidden turn may read the cache, but must never replay a manual refresh.
+    if (suggestions?.phase === "refreshing" && suggestions.key !== suggestionKey) {
+      setSuggestions(null);
+      return;
+    }
+    if (!generate || !suggestionKey || !p.agentId || !p.suggestionTurnId) return;
+    if (dismissed === suggestionKey || (suggestions?.key === suggestionKey && !refreshing)) return;
+    const controller = new AbortController();
+    const key = suggestionKey;
+    generate(
+      p.agentId,
+      { turnId: p.suggestionTurnId, purpose: "suggestions", ...(refreshing && { refresh: true as const }) },
+      controller.signal,
+    )
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        if (suggestionList.current) suggestionList.current.scrollTop = 0;
+        setSuggestions({ key, messages: result.suggestions });
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setSuggestions((prior) => ({ key, messages: prior?.key === key ? prior.messages : [], phase: "failed" }));
+        }
+      });
+    return () => controller.abort();
+  }, [
+    generate,
+    p.agentId,
+    p.suggestionTurnId,
+    suggestionKey,
+    dismissed,
+    suggestions?.key,
+    suggestions?.phase,
+    refreshing,
+  ]);
+  const showSuggestions = !!(
+    generate &&
+    suggestionKey &&
+    dismissed !== suggestionKey &&
+    !canRestore &&
+    !hardBlocked &&
+    !goalMode &&
+    !trigger &&
+    !armedCommand &&
+    !previewMode
+  );
+  const choices = showSuggestions && suggestions?.key === suggestionKey ? suggestions : null;
+  const inlineSuggestion = !editorText ? choices?.messages[0] : undefined;
+  function acceptSuggestion(value: string) {
+    if (!suggestionKey || !editorRef.current || !choices?.messages.includes(value)) return;
+    setReplacement({ target: p.target, value, text: draft, tokens: draftTokens });
+    if (refreshing) setSuggestions({ key: suggestionKey, messages: choices.messages });
+    editorRef.current.setText(value, []);
+    setDismissed(suggestionKey);
+  }
   const placeholder = hardBlocked
     ? t("composer.ph.blocked")
     : p.running || (isMobile && openingConversation && sending)
@@ -2563,11 +2644,100 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             canSend={gates.send.enabled}
           />
         ) : null}
+        <ActivitySlot key={suggestionKey ?? p.target}>
+          {showSuggestions && (!choices || choices.phase || choices.messages.length > 1 || inlineSuggestion) ? (
+            <ActivitySection className="assist-shelf">
+              <fieldset className="assist-choices" aria-label={t("assist.choices")}>
+                <div className="assist-bubbles" ref={suggestionList} aria-live="polite" aria-busy={refreshing}>
+                  {!choices ? (
+                    <span role="status">
+                      <span className="spin" aria-hidden="true" />
+                      {t("assist.generating")}
+                    </span>
+                  ) : null}
+                  {choices?.phase === "failed" && !choices.messages.length ? (
+                    <button type="button" className="btn" onClick={() => setSuggestions(null)}>
+                      <Icon name="reload" cls="sm" />
+                      {t("assist.retry")}
+                    </button>
+                  ) : null}
+                  {inlineSuggestion && (
+                    <button
+                      key={inlineSuggestion}
+                      type="button"
+                      className="btn ghost assist-accept"
+                      data-tip={isVirtualKb || compact ? undefined : t("assist.tab")}
+                      aria-label={`${t("assist.accept")} · ${inlineSuggestion}`}
+                      onClick={() => acceptSuggestion(inlineSuggestion)}
+                    >
+                      <Icon name="spark" cls="sm" />
+                      {t("assist.accept")}
+                      {!isVirtualKb && !compact && <Kbd k="Tab" size="sm" />}
+                    </button>
+                  )}
+                  {choices?.messages.slice(1).map((text, index) => (
+                    <button
+                      type="button"
+                      key={text}
+                      className="btn"
+                      title={text}
+                      onClick={() => acceptSuggestion(text)}
+                      style={{ animationDelay: `calc(var(--motion-feedback) * ${index + 1} / 6)` }}
+                    >
+                      {text}
+                    </button>
+                  ))}
+                </div>
+                <div className="assist-actions">
+                  {choices && choices.messages.length > 0 && (
+                    <ReloadButton
+                      label={t("assist.refresh")}
+                      busyLabel={t("assist.generating")}
+                      phase={refreshing ? "spinning" : "idle"}
+                      disabled={refreshing}
+                      onClick={() => setSuggestions({ ...choices, phase: "refreshing" })}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="ibtn"
+                    aria-label={t("assist.dismiss")}
+                    data-tip={t("assist.dismiss")}
+                    onClick={() => setDismissed(suggestionKey)}
+                  >
+                    <Icon name="x" cls="sm" />
+                  </button>
+                </div>
+                {choices?.phase === "failed" && choices.messages.length > 0 && (
+                  <span role="alert">{t("assist.refreshFailed")}</span>
+                )}
+              </fieldset>
+            </ActivitySection>
+          ) : canRestore && !hardBlocked ? (
+            <ActivitySection className="assist-shelf">
+              <div className="assist-choices">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    editorRef.current?.setText(replacement.text, replacement.tokens);
+                    setReplacement(null);
+                    setDismissed(null);
+                  }}
+                >
+                  <Icon name="undo" cls="sm" />
+                  {t("assist.undo")}
+                </button>
+              </div>
+            </ActivitySection>
+          ) : null}
+        </ActivitySlot>
         {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus & Escape keyboard exit */}
         <div
           ref={box}
           className={`composer${hardBlocked ? " disabled" : ""}${dragOver ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
           data-target={p.target}
+          data-assist-accepted={canRestore && !hardBlocked ? "true" : undefined}
           data-armed-command={armedCommand ? armedCommand.name : undefined}
           data-goal-mode={goalMode ? "true" : undefined}
           data-start={p.startLabel ? "label" : undefined}
@@ -3021,7 +3191,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             value={editorText}
             tokens={editorMentions}
             className={editorExpanded && previewMode ? "is-hidden" : undefined}
-            placeholder={goalMode && !hardBlocked ? t("goal.placeholder") : placeholder}
+            placeholder={inlineSuggestion ?? (goalMode && !hardBlocked ? t("goal.placeholder") : placeholder)}
             ariaLabel={t("composer.input")}
             disabled={hardBlocked}
             expanded={editorExpanded}
@@ -3108,6 +3278,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
                 setTrigger(null);
                 return true;
+              }
+              if (showSuggestions && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+                if (e.key === "Tab" && inlineSuggestion) {
+                  e.preventDefault();
+                  acceptSuggestion(inlineSuggestion);
+                  return true;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setDismissed(suggestionKey);
+                  return true;
+                }
               }
               if (goalMode && !trigger && (e.key === "Escape" || (e.key === "Backspace" && !editorText))) {
                 e.preventDefault();

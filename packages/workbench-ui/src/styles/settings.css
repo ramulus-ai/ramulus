@@ -1,4 +1,193 @@
 /* Settings overlay. Colors only via palette vars. */
+.assist-fields,
+.assist-routing,
+.assist-prompt {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.assist-fields .set-row {
+  padding: 0;
+  min-height: 44px;
+}
+.assist-fields .assist-stepper {
+  height: auto;
+}
+.assist-stepper .nstep-b,
+.assist-stepper .nstep-i {
+  width: 44px;
+  height: 44px;
+}
+.assist-stepper .nstep-v {
+  min-width: 0;
+  padding: 0;
+}
+.assist-stepper .nstep-i {
+  appearance: textfield;
+  border-radius: var(--radius-pill);
+}
+.assist-stepper .nstep-i::-webkit-inner-spin-button,
+.assist-stepper .nstep-i::-webkit-outer-spin-button {
+  appearance: none;
+}
+.assist-stepper .nstep-i:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+.assist-routing legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 0;
+  font-weight: 600;
+}
+.assist-routing legend .i,
+.assist-fields .input-wrap {
+  color: var(--secondary);
+}
+.assist-fields {
+  font-size: var(--text-nav);
+  padding: 16px;
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.assist-save {
+  border-top: 1px solid var(--hairline);
+  padding-top: 12px;
+}
+.assist-prompt,
+.assist-routing:has(+ .assist-routing) {
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 12px;
+}
+.assist-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.assist-picker > select.input {
+  flex: 1 1 13em;
+}
+.assist-picker .input-wrap {
+  flex: 1 1 11em;
+}
+.assist-model {
+  display: flex;
+  gap: 4px;
+  flex: 1.25 1 16em;
+  min-width: 0;
+}
+.assist-model .ibtn {
+  --ibtn-size: 44px;
+}
+.assist-routing .rm-disc.is-pill > .rm-disc-sum {
+  min-height: 44px;
+  font-size: var(--text-nav);
+}
+.assist-routing .rm-disc-body {
+  color: var(--secondary);
+  line-height: var(--leading-prose);
+}
+.assist-prompt-head,
+.assist-save {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.assist-prompt-head {
+  justify-content: space-between;
+  font-weight: 500;
+}
+.assist-prompt-head .seg {
+  --seg-h: 44px;
+  max-width: 100%;
+  min-width: 0;
+}
+.assist-prompt-head .seg button {
+  min-width: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.assist-save {
+  justify-content: flex-end;
+}
+.assist-save .btn {
+  min-width: 6em;
+  min-height: 44px;
+}
+.assist-fields [role="alert"] {
+  color: var(--status-error);
+}
+.assist-fields .input {
+  width: 100%;
+  min-width: 0;
+  min-height: 44px;
+}
+.assist-fields .input-wrap {
+  min-width: 0;
+  min-height: 44px;
+  padding-inline-end: 14px;
+}
+.assist-results {
+  padding: 4px;
+  background: var(--code-fill);
+  border-radius: var(--radius-control);
+  max-height: min(28dvh, 220px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.assist-results [role="status"] {
+  display: block;
+  padding: 8px;
+  color: var(--secondary);
+}
+.assist-results .mi.opt {
+  min-height: 44px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+.assist-results .mi.opt[aria-pressed="true"] {
+  background: var(--selection);
+  color: var(--selection-text);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .assist-results,
+  .assist-prompt,
+  .assist-model {
+    animation: rise var(--motion-surface) var(--ease-standard);
+  }
+  .assist-save .set-save .i path {
+    stroke-dasharray: 28;
+    animation: ic-check-draw var(--motion-overlay) var(--ease-standard);
+  }
+}
+.assist-fields textarea.input {
+  height: auto;
+  resize: vertical;
+}
+@container settings (max-width: 520px) {
+  .assist-picker > select.input,
+  .assist-picker .input-wrap,
+  .assist-model {
+    flex-basis: 100%;
+  }
+  .assist-fields .set-row:has(.assist-stepper) {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .assist-fields .set-row:has(.assist-stepper) .rt {
+    flex-basis: 10em;
+  }
+  .assist-fields .set-row:has(.assist-stepper) .ctl {
+    margin-inline-start: auto;
+  }
+}
 .set-veil {
   /* Tint the group once. Keep labels legible and avoid a blur layer per row. */
   --settings-card: var(--glass-composer);

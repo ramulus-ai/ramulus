@@ -63,6 +63,7 @@ import {
   forkLineageLabel,
   forkStrategyLabel,
   handOffAgentContext,
+  regenerateTitleItems,
   toggleArchive,
   toggleWorkspaceArchive,
   willUseNativeFork,
@@ -2482,6 +2483,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [api, paneId]);
 
   const hostKey = wsId ? (api.host.directory?.sourceForWorkspace(wsId)?.key ?? "local") : "local";
+  const assistance = useVisibleHostTree((s) => (api.host.directory?.hostState?.(hostKey) ?? s).assistance);
+  const assistanceTurnId =
+    live &&
+    canOperate &&
+    !isNativeSubagentEarly &&
+    !agent?.archived &&
+    !hostRunning &&
+    !conv?.cached &&
+    latestTurn?.status === "completed"
+      ? latestTurn.id
+      : null;
   const hostProfiles = useVisibleHostTree(
     (s) => api.host.directory?.hostState?.(hostKey)?.agentProfiles ?? s.agentProfiles ?? EMPTY_AGENT_PROFILES,
   );
@@ -4077,6 +4089,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             });
           },
         });
+        qc.push(...regenerateTitleItems(api, cur));
         return qc;
       };
 
@@ -5500,6 +5513,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         </section>
       ) : (
         <Composer
+          suggestionTurnId={assistance?.suggestions && !hidden && !needsAttentionJump ? assistanceTurnId : null}
+          suggestionRevision={assistance?.revision ?? 0}
           target={target}
           paneId={paneId}
           agentId={agent.id}

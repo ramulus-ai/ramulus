@@ -873,6 +873,43 @@ export function openAgentDraftWithContext(
   return key;
 }
 
+export function regenerateTitleItems(api: ShellApi, agent: Agent): MenuItem[] {
+  const source = api.host.directory?.sourceForWorkspace(agent.workspaceId);
+  if (source?.capabilities && !source.capabilities.includes("operate")) return [];
+  const state = source ? api.host.directory?.hostState?.(source.key) : api.host.getState();
+  const generate = api.host.client.agentAssistance;
+  if (!state?.assistance?.title || !generate || agent.nativeSubagent || agent.archived || agent.state === "running")
+    return [];
+  const label = api.t("assist.regenerate");
+  return [
+    {
+      label,
+      icon: "spark",
+      run: async () => {
+        try {
+          const local = api.host.getState().conversations[agent.id];
+          const conv =
+            local?.status === "ready" && !local.cached && !local.hasNewer
+              ? local
+              : await api.host.client.conversation(agent.id, { limit: 1, compact: true });
+          const turn = conv.turns.at(-1);
+          if (!turn || turn.status !== "completed") throw new Error("No completed turn");
+          const { title } = await generate(agent.id, { turnId: turn.id, purpose: "title" });
+          if (!title) throw new Error("Missing title");
+          rename(
+            api,
+            label,
+            title,
+            async (name) => (await runCommand(api.host, "agent.rename", { agentId: agent.id, title: name })).error,
+          );
+        } catch {
+          api.overlays.toast(api.t("assist.failedTitle"), { kind: "err" });
+        }
+      },
+    },
+  ];
+}
+
 function rename(
   api: ShellApi,
   title: string,
@@ -1373,6 +1410,7 @@ export function agentMenuItems(
     return [
       ...(parentItem ? [parentItem] : []),
       renameItem,
+      ...regenerateTitleItems(api, a),
       pinItem,
       { sep: true },
       ...identity,
@@ -1425,6 +1463,7 @@ export function agentMenuItems(
     ...(parentItem ? [parentItem] : []),
     pinItem,
     renameItem,
+    ...regenerateTitleItems(api, a),
     { sep: true },
     ...identity,
     { sep: true },
