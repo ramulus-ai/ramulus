@@ -64,6 +64,7 @@ Raw text (Agent reply / Companion message / History transcript / Spec / Context 
   ├─► 2. Streaming Stabilizer & Block Directive Registry (@ramulus/core + marked)
   │     • Suppresses incomplete `::directive{...` and `[label](ramulus://...` tails while streaming
   │     • Unified `::name{k="v"}` block directive parser (`::genui{...}`, extensible)
+  │     • Fenced `genui:dsl` component markup compiled to `.rm-*` kit HTML (`compileGenuiDsl`)
   │     • Third-party adapter normalization (Codex `\uE200visualize\uE202...\uE201`)
   │
   ├─► 3. Inline Reference & Entity Resolution (@ramulus/core + workbench-ui HostStore index)
@@ -115,7 +116,7 @@ Per Ramulus's guidance-first architecture ([Skill + CLI architecture](skill-cli-
 
 | Layer | File(s) | Responsibility |
 | --- | --- | --- |
-| `@ramulus/core` | `src/identifiers.ts` | Executor registry, host-scope helpers, session ID parser/formatter, entity prefix classifier, `ramulus://` URI parser/formatter, generic `::directive{...}` parser, protocol envelope scanner, and single-source markup degradation |
+| `@ramulus/core` | `src/identifiers.ts`, `src/genui-dsl.ts` | Executor registry, host-scope helpers, session ID parser/formatter, entity prefix classifier, `ramulus://` URI parser/formatter, generic `::directive{...}` parser, `genui:dsl` component compiler, protocol envelope scanner, and single-source markup degradation |
 | `@ramulus/host` | `src/application/history/service.ts` | Consumes `parseSessionIdentifier` for History preview/export (including `custom:<slug>` executors) |
 | `@ramulus/cli` | `src/commands/history.ts` | Consumes `parseSessionIdentifier` & `formatSessionKey` for `ramulus history` commands |
 | `@ramulus/profile` & `builtins/skills` | `src/resolver.ts`, `builtins/skills/ramulus-core/references/identifiers-and-links.md` | Teaches Agents canonical `ramulus://` linking within the L0 token budget |

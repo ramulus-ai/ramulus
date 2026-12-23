@@ -1,7 +1,10 @@
 // Ramulus GenUI (`ramulus-genui`) shared contracts, directive parser, and constants.
 // Pure rules and schemas only — no Host, SQLite, transport, or UI dependencies.
 import { z } from "zod";
+import { compileGenuiDsl } from "./genui-dsl.ts";
 import { Id } from "./model.ts";
+
+export * from "./genui-dsl.ts";
 
 export {
   checkGenuiCompleteness,
@@ -98,6 +101,8 @@ export interface GenuiFenceMeta {
   kind: GenuiKind;
   libs: GenuiLib[];
   height?: number | undefined;
+  /** `"dsl"` when written as `genui:dsl` / `ramulus-genui:dsl`; compiled to kit HTML before render. */
+  format?: "dsl" | undefined;
 }
 
 const SAFE_GENUI_ID_RE = /^[A-Za-z0-9_~:-]{4,160}$/;
@@ -136,9 +141,13 @@ export function parseGenuiFenceHeader(langRaw: string): GenuiFenceMeta | null {
   if (!m) return null;
 
   let kind: GenuiKind = "custom";
+  let format: "dsl" | undefined;
   if (m[1]) {
-    const colonKind = GenuiKind.safeParse(m[1].toLowerCase());
-    if (colonKind.success) kind = colonKind.data;
+    if (m[1].toLowerCase() === "dsl") format = "dsl";
+    else {
+      const colonKind = GenuiKind.safeParse(m[1].toLowerCase());
+      if (colonKind.success) kind = colonKind.data;
+    }
   }
 
   let title: string | undefined;
@@ -186,6 +195,7 @@ export function parseGenuiFenceHeader(langRaw: string): GenuiFenceMeta | null {
     kind,
     libs,
     ...(height !== undefined ? { height } : {}),
+    ...(format !== undefined ? { format } : {}),
   };
 }
 
@@ -716,7 +726,8 @@ export function extractGenuiFences(markdown: string): ExtractedGenuiFence[] {
 
   const flushActive = () => {
     if (!activeMeta || !activeLines) return;
-    const html = activeLines.join("\n").trim();
+    const raw = activeLines.join("\n").trim();
+    const html = raw && activeMeta.format === "dsl" ? compileGenuiDsl(raw).html : raw;
     if (html && isGenuiHtmlWithinLimit(html)) {
       const inferredTitle = activeMeta.title ?? inferGenuiTitleFromHtml(html) ?? undefined;
       results.push({
