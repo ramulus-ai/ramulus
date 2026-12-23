@@ -4439,7 +4439,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.appearance.backdropTemporary": "写真は今回のセッション中のみ有効です。",
   "set.appearance.reducedTransparency":
     "システム設定で「透明度を下げる」がオンです。設定は保存され、このオプションをオフにすると反映されます。",
-  "set.appearance.backdropOff": "透明効果をオンにすると写真が表示されます。",
+  "set.appearance.backdropOff": "透明度を上げると背景が見えます。",
   "set.appearance.backdropUpload": "画像を選択",
   "set.appearance.backdropReplace": "画像を変更",
   "set.appearance.backdropClear": "削除",
@@ -5233,7 +5233,10 @@ export const ja: Record<keyof typeof zhCN, string> = {
     "ワークベンチ全体の表示倍率を好みに合わせて調整できます。ショートカットキーでいつでも変更可能です。",
   "ob.atmo.mobileNote":
     "モバイルでは手動でズームしなくても、タッチ領域、セーフエリア、下部ナビゲーションが自動調整されます。",
-  "ob.atmo.pvCaption": "ライブプレビュー · 調整に合わせて即座に更新",
+  "ob.atmo.solid": "不透明",
+  "ob.atmo.soft": "ほんのり",
+  "ob.atmo.clear": "透け感",
+  "ob.atmo.useSample": "プレビューの背景「{name}」を使う",
   "ob.atmo.pvUser": "CI でリリーススクリプトが失敗した理由は？",
   "ob.atmo.pvAgent":
     "パッケージング手順が環境内の Node バージョンを参照していました。先にバージョンを固定してから検証を再実行します。",

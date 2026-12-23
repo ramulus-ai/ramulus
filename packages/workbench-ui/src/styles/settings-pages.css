@@ -1344,9 +1344,6 @@
 .backdrop-card.is-active .backdrop-label {
   color: var(--text);
 }
-:root:not([data-glass="off"][data-stage-glass="off"]) .backdrop-off-hint {
-  display: none;
-}
 .backdrop-custom-bar {
   display: flex;
   align-items: center;

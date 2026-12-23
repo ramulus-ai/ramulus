@@ -4503,7 +4503,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "set.appearance.backdropTemporary": "A foto só estará disponível nesta sessão.",
   "set.appearance.reducedTransparency":
     "A opção Reduzir transparência está ativada no sistema. Suas escolhas ficam salvas e entram em vigor quando você desativa essa opção.",
-  "set.appearance.backdropOff": "Ative a transparência para ver sua foto.",
+  "set.appearance.backdropOff": "Aumente a transparência para ver o fundo.",
   "set.appearance.backdropUpload": "Escolher foto",
   "set.appearance.backdropReplace": "Trocar foto",
   "set.appearance.backdropClear": "Remover",
@@ -5299,7 +5299,10 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Ajuste a escala de toda a Bancada ao seu conforto; altere a qualquer momento com atalhos de teclado.",
   "ob.atmo.mobileNote":
     "No celular, as áreas de toque, margens seguras e navegação inferior se adaptam automaticamente sem zoom manual.",
-  "ob.atmo.pvCaption": "Prévia ao vivo · atualiza na hora conforme você ajusta",
+  "ob.atmo.solid": "Opaco",
+  "ob.atmo.soft": "Suave",
+  "ob.atmo.clear": "Leve",
+  "ob.atmo.useSample": "Usar o fundo “{name}” da prévia",
   "ob.atmo.pvUser": "Por que o script de lançamento falhou no CI?",
   "ob.atmo.pvAgent":
     "A etapa de empacotamento usou a versão do Node do ambiente. Vou fixá-la primeiro e rodar a verificação novamente.",

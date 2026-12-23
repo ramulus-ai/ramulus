@@ -4329,7 +4329,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.appearance.backdropTemporary": "Фото доступно только в этом сеансе.",
   "set.appearance.reducedTransparency":
     "В системных настройках включено уменьшение прозрачности. Ваши настройки сохранятся и вступят в силу, когда вы отключите эту функцию.",
-  "set.appearance.backdropOff": "Включите прозрачность, чтобы увидеть фото.",
+  "set.appearance.backdropOff": "Увеличьте прозрачность, чтобы увидеть фон.",
   "set.appearance.backdropUpload": "Выбрать фото",
   "set.appearance.backdropReplace": "Заменить фото",
   "set.appearance.backdropClear": "Удалить",
@@ -5125,7 +5125,10 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "ob.atmo.zoomHelp": "Настройте удобный масштаб всей Рабочей среды; его всегда можно изменить сочетаниями клавиш.",
   "ob.atmo.mobileNote":
     "На мобильных устройствах размер элементов управления, безопасные отступы и нижняя навигация подстраиваются автоматически без ручного масштабирования.",
-  "ob.atmo.pvCaption": "Предпросмотр · обновляется мгновенно",
+  "ob.atmo.solid": "Плотно",
+  "ob.atmo.soft": "Мягко",
+  "ob.atmo.clear": "Легко",
+  "ob.atmo.useSample": "Применить фон «{name}» из примера",
   "ob.atmo.pvUser": "Почему скрипт релиза упал в CI?",
   "ob.atmo.pvAgent": "Шаг сборки использовал системную версию Node. Сначала зафиксирую её и перезапущу проверку.",
   "ob.atmo.pvPlaceholder": "Опишите следующий шаг…",

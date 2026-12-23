@@ -721,7 +721,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       b.getState().set((s) => ({ prefs: { ...s.prefs, backdropBlur: 32 } }));
       a.dispose();
       window.dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
-      expect(b.getState().prefs).toMatchObject({ darkGlass: 75, darkStageGlass: null, zoom: 1, backdropBlur: 32 });
+      expect(b.getState().prefs).toMatchObject({ darkGlass: 0, darkStageGlass: null, zoom: 1, backdropBlur: 32 });
       b.dispose();
       const restored = createUiStore(key);
       try {
@@ -1049,7 +1049,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       reduce(false);
       expect(dlg.querySelector(".disp-prev-desk")).toBeTruthy();
       expect(root.style.getPropertyValue("--tl")).toBe("1");
-      expect(setTranslucency.mock.calls.map(([enabled]) => enabled)).toEqual([true, false, true, false, true]);
+      expect(setTranslucency.mock.calls.map(([enabled]) => enabled)).toEqual([false, true, false, true]);
     } finally {
       delete root.dataset.nativeReducedTransparency;
       app.dispose();
@@ -1068,6 +1068,9 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(root.dataset.backdrop).toBe("none");
       expect(root.dataset.backdropActive).toBeUndefined();
       fireEvent.click(choices.getByRole("button", { name: "色板柔雾" }));
+      expect(root.dataset.backdropActive).toBeUndefined();
+      expect(within(dlg).getByText("调高透明度即可看到背景。")).toBeTruthy();
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "55" } });
       await waitFor(() => expect(root.dataset.backdropActive).toBe("true"));
       expect(root.dataset.backdrop).toBe("palette");
       fireEvent.click(solid);
@@ -1092,6 +1095,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const mica = within(choices).getByRole("button", { name: "Mica" });
       const solid = within(choices).getByRole("button", { name: "纯色" });
       expect(solid.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
       setMica.mockReturnValueOnce(pending);
       fireEvent.click(mica);
       expect(root.hasAttribute("data-mica")).toBe(false);
@@ -1116,6 +1120,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await openAppearanceSettings();
       const root = document.documentElement;
       const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
       const desktop = within(choices).getByRole("button", { name: "系统桌面" });
       expect(desktop.getAttribute("aria-pressed")).toBe("true");
       expect(within(choices).getAllByRole("button")).toHaveLength(6);
@@ -1143,6 +1148,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await openAppearanceSettings();
       const root = document.documentElement;
       const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
       const photo = within(choices).getByRole("button", { name: "自定义" });
       const input = dlg.querySelector<HTMLInputElement>('.set-row-backdrop input[type="file"]')!;
       const pick = vi.spyOn(input, "click").mockImplementation(() => {});
@@ -1240,7 +1246,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
-  it("defaults both appearances to 75% and resets each separately without overwriting an explicit zero", async () => {
+  it("defaults both appearances to opaque and resets each separately", async () => {
     const app = mountWorkbench();
     try {
       const dlg = await openAppearanceSettings();
@@ -1249,22 +1255,22 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const expectGlass = (value: number) => {
         expect(slider.value).toBe(String(value));
         expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe(String(value / 100));
-        expect(resetBtn.disabled).toBe(value === 75);
+        expect(resetBtn.disabled).toBe(value === 0);
       };
 
-      expectGlass(75);
-      fireEvent.change(slider, { target: { value: "0" } });
-      await waitFor(() => expectGlass(0));
-      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      expectGlass(0);
+      fireEvent.change(slider, { target: { value: "75" } });
       await waitFor(() => expectGlass(75));
+      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      await waitFor(() => expectGlass(0));
       fireEvent.change(slider, { target: { value: "20" } });
       await waitFor(() => expectGlass(20));
       fireEvent.click(resetBtn);
-      await waitFor(() => expectGlass(75));
-      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expectGlass(0));
-      fireEvent.click(resetBtn);
+      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expectGlass(75));
+      fireEvent.click(resetBtn);
+      await waitFor(() => expectGlass(0));
     } finally {
       app.dispose();
     }
@@ -1552,6 +1558,8 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await screen.findByRole("dialog", { name: "设置" });
       await within(dlg).findByRole("heading", { name: "外观" });
       expect(dlg.querySelector(".disp-prev-desk")).toBeTruthy();
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "75" } });
       expect(within(dlg).getByText("自动跟随")).toBeTruthy();
       expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.4");
 

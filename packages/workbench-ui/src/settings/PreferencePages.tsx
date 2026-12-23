@@ -800,11 +800,16 @@ export function Appearance() {
           setting="appearance.backdrop"
           title={t("appearance.backdrop")}
           sub={t(
-            selectedBackdrop === "mica"
-              ? "set.appearance.micaSub"
-              : hasNativeTranslucency
-                ? "set.appearance.nativeBackdropSub"
-                : "set.appearance.backdropSub",
+            !reducedTransparency &&
+              !activeGlass &&
+              (isMobileTier || !activeStageGlassOverride) &&
+              selectedBackdrop !== "none"
+              ? "set.appearance.backdropOff"
+              : selectedBackdrop === "mica"
+                ? "set.appearance.micaSub"
+                : hasNativeTranslucency
+                  ? "set.appearance.nativeBackdropSub"
+                  : "set.appearance.backdropSub",
           )}
           saved={saved === "backdrop"}
           cls="set-row-backdrop"
@@ -893,9 +898,6 @@ export function Appearance() {
                     >
                       {t("set.appearance.backdropClear")}
                     </button>
-                  ) : null}
-                  {!reducedTransparency ? (
-                    <span className="backdrop-off-hint set-sub">{t("set.appearance.backdropOff")}</span>
                   ) : null}
                 </div>
               ) : null}

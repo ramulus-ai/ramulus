@@ -4552,7 +4552,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "set.appearance.backdropTemporary": "La photo sera disponible uniquement pendant cette session.",
   "set.appearance.reducedTransparency":
     "L’option système « Réduire la transparence » est activée. Vos réglages sont enregistrés et prendront effet dès sa désactivation.",
-  "set.appearance.backdropOff": "Activez la transparence pour voir votre photo.",
+  "set.appearance.backdropOff": "Augmentez la transparence pour voir le fond.",
   "set.appearance.backdropUpload": "Choisir une photo",
   "set.appearance.backdropReplace": "Changer la photo",
   "set.appearance.backdropClear": "Retirer",
@@ -5364,7 +5364,10 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Adaptez l’échelle de tout l’Atelier à votre confort ; ajustez-la à tout moment via les raccourcis clavier.",
   "ob.atmo.mobileNote":
     "Sur mobile, les zones tactiles, zones sûres et la barre de navigation inférieure s’adaptent automatiquement sans zoom manuel.",
-  "ob.atmo.pvCaption": "Aperçu en direct · mis à jour à chacun de vos réglages",
+  "ob.atmo.solid": "Opaque",
+  "ob.atmo.soft": "Doux",
+  "ob.atmo.clear": "Aérien",
+  "ob.atmo.useSample": "Utiliser le fond « {name} » de l’aperçu",
   "ob.atmo.pvUser": "Pourquoi le script de publication a-t-il échoué en CI ?",
   "ob.atmo.pvAgent":
     "L’étape d’empaquetage a utilisé la version ambiante de Node. Je vais d’abord la fixer, puis relancer la vérification.",

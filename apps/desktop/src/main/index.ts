@@ -1538,7 +1538,7 @@ function readWindowChrome(): WindowChromePrefs | null {
       return {
         appearance: parsed.appearance,
         bgColor,
-        translucency: typeof parsed.translucency === "boolean" ? parsed.translucency : true,
+        translucency: parsed.translucency === true,
         ...(locale ? { locale } : {}),
       };
     }
@@ -1590,7 +1590,7 @@ handle("ramulus:set-appearance", (win, mode: unknown, bgColor?: unknown) => {
     material?.background ??
     savedWindowChrome?.bgColor ??
     defaultWindowBgColor();
-  const translucency = savedWindowChrome?.translucency ?? true;
+  const translucency = savedWindowChrome?.translucency ?? false;
   if (mica) {
     mica.update(nextBg);
   } else if (process.platform !== "darwin") {
@@ -1869,7 +1869,7 @@ function persistWindowLocale(locale: Locale): void {
   persistWindowChrome({
     appearance,
     bgColor: savedWindowChrome?.bgColor ?? defaultWindowBgColor(resolvedDark),
-    translucency: savedWindowChrome?.translucency ?? true,
+    translucency: savedWindowChrome?.translucency ?? false,
     locale,
   });
 }
@@ -2126,7 +2126,7 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
   const savedBounds = visibleBounds(record.bounds, displays);
   const { id, kind, parent, compact, pinned } = record;
   const initialBg = savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
-  const requested = savedWindowChrome?.translucency ?? true;
+  const requested = savedWindowChrome?.translucency ?? false;
   const reduced = nativeTheme.prefersReducedTransparency;
   const initialTranslucency = requested && !reduced;
   const isMac = process.platform === "darwin";

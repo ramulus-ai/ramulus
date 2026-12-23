@@ -254,9 +254,9 @@
      Tier 4 (float):   popovers, menus, toasts, pills (.pop, .toast, .jump) and porcelain-crisp dialogs (.dlg) */
   --tl: 0;
   --tl-curve: calc(var(--tl) * (2 - var(--tl)));
-  --glass-surface: 0.75;
+  --glass-surface: 0;
   --glass-surface-curve: calc(var(--glass-surface) * (2 - var(--glass-surface)));
-  --stage-tl: 0.4;
+  --stage-tl: 0;
   --stage-tl-curve: calc(var(--stage-tl) * (2 - var(--stage-tl)));
   --message-density: 100%;
   --message-fill: color-mix(in srgb, var(--surface-user-message) var(--message-density), transparent);
@@ -388,8 +388,8 @@
 }
 :root[data-appearance="dark"] {
   --tl: 0;
-  --glass-surface: 0.75;
-  --stage-tl: 0.4;
+  --glass-surface: 0;
+  --stage-tl: 0;
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 26%);
   --overlay-stage-lift: calc(var(--stage-tl-curve) * 3%);
   --brand-mark-fg: var(--button-text);
@@ -1116,7 +1116,8 @@ html[data-backdrop-active="true"][data-backdrop="palette"][data-theme="neutral"]
     radial-gradient(56% 62% at 14% 92%, rgba(104, 76, 36, 0.32) 0%, transparent 58%),
     linear-gradient(145deg, #0c1018, #14131e);
 }
-html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"] {
+html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"],
+[data-aurora-preview] {
   --ambient-tint:
     radial-gradient(
       66% 76% at 12% 10%,
@@ -1140,7 +1141,8 @@ html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop
     );
   --wallpaper: var(--ambient-tint), linear-gradient(145deg, #dfe9f6, #eae6f5);
 }
-html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"][data-appearance="dark"] {
+html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"][data-appearance="dark"],
+html[data-appearance="dark"] [data-aurora-preview] {
   --ambient-tint:
     radial-gradient(66% 76% at 12% 10%, rgba(34, 86, 166, calc(0.62 * var(--ambient-strength, 1))) 0%, transparent 62%),
     radial-gradient(58% 68% at 88% 14%, rgba(92, 46, 140, calc(0.52 * var(--ambient-strength, 1))) 0%, transparent 60%),
