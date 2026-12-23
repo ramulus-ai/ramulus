@@ -33,6 +33,12 @@ cd ramulus-host
 
 这些命令不会修改系统 PATH。获取新的 npm 包或 Python 包可能需要联网。请将 Git 和需要的 Agent 命令行装在解压目录之外，方便升级时保留。
 
+### Linux ARM64 内置 Computer 运行时
+
+Linux ARM64 没有官方桌面安装包，因此 `linux-arm64-gnu` Host 压缩包和 Portable Linux ARM64 包会在 `bin/ramulus-computer` 内置原生 Computer 守护进程。Host 会自动发现它；也可以把 `RAMULUS_COMPUTER_BIN` 设为绝对路径来覆盖（独立启动器会透传该变量）。当兼容的桌面版管理本机 Host 时，仍以桌面版自带的驱动为准。使用 Computer 功能要求服务器上已有运行中的图形会话（X11，或 wlroots/sway、KWin、GNOME 等受支持的 Wayland 合成器）以及相应的系统权限；当内置驱动存在且环境中有 `WAYLAND_DISPLAY` 或 `DISPLAY` 时，独立 Host 会设 `RAMULUS_COMPUTER_AUTOSTART=1` 自动拉起驱动；否则保持 `0`（纯无头服务器不会拉起它）。在原生 Wayland 会话（如 sway/wlroots）下，与其他 Linux 版本一致，驱动的原生 Wayland 后端仍属实验性显式开启：在 Host 环境中设置 `RAMULUS_COMPUTER_ENABLE_WAYLAND=1`（独立启动器会把它透传给 Host 与守护进程），避免退回只包含部分 X11 窗口的 rootless XWayland 抓屏。若系统运行着 XWayland，建议同时传入 `DISPLAY` 以避免纯 Wayland 下 `get_screen_size` 回退报错，并保持图形会话的 `XDG_RUNTIME_DIR` 与 `DBUS_SESSION_BUS_ADDRESS`。内置驱动中 LGPL 组件对应的 `Ramulus-computer-source.tar.gz` 仍随发行版附带（`host-npm` 发行也会结转该文件）。
+
+内置驱动的打包验证位于 `scripts/npm/host/host.test.mjs`（`stageComputerBinary`）和 `scripts/npm/host/smoke.mjs`（Linux ARM64 会检查内置二进制存在、具备可执行权限并运行 `--version`）。CI 在 `package.yml` 的 `Host (linux-arm64-gnu)` 中分别对原生包与便携包运行 smoke 测试。在 Linux ARM64 本机构建好驱动后，也可执行 `RAMULUS_COMPUTER_BINARY=/path/to/ramulus-computer node scripts/npm/pack.mjs host --version 0.1.0 --out /tmp/packed`，再运行 `node scripts/npm/host/smoke.mjs /tmp/packed` 本地复验；单元与 workflow 契约测试运行 `node --test scripts/npm/host/host.test.mjs scripts/ci/promotion.test.mjs`。
+
 ## 从自己的电脑连接
 
 1. 在**自己的电脑**上运行以下命令，将 `user@server` 替换成 SSH 别名或地址。保持隧道开启。新目录默认只监听本机回环地址，云防火墙无需放行 14317 端口。

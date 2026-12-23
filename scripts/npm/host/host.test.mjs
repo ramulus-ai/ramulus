@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlin
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { buildHost, verifyHostStamp } from "./build.mjs";
+import { buildHost, stageComputerBinary, verifyHostStamp } from "./build.mjs";
 import { portable, verifyInputs } from "./portable.mjs";
 import {
   connectionHint,
@@ -125,11 +125,13 @@ test("standalone profiles are separate from Ramulus homes and workspaces, privat
   }
 });
 
-test("only locale survives inherited Ramulus environment overrides", (t) => {
+test("only explicit launcher overrides survive inherited Ramulus environment keys", (t) => {
   const root = fixture(t);
   const env = runtimeEnv(root, join(root, "profile"), "14222", {
     PATH: "user-tools",
     RAMULUS_LOCALE: "zh-CN",
+    RAMULUS_COMPUTER_BIN: "/custom/ramulus-computer",
+    RAMULUS_COMPUTER_ENABLE_WAYLAND: "1",
     RAMULUS_BUILD_SHA: "b".repeat(40),
     RAMULUS_HOST_LISTEN: "0.0.0.0",
     RAMULUS_HOST_URL: "http://example.invalid",
@@ -146,6 +148,8 @@ test("only locale survives inherited Ramulus environment overrides", (t) => {
   assert.equal(env.RAMULUS_SPACES_DIR, join(root, "profile", "spaces"));
   assert.equal(env.RAMULUS_WEB_DIST, join(root, "host/web"));
   assert.equal(env.RAMULUS_LOCALE, "zh-CN");
+  assert.equal(env.RAMULUS_COMPUTER_BIN, "/custom/ramulus-computer");
+  assert.equal(env.RAMULUS_COMPUTER_ENABLE_WAYLAND, "1");
   assert.equal(env.PATH, "user-tools");
   for (const key of [
     "RAMULUS_RELAY_URL",
@@ -158,6 +162,17 @@ test("only locale survives inherited Ramulus environment overrides", (t) => {
   ]) {
     assert.equal(Object.hasOwn(env, key), false);
   }
+});
+
+test("computer autostart turns on for a bundled driver with a graphical session only", (t) => {
+  const root = fixture(t);
+  const profile = join(root, "profile");
+  assert.equal(runtimeEnv(root, profile, "14317", { WAYLAND_DISPLAY: "wayland-1" }).RAMULUS_COMPUTER_AUTOSTART, "0");
+  mkdirSync(join(root, "bin"), { recursive: true });
+  writeFileSync(join(root, "bin", "ramulus-computer"), "#!/bin/sh\n");
+  assert.equal(runtimeEnv(root, profile, "14317", { WAYLAND_DISPLAY: "wayland-1" }).RAMULUS_COMPUTER_AUTOSTART, "1");
+  assert.equal(runtimeEnv(root, profile, "14317", { DISPLAY: ":0" }).RAMULUS_COMPUTER_AUTOSTART, "1");
+  assert.equal(runtimeEnv(root, profile, "14317", {}).RAMULUS_COMPUTER_AUTOSTART, "0");
 });
 
 test("standalone runtime stamps the package version and commit before loading Host or CLI", () => {
@@ -219,6 +234,22 @@ test("staging refuses to mix old files into a new package", async (t) => {
   writeFileSync(join(dir, "old"), "untouched");
   await assert.rejects(buildHost({ root: dir, dir, version: "1.0.0" }), /empty Host package/);
   assert.equal(existsSync(join(dir, "old")), true);
+});
+
+test("stageComputerBinary stages a validated native binary into bin/ only when configured", (t) => {
+  const dir = fixture(t);
+  assert.equal(stageComputerBinary(dir, {}), null);
+  assert.equal(existsSync(join(dir, "bin")), false);
+
+  const relative = stageComputerBinary(dir, { RAMULUS_COMPUTER_BINARY: ` ${process.execPath} ` });
+  const expected = process.platform === "win32" ? "bin/ramulus-computer.exe" : "bin/ramulus-computer";
+  assert.equal(relative, expected);
+  assert.equal(statSync(join(dir, relative)).isFile(), true);
+  assert.equal(statSync(join(dir, relative)).size, statSync(process.execPath).size);
+
+  const invalid = join(dir, "not-a-binary");
+  writeFileSync(invalid, "plain text");
+  assert.throws(() => stageComputerBinary(dir, { RAMULUS_COMPUTER_BINARY: invalid }), /Invalid Host native file/);
 });
 
 test("Host packaging accepts Nightly versions while keeping other pre-releases invalid", async (t) => {

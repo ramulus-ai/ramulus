@@ -251,6 +251,13 @@ try {
   assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version, version);
   const packageManifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
   assert.equal(packageManifest.name, platform.name);
+  if (process.platform === "linux" && process.arch === "arm64") {
+    const computerBin = join(pkg, "bin", "ramulus-computer");
+    assert.ok(packageManifest.files.includes("bin"), "Host manifest must include bundled bin/");
+    assert.equal(statSync(computerBin).isFile(), true);
+    assert.notEqual(statSync(computerBin).mode & 0o111, 0, "ramulus-computer must be executable");
+    assert.match(run(computerBin, ["--version"]), /^ramulus-computer \d+\.\d+\.\d+/);
+  }
   buildSha = resolveBuildSha(packageManifest.buildSha, packageManifest.version);
   for (const name of ["uv", "rg"]) run(join(pkg, "runtimes/bin", name + (windows ? ".exe" : "")), ["--version"]);
   await start();

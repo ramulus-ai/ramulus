@@ -127,6 +127,16 @@ function nativeFile(src, dst) {
   copy(src, dst);
 }
 
+export function stageComputerBinary(dir, env = process.env) {
+  const source = env.RAMULUS_COMPUTER_BINARY?.trim();
+  if (!source) return null;
+  const relative = process.platform === "win32" ? "bin/ramulus-computer.exe" : "bin/ramulus-computer";
+  const dest = join(dir, relative);
+  mkdirSync(dirname(dest), { recursive: true });
+  nativeFile(source, dest);
+  return relative;
+}
+
 // Only ship runtime JavaScript, licenses and the current platform's native files. In particular,
 // Linux node-pty builds into build/Release, which its upstream npm "files" would otherwise omit.
 function stageAddon(root, source, dir, name, platform) {
@@ -222,6 +232,19 @@ export async function buildHost({
     notices(root, dir);
     for (const name of ["start.mjs", "README.md", "README.zh-CN.md"])
       copyFileSync(join(import.meta.dirname, name), join(dir, name));
+    const computerFile = stageComputerBinary(dir);
+    const files = [
+      "start.mjs",
+      "host",
+      "cli",
+      "builtins",
+      "runtimes",
+      "legal",
+      "LICENSE",
+      "README.md",
+      "README.zh-CN.md",
+      ...(computerFile ? ["bin"] : []),
+    ];
     const manifest = {
       ...platform,
       version,
@@ -236,7 +259,7 @@ export async function buildHost({
       private: true,
       dependencies,
       bundleDependencies: Object.keys(dependencies),
-      files: ["start.mjs", "host", "cli", "builtins", "runtimes", "legal", "LICENSE", "README.md", "README.zh-CN.md"],
+      files,
     };
     write(join(dir, "package.json"), manifest);
     for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
@@ -246,7 +269,8 @@ export async function buildHost({
         path === join(dir, "start.mjs") ||
         path === join(dir, "cli/main.mjs") ||
         entry.name === "spawn-helper" ||
-        dirname(path) === join(dir, "runtimes/bin");
+        dirname(path) === join(dir, "runtimes/bin") ||
+        (computerFile !== null && path === join(dir, computerFile));
       chmodSync(path, exec ? 0o755 : 0o644);
     }
     // Windows holds a file lock on loaded DLLs. Release both addons before removing the pack tree.

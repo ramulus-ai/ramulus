@@ -158,10 +158,17 @@ export function resolveProfile(user, configured, port, create, version) {
 
 export function runtimeEnv(root, home, port, env, releaseVersion, buildSha) {
   const safe = Object.fromEntries(Object.entries(env).filter(([key]) => !/^RAMULUS_/i.test(key)));
+  const computerBinary = join(root, "bin", process.platform === "win32" ? "ramulus-computer.exe" : "ramulus-computer");
+  const computerAutoStart =
+    existsSync(computerBinary) && (process.platform === "darwin" || env.WAYLAND_DISPLAY || env.DISPLAY) ? "1" : "0";
   return {
     ...safe,
     ...(process.platform === "win32" && !env.SHELL ? { SHELL: "cmd.exe" } : {}),
     ...(env.RAMULUS_LOCALE ? { RAMULUS_LOCALE: env.RAMULUS_LOCALE } : {}),
+    ...(env.RAMULUS_COMPUTER_BIN ? { RAMULUS_COMPUTER_BIN: env.RAMULUS_COMPUTER_BIN } : {}),
+    ...(env.RAMULUS_COMPUTER_ENABLE_WAYLAND
+      ? { RAMULUS_COMPUTER_ENABLE_WAYLAND: env.RAMULUS_COMPUTER_ENABLE_WAYLAND }
+      : {}),
     ...(releaseVersion ? { RAMULUS_RELEASE_VERSION: releaseVersion } : {}),
     ...(buildSha ? { RAMULUS_BUILD_SHA: buildSha } : {}),
     RAMULUS_HOME: home,
@@ -172,7 +179,7 @@ export function runtimeEnv(root, home, port, env, releaseVersion, buildSha) {
     RAMULUS_BUILTINS_DIR: join(root, "builtins"),
     RAMULUS_BUNDLED_RUNTIMES_DIR: join(root, "runtimes"),
     RAMULUS_WEB_DIST: join(root, "host/web"),
-    RAMULUS_COMPUTER_AUTOSTART: "0",
+    RAMULUS_COMPUTER_AUTOSTART: computerAutoStart,
     RAMULUS_SKIP_SHELL_ENV: "1",
   };
 }

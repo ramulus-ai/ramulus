@@ -135,6 +135,14 @@ test("unified release workflows enforce Draft -> Publish OIDC flow, SLSA attesta
   assert.match(packageWorkflow, /if: matrix\.target == 'darwin-arm64'\s+uses: dtolnay\/rust-toolchain@stable/);
   assert.match(
     packageWorkflow,
+    /name: Build Linux ARM64 Computer driver\s+if: matrix\.target == 'linux-arm64-gnu'[\s\S]*?cargo build --locked --release --manifest-path native\/computer\/Cargo\.toml --bin ramulus-computer/,
+  );
+  assert.match(
+    packageWorkflow,
+    /RAMULUS_COMPUTER_BINARY: \$\{\{ matrix\.target == 'linux-arm64-gnu' && format\('\{0\}\/native\/computer\/target\/release\/ramulus-computer', github\.workspace\) \|\| '' \}\}/,
+  );
+  assert.match(
+    packageWorkflow,
     /MACOSX_DEPLOYMENT_TARGET: \$\{\{ matrix\.target == 'darwin-arm64' && '13\.0' \|\| '' \}\}/,
   );
   assert.match(
