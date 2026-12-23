@@ -3,7 +3,7 @@
 // `.composer` commits its new box once, while `.composer-surface` and persistent controls animate strictly
 // on the GPU compositor thread via `transform` (`translate3d` + `scale`) and `opacity`, using dock-relative
 // geometry so simultaneous keyboard lift on tablets composes cleanly at 60/120fps.
-import { type RefObject, useLayoutEffect, useRef, useState } from "react";
+import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
 import { getActiveCssZoom } from "../shell/context.ts";
 import { findDockThread, threadContentHeight } from "../shell/dock-thread.ts";
 import { getKeyboardState } from "../shell/keyboard.ts";
@@ -80,7 +80,7 @@ export interface UseCompanionCapsuleMotionOptions {
 export function useCompanionCapsuleMotion(
   boxRef: RefObject<HTMLDivElement | null>,
   { enabled, expandOnFocus = true, forceExpanded, resetKey, onExpand }: UseCompanionCapsuleMotionOptions,
-): { expanded: boolean } {
+): { expanded: boolean; interruptMotion: () => void } {
   const [engaged, setEngaged] = useState(false);
   const expanded = !enabled || forceExpanded || engaged;
 
@@ -495,7 +495,8 @@ export function useCompanionCapsuleMotion(
         !opts?.skipScrollScrollers?.has(scroller)
       ) {
         scroller.dataset.kbScrollWriteAt = String(Date.now());
-        scroller.scrollTop = scroller.scrollHeight;
+        if (scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1)
+          scroller.scrollTop = scroller.scrollHeight;
       }
       releaseMorphCount();
       if (!opts?.aborted) settledSnapshotRef.current = measureCapsule(composer);
@@ -519,5 +520,6 @@ export function useCompanionCapsuleMotion(
     surfaceAnim.oncancel = () => clearFinished({ aborted: true });
   }, [boxRef, enabled, expanded]);
 
-  return { expanded };
+  const interruptMotion = useCallback(() => finishActiveRef.current?.({ aborted: true }), []);
+  return { expanded, interruptMotion };
 }

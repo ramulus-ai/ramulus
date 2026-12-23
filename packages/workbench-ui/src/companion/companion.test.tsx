@@ -1369,8 +1369,8 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fireEvent.click(document.querySelector(".composer .send.morph")!);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(editor.textContent).toBe(""));
-    expect(document.querySelector(".composer .voice-btn")).toBeNull();
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "下一条消息" }));
+    expect(document.querySelector<HTMLButtonElement>(".composer .send.morph")?.disabled).toBe(false);
     confirm();
     await waitFor(() => expect(document.querySelector(".composer .send.morph .spin")).toBeNull());
     expect(editor.textContent).toBe("下一条消息");
@@ -1508,7 +1508,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(composer.querySelector(".companion-model-chip")).not.toBeNull();
   });
 
-  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and running send-split + stopb", async () => {
+  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and a single steer action while running", async () => {
     const onSend = vi.fn(async () => true);
     const onStop = vi.fn(async () => true);
     const onConfigureExec = vi.fn(async () => true);
@@ -1601,23 +1601,20 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        mode: "queue",
+        mode: "steer",
         refs: [expect.objectContaining({ kind: "matter", matterId: "mat-release", slug: "release-check" })],
       }),
     );
 
-    // Running state: empty shows .stopb (no .send-split); typing reveals .send-split.has-alt (steer + queue)
+    // Running state retains Stop until there is content to send.
     fireEvent.click(screen.getByRole("button", { name: "toggle-running" }));
     await waitFor(() => expect(document.querySelector(".composer .stopb")).not.toBeNull());
     expect(document.querySelector(".composer .send-split")).toBeNull();
 
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "先聚焦移动端断点" }));
-    await waitFor(() => {
-      expect(document.querySelector(".composer .send-split.has-alt")).not.toBeNull();
-      expect(document.querySelector('.composer .send.queue-send[data-how="steer"]')).not.toBeNull();
-      expect(document.querySelector('.composer .send-alt[data-how="queue"]')).not.toBeNull();
-    });
-    fireEvent.click(document.querySelector('.composer .send.queue-send[data-how="steer"]')!);
+    await waitFor(() => expect(document.querySelector(".composer .send.morph")).toBeTruthy());
+    expect(document.querySelector(".composer .send-split, .composer .send-alt")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, metaKey: true });
     await waitFor(() =>
       expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "先聚焦移动端断点", mode: "steer" })),
     );
@@ -1842,8 +1839,6 @@ describe("Companion mode UX overhaul regressions", () => {
       steps: semanticNorm.steps,
       usage: semanticNorm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/shiba",
-      includePrompt: true,
-      isLive: false,
     });
     const toolEntries = built.flatMap((e) =>
       e.k === "tool" ? [e.item] : e.k === "process" ? e.steps.flatMap((s) => (s.k === "tool" ? [s.item] : [])) : [],
@@ -2299,6 +2294,27 @@ describe("Companion mode UX overhaul regressions", () => {
     await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
     expect(scroll.scrollTop).toBe(800);
     expect(jump.disabled).toBe(true);
+
+    // The reply may arrive within the programmatic scroll guard. A small
+    // manual upward move still takes precedence over the next commit.
+    top = 790;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    fireEvent.click(jump);
+    expect(scroll.scrollTop).toBe(800);
+    expect(scroll.dataset.pin).toBe("latest");
+  });
+
+  it("ingests a file dropped inside the composer only once as it bubbles to the stage", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const { host, container } = mountWithShell(() => <CompanionTalkView />);
+    await waitFor(() => expect(host.getState().companionConversations?.["companion-ramulus"]?.status).toBe("ready"));
+    const upload = vi.spyOn(host.client.companion!, "uploadAttachment");
+    const file = new File(["sample"], "notes.txt", { type: "text/plain" });
+    fireEvent.drop(container.querySelector(".companion-composer")!, {
+      dataTransfer: { files: [file], types: ["Files"] },
+    });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
   });
 
   it("omits the floating top-right search/export toolbar in CompanionTalkView while preserving Cmd+F search", async () => {
@@ -2467,10 +2483,28 @@ describe("Companion mode UX overhaul regressions", () => {
       execSummary: null,
       createdAt: 2550,
     };
+    const echo = rawTrace.map((e) => (e.type === "text.done" && e.key === "msg_2" ? { ...e, text: pubMsg.text } : e));
+    const reconciled = normalizeCompanionTraceEntries(echo, baseTurn, [pubMsg]);
+    expect(reconciled.counts.replies).toBe(2); // earlier narration and the published answer
+    expect(reconciled.steps.filter((s) => s.text === pubMsg.text).map((s) => s.id)).toEqual(["pub:cmsg-1"]);
+    expect(echo.some((e) => e.type === "text.done" && e.text === pubMsg.text)).toBe(true);
+    const other = { ...pubMsg, messageId: "cmsg-other" };
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [other]).counts.replies).toBe(3);
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [{ ...other, seq: 1 }, pubMsg]).counts.replies).toBe(3);
+    expect(
+      normalizeCompanionTraceEntries(echo, { ...baseTurn, publicDelivery: "fallback_published" }, [pubMsg]).counts
+        .replies,
+    ).toBe(2);
+    const filtered = buildCompanionTurnThreadEntries({
+      turn: baseTurn,
+      steps: reconciled.steps,
+      filterKind: "replies",
+      query: pubMsg.text,
+    });
+    expect(filtered).toHaveLength(1);
     const withPub = buildCompanionTurnThreadEntries({
       turn: baseTurn,
-      steps: norm.steps,
-      publishedMessages: [pubMsg],
+      steps: normalizeCompanionTraceEntries(rawTrace, baseTurn, [pubMsg]).steps,
       usage: norm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/companion-apii",
     });
