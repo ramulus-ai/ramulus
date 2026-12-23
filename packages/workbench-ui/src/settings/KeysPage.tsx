@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useT } from "../i18n.tsx";
-import { Icon, Kbd } from "../icons.tsx";
+import { ExecMark, Icon, Kbd } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import {
@@ -413,6 +413,7 @@ export function KeysPage() {
                 const def = SHORTCUT_BY_ID[id];
                 const enabled = terminalAllowIds.has(id);
                 const chord = effectiveChords(id, shortcuts)[0];
+                if (def.executor && !chord && !enabled) return null;
                 return (
                   <button
                     key={id}
@@ -421,6 +422,7 @@ export function KeysPage() {
                     aria-pressed={enabled}
                     onClick={() => updateShortcuts((cur) => toggleTerminalAllowId(cur, id))}
                   >
+                    {def.executor ? <ExecMark executor={def.executor} /> : null}
                     <span>{shortcutLabel(def, t)}</span>
                     {chord ? <Kbd k={chord} size="sm" /> : null}
                   </button>
@@ -530,6 +532,7 @@ export function KeysPage() {
                     tabIndex={-1}
                   >
                     <div className="kb-name">
+                      {def.executor ? <ExecMark executor={def.executor} /> : null}
                       <span className="kb-label-row">
                         <span className="kb-label">{label}</span>
                         {def.scope !== "global" && def.scope !== "tabs" ? (

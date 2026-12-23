@@ -12,6 +12,7 @@ import {
   getAgentManifest,
   isAnonymousMagpieKey,
   isLocalMagpieEndpoint,
+  prepareAgentSpawn,
   redact,
 } from "@ramulus/agents";
 import type {
@@ -25,11 +26,12 @@ import type {
   ExecutorId,
 } from "@ramulus/core";
 import * as pty from "node-pty";
-import { type ProfileService, profileLaunchConfig } from "../../agents/profiles.ts";
+import { accountCommandEnv, type ProfileService, profileLaunchConfig } from "../../agents/profiles.ts";
 import { agentSoftwareRoot } from "../../agents/software.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import type { Repo } from "../../storage/repo.ts";
 import { stripHostInternalChildEnv } from "../../util/child-env.ts";
+import { ensureSpawnHelper } from "../../util/pty-spawn.ts";
 import type { Executors } from "./executors.ts";
 
 export class AuthSessionError extends Error {
@@ -319,8 +321,8 @@ export class AgentAuthService {
     this.#onAuthCompleted = options.onAuthCompleted ?? null;
   }
 
-  private baseEnv(): NodeJS.ProcessEnv {
-    return stripHostInternalChildEnv(this.#getBaseEnv());
+  private baseEnv(executor: ExecutorId): NodeJS.ProcessEnv {
+    return accountCommandEnv(this.#repo, executor, stripHostInternalChildEnv(this.#getBaseEnv()));
   }
 
   private viewOf(s: LiveSession): AuthSessionView {
@@ -456,8 +458,7 @@ export class AgentAuthService {
 
   /**
    * Transitions through `verifying`, reconciles conflicting default Vault bindings on native login,
-   * awaits a bounded readiness/profile refresh so `account` and `modelCount` are populated BEFORE
-   * `succeeded` closes the SSE stream, and then transitions to `succeeded`.
+   * then checks readiness. A profile must confirm its own login before SSE reports success.
    */
   private async completeSession(s: LiveSession): Promise<void> {
     if (s.completing || TERMINAL_STATES.has(s.state)) return;
@@ -478,10 +479,10 @@ export class AgentAuthService {
       }
     }
 
-    const withBoundedWait = async (task: Promise<void>) => {
+    const withBoundedWait = async <T>(task: Promise<T>) => {
       let timeout: ReturnType<typeof setTimeout> | null = null;
       try {
-        await Promise.race([
+        return await Promise.race([
           task,
           new Promise<void>((resolve) => {
             timeout = setTimeout(resolve, POST_AUTH_REFRESH_TIMEOUT_MS);
@@ -493,33 +494,45 @@ export class AgentAuthService {
       }
     };
 
-    try {
-      if (s.profileId) {
-        await withBoundedWait(
-          this.#profiles
-            .probe(s.profileId)
-            .then((res) => {
-              s.account = res.account;
-            })
-            .catch(() => {}),
-        );
-      } else {
-        await withBoundedWait(
-          this.#executors
-            .refreshOne(s.executor, { invalidate: true })
-            .then(() => {
-              const updated = this.#executors.info(s.executor);
-              s.account = updated?.auth?.accounts.find((a) => a.isActive) ?? updated?.auth?.accounts[0] ?? null;
-              s.modelCount = updated?.readiness.models.length ?? null;
-              if (s.executor === "factory-droid" && updated?.readiness.status === "needs-login") {
-                s.requiresLogin = true;
-              }
-            })
-            .catch(() => {}),
-        );
+    if (s.profileId) {
+      // A zero exit or protocol acknowledgement does not establish which account the CLI used.
+      const result = await withBoundedWait(this.#profiles.probeAfterSignIn(s.profileId)).catch(() => null);
+      if (TERMINAL_STATES.has(s.state)) return;
+      if (!result || result.state === "unknown") {
+        this.transition(s, "failed", "Could not verify the isolated profile after sign-in.");
+        return;
       }
-    } catch {
-      // Best-effort refresh; never fail an already completed login.
+      if (
+        result.state === "unauthenticated" ||
+        result.account?.status === "expired" ||
+        result.account?.status === "invalid" ||
+        (result.state === "partial" && !result.account)
+      ) {
+        s.requiresLogin = true;
+        this.transition(s, "failed", "No valid sign-in was found in the isolated profile.");
+        return;
+      }
+      s.account = result.account;
+    } else {
+      // A native login may succeed on a runtime without account introspection.
+      const refreshed = await withBoundedWait(
+        this.#executors
+          .refreshOne(s.executor, { invalidate: true })
+          .then(() => {
+            const updated = this.#executors.info(s.executor);
+            s.account = updated?.auth?.accounts.find((a) => a.isActive) ?? updated?.auth?.accounts[0] ?? null;
+            s.modelCount = updated?.readiness.models.length ?? null;
+            if (s.executor === "factory-droid" && updated?.readiness.status === "needs-login") {
+              s.requiresLogin = true;
+            }
+            return updated;
+          })
+          .catch(() => {}),
+      );
+      if (s.executor === "agy" && s.channel !== "api_key" && refreshed?.readiness.status === "needs-login") {
+        this.transition(s, "failed", null);
+        return;
+      }
     }
 
     try {
@@ -725,11 +738,13 @@ export class AgentAuthService {
     let persistedNatively = false;
     if (req.executor === "codex" && !baseUrl && apiKey && adapter?.auth?.startProtocolLogin) {
       const profile = session.profileId ? this.#profiles.get(session.profileId) : null;
+      if (session.profileId && (!profile || profile.executor !== req.executor))
+        throw new AuthSessionError(404, "not_found", "Isolated account profile not found");
       const pCfg = profile ? profileLaunchConfig(profile, this.#vault) : { env: {}, extraArgs: [] };
       const handle = await adapter.auth.startProtocolLogin({
         methodId: "api_key",
         inputs: { apiKey },
-        env: { ...this.baseEnv(), ...pCfg.env },
+        env: { ...this.baseEnv(req.executor), ...pCfg.env },
         extraArgs: pCfg.extraArgs,
       });
       const done = await handle.completed;
@@ -851,7 +866,7 @@ export class AgentAuthService {
     const handle = await adapter.auth.startProtocolLogin({
       methodId: req.methodId,
       inputs,
-      env: { ...this.baseEnv(), ...profileEnv },
+      env: { ...this.baseEnv(req.executor), ...profileEnv },
       extraArgs: profileArgs,
     });
     if (TERMINAL_STATES.has(session.state)) {
@@ -915,24 +930,29 @@ export class AgentAuthService {
 
     const validatedTerminalArgs =
       terminalArgs && terminalArgs.length > 0 ? validateTerminalAuthArgs(terminalArgs) : null;
-    const args = validatedTerminalArgs
-      ? [...profileArgs, ...validatedTerminalArgs]
-      : customLogin
-        ? customLogin.loginArgs.length > 0
-          ? [...profileArgs, ...customLogin.loginArgs]
-          : (() => {
-              throw new AuthSessionError(400, "unsupported", `${req.executor} does not support terminal sign-in`);
-            })()
-        : buildAllowlistedPtyArgs(req.executor, req.methodId, inputs, profileArgs);
+    let args: string[];
+    if (profileArgs.length && req.executor === "agy") {
+      // Profile switches belong to the acp subcommand even if ACP advertises terminal args.
+      args = buildAllowlistedPtyArgs(req.executor, req.methodId, inputs, profileArgs);
+    } else if (validatedTerminalArgs) {
+      args = [...profileArgs, ...validatedTerminalArgs];
+    } else if (customLogin) {
+      if (!customLogin.loginArgs.length)
+        throw new AuthSessionError(400, "unsupported", `${req.executor} does not support terminal sign-in`);
+      args = [...profileArgs, ...customLogin.loginArgs];
+    } else {
+      args = buildAllowlistedPtyArgs(req.executor, req.methodId, inputs, profileArgs);
+    }
 
-    const baseEnv = this.baseEnv();
+    const baseEnv = this.baseEnv(req.executor);
     const found = await findAgentBinary(req.executor, command, baseEnv, agentSoftwareRoot(this.#dataDir));
     if (TERMINAL_STATES.has(session.state)) return;
     if (!found) {
       throw new AuthSessionError(400, "not_installed", `${displayName} executable not found; install it first`);
     }
+    const launch = prepareAgentSpawn(found.path, args, { ...baseEnv, ...profileEnv });
     const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries({ ...baseEnv, ...profileEnv })) {
+    for (const [k, v] of Object.entries(launch.env)) {
       if (typeof v === "string") env[k] = v;
     }
     env.TERM = "xterm-256color";
@@ -941,7 +961,9 @@ export class AgentAuthService {
       env.NO_OPEN_BROWSER = "1";
     }
 
-    const proc = pty.spawn(found.path, args, {
+    ensureSpawnHelper();
+    // node-pty accepts a verbatim Windows command line only through its string overload.
+    const proc = pty.spawn(launch.binary, launch.windowsVerbatimArguments ? launch.args.join(" ") : [...launch.args], {
       name: "xterm-256color",
       cols: 110,
       rows: 34,

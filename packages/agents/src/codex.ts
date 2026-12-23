@@ -10,6 +10,7 @@ import {
   type AgentProtocolLoginHandle,
   type AgentSession,
   type AuthMethodDescriptor,
+  approvalCommandSummary,
   canonicalizeEffort,
   type FileDiff,
   isManagedPreferencesFailure,
@@ -43,6 +44,7 @@ import {
   extractApprovalCommand,
   extractApprovalCwd,
   extractApprovalPaths,
+  redactApproval,
 } from "./internal/approval.ts";
 import { composeTurnText, isImageAttachment } from "./internal/attachments.ts";
 import { classifyCodexCommand } from "./internal/codex-commands.ts";
@@ -60,9 +62,11 @@ import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
 import {
   AgentProcess,
   binaryOverrideVar,
+  captureInstallationDirs,
   resolveAgentLaunch,
   resolveSafeTempDir,
   runCommand,
+  withTimeout,
 } from "./internal/process.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
@@ -798,7 +802,7 @@ export function changeDiffs(changes: unknown, cwd = ""): FileDiff[] {
 function toolTitle(item: JsonObject, cwd = ""): string {
   switch (str(item.type)) {
     case "commandExecution":
-      return classifyCodexCommand(item, cwd).title;
+      return redactApproval(classifyCodexCommand(item, cwd).title);
     case "fileChange": {
       const paths = arr(item.changes).map((c) => normalizeWorkspacePath(str(obj(c).path), cwd).path);
       return paths.length ? `Edit ${paths.join(", ")}` : "Edit files";
@@ -829,7 +833,15 @@ function toolTitle(item: JsonObject, cwd = ""): string {
 function toolInput(item: JsonObject): unknown {
   switch (str(item.type)) {
     case "commandExecution":
-      return { command: item.command, cwd: item.cwd };
+      return {
+        command:
+          typeof item.command === "string"
+            ? redactApproval(item.command)
+            : Array.isArray(item.command)
+              ? item.command.map((arg) => (typeof arg === "string" ? redactApproval(arg) : arg))
+              : item.command,
+        cwd: item.cwd,
+      };
     case "fileChange":
       return { changes: item.changes };
     case "mcpToolCall":
@@ -895,7 +907,7 @@ function toolDetails(item: JsonObject, cwd: string): { toolKind: ToolKind; title
   if (type === "webSearch") return webSearchDetails(item);
   if (type === "commandExecution") {
     const classified = classifyCodexCommand(item, cwd);
-    return { toolKind: classified.toolKind, title: classified.title, input: toolInput(item) };
+    return { toolKind: classified.toolKind, title: redactApproval(classified.title), input: toolInput(item) };
   }
   if (type === "imageGeneration") return imageGenerationDetails(item);
   return { toolKind: toolKindOf(type), title: toolTitle(item, cwd), input: toolInput(item) };
@@ -1242,7 +1254,20 @@ function buildCodexTurnError(rawError: JsonObject | null | undefined, fallbackEr
 function buildCodexRpcError(error: unknown, prefix: string, resumeId: string | null = null): AgentError {
   if (error instanceof AgentError) return error;
   const message = errorMessage(error);
-  if (resumeId && /\b(not found|no rollout|no such|unknown thread|does not exist)\b/i.test(message)) {
+  if (resumeId && /\balready has an active writer\b/i.test(message)) {
+    return buildAgentError(message, {
+      code: "start_failed",
+      prefix: "Codex thread is in use. Close the other writer and retry with the same thread",
+      nativeCode: error instanceof RpcError && error.code !== null ? String(error.code) : null,
+      retryable: true,
+    });
+  }
+  if (
+    resumeId &&
+    /\b(no rollout|no such thread|unknown thread|thread(?: id)?(?: [\w-]+)? (?:not found|does not exist))\b/i.test(
+      message,
+    )
+  ) {
     return new AgentError("session_expired", `Codex could not find native thread ${resumeId}: ${message}`);
   }
   if (error instanceof RpcError && isManagedPreferencesFailure(String(error.code), message)) {
@@ -1298,6 +1323,7 @@ class CodexSession implements AgentSession {
   readonly executor = ID;
   readonly #core = new SessionCore<Pending>(ID);
   readonly #proc: AgentProcess;
+  readonly #forkOnly: boolean;
   readonly #rpc: JsonRpcConnection;
   readonly #tag = randomUUID().slice(0, 8);
   readonly #options: StartOptions;
@@ -1424,6 +1450,7 @@ class CodexSession implements AgentSession {
     catalogCache: { get(): ModelOption[] | null; set(models: ModelOption[]): void } | null = null,
   ) {
     this.#options = options;
+    this.#forkOnly = forkOnly;
     this.#catalogCache = catalogCache;
     this.#currentMode = options.permissionMode;
     this.#modelSelection = { model: options.model, effort: options.effort, fast: options.fast };
@@ -1446,12 +1473,49 @@ class CodexSession implements AgentSession {
     });
   }
 
+  // A rollout can name a saved profile without persisting its definition. Every process
+  // must supply the current Host socket and policy, including the lightweight fork writer.
+  #threadPermissions(config: JsonObject): JsonObject {
+    const extraWritableRoots = [...new Set((this.#options.writableRoots ?? []).filter(Boolean))];
+    const mode = codexPermissionMode(this.#options.permissionMode, extraWritableRoots);
+    if (this.#agentSocketPath && this.#options.permissionMode !== "full") {
+      // Keep Seatbelt external/loopback-TCP denial intact while allowlisting only the Host's private AF_UNIX socket.
+      config["features.network_proxy"] = true;
+      const profile =
+        this.#options.permissionMode === "ask" || this.#options.permissionMode === "read-only"
+          ? RAMULUS_ASK_PROFILE
+          : RAMULUS_AUTO_PROFILE;
+      config.default_permissions = profile;
+      config[`permissions.${RAMULUS_ASK_PROFILE}.extends`] = ":read-only";
+      config[`permissions.${RAMULUS_ASK_PROFILE}.network.enabled`] = true;
+      config[`permissions.${RAMULUS_ASK_PROFILE}.network.unix_sockets`] = { [this.#agentSocketPath]: "allow" };
+      config[`permissions.${RAMULUS_AUTO_PROFILE}.extends`] = ":workspace";
+      if (extraWritableRoots.length) {
+        config[`permissions.${RAMULUS_AUTO_PROFILE}.filesystem`] = Object.fromEntries(
+          extraWritableRoots.map((root) => [root, "write"]),
+        );
+      }
+      config[`permissions.${RAMULUS_AUTO_PROFILE}.network.enabled`] = true;
+      config[`permissions.${RAMULUS_AUTO_PROFILE}.network.unix_sockets`] = { [this.#agentSocketPath]: "allow" };
+      return { approvalPolicy: mode.approvalPolicy, permissions: profile };
+    }
+    if (this.#options.permissionMode === "auto" && extraWritableRoots.length) {
+      config["sandbox_workspace_write.writable_roots"] = extraWritableRoots;
+    }
+    return { approvalPolicy: mode.approvalPolicy, sandbox: mode.sandbox };
+  }
+
   async open(resumeId: string | null, forkOpts?: CodexForkOptions | null): Promise<void> {
     try {
+      const config: JsonObject = {};
+      const permissions = this.#threadPermissions(config);
+      this.#usingAgentSocketProfile = "permissions" in permissions;
       if (forkOpts?.forkOnly) {
         await initializeWithExperimentalFallback(this.#rpc);
         const result = await this.#rpc.request("thread/fork", {
           cwd: this.#options.cwd,
+          ...permissions,
+          ...(Object.keys(config).length ? { config } : {}),
           threadId: forkOpts.fromThreadId,
           excludeTurns: true,
           deferGoalContinuation: forkOpts.deferGoalContinuation ?? true,
@@ -1467,8 +1531,6 @@ class CodexSession implements AgentSession {
         return;
       }
       const library = this.#options.library;
-      const useSocketProfile = Boolean(this.#agentSocketPath && this.#options.permissionMode !== "full");
-      this.#usingAgentSocketProfile = useSocketProfile;
       const skillsDir = library ? join(library.directory, "skills") : null;
       // Overlap local disk staging (skills + subagents) with `initialize` handshake over stdio.
       const [initState, , stagedSubagents] = await Promise.all([
@@ -1480,7 +1542,6 @@ class CodexSession implements AgentSession {
           : Promise.resolve(),
         library?.subagents?.length ? stageCodexSubagents(library) : Promise.resolve([]),
       ]);
-      const config: JsonObject = {};
       // Codex may filter the app-server environment (e.g. inherit = "core").
       // Bind only this Agent's CLI context via private thread RPC, never argv or user config.
       const binding = this.#options.env;
@@ -1577,33 +1638,9 @@ class CodexSession implements AgentSession {
         if (server.disabledTools?.length) baseCfg.disabled_tools = server.disabledTools;
         config[`mcp_servers.${name}`] = baseCfg;
       }
-      const extraWritableRoots = [...new Set((this.#options.writableRoots ?? []).filter(Boolean))];
-      const mode = codexPermissionMode(this.#options.permissionMode, extraWritableRoots);
-      if (useSocketProfile && this.#agentSocketPath) {
-        // Keep Seatbelt external/loopback-TCP denial intact while allowlisting only the Host's private AF_UNIX socket.
-        config["features.network_proxy"] = true;
-        config.default_permissions =
-          this.#options.permissionMode === "ask" || this.#options.permissionMode === "read-only"
-            ? RAMULUS_ASK_PROFILE
-            : RAMULUS_AUTO_PROFILE;
-        config[`permissions.${RAMULUS_ASK_PROFILE}.extends`] = ":read-only";
-        config[`permissions.${RAMULUS_ASK_PROFILE}.network.enabled`] = true;
-        config[`permissions.${RAMULUS_ASK_PROFILE}.network.unix_sockets`] = { [this.#agentSocketPath]: "allow" };
-        config[`permissions.${RAMULUS_AUTO_PROFILE}.extends`] = ":workspace";
-        if (extraWritableRoots.length) {
-          config[`permissions.${RAMULUS_AUTO_PROFILE}.filesystem`] = Object.fromEntries(
-            extraWritableRoots.map((root) => [root, "write"]),
-          );
-        }
-        config[`permissions.${RAMULUS_AUTO_PROFILE}.network.enabled`] = true;
-        config[`permissions.${RAMULUS_AUTO_PROFILE}.network.unix_sockets`] = { [this.#agentSocketPath]: "allow" };
-      } else if (this.#options.permissionMode === "auto" && extraWritableRoots.length) {
-        config["sandbox_workspace_write.writable_roots"] = extraWritableRoots;
-      }
       const params: JsonObject = {
         cwd: this.#options.cwd,
-        approvalPolicy: mode.approvalPolicy,
-        ...(!useSocketProfile ? { sandbox: mode.sandbox } : {}),
+        ...permissions,
         ...(resolvedInitial.model ? { model: resolvedInitial.model } : {}),
         ...(this.#options.fast === true ? { serviceTier: "fast" } : {}),
         ...(Object.keys(config).length ? { config } : {}),
@@ -1659,7 +1696,21 @@ class CodexSession implements AgentSession {
       });
     } catch (error) {
       const failure = this.#startError(error, forkOpts?.fromThreadId ?? resumeId);
-      await this.#proc.terminate(1_000);
+      const cleanup = this.#proc.terminate(1_000);
+      if (this.#forkOnly) {
+        try {
+          await withTimeout(cleanup, 5_000, "Codex fork cleanup");
+          this.#checkForkExit();
+        } catch (cause) {
+          const error = new AgentError(
+            "start_failed",
+            "Could not confirm Codex fork cleanup. Check the writer before retrying.",
+            true,
+          );
+          error.cause = new AggregateError([failure, cause]);
+          throw error;
+        }
+      } else await cleanup;
       throw failure;
     }
   }
@@ -2204,29 +2255,6 @@ class CodexSession implements AgentSession {
     throw new AgentError("protocol_error", `Codex does not offer option ${option}`);
   }
 
-  async forkSession(ref: NativeRef, opts: { cwd: string; fromNativeTurnId?: string }): Promise<NativeRef> {
-    if (this.#core.closing || this.#proc.hasExited) {
-      throw transportLost(NAME, this.#proc.stderrTail(300) || "Codex session is closed");
-    }
-    try {
-      const result = await this.#rpc.request("thread/fork", {
-        cwd: opts.cwd,
-        threadId: ref.nativeId,
-        excludeTurns: true,
-        deferGoalContinuation: true,
-        ...(opts.fromNativeTurnId ? { lastTurnId: opts.fromNativeTurnId } : {}),
-      });
-      const id = str(obj(result.thread).id);
-      if (!id) throw new AgentError("protocol_error", "Codex did not return a thread ID");
-      if (id === ref.nativeId) {
-        throw new AgentError("protocol_error", "Codex fork returned the same native thread ID");
-      }
-      return { executor: ID, nativeId: id };
-    } catch (error) {
-      throw this.#startError(error, ref.nativeId);
-    }
-  }
-
   async close(): Promise<void> {
     this.#core.closing = true;
     clearTimeout(this.#terminalTimer);
@@ -2241,6 +2269,13 @@ class CodexSession implements AgentSession {
     for (const wake of this.#finalReadWaiters.splice(0)) wake(false);
     await this.#proc.terminate();
     this.#core.queue.end();
+    if (this.#forkOnly) this.#checkForkExit();
+  }
+
+  #checkForkExit(): void {
+    // AgentProcess.exited can also settle on a ChildProcess error (e.g. a failed kill).
+    const exit = this.#proc.exitInfo;
+    if (!exit || exit.error) throw transportLost(NAME, exit?.error || "Codex fork process exit was not confirmed");
   }
 
   // ── native requests ──
@@ -2294,8 +2329,8 @@ class CodexSession implements AgentSession {
           type: "permission.requested",
           requestId,
           toolCallId: str(params.itemId) || null,
-          title,
-          detail: detail || null,
+          title: riskView.command ? approvalCommandSummary(riskView.command) : redactApproval(title),
+          detail: detail ? redactApproval(detail) : null,
           options,
           riskView,
           ...subProp,
@@ -2436,7 +2471,12 @@ class CodexSession implements AgentSession {
         const canAccept = mode === "url" || (mode === "form" && arr(schema.required).length === 0);
         const options: PermissionOption[] = [];
         if (canAccept)
-          options.push({ id: "accept", label: mode === "url" ? "Completed" : "Allow once", kind: "allow_once" });
+          options.push({
+            id: "accept",
+            label: mode === "url" ? "Completed" : "Allow once",
+            kind: "allow_once",
+            requiresUserInput: true,
+          });
         options.push(
           { id: "decline", label: "Deny", kind: "reject_once" },
           { id: "cancel", label: "Cancel", kind: "reject_once" },
@@ -4029,7 +4069,8 @@ class CodexSession implements AgentSession {
   }
 }
 
-export function createCodexAdapter(options: AdapterOptions): AgentAdapter {
+export function createCodexAdapter(base: AdapterOptions): AgentAdapter {
+  const options = captureInstallationDirs(base);
   const CATALOG_CACHE_TTL_MS = 5 * 60_000;
   const catalogCache = new Map<string, { models: ModelOption[]; expiresAt: number }>();
   const cacheKeyFor = (binary: string, env: NodeJS.ProcessEnv): string =>
@@ -4057,6 +4098,8 @@ export function createCodexAdapter(options: AdapterOptions): AgentAdapter {
         ? { RAMULUS_SKILLS_DIR: join(opts.library.directory, "skills") }
         : {}),
     };
+    // A writer that never runs a turn needs the socket policy, but no parent Agent authority.
+    if (forkOpts?.forkOnly) delete env.RAMULUS_AGENT_TOKEN;
     const session = new CodexSession(launch.binary, opts, env, Boolean(forkOpts?.forkOnly), {
       get: () => getCachedCatalog(launch.binary, env),
       set: (models) => setCachedCatalog(launch.binary, env, models),
@@ -4270,6 +4313,9 @@ export function createCodexAdapter(options: AdapterOptions): AgentAdapter {
     },
     start: (opts) => open(opts, null),
     resume: (ref, opts) => open(opts, ref.nativeId),
+    // thread/fork loads a second writer. thread/unsubscribe only acknowledges a subscription
+    // change, so Codex omits AgentSession.forkSession. Keep the parent alive and close this
+    // separate app-server before handing a forkOnly reference to a different process.
     fork: (ref, opts) =>
       open(opts, null, {
         fromThreadId: ref.nativeId,

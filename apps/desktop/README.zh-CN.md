@@ -16,9 +16,9 @@ Ramulus Desktop 基于 Electron 运行。
 
 内嵌浏览器使用 [Electron WebAuthn](https://www.electronjs.org/docs/latest/api/app/#appconfigurewebauthnoptions-macos)。当 Electron 请求选择账号或认证器时，主进程会为当前聚焦的浏览器标签页显示原生对话框，并在返回选择前重新核对页面框架。默认操作为取消。凭据 ID 不会传入工作台。
 
-在 macOS 上，开发模式和普通本地构建默认关闭平台认证器。具备授权的构建需在 `Contents/embedded.provisionprofile` 嵌入匹配的描述文件，并在主应用签名中将 `com.apple.application-identifier` 设为 `<TEAM_ID>.dev.ramulus.desktop`。主进程会在打开首个窗口前读取签名中的授权项。
+在 macOS 上，开发模式和普通本地构建默认关闭平台认证器。具备授权的构建需在 `Contents/embedded.provisionprofile` 嵌入匹配的描述文件，并在主应用签名中将 `com.apple.application-identifier` 设为 `<TEAM_ID>.<APP_ID>`。Stable 和 Beta 使用 `dev.ramulus.desktop`，Nightly 使用 `dev.ramulus.desktop.nightly`。主进程会在打开首个窗口前读取签名中的授权项。
 
-- 要使用绑定本机的触控 ID，请在 `keychain-access-groups` 中授权 `<TEAM_ID>.dev.ramulus.desktop.webauthn`。各 Electron 分区的凭据相互独立。
+- 要使用绑定本机的触控 ID，请在 `keychain-access-groups` 中授权 `<TEAM_ID>.<APP_ID>.webauthn`。各 Electron 分区的凭据相互独立。
 - 要使用系统通行密钥，请在关联域中配置 `webcredentials:<域名>`，并在该网站的 Apple App Site Association 文件中列出应用 ID。此方式仅覆盖关联站点。要以浏览器身份访问其他站点的通行密钥，还需单独获得 [Apple 授权](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.web-browser.public-key-credential)。系统凭据提供方可跨分区共享通行密钥。
 
 在 macOS 的安全页面中，隔离环境中的监听器可识别用户对带有通行密钥标签的控件的可信点击，仅向工作台传递客体页 ID。监听器不会改写网站的凭据调用或读取表单值。若按钮未被识别或位于嵌入框架中，可用「浏览器菜单 → 通行密钥登录」。[登录选项](../../docs/zh-CN/architecture/browser.md#通行密钥登录)
@@ -83,6 +83,8 @@ macOS 桌面端将锁定版本的 Sherpa 和 ONNX Runtime 动态库与语音桥�
 
 macOS 根据应用的[签名身份](https://developer.apple.com/documentation/technotes/tn3127-inside-code-signing-requirements/)判断已有授权是否适用。建议已安装应用与预览版使用同一身份。若实时协同提示缺少权限，请在「系统设置 → 隐私与安全性」中授权给目标应用，返回实时协同后会自动复查。启动器不会重置权限。
 
+Computer 会核对配置的应用 ID 和父应用的实际 ID。`health_report` 报告不一致时，说明启动配置有误，仅凭这条信息无法判断 macOS 权限授予了哪个应用。更改权限前请先检查当前应用的授权状态。macOS 开发模式使用 `com.github.Electron`。
+
 `systemPermissions` 桥接通过短时子进程检查辅助功能、屏幕录制与完全磁盘访问权限，跟踪签名和版本变化，检查局域网设备的 mDNS 回复，并为打包后的应用提供手动重置受支持权限的入口。
 
 Electron 将其配置档与会话数据保存在 `RAMULUS_HOME`（默认为 `~/.ramulus`）下的 `desktop` 目录中。执行隔离试用时，将 `RAMULUS_HOME` 指向该试用专属目录即可（用户空间也会自动隔离到 `<RAMULUS_HOME>/spaces`；仅在需要单独重定向位置时才传入 `RAMULUS_SPACES_DIR` 或 `RAMULUS_PERSONAL_DIR`）。
@@ -94,6 +96,8 @@ macOS 主窗口的浅色和深色透明度默认均为 `75%`，主区自动跟�
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
 
+
+隐藏或最小化窗口后，动画立即暂停。桌面端会把 Host 事件流保留 5 秒，方便快速切回时直接复用。超过 5 秒后，事件流挂起，窗口恢复时重新连接。系统休眠时立即挂起事件流。
 
 ## 多窗口
 

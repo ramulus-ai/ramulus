@@ -27,6 +27,7 @@ import {
   type RouteKind,
   type Workspace,
 } from "@ramulus/core";
+import { formatNumber } from "@ramulus/i18n/runtime";
 import {
   type ChangeEvent,
   type ClipboardEvent,
@@ -42,6 +43,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
+import { DirectRetryTime } from "../../host/ConnectionHealth.tsx";
 import { connectionPath, rttQuality } from "../../host/use-connection-state.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
@@ -541,6 +543,7 @@ export function PairHostFlow({
   const shortCodeId = useId();
   const aliasId = useId();
   const formRef = useRef<HTMLFormElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   const shortCodeInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
@@ -604,6 +607,20 @@ export function PairHostFlow({
     const scroller = formRef.current?.closest<HTMLElement>(".dlg-b, .ob-scroll");
     if (scroller) scroller.scrollTop = 0;
   }, [visualStepKey]);
+
+  useLayoutEffect(() => {
+    if (!error || env.runtime !== "capacitor-android") return;
+    const notice = errorRef.current;
+    const scroller = notice?.closest<HTMLElement>(".dlg-b, .ob-scroll");
+    if (!notice || !scroller) return;
+    // A sticky footer can hide an alert that is already inside the scrollport.
+    const footer = formRef.current?.querySelector(":scope > .wiz-f");
+    const bounds = scroller.getBoundingClientRect();
+    const bottom = Math.min(bounds.bottom, footer?.getBoundingClientRect().top ?? bounds.bottom);
+    const rect = notice.getBoundingClientRect();
+    const offset = Math.min(rect.bottom - bottom, rect.top - bounds.top);
+    if (offset > 0) scroller.scrollTop += offset;
+  }, [error, env.runtime]);
 
   const stopCamera = useCallback(() => {
     if (camTimerRef.current !== null) {
@@ -1176,7 +1193,7 @@ export function PairHostFlow({
             <span>{t("host.registrationPending", { name: pending.name })}</span>
           </div>
           {error ? (
-            <div className="notice err" role="alert">
+            <div ref={errorRef} className="notice err" role="alert">
               <Icon name="info" cls="sm" />
               <span>{error}</span>
             </div>
@@ -1964,7 +1981,7 @@ export function PairHostFlow({
       )}
 
       {error ? (
-        <div className="notice err" role="alert">
+        <div ref={errorRef} className="notice err" role="alert">
           <Icon name="info" cls="sm" />
           <span>{error}</span>
         </div>
@@ -2189,7 +2206,9 @@ function HostNetcheckStrip({ source }: { source: HostSourceSummary }) {
   const dDiag = source.directDiagnostics;
   const natProfile = dDiag?.natProfile;
   const jitterMs = dDiag?.jitterMs ?? lq?.jitterMs ?? null;
-  const lossPct = Math.round((lq?.lossRate ?? dDiag?.discoLossRate ?? 0) * 100);
+  const locale = useLocale();
+  const lossPct =
+    lq && (lq.jitterMs != null || lq.lossRate > 0) ? formatNumber(lq.lossRate, locale, { style: "percent" }) : "—";
   const hedgedCount = dDiag?.hedgedFallbackCount ?? lq?.hedgedFallbacks ?? 0;
 
   if (!source.enabled || (source.connection !== "live" && !natProfile && !lq)) return null;
@@ -2207,10 +2226,10 @@ function HostNetcheckStrip({ source }: { source: HostSourceSummary }) {
         ) : null}
         <div className="host-netcheck-cell">
           <small>
-            {t("conn.netcheck.jitter")} / {t("conn.netcheck.loss")}
+            {t("conn.netcheck.jitter")} / {t("conn.requestFailures")}
           </small>
           <b className="num">
-            {jitterMs !== null ? `±${jitterMs}ms` : "—"} · {lossPct}%
+            {jitterMs !== null ? `±${jitterMs}ms` : "—"} · {lossPct}
           </b>
         </div>
         <div className="host-netcheck-cell host-netcheck-bw">
@@ -2701,7 +2720,7 @@ function HostDetailSheet({
                             open={directActive || dState === "unavailable" || dState === "retrying"}
                             bodyClassName="host-route-details"
                           >
-                            {dDiag?.reason ? (
+                            {dDiag?.reason && dState !== "checking" ? (
                               <div className="host-route-meta">
                                 <span>{t(`conn.directReason.${dDiag.reason}`)}</span>
                               </div>
@@ -2714,7 +2733,12 @@ function HostDetailSheet({
                                 </span>
                               </div>
                             ) : null}
-                            {dState !== "active" && dir?.retryDirect ? (
+                            {dState === "retrying" && dDiag?.retryAt ? <DirectRetryTime at={dDiag.retryAt} /> : null}
+                            {dState !== "active" &&
+                            dState !== "checking" &&
+                            dir?.retryDirect &&
+                            dDiag?.reason !== "webrtc_unavailable" &&
+                            dDiag?.reason !== "host_unsupported" ? (
                               <div className="host-route-meta">
                                 <button
                                   type="button"
