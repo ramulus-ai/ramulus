@@ -112,6 +112,93 @@ async function redeemDevice(
 }
 
 describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => {
+  it("restricts assistance configuration to account admins and generation to operators", async () => {
+    const h = await startFixture();
+    const ro = await redeemDevice(
+      h.host.devices,
+      h.host.devices.issue({
+        scope: "selected_workspaces",
+        workspaceIds: [h.wsId],
+        capabilities: ["read"],
+        relay: false,
+      }),
+      "Reader",
+    );
+    const headers = {
+      ...h.operator,
+      authorization: `Ramulus-Device ${ro}`,
+      "x-ramulus-host": h.host.hostId,
+      "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+    };
+    const url = h.origin + AccountVaultRoutes.conversationAssistance;
+    expect((await fetch(url, { headers })).status).toBe(403);
+    expect((await fetch(url, { method: "PUT", headers, body: "{}" })).status).toBe(403);
+    expect(
+      (
+        await fetch(h.origin + Routes.agentAssistance("missing"), {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ turnId: "t", purpose: "suggestions" }),
+        })
+      ).status,
+    ).toBe(403);
+    const operator = createHostClient({ baseUrl: h.origin, token: h.host.token });
+    const settings = await operator.vault?.getAssistance?.();
+    const gateway = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: Array.from({ length: 60 }, (_, i) => ({ id: `gateway/model-${i}` })) }));
+    });
+    gateway.listen(0, "127.0.0.1");
+    await once(gateway, "listening");
+    cleanup.push(() => gateway.close());
+    const address = gateway.address();
+    if (!address || typeof address === "string") throw new Error("Missing test gateway");
+    const credential = h.host.vault.create({
+      label: "test",
+      kind: "custom_gateway",
+      provider: "openai",
+      secrets: {},
+      baseUrl: `http://127.0.0.1:${address.port}/v1`,
+    });
+    expect((await fetch(h.origin + AccountVaultRoutes.vaultModels(credential.id), { headers })).status).toBe(403);
+    const list = await operator.vault?.models?.(credential.id);
+    expect(list).toHaveLength(60);
+    expect(list?.at(-1)).toBe("gateway/model-59");
+    expect(h.host.vault.get(credential.id)?.lastVerifiedAt).toBeNull();
+    expect(settings).toMatchObject({ contextCount: 5, bubbleCount: 3, titleModel: null, suggestionModel: null });
+    if (!settings) throw new Error("Settings missing");
+    await expect(operator.vault?.saveAssistance?.({ ...settings, contextCount: 0 })).rejects.toThrow();
+    await expect(
+      operator.vault?.saveAssistance?.({ ...settings, titleModel: { credentialId: "missing", model: "a" } }),
+    ).rejects.toThrow();
+    await operator.vault?.saveAssistance?.({ ...settings, contextCount: 2, titlePrompt: "Private instructions" });
+    expect(await operator.vault?.getAssistance?.()).toMatchObject({
+      contextCount: 2,
+      titlePrompt: "Private instructions",
+    });
+    expect(JSON.stringify(await operator.snapshot())).not.toContain("Private instructions");
+    const target = { credentialId: credential.id, model: "gateway/model-59" };
+    await operator.vault?.saveAssistance?.({ ...settings, titleModel: target, suggestionModel: target });
+    const changes: number[] = [];
+    cleanup.push(
+      h.host.repo.subscribe((ev) => {
+        if (ev.type === "host.assistance.updated") changes.push(ev.assistance.revision);
+      }),
+    );
+    const before = h.host.repo.assistanceAvailability().revision;
+    h.host.vault.update(credential.id, { label: "New label" });
+    expect(changes).toEqual([]);
+    h.host.vault.update(credential.id, { headers: { "x-region": "test" } });
+    expect(changes).toEqual([before + 1]);
+    expect((await operator.snapshot()).assistance?.revision).toBe(before + 1);
+    await operator.vault?.remove(credential.id);
+    expect(await operator.vault?.getAssistance?.()).toMatchObject({
+      automaticTitle: false,
+      titleModel: null,
+      suggestionModel: null,
+    });
+    expect((await operator.snapshot()).assistance).toMatchObject({ title: false, suggestions: false });
+  });
   it("keeps the default catalog during workspace edits and metadata checks, invalidating only its launch configuration", async () => {
     const h = await startFixture();
     const { host } = h;

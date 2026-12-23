@@ -10,7 +10,8 @@ import type {
   NativeRef,
   StartOptions,
 } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { ConversationAssistanceRequest, ConversationAssistanceSettings } from "@ramulus/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
@@ -205,6 +206,215 @@ async function createWorkspaceAndAgent(h: ReturnType<typeof setupHost>, text = "
 }
 
 describe("Host native session title lifecycle", () => {
+  it("routes conversation models independently and includes the last five messages once per turn", async () => {
+    const h = setupHost(createTitleAdapter());
+    const { host } = h;
+    const credential = host.vault.create({
+      kind: "custom_gateway",
+      label: "Local",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:9/v1",
+      secrets: { apiKey: "fixture" },
+    });
+    const settings = ConversationAssistanceSettings.parse({
+      titleModel: { credentialId: credential.id, model: "titles" },
+      titlePrompt: "Use verbs",
+      suggestionModel: { credentialId: credential.id, model: "suggestions" },
+    });
+    expect(settings.contextCount).toBe(5);
+    expect(settings.bubbleCount).toBe(3);
+    for (const invalid of [
+      { contextCount: 0 },
+      { contextCount: 51 },
+      { contextCount: 2.5 },
+      { bubbleCount: 7 },
+      { bubbleCount: -1 },
+    ]) {
+      expect(ConversationAssistanceSettings.safeParse(invalid).success).toBe(false);
+    }
+    host.repo.write(() => host.repo.saveConversationAssistance(settings));
+    const { agentId, session } = await createWorkspaceAndAgent(h, "Initial message");
+    const calls: { model: string; messages: { content: string }[] }[] = [];
+    const original = globalThis.fetch;
+    const mock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      if (!String(input).startsWith("http://127.0.0.1:9/")) return original(input, init);
+      const request = JSON.parse(String(init?.body));
+      calls.push(request);
+      const content =
+        request.model === "titles"
+          ? "Investigate layout"
+          : JSON.stringify(["Check CSS", "Check CSS!", "", "Run tests", "Check logs", "Verify layout", "Other"]);
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+    try {
+      for (let n = 1; n <= 3; n++) {
+        if (n > 1) {
+          const receipt = await h.cmd("agent.send", { agentId, text: `Question ${n}`, mentions: [], mode: "queue" });
+          expect(receipt.error).toBeNull();
+          await until(() => h.adapter.sessions.reduce((total, s) => total + s.sent.length, 0) >= n);
+        }
+        const active = h.adapter.sessions.at(-1) ?? session;
+        active.emit({
+          type: "text.delta",
+          key: `answer${n}`,
+          delta: n === 2 ? "已完成：更新依赖。\n- [x] Run lint" : `Answer ${n}`,
+        });
+        active.emit({ type: "turn.done", status: "completed", message: null });
+        await until(() => host.repo.latestTurn(agentId)?.status === "completed");
+        if (n === 1) await until(() => host.repo.agent(agentId)?.title === "Investigate layout");
+      }
+      session.emit({ type: "session.title", title: "Late auto title", source: "auto" });
+      expect(host.repo.agent(agentId)?.title).toBe("Investigate layout");
+      expect(calls[0]?.messages[0]?.content).toContain("Use verbs");
+      expect(host.repo.recentConversationMessages(agentId, 2).map((m) => m.text)).toEqual(["Question 3", "Answer 3"]);
+      expect(host.repo.recentConversationMessages("unrelated", 5)).toEqual([]);
+      const request = { turnId: host.repo.latestTurn(agentId)!.id, purpose: "suggestions" as const };
+      const generate = () => host.assistance.request(agentId, request);
+      const [a, b] = await Promise.all([generate(), generate()]);
+      expect(a.suggestions).toEqual(["Check CSS", "Run tests", "Check logs", "Verify layout"]);
+      expect(b).toEqual(a);
+      host.repo.write(() => host.repo.saveConversationAssistance(settings));
+      expect(await generate()).toEqual(a);
+      expect(calls.map((call) => call.model)).toEqual(["titles", "suggestions"]);
+      host.repo.write(() => host.repo.saveConversationAssistance({ ...settings, titlePrompt: "Use nouns" }));
+      expect(await generate()).toEqual(a);
+      expect(calls.map((call) => call.model)).toEqual(["titles", "suggestions"]);
+      expect(JSON.parse(calls[1]!.messages.at(-1)!.content).map((m: { text: string }) => m.text)).toEqual([
+        "Answer 1",
+        "Question 2",
+        "已完成：更新依赖。\n- [x] Run lint",
+        "Question 3",
+        "Answer 3",
+      ]);
+      const refresh = { ...request, refresh: true as const };
+      expect(ConversationAssistanceRequest.safeParse(refresh).success).toBe(true);
+      expect(ConversationAssistanceRequest.safeParse({ ...refresh, purpose: "title" }).success).toBe(false);
+      const reply = (values: string[]) =>
+        Response.json({ choices: [{ message: { content: JSON.stringify(values) } }] });
+      mock.mockResolvedValueOnce(reply(["继续。", "Question 3?", "Check CSS", "Run tests!", "更新依赖", "Run lint"]));
+      await expect(host.assistance.request(agentId, refresh)).rejects.toThrow("No usable suggestions");
+      expect(await generate()).toEqual(a);
+      mock.mockResolvedValueOnce(reply(["Continue...", "好的", "Show file paths", "Show file paths!", "检查类型"]));
+      const beforeRefresh = mock.mock.calls.length;
+      const [first, second] = await Promise.all([
+        host.assistance.request(agentId, refresh),
+        host.assistance.request(agentId, refresh),
+      ]);
+      expect(mock.mock.calls).toHaveLength(beforeRefresh + 1);
+      expect(first.suggestions).toEqual(["Show file paths", "检查类型"]);
+      expect(second).toEqual(first);
+      expect(await generate()).toEqual(first);
+      expect(String(mock.mock.calls.at(-1)?.[1]?.body)).toContain("Check CSS");
+      host.repo.write(() => host.repo.saveConversationAssistance({ ...settings, contextCount: 1, bubbleCount: 0 }));
+      expect((await generate()).suggestions).toEqual(["Check CSS"]);
+      expect(JSON.parse(calls.at(-1)!.messages.at(-1)!.content)).toEqual([{ role: "assistant", text: "Answer 3" }]);
+      await expect(host.assistance.request(agentId, { ...request, turnId: "prior" })).rejects.toThrow();
+      host.repo.write(() => host.repo.saveConversationAssistance({ ...settings, replacePrompt: true }));
+      const titleRequest = { ...request, purpose: "title" as const };
+      expect((await host.assistance.request(agentId, titleRequest)).title).toBe("Investigate layout");
+      expect(calls.at(-1)?.messages[0]?.content).toBe("Use verbs");
+      mock.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "unusable" } }] }));
+      await expect(generate()).rejects.toThrow();
+      expect((await generate()).suggestions).toHaveLength(4);
+      host.repo.write(() => host.repo.saveConversationAssistance({ ...settings, titlePrompt: "保留文件名" }));
+      mock.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "调整首页布局" } }] }));
+      expect((await host.assistance.request(agentId, titleRequest)).title).toBe("调整首页布局");
+      const titlePrompt = JSON.parse(String(mock.mock.calls.at(-1)?.[1]?.body)).messages[0].content;
+      expect(titlePrompt).toContain("language of the latest user message");
+      expect(titlePrompt).toContain("保留文件名");
+      expect((await generate()).suggestions[0]).toBe("Check CSS");
+      host.repo.write(() =>
+        host.repo.saveConversationAssistance({ ...settings, contextCount: 2, titlePrompt: "保留文件名" }),
+      );
+      mock.mockResolvedValueOnce(
+        Response.json({ choices: [{ message: { content: JSON.stringify(["检查布局", "检查布局。", "查看日志"]) } }] }),
+      );
+      expect((await generate()).suggestions).toEqual(["检查布局", "查看日志"]);
+      const suggestionPrompt = JSON.parse(String(mock.mock.calls.at(-1)?.[1]?.body)).messages[0].content;
+      expect(suggestionPrompt).toContain("Predict 4");
+      expect(suggestionPrompt).not.toContain("保留文件名");
+      let resolveTitle!: (response: Response) => void;
+      mock.mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          resolveTitle = resolve;
+        }),
+      );
+      const pendingTitle = host.assistance.request(agentId, titleRequest);
+      host.repo.write(() =>
+        host.repo.saveConversationAssistance({ ...host.repo.conversationAssistance(), bubbleCount: 2 }),
+      );
+      resolveTitle(Response.json({ choices: [{ message: { content: "保留标题" } }] }));
+      expect((await pendingTitle).title).toBe("保留标题");
+      host.repo.write(() =>
+        host.repo.saveConversationAssistance({ ...settings, automaticTitle: false, bubbleCount: 6 }),
+      );
+      expect(host.assistance.titleMode()).toBe("off");
+      let respond!: (response: Response) => void;
+      mock.mockReturnValueOnce(
+        new Promise<Response>((resolve) => {
+          respond = resolve;
+        }),
+      );
+      const pending = generate();
+      host.repo.write(() => host.repo.saveConversationAssistance(ConversationAssistanceSettings.parse({})));
+      respond(Response.json({ choices: [{ message: { content: JSON.stringify(["Too late"]) } }] }));
+      await expect(pending).rejects.toThrow("Stale result");
+      await expect(generate()).rejects.toThrow("No model configured");
+      const turnId = request.turnId;
+      const base = { agentId, turnId, createdAt: Date.now() };
+      host.repo.write(() => {
+        host.repo.saveItem({ ...base, kind: "user_message", text: "   ", mentions: [], id: "blank", order: 102 });
+        host.repo.saveItem({
+          ...base,
+          kind: "user_message",
+          text: "live",
+          mentions: [],
+          computerLiveInput: true,
+          id: "private",
+          order: 103,
+        });
+        host.repo.saveItem({
+          ...base,
+          kind: "agent_message",
+          text: "nested",
+          streaming: false,
+          subagentId: "child",
+          id: "nested",
+          order: 104,
+        });
+        host.repo.saveItem({ ...base, kind: "reasoning", text: "thought", streaming: false, id: "reason", order: 105 });
+      });
+      expect(host.repo.recentConversationMessages(agentId, 1)).toEqual([{ role: "assistant", text: "Answer 3" }]);
+    } finally {
+      mock.mockRestore();
+    }
+  });
+  it("preserves a manual rename while an automatic model title is in flight", async () => {
+    const h = setupHost(createTitleAdapter());
+    const { host } = h;
+    const credential = host.vault.create({
+      kind: "custom_gateway",
+      provider: "openai",
+      baseUrl: "http://127.0.0.1:9/v1",
+      secrets: {},
+      label: "Local",
+    });
+    const titleModel = { credentialId: credential.id, model: "titles" };
+    host.repo.write(() => host.repo.saveConversationAssistance(ConversationAssistanceSettings.parse({ titleModel })));
+    const { agentId, session } = await createWorkspaceAndAgent(h);
+    let finish!: (v: { title: string; suggestions: string[] }) => void;
+    const pending = new Promise<{ title: string; suggestions: string[] }>((resolve) => {
+      finish = resolve;
+    });
+    const generate = vi.spyOn(host.assistance, "request").mockReturnValueOnce(pending);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => generate.mock.calls.length === 1);
+    await h.cmd("agent.rename", { agentId, title: "Manual" });
+    finish({ title: "Late", suggestions: [] });
+    await pending;
+    expect(host.repo.agent(agentId)).toMatchObject({ title: "Manual", titleSource: "user" });
+  });
+
   it("propagates native session.title to SQLite, SSE, and History FTS5 while ignoring placeholders", async () => {
     const adapter = createTitleAdapter();
     const h = setupHost(adapter);

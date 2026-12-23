@@ -435,6 +435,9 @@ importers:
       '@ramulus/core':
         specifier: workspace:*
         version: link:../../packages/core
+      '@ramulus/engine':
+        specifier: workspace:*
+        version: link:../../packages/engine
       '@ramulus/extensions':
         specifier: workspace:*
         version: link:../../packages/extensions
