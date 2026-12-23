@@ -10,6 +10,7 @@ import {
   formatRamulusUri,
   type GenuiDirective,
   type GenuiSurfaceDocument,
+  genuiFenceHtml,
   hostFsLocation,
   inferGenuiTitleFromHtml,
   isGenuiFenceLang,
@@ -2512,13 +2513,13 @@ const MarkdownBlock = memo(
       const langRaw = (codeTok.lang ?? "").trim();
       const meta = parseGenuiFenceHeader(langRaw);
       if (!meta) return null;
-      const html = codeTok.text;
+      const html = genuiFenceHtml(meta.format, codeTok.text);
       if (!isVisualStreaming && (!html.trim() || !isGenuiHtmlWithinLimit(html))) return null;
       const resolvedTitle = meta.title ?? inferGenuiTitleFromHtml(html) ?? undefined;
       // Keep a position-stable ID while streaming so InlineGenui never tears down its persistent shell on every chunk.
       const inlineId = isVisualStreaming
         ? `inline_genui_stream_${blockIndex}`
-        : `inline_genui_${fnv1aHex(`${langRaw}\0${html}`)}`;
+        : `inline_genui_${fnv1aHex(`${langRaw}\0${codeTok.text}`)}`;
       const directive: GenuiDirective = {
         id: inlineId,
         ...(resolvedTitle ? { title: resolvedTitle } : {}),

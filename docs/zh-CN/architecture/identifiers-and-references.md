@@ -64,6 +64,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
   ├─► 2. 流式防闪烁与块级指令注册表（@ramulus/core + marked）
   │     • 流式输出半截 `::directive{...` 与 `[标签](ramulus://...` 时自动静默稳定不闪烁
   │     • 通用 `::name{k="v"}` 块级指令解析（内建 `::genui{...}`，可扩展）
+  │     • `genui:dsl` 围栏组件标记编译为 `.rm-*` kit HTML（`compileGenuiDsl`）
   │     • 第三方私有标记归一化（如 Codex `\uE200visualize\uE202...\uE201`）
   │
   ├─► 3. 行内引用与实体解析（@ramulus/core + workbench-ui HostStore 索引）
@@ -115,7 +116,7 @@ Host 生成的实体 ID 采用短类型前缀加 12 位小写字母数字后缀�
 
 | 分层 | 核心文件 | 职责 |
 | --- | --- | --- |
-| `@ramulus/core` | `src/identifiers.ts` | 内置执行器集合、多 Host 作用域工具、Session ID 统一解析/格式化、实体前缀分类、`ramulus://` URI 解析/格式化、通用 `::directive{...}` 解析、协议标签扫描器及统一多出口降级 |
+| `@ramulus/core` | `src/identifiers.ts`、`src/genui-dsl.ts` | 内置执行器集合、多 Host 作用域工具、Session ID 统一解析/格式化、实体前缀分类、`ramulus://` URI 解析/格式化、通用 `::directive{...}` 解析、`genui:dsl` 组件编译器、协议标签扫描器及统一多出口降级 |
 | `@ramulus/host` | `src/application/history/service.ts` | 复用 `parseSessionIdentifier` 处理历史预览与导出（原生支持 `custom:<slug>`） |
 | `@ramulus/cli` | `src/commands/history.ts` | 复用 `parseSessionIdentifier` 与 `formatSessionKey` 处理 `ramulus history` 命令 |
 | `@ramulus/profile` 与 `builtins/skills` | `src/resolver.ts`、`builtins/skills/ramulus-core/references/identifiers-and-links.md` | 在 L0 token 预算内教导 AI 输出规范 `ramulus://` 引用 |

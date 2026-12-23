@@ -1,7 +1,7 @@
 // Vite config for the Web/H5 build. Dev: proxies /api (HTTP, unbuffered SSE, and loopback-verified WebSocket)
 // to the Host and, in dev only, authenticates same-origin loopback requests. Build: apps/web/dist, served by the Host.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,7 +9,7 @@ import { ramulusWorkbenchBootPlugin } from "@ramulus/workbench-ui/vite-boot";
 import { workbenchBuildLimit } from "@ramulus/workbench-ui/vite-build-limit";
 import { ramulusAssetPerfPlugin, ramulusManualChunks } from "@ramulus/workbench-ui/vite-perf";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin, transformWithEsbuild } from "vite";
+import { defineConfig, type Plugin, searchForWorkspaceRoot, transformWithEsbuild } from "vite";
 
 const nightlyDev = process.env.VITE_RAMULUS_DISTRIBUTION === "nightly";
 const hostUrl = process.env.RAMULUS_HOST_URL ?? (nightlyDev ? "http://127.0.0.1:24784" : "http://127.0.0.1:4317");
@@ -20,6 +20,20 @@ const tokenFile = join(ramulusHome, "host", "token");
 const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
 const host = URL.parse(hostUrl);
 const localHost = host?.protocol === "http:" && loopbackHosts.includes(host.hostname);
+
+// With pnpm's global virtual store, GenUI's ?raw bundles resolve outside the workspace.
+// Allow only the files imported by genui-libs.ts, keeping the rest of the shared store private.
+const genuiBundles = [
+  "chart.js/dist/chart.umd.min.js",
+  "d3/dist/d3.min.js",
+  "katex/dist/katex.min.js",
+  "marked/lib/marked.umd.js",
+  "three/build/three.core.js",
+  "three/build/three.module.js",
+]
+  .map((path) => resolve(import.meta.dirname, "../../packages/workbench-ui/node_modules", path))
+  .filter((path) => existsSync(path))
+  .map((path) => realpathSync(path));
 
 function devToken(): string | null {
   try {
@@ -315,6 +329,9 @@ export default defineConfig(({ command, mode }) => ({
   // Vite normally inherits server.proxy in preview. The production shell pairs on the Host itself.
   preview: { proxy: {} },
   server: {
+    fs: {
+      allow: [searchForWorkspaceRoot(import.meta.dirname), ...genuiBundles],
+    },
     proxy: {
       "/api": {
         target: hostUrl,

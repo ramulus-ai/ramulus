@@ -1,0 +1,5 @@
+{
+  "level": "feature",
+  "en": "Replies can now use GenUI components for cards, tables, checklists and sliders. HTML chat exports preserve these controls.",
+  "zh-CN": "回复可以用 GenUI 组件展示卡片、表格、清单和滑块。导出为 HTML 后仍可操作这些控件。"
+}

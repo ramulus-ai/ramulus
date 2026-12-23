@@ -1,6 +1,6 @@
 ---
 name: ramulus-genui
-version: "1.6.1"
+version: "1.6.5"
 description: "Show charts, flows and UI comparisons. Use one visual for complex findings. Keep simple replies brief."
 domain: genui
 ---
@@ -35,6 +35,18 @@ Prefer one card/reply and concise complementary prose. **Visual media:** prefer 
 2. **Engine (`create_genui`)**: persists & archives media (`bundle_assets: true`); emit `::genui{id="..." title="..."}` on a bare Markdown line.
 3. **CLI**: validate, then publish with `"$RAMULUS_CLI_BIN" genui`; put the returned ref on a bare Markdown line.
 
+### Component DSL (`genui:dsl`) — preferred for standard cards
+Use the fence `genui:dsl` with PascalCase components when the visual is built from kit primitives. No CSS, no raw HTML, no model-authored JavaScript. The fence accepts the same `title=`, `summary=`, `kind=`, `libs=`, `height=` header attributes.
+```genui:dsl title="Latency" summary="US 42ms, EU 68ms"
+<Card title="Latency" badge="P95 ms" tone="ok">
+  <Row between><Kpi label="US" value="42ms" delta="-3ms" trend="down" /><Kpi label="EU" value="68ms" /></Row>
+  <Table head="Region|P95 ms" rows="US|42;EU|68" />
+</Card>
+```
+- Components: `Card` (title, badge, tone), `Stack`, `Row` (`between`), `Grid` (min), `Divider`, `Eyebrow`, `Sub`, `Subcard` (title), `Kpi` (label, value, delta, trend), `Badge` (tone), `Progress` (label, value, max), `Kv` (rows), `Table` (head/rows, `|` cells, `;` rows; smart: `searchable`, `sortable`, `copyable`, `mobile`, `title`, `state`, `compact`, `max-height`), `List` + `Item` (title, desc, end, icon, tone, num), `Timeline` + `Step` (title, time, desc, state: ok/active/warn/err), `Callout` (tone: tip/warn/err), `Icon` (name, size), `Disclosure` (title, meta, open, state), `Segmented` (options, value, label, state — persists via `ramulus.state`), `Checklist` (title, items, state — persists via `ramulus.state`), `Slider` (label, min, max, value, unit, state — persists via `ramulus.state`), `Code` (path, lines, lang, title + literal body), `Diff` (path, area, title + literal patch), `Mermaid` (literal diagram source), `Math` (block + literal TeX), `Image` (src absolute path, alt, max-edge, zoom), `Chips` (items).
+- Tones: `ok`, `warn`, `err`, `info`, `accent`. Text and attributes are always escaped. For charts, media, raw HTML or custom scripts, use a normal `genui` fence.
+- Full component map: [Component DSL](references/dsl-components.md).
+
 ## Primitives, paths & sandbox
 - Use `.rm-card`, tokens & `data-rm-*` widgets.
 - **Icons**: `<i data-rm-ic="check" data-size="14"></i>` auto-hydrates; `ramulus.icon()` returns SVG HTML string — use in HTML/`innerHTML`, never `replaceWith()`/`appendChild()`/`textContent`.
@@ -51,3 +63,4 @@ Prefer one card/reply and concise complementary prose. **Visual media:** prefer 
 | Offline `chart`/`d3`/`katex`/`marked`/`react`/`three` & bridge | [Libraries & native bridge](references/libs-and-bridge.md) |
 | Motion & interaction capture/replay | [Motion replay](references/motion-replay.md) |
 | `[data-rm-*]` widgets, paths, state & media RPCs | [Widgets, state & media RPC](references/widgets-and-media.md) |
+| `genui:dsl` components, attributes & markup map | [Component DSL](references/dsl-components.md) |

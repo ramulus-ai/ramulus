@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { isAbsolute, resolve } from "node:path";
 import {
+  compileGenuiDsl,
   GenuiKind,
   type GenuiLib,
   GenuiLib as GenuiLibSchema,
@@ -306,10 +307,30 @@ export function registerGenuiCommands(registry: CommandRegistry): void {
       { name: "stdin", type: "boolean", description: "Read HTML from stdin (default when piped)" },
       { name: "html", type: "string", description: "Inline HTML string" },
       { name: "cwd", type: "string", description: "Base directory for checking relative data-rm-img / media paths" },
+      { name: "dsl", type: "boolean", description: "Read genui:dsl component source and compile it before validating" },
     ],
-    examples: ['"$RAMULUS_CLI_BIN" genui validate --file card.html --json'],
+    examples: [
+      '"$RAMULUS_CLI_BIN" genui validate --file card.html --json',
+      '"$RAMULUS_CLI_BIN" genui validate --dsl --stdin < card.dsl --json',
+    ],
     handler: async ({ parsed }) => {
-      const { html } = readGenuiHtmlInput(parsed);
+      const { html: raw } = readGenuiHtmlInput(parsed);
+      let html = raw;
+      if (flagBool(parsed, "dsl")) {
+        const compiled = compileGenuiDsl(raw);
+        const problems = compiled.issues.filter((i) => i.code !== "truncated");
+        if (!compiled.complete || problems.length > 0) {
+          throw new CliError({
+            exitCode: EXIT_USAGE,
+            code: "genui_dsl_invalid",
+            message: [
+              ...(compiled.complete ? [] : ["Component source is incomplete"]),
+              ...problems.map((i) => `[${i.code}] ${i.message}`),
+            ].join("; "),
+          });
+        }
+        html = compiled.html;
+      }
       const cwdFlag = flagStr(parsed, "cwd");
       const baseDir = cwdFlag ? resolve(cwdFlag) : process.cwd();
       const diagnostics = validateGenuiHtmlOffline(html, baseDir);

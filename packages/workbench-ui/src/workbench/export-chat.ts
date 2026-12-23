@@ -3,6 +3,7 @@ import {
   type Agent,
   degradeRamulusMarkup,
   type GenuiSurfaceDocument,
+  genuiFenceHtml,
   type Item,
   type ItemOf,
   inferGenuiTitleFromHtml,
@@ -103,7 +104,8 @@ function splitAssistantMarkdownForExport(
       const m = closeRe.exec(trimmed);
       if (m?.[1] && m[1].length >= openFenceLen) {
         if (activeGenuiMeta && activeGenuiLines !== null) {
-          const html = activeGenuiLines.join("\n").trim();
+          const raw = activeGenuiLines.join("\n").trim();
+          const html = genuiFenceHtml(activeGenuiMeta.format, raw);
           if (html) {
             const title =
               activeGenuiMeta.title ?? inferGenuiTitleFromHtml(html) ?? tx(locale, "export.interactiveView");

@@ -254,5 +254,68 @@ describe("ramulus genui CLI", () => {
     );
     expect(badCdn.exitCode).not.toBe(EXIT_OK);
     expect(badCdn.stdout + badCdn.stderr).toContain("external_cdn_blocked");
+
+    // 7. Component DSL input compiles before offline validation
+    const dslRes = await runCli(
+      [
+        "genui",
+        "validate",
+        "--dsl",
+        "--html",
+        '<Card title="Latency" badge="P95"><Row between><Kpi label="US" value="42ms" /><Kpi label="EU" value="68ms" /></Row></Card>',
+        "--json",
+      ],
+      agentEnv,
+    );
+    expect(dslRes.exitCode).toBe(EXIT_OK);
+    expect((JSON.parse(dslRes.stdout) as { data: { inferredTitle: string } }).data.inferredTitle).toBe("Latency");
+
+    const badDsl = await runCli(["genui", "validate", "--dsl", "--html", '<Card title="A"><Bogus /></Card>'], agentEnv);
+    expect(badDsl.exitCode).not.toBe(EXIT_OK);
+    expect(badDsl.stdout + badDsl.stderr).toContain("unknown_component");
+
+    const crossed = await runCli(["genui", "validate", "--dsl", "--html", "<Card><Row></Card>", "--json"], agentEnv);
+    expect(crossed.exitCode).not.toBe(EXIT_OK);
+    expect(crossed.stdout + crossed.stderr).toContain("unexpected_close");
+    const incomplete = await runCli(["genui", "validate", "--dsl", "--html", "<Card>", "--json"], agentEnv);
+    expect(incomplete.exitCode).not.toBe(EXIT_OK);
+    expect(incomplete.stdout + incomplete.stderr).toContain("genui_dsl_invalid");
+
+    // Interactive DSL compiles its fixed runtime script and still passes the offline lint.
+    const interactiveDsl = await runCli(
+      [
+        "genui",
+        "validate",
+        "--dsl",
+        "--html",
+        '<Card title="Tasks"><Checklist title="Todo" items="a|b" state="t" /><Slider label="N" min="0" max="10" value="3" state="s" /><Segmented label="V" options="A|B" value="A" state="g" /></Card>',
+        "--json",
+      ],
+      agentEnv,
+    );
+    expect(interactiveDsl.exitCode).toBe(EXIT_OK);
+    const interactiveData = JSON.parse(interactiveDsl.stdout) as { data: { ok: boolean; warnings: unknown[] } };
+    expect(interactiveData.data.ok).toBe(true);
+    expect(interactiveData.data.warnings).toEqual([]);
+
+    // Raw-text, media, chip and smart-table DSL components compile cleanly under the offline lint.
+    const shotPath = join(dir, "shot.png");
+    writeFileSync(shotPath, "png", "utf8");
+    const richDsl = await runCli(
+      [
+        "genui",
+        "validate",
+        "--dsl",
+        "--html",
+        `<Card title="T"><Code path="/abs/x.ts" lines="1-5" lang="ts">const a = 1;</Code><Diff path="/abs/x.ts" area="staged">+a</Diff><Mermaid>flowchart LR\n  A --> B</Mermaid><Math block="true">E = mc^2</Math><Image src="${shotPath}" alt="Shot" max-edge="640" /><Chips items="A|B" /><Table head="Name|Score" rows="A|1;B|2" searchable sortable="false" mobile="cards" title="S" state="s" /></Card>`,
+        "--json",
+      ],
+      agentEnv,
+    );
+    expect(richDsl.exitCode).toBe(EXIT_OK);
+    const richData = JSON.parse(richDsl.stdout) as { data: { ok: boolean; sizeBytes: number; warnings: unknown[] } };
+    expect(richData.data.ok).toBe(true);
+    expect(richData.data.warnings).toEqual([]);
+    expect(richData.data.sizeBytes).toBeGreaterThan(500);
   });
 });
