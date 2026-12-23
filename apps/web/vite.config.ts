@@ -33,7 +33,11 @@ const genuiBundles = [
 ]
   .map((path) => resolve(import.meta.dirname, "../../packages/workbench-ui/node_modules", path))
   .filter((path) => existsSync(path))
-  .map((path) => realpathSync(path));
+  .flatMap((path) => {
+    // Vite checks both the resolved file and the module ID with its raw query before transforming.
+    const file = realpathSync(path);
+    return [file, `${file}?raw`];
+  });
 
 function devToken(): string | null {
   try {
