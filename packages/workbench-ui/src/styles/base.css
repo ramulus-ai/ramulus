@@ -1307,6 +1307,69 @@ html[data-backdrop-active="true"][data-tier="mobile"]:not([data-backdrop="custom
 .rm-backdrop-img ~ .app {
   --secondary: var(--photo-secondary);
 }
+.rm-backdrop-img > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* The small backing canvas already contains the blur. A second full-window
+   filter would process every pixel again when the window changes size. */
+:root[data-appearance] .rm-backdrop-img[data-unfiltered] {
+  filter: none;
+}
+:root[data-appearance="dark"] .rm-backdrop-img[data-unfiltered]::after {
+  background: color-mix(in srgb, var(--surface) 48%, transparent);
+}
+
+/* Desktop canvases stay local to this window. Use a denser reading tint on
+   arbitrary photos, and keep label contrast independent of the wallpaper. */
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"]) {
+  &[data-backdrop="none"],
+  &[data-backdrop="custom"],
+  &[data-backdrop="mica"],
+  &[data-glass="off"][data-stage-glass="off"] {
+    background-image: none;
+  }
+  &[data-backdrop="mica"][data-mica][data-backdrop-active="true"] {
+    background-color: transparent;
+    --glass-opacity: calc(100% - var(--glass-surface-curve) * 70%);
+    --stage-opacity: calc(100% - var(--stage-tl-curve) * 48%);
+  }
+  &[data-backdrop-active="true"][data-backdrop="custom"]:not([data-tier="mobile"]) {
+    --glass-opacity: calc(100% - var(--glass-surface-curve) * 51%);
+    --stage-opacity: calc(100% - var(--stage-tl-curve) * 28%);
+    &[data-appearance="dark"] {
+      --glass-opacity: calc(100% - var(--glass-surface-curve) * 48%);
+      --stage-opacity: calc(100% - var(--stage-tl-curve) * 25%);
+    }
+  }
+  &[data-backdrop-active="true"]:not([data-tier="mobile"]) {
+    --chrome-secondary: color-mix(in oklab, var(--text) calc(var(--glass-surface-curve) * 32%), var(--secondary));
+    --stage-secondary: color-mix(in oklab, var(--text) calc(var(--stage-tl-curve) * 24%), var(--secondary));
+  }
+  /* Soft, bounded blurs only on open overlays. The stronger base keeps
+     text legible over other text without a large saturated blur kernel. */
+  &[data-appearance]:not([data-glass="off"], [data-tier="mobile"], [data-native-reduced-transparency="true"]) {
+    --glass-blur: blur(16px) saturate(1.22);
+    --glass-blur-sheet: blur(16px) saturate(1.16);
+    --glass-pop: color-mix(
+      in srgb,
+      var(--raised) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 19%),
+      transparent
+    );
+    --glass-sheet: color-mix(
+      in srgb,
+      var(--sidebar) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 17%),
+      transparent
+    );
+    --glass-dialog: color-mix(
+      in srgb,
+      var(--raised) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 12%),
+      transparent
+    );
+  }
+}
 :root:is([data-glass="off"][data-stage-glass="off"], [data-native-reduced-transparency="true"]) .rm-backdrop-img {
   display: none;
 }

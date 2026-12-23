@@ -682,6 +682,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Transparence de la zone principale",
   "appearance.backdrop": "Fond ambiant",
   "appearance.backdrop.desktop": "Bureau",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Brume de palette",
   "appearance.backdrop.aurora": "Aurore douce",
   "appearance.backdrop.dusk": "Soie crépusculaire",
@@ -4542,6 +4543,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "Auto",
   "set.appearance.stageGlassFollowAction": "Auto",
   "set.appearance.nativeBackdropSub": "Ajoutez une teinte ou une photo locale au bureau dépoli.",
+  "set.appearance.micaSub":
+    "Mica reprend les couleurs du fond d’écran. Windows peut afficher un fond uni pour économiser de l’énergie.",
   "set.appearance.backdropSub": "Choisissez une couleur ou une photo locale pour le fond translucide.",
   "set.appearance.backdropOpacity": "Opacité de la photo",
   "set.appearance.backdropBlur": "Flou de la photo",

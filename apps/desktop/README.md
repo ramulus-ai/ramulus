@@ -31,6 +31,8 @@ Site decisions live in private per-profile files under `browser-permissions/`. F
 
 ### Desktop integration
 
+**Settings → Appearance → Ambient backdrop** offers Mica on Windows 11 22H2 and later. Windows draws it from the desktop wallpaper and can substitute a solid color. Switching to another backdrop or setting both translucency controls to zero restores the opaque window background and releases Mica. Linux uses the built-in backdrops and local photos independently of the window manager. Solid remains the default on both platforms.
+
 On Windows and Linux the Workbench shares its header with the window controls. Linux follows the desktop's button placement. Press and release `Alt` on its own to open the application menu. Drag an empty part of the header to move the window. At phone widths, drag the space beside the window buttons above the navigation controls.
 
 Use the right sidebar button in the title bar to show or hide the docked inspector. Linux keeps its tabs above the sidebar, in the same row as on macOS. On Windows the tabs sit inside the sidebar, level with the editor tabs. Hover previews keep their pin button and narrow windows keep the close button in the slide-over panel.

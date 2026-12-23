@@ -672,6 +672,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "ステージの半透明",
   "appearance.backdrop": "背景キャンバス",
   "appearance.backdrop.desktop": "デスクトップ",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "パレットミスト",
   "appearance.backdrop.aurora": "オーロラ",
   "appearance.backdrop.dusk": "ダスクシルク",
@@ -4429,6 +4430,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "自動",
   "set.appearance.stageGlassFollowAction": "自動に戻す",
   "set.appearance.nativeBackdropSub": "すりガラス越しのデスクトップに色や端末内の写真を重ねます。",
+  "set.appearance.micaSub":
+    "Mica はデスクトップの壁紙の色を取り込みます。省電力時には Windows が単色の背景を表示することがあります。",
   "set.appearance.backdropSub": "半透明の画面の背景に色や端末内の写真を選べます。",
   "set.appearance.backdropOpacity": "写真の不透明度",
   "set.appearance.backdropBlur": "写真のぼかし",

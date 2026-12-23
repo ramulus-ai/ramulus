@@ -675,6 +675,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Hauptbereichs-Transparenz",
   "appearance.backdrop": "Hintergrund-Atmosphäre",
   "appearance.backdrop.desktop": "Schreibtisch",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Palettennebel",
   "appearance.backdrop.aurora": "Polarlicht",
   "appearance.backdrop.dusk": "Abendseide",
@@ -4527,6 +4528,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "Auto",
   "set.appearance.stageGlassFollowAction": "Auto",
   "set.appearance.nativeBackdropSub": "Farbe oder ein lokales Foto über den weichgezeichneten Schreibtisch legen.",
+  "set.appearance.micaSub":
+    "Mica übernimmt Farben vom Desktophintergrund. Im Energiesparmodus kann Windows eine einfarbige Fläche anzeigen.",
   "set.appearance.backdropSub": "Eine Farbe oder ein lokales Foto für den durchscheinenden Hintergrund wählen.",
   "set.appearance.backdropOpacity": "Deckkraft des Fotos",
   "set.appearance.backdropBlur": "Weichzeichnung",

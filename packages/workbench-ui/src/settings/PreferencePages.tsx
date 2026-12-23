@@ -16,6 +16,7 @@ import {
   defaultBackdropOpacity,
   MAX_BACKDROP_BLUR,
   MAX_WORKBENCH_BACKDROP_BYTES,
+  MICA_BACKDROP_META,
   NATIVE_BACKDROP_META,
   saveWorkbenchCustomBackdrop,
   useWorkbenchCustomBackdropUrl,
@@ -440,7 +441,11 @@ export function Appearance() {
       {isStageGlassOverridden ? custom : follow}
     </GlassLabel>
   );
-  const backdrops = hasNativeTranslucency ? NATIVE_BACKDROP_META : AMBIENT_BACKDROP_META;
+  const backdrops = hasNativeTranslucency
+    ? NATIVE_BACKDROP_META
+    : api.platform.window?.setMica
+      ? MICA_BACKDROP_META
+      : AMBIENT_BACKDROP_META;
   // Older macOS profiles used "palette" for the untinted system desktop.
   const selectedBackdrop = backdrops.find(({ id }) => id === prefs.backdrop)?.id ?? DEFAULT_AMBIENT_BACKDROP;
   const customBackdropUrl = useWorkbenchCustomBackdropUrl();
@@ -794,13 +799,20 @@ export function Appearance() {
         <Row
           setting="appearance.backdrop"
           title={t("appearance.backdrop")}
-          sub={t(hasNativeTranslucency ? "set.appearance.nativeBackdropSub" : "set.appearance.backdropSub")}
+          sub={t(
+            selectedBackdrop === "mica"
+              ? "set.appearance.micaSub"
+              : hasNativeTranslucency
+                ? "set.appearance.nativeBackdropSub"
+                : "set.appearance.backdropSub",
+          )}
           saved={saved === "backdrop"}
           cls="set-row-backdrop"
           extra={
             <>
               <fieldset
                 className="backdrop-grid"
+                data-mica={api.platform.window?.setMica ? "" : undefined}
                 data-native={hasNativeTranslucency || undefined}
                 disabled={editingPhoto}
                 aria-busy={editingPhoto || customBackdropUrl === undefined}

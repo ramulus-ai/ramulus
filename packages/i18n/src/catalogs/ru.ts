@@ -679,6 +679,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Полупрозрачность области",
   "appearance.backdrop": "Фоновая подложка",
   "appearance.backdrop.desktop": "Рабочий стол",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Дымка палитры",
   "appearance.backdrop.aurora": "Северное сияние",
   "appearance.backdrop.dusk": "Сумеречный шёлк",
@@ -4319,6 +4320,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "Авто",
   "set.appearance.stageGlassFollowAction": "Авто",
   "set.appearance.nativeBackdropSub": "Добавьте оттенок или локальное фото поверх размытого рабочего стола.",
+  "set.appearance.micaSub":
+    "Mica использует цвета обоев рабочего стола. Для экономии энергии Windows может показывать однотонный фон.",
   "set.appearance.backdropSub": "Выберите цвет или локальное фото для полупрозрачного фона.",
   "set.appearance.backdropOpacity": "Непрозрачность фото",
   "set.appearance.backdropBlur": "Размытие фото",

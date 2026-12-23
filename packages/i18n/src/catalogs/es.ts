@@ -675,6 +675,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Translucidez del área principal",
   "appearance.backdrop": "Fondo ambiental",
   "appearance.backdrop.desktop": "Escritorio",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Bruma de paleta",
   "appearance.backdrop.aurora": "Aurora suave",
   "appearance.backdrop.dusk": "Seda crepuscular",
@@ -4516,6 +4517,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "Automático",
   "set.appearance.stageGlassFollowAction": "Automático",
   "set.appearance.nativeBackdropSub": "Añade un tono o una foto local al escritorio difuminado.",
+  "set.appearance.micaSub":
+    "Mica usa colores del fondo de escritorio. Windows puede mostrar un color uniforme para ahorrar energía.",
   "set.appearance.backdropSub": "Elige un color o una foto local para el fondo translúcido.",
   "set.appearance.backdropOpacity": "Opacidad de la foto",
   "set.appearance.backdropBlur": "Desenfoque de la foto",

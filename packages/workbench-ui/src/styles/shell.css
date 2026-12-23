@@ -50,6 +50,24 @@
   > :is(.hd-left, .topbar, .hd-right, .rail, .sb, .rb) {
   --secondary: var(--chrome-secondary);
 }
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"]):not([data-tier="mobile"]) {
+  /* With a solid canvas the underlying sidebar color already fills every
+     gap. Skip the viewport-sized spread shadow and duplicate gap tints. */
+  &[data-backdrop="none"]:not([data-stage-glass="off"]) .app:not([data-computer-immersive="true"]) {
+    &::before,
+    & .pane-tint::before {
+      box-shadow: none;
+    }
+  }
+  &[data-backdrop-active="true"] .app {
+    & > :is(.hd-left, .topbar, .hd-right, .rail, .sb, .rb) {
+      --secondary: var(--chrome-secondary);
+    }
+    & > :is(.stage, .set-veil) {
+      --secondary: var(--stage-secondary);
+    }
+  }
+}
 /* Paint both tints once, below the moving pages. Explicit end lines matter:
    an absolutely positioned grid item with an auto end extends under the inspector. */
 :root:is(

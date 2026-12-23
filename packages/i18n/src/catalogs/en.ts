@@ -678,6 +678,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Stage translucency",
   "appearance.backdrop": "Ambient backdrop",
   "appearance.backdrop.desktop": "Desktop",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Palette mist",
   "appearance.backdrop.aurora": "Mist aurora",
   "appearance.backdrop.dusk": "Dusk silk",
@@ -4419,6 +4420,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageSurfaceGlassSub":
     "Lets the ambient backdrop show softly through chrome, overlays and stage; 0% is opaque.",
   "set.appearance.nativeBackdropSub": "Blend a tint or a local photo with the frosted desktop.",
+  "set.appearance.micaSub":
+    "Mica uses colors from your desktop wallpaper. Windows may use a solid background to save power.",
   "set.appearance.backdropSub": "Choose a color or a local photo behind translucent surfaces.",
   "set.appearance.backdropOpacity": "Photo opacity",
   "set.appearance.backdropBlur": "Photo blur",

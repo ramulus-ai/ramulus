@@ -1063,6 +1063,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const root = document.documentElement;
       const choices = within(within(dlg).getByRole("group", { name: "氛围底布" }));
       const solid = choices.getByRole("button", { name: "纯色" });
+      expect(choices.queryByRole("button", { name: "Mica" })).toBeNull();
       expect(solid.getAttribute("aria-pressed")).toBe("true");
       expect(root.dataset.backdrop).toBe("none");
       expect(root.dataset.backdropActive).toBeUndefined();
@@ -1072,6 +1073,38 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       fireEvent.click(solid);
       await waitFor(() => expect(root.dataset.backdropActive).toBeUndefined());
       expect(root.dataset.backdrop).toBe("none");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("only exposes Mica after native confirmation and ignores a superseded request", async () => {
+    let confirm!: (enabled: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => {
+      confirm = resolve;
+    });
+    const setMica = vi.fn(async (enabled: boolean) => enabled);
+    const app = mountWorkbench(null, { ...webPlatform(), kind: "desktop", window: { setMica } });
+    const root = document.documentElement;
+    try {
+      const dlg = await openAppearanceSettings();
+      const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      const mica = within(choices).getByRole("button", { name: "Mica" });
+      const solid = within(choices).getByRole("button", { name: "纯色" });
+      expect(solid.getAttribute("aria-pressed")).toBe("true");
+      setMica.mockReturnValueOnce(pending);
+      fireEvent.click(mica);
+      expect(root.hasAttribute("data-mica")).toBe(false);
+      fireEvent.click(solid);
+      await act(async () => confirm(true));
+      expect(root.hasAttribute("data-mica")).toBe(false);
+      fireEvent.click(mica);
+      await waitFor(() => expect(root.hasAttribute("data-mica")).toBe(true));
+      expect(root.hasAttribute("data-native-translucency")).toBe(false);
+      expect(dlg.querySelector(".disp-prev-desk")?.getAttribute("data-backdrop-preview")).toBe("mica");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "0" } });
+      await waitFor(() => expect(root.hasAttribute("data-mica")).toBe(false));
+      expect(setMica).toHaveBeenLastCalledWith(false, expect.any(String));
     } finally {
       app.dispose();
     }

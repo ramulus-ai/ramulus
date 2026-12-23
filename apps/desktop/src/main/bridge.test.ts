@@ -47,6 +47,7 @@ const native = vi.hoisted(() => {
     setTitleBarOverlay: vi.fn(),
     setVibrancy: vi.fn<(type: string | null) => void>(),
     setBackgroundColor: vi.fn<(color: string) => void>(),
+    setBackgroundMaterial: vi.fn(),
     flashFrame: vi.fn(),
     setOverlayIcon: vi.fn(),
   };
@@ -484,6 +485,7 @@ describe("Desktop renderer bridge", () => {
   });
 
   it("connects the preload methods to their intended main-process effects", async () => {
+    expect(bridge.micaSupported).toBe(false);
     expect(Object.keys(bridge).sort()).toEqual([
       "applyLocalHost",
       "browser",
@@ -501,6 +503,7 @@ describe("Desktop renderer bridge", () => {
       "loadHostBindings",
       "localHostOperation",
       "localHostStatus",
+      "micaSupported",
       "notify",
       "onDeepLink",
       "onMenuAction",

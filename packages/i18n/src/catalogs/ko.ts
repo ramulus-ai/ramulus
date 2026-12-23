@@ -669,6 +669,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "메인 영역 반투명 효과",
   "appearance.backdrop": "배경 캔버스",
   "appearance.backdrop.desktop": "데스크톱",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "팔레트 안개",
   "appearance.backdrop.aurora": "오로라",
   "appearance.backdrop.dusk": "황혼 실크",
@@ -4383,6 +4384,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "자동",
   "set.appearance.stageGlassFollowAction": "자동",
   "set.appearance.nativeBackdropSub": "반투명 데스크톱에 색상이나 기기의 사진을 겹쳐 표시합니다.",
+  "set.appearance.micaSub":
+    "Mica는 바탕 화면 배경 무늬의 색을 사용합니다. 절전 시 Windows가 단색 배경을 표시할 수 있습니다.",
   "set.appearance.backdropSub": "반투명 화면 뒤에 표시할 색상이나 기기의 사진을 선택하세요.",
   "set.appearance.backdropOpacity": "사진 불투명도",
   "set.appearance.backdropBlur": "사진 흐림 효과",

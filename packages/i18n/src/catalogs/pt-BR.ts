@@ -676,6 +676,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "appearance.stageGlass": "Translucidez da área principal",
   "appearance.backdrop": "Fundo ambiente",
   "appearance.backdrop.desktop": "Mesa",
+  "appearance.backdrop.mica": "Mica",
   "appearance.backdrop.palette": "Névoa da paleta",
   "appearance.backdrop.aurora": "Aurora suave",
   "appearance.backdrop.dusk": "Seda crepuscular",
@@ -4493,6 +4494,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "set.appearance.stageGlassFollowing": "Automático",
   "set.appearance.stageGlassFollowAction": "Automático",
   "set.appearance.nativeBackdropSub": "Adicione uma cor ou foto local à mesa desfocada.",
+  "set.appearance.micaSub":
+    "O Mica usa as cores do papel de parede da área de trabalho. O Windows pode usar um fundo sólido para economizar energia.",
   "set.appearance.backdropSub": "Escolha uma cor ou uma foto local para o fundo translúcido.",
   "set.appearance.backdropOpacity": "Opacidade da foto",
   "set.appearance.backdropBlur": "Desfoque da foto",
