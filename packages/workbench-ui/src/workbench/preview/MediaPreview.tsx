@@ -6,12 +6,14 @@
 //   PiP, fullscreen, full keyboard shortcuts, tab-hidden auto-pause & codec error fallback.
 // - Audio: Ramulus acoustic card with subtle waveform bars, buffered pill scrubber,
 //   seek ±10s, volume, speed, loop, tab-hidden auto-pause & download.
+
 import type { FilePlayback } from "@ramulus/client";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -42,6 +44,7 @@ import {
   saveMediaFile,
 } from "../rich/media-actions.ts";
 import { mediaUrlPool } from "../rich/media-pool.ts";
+import type { MediaTransfer } from "../rich/media-transfer.ts";
 import { getPreparedImageBlobSync, isSvgBlob, prepareImageBlobForImg } from "../rich/svg-utils.ts";
 import { PreviewStatus, type PreviewZoom, stepZoom, VideoLoadingStatus } from "./Controls.tsx";
 import { PreviewHeaderControls, usePreviewHeaderMenu, usePreviewHeaderState } from "./header-slot.tsx";
@@ -53,6 +56,9 @@ import {
   diagnoseMediaFailure,
 } from "./media-tracks.ts";
 import { usePreviewKeyboard } from "./use-preview-keyboard.ts";
+import { VideoDownload } from "./VideoDownload.tsx";
+import { createVideoFullscreenRequest, exitFullscreen, fullscreenElement } from "./video-fullscreen.ts";
+import { bindVideoGestures } from "./video-gestures.ts";
 
 // Retain a paused decoder through brief tab switches. A long-hidden tab keeps
 // the seek position and user controls, without a live stream or decode buffer.
@@ -162,7 +168,7 @@ interface BufferedRange {
 
 function formatMediaTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-  const total = Math.floor(seconds);
+  const total = Math.floor(seconds + 0.00001);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
@@ -268,7 +274,7 @@ function MediaScrubber({
         if (pointer.current === e.pointerId) {
           setScrubTime(pt.time);
           setHoverPos(pt);
-          onSeek(pt.time);
+          if (variant === "audio") onSeek(pt.time);
         } else if (e.pointerType !== "touch") {
           setHoverPos(pt);
         }
@@ -292,7 +298,7 @@ function MediaScrubber({
         setScrubTime(start.time);
         setHoverPos(start);
         onScrubStateChange?.(true);
-        onSeek(start.time);
+        if (variant === "audio") onSeek(start.time);
       }}
       onPointerUp={(e) => {
         if (pointer.current !== e.pointerId) return;
@@ -328,7 +334,7 @@ function MediaScrubber({
         <span className="preview-scrub-thumb" style={{ left: `var(--playing-position, ${progressPct}%)` }} />
       </div>
       {hoverPos ? (
-        <span className="preview-scrub-tip num" style={{ left: `${Math.max(4, Math.min(96, hoverPos.pct))}%` }}>
+        <span className="preview-scrub-tip num" style={{ left: `clamp(36px, ${hoverPos.pct}%, 100% - 36px)` }}>
           {formatMediaTime(hoverPos.time)}
         </span>
       ) : null}
@@ -345,6 +351,7 @@ export default function MediaPreview({
   streamSize,
   playback,
   recoverPlayback,
+  transfer,
   onDownload,
   mime,
   kind,
@@ -363,6 +370,7 @@ export default function MediaPreview({
   initialRate,
   initialMuted = false,
   initialVolume = 1,
+  onExitInitialFullscreen,
   autoPlay = false,
   defaultLoop = false,
   posterUrl,
@@ -378,6 +386,7 @@ export default function MediaPreview({
   streamSize?: number | null | undefined;
   playback?: FilePlayback | undefined;
   recoverPlayback?: ((signal: AbortSignal) => Promise<boolean>) | undefined;
+  transfer?: MediaTransfer | undefined;
   onDownload?: ((mode: SaveClientFileMode) => void) | undefined;
   mime?: string | null | undefined;
   kind: "image" | "audio" | "video";
@@ -401,6 +410,8 @@ export default function MediaPreview({
   initialRate?: number | undefined;
   initialMuted?: boolean | undefined;
   initialVolume?: number | undefined;
+  /** Enter fullscreen on handoff and return to the inline player on exit. */
+  onExitInitialFullscreen?: (() => void) | undefined;
   /** Start playback automatically once metadata settles (used for seamless inline -> modal handoff). */
   autoPlay?: boolean | undefined;
   /** Initial loop state. */
@@ -472,6 +483,12 @@ export default function MediaPreview({
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
+  const [modeError, setModeError] = useState<"fullscreen.failed" | "preview.pipFailed" | null>(null);
+  useEffect(() => {
+    if (!modeError) return;
+    const timer = setTimeout(() => setModeError(null), 3000);
+    return () => clearTimeout(timer);
+  }, [modeError]);
   const [hudVisible, setHudVisible] = useState(true);
   const [scrubbing, setScrubbing] = useState(false);
   const [flashBadge, setFlashBadge] = useState<{
@@ -593,6 +610,7 @@ export default function MediaPreview({
     setScrubbing(false);
     setPlaying(false);
     setFlashBadge(null);
+    setModeError(null);
     setBuffering(false);
     setCurrentTime(0);
     setDuration(0);
@@ -797,26 +815,94 @@ export default function MediaPreview({
     if (mediaSource && !error && video instanceof HTMLVideoElement && rail) return followVideoProgress(video, rail);
   }, [mediaSource, error]);
 
-  // Sync fullscreen & Picture-in-Picture status when changed via Esc or OS chrome.
   useEffect(() => {
-    if (kind !== "video" || !url || typeof document === "undefined") return;
-    const shell = videoShellRef.current;
-    if (shell && document.activeElement === shell.closest(".att-preview-modal")) shell.focus({ preventScroll: true });
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === videoShellRef.current));
-    };
     const video = mediaRef.current;
-    const onEnterPip = () => setIsPip(true);
-    const onLeavePip = () => setIsPip(false);
-    document.addEventListener("fullscreenchange", onFsChange);
-    video?.addEventListener("enterpictureinpicture", onEnterPip);
-    video?.addEventListener("leavepictureinpicture", onLeavePip);
-    return () => {
-      document.removeEventListener("fullscreenchange", onFsChange);
-      video?.removeEventListener("enterpictureinpicture", onEnterPip);
-      video?.removeEventListener("leavepictureinpicture", onLeavePip);
+    const stage = videoShellRef.current;
+    const hud = stage?.querySelector<HTMLElement>(".preview-video-hud");
+    if (mediaSource && !error && video instanceof HTMLVideoElement && stage && hud)
+      return bindVideoGestures(stage, video, hud, () => setVideoPanel(null));
+  }, [mediaSource, error]);
+
+  // Sync fullscreen & Picture-in-Picture status when changed via Esc or OS chrome.
+  const enterOnMount = useRef(Boolean(onExitInitialFullscreen));
+  const fullscreenAction = useRef<(() => void) | null>(null);
+  const returnToInline = useEffectEvent(() => onExitInitialFullscreen?.());
+  useEffect(() => {
+    if (kind !== "video" || !url || error || tabHidden) return;
+    const shell = videoShellRef.current;
+    const video = mediaRef.current;
+    if (!shell || !(video instanceof HTMLVideoElement)) return;
+    const events = new AbortController();
+    const { signal } = events;
+    if (document.activeElement === shell.closest(".att-preview-modal")) shell.focus({ preventScroll: true });
+    let active = fullscreenElement(document) === shell;
+    setIsFullscreen(active);
+    setIsPip(document.pictureInPictureElement === video);
+    let windowed = false;
+    const onFsChange = () => {
+      const wasActive = active;
+      active = windowed || fullscreenElement(document) === shell;
+      setIsFullscreen(active);
+      if (wasActive && !active && shell.isConnected) returnToInline();
     };
-  }, [kind, url]);
+    const leaveWindow = () => {
+      windowed = false;
+      shell.removeAttribute("popover");
+      shell.removeAttribute("data-resting");
+    };
+    // The top layer escapes clipped file panes without moving or restarting the video.
+    const expandInWindow = () => {
+      if (windowed || signal.aborted) return;
+      try {
+        shell.popover = "manual";
+        shell.showPopover();
+        windowed = true;
+        shell.focus({ preventScroll: true });
+        onFsChange();
+      } catch {
+        leaveWindow();
+        setModeError("fullscreen.failed");
+      }
+    };
+    const enter = createVideoFullscreenRequest(shell, video, signal, expandInWindow);
+    fullscreenAction.current = () => {
+      if (windowed) {
+        leaveWindow();
+        onFsChange();
+      } else if (fullscreenElement(document) === shell) {
+        void exitFullscreen(document).catch(() => {
+          if (!signal.aborted) setModeError("fullscreen.failed");
+        });
+      } else {
+        enter();
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange, { signal });
+    document.addEventListener("webkitfullscreenchange", onFsChange, { signal });
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!windowed || event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (shell.querySelector('[aria-expanded="true"]')) setVideoPanel(null);
+        else fullscreenAction.current?.();
+      },
+      { capture: true, signal },
+    );
+    video.addEventListener("enterpictureinpicture", () => setIsPip(true), { signal });
+    video.addEventListener("leavepictureinpicture", () => setIsPip(false), { signal });
+    if (enterOnMount.current) {
+      enterOnMount.current = false;
+      if (navigator.userActivation?.isActive) enter();
+      else expandInWindow();
+    }
+    return () => {
+      events.abort();
+      fullscreenAction.current = null;
+      if (windowed) leaveWindow();
+    };
+  }, [kind, url, error, tabHidden]);
 
   const scheduleHudHide = useCallback(() => {
     if (hudHideTimerRef.current !== null) {
@@ -939,42 +1025,34 @@ export default function MediaPreview({
     [triggerFlash, wakeHud, volume],
   );
 
-  const toggleFullscreen = useCallback(async () => {
-    const shell = videoShellRef.current;
-    const video = mediaRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-    if (!shell || typeof document === "undefined") return;
-    try {
-      if (document.fullscreenElement === shell) {
-        await document.exitFullscreen();
-      } else if (typeof shell.requestFullscreen === "function") {
-        await shell.requestFullscreen();
-      } else if (video && typeof video.webkitEnterFullscreen === "function") {
-        video.webkitEnterFullscreen();
-      }
-    } catch {
-      // Ignore fullscreen denial in restricted iframes/environments.
-    }
-  }, []);
+  const toggleFullscreen = () => {
+    setVideoPanel(null);
+    setModeError(null);
+    fullscreenAction.current?.();
+  };
 
   const canPip =
     kind === "video" &&
     typeof document !== "undefined" &&
-    "pictureInPictureEnabled" in document &&
-    Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
+    document.pictureInPictureEnabled &&
+    typeof document.exitPictureInPicture === "function" &&
+    typeof HTMLVideoElement.prototype.requestPictureInPicture === "function";
 
   const togglePip = useCallback(async () => {
     const video = mediaRef.current;
-    if (!(video instanceof HTMLVideoElement) || typeof document === "undefined") return;
+    if (!(video instanceof HTMLVideoElement) || !canPip || !ready) return;
+    setModeError(null);
+    setVideoPanel(null);
     try {
       if (document.pictureInPictureElement === video) {
         await document.exitPictureInPicture();
-      } else if (typeof video.requestPictureInPicture === "function") {
+      } else {
         await video.requestPictureInPicture();
       }
     } catch {
-      // Ignore PiP rejection before video metadata loads.
+      if (video === mediaRef.current) setModeError("preview.pipFailed");
     }
-  }, []);
+  }, [canPip, ready]);
 
   const canCopyFrame = kind === "video" && canCopyImageNatively(platform);
 
@@ -1520,9 +1598,9 @@ export default function MediaPreview({
       }
     } else if (key === "f" || key === "F") {
       e.preventDefault();
-      void toggleFullscreen();
+      if (!e.repeat) toggleFullscreen();
     } else if (key === "p" || key === "P") {
-      if (canPip) {
+      if (canPip && ready && !e.repeat) {
         e.preventDefault();
         void togglePip();
       }
@@ -1565,10 +1643,10 @@ export default function MediaPreview({
               playsInline
               preload="metadata"
               onClick={() => {
-                setVideoPanel(null);
-                togglePlay(true);
+                if (videoPanel) setVideoPanel(null);
+                else togglePlay(true);
               }}
-              onDoubleClick={() => void toggleFullscreen()}
+              onDoubleClick={toggleFullscreen}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 restoreMediaTime(v);
@@ -1612,7 +1690,14 @@ export default function MediaPreview({
               onPlaying={(e) => handleMediaReady(e.currentTarget)}
             />
 
-            {pending ? (
+            {transfer && onDownload ? (
+              <VideoDownload transfer={transfer} fullscreen={isFullscreen} save={onDownload} />
+            ) : null}
+            {modeError ? (
+              <div className="preview-video-status-pill" role="status">
+                {t(modeError)}
+              </div>
+            ) : pending ? (
               <VideoLoadingStatus />
             ) : buffering ? (
               <div className="preview-video-status-pill" role="status">
@@ -1770,6 +1855,7 @@ export default function MediaPreview({
                       type="button"
                       className="preview-hud-btn"
                       aria-pressed={isPip}
+                      disabled={!ready}
                       aria-label={t("preview.pip")}
                       data-tip={t("preview.pip")}
                       onClick={() => void togglePip()}
@@ -1802,7 +1888,7 @@ export default function MediaPreview({
                   className="preview-hud-btn"
                   aria-label={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
                   data-tip={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
-                  onClick={() => void toggleFullscreen()}
+                  onClick={toggleFullscreen}
                 >
                   <Icon name={isFullscreen ? "fullscreenExit" : "fullscreen"} cls="sm" />
                 </button>

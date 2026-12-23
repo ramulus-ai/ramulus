@@ -1,4 +1,4 @@
-import type { InviteRequest, Receipt } from "@ramulus/core";
+import { type InviteRequest, type Receipt, VOICE_CATALOG_ACCEPT, VOICE_KOKORO_ACCEPT } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CommandOutcomeUnknownError, createHostClient, HostRequestError } from "./host-client.ts";
 import { createHostStore } from "./store.ts";
@@ -541,6 +541,45 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(d2).toEqual(d1);
     expect(ifNoneMatches.get("GET /api/workspaces/w1/diff?path=a.ts&area=unstaged")).toEqual([null, '"diff-1"']);
     expect(client.observedRttMs?.()).toBeGreaterThanOrEqual(0);
+  });
+
+  it("resumes bounded chunks at the requested byte of the original revision", async () => {
+    const chunk = 1024 * 1024;
+    const size = chunk + 3;
+    const meta = { "content-type": "application/octet-stream", "content-length": String(size), etag: "v1" };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { headers: meta }))
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array(chunk), {
+          status: 206,
+          headers: { ...meta, "content-length": String(chunk), "content-range": `bytes 0-${chunk - 1}/${size}` },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 206,
+          headers: { ...meta, "content-length": "3", "content-range": `bytes ${chunk}-${size - 1}/${size}` },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([4, 5, 6]), {
+          status: 206,
+          headers: {
+            ...meta,
+            etag: "v2",
+            "content-length": "3",
+            "content-range": `bytes ${chunk}-${size - 1}/${size}`,
+          },
+        }),
+      );
+    const download = await clientFor(fetch).openFileDownload!("ws", "demo.mp4");
+    const signal = new AbortController().signal;
+    await expect(download.readChunk!(-1, signal)).rejects.toThrow(RangeError);
+    expect((await download.readChunk!(0, signal)).byteLength).toBe(chunk);
+    expect(await download.readChunk!(chunk, signal)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${chunk}-${size - 1}`);
+    await expect(download.readChunk!(chunk, signal)).rejects.toMatchObject({ code: "file_changed" });
   });
 
   it("pulls large downloads one bounded range at a time and refuses to combine file versions", async () => {
@@ -1186,7 +1225,12 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url, method, auth, body });
 
-        if (url.endsWith("/api/voice/status")) return Response.json(sampleVoiceStatus);
+        if (url.endsWith("/api/voice/status")) {
+          const accept = new Headers(init?.headers).get("accept");
+          expect(accept).toContain(VOICE_CATALOG_ACCEPT);
+          expect(accept).toContain(VOICE_KOKORO_ACCEPT);
+          return Response.json(sampleVoiceStatus);
+        }
         if (url.endsWith("/api/voice/prepare")) return Response.json({ ok: true });
         if (url.endsWith("/api/voice/config")) {
           return Response.json({ ...sampleVoiceConfig, mirror: "cn_mirror", ttsRate: 1.25 });

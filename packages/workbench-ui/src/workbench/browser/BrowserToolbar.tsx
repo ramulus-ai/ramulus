@@ -11,6 +11,7 @@ import {
   useShortcutChord,
   useUi,
 } from "../../state/ui-store.ts";
+import { watchEmbeddedFocus } from "../../ui/embedded-focus.ts";
 import { buildOmniboxSuggestions, SEARCH_ENGINES } from "./model.ts";
 import type { CaptureMode, OmniboxSuggestion } from "./types.ts";
 
@@ -98,16 +99,22 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
 
   useEffect(() => {
     if (!dropdownOpen) return;
-    const onOutsidePointer = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target || formRef.current?.contains(target)) return;
+    const dismissOutside = (target: Node) => {
+      if (formRef.current?.contains(target)) return;
       dropInteractingRef.current = false;
       dirtyRef.current = false;
       setDropdownOpen(false);
       setEditing(false);
     };
+    const onOutsidePointer = (e: PointerEvent) => {
+      if (e.target instanceof Node) dismissOutside(e.target);
+    };
+    const stopWatching = watchEmbeddedFocus(dismissOutside);
     window.addEventListener("pointerdown", onOutsidePointer, true);
-    return () => window.removeEventListener("pointerdown", onOutsidePointer, true);
+    return () => {
+      stopWatching();
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+    };
   }, [dropdownOpen]);
 
   useEffect(
@@ -149,6 +156,9 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
   };
 
   const showFavicon = !!p.url && !!p.favicon && failedFavicon !== p.favicon && !editing;
+  const externalLabel = t(
+    p.webFallback ? (env.runtime === "browser" ? "links.newTab" : "browser.openSystem") : "browser.openExternal",
+  );
   const captureActive = p.captureMode !== "off";
 
   return (
@@ -428,20 +438,20 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
             {Math.round(p.zoom * 100)}%
           </button>
         ) : null}
-        {p.webFallback ? (
-          p.url && p.onOpenExternal ? (
-            <button
-              type="button"
-              className="ibtn wbb-nav-btn"
-              aria-label={t(env.runtime === "browser" ? "links.newTab" : "browser.openSystem")}
-              data-tip={t(env.runtime === "browser" ? "links.newTab" : "browser.openSystem")}
-              data-kbd={isVirtualKb ? undefined : externalKbd}
-              onClick={p.onOpenExternal}
-            >
-              <Icon name="externalLink" cls="sm" />
-            </button>
-          ) : null
-        ) : (
+        {p.url && p.onOpenExternal ? (
+          <button
+            type="button"
+            className="ibtn wbb-nav-btn"
+            data-wbb-act={p.webFallback ? undefined : "open-external"}
+            aria-label={externalLabel}
+            data-tip={externalLabel}
+            data-kbd={isVirtualKb ? undefined : externalKbd}
+            onClick={p.onOpenExternal}
+          >
+            <Icon name="externalLink" cls="sm" />
+          </button>
+        ) : null}
+        {!p.webFallback ? (
           <button
             type="button"
             className={`wbb-inspect-btn${captureActive ? " is-active" : ""}`}
@@ -454,7 +464,7 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
           >
             <Icon name="inspect" cls="sm" />
           </button>
-        )}
+        ) : null}
         {p.onToggleDevTools ? (
           <button
             type="button"

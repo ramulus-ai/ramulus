@@ -1,6 +1,6 @@
 // Additional ACP v1 Agents with native login probes,
 // accurate auth methods, and zero fake-ready states.
-import { access, mkdtemp, readdir, readFile, rm, stat, symlink } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -2444,39 +2444,32 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       }
       // `agy usage` accepts only `--json` / `--output-format` (rejects `--gemini-dir` / `--app-data-dir`
       // both before and after `usage`, and ignores `ANTIGRAVITY_APP_DATA_DIR`). For isolated profiles
-      // that actually hold stored OAuth files, isolate via a disposable shim HOME with `.gemini` linked
-      // strictly to the profile's `geminiHome` so `agy usage --json` never reads host credentials.
+      // with stored OAuth files, use the same private view as discovery.
       const effectiveHomeAppData = resolve(env.HOME || env.USERPROFILE || homedir(), ".gemini", "antigravity-cli");
-      const hostHomeAppData = resolve(homedir(), ".gemini", "antigravity-cli");
-      const resolvedAppData = resolve(parsedDirs.appDataPath);
       const isIsolatedDir =
-        (parsedDirs.hasExplicitArgs && resolvedAppData !== effectiveHomeAppData) ||
-        (Boolean(env.ANTIGRAVITY_APP_DATA_DIR?.trim()) &&
-          resolvedAppData !== effectiveHomeAppData &&
-          resolvedAppData !== hostHomeAppData);
-
+        parsedDirs.hasExplicitArgs ||
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true" ||
+        resolve(parsedDirs.appDataPath) !== effectiveHomeAppData;
       if (isIsolatedDir) {
         const hasIsolatedFiles =
           (await nonEmptyFileExists(join(parsedDirs.appDataPath, "antigravity-oauth-token"))) ||
           (await nonEmptyFileExists(join(parsedDirs.geminiHome, "jetski-standalone-oauth-token"))) ||
           (await nonEmptyFileExists(join(parsedDirs.appDataPath, "auth.json"))) ||
           (await nonEmptyFileExists(join(parsedDirs.geminiHome, "oauth_creds.json"))) ||
-          (await nonEmptyFileExists(join(parsedDirs.appDataPath, "user_settings.pb")));
+          (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true" &&
+            (await nonEmptyFileExists(join(parsedDirs.appDataPath, "user_settings.pb"))));
         if (!hasIsolatedFiles) return null;
 
         let shimHome: string | null = null;
         try {
           shimHome = await mkdtemp(join(tmpdir(), "ramulus-agy-usage-"));
-          await symlink(
-            parsedDirs.geminiHome,
-            join(shimHome, ".gemini"),
-            process.platform === "win32" ? "junction" : "dir",
+          const view = await isolateAgyDiscovery(
+            shimHome,
+            process.cwd(),
+            { env, extraArgs: extraArgs ?? [] },
+            "catalog",
           );
-          const isolatedEnv: NodeJS.ProcessEnv = {
-            ...sanitizeAgyChildEnv(env),
-            HOME: shimHome,
-            USERPROFILE: shimHome,
-          };
+          const isolatedEnv: NodeJS.ProcessEnv = { ...view.env, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
           delete isolatedEnv.ANTIGRAVITY_APP_DATA_DIR;
           const res = await runJsonStatusCommand(binary, ["usage", "--json"], {
             env: isolatedEnv,
@@ -2487,7 +2480,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         } catch {
           return null;
         } finally {
-          if (shimHome) await rm(shimHome, { recursive: true, force: true }).catch(() => {});
+          if (shimHome) await rm(shimHome, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
         }
       }
       const res = await runJsonStatusCommand(binary, ["usage", "--json"], {
@@ -2522,10 +2515,16 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         (await nonEmptyFileExists(join(geminiHome, "jetski-standalone-oauth-token"))) ||
         (await nonEmptyFileExists(join(agyDir, "auth.json"))) ||
         (await nonEmptyFileExists(join(geminiHome, "oauth_creds.json"))) ||
-        (await nonEmptyFileExists(join(agyDir, "user_settings.pb")));
+        (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true" &&
+          (await nonEmptyFileExists(join(agyDir, "user_settings.pb"))));
 
       const forcesFileStore = Boolean(
-        env.SSH_TTY || env.SSH_CLIENT || env.SSH_CONNECTION || env.WSL_DISTRO_NAME || env.WSL_INTEROP,
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true" ||
+          env.SSH_TTY ||
+          env.SSH_CLIENT ||
+          env.SSH_CONNECTION ||
+          env.WSL_DISTRO_NAME ||
+          env.WSL_INTEROP,
       );
       let keychainPresence: "present" | "absent" | "unknown" = "absent";
       if (!usesApiKey && !hasStoredFiles && !isCustomHome && !forcesFileStore) {

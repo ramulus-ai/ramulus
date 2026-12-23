@@ -57,7 +57,14 @@ import { clampCanonicalEffort, matchModelOption, nativeFastSupport } from "./int
 import { readClaudeSettingsEnv } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
-import { AgentProcess, resolveAgentLaunch, resolveSafeTempDir, runCommand, withTimeout } from "./internal/process.ts";
+import {
+  AgentProcess,
+  captureInstallationDirs,
+  resolveAgentLaunch,
+  resolveSafeTempDir,
+  runCommand,
+  withTimeout,
+} from "./internal/process.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
 import { cleanupClaudeCommandStubs, isBuiltinSystemSkill } from "./internal/skill-router.ts";
@@ -1859,7 +1866,12 @@ class ClaudeSession implements AgentSession {
       const canAccept = mode === "url" || (mode === "form" && arr(schema.required).length === 0);
       const options: PermissionOption[] = [];
       if (canAccept) {
-        options.push({ id: "accept", label: mode === "url" ? "Completed" : "Allow once", kind: "allow_once" });
+        options.push({
+          id: "accept",
+          label: mode === "url" ? "Completed" : "Allow once",
+          kind: "allow_once",
+          requiresUserInput: true,
+        });
       }
       options.push(
         { id: "decline", label: "Deny", kind: "reject_once" },
@@ -2901,7 +2913,8 @@ async function resolveClaudeProjectDirs(cwd: string, env: NodeJS.ProcessEnv): Pr
   return dirs;
 }
 
-export function createClaudeAdapter(options: AdapterOptions): AgentAdapter {
+export function createClaudeAdapter(base: AdapterOptions): AgentAdapter {
+  const options = captureInstallationDirs(base);
   const cleanupDisabledCommandStubs = (library: StartOptions["library"]) => {
     if (!library) return Promise.resolve();
     const hasRoutedUserSkills = Boolean(

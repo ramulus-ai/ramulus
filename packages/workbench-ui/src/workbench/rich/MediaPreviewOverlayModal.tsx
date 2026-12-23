@@ -12,6 +12,8 @@ import { type MenuItem, useOptionalOverlays } from "../../ui/overlays.tsx";
 import { PreviewStatus } from "../preview/Controls.tsx";
 import { PreviewHeaderProvider, usePreviewHeaderHost } from "../preview/header-slot.tsx";
 import { MediaPreview, PdfPreview } from "../preview/lazy-previews.ts";
+import { useVideoTransfer } from "../preview/VideoDownload.tsx";
+import { fullscreenElement } from "../preview/video-fullscreen.ts";
 import { FileActions } from "./FileActions.tsx";
 import { readRamulusVisualSnapshot } from "./genui-kit.ts";
 import { formatImageBytes } from "./image-format.ts";
@@ -161,7 +163,8 @@ export function MediaPreviewOverlayModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (e.defaultPrevented || overlays?.hasOverlay() || document.fullscreenElement) return;
+      if (e.defaultPrevented || overlays?.hasOverlay() || fullscreenElement(document)?.matches(".preview-video-shell"))
+        return;
       e.preventDefault();
       requestClose();
     };
@@ -171,6 +174,7 @@ export function MediaPreviewOverlayModal({
 
   const retry = useCallback(() => setAttempt((n) => n + 1), []);
 
+  const transfer = useVideoTransfer(request.kind === "video" ? request.id : null);
   const original = useMemo(
     () => ({
       filename: resolveDownloadFilename({
@@ -185,11 +189,12 @@ export function MediaPreviewOverlayModal({
       loadStreamUrl: request.loadOriginalUrl ?? (loaded?.kind === "stream" ? async () => loaded.url : undefined),
       loadBlob: request.loadOriginalBlob,
       openDownload: request.openDownload,
+      transfer,
       platform: effectivePlatform,
       overlays: overlays ?? undefined,
       t,
     }),
-    [request, loaded, effectivePlatform, overlays, t],
+    [request, loaded, effectivePlatform, overlays, t, transfer],
   );
   const hasOriginal = Boolean(
     original.localPath || original.blob || original.loadStreamUrl || original.loadBlob || original.openDownload,
@@ -365,9 +370,11 @@ export function MediaPreviewOverlayModal({
                     streamUrl={loaded.kind === "stream" ? loaded.url : undefined}
                     streamSize={loaded.kind === "blob" ? loaded.blob.size : (loaded.size ?? request.size ?? undefined)}
                     playback={loaded.kind === "playback" ? loaded.playback : undefined}
+                    transfer={transfer}
                     onDownload={canDownload ? handleDownload : undefined}
                     initialMuted={request.initialMuted}
                     initialVolume={request.initialVolume}
+                    onExitInitialFullscreen={request.startFullscreen ? requestClose : undefined}
                     mime={loaded.mime ?? request.mime ?? undefined}
                     kind={kind}
                     name={request.title}

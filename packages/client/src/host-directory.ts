@@ -1360,9 +1360,10 @@ export function createHostDirectoryStore(
     const oldProjection = projections.get(entry);
     const previous = oldProjection?.source === source ? oldProjection : undefined;
     const ready = entry.enabled && raw.connection === "live";
-    // Remote connection state is projected separately. A blip does not change the workspace's own availability.
+    // Keep a warm workspace stable while its local stream recovers. Remote
+    // connectivity is always projected separately from workspace availability.
     const workspaceUnavailable =
-      ready || (entry.binding && entry.enabled)
+      ready || (entry.enabled && (entry.binding || raw.silentReconnectGrace))
         ? null
         : (raw.connectionError ?? (entry.enabled ? "Connecting to Host" : "Disconnected from Host"));
     if (previous && previous.state === raw && previous.enabled === entry.enabled) return previous.projected;
@@ -1815,6 +1816,7 @@ export function createHostDirectoryStore(
         directDiagnostics?.discoLossRate,
         directDiagnostics?.hedgedFallbackCount,
         directDiagnostics?.retryAt,
+        directDiagnostics?.attemptCount,
         linkQuality?.grade,
         linkQuality?.srttMs,
         linkQuality?.jitterMs,
@@ -2986,7 +2988,20 @@ export function createHostDirectoryStore(
       if (handoff) void entry.store.recheck?.({ routeChanged: true });
       const obs = t.observations();
       const diag = t.directDiagnostics?.();
-      const healthSig = `${t.path() ?? ""}|${t.directState() ?? ""}|${diag?.reason ?? ""}|${diag?.transportMode ?? ""}|${diag?.retryAt ?? ""}|${obs.map((o) => `${o.kind}:${o.status}:${o.error ?? ""}`).join(",")}`;
+      const quality = t.linkQuality();
+      const healthSig = [
+        t.path(),
+        t.directState(),
+        diag?.reason,
+        diag?.transportMode,
+        diag?.retryAt,
+        diag?.attemptCount,
+        quality.grade,
+        quality.reason,
+        quality.lossRate,
+        quality.jitterMs == null ? null : Math.round(quality.jitterMs / 25),
+        obs.map((o) => `${o.kind}:${o.status}:${o.error ?? ""}`).join(","),
+      ].join("|");
       const rtt = t.activeRttMs();
       const rttChanged =
         (rtt === null) !== (lastTransportRtt === null) ||

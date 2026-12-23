@@ -120,6 +120,8 @@ Gemini CLI's ACP path dispatches `AfterAgent` and uses its own tool execution pa
 
 `src/software/` implements provenance detection (`provenance.ts`), declarative install/upgrade/uninstall/version-check recipes (`recipes.ts`), and an allowlisted process runner (`runner.ts`, `shell: false`, redacted log tail, abort/process-group reaping). Installs default to the official global channel (`native_default`: Homebrew / global npm / official installer); upgrades run in place along the detected provenance. Kilo and Factory Droid can also use verified platform packages from the official npm wrapper's pinned dependencies, without running postinstall scripts. MiniMax Code uses the official npm setup for its native SQLite dependency. Sandboxed `ramulus_managed` releases (`src/managed-binary.ts`) remain available for atomic swap and version rollback. The binary resolver checks the explicit override (`RAMULUS_AGENT_<ID>_BIN`), the managed selection, PATH and the user's `.local/bin` in that order. See the [CLI commands](../../apps/cli/README.md).
 
+Version checks follow the installed channel when it has a dedicated feed. This includes Homebrew formulae and casks, npm packages, and the native feeds for Antigravity, Devin, Kimi Code and Kiro. The runner uses non-interactive options specific to each CLI. Temporary network errors during release and installer reads get one bounded retry. A fresh npm install can retry with a user prefix and the official registry in either order. Updates keep the existing prefix. Ramulus checks for a newly created command before trying another package manager.
+
 ## Session behavior
 
 For a Live correction, Codex passes the Host item ID as `clientUserMessageId` on `turn/steer`. Once a native user message exposes the `clientId` field, even with a null initial value, the session signals `expectsSteerEcho`. Older servers that omit this field retain acknowledgement-based behavior. The adapter waits for the matching `userMessage.clientId` and the start of a new assistant message on the same thread and turn. The adapter reports the matching input through `turn.steerEcho` even if the steering call has yet to return. Only the new assistant message can carry `afterInputId`. A new steer resets this association. Ordinary steering sends no identifier.
@@ -153,6 +155,8 @@ When a native catalog reports both `priority` and `fast`, the adapter exposes on
 - **Model selection.** Codex applies model and effort on `turn/start`. Claude Code applies session-local flag settings. Pi uses `set_model` and `set_thinking_level`. OpenCode uses ACP configuration options and Gemini CLI uses its native ACP model switch. A change that requires launch configuration resumes the same native session before the next turn.
 
 ## Permission modes
+
+Codex and Claude Code mark MCP elicitation confirmations with `requiresUserInput`. Even when the native prompt offers a single accept button, only the user can confirm that they completed an external step.
 
 The composer chip (Always ask `ask` / Auto `auto` / Full access `full`) selects the Agent's own mode. `capabilities().permissionModes` lists only modes the Agent can express natively; `start()` rejects others with `unsupported`. Bypass settings are sent only when the user chose `full`.
 
@@ -222,6 +226,14 @@ Codex advertises `skipPolicy: "individual"`. Each skipped RPC question returns `
 
 Unknown server requests are answered with a JSON-RPC "method not found" error, never with an approval.
 
+## Windows launch and isolation
+
+Each Agent checks an explicit path or command, the selected managed release, PATH and the original user's installation directories, including npm prefixes, npm under APPDATA, pnpm, WinGet and user bin directories. An invalid override stops lookup. Inaccessible PATH candidates are skipped individually. Each directory prefers .exe and .com, then .cmd and .bat, then recognized extensionless entries. PATHEXT orders candidates within each group. The readiness binary field retains the selected launcher path.
+
+Native programs, explicit JS files, Node scripts and fully recognized npm forwarding templates receive an argument array directly. Node forwarding prefers a sibling node.exe and then the Host runtime. Electron checks PATH for node.exe before using its own Node mode. Batch scripts with additional setup run through the system cmd.exe with AutoRun and delayed expansion disabled. For arguments containing quotes, expansion characters, line breaks, redirection or other unsafe operators, select a native or JS entry instead. Unknown POSIX scripts cannot run directly on Windows. The launcher never replays a failed child through another interpreter.
+
+Windows directory links try a junction followed by a directory symlink. Built-in Skills can be regenerated from their source. When file symlinks are unavailable, Antigravity settings retain only allowlisted provider and theme values. Other linked regular files in disposable views can use a verified same-volume hard link. In-place writes affect the original and atomic replacements break tracking, so persistent Library views never use this fallback. Unsafe setup stops with the stage and OS error code. Check permissions, allow symbolic links or point TEMP at a writable NTFS directory on the profile volume. No credential copy or default account fallback is attempted.
+
 ## Discovery (`probe()`)
 
 Codex reports a managed preferences synchronization failure as a startup failure and retains the original RPC code. ACP token refreshes with explicit transport failures report a network error. Pi retains a successful model list when the default model or provider checks are unavailable. The Host allows extra startup time for Hermes and Qoder while keeping a hard ceiling on each discovery attempt.
@@ -230,7 +242,9 @@ Each probe has a deadline and returns a readiness report. Login state comes from
 
 If a login handshake fails, discovery reports the failed stage. When authentication and initialization succeed but model discovery fails, the adapter reports partial readiness and keeps the confirmed account. Hermes discovery resolves `HERMES_RUNTIME_DIR` to the persistent tool directory before switching to a disposable home so startup cannot save a temporary interpreter path in the installed launchers. The catalog probe seeds a private cache with model metadata and omits user plugins. Cleanup checks the detached gateway’s home, process identity and idle-exit arguments before stopping it.
 
-Codex readiness reads its account and model catalog over one app-server connection. An isolated-profile check uses the account and quota RPCs and skips the model catalog. Antigravity (`agy`) isolated-profile quota probing links `<profileDir>` into a temporary shim `HOME/.gemini/antigravity-cli` so `agy usage --json` inspects only the isolated account without reading the host login; Claude Code turns forward native `rate_limit_event` stream notices as `status.notice` (`code: "rate_limited"`, `retryDelayMs`) for passive profile cooldown tracking.
+Codex readiness reads its account and model catalog over one app-server connection. An isolated-profile check uses the account and quota RPCs and skips the model catalog. Antigravity (`agy`) isolated-profile quota probing links the selected credential files into a disposable Gemini home so `agy usage --json` inspects only the isolated account without reading the host login; Claude Code turns forward native `rate_limit_event` stream notices as `status.notice` (`code: "rate_limited"`, `retryDelayMs`) for passive profile cooldown tracking.
+
+For isolated Antigravity accounts the Host requests file storage with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`. Sign-in, discovery, usage and turns share the profile’s Gemini directory. The adapter ignores `user_settings.pb` alone as login evidence in this mode. Treat a mounted profile directory as private account data.
 
 ACP can advertise models during initialization. If listing them would require creating a session that the adapter can neither isolate nor delete, the adapter reports model selection and effort discovery as unavailable. The Agent can still use its own defaults.
 
@@ -270,6 +284,12 @@ RAMULUS_LIVE_AGENTS=1 pnpm --filter @ramulus/agents test   # + handshake-only ch
 ```
 
 Fixture CLIs (`fixtures/fake-{codex,claude,acp,pi}.mjs`) speak each protocol's frame shapes and log every frame they receive. The live checks read versions, login reports and model catalogs and run ACP initialization. They send no prompts.
+
+Run the following regression separately with a Codex CLI that enforces exclusive writers. It uses disposable homes, an isolated workspace and a loopback Responses fixture without an account or live model. It first requires a competing resume to fail while the child writer is held, then closes the writer, immediately resumes the child and continues both sessions.
+
+```sh
+RAMULUS_CODEX_WRITER_TEST=1 pnpm --filter @ramulus/agents test src/codex-writer.live.test.ts --maxWorkers=1
+```
 
 ## Known limits
 

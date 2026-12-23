@@ -39,6 +39,7 @@ import {
   type AuthSessionEvent,
   type AuthSessionView,
   type AutoResumeSettings,
+  automaticApprovalOption,
   type BackupExportRequest,
   type BackupExportResult,
   type BackupRestoreRequest,
@@ -168,6 +169,7 @@ import {
   isActiveAgentState,
   isAllBuiltinSkillsEnabled,
   isBuiltinSkillEnabled,
+  isLocalTtsActive,
   type LibraryEntry,
   type LibraryPluginEntry,
   type LibraryRevisionItem,
@@ -216,6 +218,7 @@ import {
   type RuntimeInstallResult,
   type RuntimeStatusEntry,
   resolveLibraryTarget,
+  resolvePermission,
   resolveTimeBucketRange,
   type SherpaRuntimeStatus,
   type SkillPackage,
@@ -232,6 +235,7 @@ import {
   type SuitePreviewRole,
   type SystemDoctorReport,
   sanitizeHostWorktreeDiscoverySettings,
+  shouldConfirmFullAccess,
   suggestWorktreeDisplayName,
   type TerminalInfo,
   type ToolOutputChunk,
@@ -246,7 +250,7 @@ import {
   type UsageSummaryReport,
   type UserPreferencesDocument,
   type UserPreferencesPatch,
-  type VoiceConfig,
+  VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
   type VoiceTranscribeResult,
@@ -1036,6 +1040,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   let commitCounter = 1;
   let userPreferences: UserPreferencesDocument | null = null;
   let permissionSettings = { revision: 0, prefs: defaultPermissionPrefs() };
+  function defaultMode(workspaceId: string, executorId: string) {
+    const { prefs } = permissionSettings;
+    const { desired } = resolvePermission({ prefs, workspaceId, executorId, surface: "workbench" });
+    return desired === "full" && shouldConfirmFullAccess(prefs, workspaceId) ? "ask" : desired;
+  }
   let autoResumeSettings: AutoResumeSettings = { ...DEFAULT_AUTO_RESUME_SETTINGS };
   let worktreeDiscoverySettings: HostWorktreeDiscoverySettings = clone(DEFAULT_HOST_WORKTREE_DISCOVERY_SETTINGS);
   const fixturePrimaryRepoKey = state.workspaces.find((w) => w.id === "w-main")?.git?.repoKey ?? "aaaa1111bbbb2222";
@@ -2401,7 +2410,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           executor,
           model,
           effort,
-          permissionMode: cmd.permissionMode,
+          permissionMode: cmd.permissionMode ?? defaultMode(ws.id, executor),
           parentId: from.id,
           forkOf: null,
           state: "running",
@@ -2519,6 +2528,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             routingReason: node.executor ? `Explicit node (${executor})` : `Inherited from ${from.title}`,
             heterogeneousWith: null,
             degradedReason: null,
+            permissionMode: node.permissionMode ?? defaultMode(node.targetWorkspaceId, executor),
             dependsOn: node.dependsOnKeys,
             gate: node.gate,
             context: node.context,
@@ -3130,7 +3140,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (w.unavailable) reject("workspace_unavailable", w.unavailable);
         const exec = executorOf(cmd.executor);
         if (exec.readiness.status !== "ready") reject("executor_not_ready", exec.readiness.message ?? "执行器不可用");
-        if (!permissionModeAvailable(exec.capabilities, cmd.permissionMode))
+        const permissionMode = cmd.permissionMode ?? defaultMode(w.id, exec.id);
+        if (!permissionModeAvailable(exec.capabilities, permissionMode))
           reject("permission_mode_unsupported", "此 Agent 不支持这个权限模式");
         if (cmd.parentId) agentOf(cmd.parentId);
         const carriedBundle = cmd.carriedContext
@@ -3155,7 +3166,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           effort: cmd.effort ?? def?.defaultEffort ?? null,
           ...(cmd.fast !== undefined ? { fast: cmd.fast } : {}),
           ...(cmd.authBindingOverride !== undefined ? { authBindingOverride: cmd.authBindingOverride } : {}),
-          permissionMode: cmd.permissionMode,
+          permissionMode,
           parentId: cmd.parentId,
           forkOf: carriedBundle ? carriedBundle.sourceAgentId : null,
           ...(cmd.suite !== undefined ? { suite: cmd.suite } : {}),
@@ -3679,8 +3690,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (cmd.permissionMode === "full") {
           for (const req of pendingIn(a.id)) {
             if (req.kind !== "permission_request") continue;
-            const allowOpt =
-              req.options.find((o) => o.kind === "allow_once") ?? req.options.find((o) => o.kind === "allow_always");
+            const allowOpt = automaticApprovalOption(req.options);
             if (!allowOpt) continue;
             putItem({
               ...req,
@@ -6565,20 +6575,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   let fixtureStepUpCode = "123456";
 
   // ── Wave 5 synthetic state: Local Voice (Sherpa-ONNX STT/TTS + Edge Neural TTS), Usage & Backup ──
-  let fixtureVoiceConfig: VoiceConfig = {
-    terms: [...DEFAULT_VOICE_TERMS],
-    sttProvider: "auto",
-    activeModelId: "sensevoice-small-int8",
-    language: "auto",
-    mirror: "official",
-    ttsEnabled: true,
-    ttsProvider: "edge_neural",
-    ttsRate: 1.0,
-    ttsEdgeVoice: "auto",
-    ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
-    ttsLocalSpeakerId: 3,
-    ttsVoice: null,
-  };
+  let fixtureVoiceConfig = VoiceConfig.parse({ terms: DEFAULT_VOICE_TERMS });
   let fixtureSherpaRuntime: SherpaRuntimeStatus = {
     installed: true,
     installing: false,
@@ -6625,7 +6622,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     }));
     fixtureTtsModels = fixtureTtsModels.map((m) => ({
       ...m,
-      active: m.installed && fixtureVoiceConfig.ttsLocalModelId === m.id,
+      active: m.installed && isLocalTtsActive(fixtureVoiceConfig, m.id),
     }));
   };
 
@@ -7611,6 +7608,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ...(patch.ttsProvider !== undefined ? { ttsProvider: patch.ttsProvider } : {}),
         ...(patch.ttsRate !== undefined ? { ttsRate: patch.ttsRate } : {}),
         ...(patch.ttsEdgeVoice !== undefined ? { ttsEdgeVoice: patch.ttsEdgeVoice } : {}),
+        ...((patch.ttsLocalModelId !== undefined || patch.ttsLocalSpeakerId !== undefined) && { ttsKokoroAuto: false }),
+        ...(patch.ttsKokoroAuto !== undefined ? { ttsKokoroAuto: patch.ttsKokoroAuto } : {}),
         ...(patch.ttsLocalModelId !== undefined ? { ttsLocalModelId: patch.ttsLocalModelId } : {}),
         ...(patch.ttsLocalSpeakerId !== undefined ? { ttsLocalSpeakerId: patch.ttsLocalSpeakerId } : {}),
         ...(patch.ttsVoice !== undefined ? { ttsVoice: patch.ttsVoice } : {}),
@@ -7706,8 +7705,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         error: null,
       };
       fixtureTtsModels = fixtureTtsModels.map((m, i) => (i === idx ? updated : m));
-      if (!fixtureVoiceConfig.ttsLocalModelId) {
-        fixtureVoiceConfig = { ...fixtureVoiceConfig, ttsLocalModelId: id, ttsLocalSpeakerId: cur.defaultSpeakerId };
+      if (!fixtureTtsModels.some((model) => model.installed && model.id === fixtureVoiceConfig.ttsLocalModelId)) {
+        fixtureVoiceConfig = {
+          ...fixtureVoiceConfig,
+          ttsLocalModelId: id,
+          ttsLocalSpeakerId: cur.defaultSpeakerId,
+          ttsKokoroAuto: cur.kind === "kokoro",
+        };
       }
       syncActiveVoiceModels();
       return clone(fixtureTtsModels[idx] ?? updated);
@@ -7729,8 +7733,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           : m,
       );
       if (fixtureVoiceConfig.ttsLocalModelId === id) {
-        const nextInstalled = fixtureTtsModels.find((m) => m.installed)?.id ?? null;
-        fixtureVoiceConfig = { ...fixtureVoiceConfig, ttsLocalModelId: nextInstalled };
+        const next = fixtureTtsModels.find((m) => m.installed);
+        fixtureVoiceConfig = {
+          ...fixtureVoiceConfig,
+          ttsLocalModelId: next?.id ?? null,
+          ttsLocalSpeakerId: next?.defaultSpeakerId ?? 0,
+          ttsKokoroAuto: next?.kind === "kokoro",
+        };
       }
       syncActiveVoiceModels();
       return { ok: true };
@@ -7750,8 +7759,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       return {
         blob: new Blob([new Uint8Array([0xff, 0xf3, 0x64, 0xc4])], { type: "audio/mpeg" }),
         mime: "audio/mpeg",
-        provider: input.provider ?? "edge_neural",
-        voice: input.voice ?? "zh-CN-XiaoxiaoNeural",
+        provider: input.provider ?? fixtureVoiceConfig.ttsProvider,
+        voice:
+          (input.provider ?? fixtureVoiceConfig.ttsProvider) === "local_neural"
+            ? `${input.modelId ?? fixtureVoiceConfig.ttsLocalModelId}#${input.speakerId ?? fixtureVoiceConfig.ttsLocalSpeakerId}`
+            : (input.voice ?? "zh-CN-XiaoxiaoNeural"),
       };
     },
     async getUsageSummary(query: UsageRange | UsageSummaryQuery = "30d"): Promise<UsageSummaryReport> {
@@ -8693,7 +8705,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (!s) throw new HostRequestError(404, "not_found", "找不到登录会话");
         return clone(s);
       },
-      async *events(id) {
+      async *events(id, signal) {
         const s = authSessions.get(id);
         if (!s) return;
         const ev: AuthSessionEvent = { type: "auth.state", session: clone(s) };
@@ -8703,6 +8715,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             type: "auth.pty.data",
             data: "Opening browser login...\r\nhttps://auth.example.invalid/oauth/start\r\n(Synthetic Auth PTY)\r\n",
           };
+        }
+        // Pending sessions stay subscribed just like a live Host. EOF indicates a lost stream.
+        if (!["succeeded", "failed", "cancelled", "expired"].includes(s.state)) {
+          yield* drain<AuthSessionEvent>({ queue: [], wake: null, closed: false }, signal);
         }
       },
       async input() {},

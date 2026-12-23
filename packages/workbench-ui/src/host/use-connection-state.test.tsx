@@ -14,6 +14,7 @@ import * as platformIO from "../platform-io.ts";
 import * as settingsPages from "../settings/SettingsPages.tsx";
 import { outboxStore } from "../state/outbox-store.ts";
 import { Workbench } from "../Workbench.tsx";
+import { setWindowInactive } from "../workbench/use-now.ts";
 import {
   ACTIVE_RETRY_WINDOW_MS,
   buildConnectionGuidance,
@@ -575,7 +576,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
-  it("counts retry time from the visible return after a deliberate background suspension", async () => {
+  it.each([null, "Disconnected from Host"])("starts retry time on return (%s)", async (error) => {
     vi.useFakeTimers();
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const prevW = window.innerWidth;
@@ -584,7 +585,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
     const base = createHostStore(client);
     const store = wrapStoreState(base, () => ({
       connection: "reconnecting",
-      connectionError: null,
+      connectionError: error,
       silentReconnectGrace: true,
     }));
     try {
@@ -986,6 +987,42 @@ describe("Mobile & Tablet connection guidance UI", () => {
       vi.useRealTimers();
       setViewport(prevW, prevH);
       baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps a hidden Desktop window quiet even before the document visibility event", async () => {
+    vi.useFakeTimers();
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = createHostStore(client);
+    const store = wrapStoreState(base, () => ({
+      connection: "reconnecting",
+      connectionError: null,
+      silentReconnectGrace: true,
+    }));
+    const status = vi.fn();
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "desktop",
+      localHost: { status, review: vi.fn(), apply: vi.fn(), operation: vi.fn() },
+    };
+    try {
+      setWindowInactive(true);
+      render(<Workbench store={store} platform={platform} storageKey={null} autoOnboard={false} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS + 100);
+      });
+      expect(status).not.toHaveBeenCalled();
+      act(() => setWindowInactive(false));
+      expect(document.querySelector(".local-host-banner, .conn-tag")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS);
+      });
+      expect(document.querySelector<HTMLElement>(".conn-tag")?.dataset.phase).toBe("unreachable");
+    } finally {
+      setWindowInactive(false);
+      vi.useRealTimers();
+      base.stop();
       client.dispose();
     }
   });
@@ -1687,9 +1724,9 @@ describe("Mobile & Tablet connection guidance UI", () => {
       local: false,
       enabled: true,
       path: "relay",
-      directState: "unavailable",
+      directState: "retrying",
       directDiagnostics: {
-        state: "unavailable",
+        state: "retrying",
         reason: "nat_blocked",
         relayRttMs: 132,
         retryAt: Date.now() + 60_000,
@@ -1745,6 +1782,9 @@ describe("Mobile & Tablet connection guidance UI", () => {
 
       // Direct P2P failure reason + 1-tap retry button
       expect(pop.querySelector(".conn-pop-direct")).toBeTruthy();
+      expect(pop.querySelector('[role="timer"]')?.textContent).toMatch(/\d+:\d\d/);
+      expect(pop.querySelector(".conn-live-path")?.textContent).toMatch(/Relay|中继/);
+      expect(pop.querySelector(".conn-pop-route-disc .conn-pop-forget")).toBeTruthy();
       const retryDirectBtn = pop.querySelector<HTMLButtonElement>(".conn-pop-direct-retry");
       expect(retryDirectBtn).toBeTruthy();
       fireEvent.click(retryDirectBtn!);
@@ -1757,8 +1797,13 @@ describe("Mobile & Tablet connection guidance UI", () => {
         /Relay|中继/.test(b.textContent ?? ""),
       );
       expect(relayModeBtn).toBeTruthy();
+      setModeSpy.mockRejectedValueOnce(new Error("Network unavailable"));
       fireEvent.click(relayModeBtn!);
       await waitFor(() => expect(setModeSpy).toHaveBeenCalledWith("host-relay", "relay"));
+      await waitFor(() => expect(pop.querySelector('[role="alert"]')?.textContent).toMatch(/保留|unchanged/));
+      expect(relayModeBtn?.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(relayModeBtn!);
+      await waitFor(() => expect(pop.querySelector('[role="alert"]')).toBeNull());
     } finally {
       setViewport(prevW, prevH);
       baseStore.stop();
@@ -1854,7 +1899,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
       });
 
       // Live jitter + weak quality pill + symmetric NAT diagnosis
-      expect(pop.querySelector(".host-chip-rtt")?.textContent).toContain("±145");
+      expect(pop.querySelector(".host-chip-rtt")?.textContent).toBe("620ms");
+      expect(pop.querySelector(".conn-metrics")?.textContent).toContain("±145ms");
+      expect(pop.querySelector(".conn-metrics")?.textContent).toContain("25%");
+      expect(pop.querySelector(".conn-bw-hint")).toBeTruthy();
       expect(pop.querySelector(".conn-pop-quality-pill")).toBeTruthy();
       expect(pop.querySelector(".conn-pop-direct")?.textContent).toMatch(/NAT/i);
 

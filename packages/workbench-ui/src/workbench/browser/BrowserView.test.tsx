@@ -1,4 +1,9 @@
-import { type BrowserVideoPlayback, createHostDirectoryStore, createHostStore } from "@ramulus/client";
+import {
+  type BrowserVideoPlayback,
+  createHostDirectoryStore,
+  createHostStore,
+  HostRequestError,
+} from "@ramulus/client";
 import { type BrowserCursorEvent, BrowserSession, buildBrowserActScript } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -283,17 +288,71 @@ describe("BrowserView end-to-end interactions", () => {
     }
   });
 
+  it.each(["iframe", "webview"])(
+    "dismisses browser lists when focus enters the %s without a parent click",
+    async (tag) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client, { reconnectDelayMs: 50 });
+      const browser = { ...makeMockAdapter(), nativeWebview: tag === "webview" };
+      const { container } = render(
+        <Workbench store={store} platform={{ ...webPlatform(), browser }} storageKey={null} synthetic />,
+      );
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s/ }));
+        const input = await screen.findByRole("combobox", { name: "搜索或输入网址" });
+        fireEvent.change(input, { target: { value: "http://localhost:5173" } });
+        fireEvent.submit(input.closest("form")!);
+        const page = await waitFor(() => {
+          const el = container.querySelector<HTMLElement>(`.wbb-${tag}`);
+          if (!el) throw new Error("Expected embedded page");
+          return el;
+        });
+        page.tabIndex = 0;
+        const enterPage = () => {
+          act(() => page.focus());
+          if (tag === "iframe") fireEvent(window, new Event("blur"));
+          expect(document.activeElement).toBe(page);
+        };
+        const menu = screen.getByRole("button", { name: "浏览器菜单" });
+        menu.focus();
+        fireEvent.click(menu);
+        fireEvent(window, new Event("blur"));
+        expect(document.querySelector(".wbb-menu")).toBeTruthy();
+        enterPage();
+        expect(document.querySelector(".wbb-menu")).toBeNull();
+
+        act(() => input.focus());
+        expect(input.getAttribute("aria-expanded")).toBe("true");
+        enterPage();
+        expect(input.getAttribute("aria-expanded")).toBe("false");
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("opens a browser tab, discovers workspace servers, navigates, toggles capture dock, and opens the overflow menu", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const adapter = makeMockAdapter();
 
-    render(<Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />);
+    const openExternal = vi.fn();
+    render(
+      <Workbench
+        store={store}
+        platform={{ ...webPlatform(), browser: adapter, openExternal }}
+        storageKey={null}
+        synthetic
+      />,
+    );
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open a new Browser tab via the pane "+" menu
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     await act(async () => BrowserView.preload());
 
     // Start page shows discovered workspace servers & Import browser data button
@@ -301,11 +360,17 @@ describe("BrowserView end-to-end interactions", () => {
     expect(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }).textContent).toContain("Ramulus Workbench");
     expect(screen.getByRole("button", { name: "导入浏览器数据" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "选择浏览器" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "在默认浏览器中打开" })).toBeNull();
 
     // Navigate via clicking the workspace server row
     fireEvent.click(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }));
     const omnibox = screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement;
     await waitFor(() => expect(omnibox.value).toBe("http://127.0.0.1:5173"), { timeout: 5000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "在默认浏览器中打开" }));
+    expect(openExternal).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "在外部浏览器打开" }));
+    await waitFor(() => expect(openExternal).toHaveBeenCalledExactlyOnceWith(omnibox.value));
 
     // Toggle Grab capture dock from toolbar button
     const grabToggle = screen.getByRole("button", { name: "抓取页面元素" });
@@ -413,7 +478,7 @@ describe("BrowserView end-to-end interactions", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const choose = await screen.findByRole("button", { name: "选择浏览器" }, { timeout: 5000 });
     expect(adapter.detectLocalBrowsers).not.toHaveBeenCalled();
     return { client, store, choose, adapter, importFromLocalBrowser };
@@ -568,7 +633,7 @@ describe("BrowserView end-to-end interactions", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     await waitFor(
       () => {
         const btn = screen.getByRole("button", { name: /127\.0\.0\.1:5173/ });
@@ -927,7 +992,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open a Host-backed Browser tab so Host <-> Renderer sync is active.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
 
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
 
@@ -1389,7 +1454,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open that browser tab via UI by clicking new browser or opening through Host session list.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
     fireEvent.focus(omnibox);
     fireEvent.change(omnibox, { target: { value: "http://127.0.0.1:5173" } });
@@ -1430,6 +1495,71 @@ describe("BrowserView end-to-end interactions", () => {
     nowSpy.mockRestore();
     store.stop();
     client.dispose();
+  });
+
+  it("shares the Host profile list across browser tabs and revalidates after invalidation", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const browser = client.browser!;
+    const list = vi.spyOn(browser, "listProfiles").mockResolvedValue([]);
+    const workspaceId = (await client.snapshot()).workspaces[0]!.id;
+    const page = { workspaceId, url: "https://example.com/", lazy: true };
+    const first = await browser.openSession({ ...page, name: "Preview A" });
+    const second = await browser.openSession({ ...page, name: "Preview B" });
+    const platform = { ...webPlatform(), browser: { ...makeMockAdapter(), nativeWebview: true } };
+    const { container } = render(<Workbench store={store} platform={platform} storageKey={null} />);
+    try {
+      const open = async ({ name, id }: BrowserSession) => {
+        fireEvent.keyDown(await screen.findByRole("treeitem", { name: name! }), { key: "Enter" });
+        await waitFor(() => {
+          expect(container.querySelector(`[data-tab-panel="browser:${id}"]:not([inert]) .wbb-webview`)).toBeTruthy();
+        });
+      };
+      await open(first);
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+      await open(second);
+      await open(first);
+      expect(list).toHaveBeenCalledTimes(1);
+      act(() => store.resources.invalidate("browser:profiles:", { hard: true }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("waits for a restored session before discovering servers and still handles local workspace keys", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client);
+    const ui = createUiStore(null);
+    const browser = { ...makeMockAdapter(), nativeWebview: true };
+    const discover = vi.spyOn(client, "discoverDevServers").mockResolvedValue([]);
+    const shell = { ui, host, platform: { ...webPlatform(), browser }, overlays: {} };
+    const view = (tabKey: string) => (
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={host}>
+          <UiContext.Provider value={ui}>
+            <ShellContext.Provider value={shell as never}>
+              <BrowserView tabKey={tabKey} paneId="p1" />
+            </ShellContext.Provider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>
+    );
+    try {
+      await host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const { rerender } = render(view("browser:br-pending"));
+      await screen.findByRole("combobox");
+      expect(discover).not.toHaveBeenCalled();
+      expect(browser.discoverServers).not.toHaveBeenCalled();
+      const ws = host.getState().workspaces[0]!.id;
+      rerender(view(`browser:${ws}:local`));
+      await waitFor(() => expect(discover).toHaveBeenCalledWith(ws));
+    } finally {
+      host.stop();
+      client.dispose();
+    }
   });
 
   it("retains unstored Host-backed BrowserView webview across transient Host session absence and cross-tab profile changes", async () => {
@@ -1524,6 +1654,7 @@ describe("BrowserView end-to-end interactions", () => {
           browser: {
             connectStream: (_sid: string, cbs: NonNullable<typeof latestCbs>) => {
               connectCount += 1;
+              if (connectCount === 4) throw new HostRequestError(404, "host_resource_missing", "Host is restoring");
               latestCbs = cbs;
               return {
                 sendInput: async (action: unknown) => {
@@ -1675,9 +1806,8 @@ describe("BrowserView end-to-end interactions", () => {
         vi.advanceTimersByTime(1650);
       });
       expect(connectCount).toBe(4);
-      act(() => {
-        latestCbs?.onClose?.();
-      });
+      expect(canvas.dataset.ready).toBe("true");
+      // A synchronous directory miss retains the frame and schedules its own retry.
       act(() => {
         vi.advanceTimersByTime(3250);
       });
@@ -1712,7 +1842,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open a Browser tab in Workbench and navigate so a live <webview> is mounted.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
     fireEvent.focus(omnibox);
     fireEvent.change(omnibox, { target: { value: "https://example.com/keepalive" } });

@@ -8,6 +8,8 @@ Node Host 可在已认证的 WebSocket 身份应答中声明支持更小的上�
 
 自动模式下，已启用的 Node 对等 Host 通过 Relay 完成身份验证后，也可以主动建立 WebRTC 应用直连。「允许自动打洞直连」同时控制发起和接收。设备绑定和目标 Host 都须允许穿透。直连不要求 Relay 开启 UDP 监听。关闭穿透会终止数据通道，WebSocket 仍可用。普通直连使用配置的 STUN 列表，STUN 服务和配对端可能获知公网地址。
 
+支持增量交换候选的直连会复用同一组套接字，边收集候选边建立连接。Node Host 收到首个 STUN 映射后最多再等 40 毫秒，让其他接口加入初始描述。有可用的公网 IPv6 候选时，发起方或已看到对端 IPv6 候选的应答方最多再等 180 毫秒。其余 STUN 请求仍有 1.5 秒的收集窗口。旧版协商和专用 UDP 对等中继沿用各自的流程。
+
 主机进程检测到唤醒或网卡地址变化时，会通知已启用的对等连接。在每轮检查结束时，若有自动模式下经 Relay 连接的对等 Host 或符合条件的路径提示订阅者，3 秒后复查网卡，否则等待 15 秒。环境无法读取网卡信息时保留上一次结果。收到连续通知后，SDK 会合并探测，保留仍可用的数据通道和已发送的写请求。
 
 允许穿透时，目标 Host 在唤醒或网卡地址变化时也会向已配对且请求 `pathHints=1` 的 Relay 备用事件流发送可丢弃的 SSE 注释，最多每 5 秒一次。注释不含地址，不写入事件记录。撤权或关闭流时移除订阅。
@@ -51,6 +53,8 @@ Host 在处理跳过操作前检查 `skipPolicy`。跳过消息问题只关闭�
 X-ASR 通过需鉴权的 `/api/voice/preview` 接口按顺序接收 16 kHz 单声道 PCM16 增量音频。每条流按设备授权与录音隔离，限制存活时间、队列和音频长度。另一个进程可用 Qwen3-ASR 或 Fun-ASR Nano 分句定稿。托管桥接模块通过进程间通信传入词表提示，命令行回退在识别后统一拼写。离线合成支持指定读音。请求压缩播放时，主机可用支持 MP3 的本地 FFmpeg 在内存中压缩音频，缺少编码器时仍返回 WAV。
 
 托管的 Sherpa 2.0.3 运行时分别用独立子进程识别和合成语音。每个进程只保留一个模型，在最后一次使用 60 秒后释放。Host 在各进程内依次处理请求，每段录音都使用独立的识别流。`POST /api/voice/prepare` 预加载当前识别模型，无需发送音频或下载模型，权限与转写相同。自定义可执行文件或缺少兼容 Node 桥接模块的环境仍使用命令行推理。
+
+离线朗读默认使用 [Kokoro v1.1](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_1.html) 读中文、[Kokoro v1.0](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_0.html) 读英文。Host 按需下载并校验各包的 SHA-256 摘要。安装两个包后，Host 优先使用合成请求指定的语言，否则在本地识别。夹杂英文术语的中文使用中文音色，其他语言沿用当前选择。显式指定模型或发音人时优先使用指定值。用户指定的读音优先于 Sherpa 词典。没有本地模型时，合成接口返回 `tts_model_not_installed`。
 
 在运行 macOS 14 及以上版本的 Apple Silicon Mac 上，「设置 › 语音」可通过 Host 托管或系统 `uv` 安装锁定版本的 Qwen3-TTS 1.7B CustomVoice MLX 4-bit 权重及独立 Python 环境。用户显式触发下载后将拉取运行时与 2.31 GB 模型文件；Host 支持权重断点续传，并在激活前校验两个权重文件的 SHA-256 摘要，随后全部合成均离线完成。选中 Qwen 启动 Host 或启用该音色时，后台会预备一个推理工作进程；该进程增量解码音频、顺序处理排队段落，并在空闲 60 秒后默认释放模型（开启「保持模型就绪」偏好则会在朗读间隙保持常驻）。主动取消合成会直接终止该进程。合成接口向流式调用方输出 24 kHz 单声道 L16，向文件调用方输出 WAV。
 
@@ -106,6 +110,8 @@ pnpm host
 
 在「设置 › 本机与连接 › 远程访问」中，使用「允许局域网连接」控制 Host 的局域网监听，再从「设备配对」创建二维码或邀请。在「高级网络设置」中可以配置 Tailscale、自建 Relay 或自定义局域网源地址。邀请仍可包含已配置的局域网源地址，供客户端通过反向代理连接。
 
+当 Host 主监听位于本机回环地址时，自动局域网路由只使用已成功绑定的辅助监听地址。邀请优先采用普通私有网卡地址，其次是已知的容器网桥和隧道地址，最多保留三个局域网地址。网卡尚未就绪或端口被占用时，Host 依次等待 2 秒、10 秒、60 秒后重试尚未成功的监听，已工作的监听保持可用。关闭局域网访问会取消重试。
+
 将 `RAMULUS_LAN_ORIGIN` 和/或 `RAMULUS_TAILSCALE_ORIGIN` 设为客户端可达的受信任 HTTPS 源地址。通过反向代理或 Tailscale Serve 终结 TLS，并将 Host API 与流式响应转发至 Host 的 HTTP 监听端口。请使用客户端信任的证书、为同源 Web/H5 会话保留原始请求源、将明文 HTTP 监听器限定在回环或显式受信任接口上，并关闭流式响应缓冲。Tailscale 源地址直接沿用现有 tailnet 及其访问控制策略。
 
 配置私有 Tailscale HTTPS 地址时，可运行 `tailscale serve status` 并挑选空闲 HTTPS 端口。例如使用空闲的 `8443` 端口转发监听于 `4317` 的 Host，可执行 `tailscale serve --bg --https=8443 http://127.0.0.1:4317`——或由本机操作者在「设置 › Host」中一键开启（`POST /api/host/remote-access/tailscale/serve`，自动从 `8443` 起选取首个空闲 HTTPS 端口），并使用 Serve 输出的 HTTPS URL。Ramulus 会检测根路径转发到当前 Host 端口的 HTTPS 路由，在 Serve 尚未启用时给出空闲端口与命令建议，并将探测到的源地址保存供后续邀请使用。浏览器在每个源地址上独立配对。
@@ -139,6 +145,8 @@ Desktop 与操作者 CLI 共用本机 Host 加密保存的连接注册表。更�
 指令、Skill、Profile、Suite、MCP 服务器与 Hook 均作为能力库目录条目管理，支持两级生效目标（`Global default` 全局默认 + 按工作区启停覆盖）、单条暂停/恢复（`library.setDisabled`）、批量目标配置（`library.targetBatch`）及命名指令集（`library.settings.update`）。目录变更与命令回执随序号事件及历史修订记录（`library_entry_revisions`）在同一事务中提交。`LibraryCatalogService`（`src/application/library/catalog.ts`）按能力库条目优先于内置包的顺序合并 Skill、Profile 与 Suite，并提供 `GET /api/library/effective`。每个新建、分叉或切换执行器的 Agent 都会在提交 Agent 的同一事务中解析并固化不可变的采用快照（`libraryAdoption`，携带 `guidanceScenario`、`systemRouter`、经 `src/application/agents/env-context.ts` 中 `collectWorkspaceEnvContext` 生成的零 I/O `RamulusEnvContext` L0 引导、Profile/Suite 以及多文件 Skill 的 `references/*.md`），在 Host 私有会话目录中暂存原生通用 Skill 与 `ramulus-env` 备用索引，不污染用户主目录或代码仓库；`buildLibrarySkillCommands` / `mergeSlashCommands`（`src/application/agents/slash-commands.ts`）过滤掉 `source === "builtin"` 的 Skill 以保持 `/` 命令选择器整洁，会话恢复时直接复用已持久化的采用快照。
 
 启用 Hook 必须由操作者对当前目录修订版本显式批准（`Ramulus-Agent` 令牌被严格禁止启用 Hook、修改 `library.settings.update`、运行 Hook 演练或管理原生同步）。一旦命令、事件、匹配器或超时发生变更，Host 会清空全部批准记录。打开会话或发送轮次前，Host 会逐一校验已采用的 Hook 仍具备匹配的定义与生效目标。仅限操作者的 `POST /api/library/hooks/:id/test` 可使用样例 stdin JSON 负载执行有界演练。
+
+连接 Composio 时，Host 依次检查 `HTTPS_PROXY`、`ALL_PROXY` 和 `HTTP_PROXY`，然后检查 macOS 系统代理，并遵循 `NO_PROXY`。此规则适用于向 `connect.composio.dev`、`login.composio.dev` 和 `backend.composio.dev` 发出的 HTTPS 请求，包括 OAuth 元数据发现、客户端注册、令牌交换与刷新、API 和 MCP 调用。发现失败时，请检查运行连接器的 Host 的网络和代理设置。
 
 Host 对 MCP 凭据仅保存环境变量引用或 Host `SecretVault` 凭据 ID，以及通过回环保护本地代理（`/mcp/proxy/:entryId`）提供的加密 OAuth 2.1/PKCE 令牌。`McpHealthService` 探测 stdio/HTTP/SSE 服务器并缓存工具列表（`GET /api/library/mcp/health`、`POST /api/library/mcp/check`）。健康报告只列出该条目的 MCP OAuth 账号和已配置的请求头账号。探测不会读取 Claude 或 Codex 的原生凭据文件来猜测登录状态。开启后，`McpRouterService` 在 `/mcp/router/*` 聚合共享 MCP 后端，提供双语按需工具发现（`find_tools`、`describe_tool`、`call_tool`）与隔离的 `run_code` 代码模式子进程工作器（`src/application/library/mcp-code-worker.ts`）。`SkillsSourceService` 驱动 Skill 市场发现（`skills.sh` + 精选目录）、GitHub/Git/本地探测安装、带本地编辑漂移保护的 ETag 缓存更新检查，以及便携的 Skill/Profile/Suite 目录导出与导入。
 
@@ -181,11 +189,17 @@ Host 在启动时扫描溢出落盘的工具日志。其每 10 分钟执行一�
 - **精简快照、二级延迟切片、结构解耦 ETag `304`、懒加载模型目录与分页精简对话**：`GET /api/snapshot` 支持 `?compact=1&deferHeavy=1&archivedLimit=N`，内嵌按设备/Agent/Companion 可见性严格裁剪的轻量 `pendingPreviews`（按 `agentId` 索引的待处理审批与提问预览，消除手机端 Hub N+1 拉取会话风暴），将 `executors` 裁剪为默认与活跃模型（标记 `modelsOmitted: true` 与 `modelCount`）、剥离已归档 Agent 的沉重历史会话/用量字段、按上限截取归档列表同时保留精确 `archivedAgentTotal`，并在开启 `deferHeavy=1` 时将高体积/高频变动的二级切片（`library`、`reports`、`runs`、`vaultCredentials`、`agentProfiles`、`executorBindings`、`specs` 及超出 25 条的旧已读 `notifications`）推迟至 `GET /api/snapshot/deferred`（支持 ETag `304` 与 `br`/`gzip`，快照标记 `deferredSlices: true`）。其 `ETag`（`W/"<baseHash>"`）与全局 `seq` 解耦并在 `200`/`304 Not Modified` 中一并返回 `X-Ramulus-Seq`（经 CORS 暴露），确保纯聊天消息与次级切片变动不会使核心快照缓存失效；完整模型列表通过 `GET /api/executors/models`（支持 ETag `304` 与 `br`/`gzip`）按需水合。`GET /api/agents/:id/conversation` 支持 `beforeTurn`、`aroundTurn`、`afterTurn`、`limit`、`compact=1` 与 `sinceSeq`（同时支持 `unchanged: true` 快路径与 `incremental=1` 增量响应，仅返回变更回合/条目及 `removedItemIds`），对空闲会话及历史 `beforeTurn` 分页提供结构 `ETag` `304` + `X-Ramulus-Seq`，并返回 `hasNewer` 与 `newestTurnIndex` 以支持双向轮次窗口跳转（在会话已归档或传入 `includeAgent=1` 时附带 `agent` 摘要）。所有对话读取都会在读时将超大的旧版整文件 `oldText`/`newText` 差异压缩为统一补丁并计算精确的 `addedLines`/`removedLines`；开启 `compact=1` 时还会省略已终结 `tool_call` 的大体积差异补丁、输出与入参（标记 `detailOmitted: true`）同时保留折叠行统计与预览元数据，展开时通过 `GET /api/agents/:id/items/:itemId` 按需水合。`GET /api/companions/:companionId/messages` 同样返回 `seq`、支持 `?sinceSeq=&incremental=1`（`unchanged: true` / `incremental: true`）并提供与全局 `seq` 解耦的弱 ETag `304`（附 `X-Ramulus-Seq`）；最近页签（`/api/continuity/recent-tabs`）、通知列表（`/api/notifications`）、斜杠命令目录（`/api/workspaces/:id/slash-commands`）、Companion 详情读接口与历史会话/状态（`/api/history/sessions`、`/api/history/status`）亦统一支持弱内容 ETag `304 Not Modified`。超过 40 KiB 的工具输出仅在 SQLite 中保存首尾预览，完整日志溢出至 `<dataDir>/outputs/<agentId>/<itemId>.log`，并通过 `GET /api/agents/:id/items/:itemId/output` 增量读取。
 - **内容寻址附件与 GenUI 卡片**：`HEAD/GET /api/workspaces/:id/attachments/hash/:sha256`、`POST /api/workspaces/:id/attachments`（multipart 或 JSON）与 `GET /api/attachments/:id?variant=thumb|full`（严格校验 Host/工作区权限，支持 `ETag`/`304`、`Cache-Control: private, max-age=31536000, immutable` 与 SVG 沙箱 CSP）将二进制对象内容寻址存储于 `<dataDir>/attachments/<prefix>/<sha256>`，配备 24 小时引用计数安全孤儿垃圾回收，并在 Codex、Claude Code、ACP 与 Pi 适配器间完整转发原生多模态附件。Host 托管的内联视觉表达（`ramulus-genui`）通过 `POST/GET /api/agents/:id/genui` 与 `POST/GET /api/companions/:companionId/genui` 发布不可变 HTML 表面（受 `genui.publish` 能力与失效关闭的 Agent/Companion 归属边界保护，上限 512 KiB，支持 `opId` 幂等），并通过 `GET /api/genui/:id`（支持 `ETag`/`304`、分叉祖先可见性及 `<dataDir>/genui/<prefix>/<sha256>.html` 内容寻址存储）提供读取。
 
+用户在运行中切换到完全访问时，Host 通过原生会话发送符合条件的单次授权。同一轮中随后到达且已被此次切换覆盖的请求不会进入审批队列，Host 只发布最终决定、取消或过期状态。降低权限后即停止自动处理。配置回执分别说明已放行的待审批数量和原生模式是否需要等到下一轮才生效。
+
 Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.updated` 事件投影，包含实时生效的 `agentProjectScope`（`"all_projects"` 或 `"current_project"`）。更新需要提交 `GET /api/host/permission-settings` 返回的版本号；若旧版客户端 `PUT` 时省略了 `agentProjectScope`，Host 会保留已保存的值。版本过期时返回 HTTP 409。拥有完整访问范围的管理员可配置 Host 默认权限，并将预设和 Companion 默认权限一并保存。具有操作权限的受限设备可更新其可见工作区的权限记忆。启动时可迁移格式匹配的旧 Host 同步权限，迁移失败时静默跳过。
+
+创建本地 Agent、委派任务或新增编排节点时，若省略权限，Host 在确定执行器后依次采用符合条件的工作区或全局记忆、执行器覆盖、Host 默认值。计划有独立默认值。待建工作树不能借用来源工作区的记忆或完全访问确认。Host 在保存具体模式前核对发起者权限上限、角色限制、原生能力和策略。没有安全可用的模式时拒绝启动。Agent 无法获取偏好记录。重放回执保留原始结果，单独保存预设不会更改已有会话和已保存的任务。
 
 加密备份包含 Agent 权限设置、Host 偏好、用量设置、便携能力库配置与条目以及符合条件的 Skill 资产。每台 Host 同一时间仅执行一项归档任务，最多允许额外一项操作（含定时导出）排队等待；超出后的请求将收到 HTTP 429 与错误码 `backup_busy`，待当前任务完成后可重试。
 
 ## 伙伴对话
+
+聊天或 CLI 中的主会话启动 Worker 时，Host 根据当前令牌绑定的轮次记录该轮最近一条公开消息的 ID。后续指令和状态变更沿用这个关联。私下唤醒主会话时，每条追问都会与对应 Worker 轮次的回报一起传递，方便主会话核对追问的答案，避免重复之前的结果。若轮次结束时只收到阶段性回报，`latestProgress` 保留进度，`reportSummary` 留空。
 
 排队和执行中的 Worker 占用并发名额。阶段性回报保留名额，直至最终回报或本轮结束。空闲 Worker 接收新任务时也要检查并发上限。停止 Worker 会一并取消其排队中的轮次，迟到的进度无法重新占用已释放的名额。私下唤醒主会话的请求还在排队时，新回报按到达顺序合并。主会话开始处理时会收到相关证据和当前可用名额，轮次预览省略私有回报正文。主会话核实新发现后主动发布给用户，后续静默操作不会撤销已发布的投递状态。后台文本保持私有。
 
@@ -213,6 +227,7 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 - **Git Worktree 引擎（`src/workspace/worktree.ts`）**：跨工作区计算共享 `repoKey` 拓扑（`gitCommonDir`），通过 `git merge-tree --write-tree` 在不修改仓库的前提下检查分支可合并性，并在按仓库互斥锁与持久化 `WorktreeOperation` 目的地栅栏保护下执行 Worktree 创建、合并、变基、删除与清理。被中断的变更会如实上报为 `outcome_unknown`，并可通过 `workspace.reconcile` / `worktree.reconcile` 显式对账修复。Host 启动时还会在 Git 标记为 `prunable` 后，自动清理托管根目录下已消失的工作树注册记录，同时保留分支，并跳过有活动任务或依赖子树的情况。
 - **递归编排与图谱查询（`src/application/agents/orchestration.ts`）**：在 SQLite 事务内管理 `Coordination`、`Assignment`、`AgentReport` 与 `CrossAgentQuestion` 状态，检测循环依赖并校验 Suite 拓扑和审批门禁，向对话流注入结构化条目（`delegation`、`agent_report`、`cross_question`、`worktree_op`），并提供图谱端点（`/api/graph/dag`、`/api/graph/tree`、`/api/graph/lineage`、`/api/graph/impact`）以及 `/api/agents/:id/context` 与 `/api/skills`。
 - **统一对话分叉、复制上下文与会话中途切换执行器（`src/application/agents/fork.ts`、`src/application/agents/executor-switch.ts`、`src/application/agents/context-bundle.ts`）**：在支持的执行器上提供头部与指定轮次的原生分叉（含针对 Claude Code 免疫父会话漂移的延迟原生落盘方案）；当原生分叉不可用时确定性回退至 `context_carry` 分叉（支持发送前切换执行器、`agent.carriedContext.update` 以及首轮一次性 `<carried_context>` 注入）；支持就地会话中途切换执行器（`agent.switchExecutor`、按执行器持久化 `agent_native_sessions` 与历史去重、按需暂存、支持过期会话自动回退的 `fresh`/`resume_delta`/`resume_exact` 模式、`skipContext` 以及零成本 `item.removed` 撤销），并提供零 LLM 消耗的 `GET /api/agents/:id/context-bundle`（`compact`/`standard`/`full`）。详见[对话分叉与复制上下文架构设计](../../docs/zh-CN/architecture/fork-and-context-carry.md)。
+  - Host 等待独立分叉会话关闭后才提交子 Agent。Codex 使用独立的 `thread/fork` 进程，父会话保持可用。关闭失败或超时会拒绝命令。详见[分叉交接与恢复](../../docs/zh-CN/architecture/fork-and-context-carry.md)。
 - **上下文透视与同步压缩（`src/application/agents/context-detail.ts`、`src/application/agents/runtime.ts`）**：`GET /api/agents/:id/context-detail` 汇总启动冻结的 `LibraryAdoption`、工作区与全局规则（含 `.claude/rules/*.md` 与 `.clinerules/*.md`）、MCP/Hook 状态、SQLite `turn_usage`，并诚实标注各外部执行器的 `instructionDelivery` 注入通道。`agent.compact` 拦截 0 轮空会话；在空闲时标记 `Agent.compacting`、等待适配器压缩完成与事件泵事务落盘（`context.compacted` 记录与更新后的 `usage`）并在命令回执中返回结构化的 `{ compacted, tokensBefore?, tokensAfter?, summary? }` 指标；在运行中调用时则原子追加持久化 `follow_up`（`action: "compact"`）并返回 `{ queued: "true", followUpId }`，在当前回合正常结束后自动优先于后续排队消息执行压缩（停止、失败或重启时安全暂挂，可通过 `agent.followUp.continue` 继续）。
 - **多账号发现、RT/长效令牌安全导入与账号池自动切号（`src/agents/profile-discovery.ts`、`src/agents/profile-import.ts`、`src/agents/account-pools.ts`、`src/application/agents/auth-resolver.ts`、`src/application/agents/runtime.ts`）**：本机发现仅扫描白名单内的 Codex、Claude Code、CodexBar 与 Antigravity 目录且绝不静默弹出系统钥匙串授权（仅在显式 `allowKeychainRead: true` 时读取）。凭据导入校验 Refresh Token 存在性（拒绝无 RT 的纯短效 Access Token），将 Claude `sk-ant-oat…` 长效令牌加密存入 Host `SecretVault`（`profile_oauth` 命名空间，运行时仅经 `CLAUDE_CODE_OAUTH_TOKEN` 注入），内置防旧覆新校验（`409 older_credential`）与验活失败原子回滚（`422 credential_invalid`）。`AccountPoolService` 托管异构账号池（`isolated_profile`、`native_default`、`host_credential`），支持会话级粘性 `Agent.poolLease`（保护 Prompt Cache）、跨重启持久化冷却、无副作用同轮无感重试、轮次中途撞限流/鉴权失效时的 `carried_context` 自动携带上下文续跑（严格不因全局 `overloaded` 切号）、Claude `rate_limit_event` 被动写回，以及管理员/人类操作者独占边界（`Ramulus-Agent` 返回 `403`）。
 - **Peer Host 与跨机调度（`src/connections/peers.ts`）**：注册已配对 Peer Host（复用设备邀请/授权验证体系），缓存实时容量快照（`/api/capacity`），默认禁止未经显式启用的跨 Host 令牌转发，并以诚实的离线/不可达状态持久化记录远程委派引用。详见[Skill + CLI 能力注入架构](../../docs/zh-CN/architecture/skill-cli-system.md)。
@@ -265,13 +280,19 @@ Host 不施加 Host 级、执行器级或工作区级的并发上限：交互式
 
 ## Agent 软件、账号、SecretVault 与扩展
 
+Windows 上，Host 在应用账号隔离前确定安装目录。版本检查、PTY 登录、协议登录、额度查询、会话与恢复共用 [Agent 启动规则](../../packages/agents/README.zh-CN.md)。账号操作只从执行器默认绑定读取自定义程序路径。隔离主目录同时重定向 HOME、USERPROFILE、APPDATA 和 LOCALAPPDATA。发现目录初始化失败时等待并发写入结束再清理，并把失败阶段显示在就绪消息中。Windows CI 运行启动、隔离和 ConPTY 登录回归。
+
 在 macOS 上，Host 会记录每次探测使用的登录会话。登录会话变更后，Host 会立即安排复查失败、要求登录或目录为空的结果，无需等待上次的冷却期。已验证的模型目录仅在原账号范围内保留。Host 会取消过时的探测并关闭空闲原生会话，正在执行的回合继续运行。
 
 `GET /api/usage/quotas` 在与用量汇总相同的读权限下返回各账号的独立配额。两项读取均聚合原生账号、隔离配置档、网关订阅、Vault 元数据与近期原生配额快照，但纯配额接口跳过轮次、费用与预算聚合以降低开销。
 
 针对同一隔离账号配置档的并发探测会共享同一次原生探测；Host 在保存账号摘要前会复核该配置档依然存在且与被探测配置一致。
 
+隔离账号登录结束后，Host 会让旧检测失效，重新检查选定档案。检测失败或结果不确定时，不会确认登录成功。默认 CLI 账号未登录时，已验证且可用的隔离账号仍可发起对话。指定档案缺失或与 Agent 不匹配时，Host 会停止派发，避免使用其他账号。
+
 Agent 软件管理（`GET/POST /api/agent-software*`）、自定义 ACP 注册（`GET/POST /api/custom-agents`、`PUT/DELETE /api/custom-agents/:id`、`POST /api/custom-agents/test`）以及官方 ACP Registry 浏览与安装（`GET /api/acp-registry`、`POST /api/acp-registry/install`）均要求通过回环 `Ramulus-Host` 操作者令牌或持有 `manage_software` 权限的已配对远程设备授权访问。自定义 ACP 定义持久化于 SQLite `host_kv`（`custom_acp_agents`），实时注册进 `HostExtensions` 与 `Executors`，将疑似密钥的环境变量值自动登记进输出脱敏器，并将官方 ACP Registry 目录在磁盘缓存 6 小时（支持离线陈旧缓存回退）。软件安装默认采用官方全局原生通道（`native_default`），同时支持可选的 `ramulus_managed` 沙箱策略（位于 `host/executors`，支持原子切换、版本回滚与卸载）；升级沿检测到的安装来源就地执行，并支持 `whenIdle: true`（`queued_until_idle`）。实时阶段进度与脱敏日志通过临时 SSE `event: software` 帧推送。
+
+安装或升级后，Host 会验证实际生效的命令。若可执行文件延迟替换，会重新查找命令并读取版本。版本检查失败时最多复用同渠道六小时内的结果，保留原检查时间。升级用户主目录中归该用户所有的原生可执行文件时，Host 会暂存一份副本。升级失败且原文件缺失时，Host 会恢复原文件，不覆盖已有文件。如果文件已变更，日志会标明保留副本的位置。该保护只覆盖可执行文件。包管理器、系统安装和符号链接沿用各自的恢复方式。托管版本升级时会保留上次选中的版本以供回滚。
 
 账号、Host `SecretVault`（`/api/vault/*`）、可选隔离配置档（`/api/profiles*`）、认证绑定（`/api/bindings*`）与统一四通道 `AuthSession`（`/api/auth-sessions*`，含白名单 Auth PTY 与防 SSRF 回环回调中继）要求回环 `Ramulus-Host` 令牌或持有 `manage_auth` 权限的远程设备授权。加密密钥存储于 `<dataDir>/vault.enc`（权限 `0o600`，AES-256-GCM），由 macOS Keychain / Linux Secret Service / 环境变量主密钥 / `0600` 密钥文件回退保护，并动态注册至密钥脱敏器。登录回调仅可转发至当前登录流程已声明的回环端口。会话结束时，Host 清除终端回放、登录链接和设备码，保留结果供重连查询。本机 AI 服务发现仅探测 `127.0.0.1`（Magpie、Ollama、LM Studio），单次探测预算为 600 ms。
 
@@ -279,7 +300,7 @@ Claude Code 登录使用原生 `claude auth login` 命令。仅明确选择订�
 
 Computer 媒体通道消费一次性 WebRTC 升级票据前核验当前设备授权和会话。打洞直连和仅用 TURN 的托管中继各自需要 Host 与观看端同意。TURN 还需要 Host 请求签名和有效账号权益。详见 [Viewer 串流](../../docs/zh-CN/architecture/viewer-streaming.md)。
 
-Host 在组合根中注册带版本的 Agent 与 Computer 扩展。在 macOS、Windows 与 Linux 上，内置的 Ramulus Computer 扩展（`id: "computer"`）连接到桌面端内嵌的 `ramulus-computer` 守护进程套接字（`RAMULUS_COMPUTER_SOCKET`），或按顺序解析 `RAMULUS_COMPUTER_BIN` / 仓库构建的 `native/computer` 二进制 / PATH 上的 `ramulus-computer`，并向已认证的本机操作者提供窗口查看器服务。详见 [Host 扩展](../../docs/zh-CN/architecture/host-extensions.md) 与 [Ramulus Computer 电脑控制体系](../../docs/zh-CN/architecture/computer-control.md)。
+Host 在组合根中注册带版本的 Agent 与 Computer 扩展。在 macOS、Windows 与 Linux 上，内置的 Ramulus Computer 扩展（`id: "computer"`）连接到桌面端内嵌的 `ramulus-computer` 守护进程套接字（`RAMULUS_COMPUTER_SOCKET`），或按顺序解析 `RAMULUS_COMPUTER_BIN` / 仓库构建的 `native/computer` 二进制 / PATH 上对应渠道的命令（Nightly 使用 `ramulus-computer-nightly`，Stable 和 Beta 使用 `ramulus-computer`），并向已认证的本机操作者提供窗口查看器服务。详见 [Host 扩展](../../docs/zh-CN/architecture/host-extensions.md) 与 [Ramulus Computer 电脑控制体系](../../docs/zh-CN/architecture/computer-control.md)。
 
 底层 Computer 输入仅接受当前持有该会话控制租约的操作方。人类控制者需传入显式接管后获得的租约 ID；经授权的 Agent 在未传租约 ID 时，Host 会按既定策略自动代为申请。
 

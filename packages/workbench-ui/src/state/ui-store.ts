@@ -1012,6 +1012,8 @@ export interface UiState {
   selectedCompanionRef: CompanionRef | null;
   /** Session-only: turn whose detail page is open in the Companion right sidebar. */
   companionPeekRunId: string | null;
+  /** One-shot request from a chat card to reveal a Worker in Work. */
+  companionWorkerTarget: { companionId: string; workerId: string } | null;
   /** Addressed by the same Host-scoped companion ID as its conversation draft. */
   companionTalkTargets: Record<string, string | null>;
   /** Browsing the notes never retargets a conversation. */
@@ -1044,6 +1046,8 @@ export interface UiState {
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
   settingsTarget: string | null;
+  /** One-shot request from Accounts. Scoped to a draft and never persisted. */
+  draftAccountRequest: { key: string; executor: string; hostKey: string; profileId: string | null } | null;
   /** Session-only: open command palette mode. */
   palette: "command" | "file" | "content" | null;
   /** Session-only: explicit target pane when the palette was opened from a pane's `+` or empty-split surface. */
@@ -1827,6 +1831,7 @@ type ExcludedUiKeys =
   | "draftMaterials"
   | "newDraftStash"
   | "companionPeekRunId"
+  | "companionWorkerTarget"
   | "nav"
   | "sheet"
   | "rightSheet"
@@ -1839,6 +1844,7 @@ type ExcludedUiKeys =
   | "mobileScopeAll"
   | "settings"
   | "settingsTarget"
+  | "draftAccountRequest"
   | "palette"
   | "palettePaneId"
   | "cheatsheet"
@@ -2116,6 +2122,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           }
         : null,
     companionPeekRunId: null,
+    companionWorkerTarget: null,
     matterPreview: Object.fromEntries(
       Object.entries(p.matterPreview ?? {}).filter(([, v]) => typeof v === "string" || v === null),
     ),
@@ -2212,6 +2219,7 @@ export function createUiStore(
     planSubmissions: {},
     workspaceRegistration: null,
     comp: {},
+    draftAccountRequest: null,
     fileSrc: {},
     terms: {},
     browsers: {},
@@ -2220,6 +2228,7 @@ export function createUiStore(
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
+    companionWorkerTarget: null,
     companionTalkTargets: {},
     matterPreview: {},
     plansSourceFilter: "all",

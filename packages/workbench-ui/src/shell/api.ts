@@ -10,10 +10,12 @@ import {
 } from "../companion/keys.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
+import { isVirtualFileRoot } from "../model/file-reference.ts";
 import type { WorkbenchPlatform } from "../platform.ts";
 import type { SettingPageId } from "../settings/registry.ts";
 import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
 import { revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import type { NativeExecutor } from "../state/executor-names.ts";
 import {
   activeKey,
   adjacentPanes,
@@ -57,6 +59,7 @@ import {
   type UiStore,
 } from "../state/ui-store.ts";
 import type { Overlays } from "../ui/overlays.tsx";
+import { exitFullscreen, fullscreenElement } from "../workbench/preview/video-fullscreen.ts";
 import {
   computeSeats,
   currentFormTier,
@@ -118,7 +121,7 @@ export interface ShellApi {
 }
 
 export interface WorkbenchActions {
-  newAgent(ws?: string | null, opts?: { paneId?: string }): void;
+  newAgent(ws?: string | null, opts?: { paneId?: string; executor?: NativeExecutor }): void;
   newTerminal(ws?: string | null, opts?: { paneId?: string }): void;
   newBrowser(
     ws?: string | null,
@@ -780,7 +783,8 @@ export function createShellApi(o: {
           allowBeside ||
           manualTarget ||
           Boolean(besideOpt && ws && ws === focusedWorkspace));
-      const nextWs = ws && ws !== current.ws && !keepCurrentGroup ? ws : current.ws;
+      // Keep the file's virtual root in its tab key, never in the workspace selection.
+      const nextWs = ws && !keepCurrentGroup && !isVirtualFileRoot(ws) ? ws : current.ws;
       const sameMountedStage =
         current.dest === dest &&
         (dest !== "workbench" || nextWs === current.ws) &&
@@ -870,7 +874,7 @@ export function createShellApi(o: {
                     : null,
               }
             : {}),
-          ...(ws && ws !== s.ws && !keepCurrentGroup ? { ws, inspectedWorktreeId: null } : {}),
+          ...(nextWs !== s.ws ? { ws: nextWs, inspectedWorktreeId: null } : {}),
           ...(matchedCompanion
             ? {
                 selectedCompanionRef: {
@@ -1517,10 +1521,19 @@ export function createShellApi(o: {
       return true;
     },
     handleBackNavigation() {
-      // 1. Lightbox or custom fullscreen overlay
+      // 1. Leave video fullscreen before dismissing its viewer or navigating the underlying conversation.
       if (typeof document !== "undefined") {
-        const lightbox = document.querySelector(".img-lightbox");
-        if (lightbox) {
+        if (
+          fullscreenElement(document)?.matches(".preview-video-shell, iframe.genui-frame, iframe.genui-modal-frame")
+        ) {
+          void exitFullscreen(document).catch(() => o.overlays.toast(o.t("fullscreen.failed"), { kind: "err" }));
+          return true;
+        }
+        if (
+          document.querySelector(
+            ".preview-video-shell[popover], .img-lightbox, .att-preview-backdrop, [data-media-preview-modal=true], .genui-modal",
+          )
+        ) {
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
           return true;
         }
