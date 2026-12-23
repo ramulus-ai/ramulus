@@ -98,6 +98,7 @@ import {
   isSystemPermissionId,
   MACOS_SYSTEM_PRIVACY_URLS,
 } from "./system-permissions.ts";
+import { installOverlayMenu, titleBarOverlay } from "./title-bar-overlay.ts";
 import { createDesktopTrayController, type DesktopTrayController, type DesktopTrayLocalHostNotice } from "./tray.ts";
 import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts";
 import { createDesktopUpdaterController } from "./updater.ts";
@@ -107,6 +108,7 @@ import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
 // A locally packaged preview shares the app identity, but must leave the
 // installed app's URL handler, login item and updater alone.
 const localPreview = process.env.RAMULUS_LOCAL_PREVIEW === "1";
+const useTitleBarOverlay = process.platform === "win32" || process.platform === "linux";
 // Resolve the installation identity before resolving paths or acquiring Electron's instance lock.
 const APP_VERSION = typeof app.getVersion === "function" ? app.getVersion() : "0.0.0";
 const DESKTOP_DISTRIBUTION = resolveDesktopDistribution({
@@ -1640,6 +1642,9 @@ handle("ramulus:set-window-zoom", (win, factor: unknown, headerHeight?: unknown)
     typeof headerHeight === "number" && Number.isFinite(headerHeight)
       ? Math.max(32, Math.min(72, Math.round(headerHeight)))
       : 44;
+  if (useTitleBarOverlay && !win.isDestroyed()) {
+    win.setTitleBarOverlay({ height: Math.round(hdr * clamped) });
+  }
   if (process.platform === "darwin" && !win.isDestroyed()) {
     const y = Math.max(8, Math.min(28, Math.round((hdr * clamped - 12) / 2)));
     if (lastWindowButtonY.get(win) !== y) {
@@ -2116,7 +2121,8 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     minWidth: 390,
     minHeight: 560,
     show: false,
-    titleBarStyle: isMac ? "hiddenInset" : "default",
+    titleBarStyle: isMac ? "hiddenInset" : useTitleBarOverlay ? "hidden" : "default",
+    ...(useTitleBarOverlay ? { titleBarOverlay: titleBarOverlay(nativeTheme.shouldUseDarkColors) } : {}),
     trafficLightPosition: { x: 14, y: 16 },
     ...(isMac
       ? {
@@ -2151,6 +2157,9 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     win = new BrowserWindow(baseWindowOptions);
   }
   const contents = win.webContents;
+  if (useTitleBarOverlay) {
+    installOverlayMenu(win, () => Menu.getApplicationMenu()?.popup({ window: win, x: 0, y: 0 }));
+  }
   const registration = content.attach(win, record);
   const tokens = new Set<string>();
   frameTokens.set(contents, tokens);
@@ -2802,6 +2811,11 @@ if (gotSingleInstanceLock) {
       nativeTheme.on("updated", () => {
         const reduced = nativeTheme.prefersReducedTransparency;
         for (const { win } of content.ordered()) windowMaterials.get(win)?.update(reduced);
+      });
+    } else if (useTitleBarOverlay) {
+      nativeTheme.on("updated", () => {
+        const { symbolColor } = titleBarOverlay(nativeTheme.shouldUseDarkColors);
+        for (const { win } of content.ordered()) win.setTitleBarOverlay({ symbolColor });
       });
     }
     if (typeof protocol?.handle === "function") {

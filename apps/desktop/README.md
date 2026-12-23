@@ -31,6 +31,10 @@ Site decisions live in private per-profile files under `browser-permissions/`. F
 
 ### Desktop integration
 
+On Windows and Linux the Workbench shares its header with the window controls. Linux follows the desktop's button placement. Press and release `Alt` on its own to open the application menu. Drag an empty part of the header to move the window. At phone widths, drag the space beside the window buttons above the navigation controls.
+
+Use the right sidebar button in the title bar to show or hide the docked inspector. Linux keeps its tabs above the sidebar, in the same row as on macOS. On Windows the tabs sit inside the sidebar, level with the editor tabs. Hover previews keep their pin button and narrow windows keep the close button in the slide-over panel.
+
 On macOS, use **Window → Move & Resize** or `Fn+Control+←` / `Fn+Control+→` to tile the Workbench where supported. The system manages window placement. `Cmd+W` still closes the active Workbench tab. On Windows and Linux, use the window manager’s shortcuts. Quick Entry defaults to `Option+Space` on macOS and `Ctrl+Alt+Space` on Windows and Linux. Existing `Alt+Space` bindings remain in place. Change them under **Settings → General → Desktop App** to free the window menu shortcut.
 
 The Workbench sends shortcut overrides through the trusted Desktop bridge. Desktop removes obsolete menu accelerators and uses `@ramulus/workbench-ui/shortcuts` to forward matching browser, tab and global actions from embedded pages. Other key combinations stay with the page or system.

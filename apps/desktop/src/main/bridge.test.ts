@@ -44,6 +44,7 @@ const native = vi.hoisted(() => {
     once: vi.fn(),
     loadFile: vi.fn<(path: string) => void>(),
     setWindowButtonPosition: vi.fn<(pos: { x: number; y: number }) => void>(),
+    setTitleBarOverlay: vi.fn(),
     setVibrancy: vi.fn<(type: string | null) => void>(),
     setBackgroundColor: vi.fn<(color: string) => void>(),
     flashFrame: vi.fn(),
@@ -422,6 +423,19 @@ describe("Desktop renderer bridge", () => {
     }
   });
 
+  it("overlays caption buttons on Windows and Linux and keeps the macOS inset", () => {
+    const [options] = native.createWindow.mock.calls[0] ?? [];
+    if (process.platform === "win32" || process.platform === "linux") {
+      expect(options).toMatchObject({
+        titleBarStyle: "hidden",
+        titleBarOverlay: { color: "#00000000", symbolColor: "#000000", height: 44 },
+      });
+    } else {
+      expect(options).not.toHaveProperty("titleBarOverlay");
+      expect(options).toHaveProperty("titleBarStyle", process.platform === "darwin" ? "hiddenInset" : "default");
+    }
+  });
+
   it("names the application and scopes both Electron data paths to the selected product home", () => {
     expect(native.setName).toHaveBeenCalledExactlyOnceWith("Ramulus");
     expect(native.setPath.mock.calls).toEqual([
@@ -674,6 +688,8 @@ describe("Desktop renderer bridge", () => {
     await expect(native.invoke("ramulus:set-window-zoom", 1.5, 44)).resolves.toBe(1.5);
     if (process.platform === "darwin") {
       expect(native.win.setWindowButtonPosition).toHaveBeenCalledWith({ x: 14, y: 27 });
+    } else if (process.platform === "win32" || process.platform === "linux") {
+      expect(native.win.setTitleBarOverlay).toHaveBeenCalledWith({ height: 66 });
     }
     await expect(native.invoke("ramulus:set-window-zoom", "bad")).rejects.toThrow("Invalid window zoom factor");
   });
