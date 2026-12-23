@@ -6,7 +6,7 @@ import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { marked } from "marked";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown, stabilizeStreamingMarkdown } from "./markdown.tsx";
-import { FlipList } from "./shell/SidebarPrimitives.tsx";
+import { FlipList, SidebarCollapse } from "./shell/SidebarPrimitives.tsx";
 import { place } from "./ui/overlays.tsx";
 import { RangeSlider } from "./ui/RangeSlider.tsx";
 import { useCompactComposer } from "./workbench/use-compact-composer.ts";
@@ -105,6 +105,87 @@ describe("Markdown & streaming stability", () => {
 });
 
 describe("Files, Previews, and Shell UI jitter guards", () => {
+  it("skips idle disclosure timers and reuses the branch while its entrance advances", () => {
+    vi.useFakeTimers();
+    try {
+      const branch = vi.fn(() => <span>Nested</span>);
+      const { container, rerender } = render(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      expect(branch).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      rerender(<SidebarCollapse open>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(80);
+      });
+      expect(container.querySelector(".sb-collapse")?.getAttribute("data-open")).toBe("true");
+      expect(branch).toHaveBeenCalledTimes(1);
+      rerender(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      rerender(<SidebarCollapse open>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toBe("Nested");
+      rerender(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reads FLIP positions only for reorders and animates rows crossing the viewport", () => {
+    const original = Element.prototype.animate;
+    const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    Element.prototype.animate = animate;
+    let spacing = 36;
+    const offsets = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return [...this.parentElement!.children].indexOf(this) * spacing;
+    });
+    const list = (keys: string[]) => (
+      <div className="sbb">
+        <FlipList orderKey={keys.join("|")}>
+          {keys.map((key) => (
+            <div key={key} data-flip-key={key} />
+          ))}
+        </FlipList>
+      </div>
+    );
+    try {
+      const { container, rerender } = render(list(["a", "b", "c", "d"]));
+      rerender(list(["a", "b", "c", "d"]));
+      expect(offsets).not.toHaveBeenCalled();
+      vi.spyOn(container.querySelector(".sbb")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
+      for (const node of container.querySelectorAll<HTMLElement>("[data-flip-key]")) {
+        vi.spyOn(node, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, node.offsetTop, 200, 32));
+      }
+      rerender(list(["b", "a", "d", "c"]));
+      expect(animate).toHaveBeenCalledTimes(2);
+      expect(animate).toHaveBeenCalledWith(
+        [{ transform: "translateY(36px)" }, { transform: "translateY(0)" }],
+        expect.anything(),
+      );
+      expect(animate).toHaveBeenCalledWith(
+        [{ transform: "translateY(-36px)" }, { transform: "translateY(0)" }],
+        expect.anything(),
+      );
+      // An expanded branch changes the pitch without changing order. A
+      // distant item must arrive by fading in, not obscure the old row.
+      spacing = 600;
+      animate.mockClear();
+      rerender(list(["a", "b", "d", "c"]));
+      expect(animate).toHaveBeenCalledTimes(1);
+      expect(animate).toHaveBeenCalledWith(
+        [{ opacity: 0 }, expect.objectContaining({ opacity: 0 }), { opacity: 1 }],
+        expect.anything(),
+      );
+    } finally {
+      Element.prototype.animate = original;
+    }
+  });
+
   it("keeps FlipList deltas scroll-invariant by measuring container-relative offsetTop", () => {
     const animateCalls: Array<{ key: string; keyframes: Keyframe[] }> = [];
     const origAnimate = Element.prototype.animate;

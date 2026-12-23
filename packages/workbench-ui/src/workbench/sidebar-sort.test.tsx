@@ -5,10 +5,12 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
+import * as icons from "../icons.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import * as avatars from "../ui/EntityAvatar.tsx";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
 import { RECENT_SORT_HOVER_RELEASE_MS, RECENT_SORT_REFRESH_MS } from "./use-settled-recent.ts";
@@ -113,6 +115,7 @@ function createReactiveHostStore(seed: {
       return () => listeners.delete(fn);
     },
     command: vi.fn(),
+    loadConversation: vi.fn(),
     stop: vi.fn(),
   } as unknown as HostStore;
 
@@ -220,6 +223,79 @@ afterEach(() => {
 });
 
 describe("Workbench sidebar connectors", () => {
+  it("prefetches once on real hover and on primary press, skipping scroll, swipes and row actions", () => {
+    vi.useFakeTimers();
+    const { container, store, unmount } = renderSidebar([makeAgent({ id: "a", title: "Review" })]);
+    const row = container.querySelector<HTMLElement>(".row.agent")!;
+    const list = container.querySelector<HTMLElement>(".sbb")!;
+    const action = row.querySelector<HTMLElement>(".hov button")!;
+    const move = (target = row, buttons = 0) => fireEvent.pointerMove(target, { pointerType: "mouse", buttons });
+    const dwell = () =>
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+    move();
+    fireEvent.scroll(list);
+    dwell();
+    fireEvent.pointerOver(row, { pointerType: "mouse" });
+    dwell();
+    move(row, 1);
+    dwell();
+    move();
+    fireEvent.pointerLeave(row);
+    dwell();
+    fireEvent.pointerDown(row, { pointerType: "touch", button: 0 });
+    fireEvent.pointerCancel(row, { pointerType: "touch" });
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 2 });
+    move();
+    move(action);
+    fireEvent.pointerDown(action, { pointerType: "mouse", button: 0 });
+    dwell();
+    expect(store.loadConversation).not.toHaveBeenCalled();
+
+    move();
+    move();
+    dwell();
+    move();
+    dwell();
+    expect(store.loadConversation).toHaveBeenCalledTimes(1);
+    expect(store.loadConversation).toHaveBeenCalledWith("a", { silent: true, prefetch: true, intent: "hover" });
+    fireEvent.pointerLeave(row);
+    move();
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 0 });
+    expect(store.loadConversation).toHaveBeenLastCalledWith("a", { silent: true, prefetch: true, intent: "commit" });
+    dwell();
+    move();
+    unmount();
+    dwell();
+    expect(store.loadConversation).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps workspace rows stable on an unread update and refreshes the affected count and disclosure", () => {
+    const agent = makeAgent({ id: "a", title: "Review" });
+    const avatar = vi.spyOn(avatars, "WorkspaceAvatar");
+    try {
+      const { container, setAgents } = renderSidebar([agent], [], (root) => [
+        root,
+        { ...root, id: "w-2", name: "Two", path: "/other" },
+      ]);
+      const first = container.querySelector<HTMLElement>('[data-node="w:w-1"]')!;
+      expect(first.querySelector(".ws-count")?.textContent).toBe("1");
+      avatar.mockClear();
+      act(() => setAgents([{ ...agent, unread: true }]));
+      expect(avatar).not.toHaveBeenCalled();
+      act(() => setAgents([agent, makeAgent({ id: "b", title: "Second" })]));
+      expect(avatar.mock.calls.map(([props]) => props.workspace.id)).toEqual(["w-1"]);
+      expect(first.querySelector(".ws-count")?.textContent).toBe("2");
+      fireEvent.click(first.querySelector(".row-chev")!);
+      expect(first.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(first.querySelector(".row-chev")!);
+      expect(first.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      avatar.mockRestore();
+    }
+  });
+
   it("returns to the unfiltered project list position after a short search", () => {
     const { container, ui } = renderSidebar([makeAgent({ id: "a", title: "Review" })]);
     const list = container.querySelector<HTMLElement>(".sbb")!;
@@ -283,6 +359,52 @@ describe("Workbench sidebar connectors", () => {
     expect(rows()[1]?.querySelector('.guide.up.end[data-g="2"]')).toBeTruthy();
   });
 
+  it("lights later worktree siblings through a nested branch and clears the path at the next family", () => {
+    const { container } = renderSidebar(
+      [
+        makeAgent({ id: "a", title: "Review", workspaceId: "right" }),
+        makeAgent({ id: "b", title: "Other", workspaceId: "other" }),
+      ],
+      [],
+      (root) => {
+        const git = {
+          repoKey: "family",
+          gitCommonDir: "/repo/.git",
+          primaryPath: root.path,
+          headCommit: "abc1234",
+          detached: false,
+        };
+        const child = (id: string, parent: string) => ({
+          ...root,
+          id,
+          name: id,
+          git,
+          primary: false,
+          worktree: true,
+          path: `/${id}`,
+          originWorkspaceId: parent,
+        });
+        return [
+          { ...root, git },
+          child("left", root.id),
+          child("nested", "left"),
+          child("right", root.id),
+          { ...root, id: "other", path: "/other" },
+        ];
+      },
+    );
+    const guide = (id: string) => container.querySelector(`[data-node="w:${id}"] .guide[data-g="2"][data-path]`);
+    fireEvent.click(container.querySelector('[data-node="a:a"]')!);
+    expect(guide("left")).toBeTruthy();
+    expect(guide("nested")).toBeTruthy();
+    expect(guide("right")).toBeTruthy();
+    fireEvent.click(container.querySelector('[data-node="a:b"]')!);
+    expect(guide("left")).toBeNull();
+    expect(guide("nested")).toBeNull();
+    expect(guide("right")).toBeNull();
+    expect(container.querySelector('[data-node="w:nested"] .guide[data-g="2"]')).toBeTruthy();
+  });
+
   it("keeps an unavailable workspace's notice connected to its remaining session", () => {
     const browser = makeBrowserSession({ id: "br-live", name: "Preview", ownerKind: "user", agentId: null });
     const { container } = renderSidebar([], [browser], (root) => [{ ...root, unavailable: "Offline" }]);
@@ -292,6 +414,48 @@ describe("Workbench sidebar connectors", () => {
 });
 
 describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () => {
+  it("redraws only the changed row and keeps keyboard moves bound to the latest siblings", () => {
+    const first = makeAgent({ id: "first", title: "First", createdAt: 3, pinned: true });
+    const middle = makeAgent({ id: "middle", title: "Middle", createdAt: 2 });
+    const last = makeAgent({ id: "last", title: "Last", createdAt: 1 });
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      const { container, setAgents, rootAgentIds } = renderSidebar([first, middle, last]);
+      const row = container.querySelector<HTMLElement>('[data-node="a:middle"]')!;
+      mark.mockClear();
+      const unread = { ...last, unread: true, state: "done" as const };
+      act(() => setAgents([first, middle, unread]));
+      expect(container.querySelector('[data-node="a:last"]')?.classList.contains("is-unread")).toBe(true);
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([unread]);
+
+      // Replacing the following sibling leaves the middle row in the same position.
+      const replacement = makeAgent({ id: "replacement", title: "Replacement", createdAt: 1 });
+      mark.mockClear();
+      act(() => setAgents([first, middle, replacement]));
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([replacement]);
+      fireEvent.keyDown(row, { key: "ArrowDown", altKey: true });
+      expect(rootAgentIds()).toEqual(["first", "replacement", "middle"]);
+    } finally {
+      mark.mockRestore();
+    }
+  });
+
+  it("keeps unaffected sibling rows mounted and memoized when a late conversation is pinned", () => {
+    const agents = Array.from({ length: 30 }, (_, i) =>
+      makeAgent({ id: String(i), title: String(i), createdAt: 100 - i }),
+    );
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      const { setAgents, rootAgentIds } = renderSidebar(agents);
+      mark.mockClear();
+      act(() => setAgents(agents.map((a) => (a.id === "24" ? { ...a, pinned: true } : a))));
+      expect(rootAgentIds()[0]).toBe("24");
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([expect.objectContaining({ id: "24" })]);
+    } finally {
+      mark.mockRestore();
+    }
+  });
+
   it("defaults to created sort order (newest created first) and lists created first in the sort menu", async () => {
     const { rootAgentIds } = renderSidebar([
       makeAgent({ id: "a-old-hot", title: "Old Hot", createdAt: 100, updatedAt: 9_000 }),
@@ -529,6 +693,24 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     act(() => setAgents([parent, ...done, ...priority, child("delegated", 16, { nativeSubagent: null })]));
     for (const agent of priority) expect(shown()).toContain(`a:${agent.id}`);
     expect(container.querySelector('[data-node="a:delegated"]')).toBeTruthy();
+  });
+
+  it("updates a collapsed session badge only when its summary changes", () => {
+    const agent = makeAgent({ id: "a-1", title: "Review" });
+    const browser = makeBrowserSession({ id: "b-1", name: "Preview" });
+    const { container, setBrowserSessions } = renderSidebar([agent], [browser]);
+    const row = container.querySelector(".row.agent")!;
+    fireEvent.click(row.querySelector(".row-chev")!);
+    expect(row.querySelector(".sb-agent-sess-badge")?.textContent).toBe("1");
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      act(() => setBrowserSessions([{ ...browser, title: "New page" }]));
+      expect(mark).not.toHaveBeenCalled();
+      act(() => setBrowserSessions([browser, { ...browser, id: "b-2" }]));
+      expect(row.querySelector(".sb-agent-sess-badge")?.textContent).toBe("2");
+    } finally {
+      mark.mockRestore();
+    }
   });
 
   it("keeps a manually closed branch closed when native work starts", () => {

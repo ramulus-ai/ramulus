@@ -32,6 +32,7 @@ export interface TreeRowProps {
   onToggle?: () => void;
   onOpen?: () => void;
   onPointerEnter?: (event: RPointerEvent<HTMLDivElement>) => void;
+  onPointerMove?: (event: RPointerEvent<HTMLDivElement>) => void;
   onPointerLeave?: (event: RPointerEvent<HTMLDivElement>) => void;
   onPointerDown?: (event: RPointerEvent<HTMLDivElement>) => void;
   id?: ReactNode;
@@ -286,9 +287,16 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
         return;
       longPress.onPointerDown(event);
     },
+    onPointerMove: p.onPointerMove
+      ? (event: RPointerEvent<HTMLDivElement>) => {
+          p.onPointerMove?.(event);
+          if (hasLongPress || canTouchDrag) longPress.onPointerMove(event);
+        }
+      : hasLongPress || canTouchDrag
+        ? longPress.onPointerMove
+        : undefined,
     ...(hasLongPress || canTouchDrag
       ? {
-          onPointerMove: longPress.onPointerMove,
           onPointerUp: longPress.onPointerUp,
           onPointerCancel: longPress.onPointerCancel,
         }
