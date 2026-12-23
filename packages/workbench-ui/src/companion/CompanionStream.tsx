@@ -80,6 +80,7 @@ import { observeThreadTouch } from "../workbench/thread-touch.ts";
 import { hasRichUserMarkdown, UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { useMessageTap } from "../workbench/use-message-tap.ts";
 import { useNow } from "../workbench/use-now.ts";
+import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 import {
   CompanionArtifactPreviewModal,
   classifyCompanionArtifactPreview,
@@ -100,6 +101,7 @@ import { resolveCompanionBubbleTone } from "./companion-bubble-tone.ts";
 import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companion-failure.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
+import { createTailMotion } from "./companion-tail-motion.ts";
 import { companionReplyKey } from "./companion-transcript.ts";
 import { formatShortDuration, turnActionKey } from "./display-status.ts";
 import { openCompanionMessageRef } from "./open-ref.ts";
@@ -1501,11 +1503,16 @@ export const CompanionStream = memo(function CompanionStream({
   const cssZoomRef = useRef(cssZoom);
   cssZoomRef.current = cssZoom;
   const atBottomRef = useRef(atBottom);
+  const [tailMotion] = useState(createTailMotion);
   const following = atBottom && !hasNewer && scrollAnchorSeq === null;
-  const setFollowing = useCallback((next: boolean) => {
-    atBottomRef.current = next;
-    setAtBottom(next);
-  }, []);
+  const setFollowing = useCallback(
+    (next: boolean) => {
+      if (!next) tailMotion.cancel();
+      atBottomRef.current = next;
+      setAtBottom(next);
+    },
+    [tailMotion],
+  );
   const listRef = useRef<HTMLDivElement>(null);
   const innerRef = useRef<HTMLDivElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
@@ -1542,7 +1549,7 @@ export const CompanionStream = memo(function CompanionStream({
       }
       if (scroller.clientHeight <= 0) return;
       const visualOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current + scroller.scrollTop));
+      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current - tailMotion.offset + scroller.scrollTop));
       marginMeasuredRef.current = { cssZoom: cssZoomRef.current, hasOlder };
       setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
     };
@@ -1573,7 +1580,7 @@ export const CompanionStream = memo(function CompanionStream({
       stopKeyboardAnim();
       ro.disconnect();
     };
-  }, [cssZoom, hasOlder, items.length, tabHidden]);
+  }, [cssZoom, hasOlder, items.length, tabHidden, tailMotion]);
 
   const scrollToFn = useCallback<typeof elementScroll>((offset, options, instance) => {
     const now = Date.now();
@@ -1774,24 +1781,70 @@ export const CompanionStream = memo(function CompanionStream({
   // The tail flows in normal layout. Never use a stale estimate as a height
   // floor after a receipt replaces the outbox or a tall row gets shorter.
   const mountedTail = lastRow?.index === items.length - 1;
-  const pinCommittedTail = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null || el.clientHeight <= 0)
-      return;
-    const bottom = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (bottom - el.scrollTop > 1) {
-      const now = Date.now();
-      programmaticScrollAtRef.current = now;
-      markThreadScrollWrite(el, now);
-      el.scrollTop = bottom;
-    }
-    prevScrollTopRef.current = el.scrollTop;
-  }, [hasNewer, scrollAnchorSeq, tabHidden]);
+  const lastViewportHeight = useRef(0);
+  const pinCommittedTail = useCallback(
+    (growth?: "line" | "outbox" | "reply") => {
+      const el = scrollRef.current;
+      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null || el.clientHeight <= 0)
+        return;
+      const height = el.clientHeight;
+      const folding = height > lastViewportHeight.current && lastViewportHeight.current > 0;
+      lastViewportHeight.current = height;
+      const bottom = Math.max(0, el.scrollHeight - height);
+      const top = el.scrollTop;
+      if (bottom - top > 1) {
+        const now = Date.now();
+        programmaticScrollAtRef.current = now;
+        markThreadScrollWrite(el, now);
+        el.scrollTop = bottom;
+        const inner = innerRef.current;
+        if (growth && inner && !isKeyboardAnimating() && !isComposerMorphing() && !prefersReducedMotion()) {
+          // The browser can clamp scrollTop partway through clearing a tall
+          // editor. Only offset the net displacement since the previous frame.
+          const distance = el.scrollTop - Math.max(top, prevScrollTopRef.current);
+          const inserted =
+            growth === "reply"
+              ? listRef.current?.lastElementChild
+              : growth === "outbox"
+                ? inner.querySelector(".companion-outbox-entry:last-child")
+                : null;
+          if (distance > 0)
+            tailMotion.grow(inner, distance, folding, inserted instanceof HTMLElement ? inserted : null);
+        }
+      }
+      prevScrollTopRef.current = el.scrollTop;
+    },
+    [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
+  );
 
   // Measure once after React commits, including same-count streaming edits.
   // ResizeObserver shares the same idempotent write for later media/dock changes.
+  const previousTail = useRef<{ message: CompanionPublicMessage | undefined; pending: string | undefined } | null>(
+    null,
+  );
   // biome-ignore lint/correctness/useExhaustiveDependencies: these commits can change the rendered tail
-  useLayoutEffect(pinCommittedTail, [pinCommittedTail, following, items, visibleOutbox, permissions, totalVirtualSize]);
+  useLayoutEffect(() => {
+    const message = messages.at(-1);
+    const pending = visibleOutbox.at(-1)?.commandId;
+    const prev = previousTail.current;
+    let growth: "line" | "outbox" | "reply" | undefined;
+    if (prev && pending && pending !== prev.pending) growth = "outbox";
+    else if (prev && !pending && message?.role === "companion") {
+      if (message.seq > (prev.message?.seq ?? 0)) growth = "reply";
+      else if (message.messageId === prev.message?.messageId && message.text !== prev.message.text) growth = "line";
+    }
+    pinCommittedTail(growth);
+    previousTail.current = following && !tabHidden ? { message, pending } : null;
+  }, [pinCommittedTail, following, tabHidden, items, messages, visibleOutbox, permissions, totalVirtualSize]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a hidden or replaced transcript must start at rest
+  useLayoutEffect(
+    () => () => {
+      tailMotion.cancel();
+      previousTail.current = null;
+      lastViewportHeight.current = 0;
+    },
+    [companion.companionId, tabHidden, tailMotion],
+  );
 
   const syncScrollEdges = useCallback((el: HTMLDivElement | null) => {
     const wrap = wrapRef.current;
@@ -1869,9 +1922,13 @@ export const CompanionStream = memo(function CompanionStream({
     windowForeground,
   ]);
 
+  // Updating a single streamed line must not change every memoized row's
+  // navigation callback. Resolve the target against the latest projection.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const jumpToMessageById = useCallback(
     (messageId: string) => {
-      const idx = items.findIndex((it) => it.kind === "message" && it.message.messageId === messageId);
+      const idx = itemsRef.current.findIndex((it) => it.kind === "message" && it.message.messageId === messageId);
       if (idx < 0) return;
       setFollowing(false);
       virtualizer.scrollToIndex(idx, { align: "center" });
@@ -1879,7 +1936,7 @@ export const CompanionStream = memo(function CompanionStream({
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = setTimeout(() => setHighlightedMsgId(null), 1800);
     },
-    [items, setFollowing, virtualizer],
+    [setFollowing, virtualizer],
   );
 
   // Navigate once per selected result. Streaming edits must not replay an old search jump.
@@ -1916,8 +1973,6 @@ export const CompanionStream = memo(function CompanionStream({
     }
   }, [items, scrollAnchorSeq, setScrollAnchorSeq, setFollowing, virtualizer]);
 
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
   const pendingScrollAnchorRef = useRef<{ companionId: string; anchor: CompanionSavedScrollAnchor } | null>(null);
   const scrollAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flushPendingScrollAnchor = useCallback(() => {
@@ -1982,7 +2037,11 @@ export const CompanionStream = memo(function CompanionStream({
     const el = scrollRef.current;
     if (!el || tabHidden) return;
     const release = () => {
-      if (atBottomRef.current && el.scrollTop > 0) setFollowing(false);
+      if (!atBottomRef.current || el.scrollTop <= 0) return;
+      // Hand the current visual position to native scrolling before releasing
+      // the offset, otherwise the first upward gesture would move backwards.
+      if (tailMotion.offset > 0) el.scrollTop -= tailMotion.offset;
+      setFollowing(false);
     };
     const onWheel = (event: WheelEvent) => {
       if (event.deltaY < 0 && !event.ctrlKey) release();
@@ -1996,7 +2055,7 @@ export const CompanionStream = memo(function CompanionStream({
       stopTouch();
       el.removeEventListener("wheel", onWheel);
     };
-  }, [api.ui, setFollowing, tabHidden]);
+  }, [api.ui, setFollowing, tabHidden, tailMotion]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -2089,9 +2148,10 @@ export const CompanionStream = memo(function CompanionStream({
   useEffect(
     () =>
       subscribeKeyboardAnimating((moving) => {
-        if (!moving) pinCommittedTail();
+        if (moving) tailMotion.cancel();
+        else pinCommittedTail();
       }),
-    [pinCommittedTail],
+    [pinCommittedTail, tailMotion],
   );
 
   const measureEl = virtualizer.measureElement;

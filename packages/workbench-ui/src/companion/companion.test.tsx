@@ -42,6 +42,7 @@ import { CompanionStream } from "./CompanionStream.tsx";
 import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
+import { createTailMotion } from "./companion-tail-motion.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
 import { companionProgressLabel, companionReplyKey, findCompanionMessageMatches } from "./companion-transcript.ts";
 import {
@@ -2555,7 +2556,7 @@ describe("Companion mode UX overhaul regressions", () => {
   });
 });
 
-describe("CompanionStream auto markRead gating", () => {
+describe("CompanionStream live updates", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -2583,14 +2584,9 @@ describe("CompanionStream auto markRead gating", () => {
     };
   }
 
-  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
-    let focused = false;
-    let visibility: DocumentVisibilityState = "visible";
-    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
-    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
-
+  function liveStream() {
     const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
+    let pushNextMessage!: (msg: CompanionPublicMessage) => void;
 
     function Harness() {
       const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
@@ -2600,7 +2596,7 @@ describe("CompanionStream auto markRead gating", () => {
         makeCompanionMessage(1, "First reply"),
         makeCompanionMessage(2, "Second unread reply"),
       ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
+      pushNextMessage = (msg) => setMsgs((prev) => [...prev.filter((m) => m.messageId !== msg.messageId), msg]);
       if (!summary) return null;
       return (
         <CompanionStream
@@ -2631,6 +2627,129 @@ describe("CompanionStream auto markRead gating", () => {
       );
     }
 
+    return { Harness, onMarkRead, pushNextMessage: (msg: CompanionPublicMessage) => pushNextMessage(msg) };
+  }
+
+  it("keeps the velocity of interrupted line growth and settles without overshoot at either refresh rate", () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    let tick!: FrameRequestCallback;
+    const schedule = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const inner = document.createElement("div");
+    for (const step of [1000 / 60, 1000 / 120]) {
+      const motion = createTailMotion();
+      motion.grow(inner, 20, false);
+      now += 32;
+      tick(now);
+      const moving = motion.offset;
+      const count = schedule.mock.calls.length;
+      motion.grow(inner, 12, false);
+      expect(schedule).toHaveBeenCalledTimes(count);
+      expect(motion.offset).toBeCloseTo(moving + 12);
+      // A new ease from rest would barely move during the next millisecond.
+      now += 1;
+      tick(now);
+      expect(moving + 12 - motion.offset).toBeGreaterThan(0.2);
+      for (let i = 0; i < 40 && motion.offset; i++) {
+        const previous = motion.offset;
+        now += step;
+        tick(now);
+        expect(motion.offset).toBeLessThan(previous);
+        expect(motion.offset).toBeGreaterThanOrEqual(0);
+      }
+      expect(motion.offset).toBe(0);
+      expect(inner.style.translate).toBe("");
+      motion.grow(inner, 400, true);
+      expect(motion.offset).toBe(26);
+      motion.cancel();
+      expect(inner.style.translate).toBe("");
+    }
+  });
+
+  it("uses only the available gap above a new bubble and releases prior virtual rows on interruption", () => {
+    const inner = document.createElement("div");
+    const previous = document.createElement("div");
+    const incoming = document.createElement("div");
+    previous.className = "companion-vrow";
+    incoming.className = "companion-outbox-entry";
+    previous.style.paddingBottom = incoming.style.paddingTop = "10px";
+    inner.append(previous, incoming);
+    document.body.append(inner);
+    const motion = createTailMotion();
+    try {
+      motion.grow(inner, 56, false, incoming);
+      expect(motion.offset).toBe(36);
+      expect(previous.style.translate).toBe("0 14px");
+      expect(incoming.style.translate).toBe("");
+      motion.cancel();
+      expect(previous.style.translate).toBe("");
+      previous.style.paddingBottom = incoming.style.paddingTop = "2px";
+      motion.grow(inner, 56, false, incoming);
+      expect(previous.style.translate).toBe("");
+    } finally {
+      motion.cancel();
+      inner.remove();
+    }
+  });
+
+  it("eases only live growth, cancels on scroll and skips reduced motion", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    let height = 1200;
+
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+      scrollTop: { value: 800, writable: true },
+    });
+    fireEvent.scroll(scroll);
+    const update = (text: string) => act(() => pushNextMessage(makeCompanionMessage(2, text)));
+    // The browser may clamp the offset while a multiline composer folds.
+    scroll.scrollTop = 720;
+    height += 25;
+    update("A longer second line");
+    expect(scroll.scrollTop).toBe(825);
+    expect(inner.style.translate).toBe("0 25px");
+    update("A longer second line");
+    expect(inner.style.translate).toBe("0 25px");
+    height += 25;
+    update("New final line");
+    const offset = Number.parseFloat(inner.style.translate.split(" ")[1]!);
+    expect(offset).toBeGreaterThanOrEqual(25);
+    expect(offset).toBeLessThanOrEqual(36);
+    expect(scroll.scrollTop).toBe(850);
+    fireEvent.wheel(scroll, { deltaY: -15 });
+    expect(inner.style.translate).toBe("");
+    expect(scroll.scrollTop).toBeCloseTo(850 - offset);
+    scroll.scrollTop = 795;
+    fireEvent.scroll(scroll);
+    height += 25;
+    update("While reading");
+    expect(scroll.scrollTop).toBe(795);
+    scroll.scrollTop = 875;
+    fireEvent.scroll(scroll);
+    const query = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((s) =>
+      s.includes("reduced-motion") ? ({ ...query(s), matches: true } as MediaQueryList) : query(s),
+    );
+    height += 25;
+    update("Reduced motion");
+    expect(scroll.scrollTop).toBe(900);
+    expect(inner.style.translate).toBe("");
+  });
+  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
+    let focused = false;
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     const ctx = mountWithShell(() => <Harness />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
@@ -2655,7 +2774,7 @@ describe("CompanionStream auto markRead gating", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Arrived while hidden"));
+      pushNextMessage(makeCompanionMessage(3, "Arrived while hidden"));
     });
     await act(async () => {
       await Promise.resolve();
@@ -2674,48 +2793,7 @@ describe("CompanionStream auto markRead gating", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
-    const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
-
-    function Harness() {
-      const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
-      const stream = useCompanionStream("companion-ramulus");
-      const voice = useCompanionVoice();
-      const [msgs, setMsgs] = useState<CompanionPublicMessage[]>(() => [
-        makeCompanionMessage(1, "Already read"),
-        makeCompanionMessage(2, "Unread while settings open"),
-      ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
-      if (!summary) return null;
-      return (
-        <CompanionStream
-          hostId="local"
-          companion={{ ...summary, lastReadSeq: 1 }}
-          messages={msgs}
-          status="ready"
-          error={null}
-          hasOlder={false}
-          hasNewer={false}
-          loadingOlder={false}
-          loadingNewer={false}
-          loadOlder={stream.loadOlder}
-          loadNewer={stream.loadNewer}
-          reload={stream.reload}
-          scrollAnchorSeq={null}
-          setScrollAnchorSeq={stream.setScrollAnchorSeq}
-          outbox={[]}
-          disconnectNoticeVisible={false}
-          voice={voice}
-          onAnswerChoice={stream.answerChoice}
-          onMarkRead={onMarkRead}
-          onReconcileOutbox={stream.reconcileOutbox}
-          onRetryOutbox={stream.retryOutbox}
-          onDismissOutbox={stream.dismissOutbox}
-          onUsePrompt={() => {}}
-        />
-      );
-    }
-
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     let seededSettings = false;
     const ctx = mountWithShell(({ ui }) => {
       if (!seededSettings) {
@@ -2743,7 +2821,7 @@ describe("CompanionStream auto markRead gating", () => {
       ctx.ui.getState().set(() => ({ onboarding: true }));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Unread during onboarding"));
+      pushNextMessage(makeCompanionMessage(3, "Unread during onboarding"));
     });
     await act(async () => {
       await Promise.resolve();
