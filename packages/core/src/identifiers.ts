@@ -4,7 +4,13 @@
 // Spec: docs/en/architecture/identifiers-and-references.md
 
 import type { CompanionMessageRef } from "./companion.ts";
-import { inferGenuiTitleFromHtml, parseGenuiDirectiveLine, parseGenuiFenceHeader } from "./genui.ts";
+import {
+  type GenuiFenceMeta,
+  genuiFenceHtml,
+  inferGenuiTitleFromHtml,
+  parseGenuiDirectiveLine,
+  parseGenuiFenceHeader,
+} from "./genui.ts";
 import type { ContextRef } from "./orchestration.ts";
 
 /** Built-in Ramulus executor IDs recognized across Host, CLI, Client SDK, and Workbench UI. */
@@ -1749,6 +1755,7 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
     let openFenceLen = 0;
     let activeGenuiTitle: string | null | undefined;
     let activeGenuiSummary: string | null | undefined;
+    let activeGenuiFormat: GenuiFenceMeta["format"] | undefined;
     let activeGenuiLines: string[] | null = null;
 
     for (const line of lines) {
@@ -1758,12 +1765,15 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
         const m = closeRe.exec(trimmed);
         if (m?.[1] && m[1].length >= openFenceLen) {
           if (activeGenuiLines !== null) {
-            const title = activeGenuiTitle ?? inferGenuiTitleFromHtml(activeGenuiLines.join("\n"));
+            const title =
+              activeGenuiTitle ??
+              inferGenuiTitleFromHtml(genuiFenceHtml(activeGenuiFormat, activeGenuiLines.join("\n")));
             const placeholder = formatVisualPlaceholder(title, mode, activeGenuiSummary);
             if (placeholder) out.push(placeholder);
             activeGenuiLines = null;
             activeGenuiTitle = undefined;
             activeGenuiSummary = undefined;
+            activeGenuiFormat = undefined;
           } else {
             out.push(line);
           }
@@ -1790,6 +1800,7 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
           if (fenceMeta) {
             activeGenuiTitle = fenceMeta.title ?? null;
             activeGenuiSummary = fenceMeta.summary ?? null;
+            activeGenuiFormat = fenceMeta.format;
             activeGenuiLines = [];
           } else {
             out.push(line);

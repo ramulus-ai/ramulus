@@ -1,7 +1,11 @@
 // Ramulus GenUI (`ramulus-genui`) shared contracts, directive parser, and constants.
 // Pure rules and schemas only — no Host, SQLite, transport, or UI dependencies.
 import { z } from "zod";
+import { compileGenuiDsl } from "./genui-dsl.ts";
+import { isGenuiHtmlWithinLimit, MAX_GENUI_HTML_BYTES } from "./genui-limits.ts";
 import { Id } from "./model.ts";
+
+export * from "./genui-dsl.ts";
 
 export {
   checkGenuiCompleteness,
@@ -15,7 +19,7 @@ export {
   stabilizeStreamingSvg,
 } from "./genui-stream.ts";
 
-export const MAX_GENUI_HTML_BYTES = 512 * 1024;
+export { isGenuiHtmlWithinLimit, MAX_GENUI_HTML_BYTES };
 export const MAX_GENUI_TITLE_CHARS = 120;
 export const MAX_GENUI_SUMMARY_CHARS = 500;
 export const MAX_GENUI_PER_MESSAGE = 8;
@@ -98,6 +102,8 @@ export interface GenuiFenceMeta {
   kind: GenuiKind;
   libs: GenuiLib[];
   height?: number | undefined;
+  /** `"dsl"` when written as `genui:dsl` / `ramulus-genui:dsl`; compiled to kit HTML before render. */
+  format?: "dsl" | undefined;
 }
 
 const SAFE_GENUI_ID_RE = /^[A-Za-z0-9_~:-]{4,160}$/;
@@ -113,9 +119,9 @@ const HTML_TITLE_PATTERNS: readonly RegExp[] = [
   /<h2\b[^>]*>([\s\S]*?)<\/h2>/i,
 ];
 
-/** Returns true when `html` fits within the shared 512 KiB GenUI payload ceiling. */
-export function isGenuiHtmlWithinLimit(html: string): boolean {
-  return utf8ByteLength(html) <= MAX_GENUI_HTML_BYTES;
+/** Resolve the same fence body for chat, history, copy and export. Plain HTML stays verbatim. */
+export function genuiFenceHtml(format: GenuiFenceMeta["format"], source: string): string {
+  return format === "dsl" ? compileGenuiDsl(source.trim()).html : source;
 }
 
 /** Returns true when a Markdown code-fence info string declares a `genui` or `ramulus-genui` visual block. */
@@ -136,9 +142,13 @@ export function parseGenuiFenceHeader(langRaw: string): GenuiFenceMeta | null {
   if (!m) return null;
 
   let kind: GenuiKind = "custom";
+  let format: "dsl" | undefined;
   if (m[1]) {
-    const colonKind = GenuiKind.safeParse(m[1].toLowerCase());
-    if (colonKind.success) kind = colonKind.data;
+    if (m[1].toLowerCase() === "dsl") format = "dsl";
+    else {
+      const colonKind = GenuiKind.safeParse(m[1].toLowerCase());
+      if (colonKind.success) kind = colonKind.data;
+    }
   }
 
   let title: string | undefined;
@@ -186,6 +196,7 @@ export function parseGenuiFenceHeader(langRaw: string): GenuiFenceMeta | null {
     kind,
     libs,
     ...(height !== undefined ? { height } : {}),
+    ...(format !== undefined ? { format } : {}),
   };
 }
 
@@ -716,7 +727,8 @@ export function extractGenuiFences(markdown: string): ExtractedGenuiFence[] {
 
   const flushActive = () => {
     if (!activeMeta || !activeLines) return;
-    const html = activeLines.join("\n").trim();
+    const raw = activeLines.join("\n").trim();
+    const html = genuiFenceHtml(activeMeta.format, raw);
     if (html && isGenuiHtmlWithinLimit(html)) {
       const inferredTitle = activeMeta.title ?? inferGenuiTitleFromHtml(html) ?? undefined;
       results.push({
