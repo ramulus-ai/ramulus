@@ -15,6 +15,7 @@ import { Icon, type IconName } from "../icons.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 import { getActiveCssZoom } from "./context.ts";
+import { measureAfterLayout } from "./stage-motion.ts";
 import { TreeRails } from "./TreeRow.tsx";
 
 const COLLAPSE_FALLBACK_MS = 250;
@@ -133,6 +134,7 @@ function flipNodes(el: HTMLElement) {
 export class FlipList extends Component<FlipListProps, unknown, Map<string, number> | null> {
   private hostRef = createRef<HTMLDivElement>();
   private activeAnims: Animation[] = [];
+  private cancelMeasure: (() => void) | undefined;
 
   private cancelAnimations() {
     for (const animation of this.activeAnims) animation.cancel();
@@ -140,7 +142,8 @@ export class FlipList extends Component<FlipListProps, unknown, Map<string, numb
   }
 
   override getSnapshotBeforeUpdate(prev: FlipListProps) {
-    if (prev.orderKey === this.props.orderKey) return null;
+    // Several commits before layout share one snapshot of the last painted order.
+    if (prev.orderKey === this.props.orderKey || this.cancelMeasure) return null;
     this.cancelAnimations();
     const el = this.hostRef.current;
     if (!el || typeof el.animate !== "function" || prefersReducedMotion()) return null;
@@ -152,6 +155,13 @@ export class FlipList extends Component<FlipListProps, unknown, Map<string, numb
   override componentDidUpdate(_prev: FlipListProps, _state: unknown, before?: Map<string, number> | null) {
     const el = this.hostRef.current;
     if (!el || !before?.size) return;
+    this.cancelMeasure = measureAfterLayout(el, () => {
+      this.cancelMeasure = undefined;
+      this.animateMoves(el, before);
+    });
+  }
+
+  private animateMoves(el: HTMLElement, before: Map<string, number>) {
     // Finish all layout reads before starting any animations.
     const viewport = el.closest(".sbb")?.getBoundingClientRect();
     const zoom = getActiveCssZoom();
@@ -201,6 +211,8 @@ export class FlipList extends Component<FlipListProps, unknown, Map<string, numb
   }
 
   override componentWillUnmount() {
+    this.cancelMeasure?.();
+    this.cancelMeasure = undefined;
     this.cancelAnimations();
   }
 

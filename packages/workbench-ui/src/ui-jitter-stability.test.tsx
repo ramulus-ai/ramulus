@@ -146,7 +146,33 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
     expect(container.querySelector(".sb-collapse")?.hasAttribute("inert")).toBe(false);
   });
 
+  function stubFlipLayout() {
+    const pending = new Set<ResizeObserverCallback>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          this.callback = callback;
+        }
+        callback: ResizeObserverCallback;
+        observe() {
+          pending.add(this.callback);
+        }
+        disconnect() {
+          pending.delete(this.callback);
+        }
+      },
+    );
+    const layout = () => {
+      expect(pending.size).toBe(1);
+      for (const callback of pending) callback([], {} as ResizeObserver);
+      expect(pending.size).toBe(0);
+    };
+    return { pending, layout };
+  }
+
   it("reads FLIP positions only for reorders and animates rows crossing the viewport", () => {
+    const { pending, layout } = stubFlipLayout();
     const original = Element.prototype.animate;
     const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
     Element.prototype.animate = animate;
@@ -166,14 +192,19 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
       </div>
     );
     try {
-      const { container, rerender } = render(list(["a", "b", "c", "d"]));
+      const { container, rerender, unmount } = render(list(["a", "b", "c", "d"]));
       rerender(list(["a", "b", "c", "d"]));
       expect(offsets).not.toHaveBeenCalled();
       vi.spyOn(container.querySelector(".sbb")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
       for (const node of container.querySelectorAll<HTMLElement>("[data-flip-key]")) {
         vi.spyOn(node, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, node.offsetTop, 200, 32));
       }
+      expect(pending.size).toBe(0);
+      rerender(list(["b", "a", "c", "d"]));
       rerender(list(["b", "a", "d", "c"]));
+      expect(offsets).toHaveBeenCalledTimes(4);
+      expect(animate).not.toHaveBeenCalled();
+      layout();
       expect(animate).toHaveBeenCalledTimes(2);
       expect(animate).toHaveBeenCalledWith(
         [{ transform: "translateY(36px)" }, { transform: "translateY(0)" }],
@@ -188,17 +219,31 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
       spacing = 600;
       animate.mockClear();
       rerender(list(["a", "b", "d", "c"]));
+      layout();
       expect(animate).toHaveBeenCalledTimes(1);
       expect(animate).toHaveBeenCalledWith(
         [{ opacity: 0 }, expect.objectContaining({ opacity: 0 }), { opacity: 1 }],
         expect.anything(),
       );
+      rerender(list(["b", "a", "d", "c"]));
+      expect(pending.size).toBe(1);
+      unmount();
+      expect(pending.size).toBe(0);
     } finally {
+      vi.unstubAllGlobals();
       Element.prototype.animate = original;
     }
   });
 
+  it("limits short split focus rules to pane and draft controls during desktop text updates", () => {
+    const css = read("styles/mobile.css");
+    const split = css.split("@container split-panes (height < 136px) {")[1]?.split("\n}")[0];
+    expect(split).toContain(".composer:focus-within");
+    expect(split).not.toMatch(/>\s*:not\(/);
+  });
+
   it("keeps FlipList deltas scroll-invariant by measuring container-relative offsetTop", () => {
+    const { layout } = stubFlipLayout();
     const animateCalls: Array<{ key: string; keyframes: Keyframe[] }> = [];
     const origAnimate = Element.prototype.animate;
     Element.prototype.animate = function (this: Element, keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
@@ -228,15 +273,7 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
         }
       };
 
-      // Initial capture at scrollOffset = 0
       stubGeometry({ a: 0, b: 36 });
-      rerender(
-        <FlipList orderKey="a|b|init">
-          <div data-flip-key="a">A</div>
-          <div data-flip-key="b">B</div>
-        </FlipList>,
-      );
-      animateCalls.length = 0;
 
       // User scrolls sidebar 300px down, then only orderKey updates while item 'a' stays at offsetTop 0
       scrollOffset = 300;
@@ -247,9 +284,22 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
           <div data-flip-key="b">B</div>
         </FlipList>,
       );
+      layout();
       // Scroll changed viewport rect by 300px, but offsetTop did not move -> ZERO bogus FLIP leap!
       expect(animateCalls).toHaveLength(0);
+
+      rerender(
+        <FlipList orderKey="b|a">
+          <div data-flip-key="b">B</div>
+          <div data-flip-key="a">A</div>
+        </FlipList>,
+      );
+      expect(animateCalls).toHaveLength(0);
+      stubGeometry({ b: 0, a: 36 });
+      layout();
+      expect(animateCalls.map((call) => call.key)).toEqual(["b", "a"]);
     } finally {
+      vi.unstubAllGlobals();
       Element.prototype.animate = origAnimate;
     }
   });
