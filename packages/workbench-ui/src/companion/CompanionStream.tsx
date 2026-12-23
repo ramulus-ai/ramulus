@@ -19,7 +19,6 @@ import {
   type CompanionTurn,
   type CompanionWorkerSession,
   companionFsWorkspaceId,
-  DEFAULT_COMPANION_PERSONA,
   isSafeRamulusHref,
   shortenIdentifier,
   unscopeIdentifier,
@@ -102,7 +101,7 @@ import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companio
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
 import { createTailMotion } from "./companion-tail-motion.ts";
-import { companionReplyKey } from "./companion-transcript.ts";
+import { companionOpening, companionReplyKey } from "./companion-transcript.ts";
 import { formatShortDuration, turnActionKey } from "./display-status.ts";
 import { openCompanionMessageRef } from "./open-ref.ts";
 import {
@@ -2376,13 +2375,6 @@ export const CompanionStream = memo(function CompanionStream({
     firstPending && !hasNewer && !showPendingDay && tail?.role === "user" && !messageHasAttachments(tail),
   );
   const continuing = tail?.messageId === replyKey && visibleOutbox.length === 0;
-  const trimmedGreeting = greeting?.trim() ?? "";
-  const openingGreeting =
-    trimmedGreeting &&
-    (trimmedGreeting !== DEFAULT_COMPANION_PERSONA.greeting || companion.name === DEFAULT_COMPANION_PERSONA.name)
-      ? trimmedGreeting
-      : t("companion.hello", { name: companion.name });
-  const trimmedTone = tone?.trim() ?? "";
   const palette = resolveCompanionPalette(companion.appearance);
   const bubbleTone = useMemo(() => resolveCompanionBubbleTone(palette), [palette]);
   const isEmpty =
@@ -2391,6 +2383,7 @@ export const CompanionStream = memo(function CompanionStream({
     status !== "loading" &&
     !activity &&
     permissions.length === 0;
+  const opening = isEmpty ? companionOpening(locale, companion.name, greeting, tone) : null;
 
   useLayoutEffect(() => {
     if (isEmpty) {
@@ -2518,8 +2511,10 @@ export const CompanionStream = memo(function CompanionStream({
               {!mobileHeader ? <EmptyPortrait companion={companion} turns={turns} /> : null}
               <div className="companion-empty-copy">
                 {!mobileHeader ? <h2 className="companion-empty-name">{companion.name}</h2> : null}
-                <p className="companion-empty-greeting">{openingGreeting}</p>
-                {trimmedTone ? <span className="companion-empty-tone">{trimmedTone}</span> : null}
+                <p className="companion-empty-greeting">
+                  {opening?.greeting || t("companion.hello", { name: companion.name })}
+                </p>
+                {opening?.tone ? <span className="companion-empty-tone">{opening.tone}</span> : null}
               </div>
             </section>
           ) : null}
