@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+Open **Device** from Sessions or the new tab menu on the local Host. Install Android Platform Tools and authorize USB or wireless debugging on the phone, then refresh. The viewer uses H.264 with a PNG fallback and pauses capture when hidden. Screenshots can reach the clipboard and a single visible chat composer.
+
 Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
 
 Streaming rows stop listening for text and tool-output deltas while their tab, page or native window is hidden. The client continues to collect updates. On return, the row displays the latest content immediately and animates new arrivals at the existing display cadence. A visible window keeps animating when another window has focus. Streaming code blocks release incremental parser state while hidden. Markdown stabilization and visual fence detection reuse complete lines, including ordinary code, and recheck partial delimiters and rewritten prefixes.

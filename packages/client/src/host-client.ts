@@ -327,6 +327,7 @@ import {
   zodErrorToDecodeIssues,
 } from "@ramulus/core";
 import { z } from "zod";
+import { type AdbClient, createAdbClient } from "./adb-client.ts";
 import { type BrowserClient, createBrowserClient } from "./browser-client.ts";
 import { type ComputerClient, createComputerClient } from "./computer-client.ts";
 import {
@@ -1060,6 +1061,7 @@ export interface HostClient {
     revoke(id: string): Promise<void>;
   };
   deviceGrant?(signal?: AbortSignal): Promise<DeviceGrant>;
+  readonly adb?: AdbClient;
   readonly hostConnections?: {
     read(signal?: AbortSignal): Promise<HostConnections>;
     update(transform: (current: HostConnections) => HostConnections): Promise<HostConnections>;
@@ -2372,7 +2374,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const isSse = headers.get("accept")?.toLowerCase().includes("text/event-stream") === true;
     const isDuplex = headers.get("accept")?.toLowerCase() === "application/x-ramulus-terminal-v1";
     const isStreamingRead =
-      isSse || isDuplex || headers.get("accept") === QWEN_PCM_TYPE || path.includes("/stream-http");
+      isSse ||
+      isDuplex ||
+      headers.get("accept") === "video/h264" ||
+      headers.get("accept") === QWEN_PCM_TYPE ||
+      path.includes("/stream-http");
     const isRead = method === "GET" || method === "HEAD";
     const canRetry = isRead && retry !== false && !isStreamingRead;
     const priority = isStreamingRead ? 0 : classifyRequestPriority(method, path, headers);
@@ -3075,7 +3081,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       deviceGrant: (signal?: AbortSignal) =>
         json(DeviceGrant, HostAccessRoutes.sessionGrant, { signal: signal ?? null }),
     }),
+
     ...((operatorAvailable || browserStepUpCapable) && {
+      adb: createAdbClient((path, init) => request(path, { ...operator(), ...init, retry: false })),
       deviceAccess: {
         invite: (input) => json(HostInvitation, HostAccessRoutes.invitations, operator(undefined, "POST", input)),
         list: (signal) => json(z.array(DeviceGrant), HostAccessRoutes.devices, operator(signal)),
