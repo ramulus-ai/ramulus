@@ -18,6 +18,7 @@
     "@ramulus/agents": "workspace:*",
     "@ramulus/client": "workspace:*",
     "@ramulus/core": "workspace:*",
+    "@ramulus/engine": "workspace:*",
     "@ramulus/extensions": "workspace:*",
     "@ramulus/host-service": "workspace:*",
     "@ramulus/i18n": "workspace:*",

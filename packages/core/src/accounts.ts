@@ -546,7 +546,9 @@ export type ProfileImportResult = z.infer<typeof ProfileImportResult>;
 export const AccountVaultRoutes = {
   vaultStatus: "/api/vault/status",
   vaultCredentials: "/api/vault/credentials",
+  conversationAssistance: "/api/vault/conversation-assistance",
   vaultCredential: (id: string) => `/api/vault/credentials/${encodeURIComponent(id)}`,
+  vaultModels: (id: string) => `/api/vault/credentials/${encodeURIComponent(id)}/models`,
   vaultVerify: (id: string) => `/api/vault/credentials/${encodeURIComponent(id)}/verify`,
   profiles: "/api/agent-profiles",
   profileDiscover: "/api/agent-profiles/discover",

@@ -7812,6 +7812,12 @@ export function createHostDirectoryStore(
         },
       };
     },
+    async agentAssistance(agentId, request, signal) {
+      const { entry, value } = route(agentId);
+      const generate = entry.store.client.agentAssistance;
+      if (!generate) throw new HostRequestError(404, "assistance_unavailable", "Conversation assistance unavailable");
+      return generate(value, request, signal);
+    },
     async agentContext(agentId, signal): Promise<AgentContextView> {
       const { entry, source, value } = route(agentId);
       if (!entry.store.client.agentContext) {

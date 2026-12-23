@@ -70,11 +70,17 @@ import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
 import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
-import { extractExecuteInput, LiveActivityHoverPeek, ThinkHoverPeek, ToolCallHoverPeek } from "./HoverPeeks.tsx";
+import {
+  extractExecuteInput,
+  hasShellInput,
+  LiveActivityHoverPeek,
+  ThinkHoverPeek,
+  ToolCallHoverPeek,
+} from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
-import { formatCompactDuration, formatHumanDuration, formatWorkCounts, verbKey } from "./labels.ts";
+import { formatCompactDuration, formatHumanDuration, formatWorkCounts, operationTitle, verbKey } from "./labels.ts";
 import {
   approvalGuidanceKey,
   approvalReason,
@@ -96,7 +102,6 @@ import {
   type ToolCallItem,
   tailLines,
   textExcerpt,
-  toolInputPreview,
   type WorkStats,
 } from "./model/entries.ts";
 import { buildErrorCardPresentation } from "./model/error-guidance.ts";
@@ -140,7 +145,7 @@ function attachmentPreviewKind(att: AttachmentRef): "video" | "audio" | "pdf" | 
 }
 
 import { formatQuestionAnswerValue } from "./model/question-format.ts";
-import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
+import { hasAnsiCodes, parseAnsiSegments } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
 import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
@@ -1324,6 +1329,17 @@ const DiffRow = memo(function DiffRow({
             <span className="diff-base">{base}</span>
             {dir ? <span className="diff-dir">{dir}</span> : null}
           </span>
+          {toolItem && (
+            <span className="tm">
+              {t(
+                toolItem.status === "failed"
+                  ? "tool.failed"
+                  : toolItem.status === "running"
+                    ? "assist.toolRunning"
+                    : "assist.toolDone",
+              )}
+            </span>
+          )}
           <span className="diffn">
             {counts.add > 0 ? <span className="p">+{counts.add}</span> : null}
             {counts.del > 0 ? <span className="m">−{counts.del}</span> : null}
@@ -1522,13 +1538,15 @@ const ToolLocations = memo(function ToolLocations({
 });
 
 const ToolInput = memo(function ToolInput({
-  execute,
+  shell,
   input,
   title,
-}: Pick<ToolCallItem, "input" | "title"> & { execute: boolean }) {
-  if (!execute) {
+  detailOmitted,
+}: Pick<ToolCallItem, "input" | "title"> & { shell: boolean; detailOmitted: boolean }) {
+  if (!shell) {
     const formatted = formatToolInput(input);
-    return formatted ? <ToolJsonInput text={formatted} /> : null;
+    if (formatted) return <ToolJsonInput text={formatted} />;
+    return title && !detailOmitted ? <pre className="tool-in">{title}</pre> : null;
   }
   const { command, cwd, extraJson } = extractExecuteInput({ input, title });
   return (
@@ -1603,15 +1621,8 @@ const ToolRowBody = memo(function ToolRowBody({
       loadAbortRef.current = null;
     };
   }, [item.id]);
-  const tail = useMemo(
-    () => (running && live && !open ? tailLines(item.output, 3) : []),
-    [item.output, running, live, open],
-  );
-  const lastTailRef = useRef(tail);
-  if (tail.length > 0) lastTailRef.current = tail;
-  const shownTail = tail.length > 0 ? tail : lastTailRef.current;
   const isCodemode = useMemo(() => isCodemodeToolCall(item), [item]);
-  const argPreview = useMemo(() => (isCodemode ? null : toolInputPreview(item)), [isCodemode, item]);
+  const shell = hasShellInput(item);
   const imageArtifactSources = useMemo<InlineImageSource[]>(() => {
     if (running || item.diffs.length || !item.locations.length) return [];
     const seen = new Set<string>();
@@ -1637,13 +1648,16 @@ const ToolRowBody = memo(function ToolRowBody({
     return out;
   }, [actions, item.diffs.length, item.locations, running, workspaces]);
   const expandable = !!(
+    item.title ||
+    item.toolKind === "execute" ||
     item.detailOmitted ||
     item.output ||
     item.input != null ||
     item.locations.length > 0 ||
     item.diffs.length > 0
   );
-  const rendersStandaloneDiffs = !isCodemode && item.diffs.length > 0 && !running && !failed;
+  const rendersStandaloneDiffs =
+    !isCodemode && item.toolKind !== "execute" && item.diffs.length > 0 && !running && !failed;
   const detailHydration = useItemDetailHydration(
     item.id,
     Boolean(open && !running && !rendersStandaloneDiffs && item.detailOmitted && actions.loadItemDetail),
@@ -1651,8 +1665,9 @@ const ToolRowBody = memo(function ToolRowBody({
   );
   const isExec = item.toolKind === "execute";
   const verb = isExec ? "" : t(verbKey(item.toolKind));
-  const displayTitle = isExec ? item.title : stripLeadingVerb(item.title, verb);
-  const showVerb = !isExec && displayTitle.toLowerCase() !== verb.toLowerCase();
+  const displayTitle = stripLeadingVerb(operationTitle(t, item), verb);
+  const showVerb =
+    !isExec && displayTitle !== t("assist.toolList") && displayTitle.toLowerCase() !== verb.toLowerCase();
   const durationSecs =
     !running && item.completedAt && item.completedAt > item.createdAt
       ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
@@ -1661,8 +1676,8 @@ const ToolRowBody = memo(function ToolRowBody({
     key: `tool-peek:${item.id}`,
     disabled: open || isCodemode || rendersStandaloneDiffs,
     side: "auto",
-    size: isExec ? "wide" : "default",
-    ariaLabel: item.title,
+    size: shell ? "wide" : "default",
+    ariaLabel: displayTitle,
     render: (ctx) => (
       <ToolCallHoverPeek item={item} actions={actions} onExpandInline={expandable ? toggle : undefined} ctx={ctx} />
     ),
@@ -1807,37 +1822,15 @@ const ToolRowBody = memo(function ToolRowBody({
             <ActivityLabel active={running && live}>{verb}</ActivityLabel>
           </span>
         ) : null}
-        <span className={`tg${isExec ? " is-cmd" : ""}`} title={open ? item.title : undefined}>
+        <span className="tg is-operation" title={open ? item.title : undefined}>
           <ActivityLabel active={!showVerb && running && live}>{displayTitle}</ActivityLabel>
         </span>
-        {argPreview ? <span className="tool-arg ell">{argPreview}</span> : null}
         {background}
-        {running ? (
-          <Elapsed since={item.createdAt} cls="tm run" />
-        ) : (
-          <span className={`tm ${failed ? "bad" : ""}`}>
-            {failed
-              ? item.exitCode !== null
-                ? t("tool.exitCompact", { code: item.exitCode })
-                : t("tool.failed")
-              : item.exitCode !== null && isExec
-                ? t("tool.exitCompact", { code: item.exitCode })
-                : durationSecs !== null && durationSecs >= 1
-                  ? formatCompactDuration(durationSecs)
-                  : ""}
-          </span>
-        )}
+        <span className={failed ? "tm bad" : running ? "tm run" : "tm"}>
+          {t(failed ? "tool.failed" : running ? "assist.toolRunning" : "assist.toolDone")}
+        </span>
         {expandable ? <Icon name="chev" cls="chv xs" /> : null}
       </button>
-      {shownTail.length > 0 ? (
-        <LiveStepPreview startedAt={item.createdAt} open={tail.length > 0} className="tail-collapse">
-          <div className="tool-tail" aria-live="off">
-            {shownTail.map((l) => (
-              <div key={l.offset}>{hasAnsiCodes(l.text) ? stripAnsiCodes(l.text) : l.text}</div>
-            ))}
-          </div>
-        </LiveStepPreview>
-      ) : null}
       {imageArtifactSources.length > 0 ? (
         <div className="tool-artifacts">
           <ImageGallery sources={imageArtifactSources} />
@@ -1847,7 +1840,18 @@ const ToolRowBody = memo(function ToolRowBody({
         <Collapsible open={open} className="tool-out-collapse">
           <div className="tool-detail">
             {item.locations.length > 0 ? <ToolLocations locations={item.locations} actions={actions} /> : null}
-            <ToolInput execute={isExec} input={item.input} title={item.title} />
+            {(running || durationSecs !== null || item.exitCode !== null) && (
+              <div className="tool-timing">
+                {(running || durationSecs !== null) && <Icon name="clock" cls="xs" />}
+                {running ? (
+                  <Elapsed since={item.createdAt} cls="tm run" />
+                ) : durationSecs !== null ? (
+                  <span>{formatCompactDuration(durationSecs)}</span>
+                ) : null}
+                {item.exitCode !== null && <span>{t("tool.exit", { code: item.exitCode })}</span>}
+              </div>
+            )}
+            <ToolInput input={item.input} title={item.title} shell={shell} detailOmitted={!!item.detailOmitted} />
             {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
             {item.diffs.length > 0 && !running
               ? groupDiffsByPath(item.diffs).map((g) => {
@@ -2793,9 +2797,10 @@ function Live({
       break;
     case "tool": {
       phaseIcon = a.toolKind;
-      verbLabel = t(verbKey(a.toolKind));
-      if (showDetail) {
-        const stripped = stripLeadingVerb(a.title, verbLabel);
+      const short = operationTitle(t, a);
+      verbLabel = a.toolKind === "execute" || short === t("assist.toolList") ? short : t(verbKey(a.toolKind));
+      if (a.toolKind !== "execute" && showDetail) {
+        const stripped = stripLeadingVerb(short, verbLabel);
         detailText = stripped.toLowerCase() === verbLabel.toLowerCase() ? null : stripped;
         detailMono = true;
       }
@@ -2828,7 +2833,7 @@ function Live({
     detailText = null;
   }
   const ariaLabel = detailText ? `${verbLabel} · ${detailText}` : verbLabel;
-  const { triggerProps: liveHoverProps } = useHoverCard({
+  const { triggerProps: liveHoverProps, openPeek } = useHoverCard({
     key: `live-peek:${e.turn.id}`,
     disabled: Boolean(!actions || e.optimistic || replying || reconnecting),
     side: "auto",
@@ -2838,6 +2843,14 @@ function Live({
   });
   const hasStats = !replying && !showReconnect && e.stats.stepCount > 0;
   const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
+  const activity = (
+    <>
+      <b key={phaseIcon}>
+        <ActivityLabel active={!waiting && !replying && !e.optimistic}>{verbLabel}</ActivityLabel>
+      </b>
+      {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
+    </>
+  );
 
   return (
     <div
@@ -2865,10 +2878,13 @@ function Live({
         </span>
       )}
       <span className="live-activity">
-        <b key={phaseIcon}>
-          <ActivityLabel active={!waiting && !replying && !e.optimistic}>{verbLabel}</ActivityLabel>
-        </b>
-        {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
+        {actions && !e.optimistic && !reconnecting && a.kind === "tool" && e.activity.kind === "tool" ? (
+          <button type="button" aria-haspopup="dialog" onClick={(event) => openPeek(event.currentTarget)}>
+            {activity}
+          </button>
+        ) : (
+          activity
+        )}
       </span>
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">

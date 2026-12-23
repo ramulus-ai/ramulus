@@ -99,6 +99,9 @@ import {
   ConnectivityRoutes,
   type ContextCarryPreset,
   type Conversation,
+  type ConversationAssistanceRequest,
+  ConversationAssistanceResult,
+  ConversationAssistanceSettings,
   ConversationSearchResponse,
   type ConversationSearchScope,
   CredentialUsageRef,
@@ -936,6 +939,9 @@ export interface AgentAuthClient {
 }
 
 export interface VaultClient {
+  models?(id: string, signal?: AbortSignal): Promise<string[]>;
+  getAssistance?(signal?: AbortSignal): Promise<ConversationAssistanceSettings>;
+  saveAssistance?(settings: ConversationAssistanceSettings): Promise<ConversationAssistanceSettings>;
   status(signal?: AbortSignal): Promise<VaultStatus>;
   list(signal?: AbortSignal): Promise<HostCredential[]>;
   create(input: HostCredentialInput): Promise<HostCredential>;
@@ -1417,6 +1423,11 @@ export interface HostClient {
     options?: { tailLines?: number; stripAnsi?: boolean; since?: number; signal?: AbortSignal },
   ): Promise<TerminalBuffer>;
   discoverDevServers?(workspaceId: string, signal?: AbortSignal): Promise<BrowserDiscoveredServer[]>;
+  agentAssistance?(
+    agentId: string,
+    request: ConversationAssistanceRequest,
+    signal?: AbortSignal,
+  ): Promise<ConversationAssistanceResult>;
   agentContext?(agentId: string, signal?: AbortSignal): Promise<AgentContextView>;
   agentContextDetail?(agentId: string, signal?: AbortSignal): Promise<AgentContextDetail>;
   readAgentContextBundle?(agentId: string, opts?: ContextBundleQueryOptions): Promise<CarriedContextBundle>;
@@ -4268,6 +4279,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       });
       return res.servers;
     },
+    agentAssistance: (id, body, signal) =>
+      json(ConversationAssistanceResult, Routes.agentAssistance(id), {
+        method: "POST",
+        body: JSON.stringify(body),
+        signal: signal ?? null,
+      }),
     agentContext: (id, signal) => json(AgentContextView, Routes.agentContext(id), { signal: signal ?? null }),
     agentContextDetail: (id, signal) =>
       json(AgentContextDetail, Routes.agentContextDetail(id), { signal: signal ?? null }),
@@ -4862,6 +4879,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
         },
       },
       vault: {
+        models: (id, signal) => json(z.array(z.string()), AccountVaultRoutes.vaultModels(id), operator(signal)),
+        getAssistance: (signal) =>
+          json(ConversationAssistanceSettings, AccountVaultRoutes.conversationAssistance, operator(signal)),
+        saveAssistance: (settings) =>
+          json(
+            ConversationAssistanceSettings,
+            AccountVaultRoutes.conversationAssistance,
+            operator(undefined, "PUT", settings),
+          ),
         status: (signal) => json(VaultStatus, AccountVaultRoutes.vaultStatus, operator(signal)),
         list: (signal) => json(z.array(HostCredential), AccountVaultRoutes.vaultCredentials, operator(signal)),
         create: (input) =>

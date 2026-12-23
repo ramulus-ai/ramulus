@@ -77,6 +77,26 @@ describe("engine provider error classification, SSE error parsing, and retry not
     defaultModels: ["gemini-2.5-pro"],
   };
 
+  it.each([
+    [openai, "/api/paas/v4", "/api/paas/v4/chat/completions"],
+    [openai, "/api/v3/", "/api/v3/chat/completions"],
+    [openai, "", "/v1/chat/completions"],
+    [anthropic, "/v1", "/v1/messages"],
+    [gemini, "/v1beta/", "/v1beta/models/test:streamGenerateContent"],
+  ] as const)("preserves the configured API version for case %#", async (provider, prefix, expected) => {
+    let path = "";
+    const request = makeReq(
+      { ...provider, baseUrl: `https://example.test${prefix}` },
+      async (input) => {
+        path = new URL(String(input)).pathname;
+        return new Response("fixture", { status: 400 });
+      },
+      { model: "test" },
+    );
+    await expect(streamProviderTurn(request)).rejects.toThrow();
+    expect(path).toBe(expected);
+  });
+
   it("unwraps OpenAI JSON billing error and surfaces clean message, nativeCode, and detail", async () => {
     const fetchFn: typeof fetch = async () =>
       new Response(

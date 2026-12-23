@@ -2,10 +2,12 @@
 
 [简体中文](README.zh-CN.md)
 
+The Host uses the `@ramulus/engine/providers` entry point for tool-free title and suggestion requests. The built-in Agent executor remains disconnected.
+
 Built-in direct-provider Agent executor (`id: "ramulus"`).
 
 > [!NOTE]
-> **Product status: Disconnected (preserved in-repo).** The built-in Agent harness (`@ramulus/engine`) is currently disconnected from `apps/host` and all product surfaces (Workbench, Onboarding, Settings, Accounts, Library, CLI, and fixtures). Ramulus currently focuses exclusively on native external Agent CLIs and Custom ACP Agents (`@ramulus/agents`). This package and its unit tests remain intact in the repository for potential future reactivation.
+> Ramulus runs native external Agent CLIs and Custom ACP Agents (`@ramulus/agents`). The repository retains the built-in executor and its tests.
 
 Implements the shared `AgentAdapter` / `AgentSession` contract with zero external CLI dependency. When wired, it executes inside the Host using credentials resolved from the Host `SecretVault` (honoring per-workspace/project/agent `authBindingOverride` priority) or local gateways (such as Magpie, Ollama and LM Studio); does not own authorization.
 

@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+Host operators configure optional title and suggestion models via `/api/vault/conversation-assistance`. The account administrator can read a gateway catalog via `GET /api/vault/credentials/:id/models`. The Host keeps settings in `host_kv` and projects only availability and the suggestion revision. A completed first turn can generate a title. The visible conversation requests suggestions via `POST /api/agents/:id/assistance`. Both tasks use up to 2,000 characters per recent message. The Host excludes protected Live input, subagent traces and tool output. It coalesces concurrent requests and caches up to 64 suggestion sets in memory by agent, turn and configuration. Changes to the context size, suggestion count, selected suggestion model or its gateway connection invalidate those suggestions. Title settings have an independent revision.
+
+A manual refresh includes the previous suggestions with the recent messages. The Host filters repeats, explicit completion markers and generic replies. Concurrent refreshes share a request. Only a usable result replaces the cache.
+
 On authenticated, unmetered Relay sessions with traversal enabled, a suffix GET for an eligible attachment or workspace preview can request `Want-Repr-Digest: sha-256=10`. The Host returns the complete file's [RFC 9530 representation digest](https://www.rfc-editor.org/rfc/rfc9530#section-3). Attachments use their stored hash. Workspace previews read the authorized file handle in 64 KiB chunks on demand and recheck its metadata and the grant before sending the response. Ordinary reads incur no extra file scan.
 
 A Node Host can advertise smaller upload credit batches in its authenticated WebSocket identity reply. For each file stream that requests them, the Host samples Relay metering when opening the request body. Metered links, unavailable policy and older clients retain ordinary credits. File size limits, authorization, revocation and storage validation still apply.

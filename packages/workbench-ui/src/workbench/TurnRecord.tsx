@@ -2,6 +2,7 @@
 import type { Item, ItemOf, Turn } from "@ramulus/core";
 import { useT } from "../i18n.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { operationTitle } from "./labels.ts";
 
 export function originalInput(items: readonly Item[], turnId: string): ItemOf<"user_message"> | undefined {
   return items.find(
@@ -76,14 +77,21 @@ export function TurnRecord({ turn, items }: { turn: Turn; items: Item[] }) {
             <Disclosure
               key={tool.id}
               variant="card"
-              open={tools.length === 1 || tool.status === "failed" || undefined}
               summary={
                 <>
-                  {tool.title}
+                  {operationTitle(t, tool)} ·{" "}
+                  {t(
+                    tool.status === "failed"
+                      ? "tool.failed"
+                      : tool.status === "running"
+                        ? "assist.toolRunning"
+                        : "assist.toolDone",
+                  )}
                   {tool.exitCode !== null ? ` · ${t("recovery.exit", { code: tool.exitCode })}` : ""}
                 </>
               }
             >
+              {tool.input == null && tool.title ? <pre>{tool.title}</pre> : null}
               {tool.input != null ? (
                 <>
                   <h5>{t("recovery.toolInput")}</h5>

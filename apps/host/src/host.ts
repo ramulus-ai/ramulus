@@ -7,6 +7,8 @@ import {
   findAgentBinary,
   getAgentManifest,
   getNativeSyncSpec,
+  isAnonymousMagpieKey,
+  isLocalMagpieEndpoint,
   type NativeUsageRootTarget,
   stripNativeSyncPathEnv,
 } from "@ramulus/agents";
@@ -33,8 +35,11 @@ import {
   type NativeSessionSummary,
   normalizePersistedHostConnections,
   resolveLibraryTarget,
+  resolveProviderBaseUrl,
+  resolveProviderProtocol,
   type Snapshot,
   sortByExecutorOrder,
+  supportsConversationModel,
   type Workspace,
   type WorkspaceTree,
 } from "@ramulus/core";
@@ -69,6 +74,7 @@ import { AgentAccessService } from "./application/agents/access.ts";
 import { AuthResolver } from "./application/agents/auth-resolver.ts";
 import { AgentAuthService } from "./application/agents/auth-service.ts";
 import { AutoResumeCoordinator, type AutoResumeOverrides } from "./application/agents/auto-resume.ts";
+import { ConversationAssistance } from "./application/agents/conversation-assistance.ts";
 import { collectWorkspaceEnvContext } from "./application/agents/env-context.ts";
 import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
@@ -285,6 +291,7 @@ export interface HostInstance {
   computer: ComputerCoordinator;
   browser: BrowserCoordinator;
   mediaBroker: MediaBroker;
+  assistance: ConversationAssistance;
   runtime: AgentRuntime;
   autoResume: AutoResumeCoordinator;
   specs: SpecService;
@@ -1307,7 +1314,43 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const commandOutputs = new CommandOutputHub({
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
+  const assistance = new ConversationAssistance(repo, async (target, systemPrompt, context, signal) => {
+    const { streamProviderTurn } = await import("@ramulus/engine/providers");
+    const credential = repo.vaultCredential(target.credentialId);
+    const stored = vault.readSecrets(target.credentialId);
+    if (!credential || !stored || !supportsConversationModel(credential))
+      throw new Error("Unavailable conversation model");
+    const protocol = resolveProviderProtocol(credential.provider, credential.kind);
+    const baseUrl = resolveProviderBaseUrl(credential.provider, credential.baseUrl);
+    if (!baseUrl || protocol === "native") throw new Error("Unsupported provider");
+    const key = stored.secrets.apiKey ?? stored.secrets.token ?? stored.secrets.bearerToken ?? "";
+    const anonymous = credential.provider === "magpie" && isLocalMagpieEndpoint(baseUrl) && isAnonymousMagpieKey(key);
+    const result = await streamProviderTurn({
+      provider: {
+        id: credential.id,
+        provider: credential.provider,
+        label: credential.label,
+        source: "host_vault",
+        kind: protocol === "openai" ? "openai-compatible" : protocol,
+        apiKey: anonymous ? "" : key,
+        headers: stored.headers,
+        baseUrl,
+      },
+      model: target.model,
+      effort: null,
+      systemPrompt,
+      tools: [],
+      signal,
+      maxRetries: 0,
+      messages: [{ role: "user", text: context, timestamp: Date.now() }],
+      onTextDelta: () => {},
+      onReasoningDelta: () => {},
+      fetch: (input, init) => fetch(input, { ...init, redirect: "error" }),
+    });
+    return result.text;
+  });
   const runtime = new AgentRuntime(repo, executors, {
+    assistance,
     ...options.runtime,
     attachments,
     toolOutputs,
@@ -2815,6 +2858,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     computer,
     browser,
     mediaBroker,
+    assistance,
     runtime,
     autoResume,
     specs,
@@ -3067,6 +3111,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => repo.autoResumeSettings(),
                 () => undefined,
               ),
+          assistance: onlyDeferred ? undefined : repo.assistanceAvailability(),
           worktreeDiscoverySettings: onlyDeferred
             ? undefined
             : health.safeSlice(

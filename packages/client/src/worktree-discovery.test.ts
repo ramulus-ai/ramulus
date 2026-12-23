@@ -183,6 +183,12 @@ describe("@ramulus/client worktree discovery", () => {
     };
     sseController!.enqueue(encoder.encode(`event: host\nid: 2\ndata: ${JSON.stringify(updatedEvent)}\n\n`));
     await vi.waitFor(() => expect(store.getState().worktreeDiscoverySettings).toEqual(updatedEvent.settings));
+    store.resources!.prime("worktreeDiscovery:all", first, { staleTimeMs: 60_000 });
+    const assistance = { title: true, suggestions: true, revision: 1 };
+    const assistanceEvent: HostEvent = { seq: 3, type: "host.assistance.updated", assistance };
+    sseController!.enqueue(encoder.encode(`event: host\nid: 3\ndata: ${JSON.stringify(assistanceEvent)}\n\n`));
+    await vi.waitFor(() => expect(store.getState().assistance).toEqual(assistance));
+    expect(store.resources!.peek("worktreeDiscovery:all")?.stale).toBe(false);
   });
 
   it("scopes multi-Host worktreeDiscovery() snapshots and unscopes worktree.adoptBatch items in HostDirectory", async () => {
@@ -225,6 +231,10 @@ describe("@ramulus/client worktree discovery", () => {
         }
         if (url.pathname === "/api/worktrees/discovery") {
           return Response.json(disc);
+        }
+        if (isRemote && url.pathname === "/api/agents/a-remote/assistance") {
+          expect(JSON.parse(String(init?.body))).toEqual({ turnId: "remote-turn", purpose: "suggestions" });
+          return Response.json({ title: null, suggestions: ["From remote"] });
         }
         if (url.pathname === "/api/commands" && isRemote) {
           const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
@@ -314,6 +324,9 @@ describe("@ramulus/client worktree discovery", () => {
     expect(receipt.result?.adoptedWorkspaceIds).toContain("~w-new-1");
     const linkedAgentId = stateWorkspaces.find((w) => w.id === remoteWsId)!.linkedAgentId!;
     expect(linkedAgentId).toBe(remoteWsId.replace("~w-remote", "~a-remote"));
+    expect(
+      await store.client.agentAssistance?.(linkedAgentId, { turnId: "remote-turn", purpose: "suggestions" }),
+    ).toEqual({ title: null, suggestions: ["From remote"] });
     await store.command("worktree.linkAgent", { workspaceId: remoteWsId, agentId: linkedAgentId });
     expect(capturedRemoteBatches[1]).toMatchObject({ workspaceId: "w-remote", agentId: "a-remote" });
   });

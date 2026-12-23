@@ -40,6 +40,7 @@ import {
   HostCompanionDefaults,
 } from "./companion.ts";
 import { ComputerHandoffState, ComputerSession, ComputerSettings } from "./computer.ts";
+import { AssistanceAvailability } from "./conversation-assistance.ts";
 import { HistoryRoutes } from "./history.ts";
 import { Item, Turn } from "./items.ts";
 import { LibraryEntry, LibraryResource } from "./library.ts";
@@ -161,6 +162,7 @@ export const Snapshot = z.object({
   userPreferences: UserPreferencesDocument.nullable().optional(),
   autoResumeSettings: AutoResumeSettings.optional(),
   permissionSettings: HostPermissionSettings.optional(),
+  assistance: AssistanceAvailability.optional(),
   worktreeDiscoverySettings: HostWorktreeDiscoverySettings.optional(),
   /** True when non-critical heavy slices (`library`, `reports`, `runs`, `specs`, etc.) were deferred to `GET /api/snapshot/deferred`. */
   deferredSlices: z.boolean().optional(),
@@ -231,6 +233,7 @@ export const HostEvent = z.discriminatedUnion("type", [
   z.object({ seq: z.number().int(), type: z.literal("library.removed"), entryId: Id }),
   z.object({ seq: z.number().int(), type: z.literal("library.settings.updated"), settings: LibrarySettings }),
   z.object({ seq: z.number().int(), type: z.literal("preferences.updated"), preferences: UserPreferencesDocument }),
+  z.object({ seq: z.number().int(), type: z.literal("host.assistance.updated"), assistance: AssistanceAvailability }),
   z.object({ seq: z.number().int(), type: z.literal("host.autoResume.updated"), settings: AutoResumeSettings }),
   z.object({ seq: z.number().int(), type: z.literal("host.permissions.updated"), settings: HostPermissionSettings }),
   z.object({
@@ -810,6 +813,7 @@ export const Routes = {
   githubAvatar: (owner: string) => `/api/avatars/github/${encodeURIComponent(owner)}`,
   agentContext: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/context`,
   agentContextDetail: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/context-detail`,
+  agentAssistance: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/assistance`,
   agentWarm: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/warm`,
   workspaceLocate: "/api/workspaces/locate", // ?path=
   hostDirs: "/api/host/fs/list", // ?path=&showHidden=
