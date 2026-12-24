@@ -4,7 +4,7 @@
 // survives keep-alive display:none tab switches, and remembers reading positions per agent.
 import type { Turn } from "@ramulus/core";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ShellContext, useTabHidden } from "../shell/context.ts";
+import { ShellContext } from "../shell/context.ts";
 import { lastThreadScrollWrite, markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { isSystemShortcut, isTabSwitchShortcut } from "../state/shortcuts.ts";
@@ -255,6 +255,8 @@ export interface ThreadReadingAnchor {
   entryId: string;
   /** The entry's top in scroll pixels, including progress inside a tall message. */
   offset: number;
+  /** Only used to reuse the measurement within a single scroll gesture. */
+  height?: number;
 }
 
 export function threadScrollScale(scroller: HTMLElement, viewportHeight: number): number {
@@ -268,7 +270,8 @@ function captureReadingAnchor(scroller: HTMLElement): ThreadReadingAnchor | unde
     if (!entryId) continue;
     const row = element.getBoundingClientRect();
     if (row.height > 0 && row.bottom > bounds.top + 1 && row.top < bounds.bottom) {
-      return { entryId, offset: (row.top - bounds.top) / threadScrollScale(scroller, bounds.height) };
+      const scale = threadScrollScale(scroller, bounds.height);
+      return { entryId, offset: (row.top - bounds.top) / scale, height: row.height / scale };
     }
   }
   return undefined;
@@ -353,7 +356,9 @@ export function useThreadScroll({
   offsetForAnchor?: (anchor: ThreadReadingAnchor) => number | undefined;
 }): ThreadScrollController {
   const shell = useContext(ShellContext);
-  const tabHidden = useTabHidden();
+  // Match the live rows' lifetime. On reveal the first observer delivery
+  // restores the reader or catches up to the tail before paint.
+  const tabHidden = useStreamHidden();
   const stageRef = useRef<HTMLDivElement>(null);
   const [scrollRef, scrollEl] = useTrackedRef<HTMLDivElement>();
   const [colRef, colEl] = useTrackedRef<HTMLDivElement>();
@@ -521,22 +526,33 @@ export function useThreadScroll({
       const el = scrollRef.current;
       const anchor = !nextPinned && el ? (keepAnchor ?? captureReadingAnchor(el)) : undefined;
       const bm: ScrollBookmark = { pinned: nextPinned, scrollTop, anchor };
-      const previousEntryId = liveBookmarkRef.current.anchor?.entryId ?? null;
+      const wasPinned = liveBookmarkRef.current.pinned;
       liveBookmarkRef.current = bm;
       saveScrollMemory(agentId, bm);
-      const nextEntryId = anchor?.entryId ?? null;
-      if (previousEntryId !== nextEntryId) setReadingEntryId(nextEntryId);
+      if (!nextPinned || !wasPinned) setReadingEntryId(anchor?.entryId ?? null);
     },
     [agentId, cancelBookmarkTimer, scrollRef],
   );
 
   const scheduleScrollBookmark = useCallback(
-    (nextPinned: boolean, scrollTop: number) => {
+    (nextPinned: boolean, scrollTop: number, sameLayout: boolean) => {
       if (nextPinned) {
         recordBookmark(true, scrollTop);
         return;
       }
-      liveBookmarkRef.current = { pinned: false, scrollTop, anchor: undefined };
+      // A tab can disappear or an earlier card can resize before the idle
+      // timer fires. Keep a local anchor now, but only publish the reading
+      // turn after settling. Within the same row just carry the scroll delta.
+      const previous = liveBookmarkRef.current;
+      const row = sameLayout && bookmarkTimerRef.current !== null ? previous.anchor : undefined;
+      const el = scrollRef.current;
+      let anchor: ThreadReadingAnchor | undefined;
+      if (row?.height) {
+        const offset = row.offset + previous.scrollTop - scrollTop;
+        if (offset <= 0 && offset + row.height > 1) anchor = { ...row, offset };
+      }
+      if (!anchor && el && offsetForAnchorRef.current) anchor = captureReadingAnchor(el);
+      liveBookmarkRef.current = { pinned: false, scrollTop, anchor };
       saveScrollMemory(agentId, liveBookmarkRef.current);
       if (bookmarkTimerRef.current !== null) clearTimeout(bookmarkTimerRef.current);
       bookmarkTimerRef.current = setTimeout(() => {
@@ -787,13 +803,16 @@ export function useThreadScroll({
         if (--remaining > 0 && typeof requestAnimationFrame === "function") {
           prependRafRef.current = requestAnimationFrame(settle);
         } else {
+          // The virtualizer may have corrected its estimate during these
+          // frames. Save the visible row without writing the scroll offset.
+          recordBookmark(false, top);
           clearPrependAnchor();
         }
       };
       if (typeof requestAnimationFrame === "function") prependRafRef.current = requestAnimationFrame(settle);
       else settle();
     },
-    [cancelPrependRaf, clearPrependAnchor, isCollapsed, scrollRef, syncEdges, syncJumpVisibility],
+    [cancelPrependRaf, clearPrependAnchor, isCollapsed, recordBookmark, scrollRef, syncEdges, syncJumpVisibility],
   );
 
   const settleReadingAnchor = useCallback(
@@ -1095,6 +1114,16 @@ export function useThreadScroll({
     const autoFolds = colEl?.getElementsByClassName("proc-auto-closing");
     const toolPreviews = colEl?.getElementsByClassName("tool-tail");
     const thoughtPreviews = colEl?.getElementsByClassName("think-peek");
+    // Lazy cards higher in a non-virtual thread can finish loading well
+    // after the first paint. Keep a reference point across that load, not
+    // a new measurement on every line of a reply.
+    let pinnedAnchor: ThreadReadingAnchor | undefined;
+    const rememberPinnedAnchor = () => {
+      pinnedAnchor =
+        scrollEl.dataset.threadVirtualized !== "true" && offsetForAnchorRef.current && scrollEl.scrollTop > 0
+          ? captureReadingAnchor(scrollEl)
+          : undefined;
+    };
     const onResize = (entries?: ResizeObserverEntry[]) => {
       if (tabHiddenRef.current || !readyRef.current) return;
       const ch = scrollEl.clientHeight;
@@ -1157,6 +1186,7 @@ export function useThreadScroll({
           sh,
           ch,
         );
+        if (pinned) rememberPinnedAnchor();
         clearSettlingPaintGate();
         recordBookmark(pinned, top, anchor);
         syncEdges(sh, ch, top);
@@ -1242,11 +1272,20 @@ export function useThreadScroll({
         // Rewrapping existing messages during a split can move the tail by
         // several screens. Keep it pinned before paint, even mid-glide.
         const reflow = (prevWidth > 0 && width !== prevWidth) || (prevCh > 0 && ch !== prevCh);
+        // Only skip the glide when restoring the same message would put
+        // us exactly at the new bottom. Growth below it is still a reply.
+        const shiftedTop =
+          pinnedAnchor && !reflow && delta > MAX_LINE_GROWTH_PX && !chaseForceGlideRef.current
+            ? offsetForAnchorRef.current?.(pinnedAnchor)
+            : undefined;
+        const shiftedAbove = shiftedTop !== undefined && Math.abs(shiftedTop - maxTop) <= 1;
         // Manual disclosures already interpolate height. Chasing a fast
         // frame a second time moves the reply away and then back again.
-        chaseToBottom(reflow || settlingInitial || incrementalAnchor || !!opening, false, sh, ch);
+        chaseToBottom(reflow || settlingInitial || incrementalAnchor || !!opening || shiftedAbove, false, sh, ch);
+        if (reflow) rememberPinnedAnchor();
         syncJumpVisibility(scrollEl);
       } else {
+        pinnedAnchor = undefined;
         const bookmark = liveBookmarkRef.current;
         const anchor = bookmark.anchor;
         // Late media above a settled reader can move the row without resizing
@@ -1625,7 +1664,7 @@ export function useThreadScroll({
         Math.abs(top - bookmark.scrollTop) <= 0.5
       )
         return;
-      scheduleScrollBookmark(stickyRef.current, top);
+      scheduleScrollBookmark(stickyRef.current, top, sh === prevSh && ch === prevCh);
     };
 
     el.addEventListener("click", onDisclosure, true);

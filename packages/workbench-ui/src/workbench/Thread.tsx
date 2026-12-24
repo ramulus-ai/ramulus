@@ -4643,7 +4643,7 @@ const VirtualizedThreadUnits = forwardRef<
   },
   ref,
 ) {
-  const tabHidden = useTabHidden();
+  const tabHidden = useStreamHidden();
   const cssZoom = useCssZoom();
   const cssZoomRef = useRef(cssZoom);
   cssZoomRef.current = cssZoom;
@@ -5388,8 +5388,9 @@ export const ThreadView = memo(
     }, [tabHidden]);
 
     // Once enabled, keep positional measurements through paging, finding, and live turn folds.
-    // Paginated threads (`hasMore` / `hasNewer`) enter virtualized immediately on first non-empty render
-    // so pulling older history never tears down a non-virtualized DOM tree mid-scroll.
+    // A cached tail can arrive before its paging cursors. Start measuring
+    // as soon as either cursor appears so the virtualizer already knows
+    // the visible rows when the first page is prepended.
     const modeRef = useRef<{ agentId: string; initialized: boolean; virtualized: boolean }>({
       agentId,
       initialized: false,
@@ -5405,8 +5406,10 @@ export const ThreadView = memo(
     if (!scrollRef) {
       modeRef.current.virtualized = false;
     } else if (
+      hasMore ||
+      hasNewer ||
       renderWeight >= VIRTUALIZE_FORCE_THRESHOLD ||
-      (firstForAgent && (hasMore || hasNewer || renderWeight >= VIRTUALIZE_ENTER_THRESHOLD))
+      (firstForAgent && renderWeight >= VIRTUALIZE_ENTER_THRESHOLD)
     ) {
       modeRef.current.virtualized = true;
     }
