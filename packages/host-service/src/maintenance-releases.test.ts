@@ -834,6 +834,37 @@ it("isolates Nightly Desktop patches from manual checks and the official feeds",
   expect(fetcher.mock.calls.some(([url]) => url.includes("channels.json") || url.includes("github.com"))).toBe(false);
 });
 
+it("bounds retries on the exact Nightly archive before streaming or verifying anything", async () => {
+  const cfg: ServiceConfig = { ...config(), distribution: "nightly" };
+  const version = "1.0.0-nightly.10";
+  const offer = selectNightlyRelease(nightlyManifest(version), "1.0.0-nightly.9", "npm");
+  if (offer?.kind !== "download") throw Error("missing update");
+  const progress = vi.fn();
+  const verify = vi.fn();
+  for (const [status, retryAfter, attempts] of [
+    [503, "0", 2],
+    [504, "0", 2],
+    [502, "61", 1],
+    [503, "later", 1],
+    [404, "0", 1],
+  ] as const) {
+    const fetcher = vi.fn(
+      async (_url: string, _init: RequestInit) =>
+        new Response("unavailable", { status, headers: { "retry-after": retryAfter } }),
+    );
+    vi.stubGlobal("fetch", fetcher);
+    await expect(stageHost(cfg, offer.asset, progress, verify)).rejects.toThrow("download");
+    expect(fetcher).toHaveBeenCalledTimes(attempts);
+    for (const [url, init] of fetcher.mock.calls) {
+      expect(url).toBe(offer.asset.url);
+      expect(init.redirect).toBe("manual");
+      expect(init.signal).toBe(fetcher.mock.calls[0]?.[1].signal);
+    }
+  }
+  expect(progress).not.toHaveBeenCalled();
+  expect(verify).not.toHaveBeenCalled();
+});
+
 it("checks a staged Nightly against the current feed before idle activation and fences incompatible rollback", async () => {
   const cfg: ServiceConfig = { ...config(), distribution: "nightly" };
   const old = "1.0.0-nightly.9";
@@ -852,8 +883,12 @@ it("checks a staged Nightly against the current feed before idle activation and 
   const stage = () => stageHost(cfg, result.asset, vi.fn(), vi.fn());
   vi.stubGlobal("fetch", async () => Response.redirect("https://github.com/ramulus-ai/ramulus"));
   await expect(stage()).rejects.toThrow("integrity");
-  vi.stubGlobal("fetch", async () => new Response(bytes));
+  const busy = new Response("busy", { status: 503, headers: { "retry-after": "0" } });
+  const fetcher = vi.fn(async () => new Response(bytes)).mockResolvedValueOnce(busy);
+  vi.stubGlobal("fetch", fetcher);
   const active = await stage();
+  expect(busy.bodyUsed).toBe(true);
+  expect(fetcher).toHaveBeenCalledTimes(2);
   expect(active.nightlyDigest).toBe(sha(bytes));
   const revoked = vi.fn(async () => Response.json(nightlyManifest(old)));
   vi.stubGlobal("fetch", revoked);

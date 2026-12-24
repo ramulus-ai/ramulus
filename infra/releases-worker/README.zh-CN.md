@@ -25,6 +25,8 @@
 
 官网只将 `ramulus.dev/nightly` 和 `ramulus.dev/nightly/` 两个路径重定向到官网各语言的 Nightly 下载页（`ramulus.dev/download/nightly/`）。其余路径仍由原官网 Worker 处理。
 
+下载和 Web 服务读取 GitHub 时，如果连接失败或收到未指定 `Retry-After` 的 502、503、504 响应，都会在 250 毫秒后重试该次读取一次。重定向或内容校验失败时直接停止。
+
 下载和 Web 服务都只读访问 [Nightly 发行仓库](https://github.com/ramulus-ai/nightly)。只在该仓库启用 Nightly 分发，无需 R2 或新的 Cloudflare 写入密钥。发布任务向草稿上传文件，读回核验 SHA-256，公开不可变预发行，再按文件版本有条件地更新主分支的 `nightly/index.json`。标签指向发行仓库，源码提交记录在清单与发行说明中。
 
 - `/nightly/` 将浏览器导航重定向到官网同一下载页。非浏览器探测和 `?view=basic` 仍能访问服务端渲染的下载列表。`manifest.json` 和三个更新源只读取当前已核验的版本。

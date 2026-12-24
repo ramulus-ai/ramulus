@@ -1,0 +1,5 @@
+{
+  "level": "quiet",
+  "en": "Fixed a blank screen when refreshing the web app after an update was ready and the network went offline.",
+  "zh-CN": "修复了网页版提示更新就绪后，断网刷新可能出现白屏的问题。"
+}

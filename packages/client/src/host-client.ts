@@ -3008,7 +3008,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
   const voiceOperator = (signal?: AbortSignal, method?: "POST" | "PUT", body?: unknown) => ({
     ...operator(signal, method, body),
     headers: {
-      accept: `${VOICE_VOCABULARY_ACCEPT}, ${VOICE_KOKORO_ACCEPT}, ${VOICE_CATALOG_ACCEPT}, application/json`,
+      // Stay within the 128-byte CORS safelist limit for older Hosts that do not allow Accept in preflights.
+      accept: `${VOICE_VOCABULARY_ACCEPT},${VOICE_KOKORO_ACCEPT},${VOICE_CATALOG_ACCEPT},application/*`,
     },
   });
   let extendedVocabulary = false;
