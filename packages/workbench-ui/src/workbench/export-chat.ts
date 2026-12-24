@@ -1,6 +1,7 @@
 // Rich-text clipboard conversion & multi-format conversation export (Markdown, standalone HTML, Print/PDF, JSON).
 import {
   type Agent,
+  compileGenuiDsl,
   degradeRamulusMarkup,
   type GenuiSurfaceDocument,
   type Item,
@@ -103,7 +104,8 @@ function splitAssistantMarkdownForExport(
       const m = closeRe.exec(trimmed);
       if (m?.[1] && m[1].length >= openFenceLen) {
         if (activeGenuiMeta && activeGenuiLines !== null) {
-          const html = activeGenuiLines.join("\n").trim();
+          const raw = activeGenuiLines.join("\n").trim();
+          const html = raw && activeGenuiMeta.format === "dsl" ? compileGenuiDsl(raw).html : raw;
           if (html) {
             const title =
               activeGenuiMeta.title ?? inferGenuiTitleFromHtml(html) ?? tx(locale, "export.interactiveView");

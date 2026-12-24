@@ -164,7 +164,7 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 
 归档控制既可查询单个 Agent，也可为完整 Agent 列表构建一份定时任务阻塞索引；两者均取最近一个未归档的定时后代，同级并列按输入顺序决胜。
 
-GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。
+GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可视化界面元数据、限额（`512 KiB`，每条消息最多 8 个界面）、离线运行库 ID（`chart`、`d3`、`katex`、`marked`、`react`、`three`）、`::genui{...}` 指令的格式化与解析，以及线性流式 HTML/CSS/SVG 稳定化（`stabilizeStreamingHtml`、`stabilizeStreamingSvg`、`extractCompleteCssPrefix`）与结构完整性校验（`checkGenuiCompleteness`）。`genui-dsl.ts` 将 `genui:dsl` 围栏中的 PascalCase 组件标记（27 个 kit 组件、仅属性赋值、流式截断自动闭合）编译为原生 `.rm-*` kit HTML，并附带绑定 `window.ramulus.state` 的固定运行脚本；`parseGenuiFenceHeader` 返回 `format: "dsl"`，各消费方通过 `compileGenuiDsl` 编译。
 
 工作区、项目、编排、终端、浏览器、电脑会话、Spec、计划和运行记录的 URI 通过 `host` 查询参数保留显式指定的 `hostId`。未指定 Host 的链接格式不变。复制的资源 ID 属于对应 Host，共享链接不包含目录的数据版本或授权 ID。
 

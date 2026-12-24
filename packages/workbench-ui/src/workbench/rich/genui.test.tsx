@@ -734,6 +734,78 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     expect(rich).not.toContain("<canvas");
   });
 
+  it("compiles fenced ```genui:dsl markup in Markdown rendering and chat exports", async () => {
+    const dslFence = [
+      '```genui:dsl title="DSL Export"',
+      '<Card title="DSL Card"><Kpi label="Latency" value="42ms" /><Checklist items="a|b" state="s" />',
+      '<Code path="/abs/x.ts" lang="ts">const a = 1;</Code><Diff path="/abs/x.ts" area="staged">+a</Diff>',
+      "<Mermaid>flowchart LR\n  A --> B</Mermaid>",
+      '<Math block="true">E = mc^2</Math><Image src="/abs/shot.png" alt="Shot" max-edge="640" /><Chips items="Alpha|Beta" />',
+      '<Table head="Name|Score" rows="Alpha|1;Beta|2" searchable sortable="false" mobile="cards" title="Scores" state="scores" /></Card>',
+      "```",
+    ].join("\n");
+
+    // markdown.tsx compiles the DSL into kit HTML before mounting the sandboxed iframe.
+    const view = renderInWorkbench(<Markdown text={dslFence} streaming={false} />);
+    try {
+      await waitFor(() => {
+        const iframe = view.container.querySelector<HTMLIFrameElement>("iframe.genui-frame");
+        expect(iframe).not.toBeNull();
+        expect(iframe?.getAttribute("srcdoc")).toContain("rm-kpi-val");
+        expect(iframe?.getAttribute("srcdoc")).toContain("rm-kpi-label");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-dsl-checklist");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-code");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-diff");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-mermaid");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-math-block");
+        expect(iframe?.getAttribute("srcdoc")).toContain('data-rm-img="/abs/shot.png"');
+        expect(iframe?.getAttribute("srcdoc")).toContain("rm-chip");
+        expect(iframe?.getAttribute("srcdoc")).toContain("data-rm-table");
+        expect(iframe?.getAttribute("srcdoc")).toContain('data-searchable="true"');
+        expect(iframe?.getAttribute("srcdoc")).not.toContain("<Card");
+      });
+    } finally {
+      view.dispose();
+    }
+
+    const agent = {
+      id: "a-dsl",
+      title: "DSL Export",
+      executor: "claude",
+      model: "sonnet",
+      effort: null,
+      workspaceId: "w-1",
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const turns = [
+      { id: "t1", agentId: "a-dsl", index: 1, status: "completed" as const, startedAt: 1, endedAt: 2, message: "Hi" },
+    ];
+    const items = [
+      {
+        id: "i1",
+        turnId: "t1",
+        agentId: "a-dsl",
+        order: 1,
+        createdAt: 2,
+        kind: "agent_message" as const,
+        streaming: false,
+        text: `Before.\n\n${dslFence}\n\nAfter.`,
+      },
+    ];
+
+    // export-chat.ts compiles DSL fences for HTML export and degrades them to titled placeholders elsewhere.
+    const htmlExport = formatChatAsHtml({ agent, turns, items });
+    expect(htmlExport).toContain('class="export-genui-frame"');
+    expect(htmlExport).toContain("rm-kpi-val");
+    expect(htmlExport).not.toContain("&lt;Card");
+
+    const md = formatChatAsMarkdown({ agent, turns, items });
+    expect(md).toContain("> **DSL Export**");
+    expect(md).not.toContain("genui:dsl");
+    expect(markdownToPlainText(dslFence)).toContain("[Visual: DSL Export]");
+  });
+
   it("renders zero-friction fenced ```genui blocks progressively in a strict nonce-CSP shell and settles cleanly", async () => {
     const preContentMd = [
       "Here is a visual comparison:",

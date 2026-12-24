@@ -9,7 +9,7 @@ import { ramulusWorkbenchBootPlugin } from "@ramulus/workbench-ui/vite-boot";
 import { workbenchBuildLimit } from "@ramulus/workbench-ui/vite-build-limit";
 import { ramulusAssetPerfPlugin, ramulusManualChunks } from "@ramulus/workbench-ui/vite-perf";
 import react from "@vitejs/plugin-react";
-import { defineConfig, type Plugin, transformWithEsbuild } from "vite";
+import { defineConfig, type Plugin, searchForWorkspaceRoot, transformWithEsbuild } from "vite";
 
 const nightlyDev = process.env.VITE_RAMULUS_DISTRIBUTION === "nightly";
 const hostUrl = process.env.RAMULUS_HOST_URL ?? (nightlyDev ? "http://127.0.0.1:24784" : "http://127.0.0.1:4317");
@@ -20,6 +20,21 @@ const tokenFile = join(ramulusHome, "host", "token");
 const loopbackHosts = ["localhost", "127.0.0.1", "[::1]"];
 const host = URL.parse(hostUrl);
 const localHost = host?.protocol === "http:" && loopbackHosts.includes(host.hostname);
+
+// Vite resolves `?raw` imports of pnpm dependencies to their real store path outside the workspace,
+// which the dev server's fs allow list rejects; allow pnpm's virtual store directory.
+function pnpmVirtualStoreDir(): string | null {
+  const modulesDir = resolve(import.meta.dirname, "../../node_modules");
+  try {
+    const yaml = readFileSync(join(modulesDir, ".modules.yaml"), "utf8");
+    const dir = yaml.match(/^virtualStoreDir:\s*(.+)$/m)?.[1]?.trim();
+    return dir ? resolve(modulesDir, dir) : null;
+  } catch {
+    return null;
+  }
+}
+
+const pnpmVirtualStore = pnpmVirtualStoreDir();
 
 function devToken(): string | null {
   try {
@@ -315,6 +330,9 @@ export default defineConfig(({ command, mode }) => ({
   // Vite normally inherits server.proxy in preview. The production shell pairs on the Host itself.
   preview: { proxy: {} },
   server: {
+    fs: {
+      allow: [searchForWorkspaceRoot(import.meta.dirname), ...(pnpmVirtualStore ? [pnpmVirtualStore] : [])],
+    },
     proxy: {
       "/api": {
         target: hostUrl,
