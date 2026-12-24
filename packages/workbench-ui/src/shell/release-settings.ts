@@ -1,8 +1,8 @@
+import { cacheKey, localBucket, readPolicy } from "@ramulus/client/release-policy";
 import {
   acceptReleasePolicy,
   DEFAULT_RELEASE_SETTINGS,
   officialWebAppChannel,
-  RAMULUS_URLS,
   RELEASE_POLICY_MAX_BYTES,
   RELEASE_POLICY_PUBLIC_KEY,
   type ReleaseAudience,
@@ -14,47 +14,7 @@ import { useEffect, useRef } from "react";
 import type { WorkbenchPlatform } from "../platform.ts";
 import type { ClientOS } from "./environment.ts";
 
-const cacheKey = "ramulus.release-policy.v1";
-const bucketKey = "ramulus.release-bucket.v1";
 const pollMs = 5 * 60_000;
-
-function localBucket() {
-  const random = Math.floor(Math.random() * 100);
-  try {
-    const stored = localStorage.getItem(bucketKey);
-    if (stored !== null && /^\d{1,2}$/.test(stored)) return Number(stored);
-    localStorage.setItem(bucketKey, String(random));
-  } catch {
-    // Storage may be disabled. Keep the cohort stable for the lifetime of this shell.
-  }
-  return random;
-}
-
-async function readPolicy(signal: AbortSignal) {
-  const response = await fetch(RAMULUS_URLS.releasePolicy, {
-    credentials: "omit",
-    referrerPolicy: "no-referrer",
-    redirect: "error",
-    cache: "no-store",
-    signal,
-  });
-  if (!response.ok || !response.body) throw new Error("Policy unavailable");
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let text = "";
-  let bytes = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > RELEASE_POLICY_MAX_BYTES) {
-      await reader.cancel();
-      throw new Error("Oversized policy");
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  return JSON.parse(text + decoder.decode());
-}
 
 export function watchReleaseSettings(key: string, accept: (policy: VerifiedReleasePolicy) => void) {
   let latest: VerifiedReleasePolicy | undefined;
@@ -120,7 +80,11 @@ export function useReleaseSettings(platform: WorkbenchPlatform, os: ClientOS) {
   const bucket = useRef(0);
   useEffect(() => {
     const key = RELEASE_POLICY_PUBLIC_KEY;
-    if (!key || !(platform.kind === "mobile" || (platform.kind === "web" && officialWebAppChannel(location.hostname))))
+    if (
+      !key ||
+      (platform.kind === "web" && !officialWebAppChannel(location.hostname)) ||
+      (platform.kind === "desktop" && !import.meta.env?.VITE_RAMULUS_RELEASE_VERSION)
+    )
       return;
     bucket.current = localBucket();
     return watchReleaseSettings(key, (verified) => {
@@ -137,6 +101,15 @@ export function useReleaseSettings(platform: WorkbenchPlatform, os: ClientOS) {
         platform: os === "android" ? "android" : "ios",
         channel: state.channel,
         version: state.currentVersion,
+        bucket: bucket.current,
+      };
+    } else if (platform.kind === "desktop") {
+      const version = import.meta.env?.VITE_RAMULUS_RELEASE_VERSION;
+      if (!version || !["macos", "windows", "linux"].includes(os)) return DEFAULT_RELEASE_SETTINGS;
+      audience = {
+        platform: os === "macos" ? "darwin" : os === "windows" ? "win32" : "linux",
+        channel: platform.distribution === "nightly" ? "nightly" : version.includes("-beta.") ? "beta" : "stable",
+        version,
         bucket: bucket.current,
       };
     } else {
