@@ -57,6 +57,33 @@ An explicit unused tag such as `v0.2.0` or `v0.2.0-beta.1` selects a specific ve
 
 For macOS Stable, Beta, Nightly and signed rehearsals, the packaging workflow selects ThinLTO and eight code generation units before restoring the Rust dependency cache. Cargo builds the Computer driver from the pinned commit on each architecture so the embedded revision stays accurate. The native license audit overlaps the driver build, and pinned uv and ripgrep staging overlap their independent download or source-build work. Check the Desktop job summary for the build time, size before signing and exact cache match. Host archives and the final release bundle skip recompression during Actions upload. ZIP and DMG archive inspection runs concurrently with independent temporary extraction and mount points, while preserving signature, notarization, Gatekeeper and Finder-layout checks. Installer compression and signing checks are unchanged.
 
+### Signed release policy
+
+Desktop-managed Host patches and selected Workbench gestures use an independent, optional [policy](../../../infra/releases-worker/policy-v1.json). Existing clients ignore it. The [schema and evaluator](../../../packages/core/src/release-policy.ts) accept only known settings. A policy cannot provide code, URLs, permissions or command arguments.
+
+**Provision once.** The checkout ships without a signing identity. Before building participating clients and supervisors, pin the release team's ECDSA P-256 public key as base64 DER SPKI in `RELEASE_POLICY_PUBLIC_KEY` through a reviewed change. Keep the PEM private key exclusively in the protected `release-policy` GitHub environment as `RELEASE_POLICY_PRIVATE_KEY`. Restrict that environment to reviewed `main` revisions, require maintainer approval and configure the three Cloudflare KV secrets used by post-release distribution. Deploy the [Worker route](../../../infra/releases-worker/README.md) through the existing infrastructure review. Without a pin, clients skip polling and Desktop hides the download switch. A new signing identity needs a new trusted client build. Use a new versioned endpoint and cache key for an incompatible schema or key rotation.
+
+**Promote independently.** Edit the policy in a PR. Use revision 1 for the first publication and increment it for every change, renewal or rollback. Validate with `node scripts/release-policy.mjs` and `node --test scripts/release-policy.test.mjs`. After merge, a maintainer can dispatch [Release policy](../../../.github/workflows/release-policy.yml) from `main`. The job verifies the signature against the embedded public key, checks the previous KV revision and writes only `policy-v1.json`. Verify the served revision after propagation. A failed write can have an unknown outcome. Read back before retrying.
+
+Rules run in order. Each matching rule changes only the fields it sets. Optional `platforms`, `channels`, exact installed `versions` and integer `percent` filters must all match. A local percentile remains stable as rollout increases. The final `disabled` list overrides every rule. For example, these rules suspend the detail back gesture on iOS Stable, then restore it for 5% with a threshold of 40% of the screen width.
+
+```json
+{
+  "schema": 1,
+  "revision": 2,
+  "ttlHours": 24,
+  "rules": [
+    { "platforms": ["ios"], "channels": ["stable"], "mobileSwipeBack": false },
+    { "platforms": ["ios"], "channels": ["stable"], "percent": 5, "mobileSwipeBack": true, "swipeBackPercent": 40 }
+  ],
+  "disabled": []
+}
+```
+
+- Workbench uses `ios` (including iPadOS), `android` or `web` (official hosted origins). Visible clients check every five minutes and on resume or reconnect after a one-minute cooldown. The latest verified policy survives offline until expiry. The next gesture samples the settings. The built-in defaults enable back navigation at 36% and allow thresholds from 25% to 60%.
+- For a released Host fix, use a rule with `hostPatch.version` and `hostPatch.sha256`, an array of the approved platform archive digests from the current `channels.json`. Target `darwin`, `win32` or `linux` and the running Host version and channel. Only higher patches within the same major, minor and Stable or Beta line qualify. Keep the existing release and signing checks. Test the opt-in path on a small cohort before increasing the percentage.
+- To stop automatic distribution, publish a higher revision with `"disabled": ["hostPatch"]`. Use `mobileSwipeBack` for a global gesture stop. Allow for polling and KV propagation. Policies expire after 1–720 hours. Expiry restores built-in gesture behavior and stops new automatic patch authorization. Manual updates remain available. A stop does not revert completed installations. Use the [Host recovery procedure](../architecture/host-continuity.md#independent-host-updates) or publish a newer fix.
+
 ## Publish and verify (single human gate)
 
 1. Open the Draft Release URL reported in the `assemble-draft` step summary.

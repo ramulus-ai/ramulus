@@ -57,6 +57,33 @@ pnpm release prepare stable "Fix Host reconnect" --scope host-npm
 
 macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存前设置 ThinLTO 和 8 个代码生成单元。两个架构分别从锁定的提交构建 Computer 驱动，确保内嵌的提交号准确。原生许可证审计会与驱动构建重叠执行，固定版本的 uv 与 ripgrep 也会并行进行各自的下载或源码构建。Desktop 任务摘要会列出编译耗时、签名前体积和缓存是否精确命中。Host 归档和最终发布包上传到 Actions 时跳过二次压缩。ZIP 与 DMG 归档检查现在使用独立的临时解压目录和挂载点并行执行，同时保留签名、公证、Gatekeeper 和 Finder 布局检查。安装包压缩方式和签名校验保持不变。
 
+### 签名发布策略
+
+桌面端管理的 Host 补丁和指定工作台手势使用独立、可选的[策略文件](../../../infra/releases-worker/policy-v1.json)。旧客户端会忽略它。[结构定义和求值逻辑](../../../packages/core/src/release-policy.ts)只接受预定义设置。策略不能下发代码、网址、权限或命令参数。
+
+**首次配置。** 仓库不附带签名身份。构建支持策略的客户端和监督进程之前，通过评审将发布团队的 ECDSA P-256 公钥以 Base64 编码的 DER SPKI 写入 `RELEASE_POLICY_PUBLIC_KEY`。PEM 私钥仅保存在 GitHub 受保护的 `release-policy` 环境中，密钥名为 `RELEASE_POLICY_PRIVATE_KEY`。限制该环境只能用于已评审的 `main` 提交，要求维护者批准，并配置发布后分发所用的三个 Cloudflare KV 密钥。通过现有基础设施评审部署 [Worker 路由](../../../infra/releases-worker/README.zh-CN.md)。未内置公钥时客户端不轮询，桌面端隐藏下载开关。更换签名身份需发布新的可信客户端。切换密钥或不兼容的策略结构时，请启用新版本的端点和缓存键。
+
+**独立发布。** 通过 PR 修改策略。首次发布使用修订号 1，之后每次变更、续期或回退都要递增。运行 `node scripts/release-policy.mjs` 和 `node --test scripts/release-policy.test.mjs` 校验。合并后由维护者在 `main` 上手动发起[发布策略工作流](../../../.github/workflows/release-policy.yml)。工作流用内置公钥验签，检查 KV 中已有的修订号，只写入 `policy-v1.json`。等待缓存传播后核对对外提供的修订号。写入报错时结果可能未知，重试前先回读确认。
+
+规则按顺序执行。每条匹配规则只覆盖其中设置的字段。可选的 `platforms`、`channels`、已安装版本精确列表 `versions` 和整数百分比 `percent` 必须同时匹配。扩大灰度比例时本地分组保持稳定。最后的 `disabled` 列表优先于所有规则。以下规则在 iOS 稳定版上关闭详情页侧滑返回，再为 5% 的用户恢复该手势，并将触发距离设为屏幕宽度的 40%。
+
+```json
+{
+  "schema": 1,
+  "revision": 2,
+  "ttlHours": 24,
+  "rules": [
+    { "platforms": ["ios"], "channels": ["stable"], "mobileSwipeBack": false },
+    { "platforms": ["ios"], "channels": ["stable"], "percent": 5, "mobileSwipeBack": true, "swipeBackPercent": 40 }
+  ],
+  "disabled": []
+}
+```
+
+- 工作台区分 `ios`（含 iPadOS）、`android` 和 `web`（官方托管网页）。客户端可见时每五分钟检查一次，回到前台或重新联网时检查，冷却时间为一分钟。最近一次通过验签的策略在离线期间可用至过期。新手势开始时读取策略。默认启用返回手势，距离阈值为 36%，可调范围为 25% 至 60%。
+- 为已发布的 Host 修复设置 `hostPatch.version` 和 `hostPatch.sha256`。后者是当前 `channels.json` 中获准发布的平台归档摘要数组。按 `darwin`、`win32` 或 `linux`、正在运行的 Host 版本和通道筛选。只接受主次版本相同、同属稳定版或测试版且版本号更高的补丁。保留现有发布和签名检查。扩大比例之前先在小范围验证用户授权后的更新。
+- 要停止自动分发，发布更高修订号并设置 `"disabled": ["hostPatch"]`。全局关闭手势使用 `mobileSwipeBack`。需预留轮询和 KV 传播时间。策略有效期为 1 至 720 小时。过期后手势恢复内置行为，停止授权新的自动补丁。用户仍可手动更新。停发不会撤销已完成的安装。可按 [Host 恢复流程](../architecture/host-continuity.md#单独更新-host)处理或发布更高版本的修复。
+
 ## 公开与校验（单一人工总开关）
 
 1. 打开 `assemble-draft` 摘要中给出的 Draft Release 链接。

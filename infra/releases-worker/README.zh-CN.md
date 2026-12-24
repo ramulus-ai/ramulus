@@ -17,6 +17,7 @@
 - 发行域名上的 `GET /install.sh[?channel=stable|beta]` 和精确路径 `ramulus.dev/install.sh` 提供 [Linux 安装器](linux-install.mjs)。两种 glibc 架构共用一份清单快照。发行信息缺失或不一致时返回 503。请与包含 Linux 向导的版本一起启用该路由。参阅[客户端说明](../../scripts/npm/host/README.zh-CN.md#引导安装与配对)。
 - `GET /install.ps1[?channel=stable|beta]` 提供可审阅的 PowerShell 脚本。从 `channels.json` 获取 Windows 安装包，用 `Get-FileHash` 核对 SHA-256 和文件大小，再启动单用户 NSIS 安装程序，避免浏览器下载的网络来源标记提示。
 - `GET /v{version}/{filename}` 优先从可选的 `RELEASES_R2` 存储桶读取，否则返回 302 跳转至 GitHub Releases。
+- `GET /policy-v1.json` 和 `HEAD /policy-v1.json` 从独立的 KV 键读取[签名发布策略](../../docs/zh-CN/engineering/releases.md#签名发布策略)，缓存 60 秒。未配置时返回 404。Worker 不持有签名密钥，也不会根据发版元数据合成策略。
 
 ## Nightly
 

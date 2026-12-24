@@ -152,6 +152,13 @@ export default {
     if (path === "/download/beta" || path === "/download/beta/") return Response.redirect("https://ramulus.dev/download/beta/", 302);
     if (path === "/nightly" || path.startsWith("/nightly/")) return serveNightly(request, env.NIGHTLY_STORE ?? githubDownloads());
 
+    if (path === "/policy-v1.json") {
+      const policy = await env.RELEASES_KV?.get("policy-v1.json");
+      const headers = { ...JSON_HEADERS, "cache-control": "public, max-age=60, must-revalidate" };
+      if (!policy) return new Response(null, { status: 404, headers });
+      return new Response(request.method === "HEAD" ? null : policy, { headers });
+    }
+
     if (path === "/channels.json" || path === "/stable.json" || path === "/beta.json") {
       const manifest = await readChannels(env);
       if (!manifest) return new Response(JSON.stringify({ error: "Release manifest unavailable" }), { status: 503, headers: JSON_HEADERS });
