@@ -1544,7 +1544,9 @@ describe("stored settings and catalog previews", () => {
       const s = await snapshot(...args);
       return {
         ...s,
-        agents: s.agents.map((a) => (a.id === "a-wiki" ? { ...a, model, effort, permissionMode: "ask" as const } : a)),
+        agents: s.agents.map((a) =>
+          a.id === "a-wiki" ? { ...a, model, effort, fast: undefined, permissionMode: "ask" as const } : a,
+        ),
       };
     };
     const spy = vi.spyOn(client, "command");
@@ -1597,6 +1599,7 @@ describe("stored settings and catalog previews", () => {
         return c!;
       });
       expect(call[1]).toMatchObject({ model: null, effort: "high" });
+      expect(call[1]).not.toHaveProperty("fast");
     } finally {
       close();
     }

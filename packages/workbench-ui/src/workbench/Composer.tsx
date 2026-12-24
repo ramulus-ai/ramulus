@@ -2158,7 +2158,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     executor: string;
     model: string | null;
     effort: string | null;
-    fast: boolean;
+    fast: boolean | undefined;
   } | null>(null);
   const pending =
     pendingSelection &&
@@ -2197,7 +2197,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               executor: execId,
               model: next.model,
               effort: next.effort,
-              fast: Boolean(next.fast),
+              fast: next.fast,
             }
           : null;
       if (optimistic) setPendingSelection(optimistic);
@@ -3536,7 +3536,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 modelId={pending ? pending.model : selection.model}
                 observed={p.current?.observed}
                 effort={pending ? pending.effort : selection.effort}
-                fast={pending ? pending.fast : fastActive}
+                fast={(pending ? pending.fast : selection.fast) ?? null}
                 resolveTierForModel={
                   permSurface !== "companion"
                     ? (nextModelOpt, curModelId, curEffort, curFast) =>

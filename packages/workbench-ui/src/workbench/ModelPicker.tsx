@@ -67,8 +67,8 @@ export interface ModelChipProps {
   align?: "start" | "center" | "end" | undefined;
   /** Initial view when opened via click ("browse" shows all models first; undefined preserves default effort-first behavior). */
   initialView?: "browse" | "effort" | undefined;
-  /** When provided, enables the native Fast service-tier toggle whenever the executor & model support it. */
-  fast?: boolean;
+  /** Omit to hide the control. Null enables the control without overriding the native speed. */
+  fast?: boolean | null;
   /** Optional custom explanation shown when Fast tier is unavailable. */
   fastDisabledReason?: string;
   /** Optional per-model tier resolver so switching between models recalls each model's remembered effort & Fast. */
@@ -315,7 +315,7 @@ function ModelPopover(p: ModelPopoverProps) {
   };
   const [choice, setModel] = useState(p.modelId);
   const [effort, setEffort] = useState(p.effort);
-  const [fast, setFast] = useState(Boolean(p.fast));
+  const [fast, setFast] = useState(p.fast);
   const resolved = resolveModel(exec, choice, effort);
   const model = resolved.modelId;
   const m = resolved.model ?? undefined;
@@ -335,7 +335,7 @@ function ModelPopover(p: ModelPopoverProps) {
   const effectiveModel = m && options && options !== m ? { ...m, ...options } : m;
   const fastWired = p.fast !== undefined;
   const fastSupported = fastWired && modelSupportsFast(exec, effectiveModel);
-  const fastActive = fastSupported && fast;
+  const fastActive = fastSupported && Boolean(fast);
   const fastTip = fastSupported
     ? fastActive
       ? t("model.fastOn")
@@ -384,8 +384,9 @@ function ModelPopover(p: ModelPopoverProps) {
     setView(next);
   };
 
-  const emitSelection = (nextModel: string | null, nextEffort: string | null, nextFast: boolean) => {
-    const includeFast = fastWired && (Boolean(exec.capabilities.fastTier) || Boolean(p.fast) || nextFast);
+  const emitSelection = (nextModel: string | null, nextEffort: string | null, nextFast: boolean | null | undefined) => {
+    const includeFast =
+      nextFast != null && fastWired && (Boolean(exec.capabilities.fastTier) || Boolean(p.fast) || nextFast);
     onPickRef.current({
       model: nextModel,
       effort: nextEffort,
@@ -410,7 +411,7 @@ function ModelPopover(p: ModelPopoverProps) {
       p.onPreview?.(nextValue);
     } else {
       setStepMeta((prev) => ({ seq: prev.seq + 1, dir }));
-      emitSelection(modelRef.current, nextValue, fastSupportedRef.current && fastRef.current);
+      emitSelection(modelRef.current, nextValue, fastRef.current);
     }
   };
 
@@ -460,7 +461,7 @@ function ModelPopover(p: ModelPopoverProps) {
         effortRef.current = start;
         setEffort(start);
       } else if (pending !== start && pending !== activeEffort) {
-        emitSelection(modelRef.current, pending, fastSupportedRef.current && fastRef.current);
+        emitSelection(modelRef.current, pending, fastRef.current);
       }
     };
     dragCleanupRef.current = cleanup;
@@ -536,7 +537,7 @@ function ModelPopover(p: ModelPopoverProps) {
     const xKnown = modelHasKnownEfforts(x);
     const xNeedsFetch = Boolean(dynamic && !xKnown);
     if (p.resolveTierForModel) {
-      const resolved = p.resolveTierForModel(x, modelRef.current, effortRef.current, fastRef.current);
+      const resolved = p.resolveTierForModel(x, modelRef.current, effortRef.current, Boolean(fastRef.current));
       keep = resolved.effort;
       nextFast = nextFastSupported && resolved.fast;
     } else {
@@ -545,7 +546,7 @@ function ModelPopover(p: ModelPopoverProps) {
           ? effort
           : null
         : resolveCatalogEffort(x, matchCatalogEffort(x.efforts, effort));
-      nextFast = nextFastSupported && fastRef.current;
+      nextFast = nextFastSupported && Boolean(fastRef.current);
     }
     setModel(x.id);
     setEffort(keep);
