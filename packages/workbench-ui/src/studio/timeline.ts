@@ -1,5 +1,37 @@
 import type { StudioClip, StudioSpeech, StudioTimeline } from "@ramulus/core";
 
+// Mirror the high-rate Studio screen clock. Skip one fully missed slot
+// on short delays, then rejoin the nearest slot after a longer pause.
+export function cameraFrameSlot(position: number, next: number) {
+  if (position <= next - 1) return;
+  if (position < next + 1) return next;
+  return position < next + 2 ? next + 1 : Math.round(position);
+}
+
+// Keep the media clock independent of the editor tree. Only the timecode,
+// ruler and visible frame-dependent effects need updates on every tick.
+export function createPlayhead() {
+  let ms = 0;
+  const listeners = new Set<() => void>();
+  return {
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    read(clip: StudioClip) {
+      return Math.max(clip.startMs, Math.min(ms, clip.endMs));
+    },
+    seek(next: number) {
+      if (next === ms) return;
+      ms = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+export type Playhead = ReturnType<typeof createPlayhead>;
+
 export const duration = (clip: StudioClip) => (clip.endMs - clip.startMs) / clip.rate;
 
 export function segments(clips: StudioClip[]) {
@@ -94,7 +126,13 @@ export function locate(spans: ReturnType<typeof segments>["spans"], time: number
 }
 
 /** Source trim and independent zoom handles share the output ruler, not the same units. */
-export function dragTrim(clip: StudioClip, limit: number, edge: "left" | "right", delta: number, fps: 30 | 60) {
+export function dragTrim(
+  clip: StudioClip,
+  limit: number,
+  edge: "left" | "right",
+  delta: number,
+  fps: StudioTimeline["fps"],
+) {
   const minimum = Math.min(clip.endMs - clip.startMs, Math.ceil((1000 / fps) * clip.rate));
   const d = Math.round(delta * clip.rate);
   if (clip.locked || !d) return clip;

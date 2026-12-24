@@ -193,6 +193,8 @@ Resilient read-model decoding (`text-bounds.ts`, `resilience.ts`) provides UTF-1
 
 ## Video Studio
 
+Studio capture and timeline clocks accept 30, 60 and 120 fps. The optional `capabilities.fps120` flag advertises 120 fps support. The selected rate is a target. Display refresh, camera delivery and encoder throughput may each limit the actual rate.
+
 The optional `capabilities.pointingHand` carries the Host’s standard PNG and normalized hotspot for the current session. `studioHandFrame` accounts for transparent margins and aligns the same fingertip in the preview and export.
 
 Optional timeline `cursorEffects` controls system shapes, smoothing strength, rotation, blur and ending. A clip can set `cursorHidden` to remove the independent glyph and visual click effects or `cursorRaw` for unfiltered movement. All times for these effects are resolved on the output clock. Legacy samples without a `shape` keep the chosen style.

@@ -22,7 +22,7 @@ import { useStudioOutlet } from "./float.ts";
 import { ProjectShelf } from "./ProjectShelf.tsx";
 import { openStudioDialog } from "./StudioDialog.tsx";
 import { StudioEditor } from "./StudioEditor.tsx";
-import { cutSpeech, edit, historyOf, segments, splitClip, trim } from "./timeline.ts";
+import { cameraFrameSlot, cutSpeech, edit, historyOf, segments, splitClip, trim } from "./timeline.ts";
 
 afterEach(() => {
   cleanup();
@@ -198,6 +198,7 @@ function cameraSource(id: string) {
 }
 
 function deliverFrame(video: HTMLVideoElement) {
+  Object.defineProperty(video, "paused", { value: false, configurable: true });
   Object.defineProperties(video, {
     readyState: { value: 2 },
     videoWidth: { value: 1280 },
@@ -229,13 +230,151 @@ function mockCameras() {
   return { first, second, camera, mediaDevices, play, issue };
 }
 
+function connectPopup(drawImage: () => void) {
+  const bitmap = { close: vi.fn() };
+  vi.stubGlobal(
+    "OffscreenCanvas",
+    class {
+      width = 360;
+      height = 360;
+      getContext() {
+        return { drawImage, canvas: this };
+      }
+      transferToImageBitmap() {
+        return bitmap;
+      }
+    },
+  );
+  const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
+  const connect = (e: Event) => {
+    const session = (e as CustomEvent).detail.session;
+    if (!session) return;
+    const incoming = new MessageEvent("message", { data: { studioPreview: session } });
+    Object.defineProperties(incoming, { source: { value: window }, ports: { value: [port] } });
+    window.dispatchEvent(incoming);
+  };
+  window.addEventListener("ramulus:studio-camera", connect, { once: true });
+  return { bitmap, port };
+}
+
 describe("Studio camera", () => {
+  it("keeps short high-rate gaps to one missed frame and preserves longer pauses", () => {
+    let next = 0;
+    const slots = [0, 0, 2.7, 3.9, 4.1, 6.6, 7, 63.8, 65].map((time) => {
+      const slot = cameraFrameSlot(time, next);
+      if (slot !== undefined) next = slot + 1;
+      return slot;
+    });
+    expect(slots).toEqual([0, undefined, 2, 3, 4, 6, 7, 64, 65]);
+  });
+
+  it("can cancel and retry encoder preparation without consuming camera frames", async () => {
+    const { camera, first } = mockCameras();
+    first.track.getSettings = () => ({ deviceId: "Laptop", frameRate: 120 });
+    const opened = vi.fn(),
+      terminate = vi.fn(),
+      processTrack = vi.fn();
+    vi.stubGlobal("VideoEncoder", class {});
+    vi.stubGlobal("MediaStreamTrackProcessor", processTrack);
+    vi.stubGlobal(
+      "Worker",
+      class {
+        constructor() {
+          opened();
+        }
+        terminate = terminate;
+      },
+    );
+    await camera.open("Laptop", 720, false, 120);
+    camera.prepare();
+    camera.prepare();
+    expect(opened).toHaveBeenCalledOnce();
+    camera.cancelPreparation();
+    expect(terminate).toHaveBeenCalledOnce();
+    expect(first.track.stop).not.toHaveBeenCalled();
+    camera.prepare();
+    camera.release();
+    expect(terminate).toHaveBeenCalledTimes(2);
+    expect(processTrack).not.toHaveBeenCalled();
+    expect(first.track.stop).toHaveBeenCalledOnce();
+  });
+
+  it.each(["finish", "unavailable", "interrupted"] as const)(
+    "handles high-rate worker %s without replacing captured footage",
+    async (mode) => {
+      const { camera, first, mediaDevices, issue } = mockCameras();
+      first.track.getSettings = () => ({ deviceId: "Laptop", frameRate: 120 });
+      const stream = new ReadableStream();
+      const terminate = vi.fn(),
+        post = vi.fn(),
+        fallback = vi.fn();
+      let event!: (value: { data: unknown }) => void;
+      vi.stubGlobal("VideoEncoder", class {});
+      vi.stubGlobal(
+        "MediaStreamTrackProcessor",
+        class {
+          readable = stream;
+        },
+      );
+      vi.stubGlobal(
+        "Worker",
+        class {
+          terminate = terminate;
+          postMessage = post;
+          set onmessage(handler: typeof event) {
+            event = handler;
+          }
+        },
+      );
+      vi.stubGlobal(
+        "MediaRecorder",
+        class {
+          static isTypeSupported = () => true;
+          start = fallback;
+          onstop = () => {};
+          stop() {
+            this.onstop();
+          }
+        },
+      );
+      await camera.open("Laptop", 720, false, 120);
+      expect(mediaDevices.getUserMedia).toHaveBeenCalledWith({
+        audio: false,
+        video: expect.objectContaining({ frameRate: { ideal: 120, max: 120 } }),
+      });
+      camera.prepare();
+      expect(post).not.toHaveBeenCalled();
+      const ready = camera.start(10, true);
+      expect(post).toHaveBeenCalledWith(expect.objectContaining({ stream, rate: 120, bitrate: 8000000 }), [stream]);
+      if (mode === "unavailable") {
+        event({ data: { kind: "failed" } });
+        await ready;
+        expect(fallback).toHaveBeenCalledOnce();
+        await camera.finish();
+      } else {
+        event({ data: { kind: "started", at: performance.timeOrigin + performance.now() } });
+        await ready;
+        event({ data: { kind: "data", chunk: new Blob(["frames"]) } });
+        if (mode === "interrupted") event({ data: { kind: "failed" } });
+        const result = camera.finish();
+        if (mode === "finish") {
+          expect(post).toHaveBeenLastCalledWith("stop");
+          event({ data: { kind: "done" } });
+        }
+        expect((await result)?.blob.size).toBe(6);
+        expect(fallback).not.toHaveBeenCalled();
+      }
+      expect(issue).toHaveBeenCalledTimes(mode === "interrupted" ? 1 : 0);
+      expect(terminate).toHaveBeenCalledOnce();
+      expect(first.track.stop).toHaveBeenCalledOnce();
+    },
+  );
   it("requests the project cadence, reports negotiated fps and changes constraints on the same track", async () => {
     const { camera, first, mediaDevices } = mockCameras();
     await camera.open("Laptop", 720, false, 60);
     expect(mediaDevices.getUserMedia).toHaveBeenCalledWith({
       audio: false,
-      video: expect.objectContaining({ frameRate: { ideal: 60 } }),
+      video: expect.objectContaining({ frameRate: { ideal: 60, max: 60 } }),
     });
     expect(camera.device?.frameRate).toBe(29.97);
     await camera.setFrameRate(30);
@@ -249,6 +388,91 @@ describe("Studio camera", () => {
     expect(camera.ready).toBe(true);
     expect(first.track.stop).not.toHaveBeenCalled();
     expect(mediaDevices.getUserMedia).toHaveBeenCalledOnce();
+    camera.release();
+  });
+
+  it("transfers the reader and popup together and ignores stale samples after hiding", async () => {
+    const { camera, first } = mockCameras();
+    const stream = new ReadableStream();
+    const processor = vi.fn();
+    vi.stubGlobal(
+      "MediaStreamTrackProcessor",
+      class {
+        constructor(options: unknown) {
+          processor(options);
+        }
+        readable = stream;
+      },
+    );
+    const terminate = vi.fn(),
+      postMessage = vi.fn(),
+      previewFrame = vi.fn();
+    let message!: (e: { data: unknown }) => void;
+    vi.stubGlobal(
+      "Worker",
+      class {
+        postMessage = postMessage;
+        terminate = terminate;
+        set onmessage(handler: typeof message) {
+          message = handler;
+        }
+      },
+    );
+    vi.stubGlobal("ramulusStudio", { directPreview: true, previewFrame });
+    const { port } = connectPopup(vi.fn());
+    await camera.open();
+    expect(processor).toHaveBeenCalledWith({ track: first.track, maxBufferSize: 1 });
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith({ stream, port, portrait: false }, [stream, port]);
+    message({ data: "ready" });
+    camera.portrait = true;
+    expect(postMessage).toHaveBeenLastCalledWith({ portrait: true });
+    const frame = new ArrayBuffer(8);
+    message({ data: frame });
+    expect(previewFrame).toHaveBeenCalledExactlyOnceWith(frame, true);
+    expect(postMessage).toHaveBeenLastCalledWith("sampled");
+    camera.preview(false);
+    expect(terminate).toHaveBeenCalledOnce();
+    message({ data: frame });
+    expect(previewFrame).toHaveBeenCalledOnce();
+    expect(first.track.stop).not.toHaveBeenCalled();
+    camera.release();
+  });
+  it("resumes JPEG previews when a transferred reader fails, without stopping the recording track", async () => {
+    const { camera, first, play } = mockCameras();
+    const terminate = vi.fn();
+    let fail!: () => void;
+    vi.stubGlobal(
+      "MediaStreamTrackProcessor",
+      class {
+        readable = new ReadableStream();
+      },
+    );
+    vi.stubGlobal(
+      "Worker",
+      class {
+        postMessage = vi.fn();
+        terminate = terminate;
+        set onmessageerror(handler: () => void) {
+          fail = handler;
+        }
+      },
+    );
+    const previewFrame = vi.fn();
+    vi.stubGlobal("ramulusStudio", { directPreview: true, previewFrame });
+    const now = vi.spyOn(performance, "now").mockReturnValue(0);
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+      canvas: { width: 360, height: 360 },
+    } as unknown as CanvasRenderingContext2D);
+    vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => done(new Blob(["test"])));
+    connectPopup(vi.fn());
+    await camera.open();
+    now.mockReturnValue(2000);
+    play.mockResolvedValue(undefined);
+    fail();
+    await waitFor(() => expect(previewFrame).toHaveBeenCalled());
+    expect(terminate).toHaveBeenCalledOnce();
+    expect(first.track.stop).not.toHaveBeenCalled();
     camera.release();
   });
 
@@ -274,34 +498,16 @@ describe("Studio camera", () => {
     } as unknown as CanvasRenderingContext2D);
     vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => done(new Blob(["sample"])));
     vi.stubGlobal("ramulusStudio", { previewFrame: jpeg, directPreview: true });
-    const bitmap = { close: vi.fn() };
-    vi.stubGlobal(
-      "OffscreenCanvas",
-      class {
-        width = 360;
-        height = 360;
-        getContext() {
-          return { drawImage, canvas: this };
-        }
-        transferToImageBitmap() {
-          return bitmap;
-        }
-      },
-    );
-    const port = { postMessage: vi.fn(), close: vi.fn(), onmessage: vi.fn() };
-    const connect = (e: Event) => {
-      const session = (e as CustomEvent).detail.session;
-      if (!session) return;
-      const incoming = new MessageEvent("message", { data: { studioPreview: session } });
-      Object.defineProperties(incoming, { source: { value: window }, ports: { value: [port] } });
-      window.dispatchEvent(incoming);
-    };
-    window.addEventListener("ramulus:studio-camera", connect, { once: true });
+    const { bitmap, port } = connectPopup(drawImage);
     await camera.open("Laptop", 720, true, 60);
     expect(port.postMessage).toHaveBeenCalledExactlyOnceWith(bitmap, [bitmap]);
-    const start = performance.now();
-    tick(start + 8);
-    tick(start + 16);
+    const opened = performance.now();
+    tick(opened + 8);
+    tick(opened + 16);
+    // A delayed first paint must not permanently demote a healthy port to JPEG.
+    const start = opened + 1000;
+    tick(start);
+    expect(port.close).not.toHaveBeenCalled();
     expect(port.postMessage).toHaveBeenCalledTimes(2);
     port.onmessage({ data: "painted" });
     for (let i = 2; i <= 60; i++) {
@@ -350,7 +556,7 @@ describe("Studio camera", () => {
     vi.spyOn(HTMLMediaElement.prototype, "currentTime", "get").mockImplementation(() => ++time);
     await camera.open();
     expect(previewFrame).toHaveBeenCalledExactlyOnceWith(frame);
-    expect(drawImage).toHaveBeenCalledWith(expect.anything(), -140, 0, 640, 360);
+    expect(drawImage).toHaveBeenCalledWith(expect.anything(), 280, 0, 720, 720, 0, 0, 360, 360);
     camera.preview(false);
     await vi.advanceTimersByTimeAsync(500);
     expect(previewFrame).toHaveBeenCalledOnce();
@@ -490,7 +696,7 @@ describe("Studio camera", () => {
         },
       );
       await camera.open("Laptop", 1080, false);
-      camera.start(90, host);
+      await camera.start(90, host);
       const file = await camera.finish();
       expect(started).toEqual(attempts);
       expect(file?.blob.type).toBe(host && encoder === "available" ? "video/mp4" : "video/webm");
@@ -522,7 +728,7 @@ describe("Studio camera", () => {
       },
     );
     await camera.open();
-    camera.start(250);
+    await camera.start(250);
     await expect(camera.open("USB")).rejects.toThrow();
     expect(mediaDevices.getUserMedia).toHaveBeenCalledOnce();
     camera.preview(false);
@@ -867,7 +1073,7 @@ it("keeps one capture owner across the Studio panel, native toolbar and Add menu
   vi.stubGlobal("ramulusStudio", { local: true, prepare, conceal, leave });
   const studio = vi.fn(async () => ({
     projects: [],
-    capabilities: { recording: true, cursorEvents: true, applicationAudio: true },
+    capabilities: { recording: true, cursorEvents: true, applicationAudio: true, fps120: true },
   }));
   const { api, listTargets } = mountRecorder(studio);
   const pick = (action: string, data: Record<string, unknown> = {}) =>
@@ -882,13 +1088,24 @@ it("keeps one capture owner across the Studio panel, native toolbar and Add menu
   pick("appAudio", { id: target.id });
   pick("delay", { value: 5 });
   pick("fps", { value: 60 });
+  expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ fps: 60 }));
+  pick("fps", { value: 120 });
+  pick("fps", { value: 240 });
   pick("details");
   expect(conceal).toHaveBeenCalledWith(true);
   expect(leave).not.toHaveBeenCalled();
   expect(screen.getByRole("switch", { name: "Separate cursor" }).getAttribute("aria-checked")).toBe("true");
+  expect((screen.getByRole("combobox", { name: /Frame rate/ }) as HTMLSelectElement).value).toBe("120");
   fireEvent.click(screen.getByRole("button", { name: "Recording toolbar" }));
   expect(prepare).toHaveBeenLastCalledWith(
-    expect.objectContaining({ selected: target.id, separateCursor: true, system: true, delay: 5, fps: 60 }),
+    expect.objectContaining({
+      selected: target.id,
+      separateCursor: true,
+      system: true,
+      delay: 5,
+      fps: 120,
+      fps120: true,
+    }),
   );
   pick("cursor");
   act(() => openStudioDialog(api, "w", null));

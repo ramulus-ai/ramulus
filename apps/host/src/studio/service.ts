@@ -21,7 +21,7 @@ import type { HostInstance } from "../host.ts";
 import { focusClicks, roughCut, transcribeTake } from "./analysis.ts";
 import { scanStudioInbox } from "./inbox.ts";
 import { applyStudioMarkers } from "./markers.ts";
-import { encode, fileInput, probe, waveform } from "./media.ts";
+import { probe, remuxCamera, waveform } from "./media.ts";
 import { type Point, readPointer } from "./pointer.ts";
 import { pointingHand } from "./pointing-hand.ts";
 import { inspectStudio, renderStudio } from "./render.ts";
@@ -70,7 +70,18 @@ export async function studioResponse(
   result: StudioResult,
   cursorEffects: boolean,
   operator = false,
+  fps120 = false,
 ): Promise<StudioResult> {
+  if (!fps120) {
+    const { fps120: _supported, ...capabilities } = result.capabilities;
+    result = {
+      ...result,
+      capabilities,
+      projects: result.projects.some((p) => p.timeline.fps === 120)
+        ? result.projects.map((p) => (p.timeline.fps === 120 ? { ...p, timeline: { ...p.timeline, fps: 60 } } : p))
+        : result.projects,
+    };
+  }
   if (cursorEffects) {
     if (!operator || !result.projects.some((p) => p.takes.some((t) => t.events && t.cursorEmbedded === false)))
       return result;
@@ -186,6 +197,7 @@ export class StudioService {
     const caps = human ? this.host.computerIpc.helloInfo()?.capabilities : null;
     const support = caps?.studioRecording === true;
     return {
+      fps120: true,
       cursorEvents: !!caps?.studioCursorEvents,
       cursorEffects: true,
       recording: !!caps?.targetedRecording,
@@ -205,6 +217,7 @@ export class StudioService {
     input: StudioRequest,
     actor: ComputerActor,
     cursorEffects = true,
+    fps120 = true,
   ): Promise<StudioResult> {
     const store = new StudioStore(this.host.config.dataDir, workspace, root);
     const agent = actor.agentPrincipal;
@@ -231,6 +244,7 @@ export class StudioService {
             { ...fresh(workspace, files.title || files.screen.slice(-150)), id: projectId },
             { action: "import", ...files },
             actor,
+            fps120,
           );
           if (input.autoEdit) {
             await this.enqueue(store, item, actor, "analyze");
@@ -319,7 +333,7 @@ export class StudioService {
           return saved;
         }
         case "import": {
-          const saved = await this.importMedia(store, p, input, actor);
+          const saved = await this.importMedia(store, p, input, actor, fps120);
           return input.agentId ? this.enqueue(store, saved, actor, "analyze", input.agentId) : saved;
         }
         case "analyze":
@@ -331,7 +345,8 @@ export class StudioService {
           if (p.version !== input.version) issue("studio_version_conflict");
           // A legacy client saw a reduced timeline. Refuse a replacement
           // that would silently reset the effects it could not display.
-          if (!cursorEffects && hasPointerEdits(p)) issue("studio_version_conflict");
+          if ((!cursorEffects && hasPointerEdits(p)) || (!fps120 && p.timeline.fps === 120))
+            issue("studio_version_conflict");
           if (!studioTimelineValid(input.timeline, p.takes)) issue("studio_invalid_timeline", 400);
           if (input.timeline.wallpaper) await store.asset(input.timeline.wallpaper);
           if (
@@ -363,12 +378,14 @@ export class StudioService {
     p: StudioProject,
     input: Extract<StudioRequest, { action: "import" }>,
     actor: ComputerActor,
+    fps120: boolean,
   ) {
     const root = store.root;
     const agent = actor.agentPrincipal;
     const paths = { screen: input.screen, mic: input.mic, camera: input.camera, system: input.system };
     const screen = await store.asset(paths.screen);
-    const media = await inspectStudio(screen).catch(importProbeError);
+    const { sourceFps, ...media } = await inspectStudio(screen).catch(importProbeError);
+    p.timeline.fps = sourceFps === 120 && !fps120 ? 60 : sourceFps;
     const take: StudioTake = { id: "take-1", ...paths, markers: [], ...media };
     const src = await store.absolute(take);
     for (const k of ["mic", "system", "camera"] as const) {
@@ -504,7 +521,7 @@ export class StudioService {
       const saved = await store.save({
         ...p,
         status: "recording",
-        timeline: { ...p.timeline, fps: p.takes.length && p.timeline.fps === 60 ? 60 : capture.fps },
+        timeline: { ...p.timeline, fps: p.takes.length && p.timeline.fps > capture.fps ? p.timeline.fps : capture.fps },
         captureStartedAt: start,
         pendingRecording: await store.path(join(dir, "recording.mp4")),
         sessionId: session.id,
@@ -673,7 +690,7 @@ export class StudioService {
       // Finalize fragmented MP4 or duration-less WebM without re-encoding.
       const final = join(dir, `seekable.${ext}`);
       const job = { cwd: dir, signal: undefined };
-      await encode(job, [...fileInput, "-i", path, "-map", "0:v:0", "-c", "copy", final]);
+      await remuxCamera(job, path, final, p.timeline.fps);
       await inspectStudio(final);
       t.camera = await store.path(final);
       t.cameraOffsetMs = offsetMs + (t.cameraOffsetMs ?? 0);

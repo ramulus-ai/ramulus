@@ -23,7 +23,13 @@ const unit = z.number().min(0).max(1);
 const pos = { x: unit, y: unit };
 const rect = z.object({ ...pos, width: unit.positive(), height: unit.positive() }).strict();
 const inside = (r: z.infer<typeof rect>) => r.x + r.width <= 1.000001 && r.y + r.height <= 1.000001;
-const fps = z.union([z.literal(30), z.literal(60)]);
+const baseRates = [30, 60] as const;
+const allRates = [...baseRates, 120] as const;
+const fps = z.literal(allRates);
+export type StudioFrameRate = z.infer<typeof fps>;
+export function studioFrameRates(fps120 = false): readonly StudioFrameRate[] {
+  return fps120 ? allRates : baseRates;
+}
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 const path = z.string().min(1).max(2048);
 const agentId = z.string().min(1).max(180).optional();
@@ -426,6 +432,7 @@ export const StudioResult = z.object({
   projects: z.array(StudioProject),
   scan: z.object({ skipped: z.number(), failed: z.number() }).optional(),
   capabilities: z.object({
+    fps120: z.boolean().optional(),
     controlsExclusion: z.boolean().optional(),
     cameraCutout: z.boolean().optional(),
     cameraMp4: z.boolean().optional(),

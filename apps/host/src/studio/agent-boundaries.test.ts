@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ComputerActor } from "../computer/coordinator.ts";
 import type { HostInstance } from "../host.ts";
 import { roughCut } from "./analysis.ts";
-import { StudioService } from "./service.ts";
+import { StudioService, studioResponse } from "./service.ts";
 import { StudioStore } from "./store.ts";
 
 const send = vi.hoisted(() => vi.fn());
@@ -274,7 +274,7 @@ it("forwards camera, notes and control exclusions on display capture and only ap
   );
 });
 
-it.each([30, 60] as const)("persists the selected %i fps through recording and resume", async (fps) => {
+it.each([30, 60, 120] as const)("persists the selected %i fps through recording and resume", async (fps) => {
   const record = vi.fn();
   const studio = new StudioService({
     config: { dataDir: join(root, "host") },
@@ -291,8 +291,29 @@ it.each([30, 60] as const)("persists the selected %i fps through recording and r
   expect(result.projects[0]?.timeline.fps).toBe(fps);
   await store.save({ ...project, status: "paused", timeline: { ...project.timeline, fps: 60 } });
   const resumed = await studio.request("w", root, { action: "resume", id: project.id, capture }, human);
-  expect(resumed.projects[0]?.timeline.fps).toBe(60);
+  expect(resumed.projects[0]?.timeline.fps).toBe(Math.max(60, fps));
+  await store.save({ ...project, status: "paused", timeline: { ...project.timeline, fps: 120 } });
+  const kept = await studio.request("w", root, { action: "resume", id: project.id, capture }, human);
+  expect(kept.projects[0]?.timeline.fps).toBe(120);
   await studio.shutdown();
+});
+
+it("lets older clients read 120 fps projects without letting a 60 fps projection overwrite them", async () => {
+  const saved = await store.save({ ...project, timeline: { ...project.timeline, fps: 120 } }, true);
+  const current = await request({ action: "get", id: saved.id });
+  const aware = await studioResponse(current, true, true, true);
+  expect(aware.capabilities.fps120).toBe(true);
+  expect(aware.projects[0]?.timeline.fps).toBe(120);
+  const legacy = await studioResponse(current, true, true, false);
+  expect(legacy.capabilities.fps120).toBeUndefined();
+  const reduced = legacy.projects[0]!.timeline;
+  expect(reduced.fps).toBe(60);
+  const edit = { action: "save" as const, id: saved.id, version: saved.version, timeline: reduced };
+  await expect(service.request("w", root, edit, human, true, false)).rejects.toMatchObject({
+    code: "studio_version_conflict",
+  });
+  expect((await store.get(saved.id)).timeline.fps).toBe(120);
+  expect((await request(edit)).projects[0]?.timeline.fps).toBe(60);
 });
 
 it("applies person cutout to opted-in camera takes only", () => {

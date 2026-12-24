@@ -513,7 +513,9 @@ function StudioDialog({
         if (id) next = { ...next, controlsWindowId: id };
       }
       if (!mounted.current) return;
+      if (next.camera && caps?.cameraMp4) camera.prepare();
       const result = await client.studio(workspace, { ...input, capture: next }).catch(async (err) => {
+        camera.cancelPreparation();
         if (next.controlsWindowId) await bridge?.cancelControls?.().catch(() => {});
         throw err;
       });
@@ -528,7 +530,10 @@ function StudioDialog({
       }
       if (next.camera && mounted.current) {
         try {
-          camera.start(Math.max(0, Date.now() - (p.captureStartedAt ?? p.updatedAt)), result.capabilities.cameraMp4);
+          await camera.start(
+            Math.max(0, Date.now() - (p.captureStartedAt ?? p.updatedAt)),
+            result.capabilities.cameraMp4,
+          );
         } catch {
           await finish(p, false, false);
           throw new Error(t("studio.cameraLost"));
@@ -1267,6 +1272,7 @@ function StudioDialog({
                     <StudioEditor
                       key={`${current.id}:${current.version}`}
                       project={current}
+                      fps120={caps?.fps120 === true}
                       pointerEditing={caps?.cursorEffects === true}
                       pointingHand={caps?.pointingHand}
                       heading={projectHead}

@@ -110,12 +110,28 @@ describe.skipIf(!mediaReady)("local Studio media tools", () => {
     );
   }
 
-  it.each([30, 60] as const)(
+  it.each([30, 60, 120] as const)(
     "keeps the %i fps project clock in the master and small preview",
     async (fps) => {
       const screen = join(dir, "input.mp4");
-      fixture(screen, 2, true);
-      const take: StudioTake = { id: "take", screen, markers: [], ...(await inspectStudio(screen)) };
+      if (fps === 120) {
+        execFileSync("ffmpeg", [
+          "-v",
+          "error",
+          "-f",
+          "lavfi",
+          "-i",
+          "testsrc2=size=320x180:rate=120:duration=1",
+          "-c:v",
+          "libx264",
+          "-threads",
+          "2",
+          screen,
+        ]);
+      } else fixture(screen, 2, true);
+      const media = await inspectStudio(screen);
+      if (fps === 120) expect(media.sourceFps).toBe(120);
+      const take: StudioTake = { id: "take", screen, markers: [], ...media };
       const { outputs } = await renderStudio({
         takes: [take],
         outputDir: join(dir, "output"),

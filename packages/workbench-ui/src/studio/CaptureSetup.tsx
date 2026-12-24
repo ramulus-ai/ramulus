@@ -1,4 +1,4 @@
-import type { ComputerTarget, StudioCapture, StudioResult } from "@ramulus/core";
+import { type ComputerTarget, type StudioCapture, type StudioResult, studioFrameRates } from "@ramulus/core";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
@@ -61,6 +61,11 @@ export function CaptureSetup({
 }) {
   const api = useShell();
   const computer = api.host.client.computer;
+  const rates = studioFrameRates(caps.fps120);
+  const chooseRate = (value: number | undefined) => {
+    const next = rates.find((rate) => rate === value);
+    if (next) setFps(next);
+  };
   const t = useT();
   const locale = useLocale();
   const [targets, setTargets] = useState<ComputerTarget[]>();
@@ -259,7 +264,7 @@ export function CaptureSetup({
         if (m.value !== undefined && [0, 3, 5, 10].includes(m.value)) setDelay(m.value);
         return;
       case "fps":
-        if (m.value === 30 || m.value === 60) setFps(m.value);
+        chooseRate(m.value);
         return;
       case "agent":
         if (!m.id || quick.agents.some((a) => a.id === m.id)) quick.setAgent(m.id ?? "");
@@ -317,6 +322,7 @@ export function CaptureSetup({
           canRegion: caps.region,
           delay,
           fps,
+          fps120: caps.fps120 === true,
           remaining,
           previewHidden: quick.previewHidden,
           cutout: quick.cutout,
@@ -482,13 +488,8 @@ export function CaptureSetup({
         <div className="vs-row">
           <label className="vs-inline">
             {t("studio.fps")}
-            <select
-              className="input"
-              disabled={busy}
-              value={fps}
-              onChange={(e) => setFps(e.target.value === "60" ? 60 : 30)}
-            >
-              {[30, 60].map((n) => (
+            <select className="input" disabled={busy} value={fps} onChange={(e) => chooseRate(Number(e.target.value))}>
+              {rates.map((n) => (
                 <option key={n} value={n}>
                   {n.toLocaleString(locale)}
                 </option>

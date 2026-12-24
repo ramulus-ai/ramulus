@@ -1,6 +1,7 @@
 // Window-scoped selection uses the authorized target list. Selector windows
 // render geometry only. The Host re-reads the identity and geometry on start.
 
+import { studioFrameRates } from "@ramulus/core";
 import type { Locale } from "@ramulus/i18n/locales";
 import { handles, ratios } from "@ramulus/workbench-ui/studio-region";
 import { ICON_PATHS } from "@ramulus/workbench-ui/tray-icons";
@@ -608,7 +609,7 @@ export function makePicker(
     const s = state;
     if (!s) return;
     const l = copy(getLocale());
-    const group = (action: string, values: number[]) =>
+    const group = (action: string, values: readonly number[]) =>
       values.map((value) => ({
         type: "radio" as const,
         label: !value ? l.none : action === "fps" ? `${value} FPS` : `${value} s`,
@@ -636,7 +637,7 @@ export function makePicker(
         },
       },
       { label: l.delay, submenu: group("delay", [0, 3, 5, 10]) },
-      { label: "FPS", submenu: group("fps", [30, 60]) },
+      { label: "FPS", submenu: group("fps", studioFrameRates(s.fps120 === true)) },
       {
         label: l.editor,
         submenu: [

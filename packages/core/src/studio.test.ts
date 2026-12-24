@@ -6,11 +6,23 @@ import {
   studioClipPointer,
   studioCursorSize,
   studioDuration,
+  studioFrameRates,
   studioLoupeFrame,
   studioPointerSampler,
   studioPressScale,
   studioSourceAt,
 } from "./studio.ts";
+
+it("shares the 30/60/120 clock between capture and editing", () => {
+  const capture = { targetId: "display:1", camera: true, microphone: false, systemAudio: false };
+  expect(studioFrameRates()).toEqual([30, 60]);
+  expect(studioFrameRates(true)).toEqual([30, 60, 120]);
+  for (const fps of [30, 60, 120, 0, 90, 240, "120"]) {
+    const accepted = fps === 30 || fps === 60 || fps === 120;
+    expect(StudioRequest.safeParse({ action: "start", capture: { ...capture, fps } }).success).toBe(accepted);
+    expect(StudioTimeline.safeParse({ aspect: "source", fps, clips: [] }).success).toBe(accepted);
+  }
+});
 
 it("maps source and output boundaries without frame rounding", () => {
   const t = StudioTimeline.parse({

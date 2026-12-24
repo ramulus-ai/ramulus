@@ -70,6 +70,9 @@ describe("on-screen recording selector", () => {
       error: "",
     };
     expect(validPickerState(s)).toBe(true);
+    expect(validPickerState({ ...s, fps: 120 })).toBe(false);
+    expect(validPickerState({ ...s, fps120: true, fps: 120 })).toBe(true);
+    expect(validPickerState({ ...s, fps120: true, fps: 90 })).toBe(false);
     expect(validPickerState({ ...s, targets: [{ ...target, bounds: { width: 1 } }] })).toBe(false);
     const html = pickerHTML("zh-CN");
     expect(html).toContain("目标列表");

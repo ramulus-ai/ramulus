@@ -1,3 +1,4 @@
+import type { StudioFrameRate } from "@ramulus/core";
 import type { Rectangle } from "electron";
 export interface StudioTargetCard {
   id: string;
@@ -14,7 +15,8 @@ export interface PickerState {
   workspace: string;
   selected: string | null;
   region?: PickRegion;
-  fps: 30 | 60;
+  fps: StudioFrameRate;
+  fps120?: boolean;
   delay: number;
   mic: boolean;
   micLabel: string;
@@ -80,7 +82,7 @@ export function validPickerState(value: unknown): value is PickerState {
     s.agents.every((a) => a && typeof a.id === "string" && typeof a.title === "string") &&
     (s.selected === null || typeof s.selected === "string") &&
     Number.isFinite(s.delay) &&
-    Number.isFinite(s.fps)
+    (s.fps === 30 || s.fps === 60 || (s.fps === 120 && s.fps120 === true))
   );
 }
 export function hitWindow(targets: StudioTargetCard[], x: number, y: number) {

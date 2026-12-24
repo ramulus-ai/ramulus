@@ -59,6 +59,7 @@ function mount(
   readFilePreview = vi.fn(async () => new Blob(['{"kind":"down","ms":1000,"x":0.5,"y":0.5}'])),
   pointerEditing = false,
   pointingHand?: StudioPointingHand,
+  fps120 = false,
 ) {
   const request = vi.fn(async (_req: StudioRequest) => {});
   const client = {
@@ -72,6 +73,7 @@ function mount(
       <ShellContext.Provider value={api}>
         <div className="vs-studio">
           <StudioEditor
+            fps120={fps120}
             pointerEditing={pointerEditing}
             pointingHand={pointingHand}
             suspended={paused}
@@ -93,6 +95,17 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
 });
+it.each([false, true])("gates 120 fps export on Host support (%s)", (supported) => {
+  const { request } = mount(undefined, project, false, undefined, false, undefined, supported);
+  fireEvent.click(screen.getByRole("button", { name: "Export settings" }));
+  const rates = within(screen.getByRole("group", { name: "Frame rate" }));
+  expect(!!rates.queryByRole("button", { name: "120" })).toBe(supported);
+  const fps = supported ? 120 : 60;
+  fireEvent.click(rates.getByRole("button", { name: String(fps) }));
+  fireEvent.click(screen.getByRole("button", { name: "Render" }));
+  expect(request.mock.calls[0]?.[0]).toMatchObject({ action: "render", timeline: { fps } });
+});
+
 it("keeps output time separate from source time at trims, seams and the final frame", () => {
   const { spans, total } = segments(project.timeline.clips);
   expect(locate(spans, -1)).toEqual({ index: 0, ms: 1000 });
@@ -402,6 +415,37 @@ it("renews only the failed track without resetting the playhead or the draft", a
     "camera.webm",
     "demo.mp4",
   ]);
+});
+
+it("corrects camera drift without restarting a seek and still follows explicit scrubbing", async () => {
+  const { view } = mount();
+  await waitFor(() => expect(view.container.querySelector("[data-camera]")).toBeTruthy());
+  const source = view.container.querySelector(".vse-source video") as HTMLVideoElement;
+  const camera = view.container.querySelector("[data-camera]") as HTMLVideoElement;
+  Object.defineProperty(source, "paused", { value: false });
+  Object.defineProperty(camera, "paused", { value: false });
+  source.currentTime = 4;
+  camera.currentTime = 3.9;
+  fireEvent.playing(source);
+  expect(camera.currentTime).toBe(3.9);
+  expect(camera.playbackRate).toBeGreaterThan(source.playbackRate);
+  camera.currentTime = 4.1;
+  fireEvent.playing(source);
+  expect(camera.currentTime).toBe(4.1);
+  expect(camera.playbackRate).toBeLessThan(source.playbackRate);
+  camera.currentTime = 3.99;
+  fireEvent.playing(source);
+  expect(camera.playbackRate).toBe(source.playbackRate);
+  source.currentTime = 5;
+  fireEvent.playing(source);
+  expect(camera.currentTime).toBe(5);
+  Object.defineProperty(camera, "seeking", { value: true });
+  source.currentTime = 5.3;
+  fireEvent.playing(source);
+  expect(camera.currentTime).toBe(5);
+  Object.defineProperty(source, "seeking", { value: true });
+  fireEvent.seeking(source);
+  expect(camera.currentTime).toBe(5.3);
 });
 
 it("pauses auxiliary tracks while the screen buffers and resyncs them on playback", async () => {

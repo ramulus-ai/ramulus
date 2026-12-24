@@ -15,6 +15,27 @@ const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("negotiates the high-rate Studio timeline on project and camera responses", async () => {
+  const capabilities = {
+    fps120: true,
+    recording: true,
+    camera: true,
+    microphone: false,
+    systemAudio: false,
+    region: false,
+  };
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ projects: [], capabilities }));
+  const client = clientFor(fetch);
+  expect((await client.studio("ws", { action: "list" })).capabilities.fps120).toBe(true);
+  await client.studioCamera("ws", "p", "take", new Blob(["video"]), 10);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [path] of fetch.mock.calls) {
+    const url = new URL(String(path));
+    expect(url.searchParams.get("cursorEffects")).toBe("1");
+    expect(url.searchParams.get("fps120")).toBe("1");
+  }
+});
+
 it("requests only the first playback part before a seek and pins the file version and consent", async () => {
   const fetch = vi
     .fn<typeof globalThis.fetch>()

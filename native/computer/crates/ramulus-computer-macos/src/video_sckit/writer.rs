@@ -12,12 +12,19 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, ensure, Result};
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{class, msg_send, Encode, Encoding};
-use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSString, NSURL};
+use objc2_foundation::{NSActivityOptions, NSDictionary, NSError, NSNumber, NSObject, NSProcessInfo, NSString, NSURL};
 use ramulus_computer_core::video::{VideoCodec, VideoOptions, VideoQuality, VideoStats};
 use screencapturekit::prelude::{CMSampleBuffer, CMSampleBufferExt, CMTime};
 use screencapturekit::CVPixelBuffer;
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    static kCVPixelBufferWidthKey: &'static NSString;
+    static kCVPixelBufferHeightKey: &'static NSString;
+    static kCVPixelBufferPixelFormatTypeKey: &'static NSString;
+}
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
@@ -76,6 +83,26 @@ fn target_bitrate(width: u32, height: u32, options: &VideoOptions) -> u32 {
     (pixels * u64::from(options.fps) * rate / 100).clamp(1_000_000, 160_000_000) as u32
 }
 
+// The recorder runs in a background process. Request latency-sensitive I/O
+// only for the lifetime of the Studio writer, leaving idle sleep policy alone.
+struct RecordingActivity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+impl RecordingActivity {
+    fn begin() -> Self {
+        Self(NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical,
+            &NSString::from_str("Studio video capture"),
+        ))
+    }
+}
+
+impl Drop for RecordingActivity {
+    fn drop(&mut self) {
+        // SAFETY: This exact activity token is consumed once on every exit.
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) }
+    }
+}
+
 /// All access is serialized by the stream callback mutex until stop takes
 /// exclusive ownership. AVAssetWriter does not require main-thread affinity.
 pub(super) struct Writer {
@@ -85,6 +112,7 @@ pub(super) struct Writer {
     stats: VideoStats,
     // Keep one frame until its real duration is known, including idle time.
     pending: Option<(CVPixelBuffer, f64)>,
+    _activity: Option<RecordingActivity>,
 }
 
 // SAFETY: See above. The handles never escape and Writer is not Sync.
@@ -97,6 +125,7 @@ fn writer_error(writer: &AnyObject) -> anyhow::Error {
 
 impl Writer {
     pub(super) fn new(path: &Path, width: u32, height: u32, options: VideoOptions) -> Result<Self> {
+        let activity = options.studio.as_ref().map(|_| RecordingActivity::begin());
         let bitrate = target_bitrate(width, height, &options);
         let path = NSString::from_str(path.to_str().ok_or_else(|| anyhow!("invalid MP4 path"))?);
         // SAFETY: AVFoundation keys are framework-owned NSString constants.
@@ -154,9 +183,25 @@ impl Writer {
                 assetWriterInputWithMediaType: AVMediaTypeVideo, outputSettings: &*settings];
             let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: true];
             let _: () = msg_send![&*input, setMediaTimeScale: 60_000i32];
+            // Let AVFoundation configure the encoder during startWriting.
+            // Inferring the format on the first append can hold all of
+            // ScreenCaptureKit's surfaces for several refresh intervals.
+            // These describe the same full-range NV12 buffers we append.
+            let attributes = NSDictionary::from_retained_objects(
+                &[
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferWidthKey,
+                    kCVPixelBufferHeightKey,
+                ],
+                &[
+                    NSNumber::new_u32(u32::from_be_bytes(*b"420f")),
+                    NSNumber::new_u32(width),
+                    NSNumber::new_u32(height),
+                ],
+            );
             let adaptor: Retained<AnyObject> = msg_send![class!(AVAssetWriterInputPixelBufferAdaptor),
                 assetWriterInputPixelBufferAdaptorWithAssetWriterInput: &*input,
-                sourcePixelBufferAttributes: std::ptr::null::<AnyObject>()];
+                sourcePixelBufferAttributes: &*attributes];
             let can_add: bool = msg_send![&*writer, canAddInput: &*input];
             ensure!(can_add, "cannot add video input to MP4");
             let _: () = msg_send![&*writer, addInput: &*input];
@@ -184,6 +229,7 @@ impl Writer {
                     dropped_frames: 0,
                 },
                 pending: None,
+                _activity: activity,
             })
         }
     }

@@ -7,6 +7,7 @@ import type { StudioProject } from "@ramulus/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HostInstance } from "../host.ts";
 import { focusClicks } from "./analysis.ts";
+import { remuxCamera } from "./media.ts";
 import * as handSource from "./pointing-hand.ts";
 import { StudioService, studioResponse } from "./service.ts";
 import { StudioStore } from "./store.ts";
@@ -160,6 +161,83 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
       human,
     );
     expect(data.projects[0]?.speech[0]?.text).toBe("测试");
+  },
+  20000,
+);
+
+it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
+  "spreads camera bursts without trimming, re-encoding, or changing decode order",
+  async () => {
+    const packets = (path: string) =>
+      execFileSync(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "packet=pts_time,dts_time,data_hash",
+          "-show_data_hash",
+          "sha256",
+          "-of",
+          "csv=p=0",
+          path,
+        ],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+        .map((row) => {
+          const [pts, dts, hash] = row.split(",");
+          return { pts: Number(pts), dts: Number(dts), hash };
+        });
+    for (const reordered of [false, true]) {
+      const input = join(root, `camera-${reordered}.mp4`);
+      const final = join(root, `seekable-${reordered}.mp4`);
+      // Delay one picture in every three until just before the next one.
+      execFileSync("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=120x100:duration=1:rate=30",
+        "-c:v",
+        "libx264",
+        ...(reordered
+          ? ["-bf", "2"]
+          : [
+              "-bf",
+              "0",
+              "-vf",
+              "settb=1/1000,setpts='PTS+if(eq(mod(N,3),1),30,0)'",
+              "-enc_time_base",
+              "1:1000",
+              "-fps_mode",
+              "passthrough",
+            ]),
+        input,
+      ]);
+      await remuxCamera({ cwd: root, signal: undefined }, input, final, 30);
+      const before = packets(input);
+      const after = packets(final);
+      if (reordered) {
+        expect(before.some((p) => p.dts !== p.pts)).toBe(true);
+        expect(after).toEqual(before);
+        continue;
+      }
+      expect(before).toHaveLength(30);
+      expect(after.map((p) => p.hash)).toEqual(before.map((p) => p.hash));
+      expect(after[0]).toEqual(before[0]);
+      expect(after.at(-1)).toEqual(before.at(-1));
+      const slots = (frames: typeof before) => new Set(frames.map((p) => Math.round(p.pts * 30))).size;
+      expect(slots(after)).toBeGreaterThan(slots(before));
+      for (const [i, packet] of after.entries()) {
+        expect(Math.abs(packet.pts - before[i]!.pts)).toBeLessThanOrEqual(1 / 30 + 0.0001);
+        if (i) expect(packet.pts).toBeGreaterThan(after[i - 1]!.pts);
+      }
+    }
   },
   20000,
 );

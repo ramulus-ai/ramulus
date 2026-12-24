@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
+import type { StudioFrameRate } from "@ramulus/core";
 
 const execute = promisify(execFile);
 
@@ -62,9 +63,47 @@ export function encode(job: MediaJob, args: string[], verbose = false) {
   );
 }
 
+// A camera can deliver a burst after a late frame. Rounding those packets
+// straight to the export clock discards distinct pictures in the same slot.
+// Hold the timeline cadence while the camera can supply it. Limit changes
+// to one frame around the original PTS so they cannot accumulate over time.
+function cameraTiming(fps: StudioFrameRate) {
+  const ordered = "eq(PREV_INPTS,PREV_INDTS)*eq(PTS,DTS)*eq(NEXT_PTS,NEXT_DTS)";
+  const interior = "gt(N,0)*gt(PTS,PREV_INPTS)*gt(NEXT_PTS,PTS)";
+  const limit = `1/(${fps}*TB)`;
+  const average = "(PREV_INPTS+PTS+NEXT_PTS)/3";
+  // A 30 fps camera on a 60 fps project (or a slower device) must not
+  // alternate a short frame with a long one. Use local smoothing instead.
+  const onPace = `lte(abs((PTS-STARTPTS)*TB*${fps}-N),N*0.08)`;
+  const slot = `(PREV_OUTPTS+${limit})`;
+  const follow = `${onPace}*lte(abs(${slot}-PTS),${limit})*lt(${slot},NEXT_PTS)`;
+  const target = `if(${follow},${slot},${average})`;
+  const smooth = `clip(${target},max(PREV_OUTPTS+1,PTS-${limit}),min(NEXT_PTS-1,PTS+${limit}))`;
+  // Keep both ends and reordered pictures intact. setts=ts alone would
+  // collapse PTS onto DTS for H.264 streams with B-frames.
+  const apply = `${ordered}*${interior}`;
+  return `setts=pts='if(${apply},${smooth},PTS)':dts='if(${apply},${smooth},DTS)'`;
+}
+
+export async function remuxCamera(job: MediaJob, path: string, final: string, fps: StudioFrameRate) {
+  const copy = [...fileInput, "-i", path, "-map", "0:v:0", "-c", "copy"];
+  if (path.endsWith(".mp4")) {
+    try {
+      await encode(job, [...copy, "-bsf:v", cameraTiming(fps), final]);
+      return;
+    } catch (error) {
+      // Older FFmpeg builds may lack setts or its lookahead variables.
+      // Keep the original stream-copy path usable on those Hosts.
+      if (!(error instanceof Error) || error.message !== "studio_ffmpeg_failed") throw error;
+    }
+  }
+  await encode(job, [...copy, final]);
+}
+
 interface Stream {
   codec_type: string;
   codec_name: string;
+  avg_frame_rate?: string;
   width?: number;
   height?: number;
   duration?: string;
@@ -80,7 +119,7 @@ export async function probe(job: MediaJob, path: string) {
       "error",
       ...fileInput,
       "-show_entries",
-      "stream=codec_type,codec_name,width,height,duration:stream_side_data=rotation:format=duration",
+      "stream=codec_type,codec_name,width,height,duration,avg_frame_rate:stream_side_data=rotation:format=duration",
       "-of",
       "json",
       path,
