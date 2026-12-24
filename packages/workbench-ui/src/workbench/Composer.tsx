@@ -84,6 +84,7 @@ import {
   useUi,
 } from "../state/ui-store.ts";
 import { openVideoStudio } from "../studio/entry.ts";
+import { studioOutlet } from "../studio/float.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { hoverCard } from "../ui/HoverCard.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
@@ -3262,6 +3263,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {(() => {
             const attachNode = (
               <AttachChip
+                workspaceId={p.workspaceId}
                 gates={gates}
                 studio={
                   liveOrigin && (!api.host.directory || source?.local)
@@ -3820,6 +3822,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 });
 
 function AttachChip(p: {
+  workspaceId: string;
   studio?: (() => void) | undefined;
   liveEntry?:
     | { origin: string; count: number; busy: boolean; open: (anchor: HTMLElement) => Promise<void> }
@@ -3921,8 +3924,19 @@ function AttachChip(p: {
         ]
       : [];
 
-    if (p.studio)
-      capture.push({ id: "video-studio", icon: "film", label: t("studio.title"), hasPopup: "dialog", run: p.studio });
+    if (p.studio) {
+      // Reopening a minimized editor preserves its original workspace.
+      const owner = studioOutlet(api).workspace() ?? p.workspaceId;
+      const workspace = api.host.getState().workspaces.find((w) => w.id === owner);
+      capture.push({
+        id: "video-studio",
+        icon: "film",
+        label: t("studio.title"),
+        ...(workspace ? { detail: t("studio.entry.workspace", { workspace: workspace.name }) } : {}),
+        hasPopup: "dialog",
+        run: p.studio,
+      });
+    }
     if (p.liveEntry) {
       capture.push({
         id: "computer-live",
