@@ -352,13 +352,14 @@ export function isQuietReconnect(source?: HostSourceSummary | null): boolean {
   );
 }
 
-/** Show actionable details, but let the connection status describe transient transport faults. */
-export function connectionIssue(error: string | null, t: T): string | null {
+/** Keep timeouts out of the sidebar. Users can inspect the cause in the Host popover. */
+export function connectionIssue(error: string | null, t: T, surface: "sidebar" | "popover"): string | null {
   if (!error) return null;
   const issue = classifyUserError(error, t);
+  if (issue.kind === "timeout") return surface === "popover" ? issue.message : null;
   if (
     issue.retryable &&
-    ["network", "timeout", "relay_unavailable", "local_host_unavailable", "host_disconnected"].includes(issue.kind)
+    ["network", "relay_unavailable", "local_host_unavailable", "host_disconnected"].includes(issue.kind)
   )
     return null;
   if (

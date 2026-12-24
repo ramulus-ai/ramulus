@@ -1226,7 +1226,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   const renderHostError = (src: HostSourceSummary) => {
     if (src.local || src.connection === "live" || src.connection === "unauthorized" || isQuietReconnect(src))
       return null;
-    const detail = connectionIssue(src.error, t);
+    const detail = connectionIssue(src.error, t, "sidebar");
     return detail ? <SidebarInlineEmpty d={1} text={detail} /> : null;
   };
 

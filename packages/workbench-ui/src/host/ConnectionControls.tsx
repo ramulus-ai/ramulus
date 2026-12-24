@@ -593,7 +593,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
               ? statusLabel
               : src.local && !overview.isRemoteDisplay && phase.startsWith("local_")
                 ? overview.statusText
-                : (connectionIssue(src.error, t) ?? statusLabel);
+                : (connectionIssue(src.error, t, "popover") ?? statusLabel);
           return {
             key: src.key,
             local: src.local,
@@ -631,7 +631,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
               rttMs: null,
               subtitle:
                 phase === "connecting" || phase === "reconnecting" || phase === "unreachable"
-                  ? (connectionIssue(connectionError, t) ?? overview.statusText)
+                  ? (connectionIssue(connectionError, t, "popover") ?? overview.statusText)
                   : overview.statusText,
               canRetry: connection !== "unauthorized",
               capacityMeta:
