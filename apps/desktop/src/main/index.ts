@@ -11,6 +11,7 @@ import type { LocalHostOperation, LocalHostStatus } from "@ramulus/host-service"
 import { createLocalHostControl } from "@ramulus/host-service/client";
 import { installHangWatchdog } from "@ramulus/host-service/hang-watchdog";
 import { claimRamulusProfile, resolveRamulusPaths } from "@ramulus/host-service/paths";
+import { nodeRollout } from "@ramulus/host-service/rollout";
 import { isLocale, type Locale, negotiateLocale } from "@ramulus/i18n/locales";
 import type {
   DesktopDeepLinkPayload,
@@ -764,6 +765,7 @@ function sendWorkbenchEvent(win: BrowserWindow | null, ...event: WorkbenchEvent)
 let updateQuitValidationPending = false;
 let updateQuitResolved = false;
 const updaterController = createDesktopUpdaterController({
+  checkRollout: nodeRollout(desktopData),
   isPackaged: Boolean(app.isPackaged),
   distribution: DESKTOP_DISTRIBUTION,
   platform: process.platform,

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { HostMaintenanceCommand } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
-import { desktopPatch, isForwardPatch, patchConsent, samePatch } from "./desktop-patches.ts";
+import { isForwardPatch, managedHostPatch, patchConsent, samePatch } from "./host-patches.ts";
 import { DESKTOP_HOST_PROTOCOL } from "./index.ts";
 import { compatibleTarget, Maintenance, type MaintenanceTarget } from "./maintenance.ts";
 import {
@@ -801,7 +801,7 @@ it("isolates Nightly Desktop patches from manual checks and the official feeds",
     throw new Error("Unexpected feed");
   });
   vi.stubGlobal("fetch", fetcher);
-  const offer = await desktopPatch(cfg, instance, key);
+  const offer = await managedHostPatch(cfg, instance, key);
   if (!offer) throw Error("No Nightly patch");
   expect(offer.asset.nightlyDesktopSha).toBe(manifest.sha);
   const standalone = selectNightlyRelease(manifest, old, "npm");
@@ -826,11 +826,11 @@ it("isolates Nightly Desktop patches from manual checks and the official feeds",
     }),
   ).rejects.toThrow("integrity");
   expect(selectedHostEntry(cfg)).toBeNull();
-  expect(await desktopPatch(cfg, instance, key)).toBeNull();
+  expect(await managedHostPatch(cfg, instance, key)).toBeNull();
   fetcher
     .mockImplementationOnce(async () => Response.json({ payload, signature }))
     .mockRejectedValueOnce(new Error("offline"));
-  await expect(desktopPatch(cfg, instance, key)).rejects.toThrow("offline");
+  await expect(managedHostPatch(cfg, instance, key)).rejects.toThrow("offline");
   expect(fetcher.mock.calls.some(([url]) => url.includes("channels.json") || url.includes("github.com"))).toBe(false);
 });
 
@@ -907,6 +907,46 @@ it("restricts background updates to the current release line and explicit local 
   expect(fetcher).not.toHaveBeenCalled();
 });
 
+it("standalone patching needs both a service preference and a matching signed scope", async () => {
+  const { cfg, instance, fetcher, bytes, version } = desktopMaintenance("1.0.1");
+  const standalone = config();
+  fixture(standalone.home, instance.version, { distribution: "npm", releaseVersion: instance.version });
+  mkdirSync(serviceDir(standalone.home), { recursive: true });
+  const file = join(serviceDir(standalone.home), "patches.json");
+  expect(patchConsent(standalone, instance.version)).toBe(false);
+  writeFileSync(file, JSON.stringify({ enabled: true }));
+  expect(patchConsent(standalone, instance.version)).toBe(true);
+  expect(patchConsent(cfg, instance.version)).toBe(false);
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const pin = pair.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  const feed = fetcher.getMockImplementation()!;
+  let revision = 0;
+  fetcher.mockImplementation(async (url: string) => {
+    if (!url.endsWith("/policy-v1.json")) return feed(url);
+    revision++;
+    const scope = revision === 1 ? "desktop" : "all";
+    const payload = JSON.stringify({
+      schema: 1,
+      ttlHours: 1,
+      revision,
+      issuedAt: Date.now(),
+      disabled: [],
+      rules: [{ hostPatch: { scope, version, sha256: [sha(bytes)] } }],
+    });
+    return Response.json({
+      payload,
+      signature: sign("sha256", Buffer.from(payload), { key: pair.privateKey, dsaEncoding: "ieee-p1363" }).toString(
+        "base64",
+      ),
+    });
+  });
+  expect(await managedHostPatch(standalone, instance, pin)).toBeNull();
+  expect((await managedHostPatch(standalone, instance, pin))?.asset.version).toBe(version);
+  writeFileSync(file, JSON.stringify({ enabled: false }));
+  expect(await managedHostPatch(standalone, instance, pin)).toBeNull();
+  expect(revision).toBe(2);
+});
+
 it("stages only a signed and published patch, waits for idle and rejects withdrawal and replay", async () => {
   const { cfg, instance, fetcher, manager, observation, bytes, version, dispatch, journal, previous, channels } =
     desktopMaintenance("1.0.1");
@@ -927,7 +967,7 @@ it("stages only a signed and published patch, waits for idle and rejects withdra
     }).toString("base64");
     return { payload, signature };
   };
-  const poll = () => desktopPatch(cfg, instance, key);
+  const poll = () => managedHostPatch(cfg, instance, key);
   expect(await poll()).toBeNull();
   expect(fetcher).not.toHaveBeenCalled();
   mkdirSync(join(cfg.home, "desktop"));

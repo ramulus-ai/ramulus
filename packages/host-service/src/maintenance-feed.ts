@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { RAMULUS_URLS } from "@ramulus/core";
+import { RAMULUS_URLS } from "@ramulus/core/official-urls";
 import { DESKTOP_HOST_PROTOCOL } from "./index.ts";
 
 const channelsFeed = RAMULUS_URLS.channelsManifest;
@@ -367,12 +367,9 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+type NightlySource = ReleaseSource | "desktop-patch" | "standalone-patch";
 // Interactive Desktop checks still offer the application. The signed patch path is independent.
-export function selectNightlyRelease(
-  value: unknown,
-  current: string,
-  source: ReleaseSource | "desktop-patch",
-): Update | null {
+export function selectNightlyRelease(value: unknown, current: string, source: NightlySource): Update | null {
   if (
     !isNightlyHost(current) ||
     !record(value) ||
@@ -393,7 +390,9 @@ export function selectNightlyRelease(
   if (compareReleases(version, current) <= 0) return null;
   if (Number(version.split("-nightly.")[1]) <= Number(current.split("-nightly.")[1]))
     throw new ReleaseError("integrity");
-  if (source !== "npm" && source !== "desktop-patch") return { kind: "desktop", version };
+  if (source === "desktop" || source === "desktop-host") return { kind: "desktop", version };
+  if (source === "standalone-patch" && (typeof value.summary !== "string" || value.summary.startsWith("[important] ")))
+    return null;
   if (
     source === "desktop-patch" &&
     (value.desktopHostProtocol !== DESKTOP_HOST_PROTOCOL ||
@@ -434,7 +433,7 @@ export function selectNightlyRelease(
   };
 }
 
-export async function checkNightlyRelease(current: string, source: ReleaseSource | "desktop-patch") {
+export async function checkNightlyRelease(current: string, source: NightlySource) {
   const manifest = await fetchJsonBounded(`${nightlyBase}manifest.json`, 8_000, 512 * 1024);
   return selectNightlyRelease(manifest, current, source);
 }

@@ -18,7 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { HostMaintenanceOperation, HostMaintenanceReview } from "@ramulus/core";
-import { desktopPatch, patchConsent, samePatch } from "./desktop-patches.ts";
+import { managedHostPatch, patchConsent, samePatch } from "./host-patches.ts";
 import type {
   LocalHostAction,
   LocalHostAutoUpgradeState,
@@ -42,6 +42,7 @@ import {
   confirmBundledUpgrade,
   desktopBundle,
   desktopVersion,
+  installSource,
   olderBuild,
   saveSelection,
   type VerifiedBuild,
@@ -352,6 +353,7 @@ class Supervisor {
   private deferPollTimer: ReturnType<typeof setInterval> | null = null;
   private deferPollInFlight = false;
   private autoUpgradeWatch: boolean;
+  private readonly standaloneService: boolean;
   private buildWatchTimer: ReturnType<typeof setInterval> | null = null;
   private buildWatchInFlight = false;
   private nextPatchCheck = 0;
@@ -376,6 +378,7 @@ class Supervisor {
     this.releaseLease = releaseLease;
     this.journal = readJournal(config.home);
     this.autoUpgradeWatch = Boolean(config.autoUpgradeWatch);
+    this.standaloneService = !process.env.RAMULUS_HOST_ENTRY?.trim() && installSource(config) === "npm";
     this.maintenance = new Maintenance({
       config,
       supervisor: this.startupSupervisorEntry,
@@ -828,7 +831,7 @@ class Supervisor {
   }
 
   private syncBuildWatch() {
-    if (!this.autoUpgradeWatch || this.closing) {
+    if ((!this.autoUpgradeWatch && !this.standaloneService) || this.closing) {
       this.stopBuildWatch();
       return;
     }
@@ -843,7 +846,7 @@ class Supervisor {
     if (
       this.buildWatchInFlight ||
       this.maintenance.pending ||
-      !this.autoUpgradeWatch ||
+      (!this.autoUpgradeWatch && !this.standaloneService) ||
       this.closing ||
       this.busy ||
       this.deferredRestart ||
@@ -866,12 +869,17 @@ class Supervisor {
           currentSupervisorRev !== this.startupSupervisorRevision,
       );
       if (!hostOutdated && !supervisorOutdated) {
-        if (this.config.desktopEntry && owned.idleReservation && Date.now() >= this.nextPatchCheck) {
+        if (
+          (this.config.desktopEntry || this.standaloneService) &&
+          owned.idleReservation &&
+          Date.now() >= this.nextPatchCheck
+        ) {
           this.nextPatchCheck = Date.now() + 15 * 60_000;
-          await this.checkDesktopPatch(owned, managed);
+          await this.checkManagedPatch(owned, managed);
         }
         return;
       }
+      if (!this.autoUpgradeWatch) return;
       await this.deferRestart({
         reason: "build_outdated",
         trigger: "auto",
@@ -884,22 +892,22 @@ class Supervisor {
     }
   }
 
-  private async checkDesktopPatch(owned: ManagedProcess, instance: LocalHostInstance) {
+  private async checkManagedPatch(owned: ManagedProcess, instance: LocalHostInstance) {
     const enabled = () =>
-      this.autoUpgradeWatch &&
+      (this.autoUpgradeWatch || this.standaloneService) &&
       this.owned === owned &&
       !owned.ended &&
       !this.closing &&
       !this.journal.suppressed &&
       patchConsent(this.config, instance.version);
     try {
-      const offer = await desktopPatch(this.config, instance);
+      const offer = await managedHostPatch(this.config, instance);
       if (!offer || !enabled()) return;
       let checked = Date.now();
       await this.maintenance.schedulePatch(instance.id, offer.asset, async (limit) => {
         if (!enabled() || Date.now() >= offer.expires) return "denied";
         if (limit || Date.now() - checked >= 5 * 60_000) {
-          const fresh = await desktopPatch(this.config, instance).catch(() => null);
+          const fresh = await managedHostPatch(this.config, instance).catch(() => null);
           if (!fresh || !samePatch(offer.asset, fresh.asset) || !enabled()) return "denied";
           checked = Date.now();
         }

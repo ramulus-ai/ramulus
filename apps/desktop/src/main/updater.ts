@@ -1,5 +1,6 @@
 import { rm } from "node:fs/promises";
 import { basename } from "node:path";
+import type { CheckRollout } from "@ramulus/core";
 import type { Locale } from "@ramulus/i18n/runtime";
 import type {
   DesktopShellPreferences,
@@ -78,6 +79,7 @@ export interface DesktopUpdaterOptions {
   hasUpdateFeed?: boolean;
   currentVersion: string;
   initialPolicy?: UpdatePolicy;
+  checkRollout?: CheckRollout | undefined;
   platform?: NodeJS.Platform;
   arch?: string;
   isArm64Mac?: boolean;
@@ -164,9 +166,27 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   const compareVersions = distribution === "nightly" ? compareNightlyVersions : compareOfficialVersions;
   async function readManifest(): Promise<UpdateManifest | null> {
     if (!target) throw new Error("Unsupported update target");
-    return distribution === "nightly"
+    const next = await (distribution === "nightly"
       ? (options.fetchNightlyManifest ?? fetchManifest)(target)
-      : (options.fetchOfficialManifest ?? fetchOfficialManifest)(target, policy.updateChannel, currentVersion);
+      : (options.fetchOfficialManifest ?? fetchOfficialManifest)(target, policy.updateChannel, currentVersion));
+    if (next && !(await eligible(next))) return null;
+    return next;
+  }
+  async function eligible(next: UpdateManifest) {
+    if (!options.checkRollout) return true;
+    if (!target || (platform !== "darwin" && platform !== "win32" && platform !== "linux")) return false;
+    const asset = selectDesktopAsset(next, target);
+    return (
+      (await options.checkRollout({
+        component: "desktop",
+        installed: currentVersion,
+        platform,
+        version: next.version,
+        channel: next.channel,
+        revision: next.sha,
+        sha256: asset.sha256,
+      })) !== "hold"
+    );
   }
   // The executing slice identifies this installation. Rosetta may target a different slice on restart.
   const currentArchitecture = resolveDesktopUpdateTarget(platform, arch, glibc)?.target;
@@ -527,6 +547,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
 
   async function transfer(loaded: ElectronAutoUpdaterLike, background = false) {
     if (activeGeneration !== generation || !state.availableVersion) return;
+    if (!background && options.checkRollout && (!manifest || !(await eligible(manifest)))) {
+      if (activeGeneration === generation) setStatus("not_available", { message: copy().updaterWithdrawn });
+      return;
+    }
+    if (activeGeneration !== generation) return;
     backgroundTransfer = background;
     validatedInstallVersion = undefined;
     downloadedUpdateFiles = [];

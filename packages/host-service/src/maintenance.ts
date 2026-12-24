@@ -434,7 +434,7 @@ export class Maintenance {
     const impact = activity(observation);
     const revision = fileRevision(this.service.supervisor);
     if (
-      !this.service.config.desktopEntry ||
+      (!this.service.config.desktopEntry && this.source !== "npm") ||
       !this.service.available() ||
       !this.service.current(instanceId) ||
       this.checking ||

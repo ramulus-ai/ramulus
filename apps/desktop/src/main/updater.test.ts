@@ -2,6 +2,7 @@ import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { CheckRollout } from "@ramulus/core";
 import type { DesktopUpgradeAttempt } from "@ramulus/workbench-ui";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NightlyManifest } from "./nightly-updates.ts";
@@ -21,7 +22,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup(mode: "manual" | "notify" | "auto", history: DesktopUpdateHistory = {}, version = "0.1.1") {
+function setup(
+  mode: "manual" | "notify" | "auto",
+  history: DesktopUpdateHistory = {},
+  version = "0.1.1",
+  checkRollout?: CheckRollout,
+) {
   const fixture = officialFixture(version);
   const listeners = new Map<string, (info: unknown) => void>();
   const offer = () =>
@@ -45,6 +51,7 @@ function setup(mode: "manual" | "notify" | "auto", history: DesktopUpdateHistory
   const saveHistory = vi.fn((_history: DesktopUpdateHistory) => true);
   const controller = createDesktopUpdaterController({
     ...fixture.options,
+    checkRollout,
     currentVersion: "0.1.0",
     isPackaged: true,
     platform: "darwin",
@@ -794,4 +801,36 @@ it("records the actual Stable target picked by Beta policy and checks the next l
   await vi.advanceTimersByTimeAsync(20000);
   expect(failed.controller.status().upgradeAttempt?.result).toBe("unchanged");
   expect(failed.backend.downloadUpdate).not.toHaveBeenCalled();
+});
+
+it("checks the exact Desktop archive before offering a patch and again before installing", async () => {
+  const gate = vi.fn<CheckRollout>().mockResolvedValue("hold");
+  const { controller, backend, fixture } = setup("auto", {}, "0.1.1", gate);
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(backend.checkForUpdates).not.toHaveBeenCalled();
+  expect(gate).toHaveBeenCalledWith({
+    component: "desktop",
+    channel: "stable",
+    version: "0.1.1",
+    installed: "0.1.0",
+    platform: "darwin",
+    sha256: fixture.asset.sha256,
+    revision: fixture.manifest.sha,
+  });
+  gate.mockResolvedValueOnce("offer");
+  await vi.advanceTimersByTimeAsync(2 * hour);
+  expect(controller.status().state).toBe("downloaded");
+  expect(await controller.revalidateForInstall()).toBe(false);
+  expect(controller.installOnQuit()).toBe(false);
+  expect(controller.status().state).toBe("not_available");
+  expect(backend.quitAndInstall).not.toHaveBeenCalled();
+});
+
+it("does not download a Desktop offer withdrawn after a manual check", async () => {
+  const gate = vi.fn<CheckRollout>().mockResolvedValueOnce("offer").mockResolvedValue("hold");
+  const { controller, backend } = setup("notify", {}, "0.1.1", gate);
+  await controller.check();
+  await controller.download("stable", "0.1.1");
+  expect(backend.downloadUpdate).not.toHaveBeenCalled();
+  expect(controller.status().state).toBe("not_available");
 });

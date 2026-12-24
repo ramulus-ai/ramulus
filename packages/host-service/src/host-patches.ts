@@ -20,13 +20,19 @@ import {
   type ReleaseAsset,
   selectChannelRelease,
 } from "./maintenance-feed.ts";
+import { installSource } from "./maintenance-releases.ts";
 import { DESKTOP_PREFS_FILE } from "./paths.ts";
 import { readJson, type ServiceConfig, serviceDir, writeJson } from "./private-state.ts";
 
 export function patchConsent(config: ServiceConfig, current: string) {
-  if (!config.desktopEntry || !isHostRelease(current) || isNightlyHost(current) !== (config.distribution === "nightly"))
-    return false;
+  if (!isHostRelease(current) || isNightlyHost(current) !== (config.distribution === "nightly")) return false;
   try {
+    if (!config.desktopEntry) {
+      return (
+        installSource(config) === "npm" &&
+        readJson<{ enabled?: boolean }>(join(serviceDir(config.home), "patches.json"))?.enabled === true
+      );
+    }
     const prefs = readJson<Record<string, unknown>>(join(config.home, "desktop", DESKTOP_PREFS_FILE));
     return (
       prefs?.silentHostPatches === true &&
@@ -54,7 +60,7 @@ export function isForwardPatch(current: string, target: string) {
 }
 
 /** A signed rule can narrow the current official release, never name an executable or download URL. */
-export async function desktopPatch(
+export async function managedHostPatch(
   config: ServiceConfig,
   instance: LocalHostInstance,
   key = RELEASE_POLICY_PUBLIC_KEY,
@@ -84,8 +90,12 @@ export async function desktopPatch(
     bucket: (createHash("sha256").update(hostId).digest().readUInt32BE() * 100) / 2 ** 32,
   });
   if (!hostPatch || !isForwardPatch(version, hostPatch.version)) return null;
+  const scope = hostPatch.scope ?? "desktop";
+  if (scope !== "all" && scope !== (config.desktopEntry ? "desktop" : "standalone")) return null;
   const offer =
-    channel === "nightly" ? await checkNightlyRelease(version, "desktop-patch") : await officialPatch(version, channel);
+    channel === "nightly"
+      ? await checkNightlyRelease(version, config.desktopEntry ? "desktop-patch" : "standalone-patch")
+      : await officialPatch(version, channel, !!config.desktopEntry);
   if (
     offer?.kind !== "download" ||
     offer.version !== hostPatch.version ||
@@ -97,10 +107,10 @@ export async function desktopPatch(
   return { asset: offer.asset, expires: policyExpiry(next.policy) };
 }
 
-async function officialPatch(version: string, channel: "stable" | "beta") {
+async function officialPatch(version: string, channel: "stable" | "beta", desktop: boolean) {
   const manifest = (await fetchJsonBounded(RAMULUS_URLS.channelsManifest, 8_000, 2 * 1024 ** 2)) as ChannelsManifest;
   if (manifest.channels?.[channel]?.important === true) return null;
-  return selectChannelRelease(manifest, version, "desktop-host");
+  return selectChannelRelease(manifest, version, desktop ? "desktop-host" : "npm");
 }
 
 export function samePatch(expected: ReleaseAsset, actual: ReleaseAsset) {
