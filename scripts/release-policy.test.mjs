@@ -57,6 +57,16 @@ test("Nightly patches must target Nightly alone, without changing Stable eligibi
   assert.deepEqual(releaseSettings(policy, { ...target, channel: "nightly" }).hostPatch, hostPatch);
 });
 
+test("a single stop list covers both the managed Host and client updates", async () => {
+  const policy = {
+    ...input,
+    paused: ["host", "desktop", "android", "ios", "web", "cli"],
+    rules: [{ hostPatch: { version: "1.1.1", scope: "all", sha256: ["c".repeat(64)] } }],
+  };
+  const verified = await verifyReleasePolicy(await signPolicy(policy, keys.privateKey, key), key);
+  assert.equal(releaseSettings(verified.policy, target).hostPatch, null);
+});
+
 test("unknown flags, commands, invalid percentages and unbounded configuration are rejected", () => {
   for (const rule of [
     { command: "no" },
@@ -110,4 +120,36 @@ test("manual distribution verifies the pin, updates only the policy key and neve
   assert.equal((await verifyReleasePolicy(await response.json(), key)).policy.revision, 3);
   assert.equal((await worker.fetch(new Request(request, { method: "HEAD" }), env)).body, null);
   assert.equal(kv.size, 1);
+});
+
+test("one policy gates exact client versions and immutable artifacts, honoring local cohorts and global pauses", async () => {
+  const { updateDisposition } = await import("../packages/core/src/release-policy.ts");
+  const digest = "c".repeat(64);
+  for (const component of ["desktop", "android", "ios", "web", "cli"]) {
+    const pins = component === "web" ? { revision: "a".repeat(40) } : component === "ios" ? {} : { sha256: [digest] };
+    const version = component === "web" ? "2026.12.24.2" : "1.2.1";
+    const rule = { component, version, channel: "stable", percent: 15, versions: ["1.2.0"], ...pins };
+    const { policy } = await verifyReleasePolicy(
+      await signPolicy({ ...input, rollouts: [rule] }, keys.privateKey, key),
+      key,
+    );
+    const offer = {
+      component,
+      version,
+      channel: "stable",
+      installed: "1.2.0",
+      platform: "web",
+      revision: pins.revision,
+      sha256: pins.sha256?.[0],
+    };
+    assert.equal(updateDisposition(policy, offer, 14), "offer");
+    assert.equal(updateDisposition(policy, offer, 15), "hold");
+    assert.equal(updateDisposition(policy, { ...offer, version: "2.0.0" }, 13), "hold");
+    assert.equal(updateDisposition(policy, { ...offer, installed: "1.1.0" }, 13), "hold");
+    assert.equal(updateDisposition({ ...policy, paused: [component] }, offer, 0), "hold");
+    assert.equal(updateDisposition(policy, offer, 0, policyExpiry(policy)), "hold");
+    if (offer.sha256) assert.equal(updateDisposition(policy, { ...offer, sha256: "f".repeat(64) }, 0), "hold");
+    assert.throws(() => ReleasePolicyConfig.parse({ ...input, rollouts: [rule, rule] }));
+    assert.throws(() => ReleasePolicyConfig.parse({ ...input, rollouts: [{ ...rule, prefetch: true }] }));
+  }
 });

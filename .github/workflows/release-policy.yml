@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/release-policy.yml
       - packages/core/src/release-policy.ts
+      - scripts/release-channels.mjs
+      - infra/releases-worker/nightly.mjs
       - scripts/release-policy*.mjs
       - infra/releases-worker/policy-v1.json
       - infra/releases-worker/worker.mjs

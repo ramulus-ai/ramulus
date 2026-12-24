@@ -59,7 +59,7 @@ macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存�
 
 ### 签名发布策略
 
-桌面端管理的 Host 补丁和指定工作台手势使用独立、可选的[策略文件](../../../infra/releases-worker/policy-v1.json)。旧客户端会忽略它。[结构定义和求值逻辑](../../../packages/core/src/release-policy.ts)只接受预定义设置。策略不能下发代码、网址、权限或命令参数。
+各端应用更新、受管 Host 补丁和指定工作台手势使用独立、可选的[策略文件](../../../infra/releases-worker/policy-v1.json)。旧客户端会忽略它。[结构定义和求值逻辑](../../../packages/core/src/release-policy.ts)只接受预定义设置。策略不能下发代码、网址、权限或命令参数。
 
 **首次配置。** 仓库不附带签名身份。构建支持策略的客户端和监督进程之前，通过评审将发布团队的 ECDSA P-256 公钥以 Base64 编码的 DER SPKI 写入 `RELEASE_POLICY_PUBLIC_KEY`。PEM 私钥仅保存在 GitHub 受保护的 `release-policy` 环境中，密钥名为 `RELEASE_POLICY_PRIVATE_KEY`。限制该环境只能用于已评审的 `main` 提交，要求维护者批准，并配置发布后分发所用的三个 Cloudflare KV 密钥。通过现有基础设施评审部署 [Worker 路由](../../../infra/releases-worker/README.zh-CN.md)。未内置公钥时客户端不轮询，桌面端隐藏下载开关。更换签名身份需发布新的可信客户端。切换密钥或不兼容的策略结构时，请启用新版本的端点和缓存键。
 
@@ -84,6 +84,25 @@ macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存�
 - 为已发布的稳定版或测试版 Host 修复设置 `hostPatch.version` 和 `hostPatch.sha256`。后者是当前 `channels.json` 中获准发布的平台归档摘要数组。按 `darwin`、`win32` 或 `linux`、正在运行的 Host 版本和通道筛选。只接受主次版本相同、同属稳定版或测试版且版本号更高的补丁。保留现有发布和签名检查。先在小范围验证，再扩大灰度比例。新安装默认开启自动下载，已有配置保留原选择。标记为 `[important]` 的版本需要用户确认。
 - Nightly 使用上游 `main` 上通过[完整回归](nightly-builds.md)的提交。常规 Nightly 打包工作流需要启用 `NIGHTLY_STANDALONE=enabled` 并发布独立归档。在[当前清单](https://releases.ramulus.dev/nightly/manifest.json)中核对 `standalone`、`sha` 和 `desktopHostProtocol`。规则的 `channels` 必须为 `["nightly"]`，`hostPatch.version` 填入含 `-nightly.N` 的完整目标版本，`hostPatch.sha256` 只填获准发布的原生 Host `.tgz` 摘要。可用 `versions` 限定已安装的来源版本。目标主次版本必须相同，版本号和构建序号都必须更高。监督进程核对包内提交号，激活前再次确认发布状态。新版 Nightly 发布后，旧目标不再生效。此路径不会读取稳定版或测试版归档。
 - 要停止自动分发，发布更高修订号并设置 `"disabled": ["hostPatch"]`。全局关闭手势使用 `mobileSwipeBack`。需预留轮询和 KV 传播时间。策略有效期为 1 至 720 小时。过期后手势恢复内置行为，停止授权新的自动补丁。用户仍可手动更新。停发不会撤销已完成的安装。可按 [Host 恢复流程](../architecture/host-continuity.md#单独更新-host)处理或发布更高版本的修复。
+
+### 跨端发布修复
+
+按改动位置选择原有构建流程。桌面端及其内置工作台走完整发版，托管服务和同源网页走 Host 归档，远程 PWA 走托管 Web 部署，原生应用走移动端构建与分发流程。共享工作台的改动需要为每个受影响的客户端构建。各端可以使用同一份源码提交，版本号可以不同。获批文件保持不可变。
+
+从已审核的发布快照生成候选策略。以下命令将 JSON 输出到标准输出。请使用独立输出文件，与仓库中的策略比较，保留仍然需要的停发设置和人群限制。首次发布使用修订号 1，之后每次递增。
+
+```sh
+node scripts/release-policy.mjs plan --channel stable --manifest channels.json --web-worker sw.js --percent 10 --revision 1
+node scripts/release-policy.mjs plan --channel nightly --manifest manifest.json --percent 10 --revision 2 --prefetch
+```
+
+每次生成都会读取仓库中的策略。先应用一份候选策略，再生成下一份。工具会选择该通道清单中的所有可用组件，包括沿用的历史版本。签名前检查组件版本并移除无意变更。稳定版和测试版可用 `--web-worker` 指定对应站点部署的 `sw.js`，纳入托管 Web 的独立日历版本和提交号。Nightly 从清单获取 Web 提交号和各平台归档。仅对直接分发的 Nightly APK 使用 `--prefetch`。
+
+- 每条 `rollouts` 规则为一个组件和通道指定唯一目标版本，`percent` 为 0 至 100 的整数。可选的 `versions` 和 `platforms` 限制已安装的版本和平台。各安装实例或网页来源在本地独立分组。策略有效时，未指定规则的组件仍按原有方式更新。停发请将比例设为零或把组件加入 `paused`。删除规则会解除限制。
+- 可用 `"paused": ["desktop", "web", "android", "ios", "cli", "host"]` 暂停所有已接入的更新路径。Host 规则的 `scope` 可选 `desktop`（默认）、`standalone` 或 `all`。停发会阻止新的更新提示或交接。已安装的版本、应用商店的分发和已缓存待浏览器关闭旧标签页后激活的版本，需要分别处理。
+- 内置公钥的客户端检查和交接更新时需要重新获取并验证签名策略。先部署 Worker 和首份策略，再发布带公钥的客户端。到期前请续期。策略不可用、过期或无效时可能延迟更新。没有公钥的客户端沿用原有更新器。手动安装包、网页首次访问和直接访问软件仓库有各自的发布流程。
+- 桌面端保留平台更新器，安装前再次核对归档。PWA 在缓存新应用外壳和主动刷新时执行校验。原生应用安装由商店和操作系统控制。Android Nightly 可预下载，不会主动打开安装器。全局 CLI 仍需运行 `ramulus-ai update --install`。
+- SDK、Relay、插件 SDK 和插件生成器沿用 npm 发布流程。使用方通过自己的包管理器升级锁定的依赖，并通过自己的部署流程更新服务。客户端策略不能修改项目锁文件、替换正在运行的服务器或下发可执行脚本。
 
 ## 公开与校验（单一人工总开关）
 
