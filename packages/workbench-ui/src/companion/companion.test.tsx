@@ -285,7 +285,22 @@ describe("Companion note ownership", () => {
 
 describe("Companion executor settings", () => {
   it("uses a Host pin for inherited roles without materializing a Companion override", async () => {
-    const { host } = mountWithShell(() => <CompanionSettingsView />, "en");
+    const { host } = mountWithShell(
+      () => <CompanionSettingsView />,
+      "en",
+      (fixture) => {
+        const snapshot = fixture.snapshot;
+        fixture.snapshot = async (...args) => {
+          const snap = await snapshot(...args);
+          snap.host.compatibility = {
+            protocol: 1,
+            minClientProtocol: 1,
+            features: ["preferences-v1", "companion-model-pins-v1"],
+          };
+          return snap;
+        };
+      },
+    );
     const worker = await screen.findByRole("group", { name: "New matters executor" });
     await within(worker).findByRole("button", { name: /GPT-5-Codex/ });
     await act(async () => {

@@ -2222,7 +2222,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         });
       }
       if (!err && !c.executor && touchedModelOrTier && execId && permSurface !== "companion") {
-        updateComposerMemory((prev) =>
+        void updateComposerMemory((prev) =>
           recordModelChoice(prev, {
             executorId: execId,
             modelId: next.model,
@@ -2258,7 +2258,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       });
       if (permSurface !== "companion") {
         if (touchedModelOrTier && (c.executor ?? execId)) {
-          updateComposerMemory((prev) =>
+          void updateComposerMemory((prev) =>
             recordModelChoice(prev, {
               executorId: c.executor ?? execId,
               modelId: next.model,
@@ -2269,7 +2269,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             }),
           );
         } else if (c.executor) {
-          updateComposerMemory((prev) =>
+          void updateComposerMemory((prev) =>
             recordExecutorChoice(prev, {
               executorId: c.executor,
               workspaceId: p.workspaceId,
@@ -2354,7 +2354,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       executorTouched: true,
     });
     if (permSurface !== "companion") {
-      updateComposerMemory((prev) =>
+      void updateComposerMemory((prev) =>
         recordExecutorChoice(prev, {
           executorId: e.id,
           workspaceId: p.workspaceId,
