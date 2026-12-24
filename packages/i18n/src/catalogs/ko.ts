@@ -7593,6 +7593,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "updater.remindersOff": "이 버전의 알림을 껐습니다",
   "updater.collapse": "업데이트 알림 접기",
   "updater.autoHint": "백그라운드에서 다운로드하고 종료할 때 설치합니다. 중요 업데이트는 확인이 필요합니다.",
+  "updater.frontend": "화면 자동 업데이트",
+  "updater.frontendHint": "다음 실행 시 서명된 수정 사항을 적용합니다. 끄면 내장 화면을 사용합니다.",
   "updater.prefetchHint":
     "데이터 요금 제한이 없는 네트워크에서 Nightly 업데이트를 다운로드합니다. 설치 전 확인이 필요합니다.",
   "updater.notifyHint": "백그라운드에서 확인하고 다운로드와 설치 시점은 직접 선택합니다.",

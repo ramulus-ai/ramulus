@@ -7880,6 +7880,9 @@ export const de: Record<keyof typeof zhCN, string> = {
   "updater.collapse": "Update-Hinweis einklappen",
   "updater.autoHint":
     "Im Hintergrund laden und beim Beenden installieren. Wichtige Updates erfordern eine Bestätigung.",
+  "updater.frontend": "Automatische Oberflächenkorrekturen",
+  "updater.frontendHint":
+    "Signierte Korrekturen beim nächsten Start anwenden. Deaktivieren, um die integrierte Oberfläche zu verwenden.",
   "updater.prefetchHint": "Nightly-Updates in ungetakteten Netzwerken laden. Du bestätigst die Installation.",
   "updater.notifyHint": "Prüft im Hintergrund. Du entscheidest, wann du das Update herunterlädst und installierst.",
   "updater.manualHint": "Nur auf Anfrage nach Updates suchen.",

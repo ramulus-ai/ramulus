@@ -352,6 +352,7 @@ type CapacitorPreferencesPlugin = Partial<PreferencesPlugin> & {
 
 interface CapacitorPluginsMap {
   RamulusApkUpdate?: AndroidApkUpdate;
+  RamulusFrontend?: WorkbenchPlatform["frontendPatches"];
   RamulusNativeChrome?: RamulusNativeChromePlugin;
   RamulusLocalNetwork?: {
     ensureAccess(options: { interactive: boolean }): Promise<{ granted: boolean }>;
@@ -1473,7 +1474,9 @@ function openExternalMobile(url: string): void {
 }
 
 export function createMobilePlatform(options: CreateMobilePlatformOptions = {}): WorkbenchPlatform {
+  const patches = Capacitor.getPlatform() === "android" ? getBridgePlugin("RamulusFrontend") : null;
   return {
+    ...(patches ? { frontendPatches: patches } : {}),
     ...readMobileNightlyBuildMetadata(MOBILE_BUILD_ENV),
     kind: "mobile",
     openExternal: openExternalMobile,

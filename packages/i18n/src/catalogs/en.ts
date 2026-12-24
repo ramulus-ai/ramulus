@@ -7700,6 +7700,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "updater.remindersOff": "Reminders off for this release",
   "updater.collapse": "Collapse update",
   "updater.autoHint": "Download in the background and install on quit. Important updates require confirmation.",
+  "updater.frontend": "Automatic interface fixes",
+  "updater.frontendHint": "Apply signed fixes on the next launch. Turn off to use the built-in interface.",
   "updater.prefetchHint": "Download Nightly updates on unmetered networks. You confirm installation.",
   "updater.notifyHint": "Check in the background. You choose when to download and install.",
   "updater.manualHint": "Check only when you ask.",

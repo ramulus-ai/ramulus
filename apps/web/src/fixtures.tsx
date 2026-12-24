@@ -1022,7 +1022,14 @@ const fixturePlatform =
           ...webPlatform(),
           kind: "mobile" as const,
           ...(params.get("mobileUpdate") === "nightly"
-            ? { mobileUpdates: nightlyDownloadFixture(), distribution: "nightly" as const }
+            ? {
+                mobileUpdates: nightlyDownloadFixture(),
+                distribution: "nightly" as const,
+                frontendPatches: {
+                  status: async () => ({ enabled: true }),
+                  setEnabled: async ({ enabled }: { enabled: boolean }) => ({ enabled }),
+                },
+              }
             : {}),
           browser: fixtureBrowser,
           ...(fixtureLocalHost ? { localHost: fixtureLocalHost } : {}),

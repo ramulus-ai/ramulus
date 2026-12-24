@@ -7703,6 +7703,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "updater.remindersOff": "このバージョンの通知をオフにしました",
   "updater.collapse": "更新通知を折りたたむ",
   "updater.autoHint": "バックグラウンドでダウンロードし、終了時にインストールします。重要な更新には確認が必要です。",
+  "updater.frontend": "画面の修正を自動適用",
+  "updater.frontendHint": "次回起動時に署名済みの修正を適用します。オフにすると次回から内蔵の画面を使用します。",
   "updater.prefetchHint":
     "従量制でないネットワークで Nightly 更新をダウンロードします。インストールには確認が必要です。",
   "updater.notifyHint": "バックグラウンドで確認し、ダウンロードとインストールは手動で行います。",

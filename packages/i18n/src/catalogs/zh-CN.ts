@@ -7439,6 +7439,8 @@ export const zhCN = {
   "updater.remindersOff": "已关闭此版本提醒",
   "updater.collapse": "收起更新提醒",
   "updater.autoHint": "后台下载，退出应用时安装。重要更新需确认。",
+  "updater.frontend": "自动更新界面",
+  "updater.frontendHint": "下次启动时应用已签名的界面修复。关闭后，下次启动使用内置界面。",
   "updater.prefetchHint": "在非计费网络下自动下载 Nightly 更新，安装前由你确认。",
   "updater.notifyHint": "后台检查新版本，由你决定何时下载和安装。",
   "updater.manualHint": "只在你主动检查时查找更新。",

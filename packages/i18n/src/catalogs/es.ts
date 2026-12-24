@@ -7851,6 +7851,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "updater.collapse": "Contraer aviso de actualización",
   "updater.autoHint":
     "Descargar en segundo plano e instalar al salir. Las actualizaciones importantes requieren confirmación.",
+  "updater.frontend": "Correcciones automáticas de la interfaz",
+  "updater.frontendHint":
+    "Aplicar correcciones firmadas al volver a abrir la aplicación. Desactiva esta opción para usar la interfaz integrada.",
   "updater.prefetchHint":
     "Descargar actualizaciones Nightly en redes sin límite de datos. Tú confirmas la instalación.",
   "updater.notifyHint": "Busca actualizaciones en segundo plano. Tú decides cuándo descargar e instalar.",
