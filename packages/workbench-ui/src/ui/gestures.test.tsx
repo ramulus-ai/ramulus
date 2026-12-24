@@ -295,6 +295,64 @@ function verifyAndDecodeQrMatrix(qr: QrMatrix): { version: number; mask: number;
 // ── 1. BottomSheet ───────────────────────────────────────────────────────────
 
 describe("BottomSheet", () => {
+  it("hands the last finger position to a snap even before the pending frame", () => {
+    vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame"] });
+    render(
+      <BottomSheet open ariaLabel="Inspector" onClose={() => {}}>
+        Files
+      </BottomSheet>,
+    );
+    const sheet = screen.getByRole("dialog");
+    const grab = sheet.querySelector<HTMLElement>(".rsheet-grab")!;
+    const animate = vi.fn(() => ({ cancel: vi.fn() }));
+    Object.defineProperty(sheet, "animate", { value: animate });
+    Object.defineProperty(sheet, "offsetHeight", { value: 700 });
+    fireEvent.pointerDown(grab, pointerInit({ clientY: 400 }));
+    fireEvent.pointerMove(grab, pointerInit({ clientY: 340 }));
+    fireEvent.pointerUp(grab, pointerInit({ clientY: 308 }));
+    expect(animate).toHaveBeenCalledWith(
+      [{ transform: "translateY(calc(30% + -92px))" }, { transform: "translateY(0%)" }],
+      expect.objectContaining({ duration: expect.any(Number) }),
+    );
+    act(() => vi.advanceTimersToNextFrame());
+    expect(sheet.style.transform).toBe("translateY(0%)");
+  });
+
+  it("keeps the closing body painted and follows only its own transform through a reversal", () => {
+    vi.useFakeTimers();
+    const view = (open: boolean) => (
+      <BottomSheet open={open} ariaLabel="Inspector" onClose={() => {}}>
+        <div>Files</div>
+      </BottomSheet>
+    );
+    const { rerender } = render(view(true));
+    const sheet = screen.getByRole("dialog");
+    const files = screen.getByText("Files");
+    Object.defineProperty(sheet, "offsetHeight", { value: 720 });
+    const transition = (target: Element, type: string, propertyName = "transform") =>
+      fireEvent(target, Object.assign(new Event(type, { bubbles: true }), { propertyName }));
+
+    rerender(view(false));
+    expect(sheet.hasAttribute("inert")).toBe(true);
+    expect(sheet.dataset.sheetAnimating).toBeUndefined();
+    transition(sheet, "transitionrun");
+    transition(files, "transitionend");
+    transition(sheet, "transitionend", "visibility");
+    expect(sheet.dataset.sliding).toBe("true");
+    act(() => vi.advanceTimersByTime(100));
+    expect(files.isConnected).toBe(true);
+    rerender(view(true));
+    transition(sheet, "transitioncancel");
+    expect(sheet.dataset.sliding).toBeUndefined();
+    transition(sheet, "transitionrun");
+    transition(sheet, "transitionend");
+    act(() => vi.advanceTimersByTime(300));
+    expect(sheet.dataset.sliding).toBeUndefined();
+    expect(sheet.hasAttribute("inert")).toBe(false);
+    expect(sheet.style.transform).toBe("translateY(30%)");
+    expect(screen.getByText("Files")).toBe(files);
+  });
+
   it("uses pure transform: translateY (never animating height) and cycles detents on grabber tap", () => {
     const onClose = vi.fn();
     const onDetentChange = vi.fn();
