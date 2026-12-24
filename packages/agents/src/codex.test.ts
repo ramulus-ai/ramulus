@@ -274,6 +274,21 @@ describe("codex adapter", () => {
     expect(loggedOut.status).toBe("needs-login");
   });
 
+  it("previews the configured native model and effort separately from catalog recommendations", async () => {
+    const probe = async (model: string) =>
+      createCodexAdapter({
+        env: fixtureEnv("codex", "fake-codex.mjs", { FAKE_CONFIG_MODEL: model, FAKE_CONFIG_EFFORT: "low" }).env,
+      }).probe();
+    const selected = (await probe("m-hidden")).models.filter((m) => m.isDefault);
+    expect(selected.map((m) => m.id)).toEqual(["m-hidden"]);
+    expect((await probe("m-a")).models[0]).toMatchObject({
+      defaultEffort: "medium",
+      nativeDefaultEffort: "low",
+      isDefault: true,
+    });
+    expect((await probe("unlisted")).models.some((m) => m.isDefault)).toBe(false);
+  });
+
   it("reports not-installed without throwing", async () => {
     const readiness = await createCodexAdapter({ env: { PATH: "/nonexistent" } }).probe();
     expect(readiness.status).toBe("not-installed");
@@ -409,6 +424,11 @@ rl.on("line", (line) => {
         defaultEffort: "high",
       },
     ];
+    const another = { ...catalog[0]!, id: "other", isDefault: false, efforts: ["low", "high"] };
+    expect(resolveCodexSelection({ model: null, effort: "max" }, [...catalog, another], "other")).toEqual({
+      model: null,
+      effort: "high",
+    });
     for (const effort of ["max", "ultra", "persistent"])
       expect(resolveCodexSelection({ model: "m", effort }, catalog).effort).toBe(effort);
   });

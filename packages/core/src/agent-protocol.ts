@@ -40,6 +40,8 @@ export const ModelOption = z.object({
   /** Native reasoning-effort values this model accepts, if any. */
   efforts: z.array(z.string()),
   defaultEffort: z.string().nullable(),
+  /** Configured effort when following the native default, independent of this model’s catalog recommendation. */
+  nativeDefaultEffort: z.string().optional(),
   /** True when `efforts` was verified (distinguishes verified empty `[]` from unprobed dynamic models). */
   effortsKnown: z.boolean().optional(),
   /** Whether the model natively supports Fast service tier (e.g. Codex Fast). */

@@ -195,7 +195,8 @@ export function resolveModel(
   effort: string | null,
 ): { model: ModelOption | null; modelId: string | null; effort: string | null } {
   const models = exec?.readiness.models ?? [];
-  const m = reasoningOptions(model ? matchModelOption(model, models) : models.find((x) => x.isDefault));
+  const option = reasoningOptions(model ? matchModelOption(model, models) : models.find((x) => x.isDefault));
+  const m = !model && option?.nativeDefaultEffort ? { ...option, defaultEffort: option.nativeDefaultEffort } : option;
   if (!m || (exec?.capabilities.modelEffortOptions && !modelHasKnownEfforts(m))) {
     return { model: m ?? null, modelId: m?.id ?? model, effort };
   }

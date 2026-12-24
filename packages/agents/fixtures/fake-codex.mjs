@@ -826,6 +826,8 @@ onFrames((frame) => {
         return send({ id, error: { code: -32601, message: "unknown config/read" } });
       return reply({
         config: {
+          model: process.env.FAKE_CONFIG_MODEL,
+          model_reasoning_effort: process.env.FAKE_CONFIG_EFFORT,
           features:
             process.env.FAKE_TURN_SETTINGS === "off"
               ? { step_model_switching: false }
@@ -871,7 +873,7 @@ onFrames((frame) => {
             id: "m-hidden",
             model: "m-hidden",
             displayName: "Hidden",
-            hidden: true,
+            hidden: !process.env.FAKE_CONFIG_MODEL,
             isDefault: false,
             defaultReasoningEffort: "low",
             supportedReasoningEfforts: [],

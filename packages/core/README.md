@@ -68,6 +68,8 @@ The optional `Assignment.fromCompanionId` records the initiating Companion on th
 
 `model-selection.ts` resolves unambiguous catalog aliases, supported effort levels and scoped model preferences. A matching pin takes priority over workspace and global history. A tier belongs to one executor and model.
 
+`ModelOption.nativeDefaultEffort` optionally identifies the configured tier when following a native default. An explicit model pick still uses the catalog recommendation.
+
 The optional `AgentSession.updateTurnEffort` targets one native turn ID. An applied update affects later steps only. It cannot confirm a new inference or change future turn defaults.
 
 Optional `runtimeModel` on native anchors, imported history, turns and Companion turns records the observed model and effort. Clients keep it separate from model selection and treat missing observations as unknown.

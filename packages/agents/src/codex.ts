@@ -33,6 +33,7 @@ import {
   type Readiness,
   type RequestAnswer,
   type ReviewTarget,
+  resolveCatalogEffort,
   type SkillDiscoveryEntry,
   type SlashCommand,
   type StartOptions,
@@ -289,9 +290,11 @@ export function codexWireEffort(effort: string | null | undefined): string | nul
 export function resolveCodexSelection(
   selection: { model: string | null; effort: string | null },
   catalog: readonly ModelOption[],
+  nativeModel?: string,
 ): { model: string | null; effort: string | null } {
   // A native default may provide effort capabilities without becoming a model override.
-  const matched = selection.model ? matchModelOption(selection.model, catalog) : catalog.find((m) => m.isDefault);
+  const lookup = selection.model ?? nativeModel;
+  const matched = lookup ? matchModelOption(lookup, catalog) : catalog.find((m) => m.isDefault);
   const wireModel = selection.model ? (matched?.id ?? selection.model) : null;
   const rawWireEffort = codexWireEffort(selection.effort);
   if (!rawWireEffort || !selection.effort) {
@@ -445,6 +448,31 @@ async function listModelsWithRpc(rpc: JsonRpcConnection, timeoutMs = 10_000): Pr
   return models;
 }
 
+// model/list marks a catalog recommendation. config/read describes the actual
+// launch default, including profile and process-local overrides. Never send it as an explicit pick.
+function withCodexDefaults(models: ModelOption[], config: JsonObject | null): ModelOption[] {
+  const configured = str(config?.model).trim();
+  const effort = str(config?.model_reasoning_effort).trim();
+  if (!configured && !effort) return models;
+  const selected = configured ? matchModelOption(configured, models) : models.find((m) => m.isDefault);
+  return models.map((m) => {
+    if (m !== selected) return m.isDefault ? { ...m, isDefault: false } : m;
+    const nativeDefaultEffort = effort ? resolveCatalogEffort(m, effort) : null;
+    return { ...m, isDefault: true, ...(nativeDefaultEffort ? { nativeDefaultEffort } : {}) };
+  });
+}
+
+async function discoverCodexModels(rpc: JsonRpcConnection) {
+  const [models, config] = await Promise.all([
+    listModelsWithRpc(rpc),
+    rpc
+      .request("config/read", { includeLayers: false }, 1_000)
+      .then((r) => obj(r.config))
+      .catch(() => null),
+  ]);
+  return withCodexDefaults(models, config);
+}
+
 async function withShortCodexRpc<T>(
   binary: string,
   env: NodeJS.ProcessEnv,
@@ -485,7 +513,7 @@ async function listCodexModels(
   });
   try {
     await initialize(rpc, false, 12_000);
-    return await listModelsWithRpc(rpc);
+    return await discoverCodexModels(rpc);
   } finally {
     signal?.removeEventListener("abort", onAbort);
     await proc.terminate(1_000);
@@ -526,7 +554,7 @@ async function probeCodexAppServer(
       rpc.request("accountSession/list", {}, 4_000).catch(() => null),
       // Rate limits require an external quota round-trip; allow 6s so proxy/cold-start reads succeed without starving models/auth.
       rpc.request("account/rateLimits/read", {}, 6_000).catch(() => null),
-      options?.includeModels === false ? [] : listModelsWithRpc(rpc).catch(() => []),
+      options?.includeModels === false ? [] : discoverCodexModels(rpc).catch(() => []),
       readCodexConfigGateway(env),
     ]);
 
@@ -1603,7 +1631,7 @@ class CodexSession implements AgentSession {
         (stepSwitch === true || (canSwitchSteps && !!nativeConfig && stepSwitch === undefined));
       if (this.#turnSettingsEnabled && stepSwitch === undefined) config["features.step_model_switching"] = true;
       if (probedCatalog !== null) {
-        this.#catalogModels = probedCatalog;
+        this.#catalogModels = withCodexDefaults(probedCatalog, nativeConfig);
         if (cachedCatalog === null && probedCatalog.length > 0) this.#catalogCache?.set(probedCatalog);
       }
       if (nativeConfig && obj(nativeConfig.features).default_mode_request_user_input === undefined) {
@@ -1967,7 +1995,11 @@ class CodexSession implements AgentSession {
       if (this.#skillsReady && input.mentions.some((m) => m.kind === "skill")) {
         await this.#skillsReady;
       }
-      const resolvedSelection = resolveCodexSelection(this.#modelSelection, this.#catalogModels ?? []);
+      const resolvedSelection = resolveCodexSelection(
+        this.#modelSelection,
+        this.#catalogModels ?? [],
+        this.#threadModel?.model,
+      );
       const wantFast = this.#modelSelection.fast === true;
       const serviceTier = wantFast ? "fast" : this.#serviceTierFastActive ? "default" : undefined;
       const result = await this.#call("turn/start", {
@@ -2163,8 +2195,9 @@ class CodexSession implements AgentSession {
         return "deferred_to_next_turn";
     }
     const resolved = resolveCodexSelection(
-      { model: this.#modelSelection.model ?? this.#threadModel?.model ?? null, effort },
+      { model: this.#modelSelection.model, effort },
       this.#catalogModels,
+      this.#threadModel?.model,
     );
     if (!resolved.effort) return "deferred_to_next_turn";
     try {
