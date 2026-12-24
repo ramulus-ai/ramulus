@@ -824,6 +824,8 @@ export interface AgentSession {
    * the built-in engine when upgrading e.g. `ask -> auto` or `-> full`).
    */
   shouldAutoApprovePending?(requestId: string, mode: PermissionMode): boolean;
+  /** Publish effort only to subsequent steps of this exact active turn. Never changes future turns. */
+  updateTurnEffort?(nativeTurnId: string, effort: string): Promise<"applied" | "deferred_to_next_turn" | "unknown">;
   /** Prepare the next turn in this session. Return false if it requires a native resume. */
   configureModel?(selection: ModelSelection, previous: ModelSelection): Promise<boolean>;
   /** A launch-only policy may require reopening the same native thread for a different kind of turn. */

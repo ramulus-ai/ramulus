@@ -12,11 +12,13 @@ import {
   type AuthMethodDescriptor,
   approvalCommandSummary,
   canonicalizeEffort,
+  clampCanonicalEffort,
   type FileDiff,
   isManagedPreferencesFailure,
   type Location,
   type ModelOption,
   type ModelSelection,
+  matchModelOption,
   NativeGoal,
   type NativeGoalAction,
   type NativeHistoryTurn,
@@ -55,7 +57,7 @@ import { JsonRpcConnection, RpcError, type RpcId } from "./internal/jsonrpc.ts";
 import { mcpConfig, requiredVariable, stageCodexSubagents, stageLibrary, vaultEnvVarName } from "./internal/library.ts";
 import { codexHookArgs, codexHookStates } from "./internal/library-hooks.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { clampCanonicalEffort, matchModelOption, nativeFastSupport } from "./internal/model-match.ts";
+import { nativeFastSupport } from "./internal/model-match.ts";
 import { readCodexConfigGateway } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
@@ -288,8 +290,9 @@ export function resolveCodexSelection(
   selection: { model: string | null; effort: string | null },
   catalog: readonly ModelOption[],
 ): { model: string | null; effort: string | null } {
-  const matched = selection.model && catalog.length > 0 ? matchModelOption(selection.model, catalog) : null;
-  const wireModel = matched ? matched.id : selection.model;
+  // A native default may provide effort capabilities without becoming a model override.
+  const matched = selection.model ? matchModelOption(selection.model, catalog) : catalog.find((m) => m.isDefault);
+  const wireModel = selection.model ? (matched?.id ?? selection.model) : null;
   const rawWireEffort = codexWireEffort(selection.effort);
   if (!rawWireEffort || !selection.effort) {
     return { model: wireModel, effort: null };
@@ -297,7 +300,10 @@ export function resolveCodexSelection(
   if (matched) {
     if (matched.efforts.length > 0) {
       const clamped = clampCanonicalEffort(selection.effort, matched.efforts);
-      return { model: wireModel, effort: clamped ? codexWireEffort(clamped) : rawWireEffort };
+      // Modern servers accept their advertised extended levels verbatim.
+      const effort =
+        clamped === "max" || clamped === "ultra" ? clamped : clamped ? codexWireEffort(clamped) : rawWireEffort;
+      return { model: wireModel, effort };
     }
     if (matched.effortsKnown === true) {
       return { model: wireModel, effort: null };
@@ -1443,6 +1449,7 @@ class CodexSession implements AgentSession {
   #cancelGoalStart = false;
   #lastTurnError: JsonObject | null = null;
   #catalogModels: ModelOption[] | null = null;
+  #turnSettingsEnabled = false;
   #catalogCache: { get(): ModelOption[] | null; set(models: ModelOption[]): void } | null = null;
   #serviceTierFastActive = false;
 
@@ -1564,8 +1571,8 @@ class CodexSession implements AgentSession {
         }
         if (skillsDir && library?.skills.length) config["shell_environment_policy.set.RAMULUS_SKILLS_DIR"] = skillsDir;
       }
-      const cachedCatalog = this.#options.model ? (this.#catalogCache?.get() ?? null) : null;
-      const [hookStates, , probedCatalog, nativeConfig] = await Promise.all([
+      const cachedCatalog = this.#catalogCache?.get() ?? null;
+      const [hookStates, , probedCatalog, nativeConfig, canSwitchSteps] = await Promise.all([
         library?.hooks.length ? codexHookStates(this.#rpc, this.#options.cwd, library.hooks) : Promise.resolve(null),
         initState.experimentalApi && skillsDir && library?.skills.length
           ? this.#rpc.request("skills/extraRoots/set", { extraRoots: [skillsDir] }).catch((error: unknown) => {
@@ -1573,7 +1580,7 @@ class CodexSession implements AgentSession {
               return null;
             })
           : Promise.resolve(null),
-        this.#options.model && cachedCatalog === null
+        (this.#options.model || this.#options.effort) && cachedCatalog === null
           ? listModelsWithRpc(this.#rpc, 4_000).catch(() => [])
           : Promise.resolve(cachedCatalog),
         // Default mode otherwise rejects request_user_input before the app-server can ask us.
@@ -1582,7 +1589,19 @@ class CodexSession implements AgentSession {
           .request("config/read", { cwd: this.#options.cwd, includeLayers: false }, 1_000)
           .then((result) => (result.config ? obj(result.config) : null))
           .catch(() => null),
+        initState.experimentalApi
+          ? this.#rpc
+              .request("experimentalFeature/list", { limit: 500 }, 1_000)
+              .then((result) => arr(result.data).some((feature) => obj(feature).name === "step_model_switching"))
+              .catch(() => false)
+          : false,
       ]);
+      // This is a per-thread opt-in. Never override a native profile's explicit choice.
+      const stepSwitch = obj(nativeConfig?.features).step_model_switching;
+      this.#turnSettingsEnabled =
+        initState.experimentalApi &&
+        (stepSwitch === true || (canSwitchSteps && !!nativeConfig && stepSwitch === undefined));
+      if (this.#turnSettingsEnabled && stepSwitch === undefined) config["features.step_model_switching"] = true;
       if (probedCatalog !== null) {
         this.#catalogModels = probedCatalog;
         if (cachedCatalog === null && probedCatalog.length > 0) this.#catalogCache?.set(probedCatalog);
@@ -2132,11 +2151,48 @@ class CodexSession implements AgentSession {
     return true;
   }
 
+  async updateTurnEffort(
+    nativeTurnId: string,
+    effort: string,
+  ): Promise<"applied" | "deferred_to_next_turn" | "unknown"> {
+    if (!this.#turnSettingsEnabled || !this.#core.turnActive || this.#turnId !== nativeTurnId || this.#interruptWanted)
+      return "deferred_to_next_turn";
+    if (this.#catalogModels === null) {
+      this.#catalogModels = await listModelsWithRpc(this.#rpc, 1_000).catch(() => []);
+      if (!this.#core.turnActive || this.#turnId !== nativeTurnId || this.#interruptWanted)
+        return "deferred_to_next_turn";
+    }
+    const resolved = resolveCodexSelection(
+      { model: this.#modelSelection.model ?? this.#threadModel?.model ?? null, effort },
+      this.#catalogModels,
+    );
+    if (!resolved.effort) return "deferred_to_next_turn";
+    try {
+      const response = await this.#rpc.request(
+        "turn/settings/update",
+        {
+          threadId: this.#threadId,
+          turnId: nativeTurnId,
+          effort: resolved.effort,
+        },
+        4_000,
+      );
+      if (response.status === "applied") return "applied";
+      if (response.status === "targetUnavailable") return "deferred_to_next_turn";
+    } catch (error) {
+      if (error instanceof RpcError && error.code !== null) {
+        if (error.code === -32601) this.#turnSettingsEnabled = false;
+        return "deferred_to_next_turn";
+      }
+    }
+    return "unknown";
+  }
+
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
     const nextWireEffort = codexWireEffort(selection.effort);
     const prevWireEffort = codexWireEffort(previous.effort);
     if ((!selection.model && previous.model) || (!nextWireEffort && prevWireEffort)) return false;
-    if (selection.model && this.#catalogModels === null) {
+    if ((selection.model || selection.effort) && this.#catalogModels === null) {
       this.#catalogModels = await listModelsWithRpc(this.#rpc, 4_000).catch(() => []);
     }
     this.#modelSelection = selection;
