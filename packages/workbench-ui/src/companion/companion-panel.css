@@ -130,6 +130,20 @@
   gap: 2px;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .companion-overview-links .companion-orow-meta > .i {
+    transition: translate var(--motion-surface) var(--ease-spring);
+  }
+  .companion-overview-links button:focus-visible .companion-orow-meta > .i {
+    translate: 3px 0;
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .companion-overview-links button:hover .companion-orow-meta > .i {
+      translate: 3px 0;
+    }
+  }
+}
+
 :root[data-pointer="coarse"] .companion-overview-links .companion-orow-main {
   min-height: 44px;
 }
@@ -314,9 +328,11 @@
 }
 
 .companion-pat-bubble.is-hero {
-  align-self: flex-start;
+  margin-top: 8px;
   max-width: 100%;
   white-space: normal;
+  box-shadow: var(--glass-highlight);
+  transform-origin: 20px 0;
 }
 
 .companion-hero-actions {
@@ -879,6 +895,9 @@ button.companion-orow-main:focus-visible {
   min-height: 0;
   display: flex;
   flex-direction: column;
+}
+
+.companion-page.companion-ws-drill {
   animation: companion-pane-slide var(--motion-surface) var(--ease-expo);
 }
 
@@ -1669,7 +1688,7 @@ button.companion-orow-main:focus-visible {
 /* ── Flat Redesigned Right-Panel Surfaces (Compact Header, Work, Memory & Watches) ─ */
 .companion-hero-card.is-compact {
   padding: 10px 11px;
-  gap: 8px;
+  gap: 0;
 }
 
 .companion-hero-face.is-compact {
@@ -1963,8 +1982,7 @@ button.companion-orow-main:focus-visible {
 
 @media (prefers-reduced-motion: reduce) {
   .companion-orow-spin,
-  .companion-page,
-  .companion-page {
+  .companion-page.companion-ws-drill {
     animation: none;
   }
   .companion-sec-chev,

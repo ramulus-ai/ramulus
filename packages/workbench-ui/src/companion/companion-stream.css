@@ -554,6 +554,9 @@
 .companion-mobile-identity .companion-talk-chevron {
   margin-inline-start: 5px;
 }
+:is(.companion-talk-capsule, .companion-mobile-identity)[aria-expanded="true"] .companion-talk-chevron {
+  transform: rotate(270deg);
+}
 @media (hover: hover) and (pointer: fine) {
   .companion-talk-capsule:hover {
     background: var(--glass-sheen-pop), var(--glass-pop);
@@ -567,8 +570,26 @@
   outline-offset: 2px;
 }
 @media (prefers-reduced-motion: no-preference) {
+  .companion-talk-chevron {
+    transition: transform var(--motion-surface) var(--ease-standard);
+  }
+  [data-stage-active="true"] [data-tab-panel]:not([data-inactive="true"]) .companion-talk-capsule {
+    animation: companion-capsule-in var(--motion-overlay) var(--ease-expo);
+  }
+  [data-stage-active="true"]
+    [data-tab-panel]:not([data-inactive="true"])
+    .companion-talk-capsule
+    > .companion-avatar:not([data-temperament="still"]) {
+    animation: companion-select var(--motion-sheet) var(--ease-standard);
+  }
   .companion-talk-capsule:active {
     transform: scale(var(--press-scale-pill));
+  }
+}
+@keyframes companion-capsule-in {
+  from {
+    opacity: 0.55;
+    translate: 0 -5px;
   }
 }
 @media (pointer: coarse) {
@@ -681,7 +702,52 @@
   text-align: center;
   gap: 14px;
   padding: 12px 12px 18px;
-  animation: companion-doc-fade 280ms var(--ease-expo);
+}
+
+/* Keep the greeting legible on arrival. The phone header owns its own
+   translation and zoom as the keyboard moves. */
+@media (prefers-reduced-motion: no-preference) {
+  .companion-empty-stage:not(:has([data-temperament="still"])) .companion-sanctuary-avatar,
+  .companion-talk-stage[data-empty]
+    .companion-mobile-portrait:not(:has([data-temperament="still"]))
+    > .companion-avatar {
+    animation: companion-welcome var(--motion-sheet) var(--ease-spring);
+  }
+  .companion-empty-aura {
+    animation: companion-aura-in var(--motion-sheet) var(--ease-standard);
+  }
+  .companion-empty-copy > * {
+    animation: companion-greeting-in var(--motion-overlay) var(--ease-expo) backwards;
+  }
+  .companion-empty-greeting {
+    animation-delay: calc(var(--motion-feedback) / 3);
+  }
+  .companion-empty-tone {
+    animation-delay: calc(var(--motion-feedback) * 2 / 3);
+  }
+}
+
+@keyframes companion-welcome {
+  from {
+    opacity: 0.45;
+    translate: 0 9px;
+    scale: 0.9;
+    rotate: -4deg;
+  }
+}
+
+@keyframes companion-aura-in {
+  from {
+    opacity: 0;
+    scale: 0.65;
+  }
+}
+
+@keyframes companion-greeting-in {
+  from {
+    opacity: 0.45;
+    translate: 0 6px;
+  }
 }
 
 .companion-empty-stage {
@@ -873,6 +939,45 @@
   .companion-vrow[data-fresh="true"] .companion-msg.is-companion,
   .companion-outbox-entry {
     animation: companion-msg-arrive var(--motion-feedback) var(--ease-expo);
+  }
+  .companion-outbox-entry[data-sending] :is(.companion-msg-user-bubble, .companion-artifacts-grid) {
+    animation: companion-send-in var(--motion-overlay) var(--ease-expo);
+  }
+  /* Grow only the tint from the typing indicator. Text and links are
+     immediately available, with no intermediate transcript layout. */
+  :where(.companion-vrow:not(.is-search-current))
+    .companion-msg[data-from-typing]
+    .companion-msg-bubble:not([data-has-genui], [data-intent="alert"]) {
+    isolation: isolate;
+    position: relative;
+    background: transparent;
+
+    &::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      pointer-events: none;
+      inset: 0;
+      border-radius: inherit;
+      background: color-mix(in srgb, var(--companion-reply-bg) var(--message-density), transparent);
+      animation: companion-answer-in var(--motion-overlay) var(--ease-expo);
+    }
+  }
+}
+
+@keyframes companion-send-in {
+  from {
+    translate: var(--send-origin, 0 10px);
+    opacity: 0.62;
+  }
+}
+
+@keyframes companion-answer-in {
+  from {
+    clip-path: inset(0 max(0px, 100% - 56px) max(0px, 100% - 38px) 0 round var(--radius-message));
+  }
+  to {
+    clip-path: inset(0 0 0 0 round var(--radius-message));
   }
 }
 
@@ -1663,7 +1768,7 @@ div.companion-worker-card .companion-worker-name {
 
 .companion-choice-pill {
   min-height: 34px;
-  padding: 5px 15px;
+  padding: 5px 15px 5px 10px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--border) 92%, transparent);
   background: var(--glass-composer);
@@ -1681,6 +1786,7 @@ div.companion-worker-card .companion-worker-name {
     background var(--motion-feedback) var(--ease-standard),
     border-color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-surface) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-spring);
 }
 
@@ -1702,7 +1808,7 @@ div.companion-worker-card .companion-worker-name {
   box-shadow: none;
 }
 
-.companion-choice-pill:disabled:not([aria-pressed="true"]) {
+.companion-choice-pill:disabled:not([aria-pressed="true"], :has(.spin)) {
   opacity: 0.56;
   box-shadow: none;
 }
@@ -1713,6 +1819,27 @@ div.companion-worker-card .companion-worker-name {
   display: inline-grid;
   place-items: center;
   flex: none;
+}
+.companion-choice-mark:empty::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-round);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .companion-choice-mark > .i,
+  .companion-del-pill > .i,
+  .companion-work-done {
+    transition:
+      scale var(--motion-overlay) var(--ease-spring),
+      opacity var(--motion-feedback);
+    @starting-style {
+      opacity: 0;
+      scale: 0.5;
+    }
+  }
 }
 
 .companion-artifacts-grid {
@@ -2673,6 +2800,19 @@ div.companion-worker-card .companion-worker-name {
   color: var(--secondary);
 }
 
+.companion-quote-fold {
+  min-width: 0;
+  flex: none;
+}
+
+/* When the whole composer folds back to one line it owns the exit.
+   A retained quote would otherwise become an extra grid cell. */
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  > .companion-quote-fold[inert],
+.composer.companion-composer[data-compact="auto"]:not([data-expanded]) > .companion-quote-fold[inert] {
+  display: none;
+}
+
 .companion-quote-bar {
   display: flex;
   align-items: center;
@@ -2683,7 +2823,14 @@ div.companion-worker-card .companion-worker-name {
   border: 1px solid var(--hairline);
   background: color-mix(in oklab, var(--text) 3.6%, var(--glass-composer));
   box-shadow: none;
-  animation: rise var(--motion-surface) var(--ease-spring);
+  animation: companion-quote-in var(--motion-overlay) var(--ease-expo);
+}
+
+@keyframes companion-quote-in {
+  from {
+    translate: 0 6px;
+    opacity: 0.4;
+  }
 }
 
 .companion-quote-bar-accent {
@@ -3243,6 +3390,15 @@ div.companion-worker-card .companion-worker-name {
   flex: none;
 }
 
+.companion-search-slot {
+  flex: none;
+}
+
+.companion-search-slot > .sb-collapse-inner {
+  overflow: clip;
+  overflow-clip-margin: 6px;
+}
+
 .companion-search-bar {
   display: flex;
   align-items: center;
@@ -3570,6 +3726,9 @@ div.companion-worker-card .companion-worker-name {
   flex: none;
   background: var(--inset);
   color: var(--secondary);
+  transition:
+    background-color var(--motion-surface) var(--ease-standard),
+    color var(--motion-surface) var(--ease-standard);
 }
 
 .companion-del-pill[data-tone="working"] {

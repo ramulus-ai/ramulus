@@ -173,7 +173,8 @@
   padding-bottom: 2px;
 }
 
-.companion-talk-stage[data-phone-talk][data-has-banner] {
+/* The inert search slot still occupies space until its fold completes. */
+.companion-talk-stage[data-phone-talk]:is([data-has-banner], :has(> .companion-search-slot)) {
   padding-top: var(--talk-top);
   --talk-clearance: 8px;
 }
@@ -189,14 +190,15 @@
 
 /* Move the welcome portrait and greeting together without reflowing the
    message list. The two navigation controls stay at the safe edges. */
-.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]) {
+.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner], :has(> .companion-search-slot)) {
   --welcome-y: max(0px, calc(var(--vp-h) * 0.48 - var(--talk-top)));
   --welcome-zoom: 1.4;
-}
-.app[data-kb-open] .companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]),
-.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]):has(.composer[data-expanded]) {
-  --welcome-y: max(0px, calc(var(--vp-h) * 0.27 - var(--talk-top)));
-  --welcome-zoom: 1.1;
+
+  .app[data-kb-open] &,
+  &:has(.composer[data-expanded]) {
+    --welcome-y: max(0px, calc(var(--vp-h) * 0.27 - var(--talk-top)));
+    --welcome-zoom: 1.1;
+  }
 }
 .companion-talk-stage[data-phone-talk] :is(.companion-mobile-person, .companion-empty-chat) {
   translate: 0 var(--welcome-y, 0px);
@@ -232,7 +234,10 @@
    when the keyboard moves. Short screens and search need a single row. */
 .app[data-companion-talk][data-vh-band="compact"][data-kb-open="true"],
 .app[data-companion-talk][data-vh-band="tight"],
-.app[data-companion-talk]:has(.companion-talk-stage[data-phone-talk][data-has-banner]) {
+.app[data-companion-talk]:has(
+  .companion-talk-stage[data-phone-talk][data-has-banner],
+  .companion-talk-stage[data-phone-talk] > .companion-search-slot
+) {
   --talk-face: 48px;
   --talk-top: calc(var(--mob-top-pad-t) + 54px);
 }

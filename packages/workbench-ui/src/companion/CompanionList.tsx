@@ -8,11 +8,12 @@ import type { CompanionSummary } from "@ramulus/core";
 import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useShell } from "../shell/context.ts";
+import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarFilter } from "../shell/TreeRow.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { closeAllSwipeableRows, type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
+import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
@@ -323,6 +324,7 @@ function CompanionBadge({ companion, className = "" }: { companion: CompanionSum
 
 /** Portrait tile inside the top Pinned Showcase shelf (inspired by ramulbot's starred showcase). */
 function CompanionPinTile({
+  itemRef,
   inbox,
   companion,
   hostName,
@@ -331,6 +333,7 @@ function CompanionPinTile({
   pinBusy,
   onTogglePin,
 }: {
+  itemRef: ((node: HTMLElement | null) => void) | undefined;
   companion: CompanionSummary;
   inbox: boolean;
   hostName: string;
@@ -393,6 +396,7 @@ function CompanionPinTile({
 
   return (
     <li
+      ref={itemRef}
       className="companion-pin-item"
       data-companion-motion-id={companionMotionKey(companion)}
       data-active={active ? "true" : undefined}
@@ -496,6 +500,7 @@ function PinnedPreview({
 }
 
 function CompanionRow({
+  itemRef,
   inbox,
   companion,
   hostName,
@@ -504,6 +509,7 @@ function CompanionRow({
   pinBusy,
   onTogglePin,
 }: {
+  itemRef: ((node: HTMLElement | null) => void) | undefined;
   companion: CompanionSummary;
   hostName: string;
   active: boolean;
@@ -556,6 +562,7 @@ function CompanionRow({
     : "";
   const row = (
     <div
+      ref={itemRef}
       className="companion-row-wrap"
       data-companion-motion-id={companionMotionKey(companion)}
       data-active={active ? "true" : undefined}
@@ -711,6 +718,9 @@ interface FlipSnapshot {
 // On a phone the same portrait moves between a row and a tile. Animate
 // the avatar itself so neither label has to stretch into the other layout.
 function pinMotionNode(item: HTMLElement, moving: boolean, inbox: boolean) {
+  // Rows already move independently. Transforming their whole Host as well
+  // would offset them twice and change the selection's offset parent.
+  if (item.dataset.hostMotionId) return item.querySelector<HTMLElement>(":scope > .sh") ?? item;
   if (!inbox) return item;
   if (moving) return item.querySelector<HTMLElement>(".companion-pin-face, .companion-row-av") ?? item;
   return item.closest<HTMLElement>(".swipe-row") ?? item;
@@ -732,9 +742,31 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
   const [query, setQuery] = useState("");
   const [pendingPins, setPendingPins] = useState<Record<string, boolean>>({});
   const pinOpRevRef = useRef<Map<string, number>>(new Map());
-  const listRef = useRef<HTMLDivElement>(null);
   const flipSnapshotRef = useRef<FlipSnapshot | null>(null);
   const needle = query.trim().toLowerCase();
+  const active = selectedCompanion ?? primaryCompanion;
+  const hidden = useTabHidden();
+  const effectivePinned = useCallback(
+    (p: CompanionSummary): boolean =>
+      p.companionId in pendingPins ? Boolean(pendingPins[p.companionId]) : Boolean(p.pinned),
+    [pendingPins],
+  );
+  // Track wrappers so a button's press scale can't shift the highlight.
+  // Pinning and filtering change the layout, not the active Companion.
+  const selection = !inbox && active ? companionMotionKey(active) : null;
+  const onShelf = !!active && !needle && effectivePinned(active);
+  const layout = useMemo(
+    () => (inbox ? "" : allCompanions.map((p) => `${companionMotionKey(p)}:${effectivePinned(p)}`).join(",")),
+    [allCompanions, effectivePinned, inbox],
+  );
+  const {
+    trackRef: listRef,
+    thumbRef,
+    setItemRef,
+  } = useSlidingThumb<HTMLDivElement>(selection && (onShelf ? `pin:${selection}` : selection), {
+    active: !inbox && !hidden,
+    measureDeps: `${needle}|${layout}`,
+  });
 
   // Back first dismisses the row action or search, before leaving the inbox.
   useEffect(() => {
@@ -747,7 +779,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     };
     window.addEventListener("ramulus:companion-inbox-back", handleBack);
     return () => window.removeEventListener("ramulus:companion-inbox-back", handleBack);
-  }, [inbox, query]);
+  }, [inbox, listRef, query]);
 
   // Reconcile optimistic pin overrides once authoritative Host state reflects the target value.
   useEffect(() => {
@@ -767,12 +799,6 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     });
   }, [allCompanions]);
 
-  const effectivePinned = useCallback(
-    (p: CompanionSummary): boolean =>
-      p.companionId in pendingPins ? Boolean(pendingPins[p.companionId]) : Boolean(p.pinned),
-    [pendingPins],
-  );
-
   const captureFlipSnapshot = useCallback(
     (movedId: string, movedToPinned: boolean) => {
       const root = listRef.current;
@@ -790,7 +816,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
       }
       flipSnapshotRef.current = { rects, movedId: movingKey, movedToPinned };
     },
-    [inbox, needle],
+    [inbox, listRef, needle],
   );
 
   const handleTogglePin = useCallback(
@@ -820,7 +846,6 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     [api.overlays, api.platform, api.ui, captureFlipSnapshot, t, togglePin],
   );
 
-  const active = selectedCompanion ?? primaryCompanion;
   const isActive = (p: CompanionSummary) =>
     Boolean(!inbox && active && sameCompanionRef(toCompanionRef(active), toCompanionRef(p)));
   const showSearch = allCompanions.length >= 3 || Boolean(query);
@@ -939,7 +964,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
         });
       }
     }
-  }, [inbox, layoutSignature]);
+  }, [inbox, layoutSignature, listRef]);
 
   const visibleGroups = useMemo(
     () =>
@@ -972,6 +997,15 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
         (inbox && allCompanions.some(effectivePinned) && allCompanions.some((p) => !effectivePinned(p))) || undefined
       }
     >
+      {selection && active ? (
+        <span
+          ref={thumbRef}
+          className="companion-selection"
+          aria-hidden="true"
+          data-pinned={onShelf || undefined}
+          style={{ "--companion-tint": resolveCompanionPalette(active.appearance).coat } as CSSProperties}
+        />
+      ) : null}
       {showSearch ? (
         <SidebarFilter
           cls={inbox ? "" : "lead"}
@@ -992,6 +1026,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
           {pinnedCompanions.map(({ companion: p, hostName }) => (
             <CompanionPinTile
               inbox={inbox}
+              itemRef={inbox ? undefined : setItemRef(`pin:${companionMotionKey(p)}`)}
               key={`pin:${companionMotionKey(p)}`}
               companion={p}
               hostName={hostName}
@@ -1040,6 +1075,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
             <div className="companion-rows">
               {companions.map((p) => (
                 <CompanionRow
+                  itemRef={inbox ? undefined : setItemRef(companionMotionKey(p))}
                   key={companionMotionKey(p)}
                   inbox={inbox}
                   companion={p}

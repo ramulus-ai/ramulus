@@ -60,6 +60,7 @@ import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { releaseTiming, releaseVelocity } from "../ui/gesture-motion.ts";
+import { animatePanelReveal } from "../ui/KeepAlivePanels.tsx";
 import { deferredSurface, recoverableLazy } from "../ui/lazy-chunk.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
@@ -511,6 +512,24 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     canPeekRight && !previewInspector && !rightDockExiting && (seats.right === "dock" || renderRightPeek);
   const leftInteractive = leftShown || leftPeek;
   const rightInteractive = rightOn || rightPeek;
+  // Match the direction of the mode switch while keeping its dock fixed.
+  // Reopening a drawer or resizing already has its own shell motion.
+  const visibleMode =
+    leftInteractive && !seats.compact && !browsing && (destId === "workbench" || destId === "companion")
+      ? destId
+      : null;
+  const previousMode = useRef(visibleMode);
+  useLayoutEffect(() => {
+    const from = previousMode.current;
+    previousMode.current = visibleMode;
+    if (!from || !visibleMode || from === visibleMode || !sidebarRef.current) return;
+    const direction = visibleMode === "companion" ? 1 : -1;
+    for (const panel of sidebarRef.current.querySelectorAll<HTMLElement>(
+      ':scope > [data-sb-active="true"]:not(:empty)',
+    )) {
+      animatePanelReveal(panel, "horizontal", direction);
+    }
+  }, [visibleMode]);
   const leftIdle = seats.left === "dock" && !leftOn && !leftPeek && !renderLeftPeek && !leftDockExiting;
   const shouldMountRightNow = Boolean(dest.right && (showRightContent || renderRightPeek));
   const rightMounted = shouldMountRightNow || (Boolean(dest.right) && mountedRightDests.includes(destId));

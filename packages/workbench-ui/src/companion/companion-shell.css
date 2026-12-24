@@ -29,17 +29,6 @@
   margin-inline: auto;
   color: color-mix(in oklab, var(--text) 78%, var(--secondary));
 }
-@media (prefers-reduced-motion: no-preference) {
-  .companion-activity-word {
-    animation: companion-activity-in var(--motion-surface) var(--ease-standard);
-  }
-}
-@keyframes companion-activity-in {
-  from {
-    opacity: 0.7;
-    transform: translateY(2px);
-  }
-}
 .companion-activity-label[data-tone="attention"] .companion-activity-word {
   color: var(--status-attention);
 }
@@ -78,7 +67,15 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  animation: companion-whisper-in 240ms var(--ease-spring);
+  transform-origin: 50% 0;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-overlay) var(--ease-spring);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.9);
+  }
 }
 
 .companion-pat-bubble.is-floating {
@@ -89,15 +86,10 @@
   z-index: var(--z-popover);
 }
 
-@keyframes companion-whisper-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.92);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+.companion-pat-bubble[data-state="closing"] {
+  opacity: 0;
+  transform: translateY(-3px) scale(0.95);
+  transition-duration: var(--motion-feedback);
 }
 
 /* ── 2. Unified Status Word + Dot ─────────────────────────────────────────── */
@@ -219,6 +211,43 @@
   flex-direction: column;
   gap: 10px;
   padding-top: 4px;
+}
+
+.sbb .companion-list {
+  position: relative;
+  isolation: isolate;
+}
+
+/* Only the highlight moves. Keep type, live badges and hit targets at
+   their final geometry, including when crossing the portrait shelf. */
+.companion-selection {
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  top: 0;
+  left: 0;
+  width: var(--tw, 0px);
+  height: var(--th, 0px);
+  transform: translate3d(var(--tx, 0px), var(--ty, 0px), 0);
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  visibility: hidden;
+}
+
+.companion-selection[data-ready] {
+  visibility: visible;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .companion-list[data-animated] > .companion-selection {
+    transition:
+      transform var(--motion-sheet) var(--ease-sheet),
+      width var(--motion-sheet) var(--ease-sheet),
+      height var(--motion-sheet) var(--ease-sheet),
+      border-radius var(--motion-sheet) var(--ease-sheet),
+      background-color var(--motion-surface) var(--ease-standard),
+      border-color var(--motion-surface) var(--ease-standard);
+  }
 }
 
 /* The sidebar body already supplies the top inset expected by a leading
@@ -349,7 +378,9 @@
   transform: scale(0.965);
 }
 
-.companion-pin-tile[aria-current="page"] {
+.companion-list:not([data-thumb-ready]) .companion-pin-tile[aria-current="page"],
+.companion-selection[data-pinned] {
+  border-radius: var(--radius-card);
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 30%, var(--chrome-border));
   background:
     radial-gradient(
@@ -630,6 +661,24 @@
   place-items: center;
 }
 
+/* Acknowledge selection on the portrait alone. Leave the unread count,
+   status and pin in place, including while the list is reordering. */
+@media (prefers-reduced-motion: no-preference) {
+  .companion-list
+    [aria-current="page"]
+    :is(.companion-row-av, .companion-pin-face)
+    > .companion-avatar:not([data-temperament="still"]) {
+    animation: companion-select var(--motion-sheet) var(--ease-standard);
+  }
+}
+
+@keyframes companion-select {
+  38% {
+    scale: 1.07;
+    rotate: -5deg;
+  }
+}
+
 /* Keep actions on the same selection surface. Reserve their space only while exposed. */
 .companion-row-acts {
   position: absolute;
@@ -739,15 +788,23 @@
   min-height: 44px;
 }
 
-.sbb .row.companion-row[aria-current="page"] {
+.sbb .companion-list:not([data-thumb-ready]) .row.companion-row[aria-current="page"],
+.companion-selection:not([data-pinned]) {
   background: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 10%, var(--chrome-card));
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 20%, var(--chrome-border));
   box-shadow: var(--chrome-selection-shadow);
 }
 
-:root[data-appearance="dark"] .sbb .row.companion-row[aria-current="page"] {
+:root[data-appearance="dark"] .sbb .companion-list:not([data-thumb-ready]) .row.companion-row[aria-current="page"],
+:root[data-appearance="dark"] .companion-selection:not([data-pinned]) {
   background: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 15%, var(--chrome-card));
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 24%, var(--chrome-border));
+}
+
+.sbb .companion-list[data-thumb-ready] :is(.companion-pin-tile, .row.companion-row)[aria-current="page"] {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
 }
 
 .sbb .row.companion-row:active {
@@ -3914,7 +3971,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .companion-pat-bubble,
   .companion-status-dot.is-live::after,
   .companion-pin-corner-star,
   .companion-doc,
@@ -3923,6 +3979,7 @@
   .companion-studio-spotlight {
     animation: none;
   }
+  .companion-pat-bubble,
   .companion-pin-tile,
   .companion-pin-face,
   .companion-pin-act,

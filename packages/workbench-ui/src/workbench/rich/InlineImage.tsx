@@ -735,7 +735,7 @@ function InlineImageTile({ source, inGallery = false, overflowBadge = 0, onClick
       return;
     }
     if (failed) return;
-    const item = buildLightboxItem();
+    const item = { ...buildLightboxItem(), thumbnail: wrapRef.current };
     if (onClick) onClick(item);
     else lightbox?.open([item], 0);
   };
@@ -945,6 +945,7 @@ export const ImageGallery = memo(function ImageGallery({
   const openAt = (clickedIndex: number, clickedItem: LightboxImageItem) => {
     if (!lightbox) return;
     const gallery = getGallery?.(clickedIndex) ?? { sources, index: clickedIndex };
+    const tiles = clickedItem.thumbnail?.closest(".img-gallery")?.children;
     const items: LightboxImageItem[] = gallery.sources.map((src, idx) => {
       if (idx === gallery.index) return clickedItem;
       const owner = resourceOwnerId(src);
@@ -954,7 +955,10 @@ export const ImageGallery = memo(function ImageGallery({
       const preview = owner
         ? (mediaUrlPool.peek(scopeKey, `${id}:full`) ?? mediaUrlPool.peek(scopeKey, `${id}:thumb`))
         : null;
-      return makeLightboxItem(api, src, scope, preview);
+      const localIndex = idx - gallery.index + clickedIndex;
+      const tile = tiles?.item(localIndex);
+      const thumbnail = tile instanceof HTMLElement && visible[localIndex] === src ? tile : null;
+      return { ...makeLightboxItem(api, src, scope, preview), thumbnail };
     });
     lightbox.open(items, gallery.index);
   };
