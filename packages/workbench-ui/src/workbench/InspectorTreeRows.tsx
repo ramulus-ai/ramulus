@@ -4,6 +4,8 @@ import { useDeviceEnvironment } from "../shell/environment.ts";
 import { useUi } from "../state/ui-store.ts";
 
 const VIRTUALIZE_THRESHOLD = 60;
+// Keep a buffer on either side for keyboard navigation and short scrolls.
+const OVERSCAN = 6;
 
 export function InspectorTreeRows<T>({
   items,
@@ -27,7 +29,10 @@ export function InspectorTreeRows<T>({
   // Match the pill plus its two 1px insets, including narrow windows with a mouse.
   const baseHeight = density === "compact" ? 29 : density === "comfortable" ? 37 : 33;
   const rowHeight = input.primaryPointer === "coarse" ? 46 : baseHeight;
-  const windowed = items.length > VIRTUALIZE_THRESHOLD;
+  const previous = useRef({ items, windowed: items.length > VIRTUALIZE_THRESHOLD, rowHeight });
+  const before = previous.current;
+  // Avoid tearing down the window when a small folder straddles the cutoff.
+  const windowed = items.length > VIRTUALIZE_THRESHOLD - (before.windowed ? 2 * OVERSCAN : 0);
   const enabled = windowed && visible;
   const getItemKey = useCallback(
     (index: number) => {
@@ -38,8 +43,6 @@ export function InspectorTreeRows<T>({
   );
   // The virtualizer anchors count changes while enabled. Also follow the
   // first visible path across mode switches, same-size renames and resizing.
-  const previous = useRef({ items, windowed, rowHeight });
-  const before = previous.current;
   let target = savedTop;
   const virtualCountChange = windowed && before.windowed && before.items.length !== items.length;
   if (savedTop > 0 && (before.rowHeight !== rowHeight || (before.items !== items && !virtualCountChange))) {
@@ -64,17 +67,28 @@ export function InspectorTreeRows<T>({
     getItemKey,
     anchorTo: savedTop > 0 ? "end" : "start",
     estimateSize: () => rowHeight,
-    overscan: 12,
+    overscan: OVERSCAN,
     enabled,
   });
-  const lastSize = useRef(0);
-  const height = enabled ? virtualizer.getTotalSize() : lastSize.current;
+  // The shell still paints a closing inspector. Stop observing immediately,
+  // but keep the last window in place through exit and interrupted reopens.
+  const lastWindow = useRef({ height: 0, start: 0, end: 0, paddingTop: 0 });
+  const rows = virtualizer.getVirtualItems();
+  const first = rows[0];
+  const range = enabled
+    ? {
+        height: virtualizer.getTotalSize(),
+        start: first?.index ?? 0,
+        end: (first?.index ?? 0) + rows.length,
+        paddingTop: first?.start ?? 0,
+      }
+    : lastWindow.current;
   useLayoutEffect(() => {
     if (!visible) return;
     previous.current = { items, windowed, rowHeight };
-    if (windowed) lastSize.current = height;
+    if (windowed) lastWindow.current = range;
     if (target !== savedTop && scrollRef.current) scrollRef.current.scrollTop = target;
-  }, [items, windowed, rowHeight, visible, height, savedTop, target, scrollRef]);
+  });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: density and pointer changes invalidate row measurements
   useLayoutEffect(() => {
@@ -94,30 +108,24 @@ export function InspectorTreeRows<T>({
     }
   }, [items, itemKey, revealPath, scrollRef, visible, virtualizer, windowed]);
 
-  // Use the same keyed elements on both sides of the threshold so focus
-  // stays on the folder when keyboard navigation changes the list length.
+  // Keep a contiguous window in normal flow. Only the leading space changes
+  // when scrolling, and crossing the threshold preserves keyed rows and focus.
+  const rendered = windowed ? items.slice(range.start, range.end) : items;
   return (
     <div
       className={windowed ? "ftree-virt" : undefined}
-      style={windowed ? { height, position: "relative" } : undefined}
+      style={windowed ? { height: range.height, paddingTop: range.paddingTop } : undefined}
     >
-      {windowed
-        ? virtualizer.getVirtualItems().map((row) => {
-            const item = items[row.index];
-            if (item === undefined) return null;
-            return (
-              <div
-                key={row.key}
-                data-index={row.index}
-                ref={virtualizer.measureElement}
-                className="ftree-virt-item"
-                style={{ transform: `translateY(${row.start}px)` }}
-              >
-                {renderItem(item)}
-              </div>
-            );
-          })
-        : items.map((item) => <div key={itemKey(item)}>{renderItem(item)}</div>)}
+      {rendered.map((item, index) => (
+        <div
+          key={itemKey(item)}
+          data-index={windowed ? range.start + index : undefined}
+          ref={enabled ? virtualizer.measureElement : undefined}
+          className={windowed ? "ftree-virt-item" : undefined}
+        >
+          {renderItem(item)}
+        </div>
+      ))}
     </div>
   );
 }

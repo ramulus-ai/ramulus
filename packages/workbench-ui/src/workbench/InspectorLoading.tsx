@@ -1,15 +1,17 @@
-import { type CSSProperties, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 
 /** Show feedback for a slow first read without flashing on a warm or fast local read. */
-export function InspectorLoading({ label, depth = 0 }: { label: string; depth?: number }) {
+export function InspectorLoading({ label, inline }: { label: string; inline?: boolean }) {
   const [shown, setShown] = useState(false);
   useEffect(() => {
     const timer = setTimeout(() => setShown(true), 150);
     return () => clearTimeout(timer);
   }, []);
-  return shown ? (
-    <div className="inspector-loading" role="status" style={{ "--d": depth } as CSSProperties}>
+  if (!shown) return null;
+  if (inline) return <span className="spin" role="status" aria-label={label} />;
+  return (
+    <div className="inspector-loading" role="status">
       {label}
     </div>
-  ) : null;
+  );
 }
