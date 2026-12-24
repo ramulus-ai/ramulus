@@ -360,6 +360,8 @@
   overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
   scrollbar-gutter: stable;
+  /* The tree restores its own path anchor, including across window changes. */
+  overflow-anchor: none;
   contain: layout style paint;
   padding: 2px var(--rb-pad) 16px;
   margin: 0;
@@ -385,11 +387,10 @@
   width: 100%;
 }
 
-.rb-wb .ftree-virt-item {
+.rb-wb .ftree-fold {
   position: absolute;
-  top: 0;
-  left: 0;
-  width: 100%;
+  inset: 100% 0 auto;
+  pointer-events: none;
 }
 
 .rb-wb .ftree .row.frow {
@@ -440,7 +441,7 @@
     background var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard),
-    transform 110ms var(--ease-standard);
+    transform var(--motion-feedback) var(--ease-standard);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -509,7 +510,7 @@
   width: 11px;
   height: 11px;
   stroke-width: 1.9;
-  transition: transform 200ms var(--ease-spring);
+  transition: transform var(--motion-surface) var(--ease-standard);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -692,29 +693,6 @@
   flex-wrap: wrap;
   padding: 5px 8px 5px calc(8px + var(--d, 0) * var(--indent));
   font-size: var(--text-caption);
-}
-
-.f-more-wrap {
-  padding: 4px 6px 4px calc(var(--d, 0) * var(--indent) + 22px);
-}
-
-.f-more-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 24px;
-  padding: 0 10px;
-  border-radius: var(--radius-pill);
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 10%, transparent);
-  transition: background var(--motion-feedback) var(--ease-standard);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .f-more-btn:hover {
-    background: color-mix(in oklab, var(--brand-accent) 17%, transparent);
-  }
 }
 
 .rb-wb .ftree-foot.is-warn {
@@ -1551,17 +1529,6 @@
     min-width: 44px;
     min-height: 44px;
   }
-  .f-more-btn {
-    position: relative;
-    min-height: 40px;
-    height: auto;
-    padding: 0 12px;
-  }
-  .f-more-btn::after {
-    content: "";
-    position: absolute;
-    inset: -2px 0;
-  }
   .rb-wb .ftree .row.frow .frow-acts .ibtn {
     position: relative;
     width: 32px;
@@ -1625,17 +1592,6 @@
     height: 44px;
     min-width: 44px;
     min-height: 44px;
-  }
-  .f-more-btn {
-    position: relative;
-    min-height: 40px;
-    height: auto;
-    padding: 0 12px;
-  }
-  .f-more-btn::after {
-    content: "";
-    position: absolute;
-    inset: -2px 0;
   }
   .rb-wb .ftree .row.frow .frow-acts .ibtn {
     position: relative;

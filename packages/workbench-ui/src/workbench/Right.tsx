@@ -27,7 +27,7 @@ import {
 } from "react";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
+import { type T, useT } from "../i18n.tsx";
 import { AgentMark, FileIcon, Icon, ProviderLogo } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { agentNativeSessions, nativeSessionKey } from "../model/native-sessions.ts";
@@ -98,9 +98,9 @@ import { useProjectWorktreeDiscovery, useWorktreeFamilyTelemetry } from "./model
 import { PERM_ICON } from "./PermPicker.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
+import { useFileTreeMotion } from "./use-file-tree-motion.ts";
 import { useSidebarScroll } from "./use-sidebar-scroll.ts";
 
-const DIR_PAGE_SIZE = 150;
 const MAX_PENDING_FILE_PATHS = 256;
 const MAX_VISUAL_DEPTH = 7;
 const VISUAL_GUIDE_LEVELS = [1, 2, 3, 4, 5, 6, 7] as const;
@@ -589,14 +589,39 @@ type DirState =
   | { status: "ready"; entries: FileEntry[]; refreshError?: string | null }
   | { status: "error"; message: string };
 
+// Cache notifications and completed reads can deliver the same listing twice.
+// Keep the tree (and the mounted rows) intact when a revalidation changes nothing.
+function applyListing(dirs: Record<string, DirState>, path: string, entries: FileEntry[]): Record<string, DirState> {
+  const current = dirs[path];
+  if (current?.status === "ready" && !current.refreshError) {
+    if (current.entries === entries) return dirs;
+    if (
+      current.entries.length === entries.length &&
+      entries.every((entry, index) => {
+        const old = current.entries[index];
+        return (
+          old?.path === entry.path && old.kind === entry.kind && old.name === entry.name && old.size === entry.size
+        );
+      })
+    )
+      return dirs;
+  }
+  return { ...dirs, [path]: { status: "ready", entries } };
+}
+
 type GitFileStatus = "A" | "M" | "D" | "T" | "U";
 
 type FlatFileTreeItem =
-  | { kind: "entry"; key: string; entry: FileEntry; depth: number; expanded: boolean; branchActive: boolean }
-  | { kind: "loading"; key: string; path: string; depth: number }
+  | {
+      kind: "entry";
+      key: string;
+      entry: FileEntry;
+      depth: number;
+      expanded: boolean;
+      loading: boolean;
+    }
   | { kind: "error"; key: string; path: string; depth: number; message: string }
-  | { kind: "refreshError"; key: string; path: string; depth: number; message: string }
-  | { kind: "showMore"; key: string; path: string; depth: number; hiddenCount: number };
+  | { kind: "refreshError"; key: string; path: string; depth: number; message: string };
 
 function treeItemKey(item: FlatFileTreeItem) {
   return `${item.kind}:${item.key}`;
@@ -610,40 +635,32 @@ function flattenFileTree(
   path: string,
   depth: number,
   dirs: Record<string, DirState>,
-  dirLimits: Record<string, number>,
   open: Record<string, boolean>,
   dirPrefix: string,
-  activeFilePath: string | null,
   out: FlatFileTreeItem[],
-): void {
+): number {
   const st = dirs[path];
-  if (!st) return;
-  if (st.status === "loading") {
-    out.push({ kind: "loading", key: `loading:${path}`, path, depth });
-    return;
-  }
+  // Loading indicators stay on the folder and never occupy a virtual row.
+  if (!st || st.status === "loading") return 0;
   if (st.status === "error") {
     out.push({ kind: "error", key: `error:${path}`, path, depth, message: st.message });
-    return;
+    return 0;
   }
   if (st.refreshError) {
     out.push({ kind: "refreshError", key: `rerr:${path}`, path, depth, message: st.refreshError });
   }
-  const limit = dirLimits[path] ?? DIR_PAGE_SIZE;
-  const shown = st.entries.length > limit ? st.entries.slice(0, limit) : st.entries;
-  const hiddenCount = st.entries.length - shown.length;
-  for (const entry of shown) {
+  // The Host already returned the listing. Only the window on screen needs DOM nodes.
+  let count = st.entries.length;
+  for (const entry of st.entries) {
     const isDir = entry.kind === "dir";
     const expanded = isDir && !!open[dirPrefix + entry.path];
-    const branchActive = isDir && Boolean(activeFilePath?.startsWith(`${entry.path}/`));
-    out.push({ kind: "entry", key: entry.path, entry, depth, expanded, branchActive });
+    const loading = expanded && (!dirs[entry.path] || dirs[entry.path]?.status === "loading");
+    out.push({ kind: "entry", key: entry.path, entry, depth, expanded, loading });
     if (expanded) {
-      flattenFileTree(entry.path, depth + 1, dirs, dirLimits, open, dirPrefix, activeFilePath, out);
+      count += flattenFileTree(entry.path, depth + 1, dirs, open, dirPrefix, out);
     }
   }
-  if (hiddenCount > 0) {
-    out.push({ kind: "showMore", key: `more:${path}`, path, depth, hiddenCount });
-  }
+  return count;
 }
 
 function isExpandedPath(path: string, open: Record<string, boolean>, prefix: string): boolean {
@@ -660,24 +677,6 @@ function suggestCopyPath(path: string): string {
   const dot = name.lastIndexOf(".");
   if (dot > 0) return `${dir}${name.slice(0, dot)}-copy${name.slice(dot)}`;
   return `${dir}${name}-copy`;
-}
-
-function countVisibleEntries(
-  path: string,
-  dirs: Record<string, DirState>,
-  open: Record<string, boolean>,
-  dirPrefix: string,
-): number {
-  const st = dirs[path];
-  if (st?.status !== "ready") return 0;
-  let total = 0;
-  for (const e of st.entries) {
-    total += 1;
-    if (e.kind === "dir" && open[dirPrefix + e.path]) {
-      total += countVisibleEntries(e.path, dirs, open, dirPrefix);
-    }
-  }
-  return total;
 }
 
 function HighlightMatch({ text, needle }: { text: string; needle: string }) {
@@ -722,6 +721,7 @@ export const FilesPanel = memo(function FilesPanel({
   const splitCap = useStageSplitCapability();
   const env = useDeviceEnvironment();
   const pullEnabled = tier === "mobile" || env.input.primaryPointer === "coarse";
+  const touchMenu = !env.input.canHover || env.input.primaryPointer === "coarse";
   const dirPrefix = `f:${wsId}:`;
   const open = useOpenPrefix(dirPrefix);
   const seedCachedDirs = useCallback((): Record<string, DirState> => {
@@ -741,7 +741,6 @@ export const FilesPanel = memo(function FilesPanel({
     return initial;
   }, [api.ui, dirPrefix, host.resources, unavailable, wsId]);
   const [dirs, setDirs] = useState<Record<string, DirState>>(() => seedCachedDirs());
-  const [dirLimits, setDirLimits] = useState<Record<string, number>>({});
   const [recheckingHost, setRecheckingHost] = useState(false);
   const [menuRowPath, setMenuRowPath] = useState<string | null>(null);
   const pendingRefresh = useRef({ all: false, paths: new Set<string>() });
@@ -756,6 +755,7 @@ export const FilesPanel = memo(function FilesPanel({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const tree = useRef<HTMLDivElement>(null);
+  const closing = useRef<{ top: number; rows: Element[] } | null>(null);
   const needle = deferredQ.trim().toLowerCase();
   const search = useWorkspaceFiles(wsId, visible && !!needle && !unavailable);
   const dirtyPaths = useDirtyFilePaths(wsId);
@@ -795,11 +795,8 @@ export const FilesPanel = memo(function FilesPanel({
         if (!mountedRef.current) return;
         const entry = host.resources.peek<FileEntry[]>(key);
         if (!entry) return;
-        setDirs((prev) => {
-          const cur = prev[path];
-          if (cur?.status === "ready" && cur.entries === entry.data) return prev;
-          return { ...prev, [path]: { status: "ready", entries: entry.data } };
-        });
+        // An invalidation alone is not a successful retry.
+        if (!entry.stale) setDirs((prev) => applyListing(prev, path, entry.data));
       });
       subsRef.current.set(path, unsub);
     },
@@ -836,11 +833,7 @@ export const FilesPanel = memo(function FilesPanel({
         (entries) => {
           if (controllersRef.current.get(path) === controller) controllersRef.current.delete(path);
           if (controller.signal.aborted || !mountedRef.current) return false;
-          setDirs((prev) => {
-            const cur = prev[path];
-            if (cur?.status === "ready" && cur.entries === entries && !cur.refreshError) return prev;
-            return { ...prev, [path]: { status: "ready", entries, refreshError: null } };
-          });
+          setDirs((prev) => applyListing(prev, path, entries));
           return true;
         },
         (err: unknown) => {
@@ -930,6 +923,7 @@ export const FilesPanel = memo(function FilesPanel({
 
   const isPanelActive = visible && !unavailable && connection === "live";
   const wasPanelActiveRef = useRef(isPanelActive);
+  const previousOpen = useRef(open);
 
   useEffect(() => {
     const previous = dirScope.current;
@@ -940,7 +934,6 @@ export const FilesPanel = memo(function FilesPanel({
       pendingRefresh.current = { all: false, paths: new Set() };
       wasPanelActiveRef.current = false;
       setQ("");
-      setDirLimits({});
       setMenuRowPath(null);
       setRecheckingHost(false);
     }
@@ -1036,8 +1029,20 @@ export const FilesPanel = memo(function FilesPanel({
   );
 
   const toggle = useCallback(
-    (path: string) => {
+    (path: string, row: HTMLElement) => {
       const currentlyOpen = !!api.ui.getState().open[dirPrefix + path];
+      closing.current = null;
+      if (currentlyOpen) {
+        // Retain only the mounted descendants until the next layout commit.
+        const rows: Element[] = [];
+        let next = row.parentElement?.nextElementSibling;
+        const level = Number(row.getAttribute("aria-level"));
+        while (next && Number(next.firstElementChild?.getAttribute("aria-level")) > level) {
+          rows.push(next);
+          next = next.nextElementSibling;
+        }
+        closing.current = { top: scrollRef.current?.scrollTop ?? 0, rows };
+      }
       setFolderOpen(path, !currentlyOpen);
     },
     [api.ui, dirPrefix, setFolderOpen],
@@ -1060,6 +1065,8 @@ export const FilesPanel = memo(function FilesPanel({
   }, [api.ui, dirPrefix]);
 
   useEffect(() => {
+    const before = previousOpen.current;
+    previousOpen.current = open;
     if (!isPanelActive) return;
     // On reveal/reconnect (`!wasPanelActiveRef.current`), let the deferred reveal revalidation
     // above deduplicate pending invalidations and stale open directories in a single pass.
@@ -1069,8 +1076,15 @@ export const FilesPanel = memo(function FilesPanel({
       const dirPath = k.slice(dirPrefix.length);
       if (controllersRef.current.has(dirPath) || !isExpandedPath(dirPath, open, dirPrefix)) continue;
       const listing = dirsRef.current[dirPath];
-      const cached = host.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`);
-      if (!listing || (revalidateStale && listing.status === "ready" && cached?.stale)) {
+      // Opening one branch must not refresh every expired sibling. Check the
+      // full path so reopening a parent still refreshes its expanded children.
+      if (
+        !listing ||
+        (revalidateStale &&
+          listing.status === "ready" &&
+          !isExpandedPath(dirPath, before, dirPrefix) &&
+          host.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`)?.stale)
+      ) {
         void load(dirPath);
       }
     }
@@ -1308,8 +1322,8 @@ export const FilesPanel = memo(function FilesPanel({
   );
 
   const handleActivateEntry = useCallback(
-    (entry: FileEntry, force = false) => {
-      if (entry.kind === "dir") toggle(entry.path);
+    (entry: FileEntry, row: HTMLElement, force = false) => {
+      if (entry.kind === "dir") toggle(entry.path, row);
       else openFileTab(entry.path, undefined, force);
     },
     [openFileTab, toggle],
@@ -1333,10 +1347,6 @@ export const FilesPanel = memo(function FilesPanel({
     [api.overlays, buildMenuItems],
   );
 
-  const handleShowMore = useCallback((dirPath: string) => {
-    setDirLimits((prev) => ({ ...prev, [dirPath]: (prev[dirPath] ?? DIR_PAGE_SIZE) + 200 }));
-  }, []);
-
   const retryDir = useCallback((path: string) => void load(path, { force: true, manual: true }), [load]);
   const reloadFeedback = useReloadFeedback(wsId);
   const handleManualRefresh = () => {
@@ -1353,20 +1363,17 @@ export const FilesPanel = memo(function FilesPanel({
     return out;
   }, [needle, search.files]);
 
-  const flatTreeItems = useMemo(() => {
-    if (needle) return [];
-    const out: FlatFileTreeItem[] = [];
-    flattenFileTree("", 0, dirs, dirLimits, open, dirPrefix, activeFilePath, out);
-    return out;
-  }, [activeFilePath, dirLimits, dirPrefix, dirs, needle, open]);
+  const { items: flatTreeItems, count } = useMemo(() => {
+    const items: FlatFileTreeItem[] = [];
+    const count = needle ? 0 : flattenFileTree("", 0, dirs, open, dirPrefix, items);
+    return { items, count };
+  }, [dirPrefix, dirs, needle, open]);
+  useFileTreeMotion(tree, scrollRef, flatTreeItems, visible && !needle ? wsId : null, closing);
 
   const hasCachedTree = Object.values(dirs).some((d) => d.status === "ready");
   const savedTop = useSidebarScroll(scrollRef, wsId, "files", needle, visible && (!unavailable || hasCachedTree));
 
-  const visibleTreeCount = useMemo(
-    () => (needle ? searchMatches.length : countVisibleEntries("", dirs, open, dirPrefix)),
-    [dirPrefix, dirs, needle, open, searchMatches.length],
-  );
+  const visibleTreeCount = needle ? searchMatches.length : count;
 
   const rootEntries = dirs[""]?.status === "ready" ? dirs[""].entries : null;
   const firstEntryPath = needle ? (searchMatches[0]?.path ?? null) : (rootEntries?.[0]?.path ?? null);
@@ -1404,8 +1411,6 @@ export const FilesPanel = memo(function FilesPanel({
   const renderFlatTreeItem = (item: FlatFileTreeItem) => {
     const capped = Math.min(item.depth, MAX_VISUAL_DEPTH);
     switch (item.kind) {
-      case "loading":
-        return <InspectorLoading key={item.key} label={t("palette.loadingFiles")} depth={capped} />;
       case "error":
       case "refreshError":
         return (
@@ -1421,14 +1426,6 @@ export const FilesPanel = memo(function FilesPanel({
             </button>
           </div>
         );
-      case "showMore":
-        return (
-          <div key={item.key} className="f-more-wrap" style={{ "--d": capped } as CSSProperties}>
-            <button type="button" className="f-more-btn" onClick={() => handleShowMore(item.path)}>
-              {t("files.showMore", { n: item.hiddenCount })}
-            </button>
-          </div>
-        );
       case "entry": {
         const isDir = item.entry.kind === "dir";
         return (
@@ -1437,7 +1434,8 @@ export const FilesPanel = memo(function FilesPanel({
             entry={item.entry}
             depth={item.depth}
             expanded={item.expanded}
-            branchActive={item.branchActive}
+            loading={item.loading && connectionLive}
+            branchActive={isDir && Boolean(activeFilePath?.startsWith(`${item.entry.path}/`))}
             tabIndex={item.entry.path === focusTargetPath ? 0 : -1}
             selected={!isDir && activeFilePath === item.entry.path}
             menuOpen={menuRowPath === item.entry.path}
@@ -1447,6 +1445,8 @@ export const FilesPanel = memo(function FilesPanel({
             isDirty={!isDir && dirtyPaths.has(item.entry.path)}
             gitStatus={!isDir ? gitStatusByPath.get(item.entry.path) : undefined}
             canWrite={canWrite}
+            t={t}
+            touchMenu={touchMenu}
             onActivate={handleActivateEntry}
             onCreateFile={handleCreateInDir}
             onOpenMenu={handleOpenMenu}
@@ -1630,6 +1630,8 @@ export const FilesPanel = memo(function FilesPanel({
                     isDirty={dirtyPaths.has(file.path)}
                     gitStatus={gitStatusByPath.get(file.path)}
                     canWrite={canWrite}
+                    t={t}
+                    touchMenu={touchMenu}
                     onActivate={handleActivateEntry}
                     onCreateFile={handleCreateInDir}
                     onOpenMenu={handleOpenMenu}
@@ -1665,6 +1667,8 @@ export const FilesPanel = memo(function FilesPanel({
             ) : (
               <InspectorLoading label={t(search.live ? "palette.loadingFiles" : "conn.reconnecting")} />
             )
+          ) : rootState?.status === "loading" ? (
+            <InspectorLoading label={t("palette.loadingFiles")} />
           ) : hasTreeContent ? (
             <InspectorTreeRows
               key={wsId}
@@ -1707,6 +1711,7 @@ const FileTreeRow = memo(function FileTreeRow({
   entry: e,
   depth: d,
   expanded,
+  loading = false,
   branchActive = false,
   tabIndex,
   selected,
@@ -1717,6 +1722,8 @@ const FileTreeRow = memo(function FileTreeRow({
   isDirty,
   gitStatus,
   canWrite,
+  t,
+  touchMenu,
   onActivate,
   onCreateFile,
   onOpenMenu,
@@ -1724,6 +1731,7 @@ const FileTreeRow = memo(function FileTreeRow({
   entry: FileEntry;
   depth: number;
   expanded: boolean;
+  loading?: boolean;
   branchActive?: boolean;
   tabIndex: number;
   selected: boolean;
@@ -1734,17 +1742,23 @@ const FileTreeRow = memo(function FileTreeRow({
   isDirty: boolean;
   gitStatus: GitFileStatus | undefined;
   canWrite: boolean;
-  onActivate: (entry: FileEntry, force?: boolean) => void;
+  t: T;
+  touchMenu: boolean;
+  onActivate: (entry: FileEntry, row: HTMLElement, force?: boolean) => void;
   onCreateFile: (dirPath: string) => void;
   onOpenMenu: (entry: FileEntry, anchor: HTMLElement, point?: { x: number; y: number }) => void;
 }) {
   const api = useShell();
-  const t = useT();
   const rowRef = useRef<HTMLDivElement>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dir = e.kind === "dir";
   const visualDepth = Math.min(d, MAX_VISUAL_DEPTH);
   const rowWsId = wsAndRest(key).ws;
+  // Keep the controls mounted after the first interaction, including while a
+  // download is pending. Untouched rows only need the always-visible touch menu.
+  const [activated, setActivated] = useState(false);
+  const actions = !touchMenu && (activated || menuOpen);
+  const activate = touchMenu || activated ? undefined : () => setActivated(true);
 
   useEffect(
     () => () => {
@@ -1803,6 +1817,7 @@ const FileTreeRow = memo(function FileTreeRow({
       data-drag-armed={longPress.dragArmed ? "true" : undefined}
       aria-level={d + 1}
       aria-expanded={dir ? expanded : undefined}
+      aria-busy={loading || undefined}
       aria-selected={selected}
       aria-label={needle ? e.path : e.name}
       draggable={!dir || undefined}
@@ -1814,18 +1829,17 @@ const FileTreeRow = memo(function FileTreeRow({
               ev.dataTransfer.setData("text/plain", e.path);
             }
       }
-      onPointerEnter={
-        dir
-          ? undefined
-          : (ev) => {
-              if (ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
-              cancelHoverPrefetch();
-              hoverTimerRef.current = setTimeout(() => {
-                hoverTimerRef.current = null;
-                prefetchWorkspaceFile(api.host, rowWsId, e.path, { priority: "hover" });
-              }, HOVER_PREFETCH_DELAY_MS);
-            }
-      }
+      onFocus={activate}
+      onMouseEnter={activate}
+      onPointerEnter={(ev) => {
+        if (ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
+        if (dir) return;
+        cancelHoverPrefetch();
+        hoverTimerRef.current = setTimeout(() => {
+          hoverTimerRef.current = null;
+          prefetchWorkspaceFile(api.host, rowWsId, e.path, { priority: "hover" });
+        }, HOVER_PREFETCH_DELAY_MS);
+      }}
       onPointerLeave={dir ? undefined : cancelHoverPrefetch}
       onPointerDown={(ev) => {
         if ((ev.target as Element | null)?.closest(".frow-acts")) return;
@@ -1840,7 +1854,7 @@ const FileTreeRow = memo(function FileTreeRow({
       onPointerCancel={longPress.onPointerCancel}
       onClick={(ev) => {
         if ((ev.target as Element).closest(".frow-acts")) return;
-        onActivate(e, ev.altKey);
+        onActivate(e, ev.currentTarget, ev.altKey);
       }}
       onContextMenu={(ev) => {
         ev.preventDefault();
@@ -1854,7 +1868,7 @@ const FileTreeRow = memo(function FileTreeRow({
           (dir && ((!expanded && ev.key === "ArrowRight") || (expanded && ev.key === "ArrowLeft")))
         ) {
           ev.preventDefault();
-          onActivate(e, ev.key === "Enter" && ev.ctrlKey);
+          onActivate(e, ev.currentTarget, ev.key === "Enter" && ev.ctrlKey);
         }
       }}
     >
@@ -1892,6 +1906,7 @@ const FileTreeRow = memo(function FileTreeRow({
             {needle ? <HighlightMatch text={e.name} needle={needle} /> : e.name}
           </span>
         </span>
+        {loading ? <InspectorLoading inline label={t("palette.loadingFiles")} /> : null}
         {needle && folder ? (
           <span className="meta f-match-path" title={folder}>
             {folder}
@@ -1902,8 +1917,10 @@ const FileTreeRow = memo(function FileTreeRow({
         ) : null}
         {gitStatus ? <span className={`fs ${gitStatus}`}>{gitStatus}</span> : null}
         <span className="frow-acts">
-          <FileActions source={workspaceFileSource(api, rowWsId, e.path)} canDownload={!dir} tabIndex={-1} />
-          {dir && canWrite ? (
+          {actions ? (
+            <FileActions source={workspaceFileSource(api, rowWsId, e.path)} canDownload={!dir} tabIndex={-1} />
+          ) : null}
+          {actions && dir && canWrite ? (
             <button
               type="button"
               className="ibtn sm"
@@ -1915,16 +1932,18 @@ const FileTreeRow = memo(function FileTreeRow({
               <Icon name="filePlus" cls="sm" />
             </button>
           ) : null}
-          <button
-            type="button"
-            className="ibtn sm"
-            tabIndex={-1}
-            aria-label={t("file.actions")}
-            aria-haspopup="menu"
-            onClick={(ev) => onOpenMenu(e, ev.currentTarget)}
-          >
-            <Icon name="more" cls="sm" />
-          </button>
+          {actions || touchMenu ? (
+            <button
+              type="button"
+              className="ibtn sm"
+              tabIndex={-1}
+              aria-label={t("file.actions")}
+              aria-haspopup="menu"
+              onClick={(ev) => onOpenMenu(e, ev.currentTarget)}
+            >
+              <Icon name="more" cls="sm" />
+            </button>
+          ) : null}
         </span>
       </span>
     </div>

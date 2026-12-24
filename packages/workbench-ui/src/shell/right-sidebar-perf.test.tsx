@@ -4,7 +4,7 @@ import { createHostStore } from "@ramulus/client";
 import type { ChangedFile, FileEntry } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { Profiler, useEffect } from "react";
+import { Profiler, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
@@ -21,6 +21,7 @@ import { ImageLightboxProvider } from "../workbench/rich/ImageLightbox.tsx";
 import { useCompactComposer } from "../workbench/use-compact-composer.ts";
 import { createShellApi, type ShellApi } from "./api.ts";
 import { FormTierContext, ShellContext } from "./context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "./environment.ts";
 import { beginShellResize, isShellResizing, subscribeShellResizing } from "./resize-phase.ts";
 import { SIDEBAR_DOCK_EXIT_MS } from "./stage-motion.ts";
 import { PEEK_RIGHT_OPEN_DELAY_MS } from "./use-sidebar-peek.ts";
@@ -376,6 +377,250 @@ describe("FilesPanel and ChangesPanel virtualization & silent-refresh stability"
       fireEvent.scroll(scroller);
       fireEvent.keyDown(search, { key: "Escape" });
       await waitFor(() => expect(scroller.scrollTop).toBe(632));
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("scrolls the entire Host listing with bounded DOM and mounts desktop actions on demand", async () => {
+    // A virtualized root needs a viewport from its very first mount.
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList.contains("ftree") ? 600 : 0;
+    });
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const entries = Array.from(
+      { length: 2000 },
+      (_, i): FileEntry => ({
+        name: `item-${i}.ts`,
+        path: `item-${i}.ts`,
+        kind: "file",
+        size: i,
+      }),
+    );
+    const list = vi.spyOn(client, "listFiles").mockResolvedValue(entries);
+    const env = buildDeviceEnvironment("wide", "web", {
+      canHover: true,
+      primaryPointer: "fine",
+      lastInput: "mouse",
+      keyboardMode: "hardware",
+    });
+    let host: ReturnType<typeof createHostStore> | undefined;
+    let commits = 0;
+    try {
+      const { findByRole } = render(
+        <PanelHarness
+          client={client}
+          onReady={({ store }) => {
+            host = store;
+          }}
+        >
+          <DeviceEnvironmentContext.Provider value={env}>
+            <Profiler
+              id="files"
+              onRender={() => {
+                commits++;
+              }}
+            >
+              <FilesPanel
+                wsId="w-main"
+                wsPath="/repo"
+                archived={false}
+                unavailable={null}
+                activeFilePath={null}
+                overlay={false}
+                visible
+              />
+            </Profiler>
+          </DeviceEnvironmentContext.Provider>
+        </PanelHarness>,
+      );
+      const first = await findByRole("treeitem", { name: "item-0.ts" });
+      const scroller = first.closest<HTMLElement>(".ftree")!;
+      const window = scroller.querySelector<HTMLElement>(".ftree-virt")!;
+      expect(window.style.height).toBe(`${entries.length * 33}px`);
+      expect(window.childElementCount).toBeLessThan(60);
+      expect(window.querySelector(".frow-acts button")).toBeNull();
+      fireEvent.mouseOver(first);
+      expect(first.querySelector(".file-quick-action")).toBeTruthy();
+      expect(window.querySelectorAll(".file-quick-action")).toHaveLength(1);
+      fireEvent.mouseOut(first);
+
+      scroller.scrollTop = (entries.length - 10) * 33;
+      fireEvent.scroll(scroller);
+      const last = await findByRole("treeitem", { name: "item-1999.ts" });
+      fireEvent.focus(last);
+      expect(last.querySelector('[aria-haspopup="menu"]')).toBeTruthy();
+      expect(window.childElementCount).toBeLessThan(60);
+      expect(list).toHaveBeenCalledTimes(1);
+
+      const before = commits;
+      act(() =>
+        host?.resources.prime(
+          "dir:w-main:",
+          entries.map((e) => ({ ...e })),
+        ),
+      );
+      expect(commits).toBe(before);
+      act(() =>
+        host?.resources.prime("dir:w-main:", [...entries, { name: "new", path: "new", kind: "file", size: 0 }]),
+      );
+      expect(await findByRole("treeitem", { name: "new" })).toBeTruthy();
+      expect(window.contains(last)).toBe(true);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps touch menus available without mounting hidden file actions", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    vi.spyOn(client, "listFiles").mockResolvedValue([{ name: "a.ts", path: "a.ts", kind: "file", size: 10 }]);
+    const env = buildDeviceEnvironment("mobile", "web", {
+      canHover: false,
+      primaryPointer: "coarse",
+      lastInput: "touch",
+      keyboardMode: "virtual",
+    });
+    try {
+      const { findByRole } = render(
+        <PanelHarness client={client}>
+          <DeviceEnvironmentContext.Provider value={env}>
+            <FilesPanel
+              wsId="w-main"
+              wsPath="/repo"
+              archived={false}
+              unavailable={null}
+              activeFilePath={null}
+              overlay
+              visible
+            />
+          </DeviceEnvironmentContext.Provider>
+        </PanelHarness>,
+      );
+      const row = await findByRole("treeitem", { name: "a.ts" });
+      expect(row.querySelector(".file-quick-action")).toBeNull();
+      fireEvent.click(row.querySelector('[aria-haspopup="menu"]')!);
+      expect(await findByRole("menu")).toBeTruthy();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps the Files window painted through exit and avoids a phantom row while opening a folder", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const folders: FileEntry[] = Array.from({ length: 60 }, (_, i) => ({
+      name: `dir-${i}`,
+      path: `dir-${i}`,
+      kind: "dir",
+      size: null,
+    }));
+    let finishListing!: (entries: FileEntry[]) => void;
+    const listing = new Promise<FileEntry[]>((resolve) => {
+      finishListing = resolve;
+    });
+    const read = vi.spyOn(client, "listFiles").mockImplementation(async (_ws, path) => (path ? listing : folders));
+    function Inspector() {
+      const [visible, setVisible] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setVisible(!visible)}>
+            Toggle inspector
+          </button>
+          <FilesPanel
+            wsId="w-main"
+            wsPath="/repo"
+            archived={false}
+            unavailable={null}
+            activeFilePath={null}
+            overlay={false}
+            visible={visible}
+          />
+        </>
+      );
+    }
+    try {
+      const { findByRole, getByRole } = render(
+        <PanelHarness client={client}>
+          <Inspector />
+        </PanelHarness>,
+      );
+      const folder = await findByRole("treeitem", { name: "dir-23" });
+      const scroller = folder.closest<HTMLElement>(".ftree")!;
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 600 });
+      scroller.scrollTop = 500;
+      fireEvent.scroll(scroller);
+      fireEvent.click(folder);
+      await waitFor(() => expect(folder.querySelector('[role="status"]')).toBeTruthy());
+      expect(folder.getAttribute("aria-busy")).toBe("true");
+      expect(scroller.querySelector(".ftree-virt")).toBeNull();
+      finishListing([{ name: "child.ts", path: "dir-23/child.ts", kind: "file", size: 42 }]);
+      const child = await findByRole("treeitem", { name: "child.ts" });
+      expect(folder.hasAttribute("aria-busy")).toBe(false);
+      const list = scroller.querySelector<HTMLElement>(".ftree-virt")!;
+      expect(list.style.height).toBe(`${61 * 33}px`);
+      const toggle = getByRole("button", { name: "Toggle inspector" });
+      const count = list.childElementCount;
+      const padding = list.style.paddingTop;
+      fireEvent.click(toggle);
+      expect(list.childElementCount).toBe(count);
+      expect(list.style.paddingTop).toBe(padding);
+      expect(list.contains(child)).toBe(true);
+      fireEvent.click(toggle);
+      expect(list.contains(child)).toBe(true);
+      expect(scroller.scrollTop).toBe(500);
+      fireEvent.click(folder);
+      expect(scroller.querySelector(".ftree-virt")).toBe(list);
+      expect(list.style.height).toBe(`${60 * 33}px`);
+      if (list.contains(child)) expect(child.closest("[inert]")).toBeTruthy();
+      fireEvent.click(folder);
+      await waitFor(() => expect(list.querySelector(".ftree-fold")).toBeNull());
+      expect(list.querySelectorAll('[aria-label="child.ts"]')).toHaveLength(1);
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(scroller.scrollTop).toBe(500);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("only revalidates the stale branch being revealed, including remembered descendants", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const dir = (path: string): FileEntry => ({ name: path, path, kind: "dir", size: null });
+    const read = vi.spyOn(client, "listFiles").mockImplementation(async (_ws, path) => {
+      if (!path) return [dir("src"), dir("docs")];
+      if (path === "src") return [dir("src/ui")];
+      return [{ name: `${path}.ts`, path: `${path}/file.ts`, kind: "file", size: 10 }];
+    });
+    let host: ReturnType<typeof createHostStore> | undefined;
+    try {
+      const { findByRole } = render(
+        <PanelHarness
+          client={client}
+          onReady={({ store }) => {
+            host = store;
+          }}
+        >
+          <FilesPanel
+            wsId="w-main"
+            wsPath="/repo"
+            archived={false}
+            unavailable={null}
+            activeFilePath={null}
+            overlay={false}
+            visible
+          />
+        </PanelHarness>,
+      );
+      const src = await findByRole("treeitem", { name: "src" });
+      fireEvent.click(src);
+      fireEvent.click(await findByRole("treeitem", { name: "src/ui" }));
+      await findByRole("treeitem", { name: "src/ui.ts" });
+      read.mockClear();
+      act(() => host?.resources.invalidate("dir:w-main:src"));
+      fireEvent.click(await findByRole("treeitem", { name: "docs" }));
+      await findByRole("treeitem", { name: "docs.ts" });
+      fireEvent.click(src);
+      expect(read.mock.calls.map((call) => call[1])).toEqual(["docs"]);
+      fireEvent.click(src);
+      await waitFor(() => expect(read.mock.calls.map((call) => call[1])).toEqual(["docs", "src", "src/ui"]));
     } finally {
       client.dispose();
     }
