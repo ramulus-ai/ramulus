@@ -86,6 +86,8 @@ import type { AdapterOptions } from "./types.ts";
 
 const ID = "codex";
 const NAME = "Codex";
+// Both optional reads run concurrently. Bound cold-start latency even on silent legacy servers.
+const THREAD_PROBE_TIMEOUT_MS = 2_000;
 const CODEX_SUBAGENT_POLL_MS = 1_500;
 const MAX_CHILD_POLL_MS = 24_000;
 const MAX_CHILD_READS = 2;
@@ -1477,7 +1479,7 @@ class CodexSession implements AgentSession {
   #cancelGoalStart = false;
   #lastTurnError: JsonObject | null = null;
   #catalogModels: ModelOption[] | null = null;
-  #turnSettingsEnabled = false;
+  #turnSettings: "enabled" | "disabled" | "unconfirmed" = "disabled";
   #catalogCache: { get(): ModelOption[] | null; set(models: ModelOption[]): void } | null = null;
   #serviceTierFastActive = false;
 
@@ -1614,24 +1616,32 @@ class CodexSession implements AgentSession {
         // Default mode otherwise rejects request_user_input before the app-server can ask us.
         // Respect explicit profile/project choices and leave older servers alone.
         this.#rpc
-          .request("config/read", { cwd: this.#options.cwd, includeLayers: false }, 1_000)
+          .request("config/read", { cwd: this.#options.cwd, includeLayers: false }, THREAD_PROBE_TIMEOUT_MS)
           .then((result) => (result.config ? obj(result.config) : null))
-          .catch(() => null),
+          .catch((error: unknown) => (error instanceof RpcError && error.code === -32601 ? undefined : null)),
         initState.experimentalApi
           ? this.#rpc
-              .request("experimentalFeature/list", { limit: 500 }, 1_000)
+              .request("experimentalFeature/list", { limit: 500 }, THREAD_PROBE_TIMEOUT_MS)
               .then((result) => arr(result.data).some((feature) => obj(feature).name === "step_model_switching"))
-              .catch(() => false)
+              .catch((error: unknown) => (error instanceof RpcError && error.code === -32601 ? false : null))
           : false,
       ]);
       // This is a per-thread opt-in. Never override a native profile's explicit choice.
       const stepSwitch = obj(nativeConfig?.features).step_model_switching;
-      this.#turnSettingsEnabled =
-        initState.experimentalApi &&
-        (stepSwitch === true || (canSwitchSteps && !!nativeConfig && stepSwitch === undefined));
-      if (this.#turnSettingsEnabled && stepSwitch === undefined) config["features.step_model_switching"] = true;
+      if (initState.experimentalApi && stepSwitch === true) {
+        this.#turnSettings = "enabled";
+      } else if (stepSwitch === undefined && nativeConfig !== undefined && canSwitchSteps !== false) {
+        if (nativeConfig && canSwitchSteps) {
+          config["features.step_model_switching"] = true;
+          this.#turnSettings = "enabled";
+        } else {
+          // Enabling this feature requires a thread start/resume. Retry on an effort edit at the
+          // next turn boundary without interrupting this turn or recycling ordinary warm turns.
+          this.#turnSettings = "unconfirmed";
+        }
+      }
       if (probedCatalog !== null) {
-        this.#catalogModels = withCodexDefaults(probedCatalog, nativeConfig);
+        this.#catalogModels = withCodexDefaults(probedCatalog, nativeConfig ?? null);
         if (cachedCatalog === null && probedCatalog.length > 0) this.#catalogCache?.set(probedCatalog);
       }
       if (nativeConfig && obj(nativeConfig.features).default_mode_request_user_input === undefined) {
@@ -2187,7 +2197,12 @@ class CodexSession implements AgentSession {
     nativeTurnId: string,
     effort: string,
   ): Promise<"applied" | "deferred_to_next_turn" | "unknown"> {
-    if (!this.#turnSettingsEnabled || !this.#core.turnActive || this.#turnId !== nativeTurnId || this.#interruptWanted)
+    if (
+      this.#turnSettings !== "enabled" ||
+      !this.#core.turnActive ||
+      this.#turnId !== nativeTurnId ||
+      this.#interruptWanted
+    )
       return "deferred_to_next_turn";
     if (this.#catalogModels === null) {
       this.#catalogModels = await listModelsWithRpc(this.#rpc, 1_000).catch(() => []);
@@ -2214,7 +2229,7 @@ class CodexSession implements AgentSession {
       if (response.status === "targetUnavailable") return "deferred_to_next_turn";
     } catch (error) {
       if (error instanceof RpcError && error.code !== null) {
-        if (error.code === -32601) this.#turnSettingsEnabled = false;
+        if (error.code === -32601) this.#turnSettings = "disabled";
         return "deferred_to_next_turn";
       }
     }
@@ -2222,6 +2237,7 @@ class CodexSession implements AgentSession {
   }
 
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
+    if (this.#turnSettings === "unconfirmed" && selection.effort !== previous.effort) return false;
     const nextWireEffort = codexWireEffort(selection.effort);
     const prevWireEffort = codexWireEffort(previous.effort);
     if ((!selection.model && previous.model) || (!nextWireEffort && prevWireEffort)) return false;

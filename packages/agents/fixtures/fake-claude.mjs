@@ -557,7 +557,7 @@ onFrames((frame) => {
             displayName: "Default (recommended)",
             description: "",
             supportsEffort: true,
-            supportedEffortLevels: ["low", "high"],
+            supportedEffortLevels: process.env.FAKE_CLAUDE_XHIGH ? ["low", "high", "xhigh", "max"] : ["low", "high"],
           },
           { value: "haiku", displayName: "Haiku", description: "", supportsEffort: false },
         ],

@@ -76,6 +76,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 可选的 `AgentSession.updateTurnEffort` 只针对指定原生回合 ID。更新成功仅影响后续步骤，不代表已经发起新的推理，也不改变后续回合的默认配置。
 
+如果原生端在步骤之间读取会话设置，适配器可实现 `AgentSession.updateSessionEffort`。该方法仅调整当前原生会话的推理强度，新档位也会用于后续消息。无法实时应用时不写入并返回 `false`。写入结果未确认时抛出异常，让 Host 在下一次发送前恢复会话。
+
 原生锚点、导入历史、会话回合及伙伴回合的可选字段 `runtimeModel` 记录观测到的运行模型和推理强度。客户端将其与模型选择分开，缺少运行信息时显示未知。
 
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。

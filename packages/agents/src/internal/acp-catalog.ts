@@ -32,6 +32,7 @@ export function selectChoices(option: SelectConfigOption) {
 function normalizeConfigId(id: string): string {
   return id
     .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
 }
@@ -58,26 +59,38 @@ const THOUGHT_BOOLEAN_IDS = new Set([
   "thought_enabled",
 ]);
 
-const RESERVED_NON_THOUGHT_CATEGORIES = new Set(["model", "mode", "permissions", "_provider"]);
+const RESERVED_NON_THOUGHT_CATEGORIES = new Set([
+  "model",
+  "mode",
+  "permissions",
+  "permission",
+  "_permission",
+  "_provider",
+  "sandbox",
+]);
 
 /**
  * Locates an ACP reasoning/thinking configOption even when an Agent places it outside
  * `category: "thought_level"` (e.g. under `model_config`, uncategorized, or as a boolean toggle).
  */
 export function findThoughtConfig(options: SessionConfigOption[]): ThoughtConfigOption | undefined {
-  const byCategory = selectConfig(options, "thought_level");
-  if (byCategory) return byCategory;
-  const bySelectId = options.find(
-    (option): option is SelectConfigOption =>
-      option.type === "select" &&
-      !RESERVED_NON_THOUGHT_CATEGORIES.has(option.category ?? "") &&
-      THOUGHT_SELECT_IDS.has(normalizeConfigId(option.id)),
+  const controls = options.filter(
+    (option): option is ThoughtConfigOption =>
+      (option.type === "select" || option.type === "boolean") &&
+      !RESERVED_NON_THOUGHT_CATEGORIES.has(normalizeConfigId(option.category ?? "")),
   );
-  if (bySelectId) return bySelectId;
-  return options.find(
-    (option): option is BooleanConfigOption =>
-      option.type === "boolean" &&
-      (option.category === "thought_level" || THOUGHT_BOOLEAN_IDS.has(normalizeConfigId(option.id))),
+  // Prefer the standard category over names. Keep the original ID for writes.
+  return (
+    controls.find(
+      (option) => option.type === "select" && normalizeConfigId(option.category ?? "") === "thought_level",
+    ) ??
+    controls.find((option) => option.type === "select" && THOUGHT_SELECT_IDS.has(normalizeConfigId(option.id))) ??
+    controls.find(
+      (option) =>
+        option.type === "boolean" &&
+        (normalizeConfigId(option.category ?? "") === "thought_level" ||
+          THOUGHT_BOOLEAN_IDS.has(normalizeConfigId(option.id))),
+    )
   );
 }
 
@@ -406,6 +419,13 @@ const DERIVED_FAMILY_EFFORT_SUFFIXES = [
   "ultra",
 ] as const;
 
+/** Only IDs advertised behind a family are variants. Top-level models remain independent. */
+export function familyEffortSuffixes(family: string, legacyIds: ReadonlySet<string>, choices: ReadonlySet<string>) {
+  return DERIVED_FAMILY_EFFORT_SUFFIXES.filter(
+    (level) => legacyIds.has(`${family}-${level}`) && !choices.has(`${family}-${level}`),
+  );
+}
+
 export interface AcpCatalogResult {
   models: ModelOption[];
   /** True when per-model effort options were derived from `<family>-<level>` entries in `availableModels`. */
@@ -459,7 +479,7 @@ export function acpCatalogWithDetails(options: SessionConfigOption[], legacy: Js
     let defaultEffort: string | null = null;
     for (const item of rawEfforts) {
       const e = obj(item);
-      const val = str(e.value) || str(e.id);
+      const val = typeof item === "string" ? item : str(e.value) || str(e.id);
       if (!val || efforts.includes(val)) continue;
       efforts.push(val);
       if (e.default === true && defaultEffort === null) defaultEffort = val;
@@ -504,19 +524,15 @@ export function acpCatalogWithDetails(options: SessionConfigOption[], legacy: Js
       // and enumerate every `<family>-<level>` combination only in `models.availableModels`
       // (not as standalone choices in `configOptions[model]`). Exclude sibling models that are
       // already top-level choices (e.g. `gpt-oss-120b` alongside `gpt-oss-120b-medium`).
-      const rawDerived =
-        model && legacyModelIds.size > 0
-          ? DERIVED_FAMILY_EFFORT_SUFFIXES.filter(
-              (level) => legacyModelIds.has(`${value}-${level}`) && !choiceIds.has(`${value}-${level}`),
-            )
-          : [];
-      const derived = rawDerived.length > 0 ? normalizeCanonicalEfforts(rawDerived, null).efforts : [];
-      if (derived.length > 0) derivedFamilyEfforts = true;
+      const rawDerived = model && legacyModelIds.size > 0 ? familyEffortSuffixes(value, legacyModelIds, choiceIds) : [];
+      const active = rawDerived.find((level) => `${value}-${level}` === legacy.currentModelId);
+      const derived = normalizeCanonicalEfforts(rawDerived, active ?? null);
+      if (derived.efforts.length > 0) derivedFamilyEfforts = true;
       return {
         id: value,
         label: name || value,
-        efforts: derived,
-        defaultEffort: null,
+        efforts: derived.efforts,
+        defaultEffort: derived.defaultEffort,
         isDefault: value === current,
       };
     });

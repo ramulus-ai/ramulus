@@ -285,6 +285,8 @@ export interface ApplyPermissionResult {
   autoApprovedCount: number;
 }
 
+type EffortEffect = "applied" | "deferred_to_next_turn" | "unknown";
+
 interface Run {
   session: AgentSession | null;
   sessionExecutor: ExecutorId | null;
@@ -292,6 +294,9 @@ interface Run {
   sessionAdoptionFingerprint: string | null;
   hooks: LibraryAdoption["hooks"];
   modelSelection: ModelSelection;
+  /** Serialize session-wide changes and drain them before reusing the process. */
+  effortUpdate?: Promise<EffortEffect>;
+  effortUnconfirmed?: boolean;
   sessionPermissionMode: PermissionMode | null;
   pendingPermissionMode: PermissionMode | null;
   permissionModeDirty: boolean;
@@ -690,17 +695,62 @@ export class AgentRuntime {
   }
 
   /** Bind the optional live update before commit so a replacement turn can never receive it. */
-  prepareTurnEffort(agentId: string, model: string | null, effort: string) {
+  prepareTurnEffort(
+    agentId: string,
+    model: string | null,
+    effort: string | null,
+  ): (() => Promise<EffortEffect>) | null {
     const run = this.runs.get(agentId);
     const session = run?.session;
     const turn = run?.turn;
     const nativeId = turn?.turn.nativeTurnId;
-    if (!nativeId || !session?.updateTurnEffort || run?.modelSelection.model !== model) return null;
-    const update = session.updateTurnEffort.bind(session);
-    return async () => {
-      if (run.session !== session || run.turn !== turn || turn.turn.nativeTurnId !== nativeId)
-        return "deferred_to_next_turn";
-      return update(nativeId, effort).catch(() => "unknown");
+    // Dispatch rechecks settings after opening the session. A preference saved during startup
+    // can reach the first prompt, but the native side has not confirmed it yet.
+    if (turn && !turn.dispatched) return async () => "unknown";
+    if (!effort || !turn || !session || run?.modelSelection.model !== model) return null;
+    const current = () =>
+      !this.closing &&
+      !this.draining &&
+      run.session === session &&
+      run.turn === turn &&
+      !turn.stopping &&
+      !turn.stopTimer &&
+      run.modelSelection.model === model;
+    if (session.updateTurnEffort) {
+      if (!nativeId) return null;
+      const update = session.updateTurnEffort.bind(session);
+      return async () => {
+        if (!current() || turn.turn.nativeTurnId !== nativeId) return "deferred_to_next_turn";
+        return update(nativeId, effort).catch(() => "unknown" as const);
+      };
+    }
+    if (!session.updateSessionEffort) return null;
+    const update = session.updateSessionEffort.bind(session);
+    return () => {
+      const previous = run.effortUpdate;
+      const publish = async (): Promise<EffortEffect> => {
+        if (previous) await previous;
+        if (!current() || run.effortUnconfirmed) return "deferred_to_next_turn";
+        const saved = this.repo.agent(agentId);
+        if (saved?.model !== model || saved.effort !== effort) return "deferred_to_next_turn";
+        try {
+          if (!(await update(effort, run.modelSelection))) return "deferred_to_next_turn";
+          if (run.session !== session || run.modelSelection.model !== model) return "unknown";
+          // An acknowledgement after the turn ends still changes this process's defaults.
+          run.modelSelection = { ...run.modelSelection, effort };
+          return current() ? "applied" : "unknown";
+        } catch {
+          // A lost acknowledgement can leave the process with a different default, even if
+          // the user switches back to the original effort before the next prompt.
+          if (run.session === session) run.effortUnconfirmed = true;
+          return "unknown";
+        }
+      };
+      const pending = publish().finally(() => {
+        if (run.effortUpdate === pending) delete run.effortUpdate;
+      });
+      run.effortUpdate = pending;
+      return pending;
     };
   }
 
@@ -1904,6 +1954,7 @@ export class AgentRuntime {
       adoptionDirty ||
       run.session?.needsResumeForTurn?.(run.turn?.turn.origin ?? "user", agent.permissionMode) ||
       run.permissionModeDirty ||
+      run.effortUnconfirmed ||
       (run.sessionPermissionMode !== null && run.sessionPermissionMode !== agent.permissionMode) ||
       run.modelSelection.model !== agent.model ||
       run.modelSelection.effort !== agent.effort ||
@@ -2281,6 +2332,8 @@ export class AgentRuntime {
     if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     const r = this.run(agentId);
     const forceFresh = Boolean(sessionOpts?.forceFreshSession);
+    while (r.effortUpdate) await r.effortUpdate;
+    if (this.closing || this.draining) throw new RuntimeError("host_closing", "Host is shutting down");
     if (r.starting) {
       if (!r.prewarming || (!forceFresh && !sessionOpts?.forGoal)) {
         return r.starting;
@@ -2319,6 +2372,7 @@ export class AgentRuntime {
           authCurrent &&
           adoptionCurrent &&
           !r.permissionModeDirty &&
+          !r.effortUnconfirmed &&
           (r.sessionPermissionMode === null || r.sessionPermissionMode === agent.permissionMode) &&
           hooksCurrent &&
           r.sessionExecutor === agent.executor &&
@@ -2570,6 +2624,7 @@ export class AgentRuntime {
       r.sessionAdoptionFingerprint = openedAdoptionFp;
       r.hooks = opts.library?.hooks ?? [];
       r.modelSelection = { model: opts.model, effort: opts.effort, fast: opts.fast };
+      r.effortUnconfirmed = false;
       r.sessionPermissionMode = effectivePermissionMode;
       r.permissionModeDirty = false;
       if (r.turn && usedResume) r.turn.resumedFromNativeRef = true;
@@ -6445,6 +6500,12 @@ export class AgentRuntime {
       case "session.model": {
         const agent = this.repo.agent(agentId);
         if (!agent) return;
+        // A native config notification describes the open session. It may arrive after the
+        // user saved a different selection for the next prompt. Keep that selection intact.
+        const pending =
+          agent.model !== r.modelSelection.model ||
+          agent.effort !== r.modelSelection.effort ||
+          agent.fast !== r.modelSelection.fast;
         const nextSelection: ModelSelection = {
           model: ev.model !== undefined ? ev.model : r.modelSelection.model,
           effort: ev.effort !== undefined ? ev.effort : r.modelSelection.effort,
@@ -6455,6 +6516,7 @@ export class AgentRuntime {
               : {}),
         };
         r.modelSelection = nextSelection;
+        if (pending) return;
         const patch: Partial<Agent> = {};
         if (ev.model !== undefined && agent.model !== ev.model) patch.model = ev.model;
         if (ev.effort !== undefined && agent.effort !== ev.effort) patch.effort = ev.effort;

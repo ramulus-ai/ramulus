@@ -11309,19 +11309,12 @@ button.fv-wt-pill:active {
   flex: none;
   margin-left: auto;
 }
-:root[data-pointer="coarse"] .model-view :is(.mv-search, .mv-catalog-status .link-btn) {
+:root[data-pointer="coarse"] .model-view :is(.mv-search, .mv-catalog-status .link-btn, .mv-empty .link-btn) {
   min-height: 44px;
 }
 :root[data-pointer="coarse"] .mv-clear {
   width: 44px;
   height: 44px;
-}
-.model-view .mv-native {
-  flex: none;
-  align-self: center;
-}
-:root[data-pointer="coarse"] .model-view .mv-native {
-  min-height: 44px;
 }
 .mv-list {
   scroll-padding-block: 14px;

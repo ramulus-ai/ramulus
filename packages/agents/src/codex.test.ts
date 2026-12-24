@@ -406,12 +406,31 @@ rl.on("line", (line) => {
     ).toEqual({ model: null, effort: "max" });
   });
 
-  it("honors a disabled native step switching feature", async () => {
-    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: "off" });
+  it("enables step switching even when native discovery takes longer than a second", async () => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: "slow" });
+    expect(fx.inbound().find((x) => x.method === "thread/start")?.params).toMatchObject({
+      config: { "features.step_model_switching": true },
+    });
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe("applied");
+  });
+
+  it.each([
+    ["off", true],
+    ["legacy", true],
+    ["busy", false],
+  ] as const)("only retries inconclusive discovery on the next effort change (%s)", async (feature, reuse) => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: feature });
+    const previous = { model: "m-a", effort: "low" };
+    expect(await session.configureModel?.({ ...previous, fast: true }, previous)).toBe(true);
     await session.send(text("terminals-mixed"));
     await events.waitFor("turn.nativeAnchor");
     expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe("deferred_to_next_turn");
     expect(fx.inbound().some((x) => x.method === "turn/settings/update")).toBe(false);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.configureModel?.({ model: "m-a", effort: "medium" }, previous)).toBe(reuse);
   });
 
   it("preserves extended efforts when the native model advertises them", () => {

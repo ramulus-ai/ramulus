@@ -1582,7 +1582,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fireEvent.click(document.querySelector(".model-pop .mv-trigger")!);
     await waitFor(() => expect(document.querySelector('.model-pop .mv-row[aria-checked="true"]')).toBeTruthy());
     expect(document.querySelector(".model-pop .mv-search")).toBeTruthy();
-    expect(document.querySelector(".model-pop .mv-native, .model-pop .mv-restore")).toBeNull();
+    expect(screen.queryByRole("button", { name: "使用 Agent 默认模型" })).toBeNull();
     expect(document.querySelector(".model-pop .mv-exec-count")).toBeTruthy();
     fireEvent.click(add);
     expect(await screen.findByRole("menuitem", { name: "选择执行器" })).toBeTruthy();

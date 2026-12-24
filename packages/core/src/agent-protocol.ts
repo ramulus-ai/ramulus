@@ -828,6 +828,12 @@ export interface AgentSession {
   shouldAutoApprovePending?(requestId: string, mode: PermissionMode): boolean;
   /** Publish effort only to subsequent steps of this exact active turn. Never changes future turns. */
   updateTurnEffort?(nativeTurnId: string, effort: string): Promise<"applied" | "deferred_to_next_turn" | "unknown">;
+  /**
+   * Publish just the effort to a running prompt and retain it in this native session.
+   * Only implement for runtimes that consult session settings between inference steps.
+   * Return false without writing when unsupported. An unconfirmed write must reject.
+   */
+  updateSessionEffort?(effort: string, current: ModelSelection): Promise<boolean>;
   /** Prepare the next turn in this session. Return false if it requires a native resume. */
   configureModel?(selection: ModelSelection, previous: ModelSelection): Promise<boolean>;
   /** A launch-only policy may require reopening the same native thread for a different kind of turn. */

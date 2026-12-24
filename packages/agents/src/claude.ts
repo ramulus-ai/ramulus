@@ -349,6 +349,11 @@ export function claudeWireEffort(
   }
 }
 
+function claudeModelEffort(effort: string | null, model: ModelOption | null): string | null {
+  if (model?.effortsKnown && model.efforts.length === 0) return null;
+  return claudeWireEffort(effort, model?.efforts);
+}
+
 function isUnsupportedClaudeControlError(message: string): boolean {
   const lower = message.toLowerCase();
   if (/\b(model not found|unknown model|invalid model|model .* unavailable|does not exist)\b/.test(lower)) {
@@ -1007,7 +1012,7 @@ class ClaudeSession implements AgentSession {
   readonly #control: ControlChannel;
   readonly #sourceSessionId: string | null;
   readonly #launchedPermissionMode: PermissionMode;
-  readonly #initialFast: boolean | undefined;
+  readonly #initialSelection: ModelSelection;
   #sessionId: string;
   #forkIdentityRejected = false;
   readonly #cwd: string;
@@ -1077,7 +1082,7 @@ class ClaudeSession implements AgentSession {
   ) {
     this.#sourceSessionId = forkOpts?.sourceSessionId ?? null;
     this.#launchedPermissionMode = options.permissionMode;
-    this.#initialFast = options.fast;
+    this.#initialSelection = { model: options.model, effort: options.effort, fast: options.fast };
     this.#sessionId = forkOpts ? (forkOpts.targetSessionId ?? randomUUID()) : (resumeId ?? randomUUID());
     this.#cwd = options.cwd;
     const sessionArg = forkOpts
@@ -1112,10 +1117,15 @@ class ClaudeSession implements AgentSession {
       // Startup barrier: a resume of an unknown session fails here instead of on first send.
       const initResponse = await this.#control.request({ subtype: "initialize" }, 30_000);
       this.#catalogModels = toClaudeModels(initResponse.models);
-      if (this.#initialFast === true) {
+      // The CLI launch flag uses the legacy vocabulary until initialize supplies the actual
+      // model levels. Reconcile e.g. xhigh vs max before the first prompt, including resumes.
+      const { model, effort, fast } = this.#initialSelection;
+      const level = claudeModelEffort(effort, this.#findCatalogModel(model));
+      const correctEffort = level !== null && level !== claudeWireEffort(effort);
+      if (fast === true || correctEffort) {
         await this.#control.request({
           subtype: "apply_flag_settings",
-          settings: { fastMode: true },
+          settings: { ...(fast === true ? { fastMode: true } : {}), ...(correctEffort ? { effortLevel: level } : {}) },
         });
       }
       if (!this.#sourceSessionId) {
@@ -1362,19 +1372,26 @@ class ClaudeSession implements AgentSession {
     return this.#catalogModels.find((m) => m.resolvedModel && m.resolvedModel.toLowerCase() === lower) ?? null;
   }
 
+  async updateSessionEffort(effort: string, current: ModelSelection): Promise<boolean> {
+    if (!this.#core.turnActive || this.#core.closing || this.#interrupting) return false;
+    const level = claudeModelEffort(effort, this.#findCatalogModel(current.model));
+    if (!level) return false;
+    try {
+      await this.#control.request({ subtype: "apply_flag_settings", settings: { effortLevel: level } }, 4_000);
+      return true;
+    } catch (error) {
+      if (isUnsupportedClaudeControlError(errorMessage(error))) return false;
+      throw error;
+    }
+  }
+
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
     const resetToDefault = selection.model !== previous.model && selection.model === null;
     const matchedModel = this.#findCatalogModel(selection.model);
     const prevMatchedModel = this.#findCatalogModel(previous.model);
-    const nextEffort =
-      matchedModel?.effortsKnown && matchedModel.efforts.length === 0
-        ? null
-        : claudeWireEffort(selection.effort, matchedModel?.efforts);
-    const prevEffort =
-      prevMatchedModel?.effortsKnown && prevMatchedModel.efforts.length === 0
-        ? null
-        : claudeWireEffort(previous.effort, prevMatchedModel?.efforts);
-    const effortChanged = nextEffort !== prevEffort;
+    const nextEffort = claudeModelEffort(selection.effort, matchedModel);
+    const prevEffort = claudeModelEffort(previous.effort, prevMatchedModel);
+    const effortChanged = nextEffort !== prevEffort || (selection.model !== previous.model && nextEffort !== null);
     const fastChanged = Boolean(selection.fast) !== Boolean(previous.fast);
     const wireModel = selection.model !== null ? (matchedModel?.id ?? selection.model) : null;
     const settings: JsonObject = {

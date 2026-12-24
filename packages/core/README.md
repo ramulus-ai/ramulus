@@ -76,6 +76,8 @@ The optional `Assignment.fromCompanionId` records the initiating Companion on th
 
 The optional `AgentSession.updateTurnEffort` targets one native turn ID. An applied update affects later steps only. It cannot confirm a new inference or change future turn defaults.
 
+An adapter that reads session settings between steps can instead implement `AgentSession.updateSessionEffort`. It changes only the effort in the active native session, including its default for later prompts. Return `false` without writing if the change cannot be applied live. Reject an unconfirmed write so the Host can recover before dispatch.
+
 Optional `runtimeModel` on native anchors, imported history, turns and Companion turns records the observed model and effort. Clients keep it separate from model selection and treat missing observations as unknown.
 
 The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event identify live background work by native session, task ID and optional originating tool call ID. They carry no command text or output. An empty list clears the snapshot.

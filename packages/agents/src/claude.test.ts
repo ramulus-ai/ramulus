@@ -45,6 +45,32 @@ async function open(mode: "ask" | "auto" | "full" = "ask") {
 const text = (t: string) => ({ text: t, mentions: [] });
 
 describe("claude adapter", () => {
+  it("publishes only effort during a prompt and declines changes after interruption", async () => {
+    const { fx, session, events } = await open();
+    const current = { model: "sonnet", effort: "high", fast: true };
+    expect(await session.updateSessionEffort?.("low", current)).toBe(false);
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    expect(await session.updateSessionEffort?.("low", current)).toBe(true);
+    expect(fx.inbound().at(-1)?.request).toEqual({ subtype: "apply_flag_settings", settings: { effortLevel: "low" } });
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.updateSessionEffort?.("high", current)).toBe(false);
+  });
+
+  it("reconciles xhigh with the initialized catalog and preserves Fast on later effort edits", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_XHIGH: "1" });
+    tempDirs.push(fx.dir);
+    const initial = { model: null, effort: "xhigh", fast: true };
+    const session = await createClaudeAdapter({ env: fx.env }).start(startOptions(fx.dir, initial));
+    sessions.push(session);
+    expect(fx.inbound().at(-1)).toMatchObject({
+      request: { subtype: "apply_flag_settings", settings: { effortLevel: "xhigh", fastMode: true } },
+    });
+    expect(await session.configureModel?.({ ...initial, effort: "max" }, initial)).toBe(true);
+    expect(fx.inbound().at(-1)?.request).toEqual({ subtype: "apply_flag_settings", settings: { effortLevel: "max" } });
+  });
+
   it("updates model and effort in the native flag settings of its existing session", async () => {
     const { fx, session } = await open();
     const native = session.nativeRef();
