@@ -99,6 +99,8 @@ Native & PWA icons and splash assets are deterministically generated via `pnpm -
 
 ## Mobile update checks
 
+Builds with a policy key check the [signed rollout](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) for the actual iOS or Android release before offering it and before handoff. Only direct Android Nightly builds support automatic APK staging on unmetered, non-roaming networks. Enable it in the signed rule with `prefetch`. Under Settings → About & updates, select Notify me to disable it. A check initiated by the user never starts a download. A background transfer never opens the installer. A skipped, cancelled or previously prefetched version does not start another background transfer.
+
 The native app checks for updates after launch, on resume or reconnect with a five-minute cooldown, and every six hours while visible and online. **Settings → About** also offers a manual check and retry. Stable and Beta compare the platform’s own version in `channels.json`. Android Nightly checks the signed Android entry in `nightly/manifest.json` using the global build sequence.
 
 **Later** hides the reminder for this session. **Skip this version** silences this release on this device across restarts. Both leave the update available in Settings. A new version has its own reminder.

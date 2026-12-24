@@ -7916,6 +7916,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "updater.collapse": "Réduire la notification",
   "updater.autoHint":
     "Télécharger en arrière-plan et installer à la fermeture. Les mises à jour importantes nécessitent une confirmation.",
+  "updater.prefetchHint":
+    "Télécharger les mises à jour Nightly sur les réseaux non limités. Vous confirmez l’installation.",
   "updater.notifyHint": "Vérification en arrière-plan. Vous choisissez quand télécharger et installer.",
   "updater.manualHint": "Recherche uniquement à votre demande.",
   "updater.stableHint": "Versions officielles pour un usage quotidien.",

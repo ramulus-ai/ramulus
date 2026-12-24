@@ -7344,6 +7344,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "updater.remindersOff": "已關閉此版本提醒",
   "updater.collapse": "收合更新提醒",
   "updater.autoHint": "在背景下載，結束應用程式時安裝。重要更新需要確認。",
+  "updater.prefetchHint": "在非計量付費網路上自動下載 Nightly 更新，安裝前由你確認。",
   "updater.notifyHint": "背景檢查新版本，由你決定何時下載和安裝。",
   "updater.manualHint": "只在你主動檢查時尋找更新。",
   "updater.stableHint": "適合日常使用，接收正式發佈的版本。",

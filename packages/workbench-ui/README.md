@@ -34,7 +34,7 @@ The connection indicator allows five seconds for an automatic retry. An inconclu
 
 If the stream closes while the page is hidden, the connection indicator starts its retry window when the page becomes visible. A connection failure that began before the page was hidden keeps its original timer. Deliberate background suspension does not trigger a Host offline notification.
 
-[Release settings](src/shell/release-settings.ts) cache the latest signed gesture policy and a random rollout bucket in local storage per origin. Native Mobile and official hosted Web sample the policy at the start of each gesture. Disabling detail swipe-back preserves the other navigation gestures and buttons. The Desktop download switch writes only the local shell preference.
+[Release settings](src/shell/release-settings.ts) cache the latest signed gesture policy and a random rollout bucket in local storage per origin. Versioned Desktop builds, native Mobile and official hosted Web sample the policy at the start of each gesture. Disabling detail swipe-back preserves the other navigation gestures and buttons. The Desktop download switch writes only the local shell preference. Eligible Android Nightly builds expose an automatic download preference under About & updates.
 
 The Web shell shows `HostMaintenanceCard` in the selected Host’s details and on a paired same-origin service page. The review defaults to waiting for idle. The tab stores only the pending ID under the source reference and asks the same service for its receipt after reconnection. The operator can grant or remove maintenance under **Device pairing**. [Permissions and recovery](../../docs/en/architecture/host-continuity.md#web-host-maintenance)
 

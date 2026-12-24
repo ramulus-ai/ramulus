@@ -437,3 +437,26 @@ describe("AboutPage official cross-links", () => {
     }
   });
 });
+
+it("lets a Nightly APK user opt out of background downloads", () => {
+  const state = { state: "current" as const, currentVersion: "1.0.0-nightly.3", channel: "nightly" as const };
+  const mobileUpdates = {
+    getState: () => state,
+    subscribe: () => () => {},
+    autoDownload: () => true,
+    setAutoDownload: vi.fn(),
+    check: vi.fn(),
+    openUpdate: vi.fn(),
+    openWebsite: vi.fn(),
+    defer: vi.fn(),
+  };
+  render(
+    <AboutHarness
+      locale="zh-CN"
+      platform={{ ...webPlatform(), kind: "mobile", distribution: "nightly", mobileUpdates }}
+    />,
+  );
+  expect(screen.getByText(/非计费网络/)).toBeTruthy();
+  fireEvent.click(screen.getByText("有更新时提醒"));
+  expect(mobileUpdates.setAutoDownload).toHaveBeenCalledWith(false);
+});

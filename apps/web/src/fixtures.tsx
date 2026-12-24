@@ -935,6 +935,29 @@ const createFixtureSystemPermissions = (): WorkbenchSystemPermissionsAdapter => 
   };
 };
 
+function nightlyDownloadFixture(): NonNullable<WorkbenchPlatform["mobileUpdates"]> {
+  let state = { currentVersion: "0.1.0-nightly.1", channel: "nightly" as const, state: "current" as const };
+  let enabled = true;
+  const listeners = new Set<() => void>();
+  return {
+    getState: () => state,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    autoDownload: () => enabled,
+    setAutoDownload(next) {
+      enabled = next;
+      state = { ...state };
+      for (const notify of listeners) notify();
+    },
+    check: async () => state,
+    defer() {},
+    openWebsite() {},
+    async openUpdate() {},
+  };
+}
+
 const platformParam = params.get("platform");
 const fixtureLocalHostCtl = localHostParam ? createFixtureLocalHost(localHostParam) : undefined;
 const fixtureLocalHost = fixtureLocalHostCtl?.manager;
@@ -998,6 +1021,9 @@ const fixturePlatform =
       ? {
           ...webPlatform(),
           kind: "mobile" as const,
+          ...(params.get("mobileUpdate") === "nightly"
+            ? { mobileUpdates: nightlyDownloadFixture(), distribution: "nightly" as const }
+            : {}),
           browser: fixtureBrowser,
           ...(fixtureLocalHost ? { localHost: fixtureLocalHost } : {}),
         }

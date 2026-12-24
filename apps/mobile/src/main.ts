@@ -29,6 +29,7 @@ import {
   rotateHostToken,
   withLocalNetworkAccess,
 } from "@ramulus/client";
+import { browserRollout } from "@ramulus/client/release-policy";
 import {
   type CachedHostTree,
   HostBindingsDocument,
@@ -2478,6 +2479,7 @@ export async function startMobileWorkbench(
     nativePlatform === "android" || nativePlatform === "ios"
       ? createMobileUpdates({
           apk: nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null,
+          checkRollout: browserRollout(),
           nightly: MOBILE_DISTRIBUTION === "nightly",
           buildVersion: MOBILE_BUILD_ENV.VITE_RAMULUS_RELEASE_VERSION,
           openExternal: openExternalMobile,

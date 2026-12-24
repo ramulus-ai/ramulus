@@ -457,6 +457,30 @@ export function AboutPage({
         </SetSection>
       ) : null}
 
+      {mobileUpdater?.autoDownload && mobileUpdater.setAutoDownload && (
+        <SetSection setting="about.mobileDownloads" title={t("set.desktop.updates")}>
+          <Row
+            title={t("set.desktop.updateMode")}
+            sub={t(mobileUpdater.autoDownload() ? "updater.prefetchHint" : "updater.notifyHint")}
+          >
+            <Seg<"auto" | "notify">
+              label={t("set.desktop.updateMode")}
+              value={mobileUpdater.autoDownload() ? "auto" : "notify"}
+              options={[
+                ["auto", t("set.desktop.updateAuto")],
+                ["notify", t("set.desktop.updateNotify")],
+              ]}
+              onChange={(value) => {
+                try {
+                  mobileUpdater.setAutoDownload?.(value === "auto");
+                } catch (error) {
+                  api.overlays.toast(formatUserError(error, t), { kind: "err" });
+                }
+              }}
+            />
+          </Row>
+        </SetSection>
+      )}
       {desktop && updState !== "unsupported" ? (
         <SetSection setting="about.updatePreferences" title={t("set.desktop.updates")}>
           <Row

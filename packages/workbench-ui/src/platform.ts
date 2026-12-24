@@ -536,6 +536,8 @@ export type MobileUpdateStatus = {
 );
 
 export interface MobileUpdates {
+  autoDownload?(): boolean;
+  setAutoDownload?(enabled: boolean): void;
   getState(): MobileUpdateStatus;
   subscribe(onChange: () => void): () => void;
   check(): Promise<MobileUpdateStatus>;

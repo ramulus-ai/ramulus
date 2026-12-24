@@ -7794,6 +7794,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "updater.remindersOff": "Avisos desativados para esta versão",
   "updater.collapse": "Recolher aviso de atualização",
   "updater.autoHint": "Baixar em segundo plano e instalar ao sair. Atualizações importantes exigem confirmação.",
+  "updater.prefetchHint": "Baixar atualizações Nightly em redes não limitadas. Você confirma a instalação.",
   "updater.notifyHint": "Verifica em segundo plano. Você escolhe quando baixar e instalar.",
   "updater.manualHint": "Verificar apenas quando você solicitar.",
   "updater.stableHint": "Versões oficiais para uso diário.",
