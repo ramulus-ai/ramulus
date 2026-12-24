@@ -7699,7 +7699,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "updater.onQuit": "Installs when you quit Ramulus.",
   "updater.remindersOff": "Reminders off for this release",
   "updater.collapse": "Collapse update",
-  "updater.autoHint": "Download in the background and install when you quit.",
+  "updater.autoHint": "Download in the background and install on quit. Important updates require confirmation.",
   "updater.notifyHint": "Check in the background. You choose when to download and install.",
   "updater.manualHint": "Check only when you ask.",
   "updater.stableHint": "Regular releases for everyday use.",

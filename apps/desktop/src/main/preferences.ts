@@ -111,13 +111,19 @@ function defaultQuickEntryShortcut(platform: NodeJS.Platform = process.platform)
   return platform === "darwin" ? "Option+Space" : "Ctrl+Alt+Space";
 }
 
-export function defaultDesktopShellPreferences(platform: NodeJS.Platform = process.platform): DesktopShellPreferences {
+// Only the first launch of an installed app supplies a distribution. Legacy, missing and
+// unreadable preferences retain the old defaults and cannot opt in through sanitization.
+export function defaultDesktopShellPreferences(
+  platform: NodeJS.Platform = process.platform,
+  newProfile?: DesktopDistribution,
+): DesktopShellPreferences {
   return {
     closeToTray: true,
     launchAtLogin: false,
     quickEntryShortcut: defaultQuickEntryShortcut(platform),
-    updateChannel: "stable",
-    updateMode: "notify",
+    updateChannel: newProfile === "beta" ? "beta" : "stable",
+    updateMode: newProfile ? "auto" : "notify",
+    ...(newProfile && newProfile !== "nightly" ? { silentHostPatches: true } : {}),
     updatePausedUntil: 0,
     keepAwakeMode: "off",
     autoUpgradeLocalHost: true,
@@ -286,7 +292,7 @@ function readUpdatePolicy(raw: Record<string, unknown>, fallback: DesktopShellPr
     typeof raw.silentHostPatches === "boolean" ? raw.silentHostPatches : fallback.silentHostPatches;
   return {
     autoUpgradeLocalHost,
-    ...(autoUpgradeLocalHost && silentHostPatches ? { silentHostPatches: true } : {}),
+    ...(silentHostPatches !== undefined ? { silentHostPatches: autoUpgradeLocalHost && silentHostPatches } : {}),
     updateMode:
       updateMode === "auto" || updateMode === "notify" || updateMode === "manual"
         ? updateMode
@@ -336,17 +342,14 @@ export function loadDesktopShellPreferences(
   newProfile?: DesktopDistribution,
 ): DesktopShellPreferences {
   const file = join(desktopData, SHELL_PREFS_FILENAME);
-  if (newProfile === "nightly" || newProfile === "beta") {
+  if (newProfile) {
+    // The supervisor reads the persisted policy even when Desktop has quit.
+    const initial = defaultDesktopShellPreferences(platform, newProfile);
     try {
-      writeFileSync(
-        file,
-        JSON.stringify(
-          newProfile === "nightly" ? { updateMode: "auto" } : { updateChannel: "beta", updateMode: "notify" },
-        ),
-        { mode: 0o600, flag: "wx" },
-      );
+      writeFileSync(file, JSON.stringify(initial), { mode: 0o600, flag: "wx" });
+      return initial;
     } catch {
-      return loadDesktopShellPreferences(desktopData, platform);
+      // Another launch may have won the race. Read its choices below.
     }
   }
   try {

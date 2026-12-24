@@ -1809,16 +1809,17 @@ const supportsSilentPatches = Boolean(
     !process.env.RAMULUS_HOST_ENTRY &&
     (app.isPackaged || DEV_URL),
 );
-handle("ramulus:desktop-get-prefs", () => ({
-  ...shellPrefs,
-  silentHostPatches: supportsSilentPatches ? shellPrefs.silentHostPatches === true : undefined,
-}));
+function visibleShellPreferences() {
+  const { silentHostPatches, ...prefs } = shellPrefs;
+  return supportsSilentPatches ? { ...prefs, silentHostPatches: silentHostPatches === true } : prefs;
+}
+handle("ramulus:desktop-get-prefs", visibleShellPreferences);
 
 handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
   const prev = shellPrefs;
   const merged = mergeDesktopShellPreferences(prev, patch);
   const next = merged.prefs;
-  if (!supportsSilentPatches && !prev.silentHostPatches) delete next.silentHostPatches;
+  if (!supportsSilentPatches && prev.silentHostPatches !== true) delete next.silentHostPatches;
   let shortcutRegistered: boolean | undefined;
   let shortcutError: string | null | undefined = merged.shortcutError;
 
@@ -1872,7 +1873,7 @@ handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
   if (next.closeToTray !== prev.closeToTray) rebuildAppMenu();
   await saveDesktopShellPreferences(desktopData, shellPrefs);
   return {
-    prefs: { ...shellPrefs },
+    prefs: visibleShellPreferences(),
     ...(shortcutRegistered !== undefined ? { shortcutRegistered } : {}),
     ...(shortcutError !== undefined ? { shortcutError } : {}),
   };

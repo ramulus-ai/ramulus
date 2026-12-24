@@ -7438,7 +7438,7 @@ export const zhCN = {
   "updater.onQuit": "退出 Ramulus 时会自动安装。",
   "updater.remindersOff": "已关闭此版本提醒",
   "updater.collapse": "收起更新提醒",
-  "updater.autoHint": "后台下载，退出应用时自动安装。",
+  "updater.autoHint": "后台下载，退出应用时安装。重要更新需确认。",
   "updater.notifyHint": "后台检查新版本，由你决定何时下载和安装。",
   "updater.manualHint": "只在你主动检查时查找更新。",
   "updater.stableHint": "适合日常使用，接收正式发布的版本。",

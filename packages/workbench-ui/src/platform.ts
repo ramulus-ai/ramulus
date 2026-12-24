@@ -90,7 +90,7 @@ export interface DesktopShellPreferences {
   keepAwakeMode?: DesktopKeepAwakeMode;
   /** Automatically restart the local Host when idle after a newer build is installed (default: true). */
   autoUpgradeLocalHost?: boolean;
-  /** Explicit, device-local consent for signed same-minor Host patches. */
+  /** Device-local choice for signed Host patches. Absent on shells without support. */
   silentHostPatches?: boolean;
 }
 

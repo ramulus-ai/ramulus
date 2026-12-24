@@ -220,7 +220,7 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   let validating = false;
   let restorePending = history.pending?.startsWith(`${channel()}:`) ?? false;
   let manualRequest = false;
-  let quietTransfer = false;
+  let backgroundTransfer = false;
   let installing = false;
   let startedAt: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -230,12 +230,23 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   const autoInstall = () => mode() === "auto" && pausedUntil() <= Date.now();
   const candidateKey = () => `${state.channel}:${state.availableVersion}`;
   const dismissed = () => history.dismissed === `${candidateKey()}:${state.urgency}`;
-  const installWhenQuitting = () => state.state === "downloaded" && autoInstall() && !dismissed() && !installing;
+  const installWhenQuitting = () =>
+    state.state === "downloaded" && state.urgency !== "important" && autoInstall() && !dismissed() && !installing;
 
   function status(): DesktopRuntimeUpdateStatus {
+    // Keep routine background patches in Settings. Show errors and important updates in the shell.
+    const quiet =
+      backgroundTransfer &&
+      autoInstall() &&
+      state.urgency === "normal" &&
+      (state.state === "downloading" ||
+        (state.state === "downloaded" &&
+          !state.message &&
+          state.availableVersion?.split(".").slice(0, 2).join(".") ===
+            currentVersion.split(".").slice(0, 2).join(".")));
     const shouldNotify =
       (state.state === "available" || state.state === "downloaded" || state.state === "downloading") &&
-      !(state.state === "downloading" && quietTransfer) &&
+      !quiet &&
       !dismissed() &&
       mode() !== "manual" &&
       pausedUntil() <= Date.now();
@@ -387,9 +398,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           downloadBytes: asset.size,
           ...(releaseSummary ? { releaseSummary } : {}),
           availableBuildSha: manifest.sha,
-          urgency: hasImportantReleaseMarker(info.releaseName, info.ramulusSummary, manifest.summary)
-            ? "important"
-            : "normal",
+          urgency:
+            info.version.split(".")[0] !== currentVersion.split(".")[0] ||
+            hasImportantReleaseMarker(info.releaseName, info.ramulusSummary, manifest.summary)
+              ? "important"
+              : "normal",
         };
       } catch (error) {
         offerError = error;
@@ -450,7 +463,6 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         work = null;
         activeGeneration = undefined;
         manualRequest = false;
-        quietTransfer = false;
         schedule();
       });
     return work;
@@ -513,8 +525,9 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
     });
   }
 
-  async function transfer(loaded: ElectronAutoUpdaterLike) {
+  async function transfer(loaded: ElectronAutoUpdaterLike, background = false) {
     if (activeGeneration !== generation || !state.availableVersion) return;
+    backgroundTransfer = background;
     validatedInstallVersion = undefined;
     downloadedUpdateFiles = [];
     downloadedUpdateAsset = undefined;
@@ -697,8 +710,7 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         ...(partial?.bytes ? { transfer: savedTransfer() } : {}),
       };
       if (!manualRequest && autoInstall() && !dismissed() && history.reviewed !== key) {
-        quietTransfer = distribution === "nightly" && state.urgency !== "important";
-        await transfer(loaded);
+        await transfer(loaded, true);
       } else publish();
     }) as Promise<DesktopUpdateStatus>;
   }

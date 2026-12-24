@@ -627,8 +627,9 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
     launchAtLogin: false,
     quickEntryShortcut: "Alt+Space",
     updateChannel: "stable",
+    updateMode: "auto",
     autoUpgradeLocalHost: true,
-    silentHostPatches: false,
+    silentHostPatches: true,
   };
   const requestedState = params.get("updateState");
   let updateStatus: DesktopUpdateStatus =

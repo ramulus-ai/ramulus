@@ -7702,7 +7702,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "updater.onQuit": "Ramulus の終了時にインストールします。",
   "updater.remindersOff": "このバージョンの通知をオフにしました",
   "updater.collapse": "更新通知を折りたたむ",
-  "updater.autoHint": "バックグラウンドでダウンロードし、終了時にインストールします。",
+  "updater.autoHint": "バックグラウンドでダウンロードし、終了時にインストールします。重要な更新には確認が必要です。",
   "updater.notifyHint": "バックグラウンドで確認し、ダウンロードとインストールは手動で行います。",
   "updater.manualHint": "手動で確認したときのみ更新を探します。",
   "updater.stableHint": "日常利用に適した正式版を受け取ります。",

@@ -21,8 +21,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function setup(mode: "manual" | "notify" | "auto", history: DesktopUpdateHistory = {}) {
-  const fixture = officialFixture("0.1.1");
+function setup(mode: "manual" | "notify" | "auto", history: DesktopUpdateHistory = {}, version = "0.1.1") {
+  const fixture = officialFixture(version);
   const listeners = new Map<string, (info: unknown) => void>();
   const offer = () =>
     listeners.get("update-available")?.({
@@ -124,12 +124,27 @@ it.each([
 it("honors automatic transfers only for scheduled checks and never repeats a ready download", async () => {
   const { controller, backend } = setup("auto");
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(controller.status()).toMatchObject({ state: "downloaded", shouldNotify: true });
+  expect(controller.status()).toMatchObject({ state: "downloaded", shouldNotify: false, installOnQuit: true });
   await vi.advanceTimersByTimeAsync(24 * hour);
+  expect(controller.status().shouldNotify).toBe(false);
   expect(backend.downloadUpdate).toHaveBeenCalledOnce();
   expect(await controller.revalidateForInstall()).toBe(true);
   expect(controller.installOnQuit()).toBe(true);
   expect(backend.quitAndInstall).toHaveBeenCalledWith(false, false);
+});
+
+it.each(["1.0.0", "0.1.1"])("requires explicit install for a major or marked important release %s", async (version) => {
+  const { controller, backend, listeners, fixture } = setup("auto", {}, version);
+  if (version === "0.1.1")
+    backend.checkForUpdates.mockImplementationOnce(async () => {
+      listeners.get("update-available")?.({ ...fixture.info, releaseName: "[important] v0.1.1" });
+    });
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(controller.status()).toMatchObject({ state: "downloaded", urgency: "important", shouldNotify: true });
+  expect(controller.shouldInstallOnQuit()).toBe(false);
+  expect(await controller.revalidateForInstall()).toBe(true);
+  expect(controller.installOnQuit()).toBe(false);
+  expect(controller.install()).toBe(true);
 });
 
 it("lets a manual check join a background check without consenting to a transfer", async () => {
@@ -389,7 +404,8 @@ it.each([true, false])("keeps only important automatic downloads prominent (impo
   });
   await vi.advanceTimersByTimeAsync(10_000);
   expect(notifications).toEqual([important]);
-  expect(controller.status()).toMatchObject({ state: "downloaded", shouldNotify: true });
+  expect(controller.status()).toMatchObject({ state: "downloaded", shouldNotify: important });
+  expect(controller.shouldInstallOnQuit()).toBe(!important);
 });
 
 it.each(["network", "unavailable"] as const)("retains the Nightly download failure reason (%s)", async (kind) => {

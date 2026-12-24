@@ -81,6 +81,7 @@ type ChannelAssetEntry = {
 };
 
 type ChannelEntry = {
+  important?: unknown;
   version?: unknown;
   tag?: unknown;
   desktop?: {

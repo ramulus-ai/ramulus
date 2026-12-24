@@ -811,7 +811,7 @@ it("restricts background updates to the current release line and explicit local 
 });
 
 it("stages only a signed and published patch, waits for idle and rejects withdrawal and replay", async () => {
-  const { cfg, instance, fetcher, manager, observation, bytes, version, dispatch, journal, previous } =
+  const { cfg, instance, fetcher, manager, observation, bytes, version, dispatch, journal, previous, channels } =
     desktopMaintenance("1.0.1");
   const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const key = keys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
@@ -851,6 +851,15 @@ it("stages only a signed and published patch, waits for idle and rejects withdra
   );
   expect(await poll()).toBeNull();
   envelope = signed(2);
+  fetcher
+    .mockImplementationOnce(async () => Response.json(envelope))
+    .mockImplementationOnce(async () =>
+      Response.json({
+        ...channels,
+        channels: { stable: { ...channels.channels.stable, important: true } },
+      }),
+    );
+  expect(await poll()).toBeNull();
   const offer = await poll();
   if (!offer) throw Error("Missing signed offer");
   const verify = vi.fn(async () => "approved" as const);

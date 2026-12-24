@@ -7849,7 +7849,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "updater.onQuit": "Se instalará al salir de Ramulus.",
   "updater.remindersOff": "Avisos desactivados para esta versión",
   "updater.collapse": "Contraer aviso de actualización",
-  "updater.autoHint": "Se descarga en segundo plano y se instala al salir.",
+  "updater.autoHint":
+    "Descargar en segundo plano e instalar al salir. Las actualizaciones importantes requieren confirmación.",
   "updater.notifyHint": "Busca actualizaciones en segundo plano. Tú decides cuándo descargar e instalar.",
   "updater.manualHint": "Buscar solo cuando lo solicites.",
   "updater.stableHint": "Versiones oficiales para el uso diario.",

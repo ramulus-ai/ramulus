@@ -7914,7 +7914,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "updater.onQuit": "Installation à la fermeture de Ramulus.",
   "updater.remindersOff": "Rappels désactivés pour cette version",
   "updater.collapse": "Réduire la notification",
-  "updater.autoHint": "Téléchargement en arrière-plan et installation à la fermeture.",
+  "updater.autoHint":
+    "Télécharger en arrière-plan et installer à la fermeture. Les mises à jour importantes nécessitent une confirmation.",
   "updater.notifyHint": "Vérification en arrière-plan. Vous choisissez quand télécharger et installer.",
   "updater.manualHint": "Recherche uniquement à votre demande.",
   "updater.stableHint": "Versions officielles pour un usage quotidien.",

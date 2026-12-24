@@ -71,14 +71,16 @@ export async function desktopPatch(
     previous,
   );
   if (previous?.policy.revision !== next.policy.revision) writeJson(path, next.envelope);
+  const channel = version.includes("-beta.") ? "beta" : "stable";
   const { hostPatch } = releaseSettings(next.policy, {
     platform,
-    channel: version.includes("-beta.") ? "beta" : "stable",
+    channel,
     version,
     bucket: (createHash("sha256").update(hostId).digest().readUInt32BE() * 100) / 2 ** 32,
   });
   if (!hostPatch || !isForwardPatch(version, hostPatch.version)) return null;
   const manifest = (await fetchJsonBounded(RAMULUS_URLS.channelsManifest, 8_000, 2 * 1024 ** 2)) as ChannelsManifest;
+  if (manifest.channels?.[channel]?.important === true) return null;
   const offer = selectChannelRelease(manifest, version, "desktop-host");
   if (
     offer?.kind !== "download" ||
