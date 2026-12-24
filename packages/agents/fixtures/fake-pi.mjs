@@ -93,6 +93,7 @@ const appendGoal = (goal) => {
 };
 let entryN = 0;
 let model = { id: "m1", provider: "prov", name: "M1", reasoning: true, contextWindow: 128000 };
+let thinkingLevel = "medium";
 const uiWaiting = new Map();
 let streaming = false;
 let abortId = null;
@@ -321,7 +322,7 @@ onFrames((frame) => {
       if (process.env.FAKE_PI_STATE_FAILURE) return fail(id, type, "get_state timed out");
       return respond(id, type, {
         model,
-        thinkingLevel: "medium",
+        thinkingLevel,
         isStreaming: streaming,
         isCompacting: false,
         steeringMode: "one-at-a-time",
@@ -352,8 +353,11 @@ onFrames((frame) => {
       if (frame.modelId !== "m1" && frame.modelId !== "m2")
         return fail(id, type, `Model not found: ${frame.provider}/${frame.modelId}`);
       model = { ...model, id: frame.modelId, provider: frame.provider };
+      thinkingLevel = process.env.FAKE_PI_M2_DEFAULT && model.id === "m2" ? process.env.FAKE_PI_M2_DEFAULT : "medium";
       return respond(id, type, model);
     case "set_thinking_level":
+      thinkingLevel = frame.level;
+      send({ type: "thinking_level_changed", level: thinkingLevel });
       return respond(id, type);
     case "prompt":
       if (frame.streamingBehavior === "followUp" && followUpBusyRemaining > 0) {

@@ -1328,6 +1328,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "copilot",
+    liveEffort: true,
     name: "GitHub Copilot CLI",
     command: "copilot",
     args: ["--acp", "--stdio"],
@@ -1659,6 +1660,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "grok",
+    liveEffort: true,
     name: "Grok Build",
     command: "grok",
     args: ["agent", "--no-leader", "stdio"],
@@ -1919,6 +1921,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "goose",
+    liveEffort: true,
     name: "Goose",
     command: "goose",
     args: ["acp"],
@@ -2230,6 +2233,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "deepseek-harness",
+    liveEffort: true,
     name: "DeepSeek Harness",
     command: "dsh",
     args: ["--profile", "acp"],
@@ -2980,6 +2984,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "codebuddy",
+    liveEffort: true,
     name: "CodeBuddy",
     command: "codebuddy",
     args: ["--acp"],

@@ -284,6 +284,182 @@ describe("Host agent wiring parity regressions", () => {
     });
   });
 
+  it("reports unconfirmed effort during startup and rechecks the setting before dispatch", async () => {
+    const adapter = createControlledAdapter("acp-demo", fullCaps);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const start = adapter.start;
+    const efforts: (string | null)[] = [];
+    adapter.start = async (options) => {
+      const session = await start(options);
+      session.configureModel = async (selection) => {
+        efforts.push(selection.effort);
+        return true;
+      };
+      await gate;
+      return session;
+    };
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      parentId: null,
+      executor: "acp-demo",
+      ...initial,
+      text: "First",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    try {
+      await until(() => adapter.sessions.length === 1);
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort: "high" });
+      expect(receipt.result?.effortEffect).toBe("unknown");
+    } finally {
+      release();
+    }
+    const session = await adapter.waitForSend(1);
+    expect(efforts).toEqual(["high"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+  });
+
+  it("serializes live session writes and reuses the last confirmed selection without a native turn ID", async () => {
+    const adapter = createControlledAdapter("pi", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: null, effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      executor: "pi",
+      parentId: null,
+      ...initial,
+      text: "Start",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const writes: unknown[] = [];
+    session.updateSessionEffort = async (effort, previous) => {
+      writes.push([previous.effort, effort]);
+      await gate;
+      return true;
+    };
+    const change = (effort: string) => cmd("agent.configure", { agentId, ...initial, effort });
+    const first = change("high");
+    await until(() => writes.length === 1);
+    const second = change("medium");
+    await until(() => host.repo.agent(agentId)?.effort === "medium");
+    expect(writes).toEqual([["low", "high"]]);
+    release();
+    expect((await first).result?.effortEffect).toBe("applied");
+    expect((await second).result?.effortEffect).toBe("applied");
+    expect(writes).toEqual([
+      ["low", "high"],
+      ["high", "medium"],
+    ]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    await cmd("agent.send", { agentId, mode: "queue", text: "Next", mentions: [] });
+    await until(() => session.sent.length === 2);
+    expect(adapter.sessions).toHaveLength(1);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it.each([false, true])("drains a late effort acknowledgement before the next prompt (lost=%s)", async (lost) => {
+    const adapter = createControlledAdapter("claude", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "m", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      executor: "claude",
+      parentId: null,
+      ...initial,
+      text: "Start",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1);
+    let release!: () => void;
+    const writes: string[] = [];
+    session.updateSessionEffort = async (effort) => {
+      writes.push(effort);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (lost) throw new Error("Lost acknowledgement");
+      return true;
+    };
+    const changes: unknown[] = [];
+    session.configureModel = async (next, previous) => {
+      changes.push([previous.effort, next.effort]);
+      return true;
+    };
+    const pending = cmd("agent.configure", { agentId, ...initial, effort: "high" });
+    await until(() => writes.length === 1);
+    const reverted = cmd("agent.configure", { agentId, ...initial });
+    await until(() => host.repo.agent(agentId)?.effort === "low");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    await cmd("agent.send", { agentId, mode: "queue", text: "Next", mentions: [] });
+    expect(session.sent).toHaveLength(1);
+    release();
+    expect((await pending).result?.effortEffect).toBe("unknown");
+    expect((await reverted).result?.effortEffect).toBe("deferred_to_next_turn");
+    await until(() => adapter.sessions.some((s) => s.sent.some((input) => input.text === "Next")));
+    expect(writes).toEqual(["high"]);
+    expect(changes).toEqual(lost ? [] : [["high", "low"]]);
+    if (lost) {
+      expect(session.closed).toBe(true);
+      expect(adapter.sessions[1]?.resumedFrom).toEqual(session.nativeRef());
+      expect(adapter.sessions[1]?.options.effort).toBe("low");
+    }
+    adapter.sessions.at(-1)?.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("preserves pending effort across late ACP settings and applies it before dispatch", async () => {
+    const adapter = createControlledAdapter("acp-demo", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      parentId: null,
+      executor: "acp-demo",
+      ...initial,
+      text: "First",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1, 1);
+    const changes: unknown[] = [];
+    session.configureModel = async (selection, previous) => {
+      changes.push({ selection, previous });
+      return true;
+    };
+    for (const effort of ["medium", null, "high"]) {
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort });
+      expect(receipt.result?.effortEffect).toBe("deferred_to_next_turn");
+    }
+    session.emit({ type: "session.model", model: "model-a", effort: "medium" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    expect(host.repo.agent(agentId)?.effort).toBe("high");
+    expect(changes).toEqual([]);
+    await cmd("agent.send", { agentId, mode: "queue", text: "Second", mentions: [] });
+    await adapter.waitForSend(1, 2);
+    expect(changes).toMatchObject([
+      {
+        selection: { model: "model-a", effort: "high" },
+        previous: { model: "model-a", effort: "medium" },
+      },
+    ]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
   it("routes background subagent permission.requested, question.requested, and request.cancelled after parent turn completes", async () => {
     const adapter = createControlledAdapter("claude", fullCaps);
     const { host, cmd, workspaceId } = await setupHost([adapter]);

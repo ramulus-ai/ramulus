@@ -159,8 +159,9 @@ Codex 以原生线程 ID 标识子任务。如果线程 ID 延迟返回，适配
 - **文本键。** `text.*`/`reasoning.*` 的键在单个流式条目内保持稳定：Codex 使用 item ID，Claude 使用 `<message id>:<content index>`，ACP 使用 `messageId` 或按段生成的键，Pi 使用 `<turn>:<message>:<content index>`。
 - **输入处理。** 适配器会将 `TurnInput.text` 与非图片附件摘要组合（`composeTurnText`），以原生方式发送多模态附件（Codex 使用 `localImage`，Claude Code 使用 `image` 与 PDF `document` 块，支持时 ACP 使用 `image` 与 `resource` 内容块，Pi 使用图片附件），并为 Codex 斜杠调用的 Skill 发送结构化的 `UserInput.skill` 输入。文件引用表现为 `@path` 或带引号的 `@"path with spaces"`；Host 也会保留其结构化元数据供 Workbench 文件查看器使用。
 - **原生默认值。** Codex 探测时结合 `config/read` 返回的模型和推理档位修正目录推荐值。配置的模型不在目录中时，不会选中其他模型。
-- **实时推理强度。** 当 Codex 声明支持 `step_model_switching` 且用户未禁用时，适配器为该会话启用此功能，并通过 `turn/settings/update` 更新后续步骤。适配器保留原生目录声明的 `max` 和 `ultra` 档位。
-- **模型选择。** Codex 在 `turn/start` 时应用模型与推理深度；Claude Code 应用会话局部标志配置；Pi 使用 `set_model` 与 `set_thinking_level`；OpenCode 使用 ACP 配置项，Gemini CLI 使用其原生 ACP 模型切换。若某项变更需要重新传递启动参数，适配器会在下一轮前恢复同一原生会话。
+- **实时推理强度。** 当 Codex 声明支持 `step_model_switching` 且用户未禁用时，适配器为该会话启用此功能，并通过 `turn/settings/update` 更新后续步骤。已经开始的推理沿用原档位。若探测超时，下次调整的强度将在下一轮开始时生效，届时适配器会恢复同一原生会话并重新探测。用户明确禁用或原生端不支持该方法时不会触发此类重试。
+- **模型选择。** Codex 在 `turn/start` 时应用模型和推理强度，保留原生目录声明的 `max` 和 `ultra` 档位。Claude Code 在首次发送消息前按模型声明的档位校准启动参数。Pi 在覆盖强度前读取模型的思考档位，恢复会话时也会检查配置中的默认值。ACP 适配器支持独立思考选项、与 Fast 合并的档位和成对的思考模型。Claude Code 和 Pi 可以在同一轮的步骤之间切换档位。OpenCode、Grok Build、GitHub Copilot、CodeBuddy、Goose 和 DeepSeek Harness 可通过原生 ACP 选项实现相同行为。其他 ACP 适配器在发送下一条消息前应用调整。只有在同一轮后续模型请求中确认新档位后，才能启用 `liveEffort`。需要更改启动参数时，适配器会恢复同一原生会话。
+- **ACP 思考强度。** 可用选项取决于 CLI 版本、账号和模型。自定义 Agent 可以单独提供思考开关，无需提供模型选择器。模型系列缺少独立的强度开关时，Ramulus 仅选择原生 Agent 列出的变体。后台探测会在原生端确认选中模型后再缓存档位。用户明确选择了提供商和模型时，Ramulus 会在启动 Copilot 时传入这项选择。Oh My Pi 有时确认了调整，推理时却仍沿用旧档位。因此在 CLI 支持恢复时，Host 会在下一条消息前恢复原会话。
 
 ## 权限模式
 

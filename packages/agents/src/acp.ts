@@ -53,6 +53,7 @@ import {
   acpCatalogWithDetails,
   type BooleanConfigOption,
   extractThoughtLevelOptions,
+  familyEffortSuffixes,
   fastSiblingBaseId,
   findFastConfig,
   findFastSiblingModelId,
@@ -137,7 +138,7 @@ import {
   writeAgyHooksJson,
 } from "./internal/library.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { matchWireModelId } from "./internal/model-match.ts";
+import { clampCanonicalEffort, matchWireModelId } from "./internal/model-match.ts";
 import {
   isMeaningfulGatewaySecret,
   readCodebuddySharedAuthSessionSync,
@@ -239,6 +240,8 @@ export interface AcpAgentConfig {
   catalogTimeoutMs?: number;
   loginTimeoutMs?: number;
   modelEffortOptions?: boolean;
+  /** Verified to read a changed thought selector between steps of one session/prompt. */
+  liveEffort?: boolean;
   /** Enable `modelEffortOptions` dynamically on probe when ACP advertises `thought_level` and clean probe teardown. */
   dynamicModelEffortOptions?: boolean;
   /**
@@ -409,6 +412,7 @@ const mergeOpenCodeAllowPermission = (env: NodeJS.ProcessEnv) => mergeOpenCodePe
 
 export const opencodeConfig: AcpAgentConfig = {
   id: "opencode",
+  liveEffort: true,
   name: "OpenCode",
   command: "opencode",
   args: ["acp"],
@@ -1804,6 +1808,7 @@ class AcpSession implements AgentSession {
   #legacyModels: JsonObject = {};
   #defaultModel: string | null = null;
   #defaultEffort: string | null = null;
+  #resumeOnEffortChange = false;
   #supportsImages = false;
   #supportsEmbeddedContext = false;
   #supportsSystemPrompt = false;
@@ -1917,6 +1922,15 @@ class AcpSession implements AgentSession {
       ...preLaunchArgs,
       ...baseConfigArgs,
       ...postLaunchArgs,
+      // Copilot can echo a provider/model as current in ACP before its inference engine
+      // has selected the provider. Bind an explicit BYOK model at process launch as well.
+      ...(!config.custom &&
+      config.id === "copilot" &&
+      options.model &&
+      /^[\w.][\w.-]*\//.test(options.model) &&
+      !options.extraArgs?.some((arg) => arg === "--model" || arg.startsWith("--model="))
+        ? ["--model", options.model]
+        : []),
       ...writableRootArgs,
       ...(options.extraArgs ?? []),
       ...(this.#scheduledOmpRead ? ["--no-tools", "--tools=read,grep,glob,ask"] : []),
@@ -2182,7 +2196,7 @@ class AcpSession implements AgentSession {
       return { results, complete: true };
     }
     const available = new Set(selectChoices(modelOption).map((c) => c.value));
-    const currentId = modelOption.currentValue;
+    const initialEfforts = extractThoughtLevelOptions(this.#configOptions);
     const deadline = Date.now() + options.maxBudgetMs;
     const batch: Record<string, ModelEffortOptions> = {};
     let batchCount = 0;
@@ -2203,10 +2217,10 @@ class AcpSession implements AgentSession {
         break;
       }
       if (!available.has(modelId)) continue;
-      if (modelId === currentId) {
-        const cur = extractThoughtLevelOptions(this.#configOptions);
-        results[modelId] = cur;
-        batch[modelId] = cur;
+      if (modelId === modelOption.currentValue) {
+        // An earlier iteration may already have moved the session to another model.
+        results[modelId] = initialEfforts;
+        batch[modelId] = initialEfforts;
         batchCount += 1;
         continue;
       }
@@ -2221,7 +2235,11 @@ class AcpSession implements AgentSession {
           remaining,
           `${this.#config.name} sweep ${modelId}`,
         );
-        if (res.configOptions) this.#configOptions = res.configOptions;
+        if (!res.configOptions || selectConfig(res.configOptions, "model")?.currentValue !== modelId) {
+          complete = false;
+          continue;
+        }
+        this.#configOptions = res.configOptions;
         const extracted = extractThoughtLevelOptions(this.#configOptions);
         results[modelId] = extracted;
         batch[modelId] = extracted;
@@ -2328,10 +2346,10 @@ class AcpSession implements AgentSession {
         } else if (!model && !hasModelSelector && catalog.sessionEfforts && models.length === 0) {
           // Session-level `thought_level` without an ACP `model` switcher (e.g. Hermes 0.23.x):
           // expose the configured default model with its session efforts pre-populated.
-          if (this.#config.sessionOnlyModel) {
+          if (this.#config.sessionOnlyModel || this.#config.custom) {
             const resolved = (await this.#config.resolveSessionModel?.(this.#env).catch(() => null)) ?? {
               id: "default",
-              label: "Default",
+              label: this.#config.custom ? this.#config.name : "Default",
             };
             if (catalog.sessionEfforts.supportsFast) hasFastTier = true;
             models = [
@@ -2634,6 +2652,12 @@ class AcpSession implements AgentSession {
       const init = await this.#initialize(30_000);
       const { agentCapabilities: caps } = init;
       initCaps = caps;
+      // OMP 19.8.14 acknowledges thinking changes but reuses the first prompt's effort
+      // on the provider request. Only recycle when the same native session can be restored.
+      this.#resumeOnEffortChange =
+        !this.#config.custom &&
+        this.executor === "omp" &&
+        Boolean(caps.loadSession || caps.sessionCapabilities?.resume);
       const lightweightFork = Boolean(forkFromId && forkOnly);
       const mcpServers: acp.McpServer[] =
         lightweightFork || this.#scheduledOmpRead
@@ -3229,8 +3253,24 @@ class AcpSession implements AgentSession {
           name: str(obj(m).name),
         }));
     const previousModel = option?.currentValue ?? str(this.#legacyModels.currentModelId);
+    // A session-only selector has no native model setter. Its synthetic default must never
+    // look like a model change or reset the remembered effort on each edit.
+    const sessionOnly =
+      !option &&
+      !Array.isArray(this.#legacyModels.availableModels) &&
+      (this.#config.sessionOnlyModel ||
+        (this.#config.custom && model === "default" && findThoughtConfig(this.#configOptions)));
     const matchCandidates = [...wireModelChoices.map((c) => c.value), ...(previousModel ? [previousModel] : [])];
-    const resolvedModel = model ? (matchWireModelId(model, matchCandidates) ?? model) : null;
+    // A native default can itself be one half of a base/thinking pair. Resolve an effort-only
+    // edit against that pair without turning the default into a persistent model override.
+    let resolvedModel = model && !sessionOnly ? (matchWireModelId(model, matchCandidates) ?? model) : null;
+    if (!sessionOnly && !model && this.#defaultModel && (resetEffort || effort || fast !== undefined)) {
+      resolvedModel = this.#defaultModel;
+      const base = thinkingSiblingBaseId(resolvedModel);
+      if (base && effort && canonicalizeEffort(effort) === "off" && wireModelChoices.some((c) => c.value === base)) {
+        resolvedModel = base;
+      }
+    }
 
     // Map canonical `(model, effort, fast)` onto sibling wire model IDs when the Agent separates
     // thinking (`<base>-thinking`) or Fast tier (`<base>-fast` / `<base>-highspeed`) as sibling models.
@@ -3287,8 +3327,20 @@ class AcpSession implements AgentSession {
     const modelSwitched = Boolean(targetWireModel && targetWireModel !== previousModel);
     const thinking = findThoughtConfig(this.#configOptions);
     const extractedThought = thinking ? extractThoughtLevelOptions([thinking]) : null;
+    const family = !thinking && option ? (targetWireModel ?? previousModel) : null;
+    const variants =
+      family && Array.isArray(this.#legacyModels.availableModels)
+        ? familyEffortSuffixes(
+            family,
+            new Set(this.#legacyModels.availableModels.map((m) => str(obj(m).modelId))),
+            new Set(wireModelChoices.map((choice) => choice.value)),
+          )
+        : [];
     if (!resetEffort || modelSwitched) {
-      this.#defaultEffort = extractedThought?.defaultEffort ?? null;
+      this.#defaultEffort =
+        extractedThought?.defaultEffort ??
+        variants.find((level) => `${family}-${level}` === this.#legacyModels.currentModelId) ??
+        null;
     }
 
     const thoughtHasFast = Boolean(thinking && thinking.type === "select" && thoughtOptionHasFastVariants(thinking));
@@ -3299,8 +3351,16 @@ class AcpSession implements AgentSession {
 
     if (targetEffort !== null) {
       if (!thinking) {
-        // Target model/adapter exposes no `thought_level` config option (e.g. inherited effort on
-        // cross-executor switch or non-thinking model); degrade gracefully without failing open.
+        // Some servers expose only a family selector plus concrete legacy model IDs.
+        // Never manufacture a model or apply an inherited effort to an unrelated model.
+        const level = clampCanonicalEffort(targetEffort, variants);
+        if (family && level) {
+          const modelId = `${family}-${level}`;
+          if (modelSwitched || modelId !== this.#legacyModels.currentModelId) {
+            await this.#conn.agent.request("session/set_model", { sessionId: this.#sessionId, modelId });
+            this.#legacyModels = { ...this.#legacyModels, currentModelId: modelId };
+          }
+        }
       } else if (thinking.type === "boolean") {
         const canonical = canonicalizeEffort(targetEffort);
         if (canonical && canonical !== "auto") {
@@ -3309,7 +3369,11 @@ class AcpSession implements AgentSession {
       } else {
         await this.#setConfig(
           thinking,
-          nativeEffortValue(thinking, targetEffort, thoughtHasFast ? fast : undefined),
+          nativeEffortValue(
+            thinking,
+            targetEffort,
+            thoughtHasFast ? (fast ?? (splitFastEffortToken(thinking.currentValue).fast || undefined)) : undefined,
+          ),
           "unsupported",
         );
       }
@@ -3341,14 +3405,13 @@ class AcpSession implements AgentSession {
       value,
     });
     if (
-      result.configOptions &&
-      !result.configOptions.some(
+      !result.configOptions?.some(
         (entry) => entry.id === option.id && entry.type === "boolean" && entry.currentValue === value,
       )
     ) {
       throw new AgentError(code, `${this.#config.name} did not apply option ${option.name}=${String(value)}`);
     }
-    if (result.configOptions) this.#configOptions = result.configOptions;
+    this.#configOptions = result.configOptions;
   }
 
   async #setConfig(
@@ -3986,12 +4049,52 @@ class AcpSession implements AgentSession {
     }
   }
 
+  async updateSessionEffort(effort: string): Promise<boolean> {
+    // A successful ACP write alone does not prove the running prompt reads the new setting.
+    // Do not switch models, variants or permission modes during a prompt.
+    if (
+      !this.#config.liveEffort ||
+      !this.#core.turnActive ||
+      this.#core.closing ||
+      this.#cancelling ||
+      this.#compacting ||
+      this.#applyingConfigCount
+    )
+      return false;
+    const option = findThoughtConfig(this.#configOptions);
+    if (!option || option.type !== "select") return false;
+    const target = splitFastEffortToken(effort).effort;
+    const fast = splitFastEffortToken(option.currentValue).fast;
+    const value = nativeEffortValue(option, target, fast);
+    // Match the catalog's handling of empty defaults and graded "enabled" options. The
+    // next-turn path can negotiate a fallback, but a live acknowledgement must be exact.
+    const resolved = extractThoughtLevelOptions([{ ...option, currentValue: value }]);
+    if (splitFastEffortToken(value).fast !== fast || resolved.defaultEffort !== target) return false;
+    this.#applyingConfigCount++;
+    try {
+      await withTimeout(this.#setConfig(option, value, "unsupported"), 4_000, "live reasoning effort");
+      return true;
+    } finally {
+      this.#applyingConfigCount--;
+    }
+  }
+
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
-    if (!selection.model && previous.model && !this.#defaultModel) return false;
+    const resumeForEffort = this.#resumeOnEffortChange && this.#turn > 0 && selection.effort !== previous.effort;
+    if (resumeForEffort && selection.effort) return false;
+    if (
+      !selection.model &&
+      previous.model &&
+      !this.#defaultModel &&
+      !this.#config.sessionOnlyModel &&
+      !(this.#config.custom && previous.model === "default" && findThoughtConfig(this.#configOptions))
+    )
+      return false;
     this.#applyingConfigCount += 1;
     try {
-      await this.#applyModel({ ...selection, model: selection.model ?? this.#defaultModel }, true);
-      return true;
+      await this.#applyModel(selection, true);
+      // A reset has to restore the saved default before closing the old process.
+      return !resumeForEffort;
     } catch (error) {
       if (this.#proc.hasExited || this.#conn.signal.aborted) {
         throw transportLost(this.#config.name, this.#proc.stderrTail(300) || errorMessage(error));

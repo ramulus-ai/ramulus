@@ -506,6 +506,43 @@ describe("Custom ACP Agent factory & handshake tester", () => {
     expect(readiness.probeFailure).toBeUndefined();
   });
 
+  it("keeps a session-only thinking toggle usable on custom Agents without a model selector", async () => {
+    const dir = await makeTempDir("ramulus-custom-effort-");
+    const log = join(dir, "frames.jsonl");
+    const adapter = createCustomAcpAdapter(sampleDef, {
+      env: {
+        PATH: process.env.PATH,
+        HOME: dir,
+        MY_CUSTOM_KEY: "fixture",
+        FAKE_LOG: log,
+        FAKE_ACP_DELETE: "1",
+        FAKE_ACP_EFFORT_ONLY: "1",
+        FAKE_ACP_EFFORT_ID: "enableThinking",
+      },
+    });
+    expect((await adapter.probe()).models).toMatchObject([
+      { id: "default", isDefault: true, efforts: ["off", "on"], defaultEffort: "off" },
+    ]);
+    const initial = { model: "default", effort: "on" };
+    const session = await adapter.start({ ...initial, cwd: dir, permissionMode: "ask" });
+    try {
+      expect(await session.configureModel?.({ model: null, effort: null }, initial)).toBe(true);
+      const frames = (await readFile(log, "utf8"))
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).in);
+      expect(frames.some((frame) => frame?.method === "session/set_model")).toBe(false);
+      expect(
+        frames.filter((frame) => frame?.method === "session/set_config_option").map((frame) => frame.params),
+      ).toEqual([
+        { sessionId: "sess-1", configId: "enableThinking", type: "boolean", value: true },
+        { sessionId: "sess-1", configId: "enableThinking", type: "boolean", value: false },
+      ]);
+    } finally {
+      await session.close();
+    }
+  });
+
   it("dynamically enables modelEffortOptions on Custom ACP agents advertising thought_level + session/delete", async () => {
     const adapter = createCustomAcpAdapter(
       CustomAcpAgent.parse({

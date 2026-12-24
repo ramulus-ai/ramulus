@@ -34,6 +34,7 @@ import {
   type ToolKind,
   type TurnInput,
 } from "@ramulus/core";
+import { parse as parseYaml } from "yaml";
 import {
   buildApprovalRiskView,
   extractApprovalCommand,
@@ -392,6 +393,22 @@ function resolvePiAgentDir(env: NodeJS.ProcessEnv): string {
   );
 }
 
+async function readPiDefaultThinkingLevel(agentDir: string): Promise<string | null> {
+  // Pi 1.11 migrates settings.json to config.yml. A resumed session's get_state can still
+  // contain its last explicit override, even after selecting the same model again.
+  const yaml = await readFile(join(agentDir, "config.yml"), "utf8").catch(() => null);
+  try {
+    const settings =
+      yaml === null
+        ? JSON.parse(await readFile(join(agentDir, "settings.json"), "utf8"))
+        : parseYaml(yaml, { maxAliasCount: 0, logLevel: "silent" });
+    const level = str(obj(settings).defaultThinkingLevel).trim();
+    return PI_THINKING_LEVELS.some((value) => value === level) ? level : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readConfiguredPiProviders(
   env: NodeJS.ProcessEnv,
   catalogProviders: readonly string[],
@@ -412,23 +429,11 @@ async function readConfiguredPiProviders(
   const modelsJson = new Set<string>();
   const modelsJsonBaseUrls = new Map<string, string>();
   const envProviders = new Set<string>();
-  let defaultThinkingLevel: string | null = null;
-
-  const [rawAuth, rawModels, rawSettings] = await Promise.all([
+  const [rawAuth, rawModels, defaultThinkingLevel] = await Promise.all([
     readFile(join(agentDir, "auth.json"), "utf8").catch(() => null),
     readFile(join(agentDir, "models.json"), "utf8").catch(() => null),
-    readFile(join(agentDir, "settings.json"), "utf8").catch(() => null),
+    readPiDefaultThinkingLevel(agentDir),
   ]);
-
-  if (rawSettings) {
-    try {
-      const parsed = obj(JSON.parse(rawSettings));
-      const level = str(parsed.defaultThinkingLevel).trim();
-      if (level) defaultThinkingLevel = level;
-    } catch {
-      // Ignore malformed settings.json
-    }
-  }
 
   if (rawAuth) {
     try {
@@ -1033,6 +1038,7 @@ class PiSession implements AgentSession {
   #lastRetryError: string | null = null;
   #contextWindow: number | null = null;
   #defaultThinkingLevel: string | null = null;
+  readonly #agentDir: string;
   #availableModels: JsonObject[] | null = null;
   #catalogCache: { get(): JsonObject[] | null; set(models: JsonObject[]): void } | null = null;
   #activeModel: JsonObject | null = null;
@@ -1073,6 +1079,7 @@ class PiSession implements AgentSession {
     fastTier: PiFastTierStage | null = null,
   ) {
     this.#options = options;
+    this.#agentDir = resolvePiAgentDir(env);
     this.#launchedPermissionMode = options.permissionMode;
     this.#fastTier = fastTier;
     this.#catalogCache = catalogCache;
@@ -1134,16 +1141,15 @@ class PiSession implements AgentSession {
         this.#core.setNativeId(sessionId);
         return;
       }
-      await this.#applyModel(this.#options.model, this.#options.effort);
+      await this.#selectModel(this.#options.model);
       // Pipeline the initial state and command catalog. A fresh Pi ID can still be in memory only.
-      const [state, commandsRes] = await Promise.all([
+      const [state, commandsRes, configuredLevel] = await Promise.all([
         this.#channel.command({ type: "get_state" }),
         this.#channel.command({ type: "get_commands" }, 10_000).catch(() => null),
+        resumeId ? readPiDefaultThinkingLevel(this.#agentDir) : null,
       ]);
-      const stateModel = obj(state.model);
-      if (Object.keys(stateModel).length > 0) this.#activeModel = stateModel;
-      this.#contextWindow = num(stateModel.contextWindow);
-      this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
+      this.#captureModelDefaults(state);
+      if (configuredLevel) this.#defaultThinkingLevel = configuredLevel;
       const sessionId = str(state.sessionId);
       if (!sessionId) throw new AgentError("protocol_error", "Pi did not return a session ID");
       if (fork && resumeId && sessionId === resumeId) {
@@ -1152,6 +1158,7 @@ class PiSession implements AgentSession {
       if (resumeId && !fork && !sessionId.startsWith(resumeId) && sessionId !== resumeId) {
         throw new AgentError("session_expired", `Pi opened a different session (${sessionId})`);
       }
+      await this.#applyEffort(this.#options.effort);
       const sessionFile = str(state.sessionFile);
       if (!resumeId && sessionFile && state.messageCount === 0) {
         this.#pendingSession = { id: sessionId, file: sessionFile };
@@ -1217,7 +1224,15 @@ class PiSession implements AgentSession {
     }
   }
 
-  async #applyModel(model: string | null, effort: string | null): Promise<void> {
+  #captureModelDefaults(state: JsonObject): void {
+    // Read immediately after model selection, before any override or its thinking_level_changed echo.
+    const model = obj(state.model);
+    if (Object.keys(model).length > 0) this.#activeModel = model;
+    this.#contextWindow = num(model.contextWindow);
+    this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
+  }
+
+  async #selectModel(model: string | null): Promise<void> {
     if (model) {
       const trimmed = model.trim();
       const slashIdx = trimmed.indexOf("/");
@@ -1309,47 +1324,46 @@ class PiSession implements AgentSession {
         }
       }
     }
-    if (effort) {
+  }
+
+  async #applyEffort(effort: string | null, timeoutMs?: number): Promise<boolean> {
+    if (effort && this.#activeModel?.reasoning !== false) {
       const supportedLevels =
         this.#activeModel && this.#activeModel.reasoning === true ? derivePiThinkingLevels(this.#activeModel) : null;
       const level = piWireThinkingLevel(effort, supportedLevels);
       if (level) {
         try {
-          await this.#channel.command({ type: "set_thinking_level", level });
+          await this.#channel.command({ type: "set_thinking_level", level }, timeoutMs);
+          return true;
         } catch (error) {
           if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(400));
           throw new AgentError("unsupported", `Pi cannot set thinking level ${effort}: ${errorMessage(error)}`);
         }
       }
     }
+    return false;
+  }
+
+  async updateSessionEffort(effort: string): Promise<boolean> {
+    if (!this.#core.turnActive || this.#core.closing || this.#cancelling) return false;
+    return this.#applyEffort(effort, 4_000);
   }
 
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
     if (!selection.model && previous.model) return false;
     const modelChanged = selection.model !== previous.model;
     const effortChanged = selection.effort !== previous.effort;
-    let targetEffort: string | null = null;
     if (modelChanged) {
-      // Pi's `setModel()` internally resets `thinkingLevel` via `_getThinkingLevelForModelSwitch()`.
-      // Re-apply an explicit effort whenever the model changes, and leave `null` untouched so Pi's
-      // model default applies instead of forcing `"off"`.
-      targetEffort = selection.effort ?? null;
+      await this.#selectModel(selection.model);
+      this.#captureModelDefaults(await this.#channel.command({ type: "get_state" }));
+      await this.#applyEffort(selection.effort);
     } else if (effortChanged) {
-      const wantAuto = selection.effort !== null && canonicalizeEffort(selection.effort) === "auto";
-      targetEffort = selection.effort === null || wantAuto ? this.#defaultThinkingLevel : selection.effort;
+      const reset = selection.effort === null || canonicalizeEffort(selection.effort) === "auto";
+      if (reset && !this.#defaultThinkingLevel) return false;
+      await this.#applyEffort(reset ? this.#defaultThinkingLevel : selection.effort);
     }
-    await this.#applyModel(modelChanged ? selection.model : null, targetEffort);
     if (this.#fastTier && selection.fast !== previous.fast) {
       await writeFile(this.#fastTier.statePath, selection.fast === true ? "fast\n" : "off\n", { mode: 0o600 });
-    }
-    if (modelChanged) {
-      const state = await this.#channel.command({ type: "get_state" });
-      const stateModel = obj(state.model);
-      if (Object.keys(stateModel).length > 0) this.#activeModel = stateModel;
-      this.#contextWindow = num(stateModel.contextWindow);
-      if (!selection.effort || canonicalizeEffort(selection.effort) === "auto") {
-        this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
-      }
     }
     return true;
   }
@@ -2453,11 +2467,6 @@ class PiSession implements AgentSession {
           this.#lastSessionName = nextName;
           this.#core.emit({ type: "session.title", title: nextName, source: "native" });
         }
-        return;
-      }
-      case "thinking_level_changed": {
-        const nextLevel = str(frame.level).trim();
-        if (nextLevel) this.#defaultThinkingLevel = nextLevel;
         return;
       }
       case "agent_settled":

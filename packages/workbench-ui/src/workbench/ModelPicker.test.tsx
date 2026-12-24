@@ -308,6 +308,9 @@ describe("<ModelChip> & ModelPopover", () => {
     expect(document.querySelector(".mv-trigger-sub .mv-def-pill")).toBeNull();
     expect(screen.getByText("切换模型")).toBeTruthy();
     expect(screen.getByText("默认档位")).toBeTruthy();
+    fireEvent.click(document.querySelector(".mv-trigger")!);
+    expect(screen.queryByRole("button", { name: "使用 Agent 默认模型" })).toBeNull();
+    expect(screen.getAllByRole("menuitemradio", { checked: true })).toHaveLength(1);
   });
 
   it("returns to native even with a populated catalog and keeps raw defaults for Fast", () => {
@@ -318,7 +321,11 @@ describe("<ModelChip> & ModelPopover", () => {
     fireEvent.click(document.querySelector(".effort-fast")!);
     expect(onPick).toHaveBeenLastCalledWith({ model: "gemini-4-hydrogen", effort: null, fast: true });
     fireEvent.click(document.querySelector(".mv-trigger")!);
-    fireEvent.click(screen.getByRole("button", { name: "Use Agent default" }));
+    const reset = screen.getByRole("button", { name: "Use Agent default" });
+    expect(reset.closest(".mv-head")).not.toBeNull();
+    expect(reset.hasAttribute("aria-pressed")).toBe(false);
+    expect(screen.queryByText("Use Agent default")).toBeNull();
+    fireEvent.click(reset);
     expect(onPick).toHaveBeenLastCalledWith({ model: null, effort: null, fast: false });
   });
 

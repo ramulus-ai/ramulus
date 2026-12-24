@@ -120,7 +120,9 @@ let miniMaxGoal = null;
 let model = process.env.FAKE_ACP_AGY_STYLE ? "gemini-4-neon" : "m1";
 const defaultEffort = process.env.FAKE_ACP_AGY_STYLE ? "high" : process.env.FAKE_ACP_EMPTY_EFFORT ? "" : "low";
 let effort = defaultEffort;
-const effortId = () => (process.env.FAKE_ACP_AGY_STYLE ? "thought_level" : model === "m1" ? "m1-effort" : "m2-effort");
+const effortId = () =>
+  process.env.FAKE_ACP_EFFORT_ID ??
+  (process.env.FAKE_ACP_AGY_STYLE ? "thought_level" : model === "m1" ? "m1-effort" : "m2-effort");
 const agyAvailableModels = [
   { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
   { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
@@ -131,7 +133,7 @@ const agyAvailableModels = [
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
   { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
 ];
-const configOptions = () =>
+const modelOptions = () =>
   process.env.FAKE_ACP_AGY_STYLE
     ? [
         {
@@ -193,6 +195,7 @@ const configOptions = () =>
                     group: "m2",
                     name: "M2",
                     options: [
+                      ...(process.env.FAKE_ACP_EFFORT_ID ? [{ value: "low", name: "Low" }] : []),
                       { value: "medium", name: "Medium" },
                       { value: "high", name: "High" },
                     ],
@@ -238,6 +241,14 @@ const configOptions = () =>
             ]
           : []),
       ];
+
+const configOptions = () => {
+  if (process.env.FAKE_ACP_FAMILY_ONLY) return modelOptions().filter((entry) => entry.id === "model");
+  if (process.env.FAKE_ACP_EFFORT_ONLY) {
+    return [{ id: effortId(), name: "Thinking", type: "boolean", currentValue: effort === "on" }];
+  }
+  return modelOptions();
+};
 
 if (process.env.DSH_PERMISSION_MODE !== undefined || process.env.OPENCODE_CONFIG_CONTENT !== undefined) {
   log({
@@ -1573,6 +1584,10 @@ onFrames((frame) => {
     case "session/close":
       if (process.env.FAKE_ACP_CLOSE_ERROR) return error(id, -32603, "Close failed");
       return result(id, {});
+    case "session/set_model":
+      if (!process.env.FAKE_ACP_FAMILY_ONLY || !agyAvailableModels.some((m) => m.modelId === params.modelId))
+        return error(id, -32602, "Unknown variant");
+      return result(id, {});
     case "session/set_mode":
       if (process.env.FAKE_ACP_MODE_ECHO) {
         update({
@@ -1587,7 +1602,13 @@ onFrames((frame) => {
           model = params.value;
           effort = model === "m1" ? defaultEffort : "medium";
         } else if (params.configId === effortId()) {
-          effort = params.value;
+          if (process.env.FAKE_ACP_EFFORT_ONLY) {
+            if (params.type !== "boolean" || typeof params.value !== "boolean")
+              return error(id, -32602, "Expected boolean");
+            effort = params.value ? "on" : "off";
+          } else {
+            effort = params.value;
+          }
         } else if (process.env.FAKE_MINIMAX && params.configId === "permissionMode") {
           miniMaxPermission = params.value;
         } else if (process.env.FAKE_ACP_COPILOT_PERMS && params.configId === "allow_all") {
