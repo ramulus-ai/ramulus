@@ -4184,7 +4184,14 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
   ];
 
   return {
-    host: { id: "local", name: "这台 Mac", kind: "local", status: "online", version: "0.0.0-fixture" },
+    host: {
+      id: "local",
+      compatibility: { protocol: 1, minClientProtocol: 1, features: ["preferences-v1", "companion-model-pins-v1"] },
+      name: "这台 Mac",
+      kind: "local",
+      status: "online",
+      version: "0.0.0-fixture",
+    },
     executors: executors(now),
     ...wm,
     agents: list,
