@@ -856,9 +856,9 @@ describe("Conversation stream surface", () => {
     expect(jumpDock?.querySelector(".jump.is-live")).toBeNull();
     expect(jumpDock?.querySelector(".jump.is-att .jump-caption")?.textContent).toBe("待审批 · 前往处理");
 
-    // Live execution row renders the living presence beacon / mark, elapsed timer and activity label.
+    // Waiting uses the same icon slot, with a static glyph and elapsed timer.
     const liveRow = document.querySelector(".live");
-    expect(liveRow).toBeTruthy();
+    expect(liveRow?.querySelector(".live-mark .ti-waiting:not(.is-live)")).toBeTruthy();
     expect(liveRow?.querySelector(".el")).toBeTruthy();
 
     // Settled turn's plan is archived inside the collapsed ProcessGroup (showing its digest),
@@ -1014,6 +1014,7 @@ describe("Conversation stream surface", () => {
     // Hold the Host response until the pending state has actually been inspected.
     await waitFor(() => {
       expect(document.querySelector('.m.user[data-optimistic="true"]')).toBeTruthy();
+      expect(document.querySelector('.live[data-optimistic="true"] .live-mark .ti-sending')).toBeTruthy();
       expect(document.querySelector('.live[data-optimistic="true"] .el')?.textContent).toBe("0s");
     });
 
@@ -1252,7 +1253,7 @@ describe("Conversation stream surface", () => {
     client.dispose();
   });
 
-  it("keeps the orbital .live-mark persistent across live phase switches without halo resets or cadence bars", () => {
+  it("keeps the live icon slot stable without a halo across thinking and tool phases", () => {
     const agent: Agent = {
       id: "a-live-phase",
       workspaceId: "w-1",
@@ -1377,14 +1378,12 @@ describe("Conversation stream surface", () => {
       </I18nProvider>,
     );
 
-    const mark1 = container.querySelector(".live-mark");
-    const halo1 = container.querySelector(".live-halo");
     const activity = container.querySelector(".live-activity");
-    const iconSlot = container.querySelector(".live-ti-swap");
-    expect(mark1).toBeTruthy();
-    expect(halo1).toBeTruthy();
+    const iconSlot = container.querySelector(".live-mark");
+    expect(iconSlot).toBeTruthy();
+    expect(container.querySelector(".live-halo")).toBeNull();
     expect(container.querySelector(".live-cadence")).toBeNull();
-    expect(container.querySelector(".live-ti-swap .ti-think")).toBeTruthy();
+    expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
     expect(container.querySelectorAll(".live .ti-think > .ti-layer > svg")).toHaveLength(3);
 
     vi.useFakeTimers();
@@ -1406,17 +1405,15 @@ describe("Conversation stream surface", () => {
       const toolRow = container.querySelector('.proc-body .tool-wrap[data-find-entry="tc1"]');
       expect(toolRow).toBeTruthy();
       // The settled phase holds briefly instead of flipping on every raw activity change.
-      expect(container.querySelector(".live-ti-swap .ti-think")).toBeTruthy();
+      expect(container.querySelector(".live-mark .ti-think")).toBeTruthy();
       act(() => {
         vi.advanceTimersByTime(LIVE_MIN_DWELL_MS);
       });
 
-      // Outer orbital mark and breathing halo stay mounted in place while inner icon transitions smoothly.
-      expect(container.querySelector(".live-mark")).toBe(mark1);
-      expect(container.querySelector(".live-halo")).toBe(halo1);
+      expect(container.querySelector(".live-halo")).toBeNull();
       expect(container.querySelector(".live-activity")).toBe(activity);
-      expect(container.querySelector(".live-ti-swap")).toBe(iconSlot);
-      expect(container.querySelector(".live-ti-swap .ti-read")).toBeTruthy();
+      expect(container.querySelector(".live-mark")).toBe(iconSlot);
+      expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
       expect(toolRow?.querySelectorAll(".ti-read.is-live > .ti-layer > svg")).toHaveLength(4);
       expect(toolRow?.querySelectorAll(".shine")).toHaveLength(1);
       // Duplicate tool title in `.live-detail` is suppressed because tc1 is already shown in the timeline above.
@@ -1438,7 +1435,7 @@ describe("Conversation stream surface", () => {
       act(() => {
         vi.advanceTimersByTime(LIVE_IDLE_GRACE_MS - 1);
       });
-      expect(container.querySelector(".live-ti-swap .ti-read")).toBeTruthy();
+      expect(container.querySelector(".live-mark .ti-read")).toBeTruthy();
       expect(activity?.querySelector(".live-detail")).toBeNull();
       act(() => {
         vi.advanceTimersByTime(1);
@@ -1545,14 +1542,16 @@ describe("Conversation stream surface", () => {
 
       renderItems([...idleItems, reply]);
       const replyStatus = screen.getByRole("status", { name: "正在回复" });
+      expect(replyStatus.querySelector(".live-mark")).toBe(iconSlot);
       expect(replyStatus.querySelector(".live-digest, .el, .shine")).toBeNull();
 
       const finalItems = [...idleItems, { ...reply, streaming: false }];
       renderItems(finalItems);
       const workingStatus = screen.getByRole("status", { name: "正在思考" });
       expect(workingStatus).toBe(replyStatus);
-      expect(workingStatus.querySelector(".live-mark")).toBe(mark1);
-      expect(workingStatus.querySelector(".live-ti-swap .ti-think.is-live")).toBeTruthy();
+      expect(workingStatus.querySelector(".live-mark")).toBe(iconSlot);
+      expect(workingStatus.querySelector(".live-halo")).toBeNull();
+      expect(workingStatus.querySelector(".live-mark .ti-think.is-live")).toBeTruthy();
       expect(workingStatus.querySelector(".live-digest")?.textContent).toContain("1 步");
       expect(workingStatus.querySelector(".el")?.textContent).toBeTruthy();
       const response = container.querySelector('[data-msg-entry-id="reply"]');
@@ -1615,13 +1614,12 @@ describe("Conversation stream surface", () => {
       /\.activity-stack\s*>\s*\.m\.tight:not\(:last-child\)\s*:is\(\.act-body,\s*\.think-peek\)\s*\{\s*border-left-color:\s*transparent;\s*\}/,
     );
 
-    // 24px live status circle (.live-mark / .live-beacon) centers on the same 7.5px spine axis (-4.5 + 24/2 = 7.5)
-    for (const selector of [".live-mark", ".live-beacon"]) {
-      const block = threadCss.match(new RegExp(`\\${selector}\\s*\\{[^}]+\\}`))?.[0] ?? "";
-      const width = Number(block.match(/width:\s*([\d.]+)px;/)?.[1]);
-      const marginLeft = Number(block.match(/margin-left:\s*(-?[\d.]+)px;/)?.[1]);
-      expect(marginLeft + width / 2).toBe(7.5);
-    }
+    // The 24px live status slot centers on the same 7.5px spine axis (-4.5 + 24/2 = 7.5).
+    const mark = threadCss.match(/\.live-mark\s*\{[^}]+\}/)?.[0] ?? "";
+    const width = Number(mark.match(/width:\s*([\d.]+)px;/)?.[1]);
+    const marginLeft = Number(mark.match(/margin-left:\s*(-?[\d.]+)px;/)?.[1]);
+    expect(marginLeft + width / 2).toBe(7.5);
+    expect(mark).not.toContain("background");
   });
 
   it("renders live thinking peek lines inside .think-peek-lines and swaps cleanly to .act-body when expanded", async () => {
@@ -2335,6 +2333,8 @@ describe("Conversation stream surface", () => {
     // Live retrying strip renders attempt count and upstream reason.
     const live = container.querySelector('.live[data-kind="retrying"]');
     expect(live).toBeTruthy();
+    expect(live?.querySelector(".live-mark .ti-waiting.is-live")).toBeTruthy();
+    expect(live?.querySelector(".live-halo")).toBeNull();
     expect(live?.textContent).toContain("Retrying (2/4)");
     expect(live?.textContent).toContain("Upstream 529 overloaded");
 

@@ -3850,13 +3850,8 @@ button.compact-pill:active {
   color: var(--text);
   font-weight: 500;
 }
-/* Living execution stage: persistent orbital presence mark, gentle icon crossfade,
-   quiet activity ticker, silk-soft luminance sweep and smooth log-tail disclosure.
-   Offset -4.5px so the 24px halo/beacon centers on the same 7.5px spine as `.act-ico`,
-   `.act-body`, `.proc-body`, `.think-peek` and `.activity-stack` connectors.
-   Under reduced motion, loops pause while keeping crisp static/color state feedback. */
+/* Center the 24px status icon slot on the activity spine at 7.5px. */
 .live-mark {
-  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3866,11 +3861,8 @@ button.compact-pill:active {
   flex: none;
   color: var(--status-running);
 }
-.live-ti-swap {
-  position: relative;
-  z-index: 1;
-  display: inline-grid;
-  place-items: center;
+.live-glyph {
+  display: grid;
 }
 @keyframes live-icon-fade {
   from {
@@ -3881,30 +3873,6 @@ button.compact-pill:active {
     opacity: 1;
     transform: scale(1);
   }
-}
-.live-halo {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: color-mix(in oklab, var(--status-running) 11%, transparent);
-  pointer-events: none;
-}
-.live-ti {
-  position: relative;
-  z-index: 1;
-}
-.live-beacon {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  margin-left: -4.5px;
-  flex: none;
-  border-radius: 50%;
-  color: var(--status-attention);
-  background: color-mix(in oklab, var(--status-attention) 12%, transparent);
 }
 .live .live-activity {
   display: inline-flex;
@@ -3926,7 +3894,6 @@ button.compact-pill:active {
 .conv[data-executing="false"] .ti.is-live,
 .conv[data-executing="false"] .ti.is-live > .ti-layer,
 .conv[data-executing="false"] .tool-ico[data-running="true"]::after,
-.conv[data-executing="false"] .live-halo,
 .conv[data-executing="false"] .todo li.cur .bx-pulse,
 .conv[data-executing="false"] .stopb::before {
   animation: none;
@@ -3982,17 +3949,12 @@ button.compact-pill:active {
 .live[data-kind="replying"] b {
   color: var(--secondary);
 }
+.live[data-s="waiting"] .live-mark,
 .live[data-kind="retrying"] .live-mark {
   color: var(--status-attention);
 }
-.live[data-kind="retrying"] .live-halo {
-  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
-}
 .live[data-kind="retrying"] b {
   color: var(--status-attention);
-}
-.live[data-kind="replying"] .live-halo {
-  display: none;
 }
 @container pane (max-width: 540px) {
   .live-digest,
@@ -4347,12 +4309,8 @@ button.compact-pill:active {
   white-space: pre;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .live-ti-swap > .live-glyph {
-    display: grid;
+  .live[data-s="running"] .live-glyph {
     animation: live-icon-fade var(--motion-overlay) var(--ease-standard);
-  }
-  .live-halo {
-    animation: live-halo-breathe 4.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
   }
   .live[data-s="running"] .live-activity > b,
   .live-digest {
@@ -4396,17 +4354,6 @@ button.compact-pill:active {
   }
   50% {
     transform: translateY(-1.5px) rotate(2.5deg) scale(1.05);
-  }
-}
-@keyframes live-halo-breathe {
-  0%,
-  100% {
-    transform: scale(0.97);
-    opacity: 0.7;
-  }
-  50% {
-    transform: scale(1.02);
-    opacity: 1;
   }
 }
 @keyframes live-activity-fade {
@@ -8113,7 +8060,7 @@ section[data-activity] {
   .decided[data-fresh="true"] > .i,
   .live,
   .live-mark,
-  .live-ti-swap,
+  .live-glyph,
   .md-block-enter,
   .stream-ink,
   .stream-ink-el,
