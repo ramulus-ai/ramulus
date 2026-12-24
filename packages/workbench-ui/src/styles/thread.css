@@ -4651,7 +4651,8 @@ button.compact-pill:active {
 }
 .jump-dock[data-visible="true"] > .jump-target {
   opacity: 1;
-  visibility: visible;
+  /* Inactive tabs hide before content-visibility skips their layout. */
+  visibility: inherit;
   pointer-events: auto;
   transform: none;
   transition-delay: 0s;
