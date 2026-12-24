@@ -20,6 +20,18 @@ describe("Desktop update attempt persistence", () => {
     await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
   });
 
+  it("never inherits network consent from local upgrades and revokes it when local upgrades stop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ramulus-patches-"));
+    tempDirs.push(dir);
+    const merge = (patch: unknown) => mergeDesktopShellPreferences(loadDesktopShellPreferences(dir), patch).prefs;
+    expect(merge({ autoUpgradeLocalHost: true, silentHostPatches: "yes" }).silentHostPatches).toBeUndefined();
+    await saveDesktopShellPreferences(dir, merge({ silentHostPatches: true }));
+    expect(loadDesktopShellPreferences(dir).silentHostPatches).toBe(true);
+    expect(merge({ silentHostPatches: false }).silentHostPatches).toBeUndefined();
+    await saveDesktopShellPreferences(dir, merge({ autoUpgradeLocalHost: false }));
+    expect(merge({ autoUpgradeLocalHost: true }).silentHostPatches).toBeUndefined();
+  });
+
   it("keeps the validated Nightly install record local, private, and readable after restart", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ramulus-update-history-"));
     tempDirs.push(dir);

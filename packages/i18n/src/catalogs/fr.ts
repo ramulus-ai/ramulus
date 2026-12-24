@@ -4307,7 +4307,10 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.deferredSkipped": "Aucun redémarrage planifié — le Host local est déjà à jour ou en pause pour cette version.",
   "host.autoUpgrade": "Mettre à niveau automatiquement le Host local lorsqu’il est inactif",
   "host.autoUpgradeDesc":
-    "Passer à la version plus récente déjà installée une fois les agents et les tâches de fond terminés. Les téléchargements demandent confirmation.",
+    "Passer à la version plus récente déjà installée une fois les agents et les tâches de fond terminés.",
+  "host.silentPatches": "Télécharger automatiquement les correctifs de Host",
+  "host.silentPatchesDesc":
+    "Installe les correctifs vérifiés au repos. Le mode manuel ou la mise en pause des mises à jour bloque le téléchargement automatique.",
   "host.autoUpgradeFailed":
     "La mise à niveau automatique ne s’est pas terminée : {reason}. Vous pouvez réessayer manuellement ci-dessous.",
   "host.autoUpgradeDismissed":

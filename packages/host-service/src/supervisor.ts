@@ -18,6 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import type { HostMaintenanceOperation, HostMaintenanceReview } from "@ramulus/core";
+import { desktopPatch, patchConsent, samePatch } from "./desktop-patches.ts";
 import type {
   LocalHostAction,
   LocalHostAutoUpgradeState,
@@ -353,6 +354,7 @@ class Supervisor {
   private autoUpgradeWatch: boolean;
   private buildWatchTimer: ReturnType<typeof setInterval> | null = null;
   private buildWatchInFlight = false;
+  private nextPatchCheck = 0;
   private activeAutoUpgradeKey: string | null = null;
   private activeAutoUpgradeStartedAt: number | null = null;
   private recentCrashTimestamps: number[] = [];
@@ -412,7 +414,7 @@ class Supervisor {
     const handoff = !!selection || supervisorRevision !== this.startupSupervisorRevision;
     const context: RestartContext = {
       reason: op.action === "restart" ? "operator" : "build_outdated",
-      trigger: "operator",
+      trigger: target.automatic ? "auto" : "operator",
       targetRevisionKey: computeUpgradeRevisionKey(build.revision, supervisorRevision),
       ...(selection ? { selection } : {}),
       ...(op.action !== "restart" ? { maintenanceVersion: op.version } : {}),
@@ -863,7 +865,13 @@ class Supervisor {
           this.startupSupervisorRevision &&
           currentSupervisorRev !== this.startupSupervisorRevision,
       );
-      if (!hostOutdated && !supervisorOutdated) return;
+      if (!hostOutdated && !supervisorOutdated) {
+        if (this.config.desktopEntry && owned.idleReservation && Date.now() >= this.nextPatchCheck) {
+          this.nextPatchCheck = Date.now() + 15 * 60_000;
+          await this.checkDesktopPatch(owned, managed);
+        }
+        return;
+      }
       await this.deferRestart({
         reason: "build_outdated",
         trigger: "auto",
@@ -873,6 +881,36 @@ class Supervisor {
       // Transient filesystem or observation errors retry on the next watch tick.
     } finally {
       this.buildWatchInFlight = false;
+    }
+  }
+
+  private async checkDesktopPatch(owned: ManagedProcess, instance: LocalHostInstance) {
+    const enabled = () =>
+      this.autoUpgradeWatch &&
+      this.owned === owned &&
+      !owned.ended &&
+      !this.closing &&
+      !this.journal.suppressed &&
+      patchConsent(this.config, instance.version);
+    try {
+      const offer = await desktopPatch(this.config, instance);
+      if (!offer || !enabled()) return;
+      let checked = Date.now();
+      await this.maintenance.schedulePatch(instance.id, offer.asset, async (limit) => {
+        if (!enabled() || Date.now() >= offer.expires) return "denied";
+        if (limit || Date.now() - checked >= 5 * 60_000) {
+          const fresh = await desktopPatch(this.config, instance).catch(() => null);
+          if (!fresh || !samePatch(offer.asset, fresh.asset) || !enabled()) return "denied";
+          checked = Date.now();
+        }
+        if (!limit) return "approved";
+        // Reserve only after network and preflight checks, immediately before the handoff.
+        const idle = await reserveIdle(owned);
+        if (!enabled() || Date.now() >= offer.expires) return "denied";
+        return idle ? "approved" : "changed";
+      });
+    } catch {
+      // A missing or untrusted policy must never affect normal local build watching.
     }
   }
 
@@ -916,6 +954,8 @@ class Supervisor {
         undefined,
         schedule ? this.deferredMeta?.selection?.active : undefined,
       );
+      if (trigger === "auto" && schedule?.version && metadata?.requiresMigration !== false)
+        throw new Error("Silent Host patches cannot migrate the database");
       if (schedule?.version && !compatibleTarget(this.config, metadata, schedule.version))
         throw new Error("Reviewed replacement is incompatible");
     } catch (error) {
@@ -1015,8 +1055,6 @@ class Supervisor {
             }
             return;
           }
-          this.maintenance.admitted(scheduledId);
-          this.clearDeferredRestart();
           if (trigger === "auto") {
             const guard = this.journal.autoUpgrade;
             if (
@@ -1024,10 +1062,13 @@ class Supervisor {
               guard?.failedRevision === targetRevisionKey ||
               guard?.attemptedRevision === targetRevisionKey
             ) {
+              this.clearDeferredRestart();
               return;
             }
             this.recordAutoUpgradeAttempt(targetRevisionKey);
           }
+          this.maintenance.admitted(scheduledId);
+          this.clearDeferredRestart();
           const handoffSpec: HandoffSpec | undefined = needsHandoff
             ? {
                 nextEntry: safeRealpath(targetEntry),

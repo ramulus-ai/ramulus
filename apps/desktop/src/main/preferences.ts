@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { DESKTOP_PREFS_FILE } from "@ramulus/host-service/paths";
 import type { Locale } from "@ramulus/i18n/runtime";
 import type { DesktopShellPreferences } from "@ramulus/workbench-ui";
 import type { DesktopDistribution } from "./distribution.ts";
@@ -11,7 +12,7 @@ import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
 import { parseDesktopUpgradeAttempt } from "./update-install.ts";
 import type { DesktopUpdateHistory } from "./updater.ts";
 
-export const SHELL_PREFS_FILENAME = "shell-prefs.json";
+export const SHELL_PREFS_FILENAME = DESKTOP_PREFS_FILE;
 const UPDATE_HISTORY_FILENAME = "update-history.json";
 const MAX_QUICK_ENTRY_SHORTCUT_LENGTH = 40;
 
@@ -274,16 +275,18 @@ function sanitizeDesktopShellPreferences(
       rec.updateChannel === "beta" ? "beta" : rec.updateChannel === "stable" ? "stable" : defaults.updateChannel,
     ...readUpdatePolicy(rec, defaults),
     keepAwakeMode: sanitizeKeepAwakeMode(rec.keepAwakeMode, defaults.keepAwakeMode),
-    autoUpgradeLocalHost:
-      typeof rec.autoUpgradeLocalHost === "boolean"
-        ? rec.autoUpgradeLocalHost
-        : (defaults.autoUpgradeLocalHost ?? true),
   };
 }
 
 function readUpdatePolicy(raw: Record<string, unknown>, fallback: DesktopShellPreferences) {
   const { updateMode, updatePausedUntil } = raw;
+  const autoUpgradeLocalHost =
+    typeof raw.autoUpgradeLocalHost === "boolean" ? raw.autoUpgradeLocalHost : (fallback.autoUpgradeLocalHost ?? true);
+  const silentHostPatches =
+    typeof raw.silentHostPatches === "boolean" ? raw.silentHostPatches : fallback.silentHostPatches;
   return {
+    autoUpgradeLocalHost,
+    ...(autoUpgradeLocalHost && silentHostPatches ? { silentHostPatches: true } : {}),
     updateMode:
       updateMode === "auto" || updateMode === "notify" || updateMode === "manual"
         ? updateMode
@@ -323,8 +326,6 @@ export function mergeDesktopShellPreferences(
       rec.updateChannel === "beta" ? "beta" : rec.updateChannel === "stable" ? "stable" : base.updateChannel,
     ...readUpdatePolicy(rec, base),
     keepAwakeMode: sanitizeKeepAwakeMode(rec.keepAwakeMode, base.keepAwakeMode),
-    autoUpgradeLocalHost:
-      typeof rec.autoUpgradeLocalHost === "boolean" ? rec.autoUpgradeLocalHost : (base.autoUpgradeLocalHost ?? true),
   };
   return { prefs, shortcutError };
 }

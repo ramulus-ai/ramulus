@@ -4198,8 +4198,10 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.deferredSkipped":
     "再起動は予約されませんでした — ローカル Host はすでに最新か、このビルドでは一時停止されています。",
   "host.autoUpgrade": "待機時にローカル Host を自動アップグレード",
-  "host.autoUpgradeDesc":
-    "Agent とバックグラウンドタスクが終了したら、インストール済みの新しい Host に切り替えます。ダウンロードには確認が必要です。",
+  "host.autoUpgradeDesc": "Agent とバックグラウンドタスクが終了したら、インストール済みの新しい Host に切り替えます。",
+  "host.silentPatches": "Host パッチを自動ダウンロード",
+  "host.silentPatchesDesc":
+    "待機中に検証済みの修正を適用します。手動モードや更新の一時停止中は自動ダウンロードしません。",
   "host.autoUpgradeFailed": "自動アップグレードを完了できませんでした：{reason}。下から手動で再試行できます。",
   "host.autoUpgradeDismissed":
     "待機をキャンセルしたため、このビルドの自動アップグレードは一時停止されています。準備ができたらいつでも手動で再起動してください。",

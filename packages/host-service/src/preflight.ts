@@ -110,6 +110,7 @@ export async function preflightReplacement({
   )
     throw new Error("The reviewed replacement or database changed during preflight");
   const metadata = {
+    requiresMigration: check.version !== check.target,
     releaseVersion: check.releaseVersion as string | undefined,
     maintenanceProtocol: check.maintenanceProtocol as number | undefined,
     desktopHostProtocol: check.desktopHostProtocol as number | undefined,

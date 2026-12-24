@@ -6,7 +6,7 @@ import { homedir, release } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createDesktopHostClient } from "@ramulus/client/desktop-main";
-import { parseRamulusUri, RAMULUS_URLS } from "@ramulus/core";
+import { parseRamulusUri, RAMULUS_URLS, RELEASE_POLICY_PUBLIC_KEY } from "@ramulus/core";
 import type { LocalHostOperation, LocalHostStatus } from "@ramulus/host-service";
 import { createLocalHostControl } from "@ramulus/host-service/client";
 import { installHangWatchdog } from "@ramulus/host-service/hang-watchdog";
@@ -1802,12 +1802,23 @@ handle("ramulus:notify-dismiss", (_win, tag: unknown) => {
 });
 
 // Desktop OS built-ins IPC handlers
-handle("ramulus:desktop-get-prefs", () => ({ ...shellPrefs }));
+const supportsSilentPatches = Boolean(
+  RELEASE_POLICY_PUBLIC_KEY &&
+    DESKTOP_DISTRIBUTION !== "nightly" &&
+    !localPreview &&
+    !process.env.RAMULUS_HOST_ENTRY &&
+    (app.isPackaged || DEV_URL),
+);
+handle("ramulus:desktop-get-prefs", () => ({
+  ...shellPrefs,
+  silentHostPatches: supportsSilentPatches ? shellPrefs.silentHostPatches === true : undefined,
+}));
 
 handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
   const prev = shellPrefs;
   const merged = mergeDesktopShellPreferences(prev, patch);
   const next = merged.prefs;
+  if (!supportsSilentPatches && !prev.silentHostPatches) delete next.silentHostPatches;
   let shortcutRegistered: boolean | undefined;
   let shortcutError: string | null | undefined = merged.shortcutError;
 

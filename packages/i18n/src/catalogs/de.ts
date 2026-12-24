@@ -4288,7 +4288,10 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.deferredSkipped": "Kein Neustart geplant – der lokale Host ist bereits aktuell oder für diesen Build pausiert.",
   "host.autoUpgrade": "Lokalen Host bei Leerlauf automatisch aktualisieren",
   "host.autoUpgradeDesc":
-    "Nach Abschluss aller Agenten und Hintergrundaufgaben zu neueren installierten Versionen wechseln. Downloads erfordern eine Bestätigung.",
+    "Nach Abschluss aller Agenten und Hintergrundaufgaben zu neueren installierten Versionen wechseln.",
+  "host.silentPatches": "Host-Patches automatisch herunterladen",
+  "host.silentPatchesDesc":
+    "Geprüfte Korrekturen im Leerlauf installieren. Im manuellen Modus oder bei pausierten Updates erfolgt kein automatischer Download.",
   "host.autoUpgradeFailed":
     "Automatisches Upgrade nicht abgeschlossen: {reason}. Du kannst es unten manuell erneut versuchen.",
   "host.autoUpgradeDismissed":

@@ -4258,7 +4258,10 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Nenhuma reinicialização agendada — o Host local já está atualizado ou pausado para este build.",
   "host.autoUpgrade": "Atualizar o Host local automaticamente quando ocioso",
   "host.autoUpgradeDesc":
-    "Usar a versão mais recente instalada quando os agentes e as tarefas em segundo plano terminarem. Os downloads exigem confirmação.",
+    "Usar a versão mais recente instalada quando os agentes e as tarefas em segundo plano terminarem.",
+  "host.silentPatches": "Baixar correções do Host automaticamente",
+  "host.silentPatchesDesc":
+    "Instala correções verificadas durante a inatividade. O modo manual e a pausa nas atualizações impedem downloads automáticos.",
   "host.autoUpgradeFailed":
     "A atualização automática não foi concluída: {reason}. Você pode tentar novamente manualmente abaixo.",
   "host.autoUpgradeDismissed":

@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { HostMaintenanceCommand } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
+import { desktopPatch, isForwardPatch, patchConsent, samePatch } from "./desktop-patches.ts";
 import { DESKTOP_HOST_PROTOCOL } from "./index.ts";
 import { compatibleTarget, Maintenance, type MaintenanceTarget } from "./maintenance.ts";
 import {
@@ -404,7 +405,7 @@ it("stages a verified native tree, persists only a confirmed switch and rechecks
   expect(selectedHostEntry(upgraded)).toBe(cfg.entry);
 });
 
-function desktopFixture() {
+function desktopFixture(version = "1.1.0") {
   const cfg = config();
   const releaseVersion = "1.0.0";
   const metadata = { distribution: "desktop", releaseVersion, desktopHostProtocol: DESKTOP_HOST_PROTOCOL };
@@ -413,7 +414,6 @@ function desktopFixture() {
   cfg.electronAsNode = true;
   const previous = snapshotBuild(cfg, cfg.entry, releaseVersion);
   const native = join(cfg.home, "new");
-  const version = "1.1.0";
   const archive = (patch: Record<string, unknown> = {}) => {
     fixture(native, version, { ...metadata, distribution: "npm", releaseVersion: version, ...patch });
     execFileSync("tar", ["-czf", "target.tgz", "package"], { cwd: native });
@@ -428,8 +428,8 @@ function desktopFixture() {
   return { cfg, metadata, previous, stage, archive, version };
 }
 
-it("reviews the public version via channels.json, then stages the exact native archive once for the Desktop supervisor", async () => {
-  const { cfg, previous, archive, version } = desktopFixture();
+function desktopMaintenance(versionToOffer = "1.1.0") {
+  const { cfg, previous, archive, version } = desktopFixture(versionToOffer);
   const bytes = archive();
   const targetKey = standaloneName().replace("@ramulus-ai/host-", "");
   const file = `${standaloneName().replace("@ramulus-ai/", "ramulus-ai-")}-${version}.tgz`;
@@ -495,6 +495,26 @@ it("reviews the public version via channels.json, then stages the exact native a
     dispatch,
     cancel: vi.fn(),
   });
+  return {
+    cfg,
+    previous,
+    archive,
+    version,
+    bytes,
+    channels,
+    fetcher,
+    instance,
+    observation,
+    journal,
+    dispatch,
+    preflight,
+    manager,
+    downloadUrl,
+  };
+}
+
+it("reviews the public version via channels.json, then stages the exact native archive once for the Desktop supervisor", async () => {
+  const { cfg, previous, version, fetcher, instance, journal, dispatch, preflight, manager } = desktopMaintenance();
   const run = (command: HostMaintenanceCommand) =>
     manager.request(
       { type: "maintenance.request", requestId: randomUUID(), instanceId: instance.id, actor: "operator", command },
@@ -761,4 +781,98 @@ it("checks a staged Nightly against the current feed before idle activation and 
   expect(previousBuild(upgraded)).toBeNull();
   expect(olderBuild(cfg.entry, version)).toBe(true);
   expect(olderBuild(cfg.entry, "1.0.0")).toBe(true);
+});
+
+it("restricts background updates to the current release line and explicit local consent", () => {
+  expect(isForwardPatch("1.9.9", "1.9.10")).toBe(true);
+  expect(isForwardPatch("1.0.0-beta.9", "1.0.0-beta.10")).toBe(true);
+  for (const other of ["1.9.8", "1.9.9", "2.0.0", "1.10.0", "1.9.10-beta.1", "1.9.10-nightly.1"])
+    expect(isForwardPatch("1.9.9", other)).toBe(false);
+  const { cfg, instance, fetcher } = desktopMaintenance("1.0.1");
+  mkdirSync(join(cfg.home, "desktop"));
+  const prefs = {
+    autoUpgradeLocalHost: true,
+    silentHostPatches: true,
+    updateMode: "notify",
+    updateChannel: "stable",
+    updatePausedUntil: 0,
+  };
+  for (const patch of [
+    { silentHostPatches: false },
+    { autoUpgradeLocalHost: false },
+    { updateMode: "manual" },
+    { updatePausedUntil: Date.now() + 30000 },
+    { updateMode: null },
+  ]) {
+    writeFileSync(join(cfg.home, "desktop/shell-prefs.json"), JSON.stringify({ ...prefs, ...patch }));
+    expect(patchConsent(cfg, instance.version)).toBe(false);
+  }
+  expect(fetcher).not.toHaveBeenCalled();
+});
+
+it("stages only a signed and published patch, waits for idle and rejects withdrawal and replay", async () => {
+  const { cfg, instance, fetcher, manager, observation, bytes, version, dispatch, journal, previous } =
+    desktopMaintenance("1.0.1");
+  const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const key = keys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  const signed = (revision: number, disabled: string[] = [], digest = sha(bytes)) => {
+    const payload = JSON.stringify({
+      schema: 1,
+      revision,
+      issuedAt: Date.now() - 100,
+      ttlHours: 1,
+      rules: [{ hostPatch: { version, sha256: [digest] } }],
+      disabled,
+    });
+    const signature = sign("sha256", Buffer.from(payload), {
+      key: keys.privateKey,
+      dsaEncoding: "ieee-p1363",
+    }).toString("base64");
+    return { payload, signature };
+  };
+  const poll = () => desktopPatch(cfg, instance, key);
+  expect(await poll()).toBeNull();
+  expect(fetcher).not.toHaveBeenCalled();
+  mkdirSync(join(cfg.home, "desktop"));
+  writeFileSync(
+    join(cfg.home, "desktop/shell-prefs.json"),
+    JSON.stringify({
+      autoUpgradeLocalHost: true,
+      silentHostPatches: true,
+      updateMode: "notify",
+      updateChannel: "stable",
+      updatePausedUntil: 0,
+    }),
+  );
+  const feed = fetcher.getMockImplementation()!;
+  let envelope = signed(1, [], "f".repeat(64));
+  fetcher.mockImplementation(async (url: string) =>
+    url.endsWith("/policy-v1.json") ? Response.json(envelope) : feed(url),
+  );
+  expect(await poll()).toBeNull();
+  envelope = signed(2);
+  const offer = await poll();
+  if (!offer) throw Error("Missing signed offer");
+  const verify = vi.fn(async () => "approved" as const);
+  observation.activeAgents = 1;
+  await manager.schedulePatch(instance.id, offer.asset, verify);
+  await manager.schedulePatch(instance.id, offer.asset, verify);
+  await expect.poll(() => dispatch.mock.calls.length).toBe(1);
+  const [op, target] = dispatch.mock.calls[0]!;
+  expect(op).toMatchObject({ action: "update", mode: "idle", phase: "waiting" });
+  expect(target.automatic).toBe(true);
+  expect(target.selection?.previous).toEqual(previous);
+  expect(selectedHostEntry(cfg)).toBeNull();
+  expect(samePatch(offer.asset, { ...offer.asset, digest: "b".repeat(64) })).toBe(false);
+  const original = envelope;
+  envelope = signed(3, ["hostPatch"]);
+  expect(await poll()).toBeNull();
+  envelope = original;
+  await expect(poll()).rejects.toThrow(/Stale/);
+  const id = journal.maintenance?.[0]?.id;
+  if (!id) throw Error("Missing operation");
+  manager.drop(id, "cancelled");
+  await manager.schedulePatch(instance.id, offer.asset, verify);
+  expect(journal.maintenance).toHaveLength(1);
+  expect(manager.pending).toBe(false);
 });

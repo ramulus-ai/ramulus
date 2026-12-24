@@ -310,7 +310,7 @@ async function fetchBytesBounded(
   throw new ReleaseError("integrity");
 }
 
-async function fetchJsonBounded(url: string, timeoutMs: number, maxBytes: number): Promise<unknown> {
+export async function fetchJsonBounded(url: string, timeoutMs: number, maxBytes: number): Promise<unknown> {
   const bytes = await fetchBytesBounded(url, timeoutMs, maxBytes, false);
   try {
     return JSON.parse(bytes.toString("utf8"));

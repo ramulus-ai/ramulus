@@ -628,6 +628,7 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
     quickEntryShortcut: "Alt+Space",
     updateChannel: "stable",
     autoUpgradeLocalHost: true,
+    silentHostPatches: false,
   };
   const requestedState = params.get("updateState");
   let updateStatus: DesktopUpdateStatus =
@@ -679,6 +680,7 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
     },
     async setPreferences(patch) {
       prefs = { ...prefs, ...patch };
+      if (!prefs.autoUpgradeLocalHost) prefs.silentHostPatches = false;
       if (patch.updateChannel) emit({ ...updateStatus, channel: prefs.updateChannel });
       return { prefs, shortcutRegistered: true, shortcutError: null };
     },

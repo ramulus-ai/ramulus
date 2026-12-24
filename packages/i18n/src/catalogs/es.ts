@@ -4282,7 +4282,10 @@ export const es: Record<keyof typeof zhCN, string> = {
     "No hay reinicio programado — el Host local ya está actualizado o en pausa para esta compilación.",
   "host.autoUpgrade": "Actualizar automáticamente el Host local al quedar inactivo",
   "host.autoUpgradeDesc":
-    "Usar la versión más reciente instalada cuando terminen los agentes y las tareas en segundo plano. Las descargas requieren confirmación.",
+    "Usar la versión más reciente instalada cuando terminen los agentes y las tareas en segundo plano.",
+  "host.silentPatches": "Descargar parches de Host automáticamente",
+  "host.silentPatchesDesc":
+    "Instala correcciones verificadas durante la inactividad. El modo manual y las actualizaciones en pausa impiden la descarga automática.",
   "host.autoUpgradeFailed":
     "La actualización automática no se completó: {reason}. Puedes reintentarlo manualmente abajo.",
   "host.autoUpgradeDismissed":

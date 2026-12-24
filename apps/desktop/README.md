@@ -111,6 +111,8 @@ The toolbar fits its visible surface. Choose a source to reveal a separate recor
 
 ## Software updates
 
+Stable and Beta builds with a [release policy key](../../docs/en/engineering/releases.md#signed-release-policy) offer **Download Host patches automatically** in Settings › Host & connections. This local opt-in starts off. It applies to the managed Host only. Manual mode and pauses suspend it. Disabling idle upgrades clears consent.
+
 In **Settings › About & Updates**, **Check for updates** only looks for a release, even during a seven-day pause or in Automatic mode. Review the version, notes and package size when available, then choose **Download**. Save edited files before restarting. The managed Host stays up when Desktop exits and upgrades separately when idle.
 
 New Stable and Beta profiles default to **Notify me**. New installed Nightly profiles default to **Automatic**, which downloads releases found by background checks and installs on quit. Routine automatic Nightly downloads show progress in Settings and notify when ready. Important fixes can notify earlier. **Manual** only checks on request. Existing profiles retain their settings. **Later** silences the reminder for that channel, version and urgency and prevents installation on quit. The release remains available in Settings. The tray opens the same page.
