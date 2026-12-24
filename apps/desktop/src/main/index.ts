@@ -39,6 +39,7 @@ import {
   Menu,
   Notification,
   nativeTheme,
+  net,
   powerMonitor,
   powerSaveBlocker,
   protocol,
@@ -64,6 +65,7 @@ import {
   resolveDesktopRuntimeEnvironment,
 } from "./distribution.ts";
 import { createDesktopFileIoController, type LocalHostFileContext } from "./file-io.ts";
+import { frontendPatches } from "./frontend-patch.ts";
 import { loadHostBindings, saveHostBindings } from "./host-bindings.ts";
 import { resolveBundledBuiltinsDir, resolveBundledRuntimesDir, resolveLocalHostEntry } from "./host-entry.ts";
 import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
@@ -308,6 +310,53 @@ let shellPrefs = loadDesktopShellPreferences(
   createdDesktopData && app.isPackaged && !localPreview ? DESKTOP_DISTRIBUTION : undefined,
 );
 if (DESKTOP_DISTRIBUTION === "nightly") shellPrefs = { ...shellPrefs, updateChannel: "stable" };
+// The store builds and dev servers never run downloaded renderer code.
+declare const __RAMULUS_FRONTEND_KEYS__: Record<string, string>;
+const rendererKey =
+  typeof __RAMULUS_FRONTEND_KEYS__ === "undefined" ? "" : __RAMULUS_FRONTEND_KEYS__[DESKTOP_DISTRIBUTION];
+let rendererPatches: ReturnType<typeof frontendPatches> | undefined;
+let rendererDeadline: ReturnType<typeof setTimeout> | undefined;
+function startRendererPatches() {
+  if (!app.isPackaged || process.mas || process.windowsStore || localPreview || !rendererKey) return;
+  try {
+    const patches = frontendPatches({
+      target: "desktop",
+      channel: DESKTOP_DISTRIBUTION,
+      shell: APP_VERSION,
+      home: desktopData,
+      entry: RENDERER_FILE,
+      key: rendererKey,
+      enabled: () => !quitting && shellPrefs.updateMode === "auto" && (shellPrefs.updatePausedUntil ?? 0) <= Date.now(),
+    });
+    rendererPatches = patches;
+    const serve = patches.boot();
+    if (!serve) return;
+    protocol.handle("file", (req) => serve(req) ?? net.fetch(req, { bypassCustomProtocolHandlers: true }));
+    if (patches.testing()) {
+      rendererDeadline = setTimeout(() => {
+        if (!patches.testing() || quitting) return;
+        protocol.unhandle("file");
+        try {
+          patches.finish(false);
+        } catch {
+          /* The trial marker still prevents a second attempt. */
+        }
+        for (const { win } of content.ordered()) if (!win.isDestroyed()) win.webContents.reloadIgnoringCache();
+      }, 30000);
+      rendererDeadline.unref();
+    }
+  } catch (error) {
+    console.warn("[desktop:frontend] Using bundled renderer", error);
+  }
+}
+function pollRendererPatches() {
+  if (!rendererPatches || quitting) return;
+  void rendererPatches.check().catch(() => {
+    /* An unavailable feed leaves the running renderer intact. */
+  });
+  setTimeout(pollRendererPatches, 15 * 60_000).unref();
+}
+
 const autoUpgradeEligible = () =>
   (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") && shellPrefs.autoUpgradeLocalHost !== false;
 const localHostEntry = resolveLocalHostEntry({
@@ -1128,6 +1177,16 @@ handle("studio:leave", (win, reveal) => studioWindows.leave(win, reveal === true
 handle("studio:highlight", () => {
   if (!studioWindows.highlight()) focusMainWindow();
 });
+ipcMain.on("ramulus:frontend-mounted", (e) => {
+  if (!rendererPatches?.testing() || !trustedRendererWindow(e)) return;
+  clearTimeout(rendererDeadline);
+  try {
+    rendererPatches.finish(true);
+  } catch {
+    /* Recover to the embedded renderer next launch. */
+  }
+});
+
 ipcMain.on("studio:meter", (e, value: unknown) => {
   const win = trustedRendererWindow(e);
   if (win) studioWindows.meter(win, value);
@@ -2866,6 +2925,7 @@ if (gotSingleInstanceLock) {
         // Ignore duplicate handler registration in test harnesses.
       }
     }
+    startRendererPatches();
     // Create the main window first so Chromium starts loading the renderer immediately; defer heavy
     // OS/disk/subprocess startup onto the next tick so boot IPCs (`ramulus:host`, chrome) stay uncontended.
     const restored = getMainWindow() ? [] : sessionStore().launch();
@@ -2878,6 +2938,7 @@ if (gotSingleInstanceLock) {
     }
     const initialWin = restored.length ? createWindow(restored[0]) : (getMainWindow() ?? createWindow());
     if (!localPreview) updaterController.start();
+    if (rendererPatches) setTimeout(pollRendererPatches, 35_000).unref();
     powerMonitor?.on("suspend", () => {
       desktopHangWatchdog?.suspend();
       notifyPowerSuspend();

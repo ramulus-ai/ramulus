@@ -111,6 +111,8 @@ The toolbar fits its visible surface. Choose a source to reveal a separate recor
 
 ## Software updates
 
+Direct packaged builds with a [frontend signing key](../../docs/en/engineering/releases.md#direct-frontend-patches) check for renderer fixes after 35 seconds and then every 15 minutes in Automatic mode. The main process serves verified HTML, JS, CSS and assets in memory at the original renderer URL. Existing storage, CSP, preload and main-frame checks stay in effect. Only a cold launch switches the interface. Manual mode, a pause or Notify me uses the built-in interface on the next launch. Mac App Store, Windows Store, local preview and development sessions ignore this channel.
+
 With a policy key, Desktop also checks the selected installer’s version, platform, digest, rollout percentage and optional source commit before the offer and at installation. [Client rollouts](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) cover the renderer and Electron shell together.
 
 Stable, Beta and Nightly builds with a [release policy key](../../docs/en/engineering/releases.md#signed-release-policy) offer **Download Host patches automatically** in Settings › Host & connections. It starts on for new installations and applies only to the managed Host. Existing profiles retain their preferences, including when they never enabled downloads. Manual mode and pauses suspend it. Disabling idle upgrades also disables patch downloads.
