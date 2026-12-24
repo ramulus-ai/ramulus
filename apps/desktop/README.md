@@ -111,7 +111,7 @@ The toolbar fits its visible surface. Choose a source to reveal a separate recor
 
 ## Software updates
 
-Stable and Beta builds with a [release policy key](../../docs/en/engineering/releases.md#signed-release-policy) offer **Download Host patches automatically** in Settings › Host & connections. It starts on for new installations and applies only to the managed Host. Existing profiles retain their preferences, including when they never enabled downloads. Manual mode and pauses suspend it. Disabling idle upgrades also disables patch downloads.
+Stable, Beta and Nightly builds with a [release policy key](../../docs/en/engineering/releases.md#signed-release-policy) offer **Download Host patches automatically** in Settings › Host & connections. It starts on for new installations and applies only to the managed Host. Existing profiles retain their preferences, including when they never enabled downloads. Manual mode and pauses suspend it. Disabling idle upgrades also disables patch downloads.
 
 In **Settings › About & Updates**, **Check for updates** only looks for a release, even during a seven-day pause or in Automatic mode. Review the version, notes and package size when available, then choose **Download**. Save edited files before restarting. The managed Host stays up when Desktop exits and upgrades separately when idle.
 

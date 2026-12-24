@@ -9,7 +9,9 @@ const Channel = z.enum(["stable", "beta", "nightly"]);
 const Platform = z.enum(["darwin", "win32", "linux", "ios", "android", "web"]);
 const Version = z.string().regex(/^[0-9][0-9a-z.-]{0,49}$/);
 const Patch = z.strictObject({
-  version: z.string().regex(/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-beta\.(0|[1-9]\d{0,8}))?$/),
+  version: z
+    .string()
+    .regex(/^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(?:-beta\.(0|[1-9]\d{0,8})|-nightly\.[1-9]\d{0,8})?$/),
   sha256: z
     .array(z.string().regex(/^[a-f0-9]{64}$/))
     .min(1)
@@ -27,6 +29,11 @@ const Rule = z
   })
   .refine(
     (rule) => rule.mobileSwipeBack !== undefined || rule.swipeBackPercent !== undefined || rule.hostPatch !== undefined,
+  )
+  .refine(
+    (rule) =>
+      !rule.hostPatch?.version.includes("-nightly.") || (rule.channels?.length === 1 && rule.channels[0] === "nightly"),
+    "Nightly Host patches require an explicit Nightly-only rule",
   );
 
 export const ReleasePolicyConfig = z.strictObject({

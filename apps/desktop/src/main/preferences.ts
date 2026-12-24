@@ -123,7 +123,7 @@ export function defaultDesktopShellPreferences(
     quickEntryShortcut: defaultQuickEntryShortcut(platform),
     updateChannel: newProfile === "beta" ? "beta" : "stable",
     updateMode: newProfile ? "auto" : "notify",
-    ...(newProfile && newProfile !== "nightly" ? { silentHostPatches: true } : {}),
+    ...(newProfile ? { silentHostPatches: true } : {}),
     updatePausedUntil: 0,
     keepAwakeMode: "off",
     autoUpgradeLocalHost: true,

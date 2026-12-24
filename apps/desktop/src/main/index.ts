@@ -1803,11 +1803,7 @@ handle("ramulus:notify-dismiss", (_win, tag: unknown) => {
 
 // Desktop OS built-ins IPC handlers
 const supportsSilentPatches = Boolean(
-  RELEASE_POLICY_PUBLIC_KEY &&
-    DESKTOP_DISTRIBUTION !== "nightly" &&
-    !localPreview &&
-    !process.env.RAMULUS_HOST_ENTRY &&
-    (app.isPackaged || DEV_URL),
+  RELEASE_POLICY_PUBLIC_KEY && !localPreview && !process.env.RAMULUS_HOST_ENTRY && (app.isPackaged || DEV_URL),
 );
 function visibleShellPreferences() {
   const { silentHostPatches, ...prefs } = shellPrefs;

@@ -26,6 +26,8 @@ export interface ReleaseAsset {
   fallbackUrl?: string;
   size: number;
   digest: string;
+  /** Set only when the Nightly manifest authorizes the Desktop protocol. */
+  nightlyDesktopSha?: string;
 }
 
 export class ReleaseError extends Error {
@@ -365,8 +367,12 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** Nightly Desktop owns its bundled Host. Only standalone installations can take a native archive. */
-export function selectNightlyRelease(value: unknown, current: string, source: ReleaseSource): Update | null {
+// Interactive Desktop checks still offer the application. The signed patch path is independent.
+export function selectNightlyRelease(
+  value: unknown,
+  current: string,
+  source: ReleaseSource | "desktop-patch",
+): Update | null {
   if (
     !isNightlyHost(current) ||
     !record(value) ||
@@ -387,7 +393,14 @@ export function selectNightlyRelease(value: unknown, current: string, source: Re
   if (compareReleases(version, current) <= 0) return null;
   if (Number(version.split("-nightly.")[1]) <= Number(current.split("-nightly.")[1]))
     throw new ReleaseError("integrity");
-  if (source !== "npm") return { kind: "desktop", version };
+  if (source !== "npm" && source !== "desktop-patch") return { kind: "desktop", version };
+  if (
+    source === "desktop-patch" &&
+    (value.desktopHostProtocol !== DESKTOP_HOST_PROTOCOL ||
+      typeof value.summary !== "string" ||
+      value.summary.startsWith("[important] "))
+  )
+    return null;
   if (!value.standalone) return null;
   const target = targetKey();
   if (!["linux-x64-gnu", "linux-arm64-gnu", "win32-x64", "darwin-x64", "darwin-arm64"].includes(target)) return null;
@@ -408,14 +421,26 @@ export function selectNightlyRelease(value: unknown, current: string, source: Re
     !/^[a-f0-9]{64}$/.test(file.sha256)
   )
     throw new ReleaseError("integrity");
-  return { kind: "download", version, asset: { version, size: file.size, digest: file.sha256, url: file.url } };
+  return {
+    kind: "download",
+    version,
+    asset: {
+      version,
+      size: file.size,
+      digest: file.sha256,
+      url: file.url,
+      ...(source === "desktop-patch" ? { nightlyDesktopSha: value.sha } : {}),
+    },
+  };
+}
+
+export async function checkNightlyRelease(current: string, source: ReleaseSource | "desktop-patch") {
+  const manifest = await fetchJsonBounded(`${nightlyBase}manifest.json`, 8_000, 512 * 1024);
+  return selectNightlyRelease(manifest, current, source);
 }
 
 export async function checkRelease(current: string, source: ReleaseSource) {
-  if (isNightlyHost(current)) {
-    const manifest = await fetchJsonBounded(`${nightlyBase}manifest.json`, 8_000, 512 * 1024);
-    return selectNightlyRelease(manifest, current, source);
-  }
+  if (isNightlyHost(current)) return checkNightlyRelease(current, source);
   try {
     const manifest = (await fetchJsonBounded(channelsFeed, 8_000, 2 * 1024 ** 2)) as ChannelsManifest;
     return selectChannelRelease(manifest, current, source);

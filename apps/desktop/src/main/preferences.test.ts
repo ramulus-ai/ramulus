@@ -180,8 +180,11 @@ describe("Desktop shell preferences and shortcut validation", () => {
   it("seeds automatic updates only for new Nightly profiles without overwriting saved choices", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ramulus-nightly-prefs-"));
     tempDirs.push(dir);
-    expect(loadDesktopShellPreferences(dir, "darwin", "nightly").updateMode).toBe("auto");
-    expect(loadDesktopShellPreferences(dir, "darwin").updateMode).toBe("auto");
+    expect(loadDesktopShellPreferences(dir, "darwin", "nightly")).toMatchObject({
+      updateMode: "auto",
+      silentHostPatches: true,
+    });
+    expect(loadDesktopShellPreferences(dir, "darwin")).toMatchObject({ updateMode: "auto", silentHostPatches: true });
     await writeFile(join(dir, SHELL_PREFS_FILENAME), JSON.stringify({ updateMode: "manual" }));
     expect(loadDesktopShellPreferences(dir, "darwin", "nightly").updateMode).toBe("manual");
   });

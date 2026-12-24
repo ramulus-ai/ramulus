@@ -46,6 +46,17 @@ test("signed rules narrow by platform, channel, version and stable cohort, with 
   });
 });
 
+test("Nightly patches must target Nightly alone, without changing Stable eligibility", async () => {
+  const hostPatch = { version: "0.1.5-nightly.5401", sha256: ["a".repeat(64)] };
+  for (const channels of [undefined, ["stable"], ["beta", "nightly"]]) {
+    assert.throws(() => ReleasePolicyConfig.parse({ ...input, rules: [{ channels, hostPatch }] }));
+  }
+  const config = { ...input, rules: [{ channels: ["nightly"], hostPatch }] };
+  const { policy } = await verifyReleasePolicy(await signPolicy(config, keys.privateKey, key), key);
+  assert.equal(releaseSettings(policy, { ...target, channel: "stable" }).hostPatch, null);
+  assert.deepEqual(releaseSettings(policy, { ...target, channel: "nightly" }).hostPatch, hostPatch);
+});
+
 test("unknown flags, commands, invalid percentages and unbounded configuration are rejected", () => {
   for (const rule of [
     { command: "no" },

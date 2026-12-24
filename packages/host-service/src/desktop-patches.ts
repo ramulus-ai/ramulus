@@ -12,17 +12,20 @@ import {
 import type { LocalHostInstance } from "./index.ts";
 import {
   type ChannelsManifest,
+  checkNightlyRelease,
   compareReleases,
   fetchJsonBounded,
+  isHostRelease,
+  isNightlyHost,
   type ReleaseAsset,
-  releaseVersionPattern,
   selectChannelRelease,
 } from "./maintenance-feed.ts";
 import { DESKTOP_PREFS_FILE } from "./paths.ts";
 import { readJson, type ServiceConfig, serviceDir, writeJson } from "./private-state.ts";
 
 export function patchConsent(config: ServiceConfig, current: string) {
-  if (!config.desktopEntry || config.distribution === "nightly" || !releaseVersionPattern.test(current)) return false;
+  if (!config.desktopEntry || !isHostRelease(current) || isNightlyHost(current) !== (config.distribution === "nightly"))
+    return false;
   try {
     const prefs = readJson<Record<string, unknown>>(join(config.home, "desktop", DESKTOP_PREFS_FILE));
     return (
@@ -40,8 +43,10 @@ export function patchConsent(config: ServiceConfig, current: string) {
 
 export function isForwardPatch(current: string, target: string) {
   return (
-    releaseVersionPattern.test(current) &&
-    releaseVersionPattern.test(target) &&
+    isHostRelease(current) &&
+    isHostRelease(target) &&
+    isNightlyHost(current) === isNightlyHost(target) &&
+    (!isNightlyHost(current) || Number(target.split("-nightly.")[1]) > Number(current.split("-nightly.")[1])) &&
     current.split(".").slice(0, 2).join(".") === target.split(".").slice(0, 2).join(".") &&
     current.includes("-beta.") === target.includes("-beta.") &&
     compareReleases(target, current) > 0
@@ -71,7 +76,7 @@ export async function desktopPatch(
     previous,
   );
   if (previous?.policy.revision !== next.policy.revision) writeJson(path, next.envelope);
-  const channel = version.includes("-beta.") ? "beta" : "stable";
+  const channel = isNightlyHost(version) ? "nightly" : version.includes("-beta.") ? "beta" : "stable";
   const { hostPatch } = releaseSettings(next.policy, {
     platform,
     channel,
@@ -79,9 +84,8 @@ export async function desktopPatch(
     bucket: (createHash("sha256").update(hostId).digest().readUInt32BE() * 100) / 2 ** 32,
   });
   if (!hostPatch || !isForwardPatch(version, hostPatch.version)) return null;
-  const manifest = (await fetchJsonBounded(RAMULUS_URLS.channelsManifest, 8_000, 2 * 1024 ** 2)) as ChannelsManifest;
-  if (manifest.channels?.[channel]?.important === true) return null;
-  const offer = selectChannelRelease(manifest, version, "desktop-host");
+  const offer =
+    channel === "nightly" ? await checkNightlyRelease(version, "desktop-patch") : await officialPatch(version, channel);
   if (
     offer?.kind !== "download" ||
     offer.version !== hostPatch.version ||
@@ -93,6 +97,17 @@ export async function desktopPatch(
   return { asset: offer.asset, expires: policyExpiry(next.policy) };
 }
 
+async function officialPatch(version: string, channel: "stable" | "beta") {
+  const manifest = (await fetchJsonBounded(RAMULUS_URLS.channelsManifest, 8_000, 2 * 1024 ** 2)) as ChannelsManifest;
+  if (manifest.channels?.[channel]?.important === true) return null;
+  return selectChannelRelease(manifest, version, "desktop-host");
+}
+
 export function samePatch(expected: ReleaseAsset, actual: ReleaseAsset) {
-  return actual.version === expected.version && actual.digest === expected.digest && actual.size === expected.size;
+  return (
+    actual.version === expected.version &&
+    actual.digest === expected.digest &&
+    actual.size === expected.size &&
+    actual.nightlyDesktopSha === expected.nightlyDesktopSha
+  );
 }

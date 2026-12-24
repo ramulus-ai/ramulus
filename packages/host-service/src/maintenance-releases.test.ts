@@ -405,9 +405,9 @@ it("stages a verified native tree, persists only a confirmed switch and rechecks
   expect(selectedHostEntry(upgraded)).toBe(cfg.entry);
 });
 
-function desktopFixture(version = "1.1.0") {
+function desktopFixture(version = "1.1.0", releaseVersion = "1.0.0") {
   const cfg = config();
-  const releaseVersion = "1.0.0";
+  if (releaseVersion.includes("-nightly.")) cfg.distribution = "nightly";
   const metadata = { distribution: "desktop", releaseVersion, desktopHostProtocol: DESKTOP_HOST_PROTOCOL };
   fixture(cfg.home, releaseVersion, metadata);
   cfg.desktopEntry = cfg.entry;
@@ -679,6 +679,8 @@ function nightlyManifest(version: string, bytes = Buffer.from("test")) {
     sha: "a".repeat(40),
     version,
     standalone: true,
+    summary: "Updates",
+    desktopHostProtocol: DESKTOP_HOST_PROTOCOL,
     assets: [asset, { ...asset, name: "portable.tar.gz" }],
   };
 }
@@ -735,6 +737,101 @@ it("binds Nightly updates to the current application and target, keeping the bun
     "https://releases.ramulus.dev/nightly/manifest.json",
     expect.objectContaining({ redirect: "error" }),
   );
+});
+
+it("isolates Nightly Desktop patches from manual checks and the official feeds", async () => {
+  const old = "1.0.0-nightly.99";
+  const version = "1.0.1-nightly.100";
+  expect(isForwardPatch(old, version)).toBe(true);
+  for (const other of [old, "1.0.1-nightly.98", "1.1.0-nightly.101", "1.0.1", "1.0.1-beta.1"]) {
+    expect(isForwardPatch(old, other)).toBe(false);
+    expect(isForwardPatch(other, old)).toBe(false);
+  }
+  const { cfg, previous, archive } = desktopFixture(version, old);
+  const bytes = archive({ buildSha: "a".repeat(40) });
+  const manifest = nightlyManifest(version, bytes);
+  for (const change of [
+    { desktopHostProtocol: undefined },
+    { desktopHostProtocol: DESKTOP_HOST_PROTOCOL + 1 },
+    { standalone: false },
+    { summary: "[important] Review before switching" },
+  ])
+    expect(selectNightlyRelease({ ...manifest, ...change }, old, "desktop-patch")).toBeNull();
+
+  const instance = {
+    id: randomUUID(),
+    hostId: randomUUID(),
+    version: old,
+    managed: true,
+    pid: 123,
+    startedAt: Date.now(),
+    entryRevision: previous.build.revision,
+  };
+  mkdirSync(join(cfg.home, "desktop"));
+  writeFileSync(
+    join(cfg.home, "desktop/shell-prefs.json"),
+    JSON.stringify({
+      autoUpgradeLocalHost: true,
+      silentHostPatches: true,
+      updateMode: "auto",
+      updateChannel: "stable",
+      updatePausedUntil: 0,
+    }),
+  );
+  expect(patchConsent(cfg, old)).toBe(true);
+  expect(patchConsent({ ...cfg, distribution: "stable" }, old)).toBe(false);
+  expect(patchConsent(cfg, "1.0.0")).toBe(false);
+  const keys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const key = keys.publicKey.export({ format: "der", type: "spki" }).toString("base64");
+  const payload = JSON.stringify({
+    schema: 1,
+    revision: 1,
+    ttlHours: 1,
+    issuedAt: Date.now() - 1000,
+    disabled: [],
+    rules: [{ channels: ["nightly"], hostPatch: { version, sha256: [sha(bytes)] } }],
+  });
+  const signature = sign("sha256", Buffer.from(payload), { key: keys.privateKey, dsaEncoding: "ieee-p1363" }).toString(
+    "base64",
+  );
+  const fetcher = vi.fn(async (url: string) => {
+    if (url === "https://releases.ramulus.dev/policy-v1.json") return Response.json({ payload, signature });
+    if (url === "https://releases.ramulus.dev/nightly/manifest.json") return Response.json(manifest);
+    if (url === nightlyArchiveUrl(version)) return new Response(bytes);
+    throw new Error("Unexpected feed");
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const offer = await desktopPatch(cfg, instance, key);
+  if (!offer) throw Error("No Nightly patch");
+  expect(offer.asset.nightlyDesktopSha).toBe(manifest.sha);
+  const standalone = selectNightlyRelease(manifest, old, "npm");
+  if (standalone?.kind !== "download") throw Error("Missing standalone archive");
+  await expect(stageHost(cfg, standalone.asset, vi.fn(), vi.fn())).rejects.toThrow("integrity");
+  await expect(stageHost(cfg, { ...offer.asset, nightlyDesktopSha: "b".repeat(40) }, vi.fn(), vi.fn())).rejects.toThrow(
+    "integrity",
+  );
+  const active = await stageHost(cfg, offer.asset, vi.fn(), vi.fn());
+  expect(active.nightlyDigest).toBe(sha(bytes));
+  expect(() => verifyBuild(cfg, { ...active, nightlyDesktopSha: "c".repeat(40) })).toThrow("integrity");
+  manifest.desktopHostProtocol++;
+  await expect(
+    preflightReplacement({
+      config: cfg,
+      build: active.build,
+      selected: active,
+      env: {},
+      runtime: { node: process.execPath, electronAsNode: false },
+      runningVersion: old,
+      expectedHostId: undefined,
+    }),
+  ).rejects.toThrow("integrity");
+  expect(selectedHostEntry(cfg)).toBeNull();
+  expect(await desktopPatch(cfg, instance, key)).toBeNull();
+  fetcher
+    .mockImplementationOnce(async () => Response.json({ payload, signature }))
+    .mockRejectedValueOnce(new Error("offline"));
+  await expect(desktopPatch(cfg, instance, key)).rejects.toThrow("offline");
+  expect(fetcher.mock.calls.some(([url]) => url.includes("channels.json") || url.includes("github.com"))).toBe(false);
 });
 
 it("checks a staged Nightly against the current feed before idle activation and fences incompatible rollback", async () => {
