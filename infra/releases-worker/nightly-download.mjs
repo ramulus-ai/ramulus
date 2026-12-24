@@ -3,7 +3,7 @@ import { downloadPage } from "./nightly-page.mjs";
 
 const headers = {
   "access-control-allow-origin": "*",
-  "access-control-expose-headers": "Content-Range, ETag, Accept-Ranges",
+  "access-control-expose-headers": "Content-Range, ETag, Accept-Ranges, Retry-After",
   "cache-control": "no-store",
   "x-content-type-options": "nosniff",
 };

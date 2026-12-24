@@ -36,6 +36,21 @@ function stable(component: unknown, version = "1.2.4") {
   });
 }
 
+function nightlyAndroid() {
+  const version = "1.2.4-nightly.8";
+  const name = `Ramulus-Nightly-${version}-android.apk`;
+  const url = `${RAMULUS_URLS.downloadNightly}builds/${version}/${name}`;
+  const manifest = {
+    schema: 1,
+    channel: "nightly",
+    version,
+    android: true,
+    signing: { android: true },
+    assets: [{ ...apk, name, url, kind: "android", target: "android", signing: "signed" }],
+  };
+  return { version, url, manifest };
+}
+
 beforeEach(() => {
   vi.resetAllMocks();
   localStorage.clear();
@@ -45,6 +60,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -134,17 +150,7 @@ describe("mobile update fallback chain", () => {
 
   it("only offers the signed Android Nightly artifact with a newer sequence", async () => {
     vi.mocked(App.getInfo).mockRejectedValue(Error("Unavailable"));
-    const version = "1.2.4-nightly.8";
-    const name = `Ramulus-Nightly-${version}-android.apk`;
-    const url = `${RAMULUS_URLS.downloadNightly}builds/${version}/${name}`;
-    const manifest = {
-      schema: 1,
-      channel: "nightly",
-      version,
-      android: true,
-      signing: { android: true },
-      assets: [{ ...apk, name, url, kind: "android", target: "android", signing: "signed" }],
-    };
+    const { version, url, manifest } = nightlyAndroid();
     reply(manifest);
     const updates = createMobileUpdates({ ...options, nightly: true, buildVersion: "1.2.3-nightly.7" });
     expect(await updates.check()).toMatchObject({ state: "available", availableVersion: version });
@@ -159,6 +165,49 @@ describe("mobile update fallback chain", () => {
     await updates.openUpdate();
     expect(openExternal).toHaveBeenCalledWith("https://ramulus.dev/zh-CN/download/nightly/#mobile");
   });
+
+  it("recovers one failed automatic Nightly check after the Worker cooldown without opening anything", async () => {
+    vi.useFakeTimers();
+    vi.mocked(App.getInfo).mockRejectedValue(Error("Unavailable"));
+    const { version, manifest } = nightlyAndroid();
+    fetchRelease.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "60" } }));
+    reply(manifest);
+    const updates = createMobileUpdates({ ...options, nightly: true, buildVersion: "1.2.3-nightly.7" });
+    updates.start();
+    await vi.advanceTimersByTimeAsync(1500 + 59_999);
+    expect(fetchRelease).toHaveBeenCalledOnce();
+    expect(updates.getState().state).toBe("error");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(updates.getState()).toMatchObject({ state: "available", availableVersion: version });
+    expect(fetchRelease).toHaveBeenCalledTimes(2);
+    expect(Browser.open).not.toHaveBeenCalled();
+    expect(openExternal).not.toHaveBeenCalled();
+    updates.dispose();
+  });
+
+  it.each(["offline", "invalid", "manual", "dispose", "backoff", "missing", "hidden", "disconnected"])(
+    "bounds automatic Nightly recovery for %s",
+    async (scenario) => {
+      vi.useFakeTimers();
+      vi.mocked(App.getInfo).mockRejectedValue(Error("Unavailable"));
+      fetchRelease.mockRejectedValue(Error("offline"));
+      if (scenario === "invalid") reply({ schema: 0 });
+      if (scenario === "missing") fetchRelease.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      if (scenario === "backoff") {
+        fetchRelease.mockResolvedValueOnce(new Response(null, { status: 503, headers: { "retry-after": "90" } }));
+      }
+      const updates = createMobileUpdates({ ...options, nightly: true, buildVersion: "1.2.3-nightly.7" });
+      updates.start();
+      if (scenario === "manual") await updates.check();
+      await vi.advanceTimersByTimeAsync(1500);
+      if (scenario === "dispose") updates.dispose();
+      if (scenario === "hidden") vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+      if (scenario === "disconnected") vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+      await vi.advanceTimersByTimeAsync(3 * 60_000);
+      expect(fetchRelease).toHaveBeenCalledTimes(scenario === "offline" ? 2 : 1);
+      updates.dispose();
+    },
+  );
 
   it("defers for this session and keeps a manual update available", async () => {
     stable(android);

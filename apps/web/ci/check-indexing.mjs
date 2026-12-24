@@ -24,4 +24,17 @@ assert.ok(head.includes(`name="ramulus-shell" content="${worker.id}"`));
 assert.ok(head.includes(`rel="manifest" href="${worker.manifestPath}"`));
 assert.equal(JSON.parse(read(worker.manifestPath.slice(1))).scope, "/");
 assert.equal(worker.remote, head.includes('name="ramulus-web-mode" content="remote"'));
+// Exercise the emitted Vite graph. A waiting worker must already have the lazy startup modules.
+const required = new Set([...worker.entry, ...worker.offline]);
+const roots = ["MobileShell", "RemoteStartSurface", "keyboard-motion", "connection", "Conversation"];
+if (worker.release.channel === "nightly") roots.push("NightlyFirstRun");
+for (const name of roots) {
+  const path = worker.assets.find((asset) => asset.startsWith(`/assets/${name}-`) && asset.endsWith(".js"));
+  assert.ok(path && required.has(path), `Missing offline startup module: ${name}`);
+}
+for (const path of required) {
+  assert.ok(worker.assets.includes(path), `Unknown offline dependency: ${path}`);
+  assert.doesNotMatch(path, /^\/assets\/(i18n|Onboarding|ComposerEditor|NewAgent)-/);
+}
+for (const locale of ["en", "zh-CN", "ru"]) assert.ok(worker.assets.includes(worker.warm.i18n[locale]));
 console.log(`Verified noindex and PWA entry for ${worker.remote ? "remote" : "same-origin"} Web ${worker.id}`);

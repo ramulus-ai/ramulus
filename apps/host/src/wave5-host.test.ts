@@ -265,6 +265,22 @@ describe("Wave 5 Host Backend", () => {
         },
       });
 
+      // Older Desktop renderers send a 133-byte Accept value, which triggers a browser preflight.
+      const preflight = await fetch(h.origin + VoiceRoutes.status, {
+        method: "OPTIONS",
+        headers: {
+          origin: "http://localhost:5173",
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "accept,authorization",
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-headers")?.split(/,\s*/)).toEqual(
+        expect.arrayContaining(["accept", "authorization"]),
+      );
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+      expect(preflight.headers.get("access-control-allow-credentials")).toBeNull();
+
       // Initially no models are installed; transcription returns clean structured 503 error.
       const statusBefore = h.host.voice.getStatus();
       const legacy = (await (await fetch(h.origin + VoiceRoutes.status, { headers: h.operator })).json()) as {

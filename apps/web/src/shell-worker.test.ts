@@ -29,8 +29,20 @@ function harness(buildId = "next", invalid = "", channel: "stable" | "nightly" =
   const prefix = channel === "nightly" ? "ramulus-nightly-shell-" : "ramulus-shell-";
   const manifestPath = channel === "nightly" ? "/manifest-nightly.webmanifest" : "/manifest.webmanifest";
   const workerBuildId = channel === "nightly" ? "nightly-build" : "next";
-  const buildManifest = { ...manifest, id: workerBuildId, manifestPath, release: { channel } };
-  const previous = { match: vi.fn(async (p) => (p === shared ? response("text/javascript") : undefined)) };
+  const catalog = "/assets/i18n-ru-fresh-ab.js";
+  const library = "/assets/i18n-ru-library-fresh123.js";
+  const buildManifest = {
+    ...manifest,
+    id: workerBuildId,
+    manifestPath,
+    release: { channel },
+    assets: [...manifest.assets, catalog, library, "/assets/i18n-en-abcd1234.js"],
+    warm: { i18n: { ru: catalog, en: "/assets/i18n-en-abcd1234.js" }, catalogImports: { ru: [library, shared] } },
+  };
+  const previous = {
+    keys: vi.fn(async (): Promise<{ url: string }[]> => []),
+    match: vi.fn(async (p) => (p === shared ? response("text/javascript") : undefined)),
+  };
   const next = { put: vi.fn(), add: vi.fn() };
   const caches = {
     keys: async () => [`${prefix}old`, `${prefix}${workerBuildId}`],
@@ -48,9 +60,14 @@ function harness(buildId = "next", invalid = "", channel: "stable" | "nightly" =
       if (name === "install") install = listener;
     },
   };
-  runInNewContext(source.replace("/* BUILD_MANIFEST */ null", JSON.stringify(buildManifest)), { self, fetch, caches });
+  runInNewContext(source.replace("/* BUILD_MANIFEST */ null", JSON.stringify(buildManifest)), {
+    self,
+    fetch,
+    caches,
+    URL,
+  });
   const run = () => new Promise<void>((resolve) => install({ waitUntil: resolve }));
-  return { run, fetch, next, caches };
+  return { run, fetch, next, caches, previous, catalog, library };
 }
 
 it("reuses unchanged assets from the previous shell and fetches the complete offline graph", async () => {
@@ -59,6 +76,23 @@ it("reuses unchanged assets from the previous shell and fetches the complete off
   expect(fetch.mock.calls.map(([p]) => p)).toEqual(["/", added, view]);
   expect(next.put.mock.calls.map(([p]) => p).sort()).toEqual(["/", ...manifest.assets].sort());
   expect(caches.delete).not.toHaveBeenCalled();
+});
+
+it("refreshes only previously cached catalogs and their static dependencies before reporting ready", async () => {
+  const { run, fetch, previous, catalog, library } = harness();
+  previous.keys.mockResolvedValue([
+    { url: "https://ramulus.example/assets/i18n-ru-BXrTY-ua.js" },
+    { url: "https://ramulus.example/assets/i18n-removed-aaaa1111.js" },
+  ]);
+  await run();
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(["/", added, view, catalog, library]);
+});
+
+it("retains the old shell if a required catalog import is unavailable", async () => {
+  const { run, previous, caches } = harness("next", "/assets/i18n-ru-library-fresh123.js");
+  previous.keys.mockResolvedValue([{ url: "https://ramulus.example/assets/i18n-ru-old-hash.js" }]);
+  await expect(run()).rejects.toThrow("Invalid Web asset");
+  expect(caches.delete).toHaveBeenCalledExactlyOnceWith("ramulus-shell-next");
 });
 
 it("keeps Nightly PWA manifest and shell caches separate from Stable", async () => {
