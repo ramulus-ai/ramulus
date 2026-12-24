@@ -1451,11 +1451,8 @@
   }
 }
 
-/* destination sidebar */
-.app,
-.ob-rpv-frame {
-  --mode-fade-duration: calc(var(--motion-overlay) + var(--motion-feedback));
-}
+/* Destination sidebar. One thumb follows the committed mode, so a second
+   click reverses the transition from its current position. */
 .wb-mode-switch {
   --mode-inset: 2px;
   position: relative;
@@ -1470,23 +1467,27 @@
   border-radius: var(--radius-pill);
   background: var(--chrome-track);
 }
-.wb-mode-switch button::before {
+.wb-mode-switch::before {
   content: "";
   position: absolute;
   z-index: -1;
-  inset: 0;
+  inset-block: var(--mode-inset);
+  inset-inline-start: var(--mode-inset);
+  width: calc(50% - var(--mode-inset));
   border-radius: inherit;
   background: var(--chrome-pill);
   box-shadow: var(--chrome-pill-shadow);
   pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
-.wb-mode-switch button[aria-pressed="true"]::before {
-  opacity: 1;
+.wb-mode-switch[data-mode="other"]::before {
+  content: none;
 }
-.wb-mode-switch [data-act="enter-companion-mode"]::before {
+.wb-mode-switch[data-mode="companion"]::before {
+  transform: translateX(100%);
   background: color-mix(in oklab, var(--brand-accent) 6%, var(--chrome-pill));
+}
+.wb-mode-switch[data-mode="companion"]:dir(rtl)::before {
+  transform: translateX(-100%);
 }
 .wb-mode-switch button {
   position: relative;
@@ -1570,13 +1571,23 @@
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .wb-mode-switch button::before {
-    transition: opacity var(--mode-fade-duration) var(--ease-theme);
+  .wb-mode-switch::before {
+    transition:
+      transform var(--motion-sheet) var(--ease-sheet),
+      background-color var(--motion-surface) var(--ease-standard);
   }
   .wb-mode-switch button {
     transition:
       color var(--motion-feedback) var(--ease-standard),
       background-color var(--motion-feedback) var(--ease-standard);
+  }
+  .wb-mode-switch button > :is(.i, .companion-avatar) {
+    transition:
+      opacity var(--motion-feedback) var(--ease-standard),
+      scale var(--motion-overlay) var(--ease-spring);
+  }
+  .wb-mode-switch button[aria-pressed="true"] > :is(.i, .companion-avatar) {
+    scale: 1.08;
   }
 }
 .sb-dock {
@@ -3849,6 +3860,17 @@ img.wm {
 .drop-zone.on {
   opacity: 1;
   transform: none;
+}
+/* Only the absolute preview follows changes of edge. Actual pane geometry
+   stays put until the drop commits, including when the drag is cancelled. */
+@media (prefers-reduced-motion: no-preference) {
+  .drop-zone.on {
+    transition-property: opacity, transform, left, top, width, height;
+    transition-duration:
+      var(--motion-feedback), var(--motion-surface), var(--motion-feedback), var(--motion-feedback),
+      var(--motion-feedback), var(--motion-feedback);
+    transition-timing-function: var(--ease-expo);
+  }
 }
 @starting-style {
   .drop-zone.on {

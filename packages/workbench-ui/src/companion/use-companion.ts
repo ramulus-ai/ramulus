@@ -2723,11 +2723,13 @@ export function usePatReaction(
   const lastPatAtRef = useRef(0);
   const holdTriggeredRef = useRef(false);
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const patFrame = useRef<number | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bubbleRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(
     () => () => {
+      if (patFrame.current !== null) cancelAnimationFrame(patFrame.current);
       if (timerRef.current) clearTimeout(timerRef.current);
       if (bubbleRef.current) clearTimeout(bubbleRef.current);
       if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
@@ -2750,7 +2752,13 @@ export function usePatReaction(
         kind === "hold" ? "cozy" : comboRef.current >= 3 ? "delighted" : "gentle";
       setPatTier(nextTier);
       setPatted(false);
-      requestAnimationFrame(() => setPatted(true));
+      // Only the latest tap may restart the pose. A hidden tab can suspend
+      // the frame until after the reaction has already expired.
+      if (patFrame.current !== null) cancelAnimationFrame(patFrame.current);
+      patFrame.current = requestAnimationFrame(() => {
+        patFrame.current = null;
+        setPatted(true);
+      });
       setBubble(
         pickPatLine(speciesId, locale, countRef.current, {
           combo: comboRef.current,
@@ -2760,7 +2768,14 @@ export function usePatReaction(
       );
       if (timerRef.current) clearTimeout(timerRef.current);
       if (bubbleRef.current) clearTimeout(bubbleRef.current);
-      timerRef.current = setTimeout(() => setPatted(false), nextTier === "delighted" ? 900 : 760);
+      timerRef.current = setTimeout(
+        () => {
+          if (patFrame.current !== null) cancelAnimationFrame(patFrame.current);
+          patFrame.current = null;
+          setPatted(false);
+        },
+        nextTier === "delighted" ? 900 : 760,
+      );
       bubbleRef.current = setTimeout(() => setBubble(null), 2600);
     },
     [customLines, locale, speciesId],

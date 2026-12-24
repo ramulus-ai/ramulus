@@ -18,8 +18,10 @@ import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import type { SaveClientFileMode, WorkbenchPlatform } from "../../platform.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../../shell/environment.ts";
+import { canAnimateStage } from "../../shell/stage-motion.ts";
 import { resolveShortcutEvent } from "../../state/shortcuts.ts";
 import { UiContext } from "../../state/ui-store.ts";
+import { motionTime } from "../../ui/gesture-motion.ts";
 import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
 import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
 import { CopyActionButton, type PreviewZoom, stepZoom, useCopyFeedback } from "../preview/Controls.tsx";
@@ -27,6 +29,7 @@ import type { ImageSelection, LightboxImageItem } from "./ImageLightbox.tsx";
 import { ImageStage } from "./ImageStage.tsx";
 import { isUrlDecoded, markUrlDecoded, predecodeImageUrl } from "./image-decode-cache.ts";
 import { formatAspectRatio, formatImageBytes, type ImageBackdrop, type ImageSlideDirection } from "./image-format.ts";
+import { imageOriginTransform } from "./image-origin.ts";
 import {
   canCopyFileNatively,
   canSaveAsNatively,
@@ -139,6 +142,30 @@ export function ImageLightboxModal({
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastKeyRepeatAtRef = useRef(0);
   const { copied, markCopied } = useCopyFeedback(item.id);
+  const initialSlide = useRef(item);
+  const entry = useRef<Animation | null>(null);
+  const opened = useRef(false);
+  const enterFromThumbnail = useCallback(
+    (mat: HTMLElement) => {
+      if (opened.current || closingRef.current) return;
+      opened.current = true;
+      if (!item.thumbnail || item !== initialSlide.current || !canAnimateStage()) return;
+      const stage = mat.closest<HTMLElement>(".preview-image");
+      if (!stage) return;
+      const transform = imageOriginTransform(stage, mat, item.thumbnail);
+      if (!transform) return;
+      const style = getComputedStyle(stage);
+      entry.current = stage.animate([{ transform }, { transform: "none" }], {
+        duration: motionTime(style, "--motion-sheet", 300),
+        easing: style.getPropertyValue("--ease-expo").trim() || "ease-out",
+      });
+    },
+    [item],
+  );
+  useLayoutEffect(() => {
+    if (item !== initialSlide.current) return;
+    return () => entry.current?.cancel();
+  }, [item]);
 
   // Synchronously lock directional transition cue on the exact render `index` changes.
   if (trackedIndex !== index) {
@@ -167,12 +194,31 @@ export function ImageLightboxModal({
       onClose();
       return;
     }
+    const stage = dialogRef.current?.querySelector<HTMLElement>(
+      '.preview-image[data-fit="true"]:not([data-transitioning])',
+    );
+    const mat = stage?.querySelector<HTMLElement>('.preview-image-mat[data-loaded="true"]');
+    let duration = CLOSE_ANIMATION_MS;
+    if (item.thumbnail && stage && mat && canAnimateStage()) {
+      const from = getComputedStyle(stage).transform;
+      entry.current?.cancel();
+      const transform = imageOriginTransform(stage, mat, item.thumbnail);
+      if (transform) {
+        const style = getComputedStyle(stage);
+        duration = motionTime(style, "--motion-sheet-exit", 220);
+        stage.animate([{ transform: from }, { transform }], {
+          duration,
+          easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+          fill: "forwards",
+        });
+      }
+    }
     setClosing(true);
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
-    }, CLOSE_ANIMATION_MS);
-  }, [onClose]);
+    }, duration);
+  }, [item, onClose]);
   const backdrop = usePreviewBackdrop(requestClose);
 
   useEffect(
@@ -1002,7 +1048,7 @@ export function ImageLightboxModal({
         </div>
       ) : null}
 
-      <div className="img-lb-body" aria-busy={loadingFull}>
+      <div className="img-lb-body" aria-busy={loadingFull} data-thumbnail={!!item.thumbnail || undefined}>
         {loadingFull && !displaySrc ? (
           <div className="img-lb-wait" role="status" aria-label={t("file.loading")}>
             <span className="spin" aria-hidden="true" />
@@ -1038,6 +1084,7 @@ export function ImageLightboxModal({
           transitionDirection={slideDir}
           onZoomChange={setZoom}
           onNaturalSize={setNatural}
+          onFitted={enterFromThumbnail}
           onFitPercentChange={setFitPercent}
           onEffectivePercentChange={setEffectivePercent}
           onGestureScaleChange={setGestureScale}

@@ -97,7 +97,10 @@
   height: 100%;
   display: block;
   transform-origin: 50% 64%;
-  transition: transform 200ms var(--ease-spring);
+  transition:
+    transform var(--motion-surface) var(--ease-spring),
+    scale var(--motion-surface) var(--ease-spring),
+    translate var(--motion-surface) var(--ease-spring);
 }
 
 .companion-avatar .companion-layer {
@@ -1044,7 +1047,16 @@
     animation: companion-delighted-hop 0.92s var(--ease-spring) 1;
   }
 
-  .companion-avatar.is-puppet:is([data-state="wave"], [data-state="celebrate"], .is-patted) .companion-layer-shadow {
+  /* A long press already compressed the portrait. Let it lean into the
+     touch as it releases, without a second dip or an airborne shadow. */
+  .companion-avatar.is-puppet[data-pat-tier="cozy"] .companion-puppet-rig {
+    animation: companion-nuzzle calc(2 * var(--motion-sheet)) var(--ease-standard);
+  }
+
+  .companion-avatar.is-puppet:is([data-state="wave"], [data-state="celebrate"], .is-patted):where(
+      :not([data-pat-tier="cozy"])
+    )
+    .companion-layer-shadow {
     animation: companion-layer-shadow-hop 0.76s var(--ease-spring) 1;
   }
 
@@ -1599,6 +1611,15 @@
   }
   50% {
     transform: translate3d(0, 1.8px, 0) scale(0.994, 1.01);
+  }
+}
+
+@keyframes companion-nuzzle {
+  32% {
+    transform: translate3d(-2%, -2%, 0) rotate(-8deg);
+  }
+  68% {
+    transform: translate3d(1%, 0, 0) rotate(2deg);
   }
 }
 

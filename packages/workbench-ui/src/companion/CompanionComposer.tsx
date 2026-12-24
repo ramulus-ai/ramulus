@@ -40,6 +40,7 @@ import { FileIcon, Icon } from "../icons.tsx";
 import { useCompanionModelPreferences } from "../model/host-composer-memory.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
 import { findExecutorByRawKey } from "../state/composer-memory.ts";
 import type { DraftMaterial } from "../state/draft-store.ts";
 import { resolveShortcutEvent } from "../state/shortcuts.ts";
@@ -50,6 +51,7 @@ import { type AttachMenuAction, openComposerAttachMenu } from "../workbench/Comp
 import { ComposerEditor, type ComposerEditorHandle, type ComposerTrigger } from "../workbench/ComposerEditor.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "../workbench/ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "../workbench/ComposerTriggerPop.tsx";
+import { DraftMaterials, draftThumbnails } from "../workbench/DraftMaterials.tsx";
 import { ModelChip, type ModelChipHandle, type ModelChipProps, modelDisplayName } from "../workbench/ModelPicker.tsx";
 import { modelSupportsFast, resolveModel } from "../workbench/model/composer.ts";
 import { formatSnippetForPrompt, type LongPasteClassification } from "../workbench/model/composer-snippet.ts";
@@ -1495,22 +1497,23 @@ export const CompanionComposer = memo(function CompanionComposer({
             </div>
           ) : null}
 
-          {replyQuote ? (
-            <div className="companion-quote-bar" role="status">
-              <span className="companion-quote-bar-accent" aria-hidden="true" />
-              <Icon name="reply" cls="xs" />
-              <div className="companion-quote-bar-copy">
-                <b className="ell">{t("companion.stream.replyingTo", { author: replyQuote.author })}</b>
-                <span className="ell">{replyQuote.excerpt}</span>
+          <SidebarCollapse open={!!replyQuote} className="companion-quote-fold">
+            {replyQuote ? (
+              <div className="companion-quote-bar" role="status">
+                <span className="companion-quote-bar-accent" aria-hidden="true" />
+                <Icon name="reply" cls="xs" />
+                <div className="companion-quote-bar-copy">
+                  <b className="ell">{t("companion.stream.replyingTo", { author: replyQuote.author })}</b>
+                  <span className="ell">{replyQuote.excerpt}</span>
+                </div>
+                {onClearReplyQuote ? (
+                  <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClearReplyQuote}>
+                    <Icon name="x" cls="xs" />
+                  </button>
+                ) : null}
               </div>
-              {onClearReplyQuote ? (
-                <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClearReplyQuote}>
-                  <Icon name="x" cls="xs" />
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-
+            ) : null}
+          </SidebarCollapse>
           {attachmentCapabilityWarning ? (
             <div className="companion-composer-cap-warn" role="status">
               <Icon name="info" cls="xs" />
@@ -1519,12 +1522,13 @@ export const CompanionComposer = memo(function CompanionComposer({
           ) : null}
 
           {imageAttachments.length > 0 ? (
-            <div className="draft-materials draft-images">
+            <DraftMaterials className="draft-materials draft-images" count={imageAttachments.length}>
               {imageAttachments.map((img) => (
                 <div key={img.id} className="draft-material is-image" data-status={img.status}>
                   <button
                     type="button"
                     className="draft-image-open"
+                    data-image-id={img.id}
                     title={img.error ? `${img.name} — ${img.error}` : img.name}
                     aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
                     onClick={(ev) => {
@@ -1553,6 +1557,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                       }
                       if (lightbox && img.localUrl) {
                         const openable = imageAttachments.filter((x) => x.localUrl);
+                        const thumbnails = draftThumbnails(ev.currentTarget);
                         const startIdx = Math.max(
                           0,
                           openable.findIndex((x) => x.id === img.id),
@@ -1560,6 +1565,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                         lightbox.open(
                           openable.map((x) => ({
                             id: x.id,
+                            thumbnail: thumbnails.get(x.id),
                             name: x.name,
                             fileName: x.name,
                             mime: x.ref?.mime ?? null,
@@ -1601,7 +1607,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                   </button>
                 </div>
               ))}
-            </div>
+            </DraftMaterials>
           ) : null}
 
           {activeMatter ||
@@ -1609,7 +1615,16 @@ export const CompanionComposer = memo(function CompanionComposer({
           attachedRefs.length > 0 ||
           chipAttachments.length > 0 ||
           snippets.length > 0 ? (
-            <div className="draft-materials draft-material-chips">
+            <DraftMaterials
+              className="draft-materials draft-material-chips"
+              count={
+                Number(!!activeMatter) +
+                suggestions.length +
+                attachedRefs.length +
+                chipAttachments.length +
+                snippets.length
+              }
+            >
               {activeMatter ? (
                 <div className="draft-material" data-status="ready">
                   <span className="draft-material-open" title={activeMatter.title}>
@@ -1812,7 +1827,7 @@ export const CompanionComposer = memo(function CompanionComposer({
                   </button>
                 </div>
               ))}
-            </div>
+            </DraftMaterials>
           ) : null}
 
           {editorExpanded ? (

@@ -20,7 +20,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
 import { plansDestination } from "../destinations/plans.tsx";
-import { createFixtureClient, type FixtureClient } from "../fixtures/index.ts";
+import { createFixtureClient, createFixtureState, type FixtureClient } from "../fixtures/index.ts";
 import { HostProvider, useHostTree } from "../host.tsx";
 import { I18nProvider, type T } from "../i18n.tsx";
 import { isSettingPageId, searchSettings } from "../settings/registry.ts";
@@ -35,9 +35,11 @@ import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionCapabilitiesView } from "./CompanionCapabilitiesView.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
+import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
 import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
@@ -373,6 +375,47 @@ describe("CompanionAvatar layered SVG engine", () => {
       expect(container.querySelector(".companion-avatar.is-svg")?.getAttribute("data-species")).toBe(species.id);
     }
   });
+});
+
+it("reveals results once for the same live delegation, never on history or a failed handoff", () => {
+  const task = createFixtureState().companionDelegations["companion-ramulus"]!.find((d) => d.status === "completed")!;
+  const original = Element.prototype.animate;
+  const animated: string[] = [];
+  Element.prototype.animate = function () {
+    if (this instanceof HTMLElement && this.closest(".companion-del-card")) animated.push(this.className);
+    return { cancel: () => {}, finished: Promise.resolve() } as unknown as Animation;
+  };
+  try {
+    function Card() {
+      const [status, setStatus] = useState(task.status);
+      return (
+        <>
+          {(["running", "failed", "completed"] as const).map((next) => (
+            <button type="button" key={next} onClick={() => setStatus(next)}>
+              {next}
+            </button>
+          ))}
+          <CompanionDelegationCard
+            currentCompanionId="companion-ramulus"
+            delegation={status === "completed" ? task : { ...task, status, resultSummary: null, resultArtifacts: [] }}
+          />
+        </>
+      );
+    }
+    mountWithShell(() => <Card />);
+    const change = (label: string) => fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(animated).toEqual([]);
+    change("running");
+    change("failed");
+    expect(animated).toEqual([]);
+    change("running");
+    change("completed");
+    expect(animated.filter((name) => name === "companion-del-result")).toHaveLength(1);
+    expect(animated.filter((name) => name === "companion-del-artifacts")).toHaveLength(1);
+    expect(animated.some((name) => name.includes("companion-avatar"))).toBe(true);
+  } finally {
+    Element.prototype.animate = original;
+  }
 });
 
 it("keeps the owner's portrait while each task follows its own state", () => {
@@ -870,15 +913,33 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // Switching Companions clears stale peeked turn IDs.
     const owlRowAgain = await screen.findByRole("button", { name: "Owl · 代码审阅 · 处理中" });
     const pinnedRamulus = await screen.findByRole("button", { name: /^Ramulus · 已置顶/ });
+    const list = owlRowAgain.closest<HTMLElement>(".companion-list")!;
+    const highlight = list.querySelector<HTMLElement>(".companion-selection")!;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 40, 280, 400));
+    vi.spyOn(owlRowAgain.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 240, 280, 56));
+    vi.spyOn(pinnedRamulus.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(99, 90, 102, 118));
     ctx.ui.getState().set(() => ({ companionPeekRunId: "pt-ram-1" }));
     fireEvent.click(owlRowAgain);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl"));
     expect(ctx.ui.getState().companionPeekRunId).toBeNull();
     expect(owlRowAgain.getAttribute("aria-current")).toBe("page");
+    expect(highlight.dataset.ready).toBe("true");
+    expect(highlight.dataset.pinned).toBeUndefined();
+    expect(highlight.style.getPropertyValue("--ty")).toBe("200px");
+    expect(highlight.style.getPropertyValue("--tw")).toBe("280px");
     expect(owlRowAgain.querySelector('[data-state="running"] .companion-puppet-rig')).not.toBeNull();
     fireEvent.click(pinnedRamulus);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-ramulus"));
+    expect(list.querySelector(".companion-selection")).toBe(highlight);
+    expect(list.dataset.animated).toBe("true");
+    expect(highlight.dataset.pinned).toBe("true");
+    expect(highlight.style.getPropertyValue("--tx")).toBe("89px");
+    expect(highlight.style.getPropertyValue("--th")).toBe("118px");
     expect(owlRowAgain.querySelector(".companion-puppet-rig")).toBeNull();
+    const filter = within(list).getByRole("textbox");
+    fireEvent.change(filter, { target: { value: "no-match" } });
+    expect(highlight.dataset.ready).toBeUndefined();
+    fireEvent.change(filter, { target: { value: "" } });
 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
@@ -2123,6 +2184,45 @@ describe("Companion mode UX overhaul regressions", () => {
     }
   });
 
+  it("keeps the overview scroller while inspecting recent turns and releases the detail on Back", async () => {
+    const { container } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
+    const history = await waitFor(() => {
+      const link = container.querySelector<HTMLButtonElement>(".companion-turns-card .companion-panel-card-link");
+      expect(link).toBeTruthy();
+      return link!;
+    });
+    const overview = history.closest<HTMLElement>(".companion-activity")!;
+    overview.scrollTop = 120;
+    fireEvent.click(history);
+    expect(overview.closest("[inert]")).not.toBeNull();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    expect(container.querySelector(".companion-page")).toBeNull();
+    expect(container.querySelector(".companion-activity")).toBe(overview);
+    expect(overview.closest("[inert]")).toBeNull();
+    expect(overview.scrollTop).toBe(120);
+  });
+
+  it("keeps pat text through exit and cancels dismissal when the portrait is tapped again", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender, container } = render(<CompanionPatBubble line="First" />);
+      const bubble = screen.getByRole("status");
+      rerender(<CompanionPatBubble line={null} />);
+      expect(bubble.dataset.state).toBe("closing");
+      expect(bubble.textContent).toBe("First");
+      expect(screen.queryByRole("status")).toBeNull();
+      rerender(<CompanionPatBubble line="Second" />);
+      act(() => vi.advanceTimersByTime(300));
+      expect(screen.getByRole("status")).toBe(bubble);
+      expect(bubble.textContent).toBe("Second");
+      rerender(<CompanionPatBubble line={null} />);
+      act(() => vi.advanceTimersByTime(300));
+      expect(container.childElementCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders CompanionPanel (compact header, zero 2x2 Bento, live Delegation card, inline Recent Turns) and redesigned CompanionSettingsView with tone presets, standing rules, Library bindings, and Host Defaults switches", async () => {
     const ctx = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
@@ -2382,7 +2482,14 @@ describe("Companion mode UX overhaul regressions", () => {
 
   it("omits the floating top-right search/export toolbar in CompanionTalkView while preserving Cmd+F search", async () => {
     const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
-    const ctx = mountWithShell(() => <CompanionTalkView />, "zh-CN");
+    const ctx = mountWithShell(() => (
+      <>
+        <CompanionTalkView />
+        <TabVisibilityContext.Provider value={true}>
+          <CompanionTalkView />
+        </TabVisibilityContext.Provider>
+      </>
+    ));
 
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
     await waitFor(() => {
@@ -2399,7 +2506,18 @@ describe("Companion mode UX overhaul regressions", () => {
 
     // Keyboard Cmd+F still opens the in-conversation search bar cleanly.
     fireEvent.keyDown(window, { key: "f", ...primaryModifier() });
-    await waitFor(() => expect(document.querySelector(".companion-search-bar")).not.toBeNull());
+    await waitFor(() => expect(document.querySelectorAll(".companion-search-bar")).toHaveLength(1));
+    const input = screen.getByRole("searchbox");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    fireEvent.change(input, { target: { value: "Ramulus" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.closest("[inert]")).not.toBeNull();
+    fireEvent.keyDown(window, { key: "f", ...primaryModifier() });
+    expect(screen.getByRole("searchbox")).toBe(input);
+    expect((input as HTMLInputElement).value).toBe("");
+    expect(input.closest("[inert]")).toBeNull();
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".companion-search-bar")).toBeNull());
   });
 
   it("places turn footer on the published Companion reply instead of pre-tool commentary, prevents duplicate tool-arg previews, and handles multi-step usage & keyless deltas", async () => {
