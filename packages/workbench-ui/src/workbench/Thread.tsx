@@ -2861,20 +2861,11 @@ function Live({
       aria-label={ariaLabel}
       {...liveHoverProps}
     >
-      {waiting ? (
-        <span className="live-beacon">
-          <ThreadIcon kind={phaseIcon} cls="live-ti" />
+      <span className="live-mark">
+        <span key={phaseIcon} className="live-glyph">
+          <ThreadIcon kind={phaseIcon} live={!waiting} />
         </span>
-      ) : (
-        <span className="live-mark">
-          <span className="live-halo" aria-hidden="true" />
-          <span className="live-ti-swap">
-            <span key={phaseIcon} className="live-glyph">
-              <ThreadIcon kind={phaseIcon} live cls="live-ti" />
-            </span>
-          </span>
-        </span>
-      )}
+      </span>
       <span className="live-activity">
         <b key={phaseIcon}>
           <ActivityLabel active={!waiting && !replying && !e.optimistic}>{verbLabel}</ActivityLabel>
