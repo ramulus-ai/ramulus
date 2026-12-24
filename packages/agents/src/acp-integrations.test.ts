@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSession, LibraryLaunch } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createAcpAdapter } from "./acp.ts";
+import { type AcpAgentConfig, createAcpAdapter, geminiConfig, opencodeConfig } from "./acp.ts";
 import { additionalAcpAgents } from "./acp-agents.ts";
 import { ACP_REGISTRY_BUILTIN_MAP } from "./acp-registry.ts";
 import { parseMiniMaxGoal } from "./internal/acp-goal.ts";
@@ -71,7 +71,116 @@ function gateway() {
   vi.stubGlobal("fetch", fetcher);
   return fetcher;
 }
+function effortFixture(config: AcpAgentConfig) {
+  const effortIds: Record<string, string> = {
+    grok: "reasoning_effort",
+    copilot: "reasoning_effort",
+    "deepseek-harness": "reasoning_effort",
+    hermes: "reasoning_effort",
+    "minimax-code": "thinkingEffort",
+    kimi: "thinking",
+    omp: "thinking",
+    goose: "thinking_effort",
+    opencode: "effort",
+    kilo: "effort",
+  };
+  const configId = effortIds[config.id] ?? "thought_level";
+  const ask = config.modes.ask;
+  const mode = typeof ask === "string" ? ask : (ask?.[0] ?? "default");
+  const fx = fixtureEnv(config.id, "fake-acp.mjs", {
+    FAKE_ACP_MODES_JSON: modes(mode),
+    FAKE_ACP_EFFORT_ID: configId,
+    FAKE_ACP_COPILOT_PERMS: config.id === "copilot" ? "1" : "",
+    FAKE_ACP_CLINE_PERMS: config.id === "cline" ? "1" : "",
+    FAKE_MINIMAX: config.id === "minimax-code" ? "1" : "",
+  });
+  dirs.push(fx.dir);
+  return { fx, configId };
+}
+
 describe("Built-in ACP integrations", () => {
+  it.each([geminiConfig, opencodeConfig, ...additionalAcpAgents])(
+    "$id applies only confirmed live effort controls",
+    async (config) => {
+      const { fx, configId } = effortFixture(config);
+      const selected = { model: "m2", effort: "medium" };
+      const session = await createAcpAdapter(config, { env: fx.env }).start(startOptions(fx.dir, selected));
+      sessions.push(session);
+      const events = new EventLog(session);
+      expect(await session.updateSessionEffort?.("high", selected)).toBe(false);
+      await session.send({ text: "hang", mentions: [] });
+      await events.waitFor("permission.requested");
+      const before = fx.inbound().length;
+      expect(await session.updateSessionEffort?.("max", selected)).toBe(false);
+      const supported = ["opencode", "grok", "copilot", "goose", "deepseek-harness", "codebuddy"].includes(config.id);
+      expect(await session.updateSessionEffort?.("high", selected)).toBe(supported);
+      expect(fx.inbound().slice(before)).toMatchObject(
+        supported
+          ? [
+              {
+                method: "session/set_config_option",
+                params: { sessionId: "sess-1", configId, value: "high" },
+              },
+            ]
+          : [],
+      );
+      await session.cancel();
+      await events.waitFor("turn.done");
+      expect(await session.updateSessionEffort?.("medium", selected)).toBe(false);
+    },
+  );
+  it("binds an explicit Copilot provider at launch and leaves native defaults alone", async () => {
+    for (const model of ["local/m1", null]) {
+      const { agent, fx } = fixture("copilot", { FAKE_ACP_COPILOT_PERMS: "1" });
+      const session = await agent.start(startOptions(fx.dir, { model, effort: "low" }));
+      sessions.push(session);
+      expect(fx.argv()).toEqual(["--acp", "--stdio", ...(model ? ["--model", model] : [])]);
+    }
+  });
+
+  // Exercise the real registration (including launch flags and permission controls) with
+  // a session advertising a selector. A given native account/model may omit that selector.
+  it.each([geminiConfig, opencodeConfig, ...additionalAcpAgents])(
+    "$id applies an advertised effort before each prompt in the same native session",
+    async (config) => {
+      const { fx, configId } = effortFixture(config);
+      const first = { model: "m2", effort: "high" };
+      const adapter = createAcpAdapter(config, { env: fx.env });
+      let session = await adapter.start(startOptions(fx.dir, first));
+      sessions.push(session);
+      let events = new EventLog(session);
+      await session.send({ text: "first", mentions: [] });
+      await events.waitFor("turn.done");
+      const second = { ...first, effort: "low" };
+      const reused = await session.configureModel?.(second, first);
+      expect(reused).toBe(config.id !== "omp");
+      if (!reused) {
+        const ref = session.nativeRef();
+        if (!ref) throw new Error("Missing native session");
+        await session.close();
+        sessions.pop();
+        session = await adapter.resume(ref, startOptions(fx.dir, second));
+        sessions.push(session);
+        expect(session.nativeRef()).toEqual(ref);
+        events = new EventLog(session);
+      }
+      await session.send({ text: "second", mentions: [] });
+      await EventLog.until(() => events.of("turn.done").length === (reused ? 2 : 1));
+      const steps = fx
+        .inbound()
+        .filter(
+          (f) =>
+            f.method === "session/prompt" ||
+            (f.method === "session/set_config_option" && (f.params as { configId: string }).configId === configId),
+        );
+      expect(steps).toMatchObject([
+        { method: "session/set_config_option", params: { sessionId: "sess-1", configId, value: "high" } },
+        { method: "session/prompt", params: { sessionId: "sess-1" } },
+        { method: "session/set_config_option", params: { sessionId: "sess-1", configId, value: "low" } },
+        { method: "session/prompt", params: { sessionId: "sess-1" } },
+      ]);
+    },
+  );
   it.each([
     ["kilo", "kilo", "@kilocode/cli", ["acp"]],
     ["factory-droid", "droid", "droid", ["exec", "--output-format", "acp-daemon"]],

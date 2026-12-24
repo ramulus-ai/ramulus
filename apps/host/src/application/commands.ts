@@ -1434,18 +1434,14 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           ...(builtinSkillsEffect ? { builtinSkillsEffect } : {}),
         };
       };
+      const effortChangedDuringTurn = cmd.effort !== a.effort && runtime.hasActiveTurn(a.id);
       if (switchingExecutor || cmd.permissionMode === a.permissionMode) {
         // Persist the next-turn preference even if this turn ends or the native API is unavailable.
-        if (
-          switchingExecutor ||
-          switchingAuth ||
-          nextPatch.model !== a.model ||
-          !cmd.effort ||
-          cmd.effort === a.effort ||
-          !runtime.hasActiveTurn(a.id)
-        )
-          return applyConfigure();
-        const liveEffort = runtime.prepareTurnEffort(a.id, a.model, cmd.effort);
+        if (!effortChangedDuringTurn) return applyConfigure();
+        const liveEffort =
+          !switchingExecutor && !switchingAuth && nextPatch.model === a.model
+            ? runtime.prepareTurnEffort(a.id, a.model, cmd.effort)
+            : null;
         const result = applyConfigure();
         if (!liveEffort) return { ...result, effortEffect: "deferred_to_next_turn" };
         return async () => ({ ...result, effortEffect: await liveEffort() });
@@ -1462,6 +1458,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
         });
         return {
           permissionEffect: res.effect,
+          ...(effortChangedDuringTurn ? { effortEffect: "deferred_to_next_turn" } : {}),
           ...(res.autoApprovedCount > 0 ? { autoApprovedCount: String(res.autoApprovedCount) } : {}),
           ...(orchEffect ? { orchestrationEffect: orchEffect } : {}),
           ...(builtinsEffect ? { builtinSkillsEffect: builtinsEffect } : {}),

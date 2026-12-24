@@ -820,6 +820,11 @@ onFrames((frame) => {
     case "initialize":
       return reply({ userAgent: "fake/0.172.0", codexHome: "/tmp/codex", platformFamily: "unix", platformOs: "macos" });
     case "experimentalFeature/list":
+      if (process.env.FAKE_TURN_SETTINGS === "slow")
+        return setTimeout(() => reply({ data: [{ name: "step_model_switching" }] }), 1_300);
+      if (process.env.FAKE_TURN_SETTINGS === "busy") return send({ id, error: { code: -32000, message: "busy" } });
+      if (process.env.FAKE_TURN_SETTINGS === "legacy")
+        return send({ id, error: { code: -32601, message: "unknown experimentalFeature/list" } });
       return reply({ data: process.env.FAKE_TURN_SETTINGS ? [{ name: "step_model_switching" }] : [] });
     case "config/read":
       if (process.env.FAKE_CODEX_USER_INPUT === "unsupported")

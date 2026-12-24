@@ -164,6 +164,64 @@ describe("ACP adapter", () => {
     expect(await auth.probe()).toMatchObject({ status: "needs-login", models: [] });
   });
 
+  it("recognizes camelCase thought selectors without treating permission or sandbox switches as effort", () => {
+    const toggle = { id: "thinking", name: "Thinking", currentValue: false, type: "boolean" as const };
+    expect(
+      extractThoughtLevelOptions([
+        { ...toggle, category: "_permission" },
+        { ...toggle, category: "sandbox" },
+      ]).efforts,
+    ).toEqual([]);
+    const option = {
+      id: "reasoningEffort",
+      name: "Effort",
+      type: "select" as const,
+      currentValue: "high",
+      options: ["high", "low"].map((value) => ({ value, name: value })),
+    };
+    expect(extractThoughtLevelOptions([option])).toMatchObject({ efforts: ["low", "high"], defaultEffort: "high" });
+    expect(
+      acpCatalogWithDetails([], {
+        currentModelId: "m1",
+        availableModels: [
+          {
+            modelId: "m1",
+            _meta: {
+              reasoningEfforts: ["low", { value: "high", default: true }],
+            },
+          },
+        ],
+      }).models,
+    ).toMatchObject([{ id: "m1", efforts: ["low", "high"], defaultEffort: "high" }]);
+  });
+
+  it("keeps each model's own efforts when the default is requested last during prewarming", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const levels: Record<string, unknown> = {};
+    expect(
+      await adapter.prewarmModelEfforts?.({
+        models: ["m2", "m1"],
+        onBatch: (batch) => Object.assign(levels, batch),
+      }),
+    ).toEqual({ complete: true });
+    expect(levels).toMatchObject({ m1: { efforts: ["low"] }, m2: { efforts: ["medium", "high"] } });
+  });
+
+  it("leaves an ignored model switch unprobed instead of caching the previous model's levels", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_DELETE: "1", FAKE_ACP_IGNORE_CONFIG: "model" });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const levels: Record<string, unknown> = {};
+    expect(
+      await adapter.prewarmModelEfforts?.({
+        models: ["m2", "m1"],
+        onBatch: (batch) => Object.assign(levels, batch),
+      }),
+    ).toEqual({ complete: false });
+    expect(levels).not.toHaveProperty("m2");
+    expect(levels.m1).toMatchObject({ efforts: ["low"] });
+  });
+
   it("switches a warm ACP session's model, then applies the matching effort before the next prompt", async () => {
     const { fx, session, events } = await open(opencodeConfig, "auto", {}, "m1");
     expect(await session.configureModel?.({ model: "m2", effort: "high" }, { model: "m1", effort: "low" })).toBe(true);
@@ -1097,6 +1155,28 @@ describe("ACP adapter", () => {
     expect(await events.waitFor("turn.done")).toMatchObject({ status: "completed" });
     expect(events.of("text.delta")).toMatchObject([{ delta: message }]);
     expect(events.of("error")).toHaveLength(0);
+  });
+
+  it("selects advertised family variants when the native session has no separate effort control", async () => {
+    const { session, fx } = await open(requireAcpAgent("agy"), "ask", {
+      FAKE_ACP_AGY_STYLE: "1",
+      FAKE_ACP_FAMILY_ONLY: "1",
+    });
+    const initial = { model: null, effort: null };
+    const low = { model: null, effort: "low" };
+    await session.configureModel?.(low, initial);
+    await session.configureModel?.(initial, low);
+    await session.configureModel?.({ model: "gemini-4-carbon", effort: "max" }, initial);
+    expect(
+      fx
+        .inbound()
+        .filter((frame) => frame.method === "session/set_model")
+        .map((frame) => frame.params),
+    ).toEqual([
+      { sessionId: "sess-1", modelId: "gemini-4-neon-low" },
+      { sessionId: "sess-1", modelId: "gemini-4-neon-high" },
+      { sessionId: "sess-1", modelId: "gemini-4-carbon-high" },
+    ]);
   });
 
   it("derives all agy family efforts in one probe, records tier plan, and disables auto-update", async () => {
@@ -4307,7 +4387,7 @@ rl.on("line", (line) => {
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
 const log = process.env.LOG_PATH;
-let currentModel = "swe-2-high";
+let currentModel = process.env.FAKE_INITIAL_MODEL || "swe-2-high";
 let currentEffort = "high";
 let currentSpeed = "standard";
 const buildConfigOptions = () => {
@@ -4424,8 +4504,12 @@ rl.on("line", (line) => {
         { model: "swe-2-high", effort: "max", fast: true },
       );
       await session.configureModel?.(
-        { model: "claude-opus-4-6", effort: "on", fast: false },
+        { model: "gpt-6.2-sol", effort: "medium" },
         { model: "gpt-6.2-sol", effort: "high", fast: true },
+      );
+      await session.configureModel?.(
+        { model: "claude-opus-4-6", effort: "on", fast: false },
+        { model: "gpt-6.2-sol", effort: "medium" },
       );
       await session.configureModel?.(
         { model: "claude-opus-5-5", effort: null, fast: true },
@@ -4443,9 +4527,31 @@ rl.on("line", (line) => {
         "speed=ultrafast",
         "model=gpt-6.2-sol",
         "effort=high-fast",
+        "effort=medium-fast",
         "model=claude-opus-4-6-thinking",
         "model=claude-opus-5-5-fast",
       ]);
+
+      for (const [base, effort, target] of [
+        ["claude-opus-4-6", "on", "claude-opus-4-6-thinking"],
+        ["claude-opus-4-6-thinking", "off", "claude-opus-4-6"],
+      ] as const) {
+        const log = join(dir, `${effort}.jsonl`);
+        const native = createAcpAdapter(testConfig, {
+          env: { ...process.env, LOG_PATH: log, FAKE_INITIAL_MODEL: base },
+        });
+        const selected = { model: null, effort };
+        const warm = await native.start(startOptions(dir, { ...selected, permissionMode: "auto" }));
+        sessions.push(warm);
+        await warm.configureModel?.({ model: null, effort: null }, selected);
+        const writes = readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((frame) => frame.method === "session/set_config_option")
+          .map((frame) => frame.params.value);
+        expect(writes).toEqual([target, base]);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

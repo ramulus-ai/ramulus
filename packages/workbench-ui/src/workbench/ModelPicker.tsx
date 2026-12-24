@@ -983,21 +983,11 @@ function ModelPopover(props: ModelPopoverProps) {
             : canUseDefault
               ? "model.emptyDefault"
               : "model.empty"));
-  const followingNative = choice === null && !effort && !fast;
-  const nativeButton = (
-    <button
-      type="button"
-      className="btn sm mv-native"
-      aria-pressed={followingNative}
-      onClick={() => {
-        if (!followingNative) emitSelection(null, null, false);
-        p.close();
-      }}
-    >
-      {followingNative ? <Icon name="check" cls="xs" /> : null}
-      {t("model.useAgentDefault")}
-    </button>
-  );
+  const canClearOverrides = p.allowNativeDefault && !blocked && (choice !== null || !!effort || !!fast);
+  const clearOverrides = () => {
+    emitSelection(null, null, false);
+    p.close();
+  };
   const canRetryEmpty =
     canUseDefault && catalog.active && !refreshing && !refreshFailed && !exec.readiness.probeFailure;
 
@@ -1025,6 +1015,17 @@ function ModelPopover(props: ModelPopoverProps) {
             {t("model.count", { count: exec.readiness.modelCount ?? exec.readiness.models.length })}
           </span>
         </span>
+        {canClearOverrides && !emptyCatalog ? (
+          <button
+            type="button"
+            className="ibtn"
+            aria-label={t("model.useAgentDefault")}
+            data-tip={t("model.useAgentDefault")}
+            onClick={clearOverrides}
+          >
+            <Icon name="undo" cls="sm" />
+          </button>
+        ) : null}
         {host.refreshExecutorModels && !blocked ? (
           <ReloadButton
             phase={refreshing ? "spinning" : reload.phase}
@@ -1111,7 +1112,11 @@ function ModelPopover(props: ModelPopoverProps) {
         {rows.length ? null : (
           <div className="mv-empty">
             <span role="status">{t(emptyMessage)}</span>
-            {p.allowNativeDefault && canUseDefault && (choice || effort || fastActive) ? nativeButton : null}
+            {canClearOverrides && canUseDefault ? (
+              <button type="button" className="link-btn" onClick={clearOverrides}>
+                {t("model.useAgentDefault")}
+              </button>
+            ) : null}
             {canRetryEmpty ? (
               <button type="button" className="link-btn" onClick={refreshModels}>
                 {t("common.retry")}
@@ -1127,7 +1132,6 @@ function ModelPopover(props: ModelPopoverProps) {
       </div>
 
       {m && !hasEffortView && (showFast || pinButton) ? selection : null}
-      {p.allowNativeDefault && !emptyCatalog && !blocked && !needle ? nativeButton : null}
     </div>
   );
 }

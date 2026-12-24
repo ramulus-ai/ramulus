@@ -39,6 +39,19 @@ const withoutPiFastExtension = (args: string[]) => {
 };
 
 describe("pi adapter", () => {
+  it("changes thinking on a running prompt with no model or permission write", async () => {
+    const { fx, session, events } = await open();
+    const current = { model: "prov/m2", effort: "high" };
+    await session.send(text("hang"));
+    await events.waitFor("question.requested");
+    const start = fx.inbound().length;
+    expect(await session.updateSessionEffort?.("low", current)).toBe(true);
+    expect(fx.inbound().slice(start)).toMatchObject([{ type: "set_thinking_level", level: "low" }]);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.updateSessionEffort?.("high", current)).toBe(false);
+  });
+
   it("keeps discovery independent of local session defaults and applies overrides on resume", async () => {
     const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_LOG_PROXY: "1" });
     tempDirs.push(fx.dir);
@@ -315,6 +328,43 @@ describe("pi adapter", () => {
     expect(inbound.find((f) => f.type === "set_thinking_level")).toMatchObject({ level: "high" });
   });
 
+  it("restores each Pi model's native level after overrides and their echoes", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_M2_DEFAULT: "low" });
+    tempDirs.push(fx.dir);
+    const first = { model: "prov/m1", effort: "high" };
+    const second = { model: "prov/m2", effort: "high" };
+    const session = await createPiAdapter({ env: fx.env }).start(
+      startOptions(fx.dir, { ...first, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    const reset = { ...first, effort: null };
+    await session.configureModel?.(reset, first);
+    await session.configureModel?.(second, reset);
+    await session.configureModel?.({ ...second, effort: "auto" }, second);
+    expect(
+      fx
+        .inbound()
+        .filter((frame) => frame.type === "set_thinking_level")
+        .map((frame) => frame.level),
+    ).toEqual(["high", "medium", "high", "low"]);
+  });
+
+  it("uses the configured Pi default when a resumed session still reports a previous override", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs");
+    tempDirs.push(fx.dir);
+    const dir = fx.env.PI_CODING_AGENT_DIR!;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.yml"), "defaultThinkingLevel: low\n");
+    const initial = { model: "prov/m1", effort: "high" };
+    const session = await createPiAdapter({ env: fx.env }).resume(
+      { executor: "pi", nativeId: "pi-sess-1" },
+      startOptions(fx.dir, { ...initial, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    await session.configureModel?.({ ...initial, effort: null }, initial);
+    expect(fx.inbound().at(-1)).toMatchObject({ type: "set_thinking_level", level: "low" });
+  });
+
   it("switches a warm session's model and thinking level before prompting", async () => {
     const { fx, session, events } = await open();
     const ref = session.nativeRef();
@@ -326,8 +376,8 @@ describe("pi adapter", () => {
     expect(session.nativeRef()).toEqual(ref);
     expect(fx.inbound().slice(-6)).toMatchObject([
       { type: "set_model", provider: "prov", modelId: "m1" },
-      { type: "set_thinking_level", level: "low" },
       { type: "get_state" },
+      { type: "set_thinking_level", level: "low" },
       { type: "prompt", message: "hello" },
       { type: "get_fork_messages" },
       { type: "get_state" },
@@ -1460,8 +1510,8 @@ rl.on("line", (line) => {
     await roSession.configureModel?.({ model: "prov/m2", effort: "high" }, { model: "prov/m1", effort: "high" });
     expect(fxRo.inbound().slice(beforeCount)).toMatchObject([
       { type: "set_model", provider: "prov", modelId: "m2" },
-      { type: "set_thinking_level", level: "high" },
       { type: "get_state" },
+      { type: "set_thinking_level", level: "high" },
     ]);
     const beforeClear = fxRo.inbound().length;
     await roSession.configureModel?.({ model: "prov/m2", effort: null }, { model: "prov/m2", effort: "high" });

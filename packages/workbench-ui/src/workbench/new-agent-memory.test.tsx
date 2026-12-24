@@ -218,11 +218,9 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       expect(rows.length).toBeGreaterThan(1);
       return rows;
     });
-    expect(
-      within(document.querySelector<HTMLElement>(".pop.model-pop")!)
-        .getByRole("button", { name: "使用 Agent 默认模型" })
-        .getAttribute("aria-pressed"),
-    ).toBe("true");
+    const picker = within(document.querySelector<HTMLElement>(".pop.model-pop")!);
+    expect(picker.queryByRole("button", { name: "使用 Agent 默认模型" })).toBeNull();
+    expect(picker.getAllByRole("menuitemradio", { checked: true })).toHaveLength(1);
     const altRow = modelRows.find((r) => r.getAttribute("aria-checked") !== "true")!;
     const altModelName = altRow.querySelector("b")?.textContent?.trim() ?? "";
     expect(altModelName).not.toBe(initialCodexModel);
