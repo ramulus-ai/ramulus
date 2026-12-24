@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { gzipSync } from "node:zlib";
 import { authenticate, digest, unpack, validName } from "../apps/desktop/src/main/frontend-archive.ts";
 import worker from "../infra/releases-worker/worker.mjs";
+import { RELEASE_POLICY_PUBLIC_KEY } from "../packages/core/src/release-policy.ts";
 import { packFrontend, signFrontend, uploadFrontend } from "./frontend-patch.mjs";
 
 const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
@@ -32,6 +33,25 @@ function files(t) {
   }
   return { dir, base: join(dir, "old"), next: join(dir, "new") };
 }
+
+test("enabled frontend channels pin distinct P-256 public keys independently of the settings policy", () => {
+  const keys = JSON.parse(
+    readFileSync(new URL("../infra/releases-worker/frontend-keys.json", import.meta.url), "utf8"),
+  );
+  assert.deepEqual(Object.keys(keys).sort(), ["beta", "nightly", "stable"]);
+  const used = new Set();
+  for (const pin of [RELEASE_POLICY_PUBLIC_KEY, ...Object.values(keys)]) {
+    if (pin === "") continue;
+    assert.equal(typeof pin, "string");
+    const pub = createPublicKey({ key: Buffer.from(pin, "base64"), format: "der", type: "spki" });
+    assert.equal(pub.asymmetricKeyDetails?.namedCurve, "prime256v1");
+    assert.equal(pub.export({ format: "der", type: "spki" }).toString("base64"), pin);
+    const { x, y } = pub.export({ format: "jwk" });
+    const point = JSON.stringify([x, y]);
+    assert(!used.has(point), "Use a different signing key for each channel and the release policy");
+    used.add(point);
+  }
+});
 
 test("full and cumulative patches reproduce the renderer from the immutable shell", (t) => {
   const { base, next } = files(t);
