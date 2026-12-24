@@ -6,6 +6,7 @@ import type { MobileUpdateChannel, MobileUpdateStatus, MobileUpdates } from "@ra
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const RESUME_COOLDOWN_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
+const NIGHTLY_RETRY_MS = 60_000;
 const DEFERRED_KEY = "ramulus.mobile.deferredUpdate";
 const STALL_MS = 60_000;
 const AUTO_APK = "ramulus.mobile.nightlyPrefetch";
@@ -225,6 +226,7 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
   let inFlight: Promise<MobileUpdateStatus> | undefined;
   let request: AbortController | undefined;
   let initialTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let pollTimer: ReturnType<typeof setInterval> | undefined;
   let progressTimer: ReturnType<typeof setTimeout> | undefined;
   const bridge = options.platform === "android" ? options.apk : null;
@@ -343,7 +345,9 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
     if (id === generation) track(apk, result, open);
   }
 
-  async function runCheck() {
+  async function runCheck(allowRetry: boolean) {
+    clearTimeout(retryTimer);
+    let transient = false;
     const { currentVersion, channel } = state;
     let identity = { currentVersion, channel };
     publish({ ...identity, state: "checking" });
@@ -361,13 +365,22 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
       if (!current || options.nightly !== (current.channel === "nightly")) throw Error("Unknown mobile build");
       identity = { currentVersion: current.version, channel: current.channel };
       const url = options.nightly ? `${RAMULUS_URLS.downloadNightly}manifest.json` : RAMULUS_URLS.channelsManifest;
+      transient = true;
       const response = await fetch(url, {
         cache: "no-store",
         credentials: "omit",
         redirect: "error",
         signal: controller.signal,
       });
-      if (!response.ok) throw Error("Channel unavailable");
+      transient = false;
+      if (!response.ok) {
+        const backoff = response.headers.get("retry-after") ?? "0";
+        transient =
+          [502, 503, 504].includes(response.status) &&
+          /^\d+$/.test(backoff) &&
+          Number(backoff) * 1000 <= NIGHTLY_RETRY_MS;
+        throw Error("Channel unavailable");
+      }
       const release = selectRelease(await response.json(), options.platform, current.channel);
       if (!release) throw Error("Missing mobile release");
       const difference = release.parts.map((part, i) => part - (current.parts[i] ?? 0n)).find((delta) => delta !== 0n);
@@ -428,6 +441,15 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
       if (apk && existing && existing.phase !== "idle") track(apk, existing, false);
       return state;
     } catch {
+      // The Nightly Worker asks callers to wait a minute. Never replay a manual check,
+      // a malformed manifest, an installer handoff or a failed rollout decision.
+      if (options.nightly && transient && allowRetry && !manual && !disposed) {
+        retryTimer = setTimeout(() => {
+          if (!disposed && !document.hidden && navigator.onLine !== false && state.state === "error") {
+            void check(false, false);
+          }
+        }, NIGHTLY_RETRY_MS);
+      }
       return publish({ ...identity, state: "error", checkedAt: Date.now() });
     } finally {
       clearTimeout(timeout);
@@ -435,12 +457,12 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
     }
   }
 
-  function check(userInitiated = true) {
+  function check(userInitiated = true, allowRetry = true) {
     if (disposed || opening || (state.state === "available" && state.download?.phase === "downloading")) {
       return Promise.resolve(state);
     }
     manual = inFlight ? manual || userInitiated : userInitiated;
-    inFlight ??= runCheck().finally(() => {
+    inFlight ??= runCheck(allowRetry).finally(() => {
       inFlight = undefined;
     });
     return inFlight;
@@ -566,6 +588,7 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
       generation++;
       clearTimeout(progressTimer);
       clearTimeout(initialTimer);
+      clearTimeout(retryTimer);
       clearInterval(pollTimer);
       request?.abort();
       window.removeEventListener("ramulus:app-resume", maybeCheck);

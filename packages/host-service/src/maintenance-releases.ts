@@ -4,6 +4,7 @@ import { createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, re
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { HostMaintenanceStatus } from "@ramulus/core";
 import { DESKTOP_HOST_PROTOCOL, type LocalHostBuild } from "./index.ts";
@@ -386,7 +387,15 @@ async function openArchiveStream(url: string, immutable = false) {
   const signal = AbortSignal.timeout(300_000);
   let current = url;
   for (let hop = 0; hop < 3; hop += 1) {
-    const response = await fetch(current, { redirect: "manual", signal });
+    let response = await fetch(current, { redirect: "manual", signal });
+    // Nightly has no alternate origin. Retry only before streaming and within the original deadline.
+    if (immutable && [502, 503, 504].includes(response.status)) {
+      const retryAfter = response.headers.get("retry-after") ?? "1";
+      await response.body?.cancel();
+      if (!/^\d+$/.test(retryAfter) || Number(retryAfter) > 60) throw new ReleaseError("download");
+      await delay(Number(retryAfter) * 1000, undefined, { signal });
+      response = await fetch(current, { redirect: "manual", signal });
+    }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();
       if (immutable) throw new ReleaseError("integrity");
@@ -396,7 +405,10 @@ async function openArchiveStream(url: string, immutable = false) {
       current = location.toString();
       continue;
     }
-    if (!response.ok || !response.body) throw new ReleaseError("download");
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new ReleaseError("download");
+    }
     return response.body;
   }
   throw new ReleaseError("integrity");

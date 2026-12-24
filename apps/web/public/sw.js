@@ -63,7 +63,17 @@ async function installAssets(cache) {
   const names = await caches.keys();
   const previousName = names.reverse().find((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME);
   const previous = previousName ? await caches.open(previousName) : null;
-  const paths = [...new Set([...build.entry, ...build.offline])];
+  // Carry forward only locales the previous shell actually used, with this build's hashes.
+  const required = new Set([...build.entry, ...build.offline]);
+  if (previous && build.warm?.i18n) {
+    for (const request of await previous.keys()) {
+      const locale = /^\/assets\/i18n-([a-z]{2}(?:-[A-Z]{2})?)-[\w-]+\.js$/.exec(new URL(request.url).pathname)?.[1];
+      if (!locale || !build.warm.i18n[locale]) continue;
+      required.add(build.warm.i18n[locale]);
+      for (const path of build.warm.catalogImports?.[locale] ?? []) required.add(path);
+    }
+  }
+  const paths = [...required];
   if (paths.some((path) => !assets.has(path))) throw new Error("Missing asset in Web manifest");
   const install = async (path) => {
     let response = await previous?.match(path);
@@ -235,7 +245,7 @@ self.addEventListener("message", (event) => {
   const targets = Array.isArray(warm.shared) ? warm.shared.slice() : [];
   const locale = typeof data.locale === "string" ? data.locale : "";
   if (locale && warm.i18n && typeof warm.i18n[locale] === "string") {
-    targets.push(warm.i18n[locale]);
+    targets.push(warm.i18n[locale], ...(warm.catalogImports?.[locale] ?? []));
   }
   if (targets.length === 0) return;
   event.waitUntil(

@@ -1257,6 +1257,8 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
         if (url.endsWith("/api/voice/status")) {
           const accept = new Headers(init?.headers).get("accept");
+          expect(new TextEncoder().encode(accept ?? "").byteLength).toBeLessThanOrEqual(128);
+          expect(accept).toContain(VOICE_VOCABULARY_ACCEPT);
           expect(accept).toContain(VOICE_CATALOG_ACCEPT);
           expect(accept).toContain(VOICE_KOKORO_ACCEPT);
           return Response.json(sampleVoiceStatus);

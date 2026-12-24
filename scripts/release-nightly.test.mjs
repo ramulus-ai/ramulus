@@ -495,7 +495,10 @@ test("the read-only Worker pins all platforms, supports resume, language selecti
   await writeFile(join(root, buildKey(one.version, "manifest.json")), "{}");
   assert.equal((await get("nightly.yml")).status, 503);
   await writeFile(join(root, indexKey), "{broken");
-  assert.equal((await get("manifest.json")).status, 503);
+  const unavailable = await get("manifest.json");
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("retry-after"), "60");
+  assert.match(unavailable.headers.get("access-control-expose-headers"), /Retry-After/i);
 });
 
 test("only upstream main can request a build, and internal reruns use a fresh number", () => {
@@ -821,6 +824,50 @@ test("the distribution repository seals complete prereleases before promoting do
   await prune(fresh(), date(10));
   assert.equal(release, null);
   assert.equal((await store.readIndex()).index.garbage.length, 0);
+});
+
+test("Nightly retries a transient read once and preserves the pinned range and redirect policy", async () => {
+  const key = buildKey("0.1.2-nightly.1", "web.tar");
+  const args = { range: { offset: 512, length: 12 }, expected: { size: 1024 } };
+  const calls = [];
+  const unavailable = new Response("busy", { status: 503 });
+  const store = githubDownloads(async (url, init) => {
+    calls.push({ url, init });
+    if (calls.length === 1) return unavailable;
+    return new Response("hello world!", {
+      status: 206,
+      headers: { "content-length": "12", "content-range": "bytes 512-523/1024" },
+    });
+  });
+  const object = await store.get(key, args);
+  assert.equal(await new Response(object.body).text(), "hello world!");
+  assert.equal(unavailable.bodyUsed, true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[1].init.headers.range, "bytes=512-523");
+  assert.equal(calls[1].init.redirect, "manual");
+});
+
+test("Nightly index retries stop after one transient failure and respect explicit backoff", async () => {
+  for (const [failure, expected] of [
+    [
+      () => {
+        throw Error("connection closed");
+      },
+      2,
+    ],
+    [() => new Response(null, { status: 502 }), 2],
+    [() => new Response(null, { status: 503, headers: { "retry-after": "60" } }), 1],
+    [() => new Response(null, { status: 403 }), 1],
+  ]) {
+    let calls = 0;
+    const store = githubDownloads(async () => {
+      calls++;
+      return failure();
+    });
+    await assert.rejects(store.get(indexKey));
+    assert.equal(calls, expected);
+  }
 });
 
 test("Nightly download proxy rejects foreign redirect targets and ignored ranges", async () => {

@@ -393,10 +393,10 @@ function allocateFreePort(reserved: ReadonlySet<number> = new Set()): Promise<nu
   });
 }
 
-function isPidAlive(pid: number | null | undefined): boolean {
-  if (!pid || pid <= 0) return false;
+function isPidAlive(pid: number | null | undefined, group = false): boolean {
+  if (!pid || pid <= 0 || (group && pid === 1)) return false;
   try {
-    process.kill(pid, 0);
+    process.kill(group ? -pid : pid, 0);
     return true;
   } catch {
     return false;
@@ -404,31 +404,23 @@ function isPidAlive(pid: number | null | undefined): boolean {
 }
 
 async function stopProcessGroup(pid: number | null | undefined, graceMs = 4_000): Promise<void> {
-  if (!isPidAlive(pid) || !pid) return;
+  if (!pid || pid <= 1 || !isPidAlive(pid)) return;
+  // A detached pnpm launcher can exit before Electron. Keep tracking the original group
+  // through both deadlines, even after its leader has gone.
+  const group = process.platform !== "win32" && isPidAlive(pid, true);
+  const running = () => isPidAlive(pid, group);
   const sendSignal = (sig: NodeJS.Signals) => {
-    if (process.platform === "win32") {
-      try {
-        process.kill(pid, sig);
-      } catch {
-        // Already exited.
-      }
-      return;
-    }
     try {
-      process.kill(-pid, sig);
-    } catch {
-      try {
-        process.kill(pid, sig);
-      } catch {
-        // Already exited.
-      }
+      process.kill(group ? -pid : pid, sig);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
     }
   };
 
   sendSignal("SIGTERM");
   const deadline = Date.now() + graceMs;
   while (Date.now() < deadline) {
-    if (!isPidAlive(pid)) return;
+    if (!running()) return;
     await delay(100);
   }
   if (process.platform === "win32") {
@@ -437,9 +429,10 @@ async function stopProcessGroup(pid: number | null | undefined, graceMs = 4_000)
     sendSignal("SIGKILL");
   }
   const killDeadline = Date.now() + 1_500;
-  while (Date.now() < killDeadline && isPidAlive(pid)) {
+  while (Date.now() < killDeadline && running()) {
     await delay(50);
   }
+  if (running()) throw new Error(`Acceptance process ${pid} did not stop`);
 }
 
 function readGitSourceInfo(): { repoRoot: string; gitHead: string | null; gitDirty: boolean } {

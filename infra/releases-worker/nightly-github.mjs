@@ -4,11 +4,28 @@ import { buildKey, feeds, indexKey } from "./nightly.mjs";
 
 const repo = "ramulus-ai/nightly";
 export function githubDownloads(transport = fetch) {
+  // Retry a failed read once, before any response bytes have been passed to the client.
+  // Never retry validation failures or ignore an upstream backoff request.
+  async function request(url, init) {
+    let response;
+    try {
+      response = await transport(url, init);
+    } catch {
+      // A transport failure has no HTTP status or response body.
+    }
+    if (response) {
+      if (![502, 503, 504].includes(response.status) || response.headers.has("retry-after")) return response;
+      await response.body?.cancel();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return transport(url, init);
+  }
+
   async function read(key, { range, head = false, expected } = {}) {
     if (key === indexKey) {
       // Bound staleness of the mutable raw-file URL across GitHub edge caches.
       const url = `https://raw.githubusercontent.com/${repo}/main/${indexKey}?slot=${Math.floor(Date.now() / 15000)}`;
-      const res = await transport(url, { redirect: "manual", cache: "no-store" });
+      const res = await request(url, { redirect: "manual", cache: "no-store" });
       if (res.status === 404) return null;
       if (res.status !== 200) throw Error("Nightly index unavailable");
       return res;
@@ -19,12 +36,12 @@ export function githubDownloads(transport = fetch) {
     const end = range ? range.offset + range.length - 1 : 0;
     const headers = range ? { range: `bytes=${range.offset}-${end}` } : {};
     const init = { method: head ? "HEAD" : "GET", headers, redirect: "manual" };
-    let res = await transport(url, init);
+    let res = await request(url, init);
     if (res.status === 302) {
       const location = new URL(res.headers.get("location"));
       if (location.origin !== "https://release-assets.githubusercontent.com")
         throw Error("Unexpected GitHub asset origin");
-      res = await transport(location.href, init);
+      res = await request(location.href, init);
     }
     const length = Number(res.headers.get("content-length"));
     if (
