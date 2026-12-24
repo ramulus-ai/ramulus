@@ -57,6 +57,26 @@ An explicit unused tag such as `v0.2.0` or `v0.2.0-beta.1` selects a specific ve
 
 For macOS Stable, Beta, Nightly and signed rehearsals, the packaging workflow selects ThinLTO and eight code generation units before restoring the Rust dependency cache. Cargo builds the Computer driver from the pinned commit on each architecture so the embedded revision stays accurate. The native license audit overlaps the driver build, and pinned uv and ripgrep staging overlap their independent download or source-build work. Check the Desktop job summary for the build time, size before signing and exact cache match. Host archives and the final release bundle skip recompression during Actions upload. ZIP and DMG archive inspection runs concurrently with independent temporary extraction and mount points, while preserving signature, notarization, Gatekeeper and Finder-layout checks. Installer compression and signing checks are unchanged.
 
+### Direct frontend patches
+
+Use [Direct frontend patch](../../../.github/workflows/frontend-patch.yml) for changes confined to the Workbench renderer on directly distributed Desktop installations and Android APKs. Each target has its own entry point and bundle. The same source commit can supply both. A UI fix can change HTML, JS modules, CSS, fonts, images and WebAssembly. Native plugins, Electron main and preload, Host logic, new OS permissions, native resources and data migrations require the corresponding product release. Keep all storage writes backward compatible with the embedded frontend.
+
+**Provision before shipping the shell.** Pin separate ECDSA P-256 public keys as base64 DER SPKI for Stable, Beta and Nightly in [frontend-keys.json](../../../infra/releases-worker/frontend-keys.json). Blank entries disable this feature. Deploy the [Worker](../../../infra/releases-worker/README.md) and configure protected GitHub environments `frontend-stable`, `frontend-beta` and `frontend-nightly` with required human reviewers, only upstream `main`, a distinct PEM `FRONTEND_SIGNING_KEY` per channel and the three Cloudflare KV secrets. Treat these keys like code-signing credentials. Never reuse the settings-policy key. The signed renderer can use the shipping shell's privileged bridge. Review its source, dependencies and compatibility with the exact installed version. Key rotation needs a trusted shell update.
+
+**Rehearse first.** Select a source revision on upstream `main` with a passing CI gate. Dispatch with publication off. Select `desktop` or `android`, the channel and the installed version including the prerelease suffix, without a leading `v`. Sequence starts at 1 independently for each target, channel and installed version. Increase it for every promotion, correction or withdrawal. Start with a small percentage. Check the workflow summary and test the candidate against the installed shell. Use the environment approval step only for an explicitly requested publication.
+
+For a local preview with an existing production build, use the exact original renderer directory as an optional base. Omit `--base` for a complete snapshot. The command never signs or uploads.
+
+```sh
+node scripts/frontend-patch.mjs plan --target desktop --channel stable --shell 1.2.3 \
+  --sequence 1 --percent 5 --commit "$(git rev-parse HEAD)" \
+  --dir apps/desktop/out/renderer --base /path/to/original/renderer
+```
+
+The optional workflow `base` is the full commit of the original native release. The build job reconstructs that client and reuses files with identical paths and SHA-256 hashes. A different compiler, platform or packaging option can change the output. Prefer a full snapshot if parity is uncertain. Every patch is cumulative against the embedded files, so users may skip any number of earlier updates. Each gzip archive contains a four-byte big-endian index length, a UTF-8 JSON array of file rows (path, byte count, SHA-256, reuse flag) and the changed files in order. Limits are 2,048 entries, 1 MiB of index, 24 MiB per file or compressed package and 96 MiB expanded. The release signer checks the reviewed proposal and reads back the immutable archive before switching the signed pointer.
+
+**Recovery.** Clients stage in the background and check the signed pointer again after download. A cold launch verifies the cached files and starts a trial. If the Workbench fails to mount within 30 seconds or the process exits before confirming the trial, the client returns to its embedded interface and skips that revision. A confirmed patch works offline. The seven-day signature window limits new staging and first activation. Keep the current offer fresh with a higher sequence for later installations. To withdraw, request `restore` with a higher sequence and no base. It takes effect after a successful poll and the next cold launch. A policy pause or an offline device cannot recall code already running. If publication status is unknown, inspect the current pointer before retrying.
+
 ### Signed release policy
 
 Participating app updates, managed Host patches and selected Workbench gestures use an independent, optional [policy](../../../infra/releases-worker/policy-v1.json). Existing clients ignore it. The [schema and evaluator](../../../packages/core/src/release-policy.ts) accept only known settings. A policy cannot provide code, URLs, permissions or command arguments.

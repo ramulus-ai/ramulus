@@ -57,6 +57,26 @@ pnpm release prepare stable "Fix Host reconnect" --scope host-npm
 
 macOS 的 Stable、Beta、Nightly 和签名排演均在恢复 Rust 依赖缓存前设置 ThinLTO 和 8 个代码生成单元。两个架构分别从锁定的提交构建 Computer 驱动，确保内嵌的提交号准确。原生许可证审计会与驱动构建重叠执行，固定版本的 uv 与 ripgrep 也会并行进行各自的下载或源码构建。Desktop 任务摘要会列出编译耗时、签名前体积和缓存是否精确命中。Host 归档和最终发布包上传到 Actions 时跳过二次压缩。ZIP 与 DMG 归档检查现在使用独立的临时解压目录和挂载点并行执行，同时保留签名、公证、Gatekeeper 和 Finder 布局检查。安装包压缩方式和签名校验保持不变。
 
+### 直装版前端补丁
+
+[直装版前端补丁工作流](../../../.github/workflows/frontend-patch.yml)用于直接分发的桌面应用和 Android APK 中的工作台渲染界面。两端入口和产物各自独立，可以基于同一源码提交构建。可更新 HTML、JS 模块、CSS、字体、图片和 WebAssembly。原生插件、Electron 主进程和预加载脚本、Host 逻辑、新增系统权限、原生资源和数据迁移仍需走相应产品的正式发布流程。补丁写入的本地数据须兼容内置前端。
+
+**先配置，再发行原生外壳。** 在 [frontend-keys.json](../../../infra/releases-worker/frontend-keys.json) 中为稳定版、测试版和 Nightly 分别固定 Base64 编码的 DER SPKI 格式 ECDSA P-256 公钥。空值禁用该通道的此项能力。部署 [Worker](../../../infra/releases-worker/README.zh-CN.md)，配置受保护的 GitHub 环境 `frontend-stable`、`frontend-beta` 和 `frontend-nightly`，仅允许上游 `main` 分支，要求人工批准。每个环境配置独立的 PEM 私钥 `FRONTEND_SIGNING_KEY` 和三个 Cloudflare KV 密钥。按代码签名凭据管理私钥，禁止复用设置策略的密钥。签名后的界面可调用原生外壳已有的特权桥接接口，必须评审源码、依赖以及与目标安装版本的兼容性。换公钥需要发布可信的新版外壳。
+
+**先演练。** 使用通过 CI 门禁的上游 `main` 提交，发起工作流时关闭发布。选择 `desktop` 或 `android`、通道和完整的已安装版本号，保留预发布后缀，不带前导 `v`。每组目标、通道和已安装版本独立从序号 1 开始。每次扩大灰度、纠正或撤回都要递增序号。先选择较小的灰度比例，检查工作流摘要并在对应外壳上验证候选包。仅在明确要求发布时才由维护者批准环境。
+
+本地预览可指定原安装包的前端目录作为基线。省略 `--base` 会生成完整快照。此命令不签名、不上传。
+
+```sh
+node scripts/frontend-patch.mjs plan --target desktop --channel stable --shell 1.2.3 \
+  --sequence 1 --percent 5 --commit "$(git rev-parse HEAD)" \
+  --dir apps/desktop/out/renderer --base /path/to/original/renderer
+```
+
+工作流的可选参数 `base` 填原生安装包对应的完整提交号。构建任务重建原版前端，仅复用路径和 SHA-256 相同的文件。编译器、平台或打包选项不同可能导致产物不一致，无法确认时请使用完整快照。补丁始终基于内置文件，用户可以跳过任意中间补丁。gzip 包含四字节大端索引长度、UTF-8 JSON 文件行数组（路径、字节数、SHA-256、复用标记）和按顺序排列的变更文件。上限为 2,048 个文件、1 MiB 索引、24 MiB 单文件或压缩包和 96 MiB 展开体积。签名任务核对评审过的候选内容，上传不可变归档并回读验证后才切换签名指针。
+
+**恢复。** 客户端后台准备补丁并在下载后再次核对签名指针。冷启动时校验本地文件并试运行。工作台未能在 30 秒内挂载或进程在确认前退出时，客户端将回到内置界面，跳过该序号。已确认的补丁可离线使用。签名的七天有效期限制新下载和首次激活。要让后续安装继续收到补丁，请用更高序号续期。撤回时使用更高序号、开启 `restore` 并留空基线。客户端成功轮询后在下次冷启动生效。暂停设置策略或设备离线都无法撤回正在运行的代码。发布结果未知时，请先回读当前指针再决定是否重试。
+
 ### 签名发布策略
 
 各端应用更新、受管 Host 补丁和指定工作台手势使用独立、可选的[策略文件](../../../infra/releases-worker/policy-v1.json)。旧客户端会忽略它。[结构定义和求值逻辑](../../../packages/core/src/release-policy.ts)只接受预定义设置。策略不能下发代码、网址、权限或命令参数。

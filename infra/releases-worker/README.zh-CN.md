@@ -19,6 +19,8 @@
 - `GET /v{version}/{filename}` 优先从可选的 `RELEASES_R2` 存储桶读取，否则返回 302 跳转至 GitHub Releases。
 - `GET /policy-v1.json` 和 `HEAD /policy-v1.json` 从独立的 KV 键读取[签名发布策略](../../docs/zh-CN/engineering/releases.md#签名发布策略)，缓存 60 秒。未配置时返回 404。Worker 不持有签名密钥，也不会根据发版元数据合成策略。
 
+[直装版前端补丁](../../docs/zh-CN/engineering/releases.md#直装版前端补丁)通过 `GET` 或 `HEAD` 访问 `/frontend/v1/{desktop|android}/{stable|beta|nightly}/{shell}/index.json` 和 `/frontend/v1/assets/{sha256}.gz`。签名指针不缓存，按摘要寻址的 gzip 文件以不可变二进制原样返回，不设置内容编码。Worker 仅读取 KV。各通道签名私钥仅保存在对应的受保护环境中。
+
 ## Nightly
 
 官网只将 `ramulus.dev/nightly` 和 `ramulus.dev/nightly/` 两个路径重定向到官网各语言的 Nightly 下载页（`ramulus.dev/download/nightly/`）。其余路径仍由原官网 Worker 处理。
