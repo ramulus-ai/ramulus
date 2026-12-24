@@ -10,6 +10,7 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
 import { useNow } from "../workbench/use-now.ts";
 import { KeepAlivePanels, usePanelVisible } from "./KeepAlivePanels.tsx";
+import { MotionLabel } from "./MotionLabel.tsx";
 import { useDelayedPending } from "./use-delayed-pending.ts";
 import { usePresence } from "./use-presence.ts";
 import { useSlidingThumb } from "./use-sliding-thumb.ts";
@@ -21,6 +22,40 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it("retargets a changing label from its painted width without replaying on identical or hidden updates", () => {
+  const original = Element.prototype.animate;
+  const cancel = vi.fn();
+  const animate = vi.fn(() => ({ cancel }) as unknown as Animation);
+  Element.prototype.animate = animate;
+  try {
+    const chip = (value: string) => <MotionLabel className="mn" value={value} />;
+    const { container, rerender } = render(chip("A"));
+    const el = container.querySelector<HTMLElement>(".mn")!;
+    const width = vi.spyOn(el, "offsetWidth", "get");
+    width.mockReturnValueOnce(30).mockReturnValueOnce(80);
+    rerender(chip("B"));
+    expect(animate).toHaveBeenCalledWith(
+      [expect.objectContaining({ width: "30px" }), expect.objectContaining({ width: "80px" })],
+      expect.anything(),
+    );
+    rerender(chip("B"));
+    expect(animate).toHaveBeenCalledOnce();
+    width.mockReturnValueOnce(48).mockReturnValueOnce(65);
+    rerender(chip("C"));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(animate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ width: "48px" }), expect.objectContaining({ width: "65px" })],
+      expect.anything(),
+    );
+    container.setAttribute("inert", "");
+    rerender(chip("D"));
+    expect(animate).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toBe("D");
+  } finally {
+    Element.prototype.animate = original;
+  }
 });
 
 describe("KeepAlivePanels", () => {

@@ -130,6 +130,7 @@ export function ImageStage({
   transitionDirection,
   onZoomChange,
   onNaturalSize,
+  onFitted,
   onFitPercentChange,
   onEffectivePercentChange,
   onGestureScaleChange,
@@ -164,6 +165,7 @@ export function ImageStage({
   transitionDirection?: ImageSlideDirection | undefined;
   onZoomChange: (next: PreviewZoom) => void;
   onNaturalSize?: ((dim: { width: number; height: number }) => void) | undefined;
+  onFitted?: ((mat: HTMLElement) => void) | undefined;
   onFitPercentChange?: ((percent: number) => void) | undefined;
   onEffectivePercentChange?: ((percent: number) => void) | undefined;
   onGestureScaleChange?: ((scale: number) => void) | undefined;
@@ -925,6 +927,10 @@ export function ImageStage({
   // Once any version (fallback thumb or full-res) of this slideKey has decoded, keep data-loaded="true"
   // so upgrading fallbackSrc -> src NEVER blanks out the visible image.
   const isLoaded = Boolean(activeSrc && decoded?.slideKey === slideKey);
+  const fitted = isLoaded && fitWidth !== null && fitHeight !== null;
+  useLayoutEffect(() => {
+    if (fitted && matRef.current) onFitted?.(matRef.current);
+  }, [fitted, onFitted]);
   const holdoverPhase: "holding" | "exiting" | null = holdover ? (isLoaded ? "exiting" : "holding") : null;
   const snapMatNow = matSnapSlideKeyRef.current === slideKey;
 

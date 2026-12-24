@@ -631,8 +631,8 @@
 }
 @keyframes bubble-send-in {
   from {
-    opacity: 0.36;
-    transform: translateY(4px);
+    opacity: 0.65;
+    transform: translateY(10px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -1358,6 +1358,17 @@ button.inline-material:active {
 .draft-material.is-image {
   width: 64px;
   height: 64px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .draft-materials > .draft-material:not([data-pulsed="true"], .companion-stage-ctx-chip) {
+    animation: material-in var(--motion-overlay) var(--ease-spring);
+  }
+}
+@keyframes material-in {
+  from {
+    opacity: 0.4;
+    transform: translateY(5px) scale(0.94);
+  }
 }
 .draft-image-open {
   position: relative;
@@ -4685,6 +4696,7 @@ button.compact-pill:active {
 .jump-caption {
   overflow: hidden;
   text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 .jump.is-att .jump-pulse {
   background: var(--status-attention);

@@ -1915,6 +1915,15 @@
   justify-content: center;
   animation: imgLbStageIn 240ms var(--ease-expo) both;
 }
+.img-lb-body[data-thumbnail] .preview-image {
+  transform-origin: 0 0;
+}
+.img-lightbox:not(.is-closing) .img-lb-body[data-thumbnail] {
+  animation: none;
+}
+.img-lightbox.is-closing .img-lb-body[data-thumbnail] {
+  animation: fade-out var(--motion-sheet-exit) var(--ease-standard) both;
+}
 .img-lb-wait {
   position: absolute;
   inset: 0;

@@ -49,9 +49,11 @@ import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
+import { canAnimateStage } from "../shell/stage-motion.ts";
 import { useOptionalUi } from "../state/ui-store.ts";
 import { ComposioConnectCards } from "../ui/ComposioConnectCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
@@ -92,6 +94,7 @@ import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { InlinePreview, inlineKind, MediaPending, mediaTarget, useInlineMedia } from "./CompanionInlineMedia.tsx";
 import { useCompanionStatus } from "./CompanionList.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
 import { CompanionWorkerCard } from "./CompanionWorkerCard.tsx";
 import {
@@ -437,11 +440,12 @@ function PendingAttachment({ file, companionId, previewKey }: { file: File; comp
         className="companion-artifact-thumb-btn is-placeholder"
         aria-label={file.name}
         disabled={!url}
-        onClick={() =>
+        onClick={(event) =>
           lightbox?.open(
             [
               {
                 id: previewKey,
+                thumbnail: event.currentTarget,
                 name: file.name,
                 fileName: file.name,
                 previewUrl: url,
@@ -636,7 +640,7 @@ function CompanionArtifactCard({
         {
           label: t("media.previewAttachment"),
           icon: "read",
-          run: () => onOpenImage(buildLightboxItem()),
+          run: () => onOpenImage({ ...buildLightboxItem(), thumbnail: anchor }),
         },
       );
       api.overlays.menu(anchor, items, { point: { x: e.clientX, y: e.clientY } });
@@ -653,7 +657,7 @@ function CompanionArtifactCard({
             className="companion-artifact-thumb-btn"
             title={[artifact.name, sizeLabel].filter(Boolean).join(" · ")}
             aria-label={artifact.name}
-            onClick={() => onOpenImage(buildLightboxItem())}
+            onClick={(event) => onOpenImage({ ...buildLightboxItem(), thumbnail: event.currentTarget })}
             onContextMenu={handleImageContextMenu}
             aria-busy={readyUrl !== displayUrl}
           >
@@ -1023,11 +1027,7 @@ function EmptyPortrait({ companion, turns }: { companion: CompanionSummary; turn
           motion="hero"
         />
       </button>
-      {patBubble ? (
-        <span className="companion-pat-bubble" role="status">
-          {patBubble}
-        </span>
-      ) : null}
+      <CompanionPatBubble line={patBubble} />
     </div>
   );
 }
@@ -1190,16 +1190,44 @@ type ReplyPhase = Exclude<CompanionStreamPhase["phase"], "queued" | "waiting">;
 
 /** Measure only ordinary progress. Links, cards and active search results
  * must stay reachable even when the pane becomes narrow. */
-function ProgressBody({ children, reveal }: { children: ReactNode; reveal: boolean }) {
+function ProgressBody({ children, reveal, onRead }: { children: ReactNode; reveal: boolean; onRead: () => void }) {
   const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflow, setOverflow] = useState(false);
   const open = expanded || reveal;
+  const fromHeight = useRef(0);
+  // Only a reader's toggle animates. Search and direct links must expose
+  // their full target before the scroll anchor is resolved.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const from = fromHeight.current;
+    fromHeight.current = 0;
+    if (!el || !from || reveal || !canAnimateStage()) return;
+    const to = el.offsetHeight;
+    if (!to || to === from) return;
+    const style = getComputedStyle(el);
+    const animation = el.animate(
+      [
+        { height: `${from}px`, overflow: "clip", display: "block" },
+        { height: `${to}px`, overflow: "clip", display: "block" },
+      ],
+      {
+        duration: open ? motionTime(style, "--motion-overlay", 220) : motionTime(style, "--motion-surface", 180),
+        easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+      },
+    );
+    return () => animation.cancel();
+  }, [open, reveal]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || open) return;
-    const measure = () => setOverflow(el.scrollHeight > el.clientHeight + 1);
+    const measure = () => {
+      // A collapsing body is temporarily as tall as the full text. Keep
+      // the toggle mounted and focused until the final clamp is visible.
+      if (el.getAnimations?.().some((a) => a.playState === "running")) return;
+      setOverflow(el.scrollHeight > el.clientHeight + 1);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -1212,7 +1240,16 @@ function ProgressBody({ children, reveal }: { children: ReactNode; reveal: boole
         {children}
       </div>
       {overflow && !reveal ? (
-        <button type="button" className="user-fold-btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <button
+          type="button"
+          className="user-fold-btn"
+          aria-expanded={expanded}
+          onClick={() => {
+            if (!expanded) onRead();
+            fromHeight.current = ref.current?.offsetHeight ?? 0;
+            setExpanded(!expanded);
+          }}
+        >
           <Icon name="chev" cls={`xs user-fold-chev${expanded ? " is-open" : ""}`} />
           <span>{t(expanded ? "thread.collapseMsg" : "thread.expandMsgCompact")}</span>
         </button>
@@ -1556,6 +1593,12 @@ export const CompanionStream = memo(function CompanionStream({
     [tailMotion],
   );
   const listRef = useRef<HTMLDivElement>(null);
+  const readProgress = useCallback(() => {
+    const el = scrollRef.current;
+    // A user opening earlier progress is reading it. Don't pull its first
+    // line out of view just to keep the last line pinned.
+    if (el && el.scrollHeight > el.clientHeight + 1) setFollowing(false);
+  }, [setFollowing]);
   const innerRef = useRef<HTMLDivElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
   const marginMeasuredRef = useRef<{ cssZoom: number; hasOlder: boolean } | null>(null);
@@ -1875,9 +1918,14 @@ export const CompanionStream = memo(function CompanionStream({
 
   // Measure once after React commits, including same-count streaming edits.
   // ResizeObserver shares the same idempotent write for later media/dock changes.
-  const previousTail = useRef<{ message: CompanionPublicMessage | undefined; pending: string | undefined } | null>(
-    null,
-  );
+  const replyPhase = activity === "pending" ? null : activity;
+  const showTyping = !!replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0;
+  const sendOrigin = useRef<DOMRect | null>(null);
+  const previousTail = useRef<{
+    message: CompanionPublicMessage | undefined;
+    pending: string | undefined;
+    typing: string | null;
+  } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: these commits can change the rendered tail
   useLayoutEffect(() => {
     const message = messages.at(-1);
@@ -1890,12 +1938,51 @@ export const CompanionStream = memo(function CompanionStream({
       else if (message.messageId === prev.message?.messageId && message.text !== prev.message.text) growth = "line";
     }
     pinCommittedTail(growth);
-    previousTail.current = following && !tabHidden ? { message, pending } : null;
-  }, [pinCommittedTail, following, tabHidden, items, messages, visibleOutbox, permissions, totalVirtualSize]);
+    // The new local bubble owns the send. A receipt replaces it at rest.
+    if (growth && growth !== "line" && following && !tabHidden && !hasNewer && canAnimateStage()) {
+      if (growth === "outbox") {
+        const outbox = innerRef.current?.querySelector<HTMLElement>(".companion-outbox-entry:last-child");
+        if (outbox) {
+          const origin = sendOrigin.current;
+          sendOrigin.current = null;
+          const bubble = outbox.querySelector<HTMLElement>(".companion-msg-user-bubble");
+          if (origin && bubble && !outbox.querySelector(".companion-artifacts-grid")) {
+            const rect = bubble.getBoundingClientRect();
+            const zoom = cssZoomRef.current || 1;
+            // Follow the direction of the draft without sweeping across
+            // earlier messages in wide panes or very short conversations.
+            const x = Math.max(-64, Math.min(0, (origin.left - rect.left) / zoom));
+            const y = Math.max(0, Math.min(24, (origin.top - rect.top) / zoom));
+            bubble.style.setProperty("--send-origin", `${x}px ${y}px`);
+          }
+          outbox.dataset.sending = "true";
+        }
+      } else if (growth === "reply" && prev?.typing && prev.typing === message?.turnId) {
+        // Reuse only the foreground turn's dots, never a background notice.
+        const row = listRef.current?.lastElementChild?.querySelector<HTMLElement>("[data-companion-msg-id]");
+        if (row?.dataset.companionMsgId === message.messageId) row.dataset.fromTyping = "true";
+      }
+    }
+    previousTail.current =
+      following && !tabHidden ? { message, pending, typing: showTyping ? (replyTurnId ?? null) : null } : null;
+  }, [
+    pinCommittedTail,
+    following,
+    tabHidden,
+    items,
+    messages,
+    visibleOutbox,
+    permissions,
+    totalVirtualSize,
+    hasNewer,
+    replyTurnId,
+    showTyping,
+  ]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a hidden or replaced transcript must start at rest
   useLayoutEffect(
     () => () => {
       tailMotion.cancel();
+      sendOrigin.current = null;
       previousTail.current = null;
       lastViewportHeight.current = 0;
     },
@@ -2197,7 +2284,14 @@ export const CompanionStream = memo(function CompanionStream({
   }, [hasNewer, reload, scrollAnchorSeq, setFollowing, setScrollAnchorSeq]);
 
   useLayoutEffect(() => {
-    onRegisterFollowOnSend?.(followLatest);
+    onRegisterFollowOnSend?.(() => {
+      const editor = scrollRef.current
+        ?.closest(".companion-talk-stage")
+        ?.querySelector<HTMLElement>('.companion-composer [contenteditable="true"]');
+      sendOrigin.current =
+        editor && canAnimateStage() && !isKeyboardAnimating() ? editor.getBoundingClientRect() : null;
+      followLatest();
+    });
     return () => onRegisterFollowOnSend?.(null);
   }, [followLatest, onRegisterFollowOnSend]);
 
@@ -2419,7 +2513,6 @@ export const CompanionStream = memo(function CompanionStream({
     setRevealedTouchId((cur) => (cur === messageId ? null : messageId));
   }, []);
 
-  const replyPhase = activity === "pending" ? null : activity;
   const replyKey = useMemo(
     () => (replyTurnId ? companionReplyKey(replyTurnId, messages) : null),
     [replyTurnId, messages],
@@ -2674,6 +2767,7 @@ export const CompanionStream = memo(function CompanionStream({
                     onOpenImage={handleOpenImage}
                     onPreviewArtifact={setPreviewArtifact}
                     onJumpToMessage={jumpToMessageById}
+                    onReadProgress={readProgress}
                     onMarkdownLink={handleMarkdownLink}
                     onOpenCompanionFile={handleOpenCompanionFile}
                     onClipboardCopy={handleClipboardCopy}
@@ -2835,7 +2929,7 @@ export const CompanionStream = memo(function CompanionStream({
             </div>
           ) : null}
 
-          {replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0 ? (
+          {showTyping ? (
             <div
               className="companion-reply-status"
               role="status"
@@ -2931,6 +3025,7 @@ interface CompanionMessageRowProps {
   onOpenImage: (item: LightboxImageItem) => void;
   onPreviewArtifact: (art: CompanionArtifact) => void;
   onJumpToMessage: (messageId: string) => void;
+  onReadProgress: () => void;
   onMarkdownLink: (href: string, artifacts: readonly CompanionArtifact[]) => void;
   onOpenCompanionFile: (
     path: string,
@@ -2990,6 +3085,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   onOpenImage,
   onPreviewArtifact,
   onJumpToMessage,
+  onReadProgress,
   onMarkdownLink,
   onOpenCompanionFile,
   onClipboardCopy,
@@ -3381,7 +3477,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   !inlineMedia &&
                   !msg.refs.length &&
                   !parsedQuote.quote ? (
-                    <ProgressBody key={msgBodyText} reveal={isSearchCurrent || isHighlighted}>
+                    <ProgressBody key={msgBodyText} reveal={isSearchCurrent || isHighlighted} onRead={onReadProgress}>
                       {companionContent}
                     </ProgressBody>
                   ) : (
@@ -3489,17 +3585,15 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                       type="button"
                       className="companion-choice-pill"
                       aria-pressed={choice.chosen}
-                      disabled={anyChoicePicked || busy}
+                      disabled={anyChoicePicked || !!answeringChoiceId}
                       onClick={() => {
                         triggerHaptic(api.platform, api.ui, "selection");
                         void onPickChoice(msg, choice.id);
                       }}
                     >
-                      {busy || choice.chosen ? (
-                        <span className="companion-choice-mark" aria-hidden="true">
-                          {busy ? <span className="spin" /> : <Icon name="check" cls="xs" />}
-                        </span>
-                      ) : null}
+                      <span className="companion-choice-mark" aria-hidden="true">
+                        {choice.chosen ? <Icon name="check" cls="xs" /> : busy ? <span className="spin" /> : null}
+                      </span>
                       <span>{choice.label}</span>
                     </button>
                   );

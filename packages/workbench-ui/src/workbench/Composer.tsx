@@ -98,6 +98,7 @@ import { type AttachMenuAction, type ComposerAttachMenuProps, openComposerAttach
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
+import { DraftMaterials, draftThumbnails } from "./DraftMaterials.tsx";
 import type { DraftOrchSelection } from "./DraftOrchPickers.tsx";
 import {
   GoalCommandPreview,
@@ -2719,12 +2720,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
 
           {/* Pending image thumbnails tray */}
           {imageMaterials.length > 0 ? (
-            <div className="draft-materials draft-images">
+            <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>
               {imageMaterials.map((img) => (
                 <div key={img.id} className="draft-material is-image" data-status={img.status}>
                   <button
                     type="button"
                     className="draft-image-open"
+                    data-image-id={img.id}
                     title={img.error ? `${img.name} — ${img.error}` : img.name}
                     aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
                     onClick={(ev) => {
@@ -2749,6 +2751,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                       }
                       if (lightbox && img.localUrl) {
                         const openable = imageMaterials.filter((x) => x.localUrl);
+                        const thumbnails = draftThumbnails(ev.currentTarget);
                         const startIdx = Math.max(
                           0,
                           openable.findIndex((x) => x.id === img.id),
@@ -2756,6 +2759,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         lightbox.open(
                           openable.map((x) => ({
                             id: x.id,
+                            thumbnail: thumbnails.get(x.id),
                             name: x.name,
                             fileName: x.name,
                             mime: x.mime || x.ref?.mime || null,
@@ -2808,12 +2812,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   </button>
                 </div>
               ))}
-            </div>
+            </DraftMaterials>
           ) : null}
 
           {/* Non-image material chips (context bundles, files, snippets, browser captures, collapsed pastes) */}
           {chipMaterials.length > 0 ? (
-            <div className="draft-materials draft-material-chips">
+            <DraftMaterials className="draft-materials draft-material-chips" count={chipMaterials.length}>
               {chipMaterials.map((mat) => {
                 if (mat.kind === "context_bundle") {
                   return (
@@ -3018,7 +3022,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   </div>
                 );
               })}
-            </div>
+            </DraftMaterials>
           ) : null}
 
           {/* Expanded mode Write / Preview bar + Quick Format strip */}

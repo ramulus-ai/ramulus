@@ -25,8 +25,11 @@ import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { MobileCompanionBack, useShell, useTabHidden } from "../shell/context.ts";
+import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
+import { canAnimateStage } from "../shell/stage-motion.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
+import { motionTime } from "../ui/gesture-motion.ts";
 import { computerKey } from "../workbench/keys.ts";
 import { CompanionComposer } from "./CompanionComposer.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
@@ -220,8 +223,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const openSearchBar = useCallback(() => {
     setSearchOpen(true);
     requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+      const input = searchInputRef.current;
+      if (!input || input.closest("[inert]")) return;
+      input.focus({ preventScroll: true });
+      input.select();
     });
   }, []);
 
@@ -241,6 +246,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
   // Intercept Cmd+F / Ctrl+F when focus is inside the Companion talk stage (or no dialog is blocking)
   useEffect(() => {
+    if (hidden) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
         const stage = stageRef.current;
@@ -254,7 +260,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openSearchBar]);
+  }, [hidden, openSearchBar]);
 
   const registerDropIngest = useCallback((fn: ((files: FileList | readonly File[]) => void) | null) => {
     dropIngestRef.current = fn;
@@ -364,6 +370,20 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     setView("settings");
   }, [setView]);
   const handleClearReplyQuote = useCallback(() => setReplyQuote(null), []);
+  const handleQuote = useCallback((quote: CompanionReplyQuote) => {
+    setReplyQuote(quote);
+    if (!canAnimateStage()) return;
+    const source = stageRef.current?.querySelector<HTMLElement>(
+      `[data-companion-msg-id="${CSS.escape(quote.messageId)}"]`,
+    );
+    const bubble = source?.querySelector<HTMLElement>(".companion-msg-bubble, .companion-msg-user-bubble");
+    if (!bubble) return;
+    const style = getComputedStyle(bubble);
+    bubble.animate([{ boxShadow: "inset 0 0 0 2px var(--brand-accent)" }, { boxShadow: style.boxShadow }], {
+      duration: motionTime(style, "--motion-sheet", 300),
+      easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+    });
+  }, []);
   const handleUsePrompt = useCallback(
     (promptText: string) => {
       setDraft(promptText, {
@@ -633,7 +653,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         </section>
       ) : null}
 
-      {searchOpen ? (
+      <SidebarCollapse open={searchOpen} className="companion-search-slot">
         <search className="companion-search-bar" aria-label={t("companion.search.label")}>
           <Icon name="search" cls="xs" />
           <input
@@ -693,7 +713,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
             </button>
           </div>
         </search>
-      ) : null}
+      </SidebarCollapse>
 
       <div className="companion-stream-host">
         {!backToInbox && !isEmptyChat ? (
@@ -741,7 +761,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           onCheckTurn={handleCheckTurn}
           onWithdrawQueued={handleWithdrawQueued}
           onMarkRead={stream.markRead}
-          onQuoteReply={setReplyQuote}
+          onQuoteReply={handleQuote}
           onOpenProviders={handleOpenProviders}
           onOpenSettings={handleOpenCompanionSettings}
           onReconcileOutbox={stream.reconcileOutbox}

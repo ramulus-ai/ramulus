@@ -24,6 +24,7 @@ import { useHostStore, useOptionalHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { ExecMark, Icon } from "../icons.tsx";
 import { useDeviceEnvironment } from "../shell/environment.ts";
+import { MotionLabel } from "../ui/MotionLabel.tsx";
 import { useOverlays } from "../ui/overlays.tsx";
 import { ReloadButton, useReloadFeedback } from "../ui/ReloadButton.tsx";
 import { catalogStatus } from "./model/catalog-status.ts";
@@ -268,7 +269,7 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
       data-kbd={p.effortShortcut}
       onClick={() => openWith()}
     >
-      <span className="mn">{p.compactLabel || label}</span>
+      <MotionLabel className="mn" value={p.compactLabel || label} />
       {fastActive ? (
         <span className="chip-fast" role="img" aria-label={t("model.fastAria")}>
           <Icon name="bolt" cls="xs" />

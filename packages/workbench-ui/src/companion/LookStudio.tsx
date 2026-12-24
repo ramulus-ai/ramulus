@@ -50,6 +50,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { AvatarFrames } from "./AvatarFrames.tsx";
 import { CompanionAvatar, type CompanionAvatarProps, type CompanionPoseState } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import {
   type CustomAvatarLivePreview,
   CustomAvatarWorkshop,
@@ -195,11 +196,7 @@ function StudioCharacter({
             motion="hero"
           />
         </button>
-        {bubble ? (
-          <div className="companion-pat-bubble" role="status" aria-live="polite">
-            {bubble}
-          </div>
-        ) : null}
+        <CompanionPatBubble line={bubble} />
       </div>
       <fieldset className="companion-pose-bar" aria-label={t("companion.studio.title")}>
         {POSES.map((pose) => (

@@ -2,12 +2,14 @@
 // and in the flat right panel (Outbound / Inbound delegation sections).
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
 import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
+import { canAnimateStage } from "../shell/stage-motion.ts";
+import { motionTime } from "../ui/gesture-motion.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import {
   type CompanionDelegationTarget,
@@ -108,6 +110,36 @@ export function CompanionDelegationCard({
     delegation.status === "running" ||
     delegation.status === "needs_input";
   const needsInput = delegation.status === "needs_input";
+  const card = useRef<HTMLElement>(null);
+  const pending = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const finished = pending.current === delegation.delegationId && delegation.status === "completed";
+    pending.current = active ? delegation.delegationId : null;
+    const el = card.current;
+    if (!finished || !el || el.closest("[inert]") || !canAnimateStage()) return;
+    const style = getComputedStyle(el);
+    const duration = motionTime(style, "--motion-overlay", 220);
+    const easing = style.getPropertyValue("--ease-expo").trim() || "ease-out";
+    for (const part of el.querySelectorAll<HTMLElement>(".companion-del-result, .companion-del-artifacts")) {
+      part.animate(
+        [
+          { opacity: 0.55, translate: "0 -6px" },
+          { opacity: 1, translate: "0 0" },
+        ],
+        { duration, easing },
+      );
+    }
+    el.querySelector<HTMLElement>(
+      '.companion-del-av-btn:last-of-type .companion-avatar:not([data-temperament="still"])',
+    )?.animate(
+      [
+        { rotate: "0deg", translate: "0 0" },
+        { rotate: "-6deg", translate: "0 2px" },
+        { rotate: "0deg", translate: "0 0" },
+      ],
+      { duration: motionTime(style, "--motion-sheet", 300), easing },
+    );
+  }, [active, delegation.delegationId, delegation.status]);
 
   const transportLabel =
     delegation.transportMode === "local"
@@ -142,6 +174,7 @@ export function CompanionDelegationCard({
 
   return (
     <section
+      ref={card}
       className={`companion-del-card is-${variant}`}
       data-status={delegation.status}
       data-tone={tone}
@@ -188,6 +221,7 @@ export function CompanionDelegationCard({
           </div>
         </div>
         <span className="companion-del-pill" data-tone={tone}>
+          {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
           {active && !needsInput ? <span className="companion-del-dot is-live" aria-hidden="true" /> : null}
           <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
         </span>

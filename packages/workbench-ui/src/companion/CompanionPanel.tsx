@@ -474,8 +474,9 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
   const { matters, resolveMatter } = useCompanionMatters(companion.companionId);
   const recentTurns = useMemo(() => recentCompanionTurns(turns), [turns]);
 
+  let detail: ReactNode = null;
   if (route.kind === "history") {
-    return (
+    detail = (
       <div className="companion-page">
         <PageBar title={t("companion.panel.history")} onBack={() => setRoute({ kind: "overview" })}>
           <span className="companion-page-window">{t("companion.panel.recent7Days")}</span>
@@ -494,11 +495,9 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
         </div>
       </div>
     );
-  }
-
-  if (route.kind === "question") {
+  } else if (route.kind === "question") {
     const msg = questions.find((m) => m.messageId === route.messageId) ?? null;
-    return (
+    detail = (
       <QuestionDetailPane
         companionId={companion.companionId}
         companionWorkspacePath={companion.workspacePath}
@@ -522,11 +521,9 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
         }}
       />
     );
-  }
-
-  if (route.kind === "delegation") {
+  } else if (route.kind === "delegation") {
     const del = delegations.find((d) => d.delegationId === route.delegationId) ?? null;
-    return (
+    detail = (
       <DelegationDetailPane
         del={del}
         onBack={() => setRoute({ kind: "overview" })}
@@ -537,11 +534,9 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
         }}
       />
     );
-  }
-
-  if (route.kind === "matter") {
+  } else if (route.kind === "matter") {
     const matter = matters.find((m) => m.matterId === route.matterId) ?? null;
-    return (
+    detail = (
       <MatterDetailPane
         matter={matter}
         onBack={() => setRoute({ kind: "overview" })}
@@ -563,14 +558,30 @@ function CompanionActivity({ companion }: { companion: CompanionSummary }) {
     );
   }
 
+  // Keep the reader's place in Overview, but release the detail (including
+  // any reply editor) as soon as they navigate back.
   return (
-    <ActivityOverview
-      companion={companion}
-      turnState={turnState}
-      delegationState={delegationState}
-      questions={questions}
-      onOpenHistory={() => setRoute({ kind: "history" })}
-      onOpenQuestion={(messageId) => setRoute({ kind: "question", messageId })}
+    <KeepAlivePanels
+      activeKey={route.kind === "overview" ? "summary" : "detail"}
+      order={["summary", "detail"]}
+      className="rb-pane-stack"
+      panelClassName="rb-pane"
+      entries={[
+        {
+          key: "summary",
+          render: () => (
+            <ActivityOverview
+              companion={companion}
+              turnState={turnState}
+              delegationState={delegationState}
+              questions={questions}
+              onOpenHistory={() => setRoute({ kind: "history" })}
+              onOpenQuestion={(messageId) => setRoute({ kind: "question", messageId })}
+            />
+          ),
+        },
+        { key: "detail", render: () => detail },
+      ]}
     />
   );
 }
@@ -699,11 +710,11 @@ function CompanionHeroCard({
         </div>
       </div>
 
-      {bubble ? (
+      <SidebarCollapse open={!!bubble} className="companion-hero-reaction">
         <div className="companion-pat-bubble is-hero" role="status" aria-live="polite">
           {bubble}
         </div>
-      ) : null}
+      </SidebarCollapse>
     </section>
   );
 }
