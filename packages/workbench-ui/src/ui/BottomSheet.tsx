@@ -100,6 +100,10 @@ function hasScrolledInnerContainer(target: EventTarget | null, boundary: HTMLEle
   return boundary.scrollTop > 0;
 }
 
+function detentTransform(percent: number): string {
+  return `translateY(var(--rsheet-y, ${percent}%))`;
+}
+
 function sheetPosition(basePercent: number, delta: number, height: number, lowestFraction: number) {
   const px = Math.round(delta * 10) / 10;
   const below = (basePercent / 100 - lowestFraction) * height + delta;
@@ -215,7 +219,7 @@ export function BottomSheet({
   const baseFraction = autoHeight ? 0 : DETENT_OFFSET_FRACTION[activeDetent];
   const basePercent = Math.round(baseFraction * 100);
   const restingTransform = open
-    ? `translateY(${basePercent}%)`
+    ? detentTransform(basePercent)
     : "translateY(calc(100% + var(--sheet-float, 0px) + 32px))";
   const restingTransformRef = useRef(restingTransform);
   restingTransformRef.current = restingTransform;
@@ -745,8 +749,6 @@ export function BottomSheet({
       }
 
       const closedTransform = "translateY(calc(100% + var(--sheet-float, 0px) + 32px))";
-      const detentTransform = (detent: SheetDetent) =>
-        `translateY(${Math.round(DETENT_OFFSET_FRACTION[detent] * 100)}%)`;
 
       const sheetH = d.height;
       const basePx = autoHeight ? 0 : DETENT_OFFSET_FRACTION[activeDetent] * sheetH;
@@ -801,7 +803,7 @@ export function BottomSheet({
       };
       const commitDetent = (next: SheetDetent) => {
         const targetPx = DETENT_OFFSET_FRACTION[next] * sheetH;
-        resetDrag(detentTransform(next), {
+        resetDrag(detentTransform(Math.round(DETENT_OFFSET_FRACTION[next] * 100)), {
           fromTransform: liveTransform,
           fromScrimOpacity: liveScrimOpacity,
           distPx: targetPx - finalPx,

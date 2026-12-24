@@ -1669,11 +1669,11 @@
     visibility 0s linear 0s;
 }
 
-/* Popover sheets mount open. Override the inline resting detent only on
-   that first frame. Persistent sheets reverse from their current position. */
+/* Supply the offscreen position only for a sheet that mounts open.
+   Subsequent transitions start at the current rendered position. */
 @starting-style {
   .rsheet.is-on {
-    transform: translateY(calc(100% + var(--sheet-float, 0px) + 32px)) !important;
+    --rsheet-y: calc(100% + var(--sheet-float, 0px) + 32px);
   }
 }
 

@@ -311,11 +311,11 @@ describe("BottomSheet", () => {
     fireEvent.pointerMove(grab, pointerInit({ clientY: 340 }));
     fireEvent.pointerUp(grab, pointerInit({ clientY: 308 }));
     expect(animate).toHaveBeenCalledWith(
-      [{ transform: "translateY(calc(30% + -92px))" }, { transform: "translateY(0%)" }],
+      [{ transform: "translateY(calc(30% + -92px))" }, { transform: "translateY(var(--rsheet-y, 0%))" }],
       expect.objectContaining({ duration: expect.any(Number) }),
     );
     act(() => vi.advanceTimersToNextFrame());
-    expect(sheet.style.transform).toBe("translateY(0%)");
+    expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 0%))");
   });
 
   it("keeps the closing body painted and follows only its own transform through a reversal", () => {
@@ -349,7 +349,7 @@ describe("BottomSheet", () => {
     act(() => vi.advanceTimersByTime(300));
     expect(sheet.dataset.sliding).toBeUndefined();
     expect(sheet.hasAttribute("inert")).toBe(false);
-    expect(sheet.style.transform).toBe("translateY(30%)");
+    expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 30%))");
     expect(screen.getByText("Files")).toBe(files);
   });
 
@@ -376,14 +376,14 @@ describe("BottomSheet", () => {
     const sheet = screen.getByRole("dialog", { name: "Inspector" });
     expect(sheet.getAttribute("data-detent")).toBe("half");
     expect(sheet.style.height).toBe("");
-    expect(sheet.style.transform).toBe("translateY(30%)");
+    expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 30%))");
 
     // Tap grabber pill -> cycles half -> full
     const pill = screen.getByRole("button", { name: "Resize sheet" });
     fireEvent.click(pill);
     expect(sheet.getAttribute("data-detent")).toBe("full");
     expect(sheet.style.height).toBe("");
-    expect(sheet.style.transform).toBe("translateY(0%)");
+    expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 0%))");
     expect(onDetentChange).toHaveBeenCalledWith("full");
     expect(onHaptic).toHaveBeenCalledWith("light");
 
@@ -462,14 +462,14 @@ describe("BottomSheet", () => {
 
       const sheet = screen.getByRole("dialog", { name: "Inspector" });
       expect(sheet.getAttribute("data-detent")).toBe("half");
-      expect(sheet.style.transform).toBe("translateY(30%)");
+      expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 30%))");
 
       act(() => {
         dispatchNativeKeyboardEvent({ height: 320, phase: "open", durationMs: 250 });
       });
 
       expect(sheet.getAttribute("data-detent")).toBe("full");
-      expect(sheet.style.transform).toBe("translateY(0%)");
+      expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 0%))");
       expect(onDetentChange).toHaveBeenCalledWith("full");
     } finally {
       act(() => {
@@ -574,7 +574,7 @@ describe("BottomSheet", () => {
       </BottomSheet>,
     );
     const sheet = screen.getByRole("dialog", { name: "Inspector" });
-    expect(sheet.style.transform).toBe("translateY(0%)");
+    expect(sheet.style.transform).toBe("translateY(var(--rsheet-y, 0%))");
 
     // Simulate active streaming keyboard glide driven by keyboard-motion.ts
     sheet.dataset.kbGlide = "true";
