@@ -10,6 +10,8 @@ Library 的目标来自已注册的外部执行器。Factory Droid 支持全局�
 
 每个适配器都会运行用户已安装的 Agent CLI，并直接通过该 CLI 已提供的结构化协议通信。Ramulus 不会修改 Agent 的原生配置，Agent 也保留自己的会话与历史记录。参见 [Agent 接入](../../docs/zh-CN/architecture/agent-integration.md) 与 [原生能力](../../docs/zh-CN/architecture/native-capabilities.md)。
 
+Codex 记录原生线程、回合协议以及匹配该回合的改道事件返回的模型。磁盘导入将 `turn_context` 记录与紧随其后的用户回合关联。运行信息不使用目录默认值填充。
+
 - 入口：`src/index.ts`
 - Workspace 依赖：`@ramulus/core`（契约：`src/agent-protocol.ts`）
 - 协议与配置依赖包括 `@agentclientprotocol/sdk`（ACP v1）和 `yaml`（MiniMax 配置）。
@@ -231,6 +233,10 @@ Codex 声明 `skipPolicy: "individual"`。跳过的 RPC 问题按原标识返回
 未知的服务端请求一律回复 JSON-RPC “method not found” 错误，绝不自动批准。
 
 ## Windows 启动与隔离
+
+Windows 启动子进程前会重新检查临时目录。若 `TEMP`、`TMP` 或 `TMPDIR` 指定的目录已不存在，子进程会改用可写目录。父进程环境保持不变。
+
+MCP 通过 Node 入口 `@ramulus/agents/launch` 复用 Windows 启动器处理逻辑。`preparePathSpawn` 按显式文件路径或传入的 PATH 查找命令，相对路径以调用方的工作目录为基准。找不到 Windows 启动器时返回 `null`。查找时不使用 Agent 专属覆盖配置或安装目录。其他平台原样传递命令和参数。
 
 每个 Agent 依次检查显式路径或命令、已选托管版本、PATH、原始用户的安装目录（包括 npm 前缀、APPDATA 下的 npm、pnpm、WinGet 和用户级 bin）。显式覆盖无效时停止，并跳过 PATH 中单个不可访问的候选项。每个目录内先找 .exe 和 .com，再找 .cmd 和 .bat，最后检查无扩展入口。PATHEXT 只调整同类顺序。就绪结果的 binary 保留选中的启动器路径。
 

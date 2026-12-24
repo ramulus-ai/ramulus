@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`agent.delegate` 和 `assignment.apply` 的可选字段 `wakeParent` 用于请求异步跟进。Host 为符合条件的请求记录 `Assignment.parentWake`，取值为 `armed` 或 `pending`。字段缺失时保留原行为。待处理的跟进消息可通过 `delegationUpdates` 携带任务 ID、状态和报告 ID，供合并通知使用。
+
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。
@@ -62,6 +64,10 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 `AgentAccessSummary.depth` 和 `Assignment.depth` 记录委派层级。Agent 树的深度、直属子 Agent 数和树内总数均无固定上限。
 
+可选字段 `Assignment.fromCompanionId` 记录发起委派的伙伴，其所属主机和数据世代由 `fromAgent` 确定。该字段仅用于展示，不授予任何 Agent 权限。
+
+原生锚点、导入历史、会话回合及伙伴回合的可选字段 `runtimeModel` 记录观测到的运行模型和推理强度。客户端将其与模型选择分开，缺少运行信息时显示未知。
+
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。
 
 `Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。
@@ -109,6 +115,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 `resolvePermission` 让工作台与 Host 共用权限偏好优先级。`approval.ts` 先用原始请求判断风险，再缩短摘要中以字面量设置的环境变量。命令字段保留完整命令并遮盖可识别的凭据。摘要和 Agent 提供的原因仅供核对，不授予权限。
 
 工作区和工作树条目的可选字段 `linkedAgentId` 记录关联的顶层会话。`worktree.linkAgent` 仅允许关联同一 Host、项目和仓库中另一工作区的可用会话。传入 `agentId: null` 可解除关联。创建者 `createdByAgentId` 和会话的 `workspaceId` 均保持原值。
+
+`normalizeGitCloneInput` 支持粘贴 `git.exe clone` 命令，包括带 PowerShell 调用运算符和引号的可执行文件路径。工作树发现会统一路径分隔符，并保留 UNC 共享路径开头的两个斜杠。
 
 `HostWorktreeDiscoverySettings` 默认开启实时监听并自动纳管 Git 工作树，包括 HEAD 处于游离状态的工作树。Host 对缺失的字段使用默认值，并保留已保存的选择和忽略路径。
 

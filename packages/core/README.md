@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
+
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.
@@ -62,6 +64,10 @@ The optional `aiSharing` flag in `HostBindingsDocument` records a device-wide sh
 
 `AgentAccessSummary.depth` and `Assignment.depth` record delegation depth. The Host imposes no fixed limit on depth, direct children or total tree size.
 
+The optional `Assignment.fromCompanionId` records the initiating Companion on the source Host and data epoch in `fromAgent`. This field is for display only and grants no Agent privileges.
+
+Optional `runtimeModel` on native anchors, imported history, turns and Companion turns records the observed model and effort. Clients keep it separate from model selection and treat missing observations as unknown.
+
 The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event identify live background work by native session, task ID and optional originating tool call ID. They carry no command text or output. An empty list clears the snapshot.
 
 `Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract.
@@ -109,6 +115,8 @@ Pure domain rules, contract schemas (zod), identity and ownership model.
 `resolvePermission` shares the preference order between the Workbench and Host. `approval.ts` classifies the original request before shortening literal shell setup for display. The command field retains the full command with recognized credentials masked. The preview and the Agent’s reason are informational and grant no permission.
 
 The optional `linkedAgentId` on workspaces and worktree entries identifies a linked top-level session. `worktree.linkAgent` accepts an active session from a different checkout on the same Host, project and repository. Pass `agentId: null` to clear the link. The creator (`createdByAgentId`) and session workspace (`workspaceId`) remain unchanged.
+
+`normalizeGitCloneInput` accepts pasted `git.exe clone` commands, including a quoted executable path with the PowerShell call operator. Worktree discovery normalizes separators while preserving the two leading slashes of UNC shares.
 
 `HostWorktreeDiscoverySettings` defaults to live discovery and automatic registration of Git worktrees, including those with a detached HEAD. The Host uses these defaults for missing fields and preserves saved choices and ignored paths.
 

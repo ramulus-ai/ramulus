@@ -10,6 +10,8 @@ External Agent adapters, protocols and native-session integration covering 21 bu
 
 Each adapter runs the user's installed Agent CLI and speaks the structured protocol it already provides. Ramulus does not change the Agent's configuration, and the Agent keeps its own sessions and history. See [Agent integration](../../docs/en/architecture/agent-integration.md) and [Native capabilities](../../docs/en/architecture/native-capabilities.md).
 
+Codex reports the model returned by the native thread and turn protocols and any matching reroute. A disk import associates a `turn_context` record with the following user turn. Catalog defaults never supply these observations.
+
 - Entry: `src/index.ts`
 - Workspace dependencies: `@ramulus/core` (contract: `src/agent-protocol.ts`)
 - Protocol and configuration dependencies include `@agentclientprotocol/sdk` (ACP v1) and `yaml` (MiniMax configuration).
@@ -231,6 +233,10 @@ Codex advertises `skipPolicy: "individual"`. Each skipped RPC question returns `
 Unknown server requests are answered with a JSON-RPC "method not found" error, never with an approval.
 
 ## Windows launch and isolation
+
+Windows launches recheck temporary directories before spawning the child. A missing directory in `TEMP`, `TMP` or `TMPDIR` falls back to a writable directory in the child environment. The parent environment stays unchanged.
+
+The Node entry point `@ramulus/agents/launch` shares Windows launcher handling with MCP. `preparePathSpawn` looks up an explicit file or a command on the supplied PATH, honors the caller’s working directory for relative files and returns `null` for a missing Windows launcher. Agent-specific overrides and installation directories do not participate. On other platforms the command and arguments pass through unchanged.
 
 Each Agent checks an explicit path or command, the selected managed release, PATH and the original user's installation directories, including npm prefixes, npm under APPDATA, pnpm, WinGet and user bin directories. An invalid override stops lookup. Inaccessible PATH candidates are skipped individually. Each directory prefers .exe and .com, then .cmd and .bat, then recognized extensionless entries. PATHEXT orders candidates within each group. The readiness binary field retains the selected launcher path.
 

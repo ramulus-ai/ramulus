@@ -27,6 +27,8 @@ ramulus agent delegate --help --full
 
 用 `ramulus commands agent --json` 查询当前版本支持哪些视图。在已绑定的会话中，`ramulus agent delegate "检查本次改动" --permission-mode read-only --wait` 可继承工作区和父 Agent。没有父 Agent 时需指定 `--executor`。套件要求角色时加上 `--profile`，并确认当前版本支持内联等待。脚本可用 `--output-version 1` 覆盖进程级摘要偏好。支持的列表可用 `-q` 取得 ID，接入管道前请核对范围。
 
+在绑定 Agent 的会话中，异步执行 `agent delegate` 或 `assignment apply` 会请求在报告到达时唤醒父 Agent。使用 `--no-wake` 可只保留报告卡片，使用 `--wait` 可在当前轮次等待结果，不另起一轮。事后执行 `assignment wait` 只观察任务，不改变之前的选择。旧版 Host 可能忽略唤醒请求，依赖自动跟进前请检查任务状态。
+
 同一 Host 上的 `agent create`、`agent delegate` 省略 `--permission-mode`，或 `assignment apply` 节点同时省略 `permissionMode` 和 `permission` 时，由 Host 按目标工作区的设置决定权限。稳妥确认、日常顺畅、全开畅行预设对应的初始模式分别为 `ask`、`auto`、`full`。显式 `auto` 仍然有效。发起者权限上限、只读角色、Host 策略和原生能力依然生效。隐式完全访问尚需确认时，回退到 `ask` 或受支持的更低权限。跨 Host 委派沿用受上限约束的 `auto` 回退。
 
 旧版 CLI 已明确发送 `auto` 时维持原行为。旧版 Host 可能拒绝未指定权限的创建请求，或把委派和批量任务默认设为 `auto`。混用版本时可显式指定双方支持的模式。CLI 不会在拒绝后自动更换权限重试。
@@ -75,11 +77,13 @@ Nightly 版本使用独立的 `ramulus-nightly` 命令、`~/.ramulus-nightly` �
 
 `ramulus host capacity` 显示活跃任务数，有任务排队时还会显示排队数。`ramulus host recommend` 显示预估的调度余量。Host 用估算值对候选主机排序，余量为零时仍可派发新任务。脚本可以通过 `--json` 读取数值字段。
 
+操作已配对的 Host 时，请按目标系统的格式传入绝对路径。例如，在 macOS 或 Linux 上执行 `ramulus workspace locate 'D:\Work Trees\demo' --host studio`，CLI 会原样发送 Windows 路径。UNC 共享路径也适用。相对路径仍按本机 CLI 的工作目录解析。
+
 Desktop 与操作者 CLI 共用本机 Host 服务持有的已配对连接记录。在 Desktop 中配对好的 Host 会直接出现在 `ramulus host list` 中，可通过别名或 Host ID 配合 `--host` 指定。
 
 1. 在目标 Host 机器上运行 `ramulus host invite`，并恰好指定一个访问范围参数：`--full-access` 表示全部工作区与 Host 文件，`--all-workspaces` 表示当前及未来所有工作区，或重复 `--workspace <id>` 指定具体工作区。为每项允许的操作传入 `--capability`（其中 `register` 能力必须搭配 `--full-access`）。重复 `--dispatch-workspace <id>` 可在授权范围内允许对指定工作区派发委派 Agent（需配合 `run` 能力）。传入 `--relay` 可允许使用该 Host 已配置的 Relay。
 2. 通过私密渠道将邀请发给接收设备。在该设备上运行 `ramulus host add studio --invite-stdin < invitation.txt`，也可从受信任的密钥管理工具通过管道传入。可通过 `--name <device-name>` 在 Host 的授权列表中标识此设备。
-3. 核对 Host 身份与公钥指纹、工作区、权限及连接路径，然后通过 `ramulus host add --confirm <review-id>` 确认。若确认过程被打断，可用相同的 `review-id` 重试；使用 `ramulus host list` 可找回原始审查详情与 ID。
+3. 配对预览同时显示工作台使用的短指纹和完整 SHA-256 指纹。核对 Host 身份与公钥指纹、工作区、权限及连接路径，然后通过 `ramulus host add --confirm <review-id>` 确认。若确认过程被打断，可用相同的 `review-id` 重试；使用 `ramulus host list` 可找回原始审查详情与 ID。
 4. 运行 `ramulus host use studio` 将该已配对 Host 设为后续命令的默认目标。默认路由策略会在已授权路径中按局域网、Tailscale、Relay 顺序尝试。如需指定特定路径，使用 `ramulus host use studio --route <lan|tailscale|relay>`；使用 `--route auto` 恢复自动选择。单次命令可通过 `--host local` 或 `--host studio` 覆盖目标，或运行 `ramulus host use local` 恢复默认本机 Host。
 
 `ramulus host list [--json]` 显示本设备保存的连接与待确认审查。`ramulus host forget studio` 删除本地记录，并在必要时将默认选择切回本机 Host。要终止该设备在原 Host 上的授权，请在原 Host 机器上运行 `ramulus host devices [--json]`，再执行 `ramulus host revoke <grant-id>`。设备授权与本机服务命令始终作用于本机 Host。

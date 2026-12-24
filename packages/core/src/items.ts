@@ -26,6 +26,7 @@ import {
   ForkMode,
   Id,
   NativeRef,
+  RuntimeModel,
   TurnUsage,
 } from "./model.ts";
 import { AssignmentStatus, ReportArtifact, ReportFinding, WorktreeDeliverable } from "./orchestration.ts";
@@ -61,6 +62,7 @@ export const Turn = z.object({
   usage: TurnUsage.nullable().optional(),
   /** Executor that ran this turn (preserved across mid-conversation executor switches). */
   executor: ExecutorId.nullable().optional(),
+  runtimeModel: RuntimeModel.optional(),
   /** Model configured/reported for this turn. */
   model: z.string().nullable().optional(),
   /** Native turn identifier captured from the runtime (e.g. Codex `turn.id`, Claude `assistant.uuid`). */
@@ -124,6 +126,10 @@ export const Item = z.discriminatedUnion("kind", [
   z.object({
     ...base,
     kind: z.literal("follow_up"),
+    /** Host-generated notifications can be coalesced until the operator edits the message. */
+    delegationUpdates: z
+      .array(z.object({ assignmentId: Id, status: AssignmentStatus, reportId: Id.nullable() }))
+      .optional(),
     /** Optional queue action kind; defaults to ordinary user message when omitted. */
     action: z.enum(["message", "compact"]).optional(),
     text: z.string(),

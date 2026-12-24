@@ -1008,6 +1008,8 @@ export interface UiState {
   browserData: BrowserData;
   /** Local per-device Computer V2 gesture & dock preferences. */
   computerPrefs: ComputerLocalPrefs;
+  /** Explicit opt-in for this window only. Never restore or sync it. */
+  companionPreviewAccepted: boolean;
   /** Companion v2.0 destination navigation state. */
   companionView: CompanionViewId;
   selectedCompanionRef: CompanionRef | null;
@@ -1065,7 +1067,7 @@ export interface UiState {
 let seq = 0;
 export const newId = (prefix: string) => `${prefix}${Date.now().toString(36)}${(seq++).toString(36)}`;
 
-export function defaultPrefs(): Prefs {
+export function defaultPrefs(nativeGlass = false): Prefs {
   return {
     theme: "neutral",
     darkTheme: null,
@@ -1083,6 +1085,7 @@ export function defaultPrefs(): Prefs {
     darkGlass: GLASS_DARK_DEFAULT,
     stageGlass: null,
     darkStageGlass: null,
+    ...(nativeGlass ? softGlass : {}),
     backdrop: DEFAULT_AMBIENT_BACKDROP,
     backdropOpacity: null,
     backdropBlur: DEFAULT_BACKDROP_BLUR,
@@ -1815,7 +1818,7 @@ function defaultComposer(): ComposerPrefs {
   };
 }
 
-import { sharedPrefs, sharedWindowKey } from "../windows.ts";
+import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed } from "../windows.ts";
 export interface UiStore extends StoreApi<UiState> {
   flush?(): boolean;
   /** Synchronously flushes any pending debounced persistence writes and cleans up listeners/timers. */
@@ -1831,6 +1834,7 @@ type ExcludedUiKeys =
   | "draftTokens"
   | "draftMaterials"
   | "newDraftStash"
+  | "companionPreviewAccepted"
   | "companionPeekRunId"
   | "companionWorkerTarget"
   | "nav"
@@ -2069,7 +2073,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           !entry.key.startsWith("wiki:"),
       )
     : current.closed;
-  const dest = p.dest && (p.dest === "companion" || DESTS.some((id) => id === p.dest)) ? p.dest : current.dest;
+  // Keep saved Companion groups and drafts, but don't treat a saved destination as consent.
+  const dest = p.dest && DESTS.some((id) => id === p.dest) ? p.dest : current.dest;
   return {
     ...current,
     ...p,
@@ -2105,6 +2110,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     draftMaterials: current.draftMaterials,
     newDraftStash: current.newDraftStash,
     nav: current.nav,
+    companionPreviewAccepted: current.companionPreviewAccepted,
     companionView:
       typeof p.companionView === "string" && (COMPANION_VIEW_IDS as readonly string[]).includes(p.companionView)
         ? (p.companionView as CompanionViewId)
@@ -2192,10 +2198,15 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
 
 export function createUiStore(
   storageKey: string | null = "ramulus.workbench.v1",
-  options?: { seedPrefsFromKey?: string | null; desktopWindow?: boolean },
+  options?: {
+    seedPrefsFromKey?: string | null;
+    desktopWindow?: boolean;
+    nativeGlass?: boolean;
+    preferencesFrom?: string | undefined;
+  },
 ): UiStore {
   const init = (set: StoreApi<UiState>["setState"]): UiState => ({
-    prefs: defaultPrefs(),
+    prefs: defaultPrefs(!storageKey && options?.nativeGlass),
     dest: "workbench",
     left: true,
     right: false,
@@ -2226,6 +2237,7 @@ export function createUiStore(
     browsers: {},
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),
+    companionPreviewAccepted: false,
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
@@ -2285,10 +2297,15 @@ export function createUiStore(
 
   const persisted = readPersistedUiState(storageKey);
   const desktop = options?.desktopWindow;
+  const shared = desktop ? readPersistedUiState(sharedWindowKey) : null;
+  const seed = persisted
+    ? undefined
+    : (windowPreferenceSeed(safeLocalStorage(), options?.preferencesFrom) ??
+      (!shared && options?.nativeGlass ? softGlass : undefined));
   const store = createStore<UiState>()((set) => {
     const local = mergePersistedUiState(persisted, init(set));
+    if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
     if (!desktop) return local;
-    const shared = readPersistedUiState(sharedWindowKey);
     if (!shared) {
       try {
         safeLocalStorage()?.setItem(
@@ -2511,6 +2528,17 @@ export function createUiStore(
     }
   };
 
+  // Keep the snapshot even when the window closes before its first edit.
+  if (seed) {
+    const storage = safeLocalStorage();
+    try {
+      if (storage && storage.getItem(storageKey) === null) {
+        storage.setItem(storageKey, JSON.stringify({ version: PERSIST_VERSION, state: { prefs: initialState.prefs } }));
+      }
+    } catch {
+      // Keep the in-memory preferences if the profile is read-only or full.
+    }
+  }
   attach();
   return Object.assign(store, { dispose, attach, flush: flushNow });
 }

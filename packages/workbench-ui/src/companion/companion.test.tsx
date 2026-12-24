@@ -11,6 +11,7 @@ import {
   type CompanionStreamPhase,
   type CompanionTurn,
   DEFAULT_COMPANION_APPEARANCE,
+  DEFAULT_COMPANION_PERSONA,
 } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -42,8 +43,14 @@ import { CompanionStream } from "./CompanionStream.tsx";
 import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
+import { createTailMotion } from "./companion-tail-motion.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
-import { companionProgressLabel, companionReplyKey, findCompanionMessageMatches } from "./companion-transcript.ts";
+import {
+  companionOpening,
+  companionProgressLabel,
+  companionReplyKey,
+  findCompanionMessageMatches,
+} from "./companion-transcript.ts";
 import {
   foregroundCompanionTurn,
   resolveCompanionDisplayStatus,
@@ -81,7 +88,7 @@ function mountWithShell(
   const host = createHostStore(fixture, { reconnectDelayMs: 50, treeCacheKey: null });
   host.start();
   const ui = createUiStore(null);
-  ui.getState().set((s) => ({ prefs: { ...s.prefs, locale } }));
+  ui.getState().set((s) => ({ prefs: { ...s.prefs, locale }, companionPreviewAccepted: true }));
   const i18n = createI18n(locale);
   const openTab = vi.fn();
   const setRtab = vi.fn();
@@ -142,6 +149,17 @@ function mountWithShell(
 
   return { ...utils, host, ui, fixture, go, openTab, openExternal, setRight, setRtab, openSettings };
 }
+
+it("localizes the default opening without replacing custom greetings or addressing renamed companions as Ramulus", () => {
+  const { name, greeting, tone } = DEFAULT_COMPANION_PERSONA;
+  expect(companionOpening("en", name, greeting, tone)).toEqual({
+    greeting: "Hi, I'm Ramulus. Tell me what you'd like to do whenever you're ready.",
+    tone: "Brief, warm",
+  });
+  expect(companionOpening("zh-TW", name, greeting, "Custom")).toMatchObject({ tone: "Custom" });
+  expect(companionOpening("en", "Mimi", greeting, tone).greeting).toBeUndefined();
+  expect(companionOpening("en", name, "你好呀", "亲切")).toEqual({ greeting: "你好呀", tone: "亲切" });
+});
 
 it("keeps capability selection local to the open Companion", async () => {
   const ctx = mountWithShell(() => <CompanionCapabilitiesView />);
@@ -363,7 +381,7 @@ describe("Plans destination All / Workbench / Companion source filter", () => {
     expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
 
     // Filter to Companion only
-    fireEvent.click(within(main).getByRole("button", { name: "Companion" }));
+    fireEvent.click(within(main).getByRole("button", { name: "伙伴" }));
     expect(ctx.ui.getState().plansSourceFilter).toBe("companion");
     expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
     expect(within(main).queryByText("夜间主分支回归巡检")).toBeNull();
@@ -893,12 +911,12 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
 
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThanOrEqual(3));
 
-    const filter = await screen.findByRole("textbox", { name: "筛选 Companion…" });
+    const filter = await screen.findByRole("textbox", { name: "筛选伙伴…" });
     expect(filter.closest(".sb-filter.lead")).toBeTruthy();
 
-    // Sidebar list should not render the redundant bottom `+ 创建新 Companion` button (header `+` and Host section `+` already exist).
+    // Sidebar list should not render the redundant bottom `+ 创建新伙伴` button (header `+` and Host section `+` already exist).
     expect(document.querySelector(".companion-list-add-btn")).toBeNull();
-    expect(screen.queryByRole("button", { name: "创建新 Companion" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "创建新伙伴" })).toBeNull();
 
     // Default Companion (Ramulus) menu allows direct deletion without blocking.
     fireEvent.click(screen.getByRole("button", { name: "Ramulus · 更多操作" }));
@@ -912,7 +930,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
 
     // Confirmation dialog explains auto-transfer of Default Companion status and deletes on confirm.
     const defaultDialog = await screen.findByRole("dialog", { name: "删除「Ramulus」？" });
-    expect(defaultDialog.textContent).toContain("默认 Companion 身份将自动顺延");
+    expect(defaultDialog.textContent).toContain("系统会将另一位伙伴设为默认伙伴");
     fireEvent.click(within(defaultDialog).getByRole("button", { name: "删除" }));
 
     await waitFor(() =>
@@ -1369,8 +1387,8 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fireEvent.click(document.querySelector(".composer .send.morph")!);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(editor.textContent).toBe(""));
-    expect(document.querySelector(".composer .voice-btn")).toBeNull();
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "下一条消息" }));
+    expect(document.querySelector<HTMLButtonElement>(".composer .send.morph")?.disabled).toBe(false);
     confirm();
     await waitFor(() => expect(document.querySelector(".composer .send.morph .spin")).toBeNull());
     expect(editor.textContent).toBe("下一条消息");
@@ -1508,7 +1526,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(composer.querySelector(".companion-model-chip")).not.toBeNull();
   });
 
-  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and running send-split + stopb", async () => {
+  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and a single steer action while running", async () => {
     const onSend = vi.fn(async () => true);
     const onStop = vi.fn(async () => true);
     const onConfigureExec = vi.fn(async () => true);
@@ -1601,23 +1619,20 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        mode: "queue",
+        mode: "steer",
         refs: [expect.objectContaining({ kind: "matter", matterId: "mat-release", slug: "release-check" })],
       }),
     );
 
-    // Running state: empty shows .stopb (no .send-split); typing reveals .send-split.has-alt (steer + queue)
+    // Running state retains Stop until there is content to send.
     fireEvent.click(screen.getByRole("button", { name: "toggle-running" }));
     await waitFor(() => expect(document.querySelector(".composer .stopb")).not.toBeNull());
     expect(document.querySelector(".composer .send-split")).toBeNull();
 
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "先聚焦移动端断点" }));
-    await waitFor(() => {
-      expect(document.querySelector(".composer .send-split.has-alt")).not.toBeNull();
-      expect(document.querySelector('.composer .send.queue-send[data-how="steer"]')).not.toBeNull();
-      expect(document.querySelector('.composer .send-alt[data-how="queue"]')).not.toBeNull();
-    });
-    fireEvent.click(document.querySelector('.composer .send.queue-send[data-how="steer"]')!);
+    await waitFor(() => expect(document.querySelector(".composer .send.morph")).toBeTruthy());
+    expect(document.querySelector(".composer .send-split, .composer .send-alt")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, metaKey: true });
     await waitFor(() =>
       expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "先聚焦移动端断点", mode: "steer" })),
     );
@@ -1842,8 +1857,6 @@ describe("Companion mode UX overhaul regressions", () => {
       steps: semanticNorm.steps,
       usage: semanticNorm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/shiba",
-      includePrompt: true,
-      isLive: false,
     });
     const toolEntries = built.flatMap((e) =>
       e.k === "tool" ? [e.item] : e.k === "process" ? e.steps.flatMap((s) => (s.k === "tool" ? [s.item] : [])) : [],
@@ -2299,6 +2312,27 @@ describe("Companion mode UX overhaul regressions", () => {
     await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
     expect(scroll.scrollTop).toBe(800);
     expect(jump.disabled).toBe(true);
+
+    // The reply may arrive within the programmatic scroll guard. A small
+    // manual upward move still takes precedence over the next commit.
+    top = 790;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    fireEvent.click(jump);
+    expect(scroll.scrollTop).toBe(800);
+    expect(scroll.dataset.pin).toBe("latest");
+  });
+
+  it("ingests a file dropped inside the composer only once as it bubbles to the stage", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const { host, container } = mountWithShell(() => <CompanionTalkView />);
+    await waitFor(() => expect(host.getState().companionConversations?.["companion-ramulus"]?.status).toBe("ready"));
+    const upload = vi.spyOn(host.client.companion!, "uploadAttachment");
+    const file = new File(["sample"], "notes.txt", { type: "text/plain" });
+    fireEvent.drop(container.querySelector(".companion-composer")!, {
+      dataTransfer: { files: [file], types: ["Files"] },
+    });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
   });
 
   it("omits the floating top-right search/export toolbar in CompanionTalkView while preserving Cmd+F search", async () => {
@@ -2467,10 +2501,28 @@ describe("Companion mode UX overhaul regressions", () => {
       execSummary: null,
       createdAt: 2550,
     };
+    const echo = rawTrace.map((e) => (e.type === "text.done" && e.key === "msg_2" ? { ...e, text: pubMsg.text } : e));
+    const reconciled = normalizeCompanionTraceEntries(echo, baseTurn, [pubMsg]);
+    expect(reconciled.counts.replies).toBe(2); // earlier narration and the published answer
+    expect(reconciled.steps.filter((s) => s.text === pubMsg.text).map((s) => s.id)).toEqual(["pub:cmsg-1"]);
+    expect(echo.some((e) => e.type === "text.done" && e.text === pubMsg.text)).toBe(true);
+    const other = { ...pubMsg, messageId: "cmsg-other" };
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [other]).counts.replies).toBe(3);
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [{ ...other, seq: 1 }, pubMsg]).counts.replies).toBe(3);
+    expect(
+      normalizeCompanionTraceEntries(echo, { ...baseTurn, publicDelivery: "fallback_published" }, [pubMsg]).counts
+        .replies,
+    ).toBe(2);
+    const filtered = buildCompanionTurnThreadEntries({
+      turn: baseTurn,
+      steps: reconciled.steps,
+      filterKind: "replies",
+      query: pubMsg.text,
+    });
+    expect(filtered).toHaveLength(1);
     const withPub = buildCompanionTurnThreadEntries({
       turn: baseTurn,
-      steps: norm.steps,
-      publishedMessages: [pubMsg],
+      steps: normalizeCompanionTraceEntries(rawTrace, baseTurn, [pubMsg]).steps,
       usage: norm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/companion-apii",
     });
@@ -2521,7 +2573,7 @@ describe("Companion mode UX overhaul regressions", () => {
   });
 });
 
-describe("CompanionStream auto markRead gating", () => {
+describe("CompanionStream live updates", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -2549,14 +2601,9 @@ describe("CompanionStream auto markRead gating", () => {
     };
   }
 
-  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
-    let focused = false;
-    let visibility: DocumentVisibilityState = "visible";
-    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
-    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
-
+  function liveStream() {
     const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
+    let pushNextMessage!: (msg: CompanionPublicMessage) => void;
 
     function Harness() {
       const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
@@ -2566,7 +2613,7 @@ describe("CompanionStream auto markRead gating", () => {
         makeCompanionMessage(1, "First reply"),
         makeCompanionMessage(2, "Second unread reply"),
       ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
+      pushNextMessage = (msg) => setMsgs((prev) => [...prev.filter((m) => m.messageId !== msg.messageId), msg]);
       if (!summary) return null;
       return (
         <CompanionStream
@@ -2597,6 +2644,129 @@ describe("CompanionStream auto markRead gating", () => {
       );
     }
 
+    return { Harness, onMarkRead, pushNextMessage: (msg: CompanionPublicMessage) => pushNextMessage(msg) };
+  }
+
+  it("keeps the velocity of interrupted line growth and settles without overshoot at either refresh rate", () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    let tick!: FrameRequestCallback;
+    const schedule = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const inner = document.createElement("div");
+    for (const step of [1000 / 60, 1000 / 120]) {
+      const motion = createTailMotion();
+      motion.grow(inner, 20, false);
+      now += 32;
+      tick(now);
+      const moving = motion.offset;
+      const count = schedule.mock.calls.length;
+      motion.grow(inner, 12, false);
+      expect(schedule).toHaveBeenCalledTimes(count);
+      expect(motion.offset).toBeCloseTo(moving + 12);
+      // A new ease from rest would barely move during the next millisecond.
+      now += 1;
+      tick(now);
+      expect(moving + 12 - motion.offset).toBeGreaterThan(0.2);
+      for (let i = 0; i < 40 && motion.offset; i++) {
+        const previous = motion.offset;
+        now += step;
+        tick(now);
+        expect(motion.offset).toBeLessThan(previous);
+        expect(motion.offset).toBeGreaterThanOrEqual(0);
+      }
+      expect(motion.offset).toBe(0);
+      expect(inner.style.translate).toBe("");
+      motion.grow(inner, 400, true);
+      expect(motion.offset).toBe(26);
+      motion.cancel();
+      expect(inner.style.translate).toBe("");
+    }
+  });
+
+  it("uses only the available gap above a new bubble and releases prior virtual rows on interruption", () => {
+    const inner = document.createElement("div");
+    const previous = document.createElement("div");
+    const incoming = document.createElement("div");
+    previous.className = "companion-vrow";
+    incoming.className = "companion-outbox-entry";
+    previous.style.paddingBottom = incoming.style.paddingTop = "10px";
+    inner.append(previous, incoming);
+    document.body.append(inner);
+    const motion = createTailMotion();
+    try {
+      motion.grow(inner, 56, false, incoming);
+      expect(motion.offset).toBe(36);
+      expect(previous.style.translate).toBe("0 14px");
+      expect(incoming.style.translate).toBe("");
+      motion.cancel();
+      expect(previous.style.translate).toBe("");
+      previous.style.paddingBottom = incoming.style.paddingTop = "2px";
+      motion.grow(inner, 56, false, incoming);
+      expect(previous.style.translate).toBe("");
+    } finally {
+      motion.cancel();
+      inner.remove();
+    }
+  });
+
+  it("eases only live growth, cancels on scroll and skips reduced motion", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    let height = 1200;
+
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+      scrollTop: { value: 800, writable: true },
+    });
+    fireEvent.scroll(scroll);
+    const update = (text: string) => act(() => pushNextMessage(makeCompanionMessage(2, text)));
+    // The browser may clamp the offset while a multiline composer folds.
+    scroll.scrollTop = 720;
+    height += 25;
+    update("A longer second line");
+    expect(scroll.scrollTop).toBe(825);
+    expect(inner.style.translate).toBe("0 25px");
+    update("A longer second line");
+    expect(inner.style.translate).toBe("0 25px");
+    height += 25;
+    update("New final line");
+    const offset = Number.parseFloat(inner.style.translate.split(" ")[1]!);
+    expect(offset).toBeGreaterThanOrEqual(25);
+    expect(offset).toBeLessThanOrEqual(36);
+    expect(scroll.scrollTop).toBe(850);
+    fireEvent.wheel(scroll, { deltaY: -15 });
+    expect(inner.style.translate).toBe("");
+    expect(scroll.scrollTop).toBeCloseTo(850 - offset);
+    scroll.scrollTop = 795;
+    fireEvent.scroll(scroll);
+    height += 25;
+    update("While reading");
+    expect(scroll.scrollTop).toBe(795);
+    scroll.scrollTop = 875;
+    fireEvent.scroll(scroll);
+    const query = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((s) =>
+      s.includes("reduced-motion") ? ({ ...query(s), matches: true } as MediaQueryList) : query(s),
+    );
+    height += 25;
+    update("Reduced motion");
+    expect(scroll.scrollTop).toBe(900);
+    expect(inner.style.translate).toBe("");
+  });
+  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
+    let focused = false;
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     const ctx = mountWithShell(() => <Harness />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
@@ -2621,7 +2791,7 @@ describe("CompanionStream auto markRead gating", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Arrived while hidden"));
+      pushNextMessage(makeCompanionMessage(3, "Arrived while hidden"));
     });
     await act(async () => {
       await Promise.resolve();
@@ -2640,48 +2810,7 @@ describe("CompanionStream auto markRead gating", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
-    const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
-
-    function Harness() {
-      const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
-      const stream = useCompanionStream("companion-ramulus");
-      const voice = useCompanionVoice();
-      const [msgs, setMsgs] = useState<CompanionPublicMessage[]>(() => [
-        makeCompanionMessage(1, "Already read"),
-        makeCompanionMessage(2, "Unread while settings open"),
-      ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
-      if (!summary) return null;
-      return (
-        <CompanionStream
-          hostId="local"
-          companion={{ ...summary, lastReadSeq: 1 }}
-          messages={msgs}
-          status="ready"
-          error={null}
-          hasOlder={false}
-          hasNewer={false}
-          loadingOlder={false}
-          loadingNewer={false}
-          loadOlder={stream.loadOlder}
-          loadNewer={stream.loadNewer}
-          reload={stream.reload}
-          scrollAnchorSeq={null}
-          setScrollAnchorSeq={stream.setScrollAnchorSeq}
-          outbox={[]}
-          disconnectNoticeVisible={false}
-          voice={voice}
-          onAnswerChoice={stream.answerChoice}
-          onMarkRead={onMarkRead}
-          onReconcileOutbox={stream.reconcileOutbox}
-          onRetryOutbox={stream.retryOutbox}
-          onDismissOutbox={stream.dismissOutbox}
-          onUsePrompt={() => {}}
-        />
-      );
-    }
-
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     let seededSettings = false;
     const ctx = mountWithShell(({ ui }) => {
       if (!seededSettings) {
@@ -2709,7 +2838,7 @@ describe("CompanionStream auto markRead gating", () => {
       ctx.ui.getState().set(() => ({ onboarding: true }));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Unread during onboarding"));
+      pushNextMessage(makeCompanionMessage(3, "Unread during onboarding"));
     });
     await act(async () => {
       await Promise.resolve();

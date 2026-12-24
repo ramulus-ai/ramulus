@@ -73,6 +73,7 @@ import { repairCodexSubagents } from "./application/agents/codex-subagent-repair
 import { collectWorkspaceEnvContext } from "./application/agents/env-context.ts";
 import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
+import { delegationMessage } from "./application/agents/parent-wake.ts";
 import { AgentRuntime, type RuntimeOptions } from "./application/agents/runtime.ts";
 import { SlashCommandCatalogService } from "./application/agents/slash-commands.ts";
 import { type CompanionHostService, createCompanionHostModule } from "./application/companion/index.ts";
@@ -1173,7 +1174,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     env: getRuntimeEnv,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
-  const mcpMarket = new McpMarketService(repo);
+  const mcpMarket = new McpMarketService(repo, { getEnv: getRuntimeEnv });
   const skillsSource = new SkillsSourceService(
     repo,
     options.runtime?.now,
@@ -1840,6 +1841,30 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.pushFetch ? { fetchImpl: options.pushFetch } : {}),
   });
   const orchestration = new OrchestrationService({
+    wakeParent: (agentId, updates, active) => {
+      const authority = `agent:${agentId}`;
+      if (active) {
+        const { itemId, updated } = runtime.enqueueDelegationUpdates(agentId, updates);
+        if (!updated) scheduler.rememberFollowUp(itemId, authority);
+      } else {
+        scheduler.admitInteractive(
+          {
+            type: "agent.send",
+            commandId: newId("c"),
+            agentId,
+            mode: "queue",
+            text: delegationMessage(updates),
+            mentions: [],
+          },
+          authority,
+          null,
+          { origin: "orchestration" },
+        );
+      }
+    },
+    wakeCompanion: (companionId, promptText) => {
+      companion.dispatcher.enqueueMainTurn({ companionId, promptText, sourceKind: "internal_wake", priority: "P2" });
+    },
     policyProvider: options.policyProvider,
     repo,
     executors,
@@ -2860,7 +2885,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
             );
         const assignments = health.safeSlice(
           "assignments",
-          () => repo.assignments(),
+          () => repo.snapshotAssignments(hostId, dataEpoch),
           () => [],
         );
         const reports = deferHeavy

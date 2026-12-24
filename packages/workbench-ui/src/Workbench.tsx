@@ -1071,7 +1071,6 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
         api.go("companion");
         return;
       }
-      ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
       openCompanionViewTab(api, "talk", { companionId: matched.companionId });
     },
     (scheduleId) => {
@@ -1350,6 +1349,10 @@ function Root({
         }
         return;
       }
+      if (detail.companionId !== undefined && !detail.agentId && !ui.getState().companionPreviewAccepted) {
+        autoOnboardAttempted.current = true;
+        return api.requestCompanionPreview(() => handleDeepLink(rawDetail));
+      }
       if (detail.notificationId) {
         void store.client.markNotificationRead?.(detail.notificationId).catch(() => {});
       }
@@ -1390,7 +1393,6 @@ function Root({
             ? null
             : resolveCompanionFromList(companions, null, st.primaryCompanionId));
         if (matched) {
-          ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
           openCompanionViewTab(api, "talk", { companionId: matched.companionId });
           void platform.notifications?.dismissByTag?.(`ramulus:companion:${matched.companionId}`).catch(() => {});
         } else {
@@ -1510,6 +1512,9 @@ function Root({
       if (!text.trim() && !hasImage && payload.target !== "companion") return;
 
       autoOnboardAttempted.current = true;
+      if (payload.target === "companion" && !ui.getState().companionPreviewAccepted) {
+        return api.requestCompanionPreview(() => handleQuickEntrySubmit(payload));
+      }
       if (ui.getState().onboarding) api.closeOnboarding(false);
 
       const imageMat: DraftMaterial | undefined = hasImage
@@ -2078,14 +2083,19 @@ export function Workbench({
   const windows = platform.desktop?.windows;
   const desktopStore = windows ? store : undefined;
   const { ui, blocked } = useMemo(() => {
-    const ui = createUiStore(storageKey, { seedPrefsFromKey, desktopWindow: !!windows });
+    const ui = createUiStore(storageKey, {
+      seedPrefsFromKey,
+      desktopWindow: !!windows,
+      preferencesFrom: windows?.identity.preferencesFrom,
+      nativeGlass: platform.kind === "desktop" && !!platform.window?.translucency,
+    });
     try {
       if (windows) restoreWindow(ui, windows.identity.id, desktopStore);
       return { ui, blocked: false };
     } catch {
       return { ui, blocked: true };
     }
-  }, [seedPrefsFromKey, storageKey, windows, desktopStore]);
+  }, [seedPrefsFromKey, storageKey, windows, desktopStore, platform.kind, platform.window?.translucency]);
   const [recovery, setRecovery] = useState({ ui, blocked });
   const needsRecovery = recovery.ui === ui ? recovery.blocked : blocked;
   const retry = useMemo(

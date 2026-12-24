@@ -243,6 +243,10 @@ export const Assignment = z.object({
   rootAgent: AgentRef,
   parentAssignmentId: Id.nullable(),
   fromAgent: AgentRef,
+  /** Opted-in asynchronous delegation. Pending is consumed with parent turn admission. */
+  parentWake: z.enum(["armed", "pending"]).optional(),
+  /** Display provenance only, scoped by fromAgent.hostId and dataEpoch. */
+  fromCompanionId: Id.optional(),
   toAgent: AgentRef.nullable(),
   targetHostId: Id,
   targetWorkspaceId: Id,

@@ -132,20 +132,23 @@ describe("streamlined full-window onboarding", () => {
       expect(dialog.dataset.step).toBe("look");
       expect(screen.getByRole("heading", { level: 1, name: "调好氛围，认识你的伙伴" })).toBeTruthy();
       const glass = within(dialog).getByRole("slider", { name: "窗口通透度" });
-      expect(glass.getAttribute("aria-valuetext")).toBe("0%");
-      expect(document.documentElement.dataset.stageGlass).toBe("off");
+      expect(glass.getAttribute("aria-valuetext")).toBe("50%");
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.1");
+      expect(document.documentElement.hasAttribute("data-native-translucency")).toBe(true);
+      fireEvent.click(within(dialog).getByRole("button", { name: "实色" }));
       expect(document.documentElement.hasAttribute("data-native-translucency")).toBe(false);
       expect(within(dialog).queryByRole("switch", { name: /晨雾极光/ })).toBeNull();
       fireEvent.click(within(dialog).getByRole("button", { name: "轻透" }));
       expect(glass.getAttribute("aria-valuetext")).toBe("50%");
-      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.3");
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.1");
       expect(document.documentElement.hasAttribute("data-native-translucency")).toBe(true);
 
       // Switch dark appearance live
       fireEvent.click(screen.getByRole("button", { name: "深色" }));
       await waitFor(() => expect(document.documentElement.dataset.appearance).toBe("dark"));
 
-      expect(glass.getAttribute("aria-valuetext")).toBe("0%");
+      expect(glass.getAttribute("aria-valuetext")).toBe("25%");
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.05");
       fireEvent.click(within(dialog).getByRole("button", { name: "通透" }));
       expect(glass.getAttribute("aria-valuetext")).toBe("90%");
       fireEvent.click(within(dialog).getByRole("button", { name: "实色" }));
@@ -178,7 +181,7 @@ describe("streamlined full-window onboarding", () => {
       const previewModes = within(dialog).getByRole("group", { name: "切换模式" });
       expect(preview?.querySelector(".ob-rpv-side .ob-rpv-dock")?.contains(previewModes)).toBe(true);
       expect(preview?.querySelector(".ob-rpv-side")?.lastElementChild?.contains(previewModes)).toBe(true);
-      fireEvent.click(within(previewModes).getByRole("button", { name: "Companion" }));
+      fireEvent.click(within(previewModes).getByRole("button", { name: "伙伴" }));
       expect(preview?.querySelector(".ob-rpv-stage-tab")?.textContent).toBe(
         preview?.querySelector(".ob-rpv-switcher .ell")?.textContent,
       );
@@ -412,9 +415,16 @@ describe("streamlined full-window onboarding", () => {
       const modes = await screen.findByRole("group", { name: "切换模式" });
       expect(app?.querySelector("#destination-sidebar .sb-dock")?.contains(modes)).toBe(true);
       expect(app?.querySelector("#destination-sidebar .sb-top")?.contains(modes)).toBe(false);
-      const homeEntry = within(modes).getByRole("button", { name: /Companion|伙伴/ });
+      const homeEntry = within(modes).getByRole("button", { name: "伙伴" });
       expect(homeEntry.getAttribute("aria-pressed")).toBe("false");
+      expect(homeEntry.querySelector(".wb-mode-label")?.textContent).toBe("伙伴");
       fireEvent.click(homeEntry);
+      fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "伙伴即将开放" })).toBeNull());
+      expect(homeEntry.getAttribute("aria-pressed")).toBe("false");
+      expect(document.querySelector(".companion-talk, .companion-list, .companion-shell")).toBeNull();
+      fireEvent.click(homeEntry);
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
       await waitFor(() => expect(homeEntry.getAttribute("aria-pressed")).toBe("true"));
       await waitFor(() =>
         expect(document.querySelector(".companion-talk, .companion-list, .companion-shell")).toBeTruthy(),
@@ -572,6 +582,8 @@ describe("streamlined full-window onboarding", () => {
       const sample = within(mobileDialog).getByRole("switch", { name: /晨雾极光/ });
       expect(sample.hasAttribute("disabled")).toBe(true);
       expect(glass.getAttribute("aria-valuetext")).toBe("0%");
+      fireEvent.click(within(mobileDialog).getByRole("button", { name: "轻透" }));
+      expect(glass.getAttribute("aria-valuetext")).toBe("25%");
       fireEvent.change(glass, { target: { value: "80" } });
       expect(document.documentElement.dataset.backdrop).toBe("none");
       fireEvent.click(sample);

@@ -1036,6 +1036,7 @@ const MIME: Record<string, string> = {
   ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json",
+  ".txt": "text/plain; charset=utf-8",
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -1067,6 +1068,7 @@ const STATIC_ASSET_EXTENSIONS = new Set([
   ".svg",
   ".ico",
   ".bcmap",
+  ".txt",
   ".webmanifest",
   ".json",
 ]);
@@ -7450,7 +7452,7 @@ export function createApp(
       etag,
     });
   });
-  app.post("/api/workspaces/:id/changes/stage", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/stage", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesPathsInput.safeParse(await c.req.json().catch(() => ({})));
@@ -7460,7 +7462,7 @@ export function createApp(
     invalidateWorkspaceFiles(root, wsId, "git");
     return c.json(changes);
   });
-  app.post("/api/workspaces/:id/changes/unstage", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/unstage", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesPathsInput.safeParse(await c.req.json().catch(() => ({})));
@@ -7470,7 +7472,7 @@ export function createApp(
     invalidateWorkspaceFiles(root, wsId, "git");
     return c.json(changes);
   });
-  app.post("/api/workspaces/:id/changes/discard", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/discard", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesDiscardInput.safeParse(await c.req.json().catch(() => null));
@@ -9827,6 +9829,7 @@ export function createApp(
     const contentType = MIME[extname(resolved.file)] ?? "application/octet-stream";
     const compressible = resolved.size >= GZIP_MIN_BYTES && isCompressibleContentType(contentType);
     const headers = new Headers({ "cache-control": cacheControl, etag });
+    if (contentType.startsWith("text/html")) headers.set("x-robots-tag", "noindex, nofollow, nosnippet");
     if (compressible) headers.set("vary", "Accept-Encoding");
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return new Response(null, { status: 304, headers });

@@ -10,7 +10,7 @@ import type { ExecutorInfo } from "./agent-protocol.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { ComputerScope } from "./computer.ts";
 import { degradeRamulusMarkup } from "./identifiers.ts";
-import { ExecutorId, Id, NativeRef, PermissionMode } from "./model.ts";
+import { ExecutorId, Id, NativeRef, PermissionMode, RuntimeModel } from "./model.ts";
 import { ScheduleCadence } from "./scheduling.ts";
 import { boundedNonEmptyString, boundedString, boundedTrimmedNullableString } from "./text-bounds.ts";
 
@@ -239,7 +239,7 @@ export const DEFAULT_COMPANION_PERSONA: CompanionPersona = {
   tone: "简短、温和",
   greeting: "嗨，我是 Ramulus。有什么想做的，直接告诉我就行。",
   rules: [
-    "你是日常 Companion——说话简短、温和，不确定时先问。",
+    "你是日常伙伴——说话简短、温和，不确定时先问。",
     "涉及花钱、发消息、删文件，先问我。",
     "多步的事开成事项，汇报回到主对话。",
     "想长期记住的事，按主题记成笔记。",
@@ -890,6 +890,7 @@ export const CompanionTurn = z.object({
   silenceReason: z.string().nullable(),
   executor: ExecutorId.nullable(),
   model: z.string().nullable(),
+  runtimeModel: RuntimeModel.optional(),
   nativeSessionId: z.string().nullable(),
   sessionResetReason: z.string().nullable(),
   /** How the underlying native executor session was obtained for this turn. */

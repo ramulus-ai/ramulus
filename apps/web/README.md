@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md) · [Releases and app updates](../../docs/en/engineering/releases.md)
 
+The shared HTML shell opts out of indexing on every origin, including pairing, invitations, shares and previews. Serve `/robots.txt` as plain text and allow navigation requests so crawlers can read the directive. Keep canonical URLs, social previews and public documentation on ramulus.dev. Authorization remains the Host’s responsibility.
+
 The [hosted Web procedure](../../docs/en/engineering/releases.md#hosted-web) uses a neutral remote CI build. Add bilingual notes in [changes](changes) for visible changes. The installed page reads `ramulus-web-release` from its document. The waiting worker supplies its own metadata, so an older tab keeps its installed version while a newer release is available. Quiet updates remain actionable in Settings. Tagged and self-hosted builds keep their existing version and release links.
 
 The production build writes project licenses, brand terms, third-party notices and dependency and font grants to `dist/legal/`. Preserve this directory when deploying and check that `/legal/dependencies.txt` returns the original text.
@@ -27,6 +29,8 @@ For hot reload, run `pnpm dev:web` alongside `pnpm host` or `pnpm dev:host` (or 
 Open the account menu or **Settings › General** to switch full screen or install Ramulus. Full-screen controls follow browser fullscreen change events. Installation uses the browser's prompt when available, with instructions for the browser menu on other devices. On a plain HTTP remote address, Ramulus offers a one-time per-device HTTPS setup dialog (dismissed permanently on that device once rejected until reopened manually from **Settings › General**), listing configured or Tailscale Serve HTTPS addresses and plain LAN HTTP fallback. Pair once at the HTTPS origin before installing. [Host HTTPS setup](../host/README.md#device-access)
 
 In builds with `pwa`, the [npm launcher](../../scripts/npm/README.md#install-the-workbench-as-a-pwa) commands `pwa` and `web --pair` open `/?shortcut=install` or `/pair?shortcut=install#<code>` on the local Host. The Workbench consumes the shortcut once and opens the install control in General settings. A click requests the browser prompt. This visit leaves first-run onboarding available for the next normal launch.
+
+After pairing on a secure remote Web page, **Install Ramulus** requests browser confirmation or opens the manual instructions in General settings. Installation is optional and independent of the device grant. Installed app windows hide the action. When the remote app reopens with an enabled, unexpired pairing and no pending pairing or token rotation, it goes straight to the workspace. The tour remains available on demand.
 
 On a top-level loopback page, choosing **Connect to ramulus.app** and confirming creates a single-use device invitation. Only the current loopback route is retained in the official `/invite#…` link. The remote page reviews the Host and the read/operate grant for all workspaces. Browser session credentials stay on their original origin. An empty page where the user copied the command watches for up to ten minutes. Once the same browser profile commits the device grant, that page loads the saved connection in place without registering again. The two origins have independent installations and sessions.
 
