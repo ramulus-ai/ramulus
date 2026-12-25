@@ -82,7 +82,7 @@ let motionMql: MediaQueryList | null = null;
 let motionHandler: (() => void) | null = null;
 
 function readReducedMotion(): boolean {
-  return !!globalThis.matchMedia?.(REDUCED_MOTION_QUERY)?.matches;
+  return motionMql?.matches ?? !!globalThis.matchMedia?.(REDUCED_MOTION_QUERY)?.matches;
 }
 
 function subscribeReducedMotion(listener: () => void): () => void {
@@ -104,9 +104,16 @@ function subscribeReducedMotion(listener: () => void): () => void {
   };
 }
 
+const skipMotion = () => () => {};
+const noReduction = () => false;
+
 /** Reactively subscribes to `(prefers-reduced-motion: reduce)` via one shared MediaQueryList listener. */
-export function usePrefersReducedMotion(): boolean {
-  return useSyncExternalStore(subscribeReducedMotion, readReducedMotion, () => false);
+export function usePrefersReducedMotion(active = true): boolean {
+  return useSyncExternalStore(
+    active ? subscribeReducedMotion : skipMotion,
+    active ? readReducedMotion : noReduction,
+    noReduction,
+  );
 }
 
 const REDUCED_TRANSPARENCY_QUERY = "(prefers-reduced-transparency: reduce)";

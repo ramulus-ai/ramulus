@@ -1,5 +1,5 @@
 import { use, useEffect, useState, useSyncExternalStore } from "react";
-import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
+import { TabVisibilityContext } from "../shell/context.ts";
 
 interface Clock {
   listeners: Set<(time: number) => void>;
@@ -103,18 +103,22 @@ export function useStreamHidden(active = true): boolean {
 
 /**
  * Share elapsed-time ticks across visible views at the same cadence.
- * Automatically stops background timers whenever the enclosing tab OR the OS window is hidden,
- * slows sub-15s ticks on native hide/minimize, and immediately resynchronizes on return.
+ * Hidden tabs and pages stop ticking. Native hide/minimize slows clocks until
+ * page visibility catches up. Settled rows don't observe visibility changes.
  */
 export function useNow(active: boolean, ms = 1000): number {
-  const tabHidden = useTabHidden();
-  const pageHidden = usePageHidden();
-  const windowInactive = useWindowInactive();
-  const hidden = tabHidden || pageHidden;
-  const effectiveMs = windowInactive && ms < WINDOW_INACTIVE_TICK_FLOOR_MS ? WINDOW_INACTIVE_TICK_FLOOR_MS : ms;
+  const observe = active && !use(TabVisibilityContext);
+  const effectiveMs = useSyncExternalStore(
+    observe ? subscribeStreamVisibility : skipVisibility,
+    () => {
+      if (!observe || readPageHidden()) return null;
+      return readWindowInactive() ? Math.max(ms, WINDOW_INACTIVE_TICK_FLOOR_MS) : ms;
+    },
+    () => null,
+  );
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active || hidden) return;
+    if (effectiveMs === null) return;
     let clock = clocks.get(effectiveMs);
     if (!clock) {
       const listeners = new Set<(time: number) => void>();
@@ -135,6 +139,6 @@ export function useNow(active: boolean, ms = 1000): number {
         clocks.delete(effectiveMs);
       }
     };
-  }, [active, effectiveMs, hidden]);
+  }, [effectiveMs]);
   return now;
 }

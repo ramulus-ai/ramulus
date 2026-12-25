@@ -48,6 +48,29 @@ function Readings({ hidden }: { hidden: boolean }) {
   );
 }
 
+it("leaves inactive rows asleep across tab, window and page visibility changes", () => {
+  vi.useFakeTimers();
+  const renders = vi.fn();
+  function Row() {
+    renders(useNow(false));
+    return null;
+  }
+  const row = <Row />;
+  const view = (hidden: boolean) => <TabVisibilityContext.Provider value={hidden}>{row}</TabVisibilityContext.Provider>;
+  const { rerender } = render(view(false));
+  renders.mockClear();
+  rerender(view(true));
+  rerender(view(false));
+  act(() => setWindowInactive(true));
+  act(() => setWindowInactive(false));
+  vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  expect(renders).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("shares one clock and stops ticking when all its views are hidden", () => {
   vi.useFakeTimers();
   vi.setSystemTime(10_000);
