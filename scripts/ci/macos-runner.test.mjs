@@ -122,20 +122,30 @@ test("rerunning the selector reads only the previous attempt, even after the loo
   assert.deepEqual(paths, ["runs/7/attempts/2", "runs/7/attempts/2/jobs?per_page=100"]);
 });
 
-test("all macOS checks retain a single required job on a fixed hosted label", () => {
+test("all macOS checks retain a single required hosted job unless explicitly routed by a manual dispatch", () => {
   const workflow = (name) => readFileSync(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
-  for (const name of ["ci-rust", "ci-platform", "ci-ios"]) {
+  for (const [name, target] of [
+    ["ci-rust", "rust"],
+    ["ci-platform", "runtime"],
+    ["ci-ios", "ios"],
+  ]) {
     const source = workflow(name);
     assert.match(source, /uses: \.\/\.github\/workflows\/ci-macos-runner\.yml/);
-    assert.match(
-      source,
-      /needs: macos-runner\s+name: [^\n]+\s+runs-on: \$\{\{ needs\.macos-runner\.outputs\.intel == 'true' && 'macos-15-intel' \|\| 'macos-15' \}\}/,
+    const selection = source.match(/needs: macos-runner\s+name: [^\n]+\s+runs-on: >-\s+(.+?\}\})/s);
+    assert.equal(
+      selection?.[1].replace(/\s+/g, " "),
+      [
+        `\${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected && inputs.maintainer_mac &&`,
+        `format('ramulus-mac-{0}-${target}', github.run_id) ||`,
+        "needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}",
+      ].join(" "),
     );
+    assert.match(source, /maintainer_mac:\s+type: boolean\s+default: false/);
     assert.doesNotMatch(source, /continue-on-error: true|permissions: write-all|: write\s/);
   }
   assert.match(
     workflow("ci-rust"),
-    /rust-macos:[\s\S]*?timeout-minutes: \$\{\{ needs\.macos-runner\.outputs\.intel == 'true' && 45 \|\| 25 \}\}/,
+    /rust-macos:[\s\S]*?timeout-minutes: \$\{\{ \(inputs\.maintainer_mac \|\| needs\.macos-runner\.outputs\.intel == 'true'\) && 45 \|\| 25 \}\}/,
   );
   const selector = workflow("ci-macos-runner");
   assert.match(selector, /NIGHTLY_JOB: \$\{\{ inputs.nightly_job \}\}/);
@@ -144,7 +154,12 @@ test("all macOS checks retain a single required job on a fixed hosted label", ()
   assert.match(selector, /runs-on: ubuntu-24.04/);
   assert.match(selector, /actions: read/);
   assert.doesNotMatch(selector, /self-hosted|: write\s|secrets\./);
-  for (const file of [".github/workflows/ci-macos-runner.yml", "scripts/ci/macos-runner.mjs"]) {
+  for (const file of [
+    ".github/workflows/ci-macos-runner.yml",
+    "scripts/ci/macos-runner.mjs",
+    "scripts/ci/maintainer-mac.mjs",
+    "scripts/ci/run-maintainer-mac.sh",
+  ]) {
     const scope = plan("pull_request", { files: [file], commit: "a".repeat(40) });
     assert.ok(scope.rust && scope.rustMacos && scope.platformMacos && scope.ios);
     assert.ok(!scope.android && !scope.rustWindows && !scope.platformWindows);

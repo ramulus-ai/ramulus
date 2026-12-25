@@ -13,6 +13,9 @@ on:
         default: true
   workflow_call:
     inputs:
+      maintainer_mac:
+        type: boolean
+        default: false
       macos:
         type: boolean
         default: true
@@ -115,13 +118,18 @@ jobs:
       contents: read
       actions: read
     uses: ./.github/workflows/ci-macos-runner.yml
+    with:
+      maintainer_mac: ${{ inputs.maintainer_mac || false }}
 
   rust-macos:
     needs: macos-runner
     name: macOS compile, clippy, and crate tests
-    runs-on: ${{ needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected && inputs.maintainer_mac &&
+          format('ramulus-mac-{0}-rust', github.run_id) ||
+          needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
     # Cold Intel builds need time to save the Rust cache after nextest finishes.
-    timeout-minutes: ${{ needs.macos-runner.outputs.intel == 'true' && 45 || 25 }}
+    timeout-minutes: ${{ (inputs.maintainer_mac || needs.macos-runner.outputs.intel == 'true') && 45 || 25 }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
     steps:
@@ -135,8 +143,12 @@ jobs:
         run: |
           set -euo pipefail
           developer=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' | sort -V | tail -1)
-          test -n "$developer"
-          export DEVELOPER_DIR="$developer/Contents/Developer"
+          if [[ -n "$developer" ]]; then
+            DEVELOPER_DIR="$developer/Contents/Developer"
+          else
+            DEVELOPER_DIR=$(xcode-select -p)
+          fi
+          export DEVELOPER_DIR
           xcodebuild -version
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
 

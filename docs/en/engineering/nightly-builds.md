@@ -35,6 +35,8 @@ An unchanged verified revision normally needs only the audits. If the build hist
 
 For scheduled full runs the gate records `Record independent Nightly iOS verification`. The [Nightly iOS workflow](../../../.github/workflows/nightly-ios.yml) checks the same source SHA and mobile bundle in parallel with packaging. It has read-only access and no signing credentials. No iOS package ships through Nightly. A Simulator failure remains visible in its own workflow. A manual regression still needs the inline iOS checks to qualify for packaging.
 
+If both hosted Mac pools are unavailable, use the [maintainer Mac fallback](verification.md#maintainer-mac-fallback). A separate Nightly iOS dispatch can reuse an eligible run while its bundle is available. It cannot satisfy a failed inline check or authorize packaging.
+
 The [December 16](https://github.com/ramulus-ai/ramulus/actions/runs/49758488594) and [December 17](https://github.com/ramulus-ai/ramulus/actions/runs/49946343014) scheduled runs both failed dependency audits after the same revisions passed push CI. The former also failed during production H5 testing. [PR #127](https://github.com/ramulus-ai/ramulus/pull/127) addressed the audit threshold and browser navigation timing in that run. Count reproducible product regressions separately from audit findings, test failures that disappear on retry, and unavailable runners.
 
 - For a risky migration or desktop runtime change, request Windows and macOS checks with `test-cross-platform` before the next PR run. For a change to production pairing or a lockfile, consider adding the relevant smoke test or audit to CI. Recheck a blocking fix as soon as it lands.

@@ -35,6 +35,8 @@ flowchart TD
 
 定时完整回归通过时，门禁记录 `Record independent Nightly iOS verification`。[Nightly iOS 工作流](../../../.github/workflows/nightly-ios.yml) 与打包并行，复用同一提交和移动端构建产物。它只有只读权限，不接触签名凭据。Nightly 不分发 iOS 安装包，模拟器故障保留在独立工作流中。手动回归仍需在原工作流中通过 iOS 检查才有打包资格。
 
+两个托管 Mac 资源池都不可用时，可用[维护者 Mac 补跑](verification.md#维护者-mac-补跑)。独立 Nightly iOS 可在产物有效期内复用符合条件的回归，不能替代失败的内联检查，也不授予打包资格。
+
 [12 月 16 日](https://github.com/ramulus-ai/ramulus/actions/runs/49758488594)和 [12 月 17 日](https://github.com/ramulus-ai/ramulus/actions/runs/49946343014)的定时回归都未通过依赖审计，对应提交的主线 CI 均已通过。16 日的生产版 H5 检查也失败了。[PR #127](https://github.com/ramulus-ai/ramulus/pull/127) 修正了当次的审计阈值判断和浏览器导航时序问题。统计时分别记录可复现的产品回归、审计结果、重跑即通过的测试失败和运行器不可用。
 
 - 涉及高风险迁移或桌面运行环境的改动，可在下一次 PR 检查前加上 `test-cross-platform` 标签，覆盖 Windows 和 macOS。生产版配对流程或依赖锁文件变更时，可将对应的冒烟测试或审计加入 CI。阻断试用的问题修复合入后立即复测。

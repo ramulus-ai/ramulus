@@ -3,6 +3,9 @@ name: iOS Simulator
 on:
   workflow_call:
     inputs:
+      maintainer_mac:
+        type: boolean
+        default: false
       nightly_run:
         type: string
         default: ""
@@ -21,12 +24,16 @@ jobs:
       actions: read
     uses: ./.github/workflows/ci-macos-runner.yml
     with:
+      maintainer_mac: ${{ inputs.maintainer_mac }}
       nightly_job: ${{ github.workflow == 'Nightly' && 'ios' || '' }}
 
   ios:
     needs: macos-runner
     name: iOS Simulator launch
-    runs-on: ${{ needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected && inputs.maintainer_mac &&
+          format('ramulus-mac-{0}-ios', github.run_id) ||
+          needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v7

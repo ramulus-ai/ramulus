@@ -3,6 +3,9 @@ name: Platform Runtime
 on:
   workflow_call:
     inputs:
+      maintainer_mac:
+        type: boolean
+        default: false
       windows:
         description: "Run Windows Node, SQLite/ConPTY, Host/CLI/Desktop unit tests, and optional bundle staging"
         type: boolean
@@ -94,12 +97,16 @@ jobs:
       actions: read
     uses: ./.github/workflows/ci-macos-runner.yml
     with:
+      maintainer_mac: ${{ inputs.maintainer_mac }}
       nightly_job: ${{ github.workflow == 'Nightly' && 'runtime' || '' }}
 
   macos:
     needs: macos-runner
     name: macOS runtime & migrations
-    runs-on: ${{ needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected && inputs.maintainer_mac &&
+          format('ramulus-mac-{0}-runtime', github.run_id) ||
+          needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 25
     defaults:
       run:
