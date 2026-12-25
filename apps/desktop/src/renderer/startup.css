@@ -154,6 +154,37 @@ html[data-native-translucency]:has(.boot-shell) body {
   text-align: center;
 }
 
+/* A quiet preview under the emblem, with the same crop as the mounted wallpaper. */
+html[data-backdrop="custom"]:has(.boot-shell) {
+  background: var(--boot-bg);
+}
+[data-backdrop="custom"] .boot-shell {
+  isolation: isolate;
+  overflow: clip;
+}
+[data-backdrop="custom"] .boot-shell[data-boot-state="loading"]::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  inset: calc(-1 * var(--photo-bleed, 0px));
+  background: var(--boot-photo, none) center / cover no-repeat;
+  filter: blur(var(--photo-blur, 0px));
+  opacity: calc(var(--boot-photo-opacity, 0) * 0.25);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .boot-shell::before {
+    transition: opacity var(--motion-surface, 180ms) var(--ease-standard, ease-out);
+  }
+}
+:root[data-appearance="dark"] .boot-shell::before {
+  filter: blur(var(--photo-blur, 0px)) brightness(0.72);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .boot-shell::before {
+    display: none;
+  }
+}
+
 .boot-drag {
   position: fixed;
   inset: 0 0 auto;

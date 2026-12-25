@@ -378,6 +378,8 @@ The optional `platform.desktop.windows` adapter supplies an immutable launch ide
 
 Desktop copies window-local preferences from the opener once. Each window keeps its active translucency and zoom while other windows change settings. On save, only edited preference fields replace the stored values. When a background is hidden by solid surfaces, Settings offers Soft without changing the sliders until selected. Photos use a 25% frame with a solid reading stage. Compact layouts always follow the main slider and preserve separate desktop overrides. Custom wallpaper bytes stay in IndexedDB. A local storage revision signals replacement or removal to other windows sharing the same origin and storage partition.
 
+Desktop uses `preloadWindowBackdrop` from `@ramulus/workbench-ui/windows` to subscribe to the same local photo as the Workbench. The launch screen releases its subscription when React replaces it or startup fails. The last subscriber releases the object URL.
+
 ## Opening links and working side by side
 
 **Settings → General → Open web links** saves a preference on this device. Auto opens local development addresses and discovered development servers in the built-in browser. Other web links go to the system browser on Desktop, a new tab on Web, or the mobile browser bridge on Mobile. Choose Built-in or External to override Auto. Account sign-in and authorization retain their own flows. When you open a remote Host's loopback address externally, check which device will receive the request.

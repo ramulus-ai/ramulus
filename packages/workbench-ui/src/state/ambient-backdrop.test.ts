@@ -1,6 +1,7 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { mobileTopBarFloats } from "../shell/MobileShell.tsx";
+import { preloadWindowBackdrop } from "../windows.ts";
 import {
   clearWorkbenchCustomBackdrop,
   isAmbientBackdropPreset,
@@ -52,6 +53,43 @@ describe("ambient backdrop storage & mobile floating header routing", () => {
 
     const oversized = new Blob([new Uint8Array(MAX_WORKBENCH_BACKDROP_BYTES + 1)], { type: "image/png" });
     await expect(saveWorkbenchCustomBackdrop(oversized)).rejects.toThrow(/12 MiB/i);
+  });
+
+  it("hands the same wallpaper URL to the first Workbench render and releases it on unmount", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
+    const revoke = vi.spyOn(URL, "revokeObjectURL");
+    const shell = document.body.appendChild(document.createElement("main"));
+    try {
+      await preloadWindowBackdrop(shell, { native: true, opacity: null, blur: 100 });
+      await saveWorkbenchCustomBackdrop(new Blob(["photo"], { type: "image/png" }));
+      const active = renderHook(useWorkbenchCustomBackdropUrl);
+      const url = active.result.current;
+      expect(url).toBeTruthy();
+      expect(shell.style.getPropertyValue("--boot-photo")).toBe(`url(${url})`);
+      expect(shell.style.getPropertyValue("--photo-blur")).toBe("40px");
+      expect(shell.style.getPropertyValue("--boot-photo-opacity")).toBe("0.7");
+      shell.remove();
+      active.unmount();
+      await waitFor(() => expect(revoke).toHaveBeenCalledWith(url));
+    } finally {
+      shell.remove();
+    }
+  });
+
+  it("keeps the palette when storage is empty and releases the boot subscription on startup failure", async () => {
+    vi.stubGlobal("indexedDB", undefined);
+    const shell = document.body.appendChild(document.createElement("main"));
+    const remove = vi.spyOn(window, "removeEventListener");
+    try {
+      await preloadWindowBackdrop(shell, { native: false, opacity: 90, blur: null });
+      expect(shell.style.getPropertyValue("--boot-photo")).toBe("none");
+      expect(shell.style.getPropertyValue("--boot-photo-opacity")).toBe("0");
+      shell.dataset.bootState = "error";
+      await waitFor(() => expect(remove).toHaveBeenCalledWith("storage", expect.any(Function)));
+    } finally {
+      shell.remove();
+    }
   });
 
   it("discards stale photo URLs on remote changes, including changes while unsubscribed", async () => {

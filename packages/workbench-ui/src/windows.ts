@@ -1,5 +1,32 @@
 import type { DropTarget } from "./state/layout.ts";
 
+/** Keep the boot entry light. The photo store and its decoder are only needed for a visible custom backdrop. */
+export async function preloadWindowBackdrop(
+  shell: HTMLElement,
+  { opacity, blur, native }: { opacity: number | null; blur: number | null; native: boolean },
+) {
+  const { watchWorkbenchBackdrop, defaultBackdropOpacity, DEFAULT_BACKDROP_BLUR, MAX_BACKDROP_BLUR } = await import(
+    "./state/ambient-backdrop.ts"
+  );
+  const root = shell.parentElement;
+  if (!root || !shell.isConnected || shell.dataset.bootState === "error") return;
+  const strength = (opacity ?? defaultBackdropOpacity(native)) / 100;
+  shell.style.setProperty("--photo-blur", `${Math.min(blur ?? DEFAULT_BACKDROP_BLUR, MAX_BACKDROP_BLUR)}px`);
+  shell.style.setProperty("--photo-bleed", `${2 * MAX_BACKDROP_BLUR}px`);
+  const release = watchWorkbenchBackdrop((url) => {
+    shell.style.setProperty("--boot-photo-opacity", url ? String(strength) : "0");
+    shell.style.setProperty("--boot-photo", url ? `url(${url})` : "none");
+  });
+  // React may commit after the bootstrap promise resolves. Keep the URL alive through that commit.
+  const observer = new MutationObserver(() => {
+    if (shell.isConnected && shell.dataset.bootState !== "error") return;
+    observer.disconnect();
+    release();
+  });
+  observer.observe(root, { childList: true });
+  observer.observe(shell, { attributes: true, attributeFilter: ["data-boot-state"] });
+}
+
 export const sharedWindowKey = "ramulus.desktop.shared.v1";
 export const legacyWindowKey = "ramulus.workbench.v1";
 export function windowStorageKey(id?: string) {
