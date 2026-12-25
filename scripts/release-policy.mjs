@@ -4,7 +4,7 @@ import { parseArgs } from "node:util";
 import { validateManifest } from "../infra/releases-worker/nightly.mjs";
 import {
   RELEASE_POLICY_MAX_BYTES,
-  RELEASE_POLICY_PUBLIC_KEY,
+  RELEASE_POLICY_SIGNER_PUBLIC_KEY,
   ReleasePolicyConfig,
   verifyReleasePolicy,
 } from "../packages/core/src/release-policy.ts";
@@ -73,7 +73,7 @@ export function planRollout(config, { channel, manifest, percent, revision, webW
   return ReleasePolicyConfig.parse({ ...config, revision, rules, rollouts: [...other, ...rows] });
 }
 
-export async function signPolicy(input, privateKey, publicKey = RELEASE_POLICY_PUBLIC_KEY) {
+export async function signPolicy(input, privateKey, publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY) {
   const payload = JSON.stringify({ ...ReleasePolicyConfig.parse(input), issuedAt: Date.now() });
   const signature = sign("sha256", Buffer.from(payload), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString(
     "base64",
@@ -88,7 +88,7 @@ export async function signPolicy(input, privateKey, publicKey = RELEASE_POLICY_P
 export async function publishPolicy(
   config,
   { accountId, namespaceId, token, privateKey },
-  publicKey = RELEASE_POLICY_PUBLIC_KEY,
+  publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY,
 ) {
   if (!accountId || !namespaceId || !token || !privateKey || !publicKey)
     throw Error("Policy signing and KV configuration required");
