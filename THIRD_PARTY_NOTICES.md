@@ -58,10 +58,10 @@ The model catalog links to downloads. Model weights, voices, external Agent exec
 
 ## Notable Transitive JavaScript Dependencies
 
-Most JavaScript dependencies in the pnpm workspace use permissive licenses (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `0BSD`). The following transitive dependencies carry explicit notices:
+Most JavaScript dependencies in the pnpm workspace use permissive licenses (`MIT`, `Apache-2.0`, `BSD-*`, `ISC`, `0BSD`). The following dependencies carry explicit notices:
 
 - **`elkjs`** (`https://github.com/kieler/elkjs`) — Dual-licensed under Eclipse Public License 2.0 (`EPL-2.0`) OR `GPL-3.0-or-later`; used under **EPL-2.0** as an unmodified transitive layout dependency (via Mermaid). The corresponding [elkjs 0.12.2 sources](https://github.com/kieler/elkjs/tree/4ef2a1def157aab8a5ba6ae0807f888c982f8f7d) and [Eclipse Layout Kernel v0.12.2 sources](https://github.com/eclipse-elk/elk/tree/v0.12.2) are available under EPL-2.0.
-- **`mediabunny`** — Desktop uses the unmodified 1.66.5 dependency under MPL-2.0. The [corresponding source](https://github.com/Vanilagy/mediabunny/tree/52ca0157194bad6ae3f2a4238cf7cffaa7b8449a) is also in `src/` of the [published package](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.5.tgz).
+- **`mediabunny`** — Workbench and Desktop use the unmodified 1.66.7 dependency under MPL-2.0. The corresponding source is in `src/` of the [published package](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.7.tgz).
 - **`khroma`** (`https://github.com/fabiospampinato/khroma`) — Licensed under the **MIT License** (transitive color utility whose npm `package.json` omits the SPDX `license` field; license text is provided in its upstream repository).
 
 ## File icons and integration artwork

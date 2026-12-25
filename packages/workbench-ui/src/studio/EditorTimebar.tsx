@@ -1,4 +1,4 @@
-import type { StudioClip, StudioTake } from "@ramulus/core";
+import type { StudioClip, StudioFrameRate, StudioTake } from "@ramulus/core";
 import {
   type CSSProperties,
   memo,
@@ -8,11 +8,12 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { Tool } from "./EditorTools.tsx";
-import { dragTrim, dragZoom, duration, locate, position, type segments, timecode } from "./timeline.ts";
+import { dragTrim, dragZoom, duration, locate, type Playhead, position, type segments, timecode } from "./timeline.ts";
 
 type Span = ReturnType<typeof segments>["spans"][number];
 type Lane = "clip" | "zoom" | "camera" | "caption";
@@ -67,8 +68,9 @@ interface Props {
   takes: StudioTake[];
   active: number;
   panel: string;
-  at: number;
-  fps: 30 | 60;
+  clock: Playhead;
+  readTime: () => number;
+  fps: StudioFrameRate;
   playing: boolean;
   jump: (i: number, ms?: number, lane?: Lane) => void;
   trim: (i: number, next: StudioClip, source: number) => void;
@@ -82,7 +84,8 @@ export function EditorTimebar({
   takes,
   active,
   panel,
-  at,
+  clock,
+  readTime,
   playing,
   jump,
   trim,
@@ -93,6 +96,7 @@ export function EditorTimebar({
 }: Props) {
   const t = useT(),
     locale = useLocale();
+  const at = useSyncExternalStore(clock.subscribe, readTime);
   const [scale, setScale] = useState(1);
   const scroll = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLFieldSetElement>(null);

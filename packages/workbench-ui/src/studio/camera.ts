@@ -1,4 +1,5 @@
-import type { ComputerTarget } from "@ramulus/core";
+import type { ComputerTarget, StudioFrameRate } from "@ramulus/core";
+import { cameraLimit, prepareCameraEncoder, startCameraEncoder } from "./camera-encoder.ts";
 import { startPreview } from "./camera-preview.ts";
 
 export const isStudioDesktop = () =>
@@ -11,7 +12,7 @@ type CameraSource = {
   track: MediaStreamTrack;
   video: HTMLVideoElement;
   resolution: number;
-  fps: 30 | 60;
+  fps: StudioFrameRate;
   id: string;
 };
 
@@ -64,7 +65,8 @@ const avc = "video/mp4;codecs=avc1";
 export class CameraTrack {
   private source: CameraSource | undefined;
   private opening: AbortController | undefined;
-  private cancelPreview?: (() => void) | undefined;
+  private sink: ReturnType<typeof startPreview> | undefined;
+  private standby: ReturnType<typeof prepareCameraEncoder>;
   private visible = false;
   private end: (() => Promise<CameraFile>) | undefined;
   private onIssue: () => void;
@@ -91,24 +93,27 @@ export class CameraTrack {
   preview(active: boolean) {
     if (!this.source || active === this.visible) return;
     this.visible = active;
-    if (active) this.bindPreview(this.source.video);
+    if (active) this.bindPreview(this.source);
     else {
-      this.cancelPreview?.();
-      this.cancelPreview = undefined;
+      this.sink?.stop();
+      this.sink = undefined;
       window.dispatchEvent(new CustomEvent("ramulus:studio-camera", { detail: { active: false } }));
     }
   }
-  portrait = false;
-  private bindPreview(video: HTMLVideoElement) {
-    this.cancelPreview?.();
-    this.cancelPreview = startPreview(
-      video,
-      () => this.portrait,
-      () => {
-        this.preview(false);
-        window.dispatchEvent(new Event("ramulus:studio-preview-hide"));
-      },
-    );
+  private cutout = false;
+  get portrait() {
+    return this.cutout;
+  }
+  set portrait(enabled: boolean) {
+    this.cutout = enabled;
+    this.sink?.setPortrait(enabled);
+  }
+  private bindPreview({ video, track }: CameraSource) {
+    this.sink?.stop();
+    this.sink = startPreview(video, track, this.cutout, () => {
+      this.preview(false);
+      window.dispatchEvent(new Event("ramulus:studio-preview-hide"));
+    });
   }
   private interrupted(source: CameraSource) {
     if (this.source !== source) return;
@@ -117,7 +122,7 @@ export class CameraTrack {
   }
   // Studio serializes setup changes with start/resume. Keep the working
   // camera and its negotiated rate if a driver rejects a live format change.
-  async setFrameRate(fps: 30 | 60) {
+  async setFrameRate(fps: StudioFrameRate) {
     const source = this.source;
     if (!source || this.end || source.fps === fps) return;
     try {
@@ -127,7 +132,7 @@ export class CameraTrack {
       // getSettings() remains authoritative for the device readout.
     }
   }
-  async open(id = "", resolution = 1080, visible = true, fps: 30 | 60 = 30) {
+  async open(id = "", resolution = 1080, visible = true, fps: StudioFrameRate = 30) {
     if (this.end || !cameraHeights.some((h) => h === resolution)) throw Error();
     if (typeof MediaRecorder === "undefined" || !MediaRecorder.isTypeSupported("video/webm")) throw Error();
     this.opening?.abort();
@@ -142,7 +147,7 @@ export class CameraTrack {
           ...(id ? { deviceId: { exact: id } } : {}),
           width: { ideal: width, max: width },
           height: { ideal: resolution, max: resolution },
-          frameRate: { ideal: fps },
+          frameRate: { ideal: fps, max: fps },
         },
       });
       const track = stream.getVideoTracks()[0];
@@ -162,7 +167,7 @@ export class CameraTrack {
       this.source = replacement;
       track.addEventListener("ended", () => this.interrupted(replacement), { once: true });
       if (old) {
-        if (this.visible) this.bindPreview(replacement.video);
+        if (this.visible) this.bindPreview(replacement);
         closeSource(old);
       } else this.preview(visible);
       return true;
@@ -174,22 +179,66 @@ export class CameraTrack {
       if (this.opening === request) this.opening = undefined;
     }
   }
-  start(offsetMs: number, cameraMp4 = false) {
+  prepare() {
+    const source = this.source;
+    if (
+      !source ||
+      this.end ||
+      !this.ready ||
+      source.fps <= 30 ||
+      (source.track.getSettings().frameRate ?? source.fps) <= 30
+    )
+      return;
+    this.standby ??= prepareCameraEncoder();
+  }
+  cancelPreparation() {
+    this.standby?.worker.terminate();
+    this.standby = undefined;
+  }
+  async start(offsetMs: number, cameraMp4 = false) {
     const source = this.source;
     if (!source || !this.ready || this.opening || this.end) throw Error();
-    if (cameraMp4 && MediaRecorder.isTypeSupported(avc)) {
-      try {
-        return this.record(source, offsetMs, avc);
-      } catch {
-        // A supported encoder can still reject this device's negotiated
-        // dimensions. Only retry before recording has started.
+    const pixels = source.video.videoWidth * source.video.videoHeight;
+    // Only budget for frames the camera can actually deliver. Keep a
+    // bounded final chunk for the existing in-memory upload limit.
+    const rate = Math.min(source.fps, source.track.getSettings().frameRate ?? source.fps);
+    const base = pixels > 1920 * 1080 ? 8_000_000 : 2_000_000;
+    const videoBitsPerSecond = Math.min(16_000_000, Math.round(base * Math.max(1, rate / 30)));
+    if (cameraMp4 && rate > 30) {
+      const before = performance.now();
+      const encoder = startCameraEncoder(
+        source.track,
+        rate,
+        videoBitsPerSecond,
+        offsetMs,
+        () => this.interrupted(source),
+        this.standby,
+      );
+      this.standby = undefined;
+      if (encoder) {
+        this.end = encoder.stop;
+        if (await encoder.ready) return;
+        if (this.end !== encoder.stop || this.source !== source) return;
+        this.end = undefined;
+        offsetMs += Math.round(performance.now() - before);
       }
     }
-    this.record(source, offsetMs, "video/webm");
+    this.cancelPreparation();
+    if (cameraMp4 && MediaRecorder.isTypeSupported(avc)) {
+      try {
+        return this.record(source, offsetMs, avc, videoBitsPerSecond);
+      } catch {
+        // Only retry before recording has started.
+      }
+    }
+    this.record(source, offsetMs, "video/webm", videoBitsPerSecond);
   }
-  private record(source: CameraSource, offsetMs: number, mimeType: typeof avc | "video/webm") {
-    const pixels = source.video.videoWidth * source.video.videoHeight;
-    const videoBitsPerSecond = pixels > 1920 * 1080 ? 8_000_000 : 2_000_000;
+  private record(
+    source: CameraSource,
+    offsetMs: number,
+    mimeType: typeof avc | "video/webm",
+    videoBitsPerSecond: number,
+  ) {
     const recorder = new MediaRecorder(source.stream, { mimeType, videoBitsPerSecond });
     const chunks: Blob[] = [];
     let size = 0;
@@ -199,7 +248,7 @@ export class CameraTrack {
       if (!data.size) return;
       chunks.push(data);
       size += data.size;
-      if (size >= 248 * 1024 * 1024 && recorder.state !== "inactive") {
+      if (size >= cameraLimit && recorder.state !== "inactive") {
         recorder.stop();
         this.interrupted(source);
       }
@@ -217,6 +266,7 @@ export class CameraTrack {
     };
   }
   release() {
+    this.cancelPreparation();
     this.opening?.abort();
     this.opening = undefined;
     this.preview(false);

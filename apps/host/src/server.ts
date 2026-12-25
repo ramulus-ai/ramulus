@@ -6281,6 +6281,10 @@ export function createApp(
     if (!access.agentPrincipal && parsed.data.action === "list" && !host.computerIpc.helloInfo())
       await host.computer.status(c.req.raw.signal).catch(() => null);
     const cursorEffects = c.req.query("cursorEffects") === "1";
+    const fps120 =
+      c.req.query("fps120") === "1" ||
+      ("capture" in parsed.data && parsed.data.capture.fps === 120) ||
+      ("timeline" in parsed.data && parsed.data.timeline.fps === 120);
     return c.json(
       await studioResponse(
         await studioFor(host).request(
@@ -6293,9 +6297,11 @@ export function createApp(
             agentPrincipal: access.agentPrincipal ?? null,
           },
           cursorEffects,
+          fps120,
         ),
         cursorEffects,
         !access.agentPrincipal && ["browser", "local-operator"].includes(access.actorKind),
+        fps120,
       ),
     );
   });
@@ -6362,6 +6368,7 @@ export function createApp(
         ),
         c.req.query("cursorEffects") === "1",
         true,
+        c.req.query("fps120") === "1",
       ),
     );
   });

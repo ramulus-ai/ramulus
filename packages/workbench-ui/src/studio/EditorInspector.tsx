@@ -1,4 +1,11 @@
-import { type StudioClip, StudioCursorStyle, type StudioTake, studioBackdrop, studioCursorShapes } from "@ramulus/core";
+import {
+  type StudioClip,
+  StudioCursorStyle,
+  type StudioTake,
+  studioBackdrop,
+  studioCursorShapes,
+  studioFrameRates,
+} from "@ramulus/core";
 import { type ReactNode, useState } from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
@@ -42,6 +49,7 @@ export function usePanelNames() {
 }
 type Props = BackdropProps & {
   panel: Panel;
+  fps120: boolean;
   pointerEditing: boolean;
   hasShapes: boolean;
   index: number;
@@ -488,7 +496,7 @@ export function EditorInspector(props: Props) {
             <Options
               label={t("studio.fps")}
               value={timeline.fps}
-              choices={([30, 60] as const).map((v) => [v, v.toLocaleString(locale)] as const)}
+              choices={studioFrameRates(props.fps120).map((v) => [v, v.toLocaleString(locale)] as const)}
               update={(fps) => change({ fps })}
             />
             <Options

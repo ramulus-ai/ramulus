@@ -420,6 +420,8 @@ Phone and tablet open the same full-canvas direct-touch viewer. The touch dock k
 
 ## Video Studio
 
+Choose 30 or 60 fps, or 120 fps with a compatible Host, in recording or MP4 export settings. For cameras delivering more than 30 fps, Studio tries hardware H.264 encoding in a separate worker when the Host accepts MP4. The worker can load while the Host prepares the screen. It receives the video stream only after the Host confirms capture. If startup fails, recording falls back to MediaRecorder. Higher bitrates can reach the in-memory camera limit sooner. The display and decoder may show fewer frames than the exported file contains.
+
 When following cursor shapes, hand events use the macOS Host’s standard pointing hand when available. Other Hosts use a built-in hand with a light palm and dark contour. Turn off shape following to keep the selected arrow.
 
 In Pointer, switch between Whole video and the selected clip. For a separate cursor, choose a smoothing level, follow recorded hand and text shapes, tilt the arrow or adjust directional blur. The dot keeps its shape. Clip overrides survive splitting and trimming. Freeze holds the final half second and Loop eases back to the opening cursor position over up to 650 ms. Both are limited to the final third of the last clip. Loop requires the same visible take at both ends. Clicks, exits or a covering mask can prevent an ending.
@@ -439,6 +441,8 @@ Workspace audio and video use direct streaming when available. Without a direct 
 Select several local wallpapers at once to preview a collection. The editor generates thumbnails locally and uploads only the images you choose to apply. A collection belongs to one project while the Studio dialog stays open. Clearing the list or closing Studio releases those previews. Applied images stay in Host-private Studio storage so older revisions can still render without adding media to the workspace.
 
 Open Video Studio from the Add menu or command palette. Import materials from the device into the Host-level Studio library, reuse them across projects, or enter a workspace-relative path for an existing file. Choose local processing or a writable Codex conversation. Fine-tune trims, transcript cuts, camera placement, zoom and masks. Use undo, timeline JSON or an older version to revise the draft. For a separate cursor track, preview pointer styles, size, smoothing, idle hiding and click effects on the timeline. Embedded pointers remain part of the source. With Ripple selected, the pointer contracts briefly on a click and returns to size over 200 ms. Instant motion skips the contraction. Near a screen edge, the magnifier stays in frame while keeping the same focus point under the cursor. Check the final render before sharing.
+
+Where supported, a dedicated worker crops camera frames and sends them directly to the floating preview. The recorder keeps the original track. The editor updates the timecode, ruler and active effects independently during playback. Small timing differences are corrected by gently changing the speed of the muted camera preview. Pausing or scrubbing aligns it to the screen.
 
 Camera settings show the negotiated frame rate when available. A device limited to 30 fps can still record alongside a 60 fps screen. Hiding the floating preview keeps the camera track recording.
 

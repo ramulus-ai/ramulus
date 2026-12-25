@@ -195,6 +195,8 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 ## 视频工作室
 
+工作室的录制和时间线支持 30、60 和 120 帧/秒。可选字段 `capabilities.fps120` 表示支持 120 帧/秒。所选帧率是目标值，实际帧率受显示器刷新率、摄像头出帧和编码能力限制。
+
 可选字段 `capabilities.pointingHand` 提供当前会话的 Host 标准手形 PNG 和归一化热点。`studioHandFrame` 计算透明留白，使预览和导出的指尖对齐。
 
 时间线可选字段 `cursorEffects` 控制系统形态、平滑强度、旋转、模糊和片尾行为。片段可用 `cursorHidden` 隐藏独立指针和可视点击效果，用 `cursorRaw` 保留原始轨迹。这些效果均按输出时间计算。旧采样没有 `shape` 时沿用选定样式。

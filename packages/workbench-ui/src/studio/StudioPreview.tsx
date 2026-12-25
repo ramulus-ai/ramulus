@@ -8,12 +8,20 @@ import {
   studioShadow,
   studioZoomAt,
 } from "@ramulus/core";
-import { type PointerEvent, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  type PointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { PointerPreview, usePointerTrack, type useStudioEvents } from "./PointerPreview.tsx";
 import { MediaRetry, useStudioMedia } from "./studio-media.tsx";
-import { defaultCamera, position } from "./timeline.ts";
+import { defaultCamera, type Playhead, position } from "./timeline.ts";
 
 type Point = { x: number; y: number };
 export function StudioPreview({
@@ -23,8 +31,8 @@ export function StudioPreview({
   take,
   clip,
   timeline,
-  time,
-  seek,
+  trimTime,
+  clock,
   playing,
   setPlaying,
   next,
@@ -40,8 +48,8 @@ export function StudioPreview({
   take: StudioTake;
   clip: StudioClip;
   timeline: StudioTimeline;
-  time: number;
-  seek: (v: number) => void;
+  trimTime: number | undefined;
+  clock: Playhead;
   playing: boolean;
   setPlaying: (v: boolean) => void;
   next: () => void;
@@ -67,7 +75,14 @@ export function StudioPreview({
   }, [screen?.error, playing, setPlaying]);
   const cam: NonNullable<StudioClip["camera"]> = clip.camera ?? defaultCamera;
   // Edits use an exclusive out point. Show the last kept frame when the playhead sits on that edge.
-  const frame = Math.max(clip.startMs, Math.min(time, clip.endMs - 1));
+  const readFrame = useCallback(
+    () => Math.max(clip.startMs, Math.min(trimTime ?? clock.read(clip), clip.endMs - 1)),
+    [clip, clock, trimTime],
+  );
+  // Static video and picture-in-picture are composited by the browser. Do
+  // not repaint those trees for a timecode change. Scrubbing stays exact.
+  const animated = !!clip.zoom || !!pointer?.sample;
+  const frame = useSyncExternalStore(clock.subscribe, () => (playing && !animated ? clip.startMs : readFrame()));
   const outputFrame = Math.floor(((frame - clip.startMs) * timeline.fps) / (1000 * clip.rate));
   const zoom = studioZoomAt(
     clip,
@@ -89,7 +104,10 @@ export function StudioPreview({
   const portrait = aspect < 1;
   const offset = take.cameraOffsetMs ?? 0;
   const [cameraEnd, setCameraEnd] = useState(Infinity);
-  const cameraVisible = frame >= offset && frame < cameraEnd + offset;
+  const cameraVisible = useSyncExternalStore(clock.subscribe, () => {
+    const ms = readFrame();
+    return ms >= offset && ms < cameraEnd + offset;
+  });
   const maxW = split && !portrait ? 0.66 : 1,
     maxH = split && portrait ? 0.66 : 1;
   const inset = 1 - (timeline.padding ?? 0.05) * 2;
@@ -169,17 +187,30 @@ export function StudioPreview({
   auxiliary.current = { camera, mic, system };
   const sync = useCallback(
     (source: HTMLVideoElement) => {
-      const clock = source.currentTime;
+      const seconds = source.currentTime;
+      const hold = source.paused || source.seeking || buffering.current;
       for (const el of [face.current, microphone.current, systemAudio.current]) {
         if (!el) continue;
-        const at = clock - (el === face.current ? offset / 1000 : 0);
+        const at = seconds - (el === face.current ? offset / 1000 : 0);
         if (at < 0 || at >= el.duration) {
           el.pause();
           continue;
         }
-        if (Math.abs(el.currentTime - at) > (source.paused ? 0.0005 : 0.08)) el.currentTime = at;
-        if (el.playbackRate !== source.playbackRate) el.playbackRate = source.playbackRate;
-        if (source.paused || source.seeking || buffering.current) {
+        const runningCamera = el === face.current && !hold && !el.paused;
+        // A seek can take longer than the sync interval on a busy decoder.
+        // Let it finish and gently correct small drift on the silent video.
+        if (runningCamera && el.seeking) continue;
+        const drift = at - el.currentTime;
+        let rate = source.playbackRate;
+        if (runningCamera) {
+          // Use real elapsed seconds for slow motion, with the same upper
+          // bound on source drift at normal and accelerated rates.
+          const error = Math.abs(drift) / Math.min(1, rate);
+          if (error > 0.16) el.currentTime = at;
+          else if (error > 0.04) rate = Math.min(16, Math.max(0.25, rate * (drift > 0 ? 1.05 : 0.95)));
+        } else if (Math.abs(drift) > (hold ? 0.0005 : 0.08)) el.currentTime = at;
+        if (el.playbackRate !== rate) el.playbackRate = rate;
+        if (hold) {
           el.pause();
           continue;
         }
@@ -194,8 +225,6 @@ export function StudioPreview({
     },
     [offset],
   );
-  const timeRef = useRef(frame);
-  timeRef.current = frame;
   const nextRef = useRef(next);
   nextRef.current = next;
   useEffect(() => {
@@ -219,8 +248,8 @@ export function StudioPreview({
     el.playbackRate = clip.rate;
     const uninterrupted = continuation.current === clip;
     continuation.current = undefined;
-    if (!uninterrupted && Math.abs(el.currentTime - timeRef.current / 1000) > 0.001)
-      el.currentTime = timeRef.current / 1000;
+    const start = readFrame() / 1000;
+    if (!uninterrupted && Math.abs(el.currentTime - start) > 0.001) el.currentTime = start;
     let raf = 0,
       lastSync = 0,
       lastFrame = -1,
@@ -247,11 +276,11 @@ export function StudioPreview({
       }
       // Check seams even when a static screen supplies no new decoded frame.
       // Quantize effects on the output clock so a 120 Hz panel doesn't build
-      // the same 30/60 fps edit multiple times, even with retimed footage.
+      // the same edit multiple times, even with retimed footage.
       const outputFrame = Math.floor(((ms - clip.startMs) * timeline.fps) / (1000 * clip.rate));
       if (!el.seeking && outputFrame >= 0 && outputFrame !== lastFrame) {
         lastFrame = outputFrame;
-        seek(ms);
+        clock.seek(ms);
       }
       if (now - lastSync >= 80 || (beforeCamera && ms >= offset)) {
         beforeCamera = ms < offset;
@@ -287,7 +316,7 @@ export function StudioPreview({
         sync(el);
       }
     };
-  }, [clip, screen?.url, screen?.fail, playing, setPlaying, sync, seek, timeline, index, offset]);
+  }, [clip, screen?.url, screen?.fail, playing, setPlaying, sync, clock, readFrame, timeline, index, offset]);
   const pointerProps =
     pointer?.track && pointer.sample && screen?.url
       ? {
@@ -439,7 +468,7 @@ export function StudioPreview({
               transform: cam.mirror ? "scaleX(-1)" : undefined,
             }}
             onLoadedMetadata={(e) => {
-              e.currentTarget.currentTime = Math.max(0, (timeRef.current - offset) / 1000);
+              e.currentTarget.currentTime = Math.max(0, (readFrame() - offset) / 1000);
               setCameraEnd(e.currentTarget.duration * 1000);
               syncAuxiliary();
             }}

@@ -3,8 +3,14 @@ import type { BrowserWindow } from "electron";
 import { beforeEach, expect, it, vi } from "vitest";
 import { createStudioWindows, studioDocument } from "./studio.ts";
 
-const harness = vi.hoisted(() => ({ on: vi.fn(), off: vi.fn(), key: vi.fn(), spawn: vi.fn() }));
+const harness = vi.hoisted(() => ({ on: vi.fn(), off: vi.fn(), key: vi.fn(), spawn: vi.fn(), menu: vi.fn() }));
 vi.mock("electron", () => ({
+  Menu: {
+    buildFromTemplate: (items: unknown) => {
+      harness.menu(items);
+      return { popup: vi.fn() };
+    },
+  },
   nativeTheme: Object.assign(new EventEmitter(), { shouldUseDarkColors: false, prefersReducedTransparency: false }),
   MessageChannelMain: class {
     port1 = {};
@@ -190,6 +196,24 @@ it("keeps the recorder hit area flush and gives only the confirmation window per
     action({ sender: from.webContents, senderFrame: from.webContents.mainFrame }, { action: name });
   dispatch(bar, "record");
   expect(send).not.toHaveBeenCalled();
+  const openRates = () => {
+    dispatch(bar, "settings");
+    const items = harness.menu.mock.calls.at(-1)![0] as {
+      label: string;
+      submenu: { label: string; checked: boolean; click: () => void }[];
+    }[];
+    return items.find((item) => item.label === "FPS")!.submenu;
+  };
+  expect(openRates().map((item) => item.label)).toEqual(["30 FPS", "60 FPS"]);
+  ui.prepare(owner, { ...ready, fps120: true, fps: 60 });
+  const rates = openRates();
+  expect(rates.map((item) => [item.label, item.checked])).toEqual([
+    ["30 FPS", false],
+    ["60 FPS", true],
+    ["120 FPS", false],
+  ]);
+  rates[2]!.click();
+  expect(send).toHaveBeenCalledWith("studio:pick", { action: "fps", value: 120 });
   dispatch(bar, "details");
   expect(send).toHaveBeenCalledWith("studio:pick", { action: "details" });
   dispatch(bar, "cursor");

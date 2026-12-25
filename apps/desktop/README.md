@@ -99,6 +99,8 @@ The first workbench keeps the previous single window’s storage keys. Other win
 
 ## Video Studio
 
+With a compatible Host, the recording toolbar and Studio settings offer 30, 60 and 120 fps. The camera menu shows the negotiated device rate separately. A slower camera can accompany a faster screen recording.
+
 On Desktop, Record on the project shelf opens the floating toolbar. Choose Studio to expand recording settings and Recording toolbar to return. Both views share the same target, frame rate, countdown, devices and editing selection. For supported windows, the cursor button opts into a separate cursor and click track. Only the target confirmation starts capture.
 
 On macOS, Studio indexes installed system wallpaper originals, including Tahoe and Sonoma Horizon when present. Add JPEG, PNG or HEIC files to named subfolders of `Ramulus/Wallpapers` under Pictures. `Raycast` and `macOS` are reserved collections. Studio also reads up to 12 other albums, with up to 64 images per folder and 32 MiB per file. The trusted Workbench gets names and opaque revision IDs, then requests thumbnails in batches of up to 12 for the open collection. Choosing an image imports a JPEG up to 4096 pixels on its longest edge into the project. The app does not download or bundle these collections.

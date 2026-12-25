@@ -18,11 +18,18 @@ type Outputs = NonNullable<StudioProject["outputs"]>;
 export async function inspectStudio(
   path: string,
   signal?: AbortSignal,
-): Promise<Pick<StudioTake, "durationMs" | "width" | "height" | "hasAudio" | "waveform">> {
+): Promise<
+  Pick<StudioTake, "durationMs" | "width" | "height" | "hasAudio" | "waveform"> & { sourceFps: StudioTimeline["fps"] }
+> {
   const job = { cwd: dirname(path), signal };
   const { durationMs, width, height, video, audio } = await probe(job, path);
   if (!video) throw new Error("studio_missing_screen");
+  // A variable-rate source can report a very high time base as r_frame_rate.
+  // Use the measured average, including common 59.94 and 119.88 fps sources.
+  const [frames, seconds] = (video.avg_frame_rate ?? "").split("/");
+  const rate = Number(frames) / Number(seconds);
   return {
+    sourceFps: Number.isFinite(rate) && rate >= 90 ? 120 : Number.isFinite(rate) && rate >= 45 ? 60 : 30,
     durationMs,
     width,
     height,
@@ -215,7 +222,7 @@ function previewOutput(plan: Plan, durationMs: number, retry = false) {
   const { fps } = plan.timeline;
   const side = Math.min(960, Math.max(plan.canvas.w, plan.canvas.h));
   const budget = Math.floor(((previewLimit * 8) / durationMs) * 0.9) - 80;
-  const kbps = Math.floor(Math.min(fps === 60 ? 2600 : 1700, budget) * (retry ? 0.65 : 1));
+  const kbps = Math.floor(Math.min(fps === 120 ? 4200 : fps === 60 ? 2600 : 1700, budget) * (retry ? 0.65 : 1));
   if (kbps < 90) return [];
   return [
     "-vf",

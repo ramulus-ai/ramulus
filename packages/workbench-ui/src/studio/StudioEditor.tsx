@@ -6,7 +6,17 @@ import {
   StudioTimeline,
   studioTimelineValid,
 } from "@ramulus/core";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import {
+  memo,
+  type ReactNode,
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
@@ -21,9 +31,27 @@ import "./editor.css";
 import { useStudioEvents } from "./PointerPreview.tsx";
 import { StudioPreview } from "./StudioPreview.tsx";
 import { Download, MediaRetry, useStudioMedia } from "./studio-media.tsx";
-import { defaultCamera, duration, edit, historyOf, locate, segments, splitClip, timecode } from "./timeline.ts";
+import {
+  createPlayhead,
+  defaultCamera,
+  duration,
+  edit,
+  historyOf,
+  locate,
+  type Playhead,
+  segments,
+  splitClip,
+  timecode,
+} from "./timeline.ts";
+
+function PlaybackTime({ clock, read }: { clock: Playhead; read: () => number }) {
+  const locale = useLocale();
+  const ms = useSyncExternalStore(clock.subscribe, read);
+  return <time>{timecode(ms, locale)}</time>;
+}
 
 type EditorProps = {
+  fps120?: boolean;
   pointerEditing?: boolean;
   pointingHand?: StudioPointingHand | undefined;
   heading?: ReactNode;
@@ -90,6 +118,7 @@ const Inspector = memo(EditorInspector);
 const drafts = new WeakMap<object, Map<string, StudioTimeline>>();
 function EditorBody({
   project: p,
+  fps120 = false,
   pointerEditing = false,
   pointingHand,
   heading,
@@ -110,7 +139,7 @@ function EditorBody({
   const [state, dispatch] = useReducer(edit, drafts.get(host)?.get(key) ?? p.timeline, historyOf);
   const timeline = state.present;
   const [selected, select] = useState(0);
-  const [sourceTime, seek] = useState(0);
+  const [clock] = useState(createPlayhead);
   const [preview, setPreview] = useState<TrimPreview>();
   const [playing, setPlaying] = useState(false);
   useEffect(() => {
@@ -133,7 +162,7 @@ function EditorBody({
   const take = useMemo(() => p.takes.find((a) => a.id === clip?.take), [p.takes, clip?.take]);
   const events = useStudioEvents(workspace, showEditor ? take?.events : undefined);
   const cam: NonNullable<StudioClip["camera"]> = clip?.camera ?? defaultCamera;
-  const time = clip ? Math.max(clip.startMs, Math.min(sourceTime, clip.endMs)) : 0;
+  const time = useCallback(() => (clip ? clock.read(clip) : 0), [clock, clip]);
 
   const draft = timeline !== p.timeline;
   const slider = useRef<{ input: EventTarget; start: StudioTimeline } | null>(null);
@@ -174,9 +203,9 @@ function EditorBody({
   const jump = useCallback(
     (index: number, ms?: number) => {
       select(index);
-      seek(ms ?? clips[index]?.startMs ?? 0);
+      clock.seek(ms ?? clips[index]?.startMs ?? 0);
     },
-    [clips],
+    [clips, clock],
   );
   const inspectAt = useCallback(
     (index: number, ms?: number) => {
@@ -218,13 +247,16 @@ function EditorBody({
   const labels = usePanelNames();
   const canRender = useMemo(() => studioTimelineValid(timeline, p.takes), [timeline, p.takes]);
   const blocked = busy || restoring;
-  const at = (spans[i]?.start ?? 0) + (clip ? (time - clip.startMs) / clip.rate : 0);
-  const canSplit =
-    !!clip &&
-    !clip.locked &&
-    time - clip.startMs >= Math.max(1, (1000 / timeline.fps) * clip.rate) &&
-    clip.endMs - time >= Math.max(1, (1000 / timeline.fps) * clip.rate) &&
-    clips.length < 2000;
+  const at = () => (spans[i]?.start ?? 0) + (clip ? (time() - clip.startMs) / clip.rate : 0);
+  const canSplit = useSyncExternalStore(
+    clock.subscribe,
+    () =>
+      !!clip &&
+      !clip.locked &&
+      time() - clip.startMs >= Math.max(1, (1000 / timeline.fps) * clip.rate) &&
+      clip.endMs - time() >= Math.max(1, (1000 / timeline.fps) * clip.rate) &&
+      clips.length < 2000,
+  );
   const open = useCallback(
     (target: Panel) => {
       setShowEditor(true);
@@ -242,7 +274,7 @@ function EditorBody({
   };
   const play = () => {
     if (!clip || !take || !showEditor) return;
-    if (!playing && time >= clip.endMs) jump(i + 1 === clips.length ? 0 : i + 1);
+    if (!playing && time() >= clip.endMs) jump(i + 1 === clips.length ? 0 : i + 1);
     setPlaying(!playing);
   };
   const scrub = (ms: number) => {
@@ -252,7 +284,7 @@ function EditorBody({
   };
   const split = () => {
     if (!canSplit) return;
-    const source = Math.round(time);
+    const source = Math.round(time());
     change({ clips: splitClip(clips, i, source, newId("clip")) });
     jump(i + 1, source);
   };
@@ -304,9 +336,7 @@ function EditorBody({
     },
     [clips, change, jump, open],
   );
-  const playhead = useRef(time);
-  playhead.current = time;
-  const zoomAtPlayhead = useCallback(() => addZoom(i, playhead.current), [addZoom, i]);
+  const zoomAtPlayhead = useCallback(() => addZoom(i, time()), [addZoom, i, time]);
   const command = useRef<(e: KeyboardEvent) => void>(() => {});
   command.current = (e) => {
     if (e.isComposing || e.defaultPrevented || e.altKey || blocked || trimming) return;
@@ -338,7 +368,7 @@ function EditorBody({
       if (!e.repeat) play();
     } else if (e.key === "Home" || e.key === "End") scrub(e.key === "Home" ? 0 : total);
     else if (e.key === "ArrowRight" || e.key === "ArrowLeft")
-      scrub(at + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 1000 : 1000 / timeline.fps));
+      scrub(at() + (e.key === "ArrowRight" ? 1 : -1) * (e.shiftKey ? 1000 : 1000 / timeline.fps));
     else return;
     e.preventDefault();
     e.stopPropagation();
@@ -500,7 +530,7 @@ function EditorBody({
                   label={t("studio.edit.addZoom")}
                   icon="zoom"
                   disabled={blocked || clip.locked}
-                  onClick={() => addZoom(i, time)}
+                  onClick={zoomAtPlayhead}
                 />
                 <Tool label={t("studio.splitAt")} disabled={blocked || !canSplit} onClick={split}>
                   <SplitIcon />
@@ -527,9 +557,9 @@ function EditorBody({
                   take={take}
                   clip={trimming?.clip ?? clip}
                   timeline={timeline}
-                  time={trimming?.time ?? time}
+                  clock={clock}
+                  trimTime={trimming?.time}
                   index={i}
-                  seek={seek}
                   playing={playing}
                   setPlaying={setPlaying}
                   toggle={play}
@@ -552,14 +582,14 @@ function EditorBody({
                   }}
                 />
                 <div className="vse-transport">
-                  <time>
-                    {timecode(
+                  <PlaybackTime
+                    clock={clock}
+                    read={
                       trimming
-                        ? (spans[i]?.start ?? 0) + (trimming.time - trimming.clip.startMs) / trimming.clip.rate
-                        : at,
-                      locale,
-                    )}
-                  </time>
+                        ? () => (spans[i]?.start ?? 0) + (trimming.time - trimming.clip.startMs) / trimming.clip.rate
+                        : at
+                    }
+                  />
                   <Tool
                     label={t("studio.edit.prev")}
                     onClick={() => {
@@ -620,6 +650,7 @@ function EditorBody({
                   }}
                 >
                   <Inspector
+                    fps120={fps120}
                     pointerEditing={pointerEditing}
                     hasShapes={!!events?.hasShapes}
                     panel={panel}
@@ -748,7 +779,8 @@ function EditorBody({
               total={total}
               spans={spans}
               fps={timeline.fps}
-              at={at}
+              clock={clock}
+              readTime={at}
               playing={playing}
               blocked={blocked}
               addZoom={addZoom}

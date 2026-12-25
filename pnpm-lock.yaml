@@ -228,6 +228,9 @@ catalogs:
     marked:
       specifier: 18.4.1
       version: 18.4.1
+    mediabunny:
+      specifier: 1.66.7
+      version: 1.66.7
     mermaid:
       specifier: 12.4.1
       version: 12.4.1
@@ -899,6 +902,9 @@ importers:
       marked:
         specifier: 'catalog:'
         version: 18.4.1
+      mediabunny:
+        specifier: 'catalog:'
+        version: 1.66.7
       mermaid:
         specifier: 'catalog:'
         version: 12.4.1
