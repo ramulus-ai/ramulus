@@ -768,10 +768,27 @@ test("the distribution repository seals complete prereleases before promoting do
   assert.equal((await store.readIndex()).index.history.length, 0);
   corrupt = false;
   const receipt = await one.publish(fresh());
-  const env = { NIGHTLY_STORE: githubDownloads(transport) };
+  let now = 14_999;
+  let indexes = 0;
+  let manifests = 0;
+  const downloads = githubDownloads(
+    async (url, init) => {
+      if (url.includes("raw.githubusercontent.com")) indexes++;
+      if (url.startsWith(cdn) && url.endsWith("/manifest.json")) manifests++;
+      return transport(url, init);
+    },
+    () => now,
+  );
+  const env = { NIGHTLY_STORE: downloads };
   const publicFetch = (url, init) =>
     (new URL(url).origin === hostedNightlyOrigin ? webWorker : worker).fetch(new Request(url, init), env);
   await checkPublicNightly(receipt, publicFetch);
+  assert.equal(indexes, 1);
+  assert.equal(manifests, 1);
+  now++;
+  assert.equal((await (await publicFetch(`${nightlyOrigin}manifest.json`)).json()).version, one.version);
+  assert.equal(indexes, 2);
+  assert.equal(manifests, 1);
   const edge = new Map();
   const pending = [];
   const original = globalThis.caches;
@@ -806,6 +823,7 @@ test("the distribution repository seals complete prereleases before promoting do
   assert.equal((await publicFetch(`${nightlyOrigin}nightly.yml`)).status, 503);
   corrupt = false;
   await withdraw(fresh(), one.version, date(2));
+  now += 15_000;
   assert.equal((await app()).status, 503);
   assert.equal((await publicFetch(`${nightlyOrigin}manifest.json`)).status, 404);
   await assert.rejects(
@@ -824,6 +842,55 @@ test("the distribution repository seals complete prereleases before promoting do
   await prune(fresh(), date(10));
   assert.equal(release, null);
   assert.equal((await store.readIndex()).index.garbage.length, 0);
+});
+
+test("Nightly index retries keep the slot and branch, then fail closed on an unavailable or invalid next slot", async () => {
+  let now = 14_999;
+  const urls = [];
+  const pointer = { schema: 1, sequence: 0, pending: [], history: [], garbage: [] };
+  const store = githubDownloads(
+    async (url) => {
+      urls.push(url);
+      if (urls.length === 1) return new Response(null, { status: 503 });
+      if (urls.length === 3) return new Response(null, { status: 503, headers: { "retry-after": "60" } });
+      if (urls.length === 4) return Response.json({ ...pointer, history: null });
+      return Response.json(pointer);
+    },
+    () => now,
+  );
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(urls, [
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/main/nightly/index.json?slot=0",
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/refs/heads/main/nightly/index.json?slot=0",
+  ]);
+  now++;
+  await assert.rejects(store.get(indexKey), /unavailable/);
+  await assert.rejects(store.get(indexKey), /Invalid Nightly index/);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.equal(urls.length, 5);
+  assert.ok(urls.slice(2).every((url) => url.endsWith("?slot=1")));
+});
+
+test("an older in-flight index read cannot replace the next Nightly slot", async () => {
+  let now = 0;
+  let requests = 0;
+  const late = Promise.withResolvers();
+  const pointer = { schema: 1, sequence: 0, pending: [], history: [], garbage: [] };
+  const store = githubDownloads(
+    async () => {
+      requests++;
+      return requests === 1 ? late.promise : Response.json({ ...pointer, sequence: 1 });
+    },
+    () => now,
+  );
+  const first = store.get(indexKey);
+  now = 15_000;
+  await store.get(indexKey);
+  late.resolve(Response.json(pointer));
+  await first;
+  assert.equal((await (await store.get(indexKey)).json()).sequence, 1);
+  assert.equal(requests, 2);
 });
 
 test("Nightly retries a transient read once and preserves the pinned range and redirect policy", async () => {

@@ -1,6 +1,6 @@
 import { githubDownloads } from "./nightly-github.mjs";
 // One read-only application origin, separate from downloads. Always consult the
-// live index before using a cached catalog, including after a withdrawal.
+// current index slot before using a cached catalog, including after a withdrawal.
 import { buildKey, indexKey, validateIndex } from "./nightly.mjs";
 import { readManifest } from "./nightly-download.mjs";
 import { webContentType } from "./nightly-web-assets.mjs";
@@ -108,10 +108,12 @@ async function serve(request, bucket, ctx) {
   return missing();
 }
 
+const downloads = githubDownloads();
+
 export default {
   async fetch(request, env, ctx) {
     try {
-      return await serve(request, env.NIGHTLY_STORE ?? githubDownloads(), ctx);
+      return await serve(request, env.NIGHTLY_STORE ?? downloads, ctx);
     } catch {
       return new Response(null, { status:503, headers:{...baseHeaders, "retry-after":"60"} });
     }

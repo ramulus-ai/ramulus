@@ -9,6 +9,9 @@ const headers = {
 };
 
 export async function readManifest(bucket, entry) {
+  // Callers resolve the current index before this lookup. A cached manifest cannot revive a withdrawal.
+  const cached = bucket.verifiedManifests?.get(entry.digest);
+  if (cached && cached.manifest.version === entry.version && cached.manifest.sha === entry.sha) return cached;
   const object = await bucket.get(buildKey(entry.version, "manifest.json"));
   if (!object || object.size > 512 * 1024) throw new Error("Missing manifest");
   const bytes = await object.arrayBuffer();
@@ -17,7 +20,13 @@ export async function readManifest(bucket, entry) {
   if (entry.digest !== digest) throw new Error("Invalid manifest hash");
   const manifest = validateManifest(JSON.parse(new TextDecoder().decode(bytes)));
   if (manifest.version !== entry.version || manifest.sha !== entry.sha) throw new Error("Invalid build");
-  return { manifest, bytes };
+  const record = { manifest, bytes };
+  if (bucket.verifiedManifests) {
+    const cache = bucket.verifiedManifests;
+    if (cache.size >= 10) cache.delete(cache.keys().next().value);
+    cache.set(entry.digest, record);
+  }
+  return record;
 }
 
 // Electron's differential downloader can fall back to a full download. This endpoint
