@@ -146,8 +146,10 @@ export interface WorkbenchProps {
 const Onboarding = deferredSurface(() =>
   import("./onboarding/Onboarding.tsx").then((m) => ({ default: m.Onboarding })),
 );
-const NightlyFirstRun = deferredSurface(() =>
-  import("./onboarding/NightlyFirstRun.tsx").then((m) => ({ default: m.NightlyFirstRun })),
+// This only opens a dialog. A full-height Suspense fallback would push the shell below the viewport.
+const NightlyFirstRun = deferredSurface(
+  () => import("./onboarding/NightlyFirstRun.tsx").then((m) => ({ default: m.NightlyFirstRun })),
+  null,
 );
 const PairingScreen = deferredSurface(() => import("./connection.tsx").then((m) => ({ default: m.PairingScreen })));
 const PairRoute = deferredSurface(() => import("./connection.tsx").then((m) => ({ default: m.PairRoute })));

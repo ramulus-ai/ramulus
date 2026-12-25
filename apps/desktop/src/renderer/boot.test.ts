@@ -1,4 +1,5 @@
 import type { LocalHostConnection } from "@ramulus/host-service";
+import * as windows from "@ramulus/workbench-ui/windows";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { RamulusDesktopBridge } from "../preload/index.ts";
 import { type BootUiElements, type BootWindow, type DesktopBootstrapModule, runDesktopBoot } from "./boot.ts";
@@ -104,6 +105,7 @@ function createHarness(
 describe("Desktop renderer boot shell", () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
   });
 
   it("loads the app module and bridge IPCs in parallel and cleans up boot listeners on mount", async () => {
@@ -156,6 +158,41 @@ describe("Desktop renderer boot shell", () => {
     expect(h.winListeners.get("error")?.size ?? 0).toBe(0);
     expect(h.winListeners.get("unhandledrejection")?.size ?? 0).toBe(0);
   });
+
+  it.each([
+    ["darwin", 70, 80, false, true],
+    ["win32", 70, null, false, true],
+    ["darwin", 0, 80, false, false],
+    ["darwin", 70, 0, false, false],
+    ["linux", 70, 80, true, false],
+  ] as const)(
+    "loads only visible wallpaper without delaying %s boot (glass %s, opacity %s, reduced %s)",
+    async (platform, glass, backdropOpacity, reducedTransparency, visible) => {
+      const preload = vi.spyOn(windows, "preloadWindowBackdrop").mockReturnValue(new Promise<void>(() => {}));
+      const h = createHarness({
+        bridge: { platform, host: vi.fn(async () => ({ baseUrl: "http://127.0.0.1:4317", token: null })) },
+        savedPrefs: { state: { prefs: { backdrop: "custom", glass, backdropBlur: 12, backdropOpacity } } },
+        reducedTransparency,
+      });
+      const mount = vi.fn();
+      expect(
+        await runDesktopBoot({
+          elements: h.elements,
+          documentElement: h.documentElement,
+          win: h.win,
+          loadApp: async () => ({ startDesktopWorkbench: mount }),
+        }),
+      ).toBe(true);
+      if (visible) {
+        expect(preload).toHaveBeenCalledBefore(mount);
+        expect(preload).toHaveBeenCalledWith(h.shell, {
+          opacity: backdropOpacity,
+          blur: 12,
+          native: platform === "darwin",
+        });
+      } else expect(preload).not.toHaveBeenCalled();
+    },
+  );
 
   it("disables native translucency and backdrop blur during boot when glass is 0% or reduced transparency is active", async () => {
     for (const scenario of [

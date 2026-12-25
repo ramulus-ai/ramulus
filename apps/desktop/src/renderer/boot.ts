@@ -193,7 +193,13 @@ const PALETTE_SIDEBAR_BG: Record<string, { light: string; dark: string }> = {
   neutral: { light: "#f4f5f7", dark: "#131418" },
 };
 
-import { sharedWindowKey, softGlass, windowPreferenceSeed, windowStorageKey } from "@ramulus/workbench-ui/windows";
+import {
+  preloadWindowBackdrop,
+  sharedWindowKey,
+  softGlass,
+  windowPreferenceSeed,
+  windowStorageKey,
+} from "@ramulus/workbench-ui/windows";
 
 const CUSTOM_THEME_BOOT_KEY = "ramulus.custom-theme.boot.v1";
 const CUSTOM_THEME_STYLE_ID = "ramulus-custom-theme";
@@ -294,7 +300,7 @@ const STAGE_GLASS_FOLLOW_RATIO = 0.55;
 const STAGE_SCALE_MIN = 0.75;
 const STAGE_SCALE_MAX = 1.5;
 
-function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow): BootLocale {
+function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow, shell: HTMLElement | null): BootLocale {
   let theme = "neutral";
   let darkTheme: string | null = null;
   let customThemeId: string | null = null;
@@ -307,6 +313,8 @@ function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow): Boo
   let stageGlass: number | null = null;
   let darkStageGlass: number | null = null;
   let backdrop = "none";
+  let photoOpacity: number | null = null;
+  let photoBlur: number | null = null;
   const BACKDROPS = new Set(["palette", "aurora", "dusk", "botanical", "linen", "custom", "none"]);
   let zoom = 1;
   let stageScale = 1;
@@ -344,6 +352,8 @@ function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow): Boo
             stageGlass?: unknown;
             darkStageGlass?: unknown;
             backdrop?: unknown;
+            backdropOpacity?: unknown;
+            backdropBlur?: unknown;
             zoom?: unknown;
             stageScale?: unknown;
             textScale?: unknown;
@@ -390,6 +400,12 @@ function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow): Boo
       }
       if (typeof prefs?.backdrop === "string" && BACKDROPS.has(prefs.backdrop)) {
         backdrop = prefs.backdrop;
+        if (typeof prefs.backdropOpacity === "number" && Number.isFinite(prefs.backdropOpacity)) {
+          photoOpacity = Math.min(100, Math.max(0, Math.round(prefs.backdropOpacity)));
+        }
+        if (typeof prefs.backdropBlur === "number" && Number.isFinite(prefs.backdropBlur)) {
+          photoBlur = Math.max(0, Math.round(prefs.backdropBlur));
+        }
       }
       if (typeof prefs?.zoom === "number" && Number.isFinite(prefs.zoom)) {
         zoom = Math.max(0.5, Math.min(2.5, prefs.zoom));
@@ -492,6 +508,14 @@ function applySavedBootPrefs(documentElement: HTMLElement, win: BootWindow): Boo
   const stageTl = reducedTransparency ? 0 : effectiveStageGlass / 100;
   const backdropActive =
     !reducedTransparency && !effectiveNativeTranslucency && backdrop !== "none" && (surfaceGlass > 0 || stageTl > 0);
+  if (shell && backdrop === "custom" && photoOpacity !== 0 && (effectiveNativeTranslucency || backdropActive)) {
+    // Never hold up the bridge or Workbench on IndexedDB, image decoding or a missing chunk.
+    void preloadWindowBackdrop(shell, {
+      opacity: photoOpacity,
+      blur: photoBlur,
+      native: effectiveNativeTranslucency,
+    }).catch(() => {});
+  }
   documentElement.dataset.backdrop = backdrop;
   if (backdropActive) {
     documentElement.dataset.backdropActive = "true";
@@ -571,7 +595,7 @@ export async function runDesktopBoot(options: DesktopBootOptions): Promise<boole
     logError = console.error,
   } = options;
 
-  const locale = applySavedBootPrefs(documentElement, win);
+  const locale = applySavedBootPrefs(documentElement, win, elements.shell);
   const copy = COPY[locale];
 
   let settled = false;

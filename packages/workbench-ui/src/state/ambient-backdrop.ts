@@ -148,6 +148,13 @@ function subscribePhoto(listener: () => void): () => void {
   };
 }
 
+/** Share the first store read and URL with React, including when it mounts mid-decode. */
+export function watchWorkbenchBackdrop(listener: (url: string | null | undefined) => void): () => void {
+  const release = subscribePhoto(() => listener(photoUrl));
+  listener(photoUrl);
+  return release;
+}
+
 function openBackdropDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
   if (wallpaperDbPromise) return wallpaperDbPromise;

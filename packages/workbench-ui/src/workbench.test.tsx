@@ -92,6 +92,27 @@ it("restarts a stopped unauthorized Host observation after pairing", async () =>
 });
 
 describe("<Workbench> with the fixture client", () => {
+  it("keeps the shell in the viewport while the Nightly setup dialog module loads", () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      const { container } = render(
+        <Workbench
+          store={store}
+          platform={{ ...webPlatform(), distribution: "nightly" }}
+          storageKey={null}
+          manageStore={false}
+        />,
+      );
+      expect(container.querySelector(".app")).toBeTruthy();
+      expect(container.querySelector(".surface-pending ~ .app")).toBeNull();
+    } finally {
+      cleanup();
+      store.dispose?.();
+      client.dispose();
+    }
+  });
+
   it("keeps motion active across a long blur and resumes on visibility without focus", () => {
     vi.useFakeTimers();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
