@@ -377,6 +377,7 @@ describe("Desktop renderer bridge", () => {
   let remote: string;
   let retargeted: string;
   let entry: string;
+  let launchBadges: unknown[][];
   const connection = { baseUrl: "http://127.0.0.1:49179", token: "controlled-test-token" };
 
   beforeAll(async () => {
@@ -384,6 +385,7 @@ describe("Desktop renderer bridge", () => {
     vi.stubEnv("RAMULUS_HOME", files);
     vi.stubEnv("RAMULUS_COMPUTER_BIN", join(files, "missing-ramulus-computer"));
     await import("./index.ts");
+    launchBadges = [...native.effects.setDockBadge.mock.calls];
     const [path] = native.win.loadFile.mock.calls[0] ?? [];
     if (!path) throw new Error("Renderer was not loaded");
     entry = pathToFileURL(path).href;
@@ -408,6 +410,14 @@ describe("Desktop renderer bridge", () => {
     retargeted = join(files, "retargeted");
     await Promise.all([mkdir(workspace), mkdir(unregistered), mkdir(remote)]);
     await symlink(unregistered, retargeted, "dir");
+  });
+
+  it("clears legacy Dock badges on launch and activation only on macOS", () => {
+    const calls = native.effects.setDockBadge.mock.calls;
+    const mac = process.platform === "darwin";
+    expect(launchBadges).toEqual(mac ? [[""]] : []);
+    for (const activate of native.appListeners.get("activate") ?? []) activate();
+    expect(calls).toEqual(mac ? [[""]] : []);
   });
 
   it("provisions alpha at creation only for the macOS main window", () => {
