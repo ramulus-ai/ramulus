@@ -36,11 +36,11 @@ import {
   type WorktreeOperation,
 } from "@ramulus/core";
 import { resolveLocalePreference, translateLoaded } from "@ramulus/i18n/runtime";
-import { useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { use, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { agentLogo } from "../assets.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostContext } from "../host.tsx";
-import { useTabHidden } from "../shell/context.ts";
+import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
 import type { InlineTokenIconKind } from "../workbench/inline-token-icons.tsx";
 import { fileLocationSuffix } from "./file-reference.ts";
 import {
@@ -765,8 +765,6 @@ export function useScopedRamulusEntityIndex(
   textOrCandidates: string | readonly string[] | null | undefined,
   explicitEntityIndex?: RamulusEntityIndex | null,
 ): RamulusEntityIndex {
-  const store = useContext(HostContext);
-  const hidden = useTabHidden();
   const incrementalScanRef = useRef<{
     source: string;
     candidates: readonly string[];
@@ -812,6 +810,10 @@ export function useScopedRamulusEntityIndex(
     return fresh;
   }, [explicitEntityIndex, textOrCandidates]);
   const active = explicitEntityIndex === undefined && candidates.length > 0;
+  // A plain message has no entity subscriptions to pause. Reading the
+  // context unconditionally would still render it on every tab switch.
+  const store = active ? use(HostContext) : null;
+  const hidden = active && use(TabVisibilityContext);
   const needsDeferredSlice = useMemo(() => {
     if (!active) return false;
     for (let i = 0; i < candidates.length; i++) {

@@ -285,7 +285,9 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
   const wasStreamingRef = useRef(streaming);
   const drainEndAtRef = useRef<number | null>(null);
 
-  const hidden = useStreamHidden();
+  // Keep observing through the final buffered characters, then let
+  // completed messages sit out subsequent visibility changes.
+  const hidden = useStreamHidden(streaming || shownLen < text.length);
   const fenceCursor = useRef<FenceCursor>({ source: "", offset: 0 });
   const wasHidden = useRef(hidden);
   const prefersReduced = usePrefersReducedMotion();

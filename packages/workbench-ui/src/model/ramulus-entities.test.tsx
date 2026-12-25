@@ -10,7 +10,7 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
 import type { ShellApi } from "../shell/api.ts";
-import { ShellContext } from "../shell/context.ts";
+import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { EntityIdChip, SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { agentMatchesNativeSession, agentNativeSessions } from "./native-sessions.ts";
@@ -132,6 +132,33 @@ function wrap(ui: React.ReactNode) {
 }
 
 describe("Ramulus unified entity & Native Session rendering", () => {
+  it.each([false, true])("skips plain Markdown during tab switches after streaming=%s", (streaming) => {
+    const commits = vi.fn();
+    const messages = (live: boolean) =>
+      wrap(
+        Array.from({ length: 12 }, (_, index) => {
+          const text = `Completed paragraph **${index}** without references.`;
+          return (
+            <Profiler key={text} id={text} onRender={commits}>
+              <Markdown text={text} streaming={live} />
+            </Profiler>
+          );
+        }),
+      );
+    const settled = messages(false);
+    const view = (hidden: boolean) => (
+      <TabVisibilityContext.Provider value={hidden}>{settled}</TabVisibilityContext.Provider>
+    );
+    const { rerender } = render(
+      <TabVisibilityContext.Provider value={false}>{messages(streaming)}</TabVisibilityContext.Provider>,
+    );
+    rerender(view(false));
+    commits.mockClear();
+    rerender(view(true));
+    rerender(view(false));
+    expect(commits).not.toHaveBeenCalled();
+  });
+
   it("keeps escaped query separators and file positions inside one chip in both message directions", () => {
     const text =
       "查阅 ramulus://terminal/term-1?workspace=w-main&host=h-local 和 ramulus://file/w-main/docs/%E8%AE%BE%E8%AE%A1.md#L18C7-L26。";

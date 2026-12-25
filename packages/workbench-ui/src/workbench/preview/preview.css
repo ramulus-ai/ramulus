@@ -3096,6 +3096,9 @@
   color: var(--brand-accent);
   font-weight: 600;
 }
+.preview-pdf {
+  overflow-anchor: none;
+}
 .preview-pdf-stack {
   display: flex;
   flex-direction: column;
@@ -3176,7 +3179,7 @@
   inset-inline: 0;
   color: #424247;
 }
-.preview-pdf-sheet[data-status="loading"] > .textLayer {
+.preview-pdf-sheet[data-status="loading"] > .preview-pdf-text {
   visibility: hidden;
 }
 .preview-password {

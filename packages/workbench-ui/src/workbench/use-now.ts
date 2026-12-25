@@ -1,5 +1,5 @@
 import { use, useEffect, useState, useSyncExternalStore } from "react";
-import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
+import { TabVisibilityContext } from "../shell/context.ts";
 
 interface Clock {
   listeners: Set<(time: number) => void>;
@@ -66,14 +66,25 @@ export function setWindowInactive(inactive: boolean): void {
   for (const listener of windowInactiveListeners) listener();
 }
 
+const skipVisibility = () => () => {};
+const visible = () => false;
+
 /** Shared single-listener page visibility state (`true` while the OS window or browser tab is hidden). */
-export function usePageHidden(): boolean {
-  return useSyncExternalStore(subscribePageHidden, readPageHidden, () => false);
+export function usePageHidden(observe = true): boolean {
+  return useSyncExternalStore(
+    observe ? subscribePageHidden : skipVisibility,
+    observe ? readPageHidden : visible,
+    visible,
+  );
 }
 
 /** Shared window activity state (`true` while the native window is hidden or minimized). */
-export function useWindowInactive(): boolean {
-  return useSyncExternalStore(subscribeWindowInactive, readWindowInactive, () => false);
+export function useWindowInactive(observe = true): boolean {
+  return useSyncExternalStore(
+    observe ? subscribeWindowInactive : skipVisibility,
+    observe ? readWindowInactive : visible,
+    visible,
+  );
 }
 
 function subscribeStreamVisibility(listener: () => void): () => void {
@@ -85,8 +96,6 @@ function subscribeStreamVisibility(listener: () => void): () => void {
   };
 }
 
-const skipVisibility = () => () => {};
-const visible = () => false;
 const readStreamHidden = () => readPageHidden() || readWindowInactive();
 
 export function useStreamHidden(active = true): boolean {
@@ -107,14 +116,14 @@ export function useStreamHidden(active = true): boolean {
  * slows sub-15s ticks on native hide/minimize, and immediately resynchronizes on return.
  */
 export function useNow(active: boolean, ms = 1000): number {
-  const tabHidden = useTabHidden();
-  const pageHidden = usePageHidden();
-  const windowInactive = useWindowInactive();
-  const hidden = tabHidden || pageHidden;
+  const tabVisible = active && !use(TabVisibilityContext);
+  const pageHidden = usePageHidden(tabVisible);
+  const ticking = tabVisible && !pageHidden;
+  const windowInactive = useWindowInactive(ticking);
   const effectiveMs = windowInactive && ms < WINDOW_INACTIVE_TICK_FLOOR_MS ? WINDOW_INACTIVE_TICK_FLOOR_MS : ms;
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!active || hidden) return;
+    if (!ticking) return;
     let clock = clocks.get(effectiveMs);
     if (!clock) {
       const listeners = new Set<(time: number) => void>();
@@ -135,6 +144,6 @@ export function useNow(active: boolean, ms = 1000): number {
         clocks.delete(effectiveMs);
       }
     };
-  }, [active, effectiveMs, hidden]);
+  }, [effectiveMs, ticking]);
   return now;
 }
