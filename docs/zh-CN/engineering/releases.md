@@ -85,7 +85,11 @@ node scripts/frontend-patch.mjs plan --target desktop --channel stable --shell 1
 
 **首次配置。** 发布工具使用经过评审的 ECDSA P-256 公钥 `RELEASE_POLICY_SIGNER_PUBLIC_KEY`（Base64 编码的 DER SPKI）验签。在 Worker 提供首份签名策略、完成签名和有效期核验并安排续期之前，保持 `RELEASE_POLICY_PUBLIC_KEY` 为空。之后通过单独评审将该常量设为签名公钥，启用客户端和监督进程的策略检查。PEM 私钥仅保存在 GitHub 受保护的 `release-policy` 环境中，密钥名为 `RELEASE_POLICY_PRIVATE_KEY`。限制该环境只能用于已评审的 `main` 提交，要求维护者批准，并配置发布后分发所用的三个 Cloudflare KV 密钥。通过现有基础设施评审部署 [Worker 路由](../../../infra/releases-worker/README.zh-CN.md)。未内置公钥时客户端不轮询，桌面端隐藏下载开关。更换签名身份需发布新的可信客户端。切换密钥或不兼容的策略结构时，请启用新版本的端点和缓存键。
 
-**独立发布。** 通过 PR 修改策略。首次发布使用修订号 1，之后每次变更、续期或回退都要递增。运行 `node scripts/release-policy.mjs` 和 `node --test scripts/release-policy.test.mjs` 校验。合并后由维护者在 `main` 上手动发起[发布策略工作流](../../../.github/workflows/release-policy.yml)。工作流用内置公钥验签，检查 KV 中已有的修订号，只写入 `policy-v1.json`。等待缓存传播后核对对外提供的修订号。写入报错时结果可能未知，重试前先回读确认。
+**检查与续期。** [发布策略工作流](../../../.github/workflows/release-policy.yml) 每六小时在上游 `main` 校验线上签名和有效期。可在本地运行 `node scripts/release-policy.mjs check` 或手动选择 `check` 获取只读报告。有效期七天的策略会在到期前 72 小时内申请续期审批。如果有效期的一半短于 72 小时，则使用这一半时间。对于续期窗口不足六小时的短期试验，请手动检查和续期。审批待处理时，定时任务跳过重复申请。请核对运行摘要中的到期时间，确认所有规则都应继续生效再批准。定时任务无法代替人工批准。
+
+选择 `renew` 可以提前申请续期。签名前，受保护的任务会用 KV 中的签名策略核对审批所依据的原始内容。策略必须仍在有效期内，有效时长、规则顺序、灰度目标、暂停项和禁用项均须与评审内容一致。签名工具递增**线上**修订号，更新签发时间，保持 Git 中的文件不变。内容不符、策略过期或缺失时停止续期。恢复时请核对最近的线上修订号，通过评审后用更高修订号显式发布。紧急变更前请取消待审批的续期申请。
+
+**发布变更。** 通过 PR 修改策略。首次发布使用修订号 1。变更或回退时，必须使用高于最近一次签名的修订号，续期后线上修订号可能领先 Git。运行 `node scripts/release-policy.mjs` 和 `node --test scripts/release-policy.test.mjs` 校验。合并后，由维护者从 `main` 手动选择 `publish`。发布和续期都需要通过同一环境的审批，只写入 `policy-v1.json`。工作流等待缓存传播后回读并验签，仅重试读取。若写入结果未知，请先核对 KV 和公开端点再重试。
 
 规则按顺序执行。每条匹配规则只覆盖其中设置的字段。可选的 `platforms`、`channels`、已安装版本精确列表 `versions` 和整数百分比 `percent` 必须同时匹配。扩大灰度比例时本地分组保持稳定。最后的 `disabled` 列表优先于所有规则。以下规则在 iOS 稳定版上关闭详情页侧滑返回，再为 5% 的用户恢复该手势，并将触发距离设为屏幕宽度的 40%。
 
