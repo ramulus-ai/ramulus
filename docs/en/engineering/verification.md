@@ -84,6 +84,30 @@ Nightly shares the Linux-built same-origin Web and Desktop clients with Windows 
 
 If a job receives no runner, re-run its **Select macOS runner** job and dependents to evaluate the previous attempt. Re-running just the failed macOS job reuses the original selection.
 
+### Maintainer Mac fallback
+
+If hosted capacity is still unavailable, start a **new manual dispatch** with `macos_fallback`. Check the previous run and any release reservation first. The original run keeps its result. PRs, scheduled runs and retries stay on GitHub-hosted runners. A hosted Linux job checks the upstream repository, protected branch, workflow and the dispatcher's current **Maintain** or **Admin** role. The default is `hosted`.
+
+| Workflow | Choice | Scope |
+| --- | --- | --- |
+| Nightly | `ios`, `runtime`, `rust` or `all` | Selected Mac checks in the full regression on `main` |
+| Nightly iOS | `ios` | Recheck the original mobile bundle on `main` with the full Nightly run ID and exact successful attempt |
+| Nightly Build or Release | `arm64` or `x64` | Desktop and Host jobs for that native architecture only. Release also accepts protected `release/*` branches |
+
+For example, to recover an independent Simulator check while its one-day bundle is available, set `RUN_ID` and `ATTEMPT` to the **parent Nightly** values and run
+
+```sh
+gh workflow run nightly-ios.yml --repo ramulus-ai/ramulus --ref main \
+  -f regression_id="$RUN_ID" -f attempt="$ATTEMPT" -f macos_fallback=ios
+```
+
+1. Check the **Maintainer Mac** summary in the new run. Verify the requester, dispatch SHA and source SHA. Wait for the corresponding job to queue. If the bundle expired, request a fresh full Nightly.
+2. For each queued target, use a fresh disposable macOS VM on trusted hardware with Xcode and the relevant SDK or Simulator runtime. Keep personal accounts, shared folders and private networks out of the VM. Read [GitHub's guidance on public repositories](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners). Only use machines trusted to build the requested artifacts.
+3. Unpack the official GitHub Actions runner in the VM. Copy [the launcher](../../../scripts/ci/run-maintainer-mac.sh) from the reviewed dispatch revision outside the runner directory. From the runner directory run the summary command with the path to that script. A repository admin supplies the [short-lived registration token](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository) at the prompt. Keep credentials out of logs and workflow inputs. Decline any request to replace an existing runner.
+4. The launcher registers one ephemeral runner with only the run-specific target label. Its [pre-job hook](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts) checks the assignment before checkout. Labels are public and another workflow could consume the slot. Inspect the result in Actions, destroy the VM even on failure, and remove any leftover registration for this target. If interrupted, check which jobs completed before starting a new dispatch.
+
+Signed packaging also requires `MAINTAINER_MACOS_SIGNING=enabled` in the repository and the existing signing environment. Enable this only for an approved signing machine. Remove the variable after recovery. All packaging, signature, notarization and publication checks still apply.
+
 ### Merge policy and recovery
 
 The [main ruleset](../../../.github/rulesets/main-ci.json) and [release-branch ruleset](../../../.github/rulesets/release-branches.json) require a PR up to date with the target branch, resolved review threads and one GitHub Actions check, `CI gate`, while the [release-tag ruleset](../../../.github/rulesets/release-tags.json) prevents deleting or mutating published `v*` tags. The gate checks each required job against the plan. Missing required results, cancellation, failure or an unplanned skip blocks the merge. The default approval count is zero. Request review from maintainers familiar with authorization, storage migrations, workflows and distribution when touching those areas. First-time fork contributors may need a maintainer to review workflow and build scripts before read-only CI can run. Signing and publication follow the separate [release procedure](releases.md).

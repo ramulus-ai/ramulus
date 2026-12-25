@@ -25,6 +25,8 @@ Ramulus 的全端交付收口为 **1 条核心版本列车**、**2 条持续 Web
   - `mobile-store`：需人工复核；仅存放 App Store Connect 上传凭据。
 - **支持 `release/*` 热修且不冻结 `main`。** [verifyReleaseCI](../../../scripts/ci/release.mjs) 校验目标提交在 `main` 或 `release/*` 上通过了 `CI gate`。macOS 公证期间 `main` 继续合入新 PR 不会导致候选作废，线上紧急修复可直接从 `release/0.x` 分支发布。
 
+托管 macOS 资源不足时，可用[维护者 Mac 补跑](verification.md#维护者-mac-补跑)。发起前核对版本、提交和草稿状态。完整发版仍需两种架构的原生构建和 Apple 签名。
+
 ## 规划与准备发版
 
 在干净的 `main` 或 `release/*` 检出中（使用项目钉死的 Node 与 pnpm）：

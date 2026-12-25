@@ -24,6 +24,11 @@ on:
         description: Request protected Nightly distribution when enabled
         type: boolean
         default: false
+      macos_fallback:
+        description: "Maintainers only — use a one-job Mac for the selected architecture"
+        type: choice
+        default: hosted
+        options: [hosted, arm64, x64]
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
+      macos_fallback: ${{ steps.mac.outputs.target }}
       eligible: ${{ steps.check.outputs.eligible }}
       sha: ${{ steps.check.outputs.sha }}
       run: ${{ steps.check.outputs.regression_id }}
@@ -81,6 +87,16 @@ jobs:
           else
             echo 'publish=false' >> "$GITHUB_OUTPUT"
           fi
+      - name: Authorize maintainer Mac
+        id: mac
+        if: github.run_attempt == 1 && inputs.macos_fallback && inputs.macos_fallback != 'hosted'
+        env:
+          MACOS_TARGET: ${{ inputs.macos_fallback }}
+          SOURCE_SHA: ${{ steps.check.outputs.sha }}
+          MACOS_SIGNED: ${{ steps.mode.outputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+          MAINTAINER_MACOS_SIGNING: ${{ vars.MAINTAINER_MACOS_SIGNING }}
+        run: node scripts/ci/maintainer-mac.mjs
 
   plan:
     needs: qualify
@@ -140,6 +156,7 @@ jobs:
     uses: ./.github/workflows/package.yml
     secrets: inherit
     with:
+      macos_fallback: ${{ needs.qualify.outputs.macos_fallback }}
       sha: ${{ needs.qualify.outputs.sha }}
       scope: nightly
       version: ${{ needs.plan.outputs.version }}

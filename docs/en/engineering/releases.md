@@ -25,6 +25,8 @@ Ramulus organizes delivery into **one core release train**, **two continuous Web
   - `mobile-store`: requires a human reviewer; holds only App Store Connect upload credentials.
 - **Hotfix branches without freezing `main`.** [verifyReleaseCI](../../../scripts/ci/release.mjs) checks that the target commit passed `CI gate` on `main` or `release/*`. New commits landing on `main` while macOS notarization runs do not invalidate an already-verified candidate, and urgent patches can ship from `release/0.x` branches.
 
+For a hosted macOS capacity failure, see [maintainer Mac fallback](verification.md#maintainer-mac-fallback). Check the selected version, SHA and Draft state before dispatch. A full release still requires both native builds and Apple signing.
+
 ## Plan and prepare a release
 
 From a clean checkout on `main` or a `release/*` branch with pinned Node and pnpm:

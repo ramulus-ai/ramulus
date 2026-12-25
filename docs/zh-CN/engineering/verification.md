@@ -84,6 +84,30 @@ Nightly 将 Linux 构建的同源 Web 和 Desktop 前端交给 Windows 和 macOS
 
 如果本次检查也未分配到机器，重跑对应的 **Select macOS runner** 任务及其下游任务。选择任务会读取上一次尝试的记录。单独重跑失败的 macOS 任务会沿用之前的选择。
 
+### 维护者 Mac 补跑
+
+如果托管资源仍不可用，先核对上次运行结果和已预留的版本，再用 `macos_fallback` **手动发起新运行**。原运行保留原结果。PR、定时运行和重试继续使用 GitHub 托管运行器。托管 Linux 任务会核对上游仓库、受保护分支、工作流，以及发起人当前是否具有 **Maintain** 或 **Admin** 角色。默认选项为 `hosted`。
+
+| 工作流 | 选项 | 范围 |
+| --- | --- | --- |
+| Nightly | `ios`、`runtime`、`rust` 或 `all` | 在 `main` 完整回归中选择由维护者 Mac 执行的检查 |
+| Nightly iOS | `ios` | 在 `main` 指定完整 Nightly 的运行编号和成功的尝试次数，复查原移动端产物 |
+| Nightly Build 或 Release | `arm64` 或 `x64` | 仅接管对应原生架构的 Desktop 和 Host 任务。Release 也支持受保护的 `release/*` 分支 |
+
+例如，独立模拟器检查使用的产物保留一天。在产物有效时，将 `RUN_ID` 和 `ATTEMPT` 设为**上游 Nightly** 的运行编号和尝试次数，执行以下命令。
+
+```sh
+gh workflow run nightly-ios.yml --repo ramulus-ai/ramulus --ref main \
+  -f regression_id="$RUN_ID" -f attempt="$ATTEMPT" -f macos_fallback=ios
+```
+
+1. 在新运行的 **Maintainer Mac** 摘要中核对发起人、工作流提交和源码提交，等对应任务进入队列。产物过期时重新发起完整 Nightly。
+2. 每个排队任务使用可信硬件上的全新一次性 macOS 虚拟机，安装 Xcode 及对应的 SDK 或模拟器运行时。虚拟机不接入个人账户、共享目录或内网。阅读 [GitHub 对公开仓库的安全建议](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。仅使用受信任且适合构建相应产物的机器。
+3. 在虚拟机中解压官方 GitHub Actions 运行器。从已审核的工作流提交复制[启动脚本](../../../scripts/ci/run-maintainer-mac.sh)，放到运行器目录之外。在运行器目录执行摘要中的命令，将路径替换为脚本的实际位置。由仓库管理员在提示时提供[短期注册令牌](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository)。凭据不得写入日志或工作流输入。遇到替换已有运行器的提示时拒绝。
+4. 脚本注册只执行一个任务的临时运行器，只添加本次运行对应的目标标签。[任务前置脚本](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts)在检出前核对任务身份。标签公开，其他工作流可能占用本次名额。到 Actions 查看结果，无论成败都销毁虚拟机，并清理本目标残留的运行器注册。中断后先检查哪些任务已经完成，再发起新运行。
+
+签名打包还要求仓库变量 `MAINTAINER_MACOS_SIGNING=enabled` 和现有签名环境。仅为获准签名的机器开启，恢复后删除变量。原有打包、签名、公证和发布检查全部保留。
+
 ### 合并规则与故障恢复
 
 [主干规则集](../../../.github/rulesets/main-ci.json)与[热修分支规则集](../../../.github/rulesets/release-branches.json)要求通过 PR 合并，分支须同步最新目标分支、解决审查对话并通过唯一必需的 GitHub Actions 检查 `CI gate`；[发布标签规则集](../../../.github/rulesets/release-tags.json)防止删除或篡改已公开的 `v*` 标签。该检查逐项对照计划与必需任务的结果。必需任务缺少结果、取消、失败或意外跳过都会阻止合并。默认无需人工批准。授权、存储迁移、工作流和发布相关变更请熟悉该领域的维护者复核。首次贡献者的 fork PR 可能需要维护者先核对工作流和构建脚本，才能运行只读 CI。签名和发布另走[发版指南](releases.md)。
