@@ -25,6 +25,8 @@ Lightweight edge router serving Ramulus's canonical release manifest and stable 
 
 The two exact website paths `ramulus.dev/nightly` and `ramulus.dev/nightly/` redirect to the localized Nightly page under `ramulus.dev/download/nightly/`. Other website routes stay on the existing site Worker.
 
+Each Worker instance reuses a validated index only within the current 15-second GitHub URL slot. The next slot requires a fresh read, including after a withdrawal. A failed refresh never extends the slot. Up to ten verified manifests can be reused by digest after checking index membership, version and source revision. The index retry requests the same branch through its explicit Git ref.
+
 Both Workers retry each GitHub read once after 250 ms if the connection fails or a 502, 503 or 504 response has no `Retry-After` header. Redirect and content validation failures stop the request.
 
 Both Workers read the [Nightly distribution repository](https://github.com/ramulus-ai/nightly) without credentials. No R2 or additional Cloudflare write token is required. The publisher reads back each draft asset and checks SHA-256 before publishing an immutable prerelease. It then updates `nightly/index.json` on main using the previous blob SHA as a precondition. The tag belongs to the distribution repository. The manifest and release notes identify the source revision.

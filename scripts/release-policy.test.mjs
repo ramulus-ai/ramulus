@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
 import { test } from "node:test";
 import worker from "../infra/releases-worker/worker.mjs";
 import {
   acceptReleasePolicy,
   policyExpiry,
+  RELEASE_POLICY_PUBLIC_KEY,
+  RELEASE_POLICY_SIGNER_PUBLIC_KEY,
   ReleasePolicyConfig,
   releaseSettings,
   verifyReleasePolicy,
@@ -31,6 +33,17 @@ const input = {
   ],
 };
 const target = { platform: "ios", channel: "beta", version: "1.1.1-beta.1", bucket: 9 };
+
+test("the publisher verifies its P-256 pin before clients depend on a live policy", async () => {
+  const pinned = createPublicKey({
+    key: Buffer.from(RELEASE_POLICY_SIGNER_PUBLIC_KEY, "base64"),
+    type: "spki",
+    format: "der",
+  });
+  assert.equal(pinned.asymmetricKeyDetails.namedCurve, "prime256v1");
+  assert.ok(!RELEASE_POLICY_PUBLIC_KEY || RELEASE_POLICY_PUBLIC_KEY === RELEASE_POLICY_SIGNER_PUBLIC_KEY);
+  await assert.rejects(signPolicy(input, keys.privateKey), /Invalid release policy signature/);
+});
 
 test("signed rules narrow by platform, channel, version and stable cohort, with global kill taking precedence", async () => {
   const { policy } = await verifyReleasePolicy(await signPolicy(input, keys.privateKey, key), key);

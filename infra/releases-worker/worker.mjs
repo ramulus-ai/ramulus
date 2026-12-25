@@ -130,6 +130,8 @@ function nightlyLanding(request, url) {
   });
 }
 
+const downloads = githubDownloads();
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") {
@@ -150,7 +152,7 @@ export default {
     }
     if (path === "/download/stable" || path === "/download/stable/") return Response.redirect("https://ramulus.dev/download/", 302);
     if (path === "/download/beta" || path === "/download/beta/") return Response.redirect("https://ramulus.dev/download/beta/", 302);
-    if (path === "/nightly" || path.startsWith("/nightly/")) return serveNightly(request, env.NIGHTLY_STORE ?? githubDownloads());
+    if (path === "/nightly" || path.startsWith("/nightly/")) return serveNightly(request, env.NIGHTLY_STORE ?? downloads);
 
     const frontend = /^\/frontend\/v1\/(desktop|android)\/(stable|beta|nightly)\/(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-(?:beta|nightly)\.\d{1,9})?)\/index\.json$/.test(path);
     const archive = /^\/frontend\/v1\/assets\/[a-f0-9]{64}\.gz$/.test(path);

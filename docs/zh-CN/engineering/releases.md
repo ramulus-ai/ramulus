@@ -83,7 +83,7 @@ node scripts/frontend-patch.mjs plan --target desktop --channel stable --shell 1
 
 各端应用更新、受管 Host 补丁和指定工作台手势使用独立、可选的[策略文件](../../../infra/releases-worker/policy-v1.json)。旧客户端会忽略它。[结构定义和求值逻辑](../../../packages/core/src/release-policy.ts)只接受预定义设置。策略不能下发代码、网址、权限或命令参数。
 
-**首次配置。** 仓库不附带签名身份。构建支持策略的客户端和监督进程之前，通过评审将发布团队的 ECDSA P-256 公钥以 Base64 编码的 DER SPKI 写入 `RELEASE_POLICY_PUBLIC_KEY`。PEM 私钥仅保存在 GitHub 受保护的 `release-policy` 环境中，密钥名为 `RELEASE_POLICY_PRIVATE_KEY`。限制该环境只能用于已评审的 `main` 提交，要求维护者批准，并配置发布后分发所用的三个 Cloudflare KV 密钥。通过现有基础设施评审部署 [Worker 路由](../../../infra/releases-worker/README.zh-CN.md)。未内置公钥时客户端不轮询，桌面端隐藏下载开关。更换签名身份需发布新的可信客户端。切换密钥或不兼容的策略结构时，请启用新版本的端点和缓存键。
+**首次配置。** 发布工具使用经过评审的 ECDSA P-256 公钥 `RELEASE_POLICY_SIGNER_PUBLIC_KEY`（Base64 编码的 DER SPKI）验签。在 Worker 提供首份签名策略、完成签名和有效期核验并安排续期之前，保持 `RELEASE_POLICY_PUBLIC_KEY` 为空。之后通过单独评审将该常量设为签名公钥，启用客户端和监督进程的策略检查。PEM 私钥仅保存在 GitHub 受保护的 `release-policy` 环境中，密钥名为 `RELEASE_POLICY_PRIVATE_KEY`。限制该环境只能用于已评审的 `main` 提交，要求维护者批准，并配置发布后分发所用的三个 Cloudflare KV 密钥。通过现有基础设施评审部署 [Worker 路由](../../../infra/releases-worker/README.zh-CN.md)。未内置公钥时客户端不轮询，桌面端隐藏下载开关。更换签名身份需发布新的可信客户端。切换密钥或不兼容的策略结构时，请启用新版本的端点和缓存键。
 
 **独立发布。** 通过 PR 修改策略。首次发布使用修订号 1，之后每次变更、续期或回退都要递增。运行 `node scripts/release-policy.mjs` 和 `node --test scripts/release-policy.test.mjs` 校验。合并后由维护者在 `main` 上手动发起[发布策略工作流](../../../.github/workflows/release-policy.yml)。工作流用内置公钥验签，检查 KV 中已有的修订号，只写入 `policy-v1.json`。等待缓存传播后核对对外提供的修订号。写入报错时结果可能未知，重试前先回读确认。
 
