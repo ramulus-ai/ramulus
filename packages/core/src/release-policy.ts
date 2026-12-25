@@ -2,11 +2,9 @@
 import * as z from "zod";
 
 // An offline, reviewed trust anchor. Never learn this key from the feed or a device preference.
-// Set to the release team's base64 DER SPKI (P-256) before shipping policy-enabled clients.
-export const RELEASE_POLICY_SIGNER_PUBLIC_KEY =
+// Publisher and clients use the same base64 DER SPKI (P-256).
+export const RELEASE_POLICY_PUBLIC_KEY: string =
   "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEG+Ftx3aKhE/2Lg2kJEjwxSQ0DJIFvtbEU0V/Sof5/Epsj0CUS0FCMMakRR00keeA6/qFkfhujruyF0Ey5pnO7A==";
-// Shipped clients and the publisher must verify against the same reviewed key.
-export const RELEASE_POLICY_PUBLIC_KEY: string = RELEASE_POLICY_SIGNER_PUBLIC_KEY;
 export const RELEASE_POLICY_MAX_BYTES = 64 * 1024;
 
 /** Allow a single retry for transient policy reads under the original request deadline. */

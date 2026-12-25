@@ -8,7 +8,7 @@ import {
   acceptReleasePolicy,
   policyExpiry,
   RELEASE_POLICY_MAX_BYTES,
-  RELEASE_POLICY_SIGNER_PUBLIC_KEY,
+  RELEASE_POLICY_PUBLIC_KEY,
   ReleasePolicyConfig,
   verifyReleasePolicy,
 } from "../packages/core/src/release-policy.ts";
@@ -77,7 +77,7 @@ export function planRollout(config, { channel, manifest, percent, revision, webW
   return ReleasePolicyConfig.parse({ ...config, revision, rules, rollouts: [...other, ...rows] });
 }
 
-export async function signPolicy(input, privateKey, publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY) {
+export async function signPolicy(input, privateKey, publicKey = RELEASE_POLICY_PUBLIC_KEY) {
   const payload = JSON.stringify({ ...ReleasePolicyConfig.parse(input), issuedAt: Date.now() });
   const signature = sign("sha256", Buffer.from(payload), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString(
     "base64",
@@ -128,14 +128,14 @@ function renewalPlan(config, current) {
   return { next, expiresAt, due, digest: payloadDigest(current.envelope) };
 }
 
-export async function inspectRenewal(config, publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY) {
+export async function inspectRenewal(config, publicKey = RELEASE_POLICY_PUBLIC_KEY) {
   return renewalPlan(config, await readPublicPolicy(publicKey));
 }
 
 export async function publishPolicy(
   config,
   { accountId, namespaceId, token, privateKey },
-  publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY,
+  publicKey = RELEASE_POLICY_PUBLIC_KEY,
   renewFrom = null,
 ) {
   if (!accountId || !namespaceId || !token || !privateKey || !publicKey)
@@ -166,7 +166,7 @@ export async function publishPolicy(
 }
 
 // Reads only. Never repeat a KV write while waiting for the public Worker cache to change.
-export async function confirmPublication(receipt, publicKey = RELEASE_POLICY_SIGNER_PUBLIC_KEY, wait = delay) {
+export async function confirmPublication(receipt, publicKey = RELEASE_POLICY_PUBLIC_KEY, wait = delay) {
   for (let attempt = 0; attempt < 7; attempt++) {
     if (attempt) await wait(15_000);
     const current = await readPublicPolicy(publicKey).catch(() => null);
@@ -229,7 +229,7 @@ if (import.meta.main) {
         token: process.env.CLOUDFLARE_API_TOKEN,
         privateKey: process.env.RELEASE_POLICY_PRIVATE_KEY,
       },
-      RELEASE_POLICY_SIGNER_PUBLIC_KEY,
+      RELEASE_POLICY_PUBLIC_KEY,
       renewFrom,
     );
     report(`Wrote policy revision ${receipt.revision}. Checking public delivery.`);

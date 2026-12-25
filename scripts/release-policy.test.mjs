@@ -6,7 +6,6 @@ import {
   acceptReleasePolicy,
   policyExpiry,
   RELEASE_POLICY_PUBLIC_KEY,
-  RELEASE_POLICY_SIGNER_PUBLIC_KEY,
   ReleasePolicyConfig,
   releaseSettings,
   verifyReleasePolicy,
@@ -36,12 +35,13 @@ const target = { platform: "ios", channel: "beta", version: "1.1.1-beta.1", buck
 
 test("publisher and clients use the same reviewed P-256 policy pin", async () => {
   const pinned = createPublicKey({
-    key: Buffer.from(RELEASE_POLICY_SIGNER_PUBLIC_KEY, "base64"),
+    key: Buffer.from(RELEASE_POLICY_PUBLIC_KEY, "base64"),
     type: "spki",
     format: "der",
   });
   assert.equal(pinned.asymmetricKeyDetails.namedCurve, "prime256v1");
-  assert.equal(RELEASE_POLICY_PUBLIC_KEY, RELEASE_POLICY_SIGNER_PUBLIC_KEY);
+  const unrelated = await signPolicy(input, keys.privateKey, key);
+  await assert.rejects(verifyReleasePolicy(unrelated), /Invalid release policy signature/);
   await assert.rejects(signPolicy(input, keys.privateKey), /Invalid release policy signature/);
 });
 
