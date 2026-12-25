@@ -26,6 +26,7 @@ import {
   isCodemodeToolCall,
   parseCodemodeOutput,
 } from "./model/codemode.ts";
+import { commandField, shellCommand } from "./model/command-summary.ts";
 import { type Entry, formatToolInput, type ToolCallItem } from "./model/entries.ts";
 import { resolveToolPathTarget } from "./model/file-navigation.ts";
 import { DIFF_RESOURCE_STALE_MS } from "./model/file-preload.ts";
@@ -53,14 +54,7 @@ export function extractExecuteInput(item: Pick<ToolCallItem, "input" | "title">)
   }
   if (raw && typeof raw === "object" && !Array.isArray(raw)) {
     const rec = raw as Record<string, unknown>;
-    const cmdCandidate =
-      typeof rec.command === "string"
-        ? rec.command
-        : typeof rec.cmd === "string"
-          ? rec.cmd
-          : typeof rec.script === "string"
-            ? rec.script
-            : null;
+    const field = commandField(rec);
     const cwd =
       typeof rec.cwd === "string" && rec.cwd.trim()
         ? rec.cwd.trim()
@@ -69,7 +63,7 @@ export function extractExecuteInput(item: Pick<ToolCallItem, "input" | "title">)
           : null;
     const extras: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rec)) {
-      if (k === "command" || k === "cmd" || k === "script" || k === "cwd" || k === "workdir") continue;
+      if (k === field?.key || k === "cwd" || k === "workdir") continue;
       if (v !== undefined && v !== null && v !== "") extras[k] = v;
     }
     let extraJson: string | null = null;
@@ -81,7 +75,7 @@ export function extractExecuteInput(item: Pick<ToolCallItem, "input" | "title">)
       }
     }
     return {
-      command: (cmdCandidate ?? item.title).trim(),
+      command: field?.command ?? item.title.trim(),
       cwd,
       extraJson,
     };
@@ -182,7 +176,7 @@ function statusMeta(item: ToolCallItem, t: ReturnType<typeof useT>): { label: st
     const code = item.exitCode !== null ? t("tool.exitCompact", { code: item.exitCode }) : t("tool.failed");
     return { label: durText ? `${code} · ${durText}` : code, tone: "err" };
   }
-  if (item.exitCode !== null && item.toolKind === "execute") {
+  if (item.exitCode !== null && shellCommand(item) !== null) {
     const code = t("tool.exitCompact", { code: item.exitCode });
     return { label: durText ? `${code} · ${durText}` : code, tone: "ok" };
   }
@@ -216,8 +210,8 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
 
   const running = item.status === "running";
   const failed = item.status === "failed";
-  const isExec = item.toolKind === "execute";
   const isCodemode = isCodemodeToolCall(item);
+  const isExec = !isCodemode && shellCommand(item) !== null;
 
   const detail = useItemDetailHydration(item.id, Boolean(item.detailOmitted && !running), actions.loadItemDetail);
 

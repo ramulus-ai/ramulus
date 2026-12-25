@@ -1838,6 +1838,10 @@ describe("Conversation stream surface", () => {
 
     const row = container.querySelector<HTMLElement>('.tool-wrap[data-find-entry="tc-tail"]')!;
     expect(row).toBeTruthy();
+    const summary = row.querySelector(".tg")?.textContent;
+    expect(summary).toContain("ramulus agent");
+    expect(container.querySelector(".live-activity")?.textContent).toBe(summary);
+    expect(row.querySelector("button.tool")?.textContent).not.toContain("--help");
     expect(readPath).not.toHaveBeenCalled();
     expect(row.querySelector(".tail-collapse")?.getAttribute("data-open")).toBe("true");
     expect(row.querySelector(".tool-detail")).toBeNull();
@@ -2810,7 +2814,7 @@ describe("Conversation stream surface", () => {
         callId: "c-read",
         toolKind: "read",
         title: "Read Shell.tsx",
-        input: null,
+        input: { command: "cat Shell.tsx", cwd: "/workspace", timeout: 3000 },
         output: "ok",
         status: "completed",
         exitCode: null,
@@ -2980,6 +2984,13 @@ describe("Conversation stream surface", () => {
     expect(foldHead.querySelector(".work-digest")?.textContent).toContain("Read 1 file");
     expect(foldHead.querySelector(".work-diff .p")?.textContent).toBe("+3");
     expect(container.querySelector(".proc-body .think-wrap")).toBeTruthy();
+
+    const read = container.querySelector<HTMLElement>('[data-find-entry="tc-read"]')!;
+    expect(read.textContent).not.toContain("cat Shell.tsx");
+    fireEvent.click(read.querySelector(".tool")!);
+    expect(read.querySelector(".tool-in")?.textContent).toBe("# /workspace\n$ cat Shell.tsx");
+    expect(read.textContent).toContain("3000");
+    expect(read.querySelector(".out")?.textContent).toContain("ok");
 
     // The running group opens independently from the history group.
     const liveProcHead = container.querySelector<HTMLButtonElement>('.turn-group[data-active="true"] > .work-head')!;
@@ -3166,6 +3177,36 @@ describe("Conversation stream surface", () => {
     const settledHead = container.querySelector<HTMLButtonElement>(".turn-group > .work-head")!;
     expect(settledHead.getAttribute("aria-expanded")).toBe("true");
     expect(container.querySelector(".proc-body .tool-detail .out")?.textContent).toContain("hunk mismatch");
+
+    const command = "pnpm run format -- src/config.ts";
+    const formatted = {
+      ...failedDiffTool,
+      id: "formatted",
+      toolKind: "execute" as const,
+      status: "completed" as const,
+      title: command,
+      input: { command },
+      output: "Formatted one file",
+      completedAt: 3200,
+      exitCode: 0,
+    };
+    rerender(
+      <I18nProvider i18n={i18n}>
+        <UiContext.Provider value={ui}>
+          <OverlayProvider>
+            <Harness curTurn={runningTurn} curItems={[...items.slice(0, 2), formatted]} />
+          </OverlayProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    const completed = container.querySelector<HTMLButtonElement>(".proc-body .tool")!;
+    expect(completed.textContent).toContain("Done");
+    fireEvent.click(completed);
+    expect(container.querySelector(".tool-detail .tool-in")?.textContent).toContain(command);
+    expect(container.querySelector(".tool-detail .out")?.textContent).toContain("Formatted one file");
+    expect(container.querySelector(".tool-detail .inline-diff")).toBeTruthy();
+    expect(container.querySelector(".tool-timing")?.textContent).toContain("Exit code 0");
+    expect(container.querySelector(".tool-timing")?.textContent).toContain("2s");
 
     store.stop();
     client.dispose();

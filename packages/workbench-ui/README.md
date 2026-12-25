@@ -168,6 +168,8 @@ Conversation readers keep their first visible message and its offset during hist
 
 Short conversations start at the top. Replies grow downward and follow the latest message once the conversation fills the pane, unless the reader has scrolled up. Subtask notices have their own row above the scroll area. New steps open space as they appear. The active group icon keeps moving between calls. Each running tool has a tinted outline and a pulsing dot. Its preview folds away when it finishes. The status line shows **Thinking** when there is no more specific activity to display.
 
+The thread and live status summarize common shell commands locally. Expand a command to inspect the original input, working directory, output, timing, exit code and file changes when available. A summary can describe only the first step in a chain. Approval prompts keep their own command preview.
+
 New replies start with the first grapheme or a short word. When small batches arrive at longer intervals, text fades in more evenly between deliveries. A backlog or a connection outage restores the usual catch-up pace. History and resumed streams show the available text immediately. During a connection retry, an active turn keeps its status row in place and shows **Reconnecting…** after a short delay.
 
 Image galleries check the image owner's route before fetching adjacent originals. On Relay or a constrained connection, opening a photo loads its original and keeps the other thumbnails available. Selecting another photo requests that original. Healthy direct connections can still warm adjacent images.
