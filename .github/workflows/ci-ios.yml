@@ -124,6 +124,9 @@ jobs:
       - name: Check unsigned Simulator app and privacy manifests
         run: |
           app="$RUNNER_TEMP/ios/DerivedData/Build/Products/Debug-iphonesimulator/App.app"
+          archs=$(xcrun lipo -archs "$app/App")
+          echo "Simulator app architecture: $archs"
+          [[ "$archs" == "$(uname -m)" ]]
           node apps/mobile/scripts/verify-package.mjs "$app"
           echo "SIMULATOR_APP=$app" >> "$GITHUB_ENV"
       - run: pnpm accept:mobile install --platform ios --device "$SIMULATOR_UDID" --app "$SIMULATOR_APP"
