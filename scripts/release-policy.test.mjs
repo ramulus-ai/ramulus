@@ -34,14 +34,14 @@ const input = {
 };
 const target = { platform: "ios", channel: "beta", version: "1.1.1-beta.1", bucket: 9 };
 
-test("the publisher verifies its P-256 pin before clients depend on a live policy", async () => {
+test("publisher and clients use the same reviewed P-256 policy pin", async () => {
   const pinned = createPublicKey({
     key: Buffer.from(RELEASE_POLICY_SIGNER_PUBLIC_KEY, "base64"),
     type: "spki",
     format: "der",
   });
   assert.equal(pinned.asymmetricKeyDetails.namedCurve, "prime256v1");
-  assert.ok(!RELEASE_POLICY_PUBLIC_KEY || RELEASE_POLICY_PUBLIC_KEY === RELEASE_POLICY_SIGNER_PUBLIC_KEY);
+  assert.equal(RELEASE_POLICY_PUBLIC_KEY, RELEASE_POLICY_SIGNER_PUBLIC_KEY);
   await assert.rejects(signPolicy(input, keys.privateKey), /Invalid release policy signature/);
 });
 
