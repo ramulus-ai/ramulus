@@ -1040,6 +1040,11 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
   mkdirSync(derivedData, { recursive: true });
   const workspacePath = join(iosProjectDir, "App.xcworkspace");
   const projectArgs = existsSync(workspacePath) ? ["-workspace", "App.xcworkspace"] : ["-project", "App.xcodeproj"];
+  // CI installs this build on the same Mac. Avoid compiling every Swift package
+  // twice while the Simulator is booting. Leave local architecture choices intact.
+  const ci = process.env.GITHUB_ACTIONS === "true";
+  const simulatorArch = process.arch === "x64" ? "x86_64" : process.arch;
+  const buildMinutes = ci ? 22 : 15;
   const buildRes = spawnSync(
     xcodebuild,
     [
@@ -1050,6 +1055,7 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
       isRelease ? "Release" : "Debug",
       "-sdk",
       "iphonesimulator",
+      ...(ci ? ["-destination", "generic/platform=iOS Simulator", `ARCHS=${simulatorArch}`] : []),
       "-derivedDataPath",
       derivedData,
       "CODE_SIGNING_ALLOWED=NO",
@@ -1059,11 +1065,19 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
       cwd: iosProjectDir,
       stdio: json ? "pipe" : "inherit",
       encoding: "utf8",
-      timeout: 15 * 60_000,
+      timeout: buildMinutes * 60_000,
     },
   );
+  if (buildRes.error) {
+    if ("code" in buildRes.error && buildRes.error.code === "ETIMEDOUT") {
+      throw new Error(`xcodebuild timed out after ${buildMinutes} minutes`);
+    }
+    throw buildRes.error;
+  }
   if (buildRes.status !== 0) {
-    throw new Error(`xcodebuild failed: ${(buildRes.stderr || buildRes.stdout || "").slice(-1_500)}`);
+    const reason = buildRes.signal ?? `exit ${buildRes.status}`;
+    const detail = (buildRes.stderr || buildRes.stdout || "").trim().slice(-1_500);
+    throw new Error(`xcodebuild failed (${reason})${detail ? `: ${detail}` : ""}`);
   }
   const appPath = findIosBuiltApp(derivedData);
   if (!appPath) throw new Error(`xcodebuild succeeded but App.app was not found under ${derivedData}`);

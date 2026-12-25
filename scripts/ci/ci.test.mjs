@@ -698,6 +698,8 @@ test("native jobs consume one shared mobile build and have no release credential
     /boot\.json" &\s+boot_pid=\$![\s\S]*accept:mobile build .* \|\| build_status=\$\?\s+wait "\$boot_pid"/,
   );
   assert.match(ios, /echo "device=\$device" >> "\$GITHUB_OUTPUT"\s+exit "\$build_status"/);
+  assert.ok(ios.includes('archs=$(xcrun lipo -archs "$app/App")'));
+  assert.ok(ios.includes('[[ "$archs" == "$(uname -m)" ]]'));
   assert.match(ios, /always\(\) && steps\.prepare\.outputs\.device != ''/);
   for (const command of ["install", "launch", "shutdown"]) {
     assert.ok(ios.includes(`accept:mobile ${command} --platform ios --device "$SIMULATOR_UDID"`));
