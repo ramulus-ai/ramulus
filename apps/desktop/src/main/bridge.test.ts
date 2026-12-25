@@ -1267,9 +1267,11 @@ describe("Desktop renderer bridge", () => {
     const initialPrefs = await bridge.desktop.getPreferences();
     expect(initialPrefs.closeToTray).toBe(true);
     expect(initialPrefs.updateChannel).toBe("stable");
+    expect(initialPrefs.silentHostPatches).toBe(true);
 
     const updated = await bridge.desktop.setPreferences({
       closeToTray: false,
+      silentHostPatches: false,
       launchAtLogin: true,
       quickEntryShortcut: "CmdOrCtrl+Shift+Space",
       updateChannel: "beta",
@@ -1283,6 +1285,7 @@ describe("Desktop renderer bridge", () => {
       updatePausedUntil: 0,
       keepAwakeMode: "off",
       autoUpgradeLocalHost: true,
+      silentHostPatches: false,
     });
     expect(updated.shortcutRegistered).toBe(true);
     expect(updated.shortcutError).toBeNull();
@@ -1290,6 +1293,7 @@ describe("Desktop renderer bridge", () => {
 
     const invalidShortcut = await bridge.desktop.setPreferences({ quickEntryShortcut: "Space" });
     expect(invalidShortcut.shortcutRegistered).toBe(false);
+    expect((await bridge.desktop.getPreferences()).silentHostPatches).toBe(false);
     expect(invalidShortcut.shortcutError).toBeTruthy();
     expect(invalidShortcut.prefs.quickEntryShortcut).toBe("CmdOrCtrl+Shift+Space");
 
