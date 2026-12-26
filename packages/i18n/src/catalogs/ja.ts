@@ -7478,6 +7478,12 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "拒否済み",
   "host.detail.routeStatusUntested": "未テスト",
   "host.detail.routeMissing": "アドレスなし",
+  "host.detail.lanNotGranted": "未承認",
+  "host.detail.lanOff": "ホストでオフ",
+  "host.detail.lanPair": "ホストで LAN 接続を許可し、新しい招待でこの端末を再ペアリングしてください。",
+  "host.detail.lanRefresh": "ホストで LAN 接続を許可し、すべての経路をテストしてアドレスを更新してください。",
+  "host.detail.lanUnreachable":
+    "両方の端末が同じネットワーク上で相互に通信できることを確認し、経路を再テストしてください。",
   "host.detail.addTailscale":
     "両方のデバイスを同じ Tailnet に接続してください。ホストで Tailscale HTTPS を有効にし、「承認済みデバイス」で権限を確認してから、経路を再テストしてください。",
   "host.detail.allowTailscale": "再ペアリングせずに、このホストの Tailscale HTTPS アドレスをデバイスと共有します。",

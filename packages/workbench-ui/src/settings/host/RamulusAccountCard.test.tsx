@@ -12,6 +12,7 @@ import { resetCloudAccountStateForTest, setCloudDirectoryHostsSnapshot } from ".
 import { type WorkbenchPlatform, webPlatform } from "../../platform.ts";
 import { createShellApi, type ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../../shell/environment.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { createWorkbenchActions } from "../../workbench/actions.tsx";
@@ -192,10 +193,18 @@ describe("RamulusAccountCard", () => {
       },
     };
 
+    const tablet = buildDeviceEnvironment(
+      "medium-sheet",
+      "mobile",
+      { primaryPointer: "coarse", canHover: false, lastInput: "touch", keyboardMode: "virtual" },
+      "android",
+    );
     render(
-      <Harness platform={remotePlatform}>
-        <RamulusAccountCard cloudClient={cloudClient} onPaired={onPaired} />
-      </Harness>,
+      <DeviceEnvironmentContext.Provider value={tablet}>
+        <Harness platform={remotePlatform}>
+          <RamulusAccountCard cloudClient={cloudClient} onPaired={onPaired} />
+        </Harness>
+      </DeviceEnvironmentContext.Provider>,
     );
 
     expect(screen.getByText("Ramulus Account")).toBeTruthy();
@@ -222,7 +231,7 @@ describe("RamulusAccountCard", () => {
 
     fireEvent.click(screen.getByText("Connect"));
     await waitFor(() => {
-      expect(pairCloudHost).toHaveBeenCalledWith(hostEntry, session.accessToken, expect.any(String));
+      expect(pairCloudHost).toHaveBeenCalledWith(hostEntry, session.accessToken, "Android Tablet");
       expect(onPaired).toHaveBeenCalledWith("host_mac_studio");
     });
 

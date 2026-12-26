@@ -52,6 +52,8 @@ The loopback operator client exposes `localCloudAccess` for a matching Desktop l
 
 On connection and authenticated rechecks the directory verifies the Host’s signed Tailscale HTTPS address against the current device grant. It saves the change before probing, preserves manual route preferences and keeps Relay available if the address is unreachable. `RemoteHostBinding.syncedTailscaleOrigin` distinguishes learned addresses from invitation overrides so a delayed cloud directory cannot replace the learned address.
 
+For LAN, the directory accepts signed address updates only for the paired Host and a device grant that already allows LAN. It persists the update before testing new addresses. A cloud heartbeat that omits LAN keeps the saved address. In automatic mode on Wi-Fi, the client verifies a new private LAN address twice against the same running Host before leaving a healthy Tailscale or Relay connection. An unreachable address leaves that connection available. A manually pinned route stays pinned.
+
 Use `directory.clientForHost(key)?.maintenance` for a specific [Host](../../docs/en/architecture/host-continuity.md#web-host-maintenance). Keep the original Host identity, data epoch and grant. If confirmation loses its response, call `maintenance({ type: "status", id })` with the review ID. Never replay a write against another route or the default Host. Older Hosts may deny or lack the endpoint.
 
 `dispatchPushNotification` sends a push test without email. Task emails require a verified address, an eligible plan and the account holder's opt-in.

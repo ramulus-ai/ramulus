@@ -530,6 +530,43 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it.each([
+    ["Not authorized", "not_granted", "new invitation", null],
+    ["Off on Host", "disabled", "Test all routes", null],
+    ["No address yet", "allowed", "Test all routes", null],
+    ["Denied", "allowed", "Android app permissions", { localNetworkDenied: true }],
+    ["Unavailable", "allowed", "same network", {}],
+  ] as const)(
+    "shows LAN recovery for %s without changing the selected route",
+    async (label, lanAccess, hint, failure) => {
+      const source = makeSource({
+        key: "desk",
+        name: "Studio",
+        path: "relay",
+        paths: failure ? ["lan", "tailscale", "relay"] : ["tailscale", "relay"],
+        lanAccess,
+        routeEndpoints: [
+          ...(failure ? [{ kind: "lan" as const, origin: "http://192.168.1.42:4317" }] : []),
+          { kind: "relay", origin: "wss://relay.example.org" },
+        ],
+        observations: failure ? [{ kind: "lan", checkedAt: Date.now(), status: "unavailable", ...failure }] : [],
+      });
+      const directory = makeDirectory();
+      render(
+        <Harness directory={directory} sources={[source]}>
+          <HostConnections active={source} sources={[source]} select={vi.fn()} />
+        </Harness>,
+      );
+      fireEvent.click(screen.getAllByRole("button", { name: "Inspect Studio" })[0]!);
+      const sheet = await screen.findByRole("dialog", { name: "Studio" });
+      expect(within(sheet).getByRole("button", { name: "LAN" }).hasAttribute("disabled")).toBe(failure === null);
+      const card = sheet.querySelector<HTMLElement>('.host-route-card[data-route="lan"]')!;
+      fireEvent.click(within(card).getByText(label));
+      expect(card.querySelector(".host-route-guidance")?.textContent).toContain(hint);
+      expect(directory.setMode).not.toHaveBeenCalled();
+    },
+  );
+
   it("explains a missing Tailscale route without offering an unusable mode or replacing the live grant", async () => {
     const source = makeSource({
       key: "desk",
@@ -561,7 +598,7 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     fireEvent.click(screen.getAllByRole("button", { name: "Inspect Studio" })[0]!);
     const sheet = await screen.findByRole("dialog", { name: "Studio" });
     expect(within(sheet).queryByRole("button", { name: "Tailscale" })).toBeNull();
-    const card = sheet.querySelector<HTMLElement>('.host-route-card[data-status="missing"]')!;
+    const card = sheet.querySelector<HTMLElement>('.host-route-card[data-route="tailscale"][data-status="missing"]')!;
     expect(card.textContent).toContain("Tailscale");
     fireEvent.click(within(card).getByText("No address yet"));
     expect(within(card).getByText(/enable Tailscale HTTPS/)).toBeTruthy();

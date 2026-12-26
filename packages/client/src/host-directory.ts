@@ -225,6 +225,8 @@ export interface HostSourceSummary {
     workspaces: number;
   } | null;
   paths: readonly RouteKind[];
+  /** LAN is authorized separately from the availability of a published address. */
+  lanAccess?: "allowed" | "not_granted" | "disabled";
   mode: RouteKind | "auto";
   connection: ConnectionStatus;
   silentReconnectGrace?: boolean;
@@ -1840,7 +1842,14 @@ export function createHostDirectoryStore(
         ...(entry.binding?.alias ? { alias: entry.binding.alias } : {}),
         ...(entry.binding?.publicKey ? { publicKey: entry.binding.publicKey } : {}),
         ...(entry.binding
-          ? { routeEndpoints: entry.binding.routes.map((route) => ({ kind: route.kind, origin: route.origin })) }
+          ? {
+              routeEndpoints: entry.binding.routes.map((route) => ({ kind: route.kind, origin: route.origin })),
+              lanAccess: !entry.binding.grant.paths.includes("lan")
+                ? ("not_granted" as const)
+                : entry.binding.syncedLanOrigins === null
+                  ? ("disabled" as const)
+                  : ("allowed" as const),
+            }
           : {}),
         paths: [...new Set(entry.binding?.routes.map((p) => p.kind) ?? [])],
         mode: entry.binding?.mode ?? "auto",
@@ -2998,7 +3007,7 @@ export function createHostDirectoryStore(
         quality.reason,
         quality.lossRate,
         quality.jitterMs == null ? null : Math.round(quality.jitterMs / 25),
-        obs.map((o) => `${o.kind}:${o.status}:${o.error ?? ""}`).join(","),
+        obs.map((o) => `${o.kind}:${o.status}:${o.localNetworkDenied ?? false}:${o.error ?? ""}`).join(","),
       ].join("|");
       const rtt = t.activeRttMs();
       const rttChanged =
@@ -3025,47 +3034,83 @@ export function createHostDirectoryStore(
     const key = binding.hostId;
     const old = entries.get(key);
     old?.dispose();
-    const transport = createRemoteHostConnection(binding, fetchRoute, (origin) => {
-      void changeBindings(async () => {
-        if (disposed || entries.get(key) !== entry || !entry.enabled || !entry.binding) return;
-        const current = entry.binding;
-        const { syncedTailscaleOrigin: prior, ...rest } = current;
-        if ((prior ?? null) === origin) {
+    const transport = createRemoteHostConnection(
+      binding,
+      fetchRoute,
+      (origin) => {
+        void changeBindings(async () => {
+          if (disposed || entries.get(key) !== entry || !entry.enabled || !entry.binding) return;
+          const current = entry.binding;
+          const { syncedTailscaleOrigin: prior, ...rest } = current;
+          if ((prior ?? null) === origin) {
+            entry.liveTailscaleOrigin = origin;
+            return;
+          }
+          const routes = current.routes.filter((r) => r.kind !== "tailscale" || r.origin !== prior);
+          const known = routes.some((r) => r.kind === "tailscale" && r.origin === origin);
+          if (origin && !known) routes.unshift({ kind: "tailscale", origin });
+          // Never displace a manual route, strand a pinned mode, or discard the only recovery path.
+          if (
+            !routes.length ||
+            routes.length > 8 ||
+            (current.mode === "tailscale" && !routes.some((r) => r.kind === "tailscale"))
+          )
+            return;
+          if (known && !prior) {
+            entry.liveTailscaleOrigin = origin;
+            return;
+          }
+          const next: RemoteHostBinding = {
+            ...rest,
+            routes,
+            ...(origin && !known && { syncedTailscaleOrigin: origin }),
+            // Only a signed response scoped to this grant can confirm an operator's new approval.
+            ...(origin &&
+              !current.grant.paths.includes("tailscale") && {
+                grant: { ...current.grant, paths: [...current.grant.paths, "tailscale"] },
+              }),
+          };
+          await persist(key, { binding: next, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
+          if (disposed || entries.get(key) !== entry) return;
           entry.liveTailscaleOrigin = origin;
-          return;
-        }
-        const routes = current.routes.filter((r) => r.kind !== "tailscale" || r.origin !== prior);
-        const known = routes.some((r) => r.kind === "tailscale" && r.origin === origin);
-        if (origin && !known) routes.unshift({ kind: "tailscale", origin });
-        // Never displace a manual route, strand a pinned mode, or discard the only recovery path.
-        if (
-          !routes.length ||
-          routes.length > 8 ||
-          (current.mode === "tailscale" && !routes.some((r) => r.kind === "tailscale"))
-        )
-          return;
-        if (known && !prior) {
-          entry.liveTailscaleOrigin = origin;
-          return;
-        }
-        const next: RemoteHostBinding = {
-          ...rest,
-          routes,
-          ...(origin && !known && { syncedTailscaleOrigin: origin }),
-          // Only a signed response scoped to this grant can confirm an operator's new approval.
-          ...(origin &&
-            !current.grant.paths.includes("tailscale") && {
-              grant: { ...current.grant, paths: [...current.grant.paths, "tailscale"] },
-            }),
-        };
-        await persist(key, { binding: next, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
-        if (disposed || entries.get(key) !== entry) return;
-        entry.liveTailscaleOrigin = origin;
-        entry.binding = next;
-        transport.updateRoutes(routes, next.syncedTailscaleOrigin);
-        publish();
-      }).catch(() => {}); // Keep the live binding on a storage failure and retry on the next proof.
-    });
+          entry.binding = next;
+          transport.updateRoutes(routes, next.syncedTailscaleOrigin, next.syncedLanOrigins);
+          publish();
+        }).catch(() => {}); // Keep the live binding on a storage failure and retry on the next proof.
+      },
+      (origins) => {
+        void changeBindings(async () => {
+          if (disposed || entries.get(key) !== entry || !entry.enabled || !entry.binding?.grant.paths.includes("lan"))
+            return;
+          const current = entry.binding;
+          const previous = current.syncedLanOrigins;
+          const advertised = origins && [...new Set(origins)];
+          // Replace only addresses this Host previously advertised. Invitation overrides
+          // and warm fallback transports retain their route objects and their slots.
+          const keep = current.routes.filter(
+            (r) => r.kind !== "lan" || (!previous?.includes(r.origin) && !advertised?.includes(r.origin)),
+          );
+          const learned = advertised?.slice(0, 8 - keep.length) ?? [];
+          if (advertised && !learned.length) return;
+          const syncedLanOrigins = advertised ? learned : null;
+          if (JSON.stringify(previous) === JSON.stringify(syncedLanOrigins)) return;
+          const routes: HostRoute[] = [
+            ...learned.map(
+              (origin) =>
+                current.routes.find((r) => r.kind === "lan" && r.origin === origin) ?? { kind: "lan" as const, origin },
+            ),
+            ...keep,
+          ];
+          if (!routes.length || (current.mode === "lan" && !routes.some((r) => r.kind === "lan"))) return;
+          const next = { ...current, routes, syncedLanOrigins };
+          await persist(key, { binding: next, enabled: entry.enabled, ...(entry.cached && { cached: entry.cached }) });
+          if (disposed || entries.get(key) !== entry) return;
+          entry.binding = next;
+          transport.updateRoutes(routes, next.syncedTailscaleOrigin, next.syncedLanOrigins);
+          publish();
+        }).catch(() => {}); // Retry on the next authenticated proof if persistence failed.
+      },
+    );
     const review = options.beforeRemoteCommand;
     const client: HostClient = review
       ? {
@@ -3736,8 +3781,15 @@ export function createHostDirectoryStore(
             if (prev.allowNatTraversal !== row.binding.allowNatTraversal) {
               entry.transport.setNatTraversal(row.binding.allowNatTraversal !== false);
             }
-            if (JSON.stringify(prev.routes) !== JSON.stringify(row.binding.routes)) {
-              entry.transport.updateRoutes(row.binding.routes, row.binding.syncedTailscaleOrigin);
+            if (
+              JSON.stringify(prev.routes) !== JSON.stringify(row.binding.routes) ||
+              JSON.stringify(prev.syncedLanOrigins) !== JSON.stringify(row.binding.syncedLanOrigins)
+            ) {
+              entry.transport.updateRoutes(
+                row.binding.routes,
+                row.binding.syncedTailscaleOrigin,
+                row.binding.syncedLanOrigins,
+              );
             }
             if (prev.mode !== row.binding.mode) {
               void entry.transport.setMode(row.binding.mode).catch(() => {});
@@ -3916,9 +3968,14 @@ export function createHostDirectoryStore(
             entry.store.getState().connection === "live" && entry.liveTailscaleOrigin !== undefined
               ? entry.liveTailscaleOrigin
               : entry.binding.syncedTailscaleOrigin;
+          // A directory heartbeat can omit Wi-Fi addresses or predate a signed
+          // refresh. A disconnected client may still need a new cloud IP to recover.
+          const lan = entry.binding.syncedLanOrigins;
+          const authoritativeLan = lan === null || (lan !== undefined && entry.store.getState().connection === "live");
           const published = parseCloudHostRoutes(cloud.routes).filter(
             (r) =>
               allowedPaths.has(r.kind) &&
+              !(r.kind === "lan" && authoritativeLan) &&
               !(r.kind === "tailscale" && synced !== undefined && r.origin.startsWith("https://")),
           );
           if (!published.length) continue;
@@ -3930,8 +3987,14 @@ export function createHostDirectoryStore(
               return;
             freshRoutes.push(route);
           };
+          const keepLan = allowedPaths.has("lan") && (lan !== undefined || !published.some((r) => r.kind === "lan"));
           for (const route of entry.binding.routes) {
-            if (!cloud.online || (route.kind === "tailscale" && route.origin === synced)) append(route);
+            if (
+              !cloud.online ||
+              (route.kind === "lan" && keepLan) ||
+              (route.kind === "tailscale" && route.origin === synced)
+            )
+              append(route);
           }
           for (const route of published) {
             // Keep the current route object (and its warm transport) unless credentials changed.
@@ -3948,7 +4011,7 @@ export function createHostDirectoryStore(
             ...(entry.cached && { cached: entry.cached }),
           });
           entry.binding = nextBinding;
-          entry.transport?.updateRoutes?.(freshRoutes, nextBinding.syncedTailscaleOrigin);
+          entry.transport?.updateRoutes?.(freshRoutes, nextBinding.syncedTailscaleOrigin, nextBinding.syncedLanOrigins);
           updatedCount += 1;
           if (entry.enabled) toRecheck.push(key);
         }
@@ -4004,6 +4067,7 @@ export function createHostDirectoryStore(
                     }
                   : {}),
                 ...(resetCooldowns ? { resetCooldowns: true } : {}),
+                ...(reason === "network" && { refreshRoutes: true }),
               });
               if (entries.get(entry.key) === entry && entry.enabled && !disposed && !suspended)
                 await entry.store.recheck?.({ resetBackoff, force, waitForAttempt: force });
