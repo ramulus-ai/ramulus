@@ -38,7 +38,7 @@
   --inset: #f2f2f0;
   --code-surface: #f4f4f2;
   --text: #1c1d20;
-  --brand-accent: color-mix(in oklab, #1c1d20 72%, var(--accent));
+  --brand-accent: color-mix(in oklab, #1c1d20 72%, var(--link));
   --secondary: color-mix(in oklab, #1c1d20 62%, transparent);
   --hairline: color-mix(in oklab, #1c1d20 10%, transparent);
   --border: color-mix(in oklab, #1c1d20 14%, transparent);

@@ -1763,11 +1763,13 @@ export function CategoryDiscovery({
             {t("library.market.discover")}
           </button>
         </h2>
-        <button type="button" className="btn sm lib-soft-btn" onClick={openMarket}>
-          <Icon name="globe" cls="xs" />
-          {t("library.market.open")}
-          <Icon name="arrowR" cls="xs" />
-        </button>
+        {kind !== "skills" || open ? (
+          <button type="button" className="btn sm lib-soft-btn" onClick={openMarket}>
+            <Icon name="globe" cls="xs" />
+            {t("library.market.open")}
+            <Icon name="arrowR" cls="xs" />
+          </button>
+        ) : null}
       </div>
       <div id={id} hidden={!open}>
         {open && visible ? <MarketView {...props} embedded={{ kind, query, setQuery, openMarket }} /> : null}

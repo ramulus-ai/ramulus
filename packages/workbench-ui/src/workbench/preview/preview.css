@@ -3711,7 +3711,8 @@
 @container pane (max-width: 680px) {
   .preview-split[data-layout="split"] {
     grid-template-columns: 1fr;
-    grid-template-rows: minmax(220px, 1fr) minmax(220px, 1fr);
+    /* Each half owns its scroll area, including in a short, vertically split stage. */
+    grid-template-rows: repeat(2, minmax(0, 1fr));
   }
   .preview-split[data-layout="split"] > .preview-split-handle {
     display: none;

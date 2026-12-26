@@ -165,6 +165,7 @@ import {
   resolveLocalWorkspaceFilePath,
   saveMediaFile,
 } from "./rich/media-actions.ts";
+import { useCopyResult } from "./rich/use-copy-result.ts";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { useNow, useStreamHidden } from "./use-now.ts";
@@ -222,7 +223,7 @@ export interface ThreadActions {
   restoreInput: (turnId: string) => void;
   reauthAndRetry?: (turnId: string) => void;
   resendTurn?: (turnId: string) => void | Promise<void>;
-  editAndResend?: (turnId: string, text: string) => void | Promise<void>;
+  editAndResend?: (messageId: string, text: string) => Promise<boolean>;
   switchBranch?: (agentId: string) => void;
   openAccountsSettings?: () => void;
   openAgentsSettings?: () => void;
@@ -500,16 +501,7 @@ function useFindAwareOpen(
 
 /** Copy icon button that smoothly morphs into a spring checkmark on click for instant feedback. */
 function CopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (text: string) => void }) {
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    },
-    [],
-  );
-
+  const { copy, copied } = useCopyResult(onCopy);
   return (
     <button
       type="button"
@@ -519,13 +511,7 @@ function CopyButton({ text, label, onCopy }: { text: string; label: string; onCo
       aria-label={label}
       onClick={(e) => {
         e.stopPropagation();
-        onCopy(text);
-        setCopied(true);
-        if (timerRef.current !== null) clearTimeout(timerRef.current);
-        timerRef.current = setTimeout(() => {
-          timerRef.current = null;
-          setCopied(false);
-        }, 1500);
+        void copy(text);
       }}
     >
       <span className="copy-ic is-copy" aria-hidden="true">
@@ -614,7 +600,7 @@ export function OpeningPrompt({
     return {
       agent: { workspaceId, workspacePath: ws?.path },
       workspaces: toWorkspaceCandidates(allWorkspaces),
-      copy: (text) => void writeClipboardText(text),
+      copy: writeClipboardText,
       openFile: (path, line, opts) =>
         openWorkspaceFile(api, { ...(opts ?? {}), workspaceId: opts?.workspaceId ?? workspaceId, path, line }),
       onLink: (href) =>
@@ -789,12 +775,11 @@ function UserBubble({
     if (!trimmed || submittingEdit || !actions.editAndResend) return;
     setSubmittingEdit(true);
     try {
-      await Promise.resolve(actions.editAndResend(e.item.turnId, trimmed));
-      setEditing(false);
+      if (await actions.editAndResend(e.item.id, trimmed)) setEditing(false);
     } finally {
       setSubmittingEdit(false);
     }
-  }, [actions, e.item.turnId, editText, submittingEdit]);
+  }, [actions, e.item.id, editText, submittingEdit]);
 
   const attachments = e.item.attachments ?? [];
   const goalCmd = extractGoalCommand(e.item.text, e.item.mentions, rawMode);
@@ -1215,7 +1200,7 @@ function UserBubble({
                   <Icon name="edit" />
                 </button>
               ) : null}
-              <CopyButton text={e.item.text} label={t("msg.copyText")} onCopy={actions.copy} />
+              {e.item.text ? <CopyButton text={e.item.text} label={t("msg.copyText")} onCopy={actions.copy} /> : null}
               <MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />
             </fieldset>
           </div>

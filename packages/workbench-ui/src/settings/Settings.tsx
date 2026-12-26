@@ -48,6 +48,7 @@ import {
   type SettingPageId,
   type SettingSearchHit,
   searchSettings,
+  settingPageText,
   visibleSettingPages,
 } from "./registry.ts";
 import { preloadSettingsCss, preloadSettingsPage, SettingsPage } from "./SettingsPages.tsx";
@@ -189,14 +190,8 @@ export function Settings() {
     [hasSystemPermissions, hideKeys, isRemoteOnly],
   );
 
-  const pageLabel = useCallback(
-    (item: SettingPageDef) => t(isRemoteOnly && item.remoteOnlyLabel ? item.remoteOnlyLabel : item.label),
-    [isRemoteOnly, t],
-  );
-  const pageSub = useCallback(
-    (item: SettingPageDef) => t(isRemoteOnly && item.remoteOnlyRootSub ? item.remoteOnlyRootSub : item.rootSub),
-    [isRemoteOnly, t],
-  );
+  const pageLabel = (item: SettingPageDef) => settingPageText(item, isRemoteOnly, t).label;
+  const pageSub = (item: SettingPageDef) => settingPageText(item, isRemoteOnly, t).sub;
 
   const close = useCallback(() => api.ui.getState().set(() => ({ settings: null, settingsTarget: null })), [api.ui]);
   const go = useCallback(
@@ -233,7 +228,10 @@ export function Settings() {
     if (!jump || jump.page !== displayPage) return;
     const panel = stage?.querySelector<HTMLElement>(`[data-keep-alive-panel="${CSS.escape(displayPage)}"]`) ?? stage;
     const target = jump.key ? panel?.querySelector<HTMLElement>(`[data-setting="${CSS.escape(jump.key)}"]`) : null;
-    const element = target || panel?.querySelector<HTMLElement>("h1");
+    const element =
+      target?.querySelector<HTMLElement>("[data-setting-focus]:enabled") ??
+      target ??
+      panel?.querySelector<HTMLElement>("h1");
     setJump((prev) => (prev === jump ? null : prev));
     if (target) {
       let ancestor: HTMLElement | null = target.parentElement;
@@ -250,7 +248,7 @@ export function Settings() {
         window.clearTimeout(flashTimerRef.current.timer);
         flashTimerRef.current.el.classList.remove("flash");
       }
-      target.scrollIntoView?.({
+      (element ?? target).scrollIntoView?.({
         block: target.clientHeight > (stage?.clientHeight ?? 0) ? "start" : "center",
         behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
       });
@@ -334,6 +332,7 @@ export function Settings() {
     };
   }, [api.overlays, api.ui, close]);
   const needle = q.trim().toLowerCase();
+  const searchingDock = seat === "dock" && !!needle;
   const hits: SettingSearchHit[] = useMemo(
     () =>
       needle
@@ -868,34 +867,36 @@ export function Settings() {
           }}
         >
           <div className="set-page" data-initial={readyPages.size === 0 || undefined}>
-            {needle && seat === "dock" ? (
-              results
-            ) : seat === "dock" || !root || readyPages.has(displayPage) ? (
-              <KeepAlivePanels
-                activeKey={displayPage}
+            {seat === "dock" || !root || readyPages.has(displayPage) ? (
+              <KeepAlivePanels<PageId | "search">
+                activeKey={searchingDock ? "search" : displayPage}
                 order={pageOrder}
-                maxMounted={10}
+                maxMounted={searchingDock ? 11 : 10}
                 motion="vertical"
                 scrollContainerRef={mainRef}
                 resetScrollOnFirstVisit
-                entries={visiblePages.map((p) => ({
-                  key: p.id,
-                  render: () => (
-                    <ErrorBoundary resetKey={p.id} label={t("error.surface")} retry={t("common.retry")}>
-                      <Suspense fallback={<SurfacePending variant="list" />}>
-                        <SettingsPage
-                          onReady={markPageReady}
-                          page={p.id}
-                          hostKey={selectedHostKey}
-                          setHostKey={setSelectedHostKey}
-                          onNavigate={go}
-                          target={jump?.page === p.id ? jump.key : undefined}
-                          onConsumeTarget={() => setJump((prev) => (prev?.page === p.id ? null : prev))}
-                        />
-                      </Suspense>
-                    </ErrorBoundary>
-                  ),
-                }))}
+                entries={[
+                  // Keep search in its own scroll slot without evicting an editor or its local draft.
+                  ...(searchingDock ? [{ key: "search" as const, render: () => results }] : []),
+                  ...visiblePages.map((p) => ({
+                    key: p.id,
+                    render: () => (
+                      <ErrorBoundary resetKey={p.id} label={t("error.surface")} retry={t("common.retry")}>
+                        <Suspense fallback={<SurfacePending variant="list" />}>
+                          <SettingsPage
+                            onReady={markPageReady}
+                            page={p.id}
+                            hostKey={selectedHostKey}
+                            setHostKey={setSelectedHostKey}
+                            onNavigate={go}
+                            target={jump?.page === p.id ? jump.key : undefined}
+                            onConsumeTarget={() => setJump((prev) => (prev?.page === p.id ? null : prev))}
+                          />
+                        </Suspense>
+                      </ErrorBoundary>
+                    ),
+                  })),
+                ]}
               />
             ) : null}
           </div>

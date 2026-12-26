@@ -155,6 +155,22 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     ]);
   });
 
+  it.each(["en", "zh-CN"] as const)(
+    "uses the remote Host title and keeps the previous search alias in %s",
+    (locale) => {
+      const i18n = createI18n(locale);
+      const t: T = (key, values) => translate(i18n, key, values);
+      const ctx = { t, remoteOnly: true, isVirtualKb: true, executors: [], shortcuts: defaultShortcutPrefs() };
+      for (const query of [t("set.myHosts"), t("set.host")]) {
+        expect(searchSettings(query, ctx).find((hit) => hit.id === "page:host")).toMatchObject({
+          label: t("set.myHosts"),
+          sub: t("set.rootSub.myHosts"),
+        });
+      }
+      expect(searchSettings("daemon", ctx).some((hit) => hit.id === "row:host.service")).toBe(false);
+    },
+  );
+
   it("indexes previously missing settings and deduplicates multi-Host executors", () => {
     const i18n = createI18n("zh-CN");
     const t: T = (key, values) => translate(i18n, key, values);
@@ -957,6 +973,30 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       rendered.unmount();
       store.stop();
       client.dispose();
+    }
+  });
+
+  it("reveals browser pairing from settings search without creating an invitation", async () => {
+    const app = mountWorkbench();
+    try {
+      const create = vi.spyOn(app.client, "createPairCode");
+      await waitFor(() => expect(app.store.getState().connection).toBe("live"));
+      const dialog = await openGeneralSettings();
+      const search = within(dialog).getByRole("textbox", { name: "搜索设置" });
+      fireEvent.change(search, { target: { value: "生成一次性链接" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: /生成一次性链接/ }));
+      const generate = await within(dialog).findByRole("button", { name: "生成配对二维码" }, { timeout: 4000 });
+      expect(
+        within(dialog)
+          .getByRole("button", { name: /收起浏览器扫码/ })
+          .getAttribute("aria-expanded"),
+      ).toBe("true");
+      await waitFor(() =>
+        expect(generate.closest('[data-setting="set.peers.cmd"]')?.contains(document.activeElement)).toBe(true),
+      );
+      expect(create).not.toHaveBeenCalled();
+    } finally {
+      app.dispose();
     }
   });
 

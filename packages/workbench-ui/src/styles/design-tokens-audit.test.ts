@@ -32,6 +32,26 @@ function stripCssComments(source: string): string {
 describe("Design System token ratchet audit", () => {
   const cssFiles = collectCssFiles(SRC_ROOT);
 
+  it("resolves Workbench CSS variables used without a fallback", () => {
+    const defined = new Set<string>();
+    const references = new Map<string, string>();
+    for (const file of cssFiles) {
+      const source = stripCssComments(readFileSync(file, "utf8"));
+      for (const [, name = ""] of source.matchAll(/(--[\w-]+)\s*:/g)) defined.add(name);
+      for (const [, name = ""] of source.matchAll(/var\(\s*(--[\w-]+)\s*\)/g)) {
+        if (!references.has(name)) references.set(name, relative(SRC_ROOT, file));
+      }
+    }
+    // Accept inline style keys and property setters. CSS embedded in standalone
+    // exported HTML documents has its own scope and cannot define a Workbench token.
+    for (const file of collectSourceFiles(SRC_ROOT, [".ts", ".tsx"])) {
+      if (file.includes(".test.")) continue;
+      const source = readFileSync(file, "utf8");
+      for (const [, name = ""] of source.matchAll(/["'](--[\w-]+)["']\s*(?:as string\])?\s*[:,]/g)) defined.add(name);
+    }
+    expect([...references].filter(([name]) => !defined.has(name))).toEqual([]);
+  });
+
   it("paints one reading tint across each code frame and keeps file previews on the same stage", () => {
     const read = (file: string) => readFileSync(join(SRC_ROOT, file), "utf8");
     const base = read("styles/base.css");

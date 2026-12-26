@@ -10,6 +10,11 @@ export const PLAN_DESTS: { id: DestId; label: MessageKey; desc: MessageKey }[] =
 
 export const MOBILE_CREATE_TARGET = "mobile-create";
 
+/** Plan details unwind inside the Stage before the More hub can be revealed. */
+export function mobilePlanBackTarget(dest: DestId, key: string | null) {
+  return dest === "plans" && key && key !== "plans:overview" ? "plans:overview" : null;
+}
+
 /** Only an open conversation owns the floating phone header. A cached Talk tab may sit behind the list. */
 export function isMobileCompanionTalk(
   state: Pick<UiState, "dest" | "mobileTab" | "mobileView">,

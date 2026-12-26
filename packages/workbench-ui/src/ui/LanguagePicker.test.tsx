@@ -169,6 +169,14 @@ describe("Language Picker UI/UX & multilingual switching", () => {
       });
       fireEvent.click(mobLangBtn);
 
+      const first = await screen.findByRole("dialog", { name: "界面语言" });
+      expect(first.contains(document.activeElement)).toBe(true);
+      const back = new CustomEvent("ramulus:back-navigation", { cancelable: true });
+      fireEvent(window, back);
+      expect(back.defaultPrevented).toBe(true);
+      expect(screen.queryByRole("dialog", { name: "界面语言" })).toBeNull();
+      expect(document.activeElement).toBe(mobLangBtn);
+      fireEvent.click(mobLangBtn);
       const sheet = await screen.findByRole("dialog", { name: "界面语言" });
       fireEvent.change(within(sheet).getByRole("searchbox"), { target: { value: "English" } });
       await act(async () => {

@@ -281,6 +281,19 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.touchMove(stage, { touches: [finger(145)], changedTouches: [finger(145)] });
       fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(145)] });
       expect(app?.dataset.sheet).toBe("on");
+
+      const filter = document.querySelector<HTMLInputElement>(".sb-filter input")!;
+      act(() => filter.focus());
+      fireEvent.change(filter, { target: { value: "client-13" } });
+      fireEvent.keyDown(filter, { key: "Escape", isComposing: true });
+      expect(filter.value).toBe("client-13");
+      expect(app?.dataset.sheet).toBe("on");
+      fireEvent.keyDown(filter, { key: "Escape" });
+      expect(filter.value).toBe("");
+      expect(document.activeElement).toBe(filter);
+      expect(app?.dataset.sheet).toBe("on");
+      fireEvent.keyDown(filter, { key: "Escape" });
+      expect(app?.dataset.sheet).toBe("off");
     } finally {
       setViewport(prevW, prevH);
       store.stop();
@@ -1332,13 +1345,20 @@ describe("responsive shell transitions and mobile-native UX", () => {
       // Edge swipe-back: pointercancel MUST abort cleanly and NEVER navigate back
       fireEvent.pointerDown(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 28, clientY: 220 });
       fireEvent.pointerMove(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 210, clientY: 224 });
-      expect(app?.classList.contains("is-swiping-back")).toBe(true);
+      expect(app?.classList.contains("is-swiping-back")).toBe(false);
+      expect(app?.querySelector('.shell-swipe-hint[data-action="mobile-back"]')).toBeTruthy();
+      expect(app?.querySelector(".mob-hub")).toBeNull();
       fireEvent.pointerCancel(app as HTMLElement, { pointerId: 33, pointerType: "touch", clientX: 210, clientY: 224 });
       expect(app?.classList.contains("is-swiping-back")).toBe(false);
       expect(app?.dataset.mobileView).toBe("detail");
 
-      // 1st Back press pops Plan detail -> Plans overview (with substrip restored)
-      fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-top .mob-back") as HTMLButtonElement);
+      expect(app?.querySelector(".shell-swipe-hint[data-action]")).toBeNull();
+      expect(document.querySelector(".mob-substrip")).toBeNull();
+
+      // A committed swipe also returns exactly one level, to Plans overview.
+      fireEvent.pointerDown(app as HTMLElement, { pointerId: 34, pointerType: "touch", clientX: 28, clientY: 220 });
+      fireEvent.pointerMove(app as HTMLElement, { pointerId: 34, pointerType: "touch", clientX: 296, clientY: 224 });
+      fireEvent.pointerUp(app as HTMLElement, { pointerId: 34, pointerType: "touch", clientX: 296, clientY: 224 });
       expect(app?.dataset.mobileView).toBe("detail");
       expect(document.querySelector(".mob-substrip")).toBeTruthy();
       expect(document.querySelector('.stage [data-stage-active="true"] [data-key="plans:overview"]')).toBeTruthy();

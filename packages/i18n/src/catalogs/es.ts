@@ -5230,9 +5230,6 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Permitir que los agentes del Host emparejado deleguen subagentes y Worktrees en espacios de trabajo autorizados",
   "host.allowRelay.desc": "Usar Relay como respaldo cuando no se pueda acceder por LAN ni Tailscale",
-  "plans.whatSub":
-    "Elige el espacio de trabajo, la configuración del agente y la instrucción que ejecutará cada ciclo.",
-  "plans.whenSub": "Elige con qué frecuencia se ejecuta y verifica las próximas horas programadas.",
   "plans.executionGroup": "Ajustes de ejecución",
   "plans.namePlaceholder": "p. ej., Revisión diaria del repositorio",
   "plans.instructionsPlaceholder": "Describe qué debe comprobar, actualizar o resumir el agente en cada ejecución…",
@@ -8008,6 +8005,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "Mi dispositivo · Completo",
   "host.invite.presetPhoneFullDesc":
     "Acceso completo: trabajo diario, pantalla remota, envío entre Hosts y administración del Host",
+  "pair.qr.localTitle": "Vincular un navegador en este equipo",
   "pair.qr.title": "Vinculación QR por navegador y LAN",
   "pair.qr.sub": "Genera un enlace de vinculación de un solo uso y escanéalo desde un teléfono o navegador en tu red.",
   "pair.qr.generate": "Generar QR de vinculación",
@@ -11612,7 +11610,8 @@ export const es: Record<keyof typeof zhCN, string> = {
     "Abre Ajustes › Host y conexiones › Conectar Host remoto en el otro equipo y pega este código.",
   "host.invite.showQrToggle": "Mostrar código QR en su lugar",
   "pair.step1Title": "Abre Ajustes › Emparejamiento de dispositivos en tu equipo",
-  "pair.step1Desc": "Abre QR directo del navegador para ver el código de emparejamiento, el enlace y el código QR.",
+  "pair.step1Desc":
+    "Elige «Mostrar QR del navegador» y luego «Generar QR de vinculación» para obtener el código y el enlace.",
   "pair.cliToggle": "O bien obtén un código desde la terminal",
   "pair.httpPasteHint": "El botón de Portapapeles requiere HTTPS — mantén pulsado el campo para pegar directamente.",
   "pair.fallbackManual": "Introducir código de emparejamiento manualmente",
@@ -11657,8 +11656,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Trae configuraciones existentes a Ramulus para gestionarlas y sincronizarlas entre Agentes, o añade una nueva.",
   "library.empty.builtinOnlyTitle": "Aún no hay Skills personalizados",
-  "library.empty.builtinOnlyBody":
-    "Abajo tienes {count} Skills integrados de Ramulus listos. Explora el mercado o crea los tuyos.",
+  "library.empty.builtinOnlyBody": "Hay {count} Skills integradas a continuación.",
   "library.byAgent.disableForAgent": "Desactivar para {agent}",
   "library.byAgent.allKinds": "Todo",
   "library.byAgent.switchToItems": "Explorar por elemento",
@@ -12425,7 +12423,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Visual y automatización",
   "draft.builtins.group.workflow": "Colaboración y flujos",
   "draft.builtins.group.core": "Espacio de trabajo y núcleo",
-  "library.builtin.enabledCount": "{enabled} / {total} activos",
+  "library.builtin.enabledCount": "Generales {enabled}/{total} activas",
+  "library.builtin.companionCount": "Solo para el compañero {count}",
   "library.builtin.allOffTag": "Desact.",
   "library.builtin.masterToggle": "Skills integrados",
   "context.builtinOff": "Desact.",

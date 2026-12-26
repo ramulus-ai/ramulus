@@ -1,5 +1,5 @@
 import { createHostStore, type HostClient } from "@ramulus/client";
-import type { ScheduleForecast } from "@ramulus/core";
+import type { Schedule, ScheduleForecast } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,11 +18,30 @@ afterEach(() => {
   while (disposers.length) disposers.pop()?.();
 });
 
-async function mountPlanEditor(opts: { locale?: "zh-CN" | "en"; close?: () => void } = {}) {
+async function mountPlanEditor(opts: { locale?: "zh-CN" | "en"; close?: () => void; remote?: Partial<Schedule> } = {}) {
   const locale = opts.locale ?? "zh-CN";
   const i18n = createI18n(locale);
   const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+  let existing: Schedule | undefined;
+  let reject = !!opts.remote;
+  if (opts.remote) {
+    const snapshot = await fixture.snapshot();
+    existing = snapshot.schedules!.find((s) => s.id === "sched-wb-nightly")!;
+    vi.spyOn(fixture, "snapshot").mockResolvedValue({
+      ...snapshot,
+      schedules: [{ ...existing, ...opts.remote, revision: existing.revision + 1 }],
+    });
+  }
   const commandSpy = vi.fn(async (type: string, payload: unknown, commandId?: string) => {
+    if (type === "schedule.update" && reject) {
+      reject = false;
+      return {
+        commandId,
+        at: Date.now(),
+        status: "rejected",
+        error: { code: "revision_conflict", message: "Changed" },
+      };
+    }
     if (type === "schedule.create" || type === "schedule.update") {
       return {
         commandId: commandId ?? "cmd-1",
@@ -75,7 +94,7 @@ async function mountPlanEditor(opts: { locale?: "zh-CN" | "en"; close?: () => vo
       <ShellContext.Provider value={api}>
         <div className="dlg wiz wide plans-dialog">
           <div className="dlg-b">
-            <PlanEditor close={close} />
+            <PlanEditor close={close} {...(existing ? { existing } : {})} />
           </div>
         </div>
         <OverlayLayer />
@@ -209,6 +228,63 @@ describe("<PlanEditor>", () => {
     expect(openTab).toHaveBeenCalledWith("schedule:sched-new-1", { dest: "plans" });
   });
 
+  it("keeps the draft when navigating back through the step rail", async () => {
+    await mountPlanEditor();
+    expect(document.querySelectorAll(".wiz-rail button")).toHaveLength(2);
+    expect(document.querySelector(".wiz-count")).toBeNull();
+    fireEvent.change(screen.getByLabelText("名称"), { target: { value: "每日巡检" } });
+    fireEvent.change(screen.getByLabelText("运行说明"), { target: { value: "检查 CI" } });
+    fireEvent.click(screen.getByRole("button", { name: /继续/ }));
+    await waitFor(() => expect(document.querySelector(".plans-cadence-seg")).toBeTruthy());
+    fireEvent.click(document.querySelector(".wiz-rail button")!);
+    expect((screen.getByLabelText("名称") as HTMLInputElement).value).toBe("每日巡检");
+    expect((screen.getByLabelText("运行说明") as HTMLTextAreaElement).value).toBe("检查 CI");
+  });
+
+  it("merges independent edits after conflict and waits for the new forecast before saving", async () => {
+    const cadence = { kind: "daily" as const, hour: 9, minute: 15 };
+    const { commandSpy } = await mountPlanEditor({ locale: "en", remote: { cadence } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Local title" } });
+    fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+    const save = () => screen.getByRole("button", { name: "Save" });
+    await waitFor(() => expect(save().hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save());
+    fireEvent.click(await screen.findByRole("button", { name: "Use current revision" }));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Local title");
+    fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+    await waitFor(() => expect(save().hasAttribute("disabled")).toBe(false));
+    expect((screen.getByLabelText("Time") as HTMLInputElement).value).toBe("09:15");
+    fireEvent.change(screen.getByLabelText("Time"), { target: { value: "09:16" } });
+    expect(save().hasAttribute("disabled")).toBe(true);
+    fireEvent.submit(document.querySelector(".plans-editor")!);
+    expect(commandSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(save().hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save());
+    await waitFor(() =>
+      expect(commandSpy).toHaveBeenLastCalledWith(
+        "schedule.update",
+        expect.objectContaining({
+          revision: 2,
+          spec: expect.objectContaining({ title: "Local title", cadence: { ...cadence, minute: 16 } }),
+        }),
+        expect.any(String),
+      ),
+    );
+  });
+
+  it("requires a choice on overlapping changes and restores all remote fields on discard", async () => {
+    await mountPlanEditor({ locale: "en", remote: { title: "Other title" } });
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "My title" } });
+    fireEvent.click(screen.getByRole("button", { name: /Next/ }));
+    const save = screen.getByRole("button", { name: "Save" });
+    await waitFor(() => expect(save.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(save);
+    expect(await screen.findByRole("button", { name: "Apply my edits after review" })).toBeTruthy();
+    expect(save.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Other title");
+  });
+
   it("supports switching workspaces and waking an existing Agent via rich popovers", async () => {
     await mountPlanEditor({ locale: "en" });
 
@@ -219,7 +295,11 @@ describe("<PlanEditor>", () => {
     await waitFor(() => expect(document.querySelector(".pop.plans-pop")).not.toBeNull());
     const wsRows = [...document.querySelectorAll<HTMLButtonElement>(".pop.plans-pop .plans-pop-row")];
     expect(wsRows.length).toBeGreaterThan(0);
-    fireEvent.click(wsRows[0] as HTMLButtonElement);
+    const row = wsRows.at(-1)!;
+    fireEvent.focus(row);
+    expect(fireEvent.keyDown(row, { key: "Enter" })).toBe(true);
+    expect(document.querySelector(".pop.plans-pop")).toBeTruthy();
+    fireEvent.click(row);
     await waitFor(() => expect(document.querySelector(".pop.plans-pop")).toBeNull());
 
     // Switch target mode to Wake an existing Agent

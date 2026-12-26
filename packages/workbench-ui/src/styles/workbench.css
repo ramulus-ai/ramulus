@@ -1981,7 +1981,7 @@
   width: 22px;
   height: 22px;
   border-radius: var(--radius-round);
-  background: var(--tint);
+  background: var(--inset);
   color: var(--secondary);
   font-size: var(--text-micro);
   font-weight: 600;

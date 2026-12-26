@@ -860,6 +860,7 @@ export function BuiltinSkillsSection({
     [generalBuiltinNames, builtinPolicy],
   );
   const masterOn = enabledGeneralCount > 0;
+  const companionCount = builtins.length - generalBuiltinNames.length;
 
   const skillUsages = useMemo(() => {
     const map = new Map<string, { profiles: string[]; suites: string[] }>();
@@ -1002,6 +1003,11 @@ export function BuiltinSkillsSection({
                     })
                   : t("library.builtin.allOffTag")}
             </span>
+            {!search && companionCount > 0 ? (
+              <span className="orch-pill is-muted num">
+                {t("library.builtin.companionCount", { count: companionCount })}
+              </span>
+            ) : null}
             {syncedExternally ? <span className="orch-pill is-run">{t("library.builtin.syncOnTag")}</span> : null}
           </span>
         }

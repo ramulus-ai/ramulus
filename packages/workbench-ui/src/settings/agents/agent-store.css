@@ -1760,9 +1760,9 @@
   text-align: left;
   cursor: pointer;
   transition:
-    border-color var(--motion-fast) var(--ease-soft),
-    background var(--motion-fast) var(--ease-soft),
-    transform var(--motion-fast) var(--ease-spring);
+    border-color var(--motion-feedback) var(--ease-soft),
+    background var(--motion-feedback) var(--ease-soft),
+    transform var(--motion-feedback) var(--ease-spring);
 }
 @media (hover: hover) and (pointer: fine) {
   .auth-gw-chip:hover:not(:disabled) {
@@ -1826,7 +1826,7 @@
   overflow: hidden;
   border: 1px solid var(--border);
   background: var(--surface);
-  box-shadow: var(--elevation-card);
+  box-shadow: var(--elevation-raised);
 }
 .auth-pty-bar {
   display: flex;

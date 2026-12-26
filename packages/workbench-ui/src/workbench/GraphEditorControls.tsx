@@ -393,7 +393,9 @@ export function GraphNodeInlineEditor({
   const initialWtBranch = asgn?.pendingCreateWorktree?.branch ?? asgn?.remoteCreateWorktree?.branch ?? "";
   const [wtMode, setWtMode] = useState<"same" | "new">(initialWtBranch ? "new" : "same");
   const [branch, setBranch] = useState(initialWtBranch);
-  const [holdGate, setHoldGate] = useState(asgn?.gate === "human" && !asgn.graphConfirmGate);
+  // Leave the Host's current gate untouched unless the user explicitly changes it.
+  const [gateOverride, setGateOverride] = useState<UpdateGraphNodeInput["gate"]>();
+  const gate = gateOverride ?? asgn?.gate ?? item.node.gate;
   const [saving, setSaving] = useState(false);
 
   const readyExecutors = useMemo(
@@ -434,7 +436,7 @@ export function GraphNodeInlineEditor({
         objective: cleanObjective,
         ...(executor && executor !== (asgn?.executor ?? item.node.executor) ? { executor } : {}),
         ...(permissionMode !== (asgn?.permissionMode ?? "auto") ? { permissionMode } : {}),
-        ...(asgn?.graphConfirmGate ? {} : { gate: holdGate ? "human" : "auto" }),
+        ...(!asgn?.graphConfirmGate && gateOverride && gateOverride !== asgn?.gate ? { gate: gateOverride } : {}),
         ...(nextCreateWt !== undefined ? { createWorktree: nextCreateWt } : {}),
       });
       if (ok) onCancel();
@@ -543,17 +545,31 @@ export function GraphNodeInlineEditor({
       ) : null}
 
       {!asgn?.graphConfirmGate ? (
-        <button
-          type="button"
-          role="switch"
-          aria-checked={holdGate}
-          className={`graph-edit-switch${holdGate ? " is-on" : ""}`}
-          disabled={saving}
-          onClick={() => setHoldGate((v) => !v)}
-        >
-          <span>{t("graph.gateHold")}</span>
-          <span className="graph-edit-switch-track" aria-hidden="true" />
-        </button>
+        <div className="graph-edit-field">
+          <span className="graph-edit-k">{t("graph.inspector.gate")}</span>
+          <fieldset className="graph-edit-seg" aria-label={t("graph.inspector.gate")} disabled={saving}>
+            {(["auto", "human", "coordinator"] as const).map((option) => {
+              if (option === "coordinator" && asgn?.gate !== "coordinator") return null;
+              return (
+                <button
+                  key={option}
+                  type="button"
+                  aria-pressed={gate === option}
+                  className={`graph-edit-seg-btn${gate === option ? " is-active" : ""}`}
+                  onClick={() => setGateOverride(option === asgn?.gate ? undefined : option)}
+                >
+                  {t(
+                    option === "auto"
+                      ? "graph.inspector.gateAuto"
+                      : option === "human"
+                        ? "graph.inspector.gateHuman"
+                        : "graph.inspector.gateCoordinator",
+                  )}
+                </button>
+              );
+            })}
+          </fieldset>
+        </div>
       ) : null}
 
       <div className="graph-edit-foot">

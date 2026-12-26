@@ -3,7 +3,6 @@
 import type { HostStore } from "@ramulus/client";
 import type {
   ExecutorId,
-  ExecutorInfo,
   Spec,
   SpecDispatchMode,
   SpecImplementTarget,
@@ -16,6 +15,7 @@ import { runCommand, useHostTree } from "../../host.tsx";
 import type { T } from "../../i18n.tsx";
 import { ExecLogo } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
+import { Disclosure } from "../../ui/Disclosure.tsx";
 import type { Overlays } from "../../ui/overlays.tsx";
 import {
   WizardFooter,
@@ -27,22 +27,86 @@ import {
   WizardToggleRow,
 } from "../../ui/Wizard.tsx";
 import { suiteShortTitle } from "../../workbench/DraftOrchPickers.tsx";
-import { defaultExecutor } from "../../workbench/model/composer.ts";
+import { defaultExecutor, executorGate } from "../../workbench/model/composer.ts";
 
-function useProjectWorkspaces(fallback?: readonly Workspace[]) {
+function useProjectWorkspaces(boundId?: string | null) {
   const live = useHostTree((s) => s.workspaces);
   const projects = useHostTree((s) => s.projects);
   return useMemo(() => {
-    const all = (live.length ? live : (fallback ?? [])).filter((w) => !w.archived);
+    const all = live.filter((w) => !w.archived && !w.unavailable);
+    if (boundId) return all.filter((w) => w.id === boundId);
     const personalIds = new Set(projects.filter((p) => p.personal).map((p) => p.id));
     const nonPersonal = all.filter((w) => !personalIds.has(w.projectId));
     return nonPersonal.length > 0 ? nonPersonal : all;
-  }, [fallback, live, projects]);
+  }, [boundId, live, projects]);
+}
+
+function SpecWorkspaceField({
+  workspaces,
+  selected,
+  onSelect,
+  t,
+}: {
+  workspaces: readonly Workspace[];
+  selected: Workspace | undefined;
+  onSelect: (id: string) => void;
+  t: T;
+}) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const names = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const w of workspaces) {
+    if (names.has(w.name)) duplicates.add(w.name);
+    names.add(w.name);
+  }
+  const label = (w: Workspace) => [w.name, w.branch, duplicates.has(w.name) && w.path].filter(Boolean).join(" · ");
+  const rows = workspaces.filter((w) => !needle || `${label(w)} ${w.path}`.toLowerCase().includes(needle));
+  const current = selected
+    ? label(selected)
+    : t(workspaces.length ? "draft.target.wsTitle" : "draft.target.noWorkspaces");
+  return (
+    <div className="field sp-wiz-field sp-workspace">
+      <span className="lbl">{t("spec.wizard.workspaceField")}</span>
+      {workspaces.length === 0 || (selected && workspaces.length === 1) ? (
+        <span>{current}</span>
+      ) : (
+        <Disclosure variant="section" summary={current}>
+          {workspaces.length > 6 || query ? (
+            <input
+              className="input"
+              type="search"
+              aria-label={t("draft.target.wsSearch")}
+              placeholder={t("draft.target.wsSearch")}
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
+              }}
+            />
+          ) : null}
+          <div className="sp-wiz-chips">
+            {rows.map((w) => (
+              <button
+                key={w.id}
+                type="button"
+                className={`sp-pill${selected?.id === w.id ? " is-accent" : ""}`}
+                aria-pressed={selected?.id === w.id}
+                onClick={() => onSelect(w.id)}
+              >
+                {label(w)}
+              </button>
+            ))}
+            {!rows.length ? <span className="sp-muted">{t("draft.target.wsEmpty")}</span> : null}
+          </div>
+        </Disclosure>
+      )}
+    </div>
+  );
 }
 
 function NewSpecWizardBody({
   defaultWorkspaceId,
-  workspaces: fallbackWorkspaces,
   hostStore,
   overlays,
   t,
@@ -50,7 +114,6 @@ function NewSpecWizardBody({
   close,
 }: {
   defaultWorkspaceId?: string | null | undefined;
-  workspaces?: readonly Workspace[] | undefined;
   hostStore: HostStore;
   overlays: Overlays;
   t: T;
@@ -60,7 +123,7 @@ function NewSpecWizardBody({
   const titleId = useId();
   const summaryId = useId();
   const subPathId = useId();
-  const workspaces = useProjectWorkspaces(fallbackWorkspaces);
+  const workspaces = useProjectWorkspaces();
   const [title, setTitle] = useState("");
   const [summary, setSummary] = useState("");
   const [scope, setScope] = useState<SpecScope>(workspaces.length > 0 ? "project" : "global");
@@ -75,10 +138,11 @@ function NewSpecWizardBody({
   const [template, setTemplate] = useState<SpecTemplate>("standard");
   const [busy, setBusy] = useState(false);
 
-  const selectedWs = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
+  const selectedWs = workspaces.find((w) => w.id === workspaceId);
+  const canSubmit = !busy && !!title.trim() && (scope === "global" || !!selectedWs);
 
   const submit = async () => {
-    if (busy || !title.trim()) return;
+    if (!canSubmit) return;
     setBusy(true);
     try {
       const res = await runCommand(hostStore, "spec.create", {
@@ -153,25 +217,11 @@ function NewSpecWizardBody({
           />
         </WizardOptionGroup>
 
-        {scope === "project" && workspaces.length > 0 ? (
+        {scope === "project" ? (
+          <SpecWorkspaceField workspaces={workspaces} selected={selectedWs} onSelect={setWorkspaceId} t={t} />
+        ) : null}
+        {scope === "project" && selectedWs ? (
           <>
-            <div className="field sp-wiz-field">
-              <span className="lbl">{t("spec.wizard.workspaceField")}</span>
-              <div className="sp-wiz-chips">
-                {workspaces.slice(0, 12).map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    className={`sp-pill${selectedWs?.id === w.id ? " is-accent" : ""}`}
-                    onClick={() => setWorkspaceId(w.id)}
-                  >
-                    {w.name}
-                    {w.branch ? ` · ${w.branch}` : ""}
-                  </button>
-                ))}
-              </div>
-            </div>
-
             <WizardToggleList>
               <WizardToggleRow
                 icon="branch"
@@ -215,14 +265,13 @@ function NewSpecWizardBody({
           />
         </WizardOptionGroup>
       </WizardStep>
-      <WizardFooter onCancel={close} primaryLabel={t("spec.newSpec")} primaryDisabled={busy || !title.trim()} />
+      <WizardFooter onCancel={close} primaryLabel={t("spec.newSpec")} primaryDisabled={!canSubmit} />
     </form>
   );
 }
 
 export function openNewSpecWizard(opts: {
   defaultWorkspaceId?: string | null | undefined;
-  workspaces?: readonly Workspace[] | undefined;
   hostStore: HostStore;
   overlays: Overlays;
   t: T;
@@ -237,7 +286,6 @@ export function openNewSpecWizard(opts: {
 function SpecDispatchWizardBody({
   spec,
   mode,
-  executors: fallbackExecutors,
   hostStore,
   overlays,
   t,
@@ -246,7 +294,6 @@ function SpecDispatchWizardBody({
 }: {
   spec: Spec;
   mode: SpecDispatchMode;
-  executors?: readonly ExecutorInfo[] | undefined;
   hostStore: HostStore;
   overlays: Overlays;
   t: T;
@@ -254,32 +301,38 @@ function SpecDispatchWizardBody({
   close: () => void;
 }) {
   const extraId = useId();
-  const workspaces = useProjectWorkspaces();
-  const liveExecutors = useHostTree((s) => s.executors);
-  const executors = liveExecutors.length ? liveExecutors : (fallbackExecutors ?? []);
-  const [target, setTarget] = useState<SpecImplementTarget>("worktree_agent");
-  const [suiteName, setSuiteName] = useState("spec-driven");
-  const [workspaceId, setWorkspaceId] = useState<string>(() => spec.workspaceId ?? workspaces[0]?.id ?? "");
-  const [executorId, setExecutorId] = useState<ExecutorId>(
-    () => defaultExecutor(executors, null)?.id ?? executors[0]?.id ?? "claude",
+  const liveSpec = useHostTree((s) => s.specs?.find((item) => item.id === spec.id));
+  const workspaces = useProjectWorkspaces(spec.workspaceId);
+  const [workspaceId, setWorkspaceId] = useState(() => spec.workspaceId ?? workspaces[0]?.id ?? "");
+  const selectedWs = workspaces.find((w) => w.id === workspaceId);
+  const inventory = useHostTree((s) =>
+    selectedWs ? (hostStore.executorsForWorkspace?.(workspaceId) ?? s.executors) : s.executors,
   );
+  const executors = inventory.filter((ex) => executorGate(ex).enabled);
+  const [target, setTarget] = useState<SpecImplementTarget>(executors.length ? "worktree_agent" : "draft");
+  const [suiteName, setSuiteName] = useState("spec-driven");
+  const [picked, setPicked] = useState<ExecutorId | null>(null);
+  const executorId = picked ?? defaultExecutor(executors, null)?.id ?? executors[0]?.id;
   const [instructions, setInstructions] = useState("");
   const [busy, setBusy] = useState(false);
 
   const isImplement = mode === "implement";
   const isVerify = mode === "verify";
+  const draft = isImplement && target === "draft";
+  const active = liveSpec?.status === "active" && liveSpec.workspaceId === spec.workspaceId;
+  const canSubmit = !busy && active && !!selectedWs && (draft || executors.some((ex) => ex.id === executorId));
 
   const submit = async () => {
-    if (busy) return;
+    if (!canSubmit) return;
     setBusy(true);
     try {
       const res = await runCommand(hostStore, "spec.dispatch", {
         specId: spec.id,
         mode,
         target: isImplement ? target : "single_agent",
-        workspaceId: workspaceId || null,
+        workspaceId: selectedWs.id,
         suiteName: isImplement && target === "suite_dag" ? suiteName : null,
-        executor: target === "draft" && isImplement ? null : executorId,
+        executor: draft ? null : (executorId ?? null),
         instructions: instructions.trim(),
       });
       if (res.error) {
@@ -332,6 +385,7 @@ function SpecDispatchWizardBody({
               title={t("spec.wizard.worktreeTitle")}
               description={t("spec.wizard.worktreeDesc")}
               badge={t("knowledge.recommended")}
+              disabled={!executors.length}
               selected={target === "worktree_agent"}
               onSelect={() => setTarget("worktree_agent")}
             />
@@ -339,6 +393,7 @@ function SpecDispatchWizardBody({
               icon="agent"
               title={t("spec.wizard.singleTitle")}
               description={t("spec.wizard.singleDesc")}
+              disabled={!executors.length}
               selected={target === "single_agent"}
               onSelect={() => setTarget("single_agent")}
             />
@@ -346,6 +401,7 @@ function SpecDispatchWizardBody({
               icon="spec"
               title={t("spec.wizard.suiteTitle")}
               description={t("spec.wizard.suiteDesc")}
+              disabled={!executors.length}
               selected={target === "suite_dag"}
               onSelect={() => setTarget("suite_dag")}
             />
@@ -377,25 +433,27 @@ function SpecDispatchWizardBody({
           </div>
         ) : null}
 
-        {!spec.workspaceId && workspaces.length > 0 ? (
-          <div className="field sp-wiz-field">
-            <span className="lbl">{t("spec.wizard.workspaceField")}</span>
-            <div className="sp-wiz-chips">
-              {workspaces.slice(0, 10).map((w) => (
-                <button
-                  key={w.id}
-                  type="button"
-                  className={`sp-pill${workspaceId === w.id ? " is-accent" : ""}`}
-                  onClick={() => setWorkspaceId(w.id)}
-                >
-                  {w.name}
-                </button>
-              ))}
-            </div>
+        <SpecWorkspaceField
+          workspaces={workspaces}
+          selected={selectedWs}
+          onSelect={(id) => {
+            setWorkspaceId(id);
+            setPicked(null);
+          }}
+          t={t}
+        />
+
+        {!active ? (
+          <div className="notice err" role="alert">
+            {t("spec.emptyTitle")}
           </div>
         ) : null}
-
-        {!(isImplement && target === "draft") && executors.length > 0 ? (
+        {!executors.length ? (
+          <div className="notice" role="status">
+            {t("plans.executor.empty")}
+          </div>
+        ) : null}
+        {!draft && executors.length > 0 ? (
           <div className="field sp-wiz-field">
             <span className="lbl">{t("knowledge.picker.agentField")}</span>
             <div className="sp-wiz-chips">
@@ -404,7 +462,8 @@ function SpecDispatchWizardBody({
                   key={ex.id}
                   type="button"
                   className={`sp-pill${executorId === ex.id ? " is-accent" : ""}`}
-                  onClick={() => setExecutorId(ex.id)}
+                  aria-pressed={executorId === ex.id}
+                  onClick={() => setPicked(ex.id)}
                 >
                   <ExecLogo executor={ex.id} />
                   <span>{ex.name}</span>
@@ -428,9 +487,15 @@ function SpecDispatchWizardBody({
       <WizardFooter
         onCancel={close}
         primaryLabel={
-          isVerify ? t("spec.wizard.verifyBtn") : isImplement ? t("spec.wizard.dispatchBtn") : t("spec.reviseWithAgent")
+          draft
+            ? t("spec.wizard.draftTitle")
+            : isVerify
+              ? t("spec.wizard.verifyBtn")
+              : isImplement
+                ? t("spec.wizard.dispatchBtn")
+                : t("spec.reviseWithAgent")
         }
-        primaryDisabled={busy}
+        primaryDisabled={!canSubmit}
       />
     </form>
   );
@@ -439,7 +504,6 @@ function SpecDispatchWizardBody({
 export function openSpecDispatchWizard(opts: {
   spec: Spec;
   mode: SpecDispatchMode;
-  executors?: readonly ExecutorInfo[] | undefined;
   hostStore: HostStore;
   overlays: Overlays;
   t: T;

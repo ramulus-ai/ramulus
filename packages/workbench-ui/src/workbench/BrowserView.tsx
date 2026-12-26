@@ -1497,17 +1497,36 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
     }));
   }, [api.ui]);
 
+  const handleReload = useCallback(
+    (hard = false) => {
+      setCrashedReason(null);
+      if (hostControlled && hostSession && api.host.client.browser) {
+        setLoading(true);
+        void api.host.client.browser
+          .reload(hostSession.id)
+          .then(() => refreshRemoteShot())
+          .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }))
+          .finally(() => {
+            if (mountedRef.current) setLoading(false);
+          });
+      } else {
+        surfaceRef.current?.reload(hard);
+      }
+    },
+    [api.host.client.browser, api.overlays, hostControlled, hostSession, refreshRemoteShot, t],
+  );
+
   const openImportDialog = useCallback(
     (initialTab: "browser" | "cookies" | "bookmarks" = "browser") => {
       openBrowserImportDialog(api, tab.profileId, initialTab, {
         currentUrl: tab.url || null,
         onCookiesImported: () => {
           dismissLoginGuide();
-          if (tab.url) surfaceRef.current?.reload(false);
+          if (tab.url) handleReload();
         },
       });
     },
-    [api, dismissLoginGuide, tab.profileId, tab.url],
+    [api, dismissLoginGuide, handleReload, tab.profileId, tab.url],
   );
 
   const toggleDevTools = useCallback(() => {
@@ -1755,15 +1774,10 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
             omniboxRef.current?.select();
             return;
           case "browser-reload":
-            if (tab.url) {
-              consume();
-              surfaceRef.current?.reload(false);
-            }
-            return;
           case "browser-hard-reload":
             if (tab.url) {
               consume();
-              surfaceRef.current?.reload(true);
+              handleReload(action === "browser-hard-reload");
             }
             return;
           case "browser-back":
@@ -1830,6 +1844,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
     effectiveForward,
     goBack,
     goForward,
+    handleReload,
     hidden,
     navigateUrl,
     stepZoom,
@@ -1862,22 +1877,6 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   const handleResetViewport = useCallback(() => selectViewport("responsive"), [selectViewport]);
   const handleToggleCopilot = useCallback(() => setCopilotOpen((v) => !v), []);
   const handleCloseCopilot = useCallback(() => setCopilotOpen(false), []);
-
-  const handleReload = useCallback(() => {
-    setCrashedReason(null);
-    if (hostControlled && hostSession && api.host.client.browser) {
-      setLoading(true);
-      void api.host.client.browser
-        .reload(hostSession.id)
-        .then(() => refreshRemoteShot())
-        .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }))
-        .finally(() => {
-          if (mountedRef.current) setLoading(false);
-        });
-    } else {
-      surfaceRef.current?.reload(false);
-    }
-  }, [api.host.client.browser, api.overlays, hostControlled, hostSession, refreshRemoteShot, t]);
 
   const handleStop = useCallback(() => {
     surfaceRef.current?.stop();
@@ -1940,7 +1939,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
             onSelectViewport={selectViewport}
             onToggleRotate={() => updateTab((cur) => ({ ...cur, rotated: !cur.rotated }))}
             onSelectAppearance={selectAppearance}
-            onHardReload={() => surfaceRef.current?.reload(true)}
+            onHardReload={() => handleReload(true)}
             onToggleDevTools={toggleDevTools}
             onToggleCopilot={() => setCopilotOpen((v) => !v)}
             onShowPasskeys={() => setShowPasskeys(true)}
@@ -1981,6 +1980,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
       changeCaptureMode,
       clearProfile,
       devToolsOpen,
+      handleReload,
       host.resources,
       nativeDesktop,
       navigateUrl,
@@ -2083,7 +2083,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
         focusInputRef={omniboxRef}
         onBack={goBack}
         onForward={goForward}
-        onReload={handleReload}
+        onReload={() => handleReload()}
         onStop={handleStop}
         onNavigateInput={navigateOmnibox}
         onNavigateUrl={handleNavigateUrl}
@@ -2264,14 +2264,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
                         <h2>{t("sessions.browserCrashed", { reason: crashedReason })}</h2>
                         <p className="mono">{tab.url}</p>
                         <div className="wbb-error-acts">
-                          <button
-                            type="button"
-                            className="btn sm primary"
-                            onClick={() => {
-                              setCrashedReason(null);
-                              surfaceRef.current?.reload(false);
-                            }}
-                          >
+                          <button type="button" className="btn sm primary" onClick={() => handleReload()}>
                             <Icon name="reload" cls="xs" />
                             {t("sessions.browserReload")}
                           </button>

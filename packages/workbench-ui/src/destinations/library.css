@@ -116,7 +116,7 @@
   border: 1px solid var(--hairline);
   border-radius: var(--radius-card);
   background: var(--raised);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--elevation-raised);
   transition:
     border-color var(--motion-feedback) var(--ease-standard),
     background var(--motion-surface) var(--ease-expo),

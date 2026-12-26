@@ -272,6 +272,28 @@ function useLocationLabels(filter: string, labels: ReturnType<typeof useHostLabe
   );
 }
 
+/** Both the attention badge and the visible session list include matches on the owning location. */
+function useSessionQuery(
+  text: string,
+  projects: readonly Project[],
+  workspaces: readonly Workspace[],
+  locationLabels: ReturnType<typeof useLocationLabels>,
+) {
+  return useMemo(() => {
+    const projectById = new Map(projects.map((project) => [project.id, project]));
+    const locations = new Map<string, boolean>();
+    for (const ws of workspaces) {
+      const project = projectById.get(ws.projectId);
+      if (ws.archived || !project) continue;
+      locations.set(ws.id, !text || matchesLocation(ws, project, text, locationLabels(project, ws)));
+    }
+    return (session: RuntimeSessionView) => {
+      const location = session.workspaceId ? locations.get(session.workspaceId) : false;
+      return location !== undefined && (location || sessionMatchesQuery(session, text));
+    };
+  }, [text, projects, workspaces, locationLabels]);
+}
+
 export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
   const api = useShell();
   const t = useT();
@@ -287,9 +309,8 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
   const newAgentKbd = useShortcutChord("new-agent");
   const openFolderKbd = useShortcutChord("open-folder");
   const filterText = q.trim();
-  const query = filterText.toLowerCase();
-
   const locationLabels = useLocationLabels(filterText, useHostLabels());
+  const matchesSession = useSessionQuery(filterText, projects, workspaces, locationLabels);
   const hasNeeds = useMemo(() => {
     const projectsById = new Map(projects.map((project) => [project.id, project]));
     const workspacesById = new Map(workspaces.map((ws) => [ws.id, ws]));
@@ -308,39 +329,13 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
       );
     });
     if (agentNeeds) return true;
-    const matchesSessionQuery = (
-      workspaceId: string | null | undefined,
-      fields: readonly (string | null | undefined)[],
-    ) => {
-      if (!query) return true;
-      for (const field of fields) {
-        if (field && field.toLowerCase().includes(query)) return true;
-      }
-      if (workspaceId) {
-        const ws = workspacesById.get(workspaceId);
-        const project = ws && projectsById.get(ws.projectId);
-        if (ws && project && matchesLocation(ws, project, filterText, locationLabels(project, ws))) return true;
-      }
-      return false;
-    };
-    const termNeeds = (terminals ?? []).some((term) => {
-      if (term.running || term.exitCode === null || term.exitCode === 0) return false;
-      return matchesSessionQuery(term.workspaceId, [term.id, term.title, term.customTitle, term.name, term.cwd]);
-    });
-    if (termNeeds) return true;
-    const browserNeeds = (browserSessions ?? []).some(
-      (b) =>
-        (b.state === "handoff_waiting" ||
-          b.state === "error" ||
-          b.handoff?.status === "waiting" ||
-          b.handoff?.status === "human_taking_over") &&
-        matchesSessionQuery(b.workspaceId, [b.id, b.title, b.customTitle, b.url]),
-    );
-    if (browserNeeds) return true;
-    return (computerSessions ?? []).some(
-      (c) =>
-        (c.state === "handoff_waiting" || c.state === "stopped") &&
-        matchesSessionQuery(c.workspaceId, [c.id, c.name, c.target.label, c.target.appName, c.target.detail]),
+    const needs = (session: RuntimeSessionView) => session.needsAttention && matchesSession(session);
+    return (
+      (terminals ?? []).some((term) => needs(toTerminalSessionView(term, t))) ||
+      (browserSessions ?? []).some((browser) => needs(toBrowserSessionView(browser, t))) ||
+      (computerSessions ?? []).some(
+        (computer) => computer.state !== "closed" && needs(toComputerSessionView(computer, t)),
+      )
     );
   }, [
     agents,
@@ -348,13 +343,15 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
     computerSessions,
     filterText,
     projects,
-    query,
+    matchesSession,
+    t,
     showArchived,
     terminals,
     workspaces,
     locationLabels,
   ]);
 
+  const selectStatus = (wbStatus: StatusFilter) => api.ui.getState().set(() => ({ wbStatus }));
   const segs: SegmentOption<StatusFilter>[] = useMemo(
     () => [
       { id: "all", label: t("wb.status.all") },
@@ -393,7 +390,18 @@ export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
         ariaLabel={t("wb.statusFilter")}
         value={status}
         options={segs}
-        onChange={(k) => api.ui.getState().set(() => ({ wbStatus: k }))}
+        onChange={selectStatus}
+        onOverflow={(anchor) =>
+          api.overlays.menu(
+            anchor,
+            segs.map((option) => ({
+              label: option.label,
+              checked: status === option.id,
+              ...(option.dot ? { mark: <span className="sb-seg-dot" aria-hidden="true" /> } : {}),
+              run: () => selectStatus(option.id),
+            })),
+          )
+        }
       />
     </>
   );
@@ -728,18 +736,21 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     [],
   );
 
+  const labels = useHostLabels();
+  const locationLabels = useLocationLabels(filterText, labels);
+  const matchesSession = useSessionQuery(filterText, projects, workspaces, locationLabels);
   const filterSessionList = useCallback(
     (list: RuntimeSessionView[]): RuntimeSessionView[] => {
       if (!q && status === "all") return list;
       return list.filter((item) => {
-        if (q && !sessionMatchesQuery(item, q)) return false;
+        if (q && !matchesSession(item)) return false;
         if (status === "needs") return item.needsAttention;
         if (status === "progress") return item.active;
         if (status === "done") return !item.active && !item.needsAttention;
         return true;
       });
     },
-    [q, status],
+    [q, status, matchesSession],
   );
 
   const visibleUnboundSessions = useMemo(
@@ -836,6 +847,9 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     [projects, sidebarOrder.projects],
   );
   const filtering = Boolean(q || status !== "all");
+  // Search opens matches initially. Local disclosure changes belong only to that query.
+  const [filterFolds, setFilterFolds] = useState<{ q: string; status: StatusFilter; closed: Set<string> } | null>(null);
+  if (filterFolds && (filterFolds.q !== q || filterFolds.status !== status)) setFilterFolds(null);
   const scrollRef = useRef<HTMLElement | null>(null);
   // Scroll can retarget pointerenter without any mouse movement. Only a move
   // starts a dwell, and the scroller cancels it even if the row stays under the pointer.
@@ -1051,7 +1065,12 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     };
   }, [folded]);
   const toggle = (id: string, dflt = true) => {
-    if (filtering) return;
+    if (filtering) {
+      const closed = new Set(filterFolds?.closed);
+      if (!closed.delete(id)) closed.add(id);
+      setFilterFolds({ q, status, closed });
+      return;
+    }
     if (folds) {
       setFolds({ ...folds, [id]: !isOpen(id, dflt) });
       return;
@@ -1192,7 +1211,6 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     </div>
   );
 
-  const labels = useHostLabels();
   const hasRemoteHost = Boolean(hostSources?.some((src) => !src.local));
   const multiHost = labels.multiple;
   const localCtrl = useLocalHostControl({
@@ -1275,7 +1293,6 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     [orderedProjects, workspaces, sidebarOrder.workspaces],
   );
 
-  const locationLabels = useLocationLabels(filterText, labels);
   const visibleProjects = useMemo(() => {
     const out: {
       project: Project;
@@ -1474,7 +1491,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
   ]);
 
   function isOpen(id: string, dflt = true) {
-    if (filtering) return true;
+    if (filtering) return !filterFolds?.closed.has(id);
     const saved = open[`workbench:${id}`] ?? dflt;
     if (!folds) return saved;
     const project = id.startsWith("p:") || id.startsWith("cp:");
@@ -2236,13 +2253,24 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                       const d0 = entry.depth;
                       const wsD = 1 + d0;
                       const allItems = entry.filteredRows ?? entry.roots;
-                      const entryExpanded = isOpen(`w:${entry.ws.id}`);
+                      const allWsSessions = filterSessionList(runtimeSessionsByWs.get(entry.ws.id) ?? []);
+                      const standalone = allWsSessions.filter((s) => !mountedWorkspaceByTab.has(s.tabKey));
+                      // Leave other empty workspaces compact until explicitly opened.
+                      // Never hide pending forks or skip over a branch containing worktrees.
+                      const defaultOpen = Boolean(
+                        entry.ws.id === activeWsId ||
+                          (visibleProjects.length === 1 && topLevelWsCount === 1) ||
+                          entry.ws.unavailable ||
+                          allItems.length ||
+                          standalone.length ||
+                          (wsEntries[wi + 1]?.depth ?? 0) > d0 ||
+                          pendingForks.some((fork) => fork.workspaceId === entry.ws.id && fork.parentId === null),
+                      );
+                      const entryExpanded = isOpen(`w:${entry.ws.id}`, defaultOpen);
                       const compact = folded && !entryExpanded && foldView.keptWorkspaces.has(entry.ws.id);
                       const entryItems = compact
                         ? allItems.filter((agent) => foldView.keptRoots.has(agent.id))
                         : allItems;
-                      const allWsSessions = filterSessionList(runtimeSessionsByWs.get(entry.ws.id) ?? []);
-                      const standalone = allWsSessions.filter((s) => !mountedWorkspaceByTab.has(s.tabKey));
                       const entrySessions = onlySelection(`sess:${entry.ws.id}`)
                         ? standalone.filter(isRuntimeSessionActive)
                         : compact
@@ -2275,6 +2303,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                         entryItems,
                         entrySessions,
                         entryExpanded,
+                        defaultOpen,
                         ownActiveIdx,
                         ownSessionActive,
                         hasDirectChildWt,
@@ -2486,7 +2515,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                             clearDrag={clearDrag}
                             withTouchReorder={withTouchReorder}
                             commands={{
-                              toggle: () => toggle(`w:${ws.id}`),
+                              toggle: () => toggle(`w:${ws.id}`, meta.defaultOpen),
                               remove: () => void handleQuickDeleteWorktree(ws),
                               move: moveWorkspace,
                               startDrag: (event) =>

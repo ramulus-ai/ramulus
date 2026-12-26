@@ -26,7 +26,7 @@ function Frame({ children }: { children: React.ReactNode }) {
   const zoom = useCssZoom();
   useKeyboardStyles(env.keyboardAware, zoom, false, frame);
   return (
-    <div className="pair-screen" ref={frame}>
+    <div className="pair-screen" ref={frame} style={{ height: "var(--vp-h, 100dvh)", overflowY: "auto" }}>
       <div className="pair-card">
         <BrandMark className="pair-mark" size={28} />
         {children}

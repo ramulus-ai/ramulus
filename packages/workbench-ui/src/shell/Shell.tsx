@@ -122,6 +122,7 @@ import {
   isMobileCompanionTalk,
   MOBILE_CREATE_TARGET,
   mobileHubCoversStage,
+  mobilePlanBackTarget,
   mobileTopBarFloats,
   PLAN_DESTS,
 } from "./mobile-shell-meta.ts";
@@ -782,7 +783,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     drawer?: ReturnType<typeof drawerMotion>;
     settingsSlide?: { main: HTMLElement | null; nav: HTMLElement | null };
     iosBack: boolean;
-    reducedMotion: boolean;
+    hintOnly: boolean;
   } | null>(null);
   const swipeMoveRafRef = useRef<number | null>(null);
   const backMotion = useRef<ReturnType<typeof mobileBackMotion> | null>(null);
@@ -1276,7 +1277,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           planOverview: (destId === "plans" && (!key || key === "plans:overview")) || destId === "history",
           leftShown,
           rightShown: rightOn,
-          canOpenLeft: !seats.compact && !!dest.SidebarBody,
+          canOpenLeft: !floating && !seats.compact && !!dest.SidebarBody,
           canOpenRight: !!dest.right,
           start,
           fromRight,
@@ -1302,7 +1303,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       crossed: false,
       target,
       iosBack: ios,
-      reducedMotion: prefersReducedMotion(),
+      hintOnly: prefersReducedMotion(),
     };
   };
 
@@ -1344,8 +1345,10 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
         }
         d.kind = kind;
         d.locked = true;
-        if (!d.reducedMotion && d.kind === "open-right" && seats.right === "sheet") setPreviewInspector(true);
-        if (!d.reducedMotion && d.kind === "mobile-back") {
+        // A nested pop stays on the Stage. Do not reveal the hub behind it.
+        if (kind === "mobile-back" && mobilePlanBackTarget(destId, key)) d.hintOnly = true;
+        if (!d.hintOnly && d.kind === "open-right" && seats.right === "sheet") setPreviewInspector(true);
+        if (!d.hintOnly && d.kind === "mobile-back") {
           // Take over a just-opened conversation at its visible edge.
           if (pageSlide === "push" && stageRef.current) {
             d.startX -= Math.max(0, stageRef.current.getBoundingClientRect().left);
@@ -1365,7 +1368,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     // the destination without mounting a bottom sheet or a dock.
     if (d.kind === "plan-section") return;
     if (
-      d.reducedMotion ||
+      d.hintOnly ||
       d.kind === "create-back" ||
       (seats.tier !== "medium-sheet" && d.kind !== "mobile-back" && d.kind !== "settings-back")
     ) {
@@ -1375,7 +1378,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       const distance = Math.max(0, rightward ? dx : -dx);
       hint.dataset.action = d.kind;
       hint.style.setProperty("--swipe-y", `${Math.max(40, Math.min(window.innerHeight - 40, d.startY)) / cssZoom}px`);
-      hint.style.setProperty("--swipe-progress", String(Math.min(1, distance / 52)));
+      const threshold = d.kind === "mobile-back" ? d.viewportWidth * d.backThreshold : 52;
+      hint.style.setProperty("--swipe-progress", String(Math.min(1, distance / threshold)));
       return;
     }
 
@@ -1518,7 +1522,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       const app = root.current;
       const stage = stageRef.current;
       const motion = backMotion.current;
-      if (d.reducedMotion || !app || !stage || !motion?.hub) {
+      if (d.hintOnly || !app || !stage || !motion?.hub) {
         resetSwipeVisuals();
         if (shouldCommit) api.goBackMobile();
         return;
@@ -2859,6 +2863,8 @@ function Resizer({
 }) {
   const ui = useUiStore();
   const t = useT();
+  const api = useShell();
+  const split = useUi((s) => s.groups[api.scope(s)]?.root.kind === "split");
   const width = useUi((s) => (side === "left" ? s.sbw : s.rbw));
   const otherPrefWidth = useUi((s) => (side === "left" ? s.rbw : s.sbw));
   const activeWidth = currentWidth > 0 ? currentWidth : width;
@@ -2866,6 +2872,7 @@ function Resizer({
   const cleanupRef = useRef<(() => void) | null>(null);
   const effW = viewportW > 0 ? viewportW : (typeof innerWidth === "number" ? innerWidth : 1440) / cssZoom;
   const resizeCtx: SidebarResizeContext = {
+    split,
     viewportW: effW,
     railVisible,
     otherDocked,
@@ -2925,11 +2932,9 @@ function Resizer({
         const startW = activeWidth;
         const startOtherW = otherWidth;
         const dragCtx: SidebarResizeContext = {
+          ...resizeCtx,
           viewportW: typeof innerWidth === "number" && innerWidth > 0 ? innerWidth / cssZoom : resizeCtx.viewportW,
           railVisible: ui.getState().prefs.rail.visible,
-          otherDocked,
-          currentWidth: startW,
-          otherWidth: startOtherW,
           otherPrefWidth: side === "left" ? ui.getState().rbw : ui.getState().sbw,
         };
         const cssVar = side === "left" ? "--sbw" : "--rbw";
@@ -4061,6 +4066,7 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
           api.openCheatsheet();
           return;
         case "toggle-left":
+          if (api.platform.desktop?.windows?.identity.kind === "float") return;
           handled();
           toggleLeft(api, curSeats, curRememberOpener);
           return;

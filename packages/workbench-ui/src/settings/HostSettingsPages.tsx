@@ -1,5 +1,5 @@
 import { isOfficialWebAppHost, RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -158,10 +158,16 @@ export function HostPage({
   );
 }
 
-export function Peers() {
+export function Peers({ target }: { target?: string | undefined } = {}) {
   const api = useShell();
   const t = useT();
-  const [showBrowserQr, setShowBrowserQr] = useState(false);
+  const revealBrowserQr = target === "set.peers.cmd";
+  const [browserQrOpen, setShowBrowserQr] = useState(false);
+  // Mount the target before Settings resolves the jump, then keep it open after consumption.
+  const showBrowserQr = revealBrowserQr || browserQrOpen;
+  useEffect(() => {
+    if (revealBrowserQr) setShowBrowserQr(true);
+  }, [revealBrowserQr]);
   const webAppUrl = api.platform.distribution === "nightly" ? RAMULUS_URLS.webAppNightly : RAMULUS_URLS.webApp;
   const webAppHost = new URL(webAppUrl).hostname;
   const canCreateInvite = Boolean(api.host.client.deviceAccess);

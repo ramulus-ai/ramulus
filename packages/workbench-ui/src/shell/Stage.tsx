@@ -2596,14 +2596,17 @@ const Pane = memo(function Pane(p: {
       { sep: true },
       ...groupTransferItems(api, pane.id, pane.tabs),
       ...(multi ? mergePaneItems(api, pane) : []),
-      {
+    ];
+    // Narrow multi-pane toolbars retain their dedicated close button.
+    if (!multi) {
+      items.push({
         label: closeLabel,
         icon: "x",
         kbd: closeGroupKbd,
         sub: t("shell.closeGroupSub"),
         run: () => api.closeGroup(pane.id),
-      },
-    ];
+      });
+    }
     api.overlays.menu(el, items, { align: "end" });
   };
   return (
@@ -3403,6 +3406,7 @@ const TabView = memo(function TabView(p: {
       className="tab"
       role="tab"
       data-key={p.tabKey}
+      data-tab-pane={p.paneId}
       data-has-badge={info.badge ? "true" : undefined}
       data-before-selected={p.beforeSelected ? "true" : undefined}
       data-pressing={longPress.pressing ? "true" : undefined}
@@ -3460,8 +3464,12 @@ const TabView = memo(function TabView(p: {
           activeMenu.open(e.currentTarget);
           return;
         }
-        const index = p.paneTabs.indexOf(p.tabKey);
-        const count = p.paneTabs.length;
+        const strip = e.currentTarget.parentElement;
+        if (!strip) return;
+        // A folded strip includes tabs from other panes, including duplicate resource keys.
+        const visible = [...strip.querySelectorAll<HTMLElement>(":scope > .tab")];
+        const index = visible.indexOf(e.currentTarget);
+        const count = visible.length;
         const next = {
           ArrowLeft: (index + count - 1) % count,
           ArrowRight: (index + 1) % count,
@@ -3472,11 +3480,23 @@ const TabView = memo(function TabView(p: {
         }[e.key];
         if (next === undefined) return;
         e.preventDefault();
-        const key = p.paneTabs[next];
-        if (key) {
-          api.updateGroup((g) => selectTab(g, p.paneId, key));
-          e.currentTarget.parentElement?.querySelectorAll<HTMLElement>(".tab")[next]?.focus({ preventScroll: true });
+        const target = visible[next];
+        const key = target?.dataset.key;
+        const owner = target?.dataset.tabPane;
+        if (!target || !key || !owner) return;
+        const group = strip.closest(".grp");
+        api.updateGroup((g) => selectTab(g, owner, key));
+        if (owner === strip.closest<HTMLElement>(".pane")?.dataset.pane) {
+          target.focus({ preventScroll: true });
+          return;
         }
+        // Switching owners can rebuild the strip. Focus its committed selection.
+        requestAnimationFrame(() => {
+          const selected = group?.querySelector<HTMLElement>('.pane[data-focus="true"] .tab[aria-selected="true"]');
+          if (selected?.dataset.tabPane === owner && selected.dataset.key === key) {
+            selected.focus({ preventScroll: true });
+          }
+        });
       }}
     >
       <div className="tab-content">

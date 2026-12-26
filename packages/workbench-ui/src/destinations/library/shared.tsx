@@ -299,22 +299,24 @@ export function useLibraryMutation(workspaceId?: string | null) {
   const queues = useRef(new Map<string, AssignmentQueue>());
   const [intents, setIntents] = useState(new Map<string, Map<string, Assignment>>());
   const unresolved = useRef<LibraryMutationCommand | null>(null);
+  const hostName = source?.name ?? target.name;
+  const localOnlyReason = restricted ? t("management.local", { host: hostName }) : null;
+  const blockedReason = (type: LibraryMutationCommand["type"]) => {
+    if (!canWrite) return t("management.scope", { host: hostName });
+    switch (type) {
+      case "library.settings.update":
+      case "library.editBatch":
+      case "library.switchInstructionSet":
+      case "library.setOffHere":
+        return localOnlyReason;
+      default:
+        return null;
+    }
+  };
   const authorized = (command: LibraryMutationCommand) => {
-    const allowed =
-      canWrite &&
-      (!restricted ||
-        ![
-          "library.settings.update",
-          "library.editBatch",
-          "library.switchInstructionSet",
-          "library.setOffHere",
-        ].includes(command.type));
-    if (!allowed)
-      setProblem({
-        message: t(canWrite ? "management.local" : "management.scope", { host: source?.name ?? target.name }),
-        unresolved: null,
-      });
-    return allowed;
+    const message = blockedReason(command.type);
+    if (message) setProblem({ message, unresolved: null });
+    return !message;
   };
   const perform = async (
     command: LibraryMutationCommand,
@@ -447,6 +449,8 @@ export function useLibraryMutation(workspaceId?: string | null) {
     busy,
     pendingKeys,
     canWrite,
+    blockedReason,
+    localOnlyReason,
     live,
     problem,
     clearRejected: () => setProblem((prev) => (prev?.unresolved ? prev : null)),
@@ -908,6 +912,7 @@ export function LibraryTopChrome({
   onOpenBringIn,
   onOpenNativeSync,
   onOpenBackups,
+  backupsUnavailable,
   onExportBundle,
   onImportBundle,
   selectMode,
@@ -928,6 +933,7 @@ export function LibraryTopChrome({
   onOpenBringIn?: (() => void) | undefined;
   onOpenNativeSync?: (() => void) | undefined;
   onOpenBackups?: (() => void) | undefined;
+  backupsUnavailable?: string | null | undefined;
   onExportBundle?: (() => void) | undefined;
   onImportBundle?: (() => void) | undefined;
   selectMode?: boolean | undefined;
@@ -983,6 +989,7 @@ export function LibraryTopChrome({
               label: t("library.nativeSync.tab.conflicts"),
               icon: "history" as const,
               run: onOpenBackups,
+              disabled: backupsUnavailable ?? false,
               ...(nativeStatus?.conflicts ? { r: String(nativeStatus.conflicts) } : {}),
             },
           ]
@@ -1118,7 +1125,7 @@ export function LibraryTopChrome({
           </button>
         ) : null}
 
-        {nativeStatus?.conflicts && onOpenBackups ? (
+        {nativeStatus?.conflicts && onOpenBackups && !backupsUnavailable ? (
           <button type="button" className="lib-sync-pill is-warn" onClick={onOpenBackups}>
             <span className="lib-sync-dot" aria-hidden="true" />
             {t("library.nativeSync.pillConflicts", { count: nativeStatus.conflicts })}

@@ -516,12 +516,28 @@ export function LanguageBottomSheet({
 }) {
   const api = useShell();
   const t = useT();
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    if (!open) return;
+    closeButton.current?.focus({ preventScroll: true });
+    // This standalone sheet sits outside OverlayProvider. Consume native Back
+    // before Shell navigates the hub, but defer to overlays opened above us.
+    const onBack = (event: Event) => {
+      if (event.defaultPrevented || api.overlays.hasOverlay()) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onClose();
+    };
+    window.addEventListener("ramulus:back-navigation", onBack, true);
+    return () => window.removeEventListener("ramulus:back-navigation", onBack, true);
+  }, [api.overlays, open, onClose]);
   const sheetNode = (
     <BottomSheet
       open={open}
       onClose={onClose}
       ariaLabel={t("locale.pickerTitle")}
       layer="modal"
+      closeLabel={t("common.close")}
       initialDetent="full"
       detents={["half", "full"]}
       onHaptic={(cue) => triggerHaptic(api.platform, api.ui, cue)}
@@ -531,7 +547,7 @@ export function LanguageBottomSheet({
             <h2>{t("locale.pickerTitle")}</h2>
             <p>{t("locale.pickerLead")}</p>
           </div>
-          <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClose}>
+          <button ref={closeButton} type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClose}>
             <Icon name="x" cls="sm" />
           </button>
         </div>

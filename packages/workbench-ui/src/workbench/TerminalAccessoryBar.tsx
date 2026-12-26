@@ -3,6 +3,7 @@
 //   virtual keys and typed keyboard/IME characters via `keydown` / `beforeinput` interception.
 // - Calls `preventDefault()` on `onPointerDown` / `onMouseDown` so tapping keys NEVER steals focus from xterm's textarea.
 import {
+  type RefObject,
   type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   useCallback,
@@ -18,6 +19,7 @@ type TerminalAccessoryHapticCue = "selection" | "light";
 
 export interface TerminalAccessoryBarProps {
   mode?: TerminalAccessoryMode;
+  inputRoot?: RefObject<HTMLElement | null> | undefined;
   onSend: (data: string) => void;
   onPaste?: () => void;
   onDismissKeyboard?: () => void;
@@ -89,6 +91,7 @@ function preventFocusSteal(e: RPointerEvent<HTMLElement> | RMouseEvent<HTMLEleme
 
 export function TerminalAccessoryBar({
   mode = "terminal",
+  inputRoot,
   onSend,
   onPaste,
   onDismissKeyboard,
@@ -141,7 +144,18 @@ export function TerminalAccessoryBar({
   useEffect(() => {
     if (mode !== "terminal") return;
     if (ctrl === "off" && alt === "off") return;
-    if (typeof window === "undefined") return;
+    const reset = () => {
+      ctrlRef.current = altRef.current = "off";
+      lastInterceptTsRef.current = 0;
+      setCtrl("off");
+      setAlt("off");
+    };
+    // Terminal tabs can stay mounted offscreen. Only this pane's xterm owns these keystrokes.
+    const root = inputRoot?.current;
+    if (!root) {
+      reset();
+      return;
+    }
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (ctrlRef.current === "off" && altRef.current === "off") return;
@@ -156,20 +170,24 @@ export function TerminalAccessoryBar({
     const onBeforeInput = (e: Event) => {
       if (ctrlRef.current === "off" && altRef.current === "off") return;
       const ie = e as InputEvent;
-      if (ie.inputType !== "insertText" || !ie.data || ie.data.length !== 1) return;
+      if (ie.isComposing || ie.inputType !== "insertText" || !ie.data || ie.data.length !== 1) return;
       if (Date.now() - lastInterceptTsRef.current < 30) return;
       ie.preventDefault();
       ie.stopPropagation();
       sendWithModifiers(ie.data, true);
     };
 
-    window.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("beforeinput", onBeforeInput, true);
+    root.addEventListener("keydown", onKeyDown, true);
+    root.addEventListener("beforeinput", onBeforeInput, true);
+    root.addEventListener("focusout", reset);
+    window.addEventListener("blur", reset);
     return () => {
-      window.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("beforeinput", onBeforeInput, true);
+      root.removeEventListener("keydown", onKeyDown, true);
+      root.removeEventListener("beforeinput", onBeforeInput, true);
+      root.removeEventListener("focusout", reset);
+      window.removeEventListener("blur", reset);
     };
-  }, [mode, ctrl, alt, sendWithModifiers]);
+  }, [mode, inputRoot, ctrl, alt, sendWithModifiers]);
 
   const toggleCtrl = () => {
     setCtrl((cur) => {

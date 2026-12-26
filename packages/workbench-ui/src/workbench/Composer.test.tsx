@@ -1067,9 +1067,11 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       expect(upload).toHaveBeenCalledTimes(1);
       expect(row.getAttribute("data-status")).toBe("error");
+      expect(row.querySelector(".material-error")?.textContent).toContain("重试");
       fireEvent.click(row.querySelector(".draft-material-open")!);
       fireEvent.click(await screen.findByText("重试", { selector: "button.mi b" }));
       await waitFor(() => expect(row.getAttribute("data-status")).toBe("ready"));
+      expect(row.querySelector(".material-error")).toBeNull();
       expect(upload).toHaveBeenCalledTimes(2);
     } finally {
       view.unmount();
@@ -1287,6 +1289,32 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     client2.dispose();
   });
 
+  it("shows one setup card on a new draft when no executor is installed", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    vi.spyOn(client, "snapshot").mockResolvedValue({
+      ...snapshot,
+      executors: snapshot.executors.map((e) => ({
+        ...e,
+        readiness: { ...e.readiness, status: "not-installed", message: "CLI was not found" },
+      })),
+    });
+    client.refreshExecutor = vi.fn(async () => null);
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(document.querySelector(".act-primary")!);
+      await waitFor(() => expect(document.querySelector(".newwrap .zero-agent-card button")).toBeTruthy());
+      const composer = document.querySelector(".newwrap .composer");
+      expect(composer).toBeTruthy();
+      expect(composer?.querySelector(".blocked-note")).toBeNull();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it.each(["probing", "error"] as const)("distinguishes %s from an executor failure", async (status) => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const snapshot = client.snapshot.bind(client);
@@ -1351,6 +1379,14 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
         expect(document.querySelector(".composer .send-alt")).toBeNull();
         expect(btn?.closest(".send-split")).toBeNull();
       });
+      fireEvent.click(document.querySelector(".composer .send.queue-send[data-how='queue']")!);
+      const interrupt = await screen.findByRole("button", { name: "停止当前回合并立即发送此条" });
+      expect(interrupt.getAttribute("aria-haspopup")).toBe("dialog");
+      const send = vi.spyOn(client, "command");
+      fireEvent.click(interrupt);
+      const dialog = await screen.findByRole("dialog");
+      expect(dialog.textContent).toContain("停止当前回合并立即发送此条");
+      expect(send.mock.calls.some(([type]) => type === "agent.followUp.steer")).toBe(false);
     } finally {
       store.stop();
       client.dispose();

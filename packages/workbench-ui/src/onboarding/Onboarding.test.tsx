@@ -270,6 +270,42 @@ describe("streamlined full-window onboarding", () => {
     }
   });
 
+  it("only writes the edited Companion fields and checks the pause receipt", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const companionId = (await client.snapshot()).primaryCompanionId!;
+    await client.command("companion.configure", {
+      companionId,
+      patch: { configured: true, appearance: { customCoatColor: "#224466" }, persona: { greeting: "Custom hello" } },
+    });
+    const store = createHostStore(client, { reconnectDelayMs: 50, treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={desktopPlatform()} storageKey={null} synthetic autoOnboard />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByRole("tab", { name: "外观与伙伴" }));
+      const input = screen.getByLabelText("给它起个名字");
+      const command = vi.spyOn(store, "command");
+      fireEvent.focus(input);
+      fireEvent.blur(input);
+      expect(command).not.toHaveBeenCalled();
+      fireEvent.change(input, { target: { value: "Moss" } });
+      fireEvent.blur(input);
+      await screen.findByText("已保存到 Host");
+      expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+        "companion.configure",
+        { companionId, patch: { persona: { name: "Moss" } } },
+      ]);
+      command.mockClear().mockRejectedValueOnce(new Error("Pause denied"));
+      const toggle = screen.getByRole("switch", { name: "启用伙伴陪伴" });
+      fireEvent.click(toggle);
+      await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+      expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.pause"]);
+      expect(screen.queryByText("已保存到 Host")).toBeNull();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("opens account sign-in in place and lets users stay local without leaving Welcome", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     client.bindCloudAccount = vi.fn();
@@ -920,6 +956,8 @@ describe("streamlined full-window onboarding", () => {
       expect(bridge?.getAttribute("data-signal")).toBe("pairing");
       await act(async () => finishPairing("host-new"));
       expect(await screen.findByText("已配对「Lab Linux」")).toBeTruthy();
+      expect(screen.queryByText("已连线就绪，工作区与会话会自动同步。")).toBeNull();
+      expect(screen.queryByRole("button", { name: "开始使用" })).toBeNull();
       expect(bridge?.getAttribute("data-signal")).toBe("connected");
     } finally {
       setInputModalityForTest(prevModality);

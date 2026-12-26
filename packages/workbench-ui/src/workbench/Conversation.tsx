@@ -11,7 +11,6 @@ import type {
   ConversationSearchScope,
   Item,
   ItemOf,
-  Mention,
   PermissionMode,
   ProfilePackage,
   Receipt,
@@ -2659,18 +2658,40 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api],
   );
 
-  const branchAndSendForTurn = useCallback(
-    async (turnId: string, nextText: string, mentions: Mention[] = [], attachments?: AttachmentRef[]) => {
+  const editAndResend = useCallback(
+    async (messageId: string, editedText: string) => {
       const cur = agentRef.current;
-      const curConv = convRef.current;
-      if (!cur || !curConv || forkingRef.current) return;
-      const trimmed = nextText.trim();
-      if (!trimmed && (!attachments || attachments.length === 0)) return;
+      const view = api.host.getState().conversations[agentId];
+      if (!cur || cur.id !== agentId || forkingRef.current) return false;
+      const input = view?.items.find((item) => item.id === messageId);
+      const turn = view?.turns.find((row) => row.id === input?.turnId);
+      if (input?.kind !== "user_message" || !turn || turn.index < 1) {
+        api.overlays.toast(t("err.notFound"), { kind: "err" });
+        return false;
+      }
+      const trimmed = editedText.trim();
+      const { attachments, turnId } = input;
+      if (!trimmed && !attachments?.length) return false;
+      const mentions = input.mentions.filter((m) => trimmed.includes(m.ref) || trimmed.includes(m.label));
       forkingRef.current = true;
       try {
-        const realTurns = curConv.turns.filter((tr) => tr.index > 0).sort((a, b) => a.index - b.index);
-        const targetIdx = realTurns.findIndex((tr) => tr.id === turnId);
-        const prevTurn = targetIdx > 0 ? realTurns[targetIdx - 1] : null;
+        // A paginated window can start mid-conversation. Only turn 1 has no predecessor.
+        const previous = () =>
+          api.host.getState().conversations[agentId]?.turns.find((tr) => tr.index === turn.index - 1);
+        let prevTurn = turn.index > 1 ? previous() : undefined;
+        if (turn.index > 1 && !prevTurn) {
+          try {
+            await api.host.loadOlderTurns?.(agentId);
+          } catch (err) {
+            api.overlays.toast(t("thread.loadOlderFailed", { message: formatUserError(err, t) }), { kind: "err" });
+            return false;
+          }
+          prevTurn = previous();
+          if (!prevTurn || agentRef.current?.id !== agentId) {
+            api.overlays.toast(t("thread.loadOlderFailed", { message: t("err.notFound") }), { kind: "err" });
+            return false;
+          }
+        }
         const existingBranch = turnBranchesRef.current?.get(turnId);
 
         const startFreshSibling = async (): Promise<string | null> => {
@@ -2700,7 +2721,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         };
 
         let newAgentId: string | null = null;
-        if (targetIdx <= 0 && !cur.forkOf) {
+        if (turn.index === 1 && !cur.forkOf) {
           newAgentId = await startFreshSibling();
         } else {
           const visibleAgents = api.host.getState().agents;
@@ -2723,7 +2744,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               toastError: true,
             });
             if (forkRes.error || !forkRes.agentId) {
-              return;
+              return false;
             }
             newAgentId = forkRes.agentId;
             const sendRes = await runCommand(api.host, "agent.send", {
@@ -2735,30 +2756,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             });
             if (sendRes.error) {
               api.overlays.toast(sendRes.error, { kind: "err" });
+              return false;
             }
           }
         }
 
-        if (newAgentId) {
-          switchBranch(newAgentId);
-        }
+        if (!newAgentId) return false;
+        switchBranch(newAgentId);
+        return true;
       } finally {
         forkingRef.current = false;
       }
     },
-    [api, switchBranch, t],
-  );
-
-  const editAndResend = useCallback(
-    async (turnId: string, editedText: string) => {
-      const view = convRef.current ?? api.host.getState().conversations[agentId];
-      const orig = view ? originalInput(view.items, turnId) : null;
-      const keptMentions = (orig?.mentions ?? []).filter(
-        (m) => editedText.includes(m.ref) || editedText.includes(m.label),
-      );
-      await branchAndSendForTurn(turnId, editedText, keptMentions, orig?.attachments);
-    },
-    [agentId, api.host, branchAndSendForTurn],
+    [agentId, api, switchBranch, t],
   );
 
   const forkFromTurn = useCallback(
@@ -3157,15 +3167,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             copyContextUpToTurn,
             updateCarriedContext,
             revertExecutorSwitch,
-            copy: (text) => {
-              void writeClipboardText(text).then((ok) => {
-                if (ok) api.overlays.toast(t("msg.copied"));
-              });
+            copy: async (text) => {
+              const ok = await writeClipboardText(text);
+              if (ok) api.overlays.toast(t("msg.copied"));
+              return ok;
             },
-            copyRich: (markdown) => {
-              void copyRichMarkdown(markdown).then((mode) => {
-                if (mode) api.overlays.toast(t("msg.copied"));
-              });
+            copyRich: async (markdown) => {
+              const ok = Boolean(await copyRichMarkdown(markdown));
+              if (ok) api.overlays.toast(t("msg.copied"));
+              return ok;
             },
             fillComposer: (text, opts) => {
               const cleaned = text.trim();
@@ -4100,8 +4110,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         if (msgText) {
           const turnIdx = (() => {
             const convTurns = api.host.getState().conversations[agentId]?.turns ?? [];
-            const i = convTurns.findIndex((x) => x.id === msgTurnId);
-            return i >= 0 ? i + 1 : undefined;
+            return convTurns.find((turn) => turn.id === msgTurnId)?.index;
           })();
           const msgRole: "user" | "assistant" = msgEl?.dataset.msgRole === "user" ? "user" : "assistant";
           items.push(

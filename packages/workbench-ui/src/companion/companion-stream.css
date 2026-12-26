@@ -2965,7 +2965,7 @@ div.companion-worker-card .companion-worker-name {
   place-items: center;
   padding: calc(16px + var(--sat-eff)) calc(16px + var(--sar)) calc(16px + max(var(--sab-eff), var(--kb-inset, 0px)))
     calc(16px + var(--sal));
-  background: var(--scrim);
+  background: var(--overlay-backdrop);
   -webkit-backdrop-filter: var(--glass-veil-blur);
   backdrop-filter: var(--glass-veil-blur);
   animation: fade var(--motion-surface) var(--ease-standard);
@@ -2985,7 +2985,7 @@ div.companion-worker-card .companion-worker-name {
   background: var(--glass-sheen-pop), var(--glass-pop);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--elevation-dialog), var(--glass-highlight);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
   overflow: hidden;
   contain: layout style;
   animation: rise var(--motion-surface) var(--ease-spring);

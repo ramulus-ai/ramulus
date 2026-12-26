@@ -3933,6 +3933,16 @@ fieldset {
   border-radius: var(--radius-mark);
   transition: color var(--motion-feedback) var(--ease-standard);
 }
+@media (pointer: coarse) {
+  .wiz-rail button {
+    min-height: 44px;
+    justify-content: center;
+  }
+}
+:root[data-pointer="coarse"] .wiz-rail button {
+  min-height: 44px;
+  justify-content: center;
+}
 .wiz-rail button::before {
   content: "";
   align-self: stretch;
@@ -5511,8 +5521,8 @@ fieldset {
   padding: 2px 1px 1px;
 }
 .dots.avm-dots button {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
 }
 .dots.avm-dots button[aria-pressed="true"] {
   box-shadow:
@@ -5751,7 +5761,7 @@ fieldset {
 :root[data-pointer="coarse"] .avatar-menu .dots.avm-dots button::after {
   content: "";
   position: absolute;
-  inset: -9px;
+  inset: -6px -5px;
 }
 :root[data-pointer="coarse"] .avatar-subhead .m-subhead-back {
   min-width: 36px;
@@ -5824,7 +5834,7 @@ fieldset {
   .avatar-menu .dots.avm-dots button::after {
     content: "";
     position: absolute;
-    inset: -9px;
+    inset: -6px -5px;
   }
   .avatar-subhead .m-subhead-back {
     min-width: 36px;
@@ -5876,6 +5886,27 @@ fieldset {
 :root[data-vh-band="tight"] .avm-nav-card {
   gap: 0;
 }
+/* Pair the shortcuts on short touch screens to clear the header without shrinking their targets. */
+:root[data-vh-band="tight"][data-pointer="coarse"] .pop.avatar-menu:not(.is-sheet) {
+  width: 448px;
+  .avm-nav-card {
+    grid-template-columns: minmax(0, 1fr) fit-content(56%);
+    column-gap: 6px;
+  }
+  .avm-ctrl-row,
+  .avatar-web-acts {
+    grid-column: 1 / -1;
+  }
+  .avm-nav-row {
+    gap: 6px;
+  }
+  .avm-nav-row .kbd {
+    display: none;
+  }
+  .avatar-lang-btn .avm-drill-value {
+    max-width: 65%;
+  }
+}
 :root[data-vh-band="tight"] .avm-appearance-head {
   padding: 6px 9px 4px;
   gap: 5px;
@@ -5897,17 +5928,18 @@ fieldset {
 :root[data-vh-band="tight"] .avm-theme-block {
   gap: 4px;
 }
-/* Keep the footer visible when saved colors need a second row on short tablets. */
-:root[data-vh-band="tight"] .avm-theme-block:has(.dot-custom) {
+/* Keep the footer visible when the touch slider or saved colors need extra height. */
+:root[data-vh-band="tight"] .avm-theme-block:has(.dot-custom),
+:root[data-vh-band="tight"][data-pointer="coarse"] .pop.avatar-menu:not(.is-sheet) .avm-theme-block {
   flex-direction: row;
   align-items: center;
   gap: 10px;
-}
-:root[data-vh-band="tight"] .avm-theme-block:has(.dot-custom) .avm-sub-head {
-  flex: 1;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 2px;
+  .avm-sub-head {
+    flex: 1;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+  }
 }
 :root[data-vh-band="tight"] .avatar-menu .avm-dots:has(.dot-custom) {
   max-width: 208px;
@@ -5924,15 +5956,15 @@ fieldset {
 }
 :root[data-vh-band="tight"][data-pointer="coarse"] .avatar-menu .avm-nav-row,
 :root[data-vh-band="tight"][data-pointer="coarse"] .avatar-menu .avm-ctrl-row {
-  min-height: 32px;
+  min-height: 36px;
   padding-block: 2px;
 }
 :root[data-vh-band="tight"][data-pointer="coarse"] .avatar-quick-pill,
 :root[data-vh-band="tight"][data-pointer="coarse"] .avatar-signin-btn {
-  min-height: 30px;
+  min-height: 34px;
 }
 :root[data-vh-band="tight"][data-pointer="coarse"] .avm-seg-btn {
-  min-height: 28px;
+  min-height: 32px;
 }
 :root[data-vh-band="tight"][data-pointer="coarse"] .avatar-menu .dots.avm-dots button {
   width: 24px;

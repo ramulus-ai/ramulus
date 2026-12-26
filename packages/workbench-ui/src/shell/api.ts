@@ -69,6 +69,7 @@ import {
   getViewport,
   RAIL,
 } from "./context.ts";
+import { mobilePlanBackTarget } from "./mobile-shell-meta.ts";
 import type { DestDef } from "./types.ts";
 
 export type OpenBesideOption = boolean | { paneId?: string; force?: boolean };
@@ -660,6 +661,11 @@ export function createShellApi(o: {
 }): ShellApi {
   const { ui, host, dests } = o;
   const get = () => ui.getState();
+  function inspectorDocks() {
+    if (o.platform.desktop?.windows?.identity.kind === "float") return false;
+    const tier = currentFormTier(undefined, api);
+    return tier === "wide" || tier === "medium-dock";
+  }
   const companionScopeId = (s: UiState): string => {
     const ref = s.selectedCompanionRef;
     if (ref?.companionId) return ref.companionId;
@@ -1307,8 +1313,7 @@ export function createShellApi(o: {
       get().set((s) => (s.ws === ws && s.inspectedWorktreeId === null ? {} : { ws, inspectedWorktreeId: null }));
     },
     setRight(open) {
-      const tier = currentFormTier(undefined, api);
-      if (tier === "wide" || tier === "medium-dock") {
+      if (inspectorDocks()) {
         get().set(() => ({
           right: open,
           rightSheet: false,
@@ -1326,8 +1331,7 @@ export function createShellApi(o: {
         get().set((s) => ({ rtab: { ...s.rtab, [s.dest]: tab } }));
         return;
       }
-      const tier = currentFormTier(undefined, api);
-      if (tier === "wide" || tier === "medium-dock") {
+      if (inspectorDocks()) {
         get().set((s) => ({
           rtab: { ...s.rtab, [s.dest]: tab },
           right: true,
@@ -1516,14 +1520,11 @@ export function createShellApi(o: {
         return event.defaultPrevented;
       }
       // 1. Plans detail views restore their overview tab before popping back to More Hub.
-      if (s.dest === "plans") {
-        const overviewKey = "plans:overview";
-        const curKey = api.activeKey();
-        if (curKey && curKey !== overviewKey) {
-          updateGroup((g) => openTab(g, overviewKey), s.dest);
-          s.set(() => ({ mobileTab: "more", mobileReturnTab: "more", mobileView: "detail", rightSheet: false }));
-          return true;
-        }
+      const overviewKey = mobilePlanBackTarget(s.dest, api.activeKey());
+      if (overviewKey) {
+        updateGroup((g) => openTab(g, overviewKey), s.dest);
+        s.set(() => ({ mobileTab: "more", mobileReturnTab: "more", mobileView: "detail", rightSheet: false }));
+        return true;
       }
       // A secondary Companion view returns to its conversation, then Back reveals the inbox.
       if (s.dest === "companion" && s.mobileView === "detail" && s.mobileReturnTab !== "companion") {

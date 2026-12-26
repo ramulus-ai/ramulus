@@ -466,7 +466,7 @@ export function SidebarFilter({
         value={value}
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
+          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
           const sbb =
             resultsRef?.current ??
             (e.currentTarget.closest(".sb") ?? document).querySelector<HTMLElement>(

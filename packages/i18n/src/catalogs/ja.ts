@@ -5130,8 +5130,6 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "ペアリングされた Host 上の Agent が、許可されたワークスペースへサブ Agent と Worktree を委任できるようにします",
   "host.allowRelay.desc": "LAN と Tailscale に到達できない場合、Relay へフォールバックします",
-  "plans.whatSub": "各実行で使うワークスペース、Agent 設定、プロンプトを選択します。",
-  "plans.whenSub": "実行頻度を選択し、今後の予定時刻を確認します。",
   "plans.executionGroup": "実行設定",
   "plans.namePlaceholder": "例：毎日のリポジトリチェック",
   "plans.instructionsPlaceholder": "各実行時に Agent が確認・更新・要約すべき内容を記述…",
@@ -7855,6 +7853,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "hostAccess.cap.worktreesDesc": "Git Worktree の作成、比較、マージ、削除をリモートから許可します。",
   "host.invite.presetPhoneFull": "自分のデバイス · フルアクセス",
   "host.invite.presetPhoneFullDesc": "フルアクセス: 日常作業、リモート画面操作、Host 間ディスパッチ、Host 管理",
+  "pair.qr.localTitle": "このコンピューターでブラウザーをペアリング",
   "pair.qr.title": "ブラウザー＆LAN QR ペアリング",
   "pair.qr.sub":
     "ワンタイムペアリングリンクを生成し、同じネットワーク上のスマートフォンまたはブラウザーからスキャンします。",
@@ -11384,7 +11383,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.invite.showQrToggle": "代わりに QR コードを表示",
   "pair.step1Title": "コンピューターで「設定 › デバイスのペアリング」を開く",
   "pair.step1Desc":
-    "「同一ネットワークのブラウザー QR で直接接続」を開くと、ペアリングコード、リンク、QR コードが表示されます。",
+    "「ブラウザー用 QR を表示」、次に「ペアリング用 QR を生成」を選ぶと、コードとリンクが表示されます。",
   "pair.cliToggle": "またはターミナルからコードを取得",
   "pair.httpPasteHint": "クリップボードボタンは HTTPS が必要です — 入力欄を長押しして直接貼り付けてください。",
   "pair.fallbackManual": "ペアリングコードを手動で入力",
@@ -11427,8 +11426,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "library.empty.foundTitle": "ローカル Agent で {count} 件の項目が見つかりました",
   "library.empty.foundBody": "既存の設定を Ramulus に取り込んで Agent 間で管理・同期したり、新しく追加したりできます。",
   "library.empty.builtinOnlyTitle": "カスタム Skill はまだありません",
-  "library.empty.builtinOnlyBody":
-    "以下で {count} 件の内蔵 Ramulus Skill をすぐに利用できます。マーケットを探すか、独自の Skill を作成してください。",
+  "library.empty.builtinOnlyBody": "下に {count} 件の組み込みスキルがあります。",
   "library.byAgent.disableForAgent": "{agent} で無効化",
   "library.byAgent.allKinds": "すべて",
   "library.byAgent.switchToItems": "項目別に表示",
@@ -12181,7 +12179,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "ビジュアルと自動化",
   "draft.builtins.group.workflow": "協調とワークフロー",
   "draft.builtins.group.core": "ワークスペースとコア",
-  "library.builtin.enabledCount": "{enabled} / {total} 有効",
+  "library.builtin.enabledCount": "汎用 {enabled}/{total} 有効",
+  "library.builtin.companionCount": "コンパニオン専用 {count}",
   "library.builtin.allOffTag": "オフ",
   "library.builtin.masterToggle": "組み込み Skill",
   "context.builtinOff": "オフ",

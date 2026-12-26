@@ -33,7 +33,7 @@ interface QuickKeyItem {
   hotkey?: string[];
 }
 
-function getModifierGlyphs(os: RemoteOsKind): readonly ModifierGlyphItem[] {
+export function getModifierGlyphs(os: RemoteOsKind): readonly ModifierGlyphItem[] {
   if (os === "windows") {
     return [
       { key: "ctrl", glyph: "Ctrl", label: "Control" },

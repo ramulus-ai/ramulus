@@ -5262,9 +5262,6 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Autoriser les Agents du Host associé à déléguer des sous-agents et des Worktrees dans les espaces de travail autorisés",
   "host.allowRelay.desc": "Basculer vers Relay lorsque le LAN et Tailscale sont injoignables",
-  "plans.whatSub":
-    "Choisissez l’espace de travail, la configuration de l’Agent et le prompt exécutés à chaque lancement.",
-  "plans.whenSub": "Choisissez la fréquence d’exécution et vérifiez les prochains horaires planifiés.",
   "plans.executionGroup": "Paramètres d’exécution",
   "plans.namePlaceholder": "ex. Contrôle quotidien du dépôt",
   "plans.instructionsPlaceholder":
@@ -8075,6 +8072,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "Mon appareil · Complet",
   "host.invite.presetPhoneFullDesc":
     "Accès complet : travail quotidien, écran à distance, délégation inter-Host et administration du Host",
+  "pair.qr.localTitle": "Appairer un navigateur sur cet ordinateur",
   "pair.qr.title": "Appairage QR par navigateur et LAN",
   "pair.qr.sub":
     "Générez un lien d’appairage à usage unique et scannez-le depuis un téléphone ou un navigateur sur votre réseau.",
@@ -11693,7 +11691,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Sur l’autre ordinateur, ouvrez Paramètres › Host et connexions › Connecter un Host distant et collez ce code.",
   "host.invite.showQrToggle": "Afficher plutôt le code QR",
   "pair.step1Title": "Ouvrez Paramètres › Appairage d’appareils sur votre ordinateur",
-  "pair.step1Desc": "Ouvrez QR code direct par navigateur pour voir le code d’appairage, le lien et le code QR.",
+  "pair.step1Desc":
+    "Choisissez « Afficher le QR navigateur », puis « Générer le QR d’appairage » pour obtenir le code et le lien.",
   "pair.cliToggle": "Ou obtenez un code depuis le terminal",
   "pair.httpPasteHint":
     "Le bouton Presse-papiers nécessite HTTPS — appuyez longuement sur le champ pour coller directement.",
@@ -11739,8 +11738,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Importez les configurations existantes dans Ramulus pour les gérer et les synchroniser entre Agents, ou ajoutez-en une nouvelle.",
   "library.empty.builtinOnlyTitle": "Aucun Skill personnalisé pour l’instant",
-  "library.empty.builtinOnlyBody":
-    "{count} Skills Ramulus intégrés sont prêts ci-dessous. Parcourez le Marché ou créez les vôtres.",
+  "library.empty.builtinOnlyBody": "Les {count} Skills intégrées figurent ci-dessous.",
   "library.byAgent.disableForAgent": "Désactiver pour {agent}",
   "library.byAgent.allKinds": "Tout",
   "library.byAgent.switchToItems": "Parcourir par élément",
@@ -12513,7 +12511,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Visuel et automatisation",
   "draft.builtins.group.workflow": "Collaboration et flux",
   "draft.builtins.group.core": "Espace de travail et base",
-  "library.builtin.enabledCount": "{enabled} / {total} actifs",
+  "library.builtin.enabledCount": "Générales {enabled}/{total} actives",
+  "library.builtin.companionCount": "Compagnon uniquement {count}",
   "library.builtin.allOffTag": "Désact.",
   "library.builtin.masterToggle": "Skills intégrés",
   "context.builtinOff": "Désact.",

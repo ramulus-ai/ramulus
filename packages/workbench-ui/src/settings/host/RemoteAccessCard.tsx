@@ -68,11 +68,11 @@ function isVirtualProxyHost(hostname: string): boolean {
 function classifyOrigin(url: string, status: RemoteAccessStatus | null): CandidateOriginKind {
   const cleanTs = status?.config.tailscaleOrigin?.trim().replace(/\/+$/, "");
   const cleanLan = status?.config.lanOrigin?.trim().replace(/\/+$/, "");
-  if (cleanTs && url === cleanTs) return "tailscale";
-  if (cleanLan && url === cleanLan) return "lan";
   try {
     const { hostname } = new URL(url);
     if (isLoopbackHost(hostname)) return "local";
+    if (cleanTs && url === cleanTs) return "tailscale";
+    if (cleanLan && url === cleanLan) return "lan";
     if (hostname.endsWith(".ts.net") || /^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\./.test(hostname)) {
       return "tailscale";
     }
@@ -578,8 +578,7 @@ export function WebLanQrPairCard() {
       (connecting || (effectiveLive && (remoteRes.loading || !live))),
   );
   const resolvingOrigins = awaitingRemoteStatus && !hasReachableOrigin;
-  const onlyLocalOrigin =
-    !awaitingRemoteStatus && effectiveLive && origins.length > 0 && origins.every((item) => item.kind === "local");
+  const onlyLocalOrigin = !resolvingOrigins && origins.length > 0 && !hasReachableOrigin;
 
   useEffect(() => {
     const firstOrigin = origins[0];
@@ -673,7 +672,7 @@ export function WebLanQrPairCard() {
   };
 
   return (
-    <SetSection setting="set.peers.cmd" title={t("pair.qr.title")}>
+    <SetSection setting="set.peers.cmd" title={t(onlyLocalOrigin ? "pair.qr.localTitle" : "pair.qr.title")}>
       <div className="remote-qr-pair-body">
         {resolvingOrigins ? (
           <div className="remote-origin-picker">
@@ -686,8 +685,11 @@ export function WebLanQrPairCard() {
           </div>
         ) : origins.length > 0 ? (
           <div className="remote-origin-picker">
-            <span className="lbl">{t("pair.qr.selectUrl")}</span>
-            <fieldset className="remote-origin-pills" aria-label={t("pair.qr.selectUrl")}>
+            <span className="lbl">{t(onlyLocalOrigin ? "set.host.address" : "pair.qr.selectUrl")}</span>
+            <fieldset
+              className="remote-origin-pills"
+              aria-label={t(onlyLocalOrigin ? "set.host.address" : "pair.qr.selectUrl")}
+            >
               {origins.map((origin) => {
                 const selected = activeOrigin === origin.url;
                 return (
@@ -722,7 +724,7 @@ export function WebLanQrPairCard() {
           <div className="notice att remote-qr-origin-note">
             <Icon name="info" cls="xs" />
             <span>{t("pair.qr.localOnlyHint")}</span>
-            {client.updateRemoteAccess ? (
+            {client.updateRemoteAccess && effectiveLive ? (
               <button
                 type="button"
                 className="btn xs primary"
@@ -742,18 +744,20 @@ export function WebLanQrPairCard() {
         ) : null}
 
         {pairCode && pairUrl ? (
-          <div className="remote-qr-stage">
-            <div className={`remote-qr-plate${isExpired ? " is-expired" : ""}`}>
-              <div className="remote-qr-frame">
-                <QrCode value={pairUrl} size={172} label={t("pair.qr.caption")} />
-                {isExpired ? (
-                  <div className="remote-qr-expired-veil">
-                    <span className="set-status err">{t("host.invite.expiredBadge")}</span>
-                  </div>
-                ) : null}
+          <div className={hasReachableOrigin ? "remote-qr-stage" : undefined}>
+            {hasReachableOrigin ? (
+              <div className={`remote-qr-plate${isExpired ? " is-expired" : ""}`}>
+                <div className="remote-qr-frame">
+                  <QrCode value={pairUrl} size={172} label={t("pair.qr.caption")} />
+                  {isExpired ? (
+                    <div className="remote-qr-expired-veil">
+                      <span className="set-status err">{t("host.invite.expiredBadge")}</span>
+                    </div>
+                  ) : null}
+                </div>
+                <span className="qr-caption">{t("pair.qr.caption")}</span>
               </div>
-              <span className="qr-caption">{t("pair.qr.caption")}</span>
-            </div>
+            ) : null}
             <div className="remote-qr-meta">
               <div className="remote-qr-badges">
                 <span className={`set-status ${ttlTone} num`}>
@@ -801,6 +805,7 @@ export function WebLanQrPairCard() {
                 <button
                   type="button"
                   className={`btn sm${isExpired ? " primary" : ""}`}
+                  data-setting-focus=""
                   disabled={busy || !effectiveLive}
                   aria-busy={busy || undefined}
                   onClick={() => void generatePairCode()}
@@ -817,18 +822,19 @@ export function WebLanQrPairCard() {
               <Icon name="link" cls="sm" />
             </span>
             <div className="remote-qr-ready-copy">
-              <b>{t("pair.qr.readyTitle")}</b>
-              <span className="set-sub">{t("pair.qr.readySub")}</span>
+              <b>{t(onlyLocalOrigin ? "pair.qr.codeLabel" : "pair.qr.readyTitle")}</b>
+              {!onlyLocalOrigin ? <span className="set-sub">{t("pair.qr.readySub")}</span> : null}
             </div>
             <button
               type="button"
-              className="btn sm primary"
+              className={onlyLocalOrigin ? "btn sm" : "btn sm primary"}
+              data-setting-focus=""
               disabled={busy || !effectiveLive || resolvingOrigins || origins.length === 0}
               aria-busy={busy || undefined}
               onClick={() => void generatePairCode()}
             >
               {busy ? <span className="spin" aria-hidden="true" /> : <Icon name="link" cls="xs" />}
-              <span>{busy ? t("pair.qr.generating") : t("pair.qr.generate")}</span>
+              <span>{busy ? t("pair.qr.generating") : t(onlyLocalOrigin ? "set.peers.cmd" : "pair.qr.generate")}</span>
             </button>
           </div>
         )}

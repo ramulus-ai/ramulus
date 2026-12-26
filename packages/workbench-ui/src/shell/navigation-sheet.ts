@@ -102,12 +102,17 @@ export function useNavigationSheet(
         (!state.sheet && !state.rightSheet) ||
         state.settings ||
         state.palette ||
+        event.isComposing ||
+        event.keyCode === 229 ||
         event.defaultPrevented ||
         overlays.hasOverlay()
       ) {
         return;
       }
       if (event.key === "Escape") {
+        // SidebarFilter owns the first Escape while it has a query.
+        const target = event.target;
+        if (target instanceof HTMLInputElement && target.value && target.closest(".sb-filter")) return;
         event.preventDefault();
         event.stopPropagation();
         state.set(() => ({ sheet: false, rightSheet: false, browsing: null }));

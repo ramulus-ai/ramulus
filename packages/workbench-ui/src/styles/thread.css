@@ -1328,11 +1328,10 @@ button.inline-material:active {
   color: var(--brand-accent);
 }
 .message-material[data-status="pending"],
-.draft-material[data-status="pending"] {
+.draft-material[data-status="uploading"] {
   opacity: 0.6;
 }
-.message-material[data-status="failed"],
-.draft-material[data-status="failed"] {
+.message-material[data-status="failed"] {
   border-color: color-mix(in oklab, var(--status-error) 45%, var(--border));
 }
 
@@ -1396,6 +1395,13 @@ button.inline-material:active {
     border-color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
     background var(--motion-feedback) var(--ease-standard);
+}
+.draft-material:not(.is-image)[data-status="error"] {
+  border-color: color-mix(in oklab, var(--status-error) 55%, var(--border));
+}
+.draft-material[data-status="error"] :is(.material-symbol, .material-error) {
+  flex: none;
+  color: var(--status-error);
 }
 @keyframes draft-chip-pulse {
   0% {
@@ -7918,7 +7924,34 @@ section[data-activity] {
   padding-top: 6px;
   border-top: 1px solid var(--glass-divider);
 }
-.tpk-foot-btn {
+.ap-foot,
+.pp-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--glass-divider);
+}
+.ap-foot-pill,
+.pp-foot-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--text) 6%, transparent);
+  color: var(--secondary);
+  font-size: var(--text-micro);
+  font-weight: 500;
+  white-space: nowrap;
+  flex: none;
+}
+.tpk-foot-btn,
+.ap-foot-btn,
+.pp-foot-btn {
   display: flex;
   align-items: center;
   gap: 8px;
@@ -7934,25 +7967,33 @@ section[data-activity] {
     background var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.tpk-foot-btn .i:last-child {
+.tpk-foot-btn .i:last-child,
+.ap-foot-btn .i:last-child,
+.pp-foot-chev {
   margin-left: auto;
   opacity: 0.65;
   transition:
     transform var(--motion-feedback) var(--ease-standard),
     opacity var(--motion-feedback) var(--ease-standard);
 }
-.tpk-foot-btn:focus-visible {
+.tpk-foot-btn:focus-visible,
+.ap-foot-btn:focus-visible,
+.pp-foot-btn:focus-visible {
   background: var(--hover);
   color: var(--text);
   outline: none;
   box-shadow: inset 0 0 0 2px var(--focus);
 }
 @media (hover: hover) and (pointer: fine) {
-  .tpk-foot-btn:hover {
+  .tpk-foot-btn:hover,
+  .ap-foot-btn:hover,
+  .pp-foot-btn:hover {
     background: var(--hover);
     color: var(--text);
   }
-  .tpk-foot-btn:hover .i:last-child {
+  .tpk-foot-btn:hover .i:last-child,
+  .ap-foot-btn:hover .i:last-child,
+  .pp-foot-btn:hover .pp-foot-chev {
     opacity: 1;
     transform: translateX(2px);
   }
@@ -9805,68 +9846,6 @@ button.fv-wt-pill:active {
   line-height: 1.45;
   color: var(--secondary);
 }
-.ap-foot {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--glass-divider);
-}
-.ap-foot-pill {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 6%, transparent);
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  font-weight: 500;
-  white-space: nowrap;
-  flex: none;
-}
-.ap-foot-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 32px;
-  padding: 5px 9px;
-  border-radius: var(--radius-nav);
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--secondary);
-  text-align: left;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
-}
-.ap-foot-btn .i:last-child {
-  margin-left: auto;
-  opacity: 0.65;
-  transition:
-    transform var(--motion-feedback) var(--ease-standard),
-    opacity var(--motion-feedback) var(--ease-standard);
-}
-.ap-foot-btn:focus-visible {
-  background: var(--hover);
-  color: var(--text);
-  outline: none;
-  box-shadow: inset 0 0 0 2px var(--focus);
-}
-@media (hover: hover) and (pointer: fine) {
-  .ap-foot-btn:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .ap-foot-btn:hover .i:last-child {
-    opacity: 1;
-    transform: translateX(2px);
-  }
-}
 
 /* ── Tier-4 Frosted Glass Permission Picker (.pop.perm-picker) ────────────── */
 .pop.perm-picker {
@@ -10101,71 +10080,9 @@ button.fv-wt-pill:active {
   flex: none;
   color: inherit;
 }
-.pp-foot {
-  flex: none;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--glass-divider);
-}
-.pp-foot-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 32px;
-  padding: 5px 9px;
-  border-radius: var(--radius-nav);
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--secondary);
-  text-align: left;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
-}
 .pp-foot-btn .i {
   color: inherit;
   flex: none;
-}
-.pp-foot-pill {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 6%, transparent);
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  font-weight: 500;
-  white-space: nowrap;
-  flex: none;
-}
-.pp-foot-chev {
-  margin-left: auto;
-  opacity: 0.65;
-  transition:
-    transform var(--motion-feedback) var(--ease-standard),
-    opacity var(--motion-feedback) var(--ease-standard);
-}
-.pp-foot-btn:focus-visible {
-  background: var(--hover);
-  color: var(--text);
-  outline: none;
-  box-shadow: inset 0 0 0 2px var(--focus);
-}
-@media (hover: hover) and (pointer: fine) {
-  .pp-foot-btn:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-  .pp-foot-btn:hover .pp-foot-chev {
-    opacity: 1;
-    transform: translateX(2px);
-  }
 }
 
 /* ── Tier-4 Frosted Glass Attach & Insert Popover (.pop.attach-pop) ───────── */
@@ -12107,7 +12024,7 @@ button.fork-marker-pill:active {
   display: none;
 }
 .ctx-customize-btn .chv {
-  transition: transform var(--motion-fast) var(--ease-expo);
+  transition: transform var(--motion-feedback) var(--ease-expo);
 }
 .ctx-customize-btn .chv.open {
   transform: rotate(90deg);
@@ -13636,6 +13553,23 @@ button.switch-divider-pill:active {
   border-radius: var(--radius-control);
   background: var(--raised);
   border: 1px solid var(--hairline);
+}
+
+@media (max-height: 768px) {
+  .newwrap:has(> .zero-agent-card) {
+    padding-block: 12px;
+  }
+  .newwrap:has(> .zero-agent-card) > :is(.newwrap-mascot, h2) {
+    display: none;
+  }
+  .newwrap > .zero-agent-card {
+    margin: 0 auto 12px;
+    gap: 8px;
+    padding: 12px 14px;
+  }
+  .newwrap .zero-agent-row {
+    padding-block: 4px;
+  }
 }
 .zero-agent-row > .ell {
   flex: 1;

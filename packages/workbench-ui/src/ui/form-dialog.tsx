@@ -4,7 +4,7 @@ import { formatUserError } from "../errors.ts";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useDeviceEnvironment } from "../shell/environment.ts";
-import type { Overlays } from "./overlays.tsx";
+import { type Overlays, useDialogDismiss } from "./overlays.tsx";
 
 interface FieldSpec {
   id: string;
@@ -55,7 +55,9 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
   );
   const [error, setError] = useState<{ field: string; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  useDialogDismiss(busy ? () => true : undefined);
   const set = (id: string, v: string) => {
+    if (busy) return;
     setValues((x) => ({ ...x, [id]: v }));
     if (error?.field === id) setError(null);
   };
@@ -81,6 +83,7 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
   return (
     <form
       className="dlg-form"
+      aria-busy={busy}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -95,6 +98,9 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
             <select
               id={`fd-${f.id}`}
               className="input"
+              disabled={busy}
+              aria-invalid={!!err}
+              aria-describedby={err ? `fd-${f.id}-error` : undefined}
               value={options.some((option) => option.value === values[f.id]) ? values[f.id] : (options[0]?.value ?? "")}
               onChange={(e) => set(f.id, e.target.value)}
             >
@@ -111,7 +117,9 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
               value={values[f.id] ?? ""}
               placeholder={f.placeholder}
               maxLength={f.maxLength}
+              disabled={busy}
               aria-invalid={!!err}
+              aria-describedby={err ? `fd-${f.id}-error` : undefined}
               autoComplete="off"
               // biome-ignore lint/a11y/noAutofocus: desktop keyboard-first dialog entry; gated off on virtual-keyboard devices
               autoFocus={i === 0 && !env.keyboardAware}
@@ -135,6 +143,7 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
                   <button
                     type="button"
                     className="btn sm"
+                    disabled={busy}
                     onClick={async () => {
                       const v = await action.run();
                       if (v) set(f.id, v);
@@ -148,7 +157,7 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
               )}
               {f.help ? <div className="help">{f.help}</div> : null}
               {err ? (
-                <div className="err">
+                <div className="err" role="alert" id={`fd-${f.id}-error`}>
                   <Icon name="info" cls="xs" />
                   {err}
                 </div>
@@ -158,7 +167,7 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
         })}
         {o.extra?.(values)}
         {error?.field === "_" ? (
-          <div className="notice err">
+          <div className="notice err" role="alert">
             <Icon name="info" cls="sm" />
             <div>{error.message}</div>
           </div>
@@ -166,7 +175,7 @@ function FormBody({ o, close }: { o: FormDialogOptions; close: () => void }) {
       </div>
       <div className="dlg-f">
         <span className="sp" />
-        <button type="button" className="btn ghost" onClick={close}>
+        <button type="button" className="btn ghost" disabled={busy} onClick={close}>
           {t("common.cancel")}
         </button>
         <button type="submit" className="btn primary" disabled={busy}>

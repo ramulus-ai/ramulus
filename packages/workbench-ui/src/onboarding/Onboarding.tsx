@@ -8,6 +8,7 @@ import {
   type CapabilityRoutingSettings,
   type CloudUser,
   type CompanionAppearance,
+  type CompanionConfigurePatch,
   DEFAULT_LIBRARY_SETTINGS,
   type DiscoveredLocalService,
   type ExecutorId,
@@ -55,6 +56,7 @@ import { canManageAgentAuth } from "../settings/agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
 import { HostNetworkGuide, HostQrCameraViewfinder, PairHostFlow } from "../settings/host/HostConnections.tsx";
+import { useBrowserQrScanner } from "../settings/host/use-browser-qr-scanner.ts";
 import { useCssZoom, useFormTier, useShell, useViewport } from "../shell/context.ts";
 import {
   buildDeviceEnvironment,
@@ -91,7 +93,7 @@ import { glassPatch, glassPreset } from "../theme-chrome.ts";
 import { resolveThemeSelection, type ThemeTransitionPatch, transitionThemePrefs } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { buildLanguageMenuItems, LanguagePickerTrigger } from "../ui/LanguagePicker.tsx";
-import { canUseBrowserCameraQrScanner, decodeQrFromVideoFrame } from "../ui/qr-decode.ts";
+import { canUseBrowserCameraQrScanner } from "../ui/qr-decode.ts";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { archetypeIcon, archetypeLabel, openLibrarySection, ROLE_ARCHETYPES } from "../workbench/DraftOrchPickers.tsx";
@@ -287,10 +289,6 @@ export function Onboarding() {
   const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairSuccess, setPairSuccess] = useState<string | null>(null);
-  const [webCamOpen, setWebCamOpen] = useState(false);
-  const webCamVideoRef = useRef<HTMLVideoElement>(null);
-  const webCamStreamRef = useRef<MediaStream | null>(null);
-  const webCamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Local companion customization draft synced to Host via `companion.configure`
   const [companionConfiguredInFlow, setCompanionConfiguredInFlow] = useState(companionSummary.configured);
@@ -344,7 +342,11 @@ export function Onboarding() {
         selectedSpecies.id === companionSummary.appearance.speciesId
           ? companionSummary.appearance.accessoryId
           : selectedSpecies.defaultAccessoryId,
-      customCoatColor: null,
+      customCoatColor:
+        selectedSpecies.id === companionSummary.appearance.speciesId &&
+        colorwayId === companionSummary.appearance.colorwayId
+          ? companionSummary.appearance.customCoatColor
+          : null,
       customImage:
         selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
       customImageKind:
@@ -519,26 +521,22 @@ export function Onboarding() {
     [api.host, api.platform, api.ui, pairBusy, t],
   );
 
-  const stopWebCam = useCallback(() => {
-    if (webCamTimerRef.current !== null) {
-      clearInterval(webCamTimerRef.current);
-      webCamTimerRef.current = null;
-    }
-    if (webCamStreamRef.current) {
-      for (const track of webCamStreamRef.current.getTracks()) track.stop();
-      webCamStreamRef.current = null;
-    }
-    if (webCamVideoRef.current) {
-      webCamVideoRef.current.srcObject = null;
-    }
-    setWebCamOpen(false);
-  }, []);
-
-  useEffect(() => {
-    if (step.id !== "connect" && webCamOpen) stopWebCam();
-  }, [step.id, stopWebCam, webCamOpen]);
-
-  useEffect(() => () => stopWebCam(), [stopWebCam]);
+  const {
+    open: webCamOpen,
+    start: startWebCam,
+    stop: stopWebCam,
+    videoRef: webCamVideoRef,
+  } = useBrowserQrScanner(
+    step.id === "connect" && !hasRemoteHosts && (!isHostConnected || connectShowForm) && !pairBusy,
+    (value) => {
+      setInviteInput(value);
+      void redeemBrowserPairing(value);
+    },
+    (err) => {
+      setPairError(formatUserError(err, t));
+      triggerHaptic(api.platform, api.ui, "error");
+    },
+  );
 
   const handleScanQr = useCallback(async () => {
     if (pairBusy) return;
@@ -569,43 +567,8 @@ export function Onboarding() {
         }
       }
     }
-    if (!canUseBrowserCameraQrScanner()) return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      if (!mountedRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      webCamStreamRef.current = stream;
-      setWebCamOpen(true);
-      requestAnimationFrame(() => {
-        const video = webCamVideoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-      });
-      webCamTimerRef.current = setInterval(() => {
-        const video = webCamVideoRef.current;
-        if (!video || video.readyState < 2) return;
-        void decodeQrFromVideoFrame(video)
-          .then((rawValue) => {
-            if (!rawValue || !mountedRef.current) return;
-            stopWebCam();
-            setInviteInput(rawValue);
-            void redeemBrowserPairing(rawValue);
-          })
-          .catch(() => {});
-      }, 280);
-    } catch (err) {
-      stopWebCam();
-      if (!mountedRef.current) return;
-      setPairError(formatUserError(err, t));
-      triggerHaptic(api.platform, api.ui, "error");
-    }
-  }, [api.platform, api.ui, pairBusy, redeemBrowserPairing, stopWebCam, t]);
+    if (canUseBrowserCameraQrScanner()) startWebCam();
+  }, [api.platform, api.ui, pairBusy, redeemBrowserPairing, startWebCam, t]);
 
   useEffect(() => {
     if (!isTouchProfile) return;
@@ -621,7 +584,10 @@ export function Onboarding() {
   }, [goToStep, isTouchProfile]);
 
   const syncCompanion = useCallback(
-    async (next: { enabled: boolean; species: string; colorway: string; name: string }) => {
+    async (
+      next: { enabled: boolean; species: string; colorway: string; name: string },
+      edit: "defaults" | "name" | "species" | "colorway" | "enabled",
+    ) => {
       if (!connected) return;
       const sp = getCompanionSpecies(next.species);
       const basePersona = defaultPersonaForSpecies(sp.id, companionSummary.locale);
@@ -671,33 +637,45 @@ export function Onboarding() {
         }
         return;
       }
-      setCompanionSyncState("saving");
-      const outcome = await configure(targetCompanionId, {
-        configured: true,
-        appearance: {
+      // A nickname or pause must never replace a custom portrait, greeting or rules.
+      const patch: CompanionConfigurePatch = {};
+      if (!companionSummary.configured && next.enabled) patch.configured = true;
+      if (edit === "name" || edit === "species") {
+        if (cleanName !== (companionPersona?.name ?? companionSummary.name)) patch.persona = { name: cleanName };
+      }
+      if (edit === "species" && sp.id !== companionSummary.appearance.speciesId) {
+        const previous = getCompanionSpecies(companionSummary.appearance.speciesId);
+        const greeting = companionPersona?.greeting;
+        if (
+          greeting !== undefined &&
+          (!greeting.trim() ||
+            greeting === previous.defaultPersona["zh-CN"].greeting ||
+            greeting === previous.defaultPersona.en.greeting)
+        ) {
+          patch.persona = { ...patch.persona, greeting: basePersona.greeting.replace(basePersona.name, cleanName) };
+        }
+        patch.appearance = {
           speciesId: sp.id,
           colorwayId: next.colorway,
-          accessoryId:
-            sp.id === companionSummary.appearance.speciesId
-              ? companionSummary.appearance.accessoryId
-              : sp.defaultAccessoryId,
+          accessoryId: sp.defaultAccessoryId,
+          accessoryIds: sp.defaultAccessoryId === "none" ? [] : [sp.defaultAccessoryId],
           customCoatColor: null,
-          customImage: sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-          customImageKind:
-            sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
-        },
-        persona: {
-          name: cleanName,
-          tone: companionPersona?.tone || basePersona.tone,
-          greeting: basePersona.greeting.replace(basePersona.name, cleanName),
-          rules: companionPersona?.rules.length ? companionPersona.rules : basePersona.rules,
-        },
-      });
-      if (!outcome.error && next.enabled !== companionSummary.enabled) {
-        await (next.enabled ? resumeCompanion(targetCompanionId) : pauseCompanion(targetCompanionId));
+          customImage: null,
+          customImageKind: null,
+        };
+      } else if (edit === "colorway" && next.colorway !== companionSummary.appearance.colorwayId) {
+        patch.appearance = { colorwayId: next.colorway, customCoatColor: null };
+      }
+      const changeEnabled = edit !== "name" && next.enabled !== companionSummary.enabled;
+      if (!Object.keys(patch).length && !changeEnabled) return;
+      setCompanionSyncState("saving");
+      let outcome = Object.keys(patch).length ? await configure(targetCompanionId, patch) : null;
+      if (!outcome?.error && changeEnabled) {
+        outcome = await (next.enabled ? resumeCompanion(targetCompanionId) : pauseCompanion(targetCompanionId));
+        if (outcome.error && mountedRef.current) setCompanionEnabled(companionSummary.enabled);
       }
       if (!mountedRef.current) return;
-      if (!outcome.error) {
+      if (!outcome?.error) {
         setCompanionSyncState("saved");
         if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
         savedTimerRef.current = setTimeout(() => {
@@ -716,6 +694,8 @@ export function Onboarding() {
       companionPersona,
       companionSummary.appearance,
       companionSummary.enabled,
+      companionSummary.configured,
+      companionSummary.name,
       companionSummary.locale,
       companionSummary.companion?.companionId,
       companionSummary.primaryCompanion?.companionId,
@@ -728,7 +708,10 @@ export function Onboarding() {
     setCompanionConfiguredInFlow(true);
     if (!companionSummary.configured && !companionDirtyRef.current) {
       companionDirtyRef.current = true;
-      void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+      void syncCompanion(
+        { enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName },
+        "defaults",
+      );
     }
   };
 
@@ -748,7 +731,7 @@ export function Onboarding() {
     setColorwayId(nextColorway);
     setCompanionName(nextName);
     setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: sp.id, colorway: nextColorway, name: nextName });
+    void syncCompanion({ enabled: true, species: sp.id, colorway: nextColorway, name: nextName }, "species");
   };
 
   const selectColorway = (nextColorwayId: string) => {
@@ -758,7 +741,10 @@ export function Onboarding() {
     hapticSelection();
     setColorwayId(nextColorwayId);
     setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: speciesId, colorway: nextColorwayId, name: companionName });
+    void syncCompanion(
+      { enabled: true, species: speciesId, colorway: nextColorwayId, name: companionName },
+      "colorway",
+    );
   };
 
   const toggleCompanionEnabled = () => {
@@ -767,7 +753,7 @@ export function Onboarding() {
     const next = !companionEnabled;
     if (next) setCompanionConfiguredInFlow(true);
     setCompanionEnabled(next);
-    void syncCompanion({ enabled: next, species: speciesId, colorway: colorwayId, name: companionName });
+    void syncCompanion({ enabled: next, species: speciesId, colorway: colorwayId, name: companionName }, "enabled");
   };
 
   const handleCompanionNameChange = (value: string) => {
@@ -776,9 +762,13 @@ export function Onboarding() {
   };
 
   const commitCompanionName = () => {
+    if (companionName.trim() === (companionPersona?.name ?? companionSummary.name)) return;
     companionDirtyRef.current = true;
     setCompanionConfiguredInFlow(true);
-    void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+    void syncCompanion(
+      { enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName },
+      "name",
+    );
   };
 
   const refreshExecutors = async () => {
@@ -1638,7 +1628,7 @@ function ConnectStep({
                   <button
                     type="button"
                     className="host-scan-hero ob-connect-scan"
-                    disabled={pairBusy}
+                    disabled={pairBusy || webCamOpen}
                     onClick={onScanQr}
                   >
                     <span className="host-scan-hero-ic" aria-hidden="true">
@@ -1673,6 +1663,7 @@ function ConnectStep({
                         spellCheck={false}
                         enterKeyHint="go"
                         disabled={pairBusy}
+                        onFocus={onCloseWebCam}
                         onChange={(e) => onInviteChange(e.target.value)}
                       />
                       <button

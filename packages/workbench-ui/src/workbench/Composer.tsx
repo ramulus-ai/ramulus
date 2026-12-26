@@ -282,6 +282,8 @@ export interface ComposerProps {
     action?: { label: string; run: () => void };
   } | null;
   newDraft?: boolean;
+  /** The surrounding setup card already offers installation or sign-in. */
+  readinessExplained?: boolean;
   startLabel?: string;
   contextUsage?: Agent["lastContextUsage"];
   isolatedProfileName?: string | null;
@@ -391,6 +393,13 @@ const EMPTY_TOKENS: Mention[] = [];
 const EMPTY_CHANGES: ChangedFile[] = [];
 const EMPTY_AGENTS: readonly Agent[] = [];
 const EMPTY_WORKSPACES: readonly Workspace[] = [];
+
+function draftMaterialStatus(material: DraftMaterial, imageInput: boolean) {
+  if (material.kind === "image" || material.kind === "file") return material.status;
+  if (material.kind !== "capture") return "ready";
+  if (material.error) return "error";
+  return !material.ref && material.localUrl?.startsWith("data:image/") && imageInput ? "uploading" : "ready";
+}
 
 function sameMentionTokens(a: readonly Mention[], b: readonly Mention[]): boolean {
   if (a === b) return true;
@@ -615,7 +624,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const gates = composerGates(exec, { running: p.running, accountProfile: p.accountProfile });
   const probing = exec?.readiness.status === "probing";
   const showProbe = useDelayedPending(probing);
-  const showReadiness = !gates.send.enabled && !!exec && (!probing || showProbe);
+  const setupVisible =
+    p.readinessExplained && (exec?.readiness.status === "not-installed" || exec?.readiness.status === "needs-login");
+  const showReadiness = !gates.send.enabled && !!exec && !setupVisible && (!probing || showProbe);
   // Preserve the stored selection (including native nulls). Catalog values are presentation only.
   const selection = p.current ?? prefs;
   const model = resolveModel(exec, selection.model, selection.effort);
@@ -777,27 +788,16 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       : liveSessionsForEntry(s.computerSessions, { workspaceId: p.workspaceId, agentId: p.agentId }).length,
   );
 
-  const liveGitChangedFiles = useHostTree((s) =>
-    hashOrAtOpen
-      ? p.workspaceId
-        ? (s.changesByWorkspace[p.workspaceId]?.data?.files ?? EMPTY_CHANGES)
-        : EMPTY_CHANGES
-      : null,
+  const canReadChanges = Boolean(currentWsObj?.git && !currentWsObj.unavailable);
+  const changes = useHostTree((s) =>
+    hashOrAtOpen && canReadChanges ? s.changesByWorkspace[p.workspaceId] : undefined,
   );
-  const lastGitChangedRef = useRef(EMPTY_CHANGES);
-  if (liveGitChangedFiles !== null) lastGitChangedRef.current = liveGitChangedFiles;
-  const gitChangedFiles = hashOrAtOpen ? (liveGitChangedFiles ?? lastGitChangedRef.current) : EMPTY_CHANGES;
-
-  const changesLoadedForWs = useHostTree((s) => {
-    if (!hashOrAtOpen) return false;
-    const changes = p.workspaceId ? s.changesByWorkspace[p.workspaceId] : undefined;
-    return !!changes && (changes.data !== null || changes.pending);
-  });
+  const gitChangedFiles = changes?.data?.files ?? EMPTY_CHANGES;
   useEffect(() => {
-    if (hashOrAtOpen && p.workspaceId && !changesLoadedForWs) {
-      void api.host.loadWorkspaceChanges?.(p.workspaceId);
+    if (hashOrAtOpen && canReadChanges && submission.live && !changes) {
+      api.host.loadWorkspaceChanges?.(p.workspaceId);
     }
-  }, [api.host, changesLoadedForWs, hashOrAtOpen, p.workspaceId]);
+  }, [api.host, canReadChanges, changes, hashOrAtOpen, p.workspaceId, submission.live]);
 
   const slash = useSlashCommands(
     p.workspaceId,
@@ -983,18 +983,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable);
   const touchMentionOver = !hardBlocked && touchDropLabel !== null;
   const dragOver = dragOverKind !== null || touchMentionOver;
-  const hasUploading = materials.some(
-    (m) =>
-      ((m.kind === "image" || m.kind === "file") && m.status === "uploading") ||
-      (m.kind === "capture" &&
-        !m.ref &&
-        !m.error &&
-        !!m.localUrl?.startsWith("data:image/") &&
-        gates.imageInput.enabled),
-  );
-  const hasUploadErr = materials.some((m) =>
-    m.kind === "capture" ? Boolean(m.error) : (m.kind === "image" || m.kind === "file") && m.status === "error",
-  );
+  const hasUploading = materials.some((m) => draftMaterialStatus(m, gates.imageInput.enabled) === "uploading");
+  const hasUploadErr = materials.some((m) => draftMaterialStatus(m, gates.imageInput.enabled) === "error");
   const hasUnrecoverableUploadErr = materials.some((m) =>
     m.kind === "capture"
       ? Boolean(m.error)
@@ -1557,6 +1547,24 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     setTrigger(null);
   };
 
+  const openContext = (range?: ComposerTrigger) => {
+    // A navigation command can precede an unfinished draft. Keep the rest of the document intact.
+    if (range) {
+      const to = range.to + (draft[range.to - 1] === " " ? 1 : 0);
+      editorRef.current?.insertText("", { from: range.from, to });
+    } else {
+      const remaining = draft.replace(/^\s*\/\S+ ?/, "");
+      const tokens = leadingCmd ? editorMentions.slice(1) : editorMentions;
+      setDraft(remaining, tokens);
+      setLeadingCmd(null);
+    }
+    setTrigger(null);
+    api.openTab(contextKey(p.agentId ?? p.workspaceId), {
+      dest: "workbench",
+      beside: p.paneId ? { paneId: p.paneId } : true,
+    });
+  };
+
   // ── Shared Multi-Host Voice Dictation (Host offline Sherpa/Whisper STT + Web fallback) ──
   const appendDictatedText = useCallback(
     (incoming: string) => {
@@ -1745,24 +1753,24 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           clearComposerDraft();
           if (hit) {
             const matchedOpt = exec?.readiness.models.find((m) => m.id === hit.modelId);
-            if (exec && matchedOpt) {
-              const tier = resolveModelSwitchTier({
-                prefs: readComposerMemory(api, p.workspaceId),
-                exec,
-                nextModel: matchedOpt,
-                currentModelId: selection.model,
-                currentEffort: selection.effort,
-                currentFast: fastActive,
-                workspaceId: p.workspaceId,
-              });
-              await configure({
-                model: hit.modelId,
-                effort: tier.effort,
-                ...(exec.capabilities.fastTier ? { fast: tier.fast } : {}),
-              });
-            } else {
-              await configure({ model: hit.modelId, effort: hit.defaultEffort });
-            }
+            const tier =
+              exec && matchedOpt
+                ? resolveModelSwitchTier({
+                    prefs: readComposerMemory(api, p.workspaceId),
+                    exec,
+                    nextModel: matchedOpt,
+                    currentModelId: selection.model,
+                    currentEffort: selection.effort,
+                    currentFast: fastActive,
+                    workspaceId: p.workspaceId,
+                  })
+                : null;
+            const changed = await configure({
+              model: hit.modelId,
+              effort: tier ? tier.effort : hit.defaultEffort,
+              ...(tier && exec?.capabilities.fastTier ? { fast: tier.fast } : {}),
+            });
+            if (changed?.error) return;
             api.overlays.toast(t("composer.slash.modelSwitched", { label: hit.label }), { kind: "ok" });
           } else {
             requestAnimationFrame(() =>
@@ -1810,7 +1818,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           const nextFast = parseFastArg(args, fastActive);
           clearComposerDraft();
           if (nextFast !== null) {
-            await configure({ fast: nextFast });
+            const changed = await configure({ fast: nextFast });
+            if (changed?.error) return;
             api.overlays.toast(t(nextFast ? "composer.slash.fastOn" : "composer.slash.fastOff"), { kind: "ok" });
           }
           return;
@@ -1840,11 +1849,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           return;
         }
         if (command.uiControl === "context") {
-          clearComposerDraft();
-          api.openTab(contextKey(p.agentId ?? p.workspaceId), {
-            dest: "workbench",
-            beside: p.paneId ? { paneId: p.paneId } : true,
-          });
+          openContext();
           return;
         }
       }
@@ -1937,11 +1942,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           return;
         }
         if (command.uiControl === "context") {
-          clearComposerDraft();
-          api.openTab(contextKey(p.agentId ?? p.workspaceId), {
-            dest: "workbench",
-            beside: p.paneId ? { paneId: p.paneId } : true,
-          });
+          openContext();
           return;
         }
       }
@@ -2140,11 +2141,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       return;
     }
     if (cand.slashCommand?.uiControl === "context") {
-      clearComposerDraft();
-      api.openTab(contextKey(p.agentId ?? p.workspaceId), {
-        dest: "workbench",
-        beside: p.paneId ? { paneId: p.paneId } : true,
-      });
+      openContext(trigger);
       return;
     }
     if (cand.slashCommand?.behavior === "arm_command") {
@@ -2886,8 +2883,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     : mat.kind === "capture"
                       ? "globe"
                       : "clip";
-                const status =
-                  mat.kind === "file" ? mat.status : mat.kind === "capture" && mat.error ? "error" : "ready";
+                const status = draftMaterialStatus(mat, gates.imageInput.enabled);
                 return (
                   <div
                     key={mat.id}
@@ -2898,7 +2894,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                     <button
                       type="button"
                       className="draft-material-open"
-                      aria-haspopup={mat.kind === "snippet" ? "dialog" : undefined}
+                      aria-haspopup={mat.kind === "snippet" ? "dialog" : status === "error" ? "menu" : undefined}
+                      aria-busy={status === "uploading" || undefined}
                       title={
                         mat.kind === "snippet"
                           ? undefined
@@ -2988,7 +2985,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                           (mat.kind === "file" && mat.status === "error") ||
                           (mat.kind === "capture" && mat.error)
                         ) {
-                          const errMsg = mat.error || t("media.loadFailed");
+                          const errMsg = mat.error || t("composer.notSentAttachments");
                           api.overlays.menu(ev.currentTarget, [
                             { group: mat.name },
                             {
@@ -3008,8 +3005,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                       }}
                     >
                       <span className={`material-symbol${isFileSnippet ? " is-file-icon" : ""}`}>
-                        {mat.kind === "file" && mat.status === "uploading" ? (
+                        {status === "uploading" ? (
                           <span className="spin" />
+                        ) : status === "error" ? (
+                          <Icon name="reload" />
                         ) : isFileSnippet ? (
                           <FileIcon name={snippetBaseName} />
                         ) : (
@@ -3017,6 +3016,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         )}
                       </span>
                       <span className="material-name">{isFileSnippet ? snippetBaseName : mat.name}</span>
+                      {status === "error" ? (
+                        <span className="material-error" role="status">
+                          {t("state.failed")} · {t("common.retry")}
+                        </span>
+                      ) : null}
                       {snippetLoc ? (
                         <span className="material-loc num">
                           {snippetLoc}
@@ -3256,6 +3260,22 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               totalAvailable={totalAvailable}
               exec={exec}
               branchName={currentWsObj?.branch ?? null}
+              changesStatus={
+                currentWsObj?.unavailable
+                  ? formatUserError(currentWsObj.unavailable, t)
+                  : !canReadChanges
+                    ? t("changes.noGit")
+                    : changes?.error
+                      ? changes.error
+                      : changes?.data
+                        ? null
+                        : t(submission.live ? "common.loading" : "conn.reconnecting")
+              }
+              onRetryChanges={
+                changes?.error && submission.live
+                  ? () => api.host.loadWorkspaceChanges(p.workspaceId, { force: true })
+                  : undefined
+              }
               filesLoaded={files !== null}
               fileSearchLive={fileSearch.live}
               fileSearchError={fileSearch.error}
@@ -3379,7 +3399,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   editorRef.current?.triggerSymbol("@");
                 }}
                 insertHash={
-                  currentWsObj?.git && !currentWsObj.unavailable
+                  canReadChanges
                     ? () => {
                         dismissedTriggerRef.current = null;
                         editorRef.current?.triggerSymbol("#");

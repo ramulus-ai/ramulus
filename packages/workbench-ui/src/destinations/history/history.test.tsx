@@ -374,6 +374,31 @@ describe("History Destination UI & Fixture Client (M5)", () => {
     expect(screen.queryByRole("button", { name: "Load more history" })).toBeNull();
   });
 
+  it("isolates pending and denied previews when switching sessions in the same pane", async () => {
+    const { fixture, container } = await mountHistory();
+    const { hits } = await fixture.history!.search({ q: "SQLITE_BUSY" });
+    const first = hits.find((hit) => hit.session.agentId === "a-arch-sqlite")!.session;
+    const second = (await fixture.history!.sessions({})).items.find((s) => s.agentId && s.key !== first.key)!;
+    const body = () => container.querySelector(".hist-prev-body");
+    act(() => useHistoryUi.getState().selectPreview(first));
+    await waitFor(() => expect(body()?.textContent).toContain("SQLITE_BUSY"));
+
+    let deny = () => {};
+    vi.spyOn(fixture, "conversation").mockReturnValueOnce(
+      new Promise<never>((_, reject) => {
+        deny = () => reject(new HostRequestError(403, "http_error", "Denied"));
+      }),
+    );
+    act(() => useHistoryUi.getState().selectPreview(second));
+    expect(body()?.getAttribute("data-hist-session")).toBe(second.key);
+    expect(body()?.querySelector('[aria-busy="true"]')).toBeTruthy();
+    expect(body()?.textContent).not.toContain("SQLITE_BUSY");
+    await act(async () => deny());
+    await waitFor(() => expect(body()?.textContent).toContain(translate(i18n, "err.forbidden")));
+    act(() => useHistoryUi.getState().selectPreview(first));
+    expect(body()?.textContent).toContain("SQLITE_BUSY");
+  });
+
   it("reopens a warm Ramulus preview without rereading, keeps it during revalidation, and clears it after denial", async () => {
     const { fixture, host } = await mountHistory();
     const convSpy = vi.spyOn(fixture, "conversation");
@@ -511,6 +536,16 @@ describe("History Destination UI & Fixture Client (M5)", () => {
     const firstSnippet = container.querySelector<HTMLButtonElement>(".hist-snippet");
     expect(firstSnippet).toBeTruthy();
     if (!firstSnippet) throw new Error("Expected search snippet");
+    act(() => useHistoryUi.getState().setSelectMode(true));
+    fireEvent.click(firstSnippet);
+    expect(useHistoryUi.getState().selectedKeys).toHaveLength(1);
+    expect(useHistoryUi.getState().selectedKey).toBeNull();
+    const card = firstSnippet.closest(".hist-card")!;
+    fireEvent.click(card.querySelector(".hist-card-open")!);
+    expect(useHistoryUi.getState().selectedKeys).toHaveLength(0);
+    fireEvent.click(card);
+    expect(useHistoryUi.getState().selectedKeys).toHaveLength(1);
+    act(() => useHistoryUi.getState().setSelectMode(false));
     fireEvent.click(firstSnippet);
 
     await waitFor(() => expect(container.querySelector('.hist-preview[data-readonly="true"]')).toBeTruthy());

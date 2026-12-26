@@ -5966,6 +5966,19 @@ button.mob-title-btn:active {
 }
 
 /* ── Mobile Hub Live Runtime Sessions Capsule Strip ──────── */
+.mob-filter-bar .mob-idle-sessions {
+  min-width: 44px;
+  min-height: 44px;
+  margin-inline-end: 6px;
+  justify-content: center;
+  padding-inline: 8px;
+}
+
+.mob-idle-sessions[aria-expanded="true"] {
+  background: var(--selection);
+  color: var(--brand-accent);
+}
+
 .mob-sess-strip {
   display: flex;
   align-items: center;
@@ -6040,8 +6053,8 @@ button.mob-title-btn:active {
 }
 
 .mob-agent-sess-badges.is-err .mob-agent-sess-badge {
-  color: var(--danger);
-  background: color-mix(in oklab, var(--danger) 14%, transparent);
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
 }
 
 .mob-sess-dot {
@@ -6065,7 +6078,7 @@ button.mob-title-btn:active {
 }
 
 .mob-sess-dot[data-tone="error"] {
-  background: var(--danger);
+  background: var(--status-error);
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -910,7 +910,7 @@ export function DiffView({
             {searchQuery.trim()
               ? searchMatches.length > 0
                 ? t("diff.matchCount", { current: searchIdx + 1, total: searchMatches.length })
-                : t("right.noMatch")
+                : t("chat.findNoMatches")
               : ""}
           </span>
           <button

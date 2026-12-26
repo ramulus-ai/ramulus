@@ -1,4 +1,3 @@
-import { newCommandId } from "@ramulus/client";
 import type { CompanionSummary, CompanionWorkerSession } from "@ramulus/core";
 import { useLayoutEffect, useRef, useState } from "react";
 import type { CommandOutcome } from "../host.tsx";
@@ -9,6 +8,7 @@ import { useDeviceEnvironment } from "../shell/environment.ts";
 import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { useCompanionSlice } from "./companion-ref.ts";
 import { workerDisplayStatus } from "./display-status.ts";
+import { useWorkerReplies } from "./use-worker-replies.ts";
 
 interface WorkerCardProps {
   companion: CompanionSummary;
@@ -45,9 +45,12 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
   );
   const owner = useCompanionSlice(companionId, (s) => s.companions.find((c) => c.companionId === companionId));
   const status = workerDisplayStatus(current ?? worker);
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState<"send" | "stop" | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const replies = useWorkerReplies(onSend);
+  const { draft, sending, error: sendError } = replies.get(workerId);
+  const [stopping, setStopping] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const busy = stopping ? "stop" : sending ? "send" : null;
+  const error = stopError ?? sendError;
   const form = useRef<HTMLFormElement>(null);
   const { keyboardAware } = useDeviceEnvironment();
   const mobile = useFormTier() === "mobile";
@@ -56,21 +59,20 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
     const target = mobile || keyboardAware ? form.current : form.current?.querySelector("input");
     target?.focus({ preventScroll: true });
   }, [mobile, keyboardAware]);
-  const pending = useRef<{ text: string; commandId: string } | null>(null);
   const canSend = current && status !== "archived" && status !== "stopped";
   const submit = async (action: "send" | "stop") => {
-    const text = draft.trim();
-    if (busy || !canSend || (action === "send" && !text)) return;
-    setBusy(action);
-    setError(null);
-    // Preserve the operation ID if the user resubmits after a lost receipt.
-    const commandId = pending.current?.text === text ? pending.current.commandId : newCommandId();
-    const result = action === "send" ? await onSend(workerId, text, commandId) : await onStop(workerId);
-    if (action === "send") pending.current = result.transportUnknown ? { text, commandId } : null;
-    if (result.error) {
-      setBusy(null);
-      setError(result.error);
-      return;
+    if (busy || !canSend) return;
+    setStopError(null);
+    if (action === "send") {
+      if (!(await replies.send(workerId))) return;
+    } else {
+      setStopping(true);
+      const result = await onStop(workerId);
+      if (result.error) {
+        setStopping(false);
+        setStopError(result.error);
+        return;
+      }
     }
     close();
     if (action === "send") api.overlays.toast(t("companion.worker.sent"), { kind: "ok" });
@@ -124,8 +126,8 @@ function WorkerActions({ companion, worker, onSend, onStop, close }: WorkerCardP
               event.currentTarget.form?.requestSubmit();
             }}
             onChange={(e) => {
-              setDraft(e.target.value);
-              setError(null);
+              replies.edit(workerId, e.currentTarget.value);
+              setStopError(null);
             }}
             readOnly={!!busy}
             autoComplete="off"

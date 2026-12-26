@@ -196,6 +196,8 @@ it("continues Discover searches in Market and reveals the installed row in the o
     );
     const discover = () => within(screen.getByRole("region", { name: "Discover" }));
     expect(skills).not.toHaveBeenCalled();
+    expect(discover().queryByRole("button", { name: "Open Market" })).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Add Skill" })).toHaveLength(1);
     fireEvent.click(discover().getByRole("button", { name: "Discover" }));
     const input = discover().getByRole("searchbox");
     await discover().findByText("find-skills");

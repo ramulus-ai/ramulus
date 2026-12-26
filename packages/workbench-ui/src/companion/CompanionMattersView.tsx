@@ -27,6 +27,7 @@ import {
   useCompanionsDirectory,
   useCompanionWorkers,
 } from "./use-companion.ts";
+import { useWorkerReplies } from "./use-worker-replies.ts";
 
 function CreateMatterDialog({
   onSubmit,
@@ -186,7 +187,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
       api.ui.getState().set((s) => ({ matterPreview: { ...s.matterPreview, [companionId]: null } }));
   };
   const [saving, setSaving] = useState<string | null>(null);
-  const [workerReplyDrafts, setWorkerReplyDrafts] = useState<Record<string, string>>({});
+  const workerReplies = useWorkerReplies(sendWorker);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const visibleMatters = useMemo(() => {
@@ -586,7 +587,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                   ) : (
                     <div className="companion-linked-grid">
                       {linkedWorkers.map((w) => {
-                        const draft = workerReplyDrafts[w.workerId] ?? "";
+                        const reply = workerReplies.get(w.workerId);
                         return (
                           <div key={w.workerId} className="companion-linked-card">
                             <div className="companion-matter-item-head">
@@ -630,6 +631,7 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                                 <button
                                   type="button"
                                   className="btn xs danger ghost"
+                                  disabled={reply.sending}
                                   onClick={() => void stopWorker(w.workerId)}
                                 >
                                   {t("companion.worker.stop")}
@@ -645,30 +647,44 @@ export function CompanionMattersView({ companionRef }: CompanionMattersViewProps
                               )}
                             </div>
                             {w.status === "running" ? (
-                              <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                              <form
+                                style={{ display: "flex", gap: 6, marginTop: 4 }}
+                                onSubmit={(event) => {
+                                  event.preventDefault();
+                                  void workerReplies.send(w.workerId);
+                                }}
+                              >
                                 <input
                                   className="input"
                                   style={{ height: 30, fontSize: "var(--text-caption)" }}
                                   placeholder={t("companion.worker.send")}
-                                  value={draft}
-                                  onChange={(e) =>
-                                    setWorkerReplyDrafts((prev) => ({ ...prev, [w.workerId]: e.target.value }))
-                                  }
+                                  aria-label={t("companion.worker.send")}
+                                  maxLength={16000}
+                                  value={reply.draft}
+                                  onChange={(e) => workerReplies.edit(w.workerId, e.currentTarget.value)}
                                 />
                                 <button
-                                  type="button"
+                                  type="submit"
                                   className="btn xs primary"
-                                  disabled={!draft.trim()}
-                                  onClick={() => {
-                                    void sendWorker(w.workerId, draft.trim()).then((r) => {
-                                      if (!r.error) {
-                                        setWorkerReplyDrafts((prev) => ({ ...prev, [w.workerId]: "" }));
-                                      }
-                                    });
-                                  }}
+                                  disabled={reply.sending || !reply.draft.trim()}
                                 >
+                                  {reply.sending ? <span className="spin" /> : null}
                                   {t("companion.worker.send")}
                                 </button>
+                              </form>
+                            ) : null}
+                            {reply.error ? (
+                              <div className="err" role="alert">
+                                {reply.error}
+                                {reply.pending && reply.pending.text !== reply.draft.trim() ? (
+                                  <button
+                                    type="button"
+                                    className="btn xs ghost"
+                                    onClick={() => void workerReplies.send(w.workerId, true)}
+                                  >
+                                    {t("common.retry")}
+                                  </button>
+                                ) : null}
                               </div>
                             ) : null}
                           </div>

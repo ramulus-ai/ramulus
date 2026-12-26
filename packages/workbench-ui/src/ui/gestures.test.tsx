@@ -1396,6 +1396,35 @@ describe("QrCode", () => {
 // ── 8. TerminalAccessoryBar ──────────────────────────────────────────────────
 
 describe("TerminalAccessoryBar", () => {
+  it("never intercepts another input and releases sticky modifiers when focus or the active pane changes", () => {
+    const onSend = vi.fn();
+    const root = document.createElement("div");
+    const input = root.appendChild(document.createElement("textarea"));
+    const { getByRole } = render(<input aria-label="Search" />);
+    const outside = getByRole("textbox", { name: "Search" });
+    const view = (active: boolean) => (
+      <TerminalAccessoryBar inputRoot={active ? { current: root } : undefined} onSend={onSend} />
+    );
+    const { rerender } = render(view(true));
+    const ctrl = screen.getByRole("button", { name: "Ctrl" });
+    fireEvent.click(ctrl);
+    fireEvent.click(ctrl);
+    expect(fireEvent.keyDown(outside, { key: "c" })).toBe(true);
+    const insert = () =>
+      new InputEvent("beforeinput", { inputType: "insertText", data: "c", bubbles: true, cancelable: true });
+    expect(fireEvent(outside, insert())).toBe(true);
+    expect(onSend).not.toHaveBeenCalled();
+    expect(fireEvent(input, insert())).toBe(false);
+    expect(onSend).toHaveBeenCalledWith("\x03");
+    fireEvent.focusOut(input, { relatedTarget: outside });
+    expect(ctrl.getAttribute("data-mod-state")).toBe("off");
+    fireEvent.click(ctrl);
+    rerender(view(false));
+    rerender(view(true));
+    expect(fireEvent.keyDown(input, { key: "d" })).toBe(true);
+    expect(onSend).toHaveBeenCalledTimes(1);
+  });
+
   it("supports sticky Ctrl (one-shot & locked), Alt, direct ^C, arrows, focus preservation, and auth mode", () => {
     const onSend = vi.fn();
     const onPaste = vi.fn();
@@ -1403,9 +1432,11 @@ describe("TerminalAccessoryBar", () => {
     const onToggleSelectionMode = vi.fn();
     const onHaptic = vi.fn();
 
+    const input = document.createElement("textarea");
     const { rerender } = render(
       <TerminalAccessoryBar
         mode="terminal"
+        inputRoot={{ current: input }}
         onSend={onSend}
         onPaste={onPaste}
         onDismissKeyboard={onDismissKeyboard}
@@ -1453,7 +1484,7 @@ describe("TerminalAccessoryBar", () => {
     expect(ctrlBtn.getAttribute("data-mod-state")).toBe("armed");
     expect(ctrlBtn.getAttribute("aria-pressed")).toBe("true");
 
-    fireEvent.keyDown(window, { key: "c" });
+    fireEvent.keyDown(input, { key: "c" });
     expect(onSend).toHaveBeenCalledWith("\x03");
     expect(ctrlBtn.getAttribute("data-mod-state")).toBe("off");
 
@@ -1463,8 +1494,8 @@ describe("TerminalAccessoryBar", () => {
     fireEvent.click(ctrlBtn); // locked
     expect(ctrlBtn.getAttribute("data-mod-state")).toBe("locked");
 
-    fireEvent.keyDown(window, { key: "c" });
-    fireEvent.keyDown(window, { key: "d" });
+    fireEvent.keyDown(input, { key: "c" });
+    fireEvent.keyDown(input, { key: "d" });
     expect(onSend.mock.calls.map((c) => c[0])).toEqual(["\x03", "\x04"]);
     expect(ctrlBtn.getAttribute("data-mod-state")).toBe("locked");
 
@@ -1475,7 +1506,7 @@ describe("TerminalAccessoryBar", () => {
     onSend.mockClear();
     const altBtn = screen.getByRole("button", { name: "Alt" });
     fireEvent.click(altBtn);
-    fireEvent.keyDown(window, { key: "b" });
+    fireEvent.keyDown(input, { key: "b" });
     expect(onSend).toHaveBeenCalledWith("\x1bb");
     expect(altBtn.getAttribute("data-mod-state")).toBe("off");
 

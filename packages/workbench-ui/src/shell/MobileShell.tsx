@@ -1710,6 +1710,7 @@ function MobileTabRow({
       const el = rowRef.current;
       if (!el) return;
       openTabMenu(el, { x, y });
+      markLongPressSeen(api);
     },
     haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
   });
@@ -2287,6 +2288,13 @@ const MobileQuickQuestionBar = memo(function MobileQuickQuestionBar({
   );
 });
 
+function markLongPressSeen(api: ShellApi) {
+  const ui = api.ui.getState();
+  if (!ui.seenHints["mobile.longPress"]) {
+    ui.set((s) => ({ seenHints: { ...s.seenHints, "mobile.longPress": true } }));
+  }
+}
+
 const MobileAgentCard = memo(function MobileAgentCard({
   agent,
   ws,
@@ -2335,6 +2343,7 @@ const MobileAgentCard = memo(function MobileAgentCard({
       const el = cardRef.current;
       if (!el) return;
       api.overlays.menu(el, agentMenuItems(api, agent, { surface: "hub" }), { point: { x, y } });
+      markLongPressSeen(api);
     },
     haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
   });
@@ -2748,6 +2757,8 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     return collectWorkspaceRuntimeSessions({ terminals, browserSessions, computerSessions }, activeWsId, t);
   }, [activeWsId, browserSessions, computerSessions, mobileScopeAll, t, terminals]);
 
+  const [showIdleSessions, setShowIdleSessions] = useState(false);
+  const idleOnly = hubSessions.length > 0 && !hubSessions.some((s) => s.active || s.needsAttention);
   const openHubSession = useCallback(
     (sess: RuntimeSessionView) => {
       triggerHaptic(api.platform, api.ui, "selection");
@@ -3184,8 +3195,41 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                 </nav>
               ) : null}
 
-              {hubSessions.length > 0 ? (
-                <nav className="mob-sess-strip" aria-label={t("sessions.live")}>
+              <div className="mob-filter-bar">
+                {idleOnly ? (
+                  <button
+                    type="button"
+                    className="mob-sess-pill mob-idle-sessions"
+                    aria-label={`${t("sessions.hostGroup")} · ${hubSessions.length}`}
+                    aria-expanded={showIdleSessions}
+                    onClick={() => setShowIdleSessions((shown) => !shown)}
+                  >
+                    <Icon name="monitor" cls="sm" />
+                    <span className="num">{hubSessions.length}</span>
+                  </button>
+                ) : null}
+                <div className="mob-chips" role="tablist" aria-label={t("wb.statusFilter")}>
+                  {filters.map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      role="tab"
+                      className={`mob-chip${f.att && status !== f.id ? " has-att" : ""}`}
+                      aria-selected={status === f.id}
+                      onClick={() => {
+                        triggerHaptic(api.platform, api.ui, "selection");
+                        api.ui.getState().set(() => ({ wbStatus: f.id }));
+                      }}
+                    >
+                      <span>{f.label}</span>
+                      {f.count > 0 ? <span className="num">{f.count}</span> : null}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {hubSessions.length > 0 && (!idleOnly || showIdleSessions) ? (
+                <nav className="mob-sess-strip" aria-label={t(idleOnly ? "sessions.hostGroup" : "sessions.live")}>
                   {hubSessions.map((sess) => {
                     const ownerAgent = sess.agentId
                       ? (allAgentsById.get(sess.agentId) ??
@@ -3224,27 +3268,6 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                   })}
                 </nav>
               ) : null}
-
-              <div className="mob-filter-bar">
-                <div className="mob-chips" role="tablist" aria-label={t("wb.statusFilter")}>
-                  {filters.map((f) => (
-                    <button
-                      key={f.id}
-                      type="button"
-                      role="tab"
-                      className={`mob-chip${f.att && status !== f.id ? " has-att" : ""}`}
-                      aria-selected={status === f.id}
-                      onClick={() => {
-                        triggerHaptic(api.platform, api.ui, "selection");
-                        api.ui.getState().set(() => ({ wbStatus: f.id }));
-                      }}
-                    >
-                      <span>{f.label}</span>
-                      {f.count > 0 ? <span className="num">{f.count}</span> : null}
-                    </button>
-                  ))}
-                </div>
-              </div>
 
               {visible.length > 0 && !showWelcomeBanner ? (
                 <CoachHint
@@ -3343,13 +3366,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                         ? t("mobile.hostWaitingTitle")
                         : t("mobile.noAgentsTitle")
                   }
-                  body={
-                    status !== "all"
-                      ? undefined
-                      : !showFab && conn.isDegraded
-                        ? t("mobile.hostWaitingBody")
-                        : t("mobile.noAgentsBody")
-                  }
+                  body={status === "all" && !showFab && conn.isDegraded ? t("mobile.hostWaitingBody") : undefined}
                   actions={
                     status !== "all" ? (
                       <button
@@ -3477,6 +3494,11 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
 
   const resolvedLocale = useLocale();
   const [langSheetOpen, setLangSheetOpen] = useState(false);
+  const langTrigger = useRef<HTMLButtonElement>(null);
+  const closeLanguage = useCallback(() => {
+    setLangSheetOpen(false);
+    langTrigger.current?.focus({ preventScroll: true });
+  }, []);
   const moreCloudAcct = useCloudAccountState();
   const moreCloudUser = activeCloudUser(moreCloudAcct);
   const moreCloudDisabled = Boolean(moreCloudAcct.hostStatus && !moreCloudAcct.hostStatus.enabled);
@@ -3842,6 +3864,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
         <div className="mob-pref-card">
           <button
             type="button"
+            ref={langTrigger}
             className="mob-pref-row mob-pref-btn mob-lang-btn"
             aria-label={t("avatar.language")}
             aria-haspopup="dialog"
@@ -3959,7 +3982,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
         pref={prefs.locale}
         resolvedLocale={resolvedLocale}
         onSelect={(next) => setPrefs({ locale: next })}
-        onClose={() => setLangSheetOpen(false)}
+        onClose={closeLanguage}
       />
     </section>
   );

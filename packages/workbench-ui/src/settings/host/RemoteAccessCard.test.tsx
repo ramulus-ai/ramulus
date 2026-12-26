@@ -617,6 +617,7 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
         clientPatch={{
           baseUrl: "http://127.0.0.1:4317",
           getRemoteAccess: vi.fn(async () => loopbackOnly),
+          createPairCode: async () => ({ code: "LOCAL-ONLY", expiresAt: Date.now() + 600_000 }),
         }}
       >
         <WebLanQrPairCard />
@@ -625,6 +626,11 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
 
     expect(await screen.findByText(/Only localhost \(127\.0\.0\.1\)/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: "http://127.0.0.1:4317" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Generate pairing QR" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Create a one-time link" }));
+    expect(await screen.findByText("http://127.0.0.1:4317/pair#LOCAL-ONLY")).toBeTruthy();
+    expect(document.querySelector(".remote-qr-plate")).toBeNull();
+    expect(screen.queryByText(/Scan with your phone/i)).toBeNull();
   });
 
   it("supports 1-click Self-Hosted Relay auto-provisioning with optional enrollment key", async () => {

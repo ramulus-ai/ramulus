@@ -2,10 +2,11 @@
 // direct compact rows (no header or collapse bar), quiet [↑] [✎] [×] row actions,
 // 0ms optimistic send-now with smooth lift-out & Host rollback safety, inline editing,
 // drag-and-drop reorder, and undoable withdraw toast ("put back in input").
-import { newCommandId } from "@ramulus/client";
+import { type HostStore, newCommandId } from "@ramulus/client";
 import type { AttachmentRef, CommandOf, ItemOf } from "@ramulus/core";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { runCommand, useConversationItem, useHostTree } from "../host.tsx";
+import { formatUserError } from "../errors.ts";
+import { type CommandOutcome, runCommand, useConversationItem, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
@@ -26,6 +27,25 @@ type Mutation = CommandOf<
   | "agent.followUp.pause"
   | "agent.followUp.steer"
 >;
+
+// Checking an unknown outcome must never execute a request that did not reach the Host.
+async function checkQueueReceipt(
+  host: HostStore,
+  command: Mutation,
+  t: ReturnType<typeof useT>,
+): Promise<CommandOutcome> {
+  try {
+    const receipt = await host.recoverReceipt?.(command);
+    if (!receipt) return { receipt: null, error: t("host.receiptNotFound"), transportUnknown: true };
+    return {
+      receipt,
+      error: receipt.status === "rejected" ? formatUserError(receipt.error ?? receipt.status, t) : null,
+      transportUnknown: false,
+    };
+  } catch (error) {
+    return { receipt: null, error: formatUserError(error, t), transportUnknown: true };
+  }
+}
 
 export interface OptimisticFollowUp {
   id: string;
@@ -94,7 +114,11 @@ export function FollowUpQueue({
   const [exitingRows, setExitingRows] = useState<Map<string, Entry>>(() => new Map());
   const [returningIds, setReturningIds] = useState<Set<string>>(() => new Set());
   const [recovering, setRecovering] = useState(false);
-  const [problem, setProblem] = useState<{ message: string; unresolved: Mutation | null } | null>(null);
+  const [problem, setProblem] = useState<{
+    message: string;
+    unresolved: Mutation | null;
+    onSuccess?: (() => void) | undefined;
+  } | null>(null);
   const [inlineEdit, setInlineEdit] = useState<{ itemId: string; revision: number; text: string } | null>(null);
   const inlineInputRef = useRef<HTMLInputElement>(null);
   const drag = useRef<string | null>(null);
@@ -150,20 +174,40 @@ export function FollowUpQueue({
     });
   };
 
-  const perform = async (
-    command: Mutation,
-    opts?: { itemIds?: string[]; isRecovery?: boolean; onSuccess?: () => void },
-  ) => {
+  const perform = async (command: Mutation, opts?: { itemIds?: string[]; onSuccess?: () => void }) => {
     const ids = opts?.itemIds ?? [];
     setItemBusy(ids, true);
-    if (opts?.isRecovery) setRecovering(true);
     try {
       const result = await runCommand(api.host, command.type, command, command.commandId);
-      setProblem(result.error ? { message: result.error, unresolved: result.transportUnknown ? command : null } : null);
+      setProblem(
+        result.error
+          ? {
+              message: result.error,
+              unresolved: result.transportUnknown ? command : null,
+              onSuccess: opts?.onSuccess,
+            }
+          : null,
+      );
       if (!result.error) opts?.onSuccess?.();
     } finally {
       setItemBusy(ids, false);
-      if (opts?.isRecovery) setRecovering(false);
+    }
+  };
+
+  const checkProblem = async () => {
+    if (!problem?.unresolved || recovering || !live) return;
+    setRecovering(true);
+    try {
+      const result = await checkQueueReceipt(api.host, problem.unresolved, t);
+      if (result.transportUnknown) {
+        setProblem({ ...problem, message: result.error ?? t("host.receiptNotFound") });
+        return;
+      }
+      setProblem(result.error ? { message: result.error, unresolved: null } : null);
+      if (!result.error) problem.onSuccess?.();
+      void api.host.loadConversation(agentId);
+    } finally {
+      setRecovering(false);
     }
   };
 
@@ -186,6 +230,8 @@ export function FollowUpQueue({
   const held = !!first && first.afterTurnId === null;
   const targetKey = draftTarget ?? `agent:${agentId}`;
   const canSendNow = running ? canSteer || canStop : canContinue;
+  const interruptsTurn = running && !canSteer && canStop;
+  const sendNowLabel = t(interruptsTurn ? "queue.sendNowInterruptTip" : "queue.sendNow");
   const sendNowTip = running
     ? canSteer
       ? t("queue.sendNowSteerTip")
@@ -218,7 +264,7 @@ export function FollowUpQueue({
   };
 
   const commitInlineEdit = async (item: Entry) => {
-    if (!inlineEdit || inlineEdit.itemId !== item.id || busyItems.has(item.id)) return;
+    if (baseDisabled || !inlineEdit || inlineEdit.itemId !== item.id || busyItems.has(item.id)) return;
     const isCompact = item.action === "compact";
     const value = inlineEdit.text.trim();
     const hasAtts = (item.attachments?.length ?? 0) > 0;
@@ -278,6 +324,7 @@ export function FollowUpQueue({
     setProblem({
       message: result.error,
       unresolved: result.transportUnknown ? command : null,
+      onSuccess: () => setInlineEdit(null),
     });
   };
 
@@ -351,6 +398,15 @@ export function FollowUpQueue({
     const isCompact = item.action === "compact";
     const itemCanSendNow = isCompact ? !running && canContinue : canSendNow;
     if (baseDisabled || busyItems.has(item.id) || item.id.startsWith("opt-compact:") || !itemCanSendNow) return;
+    if (interruptsTurn && !isCompact) {
+      const confirmed = await api.overlays.confirm({
+        title: sendNowLabel,
+        body: item.text || item.attachments?.[0]?.name || t("queue.sendNowTip"),
+        ok: t("queue.sendNow"),
+        danger: true,
+      });
+      if (!confirmed) return;
+    }
     triggerHaptic(api.platform, api.ui, "light");
     const commandId = newCommandId();
     const isNativeSteer = !isCompact && running && canSteer;
@@ -477,8 +533,12 @@ export function FollowUpQueue({
                       ? [
                           {
                             id: "send",
-                            label: t(isCompact ? "queue.compactNowTip" : "queue.sendNow"),
-                            icon: "up" as const,
+                            label: isCompact
+                              ? t("queue.compactNowTip")
+                              : interruptsTurn
+                                ? `${t("agent.stop")} + ${t("common.send")}`
+                                : sendNowLabel,
+                            icon: interruptsTurn ? ("stop" as const) : ("up" as const),
                             tone: "accent" as const,
                             onTrigger: () => void sendQueuedItemNow(item),
                           },
@@ -589,7 +649,7 @@ export function FollowUpQueue({
                               type="text"
                               className="input q-inline-input"
                               value={inlineEdit.text}
-                              disabled={itemBusy}
+                              disabled={rowDisabled}
                               placeholder={isCompact ? t("composer.ctx.compactNotePlaceholder") : undefined}
                               aria-label={t(isCompact ? "queue.editCompact" : "queue.edit")}
                               onChange={(e) => setInlineEdit({ ...inlineEdit, text: e.target.value })}
@@ -607,7 +667,7 @@ export function FollowUpQueue({
                             <button
                               type="button"
                               className="ibtn xs q-inline-save"
-                              disabled={itemBusy || (!isCompact && !inlineEdit.text.trim() && attCount === 0)}
+                              disabled={rowDisabled || (!isCompact && !inlineEdit.text.trim() && attCount === 0)}
                               aria-busy={itemBusy || undefined}
                               aria-label={t("common.save")}
                               data-tip={t("common.save")}
@@ -686,11 +746,12 @@ export function FollowUpQueue({
                                   className="ibtn xs q-send-btn"
                                   disabled={rowDisabled}
                                   aria-busy={itemBusy || undefined}
-                                  aria-label={t(isCompact ? "queue.compactNowTip" : "queue.sendNow")}
+                                  aria-label={isCompact ? t("queue.compactNowTip") : sendNowLabel}
+                                  aria-haspopup={interruptsTurn && !isCompact ? "dialog" : undefined}
                                   data-tip={isCompact ? t("queue.compactNowTip") : sendNowTip}
                                   onClick={() => void sendQueuedItemNow(item)}
                                 >
-                                  <Icon name="up" cls="xs" />
+                                  <Icon name={interruptsTurn ? "stop" : "up"} cls="xs" />
                                 </button>
                               ) : null}
                               <button
@@ -768,15 +829,19 @@ export function FollowUpQueue({
               className="btn xs"
               disabled={recovering || !live}
               aria-busy={recovering || undefined}
-              onClick={() => {
-                if (problem.unresolved) void perform(problem.unresolved, { isRecovery: true });
-              }}
+              onClick={() => void checkProblem()}
             >
               {recovering ? <span className="spin" /> : null}
               {t("queue.checkReceipt")}
             </button>
           ) : null}
-          <button type="button" className="ibtn xs" aria-label={t("common.close")} onClick={() => setProblem(null)}>
+          <button
+            type="button"
+            className="ibtn xs"
+            aria-label={t("common.close")}
+            disabled={recovering}
+            onClick={() => setProblem(null)}
+          >
             <Icon name="x" cls="xs" />
           </button>
         </div>
@@ -848,7 +913,10 @@ function EditFollowUp({
       mentions: [...mergedMentions.values()],
     };
     setBusy(true);
-    const result = await runCommand(api.host, "agent.followUp.edit", command, command.commandId);
+    const result = unresolved
+      ? await checkQueueReceipt(api.host, unresolved, t)
+      : await runCommand(api.host, "agent.followUp.edit", command, command.commandId);
+    if (unresolved && result.receipt && !result.error) void api.host.loadConversation(item.agentId);
     setBusy(false);
     setUnresolved(result.transportUnknown ? command : null);
     if (result.error) {

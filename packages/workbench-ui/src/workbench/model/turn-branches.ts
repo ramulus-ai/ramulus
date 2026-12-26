@@ -65,7 +65,7 @@ export function deriveTurnBranches(input: {
   };
 
   // 1. Turn-1 sibling group (when Turn 1 was edited into a fresh sibling agent).
-  if (turn1Siblings && turn1Siblings.length >= 2 && realTurns[0]) {
+  if (turn1Siblings && turn1Siblings.length >= 2 && realTurns[0]?.index === 1) {
     setBranch(realTurns[0].id, turn1Siblings);
   }
 
@@ -108,7 +108,7 @@ export function deriveTurnBranches(input: {
     if (orderedIds.length >= 2) {
       let targetTurn: Turn | undefined;
       if (agent.forkMode === "context_carry") {
-        targetTurn = realTurns[0];
+        targetTurn = realTurns.find((turn) => turn.index === 1);
       } else {
         const marker = items.find((it): it is ItemOf<"fork_marker"> => it.kind === "fork_marker");
         if (marker) {

@@ -82,6 +82,32 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
     }
   });
 
+  it("keeps a vocabulary draft across dock search, Escape and a page switch", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const update = vi.fn(fixture.updateVoiceConfig!.bind(fixture));
+    const app = mountWithClient({ ...fixture, updateVoiceConfig: update });
+    try {
+      const vocab = await editVocabulary();
+      const input = vocab.getByRole("textbox", { name: "词条 1" }) as HTMLInputElement;
+      fireEvent.change(input, { target: { value: "Unsaved entry" } });
+      const search = screen.getByRole("textbox", { name: "搜索设置" });
+      fireEvent.change(search, { target: { value: "外观" } });
+      expect(input.closest("[inert]")).toBeTruthy();
+      fireEvent.keyDown(search, { key: "Escape" });
+      expect(screen.getByDisplayValue("Unsaved entry")).toBe(input);
+      fireEvent.change(search, { target: { value: "外观" } });
+      fireEvent.keyDown(search, { key: "Enter" });
+      await waitFor(() => expect(input.closest("[inert]")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "语音与朗读" }));
+      await waitFor(() => expect(input.closest("[inert]")).toBeNull());
+      expect(screen.getByDisplayValue("Unsaved entry")).toBe(input);
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("keeps a failed vocabulary draft editable and returns to the updated table on retry", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const update = vi.fn(fixture.updateVoiceConfig!.bind(fixture)).mockRejectedValueOnce(new Error("Save failed"));

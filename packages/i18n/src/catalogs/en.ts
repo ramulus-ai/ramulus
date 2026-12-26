@@ -5118,8 +5118,6 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Allow Agents on the paired Host to delegate sub-agents and worktrees into authorized workspaces",
   "host.allowRelay.desc": "Fall back to Relay when LAN and Tailscale are unreachable",
-  "plans.whatSub": "Pick the workspace, Agent setup and prompt each run will execute.",
-  "plans.whenSub": "Choose how often it runs and verify the upcoming scheduled times.",
   "plans.executionGroup": "Execution settings",
   "plans.namePlaceholder": "e.g. Daily repo check-in",
   "plans.instructionsPlaceholder": "Describe what the Agent should check, update, or summarize each run…",
@@ -7857,6 +7855,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFullDesc":
     "Everyday work, screen control and dispatch within the selected scope. Trust and maintenance are separate.",
 
+  "pair.qr.localTitle": "Pair a browser on this computer",
   "pair.qr.title": "Browser & LAN QR pairing",
   "pair.qr.sub": "Generate a one-time pairing link and scan it from a phone or browser on your network.",
   "pair.qr.generate": "Generate pairing QR",
@@ -11459,7 +11458,7 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Open Settings › Host & connections › Connect remote Host on the other computer and paste this code.",
   "host.invite.showQrToggle": "Show QR code instead",
   "pair.step1Title": "Open Settings › Device pairing on your computer",
-  "pair.step1Desc": "Open Direct browser QR to see the pairing code, link, and QR code.",
+  "pair.step1Desc": "Choose “Show browser QR”, then “Generate pairing QR” to get the code and link.",
   "pair.cliToggle": "Or get a code from the terminal",
   "pair.httpPasteHint": "Clipboard button requires HTTPS — tap and hold the field to paste directly.",
   "pair.fallbackManual": "Enter pairing code manually",
@@ -11503,8 +11502,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Bring existing configs into Ramulus to manage and sync them across Agents, or add a new one.",
   "library.empty.builtinOnlyTitle": "No custom Skills yet",
-  "library.empty.builtinOnlyBody":
-    "{count} built-in Ramulus Skills are ready below. Browse the Market or create your own.",
+  "library.empty.builtinOnlyBody": "{count} built-in Skills are listed below.",
   "library.byAgent.disableForAgent": "Disable for {agent}",
   "library.byAgent.allKinds": "All",
   "library.byAgent.switchToItems": "Browse by item",
@@ -12265,7 +12263,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Visual & automation",
   "draft.builtins.group.workflow": "Collaboration & workflow",
   "draft.builtins.group.core": "Workspace & core",
-  "library.builtin.enabledCount": "{enabled} / {total} on",
+  "library.builtin.enabledCount": "General {enabled}/{total} on",
+  "library.builtin.companionCount": "Companion only {count}",
   "library.builtin.allOffTag": "Off",
   "library.builtin.masterToggle": "Built-in skills",
   "context.builtinOff": "Off",

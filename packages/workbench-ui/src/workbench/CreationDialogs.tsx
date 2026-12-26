@@ -524,6 +524,8 @@ function AddWorkspaceDialog({
   // Remote inline directory browsers for scan/clone/empty when native OS picker is absent
   const [remoteBrowserSlot, setRemoteBrowserSlot] = useState<"scan" | "clone" | "empty" | null>(null);
 
+  const [directoryBlocked, setDirectoryBlocked] = useState(false);
+
   // Step 2: Project organization & cross-Host link
   const [project, setProject] = useState(initialProject);
   const [newProjectName, setNewProjectName] = useState("");
@@ -972,7 +974,7 @@ function AddWorkspaceDialog({
   };
 
   const advanceToOrganise = () => {
-    if (!validateHostAndSource()) return;
+    if (directoryBlocked || !validateHostAndSource()) return;
     setCloneIssue(null);
     setStep(1);
     setHighest((prev) => Math.max(prev, 1));
@@ -1728,7 +1730,7 @@ function AddWorkspaceDialog({
         steps={steps}
         current={step}
         highest={highest}
-        disabled={busy}
+        disabled={busy || directoryBlocked}
         onSelect={(index) => {
           if (step === 0 && index === 1 && mode === "clone") {
             advanceToOrganise();
@@ -1935,6 +1937,7 @@ function AddWorkspaceDialog({
                       <span className="lbl">{t("create.ws.pathField")}</span>
                     </div>
                     <RemoteDirBrowser
+                      onBlockedChange={setDirectoryBlocked}
                       key={resolvedHostKey}
                       client={targetClient}
                       value={path}
@@ -2007,7 +2010,7 @@ function AddWorkspaceDialog({
                         aria-pressed={scanDepth === 1}
                         onClick={() => {
                           setScanDepth(1);
-                          if (scanRootPath.trim()) void runRootScan(scanRootPath, 1);
+                          if (!directoryBlocked && scanRootPath.trim()) void runRootScan(scanRootPath, 1);
                         }}
                       >
                         {t("create.scan.depth1")}
@@ -2017,7 +2020,7 @@ function AddWorkspaceDialog({
                         aria-pressed={scanDepth === 2}
                         onClick={() => {
                           setScanDepth(2);
-                          if (scanRootPath.trim()) void runRootScan(scanRootPath, 2);
+                          if (!directoryBlocked && scanRootPath.trim()) void runRootScan(scanRootPath, 2);
                         }}
                       >
                         {t("create.scan.depth2")}
@@ -2067,7 +2070,7 @@ function AddWorkspaceDialog({
                   <button
                     type="button"
                     className="btn primary ws-scan-btn"
-                    disabled={scanning || !scanRootPath.trim()}
+                    disabled={scanning || directoryBlocked || !scanRootPath.trim()}
                     onClick={() => void runRootScan()}
                   >
                     {scanning ? <span className="spin" /> : <Icon name="search" cls="xs" />}
@@ -2076,10 +2079,12 @@ function AddWorkspaceDialog({
                 </div>
                 {canBrowseRemote && remoteBrowserSlot === "scan" ? (
                   <RemoteDirBrowser
+                    onBlockedChange={setDirectoryBlocked}
                     key={`scan:${resolvedHostKey}`}
                     client={targetClient}
                     value={scanRootPath}
                     onChange={(nextPath) => {
+                      if (nextPath !== scanRootPath) setScanResult(null);
                       setScanRootPath(nextPath);
                       if (error) setError(null);
                     }}
@@ -2283,6 +2288,7 @@ function AddWorkspaceDialog({
 
                   {canBrowseRemote && remoteBrowserSlot === "clone" ? (
                     <RemoteDirBrowser
+                      onBlockedChange={setDirectoryBlocked}
                       key={`clone:${resolvedHostKey}`}
                       client={targetClient}
                       value={cloneParent}
@@ -2454,6 +2460,7 @@ function AddWorkspaceDialog({
                   </div>
                   {canBrowseRemote && remoteBrowserSlot === "empty" ? (
                     <RemoteDirBrowser
+                      onBlockedChange={setDirectoryBlocked}
                       key={`empty:${resolvedHostKey}`}
                       client={targetClient}
                       value={emptyParent}
@@ -2704,7 +2711,7 @@ function AddWorkspaceDialog({
         cancelDisabled={busy}
         primaryLabel={step === 0 ? t("wizard.next") : step2PrimaryLabel}
         primaryArrow={step === 0}
-        primaryDisabled={busy}
+        primaryDisabled={busy || directoryBlocked}
       />
     </form>
   );

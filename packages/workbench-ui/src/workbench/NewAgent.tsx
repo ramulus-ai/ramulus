@@ -1381,6 +1381,7 @@ export function NewAgentDraft({
       fixedExecutor={null}
       running={false}
       newDraft
+      readinessExplained={!!zeroReadyCard && !openingPrompt}
       autoFocus={!hidden && !env.keyboardAware}
       followUps={worktreeControls}
       savedDraft={

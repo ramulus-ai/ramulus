@@ -820,6 +820,40 @@ describe("performance & virtualization regressions", () => {
     await waitFor(() => expect(document.querySelectorAll(".preview-grid tbody tr").length).toBeGreaterThan(5));
   });
 
+  it.each(["unified", "split"] as const)("search reveals a folded %s hunk and restores it on clear", (layout) => {
+    const ui = createUiStore(null);
+    const parsed = parseUnifiedDiff("@@ -1 +1 @@\n-before\n+Needle");
+    const matches = vi.fn();
+    const view = (query: string) => (
+      <I18nProvider i18n={createI18n("en")}>
+        <UiContext.Provider value={ui}>
+          <VirtualizedDiff
+            parsed={parsed}
+            path="a.txt"
+            layout={layout}
+            wrap={false}
+            scrollRef={{ current: null }}
+            searchQuery={query}
+            activeMatchIndex={0}
+            onSearchMatchesChange={matches}
+            onOpenLine={vi.fn()}
+            truncatedLabel="truncated"
+          />
+        </UiContext.Provider>
+      </I18nProvider>
+    );
+    const { container, rerender } = render(view(""));
+    fireEvent.click(container.querySelector(".diff-hunk-toggle")!);
+    expect(container.querySelector(".diff-collapsed-bar")).toBeTruthy();
+    rerender(view("needle"));
+    expect(matches).toHaveBeenLastCalledWith([layout === "split" ? 1 : 2]);
+    expect(container.querySelector(".diff-collapsed-bar")).toBeNull();
+    rerender(view("missing"));
+    expect(matches).toHaveBeenLastCalledWith([]);
+    rerender(view(""));
+    expect(container.querySelector(".diff-collapsed-bar")).toBeTruthy();
+  });
+
   it("virtualizes multi-hunk diffs, collapses hunks, supports split layout, and highlights search matches", async ({
     onTestFinished,
   }) => {

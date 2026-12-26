@@ -1,18 +1,15 @@
 import type { ComputerModifierKey } from "@ramulus/core";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { getModifierGlyphs } from "./FloatingGestureDock.tsx";
+import { resolveRemoteOsKind } from "./host-helpers.ts";
 
 const LETTERS = "QWERTYUIOPASDFGHJKLZXCVBNM".split("");
 const NUMBERS = "1234567890".split("");
-const MODIFIERS: readonly { label: string; key: ComputerModifierKey }[] = [
-  { label: "⌃", key: "ctrl" },
-  { label: "⌥", key: "alt" },
-  { label: "⇧", key: "shift" },
-  { label: "⌘", key: "meta" },
-];
 
 export interface ComputerKeyboardSheetProps {
   open: boolean;
+  remoteOs: string | null;
   stickyModifiers: readonly ComputerModifierKey[];
   onClose(): void;
   onSendKey(key: string, modifiers?: ComputerModifierKey[]): void;
@@ -39,28 +36,23 @@ export function ComputerKeyboardSheet(p: ComputerKeyboardSheetProps) {
         aria-label={t("computer.gesture.keyboard")}
       >
         <header className="comp-keyboard-head">
-          <div className="comp-keyboard-tabs" role="tablist">
-            <button type="button" className="is-selected" role="tab" aria-selected="true">
-              {t("computer.gesture.keyboard")}
-            </button>
-            <button type="button" role="tab" aria-selected="false">
-              {t("computer.keys.title")}
-            </button>
-          </div>
+          <strong>{t("computer.gesture.keyboard")}</strong>
           <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={p.onClose}>
             <Icon name="x" cls="xs" />
           </button>
         </header>
         <div className="comp-keyboard-body">
           <fieldset className="comp-keyboard-mods" aria-label={t("computer.keys.title")}>
-            {MODIFIERS.map((modifier) => (
+            {getModifierGlyphs(resolveRemoteOsKind(p.remoteOs)).map((modifier) => (
               <button
                 key={modifier.key}
                 type="button"
                 className={active.has(modifier.key) ? "is-selected" : ""}
+                aria-label={t("computer.gesture.stickyMod", { key: modifier.label })}
+                aria-pressed={active.has(modifier.key)}
                 onClick={() => p.onToggleModifier(modifier.key)}
               >
-                {modifier.label}
+                {modifier.glyph}
               </button>
             ))}
           </fieldset>

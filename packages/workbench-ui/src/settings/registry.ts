@@ -1714,6 +1714,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     page: "host",
     label: "set.host.service",
     scope: "host",
+    hideOnRemoteOnly: true,
     keywords: ["service", "daemon", "start", "stop", "restart", "服务"],
   },
   {
@@ -2090,6 +2091,13 @@ export interface SettingSearchContext {
   shortcuts: ShortcutPrefs;
 }
 
+export function settingPageText(page: SettingPageDef, remoteOnly: boolean, t: T) {
+  return {
+    label: t(remoteOnly && page.remoteOnlyLabel ? page.remoteOnlyLabel : page.label),
+    sub: t(remoteOnly && page.remoteOnlyRootSub ? page.remoteOnlyRootSub : page.rootSub),
+  };
+}
+
 export function visibleSettingPages(
   isVirtualKb: boolean,
   options?: { remoteOnly?: boolean; hasSystemPermissions?: boolean },
@@ -2122,11 +2130,11 @@ export function searchSettings(query: string, ctx: SettingSearchContext): Settin
   const hits: SettingSearchHit[] = [];
 
   for (const page of visibleSettingPages(isVirtualKb, { remoteOnly, hasSystemPermissions })) {
-    const label = t(page.label);
-    const sub = t(page.rootSub);
+    const { label, sub } = settingPageText(page, remoteOnly, t);
     const matches =
       label.toLowerCase().includes(needle) ||
       sub.toLowerCase().includes(needle) ||
+      (remoteOnly && page.remoteOnlyLabel && t(page.label).toLowerCase().includes(needle)) ||
       page.keywords.some((kw) => kw.toLowerCase().includes(needle));
     if (matches) {
       hits.push({

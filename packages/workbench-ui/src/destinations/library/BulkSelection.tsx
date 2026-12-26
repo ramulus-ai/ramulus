@@ -43,6 +43,7 @@ type Props = {
   setIds: (ids: Set<string>) => void;
   workspaceId: string | null;
   batchEdit: boolean;
+  localActions: boolean;
   locked: boolean;
   showBatch: (entries: LibraryEntry[], intent?: { targets: string[]; action: AssignmentAction }) => void;
   focused?: LibraryAgent | undefined;
@@ -98,7 +99,6 @@ export function BulkSelection(props: Props) {
   const visible = matches.map((e) => e.id);
   const inFilter = visible.filter((id) => ids.has(id)).length;
   const hidden = selected.filter((e) => !props.filterIds.has(e.id)).length;
-  const management = useDeviceAccess();
   const sharedDir = useLibrarySettings().nativeSync.sharedAgentsSkillsDir;
   const focused = props.focused;
   const quick = focused ? assignmentPlan(selected, focused, props.workspaceId, props.status, sharedDir) : null;
@@ -135,7 +135,7 @@ export function BulkSelection(props: Props) {
         ...(kind === "delete" ? { icon: "trash" as const, danger: true } : {}),
       });
     };
-    if (!management.remote) {
+    if (props.localActions) {
       action("pause");
       action("resume");
       action("offHere");
@@ -313,14 +313,15 @@ export function BulkReview({
   const local = action === "offHere" || action === "onHere";
   const management = useDeviceAccess();
   const grouping = action === "group" || action === "ungroup";
+  const localReason =
+    !dangerous && !grouping ? mutation.blockedReason(local ? "library.setOffHere" : "library.editBatch") : null;
   const unsupported =
-    management.remote &&
-    (local ||
-      (!dangerous && !grouping) ||
-      (grouping &&
-        (!management.trust?.domains.includes("defaults") ||
-          remaining.length > 128 ||
-          remaining.some((e) => e.id.includes("~") && !e.id.startsWith(`${management.source?.reference}~`)))));
+    !!localReason ||
+    (management.remote &&
+      grouping &&
+      (!management.trust?.domains.includes("defaults") ||
+        remaining.length > 128 ||
+        remaining.some((e) => e.id.includes("~") && !e.id.startsWith(`${management.source?.reference}~`))));
   const canApply =
     !unsupported &&
     !busy &&
@@ -435,9 +436,7 @@ export function BulkReview({
   return (
     <>
       <div className="lib-bulk-body">
-        {unsupported ? (
-          <p>{t(grouping ? "management.single" : "management.local", { host: management.name })}</p>
-        ) : null}
+        {unsupported ? <p>{localReason ?? t("management.single", { host: management.name })}</p> : null}
         {action === "group" ? (
           <label className="field">
             <span className="lbl">{t("library.bulk.groupName")}</span>

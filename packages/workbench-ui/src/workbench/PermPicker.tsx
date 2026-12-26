@@ -150,7 +150,7 @@ function PermPickerPopover(p: PermChipProps & { close: () => void }) {
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const isMobileTier = useFormTier() === "mobile";
 
-  const rootRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLFieldSetElement>(null);
   const wsMemory = p.workspaceId && p.permPrefs ? p.permPrefs.byWorkspace[p.workspaceId] : undefined;
   const sourceNote = resolveSourceNote(t, p.resolved);
   const pendingCount = p.pendingApprovals ?? 0;
@@ -201,52 +201,6 @@ function PermPickerPopover(p: PermChipProps & { close: () => void }) {
       if (ok) p.onPick("full");
     });
   };
-  const pickModeRef = useRef(pickMode);
-  pickModeRef.current = pickMode;
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented) return;
-      const root = rootRef.current;
-      if (root && e.target instanceof Node && !root.contains(e.target)) return;
-      const enabledIndices = rows.flatMap((r, i) => (r.disabled ? [] : [i]));
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        if (enabledIndices.length === 0) return;
-        e.preventDefault();
-        const curPos = enabledIndices.indexOf(focusIdx);
-        const delta = e.key === "ArrowDown" ? 1 : -1;
-        const nextPos =
-          curPos < 0
-            ? delta > 0
-              ? 0
-              : enabledIndices.length - 1
-            : (curPos + delta + enabledIndices.length) % enabledIndices.length;
-        const nextIdx = enabledIndices[nextPos];
-        if (nextIdx !== undefined) setFocusIdx(nextIdx);
-      } else if (e.key === "Home") {
-        const first = enabledIndices[0];
-        if (first !== undefined) {
-          e.preventDefault();
-          setFocusIdx(first);
-        }
-      } else if (e.key === "End") {
-        const last = enabledIndices[enabledIndices.length - 1];
-        if (last !== undefined) {
-          e.preventDefault();
-          setFocusIdx(last);
-        }
-      } else if (e.key === "Enter" || e.key === " ") {
-        if (e.target instanceof HTMLButtonElement && !e.target.classList.contains("pp-row")) return;
-        const row = rows[focusIdx];
-        if (row && !row.disabled) {
-          e.preventDefault();
-          pickModeRef.current(row.mode);
-        }
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [rows, focusIdx, setFocusIdx]);
 
   const showPendingHint =
     Boolean(p.isConversation) && pendingCount > 0 && p.perm !== "full" && p.gates.permission.full.enabled;
@@ -254,7 +208,21 @@ function PermPickerPopover(p: PermChipProps & { close: () => void }) {
   const currentLabel = t(`perm.${p.perm}`);
 
   return (
-    <div ref={rootRef} className="pp-view" tabIndex={-1}>
+    <fieldset
+      ref={rootRef}
+      className="pp-view"
+      aria-label={t("perm.pickerTitle")}
+      tabIndex={-1}
+      onKeyDown={(e) => {
+        // Only the initial container has a virtual cursor. Focused rows activate natively.
+        if (e.target !== e.currentTarget || e.nativeEvent.isComposing || e.defaultPrevented) return;
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const row = rows[focusIdx];
+        if (!row || row.disabled) return;
+        e.preventDefault();
+        pickMode(row.mode);
+      }}
+    >
       <div className="pp-head">
         <h3>{t("perm.pickerTitle")}</h3>
         {p.isConversation ? (
@@ -284,8 +252,13 @@ function PermPickerPopover(p: PermChipProps & { close: () => void }) {
               data-tone={row.tone}
               data-active={highlighted ? "true" : undefined}
               title={row.disabled ? row.desc : undefined}
+              tabIndex={row.disabled ? -1 : undefined}
+              onFocus={() => setFocusIdx(idx)}
               onPointerMove={(e) => {
-                if (e.pointerType === "mouse" && !row.disabled && idx !== focusIdx) setFocusIdx(idx);
+                if (e.pointerType !== "mouse" || row.disabled || idx === focusIdx) return;
+                if (!rootRef.current?.contains(document.activeElement) || rootRef.current === document.activeElement) {
+                  setFocusIdx(idx);
+                }
               }}
               onClick={() => pickMode(row.mode)}
             >
@@ -377,6 +350,6 @@ function PermPickerPopover(p: PermChipProps & { close: () => void }) {
           <Icon name="chev" cls="xs pp-foot-chev" />
         </button>
       </div>
-    </div>
+    </fieldset>
   );
 }

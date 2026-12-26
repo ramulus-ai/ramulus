@@ -69,12 +69,7 @@ import { useWebAppInstallation } from "../../shell/window-actions.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { QrCode } from "../../ui/QrCode.tsx";
-import {
-  canUseBrowserCameraQrScanner,
-  decodeQrFromFile,
-  decodeQrFromVideoFrame,
-  readQrOrTextFromClipboard,
-} from "../../ui/qr-decode.ts";
+import { canUseBrowserCameraQrScanner, decodeQrFromFile, readQrOrTextFromClipboard } from "../../ui/qr-decode.ts";
 import { usePresence } from "../../ui/use-presence.ts";
 import {
   WizardDone,
@@ -105,6 +100,7 @@ import {
   primeRemoteAccessStatus,
   useLocalHostLive,
 } from "./remote-access-resource.ts";
+import { useBrowserQrScanner } from "./use-browser-qr-scanner.ts";
 
 type PeerHostsWithInspect = NonNullable<ShellApi["host"]["client"]["peerHosts"]> & {
   inspect?: (invitation: string, signal?: AbortSignal) => Promise<InvitePreview>;
@@ -555,9 +551,6 @@ export function PairHostFlow({
   const shortCodeInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const camTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
   const initialHandledRef = useRef<string | null>(null);
 
@@ -579,7 +572,6 @@ export function PairHostFlow({
     return () => onPairingChange(false);
   }, [operation, onPairingChange]);
   const [scanning, setScanning] = useState(false);
-  const [cameraOpen, setCameraOpen] = useState(false);
   const [clipboardSuggestion, setClipboardSuggestion] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(() => Boolean(initialInvite?.trim()));
   const [howTab, setHowTab] = useState<"desktop" | "cli">("desktop");
@@ -629,28 +621,12 @@ export function PairHostFlow({
     if (offset > 0) scroller.scrollTop += offset;
   }, [error, env.runtime]);
 
-  const stopCamera = useCallback(() => {
-    if (camTimerRef.current !== null) {
-      clearInterval(camTimerRef.current);
-      camTimerRef.current = null;
-    }
-    if (camStreamRef.current) {
-      for (const track of camStreamRef.current.getTracks()) track.stop();
-      camStreamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraOpen(false);
-  }, []);
-
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      stopCamera();
     };
-  }, [stopCamera]);
+  }, []);
 
   const inspectRawInvitation = useCallback(
     async (raw: string) => {
@@ -744,6 +720,20 @@ export function PairHostFlow({
     [inspectRawInvitation],
   );
 
+  const {
+    open: cameraOpen,
+    start: startWebCameraScan,
+    stop: stopCamera,
+    videoRef,
+  } = useBrowserQrScanner(
+    !!remote && isTouchFirst && visualStepKey === "invite" && !busy,
+    (value) => {
+      triggerHaptic(api.platform, api.ui, "selection");
+      void handleImportedText(value, true);
+    },
+    (err) => setError(formatUserError(err, t)),
+  );
+
   // Auto-inspect initialInvite once (e.g. opened via ramulus://invite#... deep link).
   useEffect(() => {
     const trimmed = initialInvite?.trim();
@@ -828,52 +818,8 @@ export function PairHostFlow({
 
   if (!remote) return null;
 
-  const startWebCameraScan = async () => {
-    if (!canUseBrowserCameraQrScanner()) {
-      photoInputRef.current?.click();
-      return;
-    }
-    setError("");
-    setScanning(true);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      if (!mountedRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      camStreamRef.current = stream;
-      setCameraOpen(true);
-      setScanning(false);
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-      });
-      camTimerRef.current = setInterval(() => {
-        const video = videoRef.current;
-        if (!video || video.readyState < 2) return;
-        void decodeQrFromVideoFrame(video)
-          .then((rawValue) => {
-            if (!rawValue || !mountedRef.current) return;
-            stopCamera();
-            triggerHaptic(api.platform, api.ui, "selection");
-            void handleImportedText(rawValue, true);
-          })
-          .catch(() => {});
-      }, 280);
-    } catch (err) {
-      stopCamera();
-      setScanning(false);
-      setError(formatUserError(err, t));
-    }
-  };
-
   const handleScanQr = async () => {
-    if (busy || scanning) return;
+    if (busy || scanning || cameraOpen) return;
     if (nativeScanQr) {
       setScanning(true);
       setError("");
@@ -904,7 +850,8 @@ export function PairHostFlow({
       if (!fellBack) return;
     }
     if (hasWebCameraScan) {
-      await startWebCameraScan();
+      setError("");
+      startWebCameraScan();
     } else {
       photoInputRef.current?.click();
     }
@@ -912,6 +859,7 @@ export function PairHostFlow({
 
   const handlePasteClipboard = async () => {
     if (busy) return;
+    stopCamera();
     setError("");
     const hasClipboardBridge = canReadClientClipboard(api.platform);
     if (!hasClipboardBridge) {
@@ -963,6 +911,7 @@ export function PairHostFlow({
 
   const handlePickQrPhoto = async () => {
     if (busy) return;
+    stopCamera();
     setError("");
     if (api.platform.device?.pickMedia) {
       try {
@@ -1005,6 +954,7 @@ export function PairHostFlow({
 
   const handleFormPaste = (event: ClipboardEvent<HTMLFormElement>) => {
     if (inspected || pending || pairedResult || busy) return;
+    stopCamera();
     const items = event.clipboardData?.items;
     if (items) {
       for (const item of items) {
@@ -1046,6 +996,7 @@ export function PairHostFlow({
     if (inspected || pending || pairedResult || busy) return;
     const file = event.dataTransfer?.files?.[0];
     if (!file) return;
+    stopCamera();
     event.preventDefault();
     if (file.type.startsWith("image/")) {
       void decodeSelectedQrPhoto(file);
@@ -1240,16 +1191,13 @@ export function PairHostFlow({
   if (pairedResult) {
     const installLabel = api.platform.kind === "web" && isRemoteOnlyPlatform(api.platform) && installation.offerLabel;
     const liveSource = hostSources?.find((s) => s.key === pairedResult.key);
-    const liveConnected = liveSource
-      ? liveSource.enabled && liveSource.connection === "live"
-      : isRemoteOnlyPlatform(api.platform);
+    const liveConnected = liveSource?.enabled && liveSource.connection === "live";
+    const onDone = onClose ?? onSkip;
     const statusLabel = liveSource
       ? liveSource.enabled
         ? t(`conn.${liveSource.connection}`)
         : t("host.disconnected")
-      : liveConnected
-        ? t("conn.live")
-        : t("host.pair.doneSubReady");
+      : t("host.registered");
     const routeText = formatRouteLabel(t, connectionPath(liveSource));
     const rttText = formatRttMs(liveSource?.rttMs);
 
@@ -1259,11 +1207,7 @@ export function PairHostFlow({
         <WizardDone
           icon="check"
           title={t("host.pair.doneTitle", { name: pairedResult.name })}
-          sub={t(
-            liveConnected || isRemoteOnlyPlatform(api.platform)
-              ? "host.pair.doneSubConnected"
-              : "host.pair.doneSubReady",
-          )}
+          sub={t(liveConnected ? "host.pair.doneSubConnected" : "host.pair.doneSubReady")}
           detail={
             <>
               <WizardFacts
@@ -1292,17 +1236,12 @@ export function PairHostFlow({
                 <Icon name="plus" cls="xs" />
                 <span>{t("host.pair.addAnother")}</span>
               </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  if (onClose) onClose();
-                  else onSkip?.();
-                }}
-              >
-                <span>{t("host.pair.startWorking")}</span>
-                <Icon name="arrowR" cls="xs" />
-              </button>
+              {onDone ? (
+                <button type="button" className="btn primary" onClick={onDone}>
+                  <span>{t(liveConnected ? "host.pair.startWorking" : "common.close")}</span>
+                  {liveConnected ? <Icon name="arrowR" cls="xs" /> : null}
+                </button>
+              ) : null}
             </>
           }
         />
@@ -1461,6 +1400,9 @@ export function PairHostFlow({
       onSubmit={(event) => {
         event.preventDefault();
         void submit();
+      }}
+      onFocusCapture={(event) => {
+        if (cameraOpen && event.target.closest(".host-manual-disc, .host-cloud-signin-strip")) stopCamera();
       }}
       onPaste={handleFormPaste}
       onDragOver={handleFormDragOver}
@@ -1649,7 +1591,10 @@ export function PairHostFlow({
               type="button"
               className="host-clip-pill"
               disabled={busy}
-              onClick={() => void handleImportedText(clipboardSuggestion, true)}
+              onClick={() => {
+                stopCamera();
+                void handleImportedText(clipboardSuggestion, true);
+              }}
             >
               <Icon name="sparkles" cls="xs" />
               <span>{t("host.pair.clipboardQuickBtn")}</span>
@@ -1757,7 +1702,7 @@ export function PairHostFlow({
                   type="button"
                   className="host-scan-hero"
                   aria-label={t("qr.scan")}
-                  disabled={busy || scanning}
+                  disabled={busy || scanning || cameraOpen}
                   onClick={() => void handleScanQr()}
                 >
                   <span className="host-scan-hero-ic" aria-hidden="true">
@@ -1782,10 +1727,7 @@ export function PairHostFlow({
                 <HostQrCameraViewfinder
                   videoRef={videoRef}
                   onCancel={stopCamera}
-                  onPickPhoto={() => {
-                    stopCamera();
-                    void handlePickQrPhoto();
-                  }}
+                  onPickPhoto={() => void handlePickQrPhoto()}
                 />
               ) : null}
 
@@ -1815,7 +1757,10 @@ export function PairHostFlow({
                 variant="pill"
                 className="host-manual-disc"
                 open={manualOpen}
-                onToggle={setManualOpen}
+                onToggle={(open) => {
+                  if (open) stopCamera();
+                  setManualOpen(open);
+                }}
               >
                 {entryModeTabs}
 

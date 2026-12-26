@@ -779,18 +779,21 @@
     inset: -6px;
   }
 
-  /* Tablet topbar / right-bar / tab-strip icon buttons */
-  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn {
+  /* Tablet header icons use hit padding. Pane actions already occupy full 44px slots. */
+  :is(.topbar, .rb-tabs) .ibtn {
     position: relative;
     width: 34px;
     height: 34px;
     min-width: 34px;
     min-height: 34px;
   }
-  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn::after {
+  :is(.topbar, .rb-tabs) .ibtn::after {
     content: "";
     position: absolute;
     inset: -5px -2px;
+  }
+  .tabs .tacts > .ibtn::after {
+    content: none;
   }
 
   /* Tablet docked left header (rail=off): keep compact visual width for 232px SB_FLOOR while ensuring >=44px vertical touch target */
@@ -1252,17 +1255,20 @@
     position: absolute;
     inset: -6px;
   }
-  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn {
+  :is(.topbar, .rb-tabs) .ibtn {
     position: relative;
     width: 34px;
     height: 34px;
     min-width: 34px;
     min-height: 34px;
   }
-  :is(.topbar, .rb-tabs, .tabs .tacts) .ibtn::after {
+  :is(.topbar, .rb-tabs) .ibtn::after {
     content: "";
     position: absolute;
     inset: -5px -2px;
+  }
+  .tabs .tacts > .ibtn::after {
+    content: none;
   }
   .app[data-rail="off"] .hd-row .ibtn,
   .app[data-rail="off"] .hd-row > .ibtn[data-act="toggle-left"] {

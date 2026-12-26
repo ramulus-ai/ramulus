@@ -2,7 +2,11 @@ import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
-import { FormTierContext } from "../shell/context.ts";
+import type { ShellApi } from "../shell/api.ts";
+import { FormTierContext, ShellContext, setActiveCssZoom } from "../shell/context.ts";
+import { composerGates } from "../workbench/model/composer.ts";
+import { PermChip } from "../workbench/PermPicker.tsx";
+import { formDialog } from "./form-dialog.tsx";
 import { OverlayLayer, OverlayProvider, type Overlays, place, useOverlays } from "./overlays.tsx";
 
 const i18n = createI18n("zh-CN");
@@ -31,6 +35,164 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+});
+
+describe("Overlay keyboard and submission boundaries", () => {
+  it("leaves Enter and Space to the focused permission button and skips unsupported modes", async () => {
+    const onPick = vi.fn();
+    const confirmFull = vi.fn().mockResolvedValue(false);
+    const gates = composerGates(undefined, { running: false });
+    for (const mode of ["ask", "read-only", "full"] as const) gates.permission[mode] = { enabled: true, reason: null };
+    function Picker() {
+      const overlays = useOverlays();
+      return (
+        <ShellContext.Provider value={{ overlays } as ShellApi}>
+          <PermChip
+            gates={gates}
+            perm="ask"
+            resolved={null}
+            showMemoryActions={false}
+            onPick={onPick}
+            confirmFull={confirmFull}
+          />
+          <OverlayLayer />
+        </ShellContext.Provider>
+      );
+    }
+    render(
+      <I18nProvider i18n={i18n}>
+        <OverlayProvider>
+          <Picker />
+        </OverlayProvider>
+      </I18nProvider>,
+    );
+    const trigger = screen.getByRole("button");
+    fireEvent.click(trigger);
+    const read = document.querySelector<HTMLButtonElement>('.pp-row[data-perm="read-only"]')!;
+    act(() => read.focus());
+    fireEvent.pointerMove(document.querySelector('.pp-row[data-perm="full"]')!, { pointerType: "mouse" });
+    expect(fireEvent.keyDown(read, { key: "Enter" })).toBe(true);
+    expect(fireEvent.keyDown(read, { key: " " })).toBe(true);
+    expect(onPick).not.toHaveBeenCalled();
+    fireEvent.click(read);
+    expect(onPick).toHaveBeenCalledExactlyOnceWith("read-only");
+    fireEvent.click(trigger);
+    const ask = document.querySelector<HTMLButtonElement>('.pp-row[data-perm="ask"]')!;
+    act(() => ask.focus());
+    fireEvent.keyDown(ask, { key: "ArrowDown" });
+    const full = document.querySelector<HTMLButtonElement>('.pp-row[data-perm="full"]')!;
+    expect(document.activeElement).toBe(full);
+    await act(async () => {
+      fireEvent.click(full);
+    });
+    expect(confirmFull).toHaveBeenCalledOnce();
+    expect(onPick).toHaveBeenCalledTimes(1);
+  });
+
+  it("traverses semantic menu items from either end without taking keys from embedded controls", () => {
+    const { api } = mountOverlays();
+    const anchor = render(<button type="button">Open</button>).getByText("Open");
+    anchor.focus();
+    act(() => {
+      api.popover(
+        anchor,
+        () => (
+          <>
+            <button type="button" role="menuitem" className="mi">
+              First
+            </button>
+            <button type="button" role="menuitem" aria-disabled="true">
+              Unavailable
+            </button>
+            <input type="range" aria-label="Level" />
+            <button type="button" role="menuitem">
+              Last
+            </button>
+          </>
+        ),
+        { role: "menu", focus: false },
+      );
+    });
+    const menu = screen.getByRole("menu");
+    menu.tabIndex = -1;
+    menu.focus();
+    fireEvent.keyDown(menu, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(screen.getByText("Last"));
+    fireEvent.keyDown(screen.getByText("Last"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByText("First"));
+    fireEvent.keyDown(screen.getByText("First"), { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByText("Last"));
+    const slider = screen.getByRole("slider");
+    slider.focus();
+    expect(fireEvent.keyDown(slider, { key: "ArrowDown" })).toBe(true);
+    expect(document.activeElement).toBe(slider);
+    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(document.activeElement).toBe(anchor);
+  });
+
+  it("isolates a nested confirmation, wraps Tab and restores focus one layer at a time", () => {
+    const { api } = mountOverlays();
+    act(() => {
+      api.dialog(() => <button type="button">Continue</button>, { title: "Wizard" });
+    });
+    const trigger = screen.getByText("Continue");
+    trigger.focus();
+    act(() => {
+      void api.confirm({ title: "Confirm", ok: "Proceed" });
+    });
+    const wizard = trigger.closest<HTMLElement>(".veil")!;
+    expect(wizard.hasAttribute("inert")).toBe(true);
+    const ok = screen.getByText("Proceed");
+    const close = document.querySelector<HTMLButtonElement>(".dlg.confirm .dlg-h button")!;
+    fireEvent.keyDown(ok, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(ok);
+    fireEvent.keyDown(ok, { key: "Escape" });
+    act(() => {
+      vi.advanceTimersByTime(40);
+    });
+    expect(wizard.hasAttribute("inert")).toBe(false);
+    expect(document.activeElement).toBe(trigger);
+    fireEvent.keyDown(trigger, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("keeps a pending atomic edit open and recovers from a failed save", async () => {
+    const { api } = mountOverlays();
+    let reject!: (error: Error) => void;
+    const submit = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<null>((_, fail) => {
+            reject = fail;
+          }),
+      )
+      .mockResolvedValue(null);
+    act(() => {
+      formDialog(api, { title: "Rename", ok: "Save", fields: [{ id: "path", label: "Name", value: "A" }], submit });
+    });
+    const input = screen.getByRole<HTMLInputElement>("textbox");
+    fireEvent.click(screen.getByText("Save"));
+    expect(input.disabled).toBe(true);
+    expect(screen.getByText("取消").hasAttribute("disabled")).toBe(true);
+    fireEvent.keyDown(document, { key: "Escape" });
+    fireEvent.pointerDown(input.closest(".veil")!);
+    fireEvent.click(document.querySelector(".dlg-h button")!);
+    expect(screen.getByRole("textbox")).toBe(input);
+    await act(async () => {
+      reject(new Error("Save failed"));
+    });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(input.disabled).toBe(false);
+    expect(input.value).toBe("A");
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
 });
 
 describe("Dialog focus recovery", () => {
@@ -644,6 +806,32 @@ describe("Popover scrolling and placement", () => {
 
       const grab = document.querySelector(".dlg-grab-zone") as HTMLElement;
       const body = document.querySelector(".dlg-b") as HTMLElement;
+
+      // A quick 40px drag at 125% zoom followed by a pause travels 32 layout pixels and settles back.
+      setActiveCssZoom(1.25);
+      try {
+        for (const [type, clientY, timeStamp] of [
+          ["pointerdown", 500, 10],
+          ["pointermove", 540, 30],
+          ["pointerup", 540, 330],
+        ] as const) {
+          const event = new PointerEvent(type, {
+            bubbles: true,
+            pointerId: 7,
+            pointerType: "touch",
+            isPrimary: true,
+            clientY,
+          });
+          Object.defineProperty(event, "timeStamp", { value: timeStamp });
+          fireEvent(grab, event);
+        }
+        expect(animHandles.some((h) => h.el === dlg && h.keyframes[0]?.transform === "translate3d(0, 32px, 0)")).toBe(
+          true,
+        );
+        expect(dlg.isConnected).toBe(true);
+      } finally {
+        setActiveCssZoom(1);
+      }
 
       // 1. Small drag below dismiss threshold + release triggers smooth spring WAAPI snap-back instead of 0ms teleport
       fireEvent.pointerDown(grab, { pointerId: 1, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 500 });

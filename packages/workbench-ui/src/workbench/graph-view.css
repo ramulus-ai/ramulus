@@ -1896,11 +1896,6 @@
   .graph-hud-pct {
     min-height: 36px;
   }
-  .graph-edge-unlink-pill {
-    width: 28px;
-    height: 28px;
-    opacity: 0.92;
-  }
   .graph-edit-pill,
   .graph-edit-seg-btn {
     min-height: 32px;
@@ -1928,11 +1923,6 @@
   }
   .graph-hud-pct {
     min-height: 36px;
-  }
-  .graph-edge-unlink-pill {
-    width: 28px;
-    height: 28px;
-    opacity: 0.92;
   }
   .graph-edit-pill,
   .graph-edit-seg-btn {
@@ -2202,6 +2192,24 @@
     color: var(--status-error);
   }
 }
+/* Scaled edge buttons shrink with the canvas. Touch users unlink from the fixed inspector. */
+@media (pointer: coarse) {
+  .graph-edge-unlink-pill {
+    display: none;
+  }
+  .graph-rel-unlink {
+    width: 44px;
+    height: 44px;
+  }
+}
+:root[data-pointer="coarse"] .graph-edge-unlink-pill {
+  display: none;
+}
+:root[data-pointer="coarse"] .graph-rel-unlink {
+  width: 44px;
+  height: 44px;
+}
+
 .graph-rel-chip.is-add-dep {
   border-style: dashed;
   color: var(--brand-accent);

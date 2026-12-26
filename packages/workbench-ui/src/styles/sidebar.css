@@ -380,6 +380,23 @@
   box-shadow: var(--chrome-pill-shadow);
 }
 
+.sb-seg[data-overflow] > :is(.sb-seg-thumb, button[inert]) {
+  visibility: hidden;
+}
+
+.sb .sb-top > .seg.lite.sb-seg .sb-seg-menu {
+  position: absolute;
+  inset: 2px;
+  height: auto;
+  color: var(--text);
+  background: var(--chrome-pill);
+  box-shadow: var(--chrome-pill-shadow);
+}
+
+.sb-seg-menu .i {
+  transform: rotate(90deg);
+}
+
 .sb-seg-lbl {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2528,13 +2545,13 @@
 }
 
 .sb-sess-mark[data-tone="error"] {
-  --sess-accent: var(--danger);
-  background: color-mix(in oklab, var(--danger) 13%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--danger) 24%, transparent);
+  --sess-accent: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--status-error) 24%, transparent);
 }
 .sb-sess-mark[data-has-favicon="true"][data-tone="error"] {
   background: var(--raised);
-  box-shadow: inset 0 0 0 1.25px color-mix(in oklab, var(--danger) 46%, transparent);
+  box-shadow: inset 0 0 0 1.25px color-mix(in oklab, var(--status-error) 46%, transparent);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -2599,7 +2616,7 @@
 }
 
 .sb-sess-mark[data-tone="error"] .sb-sess-dot {
-  background: var(--danger);
+  background: var(--status-error);
 }
 
 .sbb[data-tree] .row.sb-sess-row.is-att > .row-pill > .lbl {
@@ -2934,8 +2951,8 @@
 }
 
 .sb-agent-sess-summary.is-err .sb-agent-sess-badge {
-  color: var(--danger);
-  background: color-mix(in oklab, var(--danger) 14%, transparent);
+  color: var(--status-error);
+  background: color-mix(in oklab, var(--status-error) 14%, transparent);
 }
 
 .ws-wt-owner-dot {

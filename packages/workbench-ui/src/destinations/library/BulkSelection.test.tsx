@@ -18,6 +18,15 @@ it("keeps a filtered selection visible, previews exclusions, and separates a loc
     chooseDestinationMenuItem(/^Library|^资料库/);
     const search = await screen.findByRole("searchbox", { name: "筛选 Library" }, { timeout: 20000 });
     const filter = (value: string) => fireEvent.change(search, { target: { value } });
+    filter("parallel-fanout");
+    fireEvent.click(screen.getByRole("button", { name: "全局检索" }));
+    const suite = await screen.findByRole("button", { name: /parallel-fanout/i, expanded: true });
+    fireEvent.click(suite);
+    expect(suite.getAttribute("aria-expanded")).toBe("false");
+    expect(suite.closest("li")?.querySelector(".lib-suite-preview")).toBeNull();
+    fireEvent.click(suite);
+    expect(suite.closest("li")?.querySelector(".lib-suite-preview")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "全局检索" }));
     filter("query-");
     fireEvent.click(await screen.findByRole("button", { name: "多选" }));
     const bar = () => within(screen.getByRole("region", { name: "多选" }));

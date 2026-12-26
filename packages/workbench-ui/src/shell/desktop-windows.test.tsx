@@ -227,6 +227,22 @@ describe("Desktop window commands", () => {
     result.unmount();
     expect(events.size).toBe(0);
   });
+  it.each([820, 1180])("never blocks the Stage behind an absent sidebar at %ipx in a float", async (width) => {
+    vi.stubGlobal("innerWidth", width);
+    vi.stubGlobal("innerHeight", 820);
+    await mount("float");
+    const app = document.querySelector<HTMLElement>(".app")!;
+    const modifier = isMacPlatform() ? { metaKey: true } : { ctrlKey: true };
+    fireEvent.keyDown(window, { key: "b", code: "KeyB", ...modifier });
+    expect(app.dataset.sheet).toBe("off");
+    expect(app.querySelector(".stage[inert]")).toBeNull();
+    fireEvent.keyDown(window, { key: "l", code: "KeyL", ...modifier });
+    expect(app.dataset.rightSheet).toBe("on");
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(app.dataset.rightSheet).toBe("off");
+    expect(app.querySelector(".stage[inert]")).toBeNull();
+  });
+
   it("keeps a 400px float out of mobile navigation and exposes keyboard-accessible controls", async () => {
     vi.stubGlobal("innerWidth", 400);
     vi.stubGlobal("innerHeight", 700);

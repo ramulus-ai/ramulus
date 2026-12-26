@@ -4,7 +4,7 @@ import { SurfacePending } from "./SurfacePending.tsx";
 import "../workbench/creation-dialogs.css";
 import type { HostClient } from "@ramulus/client";
 import type { HostDirectoryListing } from "@ramulus/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -15,6 +15,8 @@ export interface RemoteDirBrowserProps {
   onChange: (path: string) => void;
   /** Optional callback when the user explicitly confirms the current directory. */
   onSelect?: (path: string) => void;
+  /** Block a containing wizard's independent submit while a listing is unresolved. */
+  onBlockedChange?: (blocked: boolean) => void;
   /** Placeholder when switched to manual path input mode. */
   placeholder?: string;
 }
@@ -24,6 +26,7 @@ export function RemoteDirBrowser({
   value,
   onChange,
   onSelect,
+  onBlockedChange,
   placeholder = "/path/to/folder",
 }: RemoteDirBrowserProps) {
   const t = useT();
@@ -31,7 +34,8 @@ export function RemoteDirBrowser({
   const [manualMode, setManualMode] = useState(!canBrowse);
   const [showHidden, setShowHidden] = useState(false);
   const [listing, setListing] = useState<HostDirectoryListing | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(canBrowse);
+  const [target, setTarget] = useState<string>();
   const [error, setError] = useState<string | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const onChangeRef = useRef(onChange);
@@ -42,11 +46,12 @@ export function RemoteDirBrowser({
   valueRef.current = value;
 
   const loadDir = useCallback(
-    async (targetPath?: string, hidden = showHidden) => {
+    async (targetPath: string | undefined, hidden: boolean) => {
       if (!client.listDirectories) return;
       abortRef.current?.abort();
       const ac = new AbortController();
       abortRef.current = ac;
+      setTarget(targetPath);
       setLoading(true);
       setError(null);
       try {
@@ -61,16 +66,24 @@ export function RemoteDirBrowser({
         if (!ac.signal.aborted) setLoading(false);
       }
     },
-    [client, showHidden],
+    [client],
   );
 
+  const blocked = canBrowse && !manualMode && (loading || !!error || !listing);
+  useLayoutEffect(() => {
+    onBlockedChange?.(blocked);
+    return () => onBlockedChange?.(false);
+  }, [blocked, onBlockedChange]);
+
+  const hiddenRef = useRef(showHidden);
+  hiddenRef.current = showHidden;
   useEffect(() => {
     if (!canBrowse || manualMode) return;
-    void loadDir(valueRef.current.trim() || undefined, showHidden);
+    void loadDir(valueRef.current.trim() || undefined, hiddenRef.current);
     return () => {
       abortRef.current?.abort();
     };
-  }, [canBrowse, loadDir, manualMode, showHidden]);
+  }, [canBrowse, loadDir, manualMode]);
 
   if (!canBrowse || manualMode) {
     return (
@@ -89,17 +102,36 @@ export function RemoteDirBrowser({
             spellCheck={false}
           />
           {canBrowse && (
-            <button type="button" className="btn ghost sm" onClick={() => setManualMode(false)}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              onClick={() => {
+                setLoading(true);
+                setManualMode(false);
+              }}
+            >
               <Icon name="folder" />
               <span>{t("dir.browseFolders")}</span>
             </button>
           )}
         </div>
+        {onSelect && (
+          <div className="rdir-foot">
+            <button
+              type="button"
+              className="btn primary sm"
+              disabled={!value.trim()}
+              onClick={() => onSelect(value.trim())}
+            >
+              {t("dir.useCurrent")}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
 
-  const currentPath = listing?.path ?? value;
+  const currentPath = blocked ? target : listing?.path;
 
   return (
     <section className="rdir" aria-label={t("dir.browseTitle")}>
@@ -109,7 +141,7 @@ export function RemoteDirBrowser({
             <button
               type="button"
               className="ibtn sm"
-              onClick={() => void loadDir(listing.parent ?? undefined)}
+              onClick={() => void loadDir(listing.parent ?? undefined, showHidden)}
               aria-label={t("dir.parent")}
               title={t("dir.parent")}
               disabled={loading}
@@ -121,7 +153,7 @@ export function RemoteDirBrowser({
             <button
               type="button"
               className="btn ghost sm"
-              onClick={() => void loadDir(listing.home ?? undefined)}
+              onClick={() => void loadDir(listing.home ?? undefined, showHidden)}
               disabled={loading}
             >
               {t("dir.home")}
@@ -132,7 +164,10 @@ export function RemoteDirBrowser({
           <button
             type="button"
             className={`btn ghost sm ${showHidden ? "on" : ""}`.trim()}
-            onClick={() => setShowHidden((v) => !v)}
+            onClick={() => {
+              setShowHidden(!showHidden);
+              void loadDir(currentPath, !showHidden);
+            }}
             aria-pressed={showHidden}
           >
             {t("dir.showHidden")}
@@ -143,14 +178,25 @@ export function RemoteDirBrowser({
         </div>
       </div>
 
-      <div className="rdir-path mono" title={currentPath || "~"}>
+      <div className="rdir-path mono" title={currentPath || "~"} aria-busy={loading}>
+        {loading && <span className="spin" aria-hidden="true" />}
         {currentPath || "~"}
       </div>
 
       {error ? (
         <div className="rdir-err" role="alert">
           <span>{error}</span>
-          <button type="button" className="btn ghost sm" onClick={() => void loadDir(value.trim() || undefined)}>
+          {listing && listing.path !== target && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              title={listing.path}
+              onClick={() => void loadDir(listing.path, showHidden)}
+            >
+              {t("browser.backMenu")}
+            </button>
+          )}
+          <button type="button" className="btn ghost sm" onClick={() => void loadDir(target, showHidden)}>
             {t("common.retry")}
           </button>
         </div>
@@ -167,7 +213,7 @@ export function RemoteDirBrowser({
               role="option"
               aria-selected={value === entry.path}
               className={`rdir-row ${value === entry.path ? "on" : ""}`.trim()}
-              onClick={() => void loadDir(entry.path)}
+              onClick={() => void loadDir(entry.path, showHidden)}
             >
               <Icon name="folder" />
               <span className="rdir-name">{entry.name}</span>
@@ -180,9 +226,9 @@ export function RemoteDirBrowser({
 
       {listing?.truncated && <div className="rdir-note">{t("dir.truncated")}</div>}
 
-      {onSelect && currentPath && (
+      {onSelect && listing && (
         <div className="rdir-foot">
-          <button type="button" className="btn primary sm" onClick={() => onSelect(currentPath)}>
+          <button type="button" className="btn primary sm" disabled={blocked} onClick={() => onSelect(listing.path)}>
             {t("dir.useCurrent")}
           </button>
         </div>

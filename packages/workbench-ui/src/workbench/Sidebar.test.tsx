@@ -557,6 +557,72 @@ describe("rebuilt destination sidebars", () => {
     },
   );
 
+  it("offers all four status choices as a menu only while their labels are clipped", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(document.querySelector(".sb-seg-dot")).toBeTruthy());
+      const track = screen.getByRole("group", { name: "按状态筛选" });
+      const label = track.querySelector(".sb-seg-lbl")!;
+      Object.defineProperty(track, "clientWidth", { value: 212 });
+      Object.defineProperty(label, "clientWidth", { value: 15 });
+      Object.defineProperty(label, "scrollWidth", { configurable: true, value: 23 });
+      fireEvent.click(within(track).getByRole("button", { name: "需要你" }));
+      const trigger = within(track).getByRole("button", { name: /按状态筛选 · 需要你/ });
+      fireEvent.click(trigger);
+      expect(screen.getAllByRole("menuitemradio")).toHaveLength(4);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "全部" }));
+      expect(trigger.querySelector(".sb-seg-dot")).toBeTruthy();
+      Object.defineProperty(label, "scrollWidth", { value: 15 });
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "需要你" }));
+      expect(track.querySelector(".sb-seg-menu")).toBeNull();
+      expect(within(track).getByRole("button", { name: "需要你" }).getAttribute("aria-pressed")).toBe("true");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps a standalone attention session searchable by project and restores disclosures after filtering", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await client.snapshot();
+    const browser = snapshot.browserSessions!.find((item) => item.id === "bs-fx-preview")!;
+    vi.spyOn(client, "snapshot").mockResolvedValue({
+      ...snapshot,
+      agents: [],
+      terminals: [],
+      computerSessions: [],
+      projects: snapshot.projects.map((p) => (p.id === "p-ramulus" ? { ...p, name: "Quartz" } : p)),
+      browserSessions: [{ ...browser, customTitle: "Local Preview", state: "error" }],
+    });
+    const store = createHostStore(client, { treeCacheKey: null });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const project = await screen.findByRole("treeitem", { name: "Quartz" });
+      const search = screen.getByRole("textbox", { name: "筛选 Agent 或工作区" });
+      fireEvent.change(search, { target: { value: "Quartz" } });
+      const needs = within(screen.getByRole("group", { name: "按状态筛选" })).getByRole("button", { name: "需要你" });
+      expect(needs.querySelector(".sb-seg-dot")).toBeTruthy();
+      fireEvent.click(needs);
+      await waitFor(() =>
+        expect(document.querySelector(".sb-sess-row.is-att")?.textContent).toContain("Local Preview"),
+      );
+      fireEvent.keyDown(project, { key: "ArrowLeft" });
+      expect(project.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(project.querySelector(".row-chev")!);
+      expect(project.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(project);
+      fireEvent.change(search, { target: { value: "" } });
+      fireEvent.click(within(screen.getByRole("group", { name: "按状态筛选" })).getByRole("button", { name: "全部" }));
+      await waitFor(() => expect(project.getAttribute("aria-expanded")).toBe("true"));
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("matches the attention indicator to searched top-level rows, excludes level-2+ subagents from filters, and puts approval ahead of running", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });

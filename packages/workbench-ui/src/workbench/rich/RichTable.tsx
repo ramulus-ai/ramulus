@@ -1,10 +1,10 @@
 // Scrollable GFM table card with sticky header, Markdown copy and TSV (Excel/Sheets) copy.
 import type { Tokens } from "marked";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useMemo } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { copyClientText } from "../../platform-io.ts";
 import { clipTableBody } from "../../ui/table-scroll.ts";
+import { useCopyResult } from "./use-copy-result.ts";
 
 function tableToTsv(token: Tokens.Table): string {
   const esc = (s: string) => s.replace(/\t/g, " ").replace(/\r?\n/g, " ").trim();
@@ -26,34 +26,7 @@ export const RichTable = memo(
     onCopy?: ((text: string) => void) | undefined;
   }) {
     const t = useT();
-    const [copiedMode, setCopiedMode] = useState<"md" | "tsv" | null>(null);
-    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-    useEffect(
-      () => () => {
-        if (copyTimerRef.current !== null) {
-          clearTimeout(copyTimerRef.current);
-          copyTimerRef.current = null;
-        }
-      },
-      [],
-    );
-
-    const doCopy = useCallback(
-      (mode: "md" | "tsv") => {
-        const text = mode === "md" ? token.raw.trim() : tableToTsv(token);
-        if (onCopy) onCopy(text);
-        else void copyClientText(text);
-        setCopiedMode(mode);
-        if (copyTimerRef.current !== null) clearTimeout(copyTimerRef.current);
-        copyTimerRef.current = setTimeout(() => {
-          copyTimerRef.current = null;
-          setCopiedMode((cur) => (cur === mode ? null : cur));
-        }, 1400);
-      },
-      [onCopy, token],
-    );
-
+    const { copied: copiedMode, copy } = useCopyResult(onCopy);
     const tableModel = useMemo(() => {
       const headerSeen = new Map<string, number>();
       const headers = token.header.map((cell, col) => {
@@ -95,11 +68,12 @@ export const RichTable = memo(
             {token.header.length} × {token.rows.length}
           </span>
           <span className="sp" />
-          <button type="button" className="btn xs ghost" onClick={() => doCopy("md")}>
+          <button type="button" className="btn xs ghost" onClick={() => void copy(token.raw.trim(), "md")}>
             <Icon name={copiedMode === "md" ? "check" : "copy"} cls="xs" />
             <span>{t("rich.table.copyMd")}</span>
           </button>
-          <button type="button" className="btn xs ghost" onClick={() => doCopy("tsv")}>
+          <button type="button" className="btn xs ghost" onClick={() => void copy(tableToTsv(token), "tsv")}>
+            {copiedMode === "tsv" ? <Icon name="check" cls="xs" /> : null}
             <span>{t("rich.table.copyTsv")}</span>
           </button>
         </div>

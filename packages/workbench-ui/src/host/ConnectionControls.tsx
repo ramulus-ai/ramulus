@@ -545,7 +545,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
           }}
         >
           <Icon name="server" cls="sm" />
-          <span className="grow ell">{t("set.host")}</span>
+          <span className="grow ell">{t(isRemoteOnly ? "set.myHosts" : "set.host")}</span>
           <Icon name="chev" cls="xs" />
         </button>
       </div>
@@ -1371,7 +1371,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
         }}
       >
         <Icon name="server" cls="sm" />
-        <span className="grow ell">{t("set.host")}</span>
+        <span className="grow ell">{t(isRemoteOnly ? "set.myHosts" : "set.host")}</span>
         <Icon name="chev" cls="xs" />
       </button>
     </div>

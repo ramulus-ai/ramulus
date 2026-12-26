@@ -185,9 +185,9 @@
   white-space: nowrap;
   flex: none;
   transition:
-    background var(--t-fast) var(--ease),
-    border-color var(--t-fast) var(--ease),
-    color var(--t-fast) var(--ease);
+    background var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
 }
 
 button.sp-pill {
@@ -261,9 +261,9 @@ button.sp-pill {
   white-space: nowrap;
   cursor: pointer;
   transition:
-    background var(--t-fast) var(--ease),
-    color var(--t-fast) var(--ease),
-    border-color var(--t-fast) var(--ease);
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard),
+    border-color var(--motion-feedback) var(--ease-standard);
 }
 
 .sp-file-chip .fmark {
@@ -377,7 +377,16 @@ button.sp-pill {
   font-size: var(--text-meta);
   text-align: left;
   cursor: pointer;
-  transition: background var(--t-fast) var(--ease);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sp-pill,
+  .sp-file-chip,
+  .sp-issue-row,
+  .sp-item-row {
+    transition: none;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -420,6 +429,39 @@ button.sp-pill {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.sp-inspector-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+.sp-workspace,
+.sp-workspace .rm-disc-label,
+.sp-workspace .sp-pill {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.sp-workspace .rm-disc-body {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.sp-workspace .sp-pill {
+  height: auto;
+  min-height: 32px;
+  max-width: 100%;
+  padding-block: 4px;
+}
+@media (pointer: coarse) {
+  .sp-workspace button.sp-pill {
+    min-height: 44px;
+  }
+}
+:root[data-pointer="coarse"] .sp-workspace button.sp-pill {
+  min-height: 44px;
 }
 
 /* Responsive compactness for landscape tablets and phones */

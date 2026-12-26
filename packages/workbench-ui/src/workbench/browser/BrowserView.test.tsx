@@ -14,6 +14,7 @@ import { HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
 import { type BrowserInspectionTarget, type WorkbenchBrowserAdapter, webPlatform } from "../../platform.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { isMacPlatform } from "../../state/shortcuts.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { Workbench } from "../../Workbench.tsx";
 import { BrowserView } from "../lazy-surfaces.ts";
@@ -241,6 +242,36 @@ describe("BrowserView end-to-end interactions", () => {
       expect(store.getState().browserSessions?.find((page) => page.id === session.id)?.url).toBe(url);
       expect(openDesktop).not.toHaveBeenCalled();
       expect(openExternal).toHaveBeenCalledTimes(1);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("routes toolbar, menu and shortcut reloads to the Host for a remote tab", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const browser = client.browser!;
+    const session = await browser.openSession({
+      workspaceId: (await client.snapshot()).workspaces[0]!.id,
+      name: "Reload target",
+      url: "https://example.com/reload",
+    });
+    const reload = vi.spyOn(browser, "reload");
+    const store = createHostStore(client);
+    const { container } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+    try {
+      fireEvent.keyDown(await screen.findByRole("treeitem", { name: "Reload target" }), { key: "Enter" });
+      await act(async () => BrowserView.preload());
+      await waitFor(() => expect(container.querySelector(".wbb-remote-frame")).toBeTruthy());
+      fireEvent.click(container.querySelector<HTMLButtonElement>('[data-wbb-act="reload"]')!);
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(1));
+      fireEvent.click(screen.getByRole("button", { name: "浏览器菜单" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "重新加载" }));
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(document.querySelector(".wbb-menu")).toBeNull());
+      fireEvent.keyDown(window, { key: "r", code: "KeyR", ctrlKey: !isMacPlatform(), metaKey: isMacPlatform() });
+      await waitFor(() => expect(reload).toHaveBeenCalledTimes(3));
+      expect(reload.mock.calls.map(([id]) => id)).toEqual([session.id, session.id, session.id]);
     } finally {
       store.stop();
       client.dispose();

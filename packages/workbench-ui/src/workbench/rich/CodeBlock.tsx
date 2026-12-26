@@ -3,10 +3,10 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { copyClientText } from "../../platform-io.ts";
 import type { StreamingCodeHighlighter } from "../preview/source-highlight.ts";
 import { useStreamHidden } from "../use-now.ts";
 import { LruCache } from "./lru.ts";
+import { useCopyResult } from "./use-copy-result.ts";
 
 const highlightCache = new LruCache<string, readonly string[]>(
   300,
@@ -79,8 +79,7 @@ export const CodeBlock = memo(function CodeBlock({
   // null = follow default: blocks mounted already-settled (>foldThreshold lines) start collapsed;
   // blocks watched streaming stay expanded on settle so finishing a turn never jumps layout.
   const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
-  const [copied, setCopied] = useState(false);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const { copied, copy } = useCopyResult(onCopy);
   const { lineCount, foldEnd } = useMemo(() => {
     if (streaming) return { lineCount: 0, foldEnd: code.length };
     let count = 1;
@@ -253,24 +252,12 @@ export const CodeBlock = memo(function CodeBlock({
     return () => {
       mountedRef.current = false;
       streamHighlighterRef.current = null;
-      if (copyTimer.current) clearTimeout(copyTimer.current);
       if (throttleTimerRef.current) {
         clearTimeout(throttleTimerRef.current);
         throttleTimerRef.current = null;
       }
     };
   }, []);
-
-  const handleCopy = () => {
-    if (onCopy) onCopy(code);
-    else void copyClientText(code);
-    setCopied(true);
-    if (copyTimer.current) clearTimeout(copyTimer.current);
-    copyTimer.current = setTimeout(() => {
-      copyTimer.current = null;
-      setCopied(false);
-    }, 1500);
-  };
 
   const exactHighlight = highlighted !== null && highlighted.key === shownKey;
   const prefixHighlight =
@@ -319,7 +306,7 @@ export const CodeBlock = memo(function CodeBlock({
           data-copied={copied ? "true" : undefined}
           aria-label={t("rich.code.copy")}
           data-tip={t("rich.code.copy")}
-          onClick={handleCopy}
+          onClick={() => void copy(code)}
         >
           <span className="copy-ic is-copy" aria-hidden="true">
             <Icon name="copy" cls="xs" />

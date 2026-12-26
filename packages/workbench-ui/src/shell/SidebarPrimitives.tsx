@@ -462,19 +462,43 @@ export function SidebarSegment<K extends string>({
   value,
   options,
   onChange,
+  onOverflow,
 }: {
   ariaLabel: string;
   value: K;
   options: readonly SegmentOption<K>[];
   onChange: (value: K) => void;
+  /** When labels no longer fit, offer the same choices in a menu. */
+  onOverflow?: (anchor: HTMLButtonElement) => void;
 }) {
   const optionsSig = options.map((o) => `${o.id}:${o.label}:${o.count ?? ""}:${o.dot ? 1 : 0}`).join("\0");
   const { trackRef, thumbRef, setItemRef } = useSlidingThumb<HTMLFieldSetElement>(value, {
     measureDeps: optionsSig,
   });
 
+  const [clipped, setClipped] = useState(false);
+  const adaptive = !!onOverflow;
+  // Keep the original row in layout to detect when it fits again, including after a font change.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: option labels and badges change intrinsic widths
+  useLayoutEffect(() => {
+    const track = trackRef.current;
+    if (!adaptive || !track) return;
+    const labels = [...track.querySelectorAll<HTMLElement>(".sb-seg-lbl")];
+    const measure = () => {
+      if (track.clientWidth > 0) setClipped(labels.some((el) => el.scrollWidth > el.clientWidth));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(track);
+    for (const label of labels) observer.observe(label);
+    return () => observer.disconnect();
+  }, [adaptive, optionsSig, trackRef]);
+  const menu = clipped && onOverflow;
+  const selected = options.find((opt) => opt.id === value);
+
   return (
-    <fieldset ref={trackRef} className="seg lite sb-seg" aria-label={ariaLabel}>
+    <fieldset ref={trackRef} className="seg lite sb-seg" aria-label={ariaLabel} data-overflow={menu ? "" : undefined}>
       <span ref={thumbRef} className="sb-seg-thumb" aria-hidden="true" />
       {options.map((opt) => (
         <button
@@ -482,6 +506,7 @@ export function SidebarSegment<K extends string>({
           ref={setItemRef(opt.id)}
           type="button"
           aria-pressed={value === opt.id}
+          inert={menu ? true : undefined}
           onClick={() => onChange(opt.id)}
         >
           <span className="sb-seg-lbl">{opt.label}</span>
@@ -489,6 +514,19 @@ export function SidebarSegment<K extends string>({
           {opt.dot ? <span className="sb-seg-dot" aria-hidden="true" /> : null}
         </button>
       ))}
+      {menu && selected ? (
+        <button
+          type="button"
+          className="sb-seg-menu"
+          aria-label={`${ariaLabel} · ${selected.label}`}
+          aria-haspopup="menu"
+          onClick={(event) => menu(event.currentTarget)}
+        >
+          {selected.label}
+          {options.some((opt) => opt.dot) ? <span className="sb-seg-dot" aria-hidden="true" /> : null}
+          <Icon name="chev" cls="xs" />
+        </button>
+      ) : null}
     </fieldset>
   );
 }

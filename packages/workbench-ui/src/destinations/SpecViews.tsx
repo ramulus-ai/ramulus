@@ -2,7 +2,7 @@
 // 1 table (`specs`), 2 states (`active` / `archived`), 4-rule static validation, and independent Reviewer Verify.
 import { entityCopyItems } from "../model/entity-copy.ts";
 import "./spec/spec.css";
-import type { Spec, SpecFilesResponse, SpecValidationReport } from "@ramulus/core";
+import type { Spec, SpecDispatchMode, SpecFilesResponse, SpecValidationReport } from "@ramulus/core";
 import { useCallback, useEffect, useMemo } from "react";
 import { runCommand, useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -18,6 +18,7 @@ import { SurfacePending } from "../ui/lazy-chunk.tsx";
 import { type MenuItem, useOverlays } from "../ui/overlays.tsx";
 import { FileView } from "../workbench/FileView.tsx";
 import { agentKey } from "../workbench/keys.ts";
+import { executorGate } from "../workbench/model/composer.ts";
 import { RightEmpty, Section } from "./common.tsx";
 import { openNewSpecWizard, openSpecDispatchWizard } from "./spec/SpecWizards.tsx";
 import { type SpecScopeFilter, useSpecUi } from "./spec/store.ts";
@@ -37,18 +38,45 @@ function useActiveSpec(): Spec | null {
   return useMemo(() => specs.find((s) => s.id === specId) ?? null, [specId, specs]);
 }
 
+function useSpecActions() {
+  const api = useShell();
+  const t = useT();
+  const hostStore = useHostStore();
+  const overlays = useOverlays();
+  const executors = useHostTree((s) => s.executors);
+  const openAgent = (agentId: string) => {
+    api.go("workbench");
+    api.openTab(agentKey(agentId), { dest: "workbench" });
+  };
+  const blocked = (spec: Spec) => {
+    if (spec.status !== "active") return t("spec.status.archived");
+    const available = spec.workspaceId ? (hostStore.executorsForWorkspace?.(spec.workspaceId) ?? executors) : executors;
+    return available.some((ex) => executorGate(ex).enabled) ? false : t("plans.executor.empty");
+  };
+  const dispatch = (spec: Spec, mode: SpecDispatchMode) => {
+    // Implementation also offers a prompt draft without starting an executor.
+    if (spec.status !== "active" || (mode !== "implement" && blocked(spec))) return;
+    openSpecDispatchWizard({ spec, mode, hostStore, overlays, t, onOpenAgent: openAgent });
+  };
+  const toggleArchive = async (spec: Spec) => {
+    const nextStatus = spec.status === "archived" ? "active" : "archived";
+    const res = await runCommand(hostStore, "spec.update", { specId: spec.id, status: nextStatus });
+    if (res.error) overlays.toast(res.error, { kind: "err" });
+    else overlays.toast(t(nextStatus === "archived" ? "spec.status.archived" : "spec.status.active"), { kind: "ok" });
+  };
+  return { blocked, dispatch, openAgent, toggleArchive };
+}
+
 function NewSpec({ sidebar, onOpen }: { sidebar?: boolean; onOpen?: (() => void) | undefined }) {
   const t = useT();
   const hostStore = useHostStore();
   const overlays = useOverlays();
-  const workspaces = useHostTree((s) => s.workspaces);
   const activeWs = useUi((s) => s.ws);
 
   const create = () => {
     onOpen?.();
     openNewSpecWizard({
       defaultWorkspaceId: activeWs,
-      workspaces,
       hostStore,
       overlays,
       t,
@@ -138,7 +166,7 @@ export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {})
   const hostStore = useHostStore();
   const overlays = useOverlays();
   const specs = useHostTree((s) => s.specs ?? EMPTY_SPECS);
-  const executors = useHostTree((s) => s.executors);
+  const actions = useSpecActions();
   const { specId, scopeFilter, statusFilter, query, selectSpec } = useSpecUi();
 
   const filtered = useMemo(() => {
@@ -163,11 +191,6 @@ export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {})
 
   if (specs.length === 0) return null;
 
-  const openAgent = (agentId: string) => {
-    api.go("workbench");
-    api.openTab(agentKey(agentId), { dest: "workbench" });
-  };
-
   const confirmDelete = async (spec: Spec) => {
     const ok = await overlays.confirm({
       title: t("spec.delete"),
@@ -184,13 +207,6 @@ export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {})
     else if (specId === spec.id) selectSpec(null);
   };
 
-  const toggleArchive = async (spec: Spec) => {
-    const nextStatus = spec.status === "archived" ? "active" : "archived";
-    const res = await runCommand(hostStore, "spec.update", { specId: spec.id, status: nextStatus });
-    if (res.error) overlays.toast(res.error, { kind: "err" });
-    else overlays.toast(t(nextStatus === "archived" ? "spec.status.archived" : "spec.status.active"), { kind: "ok" });
-  };
-
   const renderRow = (spec: Spec) => {
     const meta = spec.taskTotal > 0 ? `${spec.taskDone}/${spec.taskTotal}` : undefined;
     const menu: MenuItem[] = [
@@ -199,16 +215,8 @@ export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {})
             {
               label: t("spec.verifyWithReviewer"),
               icon: "check" as const,
-              run: () =>
-                openSpecDispatchWizard({
-                  spec,
-                  mode: "verify",
-                  executors,
-                  hostStore,
-                  overlays,
-                  t,
-                  onOpenAgent: openAgent,
-                }),
+              disabled: actions.blocked(spec),
+              run: () => actions.dispatch(spec, "verify"),
             },
           ]
         : []),
@@ -217,7 +225,7 @@ export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {})
       {
         label: spec.status === "archived" ? t("spec.reopen") : t("spec.archive"),
         icon: "archive",
-        run: () => void toggleArchive(spec),
+        run: () => void actions.toggleArchive(spec),
       },
       { sep: true },
       {
@@ -320,7 +328,7 @@ export function SpecStage() {
   const hostStore = useHostStore();
   const overlays = useOverlays();
   const specs = useHostTree((s) => s.specs ?? EMPTY_SPECS);
-  const executors = useHostTree((s) => s.executors);
+  const actions = useSpecActions();
   const activeSpec = useActiveSpec();
   const { fileRelPath, workingCopyWorkspaceId, selectFile, setWorkingCopy, selectSpec } = useSpecUi();
 
@@ -371,18 +379,6 @@ export function SpecStage() {
   const openChecksInspector = () => {
     api.setRtab("checks");
     api.setRight(true);
-  };
-
-  const openAgent = (agentId: string) => {
-    api.go("workbench");
-    api.openTab(agentKey(agentId), { dest: "workbench" });
-  };
-
-  const toggleArchive = async () => {
-    const nextStatus = activeSpec.status === "archived" ? "active" : "archived";
-    const res = await runCommand(hostStore, "spec.update", { specId: activeSpec.id, status: nextStatus });
-    if (res.error) overlays.toast(res.error, { kind: "err" });
-    else overlays.toast(t(nextStatus === "archived" ? "spec.status.archived" : "spec.status.active"), { kind: "ok" });
   };
 
   const handleAddFile = () => {
@@ -437,32 +433,16 @@ export function SpecStage() {
                 {
                   label: t("spec.verifyWithReviewer"),
                   icon: "check" as const,
-                  run: () =>
-                    openSpecDispatchWizard({
-                      spec: activeSpec,
-                      mode: "verify",
-                      executors,
-                      hostStore,
-                      overlays,
-                      t,
-                      onOpenAgent: openAgent,
-                    }),
+                  disabled: actions.blocked(activeSpec),
+                  run: () => actions.dispatch(activeSpec, "verify"),
                 },
               ]
             : []),
           {
             label: t("spec.reviseWithAgent"),
             icon: "edit" as const,
-            run: () =>
-              openSpecDispatchWizard({
-                spec: activeSpec,
-                mode: "revise",
-                executors,
-                hostStore,
-                overlays,
-                t,
-                onOpenAgent: openAgent,
-              }),
+            disabled: actions.blocked(activeSpec),
+            run: () => actions.dispatch(activeSpec, "revise"),
           },
         ]
       : []),
@@ -486,11 +466,9 @@ export function SpecStage() {
         ]
       : []),
     { sep: true },
-    {
-      label: activeSpec.status === "archived" ? t("spec.reopen") : t("spec.archive"),
-      icon: "archive",
-      run: () => void toggleArchive(),
-    },
+    ...(activeSpec.status === "active"
+      ? [{ label: t("spec.archive"), icon: "archive" as const, run: () => void actions.toggleArchive(activeSpec) }]
+      : []),
     {
       label: t("spec.delete"),
       icon: "trash",
@@ -556,14 +534,9 @@ export function SpecStage() {
               activeSpec.title
             )}
           </h1>
-          <button
-            type="button"
-            className="sp-pill sp-header-meta"
-            data-tip={activeSpec.status === "archived" ? t("spec.reopen") : t("spec.archive")}
-            onClick={() => void toggleArchive()}
-          >
+          <span className="sp-pill sp-header-meta">
             {t(activeSpec.status === "archived" ? "spec.status.archived" : "spec.status.active")}
-          </button>
+          </span>
           {activeSpec.taskTotal > 0 ? (
             <span className="sp-pill sp-header-meta num">
               {activeSpec.taskDone}/{activeSpec.taskTotal}
@@ -589,17 +562,9 @@ export function SpecStage() {
                 <button
                   type="button"
                   className="btn sm"
-                  onClick={() =>
-                    openSpecDispatchWizard({
-                      spec: activeSpec,
-                      mode: "verify",
-                      executors,
-                      hostStore,
-                      overlays,
-                      t,
-                      onOpenAgent: openAgent,
-                    })
-                  }
+                  disabled={!!actions.blocked(activeSpec)}
+                  title={actions.blocked(activeSpec) || undefined}
+                  onClick={() => actions.dispatch(activeSpec, "verify")}
                 >
                   <Icon name="check" cls="sm" />
                   <span>{t("spec.verify")}</span>
@@ -608,24 +573,14 @@ export function SpecStage() {
               <button
                 type="button"
                 className="btn sm primary"
-                onClick={() =>
-                  openSpecDispatchWizard({
-                    spec: activeSpec,
-                    mode: "implement",
-                    executors,
-                    hostStore,
-                    overlays,
-                    t,
-                    onOpenAgent: openAgent,
-                  })
-                }
+                onClick={() => actions.dispatch(activeSpec, "implement")}
               >
                 <Icon name="play" cls="sm" />
                 <span>{t("spec.implement")}</span>
               </button>
             </>
           ) : (
-            <button type="button" className="btn sm" onClick={() => void toggleArchive()}>
+            <button type="button" className="btn sm" onClick={() => void actions.toggleArchive(activeSpec)}>
               {t("spec.reopen")}
             </button>
           )}
@@ -689,13 +644,11 @@ export function SpecStage() {
 }
 
 export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
-  const api = useShell();
   const t = useT();
   const hostStore = useHostStore();
-  const overlays = useOverlays();
   const activeSpec = useActiveSpec();
   const agents = useStableAgents();
-  const executors = useHostTree((s) => s.executors);
+  const actions = useSpecActions();
   const { selectFile } = useSpecUi();
 
   const validation = useHostResource<SpecValidationReport>(
@@ -720,11 +673,6 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
     );
   }
 
-  const openAgent = (agentId: string) => {
-    api.go("workbench");
-    api.openTab(agentKey(agentId), { dest: "workbench" });
-  };
-
   if (tab === "agents") {
     const linked = activeSpec.linkedAgentIds
       .map((id) => agents.find((a) => a.id === id))
@@ -742,7 +690,7 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
           ) : (
             <div className="sp-item-list">
               {linked.map((ag) => (
-                <button key={ag.id} type="button" className="sp-item-row" onClick={() => openAgent(ag.id)}>
+                <button key={ag.id} type="button" className="sp-item-row" onClick={() => actions.openAgent(ag.id)}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                     <ExecLogo executor={ag.executor} />
                     <span className="ell">{ag.title || ag.id}</span>
@@ -752,42 +700,26 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
               ))}
             </div>
           )}
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
-            <button
-              type="button"
-              className="btn sm"
-              onClick={() =>
-                openSpecDispatchWizard({
-                  spec: activeSpec,
-                  mode: "revise",
-                  executors,
-                  hostStore,
-                  overlays,
-                  t,
-                  onOpenAgent: openAgent,
-                })
-              }
-            >
-              {t("spec.reviseWithAgent")}
-            </button>
-            <button
-              type="button"
-              className="btn sm primary"
-              onClick={() =>
-                openSpecDispatchWizard({
-                  spec: activeSpec,
-                  mode: "implement",
-                  executors,
-                  hostStore,
-                  overlays,
-                  t,
-                  onOpenAgent: openAgent,
-                })
-              }
-            >
-              {t("spec.implement")}
-            </button>
-          </div>
+          {activeSpec.status === "active" ? (
+            <div className="sp-inspector-actions">
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!!actions.blocked(activeSpec)}
+                title={actions.blocked(activeSpec) || undefined}
+                onClick={() => actions.dispatch(activeSpec, "revise")}
+              >
+                {t("spec.reviseWithAgent")}
+              </button>
+              <button
+                type="button"
+                className="btn sm primary"
+                onClick={() => actions.dispatch(activeSpec, "implement")}
+              >
+                {t("spec.implement")}
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -816,7 +748,7 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
                 type="button"
                 className="btn sm"
                 onClick={() => {
-                  if (verify.agentId) openAgent(verify.agentId);
+                  if (verify.agentId) actions.openAgent(verify.agentId);
                 }}
               >
                 <Icon name="agent" cls="xs" />
@@ -827,24 +759,18 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
         ) : (
           <div className="sp-muted">{t("spec.verify.none")}</div>
         )}
-        <button
-          type="button"
-          className="btn sm primary"
-          onClick={() =>
-            openSpecDispatchWizard({
-              spec: activeSpec,
-              mode: "verify",
-              executors,
-              hostStore,
-              overlays,
-              t,
-              onOpenAgent: openAgent,
-            })
-          }
-        >
-          <Icon name="check" cls="sm" />
-          <span>{t("spec.verifyWithReviewer")}</span>
-        </button>
+        {activeSpec.status === "active" ? (
+          <button
+            type="button"
+            className="btn sm primary"
+            disabled={!!actions.blocked(activeSpec)}
+            title={actions.blocked(activeSpec) || undefined}
+            onClick={() => actions.dispatch(activeSpec, "verify")}
+          >
+            <Icon name="check" cls="sm" />
+            <span>{t("spec.verifyWithReviewer")}</span>
+          </button>
+        ) : null}
       </div>
 
       <div className="sp-card">

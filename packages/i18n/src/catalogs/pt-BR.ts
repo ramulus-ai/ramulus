@@ -5199,8 +5199,6 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Permitir que Agentes no Host pareado deleguem subagentes e Worktrees para espaços de trabalho autorizados",
   "host.allowRelay.desc": "Usar Relay como alternativa quando LAN e Tailscale estiverem inacessíveis",
-  "plans.whatSub": "Escolha o espaço de trabalho, a configuração do Agente e o prompt que cada execução seguirá.",
-  "plans.whenSub": "Defina a frequência de execução e confira os próximos horários agendados.",
   "plans.executionGroup": "Configurações de execução",
   "plans.namePlaceholder": "ex.: Verificação diária do repositório",
   "plans.instructionsPlaceholder": "Descreva o que o Agente deve verificar, atualizar ou resumir em cada execução…",
@@ -7948,6 +7946,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "Meu dispositivo · Completo",
   "host.invite.presetPhoneFullDesc":
     "Acesso completo: trabalho diário, tela remota, envio entre Hosts e administração do Host",
+  "pair.qr.localTitle": "Parear um navegador neste computador",
   "pair.qr.title": "Pareamento por QR no navegador e LAN",
   "pair.qr.sub": "Gere um link de pareamento de uso único e escaneie em um celular ou navegador na sua rede.",
   "pair.qr.generate": "Gerar QR de pareamento",
@@ -11511,7 +11510,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Abra Configurações › Host e conexões › Conectar Host remoto no outro computador e cole este código.",
   "host.invite.showQrToggle": "Mostrar código QR",
   "pair.step1Title": "Abra Configurações › Pareamento de dispositivos no seu computador",
-  "pair.step1Desc": "Abra QR direto do navegador para ver o código de pareamento, o link e o código QR.",
+  "pair.step1Desc": "Escolha “Mostrar QR do navegador” e depois “Gerar QR de pareamento” para obter o código e o link.",
   "pair.cliToggle": "Ou obtenha um código pelo Terminal",
   "pair.httpPasteHint": "O botão da Área de transferência exige HTTPS — toque e segure o campo para colar diretamente.",
   "pair.fallbackManual": "Inserir código de pareamento manualmente",
@@ -11556,8 +11555,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Traga as configurações existentes para o Ramulus para gerenciá-las e sincronizá-las entre Agentes, ou adicione uma nova.",
   "library.empty.builtinOnlyTitle": "Ainda não há Skills personalizadas",
-  "library.empty.builtinOnlyBody":
-    "{count} Skills integradas do Ramulus estão prontas abaixo. Explore o Mercado ou crie a sua.",
+  "library.empty.builtinOnlyBody": "Há {count} Skills integradas abaixo.",
   "library.byAgent.disableForAgent": "Desativar para {agent}",
   "library.byAgent.allKinds": "Todos",
   "library.byAgent.switchToItems": "Navegar por item",
@@ -12321,7 +12319,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Visual e automação",
   "draft.builtins.group.workflow": "Colaboração e fluxos",
   "draft.builtins.group.core": "Workspace e núcleo",
-  "library.builtin.enabledCount": "{enabled} / {total} ativas",
+  "library.builtin.enabledCount": "Gerais {enabled}/{total} ativas",
+  "library.builtin.companionCount": "Só para o companheiro {count}",
   "library.builtin.allOffTag": "Desl.",
   "library.builtin.masterToggle": "Skills integradas",
   "context.builtinOff": "Desl.",

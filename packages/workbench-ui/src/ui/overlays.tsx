@@ -23,7 +23,7 @@ import { getKeyboardState, isEditableElement } from "../shell/keyboard.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { BottomSheet, rubberBandOffset } from "./BottomSheet.tsx";
 import { watchEmbeddedFocus } from "./embedded-focus.ts";
-import { motionTime } from "./gesture-motion.ts";
+import { motionTime, releaseTiming, releaseVelocity } from "./gesture-motion.ts";
 import { HoverCardLayer, hoverCard } from "./HoverCard.tsx";
 import {
   DismissContext,
@@ -129,6 +129,7 @@ interface PopEntry {
 export interface DialogEntry {
   kind: "dlg";
   id: number;
+  returnFocus: HTMLElement | null;
   opts: DialogOptions;
   render: (close: () => void) => ReactNode;
 }
@@ -254,13 +255,10 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     let duration: number;
     let boxAnim: Animation;
     if (isMobileSheet) {
-      const travel = Math.max(Math.round(rect.height + 36), 180);
-      const remaining = Math.max(40, travel - Math.max(0, exitDragY));
-      duration =
-        exitVy > 0.4
-          ? Math.round(Math.min(220, Math.max(130, remaining / Math.max(0.9, exitVy * 1.15))))
-          : Math.round(Math.min(240, Math.max(180, 155 + rect.height * 0.14)));
-      const easing = exitVy > 0.4 ? "cubic-bezier(0.18, 0.82, 0.3, 1)" : "cubic-bezier(0.22, 0, 0.12, 1)";
+      const travel = Math.max(box.offsetHeight + 36, 180);
+      const timing = releaseTiming(getComputedStyle(box), travel - exitDragY, travel, exitVy, true);
+      duration = timing.duration;
+      const easing = timing.easing;
       boxAnim = cloneBox.animate([{ transform: startTransform }, { transform: `translate3d(0, ${travel}px, 0)` }], {
         duration,
         easing,
@@ -525,7 +523,17 @@ export function place(
   return chosenSide;
 }
 
-function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: boolean) => void; zIndex: number }) {
+function Popover({
+  entry,
+  close,
+  zIndex,
+  covered,
+}: {
+  entry: PopEntry;
+  close: (silent?: boolean) => void;
+  zIndex: number;
+  covered: boolean;
+}) {
   const ref = useRef<HTMLDivElement>(null);
   const t = useT();
   const shell = useContext(ShellContext);
@@ -662,10 +670,8 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
         const auto = el.querySelector<HTMLElement>("[autofocus]");
         (auto ?? el).focus({ preventScroll: true });
       } else {
-        const selector = isVirtualKbd
-          ? "[autofocus],.mi:not([aria-disabled=true]),button"
-          : "input,textarea,.mi:not([aria-disabled=true]),button";
-        const first = el.querySelector<HTMLElement>(selector);
+        const selector = isVirtualKbd ? "[autofocus],.mi,button" : "input,textarea,.mi,button";
+        const first = el.querySelector<HTMLElement>(`:is(${selector}):not(:disabled, [aria-disabled=true])`);
         first?.focus({ preventScroll: true });
       }
     }
@@ -689,6 +695,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
     return (
       <div
         className="pop-rsheet-host"
+        inert={covered}
         data-pop-id={entry.id}
         style={{ position: "fixed", top: 0, left: 0, width: 0, height: 0, zIndex }}
       >
@@ -740,6 +747,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
       ref={ref}
       className={`pop ${opts.cls ?? ""}`}
       role={opts.role ?? "dialog"}
+      inert={covered}
       style={{ left: -9999, top: -9999, zIndex }}
       data-pop-id={entry.id}
     >
@@ -752,6 +760,45 @@ interface MenuTrailLevel {
   label: string;
   items: MenuItem[];
   returnIndex: number;
+}
+
+const menuItemSelector = '.mi, [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
+
+function handleMenuNavigation(event: KeyboardEvent, pop: PopEntry) {
+  const { key } = event;
+  if (key !== "ArrowDown" && key !== "ArrowUp" && key !== "Home" && key !== "End") return;
+  const root = document.querySelector<HTMLElement>(`[data-pop-id="${pop.id}"]`);
+  const menu = root?.matches('[role="menu"]') ? root : root?.querySelector<HTMLElement>('[role="menu"]');
+  const active = document.activeElement;
+  if (!menu || !active || !menu.contains(active)) return;
+  if (
+    active.closest(
+      'input, textarea, select, [contenteditable], [role="slider"], [role="toolbar"], [role="radiogroup"], [role="switch"], [role="listbox"]',
+    )
+  )
+    return;
+  const items = [...menu.querySelectorAll<HTMLElement>(menuItemSelector)].filter(
+    (item) =>
+      !item.matches(':disabled, [aria-disabled="true"]') &&
+      !item.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      item.closest('[role="menu"]') === menu,
+  );
+  if (!items.length) return;
+  let index = items.indexOf(active as HTMLElement);
+  if (index < 0 && !active.matches(menuItemSelector)) index = items.findIndex((item) => item.dataset.active === "true");
+  const last = items.length - 1;
+  const next =
+    key === "Home"
+      ? 0
+      : key === "End"
+        ? last
+        : key === "ArrowUp"
+          ? index <= 0
+            ? last
+            : index - 1
+          : (index + 1) % items.length;
+  event.preventDefault();
+  items[next]?.focus();
 }
 
 /** Drops leading, trailing, and consecutive menu separators so conditional builders never emit stray dividers. */
@@ -957,6 +1004,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
 
 interface DialogDragState {
   pointerId: number;
+  zoom: number;
   source: "grab" | "head" | "body";
   startX: number;
   startY: number;
@@ -972,7 +1020,9 @@ const Dialog = memo(function Dialog({
   entry,
   close,
   zIndex,
+  covered,
 }: {
+  covered: boolean;
   entry: DialogEntry;
   close: () => void;
   zIndex: number;
@@ -1014,7 +1064,7 @@ const Dialog = memo(function Dialog({
   useLayoutEffect(() => {
     const d = box.current;
     if (!d) return;
-    const ret = document.activeElement as HTMLElement | null;
+    const ret = entry.returnFocus;
     // On touch/virtual keyboard devices, avoid aggressively popping the soft keyboard on dialog open unless autofocus is explicit.
     const isVirtualKbd = document.documentElement.dataset.kbdMode === "virtual";
     const explicitAuto = d.querySelector<HTMLElement>("[autofocus]");
@@ -1055,7 +1105,7 @@ const Dialog = memo(function Dialog({
       if (!ret || !ret.isConnected || (virtualKbd && isEditableElement(ret))) return;
       // The app stays inert until OverlayProvider runs its effect. Returning
       // focus synchronously in that interval has no effect in Chromium.
-      if (ret.closest(".app[inert]")) {
+      if (ret.closest("[inert]")) {
         requestAnimationFrame(() => {
           if (ret.isConnected && document.activeElement === document.body && !ret.closest("[inert]")) {
             ret.focus({ preventScroll: true });
@@ -1065,7 +1115,7 @@ const Dialog = memo(function Dialog({
         ret.focus({ preventScroll: true });
       }
     };
-  }, [mobileTier]);
+  }, [mobileTier, entry.returnFocus]);
 
   // Keep sticky dialog footers seamlessly transparent unless scrolled content actually sits beneath them.
   useEffect(() => {
@@ -1157,14 +1207,14 @@ const Dialog = memo(function Dialog({
         !prefersReducedMotion()
       ) {
         cancelDialogAnims();
-        const duration = Math.round(Math.min(280, Math.max(190, 185 + Math.abs(fromDy) * 0.35)));
+        const { duration, easing } = releaseTiming(getComputedStyle(d), -fromDy, d.offsetHeight, 0, false);
         d.dataset.sheetAnimating = "true";
         const boxAnim = d.animate(
           [
             { transform: `translate3d(0, ${Math.round(fromDy * 10) / 10}px, 0)` },
             { transform: "translate3d(0, 0, 0)" },
           ],
-          { duration, easing: "cubic-bezier(0.32, 0.72, 0, 1)" },
+          { duration, easing },
         );
         const anims: Animation[] = [boxAnim];
         if (v && fromVeilOpacity && typeof v.animate === "function") {
@@ -1281,6 +1331,7 @@ const Dialog = memo(function Dialog({
     }
     dragRef.current = {
       pointerId: e.pointerId,
+      zoom: getActiveCssZoom(),
       source,
       startX: e.clientX,
       startY: e.clientY,
@@ -1336,7 +1387,7 @@ const Dialog = memo(function Dialog({
     d.vy = d.moved ? d.vy * 0.35 + instantV * 0.65 : instantV;
     d.lastY = e.clientY;
     d.lastTime = now;
-    const rawDy = e.clientY - d.startY;
+    const rawDy = (e.clientY - d.startY) / d.zoom;
     if (Math.abs(rawDy) > 5) {
       d.moved = true;
       setDraggingAttr(true);
@@ -1373,12 +1424,12 @@ const Dialog = memo(function Dialog({
       resetDrag(false);
       return;
     }
-    const dy = e.clientY - d.startY;
-    const vy = d.vy;
+    const dy = (e.clientY - d.startY) / d.zoom;
+    const vy = releaseVelocity(d.vy / d.zoom, (e.timeStamp || performance.now()) - d.lastTime);
     const effDy = dy >= 0 ? dy : -rubberBandOffset(-dy) * 0.4;
     const fromVeilOpacity = veil.current?.style.opacity;
 
-    if (!cancelled && (dy > 100 || (vy > 0.55 && dy > 28))) {
+    if (!cancelled && vy >= 0 && (dy > 100 || (vy > 0.55 && dy > 28))) {
       if (dismissHandlers.get(entry)?.()) {
         resetDrag(true, effDy, fromVeilOpacity);
         return;
@@ -1410,6 +1461,7 @@ const Dialog = memo(function Dialog({
       ref={veil}
       className={`veil centered${mobileTier ? " is-mobile-dlg" : ""}`}
       data-dlg-id={entry.id}
+      inert={covered}
       style={zIndex > 80 ? { zIndex } : undefined}
       onPointerDown={(e) => {
         if (e.target === veil.current && closable && !dismissHandlers.get(entry)?.()) close();
@@ -1419,7 +1471,8 @@ const Dialog = memo(function Dialog({
         ref={box}
         className={`dlg${mobileTier ? " is-mobile-sheet" : ""}${Illustration ? " illustrated" : ""} ${opts.cls ?? ""}`}
         role="dialog"
-        aria-modal="true"
+        tabIndex={-1}
+        aria-modal={!covered || undefined}
         aria-label={opts.title}
       >
         {mobileTier && closable ? (
@@ -1728,6 +1781,57 @@ function Tooltips() {
   );
 }
 
+/** The active dialog and any popovers it opened share one Tab boundary. */
+function containModalTab(event: KeyboardEvent, stack: Entry[]) {
+  if (
+    event.key !== "Tab" ||
+    event.defaultPrevented ||
+    event.altKey ||
+    event.ctrlKey ||
+    event.metaKey ||
+    event.isComposing
+  )
+    return;
+  const modal = stack.findLastIndex((entry) => entry.kind === "dlg");
+  if (modal < 0) return;
+  const roots = stack
+    .slice(modal)
+    .map((entry) =>
+      document.querySelector<HTMLElement>(
+        entry.kind === "dlg" ? `[data-dlg-id="${entry.id}"] .dlg` : `[data-pop-id="${entry.id}"]`,
+      ),
+    );
+  const active = document.activeElement;
+  const stops = roots
+    .flatMap((root) =>
+      root
+        ? [
+            ...root.querySelectorAll<HTMLElement>(
+              'a[href], button, input, select, textarea, summary, iframe, [contenteditable="true"], [tabindex]',
+            ),
+          ]
+        : [],
+    )
+    .filter(
+      (node) =>
+        node.tabIndex >= 0 &&
+        !node.matches(':disabled, [type="hidden"]') &&
+        !node.closest("[inert], [hidden]") &&
+        (node.checkVisibility?.({ visibilityProperty: true }) ?? true),
+    );
+  const first = stops[0];
+  const last = stops.at(-1);
+  if (
+    first &&
+    roots.some((root) => root?.contains(active)) &&
+    active !== (event.shiftKey ? first : last) &&
+    active !== roots[0]
+  )
+    return;
+  event.preventDefault();
+  ((event.shiftKey ? last : first) ?? roots[0])?.focus();
+}
+
 export function OverlayProvider({ children }: { children: ReactNode }) {
   const [stack, setStack] = useState<Entry[]>([]);
   const [toasts, setToasts] = useState<Toast[]>([]);
@@ -1963,12 +2067,14 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
         }),
       dialog: (render, opts) => {
         const id = ids.current++;
-        setStack((s) => [...s, { kind: "dlg", id, opts, render }]);
+        const returnFocus = document.activeElement as HTMLElement | null;
+        setStack((s) => [...s, { kind: "dlg", id, opts, render, returnFocus }]);
         return () => remove(id);
       },
       confirm: (o) =>
         new Promise<boolean>((resolve) => {
           const id = ids.current++;
+          const returnFocus = document.activeElement as HTMLElement | null;
           let settled = false;
           const skipRef = { current: false };
           const done = (v: boolean) => {
@@ -1984,6 +2090,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             {
               kind: "dlg",
               id,
+              returnFocus,
               opts: {
                 title: o.title,
                 illustration: o.illustration,
@@ -1994,7 +2101,6 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             },
           ]);
           // closing by Escape/veil resolves false
-          returns.current.set(id, null);
           confirmResolvers.current.set(id, () => done(false));
         }),
       toast: (rawMsg, opts = {}) => {
@@ -2070,6 +2176,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       const s = stackRef.current;
       const top = s[s.length - 1];
       if (e.key === "Escape" && top && !e.defaultPrevented) {
@@ -2090,29 +2197,11 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
         closeEntry(top.id);
         return;
       }
-      const pop = [...s].reverse().find((x) => x.kind === "pop");
-      if (pop && !e.defaultPrevented && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-        const active = document.activeElement;
-        if (
-          active instanceof HTMLInputElement ||
-          active instanceof HTMLTextAreaElement ||
-          active instanceof HTMLSelectElement ||
-          (active instanceof HTMLElement && active.isContentEditable)
-        ) {
-          return;
-        }
-        const el = document.querySelector(`[data-pop-id="${pop.id}"]`);
-        const menuEl = el?.getAttribute("role") === "menu" ? el : el?.querySelector('[role="menu"]');
-        if (!menuEl) return;
-        const items = [...menuEl.querySelectorAll<HTMLElement>(".mi:not([aria-disabled=true])")];
-        const i = items.indexOf(active as HTMLElement);
-        items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
-        e.preventDefault();
-      }
+      if (top?.kind === "pop" && !e.defaultPrevented) handleMenuNavigation(e, top);
     };
     const dismissOutside = (target: Element) => {
-      const pop = [...stackRef.current].reverse().find((x): x is PopEntry => x.kind === "pop");
-      if (!pop) return;
+      const pop = stackRef.current.at(-1);
+      if (pop?.kind !== "pop") return;
       const el = document.querySelector(`[data-pop-id="${pop.id}"]`);
       if (
         el?.contains(target) ||
@@ -2126,11 +2215,15 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
     const down = (e: PointerEvent) => {
       if (e.target instanceof Element) dismissOutside(e.target);
     };
+    // Let editors handle Tab first.
+    const tab = (e: KeyboardEvent) => containModalTab(e, stackRef.current);
+    document.addEventListener("keydown", tab);
     const stopWatching = watchEmbeddedFocus(dismissOutside);
     document.addEventListener("keydown", key, true);
     document.addEventListener("pointerdown", down);
     return () => {
       stopWatching();
+      document.removeEventListener("keydown", tab);
       document.removeEventListener("keydown", key, true);
       document.removeEventListener("pointerdown", down);
     };
@@ -2177,18 +2270,19 @@ const OverlayStackLayer = memo(function OverlayStackLayer() {
   if (!layer) return null;
   const { stack, getClose } = layer;
   let lastZ = 78;
-  const layered = stack.map((e) => {
+  const modalIndex = stack.findLastIndex((entry) => entry.kind === "dlg");
+  const layered = stack.map((e, index) => {
     const zIndex = e.kind === "pop" ? Math.max(90, lastZ + 2) : Math.max(80, lastZ >= 80 ? lastZ + 2 : 80);
     lastZ = zIndex;
-    return { entry: e, zIndex };
+    return { entry: e, zIndex, covered: index < modalIndex };
   });
   return (
     <>
-      {layered.map(({ entry: e, zIndex }) =>
+      {layered.map(({ entry: e, zIndex, covered }) =>
         e.kind === "pop" ? (
-          <Popover key={e.id} entry={e} close={getClose(e.id)} zIndex={zIndex} />
+          <Popover key={e.id} entry={e} close={getClose(e.id)} zIndex={zIndex} covered={covered} />
         ) : (
-          <Dialog key={e.id} entry={e} close={getClose(e.id)} zIndex={zIndex} />
+          <Dialog key={e.id} entry={e} close={getClose(e.id)} zIndex={zIndex} covered={covered} />
         ),
       )}
     </>

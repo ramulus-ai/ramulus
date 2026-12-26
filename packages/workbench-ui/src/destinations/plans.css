@@ -213,12 +213,18 @@
   container-name: plansed;
 }
 
-.plans-editor .wiz-rail {
-  margin-bottom: 14px;
+.plans-conflict {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.plans-conflict > span {
+  flex-basis: 100%;
 }
 
-.plans-editor .wiz-h {
-  margin-bottom: 12px;
+.plans-editor .wiz-rail {
+  margin-bottom: 14px;
 }
 
 .plans-editor .wiz-body {
@@ -236,9 +242,6 @@
 }
 
 :root[data-vh-band="tight"] .plans-editor .wiz-rail {
-  margin-bottom: 8px;
-}
-:root[data-vh-band="tight"] .plans-editor .wiz-h {
   margin-bottom: 8px;
 }
 :root[data-vh-band="tight"] .plans-editor .wiz-body {
@@ -706,8 +709,9 @@
 .plans-step-badge {
   display: inline-flex;
   align-items: center;
+  align-self: flex-start;
   gap: 6px;
-  max-width: 240px;
+  max-width: 100%;
   min-width: 0;
 }
 
@@ -1123,10 +1127,6 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .plans-step-badge {
-    max-width: 150px;
-  }
-
   .plans-weekday-btn {
     height: 40px;
   }
@@ -1137,10 +1137,6 @@
   .plans-exec-pair,
   .plans-when-row {
     grid-template-columns: 1fr;
-  }
-
-  .plans-step-badge {
-    max-width: 150px;
   }
 
   .plans-perm-seg button {

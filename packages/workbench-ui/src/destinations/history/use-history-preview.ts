@@ -81,7 +81,8 @@ export function useHistoryPreview(session: HistorySessionSummary, jumpTurn: numb
     }
   };
 
-  const cached = useHostResource(host, key, readPage, { ...PREVIEW_POLICY, enabled, keepPreviousData: true });
+  // A warm key retains its own data. Never pair another session or scope with these actions.
+  const cached = useHostResource(host, key, readPage, { ...PREVIEW_POLICY, enabled });
   const resourceData = cached.data;
   const error = unauthorized
     ? t("err.unauthorized")

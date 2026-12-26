@@ -28,7 +28,6 @@ import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import {
   WizardFooter,
-  WizardHead,
   WizardOptionCard,
   WizardOptionGroup,
   WizardRail,
@@ -160,11 +159,15 @@ function usePopoverListKeys({
         if (count === 0) return;
         e.preventDefault();
         const delta = e.key === "ArrowDown" ? 1 : -1;
-        const next = focusIdx < 0 && delta < 0 ? count - 1 : (focusIdx + delta + count) % count;
+        const rows = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>(".plans-pop-row") ?? []);
+        const focused = e.target instanceof HTMLButtonElement ? rows.indexOf(e.target) : -1;
+        const current = focused >= 0 ? focused : focusIdx;
+        const next = current < 0 && delta < 0 ? count - 1 : (current + delta + count) % count;
         setFocusIdx(next);
-        listRef.current?.querySelectorAll<HTMLElement>(".plans-pop-row")[next]?.scrollIntoView({ block: "nearest" });
+        if (focused >= 0) rows[next]?.focus({ preventScroll: true });
+        rows[next]?.scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter" && focusIdx >= 0 && focusIdx < count) {
-        if (e.target instanceof HTMLButtonElement && !e.target.classList.contains("plans-pop-row")) return;
+        if (e.target instanceof HTMLButtonElement) return;
         e.preventDefault();
         onPickRef.current(focusIdx);
       } else if (e.key === "Escape" && query) {
@@ -291,6 +294,7 @@ function WorkspacePickerPopover({
                 aria-checked={checked}
                 data-active={idx === focusIdx ? "true" : undefined}
                 className="mi opt plans-pop-row"
+                onFocus={() => setFocusIdx(idx)}
                 onPointerMove={(e) => {
                   if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
                 }}
@@ -425,6 +429,7 @@ function AgentSelectPopover({
                 aria-checked={checked}
                 data-active={idx === focusIdx ? "true" : undefined}
                 className="mi opt plans-pop-row"
+                onFocus={() => setFocusIdx(idx)}
                 onPointerMove={(e) => {
                   if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
                 }}
@@ -555,6 +560,7 @@ function TimezonePickerPopover({
                 aria-checked={checked}
                 data-active={idx === focusIdx ? "true" : undefined}
                 className="mi opt plans-pop-row is-compact"
+                onFocus={() => setFocusIdx(idx)}
                 onPointerMove={(e) => {
                   if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
                 }}
@@ -580,16 +586,58 @@ function TimezonePickerPopover({
   );
 }
 
-export function PlanEditor({
-  existing,
-  template,
-  workspaceId,
-  close,
-}: {
+type PlanEditorProps = {
   existing?: Schedule;
   template?: Schedule;
   workspaceId?: string;
   close: () => void;
+};
+
+// A new baseline is installed only by an explicit conflict resolution. Remounting
+// resets every field and the forecast together, including fields on the other step.
+export function PlanEditor(props: PlanEditorProps) {
+  const [review, setReview] = useState<{ base: Schedule; draft: Schedule }>();
+  return <PlanForm key={review?.base.revision ?? "initial"} {...props} review={review} resolve={setReview} />;
+}
+
+function mergePlanEdits(base: Schedule, latest: Schedule, local: ScheduleSpec) {
+  const conflicts: Array<
+    "plans.name" | "plans.timezone" | "plans.cadence" | "plans.missed" | "plans.target" | "plans.instructions"
+  > = [];
+  function choose<T>(field: (typeof conflicts)[number], original: T, remote: T, edit: T) {
+    // These fields are scalars or flat records. Ignore transport-specific key order.
+    const value = (data: T) =>
+      data && typeof data === "object" ? JSON.stringify(data, Object.keys(data).sort()) : data;
+    if (value(edit) === value(original)) return remote;
+    if (value(remote) !== value(original) && value(remote) !== value(edit)) conflicts.push(field);
+    return edit;
+  }
+  // Keep coupled target settings together, but merge message edits independently.
+  const settings = (target: ScheduleSpec["target"]) => ({ ...target, text: "" });
+  const message = (target: ScheduleSpec["target"]) => (target.kind === "companion_trigger" ? "" : target.text);
+  const target = choose("plans.target", settings(base.target), settings(latest.target), settings(local.target));
+  const text = choose("plans.instructions", message(base.target), message(latest.target), message(local.target));
+  const draft: Schedule = {
+    ...latest,
+    title: choose("plans.name", base.title, latest.title, local.title),
+    timeZone: choose("plans.timezone", base.timeZone, latest.timeZone, local.timeZone),
+    cadence: choose("plans.cadence", base.cadence, latest.cadence, local.cadence),
+    missedPolicy: choose("plans.missed", base.missedPolicy, latest.missedPolicy, local.missedPolicy),
+    target: target.kind === "companion_trigger" ? target : { ...target, text },
+  };
+  return { draft, conflicts };
+}
+
+function PlanForm({
+  existing,
+  template,
+  workspaceId,
+  close,
+  review,
+  resolve,
+}: PlanEditorProps & {
+  review: { base: Schedule; draft: Schedule } | undefined;
+  resolve: (review: { base: Schedule; draft: Schedule }) => void;
 }) {
   const t = useT();
   const locale = useLocale();
@@ -600,7 +648,7 @@ export function PlanEditor({
   const projects = useHostTree((state) => state.projects);
   const agents = useStableAgents();
   const availableWorkspaces = workspaces.filter((w) => !w.archived && canManagePlansWorkspace(host, w.id));
-  const initial = existing ?? template;
+  const initial = review?.draft ?? existing ?? template;
   const titleId = useId();
   const workspaceBtnId = useId();
   const agentId = useId();
@@ -650,7 +698,7 @@ export function PlanEditor({
   const [timeZone, setTimeZone] = useState(initial?.timeZone ?? localTimeZone);
   const [missedPolicy, setMissed] = useState<ScheduleSpec["missedPolicy"]>(initial?.missedPolicy ?? "skip");
   const [enabled, setEnabled] = useState(false);
-  const [revision, setRevision] = useState(existing?.revision);
+  const [base] = useState(review?.base ?? existing);
   const [step, setStep] = useState(1);
   const [highest, setHighest] = useState(existing ? 1 : 0);
   const [invalid, setInvalid] = useState<string | null>(null);
@@ -737,7 +785,7 @@ export function PlanEditor({
   }, [kind, hour, minute, weekday, timeZone]);
   const previewKey = JSON.stringify([selectedWorkspace, forecastInput.data, previewAttempt]);
   const exactPreview = preview?.key === previewKey;
-  // Keep previous forecast visible during the 180ms edit debounce so the notice and Save button never flash.
+  // Keep the card stable while refreshing. Only the current forecast can enable submission.
   const forecast = forecastInput.success
     ? exactPreview
       ? preview.data
@@ -745,6 +793,7 @@ export function PlanEditor({
         ? preview.data
         : null
     : null;
+  const forecastReady = exactPreview && !!forecast && !!host.client.scheduleForecast;
   const previewError = exactPreview ? preview.error : null;
   const forecastRefreshing =
     step === 2 &&
@@ -804,19 +853,7 @@ export function PlanEditor({
     else api.ui.getState().set(() => ({ settings: "agents" }));
   };
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
-    if (mutation.locked) return;
-    setInvalid(null);
-    if (!canAdvance || !workspace) {
-      setInvalid(t("plans.invalid"));
-      return;
-    }
-    if (step === 1) {
-      setStep(2);
-      setHighest(1);
-      return;
-    }
+  const readDraft = () => {
     const options =
       target === "agent"
         ? { kind: "agent", agentId: chosenAgent?.id, text: instructions }
@@ -828,11 +865,31 @@ export function PlanEditor({
             permissionMode: chosenPermission,
             text: instructions,
           };
-    const parsed = ScheduleSpec.safeParse({ title, target: options, ...forecastInput.data, missedPolicy });
-    if (!parsed.success || !forecast) {
+    return ScheduleSpec.safeParse({ title, target: options, ...forecastInput.data, missedPolicy });
+  };
+  const current = conflict && base && latest && latest.revision > base.revision ? latest : null;
+  const edits = current ? readDraft().data : null;
+  const merge = base && current && edits ? mergePlanEdits(base, current, edits) : null;
+
+  async function submit(e: React.FormEvent) {
+    e.preventDefault();
+    if (mutation.locked || conflict) return;
+    setInvalid(null);
+    if (!canAdvance || !workspace) {
+      setInvalid(t("plans.invalid"));
+      return;
+    }
+    if (step === 1) {
+      setStep(2);
+      setHighest(1);
+      return;
+    }
+    const parsed = readDraft();
+    if (!parsed.success) {
       setInvalid(t("plans.invalidTime"));
       return;
     }
+    if (!forecastReady) return;
     if (
       target === "new" &&
       chosenPermission === "full" &&
@@ -843,8 +900,13 @@ export function PlanEditor({
       }))
     )
       return;
-    if (existing && revision !== undefined) {
-      await mutation.submit({ type: "schedule.update", scheduleId: existing.id, revision, spec: parsed.data });
+    if (base) {
+      await mutation.submit({
+        type: "schedule.update",
+        scheduleId: base.id,
+        revision: base.revision,
+        spec: parsed.data,
+      });
     } else {
       await mutation.submit({ type: "schedule.create", workspaceId: workspace.id, spec: parsed.data, enabled });
     }
@@ -873,8 +935,6 @@ export function PlanEditor({
 
       {step === 1 ? (
         <WizardStep stepKey="what">
-          <WizardHead title={t("plans.what")} sub={t("plans.whatSub")} />
-
           <div className="plans-id-grid">
             <div className="field">
               <div className="plans-field-head">
@@ -1204,18 +1264,12 @@ export function PlanEditor({
         </WizardStep>
       ) : (
         <WizardStep stepKey="when">
-          <WizardHead
-            title={t("plans.when")}
-            sub={t("plans.whenSub")}
-            badge={
-              stepSummary ? (
-                <span className="plans-step-badge">
-                  <ExecMark executor={stepSummary.executor} />
-                  <span className="ell">{stepSummary.text}</span>
-                </span>
-              ) : undefined
-            }
-          />
+          {stepSummary ? (
+            <span className="wiz-head-badge plans-step-badge">
+              <ExecMark executor={stepSummary.executor} />
+              <span className="ell">{stepSummary.text}</span>
+            </span>
+          ) : null}
 
           <WizardSection title={t("plans.timingGroup")}>
             <fieldset className="field">
@@ -1444,16 +1498,23 @@ export function PlanEditor({
         </div>
       ) : null}
       <PlanMutationStatus mutation={mutation} />
-      {conflict && latest ? (
-        <button
-          type="button"
-          className="btn"
-          onClick={() => {
-            setRevision(latest.revision);
-            mutation.setFailure(null);
-          }}
-        >
-          {t("plans.readLatest")}
+      {conflict && current ? (
+        <div className="plans-conflict">
+          {merge && merge.conflicts.length > 0 ? (
+            <span>{[t("plans.updatedElsewhere"), ...merge.conflicts.map((field) => t(field))].join(" · ")}</span>
+          ) : null}
+          {merge ? (
+            <button type="button" className="btn" onClick={() => resolve({ base: current, draft: merge.draft })}>
+              {t(merge.conflicts.length ? "queue.keepEdit" : "plans.readLatest")}
+            </button>
+          ) : null}
+          <button type="button" className="btn" onClick={() => resolve({ base: current, draft: current })}>
+            {t("file.discardChanges")}
+          </button>
+        </div>
+      ) : conflict ? (
+        <button type="button" className="btn" onClick={() => void host.recheck?.({ force: true })}>
+          {t("common.retry")}
         </button>
       ) : null}
 
@@ -1461,11 +1522,10 @@ export function PlanEditor({
         onBack={step === 2 ? () => setStep(1) : undefined}
         backLabel={t("plans.back")}
         backDisabled={mutation.busy || !!mutation.uncertain}
-        stepLabel={t("wizard.stepOf", { current: step, total: 2 })}
         onCancel={close}
         primaryLabel={step === 1 ? t("plans.next") : existing ? t("common.save") : t("plans.createButton")}
         primaryArrow={step === 1}
-        primaryDisabled={mutation.locked || conflict || (step === 2 && !forecast)}
+        primaryDisabled={mutation.locked || conflict || (step === 2 && !forecastReady)}
       />
     </form>
   );

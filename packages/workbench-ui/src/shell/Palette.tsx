@@ -34,7 +34,7 @@ import { useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
-import { SETTING_ITEMS, SETTING_PAGE_BY_ID, visibleSettingPages } from "../settings/registry.ts";
+import { SETTING_ITEMS, SETTING_PAGE_BY_ID, settingPageText, visibleSettingPages } from "../settings/registry.ts";
 import { findPane } from "../state/layout.ts";
 import { DEST_SHORTCUT_ID, primaryChord } from "../state/shortcuts.ts";
 import {
@@ -721,9 +721,9 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       hasSystemPermissions,
     }).map<PaletteItem>((pDef) => ({
       group: "palette.groupSettings",
-      label: `${t("set.title")} › ${t(pDef.label)}`,
-      sub: t(pDef.rootSub),
-      ...(pDef.keywords?.length ? { searchText: pDef.keywords.join(" ") } : {}),
+      label: `${t("set.title")} › ${settingPageText(pDef, isRemoteOnly, t).label}`,
+      sub: settingPageText(pDef, isRemoteOnly, t).sub,
+      searchText: [...pDef.keywords, t(pDef.label)].join(" "),
       icon: pDef.icon,
       run: () => api.openSettings(pDef.id),
     }));
@@ -740,7 +740,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
           return {
             group: "palette.groupSettings",
             label: t(item.label),
-            sub: `${t("set.title")} › ${t(pDef.label)}`,
+            sub: `${t("set.title")} › ${settingPageText(pDef, isRemoteOnly, t).label}`,
             ...(item.keywords?.length ? { searchText: item.keywords.join(" ") } : {}),
             icon: pDef.icon,
             run: () => api.openSettings(item.page, item.anchor ?? item.label),

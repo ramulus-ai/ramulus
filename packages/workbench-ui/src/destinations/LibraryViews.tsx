@@ -390,6 +390,8 @@ function LibraryEntryRow({
   const t = useT();
   const rowRef = useRef<HTMLDivElement>(null);
   const isTurnedOff = Boolean(entry.disabled || entry.offHere);
+  const offHereBlocked = mutation.blockedReason("library.setOffHere");
+  const changeHere = entry.offHere && !entry.disabled;
   const isComposioGateway =
     entry.resource.kind === "mcp" &&
     (entry.resource.name.toLowerCase() === "composio" ||
@@ -469,7 +471,7 @@ function LibraryEntryRow({
         label: t("library.wysiwyg.offHereToggle"),
         icon: entry.offHere ? "check" : "pause",
         checked: Boolean(entry.offHere),
-        disabled: mutation.locked,
+        disabled: offHereBlocked ?? mutation.locked,
         run: onToggleOffHere,
       });
     }
@@ -523,15 +525,19 @@ function LibraryEntryRow({
               role="switch"
               aria-checked={!isTurnedOff}
               aria-label={entry.resource.name}
-              title={[
-                entry.offHere ? t("library.wysiwyg.offHereToggle") : t("library.preview.scopeAll"),
-                t(isTurnedOff ? "library.resume" : "library.pause"),
-              ].join(" · ")}
+              title={
+                changeHere && offHereBlocked
+                  ? offHereBlocked
+                  : [
+                      entry.offHere ? t("library.wysiwyg.offHereToggle") : t("library.preview.scopeAll"),
+                      t(isTurnedOff ? "library.resume" : "library.pause"),
+                    ].join(" · ")
+              }
               className={`switch lib-row-switch${!isTurnedOff ? " on" : ""}`}
-              disabled={mutation.locked}
+              disabled={mutation.locked || !!(changeHere && offHereBlocked)}
               onClick={(e) => {
                 e.stopPropagation();
-                if (entry.offHere && !entry.disabled) onToggleOffHere();
+                if (changeHere) onToggleOffHere();
                 else onTogglePause();
               }}
             />
@@ -540,6 +546,7 @@ function LibraryEntryRow({
           <button
             type="button"
             className="library-entry"
+            aria-expanded={isSuite && !selectMode ? suiteOpen : undefined}
             onClick={(e) =>
               selectMode
                 ? onToggleSelect?.(e.shiftKey)
@@ -799,7 +806,7 @@ const ResourcePage = memo(function ResourcePage({
     setSearchAll(false);
   }, []);
 
-  const [expandedSuite, setExpandedSuite] = useState<string | null>(null);
+  const [suiteToggle, setSuiteToggle] = useState<{ id: string; open: boolean } | null>(null);
   const [expandedMcp, setExpandedMcp] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [selectMode, setMode] = useState(false);
@@ -1756,7 +1763,7 @@ const ResourcePage = memo(function ResourcePage({
   const renderRow = (entry: LibraryEntry) => {
     const entryKind = entry.resource.kind;
     const isSuite = entryKind === "suite";
-    const suiteOpen = !selectMode && isSuite && (expandedSuite === entry.id || shown.length === 1);
+    const suiteOpen = !selectMode && isSuite && (suiteToggle?.id === entry.id ? suiteToggle.open : shown.length === 1);
     const mcpOpen = entryKind === "mcp" && expandedMcp === entry.id;
     return (
       <LibraryEntryRow
@@ -1802,7 +1809,7 @@ const ResourcePage = memo(function ResourcePage({
                 })
             : undefined
         }
-        onToggleSuite={() => setExpandedSuite(suiteOpen ? null : entry.id)}
+        onToggleSuite={() => setSuiteToggle({ id: entry.id, open: !suiteOpen })}
         onEdit={() => openEditor(entry)}
         onRead={() =>
           overlays.dialog(
@@ -1848,6 +1855,8 @@ const ResourcePage = memo(function ResourcePage({
     : isGalleryKind
       ? (sectionDetail?.total ?? items.length)
       : (sectionDetail?.managed ?? items.length);
+  // The mobile category bar already names the selected section.
+  const compactSkillHeading = useFormTier() === "mobile" && kind === "skill" && !headerSwitch && !headerPrimaryCount;
   const headerDiscoveredCount = focused ? 0 : (sectionDetail?.discovered ?? 0);
   const headerBuiltinCount = focused ? 0 : (sectionDetail?.builtin ?? 0);
   const headerCountTip =
@@ -1898,7 +1907,7 @@ const ResourcePage = memo(function ResourcePage({
   return (
     <section ref={pageRef} className="doc library-page">
       <div className="head-row">
-        <div className="lib-head-title-group">
+        <div className={compactSkillHeading ? "sr-only" : "lib-head-title-group"}>
           <h1>{title}</h1>
           {headerSwitch}
           {headerPrimaryCount > 0 ? (
@@ -2048,6 +2057,7 @@ const ResourcePage = memo(function ResourcePage({
         onOpenBringIn={kind === "suite" ? undefined : () => onOpenNativeSync("inventory")}
         onOpenNativeSync={supportsAssignment && !management.remote ? () => onOpenNativeSync("sync") : undefined}
         onOpenBackups={kind === "suite" ? undefined : () => onOpenNativeSync("conflicts")}
+        backupsUnavailable={mutation.localOnlyReason}
         onExportBundle={() => void exportLibraryBundle()}
         onImportBundle={() => bundleInputRef.current?.click()}
         selectMode={selectMode}
@@ -2220,6 +2230,7 @@ const ResourcePage = memo(function ResourcePage({
           setIds={resetSelection}
           workspaceId={scope.scopeWorkspaceId}
           batchEdit={canGroup}
+          localActions={!mutation.blockedReason("library.setOffHere")}
           locked={mutation.locked || !!mutation.pendingKeys.size}
           showBatch={showBatch}
           impact={(entries) => impact(entries, false)}
@@ -2448,16 +2459,6 @@ const ResourcePage = memo(function ResourcePage({
                     <p className="dim">{t("library.empty.builtinOnlyBody", { count: headerBuiltinCount })}</p>
                   </div>
                 </div>
-                <div className="acts lib-empty-compact-acts">
-                  <button type="button" className="btn sm primary" onClick={() => onOpenMarket("skills")}>
-                    <Icon name="globe" cls="xs" />
-                    <span>{t("library.market.browseCta")}</span>
-                  </button>
-                  <button type="button" className="btn sm" onClick={() => openEditor()} disabled={mutation.locked}>
-                    <Icon name="plus" cls="xs" />
-                    <span>{t("library.add.skill")}</span>
-                  </button>
-                </div>
               </div>
             ) : (
               <EmptyState
@@ -2470,21 +2471,17 @@ const ResourcePage = memo(function ResourcePage({
                     <button type="button" className="btn sm" onClick={clearSearch}>
                       {t("right.clearFilter")}
                     </button>
-                  ) : !mutation.canWrite ? undefined : (
+                  ) : !mutation.canWrite || kind === "skill" ? undefined : (
                     <div className="acts">
-                      {kind === "skill" || kind === "mcp" ? (
-                        <button
-                          type="button"
-                          className="btn primary"
-                          onClick={() => onOpenMarket(kind === "skill" ? "skills" : "mcp")}
-                        >
+                      {kind === "mcp" ? (
+                        <button type="button" className="btn primary" onClick={() => onOpenMarket("mcp")}>
                           <Icon name="globe" cls="sm" />
                           <span>{t("library.market.browseCta")}</span>
                         </button>
                       ) : null}
                       <button
                         type="button"
-                        className={kind === "skill" || kind === "mcp" ? "btn" : "btn primary"}
+                        className={kind === "mcp" ? "btn" : "btn primary"}
                         onClick={() => openEditor()}
                         disabled={mutation.locked}
                       >
@@ -2712,7 +2709,7 @@ export function LibraryPage() {
   const section = useLibrarySection();
   const scope = useLibraryScope();
   const settings = useLibrarySettings();
-  const { remote } = useTarget();
+  const { remote, name: targetName } = useTarget();
   const openSyncTrigger = useUi((s) => s.filter["library:openNativeSync"]);
   const title = t(section.titleKey);
   const lead = t(section.leadKey);
@@ -2774,6 +2771,11 @@ export function LibraryPage() {
   const openNativeSync = useCallback(
     (initialTab: "sync" | "conflicts" | "inventory" = "sync", options?: { includeBuiltins?: boolean }) => {
       if (remote) {
+        // Device management has an inventory but no Native Sync backup browser.
+        if (initialTab === "conflicts") {
+          overlays.toast(t("management.local", { host: targetName }), { kind: "info" });
+          return;
+        }
         openManagement(api);
         return;
       }
@@ -2795,7 +2797,7 @@ export function LibraryPage() {
         },
       );
     },
-    [api, remote, overlays, refreshNativeStatus, t],
+    [api, remote, targetName, overlays, refreshNativeStatus, t],
   );
 
   // A search may contain pasted configuration. Only the destination and kind belong in persisted filters.

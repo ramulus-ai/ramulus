@@ -368,14 +368,16 @@ export const VirtualizedDiff = forwardRef<
   const editorLineHeight = useUi((s) => s.prefs.editor.lineHeight);
   const estimatedLineHeight = Math.max(20, Math.round(editorFontSize * editorLineHeight));
 
-  const [collapsedHunks, setCollapsedHunks] = useState<ReadonlySet<number>>(() => new Set());
+  const [folds, setFolds] = useState<ReadonlySet<number>>(() => new Set());
+  const [searchFolds, setSearchFolds] = useState<ReadonlySet<number> | null>(null);
   const [support, setSupport] = useState<LanguageSupport | null>(() => getLoadedLanguageForPath(path));
 
   const hunkSig = useMemo(() => `${path}\0${parsed.hunks.map((h) => h.header).join("\n")}`, [parsed.hunks, path]);
   const [prevHunkSig, setPrevHunkSig] = useState(hunkSig);
   if (prevHunkSig !== hunkSig) {
     setPrevHunkSig(hunkSig);
-    if (collapsedHunks.size > 0) setCollapsedHunks(new Set());
+    if (folds.size > 0) setFolds(new Set());
+    setSearchFolds(null);
   }
 
   // Load Lezer grammar lazily for syntax-colored diffs without delaying initial paint.
@@ -393,14 +395,36 @@ export const VirtualizedDiff = forwardRef<
     };
   }, [path]);
 
-  const toggleHunk = useCallback((hunkIndex: number) => {
-    setCollapsedHunks((prev) => {
-      const next = new Set(prev);
+  // Reveal hits before building display rows. Folds made while searching belong only to that query.
+  const needle = searchQuery.trim().toLowerCase();
+  const [prevNeedle, setPrevNeedle] = useState(needle);
+  if (prevNeedle !== needle) {
+    setPrevNeedle(needle);
+    setSearchFolds(null);
+  }
+  const collapsedHunks = useMemo(() => {
+    if (!needle) return folds;
+    if (searchFolds) return searchFolds;
+    if (!folds.size) return folds;
+    const next = new Set(folds);
+    for (const hunk of parsed.hunks) {
+      if (folds.has(hunk.index) && hunk.lines.some((line) => line.text.toLowerCase().includes(needle))) {
+        next.delete(hunk.index);
+      }
+    }
+    return next;
+  }, [folds, needle, parsed.hunks, searchFolds]);
+
+  const toggleHunk = useCallback(
+    (hunkIndex: number) => {
+      const next = new Set(collapsedHunks);
       if (next.has(hunkIndex)) next.delete(hunkIndex);
       else next.add(hunkIndex);
-      return next;
-    });
-  }, []);
+      if (needle) setSearchFolds(next);
+      else setFolds(next);
+    },
+    [collapsedHunks, needle],
+  );
 
   const { rows, hunkOffsets, maxLineChars } = useMemo(() => {
     const out: FlatDiffRow[] = [];
@@ -465,7 +489,6 @@ export const VirtualizedDiff = forwardRef<
   }, [parsed, layout, collapsedHunks]);
 
   // Compute matching flat row indices for in-diff search.
-  const needle = searchQuery.trim().toLowerCase();
   const matchIndices = useMemo(() => {
     if (!needle) return [];
     const hits: number[] = [];

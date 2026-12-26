@@ -166,7 +166,7 @@ export function SettingsPage({
     case "host":
       return <HostPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "peers":
-      return <Peers />;
+      return <Peers target={target} />;
     case "systemPermissions":
       return <SystemPermissionsPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "data":

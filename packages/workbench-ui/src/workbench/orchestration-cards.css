@@ -671,7 +671,7 @@
   color: var(--secondary);
 }
 .orch-wt-detail {
-  color: color-mix(in oklab, var(--ok, var(--brand-accent)) 72%, var(--secondary));
+  color: color-mix(in oklab, var(--status-ok) 72%, var(--secondary));
 }
 .orch-wt-meta {
   display: flex;
@@ -747,7 +747,7 @@
   white-space: nowrap;
 }
 .orch-deliv-pill .is-add {
-  color: var(--status-ok, var(--ok));
+  color: var(--status-ok);
   font-weight: 600;
 }
 .orch-deliv-pill .is-del {

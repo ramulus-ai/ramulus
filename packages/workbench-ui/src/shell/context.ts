@@ -196,7 +196,9 @@ export const RAIL = 54;
 export const SB_FLOOR = 232;
 export const RB_FLOOR = 248;
 export const STAGE_DUAL_MIN = 480;
-const STAGE_COMFORT = 560;
+function stageComfort(split = false) {
+  return split ? 632 : 560;
+}
 const WIDE_MIN = 1040;
 const MEDIUM_DOCK_MIN = 860;
 const MEDIUM_SHEET_MIN = 720;
@@ -363,6 +365,7 @@ export function clampSidebarWidth(side: "left" | "right", value: number, viewpor
 }
 
 export interface SidebarResizeContext {
+  split?: boolean;
   viewportW: number;
   railVisible: boolean;
   /** True when the opposite sidebar is currently docked alongside this one (`wide` dual-dock). */
@@ -396,9 +399,7 @@ export function getSidebarResizeBounds(side: "left" | "right", ctx: SidebarResiz
   const avail = Math.max(0, ctx.viewportW - railW);
   const min = ctx.currentWidth > 0 ? Math.min(floor, Math.round(ctx.currentWidth)) : floor;
   const pctMax = Math.max(floor, Math.round(ctx.viewportW * 0.4));
-  const stageBudget = ctx.otherDocked
-    ? Math.floor(avail - STAGE_COMFORT - otherFloor)
-    : Math.floor(avail - STAGE_COMFORT);
+  const stageBudget = Math.floor(avail - stageComfort(ctx.split) - (ctx.otherDocked ? otherFloor : 0));
   const max = Math.max(min, Math.min(pctMax, stageBudget));
   return { min, max };
 }
@@ -420,11 +421,11 @@ export function resolveSidebarResize(
   const startOther = ctx.otherWidth > 0 ? Math.round(ctx.otherWidth) : otherFloor;
   const minOther = Math.min(otherFloor, startOther);
   const prefOther = clampSidebarWidth(otherSide, ctx.otherPrefWidth, ctx.viewportW);
-  const roomForOther = Math.floor(avail - STAGE_COMFORT - width);
+  const comfort = stageComfort(ctx.split);
+  const roomForOther = Math.floor(avail - comfort - width);
   const otherWidth =
-    width + startOther + STAGE_COMFORT > avail ? Math.max(minOther, Math.min(startOther, roomForOther)) : startOther;
-  const needsOtherCommit =
-    otherWidth !== prefOther && (width + prefOther + STAGE_COMFORT > avail || startOther < prefOther);
+    width + startOther + comfort > avail ? Math.max(minOther, Math.min(startOther, roomForOther)) : startOther;
+  const needsOtherCommit = otherWidth !== prefOther && (width + prefOther + comfort > avail || startOther < prefOther);
   return {
     width,
     otherWidth,
@@ -486,7 +487,7 @@ export function computeSeats(w: number, h: number, o: SeatInput): Seats {
   const railW = o.railVisible === false ? 0 : RAIL;
   const avail = Math.max(0, w - railW);
 
-  const comfort = o.split ? 632 : STAGE_COMFORT;
+  const comfort = stageComfort(o.split);
   if (tier === "medium-dock" || (o.split && wantLeft && wantRight && avail < SB_FLOOR + RB_FLOOR + comfort)) {
     const rightDocked = wantRight && (!wantLeft || priority === "right");
     const leftDocked = wantLeft && !rightDocked;

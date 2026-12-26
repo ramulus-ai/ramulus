@@ -322,11 +322,36 @@ describe("sidebar resizer placement, hit zone, and delta drag", () => {
     }
   });
 
-  it("invariant: resolveSidebarResize committed widths ALWAYS survive computeSeats with 0px snap-back across all tiers, rails, and fractional zooms", () => {
+  it("uses the split width budget for the separator, keyboard and drag in medium-dock", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const wb = await mountWorkbench(1024, 640);
+    try {
+      const { app } = wb;
+      const handle = app.querySelector<HTMLElement>('.resizer[data-side="left"]')!;
+      const expected = app.dataset.rail === "on" ? "338" : "392";
+      expect(handle.getAttribute("aria-valuemax")).toBe("410");
+      fireEvent.click(app.querySelector('.stage .pane .tacts [data-act="split"]')!);
+      await waitFor(() => expect(handle.getAttribute("aria-valuemax")).toBe(expected));
+      fireEvent.keyDown(handle, { key: "End" });
+      expect(handle.getAttribute("aria-valuenow")).toBe(expected);
+      fireEvent.keyDown(handle, { key: "Home" });
+      fireEvent.pointerDown(handle, { pointerId: 35, pointerType: "touch", button: 0, clientX: 232 });
+      fireEvent.pointerMove(window, { pointerId: 35, pointerType: "touch", clientX: 500 });
+      fireEvent.pointerUp(window, { pointerId: 35, pointerType: "touch", clientX: 500 });
+      expect(app.style.getPropertyValue("--sbw-v")).toBe(`${expected}px`);
+    } finally {
+      setViewport(prevW, prevH);
+      wb.dispose();
+    }
+  });
+
+  it.each([false, true])("committed sidebar widths survive computeSeats across tiers and zooms (split=%s)", (split) => {
     const widths = [
       860,
       900,
       960,
+      1024,
       1036,
       1040,
       1080,
@@ -346,6 +371,7 @@ describe("sidebar resizer placement, hit zone, and delta drag", () => {
             const initialSbw = 420;
             const initialRbw = 420;
             const seatsBefore = computeSeats(w, 900, {
+              split,
               sbw: initialSbw,
               rbw: initialRbw,
               left: bothOpen || side === "left",
@@ -358,6 +384,7 @@ describe("sidebar resizer placement, hit zone, and delta drag", () => {
             if (!docked) continue;
             const otherDocked = side === "left" ? seatsBefore.rightDocked : seatsBefore.leftDocked;
             const ctx = {
+              split,
               viewportW: w,
               railVisible,
               otherDocked,
@@ -367,11 +394,13 @@ describe("sidebar resizer placement, hit zone, and delta drag", () => {
             };
             const bounds = getSidebarResizeBounds(side, ctx);
             expect(bounds.max).toBeGreaterThanOrEqual(bounds.min);
+            if (w === 1024 && railVisible) expect(bounds.max).toBe(split ? 338 : 410);
             for (const desired of [100, bounds.min, Math.round((bounds.min + bounds.max) / 2), bounds.max, 900]) {
               const outcome = resolveSidebarResize(side, desired, ctx);
               const nextSbw = side === "left" ? outcome.width : (outcome.commitOtherWidth ?? initialSbw);
               const nextRbw = side === "right" ? outcome.width : (outcome.commitOtherWidth ?? initialRbw);
               const seatsAfter = computeSeats(w, 900, {
+                split,
                 sbw: nextSbw,
                 rbw: nextRbw,
                 left: bothOpen || side === "left",

@@ -50,12 +50,11 @@ describe("Settings layout, spacing & visual craft invariants", () => {
     expect(settingsCss).toMatch(
       /\.set-page\s*>\s*\.rm-ka-stack\s*>\s*\.rm-ka-panel\[data-panel-active="true"\]\s*>\s*\.surface-pending\s*\{[\s\S]*?min-height:\s*clamp\(220px,\s*42vh,\s*520px\);/,
     );
+    // The shared spinner must keep its dimensions when lazy Settings styles load.
     expect(baseCss).toMatch(
-      /\.spin\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?flex:\s*0 0 auto;[\s\S]*?vertical-align:\s*middle;/,
+      /^\.spin\s*\{[^}]*box-sizing:\s*border-box;[^}]*flex:\s*0 0 auto;[^}]*vertical-align:\s*middle;/m,
     );
-    expect(settingsPagesCss).toMatch(
-      /\.spin\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?flex:\s*0 0 auto;[\s\S]*?vertical-align:\s*middle;/,
-    );
+    expect(settingsPagesCss).not.toMatch(/^\.spin\s*\{/m);
   });
 
   it("keeps page-level .set-note flush inside KeepAlivePanels while preserving card-internal inset", () => {

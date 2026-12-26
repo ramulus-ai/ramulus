@@ -5029,8 +5029,6 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Разрешить Агентам на привязанном Host делегировать субагентов и Worktree в авторизованные рабочие области",
   "host.allowRelay.desc": "Использовать Relay, если LAN и Tailscale недоступны",
-  "plans.whatSub": "Выберите рабочую область, конфигурацию Агента и задачу для каждого запуска.",
-  "plans.whenSub": "Задайте частоту запусков и проверьте ближайшие запланированные срабатывания.",
   "plans.executionGroup": "Параметры запуска",
   "plans.namePlaceholder": "Например: Ежедневная проверка репозитория",
   "plans.instructionsPlaceholder": "Опишите, что Агент должен проверять, обновлять или суммировать при каждом запуске…",
@@ -7772,6 +7770,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "Моё устройство · Полный",
   "host.invite.presetPhoneFullDesc":
     "Полный доступ: повседневная работа, удалённый экран, отправка задач между Host и администрирование Host",
+  "pair.qr.localTitle": "Подключить браузер на этом компьютере",
   "pair.qr.title": "Привязка по QR через браузер и LAN",
   "pair.qr.sub":
     "Создайте одноразовую ссылку для привязки и отсканируйте её с телефона или откройте в браузере в вашей сети.",
@@ -11362,7 +11361,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "На другом компьютере откройте «Настройки › Host и подключения › Подключить удалённый Host» и вставьте этот код.",
   "host.invite.showQrToggle": "Показать QR-код",
   "pair.step1Title": "На компьютере откройте «Настройки › Привязка устройств»",
-  "pair.step1Desc": "Откройте «Прямой вход по QR в браузере», чтобы увидеть код привязки, ссылку и QR-код.",
+  "pair.step1Desc":
+    "Выберите «Показать QR для браузера», затем «Создать QR-код привязки», чтобы получить код и ссылку.",
   "pair.cliToggle": "Или получите код в терминале",
   "pair.httpPasteHint":
     "Кнопка вставки из буфера обмена требует HTTPS — нажмите и удерживайте поле, чтобы вставить напрямую.",
@@ -11408,8 +11408,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Перенесите существующие конфигурации в Ramulus для управления и синхронизации между Агентами или добавьте новую.",
   "library.empty.builtinOnlyTitle": "Пользовательских Skill пока нет",
-  "library.empty.builtinOnlyBody":
-    "Встроенные Skill от Ramulus ({count}) готовы к работе ниже. Откройте каталог или создайте собственный.",
+  "library.empty.builtinOnlyBody": "Встроенные навыки приведены ниже. Всего {count}.",
   "library.byAgent.disableForAgent": "Отключить для {agent}",
   "library.byAgent.allKinds": "Все",
   "library.byAgent.switchToItems": "Обзор по элементам",
@@ -12178,7 +12177,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Визуализация и автоматизация",
   "draft.builtins.group.workflow": "Совместная работа и процессы",
   "draft.builtins.group.core": "Рабочая область и база",
-  "library.builtin.enabledCount": "Вкл. {enabled} / {total}",
+  "library.builtin.enabledCount": "Общие {enabled}/{total} вкл.",
+  "library.builtin.companionCount": "Для компаньона {count}",
   "library.builtin.allOffTag": "Выкл.",
   "library.builtin.masterToggle": "Встроенные Skills",
   "context.builtinOff": "Выкл.",

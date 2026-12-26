@@ -35,7 +35,6 @@ function useSpecCommands(): PaletteItem[] {
   const hostStore = useHostStore();
   const overlays = useOverlays();
   const t = useT();
-  const workspaces = useHostTree((s) => s.workspaces);
   return useMemo(
     () => [
       {
@@ -46,7 +45,7 @@ function useSpecCommands(): PaletteItem[] {
           api.go("spec");
           void import("./spec/SpecWizards.tsx").then((m) =>
             m.openNewSpecWizard({
-              workspaces,
+              defaultWorkspaceId: api.ui.getState().ws,
               hostStore,
               overlays,
               t,
@@ -56,7 +55,7 @@ function useSpecCommands(): PaletteItem[] {
         },
       },
     ],
-    [api, hostStore, overlays, t, workspaces],
+    [api, hostStore, overlays, t],
   );
 }
 

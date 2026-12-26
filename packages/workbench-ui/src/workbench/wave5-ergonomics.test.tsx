@@ -757,7 +757,7 @@ describe("Thread ergonomics: Edit & Resend, < 1 / 2 > Branch Switcher, Unified C
     }
   });
   it("supports inline Edit & Resend, < 1 / 2 > version switcher, single Copy button, and language-aware TTS without a Regenerate action", async () => {
-    const editAndResend = vi.fn();
+    const editAndResend = vi.fn().mockResolvedValue(true);
     const switchBranch = vi.fn();
     const copyRich = vi.fn();
 
@@ -844,7 +844,7 @@ describe("Thread ergonomics: Edit & Resend, < 1 / 2 > Branch Switcher, Unified C
       expect(editBox.textContent).toBe("Original prompt");
       fireEvent(editBox, new CustomEvent("ramulus:set-value", { detail: "Edited prompt" }));
       fireEvent.click(screen.getByRole("button", { name: "Save & resend" }));
-      await waitFor(() => expect(editAndResend).toHaveBeenCalledWith("t1", "Edited prompt"));
+      await waitFor(() => expect(editAndResend).toHaveBeenCalledWith("u1", "Edited prompt"));
 
       // 2. Regenerate action has been removed from assistant message footer
       expect(screen.queryByRole("button", { name: "Regenerate" })).toBeNull();
@@ -962,6 +962,14 @@ describe("Thread ergonomics: Edit & Resend, < 1 / 2 > Branch Switcher, Unified C
     expect(t1Map.get("x1")?.current).toBe(2);
     expect(t1Map.get("x1")?.total).toBe(2);
     expect(t1Map.get("x1")?.prevAgentId).toBe("a-t1-a");
+    const paged = deriveTurnBranches({
+      agent: t1Sib,
+      allAgents: [t1Root, t1Sib],
+      turns: [makeTurn("x81", 81, "a-t1-b")],
+      items: [],
+      turn1Siblings: ["a-t1-a", "a-t1-b"],
+    });
+    expect(paged.has("x81")).toBe(false);
   });
 });
 

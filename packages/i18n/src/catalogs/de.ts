@@ -5241,8 +5241,6 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.cap.dispatch.desc":
     "Erlaubt Agents auf dem gekoppelten Host, Sub-Agents und Worktrees in autorisierte Arbeitsbereiche zu delegieren",
   "host.allowRelay.desc": "Auf Relay ausweichen, wenn LAN und Tailscale nicht erreichbar sind",
-  "plans.whatSub": "Wähle den Arbeitsbereich, die Agent-Konfiguration und den Prompt für jeden Durchlauf.",
-  "plans.whenSub": "Lege fest, wie oft der Plan ausgeführt wird, und prüfe die nächsten geplanten Ausführungszeiten.",
   "plans.executionGroup": "Ausführungseinstellungen",
   "plans.namePlaceholder": "z. B. Täglicher Repo-Check",
   "plans.instructionsPlaceholder":
@@ -8038,6 +8036,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.invite.presetPhoneFull": "Mein Gerät · Vollzugriff",
   "host.invite.presetPhoneFullDesc":
     "Vollzugriff: tägliche Arbeit, Fernsteuerung, Host-übergreifendes Zuweisen und Host-Verwaltung",
+  "pair.qr.localTitle": "Einen Browser auf diesem Computer koppeln",
   "pair.qr.title": "Browser- & LAN-QR-Kopplung",
   "pair.qr.sub":
     "Erzeuge einen einmaligen Kopplungslink und scanne ihn mit einem Smartphone oder Browser in deinem Netzwerk.",
@@ -11631,7 +11630,8 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Öffne auf dem anderen Computer Einstellungen › Host & Verbindungen › Remote-Host verbinden und füge diesen Code ein.",
   "host.invite.showQrToggle": "Stattdessen QR-Code anzeigen",
   "pair.step1Title": "Öffne auf deinem Computer Einstellungen › Gerätekopplung",
-  "pair.step1Desc": "Öffne „Direkter Browser-QR“, um Kopplungscode, Link und QR-Code anzuzeigen.",
+  "pair.step1Desc":
+    "Wähle „Browser-QR anzeigen“ und dann „Kopplungs-QR erzeugen“, um den Kopplungscode und den Link zu erhalten.",
   "pair.cliToggle": "Oder Code über das Terminal abrufen",
   "pair.httpPasteHint":
     "Die Zwischenablage-Schaltfläche erfordert HTTPS — tippe lange auf das Feld, um direkt einzufügen.",
@@ -11676,8 +11676,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "library.empty.foundBody":
     "Überführe bestehende Konfigurationen in Ramulus, um sie zentral zu verwalten und über Agents hinweg zu synchronisieren, oder füge eine neue hinzu.",
   "library.empty.builtinOnlyTitle": "Noch keine eigenen Skills",
-  "library.empty.builtinOnlyBody":
-    "{count} integrierte Ramulus Skills stehen unten bereit. Stöbere im Markt oder erstelle deine eigenen.",
+  "library.empty.builtinOnlyBody": "Unten stehen {count} integrierte Skills.",
   "library.byAgent.disableForAgent": "Für {agent} deaktivieren",
   "library.byAgent.allKinds": "Alle",
   "library.byAgent.switchToItems": "Nach Eintrag durchsuchen",
@@ -12449,7 +12448,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "draft.builtins.group.interactive": "Visuell & Automation",
   "draft.builtins.group.workflow": "Zusammenarbeit & Ablauf",
   "draft.builtins.group.core": "Arbeitsbereich & Kern",
-  "library.builtin.enabledCount": "{enabled} / {total} aktiv",
+  "library.builtin.enabledCount": "Allgemein {enabled}/{total} aktiv",
+  "library.builtin.companionCount": "Nur Begleiter {count}",
   "library.builtin.allOffTag": "Aus",
   "library.builtin.masterToggle": "Integrierte Skills",
   "context.builtinOff": "Aus",

@@ -33,6 +33,7 @@ async function mountSpecDestination(
   initialRightTab: string | null,
   fixture = createFixtureClient({ script: false, latencyMs: 0 }),
   mobile = false,
+  workspaceId?: string,
 ) {
   const host = createHostStore(fixture);
   host.start();
@@ -42,6 +43,7 @@ async function mountSpecDestination(
   });
   await waitFor(() => expect(host.getState().connection).toBe("live"));
   const ui = createUiStore(null);
+  if (workspaceId) ui.getState().set(() => ({ ws: workspaceId }));
   const openTab = vi.fn();
   const setRtab = vi.fn();
   const setRight = vi.fn();
@@ -228,6 +230,56 @@ describe("Spec destination (Plan B minimal model + FileView)", () => {
     });
   });
 
+  it("shows and submits the active workspace beyond the old cutoff and lets dispatch reach it too", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = await fixture.snapshot();
+    const workspaces = Array.from({ length: 14 }, (_, i) => ({
+      ...snapshot.workspaces.find((w) => w.id === "w-main")!,
+      id: i === 13 ? "w-main" : `client-${i}`,
+      name: "Client",
+      path: `/demo/client-${i}`,
+      branch: "main",
+    }));
+    vi.spyOn(fixture, "snapshot").mockResolvedValue({ ...snapshot, workspaces });
+    const commands = vi.spyOn(fixture, "command");
+    const { host } = await mountSpecDestination(null, fixture, false, "w-main");
+    const sidebar = within(screen.getByTestId("sidebar"));
+    fireEvent.click(sidebar.getByRole("button", { name: /New Spec/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.querySelector("summary")?.textContent).toContain("/demo/client-13");
+    fireEvent.click(dialog.querySelector("summary")!);
+    expect(dialog.querySelectorAll(".sp-workspace button")).toHaveLength(14);
+    fireEvent.change(within(dialog).getByRole("searchbox"), { target: { value: "client-13" } });
+    expect(dialog.querySelectorAll(".sp-workspace button")).toHaveLength(1);
+    fireEvent.change(within(dialog).getByLabelText("Spec title"), { target: { value: "Pinned workspace" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "New Spec" }));
+    await waitFor(() =>
+      expect(commands).toHaveBeenCalledWith(
+        "spec.create",
+        expect.objectContaining({ workspaceId: "w-main" }),
+        expect.any(String),
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await waitFor(() =>
+      expect(host.getState().specs?.find((s) => s.title === "Pinned workspace")?.workspaceId).toBe("w-main"),
+    );
+    fireEvent.click(sidebar.getByRole("treeitem", { name: /Workbench Generous-Radius/ }));
+    fireEvent.click(within(screen.getByTestId("stage")).getByRole("button", { name: "Verify" }));
+    const verify = await screen.findByRole("dialog");
+    fireEvent.click(verify.querySelector("summary")!);
+    fireEvent.click(within(verify).getByRole("button", { name: /client-13/ }));
+    expect(verify.querySelector("summary")?.textContent).toContain("/demo/client-13");
+    fireEvent.click(within(verify).getByRole("button", { name: "Start Verification" }));
+    await waitFor(() =>
+      expect(commands).toHaveBeenCalledWith(
+        "spec.dispatch",
+        expect.objectContaining({ workspaceId: "w-main" }),
+        expect.any(String),
+      ),
+    );
+  });
+
   it("creates a new Spec via the guided wizard and supports 2-state Active/Archived toggle", async () => {
     const view = await mountSpecDestination(null);
     const sidebar = within(screen.getByTestId("sidebar"));
@@ -247,11 +299,34 @@ describe("Spec destination (Plan B minimal model + FileView)", () => {
 
     // Toggle Active -> Archived
     const stage = within(screen.getByTestId("stage"));
-    const statusPill = await stage.findByRole("button", { name: "Active" });
-    fireEvent.click(statusPill);
+    fireEvent.click(screen.getByTestId("stage").querySelector(".sp-header-acts .ibtn")!);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Archive" }));
     await waitFor(() => {
       expect(view.host.getState().specs?.find((s) => s.title === "Cache Pruning Policy")?.status).toBe("archived");
     });
+    const reopen = await stage.findByRole("button", { name: "Reopen" });
+    view.showInspector("agents");
+    const right = within(screen.getByTestId("right"));
+    await right.findByText("Linked Agents");
+    expect(right.queryByRole("button", { name: "Implement" })).toBeNull();
+    view.showInspector("checks");
+    expect(right.queryByRole("button", { name: /Verify with Reviewer/i })).toBeNull();
+    fireEvent.click(reopen);
+    expect(await right.findByRole("button", { name: /Verify with Reviewer/i })).toBeTruthy();
+  });
+
+  it("prevents execution without executors while keeping prompt drafts available", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    vi.spyOn(fixture, "snapshot").mockResolvedValue({ ...(await fixture.snapshot()), executors: [] });
+    await mountSpecDestination("checks", fixture);
+    const stage = within(screen.getByTestId("stage"));
+    expect((await stage.findByRole("button", { name: "Verify" })).hasAttribute("disabled")).toBe(true);
+    const right = within(screen.getByTestId("right"));
+    expect((await right.findByRole("button", { name: /Verify with Reviewer/i })).hasAttribute("disabled")).toBe(true);
+    fireEvent.click(stage.getByRole("button", { name: "Implement" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByRole("radio", { name: /Prepare Prompt Draft/ }).getAttribute("aria-checked")).toBe("true");
+    expect(dialog.getByRole("button", { name: "Prepare Prompt Draft" })).toBeTruthy();
   });
 
   it("opens Verify and Implement wizards cleanly", async () => {
