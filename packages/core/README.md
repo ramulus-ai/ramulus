@@ -50,6 +50,8 @@ The optional `QuestionMode` on `question.requested` and conversation questions d
 
 `skipPolicy` on a question or blocking preview advertises whole-request skipping (`request`) or whole and per-question skipping (`individual`). Omission preserves the original behavior. A question answer with `answers: null` explicitly skips the request. An empty map still submits an empty form. In a partial answer, `[]` marks an explicitly skipped ID. History uses `status: "cancelled"` with `skipped: true` for a user skip and keeps partial skips in the answer map.
 
+Only `RemoteAccessStatus.lanSetupPending: true` permits preselecting LAN. Confirm the choice with `RemoteAccessConfigUpdate.setupLan` or include `RelayProvisionInput.setupLan` with `onlyIfPending`. An omitted choice leaves LAN unchanged. If the Host reports a stale choice, reload settings before retrying.
+
 `RemoteAccessStatus.relaySetupPending` permits first-use enrollment only when explicitly true. `RelayProvisionInput.onlyIfPending` asks the Host to reject stale enrollment. `RemoteAccessConfigUpdate.declineRelaySetup` records a refusal without modifying any active route. Older Hosts omit the status flag and retain manual setup.
 
 `RemoteAccessConfig.allowNatTraversal` and `RemoteHostBinding.allowNatTraversal` control the Host and device ends of the automatic application path. Each defaults to on when unset. `PendingRedemption` stores the local choice during registration. `RedeemInvite` stays unchanged on the wire. A device needs an affirmative `HostProof.natTraversal` inside its verified Relay session before sending a data-only `DirectOffer` to `HostAccessRoutes.directOffer`.
@@ -153,6 +155,8 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 `accounts.ts`, `model.ts`, `commands.ts` and `events.ts` define local multi-account discovery and safe credential/RT import contracts (`DiscoveredAccountCandidate`, `ProfileImportPreviewResult`, `ProfileImportResult`, `AccountVaultRoutes.profileDiscover`/`profileImportPreview`/`profileImport`) and single-executor account pools (`AccountPool`, `AccountPoolMember`, `AccountPoolMemberHealth`, `ExecutorBindingTarget` / `AgentAuthOverride` `"account_pool"`, per-conversation sticky `Agent.poolLease`, `AgentNativeSession.authTargetKey`, `agent.switchAccount`, `Snapshot.accountPools`, and `pools.updated`).
 
 `UsageExecutorQuota` describes a single account, profile or gateway entry. The quota list and usage summary share this contract.
+
+`UsageSummaryQuery.includeQuotas` defaults to true. When false, the Host can return a summary with an empty `quotas` list so clients can fetch account quotas independently.
 
 [Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
 

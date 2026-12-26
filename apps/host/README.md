@@ -136,6 +136,8 @@ After a Desktop Host switch, an open same-origin Web tab can still load a missin
 
 In **Settings › Host & connections › Remote access**, use **Allow LAN connections** to control the Host's LAN listeners. Create a QR code or invitation in **Device pairing**. Open **Advanced network** to configure Tailscale, a self-hosted Relay, or a custom LAN origin. A configured LAN origin can still be included in invitations for clients that connect through a reverse proxy.
 
+A new local Host listens on loopback until the operator confirms network access. The initial LAN choice is saved only if network settings are still untouched, including after Relay registration returns. First-use listeners stay limited to private IPv4 addresses and the Tailscale range across restarts and network changes. Existing manual settings, explicit opt-outs and device grants remain intact.
+
 When the primary Host listens on loopback, automatic LAN routes use the addresses where the secondary listeners successfully bound. Invitations prefer ordinary private interfaces over known container bridges and tunnels, keeping up to three LAN addresses. If an interface is still starting or a port is busy, the Host retries missing listeners after successive delays of 2, 10 and 60 seconds. Working listeners stay available. Turning off LAN access cancels the retry.
 
 Set `RAMULUS_LAN_ORIGIN` and/or `RAMULUS_TAILSCALE_ORIGIN` to the trusted HTTPS origins clients can reach. Terminate TLS at a reverse proxy or Tailscale Serve and forward the Host API and streaming responses to the Host's HTTP listener. Use a certificate trusted by the client, preserve the requested origin for same-origin Web/H5 sessions, and keep the plain HTTP listener on loopback or an explicitly trusted interface. Keep streaming response buffering disabled. The Tailscale origin uses the existing tailnet and its access rules.
@@ -333,6 +335,8 @@ On Windows the Host identifies installation directories before applying account 
 On macOS, discovery records the login session that produced each result. After a login change, the Host rechecks failed probes, sign-in requests and empty catalogs without waiting for the previous cooldown. It keeps verified model lists within their existing account scope, cancels outdated probes and retires idle native sessions. Active turns keep running.
 
 `GET /api/usage/quotas` returns individual account quotas under the same read authorization as the usage summary. Both reads combine native accounts, isolated profiles, gateway subscriptions, Vault metadata and recent native quota snapshots. The quota-only read skips the turn, cost and budget aggregations.
+
+`GET /api/usage/summary?includeQuotas=0` skips live probes. Omitting the parameter preserves the combined response. The 7, 30 and 90 day ranges include today at the supplied UTC offset. The monthly budget always uses the calendar month. Turn input and output come from reported usage. A context occupancy sample alone cannot establish either count. Existing stored rows are unchanged.
 
 Concurrent checks of the same isolated account profile share one native probe. The Host checks that the profile still exists and matches the probed settings before saving its account summary.
 
