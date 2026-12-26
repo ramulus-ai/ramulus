@@ -7,7 +7,7 @@
 Run `ramulus settings list --search wallpaper` for discovery, `ramulus settings targets --json` for connected windows and `ramulus settings describe appearance.backdrop --target <id>` for available choices. A window ID expires on disconnect. A Workbench Agent uses `current` for its originating turn. A CLI-created turn has no implicit window. Use a matching Host and Workbench with the `settings-v1` feature.
 
 ```sh
-ramulus settings get appearance.mode appearance.backdrop --target <id> --json
+ramulus settings get appearance.mode appearance.backdrop browser.defaultZoom --target <id> --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --dry-run --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --if-version <version> --json
 ramulus settings undo <commandId> --target <id>
@@ -25,6 +25,8 @@ In **Sync & data → CLI and Agent access to settings**, a user can turn off loc
 | Older Host or Workbench without `settings-v1` | The command is unavailable or the window is absent. Update the missing component before retrying. |
 | Reload, permission loss or Host restore | List targets again, check consent and preview against the new state. Never redirect a pending change to another window. |
 | Agent outside the initiating turn | Use the original Workbench conversation. A background task cannot select another window. |
+
+`settings get` reads each requested store once and preserves key order. A single store returns `data.version` as before. Mixed reads report versions and sync details under `data.groups` by store (`preferences`, `browser`, `desktop`). The stores can change independently. A failed group fails the entire read. Preview and apply writes separately for each store.
 
 Device settings may affect other windows that share local storage. Window settings preserve the other windows' active values. A custom photo remains on the receiving device. Agents can only reference an image attached to this turn. The Host stages an operator file in memory for one transfer for up to a minute. Photo replacement and removal have no CLI undo.
 

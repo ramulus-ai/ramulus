@@ -1,10 +1,75 @@
 import { readFileSync } from "node:fs";
 import { HostRequestError } from "@ramulus/client/errors";
-import { PreferenceOperation, preferenceFields } from "@ramulus/core";
-import { expect, it } from "vitest";
+import { PreferenceOperation, preferenceFields, type SettingsQuery, SettingsRoutes } from "@ramulus/core";
+import { expect, it, vi } from "vitest";
 import { createCliRegistry, runCli } from "../cli.ts";
 import { formatErrorEnvelope } from "../framework/envelope.ts";
 import { settingLinks } from "./settings-directory.ts";
+
+it("reads mixed preferences once per store, preserves key order and keeps writes together", async () => {
+  const env = { RAMULUS_AGENT_TOKEN: "fixture", RAMULUS_HOST_URL: "http://127.0.0.1:1" };
+  const requests: SettingsQuery[] = [];
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, options) => {
+    const request = new Request(input, options);
+    expect(new URL(request.url).pathname).toBe(SettingsRoutes.query);
+    const q: SettingsQuery = await request.json();
+    requests.push(q);
+    const browser = q.items[0]?.key.startsWith("browser.");
+    if (q.items.some(({ key }) => key.startsWith("browser.") !== browser))
+      return Response.json({ result: "invalid_setting" });
+    if (q.items.some(({ key }) => key === "browser.discoverLocal")) return Response.json({ result: "human_only" });
+    if (q.items.some(({ key }) => key === "appearance.zoom")) return Response.json({ result: "read", changes: [] });
+    return Response.json({
+      result: "read",
+      version: browser ? "B" : "P",
+      sync: "local_only",
+      changes: q.items.map(({ key }) => ({
+        key,
+        scope: "device",
+        before: 1,
+        default: 1,
+        stored: 1,
+        effective: 1,
+      })),
+    });
+  });
+  try {
+    const keys = ["browser.defaultZoom", "appearance.mode", "browser.defaultAppearance"];
+    const get = (...items: string[]) => runCli(["settings", "get", ...items, "--json"], env);
+    const result = await get(...keys);
+    expect(result.exitCode).toBe(0);
+    const { data } = JSON.parse(result.stdout);
+    expect(data.changes.map((c: { key: string }) => c.key)).toEqual(keys);
+    expect(data).not.toHaveProperty("version");
+    expect(data.groups).toEqual({
+      browser: { version: "B", sync: "local_only" },
+      preferences: { version: "P", sync: "local_only" },
+    });
+    expect(requests.map((q) => [q.target, q.items.length])).toEqual([
+      ["current", 2],
+      ["current", 1],
+    ]);
+    expect(JSON.parse((await get("appearance.mode")).stdout).data.version).toBe("P");
+    const denied = await get("appearance.mode", "browser.discoverLocal");
+    expect(denied.exitCode).toBe(3);
+    expect(denied.stdout).not.toContain("changes");
+    const partial = await get("browser.defaultZoom", "appearance.zoom");
+    expect(partial.exitCode).toBe(4);
+    expect(JSON.parse(partial.stdout).error.code).toBe("workbench_unavailable");
+    expect(partial.stdout).not.toContain("changes");
+    const count = requests.length;
+    expect((await get(...keys, "appearance.mode")).exitCode).toBe(2);
+    expect(requests).toHaveLength(count);
+    const write = await runCli(
+      ["settings", "set", "appearance.mode=dark", "browser.defaultZoom=125", "--dry-run", "--json"],
+      env,
+    );
+    expect(write.exitCode).toBe(2);
+    expect(requests.slice(count).map((q) => [q.action, q.items.length])).toEqual([["set", 2]]);
+  } finally {
+    fetch.mockRestore();
+  }
+});
 
 it("distinguishes a pre-feature Host from a lost window without falling back to preferences", () => {
   const old = formatErrorEnvelope("settings targets", new HostRequestError(404, "not_found", "Endpoint not found"));

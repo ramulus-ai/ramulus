@@ -7,7 +7,7 @@
 用 `ramulus settings list --search 壁纸` 查找设置，用 `ramulus settings targets --json` 列出在线窗口，再以 `ramulus settings describe appearance.backdrop --target <id>` 查询可选背景。窗口断线后原 ID 失效。工作台 Agent 的 `current` 指发起本轮对话的窗口。直接由 CLI 创建的对话没有隐式窗口。请使用均支持 `settings-v1` 的 Host 和工作台。
 
 ```sh
-ramulus settings get appearance.mode appearance.backdrop --target <id> --json
+ramulus settings get appearance.mode appearance.backdrop browser.defaultZoom --target <id> --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --dry-run --json
 ramulus settings set appearance.mode=dark appearance.backdrop=botanical appearance.glass.dark=65 --target <id> --if-version <version> --json
 ramulus settings undo <commandId> --target <id>
@@ -16,6 +16,8 @@ ramulus settings wallpaper set --file ./forest.jpg --target <id>
 ramulus settings manage --input '{"kind":"shortcuts"}' --target <id>
 ramulus schema settings manage --json
 ```
+
+`settings get` 对每个涉及的存储位置只查一次，按输入顺序返回各键。只查一组时仍返回 `data.version`。混合查询在 `data.groups` 下按普通偏好 `preferences`、浏览器 `browser`、桌面 `desktop` 分别列出版本和同步信息。各组可能独立变化，任一组失败则整次读取失败。写入时须分组预览和提交。
 
 提交前预览普通偏好，逐项核对作用范围、保存值 `stored` 和生效值 `effective`。可同步字段遵循用户的同步策略。启用共享时操作者须显式传入 `--allow-sync`，Agent 则等待用户在原窗口确认。将背景切到 `none` 会保留图片。操作者可通过 `wallpaper clear` 删除。普通偏好撤销限同一连接、同一身份最近一次可逆修改，有效期五分钟。重置预览会显示产品默认值。
 

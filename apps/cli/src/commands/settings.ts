@@ -398,8 +398,26 @@ export function registerSettings(registry: CommandRegistry) {
           allowSync: flagBool(parsed, "allow-sync"),
           ref,
         });
+        const query = requireHostMethod(client, "settingsQuery");
+        const scopes = read ? new Set(q.items.map(preferenceGroup)) : undefined;
+        if (scopes && scopes.size > 1) {
+          // Separate stores cannot share a compare token. Never split a write or return a partial read.
+          const groups: Record<string, Pick<SettingsReply, "version" | "sync">> = {};
+          const changes = new Map<string, NonNullable<SettingsReply["changes"]>[number]>();
+          for (const scope of scopes) {
+            const items = q.items.filter((item) => preferenceGroup(item) === scope);
+            const reply = checkedSettingsQuery(await query({ ...q, items }));
+            for (const row of reply.changes ?? []) {
+              if (preferenceGroup(row) === scope) changes.set(row.key, row);
+            }
+            if (reply.result !== "read" || items.some(({ key }) => !changes.has(key)))
+              checkedSettingsQuery({ result: "outcome_unknown" });
+            groups[scope] = { version: reply.version, sync: reply.sync };
+          }
+          return { data: { target, result: "read", groups, changes: q.items.map(({ key }) => changes.get(key)) } };
+        }
         const photo = file ? localPhoto(file) : undefined;
-        const preview = checkedSettingsQuery(await requireHostMethod(client, "settingsQuery")(q));
+        const preview = checkedSettingsQuery(await query(q));
         if (read || dry || preview.result === "unchanged") return { data: { target, ...preview } };
         if (preview.sync === "confirmation_required" && !q.allowSync && !isAgentMode(env)) invalid("--allow-sync");
         if (photo) q.ref = (await requireHostMethod(client, "stagePhoto")(target, photo)).ref;
