@@ -1408,9 +1408,14 @@ class ClaudeSession implements AgentSession {
     const resetToDefault = selection.model !== previous.model && selection.model === null;
     const matchedModel = this.#findCatalogModel(selection.model);
     const prevMatchedModel = this.#findCatalogModel(previous.model);
+    // Older CLIs can accept set_model("default") without listing any models.
+    // Reopen if that alias could switch away from an unlisted configured model.
+    if (resetToDefault && !matchedModel) {
+      const configured = (await this.#nativeSettings).model;
+      if (configured && configured !== "default") return false;
+    }
     // Sending effortLevel: null can leave the previous override in effect.
     // Replay the advertised native default when clearing an explicit choice.
-    if (resetToDefault && !matchedModel) return false;
     const nextEffort = claudeSelectionEffort(selection, matchedModel);
     const prevEffort = claudeSelectionEffort(previous, prevMatchedModel);
     const effortChanged = nextEffort !== prevEffort || (selection.model !== previous.model && nextEffort !== null);

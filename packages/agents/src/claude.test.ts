@@ -138,6 +138,17 @@ describe("claude adapter", () => {
     expect(readFileSync(join(dir, "settings.json"), "utf8")).toBe(settings);
   });
 
+  it("requests a reopen before resetting to an unlisted Claude gateway model", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { ANTHROPIC_MODEL: "remote/unlisted" });
+    tempDirs.push(fx.dir);
+    const previous = { model: "haiku", effort: null };
+    const session = await createClaudeAdapter({ env: fx.env }).start(startOptions(fx.dir, previous));
+    sessions.push(session);
+    const before = fx.inbound();
+    expect(await session.configureModel?.({ model: null, effort: null }, previous)).toBe(false);
+    expect(fx.inbound()).toEqual(before);
+  });
+
   it("resolves the concrete model name for Claude's default alias from description or resolvedModel", () => {
     expect(
       toClaudeModels([
@@ -1601,7 +1612,9 @@ rl.on("line", (line) => {
     );
     chmodSync(fakeClaude, 0o755);
 
-    const adapter = createClaudeAdapter({ env: { ...process.env, [binaryOverrideVar("claude")]: fakeClaude } });
+    const adapter = createClaudeAdapter({
+      env: { PATH: process.env.PATH, HOME: dir, [binaryOverrideVar("claude")]: fakeClaude },
+    });
     // Launch with fast: true -> applies fastMode: true on open!
     const session = await adapter.start(startOptions(dir, { permissionMode: "auto", fast: true }));
     sessions.push(session);
