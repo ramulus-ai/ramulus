@@ -42,6 +42,8 @@
 
 `accept-mobile.ts`（`pnpm accept:mobile doctor|devices|boot|build|install|launch|connect|open-url|screenshot|ui-tree|tap|swipe|type|key|webview-eval|webview-console|appearance|font-scale|logs|shutdown`）直接基于系统 Android SDK（`adb` / `emulator` + `adb forward` 调试 WebView CDP）与 Xcode（`xcrun simctl` / `xcodebuild`，打开 Simulator.app 时通过外层 `ramulus computer` 桥接 `ui-tree`/`tap`/`swipe`/`type`/`key`）驱动原生移动端模拟器，零外部编排依赖；通过 `adb reverse`（Android）或共享回环（iOS）配合一次性 `ramulus://invite#...` 深链直连 `pnpm accept:env` 隔离 Host。仅在触及 T3 `@ramulus/mobile` 原生桥/系统栏/输入法/深链边界时使用。
 
+在 iOS 上，`pnpm accept:mobile launch --platform ios --device <UDID> --timeout 4m` 直接在指定模拟器上启动已安装的应用。按名称选择时，仍需查询已启动的设备。查询和启动默认共用两分钟，CI 为冷启动预留四分钟。只有收到目标应用的进程 ID 才算启动成功。超时会标明失败阶段并停止后续深链交付。重试前请先检查设备状态。
+
 在搭载 Apple 芯片的 Mac 上，`boot --platform android --headless` 为新建的测试手机申请 2 个虚拟 CPU 和 2 GiB 内存。模拟器可能会按系统镜像的最低要求上调内存（实测 Android 36 镜像为 2.5 GiB）。已有 AVD 文件保留原有资源配置。无窗口启动时使用 `-feature -ModemSimulator` 避免 Cuttlefish 调制解调器空转。测试蜂窝网络时请去掉 `--headless` 启动模拟器。
 
 如果 `boot` 返回 `reused: false`，请在测试结束后用 `pnpm accept:mobile shutdown --platform android --device <序列号>` 关闭模拟器。`adb emu avd stop` 只会暂停虚拟机，QEMU 仍会占用内存。
