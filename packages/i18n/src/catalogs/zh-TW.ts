@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "新增視窗",
   "window.close": "關閉視窗",
   "window.reopen": "重新開啟最近關閉的視窗",

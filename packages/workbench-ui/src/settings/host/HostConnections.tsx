@@ -22,6 +22,8 @@ import {
   type HostInvitation,
   HostRoute,
   type InvitePreview,
+  type ManagementDomain,
+  mayTrustDevice,
   normalizeShortInviteCode,
   type RemoteAccessStatus,
   type RouteKind,
@@ -42,6 +44,8 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { AccessButton } from "../../device-management/DevicePanel.tsx";
+import { OwnerReview } from "../../device-management/OwnerReview.tsx";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
 import { DirectRetryTime } from "../../host/ConnectionHealth.tsx";
 import { connectionPath, missingLanRoute, rttQuality } from "../../host/use-connection-state.ts";
@@ -2625,6 +2629,7 @@ function HostDetailSheet({
             />
           )}
 
+          {!source.local ? <AccessButton hostId={source.key} /> : null}
           {/* 3. Route Control & Live Diagnostics Matrix */}
           <div className="set-section host-sheet-sec">
             <div className="sec-h">
@@ -5474,6 +5479,13 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
   const workspaces = useHostTree((s) => s.workspaces);
   const [capabilities, setCapabilities] = useState<DeviceCapability[]>(grant.capabilities);
   const [maintenance, setMaintenance] = useState(grant.hostMaintenance === true);
+  const [domains, setDomains] = useState<ManagementDomain[]>(() =>
+    grant.management && grant.management.expiresAt > Date.now() ? grant.management.domains : [],
+  );
+  const eligible = mayTrustDevice(grant.scope, capabilities);
+  useEffect(() => {
+    if (!eligible) setDomains([]);
+  }, [eligible]);
   const [addTailscale, setAddTailscale] = useState(false);
   const [narrowDispatch, setNarrowDispatch] = useState(() => Boolean(grant.agentDispatchWorkspaceIds?.length));
   const [dispatch, setDispatch] = useState(grant.agentDispatchWorkspaceIds ?? []);
@@ -5503,6 +5515,9 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
         void access
           .update(grant.id, {
             capabilities: effectiveCaps,
+            ...(grant.management !== undefined && {
+              management: { domains: eligible ? domains : [], expectedRevision: grant.management?.revision ?? null },
+            }),
             ...(addTailscale && { addTailscale: true as const }),
             ...(grant.hostMaintenance !== undefined
               ? { hostMaintenance: maintenance && effectiveCaps.includes("admin") }
@@ -5603,6 +5618,7 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
             />
           ) : null}
         </WizardToggleList>
+        <OwnerReview grant={grant} domains={domains} change={setDomains} eligible={eligible} busy={busy} />
         {capabilities.includes("dispatch") && narrowDispatch && targets.length > 0 && (
           <WizardSection title={t("host.dispatchWorkspaces")}>
             <DispatchWorkspaceToggles workspaces={targets} selected={dispatch} change={setDispatch} />

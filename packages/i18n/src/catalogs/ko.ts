@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Korean (ko) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const ko: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "새 창",
   "window.close": "창 닫기",
   "window.reopen": "닫은 창 다시 열기",

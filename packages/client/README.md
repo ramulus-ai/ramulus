@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — Use the selected Host’s `deviceGrant` and `deviceManagement` for paired device actions. Recover uncertain writes by receipt ID and index. The local owner uses `deviceAccess.reviewManagement` for enrollment decisions.
+
 The `@ramulus/client/release-policy` entry reads bounded public policy responses without credentials. The native client retains its verified policy and rollout bucket in origin-local storage. Install handoff requires a fresh verification. [Release policy](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) Policy reads can retry once on HTTP 502, 503 or 504 within the original deadline. The default wait is 250 ms. If the server sends `Retry-After`, only 0 or 1 second permits an immediate or delayed retry.
 
 Node Peer Hosts supply `RouteFetch.nativeDirect` to run the same candidate exchange, Host verification, retry and selection logic as browsers. The adapter owns its ICE implementation and supplies the authenticated Relay identity for the channel binding. Local candidates can still arrive after the remote gathering phase ends. A stalled ICE search can retry early once per minute after at least 3.2 seconds and eight reference round trips. A verified UDP fallback allows this retry. With only WebSocket, both sides must also have finished exchanging candidates, have compatible mapped or global IPv6 addresses and have seen no new candidate for 2.5 seconds. A connected ICE pair keeps its normal negotiation deadline. An unanswered mux echo can advance the standby read for a pending non-streaming GET or HEAD. The SDK keeps the metering state of each verified channel separate.

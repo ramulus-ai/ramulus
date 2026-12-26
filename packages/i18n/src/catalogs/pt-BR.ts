@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Portuguese (Brazil) (pt-BR) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const ptBR: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "Nova janela",
   "window.close": "Fechar janela",
   "window.reopen": "Reabrir janela fechada",
