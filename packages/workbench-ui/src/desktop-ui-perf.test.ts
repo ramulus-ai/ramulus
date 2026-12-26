@@ -109,6 +109,9 @@ describe("workbench UI performance invariants", () => {
     expect(shell).toMatch(
       /\[data-motion-hidden="true"\][^{]*\[data-window-inactive="true"\][^{]*\{[^}]*--live-animation: none;/,
     );
+    expect(read("styles/orchestration.css")).toMatch(
+      /\.orch-dot-pulse\s*\{[^}]*animation:\s*var\(--live-animation,\s*orch-pulse [^;]*infinite\);/,
+    );
     const css = [
       "styles/base.css",
       "styles/controls.css",
