@@ -3530,14 +3530,14 @@ img.wm {
 .tmark[data-state="starting"] .tdot,
 .tmark[data-state="working"] .tdot {
   background: var(--status-running);
-  animation: tdot-pulse 1.2s ease-in-out infinite;
+  animation: tdot-pulse 1.2s ease-in-out 3;
 }
 .tmark[data-state="unread"] .tdot {
   background: var(--brand-accent);
 }
 .tmark[data-state="attention"] .tdot {
   background: var(--status-attention);
-  animation: tdot-pulse 1.5s ease-in-out infinite;
+  animation: tdot-pulse 1.5s ease-in-out 3;
 }
 .tmark[data-state="error"] .tdot {
   background: var(--status-error);

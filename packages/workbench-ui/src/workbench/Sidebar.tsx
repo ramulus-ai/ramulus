@@ -35,10 +35,10 @@ import {
   useConnectionOverview,
 } from "../host/use-connection-state.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
-import { runCommand, useHostTree, useVisibleHostTree } from "../host.tsx";
+import { runCommand, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, Kbd } from "../icons.tsx";
-import { createStableAgentSelector } from "../model/agent-projection.ts";
+import { useVisibleStableAgents } from "../model/agent-projection.ts";
 import { agentMatchesNativeSession } from "../model/native-sessions.ts";
 import {
   type AgentIndex,
@@ -136,11 +136,6 @@ import { useSidebarScroll } from "./use-sidebar-scroll.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
 
 const SIDEBAR_DRAG_TYPE = "application/x-ramulus-sidebar-item";
-
-function useSidebarAgents(): readonly Agent[] {
-  const select = useMemo(createStableAgentSelector, []);
-  return useVisibleHostTree(select);
-}
 
 function WaitingForProjects() {
   const connection = useConnectionOverview();
@@ -263,7 +258,7 @@ function matchesWorkbenchQuery(agent: Agent, ws: Workspace, project: Project, te
 export const WorkbenchSidebarTop = memo(function WorkbenchSidebarTop() {
   const api = useShell();
   const t = useT();
-  const agents = useSidebarAgents();
+  const agents = useVisibleStableAgents();
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
   const terminals = useHostTree((s) => s.terminals);
@@ -467,7 +462,7 @@ function workspacePaths(rows: readonly { wsD: number; ownActiveIdx: number; ownS
 }
 
 export const WorkbenchSidebarBody = memo(function WorkbenchSidebarBody() {
-  const agents = useSidebarAgents();
+  const agents = useVisibleStableAgents();
   const hidden = useTabHidden();
   // A turn can change the conversation and every aggregate badge together.
   // Let React paint the message first. Keep navigation, edits and attention

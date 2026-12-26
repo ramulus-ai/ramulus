@@ -2,9 +2,15 @@
 
 [简体中文](README.zh-CN.md)
 
+Running badges and tool highlights animate briefly when work starts. The arc, status color, elapsed time and incoming output keep showing progress after the animation settles. A collapsed tool preview shows up to three lines and shortens very long lines. Expand the row to read the available output. Scripted tools read timing from the output header and prepare the script and output panels on expansion.
+
+Tabs, the sidebar and the tray share the latest Agent list and ID index per Host store. Usage-only updates keep the same rows. A tab reads its own Agent and continues to receive changes to its title, status and permissions. Live usage displays read the current SDK state separately.
+
 Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
 
 Streaming rows stop listening for text and tool-output deltas while their tab, page or native window is hidden. The client continues to collect updates. On return, the row displays the latest content immediately and animates new arrivals at the existing display cadence. A visible window keeps animating when another window has focus. Streaming code blocks release incremental parser state while hidden. Markdown stabilization and visual fence detection reuse complete lines, including ordinary code, and recheck partial delimiters and rewritten prefixes.
+
+During streaming, reference detection keeps the IDs from completed lines and replaces partial matches as the last line grows. When an answer finishes, the renderer places its attachments once and keeps earlier paragraphs in order.
 
 The glass frame allows half the viewport width for a dock (each dock is limited to 40%), plus the rail, safe areas, header and corner radius. The navigation rail and docked sidebar keep the bottom gradient until the end of the content fits at least 28 CSS pixels above the edge. Without an intersection observer the gradient stays in place.
 
