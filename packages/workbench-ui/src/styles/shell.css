@@ -2143,7 +2143,7 @@
   margin: calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2 - 2px) 0
     calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2);
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite {
+.sb .sb-top > .seg.lite {
   flex-wrap: wrap;
   padding: 0;
   margin-top: 6px;
@@ -2151,7 +2151,7 @@
   box-shadow: none;
   border-radius: 0;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+.sb .sb-top > .seg.lite button {
   flex: 0 1 auto;
   height: auto;
   min-height: 24px;
@@ -2162,7 +2162,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button[aria-pressed="true"] {
+.sb .sb-top > .seg.lite button[aria-pressed="true"] {
   background: color-mix(in oklab, var(--text) 8%, transparent);
   box-shadow: inset 0 1px 0 var(--glass-pill-rim);
 }
@@ -5221,7 +5221,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -5262,7 +5262,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -5295,8 +5295,7 @@ html.touch-dragging * {
     height: 26px;
   }
 }
-/* Without hover, one trailing more button owns the action slot instead of a hover cluster laid over
-   the label; workspace metadata wraps onto its own line instead of competing with titles. */
+/* Compact trees reserve a single action slot. Two-line threads have room for Archive too. */
 @media (hover: none), (pointer: coarse) {
   .sbb .row .hov {
     position: static;
@@ -5306,7 +5305,7 @@ html.touch-dragging * {
     padding: 0;
     background: none;
   }
-  .sbb .row .hov > .hov-in > :not(:last-child) {
+  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child) {
     display: none;
   }
   .sbb[data-tree="folder"] .row.ws {
@@ -5845,4 +5844,43 @@ html.touch-dragging * {
 }
 .conn-pop-cloud-row > .btn {
   flex: none;
+}
+
+.tabs .conversation-heading,
+.tabs .conversation-locate {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  border-radius: var(--radius-pill);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--tab-h);
+  color: var(--text);
+  font-weight: 600;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+.tabs .conversation-heading:is([aria-expanded="true"], [data-context-menu-open]) {
+  background: var(--chrome-selection);
+}
+
+.tabs .conversation-heading .i.xs {
+  transform: rotate(90deg);
+  color: var(--secondary);
+}
+.tabs .conversation-locate {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--secondary);
+  background: var(--chrome-track);
+  max-width: 42%;
+  flex-shrink: 0;
+  gap: var(--space-1);
+}
+.tabs .conversation-locate .i {
+  flex: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .tabs :is(.conversation-heading, .conversation-locate):hover {
+    background: var(--hover);
+  }
 }
