@@ -394,7 +394,7 @@ button.comp-hud-stop {
 :is(.comp-l1-device, .comp-mob-pill-target) .i[data-ic="down"] {
   color: var(--secondary);
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .comp-l1-bar .comp-l1-device:hover,
   .comp-mob-pill-target:hover {
     background: var(--hover);
@@ -4710,7 +4710,7 @@ button.comp-hud-stop {
   transform: translateX(14px);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .comp-center-content button:not(:disabled, [aria-pressed="true"]):hover {
     background: var(--hover-strong);
   }

@@ -55,7 +55,7 @@
 .viewer-zoom .viewer-zoom-reset:disabled {
   color: var(--secondary);
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .viewer-zoom button:hover:not(:disabled, [aria-pressed="true"]) {
     background: var(--hover);
   }
