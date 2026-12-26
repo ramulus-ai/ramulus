@@ -11,6 +11,7 @@ import {
   type PointerEvent as RPointerEvent,
   useCallback,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -154,6 +155,24 @@ function attachPreservingState(parent: HTMLElement, child: HTMLElement): void {
     }
   }
   parent.appendChild(child);
+}
+
+function createTabHost(): HTMLDivElement {
+  const host = document.createElement("div");
+  // Track keyframes on their owning nodes. A virtual row can unmount without
+  // bubbling animationcancel. Querying getAnimations() on switch forces style
+  // resolution for the entire outgoing pane.
+  const track = (event: AnimationEvent) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const count = Number(target.getAttribute("data-tab-keyframes")) + (event.type === "animationstart" ? 1 : -1);
+    if (count > 0) target.setAttribute("data-tab-keyframes", String(count));
+    else target.removeAttribute("data-tab-keyframes");
+  };
+  host.addEventListener("animationstart", track);
+  host.addEventListener("animationend", track);
+  host.addEventListener("animationcancel", track);
+  return host;
 }
 
 function applyTabHostAttrs(hostEl: HTMLDivElement, tabKey: string, isActive: boolean, isFlex: boolean): void {
@@ -1178,6 +1197,20 @@ export const Stage = memo(function Stage({
     };
   }, []);
 
+  const activeEntries: ActiveTabRenderEntry[] = [];
+  // Commit the whole switch after outgoing readers have saved their position
+  // and before any incoming layout effect. Never expose two flex children or
+  // hide the current tab during an interrupted render.
+  useInsertionEffect(() => {
+    for (const { hostEl, tabKey, instanceId, paneId, isActive, isFlex } of activeEntries) {
+      const previousPane = committedTabPanesRef.current.get(instanceId);
+      if (isActive) {
+        if (hostEl.dataset.merged !== undefined) delete hostEl.dataset.merged;
+      } else if (previousPane && previousPane !== paneId) hostEl.dataset.merged = "";
+      applyTabHostAttrs(hostEl, tabKey, isActive, isFlex);
+    }
+  });
+
   if (dest.Single) {
     const Single = dest.Single;
     return (
@@ -1394,7 +1427,6 @@ export const Stage = memo(function Stage({
   const liveHostSet = new Set<HTMLDivElement>();
   const paneHostLists = new Map<string, HTMLDivElement[]>();
   const paneHostSigs = new Map<string, string[]>();
-  const activeEntries: ActiveTabRenderEntry[] = [];
   const nativeBrowsers: ActiveTabRenderEntry[] = [];
   const paneBrowsers: ActiveTabRenderEntry[] = [];
 
@@ -1404,7 +1436,7 @@ export const Stage = memo(function Stage({
     let entry = resolvedSlots[i];
     if (!entry) {
       const instanceId = `ti${++tabInstanceSeqRef.current}`;
-      const hostEl = document.createElement("div");
+      const hostEl = createTabHost();
       entry = {
         instanceId,
         tabKey: req.tabKey,
@@ -1416,11 +1448,6 @@ export const Stage = memo(function Stage({
         animateOnMount: req.hasSwitched && req.tabKey !== req.replacedTo,
       };
     }
-    const previous = prevInstances.get(entry.instanceId);
-    if (entry.isActive) {
-      if (entry.hostEl.dataset.merged !== undefined) delete entry.hostEl.dataset.merged;
-    } else if (previous && previous.paneId !== entry.paneId) entry.hostEl.dataset.merged = "";
-    applyTabHostAttrs(entry.hostEl, entry.tabKey, entry.isActive, entry.isFlex);
     nextInstances.set(entry.instanceId, {
       instanceId: entry.instanceId,
       tabKey: entry.tabKey,
@@ -2247,11 +2274,10 @@ const TabPanelContent = memo(function TabPanelContent({
   errorLabel: string;
   retryLabel: string;
 }) {
-  const wasActiveRef = useRef(animateOnMount ? false : isActive);
+  const firstReveal = useRef(animateOnMount);
   useLayoutEffect(() => {
-    const wasActive = wasActiveRef.current;
-    wasActiveRef.current = isActive;
-    if (isActive && !wasActive && !tabHidden) {
+    if (isActive && firstReveal.current && !tabHidden) {
+      firstReveal.current = false;
       animateTabPanelReveal(hostEl);
       return () => cancelStageMotion(hostEl);
     }
@@ -2328,6 +2354,10 @@ const Pane = memo(function Pane(p: {
   const wasSplitRef = useRef(multi);
   const tabRows = useUi((s) => s.prefs.tabRows);
   const tabOrderSig = pane.tabs.join("\0");
+  // A mounted FileView revalidates on reveal. Speculative pointer-down
+  // reads would mint a second stream ticket even when its source is fresh.
+  const mountedFile = (paneId: string, key: string) =>
+    key.startsWith("file:") && !!paneSlotsByPaneRef.current.get(paneId)?.some((el) => el.dataset.tabPanel === key);
 
   // Move directly into a surviving pane during a merge. Parking a flex panel
   // under .grp for even part of a commit can leave Chromium's stage at half
@@ -2630,6 +2660,7 @@ const Pane = memo(function Pane(p: {
                 tabKey={k}
                 paneId={other.id}
                 paneTabs={other.tabs}
+                mountedFile={mountedFile(other.id, k)}
                 selected={false}
                 beforeSelected={false}
                 dest={dest}
@@ -2643,6 +2674,7 @@ const Pane = memo(function Pane(p: {
               tabKey={k}
               paneId={pane.id}
               paneTabs={pane.tabs}
+              mountedFile={mountedFile(pane.id, k)}
               selected={i === pane.act}
               beforeSelected={i + 1 === pane.act}
               dest={dest}
@@ -3244,6 +3276,7 @@ const TabView = memo(function TabView(p: {
   tabKey: string;
   paneId: string;
   paneTabs: string[];
+  mountedFile: boolean;
   selected: boolean;
   beforeSelected: boolean;
   dest: DestDef;
@@ -3256,7 +3289,7 @@ const TabView = memo(function TabView(p: {
   const ref = useRef<HTMLDivElement>(null);
   const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const agentTabId = !p.selected && p.tabKey.startsWith("agent:") ? p.tabKey.slice(6) : null;
-  const canPrefetchTab = !p.selected && Boolean(agentTabId || p.dest.tabs?.prefetch);
+  const canPrefetchTab = !p.selected && !p.mountedFile && Boolean(agentTabId || p.dest.tabs?.prefetch);
   const cancelTabPrefetch = useCallback(() => {
     if (prefetchTimerRef.current !== null) {
       clearTimeout(prefetchTimerRef.current);
