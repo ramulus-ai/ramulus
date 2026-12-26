@@ -202,8 +202,12 @@ describe("workbench UI performance invariants", () => {
       expect(keyframeBlock(companionAvatarCss, pose)).toContain("transform:");
     }
     const companionStreamCss = read("companion/companion-stream.css");
-    const dots = keyframeBlock(companionStreamCss, "companion-stream-dot");
-    expect(dots).toContain("transform:");
+    const loading = read("styles/loading-dots.css");
+    const dots = keyframeBlock(loading, "loading-dot-wave");
+    expect(dots).toContain("translateY(");
+    expect(loading).toMatch(/@media \(prefers-reduced-motion: no-preference\)\s*\{[^}]*animation: loading-dot-wave/);
+    expect(loading).toContain("animation-delay: var(--motion-feedback)");
+    expect(loading).toContain("animation-delay: calc(2 * var(--motion-feedback))");
     expect(dots).not.toMatch(/background|box-shadow|filter|margin|height|width/);
     expect(companionStreamCss).not.toMatch(
       /\.companion-stream-wrap\.has-backdrop\s+\.companion-msg-bubble\s*\{[^}]*backdrop-filter/,
@@ -438,6 +442,13 @@ describe("workbench UI performance invariants", () => {
     for (const kf of ["ob-card-float", "ob-bob", "ob-drift", "ob-twinkle", "ob-sway", "ob-rpv-pop"]) {
       expect(onboarding).toContain(`@keyframes ${kf}`);
     }
+  });
+
+  it("shows Agent rows immediately and hides all outgoing sidebar controls on mode changes", () => {
+    // Nested auto visibility leaves empty rails until the next intersection update.
+    expect(read("styles/sidebar.css")).not.toMatch(/\.row-pill\s*\{[^}]*content-visibility:\s*auto/);
+    // Descendants can override visibility during the deferred content-visibility transition.
+    expect(read("styles/shell.css")).toMatch(/\.sbb\[data-sb-active="false"\][^{}]*\{[^}]*opacity:\s*0;/);
   });
 
   it("pauses and resumes settled recent timestamps imperatively without re-rendering", () => {
