@@ -50,6 +50,8 @@ Library 预览可携带条目 ID 与修订号。原生交付状态可包含已�
 
 问题和阻塞式问题预览通过 `skipPolicy` 声明可跳过整组（`request`），或同时支持整组和逐题跳过（`individual`）。省略时保留原行为。`answers: null` 表示明确跳过整组，空对象仍表示提交空表单。部分作答时，`[]` 表示明确跳过该题。整组跳过在历史中记录为 `status: "cancelled"` 和 `skipped: true`，部分跳过则保留在答案映射中。
 
+只有 `RemoteAccessStatus.lanSetupPending` 明确为真时，客户端才可默认勾选局域网连接。提交时使用 `RemoteAccessConfigUpdate.setupLan`，或在开通中继时同时传入 `RelayProvisionInput.setupLan` 和 `onlyIfPending`。省略此选择时，局域网配置保持不变。若 Host 提示选择已过时，请重新读取设置再试。
+
 只有 `RemoteAccessStatus.relaySetupPending` 明确为真时，客户端才可默认选择首次开通。`RelayProvisionInput.onlyIfPending` 要求 Host 拒绝已过时的开通请求。`RemoteAccessConfigUpdate.declineRelaySetup` 记录用户拒绝开通的选择，保留现有路径。旧版 Host 缺少该状态字段，沿用手动设置。
 
 `RemoteAccessConfig.allowNatTraversal` 与 `RemoteHostBinding.allowNatTraversal` 分别控制 Host 和设备两端的应用自动直连，未设置时均默认开启。`PendingRedemption` 在注册期间保留本地选择，线上 `RedeemInvite` 格式不变。设备必须先在已验证的 Relay 会话中收到肯定的 `HostProof.natTraversal`，才能向 `HostAccessRoutes.directOffer` 提交仅含数据通道的 `DirectOffer`。
@@ -153,6 +155,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 `accounts.ts`、`model.ts`、`commands.ts` 与 `events.ts` 定义了本机多账号发现与凭据/刷新令牌安全导入契约（`DiscoveredAccountCandidate`、`ProfileImportPreviewResult`、`ProfileImportResult`、`AccountVaultRoutes.profileDiscover`/`profileImportPreview`/`profileImport`）以及单执行器账号池契约（`AccountPool`、`AccountPoolMember`、`AccountPoolMemberHealth`、`ExecutorBindingTarget` / `AgentAuthOverride` 的 `"account_pool"`、会话级粘性租约 `Agent.poolLease`、`AgentNativeSession.authTargetKey`、`agent.switchAccount`、`Snapshot.accountPools` 与 `pools.updated`）。
 
 `UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
+
+`UsageSummaryQuery.includeQuotas` 默认为 true。设为 false 时，Host 可返回 `quotas` 为空列表的汇总，客户端可独立读取账号额度。
 
 [浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
 
