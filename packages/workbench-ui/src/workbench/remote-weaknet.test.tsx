@@ -9,7 +9,7 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
-import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
@@ -228,6 +228,25 @@ describe("Pillar 1 — HostChip & optimistic steer entries", () => {
     );
     expect(container.querySelector(".host-chip")?.textContent).toContain("Studio Desk");
     expect(container.querySelector(".host-chip")?.textContent).not.toContain("Mac Studio");
+
+    const mobileLabel = (source: HostSourceSummary) => (
+      <I18nProvider i18n={testI18n}>
+        <FormTierContext.Provider value="mobile">
+          <HostChip source={source} compact showLocal onRetry={onRetry} />
+        </FormTierContext.Provider>
+      </I18nProvider>
+    );
+    rerender(mobileLabel(remoteLive));
+    const label = container.querySelector(".mob-host-label");
+    expect(label?.getAttribute("title")).toContain("42ms");
+    rerender(mobileLabel({ ...remoteLive, connection: "reconnecting", silentReconnectGrace: true }));
+    expect(container.querySelector(".mob-host-label")).toBe(label);
+    expect(label?.getAttribute("data-conn")).toBe("reconnecting");
+    expect(container.querySelector("button")).toBeNull();
+    rerender(mobileLabel(localLive));
+    expect(container.querySelector('.mob-host-label [data-ic="home"]')).toBeTruthy();
+    rerender(mobileLabel({ ...remoteLive, connection: "reconnecting" }));
+    expect(screen.getByRole("button", { name: /Retry connection/i })).toBeTruthy();
 
     // Offline remote source shows Retry button invoking onRetry
     rerender(

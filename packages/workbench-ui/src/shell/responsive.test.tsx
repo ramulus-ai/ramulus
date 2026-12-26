@@ -985,9 +985,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
     }
   });
 
-  it("keeps the reconnecting Host selector stable and puts route and Retry in its popover", async () => {
-    const prevW = window.innerWidth;
-    const prevH = window.innerHeight;
+  function createRemoteHostFixture(scenario: "reconnecting" | "two-live") {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const baseStore = createHostStore(client, { reconnectDelayMs: 50 });
     const recheckSpy = vi.fn(async () => {});
@@ -1005,11 +1003,14 @@ describe("responsive shell transitions and mobile-native UX", () => {
       authorization: null,
       paths: ["lan", "tailscale", "relay"],
       mode: "auto",
-      connection: "reconnecting",
-      error: "Relay heartbeat timeout",
+      connection: scenario === "reconnecting" ? "reconnecting" : "live",
+      error: scenario === "reconnecting" ? "Relay heartbeat timeout" : null,
       rttMs: 185,
     };
     const hostSources: HostSourceSummary[] = [remoteSource];
+    if (scenario === "two-live") {
+      hostSources.unshift({ ...remoteSource, key: "remote-lab", reference: "host:lab", name: "Lab Linux" });
+    }
     let cachedBase = baseStore.getState();
     let cachedWrapped = { ...cachedBase, hostSources };
     const wrappedStore: HostStore = {
@@ -1022,7 +1023,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
         }
         return cachedWrapped;
       },
-      connectionForWorkspace: () => "reconnecting",
+      connectionForWorkspace: () => remoteSource.connection,
       recheck: recheckSpy,
       directory: {
         add: async () => {},
@@ -1038,6 +1039,44 @@ describe("responsive shell transitions and mobile-native UX", () => {
         sourceForProject: () => remoteSource,
       },
     };
+    return { client, baseStore, wrappedStore, recheckSpy };
+  }
+
+  it("keeps the mobile Hub Host count actionable and shows the conversation's Host as tab metadata", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const { client, baseStore, wrappedStore } = createRemoteHostFixture("two-live");
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={wrappedStore} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(baseStore.getState().connection).toBe("live"));
+
+      const hosts = await screen.findByRole("button", { name: /^Host 连接/ });
+      expect(hosts.querySelector(".mob-host-btn-meta")?.textContent).toBe("2/2");
+      fireEvent.click(hosts);
+      expect(document.querySelectorAll(".conn-pop .conn-pop-row")).toHaveLength(2);
+      fireEvent.keyDown(document, { key: "Escape" });
+
+      fireEvent.click(document.querySelector(".mob-agent-main")!);
+      const title = await screen.findByRole("button", { name: /^切换标签，当前/ });
+      expect(screen.getByRole("button", { name: /^Host 连接/ }).dataset.phase).toBe("live");
+      const label = title.querySelector('.mob-title-subrow .mob-host-label[data-conn="live"]');
+      expect(label?.textContent).toBe("Studio Mac");
+      expect(label?.querySelector('.host-chip-dot[data-conn="live"]')).toBeTruthy();
+      expect(title.querySelector(".host-chip")).toBeNull();
+      fireEvent.click(label!);
+      expect(document.querySelector(".mob-tabs-list")).toBeTruthy();
+    } finally {
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps the reconnecting Host selector stable and puts route and Retry in its popover", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const { client, baseStore, wrappedStore, recheckSpy } = createRemoteHostFixture("reconnecting");
     try {
       setViewport(1440, 900);
       render(<Workbench store={wrappedStore} platform={webPlatform()} storageKey={null} synthetic />);
