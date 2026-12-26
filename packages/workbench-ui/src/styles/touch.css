@@ -2114,6 +2114,8 @@
   padding-bottom: 12px;
 }
 
+/* A direct footer sits outside the padded body. Keep the action buttons inside the sheet. */
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet > .dlg-f,
 .dlg.is-mobile-sheet > .dlg-f {
   margin-inline: 0;
 }

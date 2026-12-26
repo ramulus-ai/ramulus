@@ -475,3 +475,27 @@ The Host execution layer (`src/workspace/pty-holder-daemon.ts`, `src/agents/agen
 - Workspace dependencies: `@ramulus/core`, `@ramulus/client`, `@ramulus/agents`, `@ramulus/profile`, `@ramulus/spec`, `@ramulus/extensions`, `@ramulus/host-service`, `@ramulus/i18n`, `@ramulus/mcp-client`, `@ramulus/companion`, `@ramulus/relay-transport`
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
+
+## Workbench configuration
+
+The Workbench checks the live grant again after confirmation for history deletion, preference transfer, reset and manual sync. Even when a full browser history retains the same number of records, a new visit invalidates the previous review. A browser that refuses an installation prompt returns the manual installation entry.
+
+An exhausted account pool stops native launches and discovery, including requests outside a conversation. A pending probe cannot apply a previous member's health to a replacement or clear a newer access failure.
+
+HTTP MCP probes, routing and the local proxy share the selected OAuth login. An explicit 401 permits one renewal and retry. A revoked grant or a second 401 requires sign-in. If renewal is temporarily unavailable and the request cannot proceed, the proxy returns 503 and retains the login. Composio keeps the selected OAuth identity during an outage or revocation, even when a stored API key exists. An explicit API key rejection during app linking stops further requests.
+
+The Host advertises `settings-v1` to compatible clients. Each window registers an ephemeral authenticated channel. Only the local operator can list targets. A workspace Agent can request allowed settings from the window that sent its active turn. Disconnecting invalidates the target. The Host reserves the command ID before delivering a change. Local images are held briefly in memory for a single authorized transfer and remain outside preference documents.
+
+A paired window must present a live `operate` grant. The Host identifies remote streams from the authenticated device, filters catalog reads, and checks the grant again during confirmation. An Agent request additionally requires its original turn and session. A revoked stream cannot retrieve staged images. A disconnect during delivery can leave the outcome unknown. Check the original receipt and read back the target before deciding whether another edit is appropriate.
+
+Use the scoped Library resolution route to compare assignment metadata with session adoption. It never opens linked instruction files. The full preview, credentials and preference documents retain their existing access boundaries. Conditional session edits compare the configuration version at the transaction boundary. Workspace role defaults use a separate, revision-checked command.
+
+The operator can inspect session identity and recorded Library consumers without launching a session. A conditional account switch rechecks the binding, member and availability. An old lease cannot authorize profile additions after the member changes accounts. MCP sign-in status is scoped to the entry and flow. Refreshes are shared per account and recheck the stored account before saving. Credentials stay bound to the original server. Agent and Companion views omit account bindings and pool leases from snapshots, conversation reads and streamed Agent updates. A protected MCP connection carries `serverRedacted`. An Agent can still manage ordinary assignments, but only an operator may change connection details that use credentials or machine-local overrides.
+
+Plugin changes check bundle contents, working files and target revisions. Managed files and the registry are staged while the repository transaction runs. A failed write restores the prior files. Review local changes explicitly before replacement and renew approvals for changed Hook logic. Backup preview validates the encrypted archive. A reviewed restore checks the destination again and rolls back staged Skill files if the database write fails.
+
+Operator binding reviews compare the selected scope, configuration revisions and affected sessions before a synchronous repository write. The scoped executor view omits account rosters and launch environment details. Pending connector authorization leaves the previous Library entry and Companion bindings intact. The MCP router retires cached connections on account or Vault changes. Protected tool lists are kept out of its disk cache. A window may queue up to 16 scalar reads. A preview or write requires exclusive use of the channel.
+
+Connector authorization rechecks the workspace, pinned revision and Companion before publication. A rejected database write restores the previous encrypted secrets. An explicit authorization failure clears cached app availability. Recheck the provider after recovery. Native identity probes can report an unknown result. Refresh the probe after an external switch. Launching a pinned native identity requires a matching probe and never switches the shared store automatically.
+
+The operator endpoint `POST /api/library/skills/:id/file/review` previews a change or checks the current file hash before applying it. A mismatch returns HTTP 409. Identical bytes leave the revision unchanged. If saving the Library revision fails, the Host restores the previous file. The entry point rejects symlinks and deletion of `SKILL.md`.

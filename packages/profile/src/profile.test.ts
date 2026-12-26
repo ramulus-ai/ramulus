@@ -69,7 +69,7 @@ describe("@ramulus/profile built-in catalog", () => {
     }
   });
 
-  it("loads and validates all 17 built-in Skills, 5 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
+  it("loads and validates all 18 built-in Skills, 5 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
     // The outer Host may point RAMULUS_BUILTINS_DIR at a packaged release.
     const catalog = new ProfileCatalog(resolveBuiltinsDir({ env: {} }));
     const skills = catalog.listSkills();
@@ -90,6 +90,7 @@ describe("@ramulus/profile built-in catalog", () => {
       "ramulus-library",
       "ramulus-orchestration",
       "ramulus-plans",
+      "ramulus-settings",
       "ramulus-spec",
       "ramulus-video-studio",
       "ramulus-workspace-ops",

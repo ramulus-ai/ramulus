@@ -6676,6 +6676,13 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "이 보기에서는 전역 단축키가 적용됩니다.",
   "set.editor": "코드 및 도구",
   "set.rootSub.editor": "코드 편집기, diff 보기, 터미널 및 내장 브라우저",
+  "set.control.section": "CLI와 에이전트의 설정 접근",
+  "set.control.allow": "{host}에서 이 창의 설정을 변경하도록 허용할까요?",
+  "set.control.review":
+    "이 호스트는 화면과 편집 설정을 읽을 수 있습니다. 원격 변경은 이 창에서 확인해야 합니다. 창을 다시 열면 원격 권한이 만료되며 동기화 설정은 유지됩니다.",
+  "set.control.active": "연결됨 · 창 {id}",
+  "set.control.waiting": "연결 대기 중",
+  "set.control.off": "접근 꺼짐",
   "set.sync.section": "기기 간 동기화",
   "set.sync.shareBothWays":
     "{host}와 설정을 양방향으로 동기화할까요? 이 Host를 사용하는 다른 클라이언트에도 변경 사항이 적용됩니다.",
@@ -12005,6 +12012,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "파일 변경 검사, 디렉터리 분배 및 Host 관리 터미널 실행",
   "builtin.skill.ramulus-history.title": "대화 기록 검색",
   "builtin.skill.ramulus-history.desc": "권한 있는 워크스페이스의 이전 대화를 읽기 전용으로 전문 검색",
+  "builtin.skill.ramulus-settings.title": "워크벤치 설정",
+  "builtin.skill.ramulus-settings.desc": "화면, 편집기, 대화 설정을 확인하고 변경합니다",
   "builtin.skill.ramulus-library.title": "라이브러리 패키지",
   "builtin.skill.ramulus-library.desc": "Skill, Profile, Suite 패키지 검사, 검증 및 내보내기·가져오기",
   "builtin.skill.ramulus-core.title": "코어 CLI 및 링크",

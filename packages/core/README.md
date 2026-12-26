@@ -214,3 +214,15 @@ Studio validates source intervals, layout and requests in `src/studio.ts`. Sourc
 The preview and renderer share Studio framing, backdrop and continuous zoom parameters. Optional focus end coordinates support a pan within a zoom interval.
 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
+
+## Configuration contracts
+
+`settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
+
+The operator views `SessionIdentity` and `LibraryConsumers` distinguish a proposed account from a lease and a recorded adoption from a future assignment. `PluginImpact` carries an opaque review version. `McpHealthReport` keeps the observed tool list separate from the enabled subset. An unknown enabled subset is nullable. The optional `LibraryEntry.serverRedacted` marks a partial, read-only projection of protected connection settings. `McpLoginStatus` exposes the flow ID, state and expiry only.
+
+The `AccountChange` contract distinguishes resolution from a reviewed binding or pool edit. `AccountImpact` reports affected scopes, fallback bindings and active lease references. The version binds the proposal to the Host and the relevant records. `selectExecutorBinding` uses workspace, project and executor scope in that order. Session overrides take precedence at launch.
+
+Use `agentPreferenceOperation` to check action eligibility before applying the Host's live authorization rules. `ComposioOAuthInput` and `ComposioApiKeyInput` share assignment validation. `AccountReadback` distinguishes observed, mismatched and unknown native outcomes. `AccountImpact` separates identity changes, launch settings and active leases.
+
+`SkillFileChange` distinguishes preview (omit `expectedHash`), creation (write with `null`) and replacement or deletion (supply the reviewed hash). `SkillFileResult` reports the previous and current hashes, byte count and outcome without including the file contents.

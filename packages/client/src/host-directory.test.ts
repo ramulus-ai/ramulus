@@ -560,6 +560,86 @@ it("rejects mixed Library Hosts before transport even for scoped revision maps a
   expect(network).not.toHaveBeenCalled();
 });
 
+it("keeps adoption, launch and session reads on the owning Host with overlapping raw IDs", async () => {
+  const { store, client, network, workspace, entry, other } = pairedLibraryDirectory();
+  const id = (s: string) => workspace.replace(/~same-workspace$/, `~${s}`);
+  client.libraryConsumers = vi.fn(async () => ({
+    entryId: "lib-1",
+    head: 4,
+    sessions: [
+      {
+        agentId: "a",
+        workspaceId: "same-workspace",
+        executor: "codex",
+        archived: false,
+        delegated: false,
+        capturedRevision: 2,
+        accountScoped: false,
+        adoptedAt: 20,
+        refreshPending: true,
+      },
+    ],
+    companions: [{ companionId: "c", source: "local" as const, enabled: true, revision: 4 }],
+    schedules: [{ id: "s", enabled: false, target: "agent" as const, revision: 2, source: "capture" as const }],
+  }));
+  expect(await store.client.libraryConsumers!(entry)).toMatchObject({
+    entryId: entry,
+    sessions: [{ agentId: id("a"), workspaceId: workspace, executor: id("codex") }],
+    companions: [{ companionId: id("c") }],
+    schedules: [{ id: id("s") }],
+  });
+  expect(client.libraryConsumers).toHaveBeenCalledWith("lib-1", undefined);
+  client.libraryResolution = vi.fn(async () => ({
+    workspaceId: "same-workspace",
+    executor: "codex",
+    entries: [],
+    adopted: null,
+    pendingRefresh: false,
+  }));
+  expect(await store.client.libraryResolution!(workspace, id("codex"), id("a"))).toMatchObject({
+    workspaceId: workspace,
+    executor: id("codex"),
+  });
+  expect(client.libraryResolution).toHaveBeenCalledWith("same-workspace", "codex", "a", undefined);
+  await expect(store.client.libraryResolution!(workspace, "codex", other)).rejects.toMatchObject({
+    code: "cross_host_resource",
+  });
+  await expect(store.client.resolveLaunch!(workspace, "codex", "fork", { fromAgent: other })).rejects.toMatchObject({
+    code: "cross_host_resource",
+  });
+  expect(client.libraryResolution).toHaveBeenCalledTimes(1);
+  const layer = {
+    source: "native_default" as const,
+    kind: "native_default" as const,
+    status: "native" as const,
+    reference: null,
+    selectedMemberId: null,
+    recoveryAt: null,
+  };
+  client.agentIdentity = vi.fn(async () => ({
+    agentId: "a",
+    workspaceId: "same-workspace",
+    executor: "codex",
+    busy: false,
+    archived: false,
+    version: "v1",
+    current: layer,
+    inherited: layer,
+    proposed: layer,
+    bindingId: null,
+    customBinary: false,
+    environmentKeys: [],
+    lease: null,
+  }));
+  expect(await store.client.agentIdentity!(id("a"), {})).toMatchObject({
+    agentId: id("a"),
+    workspaceId: workspace,
+    executor: id("codex"),
+  });
+  expect(client.agentIdentity).toHaveBeenCalledWith("a", {}, undefined);
+  expect(network).not.toHaveBeenCalled();
+});
+
 it("round-trips selected MCP checks and scoped Skill files through the owning Host", async () => {
   const { store, client, network, entry, second } = pairedLibraryDirectory();
   client.libraryMcpCheck = vi.fn(async () => [

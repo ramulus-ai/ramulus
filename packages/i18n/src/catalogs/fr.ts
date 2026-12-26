@@ -6953,6 +6953,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "Les raccourcis globaux s’appliquent dans cette vue.",
   "set.editor": "Code et outils",
   "set.rootSub.editor": "Éditeur de code, vue des différences, terminal et navigateur intégré",
+  "set.control.section": "Accès de la CLI et des agents",
+  "set.control.allow": "Autoriser {host} à régler cette fenêtre ?",
+  "set.control.review":
+    "Cet hôte pourra consulter les préférences d’affichage et d’édition. Confirmez les modifications à distance ici. La réouverture révoque cet accès. La synchronisation reste inchangée.",
+  "set.control.active": "Connecté · Fenêtre {id}",
+  "set.control.waiting": "Connexion en attente",
+  "set.control.off": "Accès désactivé",
   "set.sync.section": "Synchronisation multi-appareils",
   "set.sync.shareBothWays":
     "Synchroniser les préférences portables dans les deux sens avec {host} ? Les autres clients de cet hôte recevront vos modifications.",
@@ -12527,6 +12534,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "Modifications de fichiers, routage de dossier et terminaux gérés",
   "builtin.skill.ramulus-history.title": "Recherche historique",
   "builtin.skill.ramulus-history.desc": "Recherche plein texte en lecture seule dans les conversations passées",
+  "builtin.skill.ramulus-settings.title": "Réglages de l’espace de travail",
+  "builtin.skill.ramulus-settings.desc":
+    "Consulter et modifier l’apparence et les réglages de l’éditeur et des conversations",
   "builtin.skill.ramulus-library.title": "Paquets Bibliothèque",
   "builtin.skill.ramulus-library.desc": "Inspecter, valider, exporter et importer Skills, Profils et Suites",
   "builtin.skill.ramulus-core.title": "CLI et liens de base",
