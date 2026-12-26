@@ -123,7 +123,7 @@ describe("Host Chromium cache maintenance", () => {
   it("exempts profiles opened during a scan, honors shutdown and permits a subsequent sweep", async () => {
     const path = seed("reused/Default/Cache/data");
     const scan = cache.prune(root, idle, all);
-    cache.beforeOpen("reused");
+    expect(cache.beforeOpen("reused")).toBeUndefined();
     expect(await scan).toEqual(empty);
     const controller = new AbortController();
     const cancelled = cache.prune(root, idle, { ...all, signal: controller.signal });
