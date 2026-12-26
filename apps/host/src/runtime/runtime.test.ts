@@ -25,7 +25,7 @@ import {
   SystemDoctorReport,
   SystemDoctorRoutes,
 } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildMcpCodeWorkerEnv, resolveMcpCodeWorkerScript } from "../application/library/mcp-router.ts";
 import { createHost } from "../host.ts";
 import { loadOrCreateWindowsDpapiMasterKey } from "../security/vault.ts";
@@ -719,6 +719,11 @@ describe("System Doctor & Runtime Install HTTP routes", () => {
   });
 
   it("limits native CLI inspection to operators and maps Skill declarations", async () => {
+    // Read this checkout's declarations even when launched from an installed Host.
+    vi.stubEnv("RAMULUS_BUILTINS_DIR", undefined);
+    cleanups.push(() => {
+      vi.unstubAllEnvs();
+    });
     const { origin, operatorHeaders } = await startHostFixture();
     const url = origin + SystemDoctorRoutes.nativeCli;
     expect((await fetch(url)).status).toBe(403);

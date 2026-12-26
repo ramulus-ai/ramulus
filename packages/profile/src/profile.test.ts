@@ -421,7 +421,13 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(loadSkillFromMap(files("gh"), "library", [])?.digest).not.toBe(pkg?.digest);
     expect(loadSkillFromMap(files("gh, shell"), "library", [])).toBeNull();
     expect(loadSkillFromMap(files("gh, https://example.org"), "library", [])).toBeNull();
-    const base = { workspaceId: "ws-1", executor: "codex", cliVersion: "dev", libraryEntries: [] };
+    const base = {
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "dev",
+      libraryEntries: [],
+      catalog: new ProfileCatalog(resolveBuiltinsDir({ env: {} })),
+    };
     const name = "ramulus-native-cli";
     expect(resolveAgentAdoption(base).adoption.skills.find((s) => s.name === name)?.nativeTools).toEqual([
       "gh",
@@ -1125,7 +1131,7 @@ describe("portable package security & export/import round-trip", () => {
   });
 
   it("round-trips export -> validate -> import for Skill, Profile, and Suite", () => {
-    const catalog = new ProfileCatalog();
+    const catalog = new ProfileCatalog(resolveBuiltinsDir({ env: {} }));
     const outRoot = makeTempDir("ramulus-export-");
 
     const origSkill = catalog.getSkill("ramulus-worktree");
