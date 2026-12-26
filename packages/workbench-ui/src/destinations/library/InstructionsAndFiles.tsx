@@ -144,6 +144,12 @@ export function InstructionSetsBar({ guarded = false }: { guarded?: boolean }) {
     });
   };
   if (owner !== primary) return null;
+  if (!host.client.libraryNativeStatus)
+    return (
+      <p className="dim">
+        {t("library.instr.sets")} · {sets.find((s) => s.id === activeId)?.name}
+      </p>
+    );
 
   const createSet = async () => {
     const label = newName.trim();

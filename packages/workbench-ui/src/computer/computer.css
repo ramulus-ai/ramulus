@@ -1656,7 +1656,7 @@ button.comp-hud-stop {
     color var(--motion-overlay) var(--ease-standard);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .comp-stage-telemetry:hover {
     opacity: 1;
     color: var(--text);

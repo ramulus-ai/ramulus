@@ -254,6 +254,8 @@ export function NewCompanionAction() {
   );
 }
 
+export { CompanionActivityLabel };
+
 export function CompanionCrumb({ tabKey }: { tabKey: string | null }) {
   // Talk owns its identity in the pane. Other destinations still need a link back to it.
   if (!tabKey || keyType(tabKey) === "companion-talk" || keyType(tabKey) === "companion-empty") return null;

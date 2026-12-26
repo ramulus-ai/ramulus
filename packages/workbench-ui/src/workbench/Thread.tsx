@@ -169,6 +169,7 @@ import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { useNow, useStreamHidden } from "./use-now.ts";
 import { LIVE_MIN_DWELL_MS, useSettledActivity } from "./use-settled-activity.ts";
+import { snapCodePointEnd } from "./use-smooth-stream.ts";
 import {
   followReplyLines,
   readScrollMemory,
@@ -1575,6 +1576,18 @@ type ToolRowProps = {
   autoExpandKey?: string | null | undefined;
 };
 
+// The collapsed preview shows three single-line excerpts. A single JSON line
+// can be much longer than the pane. Leave the expanded and copied text intact.
+const TOOL_PREVIEW_CHARS = 1024;
+function toolTail(output: string) {
+  return tailLines(output, 3).map(({ offset, text }) => {
+    const plain = hasAnsiCodes(text) ? stripAnsiCodes(text) : text;
+    const preview =
+      plain.length > TOOL_PREVIEW_CHARS ? `${plain.slice(0, snapCodePointEnd(plain, TOOL_PREVIEW_CHARS))}…` : plain;
+    return { offset, text: preview };
+  });
+}
+
 function LiveToolRow(props: ToolRowProps) {
   const item = useStreamingItem(props.item, props.item.status === "running");
   return <ToolRowBody {...props} item={item} />;
@@ -1625,14 +1638,14 @@ const ToolRowBody = memo(function ToolRowBody({
       loadAbortRef.current = null;
     };
   }, [item.id]);
+  const isCodemode = useMemo(() => isCodemodeToolCall(item), [item]);
   const tail = useMemo(
-    () => (running && live && !open ? tailLines(item.output, 3) : []),
-    [item.output, running, live, open],
+    () => (running && live && !open && !isCodemode ? toolTail(item.output) : []),
+    [item.output, running, live, open, isCodemode],
   );
   const lastTailRef = useRef(tail);
   if (tail.length > 0) lastTailRef.current = tail;
   const shownTail = tail.length > 0 ? tail : lastTailRef.current;
-  const isCodemode = useMemo(() => isCodemodeToolCall(item), [item]);
   const argPreview = useMemo(() => (isCodemode ? null : toolInputPreview(item)), [isCodemode, item]);
   const imageArtifactSources = useMemo<InlineImageSource[]>(() => {
     if (running || item.diffs.length || !item.locations.length) return [];
@@ -1855,7 +1868,7 @@ const ToolRowBody = memo(function ToolRowBody({
         <LiveStepPreview startedAt={item.createdAt} open={tail.length > 0} className="tail-collapse">
           <div className="tool-tail" aria-live="off">
             {shownTail.map((l) => (
-              <div key={l.offset}>{hasAnsiCodes(l.text) ? stripAnsiCodes(l.text) : l.text}</div>
+              <div key={l.offset}>{l.text}</div>
             ))}
           </div>
         </LiveStepPreview>
@@ -4776,6 +4789,17 @@ const VirtualizedThreadUnits = forwardRef<
   const observeOffset = useCallback<typeof observeElementOffset>((instance, notify) => {
     observedTop.current = null;
     pendingTravel.current = 0;
+    // The tab may have hidden between a native scroll and its event. Seed
+    // the last confirmed reading position before attachment writes a stale
+    // offset. A collapsed viewport or cold mount still uses the saved anchor.
+    const scroller = instance.scrollElement;
+    if (scroller?.getAttribute("data-pin") === "reading") {
+      const top = scroller.scrollTop;
+      if (top !== instance.scrollOffset) {
+        const saved = readScrollMemory(agentIdRef.current);
+        if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
+      }
+    }
     return observeElementOffset(instance, (top, scrolling) => {
       observedTop.current = top;
       pendingTravel.current = 0;

@@ -43,6 +43,7 @@ import { useStableAgents } from "./model/agent-projection.ts";
 import { isVirtualFileRoot } from "./model/file-reference.ts";
 import { purgeGitHubAvatars } from "./model/github-avatar.ts";
 import { findDeepLinkCompanion, findDeepLinkSchedule, openRamulusUri } from "./model/ramulus-navigation.ts";
+import { useSettingsControl } from "./model/settings-control.ts";
 import {
   bindLocalHostToCloudOnce,
   broadcastCloudAuthUpdated,
@@ -709,6 +710,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const companionTurns = useHostTree((s) => s.companionTurns);
   const notifications = useHostTree((s) => s.notifications);
   const host = useHostTree((s) => s.host);
+  useSettingsControl(api);
   const localePref = useUi((s) => s.prefs.locale);
   const locale = useResolvedLocale(localePref);
   const notifPrefs = useUi((s) => s.prefs.notifications);

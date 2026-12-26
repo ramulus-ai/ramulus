@@ -1482,6 +1482,9 @@ describe("Conversation stream surface", () => {
       expect(container.querySelector(".tool-tail")).toBeNull();
       act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS + 50));
       expect(container.querySelector(".tool-tail")?.textContent).toBe("indexing");
+      const longLine = `${"x".repeat(1023)}🚀${"y".repeat(65536)}`;
+      renderItems([...idleItems, { ...secondCall, output: `\x1b[32m${longLine}\x1b[0m` }]);
+      expect(container.querySelector(".tool-tail")?.textContent).toBe(`${"x".repeat(1023)}🚀…`);
       renderItems([...idleItems, { ...secondCall, status: "completed" }]);
       const closingTail = container.querySelector(".tail-collapse")!;
       expect(closingTail.getAttribute("aria-hidden")).toBe("true");

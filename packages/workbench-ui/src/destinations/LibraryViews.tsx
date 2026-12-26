@@ -1,3 +1,5 @@
+import { useDeviceAccess, useTarget } from "../device-management/access.ts";
+import { DevicePanel, openManagement } from "../device-management/DevicePanel.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./library.css";
 import { ProjectCopy } from "./library/ConfigurationReview.tsx";
@@ -1383,7 +1385,9 @@ const ResourcePage = memo(function ResourcePage({
   const collapsedIds = new Set(model.grouped.flatMap(([name, rows]) => (collapsed(name) ? rows.map((e) => e.id) : [])));
   const hiddenCount = activeShown.filter((e) => assignable(e) && collapsedIds.has(e.id)).length;
   const currentHost = owner === primary;
-  const canGroup = !!nativeStatus?.full?.supportsBatchEdit && currentHost;
+  const management = useDeviceAccess();
+  const canGroup =
+    (!!nativeStatus?.full?.supportsBatchEdit || !!management.trust?.domains.includes("defaults")) && currentHost;
   const selectionMatches = gallery ? filtered : filtered.filter((e) => !e.disabled && !e.offHere);
   const rangeIds = (entry: LibraryEntry) => {
     if (entry.disabled || entry.offHere) return turnedOffShown.map((e) => e.id);
@@ -1914,6 +1918,11 @@ const ResourcePage = memo(function ResourcePage({
         </div>
         {!selectMode ? (
           <div className="acts">
+            {management.remote && currentHost ? (
+              <button className="btn sm" type="button" onClick={() => openManagement(api)}>
+                {t(management.trust ? "management.manage" : "management.access")}
+              </button>
+            ) : null}
             {supportsAssignment && scope.workspace ? (
               <EffectivePreviewButton
                 workspaceId={scope.workspace.id}
@@ -1936,6 +1945,7 @@ const ResourcePage = memo(function ResourcePage({
               <button
                 type="button"
                 className="btn sm lib-author-trigger"
+                disabled={mutation.locked}
                 aria-haspopup="dialog"
                 onClick={() =>
                   overlays.dialog((close) => <AuthorWithAgent kind={kind} close={close} />, {
@@ -2036,7 +2046,7 @@ const ResourcePage = memo(function ResourcePage({
           !byAgent && kind !== "suite" && !focused && scope.isGlobal ? unmanagedSummary.totalActionable : 0
         }
         onOpenBringIn={kind === "suite" ? undefined : () => onOpenNativeSync("inventory")}
-        onOpenNativeSync={supportsAssignment ? () => onOpenNativeSync("sync") : undefined}
+        onOpenNativeSync={supportsAssignment && !management.remote ? () => onOpenNativeSync("sync") : undefined}
         onOpenBackups={kind === "suite" ? undefined : () => onOpenNativeSync("conflicts")}
         onExportBundle={() => void exportLibraryBundle()}
         onImportBundle={() => bundleInputRef.current?.click()}
@@ -2416,8 +2426,9 @@ const ResourcePage = memo(function ResourcePage({
             discovered.length === 0 &&
             (!search || builtinCatalog.matches.length === 0) &&
             (connection === "live" || items.length) &&
-            !(isGalleryKind && !focused && !search) ? (
-            unmanagedSummary.error && kind !== "suite" ? (
+            !(isGalleryKind && !focused && !search) &&
+            !(management.remote && kind === "skill" && !focused && !search && builtinCatalog.builtins.length > 0) ? (
+            unmanagedSummary.error && unmanagedSummary.retryable && kind !== "suite" ? (
               <div role="alert" className="notice err">
                 <span>{unmanagedSummary.error}</span>
                 <button type="button" className="btn sm" onClick={() => void unmanagedSummary.refreshInventory()}>
@@ -2453,13 +2464,13 @@ const ResourcePage = memo(function ResourcePage({
                 surface="doc"
                 scene={search ? "search" : "library"}
                 title={search ? t("library.noMatches") : t("library.emptyTitle", { section: title })}
-                body={!search ? t(`library.start.${kind}`) : undefined}
+                body={!search ? (mutation.canWrite ? t(`library.start.${kind}`) : t("management.viewOnly")) : undefined}
                 actions={
                   search ? (
                     <button type="button" className="btn sm" onClick={clearSearch}>
                       {t("right.clearFilter")}
                     </button>
-                  ) : (
+                  ) : !mutation.canWrite ? undefined : (
                     <div className="acts">
                       {kind === "skill" || kind === "mcp" ? (
                         <button
@@ -2701,6 +2712,7 @@ export function LibraryPage() {
   const section = useLibrarySection();
   const scope = useLibraryScope();
   const settings = useLibrarySettings();
+  const { remote } = useTarget();
   const openSyncTrigger = useUi((s) => s.filter["library:openNativeSync"]);
   const title = t(section.titleKey);
   const lead = t(section.leadKey);
@@ -2761,6 +2773,10 @@ export function LibraryPage() {
 
   const openNativeSync = useCallback(
     (initialTab: "sync" | "conflicts" | "inventory" = "sync", options?: { includeBuiltins?: boolean }) => {
+      if (remote) {
+        openManagement(api);
+        return;
+      }
       overlays.dialog(
         (close) => (
           <NativeSyncModal
@@ -2779,7 +2795,7 @@ export function LibraryPage() {
         },
       );
     },
-    [overlays, refreshNativeStatus, t],
+    [api, remote, overlays, refreshNativeStatus, t],
   );
 
   // A search may contain pasted configuration. Only the destination and kind belong in persisted filters.
@@ -2881,6 +2897,21 @@ export function LibraryPage() {
         return {
           key,
           render: () => {
+            if (remote && ["market", "plugins", "connectors", "files", "hooks"].includes(key)) {
+              return (
+                <section className="doc library-page lib-market-page">
+                  <div className="head-row">
+                    <h1>{secTitle}</h1>
+                    {key === "files" ? instructionsSwitch : null}
+                  </div>
+                  {key === "hooks" ? (
+                    <p>{t("management.hooks", { host: host.getState().host?.name ?? "" })}</p>
+                  ) : (
+                    <DevicePanel section={key} />
+                  )}
+                </section>
+              );
+            }
             if (key === "connectors") {
               return (
                 <section className="doc library-page lib-market-page">
@@ -2979,6 +3010,8 @@ export function LibraryPage() {
       }),
     [
       instructionsSwitch,
+      remote,
+      host,
       lead,
       libraryOrder,
       marketSearch,

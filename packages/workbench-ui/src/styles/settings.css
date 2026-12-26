@@ -16,9 +16,8 @@
 .set-veil[data-seat="dock"] .set-page[data-initial] .surface-pending {
   animation: none;
 }
-:root:is([data-page-hidden="true"], [data-window-inactive="true"])
-  :is(.set-sheet, .set-sheet-backdrop):not([data-state="closing"]) {
-  animation: none;
+:root:is([data-page-hidden="true"], [data-window-inactive="true"]) :is(.set-veil, .set-sheet, .set-sheet-backdrop) {
+  transition: none;
 }
 .set-veil > * {
   pointer-events: auto;
@@ -1276,7 +1275,10 @@ button.set-row.hit:focus-visible {
   z-index: 7;
   border-radius: calc(var(--radius-menu) - 1px);
   background: color-mix(in oklab, var(--text) 7%, transparent);
-  animation: fade var(--motion-feedback) var(--ease-standard);
+  transition: opacity var(--motion-feedback) var(--ease-standard);
+  @starting-style {
+    opacity: 0;
+  }
 }
 :root[data-appearance="dark"] .set-sheet-backdrop {
   background: color-mix(in oklab, var(--inset) 48%, transparent);
@@ -1382,7 +1384,13 @@ button.set-row.hit:focus-visible {
   contain: layout style;
   z-index: 8;
   outline: none;
-  animation: sheet-in var(--motion-overlay, 220ms) var(--ease-expo, ease-out);
+  transition:
+    transform var(--motion-overlay) var(--ease-expo),
+    opacity var(--motion-overlay) var(--ease-expo);
+  @starting-style {
+    opacity: 0.84;
+    transform: translateX(24px);
+  }
 }
 .set-sheet.wide {
   --set-sheet-w: 520px;

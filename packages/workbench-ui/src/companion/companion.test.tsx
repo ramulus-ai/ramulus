@@ -1630,6 +1630,13 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(composer.querySelector(".composer-editor")).not.toBeNull();
     expect(composer.querySelector(".companion-exec-chip")).not.toBeNull();
     expect(composer.querySelector(".companion-model-chip")).not.toBeNull();
+    const mention = composer.querySelector<HTMLElement>("[data-composer-mention]")!;
+    vi.spyOn(mention, "getBoundingClientRect").mockReturnValue(new DOMRect(44, 0, 44, 44));
+    vi.spyOn(mention.closest(".l")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 180, 44));
+    fireEvent.click(composer.querySelector("[data-composer-add]")!);
+    expect(await screen.findByRole("menu")).toBeTruthy();
+    expect(document.querySelector('[data-attach-act="mention"]')).toBeNull();
+    expect(document.querySelector('[data-attach-act="tools"]')).toBeNull();
   });
 
   it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and a single steer action while running", async () => {

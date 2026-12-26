@@ -29,6 +29,7 @@ import { ExecLogo, Icon } from "../icons.tsx";
 import { ShellContext } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
+import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import {
   archetypeIcon,
   type DraftOrchSelection,
@@ -466,8 +467,7 @@ function SuiteTabPane({
     return idx >= 0 ? idx : flatIds.length > 0 ? 0 : -1;
   }, [flatIds, selected]);
 
-  const [focusIdx, setFocusIdx] = useState(selectedIdx);
-  useEffect(() => setFocusIdx(selectedIdx), [selectedIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(selectedIdx, -1);
 
   const hostClient = api?.host?.client;
   const routingKey = JSON.stringify(librarySettings?.capabilityRouting ?? null);
@@ -591,7 +591,7 @@ function SuiteTabPane({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [flatIds, focusIdx, q]);
+  }, [flatIds, focusIdx, setFocusIdx, q]);
 
   const handleCategoryChange = (next: SuiteCategory | "all") => {
     if (next === catFilter) return;
@@ -635,7 +635,9 @@ function SuiteTabPane({
             data-suite={s.name}
             data-active={highlighted ? "true" : undefined}
             data-category={s.category}
-            onMouseEnter={() => setFocusIdx(idx)}
+            onPointerMove={(e) => {
+              if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+            }}
             onClick={() => {
               onSelect(s.name);
               setExpandedSuite(s.name);
@@ -744,7 +746,9 @@ function SuiteTabPane({
                       aria-checked={checked}
                       title={t("draft.orch.suite.vanillaDesc")}
                       data-active={highlighted ? "true" : undefined}
-                      onMouseEnter={() => setFocusIdx(idx)}
+                      onPointerMove={(e) => {
+                        if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+                      }}
                       onClick={() => {
                         onSelect(null);
                         setExpandedSuite(null);
@@ -886,8 +890,7 @@ function ProfileTabPane({
     return idx >= 0 ? idx : flatItems.length > 0 ? 0 : -1;
   }, [flatItems]);
 
-  const [focusIdx, setFocusIdx] = useState(selectedIdx);
-  useEffect(() => setFocusIdx(selectedIdx), [selectedIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(selectedIdx, -1);
 
   const { fade, onScroll } = useListScrollFade(listRef, `${flatItems.length}:${q}:${loading}`);
 
@@ -923,7 +926,7 @@ function ProfileTabPane({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [flatItems, focusIdx, q]);
+  }, [flatItems, focusIdx, setFocusIdx, q]);
 
   let cursor = 0;
 
@@ -943,7 +946,9 @@ function ProfileTabPane({
         role="menuitemradio"
         aria-checked={checked}
         data-active={highlighted ? "true" : undefined}
-        onMouseEnter={() => setFocusIdx(idx)}
+        onPointerMove={(e) => {
+          if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+        }}
         onClick={() => onSelect(isEntry ? null : p.name)}
       >
         <span className={`op-tile${checked ? " is-checked" : ""}`} data-tone={tone}>
@@ -1025,7 +1030,9 @@ function ProfileTabPane({
                       aria-checked={checked}
                       title={t("draft.orch.profile.vanillaDesc")}
                       data-active={highlighted ? "true" : undefined}
-                      onMouseEnter={() => setFocusIdx(idx)}
+                      onPointerMove={(e) => {
+                        if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+                      }}
                       onClick={() => onSelect(null)}
                     >
                       <span className={`op-tile${checked ? " is-checked" : ""}`} data-tone="default">

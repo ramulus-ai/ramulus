@@ -12,6 +12,7 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { browserPushRegistration, supportsBrowserPush } from "../../model/browser-push.ts";
 import {
   ensureFreshCloudSession,
   oauthRedirectUriForPlatform,
@@ -23,22 +24,6 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { Row, SetSection } from "../controls.tsx";
 import { openCloudSignInDialog } from "./CloudSignInDialog.tsx";
-
-function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
-  const padded = base64Url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (base64Url.length % 4)) % 4);
-  const raw = atob(padded);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
-
-function bytesToBase64Url(buf: ArrayBuffer | null): string {
-  if (!buf) return "";
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i] ?? 0);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 
 function useResolvedCloudAccess(
   injectedCloud?: CloudClient,
@@ -136,35 +121,21 @@ export function CloudPushAndEmailSection({
     setBusy("push");
     setError(null);
     try {
-      if (typeof window === "undefined" || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      if (!supportsBrowserPush()) {
         throw new Error(t("cloudAccount.pushUnsupported"));
       }
       if (!vapidPublicKey) {
         throw new Error(t("cloudAccount.pushUnavailable"));
       }
-      const permission = await Notification.requestPermission();
-      if (permission !== "granted") {
-        throw new Error(t("cloudAccount.pushDenied"));
-      }
-      const reg = await navigator.serviceWorker.ready;
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: base64UrlToUint8Array(vapidPublicKey),
-        });
-      }
-      const p256dh = bytesToBase64Url(sub.getKey("p256dh"));
-      const auth = bytesToBase64Url(sub.getKey("auth"));
+      const registration = await browserPushRegistration(vapidPublicKey, api.platform.kind);
+      if (!registration)
+        throw new Error(
+          t(Notification.permission === "granted" ? "cloudAccount.pushUnavailable" : "cloudAccount.pushDenied"),
+        );
       const token = await ensureAccessToken();
       if (!token) return;
-      await cloud.registerPushSubscription(token, {
-        endpoint: sub.endpoint,
-        p256dh,
-        auth,
-        deviceLabel: typeof navigator !== "undefined" ? navigator.platform || "Browser" : "Browser",
-        platform: api.platform.kind,
-      });
+      const result = await cloud.registerPushSubscription(token, registration);
+      if (!result.ok) throw new Error(t("cloudAccount.pushUnavailable"));
       api.overlays.toast(t("cloudAccount.pushEnabledToast"), { kind: "ok" });
       await loadPushState();
     } catch (err) {
@@ -207,7 +178,7 @@ export function CloudPushAndEmailSection({
     }
   };
 
-  const browserPushSupported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window;
+  const browserPushSupported = supportsBrowserPush();
 
   if (!signedIn) {
     const signedOutRow = (

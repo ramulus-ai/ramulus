@@ -1725,6 +1725,15 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-stage.is-awaiting-frame .rm-video-wait{
   flex-direction:column;gap:12px;color:var(--secondary);background:transparent;
 }
+.rm-media-stage.is-awaiting-frame .rm-video-wait::before{display:none;}
+.rm-video-wait .rm-video-placeholder{
+  display:grid;place-items:center;width:52px;aspect-ratio:1;border-radius:var(--radius-round);
+  color:var(--brand-accent);background:var(--stage-card);border:1px solid var(--hairline);
+  box-shadow:var(--elevation-raised);
+}
+@media(prefers-reduced-motion:no-preference){
+  .rm-video-placeholder .rm-ic{animation:rmPulse var(--motion-activity) var(--ease-standard) infinite;}
+}
 .rm-media-card .rm-media-stage.is-empty::after{
   content:"";grid-area:2/1;width:calc(100% - 20px);align-self:start;margin-top:calc(var(--rm-seek-height)/2);
   height:5px;border-radius:var(--radius-pill);background:color-mix(in oklab,var(--text) 9%,transparent);
@@ -2099,7 +2108,9 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   background:rgba(20,21,24,.54);background-clip:content-box;
   transition:opacity var(--motion-feedback) var(--ease-standard);
 }
-.rm-media-cover .rm-ic{width:16px;height:16px;margin-left:2px;}
+.rm-media-cover .rm-ic{width:16px;height:16px;}
+/* The play path is optically centered on x=12 but spans y=4…19 in its 24-unit viewBox. */
+.rm-video-play path{transform:translateY(.5px);}
 .rm-media-stage:not([data-resting]) > button.rm-media-cover:not(:focus-visible){opacity:0;pointer-events:none;}
 .rm-media-cover:focus-visible{outline:var(--focus-ring-width,2px) solid currentColor;outline-offset:var(--focus-ring-offset,2px);}
 .rm-media-cover.is-feedback{pointer-events:none;animation:rmVideoFeedback calc(var(--motion-overlay) * 2) var(--ease-standard) both;}
@@ -4548,6 +4559,11 @@ function buildGenuiBridgeScript(
     wait.hidden = false;
     wait.setAttribute("role", "status");
     wait.setAttribute("aria-label", lbl("loadingMedia", "Loading media…"));
+    var mark = document.createElement("span");
+    mark.className = "rm-video-placeholder";
+    mark.setAttribute("aria-hidden", "true");
+    mark.innerHTML = renderIconSvg("play", { size: 22, className: "rm-video-play" });
+    wait.prepend(mark);
   }
 
   // A video without an explicit data-poster should still open on a real frame. The
@@ -5068,7 +5084,7 @@ function buildGenuiBridgeScript(
       cover.type = "button";
       cover.className = "rm-media-cover";
       cover.setAttribute("aria-label", lbl("play", "Play"));
-      cover.innerHTML = renderIconSvg("play", { size: 24 });
+      cover.innerHTML = renderIconSvg("play", { size: 24, className: "rm-video-play" });
       cover.addEventListener("click", togglePlay);
       stage.appendChild(cover);
     }
@@ -5232,7 +5248,7 @@ function buildGenuiBridgeScript(
       var cue = document.createElement("span");
       cue.className = "rm-media-cover is-feedback";
       cue.setAttribute("aria-hidden", "true");
-      cue.innerHTML = renderIconSvg(starting ? "play" : "pause", { size: 24 });
+      cue.innerHTML = renderIconSvg(starting ? "play" : "pause", { size: 24, className: starting ? "rm-video-play" : "" });
       cue.addEventListener("animationend", function() { cue.remove(); }, { once: true });
       stage.appendChild(cue);
     });
