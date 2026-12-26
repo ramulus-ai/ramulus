@@ -400,7 +400,7 @@ describe.skipIf(process.platform === "win32")("HeadlessCdpDriver & macOS session
     let launcherCalls = 0;
     const launcher: HeadlessProcessLauncher = (spec) => {
       launcherCalls += 1;
-      expect(spec.args).toContain("--disable-optimization-guide-model-downloads");
+      expect(spec.args).toContain("--disable-optimization-guide-model-downloads-for-benchmarking");
       expect(spec.args).not.toContain("--disable-component-update");
       expect(spec.input).toBe(false);
       expect(spec.output).toBe(false);

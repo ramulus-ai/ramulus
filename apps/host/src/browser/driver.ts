@@ -1016,7 +1016,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
       "--no-default-browser-check",
       "--disable-background-networking",
       // Avoid downloading separate copies of prediction models into every automation profile.
-      "--disable-optimization-guide-model-downloads",
+      "--disable-optimization-guide-model-downloads-for-benchmarking",
       "--disable-sync",
       "--disable-gpu-sandbox",
       `--disk-cache-size=${DEFAULT_BROWSER_DISK_CACHE_BYTES}`,
