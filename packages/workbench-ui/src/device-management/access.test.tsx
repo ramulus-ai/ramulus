@@ -30,6 +30,36 @@ function fixture(client: Record<string, unknown>, extra = {}) {
     wrapper: ({ children }: { children: ReactNode }) => <HostProvider store={store}>{children}</HostProvider>,
   };
 }
+it("watches source changes only for a directory and releases the subscription on unmount", () => {
+  const inventory = vi.fn();
+  const { store, wrapper } = fixture({ libraryNativeInventory: inventory });
+  const listeners = new Set<() => void>();
+  const subscribeTree = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  Object.assign(store, { subscribeTree });
+  const local = renderHook(useHostStore, { wrapper });
+  expect(local.result.current).toBe(store);
+  expect(listeners.size).toBe(0);
+  local.unmount();
+
+  Object.assign(store, { directory: {} });
+  const directory = renderHook(useHostStore, { wrapper });
+  expect(listeners.size).toBe(1);
+  const update = (local: boolean) =>
+    act(() => {
+      Object.assign(store.getState(), { hostSources: [{ local }] });
+      for (const listener of listeners) listener();
+    });
+  update(false);
+  expect(directory.result.current.client.libraryNativeInventory).toBeUndefined();
+  update(true);
+  expect(directory.result.current.client.libraryNativeInventory).toBe(inventory);
+  directory.unmount();
+  expect(listeners.size).toBe(0);
+});
+
 it("shares the allowed catalog without requesting or retrying operator resources on a paired device", async () => {
   const denied = vi.fn(async () => {
     throw new HostRequestError(403, "forbidden", "local operator");

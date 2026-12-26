@@ -34,8 +34,10 @@ if (!g[HOST_CTX_KEY]) {
 export const HostContext: Context<HostStore | null> = g[HOST_CTX_KEY];
 
 export function HostProvider({ store, children }: { store: HostStore; children: ReactNode }) {
+  // Only a directory can change its source list. A single Host has a fixed client identity.
+  const watchSources = store.directory && !store.client?.deviceGrant;
   const remote = useSyncExternalStore(
-    store.subscribeTree ?? store.subscribe ?? noopSubscribe,
+    watchSources ? (store.subscribeTree ?? store.subscribe) : noopSubscribe,
     () => usesDeviceLibrary(store),
     () => usesDeviceLibrary(store),
   );
