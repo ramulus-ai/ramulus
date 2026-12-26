@@ -177,6 +177,8 @@ Vite 将桌面端依赖打包到 `out/`。打包前，electron-builder 钩子检
 
 [发版工作流](../../docs/zh-CN/engineering/releases.md)将候选版本 `vMAJOR.MINOR.PATCH` 或 `vMAJOR.MINOR.PATCH-beta.N` 写入桌面端、随附 Host 和 CLI 以及 Web。单行摘要以 `[important] ` 开头时标记为重要更新。候选包必须通过 macOS 签名与公证。Windows 签名可选，请查看发行说明中的安装程序签名状态。维护者批准后，工作流创建附注标签并发布已核验的文件。Mac 的两种架构分别使用对应的 ZIP 更新包。已签名的 DMG 带有独立的公证票据。打包时会将[矢量背景](build/dmg-background.svg)渲染为 1 倍和 2 倍分辨率，访达在背景上显示应用及“应用程序”链接。Linux 应用内更新使用 AppImage，DEB 与 RPM 通过包管理器更新。
 
+在 macOS 签名构建中，[DMG 完成钩子](scripts/dmg.mjs)使用构建钥匙串和发布团队的 Developer ID Application 身份，要求提供 Apple 时间戳。仅当时间戳缺失、时间戳服务或时间源不可用时，分别等待 5 秒和 15 秒后重试 DMG 签名。钩子核对签名、团队和安全时间戳后再提交镜像公证。其他签名错误、校验失败或公证失败都会中止打包。更新器继续使用 ZIP。
+
 
 Nightly 使用 `MAJOR.MINOR.PATCH-nightly.N` 版本和独立的 `Ramulus Nightly` 应用身份，因此可与稳定版和测试版并行运行。Nightly 桌面端、随附 Host、CLI 与 Web 共用同一源代码 SHA 和版本。Nightly 更新元数据仅引用按版本固定的构建网址，不创建正式发行标签，也不发布 npm 包。公开提供 Nightly 下载需要单独获批的分发流程；未签名的演练包不能进入公开分发。
 
