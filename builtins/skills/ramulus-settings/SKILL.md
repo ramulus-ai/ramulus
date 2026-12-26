@@ -23,14 +23,14 @@ Follow `operations` in `settings describe` and check `settings actions <kind> --
 
 ## Changes across domains
 
-1. For a request combining ordinary preferences, workspace Library assignments and conversation effort or Fast, inspect `schema settings plan --json`. Pipe the request as JSON to `settings plan --input - --json`.
-2. Review `data.plan.request` for targets and values, `data.plan.revisions` and `data.impact` for resources, and `data.windowPreview.sync` and `data.nativeSync` for separate sync effects when present. A successful preview leaves each `data.steps[].status` at `not_started`. No change has run.
+1. For a request combining ordinary preferences, workspace Library assignments and conversation effort or Fast, inspect `schema settings plan --json`. For the current conversation, set `session.agentId` from `RAMULUS_AGENT_ID`. Pipe the request as JSON to `settings plan --input - --json`.
+2. Review `data.plan.request` for targets and values, `data.plan.revisions` and `data.impact` for resources. A successful preview leaves each `data.steps[].status` at `not_started`. No change has run. For a local change, `data.windowPreview.sync` of `local_only` keeps preferences local and `data.nativeSync` of `false` means Library Native Sync is off. Check both when applicable.
 3. Pipe only the unchanged `data.plan` object as JSON to `settings apply-plan --input - --json`. Check each returned `data.steps[]` status and command ID. Report partial results separately. Check an unknown step using its command ID. Never recreate the plan to bypass a conflict or proceed after an unresolved effect.
 
 ## Agent configuration
 
 - Read `agent config <agentId> --explain --json` and `executors models <executor> --json`. Use `agent resolve --workspace <id> --executor <executor> --json` to inspect preferences for a future launch. Match `--surface` to the launch path. Include `--from-agent` for a fork or to explain inheritance in a handoff, graph or delegation. Check the effective permission and reason.
-- For a requested single-session edit, preview `agent configure <agentId> --fast off --dry-run --json`, then use the returned `--if-version` to commit. Report which effects apply on the next turn. Changing executors is a separate action.
+- For a requested single-session edit, preview `agent configure <agentId> --fast off --dry-run --json`, then use the returned `--if-version` to commit. Report which effects apply on the next turn. If `observedTurn.model.effort` is null, the runtime has not confirmed that turn's effort through this interface. Report `stored.effort` separately. Changing executors is a separate action.
 - For workspace role defaults use `agent workspace-defaults --workspace <id>` and preview a requested role change with `--profile <name> --dry-run`. Use the reviewed version for the actual change. Leave Host-wide defaults to the operator.
 - For Library assignments, use ramulus-library. A saved assignment may differ from an existing session's adoption.
 

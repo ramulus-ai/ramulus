@@ -44,7 +44,7 @@ ramulus executors models codex
 组合修改前先查 `ramulus schema settings plan --json`。在 `window` 指定窗口和偏好键值，在 `assignment` 指定工作区、执行器、条目 ID 和启停选择，或在 `session` 指定会话及推理强度或 Fast。
 
 1. 运行 `ramulus settings plan --input request.json --json`。预览成功后，`data.steps` 中各步骤的状态都是 `not_started`。
-2. 在 `data.plan.request` 核对目标，在 `data.impact` 核对受影响的条目。若返回同步信息，分别检查 `data.windowPreview.sync` 中的偏好同步和 `data.nativeSync` 中的 Library 原生同步。
+2. 在 `data.plan.request` 核对目标，在 `data.impact` 核对受影响的条目。Agent 修改当前对话时可从 `RAMULUS_AGENT_ID` 读取 `session.agentId`。若返回同步信息，分别核对两种影响。`data.windowPreview.sync` 为 `local_only` 表示偏好仅保存在本地，`data.nativeSync` 为 `false` 表示 Library 原生同步已关闭。
 3. 仅将 `data.plan` 原样保存为 `reviewed.json`，再运行 `ramulus settings apply-plan --input reviewed.json --json`。每组最多 200 条分配，分别保留回执。沿用同一份预览会先核对原回执，再处理剩余步骤。遇到拒绝或结果未知的回执时停止。
 
 在“同步与数据 → CLI 与 Agent 设置访问”中，用户可以关闭本机访问，或选择一个已配对并拥有 `operate` 权限的 Host。远端需要另行授权，授权仅限当前窗口，保留原有同步 Host，每次写入都需要在窗口确认。远端可访问允许 Agent 读取的普通偏好和经确认的照片操作。浏览器、系统和管理操作仅限本机。在选定的 Host 上运行操作者 CLI。
@@ -122,7 +122,8 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - 用 `library connector connect --input '{"targets":[],"companionTarget":"none"}' --dry-run` 预览分配。省略目标会采用 Host 默认值。空数组不增加执行器目标，保留已有分配。如需只替换全局目标，显式提供全局目标列表和 `replaceGlobalTargets:true`。伙伴分配默认为 `host_shared`。指定 `companion_scoped` 和 `companionId` 只绑定一个伙伴，指定 `none` 则跳过绑定。去掉 `--dry-run` 发起授权。使用密钥时，通过 `library connector key --input -` 从标准输入私下传入 JSON。
 - 先查 `library connector status`。用 `library connector refresh gmail slack` 主动刷新指定应用。遇到 `needs_auth` 时重新授权。重连期间旧账号仍可能显示已连接，应核对本次流程 ID 和资源 ID。`library connector disconnect` 保留已停用的资源，只有需要删除资源时才加 `--remove-entry`。
 - 将 `--dry-run` 换为 `--if-revision <revision>` 提交工具选择。本地策略和缓存清单分开显示。清单未知时可主动运行 `library mcp check <entryId>`。在 `library mcp` 或 `library connector` 后使用 `login-status <entryId> --flow-id <id>` 或 `cancel <entryId> --flow-id <id>`。授权链接仅留在操作者会话内，服务地址变化后重新登录。
-- `agent identity` 显示已配置来源、继承关系与当前租约，查询本身不占用租约。用 `agent configure <agentId> --account-input default --dry-run` 预览继承。切换后核对租约。账号池耗尽时等待恢复或另选获准的账号。`agent config --explain` 中实际观测的模型属于标记的轮次。
+- `agent identity` 显示已配置来源、继承关系与当前租约，查询本身不占用租约。用 `agent configure <agentId> --account-input default --dry-run` 预览继承。切换后核对租约。账号池耗尽时等待恢复或另选获准的账号。
+- `agent config --explain` 分别显示已保存的 `stored.effort` 和指定轮次实际观测到的推理强度。若 `observedTurn.model.effort` 为 null，需通过原生运行时核实该轮是否采用了保存值。
 - 执行 `executors switch-account` 或 `executors logout` 后检查命令行 JSON 输出的 `readback`。`observed` 表示已确认目标状态。结果不符时退出码为 1。若为 `unknown` 或旧 Host 省略该字段，重试前先在原生客户端复核。在外部更换账号后刷新执行器探测。锁定的账号须与当前身份一致。
 - 导入预览解析文件，不创建会话。备份预览从标准输入读取口令以校验存档并展示影响范围。缺少口令时只能查看文件大小和模式。恢复时保持文件、模式和口令一致，将 `--dry-run` 换为 `--if-version <version>`。恢复中断后先核对数据，再决定是否重试。
 
