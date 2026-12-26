@@ -87,7 +87,7 @@ import { openVideoStudio } from "../studio/entry.ts";
 import { studioOutlet } from "../studio/float.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { hoverCard } from "../ui/HoverCard.tsx";
-import { deferredSurface } from "../ui/lazy-chunk.tsx";
+import { deferredSurface, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
@@ -165,6 +165,7 @@ import {
   normalizePickedImageFile,
   triggerPwaFilePicker,
 } from "./rich/pwa-file-picker.ts";
+import { useMediaPicker } from "./rich/use-media-picker.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
@@ -177,13 +178,17 @@ import { useSlashCommands } from "./use-slash-commands.ts";
 import { useVoiceDictation } from "./use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 
-const ComposerOrchChip = deferredSurface(() =>
-  import("./DraftOrchPickers.tsx").then((m) => ({ default: m.ComposerOrchChip })),
+const ComposerOrchChip = deferredSurface(
+  () => import("./DraftOrchPickers.tsx").then((m) => ({ default: m.ComposerOrchChip })),
+  <SurfacePending variant="inline" />,
 );
 const BuiltinSkillsPopover = deferredSurface(() =>
   import("./BuiltinSkillsPicker.tsx").then((m) => ({ default: m.BuiltinSkillsPopover })),
 );
-const QuestionQueue = deferredSurface(() => import("./QuestionDock.tsx").then((m) => ({ default: m.QuestionQueue })));
+const QuestionQueue = deferredSurface(
+  () => import("./QuestionDock.tsx").then((m) => ({ default: m.QuestionQueue })),
+  <SurfacePending variant="inline" />,
+);
 
 /** Preloads lazy QuestionDock surface so queued/question dock renders synchronously on frame 0. */
 export const preloadQuestionDock = (): Promise<void> => QuestionQueue.preload();
@@ -1295,6 +1300,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       uploadMaterial,
     ],
   );
+
+  const pickMedia = useMediaPicker({
+    target: p.target,
+    nativePick: api.platform.device?.pickMedia,
+    env,
+    onFiles: ingestFiles,
+    onError: (key) => api.overlays.toast(t(key), { kind: "err" }),
+  });
 
   const snapScreen = useCallback(
     async (mode: "screen" | "window") => {
@@ -3315,42 +3328,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
                 touchSplit={isTouchOrMobile}
                 virtualKb={isVirtualKb}
-                pickCamera={(anchor) => {
-                  const nativePick = api.platform.device?.pickMedia;
-                  if (nativePick) {
-                    void nativePick("camera")
-                      .then((picked) => {
-                        if (picked.length > 0) ingestFiles(picked);
-                      })
-                      .catch(() => {});
-                    return;
-                  }
-                  triggerPwaFilePicker(cameraInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "camera",
-                    onFiles: ingestFiles,
-                  });
-                }}
-                pickPhotos={(anchor) => {
-                  const nativePick = api.platform.device?.pickMedia;
-                  if (nativePick) {
-                    void nativePick("photos")
-                      .then((picked) => {
-                        if (picked.length > 0) ingestFiles(picked);
-                      })
-                      .catch(() => {});
-                    return;
-                  }
-                  triggerPwaFilePicker(imgInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "photos",
-                    onFiles: ingestFiles,
-                  });
-                }}
+                pickCamera={(anchor) => void pickMedia("camera", cameraInputRef.current, anchor)}
+                pickPhotos={(anchor) => void pickMedia("photos", imgInputRef.current, anchor)}
                 pickImage={(anchor) =>
                   triggerPwaFilePicker(imgInputRef.current, {
                     anchor,

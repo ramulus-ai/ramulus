@@ -1781,6 +1781,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "media.lightbox.download": "Descargar original",
   "media.lightbox.locate": "Mostrar archivo",
   "media.lightbox.quote": "Citar en el cuadro de texto",
+  "media.cameraDenied": "Permite el acceso a la cámara en los ajustes de la aplicación y vuelve a intentarlo.",
+  "media.photosDenied": "Permite el acceso a las fotos en los ajustes de la aplicación y vuelve a intentarlo.",
+  "media.pickFailed": "No se pudo abrir la cámara o cargar la foto. Vuelve a intentarlo.",
   "media.loadFailed": "No se pudo cargar la imagen",
   "media.retry": "Reintentar",
   "media.moreCount": "+{n}",
@@ -5859,6 +5862,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "graph.inspector.open": "Detalles",
   "graph.inspector.close": "Contraer detalles",
   "graph.inspector.objective": "Objetivo",
+  "graph.inspector.taskDetails": "Detalles de la tarea",
   "graph.inspector.criteria": "Criterios de aceptación",
   "graph.inspector.constraints": "Restricciones",
   "graph.inspector.refs": "Referencias",
@@ -7686,6 +7690,10 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.pair.qrPhotoNotFound": "No se encontró ningún código QR en esa imagen.",
   "host.pair.cameraUnsupported":
     "El escaneo QR con cámara no está disponible en este navegador. Pega una invitación, elige una foto QR o importa un archivo.",
+  "host.pair.cameraStarting": "Abriendo la cámara…",
+  "host.pair.cameraDenied": "Permite el acceso a la cámara en los ajustes del sitio y vuelve a intentarlo.",
+  "host.pair.cameraFailed": "La cámara no se inició o se interrumpió. Comprueba el dispositivo e inténtalo de nuevo.",
+  "host.pair.cameraResume": "Reanudar vista previa",
   "host.pair.cameraScanTitle": "Escanear código QR del Host",
   "host.pair.cameraScanHint": "Apunta la cámara al código QR de invitación en tu equipo.",
   "host.pair.browserLinkNotice":
