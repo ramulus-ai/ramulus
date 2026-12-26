@@ -1,7 +1,6 @@
 import "./host-connections.css";
 import {
   claimHostInvitationByShortCode,
-  createCloudClient,
   encodeHostInvitation,
   encodeHostInvitationDeepLink,
   encodeHostInvitationWebLink,
@@ -48,11 +47,18 @@ import { AccessButton } from "../../device-management/DevicePanel.tsx";
 import { OwnerReview } from "../../device-management/OwnerReview.tsx";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
 import { DirectRetryTime } from "../../host/ConnectionHealth.tsx";
+import { hasCloudRoute, recheckCloudHost } from "../../host/cloud-host-setup.ts";
+import { useCloudHostName, useHostLabels } from "../../host/display-names.ts";
 import { connectionPath, missingLanRoute, rttQuality } from "../../host/use-connection-state.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon, type IconName } from "../../icons.tsx";
-import { activeCloudUser, ensureFreshCloudSession, useCloudAccountState } from "../../model/use-cloud-account.ts";
+import {
+  activeCloudUser,
+  ensureFreshCloudSession,
+  refreshCloudDirectoryAndHeal,
+  useCloudAccountState,
+} from "../../model/use-cloud-account.ts";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { isRemoteOnlyPlatform, type WorkbenchPlatform } from "../../platform.ts";
 import { canReadClientClipboard, openExternalUrl, readClientText } from "../../platform-io.ts";
@@ -142,11 +148,6 @@ function formatInvitationRoutes(routes: readonly HostRoute[], t: ReturnType<type
       return host ? `${label} (${host})` : label;
     })
     .join(" · ");
-}
-
-function hostDisplayName(source: HostSourceSummary | undefined): string {
-  if (!source) return "—";
-  return source.alias?.trim() || source.name || source.key || "—";
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -539,6 +540,7 @@ export function PairHostFlow({
 }: PairHostFlowProps) {
   const api = useShell();
   const remote = api.platform.remoteHosts;
+  const labels = useHostLabels();
   const hostSources = useHostTree((s) => s.hostSources);
   const env = useDeviceEnvironment();
   const t = useT();
@@ -582,7 +584,6 @@ export function PairHostFlow({
   const [manualOpen, setManualOpen] = useState(() => Boolean(initialInvite?.trim()));
   const [howTab, setHowTab] = useState<"desktop" | "cli">("desktop");
   const [dragging, setDragging] = useState(false);
-  const [cloudHosts, setCloudHosts] = useState<CloudHostDirectoryEntry[]>([]);
   const [cloudConnectingId, setCloudConnectingId] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -781,35 +782,16 @@ export function PairHostFlow({
   // If signed in to Ramulus Account, surface unconnected Hosts for 1-click zero-QR pairing right inside the wizard.
   useEffect(() => {
     if (!remote?.pairCloudHost || pending || inspected || pairedResult) return;
-    const stored = loadStoredCloudSession();
-    if (!stored) return;
-    let cancelled = false;
-    const cloud = createCloudClient();
-    const run = async () => {
-      try {
-        const active = await ensureFreshCloudSession(cloud);
-        if (!active || active.user.id !== stored.user.id) return;
-        const list = await cloud.listHosts(active.accessToken);
-        if (cancelled || !mountedRef.current) return;
-        void api.host.directory?.reconcileCloudHostRoutes?.(list).catch(() => {});
-        setCloudHosts(list);
-      } catch {
-        // Stay silent & local-first if offline
-      }
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [api.host.directory, inspected, pairedResult, pending, remote?.pairCloudHost]);
+    if (loadStoredCloudSession()) void refreshCloudDirectoryAndHeal(api.host);
+  }, [api.host, inspected, pairedResult, pending, remote?.pairCloudHost]);
 
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
+  const cloudName = useCloudHostName(cloudAcct.hosts, hostSources);
   const unconnectedCloudHosts = useMemo(() => {
     const existingIds = new Set((hostSources ?? []).map((s) => s.host?.id ?? s.key));
-    const list = cloudHosts.length > 0 ? cloudHosts : [...cloudAcct.hosts];
-    return list.filter((h) => !existingIds.has(h.hostId) || (repairHostKey && h.hostId === repairHostKey));
-  }, [cloudAcct.hosts, cloudHosts, hostSources, repairHostKey]);
+    return cloudAcct.hosts.filter((h) => !existingIds.has(h.hostId) || (repairHostKey && h.hostId === repairHostKey));
+  }, [cloudAcct.hosts, hostSources, repairHostKey]);
 
   const connectFromCloud = async (entry: CloudHostDirectoryEntry) => {
     if (!remote?.pairCloudHost || busy || cloudConnectingId) return;
@@ -819,6 +801,7 @@ export function PairHostFlow({
     setCloudConnectingId(entry.hostId);
     setOperation("pair");
     try {
+      if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
       const active = await ensureFreshCloudSession();
       if (!active || active.user.id !== stored.user.id) {
         if (mountedRef.current) setError(t("cloudAccount.signInCta"));
@@ -831,7 +814,7 @@ export function PairHostFlow({
       );
       if (!mountedRef.current) return;
       onPaired?.(key);
-      setPairedResult({ key, name: entry.name });
+      setPairedResult({ key, name: cloudName(entry) });
       triggerHaptic(api.platform, api.ui, "success");
     } catch (err) {
       if (mountedRef.current) setError(formatUserError(err, t));
@@ -1285,7 +1268,7 @@ export function PairHostFlow({
             <>
               <WizardFacts
                 items={[
-                  { label: t("host.fact.host"), value: liveSource ? hostDisplayName(liveSource) : pairedResult.name },
+                  { label: t("host.fact.host"), value: liveSource ? labels.name(liveSource) : pairedResult.name },
                   { label: t("host.runStatus"), value: [statusLabel, routeText, rttText].filter(Boolean).join(" · ") },
                 ]}
               />
@@ -1709,11 +1692,13 @@ export function PairHostFlow({
                     onClick={() => void connectFromCloud(entry)}
                   >
                     <Icon name="server" cls="xs" />
-                    <span className="ell">{entry.name}</span>
+                    <span className="ell">{cloudName(entry)}</span>
                     <span className="mono host-nearby-chip-addr">
                       {cloudConnectingId === entry.hostId
-                        ? t("cloudAccount.hostConnecting")
-                        : entry.relayEdge || t(entry.online ? "cloudAccount.hostOnline" : "cloudAccount.hostOffline")}
+                        ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                        : !hasCloudRoute(entry)
+                          ? t("cloudAccount.checkHost")
+                          : entry.relayEdge || t(entry.online ? "cloudAccount.hostOnline" : "cloudAccount.hostOffline")}
                     </span>
                   </button>
                 ))}
@@ -2386,7 +2371,7 @@ function HostDetailSheet({
   }, [api.overlays, onClose, open]);
 
   const badge = hostStatusBadge(source, t);
-  const displayName = hostDisplayName(source);
+  const displayName = useHostLabels().name(source);
   const repairRoutes = () =>
     openPairRemoteHostDialog(api, {
       repairHostKey: source.key,
@@ -3197,6 +3182,7 @@ export function HostConnections({
   const [error, setError] = useState("");
   const [, forceRefresh] = useState(0);
 
+  const labels = useHostLabels();
   const remoteSources = useMemo(() => sources.filter((s) => !s.local), [sources]);
 
   const peerByHostId = useMemo(() => {
@@ -3374,7 +3360,7 @@ export function HostConnections({
             {remoteSources.map((source) => {
               const badge = hostStatusBadge(source, t);
               const rowWorking = isWorking(source.key);
-              const displayName = hostDisplayName(source);
+              const displayName = labels.name(source);
               const hasAlias = Boolean(source.alias?.trim() && source.name && source.alias.trim() !== source.name);
               const matchedPeer = peerByHostId.get(source.host?.id ?? source.key) ?? peerByHostId.get(source.key);
               const canDispatch = Boolean(source.capabilities?.includes("dispatch") || matchedPeer);

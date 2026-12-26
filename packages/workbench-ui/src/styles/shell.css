@@ -5135,6 +5135,18 @@ html.touch-dragging * {
     display: inline-grid;
   }
 }
+/* A built-in home has the same workspace name on every Host. Keep the distinguishing
+   ancestor when only one of the two segments fits. */
+@container crumb (min-width: 240px) and (max-width: 560px) {
+  .crumb > button.crumb-btn[data-personal-host="true"],
+  .crumb > button[data-personal-host="true"] + [data-sep="project"] {
+    display: inline-flex;
+  }
+  .crumb > button[data-personal-host="true"] ~ [data-act="crumb-ws"],
+  .crumb > button[data-personal-host="true"] ~ [data-sep="ws"] {
+    display: none;
+  }
+}
 @container crumb (max-width: 420px) {
   .crumb > button.crumb-btn[data-act="crumb-ws"],
   .crumb > [data-act="crumb-ws"],

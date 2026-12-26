@@ -1935,6 +1935,12 @@ button.mob-title-btn:active {
   transition: transform 110ms var(--ease-standard);
 }
 
+.mob-host-retry {
+  flex: none;
+  align-self: center;
+  margin-inline-end: 6px;
+}
+
 .mob-agent-card-head {
   display: flex;
   align-items: stretch;
