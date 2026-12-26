@@ -34,6 +34,7 @@ export function useWorkspaceHostSource(workspaceId: string | null | undefined): 
 export function HostChip({
   source,
   fallbackName,
+  displayName,
   showLocal = false,
   compact = false,
   onRetry,
@@ -41,6 +42,7 @@ export function HostChip({
 }: {
   source?: HostSourceSummary | null | undefined;
   fallbackName?: string | null | undefined;
+  displayName?: string | undefined;
   showLocal?: boolean;
   compact?: boolean;
   onRetry?: (() => void) | undefined;
@@ -48,7 +50,7 @@ export function HostChip({
 }) {
   const t = useT();
   if (source?.local && !showLocal) return null;
-  const name = sourceDisplayName(source ?? undefined) || fallbackName || null;
+  const name = displayName || sourceDisplayName(source ?? undefined) || fallbackName || null;
   if (!name) return null;
   const connection = source?.connection ?? "live";
   const path = connectionPath(source);
