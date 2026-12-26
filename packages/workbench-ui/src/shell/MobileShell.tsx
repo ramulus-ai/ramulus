@@ -113,6 +113,7 @@ import {
   workspaceMenuItems,
 } from "../workbench/actions.tsx";
 import { answerRequest } from "../workbench/answer.ts";
+import { MobileHostLabel } from "../workbench/HostChip.tsx";
 import { openWorkspaceIdentityDialog } from "../workbench/IdentityPickerDialog.tsx";
 import { agentKey, keyArg, keyType, termKey } from "../workbench/keys.ts";
 import { useAgentLabel } from "../workbench/labels.ts";
@@ -192,15 +193,6 @@ export { MOBILE_CREATE_TARGET, mobileHubCoversStage, mobileTopBarFloats, PLAN_DE
 function rtabOf(dest: DestDef, stored: string | undefined): string {
   const tabs = dest.right?.tabs ?? [];
   return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
-}
-
-function MobileRemoteHostChip({ name, status }: { name: string; status: ConnectionStatus | "offline" }) {
-  return (
-    <span className="host-chip is-compact" data-conn={status}>
-      <span className="host-chip-dot" data-conn={status} aria-hidden="true" />
-      <span className="host-chip-name ell">{name}</span>
-    </span>
-  );
 }
 
 // A retry must sit beside the Workspace or Agent button, never inside its tap target.
@@ -485,7 +477,7 @@ function MobileScopeSheet({ close, mode = "scope" }: { close: () => void; mode?:
                           : (api.host.connectionForWorkspace?.(w.id) ?? src?.connection ?? connection);
                       const stats = agentCountByWs.get(w.id);
                       const isRemoteWs = Boolean(src && !src.local);
-                      const showRowHostChip = Boolean(
+                      const showRowHost = Boolean(
                         isRemoteWs && src && hasMultipleHosts && (!personalName || wsConn !== "live"),
                       );
                       const clampedDepth = Math.min(2, depth);
@@ -523,10 +515,10 @@ function MobileScopeSheet({ close, mode = "scope" }: { close: () => void; mode?:
                                 {w.git?.repoSubpath ? <span className="tag mono">{w.git.repoSubpath}</span> : null}
                                 {w.unavailable ? <span className="tag err">{t("ws.unavailableTag")}</span> : null}
                               </span>
-                              {showRowHostChip || sub ? (
+                              {showRowHost || sub ? (
                                 <span className="mob-scope-ws-sub">
-                                  {showRowHostChip && src ? (
-                                    <MobileRemoteHostChip name={labels.name(src)} status={wsConn} />
+                                  {showRowHost && src ? (
+                                    <MobileHostLabel name={labels.name(src)} status={wsConn} />
                                   ) : null}
                                   {sub ? <small className="ell mono">{sub}</small> : null}
                                 </span>
@@ -539,7 +531,7 @@ function MobileScopeSheet({ close, mode = "scope" }: { close: () => void; mode?:
                             ) : null}
                             {selected ? <Icon name="check" cls="sm ck" /> : null}
                           </button>
-                          {showRowHostChip && src && wsConn !== "live" ? (
+                          {showRowHost && src && wsConn !== "live" ? (
                             <MobileHostRetry source={src} name={labels.name(src)} />
                           ) : null}
                           {w.worktree && !w.primary ? (
@@ -892,7 +884,6 @@ function MobileHubTopBar({
     createWs?.branch && !sameCrumbName(createWs.name, createWs.branch)
       ? `${createBaseName} · ${createWs.branch}`
       : createBaseName;
-  const showHostPill = fleet.total >= 2;
   const floatingHub = floating ?? mobileTopBarFloats("hub", mobileTab, null, false);
   if (mobileTab === "create" && submission?.sending && submission.command.type === "agent.create") {
     const { text, executor, workspaceId } = submission.command;
@@ -1020,7 +1011,7 @@ function MobileHubTopBar({
           </button>
         )}
         {mobileTab !== "more" && !needsHost ? (
-          <MobileHostButton conn={conn} dotTone={dotTone} fleet={showHostPill ? fleet : undefined} />
+          <MobileHostButton conn={conn} dotTone={dotTone} fleet={fleet.total >= 2 ? fleet : undefined} />
         ) : null}
         {mobileTab !== "companion" && !cloudDisabled ? (
           <button
@@ -1069,7 +1060,7 @@ function MobileHostButton({
   return (
     <button
       type="button"
-      className={fleet ? "mob-host-btn is-pill" : "mob-ibtn mob-host-btn"}
+      className={fleet ? "mob-host-btn is-fleet" : "mob-ibtn mob-host-btn"}
       data-act="host-connection"
       data-conn={conn.dotState}
       data-phase={conn.phase}
@@ -1333,7 +1324,7 @@ function MobileDetailTitle({
       ]
         .filter(Boolean)
         .join(" · ");
-  const showDetailHostChip = Boolean(
+  const showDetailHost = Boolean(
     !isCompanionDest && wsSource && !wsSource.local && hostSourceCount >= 2 && !labels.personal(tabProject, wsSource),
   );
   const titleBtnRef = useRef<HTMLButtonElement>(null);
@@ -1402,16 +1393,16 @@ function MobileDetailTitle({
       {tabKey && (info.mark ?? (info.icon ? <Icon name={info.icon} cls="xs" /> : null))}
       <span className="mob-title-copy">
         <b className="ell">{title}</b>
-        {showDetailHostChip || sub || connectionLabel ? (
+        {showDetailHost || sub || connectionLabel ? (
           <span className="mob-title-subrow">
-            {showDetailHostChip && wsSource && !connectionLabel ? (
-              <MobileRemoteHostChip name={labels.name(wsSource)} status={wsSource.enabled ? wsConn : "offline"} />
+            {showDetailHost && wsSource && !connectionLabel ? (
+              <MobileHostLabel name={labels.name(wsSource)} status={wsSource.enabled ? wsConn : "offline"} />
             ) : null}
             {connectionLabel || sub ? <small className="ell">{connectionLabel || sub}</small> : null}
           </span>
         ) : null}
       </span>
-      {connectionLabel === undefined && !showDetailHostChip && wsConn !== "live" ? (
+      {connectionLabel === undefined && !showDetailHost && wsConn !== "live" ? (
         <span className="mob-title-conn-dot" data-conn={wsConn} aria-hidden="true" />
       ) : null}
       <Icon name="down" cls="sm" />
@@ -2444,11 +2435,6 @@ const MobileAgentCard = memo(function MobileAgentCard({
               </span>
               <span className="mob-agent-meta">
                 <span className={`mob-pill ${statusCls}`}>{label.state(displayAgent)}</span>
-                {subAgentCount > 0 ? (
-                  <span className={`mob-pill${hasRunningSub ? " run" : ""}`}>
-                    {t("mobile.subAgents", { n: subAgentCount })}
-                  </span>
-                ) : null}
                 {ownedSessions && ownedSessions.length > 0
                   ? (() => {
                       const sum = summarizeOwnedSessions(ownedSessions);
@@ -2477,7 +2463,7 @@ const MobileAgentCard = memo(function MobileAgentCard({
                       );
                     })()
                   : null}
-                {hostName ? <MobileRemoteHostChip name={hostName} status={hostStatus} /> : null}
+                {hostName ? <MobileHostLabel name={hostName} status={hostStatus} /> : null}
                 {wsName ? (
                   <span className="mob-ws-cap ell">
                     {ws ? <WorkspaceAvatar workspace={ws} size="xs" /> : null}
