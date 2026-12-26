@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CommandType } from "./commands.ts";
+import { DeviceManagement, ManagementDomains } from "./device-management.ts";
 import { Snapshot } from "./events.ts";
 import { DeviceAccessScope, DeviceCapability, Id, RouteKind } from "./model.ts";
 
@@ -452,13 +453,19 @@ export const DeviceGrant = InvitePreview.omit({ hostId: true, paths: true, works
   canAddTailscale: z.boolean().optional(),
   /** Post-pairing opt-in. Never inferred from admin, cloud account ownership or invitation presets. */
   hostMaintenance: z.boolean().optional(),
+  /** Only advertised after pairing. Null means supported but disabled. */
+  management: DeviceManagement.nullable().optional(),
 });
 export type DeviceGrant = z.infer<typeof DeviceGrant>;
 
 export const UpdateDeviceGrant = InviteRequest.pick({
   capabilities: true,
   agentDispatchWorkspaceIds: true,
-}).extend({ hostMaintenance: z.boolean().optional(), addTailscale: z.literal(true).optional() });
+}).extend({
+  management: z.strictObject({ domains: ManagementDomains, expectedRevision: z.uuid().nullable() }).optional(),
+  hostMaintenance: z.boolean().optional(),
+  addTailscale: z.literal(true).optional(),
+});
 export type UpdateDeviceGrant = z.infer<typeof UpdateDeviceGrant>;
 
 export const InviteCode = z.object({ id: Id, code: AccessSecret });
@@ -696,6 +703,8 @@ export const HostAccessRoutes = {
   redeem: "/api/host/invitations/redeem",
   cloudClaim: "/api/host/cloud-claim",
   devices: "/api/host/devices",
+  management: "/api/host/device-session/management",
+  managementReview: (id: string) => `/api/host/devices/${encodeURIComponent(id)}/management`,
   sessionGrant: "/api/host/device-session/grant",
   device: (id: string) => `/api/host/devices/${encodeURIComponent(id)}`,
   session: "/api/host/session",

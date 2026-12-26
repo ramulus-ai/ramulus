@@ -1178,7 +1178,7 @@ export function Onboarding() {
                   readyExecutorsCount={readyExecutorsCount}
                   connected={connected}
                   librarySettings={librarySettings ?? DEFAULT_LIBRARY_SETTINGS}
-                  recommendRouting={targetClient.recommendCapabilityRouting}
+                  recommendRouting={targetClient.deviceGrant ? undefined : targetClient.recommendCapabilityRouting}
                   onAdoptRouting={async (nextRouting) => {
                     const baseSettings = librarySettings ?? DEFAULT_LIBRARY_SETTINGS;
                     const res = await runCommand(

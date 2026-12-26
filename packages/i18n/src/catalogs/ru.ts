@@ -1,8 +1,12 @@
+import { deviceMessages } from "./device-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
+  "management.partial":
+    "{count, plural, one {Записан # файл} few {Записано # файла} many {Записано # файлов} other {Записано # файла}}. Доступ завершён. Проверьте оставшиеся файлы ещё раз.",
   "window.new": "Новое окно",
   "window.close": "Закрыть окно",
   "window.reopen": "Открыть закрытое окно",

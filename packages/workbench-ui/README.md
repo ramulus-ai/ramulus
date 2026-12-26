@@ -6,6 +6,8 @@ Running badges and tool highlights animate briefly when work starts. The arc, st
 
 Tabs, the sidebar and the tray share the latest Agent list and ID index per Host store. Usage-only updates keep the same rows. A tab reads its own Agent and continues to receive changes to its title, status and permissions. Live usage displays read the current SDK state separately.
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — The Library keeps permitted data visible on paired devices and skips operator-only inventory requests. The device editor controls individual domains. Reviews stay bound to one Host and grant revision.
+
 Browser and Computer share the cursor badge and idle controls in Computer settings. A short session title such as “Check sign-in” helps distinguish concurrent tasks. Desktop binds a local browser guest to its Host-local session ID. Remote and headless sessions use the owning Host's live frame. Browser draws above the guest or live frame, leaving the page and its screenshots unchanged. Taking control hides the Agent cursor.
 
 Streaming rows stop listening for text and tool-output deltas while their tab, page or native window is hidden. The client continues to collect updates. On return, the row displays the latest content immediately and animates new arrivals at the existing display cadence. A visible window keeps animating when another window has focus. Streaming code blocks release incremental parser state while hidden. Markdown stabilization and visual fence detection reuse complete lines, including ordinary code, and recheck partial delimiters and rewritten prefixes.

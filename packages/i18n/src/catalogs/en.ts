@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // en catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const en: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "New Window",
   "window.close": "Close Window",
   "window.reopen": "Reopen Closed Window",
@@ -7832,8 +7834,9 @@ export const en: Record<keyof typeof zhCN, string> = {
   "hostAccess.cap.projectsDesc": "Allow creating, renaming and organizing projects on this Host.",
   "hostAccess.cap.worktrees": "Manage Git Worktrees",
   "hostAccess.cap.worktreesDesc": "Allow creating, comparing, merging and removing Git worktrees remotely.",
-  "host.invite.presetPhoneFull": "My Device · Full",
-  "host.invite.presetPhoneFullDesc": "Full access: everyday work, remote screen, cross-Host dispatch and Host admin",
+  "host.invite.presetPhoneFull": "My device",
+  "host.invite.presetPhoneFullDesc":
+    "Everyday work, screen control and dispatch within the selected scope. Trust and maintenance are separate.",
 
   "pair.qr.title": "Browser & LAN QR pairing",
   "pair.qr.sub": "Generate a one-time pairing link and scan it from a phone or browser on your network.",

@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // French (fr) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const fr: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "Nouvelle fenêtre",
   "window.close": "Fermer la fenêtre",
   "window.reopen": "Rouvrir la fenêtre fermée",

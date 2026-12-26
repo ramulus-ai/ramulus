@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — The Host checks the active device grant and target again before committing a trusted operation. The vault holds public credentials and bounded audit records. Restart with `RAMULUS_DEVICE_MANAGEMENT=0` to disable trusted management while preserving pairings.
+
 On authenticated, unmetered Relay sessions with traversal enabled, a suffix GET for an eligible attachment or workspace preview can request `Want-Repr-Digest: sha-256=10`. The Host returns the complete file's [RFC 9530 representation digest](https://www.rfc-editor.org/rfc/rfc9530#section-3). Attachments use their stored hash. Workspace previews read the authorized file handle in 64 KiB chunks on demand and recheck its metadata and the grant before sending the response. Ordinary reads incur no extra file scan.
 
 A Node Host can advertise smaller upload credit batches in its authenticated WebSocket identity reply. For each file stream that requests them, the Host samples Relay metering when opening the request body. Metered links, unavailable policy and older clients retain ordinary credits. File size limits, authorization, revocation and storage validation still apply.
