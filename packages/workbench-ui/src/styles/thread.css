@@ -4827,7 +4827,7 @@ button.compact-pill:active {
   flex: none;
   transition: transform var(--motion-feedback) var(--ease-standard);
 }
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   .q-placeholder:hover .q-wait {
     transform: translateY(2px);
   }
@@ -4928,7 +4928,7 @@ button.compact-pill:active {
 :root[data-pointer="coarse"] .q-answered-sum {
   min-height: 44px;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .q-answered[data-compact] .q-answered-sum:hover {
     background: var(--hover-strong);
   }
