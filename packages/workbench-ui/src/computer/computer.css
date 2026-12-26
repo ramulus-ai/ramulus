@@ -4824,7 +4824,9 @@ button.comp-hud-stop {
   padding: 5px 8px;
   margin: 0 0 calc(9px + var(--sab-eff, 0px));
   border-radius: var(--radius-pill);
-  background: var(--raised);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-live-blur);
+  backdrop-filter: var(--glass-live-blur);
   box-shadow: var(--elevation-raised);
   border: 1px solid var(--hairline);
   gap: 8px;
@@ -4856,9 +4858,11 @@ button.comp-hud-stop {
   border-color: transparent;
   background: transparent;
 }
-.comp-live-bar .comp-viewer-stop:hover {
-  background: color-mix(in oklab, var(--status-error) 12%, var(--raised));
-  color: var(--status-error);
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-bar .comp-viewer-stop:hover {
+    background: color-mix(in oklab, var(--status-error) 12%, var(--raised));
+    color: var(--status-error);
+  }
 }
 .comp-stage-col[data-sharing] .comp-stage-frame:is([data-state="agent_acting"], [data-state="human_control"]) {
   box-shadow: none;
