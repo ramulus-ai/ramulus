@@ -7571,6 +7571,13 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Rejeitada",
   "host.detail.routeStatusUntested": "Ainda não testada",
   "host.detail.routeMissing": "Sem endereço",
+  "host.detail.lanNotGranted": "Sem autorização",
+  "host.detail.lanOff": "Desativada no Host",
+  "host.detail.lanPair": "Permita conexões LAN no Host e emparelhe este dispositivo novamente com um novo convite.",
+  "host.detail.lanRefresh":
+    "Verifique se o Host permite conexões LAN e teste todas as rotas para atualizar o endereço.",
+  "host.detail.lanUnreachable":
+    "Verifique se os dois dispositivos estão na mesma rede e conseguem se comunicar. Teste as rotas novamente.",
   "host.detail.addTailscale":
     "Conecte os dois dispositivos à mesma rede Tailscale. Ative o Tailscale HTTPS no Host e verifique as permissões em Dispositivos autorizados. Teste as rotas novamente.",
   "host.detail.allowTailscale":

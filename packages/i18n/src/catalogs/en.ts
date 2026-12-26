@@ -7479,6 +7479,13 @@ export const en: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Rejected",
   "host.detail.routeStatusUntested": "Not tested yet",
   "host.detail.routeMissing": "No address yet",
+  "host.detail.lanNotGranted": "Not authorized",
+  "host.detail.lanOff": "Off on Host",
+  "host.detail.lanPair": "Enable LAN connections on the Host, then use a new invitation to re-pair this device.",
+  "host.detail.lanRefresh":
+    "Check that the Host allows LAN connections, then select Test all routes to refresh its address.",
+  "host.detail.lanUnreachable":
+    "Check that both devices are on the same network and can reach each other. Then test the routes again.",
   "host.detail.addTailscale":
     "Connect both devices to the same tailnet. On the Host, enable Tailscale HTTPS and check this device’s permissions under Authorized devices. Then test the routes again.",
   "host.detail.allowTailscale": "Share this Host’s Tailscale HTTPS address with this device without pairing again.",

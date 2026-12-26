@@ -7375,6 +7375,11 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "거부됨",
   "host.detail.routeStatusUntested": "테스트 안 함",
   "host.detail.routeMissing": "주소 없음",
+  "host.detail.lanNotGranted": "권한 없음",
+  "host.detail.lanOff": "호스트에서 꺼짐",
+  "host.detail.lanPair": "호스트에서 LAN 연결을 허용한 다음 새 초대로 이 기기를 다시 페어링하세요.",
+  "host.detail.lanRefresh": "호스트에서 LAN 연결을 허용했는지 확인한 후 모든 경로를 테스트해 주소를 새로 고치세요.",
+  "host.detail.lanUnreachable": "두 기기가 같은 네트워크에서 서로 통신할 수 있는지 확인한 후 경로를 다시 테스트하세요.",
   "host.detail.addTailscale":
     "두 기기를 같은 Tailscale 네트워크에 연결하세요. 호스트에서 Tailscale HTTPS를 켜고 승인된 기기에서 권한을 확인한 후 경로를 다시 테스트하세요.",
   "host.detail.allowTailscale": "다시 페어링하지 않고 이 호스트의 Tailscale HTTPS 주소를 기기와 공유합니다.",

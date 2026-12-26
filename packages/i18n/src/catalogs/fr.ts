@@ -7689,6 +7689,14 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Refusé",
   "host.detail.routeStatusUntested": "Pas encore testé",
   "host.detail.routeMissing": "Aucune adresse",
+  "host.detail.lanNotGranted": "Non autorisé",
+  "host.detail.lanOff": "Désactivé sur l’hôte",
+  "host.detail.lanPair":
+    "Autorisez les connexions LAN sur l’hôte et associez à nouveau cet appareil avec une nouvelle invitation.",
+  "host.detail.lanRefresh":
+    "Vérifiez que l’hôte autorise les connexions LAN et testez toutes les routes pour actualiser l’adresse.",
+  "host.detail.lanUnreachable":
+    "Vérifiez que les deux appareils peuvent communiquer sur le même réseau, puis testez à nouveau les routes.",
   "host.detail.addTailscale":
     "Connectez les deux appareils au même réseau Tailscale. Activez Tailscale HTTPS sur l’hôte et vérifiez les permissions sous Appareils autorisés. Testez ensuite les routes.",
   "host.detail.allowTailscale":

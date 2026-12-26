@@ -28,7 +28,7 @@ import { isRemoteOnlyPlatform } from "../../platform.ts";
 import { openExternalUrl } from "../../platform-io.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
-import { getDefaultDeviceName } from "../../shell/environment.ts";
+import { getDefaultDeviceName, useDeviceEnvironment } from "../../shell/environment.ts";
 import {
   WizardDone,
   WizardFooter,
@@ -102,6 +102,7 @@ export function CloudSignInMethods({
   onOAuthStarted,
 }: CloudSignInMethodsProps) {
   const api = useShell();
+  const env = useDeviceEnvironment();
   const t = useT();
   const locale = useLocale();
   const acct = useCloudAccountState();
@@ -204,7 +205,7 @@ export function CloudSignInMethods({
         challengeId: otpChallengeId,
         email: otpEmail,
         code: otpCode.trim(),
-        deviceName: getDefaultDeviceName(),
+        deviceName: getDefaultDeviceName(env.os, env.formFactor),
         clientKind: api.platform.kind === "desktop" ? "desktop" : api.platform.kind === "mobile" ? "mobile" : "web",
       });
       broadcastCloudAuthUpdated({ session: nextSession });
@@ -645,6 +646,7 @@ function CloudSignInDialogBody({
   onPaired?: ((hostId: string) => void) | undefined;
 }) {
   const api = useShell();
+  const env = useDeviceEnvironment();
   const t = useT();
   const locale = useLocale();
   const acct = useCloudAccountState();
@@ -703,7 +705,7 @@ function CloudSignInDialogBody({
     setConnectError(null);
     setConnectingId(entry.hostId);
     try {
-      const key = await pairCloudHost(entry, acct.session.accessToken, getDefaultDeviceName());
+      const key = await pairCloudHost(entry, acct.session.accessToken, getDefaultDeviceName(env.os, env.formFactor));
       onPaired?.(key);
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
       if (connectableHosts.length <= 1) close();

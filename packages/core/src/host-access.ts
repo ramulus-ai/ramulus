@@ -197,7 +197,12 @@ export type HostProofRelayCapabilities = z.infer<typeof HostProofRelayCapabiliti
 
 const httpsTailscaleOrigin = tailscaleOrigin.refine((origin) => origin.startsWith("https://") && origin.length <= 512);
 
+// Omission means unknown (including older Hosts and a listener still starting).
+// Only an authenticated, signed null withdraws previously published LAN addresses.
+const publishedLanOrigins = z.array(lanOrigin.max(512)).min(1).max(8).nullable();
+
 export const HostProof = HostIdentity.extend({
+  lan: z.object({ origins: publishedLanOrigins, signature: Key }).optional().catch(undefined),
   /** Optional, separately signed for compatibility with the original identity proof. */
   tailscale: z.object({ origin: httpsTailscaleOrigin.nullable(), signature: Key }).optional().catch(undefined),
   nonce: AccessSecret,
@@ -361,6 +366,26 @@ export function tailscaleRoutePayload(identity: HostIdentity, nonce: string, gra
   );
 }
 
+export function lanRoutesPayload(
+  identity: HostIdentity,
+  nonce: string,
+  grantId: string,
+  origins: readonly string[] | null,
+) {
+  return new TextEncoder().encode(
+    JSON.stringify([
+      "ramulus-lan-routes-v1",
+      identity.hostId,
+      identity.dataEpoch,
+      identity.instanceId,
+      identity.publicKey,
+      nonce,
+      grantId,
+      origins,
+    ]),
+  );
+}
+
 export const InviteRequest = z.object({
   scope: DeviceAccessScope.default("selected_workspaces"),
   workspaceIds: z.array(Id).max(100).default([]),
@@ -494,6 +519,7 @@ export const RemoteHostBinding = HostInvitation.pick({
   grant: DeviceGrant,
   /** Tracks only addresses learned from the authenticated Host, preserving manual invitation routes. */
   syncedTailscaleOrigin: httpsTailscaleOrigin.optional(),
+  syncedLanOrigins: publishedLanOrigins.optional(),
   token: AccessSecret,
   mode: z.union([z.literal("auto"), RouteKind]),
   allowNatTraversal: z.boolean().optional(),

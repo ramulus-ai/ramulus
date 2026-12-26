@@ -48,7 +48,7 @@ import { AccessButton } from "../../device-management/DevicePanel.tsx";
 import { OwnerReview } from "../../device-management/OwnerReview.tsx";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
 import { DirectRetryTime } from "../../host/ConnectionHealth.tsx";
-import { connectionPath, rttQuality } from "../../host/use-connection-state.ts";
+import { connectionPath, missingLanRoute, rttQuality } from "../../host/use-connection-state.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon, type IconName } from "../../icons.tsx";
@@ -824,7 +824,11 @@ export function PairHostFlow({
         if (mountedRef.current) setError(t("cloudAccount.signInCta"));
         return;
       }
-      const key = await remote.pairCloudHost(entry, active.accessToken, name.trim() || getDefaultDeviceName());
+      const key = await remote.pairCloudHost(
+        entry,
+        active.accessToken,
+        name.trim() || getDefaultDeviceName(env.os, env.formFactor),
+      );
       if (!mountedRef.current) return;
       onPaired?.(key);
       setPairedResult({ key, name: entry.name });
@@ -2164,6 +2168,31 @@ function hostStatusBadge(
   }
 }
 
+function MissingRouteCard({ kind, status, hint }: { kind: "lan" | "tailscale"; status: string; hint: string }) {
+  const t = useT();
+  return (
+    <div className="host-route-card" data-route={kind} data-status="missing">
+      <Disclosure
+        variant="card"
+        summary={
+          <span className="host-route-card-top">
+            <span className="host-chip-route" data-route={kind}>
+              {t(`host.path.${kind}`)}
+            </span>
+            <span className="set-status">{status}</span>
+          </span>
+        }
+        bodyClassName="host-route-details"
+      >
+        <div className="host-route-guidance">
+          <Icon name="info" cls="sm" />
+          <span>{hint}</span>
+        </div>
+      </Disclosure>
+    </div>
+  );
+}
+
 interface RouteMatrixRow {
   kind: RouteKind;
   origins: string[];
@@ -2366,6 +2395,7 @@ function HostDetailSheet({
     });
   const canSetAlias = Boolean(dir?.setAlias || remote?.setAlias);
   const routes = useMemo(() => buildRouteDiagnostics(source), [source]);
+  const missingLan = missingLanRoute(source, t);
 
   const hostWorkspaces = useMemo(
     () => workspaces.filter((w) => !w.archived && dir?.sourceForWorkspace(w.id)?.key === source.key),
@@ -2631,6 +2661,18 @@ function HostDetailSheet({
                   >
                     {t("host.path.auto")}
                   </button>
+                  {missingLan ? (
+                    <button
+                      className="host-route-missing"
+                      type="button"
+                      aria-pressed={false}
+                      disabled
+                      title={missingLan.status}
+                    >
+                      <Icon name={source.lanAccess === "not_granted" ? "lock" : "info"} cls="xs" />
+                      {t("host.path.lan")}
+                    </button>
+                  ) : null}
                   {source.paths.map((path: RouteKind) => (
                     <button
                       key={path}
@@ -2785,6 +2827,7 @@ function HostDetailSheet({
                     );
                   })()
                 : null}
+              {missingLan && dir ? <MissingRouteCard kind="lan" {...missingLan} /> : null}
               {routes.map((row) => {
                 const obs = row.observation;
                 const rttText = obs ? formatRttMs(obs.rttMs) : null;
@@ -2792,11 +2835,13 @@ function HostDetailSheet({
                   row.kind === "relay" && source.enabled && source.directState === "active" && source.path === "relay";
                 const statusInfo = !obs
                   ? { label: t("host.detail.routeStatusUntested"), tone: "" }
-                  : obs.status === "reachable"
-                    ? { label: t("host.detail.routeStatusReachable"), tone: "ok" }
-                    : obs.status === "rejected"
-                      ? { label: t("host.detail.routeStatusRejected"), tone: "err" }
-                      : { label: t("host.detail.routeStatusUnavailable"), tone: "att" };
+                  : obs.localNetworkDenied
+                    ? { label: t("sysPerm.status.denied"), tone: "att" }
+                    : obs.status === "reachable"
+                      ? { label: t("host.detail.routeStatusReachable"), tone: "ok" }
+                      : obs.status === "rejected"
+                        ? { label: t("host.detail.routeStatusRejected"), tone: "err" }
+                        : { label: t("host.detail.routeStatusUnavailable"), tone: "att" };
                 const summary = (
                   <span className="host-route-card-top">
                     <span className="host-route-badges">
@@ -2867,7 +2912,16 @@ function HostDetailSheet({
                             </time>
                           </div>
                         ) : null}
-                        {obs?.error ? <div className="host-route-err">{formatUserError(obs.error, t)}</div> : null}
+                        {row.kind === "lan" && obs?.status === "unavailable" ? (
+                          <div className="host-route-guidance">
+                            <Icon name="info" cls="sm" />
+                            <span>
+                              {t(obs.localNetworkDenied ? "mobile.localNetworkDenied" : "host.detail.lanUnreachable")}
+                            </span>
+                          </div>
+                        ) : obs?.error ? (
+                          <div className="host-route-err">{formatUserError(obs.error, t)}</div>
+                        ) : null}
                       </Disclosure>
                     ) : (
                       summary
@@ -2880,25 +2934,11 @@ function HostDetailSheet({
               source.connection === "live" &&
               !source.local &&
               !routes.some((row) => row.kind === "tailscale") ? (
-                <div className="host-route-card" data-route="tailscale" data-status="missing">
-                  <Disclosure
-                    variant="card"
-                    summary={
-                      <span className="host-route-card-top">
-                        <span className="host-chip-route" data-route="tailscale">
-                          {t("host.path.tailscale")}
-                        </span>
-                        <span className="set-status">{t("host.detail.routeMissing")}</span>
-                      </span>
-                    }
-                    bodyClassName="host-route-details"
-                  >
-                    <div className="host-route-guidance">
-                      <Icon name="info" cls="sm" />
-                      <span>{t("host.detail.addTailscale")}</span>
-                    </div>
-                  </Disclosure>
-                </div>
+                <MissingRouteCard
+                  kind="tailscale"
+                  status={t("host.detail.routeMissing")}
+                  hint={t("host.detail.addTailscale")}
+                />
               ) : null}
             </div>
           </div>

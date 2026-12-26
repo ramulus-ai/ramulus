@@ -97,6 +97,7 @@ import {
   LibrarySyncKind,
   LibraryTarget,
   type LocalVoiceStatus,
+  lanRoutesPayload,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
   ManagementRequest,
   ManagementResult,
@@ -2066,16 +2067,32 @@ export function createApp(
           ? host.devices.check(authorization, relay)
           : null;
       const sessionOk = Boolean(grant);
+      const shareRoutes = c.req.query("routes") === "1";
       const origin =
-        grant?.paths.includes("tailscale") && c.req.query("routes") === "1"
-          ? host.devices.tailscaleHttpsOrigin()
-          : undefined;
+        shareRoutes && grant?.paths.includes("tailscale") ? host.devices.tailscaleHttpsOrigin() : undefined;
+      let origins: string[] | null | undefined;
+      if (shareRoutes && grant?.paths.includes("lan")) {
+        const addresses = host.devices.lanOrigins();
+        if (addresses.length) origins = addresses;
+        else {
+          // A network change can temporarily leave an enabled listener without an IP.
+          const config = host.remoteAccess.getConfig();
+          if (!config.lanEnabled && !config.lanOrigin) origins = null;
+        }
+      }
       const natAllowed = Boolean(
         relay && sessionOk && c.env?.relayPeer && !host.remoteAccess.natTraversalSignal.aborted,
       );
       payload = {
         ...proof,
         sessionOk,
+        ...(grant &&
+          origins !== undefined && {
+            lan: {
+              origins,
+              signature: host.identity.signRaw(lanRoutesPayload(proof, nonce.data, grant.id, origins)),
+            },
+          }),
         ...(grant &&
           origin !== undefined && {
             tailscale: {

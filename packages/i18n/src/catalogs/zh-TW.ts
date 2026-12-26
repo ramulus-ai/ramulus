@@ -7135,6 +7135,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "已拒絕",
   "host.detail.routeStatusUntested": "尚未測試",
   "host.detail.routeMissing": "尚無位址",
+  "host.detail.lanNotGranted": "未獲授權",
+  "host.detail.lanOff": "主機已關閉",
+  "host.detail.lanPair": "在主機上允許區域網路連線，產生新邀請，再重新配對此裝置。",
+  "host.detail.lanRefresh": "確認主機允許區域網路連線，再點「測試所有路徑」更新位址。",
+  "host.detail.lanUnreachable": "檢查兩台裝置是否在同一區域網路且允許互相存取，再重新測試路徑。",
   "host.detail.addTailscale":
     "將兩部裝置連上同一個 Tailscale 網路。在主機上啟用 Tailscale HTTPS，並在「已授權裝置」中檢查此裝置的權限，然後重新測試路徑。",
   "host.detail.allowTailscale": "將此主機的 Tailscale HTTPS 位址同步到這部裝置，無需重新配對。",

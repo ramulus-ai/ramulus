@@ -7398,6 +7398,14 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Отклонён",
   "host.detail.routeStatusUntested": "Ещё не проверялся",
   "host.detail.routeMissing": "Пока нет адреса",
+  "host.detail.lanNotGranted": "Нет разрешения",
+  "host.detail.lanOff": "Отключено на хосте",
+  "host.detail.lanPair":
+    "Разрешите подключения по локальной сети на хосте и заново подключите устройство по новому приглашению.",
+  "host.detail.lanRefresh":
+    "Убедитесь, что хост разрешает подключения по локальной сети, и проверьте все маршруты, чтобы обновить адрес.",
+  "host.detail.lanUnreachable":
+    "Убедитесь, что устройства находятся в одной сети и могут обмениваться данными. Снова проверьте маршруты.",
   "host.detail.addTailscale":
     "Подключите оба устройства к одной сети Tailscale. Включите Tailscale HTTPS на хосте и проверьте права в разделе авторизованных устройств. Повторите проверку маршрутов.",
   "host.detail.allowTailscale": "Передать этому устройству адрес Tailscale HTTPS хоста без повторного сопряжения.",

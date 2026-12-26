@@ -105,6 +105,13 @@ export class DeviceAccess {
     this.routes = routes;
   }
 
+  lanOrigins(): string[] {
+    return this.routes()
+      .filter((route) => route.kind === "lan" && route.origin.length <= 512)
+      .slice(0, 8)
+      .map((route) => route.origin);
+  }
+
   tailscaleHttpsOrigin(): string | null {
     return (
       this.routes().find(

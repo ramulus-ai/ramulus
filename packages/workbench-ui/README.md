@@ -38,6 +38,8 @@ The active route and latency come from the device connection. A delayed director
 
 The account page uses the connected device’s routes when cloud discovery lags. In **My Hosts › Routes & Diagnostics**, **Test all routes** requests an authenticated check. If the original invitation omitted Tailscale, the Host operator can add it under **Authorized devices** without issuing another invitation.
 
+The Host indicator and connection menu use the selected Host’s live session even when the WebView reports that the device is offline. If LAN is unavailable, expand its diagnostic row to distinguish missing permission, a disabled listener, a missing address, denied local network access and an unreachable address. Use **Test all routes** to refresh addresses. If the grant excludes LAN, use **Re-pair / Update routes** with a new invitation that includes LAN.
+
 `preloadSavedConversation(store, storageKey)` lets Web and Mobile start a single conversation read before the Workbench mounts. It follows the focused pane in the selected workspace (`workbench@…`) or Companion (`companion@…`), including split layouts and legacy unscoped tabs. Other destinations and non-conversation tabs skip the read.
 
 While an automatic reconnection is in progress, the Workbench keeps cached conversations and drafts visible. After five seconds the Host control shows progress. Desktop rechecks an inconclusive observation or a closed local service after a previously live connection. If the interruption lasts 15 seconds, the control offers recovery actions. A draft stays unsent until the user sends it after recovery. Confirmed conflicts, failed starts and authorization failures remain actionable immediately.

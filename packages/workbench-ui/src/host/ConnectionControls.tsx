@@ -36,6 +36,7 @@ import {
   connectionPath,
   type HostDotState,
   isLoopbackUrl,
+  missingLanRoute,
   routeLabelKey,
   rttQuality,
   sourceDisplayName,
@@ -301,7 +302,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
         openCloudSignInDialog(api);
         return;
       }
-      await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName());
+      await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
       close();
     } catch (err) {
@@ -779,6 +780,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
         {rows.map((row) => {
           const rowRetrying = busyKey === row.key || (busyKey === "__all__" && row.canRetry && row.status !== "live");
           const liveRemote = row.status === "live" && !row.local && !!row.source;
+          const missingLan = row.source ? missingLanRoute(row.source, t) : null;
           const remoteCard =
             !!api.host.directory &&
             !row.local &&
@@ -993,9 +995,11 @@ function ConnectionPopover({ close }: { close: () => void }) {
                                 <small>
                                   {activePath
                                     ? t("host.detail.routeActiveBadge")
-                                    : obs?.status === "reachable" && obs.rttMs != null
-                                      ? `${formatNumber(Math.round(obs.rttMs), locale)}ms`
-                                      : t(routeStatusLabelKey(obs?.status ?? "untested"))}
+                                    : obs?.localNetworkDenied
+                                      ? t("sysPerm.status.denied")
+                                      : obs?.status === "reachable" && obs.rttMs != null
+                                        ? `${formatNumber(Math.round(obs.rttMs), locale)}ms`
+                                        : t(routeStatusLabelKey(obs?.status ?? "untested"))}
                                 </small>
                               ) : null}
                               {testing ? <span className="spin" /> : activeMode ? <Icon name="check" cls="xs" /> : null}
@@ -1003,6 +1007,13 @@ function ConnectionPopover({ close }: { close: () => void }) {
                           );
                         })}
                       </div>
+                    ) : null}
+                    {missingLan ? (
+                      <small className="conn-capacity">
+                        {t("host.path.lan")} · {missingLan.status}
+                        <br />
+                        {missingLan.hint}
+                      </small>
                     ) : null}
                     {liveRemote && row.capacityMeta ? (
                       <small className="conn-capacity">{row.capacityMeta}</small>
