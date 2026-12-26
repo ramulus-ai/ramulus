@@ -6578,6 +6578,10 @@ section[data-activity] {
   opacity: 0.4;
   cursor: not-allowed;
 }
+.send[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
 @media (hover: hover) and (pointer: fine) {
   .send:disabled:hover {
     background: var(--button);
@@ -6605,10 +6609,33 @@ section[data-activity] {
     opacity var(--motion-feedback),
     padding var(--mode-dur) var(--mode-ease);
 }
-.send.morph .sg {
+.send.morph .sg,
+.send-progress {
   display: grid;
   width: 16px;
   height: 16px;
+}
+/* Keep the preparation indicator inside the arrow's cell so the centered draft never reflows. */
+.send-progress {
+  position: relative;
+  place-items: center;
+  pointer-events: none;
+}
+.send-progress::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: var(--radius-round);
+  border: 1.5px solid color-mix(in oklab, currentColor 20%, transparent);
+  border-top-color: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .send-progress {
+    animation: fade var(--motion-feedback) var(--ease-standard);
+  }
+  .send-progress::before {
+    animation: spin var(--motion-activity) linear infinite;
+  }
 }
 .send.morph .sg .i {
   grid-area: 1 / 1;

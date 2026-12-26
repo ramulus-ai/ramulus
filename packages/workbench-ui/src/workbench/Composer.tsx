@@ -283,7 +283,13 @@ export interface ComposerProps {
   onReview?: (target: ReviewTarget) => Promise<string | null> | void;
   onFork?: ((title?: string) => Promise<string | null> | void) | undefined;
   onWorktreeTransfer?: (() => void) | undefined;
-  beforeSend?: ((text: string) => Promise<{ workspaceId?: string; cancel?: boolean } | null>) | undefined;
+  beforeSend?:
+    | {
+        run: (text: string) => Promise<{ workspaceId?: string; cancel?: boolean } | null>;
+        icon: IconName;
+        label: string;
+      }
+    | undefined;
   onResetSession?: (() => Promise<string | null> | void) | undefined;
   onRename?: (title: string) => Promise<string | null> | void;
   prepareSend: (r: SendRequest, commandId: string) => DraftCommand;
@@ -634,6 +640,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const preparingTarget = useRef<AbortController | null>(null);
   const [preparingWorkspace, setPreparingWorkspace] = useState(false);
   const sending = preparingWorkspace || submission.pending?.sending;
+  const preparation = preparingWorkspace ? p.beforeSend : undefined;
+  const showPreparation = useDelayedPending(!!preparation);
   const queued = useOutboxForAgent(p.agentId);
   const outboxScope = useHostTree(() => {
     const scope = queued.length ? api.host.scopeForResource?.(p.agentId) : null;
@@ -2017,7 +2025,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           );
           updateMaterials(() => sendMaterials);
         }
-        const pre = await p.beforeSend?.(composedText);
+        const pre = await p.beforeSend?.run(composedText);
         if (pre?.cancel) return;
         overrideWorkspaceId = pre?.workspaceId;
         if (!unchanged()) return;
@@ -2478,6 +2486,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const showExpandToggle = editorExpanded || draft.split("\n").length >= 4 || draft.length > 260;
   const primaryKbd = sendKeyPref === "mod-enter" ? "⌘↵" : "↵";
   const altKbd = sendKeyPref === "mod-enter" ? "⇧⌘↵" : "⌘↵";
+  const sendLabel = preparing
+    ? t("composer.preparing")
+    : armedCommand
+      ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
+      : (p.startLabel ?? t("composer.send"));
 
   return (
     <div className="dock" data-target={p.target}>
@@ -2493,6 +2506,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           />
         ) : null}
         {p.followUps}
+        {p.beforeSend ? (
+          <span className="sr-only" role="status">
+            {showPreparation ? preparation?.label : null}
+          </span>
+        ) : null}
         {outboxItems.length > 0 && p.agentId ? (
           <section className="outbox-bar" aria-label={t(outboxLabel)}>
             <div className="outbox-head">
@@ -3703,24 +3721,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                         type="button"
                         className="send morph"
                         disabled={!canSend}
-                        aria-label={
-                          preparing
-                            ? t("composer.preparing")
-                            : armedCommand
-                              ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
-                              : (p.startLabel ?? t("composer.send"))
-                        }
-                        data-tip={
-                          preparing
-                            ? t("composer.preparing")
-                            : armedCommand
-                              ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
-                              : (p.startLabel ?? t("composer.send"))
-                        }
+                        aria-busy={preparation ? true : undefined}
+                        aria-label={preparation?.label ?? sendLabel}
+                        data-tip={preparation ? undefined : sendLabel}
                         data-kbd={isVirtualKb ? undefined : primaryKbd}
                         onClick={() => void send()}
                       >
-                        {sending ? (
+                        {preparation && showPreparation ? (
+                          <span className="send-progress" aria-hidden="true">
+                            <Icon name={preparation.icon} />
+                          </span>
+                        ) : sending && !preparation ? (
                           <span className="spin" />
                         ) : (
                           <span className="sg">

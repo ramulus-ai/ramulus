@@ -1349,11 +1349,11 @@ export function NewAgentDraft({
     !openingPrompt && showWorktreeDrawer ? (
       <>
         {isMobileHub ? <div className="mob-create-tray has-wt">{worktreeDrawerEl}</div> : null}
-        {creatingWt || wtError ? (
-          <div className="draft-wt-status" role={creatingWt ? "status" : "alert"}>
-            {creatingWt ? <span className="spin" /> : <Icon name="info" cls="sm" />}
-            <span>{creatingWt ? t("wt.wizard.creating") : wtError}</span>
-            {wtAttempt && !isMobileHub && !creatingWt ? (
+        {wtError && !creatingWt ? (
+          <div className="draft-wt-status" role="alert">
+            <Icon name="info" cls="sm" />
+            <span>{wtError}</span>
+            {wtAttempt && !isMobileHub ? (
               <button
                 type="button"
                 className="ibtn"
@@ -1406,7 +1406,9 @@ export function NewAgentDraft({
               ? { text: t("plans.status.starting") }
               : null
       }
-      beforeSend={showWorktreeDrawer ? prepareWorktree : undefined}
+      beforeSend={
+        showWorktreeDrawer ? { run: prepareWorktree, icon: "branch", label: t("wt.wizard.creating") } : undefined
+      }
       prepareSend={(r, commandId) => {
         if (isMobileHub) {
           const stage = wrapRef.current;
