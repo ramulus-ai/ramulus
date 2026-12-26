@@ -4472,19 +4472,26 @@ button.mob-title-btn:active {
   font-size: var(--text-nav);
 }
 
+/* The sheet body scrolls. A second scroll container here traps swipes on short phones. */
+.pop.is-sheet.attach-pop .att-view {
+  overflow: visible;
+}
 .pop.is-sheet.attach-pop .mi.opt {
   min-height: 48px;
-  padding: 9px 10px;
+  padding: 10px;
+  gap: 12px;
+}
+.pop.is-sheet.attach-pop .mi-icon-slot {
+  --mi-icon-slot-size: 36px;
 }
 
 @media (max-height: 500px) {
   .pop.is-sheet.attach-pop .mi.opt {
-    align-items: center;
     min-height: 44px;
     padding-block: 6px;
   }
   .pop.is-sheet.attach-pop .mi.opt > .mi-icon-slot {
-    margin-top: 0;
+    --mi-icon-slot-size: 32px;
   }
   .pop.is-sheet.attach-pop .mi.opt .ot small {
     display: none;

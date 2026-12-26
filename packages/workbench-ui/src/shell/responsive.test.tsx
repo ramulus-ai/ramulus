@@ -1741,6 +1741,54 @@ describe("responsive shell transitions and mobile-native UX", () => {
     }
   });
 
+  it("moves the Talk menu into the selected landscape tablet tab without replacing the reader", async () => {
+    await preloadCompanionSurfaces();
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      setViewport(960, 640);
+      render(<Workbench store={store} platform={{ ...webPlatform(), kind: "mobile" }} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      chooseDestinationMenuItem(/^Ramulus/);
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
+      const tab = await screen.findByRole("tab", { name: "Ramulus", selected: true });
+      await waitFor(() => expect(document.querySelector(".companion-stream-scroll")).toBeTruthy());
+      const reader = document.querySelector(".companion-stream-scroll");
+      expect(document.querySelector(".companion-talk-capsule")).toBeNull();
+      expect(reader?.closest("[data-talk-in-tab]")).toBeTruthy();
+      expect(tab.getAttribute("aria-haspopup")).toBe("menu");
+      fireEvent.keyDown(tab, { key: "ArrowDown" });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "搜索对话" }));
+      const input = await screen.findByRole("searchbox", { name: "搜索对话" });
+      fireEvent.change(input, { target: { value: "Tablet" } });
+
+      act(() => setViewport(820, 1180));
+      await waitFor(() => expect(document.querySelector(".companion-talk-capsule")).toBeTruthy());
+      expect(reader?.closest("[data-talk-in-tab]")).toBeNull();
+      expect(tab.hasAttribute("aria-haspopup")).toBe(false);
+      act(() => setViewport(1180, 820));
+      await waitFor(() => expect(tab.getAttribute("aria-haspopup")).toBe("menu"));
+      expect(document.querySelector(".companion-stream-scroll")).toBe(reader);
+      expect(document.querySelector(".companion-search-input")).toBe(input);
+      expect((input as HTMLInputElement).value).toBe("Tablet");
+      fireEvent.click(tab);
+      expect(await screen.findByRole("menuitem", { name: "搜索对话" })).toBeTruthy();
+      fireEvent.click(tab);
+      await waitFor(() => expect(screen.queryByRole("menuitem", { name: "搜索对话" })).toBeNull());
+      fireEvent.click(tab);
+      expect(await screen.findByRole("menuitem", { name: "搜索对话" })).toBeTruthy();
+      act(() => setViewport(820, 1180));
+      await waitFor(() => expect(screen.queryByRole("menuitem", { name: "搜索对话" })).toBeNull());
+      expect(document.querySelector(".companion-search-input")).toBe(input);
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("keeps a focused tablet filter when its portrait sheet becomes a landscape dock", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
