@@ -19,7 +19,6 @@ import type { Locale, MessageKey } from "@ramulus/i18n";
 import { getLocaleMeta } from "@ramulus/i18n/runtime";
 import {
   type FormEvent,
-  type RefObject,
   type PointerEvent as RPointerEvent,
   useCallback,
   useContext,
@@ -54,7 +53,8 @@ import { statusChip } from "../settings/agents/readiness.ts";
 import { canManageAgentAuth } from "../settings/agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
-import { HostNetworkGuide, HostQrCameraViewfinder, PairHostFlow } from "../settings/host/HostConnections.tsx";
+import { HostNetworkGuide, PairHostFlow } from "../settings/host/HostConnections.tsx";
+import { HostQrCameraViewfinder, useHostQrCamera } from "../settings/host/HostQrCamera.tsx";
 import { useCssZoom, useFormTier, useShell, useViewport } from "../shell/context.ts";
 import {
   buildDeviceEnvironment,
@@ -86,14 +86,17 @@ import {
   type UiDensity,
   useShortcutChord,
   useUi,
+  type WorkbenchView,
 } from "../state/ui-store.ts";
+import { chooseWorkbenchView } from "../state/workbench-view.ts";
 import { glassPatch, glassPreset } from "../theme-chrome.ts";
 import { resolveThemeSelection, type ThemeTransitionPatch, transitionThemePrefs } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { buildLanguageMenuItems, LanguagePickerTrigger } from "../ui/LanguagePicker.tsx";
-import { canUseBrowserCameraQrScanner, decodeQrFromVideoFrame } from "../ui/qr-decode.ts";
+import { canUseBrowserCameraQrScanner } from "../ui/qr-decode.ts";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { WizardOptionCard, WizardOptionGroup } from "../ui/Wizard.tsx";
 import { archetypeIcon, archetypeLabel, openLibrarySection, ROLE_ARCHETYPES } from "../workbench/DraftOrchPickers.tsx";
 import { useExecutorInventory } from "../workbench/use-executor-catalog.ts";
 import { useListScrollFade } from "../workbench/use-list-scroll-fade.ts";
@@ -275,6 +278,9 @@ export function Onboarding() {
   const resolvedInitialStep: StepId =
     initialStepPref === "connect" && steps.some((s) => s.id === "connect") ? "connect" : "welcome";
 
+  const returning = useUi((s) => s.onboarded);
+  const [phoneView, setPhoneView] = useState(prefs.mobileWorkbenchView);
+  const [draftView, setDraftView] = useState<WorkbenchView>(prefs.workbenchView ?? "worktrees");
   const [activeStepId, setActiveStepId] = useState<StepId>(resolvedInitialStep);
   const [seenSteps, setSeenSteps] = useState<ReadonlySet<StepId>>(
     () => new Set<StepId>(["welcome", resolvedInitialStep]),
@@ -287,10 +293,6 @@ export function Onboarding() {
   const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairSuccess, setPairSuccess] = useState<string | null>(null);
-  const [webCamOpen, setWebCamOpen] = useState(false);
-  const webCamVideoRef = useRef<HTMLVideoElement>(null);
-  const webCamStreamRef = useRef<MediaStream | null>(null);
-  const webCamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Local companion customization draft synced to Host via `companion.configure`
   const [companionConfiguredInFlow, setCompanionConfiguredInFlow] = useState(companionSummary.configured);
@@ -330,7 +332,9 @@ export function Onboarding() {
   ]);
 
   const foundStepIndex = steps.findIndex((s) => s.id === activeStepId);
-  const stepIndex = Math.max(foundStepIndex, 0);
+  // Keep the original id while narrowing on Layout, so widening can resume it.
+  const stepIndex = foundStepIndex < 0 && activeStepId === "layout" ? steps.length - 1 : Math.max(foundStepIndex, 0);
+  const largeLayout = !isPhone && tier !== "mobile";
   const step = steps[stepIndex] ?? (steps[0] as StepDef);
   const lastIndex = steps.length - 1;
 
@@ -519,93 +523,14 @@ export function Onboarding() {
     [api.host, api.platform, api.ui, pairBusy, t],
   );
 
-  const stopWebCam = useCallback(() => {
-    if (webCamTimerRef.current !== null) {
-      clearInterval(webCamTimerRef.current);
-      webCamTimerRef.current = null;
-    }
-    if (webCamStreamRef.current) {
-      for (const track of webCamStreamRef.current.getTracks()) track.stop();
-      webCamStreamRef.current = null;
-    }
-    if (webCamVideoRef.current) {
-      webCamVideoRef.current.srcObject = null;
-    }
-    setWebCamOpen(false);
-  }, []);
-
-  useEffect(() => {
-    if (step.id !== "connect" && webCamOpen) stopWebCam();
-  }, [step.id, stopWebCam, webCamOpen]);
-
-  useEffect(() => () => stopWebCam(), [stopWebCam]);
-
-  const handleScanQr = useCallback(async () => {
-    if (pairBusy) return;
-    setPairError(null);
-    setPairSuccess(null);
-    const scanQrCode = api.platform.device?.scanQrCode;
-    if (scanQrCode) {
-      try {
-        const scanned = await scanQrCode();
-        if (!mountedRef.current) return;
-        if (scanned?.trim()) {
-          setInviteInput(scanned);
-          await redeemBrowserPairing(scanned);
-          return;
-        }
-      } catch (err) {
-        if (!mountedRef.current) return;
-        if (
-          (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") ||
-          (err instanceof Error && err.name === "AbortError")
-        ) {
-          return;
-        }
-        if (!canUseBrowserCameraQrScanner()) {
-          setPairError(formatUserError(err, t));
-          triggerHaptic(api.platform, api.ui, "error");
-          return;
-        }
-      }
-    }
-    if (!canUseBrowserCameraQrScanner()) return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      if (!mountedRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      webCamStreamRef.current = stream;
-      setWebCamOpen(true);
-      requestAnimationFrame(() => {
-        const video = webCamVideoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-      });
-      webCamTimerRef.current = setInterval(() => {
-        const video = webCamVideoRef.current;
-        if (!video || video.readyState < 2) return;
-        void decodeQrFromVideoFrame(video)
-          .then((rawValue) => {
-            if (!rawValue || !mountedRef.current) return;
-            stopWebCam();
-            setInviteInput(rawValue);
-            void redeemBrowserPairing(rawValue);
-          })
-          .catch(() => {});
-      }, 280);
-    } catch (err) {
-      stopWebCam();
-      if (!mountedRef.current) return;
-      setPairError(formatUserError(err, t));
-      triggerHaptic(api.platform, api.ui, "error");
-    }
-  }, [api.platform, api.ui, pairBusy, redeemBrowserPairing, stopWebCam, t]);
+  const camera = useHostQrCamera({
+    enabled: step.id === "connect" && !closing && !hasRemoteHosts && (!isHostConnected || connectShowForm) && !pairBusy,
+    nativeScan: api.platform.device?.scanQrCode,
+    onScan(value) {
+      setInviteInput(value);
+      void redeemBrowserPairing(value);
+    },
+  });
 
   useEffect(() => {
     if (!isTouchProfile) return;
@@ -892,13 +817,56 @@ export function Onboarding() {
       size: prefs.typography.proseSize,
       density: densityLabel,
     }),
-    layout: layoutSummary,
+    layout: largeLayout ? [t(`wb.view.${draftView}`), layoutSummary].join(" · ") : layoutSummary,
   };
 
-  const handleStartChatting = () => {
-    finish(() => {
-      if (activeWorkspaces.length > 0) api.actions.newAgent();
-    });
+  const primaryAction = (): MessageKey => {
+    if (returning) return "wb.view.return";
+    if (isPhone && isHostConnected && phoneView === "worktrees") return "wb.view.openWorktrees";
+    if (!largeLayout) return isMobileRemote && !isHostConnected ? "ob.ready.enter" : "ob.ready.startChatting";
+    if (!connected) return "ob.ready.enter";
+    if (!activeWorkspaces.length) return "wb.openFolder";
+    return draftView === "worktrees" ? "wb.view.openWorktrees" : "wb.view.start";
+  };
+
+  const handleStartChatting = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const selected = activeWorkspaces.find((ws) => ws.id === api.ui.getState().ws);
+    const complete = (workspaceId?: string) =>
+      finish(() => {
+        if (isPhone) {
+          chooseWorkbenchView(api.ui, phoneView, true);
+          if (returning || phoneView === "worktrees") return api.go("workbench");
+        } else if (largeLayout && seenSteps.has("layout")) {
+          chooseWorkbenchView(api.ui, draftView);
+        }
+        if (returning) return;
+        if (!largeLayout) {
+          if (activeWorkspaces.length) api.actions.newAgent();
+          return;
+        }
+        if (!connected) return;
+        if (!activeWorkspaces.length) return api.actions.addWorkspace();
+        if (draftView === "threads") return api.actions.newAgent(workspaceId);
+        api.go("workbench");
+        api.ui.getState().set((s) => ({
+          ...(tier === "medium-sheet"
+            ? { sheet: true, rightSheet: false }
+            : { left: true, dockPriority: "left" as const }),
+          open: Object.fromEntries(
+            Object.entries(s.open).filter(([k]) => !k.startsWith("workbench:w:") && !k.startsWith("workbench:p:")),
+          ),
+        }));
+      });
+    if (largeLayout && !returning && connected && draftView === "threads" && !selected && activeWorkspaces.length > 1) {
+      api.overlays.menu(
+        event.currentTarget,
+        activeWorkspaces.map((ws) => ({
+          label: [ws.name, ws.branch !== ws.name && ws.branch].filter(Boolean).join(" · "),
+          icon: ws.branch ? "branch" : "folder",
+          run: () => complete(ws.id),
+        })),
+      );
+    } else complete(selected?.id ?? activeWorkspaces[0]?.id);
   };
 
   const handleConfigureProviders = () => {
@@ -1067,9 +1035,7 @@ export function Onboarding() {
                   workspaces={activeWorkspaces}
                   hasRemoteHosts={hasRemoteHosts}
                   canScanQr={typeof api.platform.device?.scanQrCode === "function" || canUseBrowserCameraQrScanner()}
-                  webCamOpen={webCamOpen}
-                  webCamVideoRef={webCamVideoRef}
-                  onCloseWebCam={stopWebCam}
+                  camera={camera}
                   showPairForm={connectShowForm}
                   inviteInput={inviteInput}
                   pairBusy={pairBusy}
@@ -1087,7 +1053,11 @@ export function Onboarding() {
                     if (pairSuccess) setPairSuccess(null);
                   }}
                   onSubmitInvite={() => void redeemBrowserPairing(inviteInput)}
-                  onScanQr={() => void handleScanQr()}
+                  onScanQr={() => {
+                    setPairError(null);
+                    setPairSuccess(null);
+                    void camera.start();
+                  }}
                   onRemotePaired={() => {
                     setInviteInput("");
                     setPairSuccess(t("host.registered"));
@@ -1148,6 +1118,8 @@ export function Onboarding() {
 
               {step.id === "layout" ? (
                 <WorkspaceLayoutStep
+                  view={draftView}
+                  onViewChange={setDraftView}
                   profile={profile}
                   prefs={prefs}
                   setPrefs={setPrefs}
@@ -1165,6 +1137,18 @@ export function Onboarding() {
               {step.id === "ready" ? (
                 <ReadyStep
                   profile={profile}
+                  phoneViewOptions={
+                    isPhone ? (
+                      <div className="ob-phone-views">
+                        <h2>{t("wb.view.question")}</h2>
+                        <WorkbenchViewOptions
+                          view={phoneView}
+                          onViewChange={setPhoneView}
+                          onHapticSelect={hapticSelection}
+                        />
+                      </div>
+                    ) : null
+                  }
                   isMobileRemote={isMobileRemote}
                   isHostConnected={isHostConnected}
                   hasHardwareKeyboard={hasHardwareKeyboard}
@@ -1250,9 +1234,7 @@ export function Onboarding() {
                     : step.id === "connect" && !isHostConnected
                       ? "ob.connect.skip"
                       : step.id === "ready"
-                        ? isMobileRemote && !isHostConnected
-                          ? "ob.ready.enter"
-                          : "ob.ready.startChatting"
+                        ? primaryAction()
                         : "ob.next",
                 )}
               </span>
@@ -1529,9 +1511,7 @@ function ConnectStep({
   workspaces,
   hasRemoteHosts,
   canScanQr,
-  webCamOpen,
-  webCamVideoRef,
-  onCloseWebCam,
+  camera,
   showPairForm,
   inviteInput,
   pairBusy,
@@ -1552,9 +1532,7 @@ function ConnectStep({
   workspaces: readonly Workspace[];
   hasRemoteHosts: boolean;
   canScanQr: boolean;
-  webCamOpen: boolean;
-  webCamVideoRef: RefObject<HTMLVideoElement | null>;
-  onCloseWebCam: () => void;
+  camera: ReturnType<typeof useHostQrCamera>;
   showPairForm: boolean;
   inviteInput: string;
   pairBusy: boolean;
@@ -1634,15 +1612,17 @@ function ConnectStep({
               />
             ) : (
               <>
-                {canScanQr ? (
+                {camera.state ? (
+                  <HostQrCameraViewfinder camera={camera} />
+                ) : canScanQr ? (
                   <button
                     type="button"
                     className="host-scan-hero ob-connect-scan"
-                    disabled={pairBusy}
+                    disabled={pairBusy || camera.scanning}
                     onClick={onScanQr}
                   >
                     <span className="host-scan-hero-ic" aria-hidden="true">
-                      {pairBusy ? <span className="spin" /> : <Icon name="camera" cls="md" />}
+                      {pairBusy || camera.scanning ? <span className="spin" /> : <Icon name="camera" cls="md" />}
                     </span>
                     <span className="host-scan-hero-copy">
                       <b>{t("ob.connect.scanQr")}</b>
@@ -1653,8 +1633,6 @@ function ConnectStep({
                     </span>
                   </button>
                 ) : null}
-
-                {webCamOpen ? <HostQrCameraViewfinder videoRef={webCamVideoRef} onCancel={onCloseWebCam} /> : null}
 
                 <div className="ob-connect-card ob-connect-paste">
                   <form className="ob-connect-form" onSubmit={handleSubmit}>
@@ -2346,7 +2324,39 @@ function TypographyStep({
 
 /* ── Step 4/5 (Desktop & Tablet): Navigation & Rail Layout Showcase ─────────── */
 
+function WorkbenchViewOptions({
+  view,
+  onViewChange,
+  onHapticSelect,
+}: {
+  view: WorkbenchView;
+  onViewChange: (view: WorkbenchView) => void;
+  onHapticSelect: () => void;
+}) {
+  const t = useT();
+  return (
+    <WizardOptionGroup label={t("wb.view")} layout="grid" cls="ob-views">
+      {(["threads", "worktrees"] as const).map((mode) => (
+        <WizardOptionCard
+          key={mode}
+          leading={<Icon name={mode === "threads" ? "annotate" : "branch"} />}
+          badge={t(mode === "threads" ? "wb.view.simple" : "wb.view.advanced")}
+          selected={view === mode}
+          onSelect={() => {
+            onHapticSelect();
+            onViewChange(mode);
+          }}
+          title={t(mode === "threads" ? "wb.view.byThread" : "wb.view.byWorktree")}
+          description={t(mode === "threads" ? "wb.view.threadHint" : "wb.view.treeHint")}
+        />
+      ))}
+    </WizardOptionGroup>
+  );
+}
+
 function WorkspaceLayoutStep({
+  view,
+  onViewChange,
   profile,
   prefs,
   setPrefs,
@@ -2359,6 +2369,8 @@ function WorkspaceLayoutStep({
   hasHardwareKeyboard,
   onHapticSelect,
 }: {
+  view: WorkbenchView;
+  onViewChange: (view: WorkbenchView) => void;
   profile: OnboardingProfile;
   prefs: Prefs;
   setPrefs: (p: Partial<Prefs>) => void;
@@ -2413,9 +2425,9 @@ function WorkspaceLayoutStep({
     <div className="ob-split ob-layout-split">
       <div className="ob-main">
         <div className="ob-h-row">
-          <h1 tabIndex={-1}>{t("ob.layout.title")}</h1>
+          <h1 tabIndex={-1}>{t("wb.view.question")}</h1>
         </div>
-        <p className="ob-lead">{t("ob.layout.lead")}</p>
+        <WorkbenchViewOptions view={view} onViewChange={onViewChange} onHapticSelect={onHapticSelect} />
 
         <div className="ob-sec-h">
           <span>{t("ob.layout.modeLabel")}</span>
@@ -2486,12 +2498,12 @@ function WorkspaceLayoutStep({
         </div>
 
         {rail.visible ? (
-          <>
-            <div className="ob-sec-h ob-layout-items-head">
-              <span>{t("ob.layout.itemsTitle")}</span>
-              <span className="tag ok">{t("ob.layout.itemsCount", { n: entryCount })}</span>
-            </div>
-
+          <Disclosure
+            variant="section"
+            className="ob-layout-items-head"
+            summary={t("ob.layout.itemsTitle")}
+            trailing={<span className="tag ok">{t("ob.layout.itemsCount", { n: entryCount })}</span>}
+          >
             <fieldset className="ob-rail-chips" aria-label={t("ob.layout.itemsTitle")}>
               <button
                 type="button"
@@ -2562,7 +2574,7 @@ function WorkspaceLayoutStep({
                 onClick={toggleGuide}
               />
             </div>
-          </>
+          </Disclosure>
         ) : (
           <div className="ob-norail-card">
             <div className="ob-norail-head">
@@ -2599,6 +2611,7 @@ function WorkspaceLayoutStep({
 
       <aside className="ob-pv ob-layout-pv" aria-label={t("ob.step.layout")}>
         <RailLayoutPreview
+          view={view}
           profile={profile}
           rail={rail}
           dests={dests}
@@ -2679,6 +2692,7 @@ function computeLocalRecommendedRouting(
 
 function ReadyStep({
   profile,
+  phoneViewOptions,
   isMobileRemote,
   isHostConnected,
   hasHardwareKeyboard,
@@ -2704,6 +2718,7 @@ function ReadyStep({
   onGoCompanion,
   onOpenCliAndSkills,
 }: {
+  phoneViewOptions: React.ReactNode;
   profile: OnboardingProfile;
   isMobileRemote: boolean;
   isHostConnected: boolean;
@@ -2821,6 +2836,7 @@ function ReadyStep({
 
       <div className="ob-ready-grid">
         <div className="ob-ready-col">
+          {phoneViewOptions}
           <div className="ob-list ob-sum">
             {reviewRows.map((row) => (
               <button key={row.id} type="button" className="ob-row ob-sum-r" onClick={() => onJump(row.idx)}>

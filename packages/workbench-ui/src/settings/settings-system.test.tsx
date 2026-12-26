@@ -126,7 +126,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       },
       { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
       { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
-      { g: "set.group.system", pages: ["data", "system", "about"] },
+      { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
     ]);
 
     const flattened = SETTING_GROUPS.flatMap((group) => group.pages);
@@ -334,6 +334,8 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       "scrollDismissKeyboard",
       "showConnectionTips",
       "tabRows",
+      "workbenchView",
+      "mobileWorkbenchView",
       "permissions",
       "legacyPermissions",
     ]) {
