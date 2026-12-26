@@ -270,6 +270,7 @@ export async function startDesktopBrowserBridge(
   const offscreenWindows = new Map<string, { win: BrowserWindow; profileId: string; lastUsedAt: number }>();
   const activeOffscreenOps = new Map<string, number>();
   const offscreenCooldownTimers = new Map<string, NodeJS.Timeout>();
+  const offscreenFrameReady = new WeakMap<WebContents, Promise<unknown>>();
   const appearanceBySession = new Map<string, "light" | "dark" | "system">();
   const telemetryBySession = new Map<string, TelemetryState>();
   const instrumentedContents = new WeakSet<WebContents>();
@@ -402,10 +403,33 @@ export async function startDesktopBrowserBridge(
     st.attached = true;
   };
 
+  // A never-shown document can stay at 1 fps even after unthrottling.
+  // A one-pixel capture starts its compositor. Allow visibility handlers
+  // to paint before a screenshot can read the pre-suspend surface.
+  const wakeOffscreenFrame = async (wc: WebContents) => {
+    await wc.capturePage({ x: 0, y: 0, width: 1, height: 1 });
+    if (wc.isDestroyed()) return;
+    await wc.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [
+      { code: "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))" },
+    ]);
+  };
+
   const setOffscreenThrottling = (sessionId: string, throttled: boolean) => {
     const entry = offscreenWindows.get(sessionId);
     if (!entry || entry.win.isDestroyed() || entry.win.webContents.isDestroyed()) return;
-    entry.win.webContents.setBackgroundThrottling?.(throttled);
+    const wc = entry.win.webContents;
+    wc.setBackgroundThrottling?.(throttled);
+    if (throttled) {
+      offscreenFrameReady.delete(wc);
+    } else if (!offscreenFrameReady.has(wc) && webLink(wc.getURL())) {
+      // Share one wake per command burst. Only image reads need to wait.
+      offscreenFrameReady.set(
+        wc,
+        withTimeout(wakeOffscreenFrame(wc), 1_000, "offscreen repaint").catch(() => {
+          // Fall back to native capture if the document navigates or stops responding.
+        }),
+      );
+    }
   };
 
   const clearOffscreenCooldown = (sessionId: string) => {
@@ -531,6 +555,9 @@ export async function startDesktopBrowserBridge(
       frame: false,
       enableLargerThanScreen: true,
       show: false,
+      // A never-shown window otherwise stays visible to Chromium even after
+      // the command cooldown restores background throttling.
+      paintWhenInitiallyHidden: false,
       webPreferences: {
         partition,
         contextIsolation: true,
@@ -546,6 +573,7 @@ export async function startDesktopBrowserBridge(
     win.webContents.on("will-navigate", (e, url) => {
       if (url !== "about:blank" && !webLink(url)) e.preventDefault();
     });
+    win.webContents.on("did-finish-load", () => offscreenFrameReady.delete(win.webContents));
     win.once("closed", () => {
       clearOffscreenCooldown(sessionId);
       activeOffscreenOps.delete(sessionId);
@@ -574,6 +602,7 @@ export async function startDesktopBrowserBridge(
     viewportHeight?: number;
     hash?: string;
   }> => {
+    await offscreenFrameReady.get(wc);
     const quality =
       typeof options?.quality === "number" && Number.isFinite(options.quality)
         ? Math.max(30, Math.min(95, Math.round(options.quality)))
@@ -1264,10 +1293,11 @@ export async function startDesktopBrowserBridge(
             return;
           }
 
-          // Seed an immediate initial frame so static tabs paint instantly before the next compositor commit.
-          void wc
-            .capturePage()
-            .then((img) => {
+          // Seed static tabs unless the subscription already delivered a fresh frame.
+          void Promise.resolve(offscreenFrameReady.get(wc))
+            .then(async () => {
+              if (streamClosed || lastSentAt !== 0 || wc.isDestroyed()) return;
+              const img = await wc.capturePage();
               if (!streamClosed && lastSentAt === 0) emitNativeImage(img);
             })
             .catch(() => {});

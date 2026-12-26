@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
+
 The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
@@ -57,6 +59,8 @@ On Relay, an identity request can specify `Routes.snapshot` or `Routes.events` i
 `CloudBindingStatus.heartbeatFailure` optionally distinguishes a sign-in problem, a temporary network failure and a rejected directory update. `CloudAccountRoutes.localAccess` accepts a local operator’s `CloudLocalSessionRequest` and returns `CloudLocalAccess` without a refresh token, or `null` for a separate session.
 
 With `routes=1`, an authenticated identity response can include `HostProof.tailscale`. Its separate signature covers the Host identity, instance, challenge, grant ID and current HTTPS origin or `null`. The original identity proof remains unchanged. Older clients ignore the extension and older Hosts omit it. Only the operator may request `UpdateDeviceGrant.addTailscale` when the device list offers `canAddTailscale`.
+
+An authenticated `routes=1` proof can also carry `HostProof.lan` for a grant that already allows LAN. A separate signature binds the Host identity and instance, nonce, grant ID and up to eight LAN origins. A signed `null` withdraws previously learned origins. Omission leaves them unchanged, including with older Hosts. The optional `RemoteHostBinding.syncedLanOrigins` tracks this state without changing the grant.
 
 [Release policy](src/release-policy.ts) defines the signed, versioned allowlist shared by release tooling, the supervisor and Workbench. Consumers supply the installed version, channel, platform and local rollout bucket. A verified policy has no authority to change permissions. Clients built with the policy key verify against the same pinned public key as the publisher. A fresh signature is required before an update handoff.
 
@@ -210,3 +214,15 @@ Studio validates source intervals, layout and requests in `src/studio.ts`. Sourc
 The preview and renderer share Studio framing, backdrop and continuous zoom parameters. Optional focus end coordinates support a pan within a zoom interval.
 
 The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts`. Cursor appearance, smoothing and idle hiding are optional timeline fields. Existing timelines keep their original behavior when these fields are absent.
+
+## Configuration contracts
+
+`settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
+
+The operator views `SessionIdentity` and `LibraryConsumers` distinguish a proposed account from a lease and a recorded adoption from a future assignment. `PluginImpact` carries an opaque review version. `McpHealthReport` keeps the observed tool list separate from the enabled subset. An unknown enabled subset is nullable. The optional `LibraryEntry.serverRedacted` marks a partial, read-only projection of protected connection settings. `McpLoginStatus` exposes the flow ID, state and expiry only.
+
+The `AccountChange` contract distinguishes resolution from a reviewed binding or pool edit. `AccountImpact` reports affected scopes, fallback bindings and active lease references. The version binds the proposal to the Host and the relevant records. `selectExecutorBinding` uses workspace, project and executor scope in that order. Session overrides take precedence at launch.
+
+Use `agentPreferenceOperation` to check action eligibility before applying the Host's live authorization rules. `ComposioOAuthInput` and `ComposioApiKeyInput` share assignment validation. `AccountReadback` distinguishes observed, mismatched and unknown native outcomes. `AccountImpact` separates identity changes, launch settings and active leases.
+
+`SkillFileChange` distinguishes preview (omit `expectedHash`), creation (write with `null`) and replacement or deletion (supply the reviewed hash). `SkillFileResult` reports the previous and current hashes, byte count and outcome without including the file contents.

@@ -23,7 +23,13 @@ import {
   shortenIdentifier,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { defaultRangeExtractor, elementScroll, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  elementScroll,
+  observeElementOffset,
+  useVirtualizer,
+  type VirtualItem,
+} from "@tanstack/react-virtual";
 import {
   type CSSProperties,
   memo,
@@ -56,6 +62,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { observeReadingOffset } from "../ui/virtual-scroll.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { JumpToLatest } from "../workbench/JumpToLatest.tsx";
 import { openWebLink } from "../workbench/model/web-links.ts";
@@ -1046,6 +1053,7 @@ interface StreamItemsCache {
   messages: readonly CompanionPublicMessage[];
   items: VirtualStreamItem[];
   messageItemIndexes: number[];
+  getItemKey: (index: number) => string | number;
 }
 
 interface LinkedDelegationsCacheEntry {
@@ -1125,7 +1133,7 @@ function buildStreamItems(messages: readonly CompanionPublicMessage[]): StreamIt
     messageItemIndexes[i] = items.length;
     items.push(buildMessageVirtualItem(messages, i));
   }
-  return { messages, items, messageItemIndexes };
+  return { messages, items, messageItemIndexes, getItemKey: (index) => items[index]?.key ?? index };
 }
 
 function patchTailMessage(
@@ -1136,7 +1144,8 @@ function patchTailMessage(
   if (lastIndex < 0 || cache.messages.length !== messages.length) return null;
   const previousTail = cache.messages[lastIndex];
   const nextTail = messages[lastIndex];
-  if (!previousTail || !nextTail || previousTail === nextTail) return null;
+  if (!previousTail || !nextTail || previousTail === nextTail || previousTail.messageId !== nextTail.messageId)
+    return null;
   if (lastIndex > 0 && cache.messages[lastIndex - 1] !== messages[lastIndex - 1]) return null;
   if (dayKey(previousTail.createdAt) !== dayKey(nextTail.createdAt)) return null;
   const itemIndex = cache.messageItemIndexes[lastIndex];
@@ -1149,7 +1158,9 @@ function patchTailMessage(
       nextItems[previousItemIndex] = buildMessageVirtualItem(messages, lastIndex - 1);
     }
   }
-  return { messages, items: nextItems, messageItemIndexes: cache.messageItemIndexes };
+  // A text delta leaves every key intact. Changing the key function makes
+  // the virtualizer discard measurements for the entire window.
+  return { ...cache, messages, items: nextItems };
 }
 
 function appendTailMessage(
@@ -1173,7 +1184,7 @@ function appendTailMessage(
   }
   const messageItemIndexes = [...cache.messageItemIndexes, nextItems.length];
   nextItems.push(buildMessageVirtualItem(messages, messages.length - 1));
-  return { messages, items: nextItems, messageItemIndexes };
+  return { messages, items: nextItems, messageItemIndexes, getItemKey: (index) => nextItems[index]?.key ?? index };
 }
 
 function StreamDots() {
@@ -1505,6 +1516,7 @@ export const CompanionStream = memo(function CompanionStream({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewportBucket, setViewportBucket] = useState("wide");
+  const viewportWidth = useRef(0);
   const autoReadDoneRef = useRef<Set<string>>(new Set());
   const mountHighWaterRef = useRef<{ companionId: string; seeded: boolean; maxSeq: number }>({
     companionId: companion.companionId,
@@ -1541,7 +1553,10 @@ export const CompanionStream = memo(function CompanionStream({
     if (!el || typeof ResizeObserver === "undefined") return;
     const update = () => {
       const tier = document.documentElement.dataset.tier || "wide";
-      const bucket = `${tier}:${Math.max(1, Math.round(el.clientWidth / 160))}`;
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      viewportWidth.current = width;
+      const bucket = `${tier}:${Math.max(1, Math.round(width / 160))}`;
       setViewportBucket(bucket);
     };
     update();
@@ -1559,14 +1574,14 @@ export const CompanionStream = memo(function CompanionStream({
   }, [messages, outbox]);
 
   const streamItemsCacheRef = useRef<StreamItemsCache | null>(null);
-  const items = useMemo<VirtualStreamItem[]>(() => {
+  const { items, getItemKey } = useMemo(() => {
     const previous = streamItemsCacheRef.current;
     const next =
       (previous && patchTailMessage(previous, messages)) ??
       (previous && appendTailMessage(previous, messages)) ??
       buildStreamItems(messages);
     streamItemsCacheRef.current = next;
-    return next.items;
+    return next;
   }, [messages]);
 
   const tabHidden = useTabHidden();
@@ -1681,8 +1696,7 @@ export const CompanionStream = memo(function CompanionStream({
       if (item.kind === "date") return 38;
       const cached = ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
       if (cached) return cached;
-      const w =
-        scrollRef.current?.clientWidth || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
+      const w = viewportWidth.current || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
       const lineW = Math.max(200, Math.min(680, w - 48));
       const text = item.message.text;
       const sampleLen = Math.min(text.length, 200);
@@ -1744,7 +1758,8 @@ export const CompanionStream = memo(function CompanionStream({
   const virtualizer = useVirtualizer({
     count: items.length,
     getScrollElement: () => (tabHidden ? null : scrollRef.current),
-    getItemKey: (index) => items[index]?.key ?? index,
+    getItemKey,
+    observeElementOffset: following ? observeElementOffset : observeReadingOffset,
     measureElement: (el, entry, instance) => {
       const zoom = cssZoomRef.current || 1;
       let h: number;

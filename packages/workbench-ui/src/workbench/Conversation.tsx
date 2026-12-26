@@ -2210,17 +2210,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) < 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (Math.abs(e.deltaY) <= 4 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (el.dataset.restoringAnchor === "true" || el.dataset.prependSettling === "true") return;
-      if (canNestedScrollConsumeY(e.target, el, e.deltaY)) return;
+      // Scroll tracking already checks nested elements. Only repeat those
+      // layout reads here when a gesture could actually request another page.
+      const { canLoadOlder, canLoadNewer } = autoPagingRef.current;
+      const older = e.deltaY < 0;
+      if (older ? !canLoadOlder : !canLoadNewer) return;
       const ch = el.clientHeight;
       if (ch <= 0) return;
-      const maxTop = Math.max(0, el.scrollHeight - ch);
-      if (e.deltaY < -4 && el.scrollTop <= WHEEL_LOAD_EDGE_PX) {
-        triggerOlder();
-      } else if (e.deltaY > 4 && maxTop - el.scrollTop <= WHEEL_LOAD_EDGE_PX) {
-        triggerNewer();
-      }
+      const distance = older ? el.scrollTop : Math.max(0, el.scrollHeight - ch) - el.scrollTop;
+      if (distance > WHEEL_LOAD_EDGE_PX || canNestedScrollConsumeY(e.target, el, e.deltaY)) return;
+      if (older) triggerOlder();
+      else triggerNewer();
     };
 
     // Touch overscroll pull-to-load at the very top of a conversation on mobile / Web H5

@@ -1133,6 +1133,7 @@ export function RemoteAccessCard() {
 
       {client.getRemoteAccess ? (
         <SetSection
+          setting="remoteAccess.title"
           title={t("remoteAccess.title")}
           tip={t("remoteAccess.tip")}
           actions={
