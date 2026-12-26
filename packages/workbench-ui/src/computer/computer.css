@@ -1963,7 +1963,7 @@ button.comp-hud-stop {
 .comp-live-return .i {
   flex: none;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .comp-live-return:hover {
     background: var(--hover);
   }
