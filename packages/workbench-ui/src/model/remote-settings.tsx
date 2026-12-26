@@ -406,18 +406,21 @@ export function windowHandler(api: ShellApi, client: HostClient, signal: AbortSi
       const shortcut = q.items.find((i) => i.key === "desktop.quickEntryShortcut")?.value;
       const nativeStatus = desktop ? await api.platform.desktop?.inspectPreferences?.(shortcut) : undefined;
       const defaults = desktop
-        ? (nativeStatus?.defaults ?? {
+        ? {
             closeToTray: true,
             quickEntryShortcut: isMacPlatform() ? "Option+Space" : "Ctrl+Alt+Space",
             updateChannel: "stable",
-            silentHostPatches: true,
             launchAtLogin: false,
             keepAwakeMode: "off",
             autoUpgradeLocalHost: true,
             updateMode: "auto",
-          })
+            ...nativeStatus?.defaults,
+            // Legacy and development profiles can expose the switch without opting in by default.
+            silentHostPatches: nativeStatus?.defaults.silentHostPatches ?? false,
+          }
         : defaultBrowserSettings();
-      const nativeSignature = (s: typeof nativeStatus) => s && [s.launchAtLogin, s.quickEntryShortcut, s.channelLocked];
+      const nativeSignature = (s: typeof nativeStatus) =>
+        s && [s.launchAtLogin, s.quickEntryShortcut, s.channelLocked, s.defaults];
       const signature = JSON.stringify([current, nativeSignature(nativeStatus)]);
       const previousVersion = externalVersions.get(prefix);
       const externalVersion = previousVersion?.signature === signature ? previousVersion.version : newCommandId();
@@ -429,7 +432,7 @@ export function windowHandler(api: ShellApi, client: HostClient, signal: AbortSi
         const f = preferenceIndex.get(item.key);
         if (!f || (agent && f.operator)) return { result: "human_only" };
         const key = f.path;
-        if (!Object.hasOwn(current, key)) {
+        if (!Object.hasOwn(current, key) || Reflect.get(current, key) === undefined) {
           if (q.catalog && q.action === "get") continue;
           return { result: "unsupported" };
         }

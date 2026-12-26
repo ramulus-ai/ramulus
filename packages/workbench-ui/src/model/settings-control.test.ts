@@ -340,6 +340,42 @@ it("checks the OS grant again after the prompt and invalidates an earlier permis
     resources: [{ id: "camera", value: "granted" }],
   });
 });
+it("returns a valid desktop catalog when the shell omits the silent patch default", async () => {
+  const { api, call } = setup(null);
+  const defaults = { closeToTray: true, autoUpgradeLocalHost: true };
+  const current: typeof defaults & { silentHostPatches?: boolean } = { ...defaults, silentHostPatches: false };
+  const setPreferences = vi.fn();
+  Object.assign(api.platform, {
+    kind: "desktop",
+    desktop: {
+      getPreferences: async () => ({ ...current }),
+      inspectPreferences: async () => ({ defaults }),
+      setPreferences,
+    },
+  });
+  const item = { key: "desktop.silentHostPatches" };
+  const catalog: SettingsQuery = {
+    target: "x",
+    action: "get",
+    catalog: true,
+    items: [{ key: "desktop.closeToTray" }, item],
+  };
+  const read = async () => SettingsReply.parse(JSON.parse(JSON.stringify(await call(catalog))));
+  expect((await read()).changes).toMatchObject([
+    { key: "desktop.closeToTray", default: true },
+    { ...item, stored: false, effective: false, default: false },
+  ]);
+  const reset: SettingsQuery = { target: "x", action: "reset", items: [item] };
+  const previous = await call(reset);
+  expect(previous.result).toBe("unchanged");
+  Object.assign(defaults, { silentHostPatches: true });
+  expect((await call({ ...reset, version: previous.version }, "stale")).result).toBe("command_conflict");
+  expect(await call(reset)).toMatchObject({ result: "preview", changes: [{ stored: true, default: true }] });
+  delete current.silentHostPatches;
+  expect((await read()).changes).toMatchObject([{ key: "desktop.closeToTray" }]);
+  expect((await call(reset)).result).toBe("unsupported");
+  expect(setPreferences).not.toHaveBeenCalled();
+});
 it("distinguishes saved desktop values from OS registration and a locked channel", async () => {
   const { api, call, confirm } = setup(null);
   const prefs = {
