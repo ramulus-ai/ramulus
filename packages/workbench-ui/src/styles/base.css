@@ -1593,7 +1593,8 @@ code {
     border-color: transparent;
   }
 }
-.btn.ghost {
+.btn.ghost,
+.btn.page-load:has(> .loading-dots) {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -1646,6 +1647,18 @@ code {
 .btn:disabled,
 .btn[aria-disabled="true"] {
   opacity: 0.5;
+}
+/* Pagination stays the same size even while the localized label is hidden. */
+.btn.page-load[aria-busy="true"] {
+  position: relative;
+  opacity: 1;
+  cursor: wait;
+}
+.btn.page-load:has(> .loading-dots) > :not(.loading-dots) {
+  visibility: hidden;
+}
+.btn.page-load > .loading-dots {
+  position: absolute;
 }
 .btn.pending {
   pointer-events: none;
@@ -3774,6 +3787,10 @@ fieldset {
   border-color: color-mix(in oklab, var(--border) 80%, transparent);
   background: color-mix(in oklab, var(--text) 3.5%, var(--raised));
 }
+.pal-search-wrap > .spin {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
+}
 .pal-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -4812,9 +4829,7 @@ fieldset {
 /* Keep one icon column across mixed actions. Center it against the whole
    label and description, even when the copy wraps or a shortcut follows. */
 :where(.mi.opt, .m-body:has(> .mi:is(.opt, .has-preview)) > .mi) > .mi-icon-slot {
-  --mi-icon-slot-size: 32px;
-  border-radius: var(--radius-nav);
-  background: color-mix(in oklab, currentColor 6%, transparent);
+  --mi-icon-slot-size: 24px;
   & > .i {
     width: var(--icon-md);
     height: var(--icon-md);

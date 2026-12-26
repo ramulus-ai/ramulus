@@ -1,6 +1,7 @@
 // Guided creation & multi-source import dialogs (DESIGN.md Interaction surfaces).
 // Supports local multi-folder pick, bounded root-folder scanning (3 strategies),
 // GitHub / Git URL cloning, new folder/Git init, target-Host selection, and cross-Host linking.
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./creation-dialogs.css";
 import { findGitCloneProgress, type HostSourceSummary, newCommandId } from "@ramulus/client";
 import {
@@ -20,6 +21,8 @@ import { useHostLabels } from "../host/display-names.ts";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
+import { nativeCliLinks } from "../native-cli-links.ts";
+import { openExternalUrl } from "../platform-io.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { useUi } from "../state/ui-store.ts";
 import { CloneProgressCard } from "../ui/CloneProgressCard.tsx";
@@ -2319,8 +2322,7 @@ function AddWorkspaceDialog({
 
                 {ghState.loading ? (
                   <div className="ws-gh-loading">
-                    <span className="spin" />
-                    <span>{t("create.clone.ghLoading")}</span>
+                    <SurfacePending variant="lines" labelKey="create.clone.ghLoading" />
                   </div>
                 ) : ghState.data?.available ? (
                   <div className="gh-repo-picker">
@@ -2366,7 +2368,16 @@ function AddWorkspaceDialog({
                     </div>
                   </div>
                 ) : (
-                  <span className="help">{t("create.clone.ghUnavailable")}</span>
+                  <span className="help">
+                    {t("create.clone.ghUnavailable")}{" "}
+                    <button
+                      type="button"
+                      className="btn xs"
+                      onClick={() => openExternalUrl(nativeCliLinks.gh, api.platform)}
+                    >
+                      {t("nativeCli.gh")} <Icon name="externalLink" cls="xs" />
+                    </button>
+                  </span>
                 )}
 
                 <Disclosure

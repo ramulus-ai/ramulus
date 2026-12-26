@@ -23,6 +23,7 @@ const BUILTIN_SKILL_SLUGS = new Set([
   "ramulus-computer",
   "ramulus-computer-live",
   "ramulus-video-studio",
+  "ramulus-native-cli",
   "ramulus-orchestration",
   "ramulus-worktree",
   "ramulus-spec",
@@ -30,6 +31,7 @@ const BUILTIN_SKILL_SLUGS = new Set([
   "ramulus-workspace-ops",
   "ramulus-history",
   "ramulus-library",
+  "ramulus-settings",
   "ramulus-core",
   "ramulus-help",
 ]);

@@ -30,9 +30,11 @@ import type { DestDef, PaletteItem, TabInfo } from "../shell/types.ts";
 import { activeKey, allKeys, findPane } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
+import { locateConversation, workbenchView } from "../state/workbench-view.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import {
   agentMenuItems,
   archiveBlockReason,
@@ -47,8 +49,10 @@ import {
   terminalMenuItems,
   toggleArchive,
 } from "./actions.tsx";
+import { deviceHostKey, tabletDevice } from "./device-selection.ts";
 import {
   agentKey,
+  devicesKey,
   diffTarget,
   FLEX_TYPES,
   keyArg,
@@ -65,6 +69,7 @@ import {
   ComputerTabView,
   ContextInspector,
   Conversation,
+  DevicesView,
   DiffView,
   FileView,
   GoalEditorView,
@@ -88,7 +93,6 @@ import {
   computerSessionTitle,
   terminalSessionTitle,
 } from "./model/runtime-sessions.ts";
-import { workspaceStudio } from "./model/studio-entry.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
 
@@ -209,6 +213,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
   const termRuntime = useTerminalRuntime(type === "term" ? arg : null);
+  const deviceTab = useUi((s) => (type === "devices" ? s.deviceTabs[key] : undefined));
   const browserTab = useUi((s) => (type === "browser" ? s.browsers[key] : undefined));
   const hostBrowser = useHostTree((s) =>
     type === "browser" ? s.browserSessions?.find((sess) => sess.id === arg) : undefined,
@@ -290,6 +295,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         const tipParts = [agent.title, agentWs?.branch || agentWs?.name, remoteTag].filter(Boolean);
         return {
           title: agent.title,
+          location: rawBadge || agentWs?.branch || agentWs?.name,
           ...(rawBadge ? { badge: rawBadge } : {}),
           ...(tipParts.length > 1 ? { tip: tipParts.join(" · ") } : {}),
           mark: <AgentMark agent={agent} label={label.mark(agent)} stateLabel={label.state(agent)} />,
@@ -536,6 +542,13 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           : {}),
       };
     }
+    case "devices":
+      return {
+        title:
+          deviceTab?.device.name ??
+          t(key === devicesKey(deviceHostKey(key)) ? "mobileTools.title" : "mobileTools.choose"),
+        icon: deviceTab && tabletDevice(deviceTab.device) ? "tablet" : "phone",
+      };
     case "computer": {
       const compTitle = computerSession ? computerSessionTitle(computerSession, t("tab.computer")) : t("tab.computer");
       const compTip = [compTitle, sessionOwnerTitle ? t("sessions.ownerBy", { name: sessionOwnerTitle }) : null]
@@ -620,7 +633,7 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
         <Suspense
           fallback={
             <div className="term term-loading" role="status">
-              {t("term.starting")}
+              <SurfacePending variant="inline" labelKey="term.starting" />
             </div>
           }
         >
@@ -629,6 +642,10 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
       );
     case "browser":
       return <BrowserView tabKey={tabKey} hidden={!!hidden} paneId={paneId} />;
+    case "devices":
+      return (
+        <DevicesView key={tabKey} tabKey={tabKey} hostKey={deviceHostKey(tabKey)} hidden={!!hidden} paneId={paneId} />
+      );
     case "computer":
       return <ComputerTabView sessionId={arg} hidden={!!hidden} paneId={paneId} />;
     case "context": {
@@ -664,6 +681,7 @@ export function workbenchTabSlotFamily(key: string): string | null {
 
 function Crumb({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
+  const tier = useFormTier();
   const t = useT();
   const executors = useHostTree((s) => s.executors);
   useEffect(() => {
@@ -710,6 +728,24 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   const wsPathTip = formatWorkspacePath(ws.path) || ws.path;
   const hideDupWsAvatar = crumb.duplicateWorkspaceAvatar && !crumb.foldBranchIntoWorkspace;
   const revealWs = () => {
+    if (tier !== "mobile" && workbenchView(api.ui.getState()) === "threads") {
+      if (keyType(tabKey) === "agent") {
+        locateConversation(api.ui, tier === "medium-sheet");
+        return;
+      }
+      if (project) {
+        api.ui.getState().set((s) => ({
+          ...(tier === "medium-sheet"
+            ? { sheet: true, rightSheet: false }
+            : { left: true, dockPriority: "left" as const }),
+          open: { ...s.open, [`threads:p:${project.id}`]: true },
+        }));
+        requestAnimationFrame(() =>
+          document.querySelector<HTMLElement>(`.sbb .row[data-node="p:${CSS.escape(project.id)}"]`)?.focus(),
+        );
+        return;
+      }
+    }
     api.ui.getState().set((s) => ({
       left: true,
       sheet: true,
@@ -970,7 +1006,8 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
   const t = useT();
   const tier = useFormTier();
-  const hideInlineArchive = tier === "mobile" || tier === "medium-sheet";
+  const view = useUi((s) => (tier === "mobile" ? s.prefs.mobileWorkbenchView : workbenchView(s)));
+  const showInlineArchive = view === "threads" || (tier !== "mobile" && tier !== "medium-sheet");
   const archiveKbd = useShortcutChord("archive-agent");
   const agent = useStableAgent(tabKey && keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);
   const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
@@ -984,7 +1021,7 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
     archiveWhy || (archiveWillStop ? `${archiveLabel} · ${t("agent.archiveSubActive")}` : archiveLabel);
   return (
     <>
-      {!hideInlineArchive ? (
+      {showInlineArchive ? (
         <button
           type="button"
           className="ibtn"
@@ -1007,7 +1044,10 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
         aria-label={t("agent.actions")}
         aria-haspopup="menu"
         onClick={(e) =>
-          api.overlays.menu(e.currentTarget, agentMenuItems(api, agent, { surface: "topbar" }), { align: "end" })
+          api.overlays.menu(e.currentTarget, agentMenuItems(api, agent, { surface: "topbar" }), {
+            align: "end",
+            toggle: true,
+          })
         }
       >
         <Icon name="more" cls="sm" />
@@ -1231,12 +1271,8 @@ export function workbenchDest(): DestDef {
       },
       newTabItems: (api: ShellApi, paneId: string) => {
         const t = api.t;
-        const ui = api.ui.getState();
-        const shortcuts = ui.prefs.shortcuts;
-        const pane = findPane(api.group(ui, "workbench"), paneId);
-        const key = pane?.tabs[pane.act];
-        const workspace = (key && wsOfKey(key, api.host.getState(), ui)) || ui.ws;
-        const studio = workspaceStudio(api, workspace, key && keyType(key) === "agent" ? keyArg(key) : undefined);
+        const shortcuts = api.ui.getState().prefs.shortcuts;
+        // Also used by the phone tab switcher. Each action opens content in this pane.
         return [
           {
             label: t("wb.newAgent"),
@@ -1255,7 +1291,22 @@ export function workbenchDest(): DestDef {
             icon: "monitor",
             run: () => void import("../computer/ComputerWizard.tsx").then((m) => m.openComputerWizard(api, { paneId })),
           },
-          ...(studio ? [studio] : []),
+          {
+            label: t("mobileTools.title"),
+            icon: "phone",
+            run: () => {
+              const ui = api.ui.getState();
+              const pane = findPane(api.group(ui, "workbench"), paneId);
+              const key = pane?.tabs[pane.act];
+              const host = api.host.getState();
+              const workspace = (key && wsOfKey(key, host, ui)) || ui.ws;
+              const source = workspace ? api.host.directory?.sourceForWorkspace(workspace) : null;
+              api.openTab(devicesKey(source?.key ?? host.hostSources?.[0]?.key ?? "local"), {
+                paneId,
+                dest: "workbench",
+              });
+            },
+          },
           {
             label: t("wb.newTerminal"),
             icon: "term",
@@ -1268,20 +1319,6 @@ export function workbenchDest(): DestDef {
             icon: "file",
             kbd: primaryChord("quick-open", shortcuts),
             run: () => api.openPalette("file", { paneId }),
-          },
-          { label: t("wb.viewChanges"), icon: "commit", run: () => api.setRtab("changes") },
-          { sep: true },
-          {
-            label: t("wb.newProject"),
-            icon: "tree",
-            kbd: primaryChord("new-project", shortcuts),
-            run: () => api.actions.createProject(),
-          },
-          {
-            label: t("wb.openFolder"),
-            icon: "folder",
-            kbd: primaryChord("open-folder", shortcuts),
-            run: () => api.actions.addWorkspace(),
           },
         ];
       },

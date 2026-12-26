@@ -39,9 +39,84 @@
   top: calc(10px + var(--sat-eff));
 }
 
+/* Reserve the top edge for the expanded controls so remote title bars and
+   menus remain clickable. Tucking the HUD or entering immersion returns it. */
+.comp-viewer-head {
+  flex: none;
+  min-width: 0;
+}
+.comp-viewer-head:not([data-overlay]) .comp-stage-top-stack {
+  position: relative;
+  inset: auto;
+  padding: 6px 8px 0;
+}
+.comp-viewer-head:not([data-overlay]) :is(.comp-l1-bar, .comp-mob-pill) {
+  border-radius: var(--radius-pill);
+  box-shadow: var(--glass-pill-shadow);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.comp-viewer-head[data-overlay] {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 16;
+}
+.comp-viewer-zoom {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  display: flex;
+  z-index: 13;
+}
+.comp-viewer-zoom .viewer-zoom {
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  box-shadow: var(--glass-pill-shadow);
+}
+.comp-tab[data-touch-input="true"] .comp-viewer-zoom {
+  bottom: var(--comp-viewer-bottom);
+  right: 50%;
+  transform: translateX(50%);
+}
+.comp-stage-frame:has(.comp-viewer-zoom) .comp-stage-telemetry > span:not(.comp-status-dot) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.comp-stage-frame:has(.viewer-pan-surface) .comp-observe-hint {
+  display: none;
+}
+.comp-stage-frame:has(.comp-viewer-zoom) .comp-observe-hint {
+  bottom: calc(68px + var(--sab-eff));
+}
+.comp-tab[data-touch-input="true"] .comp-stage-frame:has(.comp-viewer-zoom) .comp-stage-telemetry {
+  max-width: calc(50% - 111px);
+  overflow: hidden;
+}
+@container comp-viewer (max-width: 620px) {
+  .comp-stage-frame:has(.comp-viewer-zoom) .comp-tel-meta:not(:last-child),
+  .comp-tab[data-touch-layout="false"]
+    .comp-stage-frame:has(.comp-viewer-zoom)
+    .comp-stage-telemetry[data-quiet="true"]
+    .comp-tel-meta {
+    display: none;
+  }
+}
+@container comp-viewer (max-width: 368px) {
+  .comp-stage-frame:has(.comp-viewer-zoom) .comp-stage-telemetry > span:not(.comp-status-dot) {
+    display: none;
+  }
+  .comp-tab[data-touch-input="true"] .comp-viewer-zoom {
+    bottom: calc(52px + var(--comp-viewer-bottom));
+  }
+}
+
 /* ── Desktop & Tablet Collapsible Floating Top HUD ──────────────────────── */
 .comp-hud-top {
-  --comp-hud-target: 28px;
+  --comp-hud-target: 32px;
 
   position: relative;
   width: 100%;
@@ -58,12 +133,12 @@
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   justify-content: center;
   gap: 4px;
   max-width: 100%;
-  padding: 5px 7px;
-  border-radius: var(--radius-composer);
+  padding: 3px 5px;
+  border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pop);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
@@ -100,8 +175,9 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 32px;
-  padding: 0 5px 0 10px;
+  max-width: 100%;
+  min-height: min(42px, calc(var(--comp-hud-target) + 4px));
+  padding: 2px 5px;
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pop);
   border: 1px solid var(--glass-border);
@@ -163,11 +239,29 @@
   transform: scale(0.96);
 }
 
+.comp-hud-notch :is(.comp-hud-notch-expand, .comp-hud-notch-status) {
+  min-width: 0;
+}
+.comp-hud-notch-status > span:not(.comp-status-dot, .comp-rec-pulse) {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .comp-hud-notch-expand {
   color: var(--secondary);
   max-width: 190px;
 }
 
+.comp-chevron-up {
+  rotate: 180deg;
+}
+.comp-hud-tools-sep {
+  flex: none;
+  height: 18px;
+  width: 1px;
+  margin-inline: 4px;
+  background: var(--border);
+}
 .comp-hud-notch-sep {
   width: 1px;
   height: 14px;
@@ -187,6 +281,9 @@
   justify-content: center;
 }
 
+.comp-hud-top .comp-l1-bar :is(.ibtn.sm, .pill)::after {
+  inset: 0;
+}
 .comp-l1-pill {
   height: var(--comp-hud-target);
   background: var(--raised);
@@ -241,11 +338,15 @@
   }
 }
 
-.comp-l1-control {
+.comp-l1-control,
+.comp-mob-pill-mode {
   font-weight: var(--weight-semibold);
+  background: var(--inset);
+  border-color: transparent;
 }
 
-button.comp-l1-control:not(.is-observe, :disabled) {
+button.comp-l1-control:not(.is-observe, :disabled),
+button.comp-mob-pill-mode:not(.is-active, :disabled) {
   background: var(--button);
   border-color: transparent;
   color: var(--button-text);
@@ -253,25 +354,51 @@ button.comp-l1-control:not(.is-observe, :disabled) {
 
 button.comp-l1-stop,
 button.comp-hud-stop {
-  background: transparent;
+  background: color-mix(in oklab, var(--status-error) 10%, var(--raised));
   border-color: transparent;
   color: var(--status-error);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  button.comp-l1-control:not(.is-observe, :disabled):hover {
+  button.comp-l1-control:not(.is-observe, :disabled):hover,
+  button.comp-mob-pill-mode:not(.is-active, :disabled):hover {
     background: var(--btn-primary-hover, color-mix(in oklab, var(--button) 88%, var(--text)));
   }
 
   button.comp-l1-stop:hover:not(:disabled),
   button.comp-hud-stop:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--status-error) 12%, transparent);
+    background: color-mix(in oklab, var(--status-error) 16%, var(--raised));
     color: var(--status-error);
   }
 }
 
+.comp-l1-bar .comp-l1-device {
+  padding-inline: 6px;
+  border-color: transparent;
+  background: transparent;
+  font-weight: var(--weight-medium);
+  min-width: var(--comp-hud-target);
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+.comp-l1-bar .comp-l1-control {
+  padding-inline: 13px;
+  flex: none;
+  max-width: 28cqi;
+}
 .comp-l1-target-label {
-  max-width: 140px;
+  min-width: 0;
+  max-width: min(26cqi, 230px);
+}
+
+:is(.comp-l1-device, .comp-mob-pill-target) .i[data-ic="down"] {
+  color: var(--secondary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .comp-l1-bar .comp-l1-device:hover,
+  .comp-mob-pill-target:hover {
+    background: var(--hover);
+  }
 }
 
 .comp-l1-bar .ibtn.is-on {
@@ -310,16 +437,17 @@ button.comp-hud-stop {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  --comp-mobile-button: 38px;
+  gap: 2px;
   max-width: 100%;
-  height: 36px;
-  padding: 0 5px;
+  min-height: 46px;
+  padding: 3px 5px;
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pop);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  box-shadow: var(--glass-pill-shadow);
   contain: layout style;
   opacity: 1;
   transform: translate3d(0, 0, 0) scale(1);
@@ -343,8 +471,9 @@ button.comp-hud-stop {
     visibility 0s linear 150ms;
 }
 
-.comp-mob-pill[data-handoff="true"] {
-  height: 46px;
+.comp-mob-pill :is(.comp-mob-pill-icon, .comp-handoff-action) {
+  width: var(--comp-mobile-button);
+  height: var(--comp-mobile-button);
 }
 
 .comp-handoff-strip,
@@ -408,13 +537,15 @@ button.comp-hud-stop {
 
 .comp-mob-pill-mode {
   display: inline-flex;
+  justify-content: center;
+  max-width: 34cqi;
+  min-width: 0;
   align-items: center;
   gap: 6px;
-  height: 28px;
-  padding: 0 10px;
+  height: var(--comp-mobile-button);
+  padding: 0 11px;
   border-radius: var(--radius-pill);
   font-size: var(--text-caption);
-  font-weight: 600;
   color: var(--text);
   white-space: nowrap;
   flex: none;
@@ -429,6 +560,10 @@ button.comp-hud-stop {
   flex-shrink: 1;
 }
 
+.comp-mob-pill-mode .comp-status-dot.is-muted,
+.comp-fdock-pill .comp-status-dot.is-muted {
+  display: none;
+}
 .comp-mob-pill-mode.is-active {
   background: var(--selection);
   color: var(--brand-accent);
@@ -441,18 +576,21 @@ button.comp-hud-stop {
 .comp-mob-pill-target {
   display: inline-flex;
   align-items: center;
-  min-width: 0;
-  max-width: 144px;
-  height: 28px;
-  padding: 0 7px;
+  justify-content: center;
+  gap: 5px;
+  min-width: var(--comp-mobile-button);
+  max-width: 200px;
+  height: var(--comp-mobile-button);
+  padding: 0 6px;
   border-radius: var(--radius-pill);
   font-size: var(--text-caption);
-  color: var(--secondary);
+  font-weight: var(--weight-medium);
+  color: var(--text);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.comp-mob-pill[data-handoff="true"] .comp-mob-pill-target {
-  flex: 1 1 0;
+.comp-mob-pill-target .ell {
+  min-width: 0;
 }
 
 .comp-mob-pill-target:active {
@@ -615,10 +753,32 @@ button.comp-hud-stop {
 .comp-banner-copy span {
   font-size: var(--text-caption);
   color: var(--secondary);
+  overflow-wrap: anywhere;
+}
+
+/* Give recovery actions their own row before they squeeze the target name. */
+@container comp-viewer (max-width: 480px) {
+  .comp-banner {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 12px;
+    box-shadow: var(--glass-pill-shadow);
+  }
+  .comp-banner-copy {
+    flex-basis: calc(100% - var(--icon-sm) - 8px);
+  }
+  .comp-banner > .btn {
+    flex: 1 1 110px;
+    min-height: 38px;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
 }
 
 /* ── Full-Bleed Immersive Viewport & Studio Cinema Framing ──────────────── */
 .comp-stage-frame {
+  --comp-viewer-bottom: calc(14px + max(var(--sab-eff), var(--inset-bottom, 0px)));
   position: relative;
   flex: 1;
   min-width: 0;
@@ -1286,7 +1446,8 @@ button.comp-hud-stop {
 
 .comp-fdock-anchor {
   position: absolute;
-  bottom: calc(16px + max(var(--sab-eff), var(--inset-bottom, 0px)));
+  bottom: var(--comp-viewer-bottom);
+  display: flex;
   pointer-events: auto;
   transition:
     transform 280ms var(--ease-spring),
@@ -1328,14 +1489,12 @@ button.comp-hud-stop {
 }
 
 .comp-fdock-pill {
-  height: 40px;
-  padding: 0 12px;
+  height: 44px;
+  padding: 0 10px;
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pop);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  box-shadow: var(--glass-pill-shadow);
   contain: layout style;
   display: inline-flex;
   align-items: center;
@@ -1636,15 +1795,13 @@ button.comp-hud-stop {
   z-index: 12;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  gap: 7px;
+  height: 38px;
+  padding: 0 12px;
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pop);
-  -webkit-backdrop-filter: var(--glass-tip-blur);
-  backdrop-filter: var(--glass-tip-blur);
   border: 1px solid var(--glass-border);
-  box-shadow: var(--glass-highlight);
+  box-shadow: var(--glass-pill-shadow);
   font-size: var(--text-caption);
   color: var(--secondary);
   pointer-events: auto;
@@ -1680,7 +1837,7 @@ button.comp-hud-stop {
 
 .comp-stage-diag-pop {
   position: absolute;
-  bottom: 44px;
+  bottom: 56px;
   left: 12px;
   z-index: 14;
   width: min(356px, calc(100% - 24px));
@@ -1731,7 +1888,8 @@ button.comp-hud-stop {
 }
 
 .comp-tab:is([data-touch-layout="true"], [data-touch-input="true"]) .comp-stage-telemetry {
-  bottom: calc(20px + var(--sab-eff));
+  bottom: var(--comp-viewer-bottom);
+  height: 44px;
   left: calc(var(--sal) + max(12px, var(--corner-bl-x)));
 }
 
@@ -1931,6 +2089,49 @@ button.comp-hud-stop {
 }
 
 /* ── Thread Live Card ───────────────────────────────────────────────────── */
+.comp-live-history {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: var(--text-control);
+}
+.comp-live-history .i {
+  flex: none;
+}
+.comp-live-return {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 6px 14px;
+  gap: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-pill);
+  background: var(--raised);
+  color: var(--brand-accent);
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
+  white-space: nowrap;
+}
+.comp-live-return .ell {
+  min-width: 0;
+  color: var(--text);
+}
+.comp-live-return .i {
+  flex: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-return:hover {
+    background: var(--hover);
+  }
+}
+@media (pointer: coarse) {
+  .comp-live-return {
+    min-height: 44px;
+  }
+}
+
 .comp-live-card {
   border-radius: var(--radius-card);
 }
@@ -2609,6 +2810,8 @@ button.comp-hud-stop {
 }
 
 .comp-stage-col {
+  position: relative;
+  container: comp-viewer / inline-size;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -2681,8 +2884,9 @@ button.comp-hud-stop {
 .comp-hud-notch-exit {
   display: inline-grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: min(36px, var(--comp-hud-target));
+  height: min(36px, var(--comp-hud-target));
+  flex: none;
   border-radius: var(--radius-round);
   color: var(--secondary);
   transition:
@@ -2849,16 +3053,27 @@ button.comp-hud-stop {
   overflow: hidden;
 }
 
-@container comp-pane (max-width: 720px) {
+@container comp-viewer (max-width: 760px) {
   .comp-hud-grip {
     display: none;
   }
   .comp-l1-target-label {
-    max-width: 62px;
+    max-width: 148px;
   }
 }
 
-@container comp-pane (max-width: 530px) {
+@container comp-viewer (max-width: 640px) {
+  .comp-l1-bar {
+    gap: 2px;
+  }
+  .comp-l1-target-label {
+    max-width: 112px;
+  }
+  button.comp-l1-stop {
+    padding-inline: 7px;
+  }
+}
+@container comp-viewer (max-width: 560px) {
   .comp-l1-stop > span {
     display: none;
   }
@@ -2868,6 +3083,36 @@ button.comp-hud-stop {
   }
 }
 
+@container comp-viewer (max-width: 500px) {
+  .comp-l1-bar .comp-l1-device {
+    width: var(--comp-hud-target);
+    padding: 0;
+  }
+  .comp-l1-device > :not(:first-child),
+  .comp-l1-bar .comp-l1-pointer:not(.is-on) {
+    display: none;
+  }
+  .comp-l1-bar .comp-l1-control {
+    padding-inline: 8px;
+  }
+}
+@container comp-viewer (max-width: 414px) {
+  .comp-l1-bar {
+    padding-inline: 3px;
+    gap: 0;
+  }
+  .comp-l1-bar > .ibtn,
+  .comp-l1-bar .comp-l1-stop,
+  .comp-l1-bar .comp-l1-device {
+    --comp-hud-target: clamp(30px, 10.5cqi, 36px);
+    width: var(--comp-hud-target);
+    height: var(--comp-hud-target);
+  }
+  .comp-l1-bar .comp-l1-control {
+    flex-shrink: 1;
+    padding-inline: 6px;
+  }
+}
 /* Tablet & Phone dock touch-mode button accent */
 .comp-fdock-btn.is-mode {
   background: color-mix(in srgb, var(--brand-accent) 12%, var(--raised));
@@ -2922,12 +3167,61 @@ button.comp-hud-stop {
 }
 
 /* ── Phone 1-Tap Emergency Stop Pill (Collapsed Notch + Expanded Bar) ── */
+.comp-mob-peek-wrap[aria-hidden="true"] {
+  display: none;
+}
 .comp-mob-peek-wrap {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
+@container comp-viewer (max-width: 520px) {
+  .comp-mob-pill .comp-mob-stop-pill {
+    width: var(--comp-mobile-button);
+    padding: 0;
+    justify-content: center;
+    flex: none;
+  }
+  .comp-mob-pill .comp-mob-stop-pill > span {
+    display: none;
+  }
+}
+@container comp-viewer (max-width: 430px) {
+  .comp-mob-pill {
+    width: 100%;
+  }
+  .comp-mob-pill-target {
+    container: mobile-target / inline-size;
+    flex: 1 1 140px;
+    overflow: hidden;
+  }
+  .comp-mob-pill .comp-hud-tools-sep {
+    margin-inline: 3px;
+  }
+}
+@container mobile-target (width < 78px) {
+  .comp-mob-pill-target > :not(:first-child) {
+    display: none;
+  }
+}
+@container comp-viewer (max-width: 360px) {
+  .comp-mob-pill {
+    --comp-mobile-button: 34px;
+    gap: 0;
+  }
+  .comp-mob-pill-mode {
+    padding-inline: 8px;
+  }
+  .comp-hud-tools-sep {
+    display: none;
+  }
+}
+.comp-mob-pill .comp-mob-stop-pill {
+  height: var(--comp-mobile-button);
+  border-color: transparent;
+}
 .comp-mob-stop-pill {
   display: inline-flex;
   align-items: center;
@@ -3703,23 +3997,50 @@ button.comp-hud-stop {
   resize: vertical;
 }
 
+/* The form shares a row with the controls. Only feedback needs a full line. */
 .comp-live-task {
-  flex: none;
-  pointer-events: auto;
-  display: grid;
-  gap: 6px;
-  box-sizing: border-box;
-  width: min(460px, 100%);
+  display: contents;
+}
+.comp-live-task-feedback {
+  grid-area: feedback;
   min-width: 0;
-  max-height: min(240px, 38dvh);
+  max-height: min(120px, 18dvh);
   overflow: auto;
-  padding: 10px 12px;
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-composer);
-  background: var(--raised);
-  color: var(--text);
-  box-shadow: var(--elevation-overlay), var(--glass-highlight);
-  animation: comp-live-whisper-in var(--motion-surface) var(--ease-expo);
+  padding: 1px 10px 6px;
+  line-height: 1.45;
+}
+.comp-live-task-feedback:empty {
+  display: none;
+}
+
+.comp-live-options {
+  grid-area: options;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+  gap: 8px;
+  padding-bottom: 6px;
+}
+.comp-live-options > button.pill {
+  flex: none;
+  max-width: 42%;
+  white-space: normal;
+  text-wrap: balance;
+  line-height: 1.25;
+}
+.comp-live-options .comp-live-model {
+  min-width: 0;
+  max-width: 100%;
+}
+.comp-live-options .comp-live-model > .pill {
+  flex: 0 1 auto;
+  max-width: min(46%, 28ch);
+}
+.comp-live-options .pill,
+.comp-live-options .comp-live-model-picker .chip.model {
+  font-size: var(--text-control);
+  min-height: var(--comp-hud-target);
 }
 
 .comp-live-task-head,
@@ -3734,7 +4055,7 @@ button.comp-hud-stop {
 .comp-live-task-head,
 .comp-live-task-info,
 .comp-live-task-error {
-  font-size: var(--text-caption);
+  font-size: var(--text-control);
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
@@ -3743,14 +4064,13 @@ button.comp-hud-stop {
   color: var(--status-error);
 }
 
-.comp-live-task-head .pill {
-  flex: none;
-  max-width: 55%;
+.comp-live-metrics {
+  font-size: var(--text-meta);
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 8px;
+  line-height: 1.55;
 }
-
-.comp-live-metrics,
 .comp-live-timing-list {
-  font-size: var(--text-caption);
   margin: 0;
 }
 .comp-live-timing-list > div {
@@ -3766,6 +4086,8 @@ button.comp-hud-stop {
 }
 
 .comp-live-task-field {
+  grid-area: task;
+  font-size: var(--text-body);
   background: var(--inset);
   padding: 4px 5px 4px 13px;
   border-radius: var(--radius-pill);
@@ -3790,110 +4112,76 @@ button.comp-hud-stop {
   color: var(--secondary);
 }
 
-.comp-live-whisper[aria-expanded="true"] {
-  max-height: min(160px, 19dvh);
-  border-radius: var(--radius-nav);
-  overflow: auto;
-  text-align: start;
-}
-
-.comp-live-whisper[aria-expanded="true"] .comp-live-whisper-text {
-  white-space: pre-wrap;
-  overflow: visible;
-  overflow-wrap: anywhere;
-}
-
-.comp-live-whisper[role="alert"] {
-  color: var(--status-error);
-  border-radius: var(--radius-nav);
-  overflow-wrap: anywhere;
-}
-
 .comp-live-task-field button[type="submit"]:not(:disabled) {
   background: var(--text);
   color: var(--raised);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .comp-live-task {
-    animation: none;
-  }
-}
-
-/* Floating Live Subtitle Whisper Pill (elevated gently above the dock) */
+/* Keep the latest line in view while allowing the reader to scroll back. */
 .comp-live-whisper {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: min(520px, 100%);
-  padding: 6px 13px;
-  border-radius: var(--radius-pill);
-  border: 1px solid color-mix(in oklab, var(--glass-border) 86%, var(--border));
-  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 92%, var(--raised));
-  -webkit-backdrop-filter: var(--glass-live-blur);
-  backdrop-filter: var(--glass-live-blur);
-  box-shadow:
-    0 14px 34px -18px color-mix(in oklab, var(--text) 30%, transparent),
-    var(--glass-highlight);
-  color: var(--text);
-  font-size: var(--text-caption);
-  line-height: 1.35;
-  animation: comp-live-whisper-in var(--motion-surface) var(--ease-expo);
+  grid-area: caption;
+  display: flex;
+  flex-direction: column-reverse;
+  max-height: calc(4lh + 8px);
+  min-width: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  padding: 2px 10px 6px;
+  font-size: var(--text-body);
+  line-height: 1.45;
+  user-select: text;
 }
-
-@keyframes comp-live-whisper-in {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 6px, 0) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-.comp-live-whisper-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-round);
-  background: var(--brand-accent);
+.comp-live-whisper > span {
   flex: none;
 }
-
-.comp-live-whisper-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.comp-live-whisper[role="alert"] {
+  color: var(--status-error);
 }
 
 .comp-live-bar {
   pointer-events: auto;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-areas: "voice status tools" "readout readout readout" "caption caption caption";
+  grid-template-areas:
+    "options options options"
+    "caption caption caption"
+    "feedback feedback feedback"
+    "task task task"
+    "voice status tools"
+    "readout readout readout";
   align-items: center;
-  column-gap: 12px;
-  row-gap: 5px;
-  width: fit-content;
-  min-width: min(100%, 360px);
-  max-width: min(100%, 720px);
+  column-gap: 8px;
+  width: min(100%, 740px);
+  min-width: 0;
   padding: 8px 10px;
   border-radius: var(--radius-composer);
-  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 92%, var(--raised));
-  -webkit-backdrop-filter: var(--glass-live-blur);
-  backdrop-filter: var(--glass-live-blur);
-  border: 1px solid color-mix(in oklab, var(--glass-border) 86%, var(--border));
-  box-shadow:
-    0 18px 44px -22px color-mix(in oklab, var(--text) 34%, transparent),
-    var(--elevation-raised),
-    var(--glass-highlight);
+  background: var(--raised);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--elevation-raised), var(--glass-highlight);
+  color: var(--text);
   contain: layout style;
   transition:
     background var(--motion-surface) var(--ease-standard),
     border-color var(--motion-surface) var(--ease-standard),
     box-shadow var(--motion-surface) var(--ease-standard);
+}
+
+@container comp-pane (min-width: 650px) {
+  .comp-live-bar:has(.comp-live-task) {
+    grid-template-columns: auto fit-content(28%) minmax(0, 1fr) auto;
+    grid-template-areas:
+      "options options options options"
+      "caption caption caption caption"
+      "feedback feedback feedback feedback"
+      "voice status task tools"
+      "readout readout readout readout";
+  }
+}
+@container comp-pane (width < 650px) {
+  .comp-live-task-field {
+    margin-bottom: 6px;
+  }
 }
 
 .comp-live-control-group {
@@ -3930,7 +4218,7 @@ button.comp-hud-stop {
 
 .comp-live-bar[data-voice-state="listening"] {
   border-color: color-mix(in oklab, var(--brand-accent) 38%, var(--glass-border));
-  background: var(--glass-sheen-pop), color-mix(in oklab, var(--brand-accent) 9%, var(--raised));
+  background: color-mix(in oklab, var(--brand-accent) 9%, var(--raised));
   box-shadow:
     0 16px 38px -18px color-mix(in oklab, var(--brand-accent) 42%, transparent),
     var(--glass-highlight);
@@ -3939,35 +4227,6 @@ button.comp-hud-stop {
 .comp-live-bar[data-voice-state="starting"],
 .comp-live-bar[data-voice-state="transcribing"] {
   border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--glass-border));
-}
-
-:root[data-appearance="dark"] .comp-live-whisper {
-  background: var(--glass-sheen-pop), color-mix(in oklab, var(--glass-pop) 82%, var(--raised));
-  box-shadow:
-    0 18px 44px -12px rgba(0, 0, 0, 0.52),
-    0 2px 10px -2px rgba(0, 0, 0, 0.28),
-    var(--glass-highlight);
-}
-
-/* Collapse floating glass cleanly under reduced transparency, radial theme transition, or resize drags */
-@media (prefers-reduced-transparency: reduce) {
-  .comp-live-bar,
-  .comp-live-whisper {
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-    background: var(--raised);
-  }
-}
-
-:root[data-native-reduced-transparency="true"] .comp-live-bar,
-:root[data-native-reduced-transparency="true"] .comp-live-whisper,
-:root[data-theme-transition="radial"] .comp-live-bar,
-:root[data-theme-transition="radial"] .comp-live-whisper,
-:root.is-shell-resizing .comp-live-bar,
-:root.is-shell-resizing .comp-live-whisper {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: var(--raised);
 }
 
 .comp-live-orb {
@@ -3998,18 +4257,15 @@ button.comp-hud-stop {
 
 .comp-live-voice-readout {
   grid-area: readout;
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: 7px;
   min-width: 0;
-  width: 100%;
-  max-width: none;
   padding: 5px 8px 1px;
-  border-top: 1px solid var(--hairline);
-  color: var(--text);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  color: var(--secondary);
+  font-size: var(--text-control);
+  line-height: 1.45;
 }
 
 .comp-live-voice-dot {
@@ -4021,60 +4277,38 @@ button.comp-hud-stop {
   flex: none;
 }
 
-.comp-live-sep {
-  display: none;
-}
-
-.comp-live-realtime {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  max-width: 220px;
-  padding: 0 5px;
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-
-.comp-live-realtime-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: var(--radius-round);
-  background: var(--status-accepted);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--status-accepted) 12%, transparent);
-  flex: none;
-}
-
+.comp-live-status,
 .comp-live-status-button {
   display: inline-flex;
   align-items: center;
   gap: 7px;
   min-width: 0;
-  min-height: 34px;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font-size: var(--text-caption);
-  font-weight: var(--weight-semibold);
-  white-space: nowrap;
-  text-align: start;
+  max-width: 100%;
+  padding-inline: 4px;
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
 }
-
-.comp-live-status-button .comp-live-engine-state {
-  overflow: hidden;
+.comp-live-engine-state {
   text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
 }
-
-.comp-live-status-button > .i {
-  color: var(--secondary);
-  transition: transform var(--motion-feedback) var(--ease-standard);
+.comp-live-status-button.is-resume {
+  padding: 0 10px;
+  min-height: max(34px, var(--comp-hud-target));
+  border: 0;
+  background: var(--inset);
+  border-radius: var(--radius-pill);
+  color: var(--brand-accent);
 }
-
-.comp-live-status-button[aria-expanded="true"] > .i {
-  transform: rotate(90deg);
+.comp-live-status-button.is-resume > .i {
+  flex: none;
+}
+.comp-live-status-button.is-resume > .ell {
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -4104,12 +4338,6 @@ button.comp-hud-stop {
   font-size: var(--text-micro);
   font-weight: var(--weight-semibold);
   white-space: nowrap;
-}
-
-.comp-live-status-pill.is-preempted {
-  background: color-mix(in oklab, var(--status-attention) 16%, var(--raised));
-  color: var(--status-attention);
-  border: 1px solid color-mix(in oklab, var(--status-attention) 40%, transparent);
 }
 
 .comp-live-status-pill.is-barge {
@@ -4176,7 +4404,7 @@ button.comp-hud-stop {
   border: 1px solid var(--border);
   background: var(--raised);
   color: var(--text);
-  font-size: var(--text-caption);
+  font-size: var(--text-control);
   font-weight: var(--weight-medium);
   white-space: nowrap;
   transition:
@@ -4215,8 +4443,8 @@ button.comp-hud-stop {
     color: var(--text);
   }
   .comp-live-action-btn.is-loop-stop:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--status-error) 88%, var(--text));
-    border-color: transparent;
+    background: color-mix(in oklab, var(--status-error) 18%, var(--raised));
+    border-color: var(--status-error);
   }
   .comp-live-icon-btn:hover:not(:disabled) {
     background: var(--hover);
@@ -4234,14 +4462,10 @@ button.comp-hud-stop {
   .comp-live-bar {
     border-radius: var(--radius-composer);
     padding: 6px 8px;
-    gap: 5px;
+    column-gap: 5px;
   }
-  .comp-live-sep,
   .comp-live-background-label {
     display: none;
-  }
-  .comp-live-realtime {
-    max-width: 150px;
   }
   .comp-live-bar .comp-live-action-btn.is-ghost {
     width: 30px;
@@ -4252,6 +4476,9 @@ button.comp-hud-stop {
 }
 
 @media (pointer: coarse) {
+  .comp-live-dock-anchor {
+    --comp-hud-target: 44px;
+  }
   .comp-live-status-button,
   .comp-live-action-btn {
     min-height: 44px;
@@ -4265,6 +4492,10 @@ button.comp-hud-stop {
   }
 }
 
+:root[data-pointer="coarse"] .comp-live-dock-anchor,
+.comp-live-dock-anchor[data-touch="true"] {
+  --comp-hud-target: 44px;
+}
 :is(:root[data-pointer="coarse"], .comp-live-dock-anchor[data-touch="true"])
   :is(.comp-live-action-btn, .comp-live-status-button) {
   min-height: 44px;
@@ -4287,6 +4518,12 @@ button.comp-hud-stop {
   justify-content: center;
 }
 
+@media (max-height: 500px) {
+  .comp-live-whisper {
+    max-height: calc(2lh + 8px);
+  }
+}
+
 @media (max-height: 680px) {
   .comp-live-dock-anchor {
     margin-block: 0 calc(6px + max(var(--sab-eff, 0px), var(--inset-bottom, 0px)));
@@ -4294,7 +4531,7 @@ button.comp-hud-stop {
   }
   .comp-live-bar {
     padding: 4px 7px;
-    gap: 5px;
+    column-gap: 5px;
   }
 }
 
@@ -4326,42 +4563,6 @@ button.comp-hud-stop {
   border: 1px solid var(--hairline);
   background: var(--surface);
 }
-.comp-live-dock-anchor:has(> .comp-live-task) {
-  width: min(560px, calc(100% - 20px - var(--sal, 0px) - var(--sar, 0px)));
-  gap: 0;
-  background: var(--raised);
-  border: 1px solid var(--glass-border);
-  box-shadow: var(--elevation-raised), var(--glass-highlight);
-  border-radius: var(--radius-composer);
-}
-.comp-live-dock-anchor:has(> .comp-live-task) > :is(.comp-live-bar, .comp-live-task, .comp-live-whisper) {
-  background: transparent;
-  backdrop-filter: none;
-  border: none;
-  box-shadow: none;
-}
-.comp-live-dock-anchor > .comp-live-task {
-  width: 100%;
-  padding: 10px 12px 6px;
-  gap: 8px;
-}
-.comp-live-dock-anchor > .comp-live-task + .comp-live-bar {
-  width: 100%;
-  padding: 5px 10px 9px;
-  justify-content: flex-start;
-}
-.comp-live-task + .comp-live-bar .is-loop-stop {
-  margin-left: auto;
-}
-.comp-live-dock-anchor .comp-live-bar .comp-live-background-label {
-  display: none;
-}
-.comp-live-dock-anchor .comp-live-bar .is-ghost {
-  width: 32px;
-  padding: 0;
-  justify-content: center;
-  background: transparent;
-}
 .comp-voice-trace {
   display: inline-flex;
   gap: 2px;
@@ -4375,37 +4576,9 @@ button.comp-hud-stop {
   border-radius: var(--radius-pill);
   transition: transform var(--motion-feedback) var(--ease-standard);
 }
-.comp-live-whisper[aria-expanded="false"] .comp-live-whisper-text {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  max-height: 2.7em;
-  text-align: start;
-}
 @container comp-pane (max-width: 500px) {
-  .comp-live-dock-anchor > .comp-live-task + .comp-live-bar {
-    padding-inline: 8px;
-  }
-  .comp-live-task + .comp-live-bar .is-loop-stop {
-    margin-left: 0;
-  }
-  .comp-live-task .comp-live-task-head .pill {
-    max-width: 46%;
-  }
-  .comp-live-task .comp-live-task-info {
-    line-height: 1.35;
-  }
   .comp-stage-col > .comp-stage-top-stack .comp-l1-target-label {
     max-width: 25cqi;
-  }
-}
-@media (pointer: coarse) {
-  .comp-live-bar .comp-live-orb,
-  .comp-live-dock-anchor .comp-live-bar .is-ghost {
-    width: 44px;
-    height: 44px;
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -4423,9 +4596,12 @@ button.comp-hud-stop {
   display: flex;
   justify-content: flex-end;
   background: color-mix(in srgb, #07111b 42%, transparent);
+  animation: comp-center-in var(--motion-surface) var(--ease-standard) both;
+}
+
+.comp-keyboard-layer {
   -webkit-backdrop-filter: var(--glass-tip-blur);
   backdrop-filter: var(--glass-tip-blur);
-  animation: comp-center-in var(--motion-surface) var(--ease-standard) both;
 }
 
 .comp-center-panel {
@@ -4433,16 +4609,14 @@ button.comp-hud-stop {
   height: 100%;
   overflow: auto;
   padding: max(16px, var(--sat-eff)) 14px max(18px, var(--sab-eff));
-  background: var(--glass-sheen-pop), var(--glass-pop);
+  background: var(--glass-sheen-pop), var(--raised);
   border-left: 1px solid var(--glass-border);
   box-shadow:
     -20px 0 56px -28px #000b,
     var(--glass-highlight);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: var(--space-3);
 }
 
 .comp-center-content {
@@ -4461,60 +4635,103 @@ button.comp-hud-stop {
   gap: 12px;
 }
 
-.comp-center-head > div {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.comp-center-eyebrow {
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  letter-spacing: 0.03em;
+.comp-center-head {
+  gap: var(--space-2);
+  padding-inline-start: 4px;
 }
 
 .comp-center-head strong {
+  flex: 1;
   color: var(--text);
   font-size: var(--text-title);
   letter-spacing: -0.015em;
 }
 
-.comp-center-quick {
+.comp-center-quick,
+.comp-center-tool-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-2);
 }
 
 .comp-center-quick-btn,
-.comp-center-tool-grid button {
+.comp-center-tool-grid button,
+.comp-center-row {
   min-width: 0;
-  min-height: 64px;
-  padding: 9px 7px;
-  border: 1px solid var(--glass-border);
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--raised) 78%, transparent);
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: var(--inset);
   color: var(--text);
   display: flex;
-  flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 7px;
-  font-size: var(--text-micro);
+  gap: var(--space-2);
+  font-size: var(--text-caption);
+  text-align: start;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
   transition:
     background var(--motion-feedback) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-standard);
 }
 
-.comp-center-quick-btn:active,
-.comp-center-tool-grid button:active {
-  transform: scale(0.96);
+.comp-center-target,
+.comp-center-quick-btn:nth-child(2):last-child,
+.comp-center-tool-grid button:last-child:nth-child(odd) {
+  grid-column: 1 / -1;
 }
 
-.comp-center-quick-btn.is-on,
-.comp-center-tool-grid button.is-on {
-  background: color-mix(in oklab, var(--brand-accent) 18%, var(--raised));
-  color: var(--brand-accent);
+.comp-center-target,
+.comp-center-row,
+.comp-center-tool-grid button {
+  justify-content: flex-start;
+  background: transparent;
+  border: 1px solid var(--hairline);
+}
+
+.comp-center-target .ell {
+  flex: 1;
+  min-width: 0;
+  font-weight: var(--weight-medium);
+}
+
+.comp-center-tool-grid button .i:last-child,
+.comp-center-row .switch {
+  margin-inline-start: auto;
+  color: var(--secondary);
+}
+
+.comp-center-row[aria-checked="true"] .switch {
+  background: var(--button);
+}
+
+.comp-center-row[aria-checked="true"] .switch::after {
+  transform: translateX(14px);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .comp-center-content button:not(:disabled, [aria-pressed="true"]):hover {
+    background: var(--hover-strong);
+  }
+}
+
+.comp-center-content button:disabled {
+  color: var(--secondary);
+}
+
+.comp-center-content button:not(:disabled):active {
+  transform: scale(0.98);
+}
+
+.comp-center-quick-btn[aria-pressed="true"],
+.comp-center-tool-grid button[aria-pressed="true"] {
+  background: var(--button);
+  color: var(--button-text);
+}
+
+.comp-center-tool-grid button[aria-pressed="true"] .i:last-child {
+  color: inherit;
 }
 
 .comp-center-section {
@@ -4535,7 +4752,7 @@ button.comp-hud-stop {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
-  border-radius: var(--radius-control);
+  border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--inset) 86%, transparent);
   border: 1px solid var(--hairline);
   min-inline-size: 0;
@@ -4551,7 +4768,7 @@ button.comp-hud-stop {
 }
 
 .comp-center-segmented button {
-  min-height: 34px;
+  min-height: 36px;
   padding: 0 6px;
   border-radius: var(--radius-pill);
   color: var(--secondary);
@@ -4562,57 +4779,10 @@ button.comp-hud-stop {
   gap: 5px;
 }
 
-.comp-center-segmented button.is-selected {
+.comp-center-segmented button[aria-pressed="true"] {
   background: var(--button);
   color: var(--button-text);
   box-shadow: var(--elevation-raised);
-}
-
-.comp-center-row {
-  min-height: 42px;
-  padding: 0 11px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--raised) 74%, transparent);
-  color: var(--text);
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  text-align: start;
-  font-size: var(--text-caption);
-}
-
-.comp-center-row.is-on {
-  border-color: color-mix(in oklab, var(--brand-accent) 38%, var(--hairline));
-  color: var(--brand-accent);
-}
-
-.comp-center-row-state {
-  width: 9px;
-  height: 9px;
-  margin-left: auto;
-  border-radius: var(--radius-round);
-  background: var(--secondary);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--secondary) 14%, transparent);
-}
-
-.comp-center-row-state[data-active="true"] {
-  background: var(--brand-accent);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--brand-accent) 16%, transparent);
-}
-
-.comp-center-tool-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 7px;
-}
-
-.comp-center-tool-grid button {
-  min-height: 52px;
-  flex-direction: row;
-  justify-content: flex-start;
-  padding-inline: 10px;
-  text-align: start;
 }
 
 .comp-center-stop {
@@ -4837,6 +5007,12 @@ button.comp-hud-stop {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .comp-center-content button {
+    transition: none;
+  }
+  .comp-center-content button:not(:disabled):active {
+    transform: none;
+  }
   .comp-center-layer,
   .comp-keyboard-layer,
   .comp-tutorial-glow {
@@ -4889,34 +5065,6 @@ button.comp-hud-stop {
 .comp-stage-col > .comp-stage-top-stack .comp-mob-pill-target > .ell {
   min-width: 0;
 }
-.comp-live-dock-anchor:has(.comp-live-task) .comp-live-whisper {
-  margin: 6px 8px 0;
-  padding: 3px 10px;
-}
-
-/* The transcript belongs to the single Live capsule. Keep its DOM hook for accessible
-   updates while removing the second floating glass surface. */
-.comp-live-bar > .comp-live-whisper {
-  grid-area: caption;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-  margin: 0;
-  padding: 2px 8px 0;
-  border: 0;
-  border-radius: var(--radius-control);
-  background: transparent;
-  box-shadow: none;
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  animation: none;
-  justify-content: flex-start;
-}
-
-.comp-live-bar > .comp-live-whisper[role="alert"] {
-  color: var(--status-error);
-}
-
 .comp-live-setup,
 .comp-viewer-actions {
   display: flex;
@@ -4930,7 +5078,9 @@ button.comp-hud-stop {
   padding: 5px 8px;
   margin: 0 0 calc(9px + var(--sab-eff, 0px));
   border-radius: var(--radius-pill);
-  background: var(--raised);
+  background: var(--glass-sheen-pop), var(--glass-pop);
+  -webkit-backdrop-filter: var(--glass-live-blur);
+  backdrop-filter: var(--glass-live-blur);
   box-shadow: var(--elevation-raised);
   border: 1px solid var(--hairline);
   gap: 8px;
@@ -4958,6 +5108,24 @@ button.comp-hud-stop {
 .comp-viewer-stop {
   color: var(--status-error);
 }
+.comp-live-bar .comp-viewer-stop {
+  border-color: transparent;
+  background: transparent;
+}
+@media (hover: hover) and (pointer: fine) {
+  .comp-live-bar .comp-viewer-stop:hover {
+    background: color-mix(in oklab, var(--status-error) 12%, var(--raised));
+    color: var(--status-error);
+  }
+}
+.comp-stage-col[data-sharing] .comp-stage-frame:is([data-state="agent_acting"], [data-state="human_control"]) {
+  box-shadow: none;
+}
+.comp-stage-col[data-sharing] .comp-stage-frame[data-state="agent_acting"]::after {
+  animation: none;
+  box-shadow: none;
+  will-change: auto;
+}
 .comp-live-dock-anchor .comp-live-bar .comp-live-orb {
   box-shadow: inset 0 0 0 1px var(--hairline);
   background: color-mix(in oklab, var(--inset) 74%, transparent);
@@ -4969,35 +5137,8 @@ button.comp-hud-stop {
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--brand-accent) 42%, var(--hairline));
 }
 @container comp-pane (max-width: 500px) {
-  .comp-live-bar[data-live-mode="live"] {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-areas: "voice status tools" "readout readout readout" "caption caption caption";
+  .comp-live-bar {
     column-gap: 4px;
-  }
-  .comp-live-voice-group {
-    grid-area: voice;
-  }
-  .comp-live-status-group {
-    grid-area: status;
-    min-width: 0;
-  }
-  .comp-live-tools-group {
-    grid-area: tools;
-    justify-self: end;
-    margin-left: 0;
-  }
-  .comp-live-bar > .comp-live-voice-readout {
-    grid-area: readout;
-    grid-column: 1 / -1;
-    grid-row: 2;
-  }
-  .comp-live-bar > .comp-live-sep {
-    display: none;
-  }
-  .comp-live-bar > .comp-live-whisper {
-    grid-area: caption;
-    width: auto;
-    padding: 2px 10px 4px;
   }
   .comp-live-setup {
     flex-wrap: wrap;
@@ -5008,23 +5149,17 @@ button.comp-hud-stop {
     max-width: 100%;
     justify-content: center;
   }
-  .comp-live-bar .comp-live-engine-state {
-    display: inline;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .comp-live-bar .comp-live-realtime {
-    display: none;
-  }
   .comp-live-bar .comp-live-status-button {
     gap: 6px;
-    min-height: 32px;
+    padding-inline: 8px;
   }
   .comp-live-bar .comp-live-action-btn.is-loop-stop {
-    width: 36px;
+    width: 44px;
+    min-height: 44px;
     padding-inline: 0;
     justify-content: center;
   }
+  .comp-live-bar .comp-live-status-pill,
   .comp-live-bar .comp-live-action-btn.is-loop-stop > span:last-child {
     display: none;
   }

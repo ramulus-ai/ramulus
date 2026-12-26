@@ -103,6 +103,7 @@ import {
 import type { Executors } from "./executors.ts";
 import { type ExecuteAgentForkResult, executeAgentFork, type ForkRequest } from "./fork.ts";
 import { formatInterruptedPriorTurnsEnvelope, selectPriorInterruptedTurns } from "./interrupted-carry.ts";
+import { importedPermission } from "./launch-permission.ts";
 import { type DelegationUpdates, delegationMessage, delegationPrompt } from "./parent-wake.ts";
 import { expireMessageQuestions, resolveQuestion, sameQuestionSession } from "./questions.ts";
 
@@ -694,6 +695,12 @@ export class AgentRuntime {
     return Boolean(r?.turn || r?.compacting || r?.changingGoal || this.subagentByChildId.get(agentId)?.turn);
   }
 
+  /** An idle owner can still host background work, even for a child already archived separately. */
+  isActiveForArchive(agentId: string): boolean {
+    const r = this.runs.get(agentId);
+    return this.isActive(agentId) || Boolean(r && (r.starting || this.hasActiveSubagents(r)));
+  }
+
   /** Bind the optional live update before commit so a replacement turn can never receive it. */
   prepareTurnEffort(
     agentId: string,
@@ -802,6 +809,10 @@ export class AgentRuntime {
       if (!active.nativeDelivered) throw new RuntimeError("not_running", "The original Live turn is not ready.");
     }
     return verify;
+  }
+
+  activeTurnId(agentId: string) {
+    return this.runs.get(agentId)?.turn?.turn.id;
   }
 
   hasActiveTurn(agentId: string): boolean {
@@ -953,6 +964,10 @@ export class AgentRuntime {
       }
       return;
     }
+    this.detachSession(agentId, r);
+  }
+
+  private detachSession(agentId: string, r: Run): void {
     if (r.idleTimer) clearTimeout(r.idleTimer);
     r.idleTimer = null;
     const session = r.session;
@@ -1191,6 +1206,19 @@ export class AgentRuntime {
     return `All accounts in pool "${poolName}" are currently unavailable or cooling down.`;
   }
 
+  previewPoolMember(agent: Agent, poolId: string, memberId?: string) {
+    const pools = this.agentHooks?.accountPools;
+    const pool = pools?.get(poolId);
+    if (!pools || !pool || pool.executor !== agent.executor) return null;
+    const excluded = memberId ? pool.members.filter((m) => m.id !== memberId).map((m) => m.id) : [];
+    return pools.selectMember(poolId, {
+      currentLease: agent.poolLease,
+      excludeMemberIds: excluded,
+      activeLeaseCounts: this.activePoolLeaseCounts(poolId, agent.id),
+      now: this.now(),
+    });
+  }
+
   private activePoolLeaseCounts(poolId: string, excludeAgentId: string): Map<string, number> {
     const counts = new Map<string, number>();
     for (const [id, run] of this.runs) {
@@ -1209,13 +1237,14 @@ export class AgentRuntime {
   private resolvePoolLeaseBeforeTurn(agentId: string, active: ActiveTurn): void {
     const pools = this.agentHooks?.accountPools;
     const poolId = this.agentHooks?.effectivePoolIdForAgent?.(this.agent(agentId));
-    if (!pools || !poolId) {
+    if (!poolId) {
       active.poolId = null;
       active.poolMemberId = null;
       active.poolMemberLabel = null;
       return;
     }
 
+    if (!pools) throw new AgentFailure("auth_required", "Account pool support is unavailable", false);
     const currentAgent = this.agent(agentId);
     const activeCounts = this.activePoolLeaseCounts(poolId, agentId);
     const selection = pools.selectMember(poolId, {
@@ -1224,12 +1253,8 @@ export class AgentRuntime {
       activeLeaseCounts: activeCounts,
       now: this.now(),
     });
-    if (!selection) {
-      active.poolId = null;
-      active.poolMemberId = null;
-      active.poolMemberLabel = null;
-      return;
-    }
+    if (!selection || selection.pool.executor !== currentAgent.executor)
+      throw new AgentFailure("auth_required", "The bound account pool is unavailable", false);
     if (selection.kind === "exhausted") {
       const msg = this.formatPoolExhaustedMessage(
         selection.pool.name,
@@ -3901,6 +3926,7 @@ export class AgentRuntime {
     }
     const r = this.runs.get(agentId);
     const graceMs = Math.min(this.stopTimeoutMs, options?.graceMs ?? 1_500);
+    let stopped = false;
     if (r?.turn) {
       const active = r.turn;
       const settled = this.waitForTurnSettled(agentId, graceMs);
@@ -3928,24 +3954,36 @@ export class AgentRuntime {
           ),
         );
       }
-      this.closeIdle(agentId);
-      return true;
+      stopped = true;
+    } else {
+      if (r?.starting) {
+        await Promise.race([
+          r.starting.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, graceMs);
+            timer.unref?.();
+          }),
+        ]);
+        stopped = true;
+      }
+      if (this.reconcileStaleRunning(agentId, "Stopped before archiving")) stopped = true;
     }
-    if (r?.starting) {
-      await Promise.race([
-        r.starting.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, graceMs);
-          timer.unref?.();
-        }),
-      ]);
-      this.reconcileStaleRunning(agentId, "Stopped before archiving");
-      this.closeIdle(agentId);
-      return true;
+
+    // A completed parent turn can leave background children running, or a late
+    // event can reopen a child. Only the owner can retire their shared session.
+    if (r && this.hasActiveSubagents(r)) {
+      this.repo.write(() => this.finalizeOpenSubagents(agentId, "interrupted", true));
+      stopped = true;
     }
-    const reconciled = this.reconcileStaleRunning(agentId, "Stopped before archiving");
-    this.closeIdle(agentId);
-    return reconciled;
+    if (r?.compacting) {
+      // Compaction normally keeps the session warm, but must not keep an archived owner alive.
+      r.compactWaiter?.resolve();
+      this.detachSession(agentId, r);
+      stopped = true;
+    } else {
+      this.closeIdle(agentId);
+    }
+    return stopped;
   }
 
   async stop(agentId: string, expectedTurnId?: string, options?: { forceOnCancelError?: boolean }) {
@@ -4165,6 +4203,10 @@ export class AgentRuntime {
     r.compactWaiter = waiter;
     try {
       const session = await this.ensureSession(agentId);
+      if (this.agent(agentId).archived) {
+        if (r.session === session) this.detachSession(agentId, r);
+        throw new RuntimeError("archived", "Agent is archived");
+      }
       if (!session.compact) throw new RuntimeError("unsupported", "This Agent does not support context compaction");
       await session.compact(instructions);
       if (!waiter.settled) {
@@ -4177,6 +4219,7 @@ export class AgentRuntime {
         ]);
       }
       if (!waiter.settled) {
+        if (r.session !== session) throw new RuntimeError("transport_lost", "Native session closed during compaction");
         const trimmed = instructions?.trim() || null;
         const text = trimmed ? `Context compacted: ${trimmed}` : "Context compacted";
         this.repo.write(() => {
@@ -4968,12 +5011,7 @@ export class AgentRuntime {
 
     const now = this.now();
     const agentId = newId("a");
-    const resolvedMode =
-      permissionMode && info.capabilities.permissionModes.includes(permissionMode)
-        ? permissionMode
-        : info.capabilities.permissionModes.includes("auto")
-          ? "auto"
-          : (info.capabilities.permissionModes[0] ?? "ask");
+    const resolvedMode = importedPermission(info, permissionMode);
     const importedNativeTitle = sanitizeNativeTitle(title) ?? sanitizeNativeTitle(historyPageTitle);
     const fallbackHistoryTitle = history[0]?.userText
       ? stripInjectedPromptEnvelopes(history[0].userText).replace(/\s+/gu, " ").trim().slice(0, 60)
@@ -6104,7 +6142,7 @@ export class AgentRuntime {
         ...(cleanTitle && existingChild.titleSource !== "user" ? { title: cleanTitle } : {}),
         state: nextState,
         attention: status === "failed" ? "failure" : null,
-        unread: true,
+        unread: !existingChild.archived,
       });
     }
 

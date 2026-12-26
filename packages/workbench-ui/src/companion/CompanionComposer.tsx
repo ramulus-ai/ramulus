@@ -47,7 +47,11 @@ import { resolveShortcutEvent } from "../state/shortcuts.ts";
 import { newId, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { type AgentPickerOptions, ExecChip, openAgentPicker } from "../workbench/AgentPicker.tsx";
 import { ChristmasTrim } from "../workbench/ChristmasTrim.tsx";
-import { type AttachMenuAction, openComposerAttachMenu } from "../workbench/ComposerAttachMenu.tsx";
+import {
+  type AttachMenuAction,
+  composerControlVisible,
+  openComposerAttachMenu,
+} from "../workbench/ComposerAttachMenu.tsx";
 import { ComposerEditor, type ComposerEditorHandle, type ComposerTrigger } from "../workbench/ComposerEditor.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "../workbench/ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "../workbench/ComposerTriggerPop.tsx";
@@ -73,6 +77,7 @@ import {
   normalizePickedImageFile,
   triggerPwaFilePicker,
 } from "../workbench/rich/pwa-file-picker.ts";
+import { useMediaPicker } from "../workbench/rich/use-media-picker.ts";
 import { SnippetPopover } from "../workbench/SnippetPopover.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "../workbench/use-compact-composer.ts";
@@ -1057,6 +1062,14 @@ export const CompanionComposer = memo(function CompanionComposer({
     ingestFiles(dropped);
   };
 
+  const pickMedia = useMediaPicker({
+    target: companion.companionId,
+    nativePick: api.platform.device?.pickMedia,
+    env,
+    onFiles: ingestFiles,
+    onError: (key) => setComposerError(t(key)),
+  });
+
   const openAttachMenu = (anchor: HTMLElement) => {
     const files: AttachMenuAction[] = isTouchOrMobile
       ? [
@@ -1065,48 +1078,14 @@ export const CompanionComposer = memo(function CompanionComposer({
             label: t("comp.attachPhotos"),
             detail: t("composer.attach.imageDetail"),
             icon: "image",
-            run: () => {
-              const nativePick = api.platform.device?.pickMedia;
-              if (nativePick) {
-                void nativePick("photos")
-                  .then((picked) => {
-                    if (picked.length > 0) ingestFiles(picked);
-                  })
-                  .catch(() => {});
-                return;
-              }
-              triggerPwaFilePicker(imgInputRef.current, {
-                anchor,
-                os: env.os,
-                runtime: env.runtime,
-                mode: "photos",
-                onFiles: ingestFiles,
-              });
-            },
+            run: () => void pickMedia("photos", imgInputRef.current, anchor),
           },
           {
             id: "camera",
             label: t("comp.attachCamera"),
             detail: t("composer.attach.cameraDetail"),
             icon: "camera",
-            run: () => {
-              const nativePick = api.platform.device?.pickMedia;
-              if (nativePick) {
-                void nativePick("camera")
-                  .then((picked) => {
-                    if (picked.length > 0) ingestFiles(picked);
-                  })
-                  .catch(() => {});
-                return;
-              }
-              triggerPwaFilePicker(cameraInputRef.current, {
-                anchor,
-                os: env.os,
-                runtime: env.runtime,
-                mode: "camera",
-                onFiles: ingestFiles,
-              });
-            },
+            run: () => void pickMedia("camera", cameraInputRef.current, anchor),
           },
           {
             id: "file",
@@ -1178,6 +1157,7 @@ export const CompanionComposer = memo(function CompanionComposer({
         id: "mention",
         label: t("companion.composer.mentionShort"),
         icon: "at",
+        shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
         ...(isVirtualKb ? {} : { kbd: "@" }),
         run: () => {
           dismissedTriggerRef.current = null;
@@ -1186,30 +1166,28 @@ export const CompanionComposer = memo(function CompanionComposer({
       },
     ];
 
-    // These shortcuts also work in a narrow split or during a follow-up.
-    const settings: AttachMenuAction[] = [];
-    if (isCompactSurface && execPicker) {
-      settings.push({
+    if (isCompactSurface && execPicker && !composerControlVisible(anchor, ".companion-exec-chip")) {
+      insert.push({
         id: "executor",
         label: t("composer.exec.pick"),
-        detail: activeExec?.name ?? activeExecId ?? t("composer.exec.none"),
+        value: activeExec?.name ?? activeExecId ?? t("composer.exec.none"),
         icon: "agent",
         hasPopup: "menu",
         run: () => openAgentPicker(api.overlays, anchor, execPicker, { align: "start" }),
       });
     }
-    if (isCompactSurface && modelPicker) {
-      settings.push({
+    if (isCompactSurface && modelPicker && !composerControlVisible(anchor, ".companion-model-chip")) {
+      insert.push({
         id: "model",
         label: t("model.label"),
-        detail: modelName,
+        value: modelName,
         icon: "spark",
         hasPopup: "dialog",
         run: () => modelChipRef.current?.open({ anchor, align: "start" }),
       });
     }
 
-    openComposerAttachMenu(api.overlays, anchor, { attachments: [...files, ...capture], insert, settings });
+    openComposerAttachMenu(api.overlays, anchor, { attachments: [...files, ...capture], insert });
   };
 
   const imageAttachments = attachments.filter((a) => a.kind === "image" && a.localUrl);

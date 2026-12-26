@@ -5,9 +5,10 @@ import {
   type HostStore,
   SILENT_RECONNECT_GRACE_MS,
 } from "@ramulus/client";
+import * as releasePolicy from "@ramulus/client/release-policy";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import * as platformIO from "../platform-io.ts";
@@ -90,6 +91,12 @@ function wrapStoreState(
     },
   };
 }
+
+beforeEach(() => {
+  // Mounting the mobile shell must not contact the public policy service in connection tests.
+  const read = vi.spyOn(releasePolicy, "readPolicy").mockRejectedValue(new Error("Policy unavailable"));
+  return () => read.mockRestore();
+});
 
 afterEach(() => {
   cleanup();
@@ -866,19 +873,21 @@ describe("Mobile & Tablet connection guidance UI", () => {
         <Workbench store={store} platform={createMobileMockPlatform()} storageKey={null} autoOnboard={false} />,
       );
       const button = container.querySelector<HTMLElement>('[data-act="host-connection"]');
-      const list = container.querySelector(".mob-card-list");
+      const list = container.querySelector(".mob-worktrees");
+      const card = list?.querySelector<HTMLButtonElement>(".mob-agent-main");
       expect(button?.dataset.phase).toBe("live");
-      expect(list?.firstElementChild).toBeTruthy();
+      expect(card).toBeTruthy();
 
       await act(async () => setOnline(false));
       expect(button?.dataset.phase).toBe("live");
       expect(button?.querySelector(".mob-host-btn-meta")).toBeNull();
       expect(container.querySelector('[data-act="host-connection"]')).toBe(button);
-      expect(container.querySelector(".mob-card-list")).toBe(list);
+      expect(container.querySelector(".mob-worktrees")).toBe(list);
+      expect(container.querySelector(".mob-agent-main")).toBe(card);
       expect(container.querySelector(".mob-conn-banner")).toBeNull();
 
       await act(async () => setOnline(true));
-      fireEvent.click(container.querySelector<HTMLButtonElement>(".mob-agent-main")!);
+      fireEvent.click(card!);
       const detail = '.mob-top[data-mode="detail"] [data-act="host-connection"]';
       const control = container.querySelector<HTMLButtonElement>(detail);
       expect(control?.dataset.phase).toBe("live");

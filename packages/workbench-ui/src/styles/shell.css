@@ -430,6 +430,102 @@
   min-height: 0;
   background: transparent;
 }
+.set-stage {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 calc(8px + var(--sar)) calc(8px + var(--inset-bottom, max(var(--sab-eff), var(--kb-inset, 0px)))) 0;
+  background: transparent;
+  position: relative;
+}
+.set-main {
+  flex: 1;
+  overflow: auto;
+  min-width: 0;
+  min-height: 0;
+  background: var(--pane-fill, var(--stage-fill));
+  border: 1px solid var(--stage-border);
+  border-radius: var(--radius-menu);
+  box-shadow: var(--stage-shadow);
+  container-type: inline-size;
+  container-name: settings;
+}
+@media (hover: hover) and (pointer: fine) {
+  .set-main {
+    scrollbar-gutter: stable;
+  }
+}
+.set-page {
+  max-width: 852px;
+  margin: 0 auto;
+  padding: 28px 36px 64px;
+  box-sizing: border-box;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+@container settings (max-width: 640px) {
+  .set-page {
+    padding: 26px 24px 64px;
+  }
+}
+.set-veil.is-opening .set-main {
+  overflow: hidden;
+}
+.set-opening-title {
+  grid-area: 1 / 1;
+  align-self: center;
+  padding: var(--sat-eff) calc(56px + var(--sar)) 0 calc(16px + var(--sal));
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+}
+.set-nav > .surface-pending[data-variant="list"] {
+  padding: 10px calc(14px + var(--sar)) 0 calc(14px + var(--sal));
+}
+@media (max-height: 500px) {
+  .set-nav .pending-row:nth-child(n + 4) {
+    display: none;
+  }
+}
+.set-veil.is-opening .set-nav .pending-rows::before {
+  display: block;
+  width: 100%;
+  height: var(--filter-h, 32px);
+  margin-block: 0 14px;
+}
+.set-page .surface-pending[data-variant="list"] {
+  padding: 0;
+}
+.set-page .pending-rows {
+  gap: 0;
+}
+.set-page .pending-rows::before {
+  height: 22px;
+  margin-block: 6px 36px;
+}
+.set-page .pending-row {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  border-radius: 0;
+  border-bottom-width: 0;
+}
+.set-page .pending-row:first-child {
+  border-start-start-radius: var(--radius-card);
+  border-start-end-radius: var(--radius-card);
+}
+.set-page .pending-row:last-child {
+  border-end-start-radius: var(--radius-card);
+  border-end-end-radius: var(--radius-card);
+  border-bottom-width: 1px;
+}
+.set-page .pending-tile {
+  width: 12%;
+  height: 24px;
+  border-radius: var(--radius-pill);
+}
 .set-opening-close {
   grid-column: -2 / -1;
   grid-row: 1;
@@ -1609,6 +1705,9 @@
   inset: 0;
   z-index: 0;
   overflow: hidden;
+  /* The Companion selection and touch actions set visibility: visible.
+     Hide the whole panel while content skipping is deferred. */
+  opacity: 0;
   visibility: hidden;
   pointer-events: none;
   content-visibility: hidden;
@@ -2143,7 +2242,7 @@
   margin: calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2 - 2px) 0
     calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2);
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite {
+.sb .sb-top > .seg.lite {
   flex-wrap: wrap;
   padding: 0;
   margin-top: 6px;
@@ -2151,7 +2250,7 @@
   box-shadow: none;
   border-radius: 0;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+.sb .sb-top > .seg.lite button {
   flex: 0 1 auto;
   height: auto;
   min-height: 24px;
@@ -2162,7 +2261,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button[aria-pressed="true"] {
+.sb .sb-top > .seg.lite button[aria-pressed="true"] {
   background: color-mix(in oklab, var(--text) 8%, transparent);
   box-shadow: inset 0 1px 0 var(--glass-pill-rim);
 }
@@ -5221,7 +5320,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -5262,7 +5361,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -5295,8 +5394,7 @@ html.touch-dragging * {
     height: 26px;
   }
 }
-/* Without hover, one trailing more button owns the action slot instead of a hover cluster laid over
-   the label; workspace metadata wraps onto its own line instead of competing with titles. */
+/* Compact trees reserve a single action slot. Two-line threads have room for Archive too. */
 @media (hover: none), (pointer: coarse) {
   .sbb .row .hov {
     position: static;
@@ -5306,7 +5404,7 @@ html.touch-dragging * {
     padding: 0;
     background: none;
   }
-  .sbb .row .hov > .hov-in > :not(:last-child) {
+  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child) {
     display: none;
   }
   .sbb[data-tree="folder"] .row.ws {
@@ -5845,4 +5943,43 @@ html.touch-dragging * {
 }
 .conn-pop-cloud-row > .btn {
   flex: none;
+}
+
+.tabs .conversation-heading,
+.tabs .conversation-locate {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-2);
+  border-radius: var(--radius-pill);
+  padding: var(--space-1) var(--space-2);
+  min-height: var(--tab-h);
+  color: var(--text);
+  font-weight: 600;
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+.tabs .conversation-heading:is([aria-expanded="true"], [data-context-menu-open]) {
+  background: var(--chrome-selection);
+}
+
+.tabs .conversation-heading .i.xs {
+  transform: rotate(90deg);
+  color: var(--secondary);
+}
+.tabs .conversation-locate {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--secondary);
+  background: var(--chrome-track);
+  max-width: 42%;
+  flex-shrink: 0;
+  gap: var(--space-1);
+}
+.tabs .conversation-locate .i {
+  flex: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .tabs :is(.conversation-heading, .conversation-locate):hover {
+    background: var(--hover);
+  }
 }

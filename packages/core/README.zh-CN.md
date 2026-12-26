@@ -2,6 +2,10 @@
 
 [English](README.md)
 
+原生工具契约区分已连接的 Android 设备、已保存的 AVD 和 iOS 模拟器。核实模拟器身份并能确定 API 级别时，通过可选字段 `androidApi` 返回该值。安装计划列出可用软件包。操作进行中的回执可以标明当前组件。设备操作和安装请求由严格的联合类型约束，并携带 Host 实例和命令标识。可选字段 `simulatorInput` 区分 AXe 可用、待安装和不兼容三种状态，缺失时模拟器仅可查看。模拟器点击和滑动携带截图的像素尺寸 `frame`，Android 保留原有请求格式。
+
+`NativeCliId` 定义 Skill 元数据中可声明的工具标识，`NativeCliReport` 包含检测结果与声明工具的 Skill 名称。Skill 无法注册命令、参数、路径或网址。
+
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 可选的 `DeviceGrant.management` 将受信权限与配对能力、维护权限分开。`ManagementRequest` 和 `ManagementReview` 分别描述设备操作和机主决定。
 
 `agent.delegate` 和 `assignment.apply` 的可选字段 `wakeParent` 用于请求异步跟进。Host 为符合条件的请求记录 `Assignment.parentWake`，取值为 `armed` 或 `pending`。字段缺失时保留原行为。待处理的跟进消息可通过 `delegationUpdates` 携带任务 ID、状态和报告 ID，供合并通知使用。
@@ -152,11 +156,17 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 [浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
 
+共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
+
+Desktop 和 Host 共用 `BrowserFramePump`，每条连接只保留最新的待发图像。上游已限速时，可关闭本地限速并保留背压处理。该队列只接收能独立解码的图像。
+
 `ComputerOpenSession` 要求传入已有目标的 ID。`ComputerTargetKind` 支持窗口和显示器，`BrowserBackendKind` 标识桌面桥接、无头 CDP 或后端不可用。旧版 `smart` 输入模式解析为 `background_only`。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
-Computer 契约包含二进制媒体帧格式，以及用于限制接收窗口的直连 WebSocket 帧确认消息；确认消息可附带查看器的 60 或 90 FPS 播放上限。
+Computer 契约包含二进制媒体帧格式，以及用于限制接收窗口的直连 WebSocket 帧确认消息。v1 确认消息可附带查看器的 60 或 90 FPS 播放上限。原生 v2 套接字可接收 60、90 或 120 Hz 的显示刷新率。
 
 Computer 统计信封可连同守护进程的输出帧率一起携带采集与编码器的测量数据。
+
+在实时操作模式下，人工控制的 `ComputerSession.controller` 可以携带 `liveGesture: true`，表示查看器正在临时输入。租约 ID 仍标识唯一的输入方。省略该标记时沿用原有租约语义。
 
 只有 Host 可以在会话控制通道上发送 `live.status.changed`。该消息不携带运行标识、转写或指标。查看者可使用自己的凭据重新获取当前状态。
 
@@ -214,3 +224,15 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 预览与渲染共用视频工作室的构图、背景和连续运镜参数。可选的焦点终点坐标用于在运镜区间内平移。
 
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
+
+## 配置契约
+
+`settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
+
+操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
+
+`AccountChange` 区分查询解析与复核后的绑定或账号池修改。`AccountImpact` 报告影响范围、回退绑定与已有租约引用。版本关联提案、Host 和相关记录。`selectExecutorBinding` 依次检查工作区、项目与执行器绑定。启动时会话覆盖优先。
+
+用 `agentPreferenceOperation` 判断动作能否进入 Host 实时授权检查。`ComposioOAuthInput` 与 `ComposioApiKeyInput` 共享分配校验。`AccountReadback` 区分已确认、不匹配和未知的原生结果。`AccountImpact` 分别列出身份、启动参数和活跃租约的影响。
+
+`SkillFileChange` 通过 `expectedHash` 区分预览（省略）、新建（写入时传 `null`）以及覆盖或删除（传入已复核的哈希）。`SkillFileResult` 返回变更前后的哈希、字节数和结果，省略文件正文。

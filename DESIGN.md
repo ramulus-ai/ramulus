@@ -93,6 +93,8 @@ While dragging a splitter or resizing a window (`:root.is-shell-resizing`), floa
 
 Every user flow must choose the interaction surface that matches its cognitive weight. Never dump a multi-decision onboarding, scoping or pairing workflow into a raw stacked form, and never wrap a quick single-field rename in a multi-step wizard.
 
+Keep the first level of a menu focused on the task at its trigger. Give an action a row when it directly advances that task, explains a necessary choice or helps the user recover. Keep secondary actions together under a specific label. When a nearby control already does the same job, offer the menu shortcut only where the layout hides that control. Use a second line for information that changes the decision, such as a different destination or the consequence of stopping active work.
+
 ### Surface selection matrix
 
 | Surface | Shared primitive / class | When to use | Production examples |

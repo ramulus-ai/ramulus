@@ -13,8 +13,12 @@ function setup() {
   const api = {
     t: (key: string) => key,
     ui: { getState: () => ({ ws: "w-other", prefs: { shortcuts: {} } }) },
+    host: {
+      getState: () => state,
+      directory: { sourceForWorkspace: (id: string) => (id === workspace.id ? source : undefined) },
+    },
     group: () => createGroup(["agent:a-selected"], "target"),
-    host: { getState: () => state, directory: { sourceForWorkspace: () => source } },
+    openTab: vi.fn(),
     platform: webPlatform(),
     overlays: { toast: vi.fn() },
   } as unknown as ShellApi;
@@ -22,11 +26,29 @@ function setup() {
 }
 
 describe("Workspace Studio launch", () => {
-  it("resolves the invoking pane and its conversation when the New tab menu is built", () => {
+  it("reserves New tab for pane content and keeps standalone dialogs out", () => {
+    const { api } = setup();
+    const items = workbenchDest().tabs?.newTabItems?.(api, "target") ?? [];
+    expect(items.filter((item) => !item.sep).map((item) => item.label)).toEqual([
+      "wb.newAgent",
+      "tab.browser",
+      "wb.newComputer",
+      "mobileTools.title",
+      "wb.newTerminal",
+      "wb.openFile",
+    ]);
+  });
+  it("opens mobile devices on the target pane's workspace Host", () => {
+    const { api, source } = setup();
+    source.key = "workspace-host";
+    const items = workbenchDest().tabs?.newTabItems?.(api, "target") ?? [];
+    items.find((item) => item.label === "mobileTools.title")?.run?.();
+    expect(api.openTab).toHaveBeenCalledWith("devices:workspace-host", { paneId: "target", dest: "workbench" });
+  });
+  it("opens Studio in the requested workspace and conversation", () => {
     const openVideoStudio = vi.spyOn(studio, "openVideoStudio").mockResolvedValue(undefined);
     const { api, workspace } = setup();
-    const items = workbenchDest().tabs?.newTabItems?.(api, "target") ?? [];
-    const entry = items.find((item) => item.label === "studio.title");
+    const entry = workspaceStudio(api, workspace.id, "a-selected");
     expect(entry?.icon).toBe("film");
     entry?.run?.();
     expect(openVideoStudio).toHaveBeenCalledWith(api, workspace.id, "a-selected", expect.any(Function));

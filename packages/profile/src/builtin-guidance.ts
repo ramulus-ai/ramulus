@@ -31,9 +31,11 @@ const roleTasks: Record<RoleArchetype, readonly Builtin[]> = {
 
 const commonTasks: readonly Builtin[] = [
   "ramulus-history",
+  "ramulus-native-cli",
   "ramulus-orchestration",
   "ramulus-plans",
   "ramulus-library",
+  "ramulus-settings",
   "ramulus-spec",
   "ramulus-workspace-ops",
   "ramulus-help",
@@ -53,9 +55,11 @@ export function builtinTaskHints(
   const env = options.envContext;
   const tasks: Partial<Record<Builtin, string | undefined>> = {
     "ramulus-history": "Past chats",
+    "ramulus-native-cli": "GitHub, Android, Xcode CLIs",
     "ramulus-orchestration": options.readOnly ? "Agent reports" : "Delegation",
     "ramulus-plans": "Schedules",
     "ramulus-library": "Skill packages",
+    "ramulus-settings": "Workbench settings",
     "ramulus-spec": "Requirements",
     "ramulus-workspace-ops": "Terminals",
     "ramulus-help": "Product help",

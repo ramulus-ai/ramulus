@@ -36,6 +36,8 @@ import {
   type ExecutorId,
   type GlobalAgentFileContent,
   type GlobalAgentFileEntry,
+  type GlobalFileChange,
+  type GlobalFileResult,
   isBuiltinSkillEnabled,
   type LibraryAdoption,
   type LibraryEntry,
@@ -65,7 +67,12 @@ import { loadSkillDirectory, type ProfileCatalog, parseFrontmatter } from "@ramu
 import { newId } from "../../../util/ids.ts";
 import type { CommandStore, NativeAppliedRecord } from "../../ports.ts";
 import { resolveEntryResource, resolveInstructionText } from "../catalog.ts";
-import { copySkillDirFiltered, extractSkillMetadataFromDir, SkillStoreService } from "../skill-store.ts";
+import {
+  copySkillDirFiltered,
+  extractSkillMetadataFromDir,
+  renderSkillMarkdown,
+  SkillStoreService,
+} from "../skill-store.ts";
 import { nativeAssetStatus, syncNativeAssets } from "./assets.ts";
 import { NativeSyncBackupStore } from "./backups.ts";
 import { formatConfigText, readJsonConfig, readJsonObject } from "./config-text.ts";
@@ -562,6 +569,7 @@ export class NativeSyncService {
           name: pkg.name,
           description: pkg.description,
           text: pkg.entryMarkdown,
+          ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
           ...(Object.keys(pkg.references ?? {}).length ? { references: pkg.references } : {}),
           version: pkg.version,
           digest: pkg.digest,
@@ -590,14 +598,7 @@ export class NativeSyncService {
     const dir = join(this.canonicalSkillsRoot(), dirName);
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const front = [
-      `name: ${skill.name}`,
-      `description: ${JSON.stringify(skill.description)}`,
-      ...(skill.disableModelInvocation ? [`disable-model-invocation: true`] : []),
-      ...(skill.userInvocable === false ? [`user-invocable: false`] : []),
-      ...(skill.argumentHint ? [`argument-hint: ${JSON.stringify(skill.argumentHint)}`] : []),
-    ].join("\n");
-    writeFileSync(join(dir, "SKILL.md"), `---\n${front}\n---\n\n${skill.text.trim()}\n`, { mode: 0o600 });
+    writeFileSync(join(dir, "SKILL.md"), renderSkillMarkdown(skill), { mode: 0o600 });
     for (const [rel, body] of Object.entries(skill.references ?? {})) {
       if (rel.includes("..") || rel.startsWith("/") || rel.startsWith("\\")) continue;
       const target = join(dir, "references", rel);
@@ -1215,7 +1216,7 @@ export class NativeSyncService {
   }
 
   /** Explicitly writes/updates the Ramulus marker block in one Agent's global instruction file from active Global Library instructions. */
-  writeGlobalAgentFileBlock(executor: ExecutorId): GlobalAgentFileContent {
+  private globalBlockContent(executor: ExecutorId, existing: string | null) {
     const spec = getNativeSyncSpec(executor);
     if (!spec?.instructionsFile) throw new Error(`${executor} has no global instructions file`);
     const settings = this.#repo.librarySettings();
@@ -1245,27 +1246,40 @@ export class NativeSyncService {
       throw new Error("No Global Library instructions enabled for this Agent");
     }
 
-    const filePath = spec.instructionsFile(this.#home, this.#env);
-    const now = this.#now();
-    const existed = existsSync(filePath);
-    const existing = existed ? readFileSync(filePath, "utf8") : null;
-    if (existed) {
-      this.backups.snapshot([filePath], `global-write-block:${executor}`, now);
-    }
     const merged = mergeMarkerBlock(existing, body, {
       ...(spec.instructionsNewFileHeader ? { newFileHeader: spec.instructionsNewFileHeader } : {}),
     });
     if (merged.nextContent === null) throw new Error("No content to write");
-    writeAtomic(filePath, merged.nextContent);
-    return {
-      executor,
-      path: filePath,
-      displayPath: this.displayPath(filePath),
-      exists: true,
-      text: merged.nextContent,
-      size: Buffer.byteLength(merged.nextContent, "utf8"),
-      hasRamulusBlock: true,
-    };
+    return merged.nextContent;
+  }
+
+  writeGlobalAgentFileBlock(executor: ExecutorId): GlobalAgentFileContent {
+    const before = this.readGlobalAgentFile(executor);
+    const next = this.globalBlockContent(executor, before.exists ? before.text : null);
+    if (before.exists) this.backups.snapshot([before.path], `global-write-block:${executor}`, this.#now());
+    writeAtomic(before.path, next);
+    return this.readGlobalAgentFile(executor);
+  }
+
+  reviewGlobalAgentFile(executor: ExecutorId, change: GlobalFileChange): GlobalFileResult | null {
+    const before = this.readGlobalAgentFile(executor);
+    const text = change.text ?? this.globalBlockContent(executor, before.exists ? before.text : null);
+    const size = Buffer.byteLength(text, "utf8");
+    if (size > MAX_GLOBAL_FILE_BYTES) throw new Error("Global instructions too large");
+    const version = createHash("sha256")
+      .update(JSON.stringify([before, change.text === undefined, text]))
+      .digest("hex");
+    if (change.version !== undefined && version !== change.version) return null;
+    if (before.exists && before.text === text) return { result: "unchanged", before, after: before, version };
+    const proposed = { ...before, text, exists: true, size, hasRamulusBlock: extractMarkerBlock(text).hasBlock };
+    if (change.version === undefined) return { result: "preview", version, before, after: proposed };
+    if (before.exists) this.backups.snapshot([before.path], `global-file-edit:${executor}`, this.#now());
+    const current = this.readGlobalAgentFile(executor);
+    if (current.exists !== before.exists || current.text !== before.text) return null;
+    writeAtomic(before.path, text);
+    const after = this.readGlobalAgentFile(executor);
+    if (!after.exists || after.text !== text) throw new Error("Verify the global instructions on disk");
+    return { result: "applied", before, after, version };
   }
 
   /** Read-only scan of all 21 external Agents' native config files and directories (never mutates, secrets redacted). */
@@ -1751,6 +1765,7 @@ export class NativeSyncService {
           name: pkg.name,
           description: pkg.description,
           text: pkg.entryMarkdown,
+          ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
           ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
           version: pkg.version,
           digest: pkg.digest,
@@ -1807,6 +1822,7 @@ export class NativeSyncService {
             name: pkg.name,
             description: pkg.description,
             text: pkg.entryMarkdown,
+            ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
             ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
             version: pkg.version,
             digest: pkg.digest,

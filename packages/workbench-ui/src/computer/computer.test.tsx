@@ -37,7 +37,14 @@ import {
   webPlatform,
 } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
-import { ShellContext, setActiveCssZoom, TabVisibilityContext } from "../shell/context.ts";
+import {
+  currentFormTier,
+  ShellContext,
+  setActiveCssZoom,
+  syncViewportNow,
+  TabVisibilityContext,
+} from "../shell/context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../shell/environment.ts";
 import { primaryModifier } from "../shell/navigation.test-support.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
@@ -74,6 +81,7 @@ afterEach(() => {
   });
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  syncViewportNow();
   vi.useRealTimers();
 });
 
@@ -527,6 +535,9 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
           height: 600,
           codec: "h264_annexb",
           decodeMs: 2,
+          coalesced: 0,
+          queueSize: 0,
+          presentWaitMs: 0,
         });
       act(() => {
         push(0xfffffffe);
@@ -553,6 +564,16 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       expect(onFramePresented).not.toHaveBeenCalled();
       act(() => present(1, 1, 1));
       expect(onFramePresented).toHaveBeenCalledExactlyOnceWith({ frameSeq: 1, decodeMs: 2 });
+      const surface = document.querySelector<HTMLCanvasElement>(".comp-worker-canvas");
+      if (!surface) throw new Error("Missing worker canvas");
+      surface.width = 800;
+      surface.height = 600;
+      act(() => ref.current?.setMediaTrack(null));
+      expect(drawImage).toHaveBeenLastCalledWith(surface, 0, 0);
+      const still = document.querySelector(".comp-viewport-transform canvas");
+      expect(still).toMatchObject({ width: 800, height: 600 });
+      act(() => ref.current?.clearFrame?.());
+      expect(still).toMatchObject({ width: 0, height: 0 });
     } finally {
       if (original) Object.defineProperty(prototype, "transferControlToOffscreen", original);
       else Reflect.deleteProperty(prototype, "transferControlToOffscreen");
@@ -1036,6 +1057,14 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     fireEvent.pointerUp(surface, contact(1, 150, 350));
     fireEvent.pointerUp(surface, contact(2, 450, 350));
     present();
+
+    // Buttons and gestures share the camera. Local inspection never forwards remote input.
+    act(() => ref.current?.stepZoom(1));
+    expect(zoom).toHaveBeenLastCalledWith(1.75, expect.any(Number), expect.any(Number), true);
+    act(() => ref.current?.panView(2, -2, true));
+    expect(zoom).toHaveBeenLastCalledWith(1.75, 0.375, -0.375, true);
+    act(() => ref.current?.stepZoom(0));
+    expect(zoom).toHaveBeenLastCalledWith(1, 0, 0, true);
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -2149,14 +2178,36 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     );
 
     await screen.findByRole("button", { name: "Take Over & Resolve" });
+    expect(container.querySelector(".comp-stage-frame .comp-l1-bar")).toBeNull();
+    expect(container.querySelector(".comp-viewer-head")?.hasAttribute("data-overlay")).toBe(false);
     const toolbar = within(container.querySelector<HTMLElement>(".comp-l1-bar")!);
     expect(toolbar.queryByRole("button", { name: /^(Take Over|Observe)$/ })).toBeNull();
     expect(toolbar.queryByRole("button", { name: "Keyboard & shortcuts" })).toBeNull();
-    fireEvent.click(toolbar.getByRole("button", { name: "Controls" }));
+    const openControls = toolbar.getByRole("button", { name: "Controls" });
+    fireEvent.click(openControls);
+    expect(openControls.getAttribute("aria-expanded")).toBe("true");
+    const panel = await screen.findByRole("dialog", { name: "Controls" });
+    const close = within(panel).getByRole("button", { name: "Close" });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    const stop = within(panel).getByRole("button", { name: "Emergency Stop" });
+    expect(document.activeElement).toBe(stop);
+    fireEvent.keyDown(stop, { key: "Tab" });
+    expect(document.activeElement).toBe(close);
+    fireEvent.keyDown(close, { key: "Escape" });
+    expect(panel.isConnected).toBe(false);
+    expect(document.activeElement).toBe(openControls);
+    expect(openControls.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(openControls);
     const controls = within(await screen.findByRole("dialog", { name: "Controls" }));
-    fireEvent.click(controls.getByRole("button", { name: "1:1 Pixels" }));
+    expect(controls.getByRole("switch", { name: "Pointer lock (relative mouse)", checked: false })).toBeTruthy();
+    expect(controls.getByRole("button", { name: "Immersive fullscreen", pressed: false })).toBeTruthy();
+    const actual = controls.getByRole("button", { name: "1:1 Pixels" });
+    fireEvent.click(actual);
+    expect(actual.getAttribute("aria-pressed")).toBe("true");
     expect(container.querySelector(".comp-canvas-stage")?.getAttribute("data-scale-mode")).toBe("actual");
     fireEvent.click(controls.getByRole("button", { name: "Fit" }));
+    expect(actual.getAttribute("aria-pressed")).toBe("false");
     expect(container.querySelector(".comp-canvas-stage")?.getAttribute("data-scale-mode")).toBe("fit");
     fireEvent.click(controls.getByRole("button", { name: "Close" }));
     fireEvent.click(toolbar.getByRole("button", { name: "More actions" }));
@@ -2168,6 +2219,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     const collapseBtn = screen.getByRole("button", { name: /Collapse toolbar/i });
     fireEvent.click(collapseBtn);
     expect(container.querySelector<HTMLElement>(".comp-hud-top")?.dataset.collapsed).toBe("true");
+    expect(container.querySelector(".comp-viewer-head")?.hasAttribute("data-overlay")).toBe(true);
     const expandBtn = screen.getByRole("button", { name: /Expand toolbar/i });
     fireEvent.click(expandBtn);
     expect(container.querySelector<HTMLElement>(".comp-hud-top")?.dataset.collapsed).toBe("false");
@@ -2175,6 +2227,33 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     const stopBtn = screen.getByRole("button", { name: /Emergency Stop/i });
     fireEvent.click(stopBtn);
     await waitFor(() => expect(container.querySelector(".comp-banner.is-stopped")).toBeTruthy());
+  });
+
+  it("keeps audio available without offering an ineffective fullscreen toggle in phone landscape", async () => {
+    vi.stubGlobal("innerWidth", 844);
+    vi.stubGlobal("innerHeight", 390);
+    syncViewportNow();
+    const phone = buildDeviceEnvironment(currentFormTier(), "web", {
+      primaryPointer: "coarse",
+      canHover: false,
+      lastInput: "touch",
+      keyboardMode: "virtual",
+    });
+    render(
+      <DeviceEnvironmentContext.Provider value={phone}>
+        <TestHarness>
+          <ComputerTabView sessionId="cs-fx-1" />
+        </TestHarness>
+      </DeviceEnvironmentContext.Provider>,
+    );
+
+    const trigger = await screen.findByRole("button", { name: "Controls" });
+    fireEvent.click(trigger);
+    const controls = within(await screen.findByRole("dialog", { name: "Controls" }));
+    expect(controls.queryByRole("button", { name: /immersive/i })).toBeNull();
+    expect(controls.getByRole("button", { name: "Stream remote audio" })).toBeTruthy();
+    fireEvent.click(controls.getByRole("button", { name: "Close" }));
+    expect(document.activeElement).toBe(trigger);
   });
 
   it.each([
@@ -2229,7 +2308,11 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       expect(screen.getByRole("toolbar", { name: "You have control" })).toBeTruthy();
 
       fireEvent.click(screen.getByRole("button", { name: "Expand toolbar" }));
-      expect(screen.getByRole("button", { name: "Hand Back to Agent" }).closest(expanded)).toBeTruthy();
+      const expandedBar = screen.getByRole("button", { name: "Hand Back to Agent" }).closest<HTMLElement>(expanded)!;
+      expect(expandedBar.getAttribute("role")).toBe("toolbar");
+      expect(within(expandedBar).getByRole<HTMLButtonElement>("button", { name: "Emergency Stop" }).disabled).toBe(
+        false,
+      );
 
       fireEvent.click(screen.getByRole("button", { name: "Collapse toolbar" }));
       fireEvent.click(screen.getByRole("button", { name: "Expand toolbar" }));
@@ -2240,7 +2323,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
     },
   );
 
-  it("ComputerLiveCard renders computer_activity item in Thread with Handoff CTA and Split Watch", async () => {
+  it("keeps a real handoff actionable and returns to shared Live without taking control once resolved", async () => {
     let capturedApi: ShellApi | null = null;
     const item: ItemOf<"computer_activity"> = {
       id: "ca-1",
@@ -2278,6 +2361,7 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
         <ComputerLiveCard
           item={item}
           fresh={false}
+          fromLive
           actions={{
             agent: {
               id: "a-scroll",
@@ -2301,12 +2385,35 @@ describe("Computer V2 Workbench UI & Gesture-Cursor", () => {
       </TestHarness>,
     );
 
-    expect(screen.getByText(/Verify 2FA login prompt/i)).toBeTruthy();
+    expect(await screen.findByText(/Please verify login prompt before running visual scroll check/i)).toBeTruthy();
+    expect(screen.queryByText(/Verify 2FA login prompt/i)).toBeNull();
     expect(screen.getByRole("button", { name: "Take Over & Resolve" })).toBeTruthy();
     expect(document.querySelector('[data-tip="PiP"]')).toBeNull();
     const splitBtn = screen.getByRole("button", { name: /Split Watch/i });
     fireEvent.click(splitBtn);
     await waitFor(() => expect(capturedApi?.activeKey()).toBe("computer:cs-fx-1"));
+    const api = capturedApi! as ShellApi;
+    const computer = api.host.client.computer;
+    await act(async () => {
+      await computer.transferMode(item.sessionId, { mode: "live", liveSubMode: "act" });
+    });
+    expect(screen.getByRole("button", { name: "Take Over & Resolve" })).toBeTruthy();
+    await act(async () => {
+      await computer.cancelHandoff!(item.sessionId);
+    });
+    const take = vi.spyOn(computer, "takeControl");
+    const open = vi.spyOn(api, "openTab");
+    const resume = await screen.findByRole("button", { name: /Return to Live/ });
+    expect(screen.queryByRole("button", { name: /Take Over/ })).toBeNull();
+    expect(document.querySelector(".comp-live-card")).toBeNull();
+    fireEvent.click(resume);
+    expect(open).toHaveBeenCalledWith("computer:cs-fx-1", { dest: "workbench" });
+    expect(take).not.toHaveBeenCalled();
+    await act(async () => {
+      await computer.closeSession(item.sessionId);
+    });
+    await waitFor(() => expect(document.querySelector(".comp-live-history")?.textContent).toContain(item.targetLabel));
+    expect(screen.queryByRole("button", { name: /Return to Live|Take Over|Split Watch/ })).toBeNull();
   });
 
   it("omits the global PiP overlay when a computer session is waiting for handoff", async () => {
@@ -3734,6 +3841,8 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       const mic = await screen.findByTestId("computer-live-mic");
       fireEvent.click(mic);
       await waitFor(() => expect(mic.getAttribute("aria-pressed")).toBe("true"));
+      expect(within(task).getByRole("textbox")).toBeTruthy();
+      expect(screen.getByTestId("computer-live-voice-readout").textContent).toMatch(/protected image/);
       const socket = stream.createdSockets.at(-1)!;
       const say = (text: string) => socket.onmessage?.({ data: JSON.stringify({ type: "final", text }) });
       holdEvents = true;
@@ -3872,7 +3981,9 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     fireEvent.click(send);
     expect(await within(panel).findByRole("alert")).toBeTruthy();
     fireEvent.click(send);
-    await waitFor(() => expect(screen.queryByTestId("computer-live-task")).toBeNull());
+    await waitFor(() => expect((field as HTMLInputElement).value).toBe(""));
+    expect(within(panel).getByRole("textbox")).toBe(field);
+    expect(within(panel).queryByRole("alert")).toBeNull();
     expect(command.mock.calls).toHaveLength(2);
     expect(command.mock.calls[0]).toEqual(command.mock.calls[1]);
     expect(command).toHaveBeenCalledWith(
@@ -4143,7 +4254,10 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     read.mockResolvedValue({ agentId, turns: [turn], items: [input, reply] });
     await act(() => host.loadConversation(agentId, { silent: true }));
     await waitFor(() => expect(push.mock.calls.at(-1)?.[0]?.transcript).toBe(reply.text));
-    expect(screen.getByTestId("computer-live-whisper").textContent).toBe(reply.text);
+    const caption = screen.getByTestId("computer-live-whisper");
+    expect(caption.textContent).toBe(reply.text);
+    expect(caption.getAttribute("role")).toBe("status");
+    expect(caption.closest("button")).toBeNull();
   });
 
   it.each([true, false])("keeps old same-turn output out of a corrected caption (initially idle %s)", async (idle) => {
@@ -4270,6 +4384,35 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     });
     await act(() => host.loadConversation(agentId, { silent: true }));
     await waitFor(() => expect(screen.getByTestId("computer-live-whisper").textContent).toBe(final.text));
+  });
+
+  it("keeps Live input ready and shows model and delivery details only on demand", async () => {
+    const { field, host } = await capsuleHarness(true, true);
+    const bar = screen.getByTestId("computer-live-bar");
+    const controls = within(bar).getByRole("button", { name: "Controls" });
+    const command = vi.spyOn(host, "command");
+    expect(within(bar).getByRole("textbox")).toBe(field);
+    expect(bar.querySelector(".comp-live-model, details")).toBeNull();
+    expect(bar.textContent).not.toMatch(/protected image|Captured|Click, scroll or type/);
+    field.focus();
+    fireEvent.change(field, { target: { value: "Read the chart" } });
+    expect(within(bar).getByText(/protected image/)).toBeTruthy();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(document.activeElement).not.toBe(field);
+    fireEvent.click(controls);
+    expect(bar.querySelector(".comp-live-model")).toBeTruthy();
+    fireEvent.click(within(bar).getByRole("button", { name: "Connection diagnostics" }));
+    const stats = await screen.findByTestId("computer-stage-diagnostics-pop");
+    expect(within(stats).getByText("Captured 0 · Sent 0")).toBeTruthy();
+    expect(within(stats).queryByText(/P50/)).toBeNull();
+    fireEvent.click(controls);
+    expect(screen.queryByTestId("computer-stage-diagnostics-pop")).toBeNull();
+    expect(bar.querySelector(".comp-live-model")).toBeNull();
+    expect(within(bar).getByRole("textbox")).toBe(field);
+    expect(field.value).toBe("Read the chart");
+    fireEvent.change(field, { target: { value: "" } });
+    expect(within(bar).queryByText(/protected image/)).toBeNull();
+    expect(command).not.toHaveBeenCalled();
   });
 
   it("keeps speech and stale capsule input inactive when the recipient cannot receive pictures", async () => {
@@ -4483,8 +4626,7 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     const { host, dispatch, resolve, scope } = await capsuleHarness();
     const gate = pendingReceipt();
     const command = vi.spyOn(host, "command").mockReturnValueOnce(gate.promise);
-    fireEvent.click(screen.getByTestId("computer-live-engine-status"));
-    expect(screen.queryByTestId("computer-live-task")).toBeNull();
+    expect(screen.getByTestId("computer-live-engine-status").hasAttribute("aria-expanded")).toBe(false);
     dispatch({ ...scope, kind: "open-task" });
     const field = within(await screen.findByTestId("computer-live-task")).getByRole("textbox");
     await waitFor(() => expect(document.activeElement).toBe(field));
@@ -4596,6 +4738,65 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
       },
     };
   }
+
+  it.each(["automatic", "manual"])("promotes to Live Act after %s background control", async (kind) => {
+    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+      drawImage: vi.fn(),
+    } as unknown as CanvasRenderingContext2D);
+    vi.stubGlobal("createImageBitmap", vi.fn().mockResolvedValue({ width: 1440, height: 900, close: vi.fn() }));
+    const { computer, id, resume, readGate, streams, unmount } = await liveStatusHarness();
+    resume();
+    await act(async () => {
+      readGate()();
+      await computer.cancelHandoff!(id);
+      await computer.transferMode(id, { mode: "background" });
+    });
+    const promote = await screen.findByTestId("computer-live-promote");
+    await act(async () => {
+      streams.at(-1)?.onTransportChange?.("local_ws");
+      streams.at(-1)?.onFrame(liveFixtureFrame(1));
+    });
+    const surface = document.querySelector<HTMLElement>(".comp-gesture-surface")!;
+    const release = vi.spyOn(computer, "releaseControl");
+    if (kind === "automatic") {
+      vi.spyOn(surface, "getBoundingClientRect").mockReturnValue(DOMRect.fromRect({ width: 1440, height: 900 }));
+      fireEvent.pointerDown(surface, { pointerType: "mouse", pointerId: 1, button: 0, clientX: 180, clientY: 250 });
+      fireEvent.pointerUp(surface, { pointerType: "mouse", pointerId: 1, button: 0, clientX: 180, clientY: 250 });
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Take Over" }));
+    }
+    await screen.findByRole("button", { name: "Observe" });
+    const prior = (await computer.getSession(id)).controller.leaseId;
+    expect(prior).toBeTruthy();
+    fireEvent.click(promote);
+    await screen.findByTestId("live-setup");
+    if (kind === "automatic") {
+      await waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith(id, prior));
+      await waitFor(async () => expect((await computer.getSession(id)).controller.kind).toBe("none"));
+    } else {
+      expect((await computer.getSession(id)).controller.leaseId).toBe(prior);
+      expect(release).not.toHaveBeenCalled();
+    }
+    unmount();
+  });
+
+  it("offers one-step recovery from a real pause and keeps shared input off until the operator resumes", async () => {
+    const { computer, id, resume, readGate, unmount } = await liveStatusHarness();
+    resume();
+    await act(async () => {
+      readGate()();
+      await computer.cancelHandoff!(id);
+      await computer.transferMode(id, { mode: "live", liveSubMode: "act" });
+      await computer.triggerBargeIn(id, "physical_preempt");
+    });
+    const recover = await screen.findByRole("button", { name: "Resume sharing control" });
+    const resumeSession = vi.spyOn(computer, "resumeSession");
+    expect(document.querySelector(".comp-gesture-surface.is-interactive")).toBeNull();
+    fireEvent.click(recover);
+    await waitFor(() => expect(screen.queryByTestId("computer-live-preempted")).toBeNull());
+    expect(resumeSession).toHaveBeenCalledExactlyOnceWith(id);
+    unmount();
+  });
 
   it("publishes confirmed Live runs while every status request overlaps another hint", async () => {
     const { computer, id, hint, readers, running, readGate, unmount } = await liveStatusHarness();
@@ -4862,14 +5063,11 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     await waitFor(() => expect(loopToggleBtn.getAttribute("data-running")).toBe("true"));
     expect(within(liveBar).getByText("Stop Live")).toBeTruthy();
     expect(engineStatus.getAttribute("data-runner-state")).toBe("listening");
-    expect(within(engineStatus).getByText("Sharing")).toBeTruthy();
+    expect(within(engineStatus).getByText("Connecting")).toBeTruthy();
     expect(within(engineStatus).queryByText("Listening")).toBeNull();
     expect(engineStatus.getAttribute("aria-description")).toBe("Standard Live");
-    expect(engineStatus.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(engineStatus);
-    expect(screen.queryByTestId("computer-live-task")).toBeNull();
-    fireEvent.click(engineStatus);
-    expect(screen.getByTestId("computer-live-task")).toBeTruthy();
+    expect(engineStatus.closest("button")).toBeNull();
+    expect(within(liveBar).getByRole("textbox")).toBeTruthy();
     expect(liveOrb?.getAttribute("data-state")).toBe("idle");
     expect(liveOrb?.getAttribute("aria-pressed")).toBe("false");
 
@@ -4893,12 +5091,12 @@ describe("Dual-Mode Computer Live UI (#T4, #T9, #T12, #T13, #T14)", () => {
     expect(within(liveBar).queryByRole("button", { name: "Act" })).toBeNull();
     expect(within(liveBar).getByRole<HTMLButtonElement>("button", { name: "Move to Background" }).disabled).toBe(false);
 
-    // Trigger barge-in to mark session preempted and verify Preempted badge shows up
+    // A sensitive handoff must not expose a shortcut around its resolution.
     await act(async () => {
       await activeApi!.host.client.computer.triggerBargeIn("cs-fx-1", "voice_barge_in");
     });
-    await waitFor(() => expect(screen.getByTestId("computer-live-preempted")).toBeTruthy());
-    expect(within(liveBar).getByText("Paused")).toBeTruthy();
+    await within(liveBar).findByText("Paused");
+    expect(within(liveBar).queryByRole("button", { name: "Resume sharing control" })).toBeNull();
 
     // Capsule action `handoff-bg` moves session to Background and hides Desktop floating capsule
     act(() => {

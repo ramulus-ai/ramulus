@@ -7,7 +7,9 @@ import type { BrowserAppearanceOverride, BrowserExtensionInfo } from "../../plat
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import type { BrowserProfile, BrowserViewportPreset } from "../../state/ui-store.ts";
 import { useShortcutChord } from "../../state/ui-store.ts";
-import { BROWSER_ZOOMS, VIEWPORT_PRESETS } from "./model.ts";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
+import { MAX_VIEWER_ZOOM, stepViewerZoom } from "../../ui/viewer-zoom.ts";
+import { BROWSER_ZOOMS, stepBrowserZoom, VIEWPORT_PRESETS } from "./model.ts";
 import type { CaptureMode } from "./types.ts";
 
 type SubView = "root" | "profile" | "viewport" | "appearance" | "extensions";
@@ -20,6 +22,7 @@ export interface BrowserMenuProps {
   webFallback?: boolean;
   captureMode: CaptureMode;
   zoom: number;
+  streamZoom?: boolean;
   viewport: BrowserViewportPreset;
   customViewport?: { width: number; height: number };
   rotated: boolean;
@@ -294,7 +297,15 @@ export function BrowserMenu(p: BrowserMenuProps) {
         ) : (
           <>
             {loadingExt ? (
-              <p className="wbb-menu-empty">…</p>
+              <div className="wbb-menu-empty">
+                <SurfacePending variant="inline" />
+              </div>
+            ) : extRes.error && !extRes.data ? (
+              <button type="button" className="mi" role="menuitem" onClick={() => void extRes.refresh(true)}>
+                <Icon name="reload" cls="sm" />
+                <span className="grow ell">{t("changes.refreshFailed")}</span>
+                <span>{t("common.retry")}</span>
+              </button>
             ) : extensions.length === 0 ? (
               <p className="wbb-menu-empty">{t("browser.extensionsNone")}</p>
             ) : (
@@ -345,10 +356,27 @@ export function BrowserMenu(p: BrowserMenuProps) {
     );
   }
 
-  const minZoom = BROWSER_ZOOMS[0];
-  const maxZoom = BROWSER_ZOOMS[BROWSER_ZOOMS.length - 1] ?? 2;
+  const minZoom = p.streamZoom ? 1 : BROWSER_ZOOMS[0];
+  const maxZoom = p.streamZoom ? MAX_VIEWER_ZOOM : (BROWSER_ZOOMS[BROWSER_ZOOMS.length - 1] ?? 2);
+  const step = p.streamZoom ? stepViewerZoom : stepBrowserZoom;
   const atMinZoom = zoom <= minZoom + 0.01;
   const atMaxZoom = zoom >= maxZoom - 0.01;
+
+  const devToolsItem = (
+    <button
+      type="button"
+      className="mi"
+      role="menuitemcheckbox"
+      aria-checked={p.devToolsOpen}
+      aria-disabled={!p.hasPage || undefined}
+      onClick={() => p.hasPage && runAndClose(p.onToggleDevTools)}
+    >
+      <Icon name="code" cls="sm" />
+      <span className="grow ell">{p.devToolsOpen ? t("browser.devtoolsClose") : t("browser.devtools")}</span>
+      {p.devToolsOpen ? <Icon name="check" cls="sm" /> : null}
+      {!isVirtualKb && devtoolsKbd ? <Kbd k={devtoolsKbd} /> : null}
+    </button>
+  );
 
   if (webFallback) {
     return (
@@ -377,7 +405,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
           <span className="wbb-zoom-ic" aria-hidden="true">
             <Icon name="zoom" cls="sm" />
           </span>
-          <span className="grow">{t("browser.zoom")}</span>
+          <span className="grow">{t(p.streamZoom ? "viewer.zoom" : "browser.zoom")}</span>
           <div className="wbb-zoom-ctl">
             <button
               type="button"
@@ -386,7 +414,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
               disabled={atMinZoom}
               onClick={() => {
                 p.onStepZoom(-1);
-                setZoom((z) => BROWSER_ZOOMS.findLast((v) => v < z - 0.01) ?? BROWSER_ZOOMS[0]);
+                setZoom((z) => step(z, -1));
               }}
             >
               <Icon name="minus" cls="xs" />
@@ -399,7 +427,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
               disabled={atMaxZoom}
               onClick={() => {
                 p.onStepZoom(1);
-                setZoom((z) => BROWSER_ZOOMS.find((v) => v > z + 0.01) ?? maxZoom);
+                setZoom((z) => step(z, 1));
               }}
             >
               <Icon name="plus" cls="xs" />
@@ -435,6 +463,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
           <Icon name="reload" cls="sm" />
           <span className="grow ell">{t("browser.reload")}</span>
         </button>
+        {p.streamZoom ? devToolsItem : null}
 
         <hr className="msep" />
 
@@ -532,7 +561,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
         <span className="wbb-zoom-ic" aria-hidden="true">
           <Icon name="zoom" cls="sm" />
         </span>
-        <span className="grow">{t("browser.zoom")}</span>
+        <span className="grow">{t(p.streamZoom ? "viewer.zoom" : "browser.zoom")}</span>
         <div className="wbb-zoom-ctl">
           <button
             type="button"
@@ -541,7 +570,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
             disabled={atMinZoom}
             onClick={() => {
               p.onStepZoom(-1);
-              setZoom((z) => BROWSER_ZOOMS.findLast((v) => v < z - 0.01) ?? BROWSER_ZOOMS[0]);
+              setZoom((z) => step(z, -1));
             }}
           >
             <Icon name="minus" cls="xs" />
@@ -554,7 +583,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
             disabled={atMaxZoom}
             onClick={() => {
               p.onStepZoom(1);
-              setZoom((z) => BROWSER_ZOOMS.find((v) => v > z + 0.01) ?? maxZoom);
+              setZoom((z) => step(z, 1));
             }}
           >
             <Icon name="plus" cls="xs" />
@@ -600,19 +629,7 @@ export function BrowserMenu(p: BrowserMenuProps) {
         <span className="grow ell">{t("browser.hardReload")}</span>
         {!isVirtualKb && reloadKbd ? <Kbd k={reloadKbd} /> : null}
       </button>
-      <button
-        type="button"
-        className="mi"
-        role="menuitemcheckbox"
-        aria-checked={p.devToolsOpen}
-        aria-disabled={!p.hasPage || undefined}
-        onClick={() => p.hasPage && runAndClose(p.onToggleDevTools)}
-      >
-        <Icon name="code" cls="sm" />
-        <span className="grow ell">{p.devToolsOpen ? t("browser.devtoolsClose") : t("browser.devtools")}</span>
-        {p.devToolsOpen ? <Icon name="check" cls="sm" /> : null}
-        {!isVirtualKb && devtoolsKbd ? <Kbd k={devtoolsKbd} /> : null}
-      </button>
+      {devToolsItem}
       {p.nativeDesktop && p.hasPage ? (
         <button type="button" className="mi" role="menuitem" onClick={() => runAndClose(p.onShowPasskeys)}>
           <Icon name="key" cls="sm" />

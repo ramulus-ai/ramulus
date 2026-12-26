@@ -444,6 +444,9 @@
   .mob-title-btn,
   .mob-tab-row,
   .mob-subagent-row,
+  .mob-tree-head,
+  .mob-tree-project-head,
+  .sbb .row,
   .mob-bnav,
   .mob-bnav-wrap,
   .rail,
@@ -594,7 +597,7 @@
 
 :root:is([data-hover="none"], [data-pointer="coarse"])
   .sbb[data-tree]
-  .row
+  .row:not(.sb-thread-inline)
   > .row-pill
   > .hov
   > .hov-in
@@ -2114,6 +2117,8 @@
   padding-bottom: 12px;
 }
 
+/* A direct footer sits outside the padded body. Keep the action buttons inside the sheet. */
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet > .dlg-f,
 .dlg.is-mobile-sheet > .dlg-f {
   margin-inline: 0;
 }

@@ -42,6 +42,7 @@ import {
   loadProfileDirectory,
   loadSkillDirectory,
   loadSuiteDirectory,
+  loadValidatedPackageDirectory,
   parseFrontmatter,
   validatePackageDirectory,
 } from "@ramulus/profile";
@@ -221,6 +222,7 @@ function profilePackageToLibraryResource(pkg: ProfilePackage): LibraryProfile {
       name: s.name,
       description: s.description,
       domain: s.domain,
+      ...(s.nativeTools?.length ? { nativeTools: s.nativeTools } : {}),
       text: s.entryMarkdown,
       ...(Object.keys(s.references).length ? { references: s.references } : {}),
       version: s.version,
@@ -261,6 +263,7 @@ function suitePackageToLibraryResource(pkg: SuitePackage): LibrarySuite {
       name: s.name,
       description: s.description,
       domain: s.domain,
+      ...(s.nativeTools?.length ? { nativeTools: s.nativeTools } : {}),
       text: s.entryMarkdown,
       ...(Object.keys(s.references).length ? { references: s.references } : {}),
       version: s.version,
@@ -1335,6 +1338,7 @@ export class SkillsSourceService {
         name: targetName,
         description: loaded.pkg?.description ?? meta.description,
         text: loaded.pkg?.entryMarkdown ?? meta.text,
+        ...(meta.nativeTools?.length ? { nativeTools: meta.nativeTools } : {}),
         ...(loaded.pkg && Object.keys(loaded.pkg.references).length
           ? { references: loaded.pkg.references }
           : meta.references
@@ -2100,6 +2104,7 @@ export class SkillsSourceService {
             name: pkg.name,
             description: pkg.description,
             domain: pkg.domain,
+            ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
             text: pkg.entryMarkdown,
             ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
             version: pkg.version,
@@ -2267,8 +2272,8 @@ export class SkillsSourceService {
   ): { entryId: string; kind: "skill" | "profile" | "suite"; name: string } {
     const dir = resolve(dirPath);
     const knownProfiles = this.#knownProfileNames(options.knownProfileNames);
-    const validation = validatePackageDirectory(dir, { knownProfileNames: knownProfiles });
-    if (!validation.ok || !validation.kind) {
+    const { validation, pkg } = loadValidatedPackageDirectory(dir, { knownProfileNames: knownProfiles });
+    if (!pkg) {
       throw new Error(
         validation.issues.map((i) => `${i.code}: ${i.message}`).join("; ") || "Invalid package directory",
       );
@@ -2284,9 +2289,7 @@ export class SkillsSourceService {
       return res.entryId;
     };
 
-    if (validation.kind === "skill") {
-      const { pkg, issues } = loadSkillDirectory(dir, "library");
-      if (!pkg) throw new Error(issues.map((i) => i.message).join("; "));
+    if (pkg.kind === "skill") {
       const stored = this.#skillStore?.installDirectory(pkg.name, dir, { link: false });
       const entryId = saveImported(
         {
@@ -2294,6 +2297,7 @@ export class SkillsSourceService {
           name: pkg.name,
           description: pkg.description,
           domain: pkg.domain,
+          ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
           text: pkg.entryMarkdown,
           ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
           version: pkg.version,
@@ -2307,15 +2311,11 @@ export class SkillsSourceService {
       return { entryId, kind: "skill", name: pkg.name };
     }
 
-    if (validation.kind === "profile") {
-      const { pkg, issues } = loadProfileDirectory(dir, "library");
-      if (!pkg) throw new Error(issues.map((i) => i.message).join("; "));
+    if (pkg.kind === "profile") {
       const entryId = saveImported(profilePackageToLibraryResource(pkg), pkg.digest);
       return { entryId, kind: "profile", name: pkg.name };
     }
 
-    const { pkg, issues } = loadSuiteDirectory(dir, "library", { knownProfileNames: knownProfiles });
-    if (!pkg) throw new Error(issues.map((i) => i.message).join("; "));
     const entryId = saveImported(suitePackageToLibraryResource(pkg), pkg.digest);
     return { entryId, kind: "suite", name: pkg.name };
   }

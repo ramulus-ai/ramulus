@@ -52,7 +52,17 @@ import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "./AgentPicker.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
 import type { ChatExportFormat } from "./export-chat.ts";
-import { agentKey, browserKey, computerKey, contextKey, graphKey, termKey, wsAndRest, wtDiffKey } from "./keys.ts";
+import {
+  agentKey,
+  browserKey,
+  computerKey,
+  contextKey,
+  devicesKey,
+  graphKey,
+  termKey,
+  wsAndRest,
+  wtDiffKey,
+} from "./keys.ts";
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
 import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
@@ -1375,6 +1385,7 @@ export function agentMenuItems(
       ...(parentItem ? [parentItem] : []),
       renameItem,
       pinItem,
+      archiveItem,
       { sep: true },
       ...identity,
       { sep: true },
@@ -1386,9 +1397,7 @@ export function agentMenuItems(
         run: () => void copyAgentContext(api, a),
       },
       agentExportMenuItem(api, a),
-      { sep: true },
-      ...(stopItem ? [stopItem] : []),
-      archiveItem,
+      ...(stopItem ? [{ sep: true as const }, stopItem] : []),
     ];
   }
 
@@ -1426,6 +1435,7 @@ export function agentMenuItems(
     ...(parentItem ? [parentItem] : []),
     pinItem,
     renameItem,
+    archiveItem,
     { sep: true },
     ...identity,
     { sep: true },
@@ -1439,9 +1449,7 @@ export function agentMenuItems(
       ...(from?.paneId ? { paneId: from.paneId } : {}),
       foldedNativeAction: isSidebar ? agentNativeCopyItem(api, a) : undefined,
     }),
-    { sep: true },
-    ...(stopItem ? [stopItem] : []),
-    archiveItem,
+    ...(stopItem ? [{ sep: true as const }, stopItem] : []),
   ];
 }
 
@@ -1617,6 +1625,12 @@ export function workspaceMenuItems(api: ShellApi, w: Workspace): MenuItem[] {
           },
         ]
       : []),
+    { sep: true },
+    {
+      label: t("mobileTools.title"),
+      icon: "phone",
+      run: () => api.openTab(devicesKey(source?.key ?? "local"), { dest: "workbench" }),
+    },
     ...(mentionWsInCompanion.length ? [{ sep: true as const }, ...mentionWsInCompanion] : []),
     ...(isDerivedWorktree && archiveRow ? [{ sep: true as const }, archiveRow] : []),
   ]);
@@ -1902,15 +1916,6 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
     { sep: true },
     ...entityCopyItems(api, { kind: "project", projectId: p.id }),
     { sep: true },
-    ...(!p.personal
-      ? [
-          {
-            label: t("wt.disc.menu"),
-            icon: "branch" as const,
-            run: () => api.openSettings("general", "set.wtDisc.section"),
-          },
-        ]
-      : []),
     ...(!p.personal &&
     (Boolean(p.groupKey) || (api.host.getState().hostSources?.filter((s) => s.enabled).length ?? 0) > 1)
       ? [

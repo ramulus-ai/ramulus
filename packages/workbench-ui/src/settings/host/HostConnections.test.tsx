@@ -1055,6 +1055,7 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
 
   it("cancels native QR scan silently on AbortError without triggering photo picker fallback, and renders Tailscale guidance", async () => {
     const openExternalSpy = vi.fn();
+    const pickMedia = vi.fn(async () => []);
     const scanQrSpy = vi.fn(async () => {
       throw new DOMException("User cancelled", "AbortError");
     });
@@ -1062,7 +1063,7 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
       ...webPlatform(),
       kind: "mobile",
       openExternal: openExternalSpy,
-      device: { scanQrCode: scanQrSpy },
+      device: { scanQrCode: scanQrSpy, pickMedia },
       remoteHosts: {
         inspect: vi.fn(),
         pair: vi.fn(),
@@ -1088,6 +1089,12 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
     await waitFor(() => expect(scanQrSpy).toHaveBeenCalledTimes(1));
     expect(photoClickSpy).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "QR from photos" }));
+    });
+    expect(pickMedia).toHaveBeenCalledExactlyOnceWith("photos");
+    expect(photoClickSpy).not.toHaveBeenCalled();
 
     // Expand the Tailscale & network guide disclosure and verify Tailscale download CTA
     fireEvent.click(screen.getByText(/How to connect/));

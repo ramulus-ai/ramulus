@@ -20,6 +20,7 @@ import {
   exportSuitePackage,
   loadProfileDirectory,
   loadSkillDirectory,
+  loadSkillFromMap,
   loadSuiteDirectory,
   loadSuiteFromMap,
   validatePackageDirectory,
@@ -69,7 +70,7 @@ describe("@ramulus/profile built-in catalog", () => {
     }
   });
 
-  it("loads and validates all 17 built-in Skills, 5 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
+  it("loads and validates all 19 built-in Skills, 5 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
     // The outer Host may point RAMULUS_BUILTINS_DIR at a packaged release.
     const catalog = new ProfileCatalog(resolveBuiltinsDir({ env: {} }));
     const skills = catalog.listSkills();
@@ -88,8 +89,10 @@ describe("@ramulus/profile built-in catalog", () => {
       "ramulus-help",
       "ramulus-history",
       "ramulus-library",
+      "ramulus-native-cli",
       "ramulus-orchestration",
       "ramulus-plans",
+      "ramulus-settings",
       "ramulus-spec",
       "ramulus-video-studio",
       "ramulus-workspace-ops",
@@ -405,6 +408,44 @@ describe("@ramulus/profile built-in catalog", () => {
 });
 
 describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", () => {
+  it("allows registered tool IDs only and honors disabled native guidance", () => {
+    const files = (ids: string) =>
+      new Map([
+        [
+          "SKILL.md",
+          `---\nname: local-check\ndescription: Check a device\nversion: "1.0.0"\nnativeTools: [${ids}]\n---\n\nRun checks.\n`,
+        ],
+      ]);
+    const pkg = loadSkillFromMap(files("gh, gh, adb"), "library", []);
+    expect(pkg?.nativeTools).toEqual(["gh", "adb"]);
+    expect(loadSkillFromMap(files("gh"), "library", [])?.digest).not.toBe(pkg?.digest);
+    expect(loadSkillFromMap(files("gh, shell"), "library", [])).toBeNull();
+    expect(loadSkillFromMap(files("gh, https://example.org"), "library", [])).toBeNull();
+    const base = {
+      workspaceId: "ws-1",
+      executor: "codex",
+      cliVersion: "dev",
+      libraryEntries: [],
+      catalog: new ProfileCatalog(resolveBuiltinsDir({ env: {} })),
+    };
+    const name = "ramulus-native-cli";
+    expect(resolveAgentAdoption(base).adoption.skills.find((s) => s.name === name)?.nativeTools).toEqual([
+      "gh",
+      "android",
+      "adb",
+      "emulator",
+      "simctl",
+      "devicectl",
+      "axe",
+    ]);
+    const disabled = resolveAgentAdoption({
+      ...base,
+      builtinSkillsPolicy: { enabled: true, disabled: [name] },
+    }).adoption;
+    expect(disabled.skills.some((s) => s.name === name)).toBe(false);
+    expect(disabled.l0Bootstrap).not.toContain(name);
+  });
+
   it("injects compact default L0 guidance, live envContext facts, and non-Companion built-in skills on plain worker sessions", () => {
     const catalog = new ProfileCatalog();
     const res = resolveAgentAdoption({
@@ -789,6 +830,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
             name: "team-release-check",
             description: "Team release validation steps",
             text: "# Release Check",
+            nativeTools: ["gh"],
           },
         },
       ],
@@ -812,6 +854,10 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
 
     // User Library skill appears ahead of built-ins; built-ins preserve source="builtin".
     const skillNames = res.adoption.skills.map((s) => s.name);
+    const releaseSkill = res.adoption.skills.find((s) => s.name === "team-release-check");
+    expect(releaseSkill?.text).toContain("Optional native tools: gh");
+    expect(releaseSkill?.text).toContain("Settings → Native CLI tools");
+    expect(res.adoption.l0Bootstrap).not.toContain("Optional native tools");
     expect(skillNames.indexOf("team-release-check")).toBeLessThan(skillNames.indexOf("ramulus-worktree"));
     expect(res.adoption.skills.find((s) => s.name === "ramulus-worktree")?.source).toBe("builtin");
     expect(skillNames).not.toContain("ramulus-companion-main");
@@ -1085,7 +1131,7 @@ describe("portable package security & export/import round-trip", () => {
   });
 
   it("round-trips export -> validate -> import for Skill, Profile, and Suite", () => {
-    const catalog = new ProfileCatalog();
+    const catalog = new ProfileCatalog(resolveBuiltinsDir({ env: {} }));
     const outRoot = makeTempDir("ramulus-export-");
 
     const origSkill = catalog.getSkill("ramulus-worktree");
@@ -1099,6 +1145,7 @@ describe("portable package security & export/import round-trip", () => {
     expect(skillVal.digest).toBe(skillExp.digest);
     const reSkill = loadSkillDirectory(skillDir, "library").pkg;
     expect(reSkill?.name).toBe(origSkill.name);
+    expect(reSkill?.nativeTools).toEqual(["gh"]);
     expect(reSkill?.digest).toBe(origSkill.digest);
     expect(Object.keys(reSkill?.references ?? {}).sort()).toEqual(Object.keys(origSkill.references).sort());
 
@@ -1878,6 +1925,8 @@ describe("portable package security & export/import round-trip", () => {
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("Bound computer cs-live-1 [live] (Xcode)");
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("ramulus-computer-live");
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("Verify bound Live session `cs-live-1` is still active");
+    expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN" computer session list --json');
+    expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("controller.liveGesture");
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("`guide` only annotates");
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("`act` allows requested actions");
     expect(liveScenarioEnabled.adoption.l0Bootstrap).toContain("physical_preempt");

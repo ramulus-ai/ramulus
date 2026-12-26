@@ -7,6 +7,7 @@ import {
   ExecutorId,
   estimateTokens,
   LibraryMcp,
+  NativeCliDeclarations,
   PackageSlug,
   type PackageValidationIssue,
   type PackageValidationResult,
@@ -276,6 +277,7 @@ function canonicalSkillFiles(pkg: {
   version: string;
   description: string;
   domain: SkillPackage["domain"];
+  nativeTools?: SkillPackage["nativeTools"];
   entryMarkdown: string;
   references: Readonly<Record<string, string>>;
 }): Record<string, string> {
@@ -285,6 +287,7 @@ function canonicalSkillFiles(pkg: {
     version: pkg.version,
     description: pkg.description,
     domain: pkg.domain,
+    ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
   };
   out["SKILL.md"] = renderFrontmatter(front, pkg.entryMarkdown);
   for (const [rel, body] of Object.entries(pkg.references)) {
@@ -479,11 +482,23 @@ function loadSkillInternal(
   }
   const references = readMdSubdir(files, "references", issues);
   const resolvedDomain = domain.success ? domain.data : "custom";
+  const nativeTools = NativeCliDeclarations.optional().safeParse(data.nativeTools);
+  if (!nativeTools.success) {
+    issues.push({
+      severity: "error",
+      code: "invalid_native_tools",
+      path: "SKILL.md",
+      message: "Expected registered native tool IDs in nativeTools",
+    });
+    return null;
+  }
+  const toolDeclarations = nativeTools.data?.length ? { nativeTools: [...new Set(nativeTools.data)] } : {};
   const canonicalFiles = canonicalSkillFiles({
     name,
     version,
     description,
     domain: resolvedDomain,
+    ...toolDeclarations,
     entryMarkdown: body,
     references,
   });
@@ -496,6 +511,7 @@ function loadSkillInternal(
     digest,
     description,
     domain: resolvedDomain,
+    ...toolDeclarations,
     entryMarkdown: body,
     references,
     readOnly: source === "builtin",
@@ -1055,19 +1071,33 @@ export function loadSuiteDirectory(
 }
 
 export function validatePackageDirectory(dir: string, options?: SuiteLoadOptions): PackageValidationResult {
+  return loadValidatedPackageDirectory(dir, options).validation;
+}
+
+/** Validate and return the same parsed snapshot for a portable import. */
+export function loadValidatedPackageDirectory(
+  dir: string,
+  options?: SuiteLoadOptions,
+): {
+  pkg: SkillPackage | ProfilePackage | SuitePackage | null;
+  validation: PackageValidationResult;
+} {
   const issues: PackageValidationIssue[] = [];
   let files: Map<string, string>;
   try {
     files = walkTree(dir, issues);
   } catch (err) {
     return {
-      ok: false,
-      kind: null,
-      name: null,
-      version: null,
-      digest: null,
-      issues: [{ severity: "error", code: "unreadable", message: err instanceof Error ? err.message : String(err) }],
-      stats: { fileCount: 0, entryTokens: 0, totalTokens: 0 },
+      pkg: null,
+      validation: {
+        ok: false,
+        kind: null,
+        name: null,
+        version: null,
+        digest: null,
+        issues: [{ severity: "error", code: "unreadable", message: err instanceof Error ? err.message : String(err) }],
+        stats: { fileCount: 0, entryTokens: 0, totalTokens: 0 },
+      },
     };
   }
   let kind: "skill" | "profile" | "suite" | null = null;
@@ -1088,15 +1118,16 @@ export function validatePackageDirectory(dir: string, options?: SuiteLoadOptions
   }
 
   const rawManifest = files.get("manifest.json");
-  if (rawManifest && pkg) {
+  if (rawManifest !== undefined && pkg) {
     try {
       const manifest = JSON.parse(rawManifest) as { digest?: unknown };
-      if (typeof manifest.digest === "string" && manifest.digest !== pkg.digest) {
+      if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) throw new Error("Invalid manifest");
+      if (manifest.digest !== undefined && manifest.digest !== pkg.digest) {
         issues.push({
           severity: "error",
           code: "manifest_digest_mismatch",
           path: "manifest.json",
-          message: `Manifest digest ${manifest.digest} does not match computed package digest ${pkg.digest}`,
+          message: "Manifest digest does not match the package contents",
         });
       }
     } catch {
@@ -1111,13 +1142,16 @@ export function validatePackageDirectory(dir: string, options?: SuiteLoadOptions
   const entryTokens = pkg ? estimateTokens(pkg.entryMarkdown) : 0;
   const hasError = issues.some((i) => i.severity === "error") || !pkg;
   return {
-    ok: !hasError,
-    kind,
-    name: pkg?.name ?? null,
-    version: pkg?.version ?? null,
-    digest: pkg?.digest ?? null,
-    issues,
-    stats: { fileCount: files.size, entryTokens, totalTokens },
+    pkg: hasError ? null : pkg,
+    validation: {
+      ok: !hasError,
+      kind,
+      name: pkg?.name ?? null,
+      version: pkg?.version ?? null,
+      digest: pkg?.digest ?? null,
+      issues,
+      stats: { fileCount: files.size, entryTokens, totalTokens },
+    },
   };
 }
 

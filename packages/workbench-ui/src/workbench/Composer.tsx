@@ -87,14 +87,19 @@ import { openVideoStudio } from "../studio/entry.ts";
 import { studioOutlet } from "../studio/float.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { hoverCard } from "../ui/HoverCard.tsx";
-import { deferredSurface } from "../ui/lazy-chunk.tsx";
+import { deferredSurface, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import { type AttachMenuAction, type ComposerAttachMenuProps, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
+import {
+  type AttachMenuAction,
+  type ComposerAttachMenuProps,
+  composerControlVisible,
+  openComposerAttachMenu,
+} from "./ComposerAttachMenu.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
@@ -160,6 +165,7 @@ import {
   normalizePickedImageFile,
   triggerPwaFilePicker,
 } from "./rich/pwa-file-picker.ts";
+import { useMediaPicker } from "./rich/use-media-picker.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { UserMessageContent } from "./UserMessageContent.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
@@ -172,13 +178,17 @@ import { useSlashCommands } from "./use-slash-commands.ts";
 import { useVoiceDictation } from "./use-voice-dictation.ts";
 import { VoiceDictationBar, VoiceDictationButton } from "./VoiceDictationBar.tsx";
 
-const ComposerOrchChip = deferredSurface(() =>
-  import("./DraftOrchPickers.tsx").then((m) => ({ default: m.ComposerOrchChip })),
+const ComposerOrchChip = deferredSurface(
+  () => import("./DraftOrchPickers.tsx").then((m) => ({ default: m.ComposerOrchChip })),
+  <SurfacePending variant="inline" />,
 );
 const BuiltinSkillsPopover = deferredSurface(() =>
   import("./BuiltinSkillsPicker.tsx").then((m) => ({ default: m.BuiltinSkillsPopover })),
 );
-const QuestionQueue = deferredSurface(() => import("./QuestionDock.tsx").then((m) => ({ default: m.QuestionQueue })));
+const QuestionQueue = deferredSurface(
+  () => import("./QuestionDock.tsx").then((m) => ({ default: m.QuestionQueue })),
+  <SurfacePending variant="inline" />,
+);
 
 /** Preloads lazy QuestionDock surface so queued/question dock renders synchronously on frame 0. */
 export const preloadQuestionDock = (): Promise<void> => QuestionQueue.preload();
@@ -1290,6 +1300,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       uploadMaterial,
     ],
   );
+
+  const pickMedia = useMediaPicker({
+    target: p.target,
+    nativePick: api.platform.device?.pickMedia,
+    env,
+    onFiles: ingestFiles,
+    onError: (key) => api.overlays.toast(t(key), { kind: "err" }),
+  });
 
   const snapScreen = useCallback(
     async (mode: "screen" | "window") => {
@@ -3310,42 +3328,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                 builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
                 touchSplit={isTouchOrMobile}
                 virtualKb={isVirtualKb}
-                pickCamera={(anchor) => {
-                  const nativePick = api.platform.device?.pickMedia;
-                  if (nativePick) {
-                    void nativePick("camera")
-                      .then((picked) => {
-                        if (picked.length > 0) ingestFiles(picked);
-                      })
-                      .catch(() => {});
-                    return;
-                  }
-                  triggerPwaFilePicker(cameraInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "camera",
-                    onFiles: ingestFiles,
-                  });
-                }}
-                pickPhotos={(anchor) => {
-                  const nativePick = api.platform.device?.pickMedia;
-                  if (nativePick) {
-                    void nativePick("photos")
-                      .then((picked) => {
-                        if (picked.length > 0) ingestFiles(picked);
-                      })
-                      .catch(() => {});
-                    return;
-                  }
-                  triggerPwaFilePicker(imgInputRef.current, {
-                    anchor,
-                    os: env.os,
-                    runtime: env.runtime,
-                    mode: "photos",
-                    onFiles: ingestFiles,
-                  });
-                }}
+                pickCamera={(anchor) => void pickMedia("camera", cameraInputRef.current, anchor)}
+                pickPhotos={(anchor) => void pickMedia("photos", imgInputRef.current, anchor)}
                 pickImage={(anchor) =>
                   triggerPwaFilePicker(imgInputRef.current, {
                     anchor,
@@ -3369,12 +3353,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   dismissedTriggerRef.current = null;
                   editorRef.current?.triggerSymbol("@");
                 }}
-                insertHash={() => {
-                  dismissedTriggerRef.current = null;
-                  editorRef.current?.triggerSymbol("#");
-                }}
+                insertHash={
+                  currentWsObj?.git && !currentWsObj.unavailable
+                    ? () => {
+                        dismissedTriggerRef.current = null;
+                        editorRef.current?.triggerSymbol("#");
+                      }
+                    : undefined
+                }
                 goal={
                   exec &&
+                  !goalMode &&
                   !/^\s*\//.test(draft) &&
                   !hardBlocked &&
                   (exec.capabilities.goals || exec.capabilities.slashCommands)
@@ -3856,7 +3845,7 @@ function AttachChip(p: {
   pickFile: (anchor: HTMLElement) => void;
   captureScreen?: ((mode: "screen" | "window") => void) | undefined;
   insertAt: () => void;
-  insertHash: () => void;
+  insertHash: (() => void) | undefined;
   insertSlash: () => void;
   goal?: ComposerAttachMenuProps["goal"];
 }) {
@@ -3941,21 +3930,56 @@ function AttachChip(p: {
         ]
       : [];
 
+    const insert: AttachMenuAction[] = [
+      {
+        id: "mention",
+        label: t("composer.attach.ref"),
+        detail: t("composer.attach.refDetail"),
+        icon: "at",
+        shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
+        ...(p.virtualKb ? {} : { kbd: "@" }),
+        run: p.insertAt,
+      },
+    ];
+    if (p.insertHash) {
+      insert.push({
+        id: "changes",
+        label: t("composer.attach.changes"),
+        detail: t("composer.attach.changesDetail"),
+        icon: "commit",
+        ...(p.virtualKb ? {} : { kbd: "#" }),
+        run: p.insertHash,
+      });
+    }
+    const tools: AttachMenuAction[] = [
+      {
+        id: "slash",
+        label: t("composer.attach.slash"),
+        detail: t("composer.attach.slashDetail"),
+        icon: "term",
+        ...(p.virtualKb ? {} : { kbd: "/" }),
+        run: p.insertSlash,
+      },
+    ];
+
     if (p.studio) {
       // Reopening a minimized editor preserves its original workspace.
-      const owner = studioOutlet(api).workspace() ?? p.workspaceId;
+      const existing = studioOutlet(api).workspace();
+      const owner = existing ?? p.workspaceId;
       const workspace = api.host.getState().workspaces.find((w) => w.id === owner);
-      capture.push({
+      (existing ? insert : tools).push({
         id: "video-studio",
         icon: "film",
         label: t("studio.title"),
-        ...(workspace ? { detail: t("studio.entry.workspace", { workspace: workspace.name }) } : {}),
+        ...(workspace && owner !== p.workspaceId
+          ? { value: t("studio.entry.workspace", { workspace: workspace.name }) }
+          : {}),
         hasPopup: "dialog",
         run: p.studio,
       });
     }
     if (p.liveEntry) {
-      capture.push({
+      (p.liveEntry.count ? insert : tools).push({
         id: "computer-live",
         icon: "sparkles",
         label: t(liveEntryLabel(p.liveEntry.count)),
@@ -3968,41 +3992,14 @@ function AttachChip(p: {
         },
       });
     }
-    const insert: AttachMenuAction[] = [
-      {
-        id: "mention",
-        label: t("composer.attach.ref"),
-        detail: t("composer.attach.refDetail"),
-        icon: "at",
-        ...(p.virtualKb ? {} : { kbd: "@" }),
-        run: p.insertAt,
-      },
-      {
-        id: "changes",
-        label: t("composer.attach.changes"),
-        detail: t("composer.attach.changesDetail"),
-        icon: "commit",
-        ...(p.virtualKb ? {} : { kbd: "#" }),
-        run: p.insertHash,
-      },
-      {
-        id: "slash",
-        label: t("composer.attach.slash"),
-        detail: t("composer.attach.slashDetail"),
-        icon: "term",
-        ...(p.virtualKb ? {} : { kbd: "/" }),
-        run: p.insertSlash,
-      },
-    ];
     if (p.savedDraft) {
       insert.push(
         { id: "restore-local-draft", label: t("draft.restoreSaved"), icon: "edit", run: p.savedDraft.restore },
         { id: "discard-local-draft", label: t("draft.discardSaved"), icon: "trash", run: p.savedDraft.discard },
       );
     }
-    const settings: AttachMenuAction[] = [];
     if (p.builtinSkills) {
-      settings.push({
+      tools.push({
         id: "builtins",
         label: t("draft.builtins.title"),
         detail: t("composer.attach.skillsDetail"),
@@ -4040,7 +4037,7 @@ function AttachChip(p: {
       attachments: [...files, ...capture],
       insert,
       goal: p.goal,
-      settings,
+      tools,
     });
   };
 

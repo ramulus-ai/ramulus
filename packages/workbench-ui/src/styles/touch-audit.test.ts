@@ -244,6 +244,11 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
     expect(touchCss).toContain(".comp-fdock-btn");
     expect(touchCss).toContain(".wbb-tile-dismiss");
 
+    // The coarse pointer override must match the specificity of the shared small icon button.
+    expect(threadCss).toMatch(
+      /:root\[data-pointer="coarse"\] \.att-view \.m-subhead-back\s*\{\s*min-width: 44px;\s*min-height: 44px;/,
+    );
+
     // Shared Phase 3 & 4 touch primitives
     expect(touchCss).toContain(".rsheet-scrim");
     expect(touchCss).toContain(".rsheet");
@@ -255,6 +260,7 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
       /\.dlg\.is-mobile-sheet \.wiz-done:has\(\.wiz-done-acts\)\s*\{[^}]*padding-bottom:[^;]*var\(--sab-eff\)/,
     );
     expect(touchCss).toContain(".dlg.is-mobile-sheet.confirm");
+    expect(touchCss).toContain(':root[data-corner-fit="off"] .dlg.is-mobile-sheet > .dlg-f');
     expect(touchCss).toContain(".swipe-row");
     expect(touchCss).toContain(".swipe-row-track");
     expect(touchCss).toContain(".swipe-row-actions");
@@ -276,6 +282,15 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
     // Accessibility: reduced motion & reduced transparency
     expect(touchCss).toContain("@media (prefers-reduced-motion: reduce)");
     expect(touchCss).toContain("@media (prefers-reduced-transparency: reduce)");
+  });
+
+  it("exempts inline thread actions from rules that hide all but the last touch shortcut", () => {
+    // The archive button can be present in the DOM but hidden by any of these layers.
+    const shellCss = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
+    for (const css of [shellCss, sidebarCss, touchCss]) {
+      const collapsed = css.matchAll(/([^{}]*\.hov-in\s*>\s*:not\(:last-child\))\s*\{[^{}]*display:\s*none/g);
+      for (const [, selector] of collapsed) expect(selector).toContain(".row:not(.sb-thread-inline)");
+    }
   });
 
   it("keeps sidebar worktree creator shortcuts borderless, aligned, and 44px-padded on coarse pointers without bloating rows", () => {

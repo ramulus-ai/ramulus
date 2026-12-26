@@ -2,6 +2,10 @@
 
 [简体中文](README.zh-CN.md)
 
+The optional `HostClient.nativeDevices` API lists devices, retrieves binary frames and bounded logs, and submits a typed operation. Recover an interrupted submission through `result` with the original instance and command ID. Do not automatically retry input. Passing the previous screen Blob for the same device lets the Host answer with 204 for an unchanged frame. The client tracks digests by weak reference and reuses the supplied Blob. Enable Simulator input only for `simulatorInput: "axe"`. Send taps and swipes with the displayed frame’s original pixel dimensions. Leave conversion to the Host.
+
+`HostClient.getNativeCliTools` requests a typed `NativeCliReport` for the current operator. Callers can distinguish an unavailable method or older Host (404) from an access restriction (403).
+
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — Use the selected Host’s `deviceGrant` and `deviceManagement` for paired device actions. Recover uncertain writes by receipt ID and index. The local owner uses `deviceAccess.reviewManagement` for enrollment decisions.
 
 The `@ramulus/client/release-policy` entry reads bounded public policy responses without credentials. The native client retains its verified policy and rollout bucket in origin-local storage. Install handoff requires a fresh verification. [Release policy](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) Policy reads can retry once on HTTP 502, 503 or 504 within the original deadline. The default wait is 250 ms. If the server sends `Retry-After`, only 0 or 1 second permits an immediate or delayed retry.
@@ -241,6 +245,8 @@ When supported, `getAiVisionFrame` includes `captureMetrics`. Live status expose
 
 For Live microphone input over WebSocket or an ordered WebRTC control channel, `sendControl` resolves when the transport queues a packet. If the queued bytes plus the encoded audio exceed 16 KiB, it rejects that packet. Stop capture and discard unsent speech on failure. Close and stop controls remain available.
 
+For temporary human input in Live Act, call `takeControl(sessionId, signal, { liveGesture: true })` and release the returned lease when input ends. The SDK forwards this option to the owning Host. Older Hosts can ignore the query parameter, so the originating viewer still releases its own lease. Use the existing two-argument call for explicit takeover.
+
 Live clients keep `sessionId` scoped to the owning Host and use the opaque `liveRunId` returned by `startLiveLoop`. Standard instructions use `agent.create` or `agent.send` with `computerSessionId` and `computerLiveRunId`. Realtime instructions use `sendLiveInstruction` with the original command ID on retries. Text and audio never fall back to a different Host. A missing run ID on an older Host leaves Live task submission unavailable. After a target change, reconnect with a fresh stream ticket. Audio uses the authenticated Computer control channel and closes on interruption of the connection.
 
 For `vad_speech_onset`, `triggerBargeIn` accepts an optional fourth argument `{ liveRunId, pendingCommandId? }`. Use the original command ID while a Standard instruction awaits its receipt. Both directory routes forward these opaque values to the session owner. Older Hosts ignore the extra fields and cannot distinguish an overtaken command from a new instruction.
@@ -254,6 +260,8 @@ Check `(await client.computer.status()).capabilities.targetedRecording` before r
 Direct WebSocket viewers on network routes or with playback feedback negotiate `ramulus-computer-flow-v1` and acknowledge consumed media in batches. `getPlaybackFpsLimit` can include a current display limit in the acknowledgment. Automatic routing prefers the binary stream on loopback, including a verified direct loopback address. If the same-origin WebSocket upgrade fails, the client can open the HTTP stream. The Relay read deadline follows incoming bytes and cancels the reader when the stream stalls.
 
 `computer.connectStream` exposes macOS capture rate, encoder submission rate, completed encode rate and mean encoder turnaround through the optional `onStats` pipeline metrics. The stream's `fps` measures daemon output.
+
+Computer reports 60, 90 or 120 Hz through the native socket's `displayHz` field. A frame marked `transferable` owns its socket buffer, which the receiver may transfer to a worker. Copy other views before transferring them. Browser WebSocket playback sends a `display` message when `getDisplayHz` changes from the initial 60 Hz. Browser WebRTC reports its rate in periodic presentation feedback.
 
 The Viewer measures RTT with a small echo on the active control transport and clears the reading when a probe expires or the stream reconnects. The echo bypasses native input and accessibility work. Confirmed input stays ordered. A queued hover can be superseded by a newer absolute pointer action with the same lease and geometry epoch. Wheel events can share a batch when they target the same point, use the same scroll axis, direction, and mode, and fit within one native wheel action.
 
@@ -278,3 +286,15 @@ The SDK requests the optional `cursorEffects` response format for Studio and cam
 Use `client.studio(workspaceId, request, signal)` for local projects and `client.studioCamera` to attach a separate WebM camera take. The directory resolves the workspace, target and optional Agent on one Host. After a lost response, read the project before retrying. `studioAssets`, `studioImportAsset` and `studioDeleteAsset` manage the Host-level Studio material library. File preview tickets serve both workspace-relative source media and scoped `.ramulus-studio/...` generated media.
 
 Use `client.studioWallpaper(workspaceId, projectId, file, signal)` to upload a selected raster file. The result contains its scoped Studio media path.
+
+## Settings and configuration reads
+
+`settingsTargets`, `settingsQuery` and `watchSettings` support discovery, previews and private delivery to an online window. Submit changes through `command("settings.apply", …)` and retain the receipt. Reconnect with a new target and re-read before another change. Use `agentConfig`, `resolveLaunch` and `libraryResolution` for session configuration, launch preferences and scoped assignment metadata. Check method and Host support before relying on these operations.
+
+Use `agentIdentity` and `libraryConsumers` for operator inspection. The directory scopes session, workspace and executor IDs to the owning Host and rejects mixed launch and comparison requests. Use that Host's client for local account references and window connections. `libraryPluginChange` without a version previews the affected entries. `libraryMcpOAuthStatus` reads one flow without starting another. `previewChats` and `previewBackup` perform server-side validation. Pass the reviewed version to `restoreReviewed`. If a method is unavailable, keep the draft and report the capability gap.
+
+On the selected Host, `bindings.review` accepts a resolution request or a proposed binding or pool change. Omit the version to inspect its impact. Send the same proposal with the returned version to commit. A stale version requires another review. Native sign-in status and cancellation use the original `agentAuth` session ID.
+
+Connector calls preserve the distinction between omitted targets and an explicit empty array. Match login results to both the entry and flow. Treat an absent native switch or logout `readback` as unknown. Use the returned member IDs to reconcile leases after an account pool update.
+
+The optional `librarySkillFileChange` method routes a reviewed edit to the Host that owns the Skill and preserves the qualified entry ID. If the Host lacks support, surface the error and keep the file intact. Never retry a conditional change through a legacy unconditional write or delete.

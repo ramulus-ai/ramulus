@@ -60,7 +60,7 @@ import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { releaseTiming, releaseVelocity } from "../ui/gesture-motion.ts";
-import { animatePanelReveal } from "../ui/KeepAlivePanels.tsx";
+import { animatePanelReveal, cancelPanelReveal } from "../ui/KeepAlivePanels.tsx";
 import { deferredSurface, recoverableLazy } from "../ui/lazy-chunk.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
@@ -299,7 +299,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const rightSheet = useUi((s) => s.rightSheet);
   const browsing = useUi((s) => s.browsing);
   const mobileTab = useUi((s) => s.mobileTab);
-  const singleWorkspace = useUi((s) => !s.mobileScopeAll && !!s.ws);
+  const singleWorkspace = useUi((s) => !!s.mobileScopeId);
   const mobileView = useUi((s) => s.mobileView);
   const computerImmersive = useUi((s) => s.computerPrefs.immersive);
   const compDestRoute = useComputerDestStore((s) => s.route);
@@ -433,8 +433,11 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const hubTab = seats.compact && mobileView === "hub" ? mobileTab : null;
   const prevMobile = useRef({ compact: seats.compact, hubTab });
   useEffect(() => {
-    if (seats.compact) void preloadMobileShell();
-  }, [seats.compact]);
+    if (seats.compact) {
+      if (ui.getState().workbenchPeek) ui.getState().set(() => ({ workbenchPeek: null }));
+      void preloadMobileShell();
+    }
+  }, [seats.compact, ui]);
   const mobileTopFloats = seats.compact && mobileTopBarFloats(mobileView, mobileTab, key, isMobileSplit);
   // Immersive Computer fullscreen works across ALL tiers (Desktop, Tablet & Phone),
   // both in Workbench computer:<sid> split tabs and the dedicated Computer destination!
@@ -524,11 +527,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     previousMode.current = visibleMode;
     if (!from || !visibleMode || from === visibleMode || !sidebarRef.current) return;
     const direction = visibleMode === "companion" ? 1 : -1;
-    for (const panel of sidebarRef.current.querySelectorAll<HTMLElement>(
-      ':scope > [data-sb-active="true"]:not(:empty)',
-    )) {
-      animatePanelReveal(panel, "horizontal", direction);
-    }
+    const panels = sidebarRef.current.querySelectorAll<HTMLElement>(':scope > [data-sb-active="true"]:not(:empty)');
+    for (const panel of panels) animatePanelReveal(panel, "horizontal", direction);
+    // An interrupted reveal would override the inactive sidebar's opacity.
+    return () => {
+      for (const panel of panels) cancelPanelReveal(panel);
+    };
   }, [visibleMode]);
   const leftIdle = seats.left === "dock" && !leftOn && !leftPeek && !renderLeftPeek && !leftDockExiting;
   const shouldMountRightNow = Boolean(dest.right && (showRightContent || renderRightPeek));

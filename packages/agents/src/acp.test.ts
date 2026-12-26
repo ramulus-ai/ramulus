@@ -29,6 +29,7 @@ import {
   findFastConfig,
   nativeEffortValue,
   normalizeEffortOptions,
+  openCodeDefaultEffort,
   selectConfig,
 } from "./internal/acp-catalog.ts";
 import { AGY_API_KEY_MODE_ENV } from "./internal/acp-discovery.ts";
@@ -103,6 +104,24 @@ describe("ACP adapter", () => {
     });
     expect(fx.inbound().map(({ method }) => method)).toEqual(["initialize", "session/new", "session/delete"]);
     expect(fx.inbound().at(-1)?.params).toEqual({ sessionId: "sess-1" });
+  });
+
+  it("requires an isolated OpenCode catalog database before probing without session/delete", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_CATALOG_DB: "1" });
+    const original = join(fx.dir, "history.db");
+    writeFileSync(original, "keep");
+    const env = { ...fx.env, OPENCODE_DB: original };
+    const readiness = await createAcpAdapter(opencodeConfig, { env }).probe();
+    expect(readiness.models.find((entry) => entry.isDefault)?.id).toBe("m1");
+    const path = fx.log().find((entry) => entry.catalogDb)?.catalogDb;
+    expect(path).toEqual(expect.stringContaining("ramulus-acp-discovery-"));
+    expect(existsSync(String(path))).toBe(false);
+    expect(readFileSync(original, "utf8")).toBe("keep");
+    expect((await acpCatalogEnvironment("opencode", fx.dir, env, "history")).OPENCODE_DB).toBe(original);
+
+    const old = fixtureEnv("opencode", "fake-acp.mjs", { OPENCODE_DB: original });
+    await createAcpAdapter(opencodeConfig, { env: old.env }).probe();
+    expect(old.inbound().some(({ method }) => method === "session/new")).toBe(false);
   });
 
   it("keeps Gemini mode acknowledgements out of replies without removing matching user-requested text", async () => {
@@ -232,6 +251,46 @@ describe("ACP adapter", () => {
       { method: "session/set_config_option", params: { sessionId: "sess-1", configId: "m2-effort", value: "high" } },
       { method: "session/prompt", params: { sessionId: "sess-1" } },
     ]);
+  });
+
+  it("applies the configured OpenCode default variant via ACP without overriding an explicit effort", async () => {
+    const model = "gateway/remote/auto/route";
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_GATEWAY_MODEL: model, FAKE_ACP_DELETE: "1" });
+    const dir = join(fx.dir, ".config", "opencode");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "opencode.jsonc");
+    const settings = `// Native configuration
+      { "model": "${model}", "provider": { "gateway": { "models": {
+        "remote/auto/route": { "variants": { "default": { "reasoningEffort": "xhigh" } } }
+      } } } }`;
+    writeFileSync(file, settings);
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const probe = await adapter.probe();
+    expect(probe.models.find((entry) => entry.isDefault)).toMatchObject({
+      id: model,
+      defaultEffort: "auto",
+      nativeDefaultEffort: "xhigh",
+    });
+    const session = await adapter.start(startOptions(fx.dir));
+    sessions.push(session);
+    const writes = () => fx.inbound().filter(({ method }) => method === "session/set_config_option");
+    expect(writes()).toMatchObject([{ params: { value: "xhigh" } }]);
+    expect(await session.configureModel?.({ model: null, effort: "high" }, { model: null, effort: null })).toBe(true);
+    expect(writes().at(-1)?.params).toMatchObject({ value: "high" });
+    expect(await session.configureModel?.({ model: null, effort: null }, { model: null, effort: "high" })).toBe(true);
+    expect(writes().at(-1)?.params).toMatchObject({ value: "xhigh" });
+    sessions.push(await adapter.start(startOptions(fx.dir, { effort: "high" })));
+    expect(writes().at(-1)?.params).toMatchObject({ value: "high" });
+    expect(readFileSync(file, "utf8")).toBe(settings);
+    const overrides = {
+      provider: { gateway: { models: { "remote/auto/route": { options: { reasoningEffort: "high" } } } } },
+    };
+    const env = { ...fx.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(overrides) };
+    expect(await openCodeDefaultEffort(env, model, ["high", "xhigh"])).toBe("high");
+    expect(await openCodeDefaultEffort(env, model, ["xhigh"])).toBeNull();
+    expect(await openCodeDefaultEffort(env, "other/remote/auto/route", ["high"])).toBeNull();
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: `${model}#high` });
+    expect(await openCodeDefaultEffort(env, model, ["high", "xhigh"])).toBe("high");
   });
 
   it("exposes a named default effort and sends the Agent's empty value when restoring it", async () => {
@@ -1085,13 +1144,128 @@ describe("ACP adapter", () => {
     }
   });
 
-  it.each(["kimi", "omp", "hermes"])("uses one ACP launch for %s readiness and version", async (id) => {
+  it.each([
+    ["kilo", "SQLITE_BUSY"],
+    ["minimax-code", "SQLITE_LOCKED_SHAREDCACHE"],
+    ["cline", "SQLITE_BUSY_SNAPSHOT"],
+  ] as const)("retries a busy %s index without opening a second native writer", async (id, code) => {
+    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_LIST: "1" });
+    const adapter = createAcpAdapter(requireAcpAgent(id), { env: fx.env });
+    const locked = Object.assign(new Error("private database path"), { code });
+    const queryReadOnlySqlite = vi.fn(() => [{ id: "native", cwd: fx.dir, title: "Saved" }]);
+    queryReadOnlySqlite.mockImplementationOnce(() => {
+      throw locked;
+    });
+    expect(await adapter.listNativeSessions?.(fx.dir, { queryReadOnlySqlite })).toMatchObject([
+      { executor: id, nativeId: "native", title: "Saved" },
+    ]);
+    expect(queryReadOnlySqlite).toHaveBeenCalledTimes(2);
+    queryReadOnlySqlite.mockImplementation(() => {
+      throw locked;
+    });
+    await expect(adapter.listNativeSessions?.(fx.dir, { queryReadOnlySqlite })).rejects.toMatchObject({
+      retryable: true,
+      message: expect.not.stringContaining("private database path"),
+    });
+    expect(queryReadOnlySqlite).toHaveBeenCalledTimes(4);
+    expect(fx.log()).toEqual([]);
+  });
+
+  it("keeps the ACP session list fallback for an older native schema", async () => {
+    const fx = fixtureEnv("cline", "fake-acp.mjs", { FAKE_ACP_LIST: "1" });
+    const adapter = createAcpAdapter(requireAcpAgent("cline"), { env: fx.env });
+    await adapter.listNativeSessions?.(fx.dir, {
+      queryReadOnlySqlite() {
+        throw Object.assign(new Error("missing column"), { code: "SQLITE_ERROR" });
+      },
+    });
+    expect(fx.inbound().some((f) => f.method === "session/list")).toBe(true);
+  });
+
+  it.each(["qoder", "devin"])("reuses the parallel %s handshake when login needs attention", async (id) => {
+    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_IMAGE: "1" });
     const config = requireAcpAgent(id);
-    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
-    const adapter = createAcpAdapter({ ...config, probeLogin: async () => ({ state: "ready" }) }, { env: fx.env });
-    // The fixture's --version returns a higher 9.9.9, so an extra version process would win.
-    expect(await adapter.probe()).toMatchObject({ status: "ready", version: "1.5.22" });
-    expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+    const enrich = vi.fn(async () => null);
+    const adapter = createAcpAdapter(
+      {
+        ...config,
+        probeLogin: async () => {
+          await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+          return { state: "needs-login" };
+        },
+        enrichCatalogEfforts: enrich,
+      },
+      { env: fx.env },
+    );
+    expect(await adapter.probe()).toMatchObject({ status: "needs-login", capabilities: { imageInput: true } });
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(enrich).not.toHaveBeenCalled();
+    for (const launch of fx.log().filter((f) => f.cwd)) expect(existsSync(String(launch.cwd))).toBe(false);
+  });
+
+  it("cancels parallel discovery even when the login check ignores cancellation", async () => {
+    const fx = fixtureEnv("devin", "fake-acp.mjs");
+    const controller = new AbortController();
+    const login = new Promise<never>(() => {});
+    const adapter = createAcpAdapter(
+      { ...requireAcpAgent("devin"), probeLogin: () => login, enrichCatalogEfforts: async () => null },
+      { env: fx.env },
+    );
+    const pending = adapter.probe(controller.signal);
+    try {
+      await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+    } finally {
+      controller.abort();
+    }
+    expect(await pending).toMatchObject({ status: "error", message: "Probe cancelled" });
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(existsSync(String(fx.log().find((f) => f.cwd)?.cwd))).toBe(false);
+  });
+
+  it("joins parallel ACP cleanup when login throws after starting the handshake", async () => {
+    const fx = fixtureEnv("devin", "fake-acp.mjs");
+    const cleanup = vi.fn(async () => {});
+    const adapter = createAcpAdapter(
+      {
+        ...requireAcpAgent("devin"),
+        isolateDiscovery: async (_dir, _cwd, launch) => ({ ...launch, cleanup }),
+        probeLogin: async () => {
+          await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+          throw new Error("login check failed");
+        },
+        enrichCatalogEfforts: async () => null,
+      },
+      { env: fx.env },
+    );
+    const report = await adapter.probe();
+    expect(report).toMatchObject({ status: "error", probeFailure: "handshake" });
+    expect(report.message).toContain("login check failed");
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(existsSync(String(fx.log().find((f) => f.cwd)?.cwd))).toBe(false);
+  });
+
+  it.each(["kimi", "omp", "hermes", "devin", "qoder", "opencode"])(
+    "uses one ACP launch for %s readiness and version",
+    async (id) => {
+      const config = id === "opencode" ? opencodeConfig : requireAcpAgent(id);
+      const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
+      const adapter = createAcpAdapter(
+        { ...config, probeLogin: async () => ({ state: "ready" }), enrichCatalogEfforts: async () => null },
+        { env: fx.env },
+      );
+      // The fixture's --version returns a higher 9.9.9, so an extra version process would win.
+      expect(await adapter.probe()).toMatchObject({ status: "ready", version: "1.5.22" });
+      expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+    },
+  );
+
+  it("uses the selected OMP directory for native launches without changing Pi's environment", () => {
+    const config = requireAcpAgent("omp");
+    const env = { OMP_AGENT_DIR: "selected", PI_CODING_AGENT_DIR: "other" };
+    expect(withDefaultAgentEnv(config, env).PI_CODING_AGENT_DIR).toBe("selected");
+    expect(env.PI_CODING_AGENT_DIR).toBe("other");
+    expect(withDefaultAgentEnv({ ...config, custom: true }, env)).toEqual(env);
   });
 
   it.skipIf(process.platform === "win32")("diagnoses a broken Hermes launcher at ACP startup", async () => {
