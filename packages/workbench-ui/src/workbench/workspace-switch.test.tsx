@@ -217,6 +217,7 @@ describe("workspace switching reliability and performance", () => {
           <Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />
         </StrictMode>,
       );
+      await selectWorktrees();
       await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
       fireEvent.click(document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]')!);
       const right = document.getElementById("right-sidebar")!;
