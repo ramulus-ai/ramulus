@@ -1752,6 +1752,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "Geändert",
   "composer.attach.tip": "Dateien, Referenzen oder Befehle hinzufügen",
   "composer.attach.label": "Hinzufügen",
+  "composer.attach.tools": "Werkzeuge und Befehle",
   "composer.attach.image": "Bild hinzufügen…",
   "composer.attach.imageUnsupported": "Dieser Executor unterstützt keine Bildeingabe",
   "composer.attach.missing":

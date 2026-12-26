@@ -1772,6 +1772,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "Изменён",
   "composer.attach.tip": "Добавить файлы, ссылки или команды",
   "composer.attach.label": "Добавить",
+  "composer.attach.tools": "Инструменты и команды",
   "composer.attach.image": "Добавить изображение…",
   "composer.attach.imageUnsupported": "Этот исполнитель не поддерживает ввод изображений",
   "composer.attach.missing":

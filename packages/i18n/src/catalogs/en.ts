@@ -1741,6 +1741,7 @@ export const en: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "Changed",
   "composer.attach.tip": "Add files, references or commands",
   "composer.attach.label": "Add",
+  "composer.attach.tools": "Tools & commands",
   "composer.attach.image": "Add image…",
   "composer.attach.imageUnsupported": "This executor does not support image input",
   "composer.attach.missing":
