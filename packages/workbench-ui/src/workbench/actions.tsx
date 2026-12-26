@@ -1867,15 +1867,6 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
     { sep: true },
     ...entityCopyItems(api, { kind: "project", projectId: p.id }),
     { sep: true },
-    ...(!p.personal
-      ? [
-          {
-            label: t("wt.disc.menu"),
-            icon: "branch" as const,
-            run: () => api.openSettings("general", "set.wtDisc.section"),
-          },
-        ]
-      : []),
     ...(!p.personal &&
     (Boolean(p.groupKey) || (api.host.getState().hostSources?.filter((s) => s.enabled).length ?? 0) > 1)
       ? [

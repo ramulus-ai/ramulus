@@ -1729,6 +1729,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "変更あり",
   "composer.attach.tip": "ファイル、参照、またはコマンドを追加",
   "composer.attach.label": "追加",
+  "composer.attach.tools": "ツールとコマンド",
   "composer.attach.image": "画像を追加…",
   "composer.attach.imageUnsupported": "このエグゼキューターは画像入力に対応していません",
   "composer.attach.missing":

@@ -1700,6 +1700,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "已變更",
   "composer.attach.tip": "加入檔案、參照或指令",
   "composer.attach.label": "加入",
+  "composer.attach.tools": "工具與指令",
   "composer.attach.image": "新增圖片…",
   "composer.attach.imageUnsupported": "目前執行器不支援圖片輸入",
   "composer.attach.missing": "附件已失效，請檢查並重新加入遺失的原始檔後再傳送。",

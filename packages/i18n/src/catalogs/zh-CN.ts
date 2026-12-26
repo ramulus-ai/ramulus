@@ -1717,6 +1717,7 @@ export const zhCN = {
   "composer.mentionBadgeGit": "变更",
   "composer.attach.tip": "添加文件、引用或命令",
   "composer.attach.label": "添加",
+  "composer.attach.tools": "工具与命令",
   "composer.attach.image": "添加图片…",
   "composer.attach.imageUnsupported": "当前执行器不支持图片输入",
   "composer.attach.missing": "附件已失效，请检查并重新添加缺失的原文件后再发送。",

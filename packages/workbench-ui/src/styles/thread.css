@@ -10155,7 +10155,7 @@ button.fv-wt-pill:active {
   }
 }
 .pop.attach-pop {
-  width: min(308px, calc(var(--vp-w) - 24px));
+  width: min(260px, calc(var(--vp-w) - 24px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -10179,8 +10179,14 @@ button.fv-wt-pill:active {
 .att-view .mi.opt .ot b {
   line-height: 1.5;
 }
-.att-view .mi.opt:has(small) > .mi-icon-slot {
-  margin-top: calc((1.5em - var(--mi-icon-slot-size, 20px)) / 2);
+@media (pointer: coarse) {
+  .att-view .m-subhead-back {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+:root:is([data-page-hidden="true"], [data-window-inactive="true"]) .att-view .m-body {
+  animation: none;
 }
 .att-note {
   display: flex;

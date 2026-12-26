@@ -1720,6 +1720,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "변경됨",
   "composer.attach.tip": "파일, 참조 또는 명령 추가",
   "composer.attach.label": "추가",
+  "composer.attach.tools": "도구 및 명령",
   "composer.attach.image": "이미지 추가…",
   "composer.attach.imageUnsupported": "이 실행기는 이미지 입력을 지원하지 않아요",
   "composer.attach.missing": "첨부 파일을 찾을 수 없습니다. 파일을 확인하고 누락된 원본을 다시 첨부한 후 전송하세요.",

@@ -1740,6 +1740,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "composer.mentionBadgeGit": "Alterado",
   "composer.attach.tip": "Adicionar arquivos, referências ou comandos",
   "composer.attach.label": "Adicionar",
+  "composer.attach.tools": "Ferramentas e comandos",
   "composer.attach.image": "Adicionar imagem…",
   "composer.attach.imageUnsupported": "Este executor não suporta entrada de imagem",
   "composer.attach.missing":
