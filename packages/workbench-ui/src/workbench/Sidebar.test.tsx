@@ -274,6 +274,33 @@ describe("sidebar tree model", () => {
 });
 
 describe("rebuilt destination sidebars", () => {
+  it("shows the checked view without focusing another row on a pointer click and keeps keyboard navigation", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const trigger = await screen.findByRole("button", { name: "工作台视图 · 工作树" });
+      trigger.focus();
+      fireEvent.click(trigger, { detail: 1 });
+      const views = await screen.findAllByRole("menuitemradio");
+      expect(views.map((item) => item.getAttribute("aria-checked"))).toEqual(["false", "true"]);
+      expect(document.activeElement).toBe(trigger);
+      fireEvent.click(trigger, { detail: 1 });
+      expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+      fireEvent.click(trigger, { detail: 0 });
+      const [threads, worktrees] = await screen.findAllByRole("menuitemradio");
+      expect(document.activeElement).toBe(threads);
+      fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(worktrees);
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(document.activeElement).toBe(trigger);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("shows the same roots across projects, preserves the selected panel and returns from a temporary reveal", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -283,6 +310,7 @@ describe("rebuilt destination sidebars", () => {
       expect(document.querySelector(".sb-proj-head .sb-seg")).toBeNull();
       const row = (node: string) => document.querySelector<HTMLElement>(`[data-node="${node}"]`)!;
       await waitFor(() => expect(row("a:a-review")).toBeTruthy());
+      expect(row("a:a-review").querySelector(".sb-agent-location")).toBeNull();
       const rootIds = () =>
         [...document.querySelectorAll<HTMLElement>(".sb-agent-node > .row.agent")]
           .filter((el) => !el.parentElement?.parentElement?.closest(".sb-agent-node"))
@@ -301,6 +329,8 @@ describe("rebuilt destination sidebars", () => {
       expect(rootIds()).toEqual(expected);
       expect(row("w:w-main")).toBeNull();
       expect(row("a:a-review").getAttribute("aria-current")).toBeTruthy();
+      expect(row("a:a-review").querySelector(".sb-agent-location")).toBeNull();
+      expect(row("a:a-wiki").querySelector(".sb-agent-location")?.textContent).toBe("main");
       expect(panel()).toBe(before);
       fireEvent.click(await screen.findByRole("button", { name: "在工作树中定位" }));
       expect(row("w:w-main")).toBeTruthy();
@@ -608,6 +638,7 @@ describe("rebuilt destination sidebars", () => {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       const row = (node: string) => document.querySelector<HTMLElement>(`.sb-wb-tree [data-node="${node}"]`);
       await waitFor(() => expect(row("a:a-sub3")).toBeTruthy());
+      expect(row("a:a-sub3")!.querySelector(".sb-agent-location")).toBeNull();
       fireEvent.click(row("a:a-sub3")!);
       await waitFor(() => expect(row("a:a-sub3")?.hasAttribute("aria-current")).toBe(true));
       const button = screen.getByRole("button", { name: "收拢项目树" });
