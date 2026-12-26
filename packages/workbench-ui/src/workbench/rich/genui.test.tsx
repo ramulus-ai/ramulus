@@ -999,6 +999,7 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       let width = 0;
       Object.defineProperty(win, "innerWidth", { get: () => width });
       Object.defineProperty(win, "innerHeight", { get: () => viewport });
+      Object.defineProperty(win.document.documentElement, "scrollHeight", { get: () => Math.max(content, viewport) });
       Object.defineProperties(body, {
         offsetWidth: { get: () => width || 4 },
         scrollHeight: { get: () => content },
@@ -1043,6 +1044,13 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       resize();
       for (const callback of timers) callback();
       expect(viewport).toBe(5200);
+      // A change within the jitter tolerance can still leave a real scroll range.
+      layout(5201);
+      expect(viewport).toBe(5201);
+      layout(5203);
+      expect(viewport).toBe(5203);
+      layout(5202);
+      expect(viewport).toBe(5203);
       layout(300);
       expect(viewport).toBe(300);
       for (let i = 0; i < 5; i++) layout(viewport + 100);
@@ -2940,6 +2948,59 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
     }
   });
 
+  it("keeps a six-shot showcase shrinkable in an implicit grid column and restores the comparison after paging", async () => {
+    const html = [
+      '<div class="rm-card" style="display:grid"><div data-rm-showcase>',
+      '<figure data-rm-shot data-src="after.png" data-before="before.png"></figure>',
+      '<figure data-rm-shot data-src="other.png"></figure>'.repeat(5),
+      "</div><div>Replays</div></div>",
+    ].join("");
+    const nonce = "showcase-grid";
+    const doc = buildGenuiSrcDoc(html, { nonce, inline: true, snapshot: readRamulusVisualSnapshot() });
+    const prevHtml = document.body.innerHTML;
+    const url = "data:image/png;base64,AAAA";
+    vi.spyOn(window.parent, "postMessage").mockImplementation((msg) => {
+      if (msg.nonce !== nonce || msg.method !== "loadImage") return;
+      window.dispatchEvent(
+        new MessageEvent("message", {
+          source: window.parent,
+          data: { __ramulusGenuiRpcResult: true, nonce, callId: msg.callId, ok: true, url },
+        }),
+      );
+    });
+    try {
+      document.body.innerHTML = doc.match(/<style>[\s\S]*?<\/style>/i)![0] + html;
+      new Function(doc.match(/<script>([\s\S]*?)<\/script>/i)![1]!)();
+      const host = document.querySelector<HTMLElement>("[data-rm-showcase]")!;
+      // happy-dom exposes sizing inputs but does not lay out grid tracks.
+      expect(getComputedStyle(host).minWidth).toBe("0");
+      const strip = getComputedStyle(host.querySelector(".rm-sc-strip")!);
+      expect(strip.getPropertyValue("contain")).toBe("inline-size");
+      expect(strip.overflowX).toBe("auto");
+      expect(host.querySelectorAll(".rm-sc-thumb")).toHaveLength(6);
+
+      const sources = () => Array.from(host.querySelectorAll<HTMLImageElement>(".rm-cmp-stage img"), (img) => img.src);
+      await waitFor(() => expect(sources()).toEqual([url, url]));
+      host.querySelector<HTMLButtonElement>(".rm-sc-pager .is-prev")!.click();
+      expect(host.querySelector(".rm-sc-count")?.textContent).toBe("6 / 6");
+      host.querySelector<HTMLButtonElement>(".rm-sc-pager button:last-child")!.click();
+      await waitFor(() => expect(sources()).toEqual([url, url]));
+    } finally {
+      document.body.innerHTML = prevHtml;
+    }
+  });
+
+  it("keeps the viewport gutter out of inline sizing and restores it at the height limit", () => {
+    const opts = { nonce: "fit-width", snapshot: readRamulusVisualSnapshot() };
+    const markup = '<div class="rm-card" data-rm-showcase></div>';
+    const rule = `@media (height < ${GENUI_MAX_INLINE_HEIGHT}px){
+  :where(html){overflow:auto;scrollbar-width:none;}
+}`;
+    expect(buildGenuiSrcDoc(markup, { ...opts, inline: true })).toContain(rule);
+    expect(buildGenuiStreamingShellDoc({ ...opts, inline: true })).toContain(rule);
+    expect(buildGenuiSrcDoc(markup, opts)).not.toContain(":where(html){overflow:auto;scrollbar-width:none;}");
+  });
+
   it.each([false, true])(
     "keeps the showcase strip mounted and reveals only clipped slides (reduced motion: %s)",
     (reducedMotion) => {
@@ -3079,6 +3140,32 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       await waitFor(() => expect(stage.getAttribute("aria-busy")).toBe("false"));
     } finally {
       send.mockRestore();
+      document.body.innerHTML = prevHtml;
+    }
+  });
+
+  it("shows the shared three-dot motion and an accessible label for pending embedded reads", async () => {
+    const html = '<div data-rm-code="notes.ts"></div><div data-rm-diff="notes.ts"></div>';
+    const doc = buildGenuiSrcDoc(html, {
+      nonce: "read-pending",
+      snapshot: { ...readRamulusVisualSnapshot(), reducedMotion: true },
+      labels: { loadingSnippet: "Reading code", loadingDiff: "Reading changes" },
+    });
+    expect(doc).toContain("@keyframes loading-dot-wave");
+    const prevHtml = document.body.innerHTML;
+    const reduced = document.documentElement.hasAttribute("data-rm-reduced-motion");
+    try {
+      document.body.innerHTML = html;
+      new Function(doc.match(/<script>([\s\S]*?)<\/script>/i)![1]!)();
+      await waitFor(() => expect(document.querySelectorAll(".rm-media-status .loading-dots")).toHaveLength(2));
+      expect(document.documentElement.hasAttribute("data-rm-reduced-motion")).toBe(true);
+      for (const label of ["Reading code", "Reading changes"]) {
+        const state = document.querySelector(`[role="status"][aria-label="${label}"]`);
+        expect(state?.querySelectorAll(".loading-dots > span")).toHaveLength(3);
+        expect(state?.textContent).toBe("");
+      }
+    } finally {
+      document.documentElement.toggleAttribute("data-rm-reduced-motion", reduced);
       document.body.innerHTML = prevHtml;
     }
   });
@@ -3424,6 +3511,8 @@ describe("ramulus-genui Workbench rendering, live theme kit, security invariants
       video.dispatchEvent(new Event("timeupdate"));
       expect(stage.querySelector<HTMLElement>(".rm-media-clock")?.dataset.duration).toBe("0:18");
       const wait = stage.querySelector<HTMLElement>(".rm-video-wait")!;
+      expect(wait.getAttribute("aria-label")).toBe("Loading media…");
+      expect(wait.textContent).toBe("");
       // A synchronous canplay from the test DOM has no decoded frame yet.
       expect(wait.hidden).toBe(false);
       Object.defineProperty(video, "readyState", { value: 3, configurable: true });

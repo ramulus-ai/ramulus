@@ -10,6 +10,7 @@ import type { GenuiLib, GenuiSurfaceDocument } from "@ramulus/core";
 
 import { ICON_PATHS } from "../../icon-paths.ts";
 import { standaloneClipboardCopy } from "../../platform-io.ts";
+import loadingDotsCss from "../../styles/loading-dots.css?raw";
 import {
   defaultGlassForAppearance,
   GLASS_DARK_DEFAULT,
@@ -1123,15 +1124,8 @@ const GENUI_NATIVE_KIT_CSS = `
 .rm-mermaid.is-zoomable:hover svg{opacity:0.94;}
 :where(img[data-rm-zoom],img[data-zoom],svg[data-rm-zoom],canvas[data-rm-zoom],.rm-zoomable){cursor:zoom-in;transition:opacity var(--motion-feedback,120ms) var(--ease-standard);}
 :where(img[data-rm-zoom],img[data-zoom],svg[data-rm-zoom],canvas[data-rm-zoom],.rm-zoomable):hover{opacity:0.94;}
-.rm-mermaid-loading{
-  display:inline-flex;align-items:center;gap:7px;
-  font-size:var(--text-caption,12px);color:var(--secondary);
-}
-.rm-mermaid-loading::before{
-  content:"";width:7px;height:7px;border-radius:999px;background:var(--brand-accent);
-  animation:rmPulse 1.4s var(--ease-standard) infinite;
-}
-@keyframes rmPulse{0%,100%{opacity:0.35;transform:scale(0.88);}50%{opacity:1;transform:scale(1);}}
+${loadingDotsCss}
+:root[data-rm-reduced-motion] .loading-dots > span{animation:none;}
 
 /* Host-bridged local/workspace images, Visual Showcase & Before/After Compare */
 img[data-rm-img]{display:block;max-width:100%;transition:opacity var(--motion-surface,180ms) var(--ease-standard);}
@@ -1158,6 +1152,9 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-sc-thumb-frame > .rm-img-fallback .rm-btn{display:none;}
 @keyframes rmShimmer{0%{background-position:200% 0;}100%{background-position:-200% 0;}}
 
+/* The authored host is the grid/flex item. Let it shrink even when the
+   gallery's controls, captions or thumbnails would prefer a wider track. */
+:where([data-rm-showcase],[data-rm-compare]){min-width:0;max-width:100%;overflow-wrap:anywhere;}
 .rm-sc-root{display:flex;flex-direction:column;gap:12px;min-width:0;}
 .rm-sc-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
 .rm-sc-filters{
@@ -1271,7 +1268,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-sc-tags .rm-btn span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
 .rm-sc-cap{font-size:var(--text-meta,13.5px);font-weight:var(--weight-semibold,600);color:var(--text);line-height:1.35;}
 .rm-sc-note{font-size:var(--text-caption,12px);color:var(--secondary);line-height:1.45;}
-.rm-sc-acts{display:inline-flex;align-items:center;gap:6px;flex:none;margin-inline-start:auto;}
+.rm-sc-acts{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;max-width:100%;margin-inline-start:auto;}
 .rm-sc-pager{
   display:inline-flex;align-items:center;gap:2px;padding:2px;
   border-radius:var(--radius-pill,999px);border:1px solid var(--hairline);
@@ -1292,10 +1289,11 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 
 .rm-sc-strip{
   position:relative;display:flex;align-items:stretch;gap:8px;overflow-x:auto;overflow-y:hidden;
-  padding:2px 2px 6px;overscroll-behavior-x:contain;scrollbar-width:thin;
+  /* Keep the combined thumbnail width out of ancestor grid sizing. */
+  contain:inline-size;padding:2px 2px 6px;overscroll-behavior-x:contain;scrollbar-width:thin;
 }
 .rm-sc-thumb{
-  position:relative;flex:none;width:116px;max-width:100%;padding:4px;
+  position:relative;width:116px;min-width:92px;max-width:100%;padding:4px;
   display:flex;flex-direction:column;gap:4px;text-align:left;
   border-radius:var(--radius-nav,12px);border:1.5px solid var(--hairline);
   background:var(--rm-block-fill);
@@ -1368,7 +1366,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-shot-body{display:flex;flex-direction:column;gap:3px;padding:0 2px;min-width:0;}
 .rm-shot-cap{font-size:var(--text-caption,12px);font-weight:var(--weight-semibold,600);color:var(--text);line-height:1.35;}
 .rm-shot-note{font-size:var(--text-micro,11px);color:var(--secondary);line-height:1.4;}
-.rm-shot-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:auto;padding-top:2px;}
+.rm-shot-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:auto;padding-top:2px;}
 @media(hover:hover) and (pointer:fine){
   .rm-shot-card:hover{border-color:color-mix(in oklab,var(--brand-accent) 34%,var(--border));box-shadow:var(--elevation-raised);}
 }
@@ -1423,7 +1421,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   display:flex;flex-direction:column;gap:6px;align-items:center;
 }
 .rm-cmp-pane > :is(img,.rm-img-fallback){width:100%;aspect-ratio:4/3;max-height:360px;object-fit:contain;border-radius:var(--radius-mark,8px);}
-.rm-cmp-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;}
+.rm-cmp-bar{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;}
 
 /* Suppress raw browser <details> black triangles inside GenUI */
 :where(summary){list-style:none;}
@@ -1750,7 +1748,6 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-stage.is-empty:not(.is-awaiting-frame) > .rm-video-wait{
   grid-area:2/1;align-self:end;gap:6px;background:transparent;color:var(--secondary);
 }
-.rm-media-stage:not(.is-awaiting-frame) .rm-video-placeholder{display:none;}
 .rm-media-stage.is-awaiting-frame > video{
   background:radial-gradient(ellipse at 50% 38%,color-mix(in oklab,var(--brand-accent) 9%,var(--surface)),var(--inset));
 }
@@ -1783,7 +1780,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-stage .rm-video-wait{
   grid-area:1/1;align-self:center;justify-self:center;z-index:2;pointer-events:none;
   display:inline-flex;flex-direction:row;align-items:center;gap:8px;border-radius:var(--radius-pill);
-  font-size:var(--text-caption);color:#fff;background:rgba(20,21,24,0.78);padding:8px 14px;
+  color:#fff;background:rgba(20,21,24,0.78);padding:10px;
   animation:rmVideoWaitIn var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
 }
 .rm-video-wait::before{
@@ -3450,12 +3447,19 @@ function buildGenuiBridgeScript(
     return typeof elOrId === "string" ? document.getElementById(elOrId) : elOrId;
   }
 
+  function showLoadingDots(el, label) {
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-label", label);
+    el.innerHTML = '<span class="loading-dots" aria-hidden="true"><span></span><span></span><span></span></span>';
+  }
   function renderMermaidInto(el, code, track) {
     if (!el || typeof code !== "string" || !code.trim()) return Promise.resolve("");
     var trimmed = code.trim();
     if (!el.classList.contains("rm-mermaid")) el.classList.add("rm-mermaid");
     if (!el.querySelector("svg")) {
-      el.innerHTML = '<span class="rm-mermaid-loading">' + escapeAttr(cfg.mermaidLoadingLabel || "Rendering diagram…") + '</span>';
+      var pending = document.createElement("span");
+      showLoadingDots(pending, cfg.mermaidLoadingLabel || "Rendering diagram…");
+      el.replaceChildren(pending);
     }
     if (track) {
       var found = false;
@@ -3884,7 +3888,9 @@ function buildGenuiBridgeScript(
         });
         body.appendChild(stage);
       }
-      hydrateLocalImages(body);
+      // The containing widget hydrates the initial images after mounting.
+      // A cache hit here would try to commit to a still-detached image.
+      if (body.isConnected) hydrateLocalImages(body);
       scheduleMeasure();
     }
 
@@ -4674,7 +4680,7 @@ function buildGenuiBridgeScript(
     stage.classList.add("is-awaiting-frame");
     wait.hidden = false;
     wait.setAttribute("role", "status");
-    wait.textContent = lbl("loadingMedia", "Loading media…");
+    wait.setAttribute("aria-label", lbl("loadingMedia", "Loading media…"));
     var mark = document.createElement("span");
     mark.className = "rm-video-placeholder";
     mark.setAttribute("aria-hidden", "true");
@@ -5115,7 +5121,8 @@ function buildGenuiBridgeScript(
     wait.setAttribute("role", "status");
     function setPending(label) {
       wait.hidden = !label;
-      if (label && wait.textContent !== label) wait.textContent = label;
+      if (label) wait.setAttribute("aria-label", label);
+      else wait.removeAttribute("aria-label");
       stage.setAttribute("aria-busy", label || waitingForSource ? "true" : "false");
     }
     function ready() {
@@ -5635,6 +5642,7 @@ function buildGenuiBridgeScript(
             wrapStage.setAttribute("aria-busy", "false");
             var status = wrapStage.querySelector(".rm-video-wait") || document.createElement("div");
             status.className = "rm-media-status is-error";
+            status.removeAttribute("aria-label");
             status.hidden = false;
             status.setAttribute("role", "status");
             status.textContent = lbl("mediaUnavailable", "Media preview unavailable");
@@ -5772,8 +5780,7 @@ function buildGenuiBridgeScript(
           var stEl = document.createElement("div");
           stEl.className = isAudio ? "rm-media-status" : "rm-media-status rm-video-wait";
           stage.setAttribute("aria-busy", "true");
-          stEl.setAttribute("role", "status");
-          if (isAudio) stEl.textContent = lbl("loadingMedia", "Loading media…");
+          if (isAudio) showLoadingDots(stEl, lbl("loadingMedia", "Loading media…"));
           else showVideoPlaceholder(stage, stEl);
           stage.appendChild(stEl);
           var media = document.createElement(isAudio ? "audio" : "video");
@@ -6136,7 +6143,8 @@ function buildGenuiBridgeScript(
           renderCodeCardInto(el, inlineText, { path: resolvedPath, lang: lang, title: title, startLine: range.startLine || 1 });
         } else if (resolvedPath) {
           el.classList.add("rm-code-card");
-          el.innerHTML = '<div class="rm-media-status">' + escapeAttr(lbl("loadingSnippet", "Loading snippet…")) + "</div>";
+          el.innerHTML = '<div class="rm-media-status"></div>';
+          showLoadingDots(el.firstElementChild, lbl("loadingSnippet", "Loading snippet…"));
           readFileViaHost(resolvedPath, range).then(function(res) {
             if (!el.isConnected) return;
             renderCodeCardInto(el, res.content || "", { path: res.path || resolvedPath, lang: lang, title: title, startLine: res.startLine || 1 });
@@ -6294,7 +6302,8 @@ function buildGenuiBridgeScript(
           renderDiffCardInto(el, inlinePatch, { path: path, title: title });
         } else if (path) {
           el.classList.add("rm-diff-card");
-          el.innerHTML = '<div class="rm-media-status">' + escapeAttr(lbl("loadingDiff", "Loading diff…")) + "</div>";
+          el.innerHTML = '<div class="rm-media-status"></div>';
+          showLoadingDots(el.firstElementChild, lbl("loadingDiff", "Loading diff…"));
           readDiffViaHost(path, { area: area }).then(function(res) {
             if (!el.isConnected) return;
             renderDiffCardInto(el, res.patch || "", { path: res.path || path, title: title });
@@ -6362,6 +6371,7 @@ function buildGenuiBridgeScript(
       root.dataset.density = snap.density || "standard";
       root.dataset.glass = snap.glass || "on";
       root.dataset.tier = snap.tier || "wide";
+      root.toggleAttribute("data-rm-reduced-motion", Boolean(snap.reducedMotion));
       if (snap.themeTransition) root.dataset.themeTransition = snap.themeTransition;
       else delete root.dataset.themeTransition;
       if (snap.fontSmoothing) root.dataset.fontSmoothing = snap.fontSmoothing;
@@ -7093,7 +7103,7 @@ function buildGenuiBridgeScript(
     }
     hydrateAllWidgets(root);
     var h = measure();
-    if (h && Math.abs(h - lastH) > 2) {
+    if (needsHeightUpdate(h)) {
       lastH = h;
       try { parent.postMessage({ __ramulusGenuiHeight: true, nonce: nonce, height: h }, "*"); } catch (_) {}
     }
@@ -7252,6 +7262,11 @@ function buildGenuiBridgeScript(
     prevVh = vh;
     return Math.min(Math.max(Math.ceil(h), 80), ${GENUI_MAX_INLINE_HEIGHT});
   }
+  function needsHeightUpdate(h) {
+    // Ignore rounding noise unless even a small increase removes a real scroll range.
+    return h > 0 && (Math.abs(h - lastH) > 2 ||
+      (h > lastH && document.documentElement.scrollHeight > global.innerHeight));
+  }
   function postHeight() {
     raf = 0;
     // document.fonts.ready can resolve while only the head exists.
@@ -7259,7 +7274,7 @@ function buildGenuiBridgeScript(
     if (document.readyState === "loading" || !document.body) return;
     var now = Date.now();
     var h = measure();
-    if (!h || Math.abs(h - lastH) <= 2) return;
+    if (!needsHeightUpdate(h)) return;
     if (lockH && now < lockUntil && h <= lockH) return;
     // Detect A -> B -> A oscillation within 800ms and lock to max(A, B) to break feedback loops.
     hist.push({ h: h, t: now });
@@ -7270,7 +7285,7 @@ function buildGenuiBridgeScript(
       if (Math.abs(h - prev2) <= 4 && Math.abs(h - prev1) > 4) {
         lockH = Math.max(h, prev1);
         lockUntil = now + 1200;
-        if (Math.abs(lockH - lastH) <= 2) return;
+        if (!needsHeightUpdate(lockH)) return;
         h = lockH;
       }
     }
@@ -7387,6 +7402,13 @@ function buildGenuiBridgeScript(
 
 // In messages, keep vertical scrolling with the conversation and bound automatic thumbnails.
 const GENUI_INLINE_CSS = `
+/* Keep the frame at full width while its height follows the content. Otherwise
+   a transient vertical scrollbar can keep a responsive card narrow enough to
+   fit only with the scrollbar present. Explicit root overflow keeps horizontal
+   scrolling on the body so its scrollbar is included in body.offsetHeight. */
+@media (height < ${GENUI_MAX_INLINE_HEIGHT}px){
+  :where(html){overflow:auto;scrollbar-width:none;}
+}
 .rm-code-scroll,.rm-diff-scroll{max-height:none;}
 :where(body, #__rm_stream_root__, .rm-card) > img[data-rm-img]:where(:not([width],[height],[style])){
   max-width:min(100%,360px);max-height:260px;object-fit:contain;
