@@ -5879,7 +5879,7 @@ html.touch-dragging * {
 .tabs .conversation-locate .i {
   flex: none;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .tabs :is(.conversation-heading, .conversation-locate):hover {
     background: var(--hover);
   }

@@ -2296,6 +2296,9 @@ export function createUiStore(
         const patch = fn(s);
         let nextPatch = patch;
         if (patch.prefs && patch.prefs !== s.prefs) {
+          if (s.workbenchPeek && patch.prefs.workbenchView !== s.prefs.workbenchView) {
+            nextPatch = { ...nextPatch, workbenchPeek: null };
+          }
           if (patch.prefs.prefsUpdatedAt === s.prefs.prefsUpdatedAt && !syncedPrefsEqual(s.prefs, patch.prefs)) {
             nextPatch = { ...nextPatch, prefs: { ...patch.prefs, prefsUpdatedAt: Date.now() } };
           }

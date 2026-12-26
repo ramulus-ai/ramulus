@@ -294,6 +294,8 @@ describe("rebuilt destination sidebars", () => {
       const panel = () => document.querySelector('[data-tab-panel="agent:a-review"]');
       await waitFor(() => expect(panel()).toBeTruthy());
       const before = panel();
+      fireEvent.click(row("w:w-renderer"));
+      expect(row("w:w-renderer").getAttribute("aria-expanded")).toBe("false");
       fireEvent.click(sidebar);
       fireEvent.click(await screen.findByRole("menuitemradio", { name: /^对话/ }));
       expect(rootIds()).toEqual(expected);
@@ -302,6 +304,10 @@ describe("rebuilt destination sidebars", () => {
       expect(panel()).toBe(before);
       fireEvent.click(await screen.findByRole("button", { name: "在工作树中定位" }));
       expect(row("w:w-main")).toBeTruthy();
+      expect(row("w:w-renderer").getAttribute("aria-expanded")).toBe("true");
+      expect(row("a:a-review").getAttribute("aria-current")).toBe("true");
+      fireEvent.click(row("w:w-renderer"));
+      expect(row("w:w-renderer").getAttribute("aria-expanded")).toBe("false");
       expect(panel()).toBe(before);
       fireEvent.click(screen.getByRole("button", { name: "回到对话视图" }));
       expect(row("w:w-main")).toBeNull();

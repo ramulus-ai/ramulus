@@ -1083,7 +1083,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
       return;
     }
     const next = !isOpen(id, dflt);
-    if (reveal.has(id)) setDismissed((prev) => new Set(prev).add(id));
+    if (reveal.has(id)) setSelection((prev) => ({ ...prev, dismissed: new Set(prev.dismissed).add(id) }));
     api.ui.getState().set((s) => ({ open: { ...s.open, [prefix + id]: next } }));
   };
 
@@ -1475,12 +1475,14 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     return path;
   }, [activeAgent, displayWorktrees, idx, mountedOwner, projects, workspacesById]);
   const revealKey = reveal.size ? [view, current, ...reveal].join("\0") : null;
-  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
-  const [lastReveal, setLastReveal] = useState(revealKey);
-  if (lastReveal !== revealKey) {
-    setLastReveal(revealKey);
-    setDismissed(new Set());
+  // Switching views should reveal the selection. Focusing a worktree's creator
+  // from its icon, or changing tabs in Worktrees, should respect saved folds.
+  const peeking = useUi((s) => s.workbenchPeek !== null);
+  const [selection, setSelection] = useState(() => ({ view, current, locate: peeking, dismissed: new Set<string>() }));
+  if (selection.view !== view || selection.current !== current) {
+    setSelection({ view, current, locate: selection.view !== view, dismissed: new Set() });
   }
+  const revealSelection = threads || selection.locate;
   const hiddenByFilter =
     filtering &&
     activeAgent &&
@@ -1503,12 +1505,13 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
         <button
           type="button"
           className="btn ghost sm"
-          onClick={() =>
+          onClick={() => {
+            setSelection({ view, current, locate: true, dismissed: new Set() });
             api.ui.getState().set((s) => ({
               wbStatus: "all",
               filter: { ...s.filter, workbench: "" },
-            }))
-          }
+            }));
+          }}
         >
           {t("wb.view.clear")}
         </button>
@@ -1597,7 +1600,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     if (filtering) return true;
     const saved = open[prefix + id] ?? dflt;
     // The folded tree already keeps the selected path visible in compact rows.
-    if (!folds) return saved || (reveal.has(id) && !dismissed.has(id));
+    if (!folds) return saved || (revealSelection && reveal.has(id) && !selection.dismissed.has(id));
     const project = id.startsWith("p:") || id.startsWith("cp:");
     return folds[id] ?? (foldView.expanded.has(id) || (project && saved));
   }

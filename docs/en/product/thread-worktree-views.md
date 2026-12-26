@@ -8,6 +8,8 @@ Select the list heading to choose **Threads** or **Worktrees**. The heading name
 
 Phones start in Threads. Existing tablet and desktop windows keep Worktrees. The phone and larger layouts remember their choices independently.
 
+With window settings control enabled, use `ramulus settings get general.workbenchView general.mobileWorkbenchView --target <id>` to inspect both choices. Each accepts `threads` or `worktrees`. Resetting the larger layout returns it to `default` (Worktrees) and leaves the phone choice intact.
+
 ## Walk through one project
 
 Start “Plan the back gesture” in `main` and have the Agent create `fix/swipe`. Start “Fix swipe back” and “Cover landscape” in the new worktree. Both views show the same four conversations.

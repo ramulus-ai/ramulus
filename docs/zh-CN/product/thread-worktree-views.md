@@ -8,6 +8,8 @@
 
 手机默认按对话展示。已有的平板和电脑窗口沿用工作树。手机和大屏分别记住选择。
 
+开启窗口设置控制后，用 `ramulus settings get general.workbenchView general.mobileWorkbenchView --target <id>` 查看两项偏好。两项均可设为 `threads` 或 `worktrees`。重置大屏偏好会恢复为 `default`（工作树），手机上的选择保持不变。
+
 ## 先试一条真实路径
 
 假设在 `main` 里开了「梳理返回手势」，让 Agent 创建 `fix/swipe`，随后在新工作树里分别开了「修复侧滑返回」和「补齐横屏用例」。同一份工作在两侧都只有四条对话。

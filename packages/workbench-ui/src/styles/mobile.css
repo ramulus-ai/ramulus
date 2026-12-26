@@ -2071,7 +2071,7 @@ button.mob-title-btn:active {
 }
 .mob-tree-count[data-attention] {
   color: var(--status-attention);
-  font-weight: 650;
+  font-weight: var(--weight-semibold);
 }
 .mob-tree-chev {
   transition: rotate var(--motion-surface) var(--ease-standard);
