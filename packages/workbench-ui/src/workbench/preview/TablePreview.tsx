@@ -22,6 +22,7 @@ import {
   parseCsvInWorker,
   parseCsvSync,
 } from "./parse-client.ts";
+import { usePreviewPosition } from "./preview-position.ts";
 import type { PreviewSheet, TableCell } from "./table.ts";
 
 const VIRTUALIZE_THRESHOLD = 60;
@@ -497,11 +498,12 @@ function SheetGrid({
   }, [selectedCell, indexedRows, headerRow]);
 
   const shouldVirtualizeCols = sheet.columns > HORIZONTAL_VIRTUALIZE_THRESHOLD;
+  const saved = usePreviewPosition(scrollRef, { remember: !needle && !sort });
   const colVirtualizer = useVirtualizer({
     horizontal: true,
     count: shouldVirtualizeCols ? sheet.columns : 0,
     getScrollElement: () => scrollRef.current,
-    initialOffset: () => scrollRef.current?.scrollLeft ?? 0,
+    initialOffset: () => scrollRef.current?.scrollLeft ?? saved?.left ?? 0,
     estimateSize: (index) => colWidths[index] ?? 130,
     overscan: 6,
     paddingStart: ROW_NUM_COL_WIDTH,
@@ -570,12 +572,13 @@ function SheetGrid({
   }, [sheet.columns, shouldVirtualizeCols, colVirtualizer.scrollOffset, colOffsets]);
 
   const shouldVirtualize = indexedRows.length > VIRTUALIZE_THRESHOLD;
+  const getItemKey = useCallback((index: number) => indexedRows[index]?.origRow ?? index, [indexedRows]);
   const virtualizer = useVirtualizer({
     count: shouldVirtualize ? indexedRows.length : 0,
     getScrollElement: () => scrollRef.current,
-    initialOffset: () => scrollRef.current?.scrollTop ?? 0,
+    initialOffset: () => scrollRef.current?.scrollTop ?? saved?.top ?? 0,
     estimateSize: () => TABLE_ROW_HEIGHT,
-    getItemKey: (index) => indexedRows[index]?.origRow ?? index,
+    getItemKey,
     overscan: 16,
     initialRect: DEFAULT_VIRTUAL_RECT,
     observeElementRect: observeNonZeroElementRect,

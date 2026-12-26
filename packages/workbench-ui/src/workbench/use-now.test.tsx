@@ -14,6 +14,22 @@ function Reading() {
   return <output>{useNow(true)}</output>;
 }
 
+it("leaves finished timers asleep through tab and native visibility changes", () => {
+  const seen = vi.fn();
+  function Finished() {
+    seen(useNow(false));
+    return null;
+  }
+  const row = <Finished />;
+  const view = (hidden: boolean) => <TabVisibilityContext.Provider value={hidden}>{row}</TabVisibilityContext.Provider>;
+  const { rerender } = render(view(false));
+  rerender(view(true));
+  act(() => setWindowInactive(true));
+  rerender(view(false));
+  act(() => setWindowInactive(false));
+  expect(seen).toHaveBeenCalledOnce();
+});
+
 it("only wakes streaming rows on tab switches", () => {
   const seen = vi.fn();
   function Row({ active }: { active: boolean }) {

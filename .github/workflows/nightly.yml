@@ -17,6 +17,11 @@ on:
         description: "Include iOS Simulator build and launch check after client builds"
         type: boolean
         default: true
+      macos_fallback:
+        description: "Maintainers only — use a one-job Mac for selected checks"
+        type: choice
+        default: hosted
+        options: [hosted, ios, runtime, rust, all]
 
 permissions:
   contents: read
@@ -33,6 +38,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
+      macos_fallback: ${{ steps.mac.outputs.target }}
       plan: ${{ steps.scope.outputs.plan }}
     steps:
       - uses: actions/checkout@v7
@@ -49,6 +55,14 @@ jobs:
           INPUT_INCLUDE_IOS: ${{ inputs.include_ios }}
           INPUT_INCLUDE_CROSS_PLATFORM: ${{ inputs.include_cross_platform }}
         run: node scripts/ci/nightly-plan.mjs
+      - name: Authorize maintainer Mac
+        id: mac
+        if: github.run_attempt == 1 && inputs.macos_fallback && inputs.macos_fallback != 'hosted'
+        env:
+          MACOS_TARGET: ${{ inputs.macos_fallback }}
+          NIGHTLY_PLAN: ${{ steps.scope.outputs.plan }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci/maintainer-mac.mjs
 
   security:
     needs: plan
@@ -289,6 +303,7 @@ jobs:
     if: fromJSON(needs.plan.outputs.plan).rust
     uses: ./.github/workflows/ci-rust.yml
     with:
+      maintainer_mac: ${{ needs.plan.outputs.macos_fallback == 'rust' || needs.plan.outputs.macos_fallback == 'all' }}
       macos: true
       windows: true
 
@@ -307,6 +322,7 @@ jobs:
     uses: ./.github/workflows/ci-platform.yml
     with:
       windows: false
+      maintainer_mac: ${{ needs.plan.outputs.macos_fallback == 'runtime' || needs.plan.outputs.macos_fallback == 'all' }}
       macos: true
       desktop_staging: true
 
@@ -319,6 +335,8 @@ jobs:
     needs: [plan, build]
     if: fromJSON(needs.plan.outputs.plan).ios
     uses: ./.github/workflows/ci-ios.yml
+    with:
+      maintainer_mac: ${{ needs.plan.outputs.macos_fallback == 'ios' || needs.plan.outputs.macos_fallback == 'all' }}
 
   gate:
     name: Nightly gate

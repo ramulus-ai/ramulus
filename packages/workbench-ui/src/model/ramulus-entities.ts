@@ -834,7 +834,6 @@ export function useScopedRamulusEntityIndex(
   textOrCandidates: string | readonly string[] | null | undefined,
   explicitEntityIndex?: RamulusEntityIndex | null,
 ): RamulusEntityIndex {
-  const store = useContext(HostContext);
   const scan = useRef<ReturnType<typeof createEntityCandidateScanner> | null>(null);
   const candidates = useMemo(() => {
     if (explicitEntityIndex !== undefined) {
@@ -849,6 +848,9 @@ export function useScopedRamulusEntityIndex(
     return scan.current(textOrCandidates);
   }, [explicitEntityIndex, textOrCandidates]);
   const active = candidates.length > 0;
+  // A plain message has no entity subscriptions to pause. Reading the
+  // context unconditionally would still render it on every tab switch.
+  const store = active ? use(HostContext) : null;
   const hidden = active && use(TabVisibilityContext);
   const needsDeferredSlice = useMemo(() => {
     if (!active) return false;

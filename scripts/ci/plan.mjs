@@ -12,7 +12,12 @@ const rustLinuxOnly =
   /^(native\/computer\/crates\/ramulus-computer-linux\/|scripts\/(linux-driver-source\.sh|licenses\/linux-driver-rebuild\.txt)$)/;
 const rustMacosOnly = /^native\/computer\/crates\/ramulus-computer-macos\//;
 const rustWindowsOnly = /^native\/computer\/crates\/(ramulus-computer-windows|ramulus-computer-uia)\//;
-const macosRunnerInputs = new Set([".github/workflows/ci-macos-runner.yml", "scripts/ci/macos-runner.mjs"]);
+const macosRunnerInputs = new Set([
+  ".github/workflows/ci-macos-runner.yml",
+  "scripts/ci/macos-runner.mjs",
+  "scripts/ci/maintainer-mac.mjs",
+  "scripts/ci/run-maintainer-mac.sh",
+]);
 const platformWorkflowInputs = /^(\.github\/workflows\/ci-platform\.yml|scripts\/ci\/smoke-platform\.mjs)$/;
 const windowsRuntimeInputs = [
   /^(?:packages\/(?:host-service|agents|mcp-client)\/|apps\/cli\/|apps\/desktop\/(?:src\/main\/|scripts\/)|scripts\/npm\/|pnpm-lock\.yaml$)/,

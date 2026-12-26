@@ -31,6 +31,11 @@ on:
         description: "Require both macOS and Windows signing (full releases always sign macOS and sign Windows when configured)"
         type: boolean
         default: false
+      macos_fallback:
+        description: "Maintainers only — use a one-job Mac for the selected architecture"
+        type: choice
+        default: hosted
+        options: [hosted, arm64, x64]
 
 permissions:
   contents: read
@@ -44,6 +49,7 @@ jobs:
   preflight:
     name: Validate release revision, version, and signing plan
     outputs:
+      macos_fallback: ${{ steps.mac.outputs.target }}
       tag: ${{ steps.candidate.outputs.tag }}
       version: ${{ steps.candidate.outputs.version }}
       previous: ${{ steps.candidate.outputs.previous }}
@@ -110,11 +116,22 @@ jobs:
           WIN_PASSWORD_CONFIGURED: ${{ secrets.WIN_CSC_KEY_PASSWORD != '' }}
           WIN_SIGNER_SHA256: ${{ vars.WIN_SIGNER_SHA256 }}
         run: node scripts/release-signing.mjs
+      - name: Authorize maintainer Mac
+        id: mac
+        if: github.run_attempt == 1 && inputs.macos_fallback && inputs.macos_fallback != 'hosted'
+        env:
+          MACOS_TARGET: ${{ inputs.macos_fallback }}
+          MACOS_SIGNED: ${{ fromJSON(steps.signing.outputs.signing).mac }}
+          RELEASE_SCOPE: ${{ inputs.scope }}
+          GH_TOKEN: ${{ github.token }}
+          MAINTAINER_MACOS_SIGNING: ${{ vars.MAINTAINER_MACOS_SIGNING }}
+        run: node scripts/ci/maintainer-mac.mjs
 
   package:
     needs: preflight
     uses: ./.github/workflows/package.yml
     with:
+      macos_fallback: ${{ needs.preflight.outputs.macos_fallback }}
       sha: ${{ github.sha }}
       version: ${{ needs.preflight.outputs.version }}
       ramulusSummary: ${{ needs.preflight.outputs.summary }}

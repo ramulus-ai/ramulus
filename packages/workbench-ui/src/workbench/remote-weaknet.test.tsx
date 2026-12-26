@@ -1619,41 +1619,49 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
     }
   });
 
-  it("retains a live audio ticket across tab switches and renews an expired one", async () => {
+  it.each([
+    ["clip.wav", "audio/wav"],
+    ["book.pdf", "application/pdf"],
+  ])("retains a live %s ticket across tab switches and renews an expired one", async (path, mime) => {
     await import("./preview/MediaPreview.tsx");
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const expiresAt = Date.now() + 60000;
-    const ticket = vi.fn(async () => ({ url: "/media-stream/audio", size: 2048, mime: "audio/wav", expiresAt }));
+    const ticket = vi.fn(async () => ({ url: "/media-stream/file", size: 2048, mime, expiresAt }));
     Object.defineProperty(client, "createFileStreamTicket", { value: ticket });
-    function SwitchableAudio() {
+    function SwitchableFile() {
       const [hidden, setHidden] = useState(false);
       return (
         <TabVisibilityContext.Provider value={hidden}>
           <button type="button" onClick={() => setHidden(!hidden)}>
             Switch tab
           </button>
-          <FileView ws="w-renderer" path="clip.wav" />
+          <FileView ws="w-renderer" path={path} />
         </TabVisibilityContext.Provider>
       );
     }
-    const { container } = render(
-      <Harness client={client}>
-        <SwitchableAudio />
-      </Harness>,
-    );
-    await waitFor(() => expect(container.querySelector("audio")?.src).toContain("/media-stream/audio"));
-    const audio = container.querySelector("audio")!;
-    audio.currentTime = 10;
-    const toggle = screen.getByText("Switch tab");
-    fireEvent.click(toggle);
-    fireEvent.click(toggle);
-    expect(ticket).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("audio")?.currentTime).toBe(10);
-    fireEvent.click(toggle);
-    vi.spyOn(Date, "now").mockReturnValue(expiresAt);
-    fireEvent.click(toggle);
-    expect(ticket).toHaveBeenCalledTimes(2);
-    client.dispose();
+    try {
+      const { container } = render(
+        <Harness client={client}>
+          <SwitchableFile />
+        </Harness>,
+      );
+      await waitFor(() => expect(ticket).toHaveBeenCalledOnce());
+      if (mime === "audio/wav") {
+        await waitFor(() => expect(container.querySelector("audio")?.src).toContain("/media-stream/file"));
+        container.querySelector("audio")!.currentTime = 10;
+      }
+      const toggle = screen.getByText("Switch tab");
+      fireEvent.click(toggle);
+      fireEvent.click(toggle);
+      expect(ticket).toHaveBeenCalledTimes(1);
+      if (mime === "audio/wav") expect(container.querySelector("audio")?.currentTime).toBe(10);
+      fireEvent.click(toggle);
+      vi.spyOn(Date, "now").mockReturnValue(expiresAt);
+      fireEvent.click(toggle);
+      expect(ticket).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("confirms large Relay media before opening the segmented player and never reads a full Blob", async () => {

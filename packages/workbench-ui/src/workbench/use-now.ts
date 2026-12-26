@@ -66,14 +66,25 @@ export function setWindowInactive(inactive: boolean): void {
   for (const listener of windowInactiveListeners) listener();
 }
 
+const skipVisibility = () => () => {};
+const visible = () => false;
+
 /** Shared single-listener page visibility state (`true` while the OS window or browser tab is hidden). */
-export function usePageHidden(): boolean {
-  return useSyncExternalStore(subscribePageHidden, readPageHidden, () => false);
+export function usePageHidden(observe = true): boolean {
+  return useSyncExternalStore(
+    observe ? subscribePageHidden : skipVisibility,
+    observe ? readPageHidden : visible,
+    visible,
+  );
 }
 
 /** Shared window activity state (`true` while the native window is hidden or minimized). */
-export function useWindowInactive(): boolean {
-  return useSyncExternalStore(subscribeWindowInactive, readWindowInactive, () => false);
+export function useWindowInactive(observe = true): boolean {
+  return useSyncExternalStore(
+    observe ? subscribeWindowInactive : skipVisibility,
+    observe ? readWindowInactive : visible,
+    visible,
+  );
 }
 
 function subscribeStreamVisibility(listener: () => void): () => void {
@@ -85,8 +96,6 @@ function subscribeStreamVisibility(listener: () => void): () => void {
   };
 }
 
-const skipVisibility = () => () => {};
-const visible = () => false;
 const readStreamHidden = () => readPageHidden() || readWindowInactive();
 
 export function useStreamHidden(active = true): boolean {

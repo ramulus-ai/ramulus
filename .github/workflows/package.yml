@@ -6,6 +6,10 @@ run-name: >-
 on:
   workflow_call:
     inputs:
+      macos_fallback:
+        description: Native Mac architecture authorized by the dispatch preflight
+        type: string
+        default: ""
       sha:
         description: Full lowercase source commit SHA
         type: string
@@ -180,7 +184,10 @@ jobs:
     if: inputs.scope != 'host-npm'
     environment: ${{ fromJSON(inputs.signing)[matrix.platform] && (inputs.scope == 'nightly' && matrix.platform != 'mac' && 'nightly-signing' || 'release-signing') || 'unsigned-build' }}
     name: Desktop (${{ matrix.platform }}-${{ matrix.arch }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected &&
+          matrix.runtime_target == format('darwin-{0}', inputs.macos_fallback) &&
+          format('ramulus-mac-{0}-desktop-{1}', github.run_id, inputs.macos_fallback) || matrix.os }}
     timeout-minutes: ${{ matrix.platform == 'mac' && fromJSON(inputs.signing).mac && 150 || 90 }}
     env:
       REQUIRE_SIGNING: ${{ fromJSON(inputs.signing)[matrix.platform] && 'true' || 'false' }}
@@ -212,6 +219,10 @@ jobs:
             runtime_target: linux-x64-gnu
             eb_flags: "--linux --x64"
     steps:
+      - name: Require a native Mac for the Desktop target
+        if: matrix.platform == 'mac'
+        shell: bash
+        run: test "$RUNNER_OS" = macOS && test "$RUNNER_ARCH" = "${{ matrix.arch == 'arm64' && 'ARM64' || 'X64' }}"
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}
@@ -227,8 +238,12 @@ jobs:
         run: |
           set -euo pipefail
           developer=$(find /Applications -maxdepth 1 -name 'Xcode_[0-9]*.app' | sort -V | tail -1)
-          test -n "$developer"
-          export DEVELOPER_DIR="$developer/Contents/Developer"
+          if [[ -n "$developer" ]]; then
+            DEVELOPER_DIR="$developer/Contents/Developer"
+          else
+            DEVELOPER_DIR=$(xcode-select -p)
+          fi
+          export DEVELOPER_DIR
           xcodebuild -version
           echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Install Linux native build and packaging dependencies
@@ -470,7 +485,10 @@ jobs:
   host:
     needs: [validate, shared-js]
     name: Host (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected &&
+          matrix.target == format('darwin-{0}', inputs.macos_fallback) &&
+          format('ramulus-mac-{0}-host-{1}', github.run_id, inputs.macos_fallback) || matrix.os }}
     timeout-minutes: ${{ startsWith(matrix.target, 'linux-') && 60 || 35 }}
     strategy:
       fail-fast: false
@@ -497,6 +515,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Require a native Mac for the Host target
+        if: startsWith(matrix.target, 'darwin-')
+        run: test "$RUNNER_OS" = macOS && test "$RUNNER_ARCH" = "${{ matrix.target == 'darwin-arm64' && 'ARM64' || 'X64' }}"
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.sha }}

@@ -16,6 +16,8 @@
 
 [运行器选择脚本](ci/macos-runner.mjs)只读查询 GitHub Actions 的历史记录，为 CI 和 Nightly 的 macOS 检查选择 Apple 芯片或 Intel 托管运行器。
 
+使用[维护者 Mac 补跑](../docs/zh-CN/engineering/verification.md#维护者-mac-补跑)时，[maintainer-mac.mjs](ci/maintainer-mac.mjs) 在托管 Linux 上核对手动请求，[run-maintainer-mac.sh](ci/run-maintainer-mac.sh) 在一次性虚拟机里启动只执行本次获准任务的临时运行器。
+
 日常运行 `pnpm verify:local`。用 `pnpm verify:budget` 查看共享验证名额。`pnpm accept:env` 与 `pnpm accept:mobile boot|build` 不占用这套名额。`pnpm verify:remote plan` 预览范围，`run` 请求授权的开发检查，`status` 和 `collect` 按编号查询并收集证据。优先复用 PR CI。`verify.ts` 的 `verify:fast`、`verify:changed` 和 `verify` 供本地复现。详见[验证指南](../docs/zh-CN/engineering/verification.md)。
 
 `computer-test.mjs`（`pnpm computer:test`）基于 `cargo metadata` 在本地执行定向 Rust 测试（`--changed` / `-p <crate>`，并附带 `cargo check -p ramulus-computer`），在 CI（`--ci`）中自动发现全部 15 个工作区 crate 内与当前 OS 兼容的 crate 并优先通过 `cargo-nextest`（配合 `native/computer/.config/nextest.toml`）执行。
@@ -39,6 +41,8 @@
 `accept-tablet.ts`（`pnpm accept:tablet --env <name> | --url <webUrl> --out <dir> [--driver auto|ramulus|cdp] [--skip-screenshots] [--json]`）通过外层 `ramulus browser`（Ramulus 会话内）或独立无头 Chrome CDP（`--driver cdp`，支持 CI 与独立终端）对隔离 `accept:env` Web/H5 实例执行标准横屏与竖屏平板矩阵巡检（`860 × 640`、`1024 × 640`、`1180 × 820`、`820 × 1180`），覆盖粗指针触控、浅色/深色、玉绿色板与 `zh-CN`/`en` 双语，自动硬断言左下角菜单零纵向溢出、不撞顶栏、英文底栏零截断、语言/显示原地钻取、切换左侧导航栏无感重锚、再点关闭、`medium-sheet` 顶栏 `inert` 与零控制台报错，并输出 PNG 截图供人工看图复核。
 
 `accept-mobile.ts`（`pnpm accept:mobile doctor|devices|boot|build|install|launch|connect|open-url|screenshot|ui-tree|tap|swipe|type|key|webview-eval|webview-console|appearance|font-scale|logs|shutdown`）直接基于系统 Android SDK（`adb` / `emulator` + `adb forward` 调试 WebView CDP）与 Xcode（`xcrun simctl` / `xcodebuild`，打开 Simulator.app 时通过外层 `ramulus computer` 桥接 `ui-tree`/`tap`/`swipe`/`type`/`key`）驱动原生移动端模拟器，零外部编排依赖；通过 `adb reverse`（Android）或共享回环（iOS）配合一次性 `ramulus://invite#...` 深链直连 `pnpm accept:env` 隔离 Host。仅在触及 T3 `@ramulus/mobile` 原生桥/系统栏/输入法/深链边界时使用。
+
+在 iOS 上，`pnpm accept:mobile launch --platform ios --device <UDID> --timeout 4m` 直接在指定模拟器上启动已安装的应用。按名称选择时，仍需查询已启动的设备。查询和启动默认共用两分钟，CI 为冷启动预留四分钟。只有收到目标应用的进程 ID 才算启动成功。超时会标明失败阶段并停止后续深链交付。重试前请先检查设备状态。
 
 在搭载 Apple 芯片的 Mac 上，`boot --platform android --headless` 为新建的测试手机申请 2 个虚拟 CPU 和 2 GiB 内存。模拟器可能会按系统镜像的最低要求上调内存（实测 Android 36 镜像为 2.5 GiB）。已有 AVD 文件保留原有资源配置。无窗口启动时使用 `-feature -ModemSimulator` 避免 Cuttlefish 调制解调器空转。测试蜂窝网络时请去掉 `--headless` 启动模拟器。
 

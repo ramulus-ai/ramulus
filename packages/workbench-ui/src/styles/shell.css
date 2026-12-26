@@ -3754,8 +3754,9 @@ img.wm {
   transition: var(--defer-content-skip);
   contain-intrinsic-size: auto 600px;
 }
-/* A retiring pane is already offscreen. Skip its layout at the new width
-   immediately so a long transcript doesn't rewrap behind the visible one. */
+/* Still panels have no keyframes to pause. A retiring pane is already
+   offscreen and should never rewrap behind the visible one either. */
+.pane-body > [data-tab-panel][data-inactive="true"]:not(:has([data-tab-keyframes])),
 .pane-body > [data-tab-panel][data-inactive="true"][data-merged] {
   transition: none;
 }

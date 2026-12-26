@@ -4795,6 +4795,17 @@ const VirtualizedThreadUnits = forwardRef<
   const observeOffset = useCallback<typeof observeElementOffset>((instance, notify) => {
     observedTop.current = null;
     pendingTravel.current = 0;
+    // The tab may have hidden between a native scroll and its event. Seed
+    // the last confirmed reading position before attachment writes a stale
+    // offset. A collapsed viewport or cold mount still uses the saved anchor.
+    const scroller = instance.scrollElement;
+    if (scroller?.getAttribute("data-pin") === "reading") {
+      const top = scroller.scrollTop;
+      if (top !== instance.scrollOffset) {
+        const saved = readScrollMemory(agentIdRef.current);
+        if (saved && !saved.pinned && saved.scrollTop === top) notify(top, false);
+      }
+    }
     return observeElementOffset(instance, (top, scrolling) => {
       observedTop.current = top;
       pendingTravel.current = 0;

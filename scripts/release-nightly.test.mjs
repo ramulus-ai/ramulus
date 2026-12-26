@@ -293,6 +293,68 @@ async function fixture(t) {
   return { store, root, build, get, bucket };
 }
 
+test("cold Workers reuse only index-authorized, digest-verified metadata across GitHub throttling", async (t) => {
+  const { bucket, store, build } = await fixture(t);
+  const one = await build(1, { hostedWeb: true });
+  const receipt = await one.publish();
+  const entries = new Map();
+  const tasks = [];
+  const ctx = { waitUntil: (promise) => tasks.push(promise) };
+  const original = globalThis.caches;
+  t.after(() => {
+    if (original) globalThis.caches = original;
+    else delete globalThis.caches;
+  });
+  globalThis.caches = {
+    default: {
+      match: async (key) => entries.get(key)?.clone(),
+      put: async (key, response) => entries.set(key, response),
+    },
+  };
+  let throttled = false;
+  let reads = 0;
+  const env = {
+    NIGHTLY_STORE: {
+      async get(key, options) {
+        if (key === indexKey) return bucket.get(key);
+        reads++;
+        if (throttled) throw Error("upstream throttled");
+        return bucket.get(key, options);
+      },
+    },
+  };
+  const download = (name) => worker.fetch(new Request(nightlyOrigin + name), env, ctx);
+  const site = async (instance) => {
+    const mod = await import(`../infra/releases-worker/nightly-web.mjs?isolate=${instance}`);
+    return mod.default.fetch(new Request(hostedNightlyOrigin), env, ctx);
+  };
+  const html = await (await site(1)).text();
+  assert.match(html, /ramulus-shell/);
+  const feed = await (await download("nightly.yml")).text();
+  assert.equal(JSON.parse(feed).version, one.version);
+  await Promise.all(tasks);
+  assert.equal(entries.size, 5);
+  const count = reads;
+  throttled = true;
+  const warm = await site(2);
+  assert.equal(warm.headers.get("cache-control"), "no-store");
+  assert.equal(await warm.text(), html);
+  assert.equal(await (await download("nightly.yml")).text(), feed);
+  assert.equal(reads, count);
+  // Invalid cached bytes must never be served, even when the upstream cannot repair them.
+  const manifestKey = new URL(`/.nightly-cache/${receipt.digest}`, nightlyOrigin).href;
+  entries.set(manifestKey, new Response("corrupt"));
+  assert.equal((await download("manifest.json")).status, 503);
+  throttled = false;
+  assert.equal((await (await download("manifest.json")).json()).version, one.version);
+  await Promise.all(tasks);
+  assert.equal(sha256(Buffer.from(await entries.get(manifestKey).clone().arrayBuffer())), receipt.digest);
+  await withdraw(store, one.version, date(2));
+  assert.equal((await site(3)).status, 503);
+  assert.equal((await download("nightly.yml")).status, 404);
+  assert.equal((await download("manifest.json")).status, 404);
+});
+
 test("Nightly target follows published stable or open beta without widening the official tag parser", () => {
   assert.equal(selectNightlyVersion(["v0.1.1", "v0.1.2-beta.1"], 138), "0.1.2-nightly.138");
   assert.equal(selectNightlyVersion(["v0.1.2", "v0.1.2-nightly.138"], 139), "0.1.3-nightly.139");
