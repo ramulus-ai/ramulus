@@ -147,9 +147,11 @@ describe("RamulusAccountCard", () => {
     );
     const hosts = container.querySelector(".rm-acct-hosts")!;
     expect(hosts.querySelector("progress[aria-label]")).toBeTruthy();
-    expect(hosts.textContent).not.toMatch(/No Hosts bound|…/);
+    const empty = translate(testI18n, "cloudAccount.noHosts");
+    expect(hosts.textContent).not.toContain(empty);
+    expect(hosts.textContent).not.toContain("…");
     finish(Response.json({ hosts: [] }));
-    await waitFor(() => expect(hosts.textContent).toContain("No Hosts bound"));
+    await waitFor(() => expect(hosts.textContent).toContain(empty));
     expect(hosts.querySelector("progress")).toBeNull();
   });
 
