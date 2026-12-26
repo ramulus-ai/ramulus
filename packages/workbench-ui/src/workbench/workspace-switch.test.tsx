@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import type { DestDef } from "../shell/types.ts";
 import { createGroup, panes } from "../state/layout.ts";
 import { createUiStore } from "../state/ui-store.ts";
@@ -262,6 +263,7 @@ describe("workspace switching reliability and performance", () => {
 
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await selectWorktrees();
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
 
