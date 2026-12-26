@@ -94,7 +94,12 @@ import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import { type AttachMenuAction, type ComposerAttachMenuProps, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
+import {
+  type AttachMenuAction,
+  type ComposerAttachMenuProps,
+  composerControlVisible,
+  openComposerAttachMenu,
+} from "./ComposerAttachMenu.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
@@ -3369,12 +3374,17 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   dismissedTriggerRef.current = null;
                   editorRef.current?.triggerSymbol("@");
                 }}
-                insertHash={() => {
-                  dismissedTriggerRef.current = null;
-                  editorRef.current?.triggerSymbol("#");
-                }}
+                insertHash={
+                  currentWsObj?.git && !currentWsObj.unavailable
+                    ? () => {
+                        dismissedTriggerRef.current = null;
+                        editorRef.current?.triggerSymbol("#");
+                      }
+                    : undefined
+                }
                 goal={
                   exec &&
+                  !goalMode &&
                   !/^\s*\//.test(draft) &&
                   !hardBlocked &&
                   (exec.capabilities.goals || exec.capabilities.slashCommands)
@@ -3856,7 +3866,7 @@ function AttachChip(p: {
   pickFile: (anchor: HTMLElement) => void;
   captureScreen?: ((mode: "screen" | "window") => void) | undefined;
   insertAt: () => void;
-  insertHash: () => void;
+  insertHash: (() => void) | undefined;
   insertSlash: () => void;
   goal?: ComposerAttachMenuProps["goal"];
 }) {
@@ -3941,21 +3951,56 @@ function AttachChip(p: {
         ]
       : [];
 
+    const insert: AttachMenuAction[] = [
+      {
+        id: "mention",
+        label: t("composer.attach.ref"),
+        detail: t("composer.attach.refDetail"),
+        icon: "at",
+        shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
+        ...(p.virtualKb ? {} : { kbd: "@" }),
+        run: p.insertAt,
+      },
+    ];
+    if (p.insertHash) {
+      insert.push({
+        id: "changes",
+        label: t("composer.attach.changes"),
+        detail: t("composer.attach.changesDetail"),
+        icon: "commit",
+        ...(p.virtualKb ? {} : { kbd: "#" }),
+        run: p.insertHash,
+      });
+    }
+    const tools: AttachMenuAction[] = [
+      {
+        id: "slash",
+        label: t("composer.attach.slash"),
+        detail: t("composer.attach.slashDetail"),
+        icon: "term",
+        ...(p.virtualKb ? {} : { kbd: "/" }),
+        run: p.insertSlash,
+      },
+    ];
+
     if (p.studio) {
       // Reopening a minimized editor preserves its original workspace.
-      const owner = studioOutlet(api).workspace() ?? p.workspaceId;
+      const existing = studioOutlet(api).workspace();
+      const owner = existing ?? p.workspaceId;
       const workspace = api.host.getState().workspaces.find((w) => w.id === owner);
-      capture.push({
+      (existing ? insert : tools).push({
         id: "video-studio",
         icon: "film",
         label: t("studio.title"),
-        ...(workspace ? { detail: t("studio.entry.workspace", { workspace: workspace.name }) } : {}),
+        ...(workspace && owner !== p.workspaceId
+          ? { value: t("studio.entry.workspace", { workspace: workspace.name }) }
+          : {}),
         hasPopup: "dialog",
         run: p.studio,
       });
     }
     if (p.liveEntry) {
-      capture.push({
+      (p.liveEntry.count ? insert : tools).push({
         id: "computer-live",
         icon: "sparkles",
         label: t(liveEntryLabel(p.liveEntry.count)),
@@ -3968,41 +4013,14 @@ function AttachChip(p: {
         },
       });
     }
-    const insert: AttachMenuAction[] = [
-      {
-        id: "mention",
-        label: t("composer.attach.ref"),
-        detail: t("composer.attach.refDetail"),
-        icon: "at",
-        ...(p.virtualKb ? {} : { kbd: "@" }),
-        run: p.insertAt,
-      },
-      {
-        id: "changes",
-        label: t("composer.attach.changes"),
-        detail: t("composer.attach.changesDetail"),
-        icon: "commit",
-        ...(p.virtualKb ? {} : { kbd: "#" }),
-        run: p.insertHash,
-      },
-      {
-        id: "slash",
-        label: t("composer.attach.slash"),
-        detail: t("composer.attach.slashDetail"),
-        icon: "term",
-        ...(p.virtualKb ? {} : { kbd: "/" }),
-        run: p.insertSlash,
-      },
-    ];
     if (p.savedDraft) {
       insert.push(
         { id: "restore-local-draft", label: t("draft.restoreSaved"), icon: "edit", run: p.savedDraft.restore },
         { id: "discard-local-draft", label: t("draft.discardSaved"), icon: "trash", run: p.savedDraft.discard },
       );
     }
-    const settings: AttachMenuAction[] = [];
     if (p.builtinSkills) {
-      settings.push({
+      tools.push({
         id: "builtins",
         label: t("draft.builtins.title"),
         detail: t("composer.attach.skillsDetail"),
@@ -4040,7 +4058,7 @@ function AttachChip(p: {
       attachments: [...files, ...capture],
       insert,
       goal: p.goal,
-      settings,
+      tools,
     });
   };
 

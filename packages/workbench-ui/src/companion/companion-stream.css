@@ -198,7 +198,9 @@
   display: none;
 }
 
-.companion-stream-wrap[data-scroll-top="true"] > .companion-stream-scroll {
+.companion-stream-host:not([data-talk-in-tab])
+  .companion-stream-wrap[data-scroll-top="true"]
+  > .companion-stream-scroll {
   --companion-top-fade: rgb(0 0 0 / 0.28) 4px, rgb(0 0 0 / 0.72) 9px, #000 14px;
 }
 

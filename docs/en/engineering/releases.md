@@ -193,6 +193,10 @@ Run `pnpm check:licenses`, `pnpm computer:check-licenses`, and `node --test scri
 
 ## Recovery and compatibility
 
+For a failed manual Release on `main` or `release/*`, [Mac capacity recovery](../../../.github/workflows/release-recovery.yml) checks the original preflight, exact attempt and latest request on that branch. It retries failed jobs in the same run only when every failure was a native Mac packaging job that GitHub explicitly reports it could not assign. The job must have no runner and no steps, and Draft assembly must have been skipped. The limit is four total attempts. Completed packages, signing checks and environment approvals stay with the original request.
+
+For Release Mobile the same limit applies only to the iOS build when the initial job confirms that neither TestFlight nor Draft attachment was requested. Investigate signing errors, mixed failures, ambiguous cancellations and exhausted retries manually. The recovery workflow cannot promote a Draft, retry post-release distribution or authorize a store upload.
+
 - **Defect caught in Draft Release:** Fix on the branch and re-run `release.yml` — it replaces the unpublished Draft cleanly without burning a tag.
 - **Interrupted `post-release.yml`:** Check both channels and their component versions first. Dispatch from a protected release ref that includes channel merging, passing the affected published tag as the `tag` input. For example, use `gh workflow run post-release.yml --ref main -f tag=vX.Y.Z` if the release environment permits `main`. Package sources stay pinned to the published tag. Rerunning a historical workflow can overwrite the entire index.
 - **Faulty public release:** Never delete or move a published `v*` tag. Cut a higher patch version (`vX.Y.(Z+1)`) from `main` or a `release/*` hotfix branch (use `scope=host-npm` if only Host/CLI/SDK needs a quick fix).
