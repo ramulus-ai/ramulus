@@ -11,6 +11,7 @@ export function useSidebarScroll(
   tab: string,
   query: string,
   visible: boolean,
+  scopeReset: "immediate" | "after-layout" = "immediate",
 ) {
   const positions = useRef(new Map<string, ScrollPosition>());
   const displayed = useRef(new WeakMap<HTMLElement, ScrollPosition>());
@@ -31,7 +32,9 @@ export function useSidebarScroll(
     // already holds its offset, even when the last scroll event hasn't fired yet.
     const previous = displayed.current.get(el);
     let cancel: (() => void) | undefined;
-    if (switched && previous?.top === 0 && typeof ResizeObserver !== "undefined") {
+    // Only the Inspector lists can defer this check. The mobile Hub can be
+    // hidden and reconnected before an observer delivers its first update.
+    if (scopeReset === "after-layout" && switched && previous?.top === 0 && typeof ResizeObserver !== "undefined") {
       // A workspace starts at zero. Check after layout in case a scroll
       // event was still queued. A cancelled switch never claims the element.
       cancel = measureAfterLayout(el, () => {
@@ -50,7 +53,7 @@ export function useSidebarScroll(
       cancel?.();
       el.removeEventListener("scroll", remember);
     };
-  }, [ref, slot, query, visible, scope]);
+  }, [ref, slot, query, visible, scope, scopeReset]);
 
   // Seed the virtualizer on the same render that restores this list. Its
   // layout effect runs before the parent can restore the shared DOM scroller.

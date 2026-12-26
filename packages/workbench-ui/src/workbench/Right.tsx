@@ -1389,7 +1389,14 @@ export const FilesPanel = memo(function FilesPanel({
   useFileTreeMotion(tree, scrollRef, flatTreeItems, visible && !needle ? wsId : null, closing);
 
   const hasCachedTree = Object.values(dirs).some((d) => d.status === "ready");
-  const savedTop = useSidebarScroll(scrollRef, wsId, "files", needle, visible && (!unavailable || hasCachedTree));
+  const savedTop = useSidebarScroll(
+    scrollRef,
+    wsId,
+    "files",
+    needle,
+    visible && (!unavailable || hasCachedTree),
+    "after-layout",
+  );
 
   const visibleTreeCount = needle ? searchMatches.length : count;
 

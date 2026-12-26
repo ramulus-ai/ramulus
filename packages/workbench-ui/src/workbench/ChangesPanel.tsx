@@ -611,7 +611,14 @@ export const ChangesPanel = memo(function ChangesPanel({
     return () => clearInterval(timer);
   }, [activeTab, committing, hasActiveAgent, host, live, visible, workspace.unavailable, ws]);
 
-  const savedTop = useSidebarScroll(scrollRef, ws, activeTab, activeTab === "changes" ? needle : commitNeedle, visible);
+  const savedTop = useSidebarScroll(
+    scrollRef,
+    ws,
+    activeTab,
+    activeTab === "changes" ? needle : commitNeedle,
+    visible,
+    "after-layout",
+  );
 
   // Auto-resize commit textarea before paint up to 4 lines (skip forced reflow on empty mount).
   useLayoutEffect(() => {
