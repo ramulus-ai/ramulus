@@ -6773,6 +6773,13 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "このビューではグローバルショートカットが適用されます。",
   "set.editor": "コードとツール",
   "set.rootSub.editor": "コードエディター、差分ビュー、ターミナル、内蔵ブラウザー",
+  "set.control.section": "CLI とエージェントによる設定へのアクセス",
+  "set.control.allow": "{host} にこのウィンドウの設定変更を許可しますか？",
+  "set.control.review":
+    "このホストは外観と編集の設定を読み取れます。リモート変更はここで確認が必要です。再度開くと許可が失効します。同期設定は変わりません。",
+  "set.control.active": "接続済み · ウィンドウ {id}",
+  "set.control.waiting": "接続待ち",
+  "set.control.off": "アクセス無効",
   "set.sync.section": "デバイス間同期",
   "set.sync.shareBothWays":
     "{host} と設定を双方向に同期しますか？この Host を使う他のクライアントにも変更が反映されます。",
@@ -12194,6 +12201,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "変更確認、ディレクトリ振り分け、Host 管理ターミナル実行",
   "builtin.skill.ramulus-history.title": "履歴検索",
   "builtin.skill.ramulus-history.desc": "許可されたワークスペースの過去会話を読み取り専用で全文検索",
+  "builtin.skill.ramulus-settings.title": "ワークベンチ設定",
+  "builtin.skill.ramulus-settings.desc": "外観、エディター、会話の設定を確認して変更します",
   "builtin.skill.ramulus-library.title": "ライブラリ管理",
   "builtin.skill.ramulus-library.desc": "Skill・Profile・Suite パッケージの検証と入出力",
   "builtin.skill.ramulus-core.title": "コア CLI と参照",

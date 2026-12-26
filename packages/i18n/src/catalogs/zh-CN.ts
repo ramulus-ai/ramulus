@@ -6626,6 +6626,13 @@ export const zhCN = {
 
   "set.editor": "代码与工具",
   "set.rootSub.editor": "代码编辑器、差异视图、终端与内置浏览器",
+  "set.control.section": "CLI 与 Agent 设置访问",
+  "set.control.allow": "允许 {host} 调整本窗口？",
+  "set.control.review":
+    "该 Host 可以读取外观和编辑偏好。远程修改需要在本窗口确认。重新打开窗口后需重新授权，跨端同步设置保持不变。",
+  "set.control.active": "已连接 · 窗口 {id}",
+  "set.control.waiting": "等待连接",
+  "set.control.off": "未授权",
   "set.sync.section": "跨端同步",
   "set.sync.shareBothWays": "与 {host} 双向同步便携偏好？其他使用这台 Host 的客户端也会收到你的修改。",
   "set.sync.takeHost": "以下类别将采用 Host 上的设置：{groups}。",
@@ -11884,6 +11891,8 @@ export const zhCN = {
   "builtin.skill.ramulus-workspace-ops.desc": "工作区变更检查、目录分发与 Host 托管终端执行",
   "builtin.skill.ramulus-history.title": "历史对话检索",
   "builtin.skill.ramulus-history.desc": "只读全文检索并查阅授权工作区内的历史 Agent 对话",
+  "builtin.skill.ramulus-settings.title": "工作台设置",
+  "builtin.skill.ramulus-settings.desc": "查看与调整外观、编辑偏好和会话配置",
   "builtin.skill.ramulus-library.title": "资源库管理",
   "builtin.skill.ramulus-library.desc": "查看、校验、导入与导出 Skill、角色与协作套件包",
   "builtin.skill.ramulus-core.title": "核心 CLI 与引用",

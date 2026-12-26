@@ -252,6 +252,7 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
       /\.dlg\.is-mobile-sheet \.wiz-done:has\(\.wiz-done-acts\)\s*\{[^}]*padding-bottom:[^;]*var\(--sab-eff\)/,
     );
     expect(touchCss).toContain(".dlg.is-mobile-sheet.confirm");
+    expect(touchCss).toContain(':root[data-corner-fit="off"] .dlg.is-mobile-sheet > .dlg-f');
     expect(touchCss).toContain(".swipe-row");
     expect(touchCss).toContain(".swipe-row-track");
     expect(touchCss).toContain(".swipe-row-actions");

@@ -6681,6 +6681,13 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "В этом представлении действуют глобальные сочетания.",
   "set.editor": "Код и инструменты",
   "set.rootSub.editor": "Редактор кода, просмотр изменений, Терминал и встроенный Браузер",
+  "set.control.section": "Доступ CLI и агентов к настройкам",
+  "set.control.allow": "Разрешить узлу {host} настраивать это окно?",
+  "set.control.review":
+    "Узел сможет читать настройки оформления и редактора. Удалённые изменения нужно подтверждать здесь. При повторном открытии окна доступ прекращается. Синхронизация не меняется.",
+  "set.control.active": "Подключено · Окно {id}",
+  "set.control.waiting": "Ожидание подключения",
+  "set.control.off": "Доступ выключен",
   "set.sync.section": "Синхронизация между устройствами",
   "set.sync.shareBothWays":
     "Синхронизировать переносимые настройки с {host} в обе стороны? Другие клиенты этого хоста получат ваши изменения.",
@@ -12191,6 +12198,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "Просмотр изменений файлов и управляемые Host терминалы",
   "builtin.skill.ramulus-history.title": "Поиск по истории",
   "builtin.skill.ramulus-history.desc": "Полнотекстовый поиск только для чтения по прошлым диалогам",
+  "builtin.skill.ramulus-settings.title": "Настройки рабочей среды",
+  "builtin.skill.ramulus-settings.desc": "Проверка и настройка оформления, редактора и диалогов",
   "builtin.skill.ramulus-library.title": "Пакеты Библиотеки",
   "builtin.skill.ramulus-library.desc": "Проверка, экспорт и импорт Skills, Profiles и Suites",
   "builtin.skill.ramulus-core.title": "Базовый CLI и ссылки",
