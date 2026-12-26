@@ -129,7 +129,7 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
     expect(imports.at(-1)).toBe("./touch.css");
   });
 
-  it("has zero ungated :hover rules and balanced braces across every CSS file in workbench-ui", () => {
+  it("requires hover and a fine pointer for :hover rules and balanced braces in every Workbench stylesheet", () => {
     const cssFiles = collectCssFiles(SRC_ROOT);
     expect(cssFiles.length).toBeGreaterThan(20);
 
@@ -142,7 +142,10 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
       const result = scanCssHoverRules(raw);
       if (result.unbalanced) unbalanced.push(rel);
       for (const rule of result.hoverRules) {
-        const isGated = rule.enclosing.some((block) => /@media\b.*hover:\s*hover/.test(block));
+        const isGated = rule.enclosing.some(
+          (block) =>
+            block.startsWith("@media") && /\(hover:\s*hover\)/.test(block) && /\(pointer:\s*fine\)/.test(block),
+        );
         if (!isGated) {
           ungated.push(`${rel}:${rule.line} -> ${rule.selector}`);
         }
