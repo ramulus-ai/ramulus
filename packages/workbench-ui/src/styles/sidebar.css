@@ -119,11 +119,20 @@
   height: 11px;
 }
 
+:root[data-form-factor="tablet"] .app:has(> .stage > [data-stage-active="true"] > [data-split-layout]) .sb {
+  --split-inset: 7px;
+}
+
 :root[data-form-factor="tablet"] .sb .sb-filter {
   --filter-h: 44px;
   min-height: var(--filter-h);
   &.lead {
-    margin-top: max(2px, calc((var(--workspace-header-height) - var(--filter-h)) / 2 - 2px));
+    --filter-h: var(--tablet-tab-h);
+    /* Center on the first row even when tabs wrap. Count the pane rim
+       above the strip and its divider below, and subtract the sidebar inset. */
+    --tab-row: calc(var(--filter-h) + 2 * var(--space-1) + 2px);
+    --header: calc(var(--base-workspace-header-h) * var(--stage-scale) + 1px - var(--split-inset, 0px));
+    margin-top: calc((max(var(--tab-row), var(--header)) - var(--filter-h)) / 2 - var(--sidebar-inset, 2px));
   }
   & > .i {
     width: var(--icon-sm);
@@ -3290,12 +3299,12 @@
     gap: 2px;
   }
 
-  .sb .sb-filter {
+  .sb .sb-filter:not(.lead) {
     margin-top: 2px;
   }
 
   .sb .sb-filter.lead {
-    margin-top: max(0px, calc((var(--workspace-header-height) - var(--filter-h, 36px)) / 2 - 2px));
+    --sidebar-inset: 0px;
   }
 
   .sb .sbb[data-tree] {
