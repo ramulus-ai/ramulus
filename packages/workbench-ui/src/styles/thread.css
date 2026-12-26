@@ -10201,15 +10201,6 @@ button.fv-wt-pill:active {
   padding: 7px 10px;
   text-align: start;
 }
-.att-view .mi.opt .ot {
-  overflow-wrap: anywhere;
-}
-.att-view .mi.opt .ot b {
-  line-height: 1.5;
-}
-.att-view .mi.opt:has(small) > .mi-icon-slot {
-  margin-top: calc((1.5em - var(--mi-icon-slot-size, 20px)) / 2);
-}
 .att-note {
   display: flex;
   align-items: flex-start;

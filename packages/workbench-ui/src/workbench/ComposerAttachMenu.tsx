@@ -5,7 +5,7 @@ import { useT } from "../i18n.tsx";
 import { Icon, type IconName, Kbd } from "../icons.tsx";
 import { ShellContext, useFormTier } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import type { Overlays } from "../ui/overlays.tsx";
+import { MenuIcon, type Overlays } from "../ui/overlays.tsx";
 import { useSlashCommands } from "./use-slash-commands.ts";
 
 export interface AttachMenuAction {
@@ -172,7 +172,7 @@ export function ComposerAttachMenu({ attachments, insert, settings = [], close }
               item.run();
             }}
           >
-            <Icon name={item.icon} cls="sm" />
+            <MenuIcon name={item.icon} />
             <span className="ot">
               <b>{item.label}</b>
               {item.detail && !disabled ? <small>{item.detail}</small> : null}

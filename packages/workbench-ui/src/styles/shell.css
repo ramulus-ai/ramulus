@@ -3344,6 +3344,17 @@ img.wm {
 :root[data-pointer="coarse"] .tabs {
   --strip-tab-height: max(44px, var(--tab-h));
 }
+/* The first row and the leading sidebar filter share the same footprint,
+   including on tablets using a trackpad. */
+:root[data-form-factor="tablet"] {
+  --tablet-tab-h: max(44px, calc(var(--base-tab-h) * var(--stage-scale)));
+}
+:root[data-form-factor="tablet"] .tabs {
+  --strip-tab-height: var(--tablet-tab-h);
+}
+:root[data-form-factor="tablet"] .tab {
+  font-size: var(--text-nav);
+}
 @media (hover: hover) and (pointer: fine) {
   .tab:hover {
     --tab-bg: color-mix(in oklab, var(--text) 6%, var(--surface));
@@ -3454,6 +3465,27 @@ img.wm {
 .tab-content > .i {
   width: 15px;
   height: 15px;
+}
+.tab[aria-haspopup="menu"] {
+  cursor: pointer;
+  /* Keep the close target clear of the menu chevron, including its touch slop. */
+  & .tab-content {
+    padding-inline-end: 10px;
+  }
+  & .x {
+    --tab-close-inset-x: -10px;
+    margin-inline-start: var(--space-2);
+  }
+}
+.tab-content > .tab-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--secondary);
+  transform: rotate(90deg);
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+.tab[aria-expanded="true"] .tab-chevron {
+  transform: rotate(270deg);
 }
 .tab .fmark {
   width: 15px;
@@ -5217,9 +5249,6 @@ html.touch-dragging * {
     min-width: 30px;
     height: 30px;
   }
-  .tab {
-    height: 30px;
-  }
   .tab .x {
     width: 26px;
     height: 26px;
@@ -5259,9 +5288,6 @@ html.touch-dragging * {
   }
   .tabs .tacts .ibtn {
     min-width: 30px;
-    height: 30px;
-  }
-  .tab {
     height: 30px;
   }
   .tab .x {
