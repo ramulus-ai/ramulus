@@ -1,4 +1,5 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
+import { measureAfterLayout } from "../shell/stage-motion.ts";
 
 type ScrollPosition = { query: string; top: number };
 
@@ -16,7 +17,8 @@ export function useSidebarScroll(
   const currentScope = useRef(scope);
   const slot = query ? `${tab}:search` : tab;
   useLayoutEffect(() => {
-    if (currentScope.current !== scope) {
+    const switched = currentScope.current !== scope;
+    if (switched) {
       currentScope.current = scope;
       positions.current.clear();
     }
@@ -27,15 +29,27 @@ export function useSidebarScroll(
     positions.current.set(slot, position);
     // React Activity reconnects effects on a retained Hub after a swipe. The element
     // already holds its offset, even when the last scroll event hasn't fired yet.
-    if (displayed.current.get(el) !== position) {
+    const previous = displayed.current.get(el);
+    let cancel: (() => void) | undefined;
+    if (switched && previous?.top === 0 && typeof ResizeObserver !== "undefined") {
+      // A workspace starts at zero. Check after layout in case a scroll
+      // event was still queued. A cancelled switch never claims the element.
+      cancel = measureAfterLayout(el, () => {
+        if (el.scrollTop !== 0) el.scrollTop = 0;
+        displayed.current.set(el, position);
+      });
+    } else if (previous !== position) {
       el.scrollTop = position.top;
       displayed.current.set(el, position);
     }
     const remember = () => {
-      position.top = el.scrollTop;
+      if (displayed.current.get(el) === position) position.top = el.scrollTop;
     };
     el.addEventListener("scroll", remember, { passive: true });
-    return () => el.removeEventListener("scroll", remember);
+    return () => {
+      cancel?.();
+      el.removeEventListener("scroll", remember);
+    };
   }, [ref, slot, query, visible, scope]);
 
   // Seed the virtualizer on the same render that restores this list. Its
