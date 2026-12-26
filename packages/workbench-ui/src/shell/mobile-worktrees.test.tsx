@@ -39,13 +39,15 @@ describe("phone Workbench presentation", () => {
       expect(el(".wb-view-menu")?.dataset.view).toBe("worktrees");
       const originalIds = ids();
       expect(originalIds).toContain("a-review");
-      await choose(/^对话 · 简洁/);
+      await choose(/^对话 从最近的对话接着聊$/);
       expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeTruthy();
-      await choose(/^工作树 · 专业/);
+      expect(el(`${linked} .mob-ws-cap`)).toBeNull();
+      expect(el('[data-mobile-agent-id="a-wiki"] .mob-ws-cap')?.textContent).toContain("main");
+      await choose(/^工作树 按项目和工作树查找对话$/);
       expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeNull();
-      expect(el(`${group} ${linked}`)?.textContent).toContain("在 main 运行");
+      expect(el(`${group} ${linked} .mob-ws-cap`)).toBeNull();
       expect(el(`${group} ${linked}`)?.closest(".swipe-row")).toBeTruthy();
       const toggle = el(`${group} .mob-tree-label`)!;
       fireEvent.click(toggle);
