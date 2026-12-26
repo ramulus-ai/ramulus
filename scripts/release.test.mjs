@@ -28,6 +28,12 @@ import {
 import { checkWeb, webDigest } from "./release.mjs";
 import { buildVersion, nativeBuildVersion, releaseVersion } from "./release-version.mjs";
 
+// Desktop can launch these tests with its own installed channel and version.
+// Let each packaging fixture supply its complete build identity.
+const metadataEnv = Object.fromEntries(
+  Object.entries(process.env).filter(([key]) => !/^(?:RAMULUS_|GITHUB_|INPUT_|CANDIDATE_SUMMARY$|BUILT_AT$)/.test(key)),
+);
+
 test("only stable and numbered beta releases share the Desktop version grammar", () => {
   assert.equal(releaseVersion("v1.20.0"), "1.20.0");
   assert.equal(releaseVersion("v0.0.1-beta.0"), "0.0.1-beta.0");
@@ -69,7 +75,7 @@ test("Linux Desktop artifacts normalize to release names and checksums ignore un
     writeFileSync(join(dist, "nightly-mac.yml"), "per-arch");
     writeFileSync(join(dist, "app-unpacked", "duplicate.bin"), "first");
     writeFileSync(join(dist, "linux-unpacked", "duplicate.bin"), "second");
-    const env = { ...process.env, RAMULUS_DISTRIBUTION: distribution, RAMULUS_RELEASE_VERSION: version };
+    const env = { ...metadataEnv, RAMULUS_DISTRIBUTION: distribution, RAMULUS_RELEASE_VERSION: version };
 
     execFileSync(process.execPath, [script, "normalize-linux", dist], { cwd, env, stdio: "pipe" });
     execFileSync(process.execPath, [script, "checksums", dist], { cwd, env, stdio: "pipe" });
@@ -110,7 +116,7 @@ test("Desktop stamping resolves the installed Electron versions and Nightly buil
   const githubEnv = join(cwd, "env");
   execFileSync(process.execPath, ["apps/desktop/scripts/release-metadata.mjs", "stamp"], {
     cwd,
-    env: { ...process.env, GITHUB_ENV: githubEnv, GITHUB_REF_TYPE: "branch", INPUT_CHANNEL: "beta" },
+    env: { ...metadataEnv, GITHUB_ENV: githubEnv, GITHUB_REF_TYPE: "branch", INPUT_CHANNEL: "beta" },
   });
   const pkg = JSON.parse(readFileSync(join(desktop, "package.json"), "utf8"));
   assert.equal(pkg.version, "0.0.0-beta.0");
@@ -124,7 +130,7 @@ test("Desktop stamping resolves the installed Electron versions and Nightly buil
   execFileSync(process.execPath, ["apps/desktop/scripts/release-metadata.mjs", "stamp"], {
     cwd,
     env: {
-      ...process.env,
+      ...metadataEnv,
       GITHUB_ENV: nightlyEnv,
       GITHUB_REF_NAME: "main",
       GITHUB_REF_TYPE: "branch",
@@ -184,10 +190,14 @@ test("Nightly assembly verifies immutable Desktop and Host assets before writing
     add(name);
   }
   add(`Ramulus-Nightly-${version}-linux-x86_64.AppImage`, appImage);
-  execFileSync(process.execPath, [script, "checksums", join(inputs, "artifacts")], { cwd, stdio: "pipe" });
+  execFileSync(process.execPath, [script, "checksums", join(inputs, "artifacts")], {
+    cwd,
+    env: metadataEnv,
+    stdio: "pipe",
+  });
 
   const env = {
-    ...process.env,
+    ...metadataEnv,
     RAMULUS_DISTRIBUTION: "nightly",
     RAMULUS_RELEASE_VERSION: version,
     RAMULUS_BUILD_SHA: sha,
@@ -242,7 +252,7 @@ test("Manual and tagged builds assemble all platforms and reject missing Linux p
     const version = preview ? "0.0.0-beta.0" : "1.2.3";
     const out = join(cwd, channel);
     const env = {
-      ...process.env,
+      ...metadataEnv,
       INPUT_CHANNEL: channel,
       GITHUB_REF_NAME: preview ? "main" : tag,
       GITHUB_REF_TYPE: preview ? "branch" : "tag",
