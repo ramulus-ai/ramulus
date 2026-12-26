@@ -7625,6 +7625,14 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Rechazada",
   "host.detail.routeStatusUntested": "Sin probar todavía",
   "host.detail.routeMissing": "Sin dirección",
+  "host.detail.lanNotGranted": "Sin autorización",
+  "host.detail.lanOff": "Desactivada en el Host",
+  "host.detail.lanPair":
+    "Permite las conexiones LAN en el Host y vuelve a vincular este dispositivo con una nueva invitación.",
+  "host.detail.lanRefresh":
+    "Comprueba que el Host permite conexiones LAN y prueba todas las rutas para actualizar la dirección.",
+  "host.detail.lanUnreachable":
+    "Comprueba que ambos dispositivos estén en la misma red y puedan comunicarse. Vuelve a probar las rutas.",
   "host.detail.addTailscale":
     "Conecta ambos dispositivos a la misma red de Tailscale. Activa Tailscale HTTPS en el Host y revisa los permisos en Dispositivos autorizados. Vuelve a probar las rutas.",
   "host.detail.allowTailscale":

@@ -44,7 +44,7 @@ import {
 import { isRemoteOnlyPlatform } from "../../platform.ts";
 import { openExternalUrl } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
-import { getDefaultDeviceName } from "../../shell/environment.ts";
+import { getDefaultDeviceName, useDeviceEnvironment } from "../../shell/environment.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
 import type { SettingPageId } from "../registry.ts";
@@ -104,6 +104,7 @@ export function RamulusAccountCard({
   cloudClient: injectedClient,
 }: RamulusAccountCardProps) {
   const api = useShell();
+  const env = useDeviceEnvironment();
   const t = useT();
   const locale = useLocale();
   const acct = useCloudAccountState();
@@ -368,7 +369,7 @@ export function RamulusAccountCard({
         challengeId: otpChallengeId,
         email: otpEmail,
         code: otpCode.trim(),
-        deviceName: getDefaultDeviceName(),
+        deviceName: getDefaultDeviceName(env.os, env.formFactor),
         clientKind: api.platform.kind === "desktop" ? "desktop" : api.platform.kind === "mobile" ? "mobile" : "web",
       });
       broadcastCloudAuthUpdated({ session: nextSession });
@@ -568,7 +569,7 @@ export function RamulusAccountCard({
     try {
       const fresh = await ensureValidSession();
       if (!fresh) throw new Error("Sign in first to connect this Host");
-      const pairedHostId = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName());
+      const pairedHostId = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
       onPaired?.(pairedHostId);
     } catch (err) {
       setError(formatUserError(err, t));
@@ -1475,6 +1476,7 @@ export function RamulusAccountCard({
  */
 export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string) => void) | undefined }) {
   const api = useShell();
+  const env = useDeviceEnvironment();
   const t = useT();
   const acct = useCloudAccountState();
   const user = activeCloudUser(acct);
@@ -1545,7 +1547,7 @@ export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string
         openCloudSignInDialog(api, { onPaired });
         return;
       }
-      const key = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName());
+      const key = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
       onPaired?.(key);
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
     } catch (err) {
@@ -1566,7 +1568,7 @@ export function CloudHostFleetBanner({ onPaired }: { onPaired?: ((hostId: string
       let lastKey: string | null = null;
       for (const entry of onlineConnectable) {
         try {
-          lastKey = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName());
+          lastKey = await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
         } catch (err) {
           setError(formatUserError(err, t));
         }

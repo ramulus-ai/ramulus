@@ -7224,6 +7224,11 @@ export const zhCN = {
   "host.detail.routeStatusRejected": "已拒绝",
   "host.detail.routeStatusUntested": "尚未检测",
   "host.detail.routeMissing": "暂无地址",
+  "host.detail.lanNotGranted": "未获授权",
+  "host.detail.lanOff": "主机已关闭",
+  "host.detail.lanPair": "在主机上开启「允许局域网连接」，生成新邀请，再用「重新配对 / 更新路径」授权这台设备。",
+  "host.detail.lanRefresh": "确认主机已开启「允许局域网连接」，然后点「测试全部路径」刷新地址。",
+  "host.detail.lanUnreachable": "检查两台设备是否在同一局域网且允许互访，然后重新测试路径。",
   "host.detail.addTailscale":
     "将两台设备接入同一个 Tailscale 网络。在 Host 上开启 Tailscale HTTPS，并在「已授权设备」中检查此设备的权限，然后重新测试路径。",
   "host.detail.allowTailscale": "将此 Host 的 Tailscale HTTPS 地址同步到这台设备，无需重新配对。",

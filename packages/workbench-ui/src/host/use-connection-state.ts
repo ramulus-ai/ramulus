@@ -337,6 +337,17 @@ export function computeHostFleetSummary(
   };
 }
 
+export function missingLanRoute(source: HostSourceSummary, t: T) {
+  if (source.local || source.paths.includes("lan") || source.path === "lan") return null;
+  if (source.lanAccess === "not_granted") {
+    return { status: t("host.detail.lanNotGranted"), hint: t("host.detail.lanPair") };
+  }
+  return {
+    status: t(source.lanAccess === "disabled" ? "host.detail.lanOff" : "host.detail.routeMissing"),
+    hint: t("host.detail.lanRefresh"),
+  };
+}
+
 export function sourceDotState(source: HostSourceSummary | undefined, fallback: ConnectionStatus): HostDotState {
   if (!source) return fallback;
   if (!source.enabled) return "offline";
@@ -444,12 +455,14 @@ export function classifyConnectionPhase(input: ClassifyConnectionInput): Connect
     return "unauthorized";
   }
 
-  if (!online && (isRemoteDisplay || !isLoopbackHost)) {
-    return "device_offline";
-  }
-
+  // A WebView can report no internet while this Host's LAN or VPN stream is live.
+  // Use only the active source, just like its row in the connection popover.
   if (displayConn === "live") {
     return "live";
+  }
+
+  if (!online && (isRemoteDisplay || !isLoopbackHost)) {
+    return "device_offline";
   }
 
   if (displayConn === "offline") {

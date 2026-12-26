@@ -122,7 +122,7 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
         openCloudSignInDialog(api);
         return;
       }
-      await pairCloudHost(entry, fresh.accessToken, variant === "mobile" ? "Ramulus Mobile" : getDefaultDeviceName());
+      await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
       api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
