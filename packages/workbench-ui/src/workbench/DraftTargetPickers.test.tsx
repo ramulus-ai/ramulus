@@ -607,7 +607,16 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
       const command = vi.spyOn(client, "command");
       let accepted: Receipt | null = null;
       const recover = vi.fn(async () => accepted);
-      if (scenario.startsWith("lost")) {
+      let releaseCreation: (() => void) | undefined;
+      if (scenario === "text only") {
+        const creating = new Promise<void>((resolve) => {
+          releaseCreation = resolve;
+        });
+        command.mockImplementationOnce(async (type, input, id) => {
+          await creating;
+          return send(type, input, id);
+        });
+      } else if (scenario.startsWith("lost")) {
         client.getReceipt = recover;
         command.mockImplementationOnce(async (type, input, id) => {
           if (scenario === "lost receipt") accepted = await send(type, input, id);
@@ -713,7 +722,22 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
         }
         fireEvent.click(pop.getByRole("button", { name: "Done" }));
         expect(command.mock.calls.some(([type]) => type === "worktree.create")).toBe(false);
-        fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        const sendButton = screen.getByRole("button", { name: "Send" });
+        const tray = document.querySelector<HTMLElement>(".new-tray-row")!;
+        const trayText = tray.textContent;
+        fireEvent.click(sendButton);
+        if (releaseCreation) {
+          expect(sendButton.hasAttribute("disabled")).toBe(true);
+          expect(sendButton.getAttribute("aria-busy")).toBe("true");
+          expect(sendButton.querySelector(".send-progress")).toBeNull();
+          const status = await screen.findByText("Creating worktree…");
+          expect(status.matches('.sr-only[role="status"]')).toBe(true);
+          expect(sendButton.querySelector('.send-progress [data-ic="branch"]')).toBeTruthy();
+          expect(sendButton.hasAttribute("data-tip")).toBe(false);
+          expect(document.querySelector(".draft-wt-status, .dock .spin")).toBeNull();
+          expect(tray.textContent).toBe(trayText);
+          releaseCreation();
+        }
         await waitFor(() =>
           expect(command.mock.calls.find(([type]) => type === "worktree.create")?.[1]).toMatchObject({
             sourceWorkspaceId: "w-renderer",
@@ -728,6 +752,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
         );
         if (scenario === "lost request") {
           await screen.findByText(/Worktree unconfirmed/);
+          expect(sendButton.hasAttribute("aria-busy")).toBe(false);
           expect(ui.getState().drafts[tabKey]).toBe("Check branch");
           expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
           fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -750,6 +775,7 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           expect(group && activeKey(group)).toMatch(/^agent:/);
         });
         const creates = command.mock.calls.filter(([type]) => type === "worktree.create");
+        expect(document.querySelector(".send-progress")).toBeNull();
         expect(creates).toHaveLength(scenario === "lost request" ? 2 : 1);
         if (scenario.startsWith("lost")) {
           expect(recover).toHaveBeenCalledWith(creates[0]![2], undefined);
