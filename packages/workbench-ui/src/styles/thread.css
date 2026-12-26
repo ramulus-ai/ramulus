@@ -10207,6 +10207,10 @@ button.fv-wt-pill:active {
 .att-view .mi.opt .ot b {
   line-height: 1.5;
 }
+:root[data-pointer="coarse"] .att-view .m-subhead-back {
+  min-width: 44px;
+  min-height: 44px;
+}
 @media (pointer: coarse) {
   .att-view .m-subhead-back {
     min-width: 44px;

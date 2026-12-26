@@ -244,6 +244,11 @@ describe("Phase 2 touch CSS guard & hover isolation audit", () => {
     expect(touchCss).toContain(".comp-fdock-btn");
     expect(touchCss).toContain(".wbb-tile-dismiss");
 
+    // The coarse pointer override must match the specificity of the shared small icon button.
+    expect(threadCss).toMatch(
+      /:root\[data-pointer="coarse"\] \.att-view \.m-subhead-back\s*\{\s*min-width: 44px;\s*min-height: 44px;/,
+    );
+
     // Shared Phase 3 & 4 touch primitives
     expect(touchCss).toContain(".rsheet-scrim");
     expect(touchCss).toContain(".rsheet");
