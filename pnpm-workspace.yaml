@@ -42,6 +42,9 @@ catalog:
   sherpa-onnx-win-x64: 2.0.4
   node-pty: 1.1.0
   '@agentclientprotocol/sdk': 2.15.0
+  '@earendil-works/pi-ai': 1.12.0
+  '@earendil-works/pi-codemode': 1.12.0
+  '@earendil-works/pi-coding-agent': 1.12.0
   strip-json-comments: 5.1.0
   yaml: 2.9.1
   # Relay
