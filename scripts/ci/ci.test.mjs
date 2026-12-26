@@ -695,6 +695,10 @@ test("native jobs consume one shared mobile build and have no release credential
   assert.match(ios, /boot --platform ios --headless --timeout 6m --json/);
   assert.match(
     ios,
+    /timeout-minutes: 5\s+run: pnpm accept:mobile launch --platform ios --device "\$SIMULATOR_UDID" --timeout 4m/,
+  );
+  assert.match(
+    ios,
     /boot\.json" &\s+boot_pid=\$![\s\S]*accept:mobile build .* \|\| build_status=\$\?\s+wait "\$boot_pid"/,
   );
   assert.match(ios, /echo "device=\$device" >> "\$GITHUB_OUTPUT"\s+exit "\$build_status"/);
