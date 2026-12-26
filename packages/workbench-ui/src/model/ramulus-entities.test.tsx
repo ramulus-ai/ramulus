@@ -16,8 +16,11 @@ import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { agentMatchesNativeSession, agentNativeSessions } from "./native-sessions.ts";
 import {
   buildRamulusEntityIndex,
+  createEntityCandidateScanner,
+  extractRamulusEntityCandidates,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
+  useScopedRamulusEntityIndex,
 } from "./ramulus-entities.ts";
 import { openRamulusUri } from "./ramulus-navigation.ts";
 
@@ -132,6 +135,73 @@ function wrap(ui: React.ReactNode) {
 }
 
 describe("Ramulus unified entity & Native Session rendering", () => {
+  it("finds references adjacent to long unbroken output with and without a Host scope", () => {
+    const log = `Output: ${"aB012345".repeat(1_024)}`;
+    const scoped = `${encodeURIComponent(JSON.stringify(["h-local", "ep-1", "g-phone"]))}~a-wiki`;
+    expect(extractRamulusEntityCandidates(`${log} see a-wiki.`)).toEqual(["a-wiki"]);
+    expect(extractRamulusEntityCandidates(`${log} ~12 · @${scoped}，${scoped}。`)).toEqual([`@${scoped}`, scoped]);
+    expect(extractRamulusEntityCandidates(`codex:session-1${scoped}`)).toEqual(["codex:session-1", scoped]);
+    expect(extractRamulusEntityCandidates("a-desk~a-wiki ramulus://agent/a-desk~a-wiki")).toEqual([
+      "a-desk~a-wiki",
+      "ramulus://agent/a-desk~a-wiki",
+    ]);
+    const idx = buildRamulusEntityIndex(sampleState);
+    const { container } = render(wrap(<Markdown text={`${log} · a-wiki`} entityIndex={idx} />));
+    expect(container.querySelector('a[data-ramulus-id="a-wiki"]')).toBeTruthy();
+  });
+
+  it("forgets incomplete IDs and rescans edits while keeping references on earlier lines", () => {
+    const scan = createEntityCandidateScanner();
+    const source = "See a-wiki.\n@desk~a-discussion and `local-file.ts`\nramulus://agent/a-test";
+    for (let n = 1; n <= source.length; n++) {
+      const part = source.slice(0, n);
+      expect(new Set(scan(part))).toEqual(new Set(extractRamulusEntityCandidates(part)));
+    }
+    const refs = scan(source);
+    expect(scan(`${source} more text`)).toBe(refs);
+    expect(scan("a-wiki\na-wiki")).toEqual(["a-wiki"]);
+    expect(scan("a-other\na-wiki")).toEqual(["a-other", "a-wiki"]);
+    expect(scan("a-other\na-wiki\na-third\na-wiki")).toEqual(["a-other", "a-wiki", "a-third"]);
+    expect(scan("plain text")).toEqual([]);
+  });
+
+  it("leaves plain history asleep on tab switches and subscribes when a reference appears", () => {
+    const renders = vi.fn();
+    const listeners = new Set<() => void>();
+    const store = {
+      getState: () => sampleState,
+      subscribeTree: (fn: () => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    } as unknown as HostStore;
+    function Row({ text }: { text: string }) {
+      const index = useScopedRamulusEntityIndex(text);
+      renders(index.tag);
+      return null;
+    }
+    const view = (hidden: boolean, row: React.ReactNode) => (
+      <HostProvider store={store}>
+        <TabVisibilityContext.Provider value={hidden}>{row}</TabVisibilityContext.Provider>
+      </HostProvider>
+    );
+    const plain = <Row text="plain text" />;
+    const linked = <Row text="a-wiki" />;
+    const { rerender } = render(view(false, plain));
+    rerender(view(true, plain));
+    rerender(view(false, plain));
+    expect(renders).toHaveBeenCalledTimes(1);
+    expect(listeners.size).toBe(0);
+    rerender(view(false, linked));
+    expect(listeners.size).toBe(1);
+    rerender(view(true, linked));
+    expect(listeners.size).toBe(0);
+    rerender(view(false, linked));
+    expect(listeners.size).toBe(1);
+    rerender(view(false, plain));
+    expect(listeners.size).toBe(0);
+  });
+
   it.each([false, true])("skips plain Markdown during tab switches after streaming=%s", (streaming) => {
     const commits = vi.fn();
     const messages = (live: boolean) =>
