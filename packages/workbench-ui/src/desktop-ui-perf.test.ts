@@ -321,7 +321,11 @@ describe("workbench UI performance invariants", () => {
         defs.set(kf, list);
       }
       for (const m of content.matchAll(/animation(?:-name)?\s*:\s*([^;}{]+)/g)) {
-        const val = m[1]!.replace(/!important/g, "").trim();
+        // Keep multiline var() names attached to the function while inspecting fallback keyframes.
+        const val = m[1]!
+          .replace(/!important/g, "")
+          .replace(/\bvar\(\s+/g, "var(")
+          .trim();
         for (const part of val.split(",")) {
           const name = part
             .trim()
