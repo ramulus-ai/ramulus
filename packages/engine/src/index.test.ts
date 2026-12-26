@@ -256,7 +256,7 @@ describe("@ramulus/engine built-in executor", () => {
       baseUrl: `http://127.0.0.1:${addr.port}/v1`,
     };
 
-    const adapter = createEngineAdapter({ dataDir, resolveProviders: async () => [provider] });
+    const adapter = createEngineAdapter({ dataDir, toolMode: "direct", resolveProviders: async () => [provider] });
     expect(adapter.capabilities()).toMatchObject({
       fork: true,
       forkFromTurn: true,
@@ -739,7 +739,7 @@ describe("@ramulus/engine built-in executor", () => {
       defaultModels: ["codex/gpt-6-luna"],
     };
 
-    const adapter = createEngineAdapter({ dataDir, resolveProviders: async () => [provider] });
+    const adapter = createEngineAdapter({ dataDir, toolMode: "direct", resolveProviders: async () => [provider] });
     const session = await adapter.start({
       cwd: workspace,
       model: "magpie/codex/gpt-6-luna",

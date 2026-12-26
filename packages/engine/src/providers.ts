@@ -26,6 +26,11 @@ function trimSlash(url: string): string {
   return url.replace(/\/+$/, "");
 }
 
+function openAiApiRoot(provider: EngineProviderConfig) {
+  const base = trimSlash(provider.baseUrl);
+  return provider.openAiBaseUrlIsApiRoot || base.endsWith("/v1") ? base : `${base}/v1`;
+}
+
 const CONTEXT_LENGTH_BODY_RE =
   /\b(context[_\s-]?length[_\s-]?exceeded|maximum context length|prompt is too long|too many tokens|input is too long|exceeds the maximum number of tokens|request too large)\b/i;
 
@@ -306,14 +311,27 @@ export async function probeProviderModels(
   const fallback = (provider.defaultModels ?? []).map(
     (id, idx): ModelOption => ({
       id: `${provider.id}/${id}`,
-      label: `${id} · ${provider.label}`,
+      label: `${provider.modelRoutes?.get(id)?.piModel?.name ?? id} · ${provider.label}`,
       provider: provider.provider,
-      efforts: inferModelEfforts(provider.kind, id),
+      efforts: inferModelEfforts(provider.modelRoutes?.get(id)?.kind ?? provider.kind, id),
       defaultEffort: null,
       isDefault: idx === 0,
     }),
   );
+  if (provider.catalogOnly) return { models: fallback, authFailed: false, authError: null };
+  const probe = await probeRemoteModels(provider, signal, fetchImpl, fallback);
+  if (!provider.modelRoutes || probe.authFailed) return probe;
+  const merged = new Map(fallback.map((entry) => [entry.id, entry]));
+  for (const entry of probe.models) if (!merged.has(entry.id)) merged.set(entry.id, { ...entry, isDefault: false });
+  return { ...probe, models: [...merged.values()] };
+}
 
+async function probeRemoteModels(
+  provider: EngineProviderConfig,
+  signal: AbortSignal,
+  fetchImpl: typeof globalThis.fetch,
+  fallback: ModelOption[],
+): Promise<ProviderModelProbeResult> {
   const buildAuthFailure = async (res: Response): Promise<ProviderModelProbeResult> => {
     const snippet = (await res.text().catch(() => "")).trim().slice(0, 240);
     return {
@@ -325,11 +343,12 @@ export async function probeProviderModels(
 
   try {
     if (provider.kind === "openai-compatible") {
-      const base = trimSlash(provider.baseUrl);
-      const url = base.endsWith("/v1") ? `${base}/models` : `${base}/v1/models`;
+      const url = `${openAiApiRoot(provider)}/models`;
       const res = await fetchImpl(url, {
         headers: {
-          ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+          ...(provider.apiKey && !provider.headers?.authorization
+            ? { Authorization: `Bearer ${provider.apiKey}` }
+            : {}),
           ...(provider.headers ?? {}),
         },
         signal: AbortSignal.any([signal, AbortSignal.timeout(3_000)]),
@@ -539,8 +558,8 @@ export function toOpenAiMessages(
 }
 
 async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTurnResult> {
-  const base = trimSlash(req.provider.baseUrl);
-  const url = base.endsWith("/v1") ? `${base}/chat/completions` : `${base}/v1/chat/completions`;
+  const base = openAiApiRoot(req.provider);
+  const url = `${base}/chat/completions`;
   const preserveReasoningContent =
     !/^https?:\/\/api\.openai\.com(\/|$)/i.test(base) || /deepseek|reasoner/i.test(req.model);
 
@@ -549,6 +568,7 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
     model: req.model,
     messages: toOpenAiMessages(req.systemPrompt, req.messages, { preserveReasoningContent }),
     stream: true,
+    ...(req.provider.piModel ? { max_tokens: req.provider.piModel.maxTokens } : {}),
     ...(includeStreamOptions ? { stream_options: { include_usage: true } } : {}),
     ...(req.tools.length > 0
       ? {
@@ -567,7 +587,9 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        ...(req.provider.apiKey ? { Authorization: `Bearer ${req.provider.apiKey}` } : {}),
+        ...(req.provider.apiKey && !req.provider.headers?.authorization
+          ? { Authorization: `Bearer ${req.provider.apiKey}` }
+          : {}),
         ...(req.provider.headers ?? {}),
       },
       body: JSON.stringify(buildPayload(includeStreamOptions, includeReasoningEffort)),
@@ -869,7 +891,7 @@ async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult
   const base = trimSlash(req.provider.baseUrl || "https://api.anthropic.com");
   const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
   const thinking = anthropicThinkingBudget(req.effort);
-  const maxTokens = thinking ? thinking.maxTokens : 16_384;
+  const maxTokens = req.provider.piModel?.maxTokens ?? thinking?.maxTokens ?? 16_384;
 
   const toolsPayload =
     req.tools.length > 0
@@ -898,7 +920,9 @@ async function streamAnthropic(req: StreamTurnRequest): Promise<StreamTurnResult
       : {}),
     messages: toAnthropicMessages(req.messages, { enablePromptCache: true }),
     ...(toolsPayload ? { tools: toolsPayload } : {}),
-    ...(thinking ? { thinking: { type: "enabled", budget_tokens: thinking.budgetTokens } } : {}),
+    ...(thinking && maxTokens > 1024
+      ? { thinking: { type: "enabled", budget_tokens: Math.min(thinking.budgetTokens, maxTokens - 1) } }
+      : {}),
   };
 
   const fetchImpl = req.fetch ?? globalThis.fetch;
@@ -1216,7 +1240,14 @@ async function streamGemini(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const payload: Record<string, unknown> = {
     ...(req.systemPrompt.trim() ? { systemInstruction: { parts: [{ text: req.systemPrompt }] } } : {}),
     contents: toGeminiContents(req.messages),
-    ...(thinkingBudget !== null ? { generationConfig: { thinkingConfig: { thinkingBudget } } } : {}),
+    ...(thinkingBudget !== null || req.provider.piModel
+      ? {
+          generationConfig: {
+            ...(thinkingBudget !== null ? { thinkingConfig: { thinkingBudget } } : {}),
+            ...(req.provider.piModel ? { maxOutputTokens: req.provider.piModel.maxTokens } : {}),
+          },
+        }
+      : {}),
     ...(req.tools.length > 0
       ? {
           tools: [
@@ -1415,8 +1446,26 @@ export async function streamProviderTurn(req: StreamTurnRequest): Promise<Stream
           return await streamAnthropic(trackedReq);
         case "gemini":
           return await streamGemini(trackedReq);
-        case "openai-compatible":
+        case "openai-compatible": {
+          const model = req.provider.piModel;
+          if (
+            model &&
+            (model.api === "openai-responses" ||
+              model.compat ||
+              model.thinkingLevelMap ||
+              model.samplingParams ||
+              model.samplingParamsByThinkingLevel)
+          ) {
+            const { streamPiOpenAi } = await import("./pi-stream.ts");
+            return await streamPiOpenAi(
+              trackedReq,
+              model,
+              normalizeOpenAiReasoningEffort(req.effort),
+              classifyHttpFailure,
+            );
+          }
           return await streamOpenAiCompatible(trackedReq);
+        }
         default:
           throw new AgentFailure(
             "unsupported",
@@ -1572,12 +1621,11 @@ export async function generateProviderImage(req: GenerateProviderImageRequest): 
   const signal = AbortSignal.any([req.signal, AbortSignal.timeout(90_000)]);
 
   if (provider.kind === "openai-compatible") {
-    const base = trimSlash(provider.baseUrl);
-    const url = base.endsWith("/v1") ? `${base}/images/generations` : `${base}/v1/images/generations`;
+    const url = `${openAiApiRoot(provider)}/images/generations`;
     const model = req.env?.RAMULUS_IMAGE_MODEL?.trim() || "gpt-image-1";
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
-      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+      ...(provider.apiKey && !provider.headers?.authorization ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
       ...(provider.headers ?? {}),
     };
     const send = (includeResponseFormat: boolean) =>

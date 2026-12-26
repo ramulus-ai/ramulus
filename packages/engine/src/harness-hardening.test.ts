@@ -69,7 +69,12 @@ async function collectUntil(
 }
 
 describe("@ramulus/engine deep harness hardening", () => {
-  it.each([false, true])("handles ask_user replies and explicit skip (skip=%s)", async (skip) => {
+  it.each([
+    ["codemode", false],
+    ["codemode", true],
+    ["direct", false],
+    ["direct", true],
+  ] as const)("handles ask_user in %s (skip=%s)", async (toolMode, skip) => {
     const dataDir = await makeTempDir("ramulus-ask-data-");
     const workspace = await makeTempDir("ramulus-ask-ws-");
 
@@ -85,6 +90,16 @@ describe("@ramulus/engine deep harness hardening", () => {
       step += 1;
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       if (step === 1) {
+        const args = JSON.stringify({
+          questions: [
+            {
+              id: "db",
+              header: "Database",
+              prompt: "Which database do you prefer?",
+              options: [{ label: "SQLite" }, { label: "PostgreSQL" }],
+            },
+          ],
+        });
         res.write(
           `data: ${JSON.stringify({
             choices: [
@@ -95,19 +110,13 @@ describe("@ramulus/engine deep harness hardening", () => {
                       index: 0,
                       id: "call_q1",
                       type: "function",
-                      function: {
-                        name: "ask_user",
-                        arguments: JSON.stringify({
-                          questions: [
-                            {
-                              id: "db",
-                              header: "Database",
-                              prompt: "Which database do you prefer?",
-                              options: [{ label: "SQLite" }, { label: "PostgreSQL" }],
+                      function:
+                        toolMode === "direct"
+                          ? { name: "ask_user", arguments: args }
+                          : {
+                              name: "codemode",
+                              arguments: JSON.stringify({ code: `return await tools.ask_user(${args})` }),
                             },
-                          ],
-                        }),
-                      },
                     },
                   ],
                 },
@@ -135,6 +144,7 @@ describe("@ramulus/engine deep harness hardening", () => {
 
     const adapter = createEngineAdapter({
       dataDir,
+      toolMode,
       resolveProviders: async () => [
         {
           id: "mock",
@@ -231,6 +241,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     const port = (server.address() as { port: number }).port;
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       resolveProviders: async () => [
         {
@@ -407,6 +418,7 @@ describe("@ramulus/engine deep harness hardening", () => {
   it("inspects built-in system prompt, skill catalog, and tool schemas from single source of truth, and supports single-turn manual compact + short-history rejection", async () => {
     const { inspectBuiltInSystemPrompt } = await import("./index.ts");
     const inspected = inspectBuiltInSystemPrompt({
+      toolMode: "direct",
       cwd: "/tmp/demo-repo",
       assistantMode: "coding",
       hasMcpServers: true,
@@ -926,6 +938,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     };
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: customFetch,
       resolveProviders: async () => [
@@ -1052,6 +1065,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     };
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: customFetch,
       resolveProviders: async () => [
@@ -1273,6 +1287,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     };
 
     const antAdapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: antFetch,
       resolveProviders: async () => [
@@ -1444,6 +1459,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     let step = 0;
     const capturedBodies: Array<Record<string, unknown>> = [];
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       streamIdleTimeoutMs: 120,
       maxRetries: 0,
@@ -1660,6 +1676,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     };
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: customFetch,
       resolveProviders: async () => [
@@ -1799,6 +1816,7 @@ describe("@ramulus/engine deep harness hardening", () => {
     const workspace = await makeTempDir("ramulus-py-risk-ws-");
     let step = 0;
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       fetch: async () => {
         step += 1;

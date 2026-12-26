@@ -11,7 +11,48 @@ Implements the shared `AgentAdapter` / `AgentSession` contract with zero externa
 
 The retained `ask_user` tool supports individual and whole-request skips. A skipped request returns a non-error tool result. A cancelled turn still follows the normal interruption path.
 
-With a Host adoption snapshot, only an active `ramulus-genui` enables visual prompts and advertises `create_genui`. Standalone callers without a snapshot retain the default behavior.
+Visual tools require a publishing callback or a session token. When the caller supplies a Library snapshot, it must also include an enabled built-in `ramulus-genui` skill.
+
+## Code Mode
+
+By default, the engine sends a single tool definition, `codemode`, to the model. Scripts can call `tools.ask_user`, `tools.update_plan`, `tools.spawn_subagent` and, when skills are available, `tools.load_skill` alongside file, command, Python, web, image and MCP tools. Subagents use the same entry point with their own permissions and tool selection. Set `toolMode: "direct"` on the adapter to keep the previous flat tool interface.
+
+Pass an async JavaScript function body as the tool's `code` argument. Use `return await api("read")` for a signature or `return await api({ query: "search" })` for discovery. This script returns only a package name and its dependency count.
+
+```js
+const manifest = JSON.parse(await tools.read({ path: "package.json" }));
+return { name: manifest.name, dependencies: Object.keys(manifest.dependencies ?? {}).length };
+```
+
+- Pi names `read`, `write`, `edit`, `bash`, `grep`, `find` and `ls` map to the corresponding engine tools. The original names remain callable. `read` returns unnumbered text or an image block, `bash` returns `{ output, exit_code }`, and MCP results include `content`, `structuredContent` and `isError`. Use `image(block)` to show an image.
+- The Pi QuickJS worker has no ambient Node, filesystem or network access. Every nested call uses the session's tool selection, permissions, approvals and hooks. Tool events report nested progress, locations and file diffs. Await all calls. Up to four independent reads run concurrently and writes run in order. A failed script does not undo completed actions. Check interrupted operations before retrying.
+- Each script has 32 MiB of VM memory, 64 tool calls and 64 discovery calls. The default deadline is 120 seconds and the maximum is 300 seconds. Pi's first-line `// @options: {"timeout_ms":30000,"max_output_tokens":2000}` can lower the output budget from 32,000 characters.
+- Plan updates emit `plan.updated` as each call completes. Use `return await tools.ask_user({ questions: [{ prompt: "Which file?" }] })` to pass the reply back to the model. The script deadline includes time waiting for answers and subagents. Ending the script cancels outstanding requests.
+- Share small JSON values with `store(key, value)` and `load(key)`. Use `await storedKeys()` to recall keys from earlier scripts after compaction. Delete with `store(key, undefined)`. Up to 128 keys are available. Only successful scripts commit changes. Children have separate stores.
+- The adapter defaults to `codeModeStore: "memory"`. Resuming or forking starts with an empty store. Set `codeModeStore: "session"` to save up to 64 KiB of JSON in the local session log. A same-workspace resume or fork restores the state at the selected turn, including across compaction. Stored data stays out of model requests unless a script outputs it. The log retains old values after deletion, so keep credentials and sensitive inputs out of persistent stores. Script source and selected output are always part of the transcript.
+
+## Reuse a Pi profile
+
+Pi import is opt-in and read-only. Pass `pi: {}` to use `PI_CODING_AGENT_DIR` or the default `~/.pi/agent`. Supply `agentDir` for a specific profile. Inspect a profile without starting servers or executing its extensions with `loadPiProfile(cwd, pi)`.
+
+```ts
+import { createEngineAdapter, loadPiProfile } from "@ramulus/engine";
+
+const pi = { agentDir };
+const profile = await loadPiProfile(cwd, pi);
+const adapter = createEngineAdapter({ dataDir, pi });
+const session = await adapter.start({ cwd, permissionMode: "ask", model: null, effort: null });
+```
+
+- The Pi SDK resolves settings, enabled skills, prompt templates and installed package resources. Missing packages are skipped. Review `profile.diagnostics`, `profile.commands` and `profile.extensions`. Project `.pi` resources require `trustedProject` to resolve to the exact workspace. Only set it after reviewing that project's settings and resources. The engine's existing workspace `AGENTS.md` behavior is independent.
+- `settings.json` supplies the default provider, model, thinking level, `defaultTools` selection and skill command preference. Explicit model settings and existing provider, skill and server names take precedence. `SYSTEM.md` replaces the base role. Global instructions and `APPEND_SYSTEM.md` supplement it. Skills appear in a compact catalog with bounded Markdown references under `references/`. Use `/skill:name` for explicit invocation or `/template "first argument" second` for a prompt. Templates support positional, all-argument, default and slice substitutions.
+- Set `codemode.inlineBudget` in Pi settings to include more tool declarations in the initial prompt. The default budget is zero. The engine always shows the `read` signature when available. Pi's `defaultTools` leaves session controls available, and the adapter's `toolMode` determines the model-facing interface. Use `await api("docs")` to discover an MCP server's tools and `await describeNamespace("mcp__docs")` for its full instructions.
+- `profile.configuredProviders` includes provider IDs even when credentials or a supported route are missing. Selecting such an ID explicitly fails before sending the conversation to another gateway.
+- Inspect `profile.models` for supported chat models. Pi's SDK combines its built-in catalog with user-level `models.json`, including per-model API roots, headers, limits and `modelOverrides`. Supported APIs are `openai-completions`, `openai-responses`, `anthropic-messages` and `google-generative-ai`. Responses and customized OpenAI compatibility settings use Pi's streaming adapters. Mixed routes, model-specific headers and Responses use the configured catalog during a probe. A catalog entry alone does not verify network access.
+- A default provider of `openai`, `anthropic`, `google`, `deepseek`, `groq`, `openrouter` or `xai` can use the corresponding API key environment variable without a models file. Google uses `GEMINI_API_KEY`. Custom endpoints need explicit credentials when authentication is required. Keys and headers accept literals and references such as `$API_KEY`. Shell commands and references to Ramulus credentials are excluded. Pi OAuth, `auth.json`, provider extensions and other APIs stay with Pi. Supply `resolveProviders` for an existing engine provider. An unavailable Pi default provider requires explicit selection.
+- To connect reviewed `mcp.json` entries at session startup, set `allowMcpServers: ["docs"]`. The engine supports stdio and streamable HTTP, with hidden tools excluded. Use environment references for stdio variables. Custom working directories, credential commands and OAuth are unsupported. A trusted project can replace an allowed server definition. Review its command and endpoint before enabling it.
+- For a reviewed absolute file path from `profile.extensions`, pass `native: { extensions: [reviewedFile], allow: ["lookup"] }` inside `pi`. In a writable session, the engine starts a Node worker with an in-memory Pi session, a limited environment and only the selected files. Call `await tools.pi__lookup(args)` in Code Mode. Pi validates arguments and runs its tool hooks. Closing the engine session or switching to read-only shuts down the worker. **Only load trusted code.** Registration and startup run before individual tool approvals. The worker has native Node access outside the QuickJS sandbox.
+- To reuse a same-workspace Pi `ExtensionToolContext`, pass `native: { context: ctx, allow: ["lookup"] }`. The caller owns its lifetime. Both modes delegate through `ctx.executeTool` with cancellation and exclude native tools from read-only turns. The bridge covers extension tools. Pi UI, commands and provider plugins require their native runtime.
 
 ## Capabilities
 

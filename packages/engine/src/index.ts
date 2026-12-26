@@ -37,13 +37,29 @@ import {
   unwrapErrorPayload,
 } from "@ramulus/core";
 import { McpClientPool } from "@ramulus/mcp-client";
+import { restoreCodeState, runCodeMode, toolError, toolSurface, withoutCodeState } from "./codemode.ts";
 import {
   COMPUTER_ACTION_TOOL_DEFINITION,
   createDirectComputerTransport,
   hasDirectComputerContext,
 } from "./computer-tool.ts";
 import { EngineHookRunner } from "./hooks.ts";
-import { estimateContextWindow, isContextLengthFailure, probeProviderModels, streamProviderTurn } from "./providers.ts";
+import {
+  adoptPiProfile,
+  attachPiExtensions,
+  isPiSkill,
+  loadPiProfile,
+  type PiProfile,
+  piUserDefaults,
+  resolvePiProviders,
+} from "./pi.ts";
+import {
+  estimateContextWindow,
+  inferModelEfforts,
+  isContextLengthFailure,
+  probeProviderModels,
+  streamProviderTurn,
+} from "./providers.ts";
 import { ramulusToolsForSession } from "./ramulus-tools.ts";
 import { deriveMaxTurnIndex, EngineSessionStore, truncateMessagesToTurn } from "./session-store.ts";
 import {
@@ -96,6 +112,7 @@ export {
   MAX_HOOK_TIMEOUT_SEC,
   resolveHookTimeoutMs,
 } from "./hooks.ts";
+export { loadPiProfile, type PiImportOptions, type PiProfile } from "./pi.ts";
 export {
   createRealtimeAdapter,
   createWebSocketRealtimeTransport,
@@ -289,9 +306,21 @@ export const engineAuthMethods: AuthMethodDescriptor[] = [
   },
 ];
 
+function modelTarget(provider: EngineProviderConfig, model: string) {
+  const route = provider.modelRoutes?.get(model);
+  if (!route && provider.catalogOnly)
+    throw new AgentFailure("model_unavailable", "The selected Pi model has no supported route. Check models.json.");
+  return { provider: route ?? provider, model };
+}
+
+function targetContextWindow(target: ToolScope["target"]) {
+  return target.provider.piModel?.contextWindow ?? estimateContextWindow(target.model);
+}
+
 function resolveModelTarget(
   modelId: string | null,
   providers: EngineProviderConfig[],
+  configuredProviders?: readonly string[],
 ): { provider: EngineProviderConfig; model: string } {
   const first = providers[0];
   if (!first) {
@@ -306,10 +335,8 @@ function resolveModelTarget(
       const pid = modelId.slice(0, slash);
       const rest = modelId.slice(slash + 1);
       const matched = providers.find((p) => p.id === pid || p.provider === pid);
-      if (matched && rest) return { provider: matched, model: rest };
-      // If the prefix looks like a removed Host Vault credential ID (e.g. "cred_xxx/model"), fail clearly
-      // instead of silently sending a malformed model ID to an unrelated provider.
-      if (/^(cred|vault)[_-]/i.test(pid)) {
+      if (matched && rest) return modelTarget(matched, rest);
+      if (configuredProviders?.includes(pid) || /^(cred|vault)[_-]/i.test(pid)) {
         throw new AgentFailure(
           "model_unavailable",
           `Configured provider "${pid}" for model "${modelId}" is no longer available. Select an active provider/model in Settings.`,
@@ -317,12 +344,12 @@ function resolveModelTarget(
       }
     }
     // Allow gateway-qualified IDs (e.g. Magpie "codex/gpt-6-luna") on the primary provider.
-    return { provider: first, model: modelId };
+    return modelTarget(first, modelId);
   }
   const fallbackModel =
     first.defaultModels?.[0] ??
     (first.kind === "anthropic" ? "claude-sonnet-4-5" : first.kind === "gemini" ? "gemini-2.5-pro" : "gpt-4.1");
-  return { provider: first, model: fallbackModel };
+  return modelTarget(first, fallbackModel);
 }
 
 export function resolveAssistantMode(options: Pick<StartOptions, "cwd" | "assistantMode">): AssistantMode {
@@ -349,7 +376,9 @@ function readWorkspaceAgentsMd(cwd: string): string | null {
 export function shouldUseProgressiveSkills(
   library?: Pick<NonNullable<StartOptions["library"]>, "skills" | "skillRouter"> | undefined,
 ): boolean {
-  const userSkills = (library?.skills ?? []).filter((s) => s.source !== "builtin" && s.disableModelInvocation !== true);
+  const userSkills = (library?.skills ?? []).filter(
+    (skill) => skill.source !== "builtin" && !isPiSkill(skill) && !skill.disableModelInvocation,
+  );
   if (userSkills.length === 0) return false;
   if (library?.skillRouter?.enabled) return true;
   if (userSkills.length > MAX_INLINE_SKILL_COUNT) return true;
@@ -371,8 +400,49 @@ function builtinTools(library: SkillSelection) {
   return BUILTIN_TOOL_DEFINITIONS.filter((t) => t.name !== "create_genui" || hasVisualGuide(library));
 }
 
-function buildBaseSystemPromptText(cwd: string, mode: "coding" | "general", library: SkillSelection): string {
-  const visual = hasVisualGuide(library);
+function availableTools(definitions: EngineToolDefinition[], readOnly: boolean, canPublish: boolean) {
+  return definitions.filter((tool) => {
+    if (tool.name === "create_genui" && !canPublish) return false;
+    return !readOnly || tool.name === "computer_action" || !toolBlockedInReadOnly(tool.name);
+  });
+}
+
+function standaloneSurface(input: {
+  toolMode?: EngineAdapterOptions["toolMode"];
+  library?: SkillSelection;
+  hasGenuiPublisher?: boolean | undefined;
+  hasMcpServers?: boolean | undefined;
+  hasDirectComputer?: boolean | undefined;
+  permissionMode?: PermissionMode | undefined;
+}) {
+  const definitions = builtinTools(input.library);
+  if (input.hasDirectComputer) definitions.push(COMPUTER_ACTION_TOOL_DEFINITION);
+  if (input.library?.skills.some((skill) => !skill.disableModelInvocation))
+    definitions.push(LOAD_SKILL_TOOL_DEFINITION);
+  if (input.hasMcpServers) definitions.push(...MCP_RESOURCE_TOOL_DEFINITIONS);
+  return toolSurface(
+    availableTools(definitions, input.permissionMode === "read-only", !!input.hasGenuiPublisher),
+    input.toolMode,
+  );
+}
+
+function buildBaseSystemPromptText(
+  cwd: string,
+  mode: "coding" | "general",
+  library: SkillSelection,
+  surface?: ReturnType<typeof toolSurface>,
+): string {
+  if (surface?.prompt) {
+    const role = mode === "general" ? "an everyday knowledge-work assistant" : "a coding agent";
+    const visual = surface.nested.some((tool) => tool.name === "create_genui");
+    return [
+      `You are Ramulus, ${role} working in ${cwd}. Verify results and give concise, accurate answers.`,
+      visual && "When visuals clarify the answer, call tools.create_genui and return its ref on a bare line.",
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+  }
+  const visual = surface ? surface.direct.some((tool) => tool.name === "create_genui") : hasVisualGuide(library);
   const parts =
     mode === "general"
       ? [
@@ -393,16 +463,27 @@ function buildBaseSystemPromptText(cwd: string, mode: "coding" | "general", libr
 
 function buildSkillPromptParts(
   library: Pick<NonNullable<StartOptions["library"]>, "skills" | "skillRouter"> | undefined,
+  surface: ReturnType<typeof toolSurface>,
 ): string[] {
   const parts: string[] = [];
+  const loader = surface.prompt ? "tools.load_skill" : "load_skill";
   const skills = (library?.skills ?? []).filter((s) => s.disableModelInvocation !== true);
   const builtinSkills = skills.filter((s) => s.source === "builtin");
-  const userSkills = skills.filter((s) => s.source !== "builtin");
+  const userSkills = skills.filter((skill) => skill.source !== "builtin" && !isPiSkill(skill));
+  const piSkills = skills.filter(isPiSkill);
+  if (piSkills.length) {
+    parts.push(
+      [
+        `## Pi Skills (call \`${loader}\` on demand)`,
+        ...piSkills.map((skill) => `- \`${skill.name}\`: ${skill.description.replace(/\s+/g, " ")}`),
+      ].join("\n"),
+    );
+  }
 
   // Built-in Ramulus skills ALWAYS render in compact progressive-disclosure catalog mode (1 line per skill).
   if (builtinSkills.length > 0) {
     const envLines: string[] = [
-      "## Ramulus Environment Skills (call `load_skill` on demand)",
+      `## Ramulus Environment Skills (call \`${loader}\` on demand)`,
       "Capability routing:",
       ...builtinSkillRoutingSteps(builtinSkills),
     ];
@@ -420,7 +501,7 @@ function buildSkillPromptParts(
     const progressive = shouldUseProgressiveSkills(library ? { ...library, skills: userSkills } : undefined);
     if (progressive) {
       const catalogLines: string[] = [
-        "## Available Skills (call `load_skill` on demand before applying a matching skill)",
+        `## Available Skills (call \`${loader}\` on demand before applying a matching skill)`,
       ];
       for (const skill of userSkills) {
         if (skill.routerPolicy === "direct") {
@@ -437,13 +518,23 @@ function buildSkillPromptParts(
         const refKeys = Object.keys(skill.references ?? {});
         const refHint =
           refKeys.length > 0
-            ? `\n\n_Reference files (load via \`load_skill\` with \`name: "${skill.name}"\`): ${refKeys.join(", ")}_`
+            ? `\n\n_Reference files (load via \`${loader}\` with \`name: "${skill.name}"\`): ${refKeys.join(", ")}_`
             : "";
         parts.push(`## Skill: ${skill.name}\n${skill.description}\n\n${skill.text}${refHint}`);
       }
     }
   }
   return parts;
+}
+
+function buildSubagentRolesText(
+  roles: NonNullable<StartOptions["library"]>["subagents"],
+  surface: ReturnType<typeof toolSurface>,
+) {
+  if (!roles?.length) return null;
+  const spawn = surface.prompt ? "tools.spawn_subagent" : "spawn_subagent";
+  const lines = roles.map((role) => `- \`${role.name}\`: ${role.description}`);
+  return `## Available Subagent Roles (via ${spawn})\n${lines.join("\n")}`;
 }
 
 export interface BuiltInSystemPromptInspection {
@@ -462,35 +553,28 @@ export interface BuiltInSystemPromptInspection {
  * and tool JSON schema definitions for Context Inspector attribution without drifting from `buildSystemPrompt`.
  */
 export function inspectBuiltInSystemPrompt(input: {
+  toolMode?: EngineAdapterOptions["toolMode"];
   cwd: string;
   assistantMode?: AssistantMode | null | undefined;
   library?: Pick<NonNullable<StartOptions["library"]>, "skills" | "subagents" | "skillRouter"> | undefined;
   hasMcpServers?: boolean | undefined;
   hasDirectComputer?: boolean | undefined;
+  hasGenuiPublisher?: boolean | undefined;
+  permissionMode?: PermissionMode | undefined;
 }): BuiltInSystemPromptInspection {
   const mode = resolveAssistantMode({
     cwd: input.cwd,
     ...(input.assistantMode ? { assistantMode: input.assistantMode } : {}),
   });
-  const basePromptText = buildBaseSystemPromptText(input.cwd, mode, input.library);
-  const skillParts = buildSkillPromptParts(input.library);
+  const surface = standaloneSurface(input);
+  const skillParts = buildSkillPromptParts(input.library, surface);
   const skillCatalogText = skillParts.length > 0 ? skillParts.join("\n\n") : null;
-  const subagentRolesText = input.library?.subagents?.length
-    ? `## Available Subagent Roles (via spawn_subagent)\n${input.library.subagents
-        .map((s) => `- \`${s.name}\`: ${s.description}`)
-        .join("\n")}`
-    : null;
+  const subagentRolesText = buildSubagentRolesText(input.library?.subagents, surface);
 
-  const tools = builtinTools(input.library);
-  if (input.hasDirectComputer) {
-    tools.push(COMPUTER_ACTION_TOOL_DEFINITION);
-  }
-  if ((input.library?.skills?.length ?? 0) > 0) {
-    tools.push(LOAD_SKILL_TOOL_DEFINITION);
-  }
-  if (input.hasMcpServers) {
-    tools.push(...MCP_RESOURCE_TOOL_DEFINITIONS);
-  }
+  const tools = surface.direct;
+  const basePromptText = [buildBaseSystemPromptText(input.cwd, mode, input.library, surface), surface.prompt]
+    .filter(Boolean)
+    .join("\n\n");
   const serializedTools = JSON.stringify(tools);
   const toolSchemasBytes = Buffer.byteLength(serializedTools, "utf8");
   const toolSchemasTokens = estimateTokens(serializedTools);
@@ -512,13 +596,28 @@ export function inspectBuiltInSystemPrompt(input: {
 export function buildSystemPrompt(
   options: StartOptions,
   extra?: {
+    toolMode?: EngineAdapterOptions["toolMode"];
+    hasGenuiPublisher?: boolean;
+    systemPrompt?: string | undefined;
+    surface?: ReturnType<typeof toolSurface>;
     mcpInstructions?: Array<{ serverName: string; instructions: string }>;
     degradedMcpServers?: Array<{ serverName: string; error: string }>;
     hookNotes?: string[];
   },
 ): string {
   const mode = resolveAssistantMode(options);
-  const parts: string[] = [buildBaseSystemPromptText(options.cwd, mode, options.library)];
+  const surface =
+    extra?.surface ??
+    standaloneSurface({
+      library: options.library,
+      permissionMode: options.permissionMode,
+      hasGenuiPublisher: extra?.hasGenuiPublisher,
+      hasMcpServers: !!options.library?.servers.length,
+      toolMode: extra?.toolMode,
+    });
+  const parts: string[] = [
+    extra?.systemPrompt || buildBaseSystemPromptText(options.cwd, mode, options.library, surface),
+  ];
 
   if (options.library?.instructions?.trim()) {
     parts.push(options.library.instructions.trim());
@@ -530,14 +629,11 @@ export function buildSystemPrompt(
     }
   }
 
-  parts.push(...buildSkillPromptParts(options.library));
+  parts.push(...buildSkillPromptParts(options.library, surface));
+  const roles = buildSubagentRolesText(options.library?.subagents, surface);
+  if (roles) parts.push(roles);
 
-  if (options.library?.subagents?.length) {
-    const roleLines = options.library.subagents.map((s) => `- \`${s.name}\`: ${s.description}`).join("\n");
-    parts.push(`## Available Subagent Roles (via spawn_subagent)\n${roleLines}`);
-  }
-
-  if (extra?.mcpInstructions?.length) {
+  if (!surface.prompt && extra?.mcpInstructions?.length) {
     const lines = extra.mcpInstructions.map((m) => `### MCP Server: ${m.serverName}\n${m.instructions}`);
     parts.push(`## Connected MCP Server Instructions\n${lines.join("\n\n")}`);
   }
@@ -551,6 +647,7 @@ export function buildSystemPrompt(
     parts.push(`## Session Hook Context\n${extra.hookNotes.join("\n\n")}`);
   }
 
+  if (surface.prompt) parts.push(surface.prompt);
   return parts.join("\n\n");
 }
 
@@ -688,7 +785,7 @@ export function formatMentionsForEngine(input: TurnInput, library?: StartOptions
     const progressive = shouldUseProgressiveSkills(library);
     for (const name of active) {
       const skill = skillByName.get(name);
-      if (skill && (skill.source === "builtin" || progressive || skill.disableModelInvocation)) {
+      if (skill && (skill.source === "builtin" || isPiSkill(skill) || progressive || skill.disableModelInvocation)) {
         blocks.push(`## Requested Skill: ${skill.name}\n${skill.text}`);
       }
     }
@@ -869,13 +966,26 @@ interface PendingPermissionEntry {
   resolve: (answer: RequestAnswer | null) => void;
 }
 
+interface ToolScope {
+  surface: ReturnType<typeof toolSurface>;
+  signal: AbortSignal;
+  providers: EngineProviderConfig[];
+  target: { provider: EngineProviderConfig; model: string };
+  mcpToolDefs: EngineToolDefinition[];
+  depth: number;
+  readOnly: boolean;
+  subagentId: string | null;
+  title?: string;
+  store: Record<string, unknown>;
+}
+
 class EngineSession implements AgentSession {
   readonly executor = ID;
   readonly #sessionId: string;
   readonly #options: StartOptions;
   readonly #env: NodeJS.ProcessEnv;
   readonly #store: EngineSessionStore;
-  readonly #resolveProviders: EngineAdapterOptions["resolveProviders"];
+  readonly #resolveProviders: NonNullable<EngineAdapterOptions["resolveProviders"]>;
   readonly #onBeforeMutateFile: EngineAdapterOptions["onBeforeMutateFile"];
   readonly #onPublishGenui: EngineAdapterOptions["onPublishGenui"];
   readonly #directComputerTransport: DirectComputerTransport | undefined;
@@ -885,6 +995,12 @@ class EngineSession implements AgentSession {
   readonly #maxRetries: number | undefined;
   readonly #queue = new AgentEventQueue();
   readonly #mcpPool = new McpClientPool();
+  readonly #codeStore: Record<string, unknown>;
+  readonly #persistCodeState: boolean;
+  readonly #toolMode: EngineAdapterOptions["toolMode"];
+  readonly #pi: PiProfile | undefined;
+  readonly #piOptions: EngineAdapterOptions["pi"];
+  #closePiExtensions: (() => Promise<void>) | undefined;
   readonly #hookRunner: EngineHookRunner;
   readonly #sessionStartSource: "startup" | "resume" | "fork";
   readonly #allowedGrants = new Set<string>();
@@ -914,7 +1030,7 @@ class EngineSession implements AgentSession {
     options: StartOptions,
     env: NodeJS.ProcessEnv,
     store: EngineSessionStore,
-    resolveProviders: EngineAdapterOptions["resolveProviders"],
+    resolveProviders: NonNullable<EngineAdapterOptions["resolveProviders"]>,
     initialMessages: EngineMessage[] = [],
     initialTurnIndex?: number,
     initialAllMessageCount?: number,
@@ -927,9 +1043,16 @@ class EngineSession implements AgentSession {
       maxRetries?: number | undefined;
       initialTitle?: string | null;
       sessionStartSource?: "startup" | "resume" | "fork";
+      toolMode?: EngineAdapterOptions["toolMode"];
+      persistCodeState: boolean;
+      pi?: PiProfile | undefined;
+      piOptions?: EngineAdapterOptions["pi"];
     },
   ) {
     this.#sessionId = sessionId;
+    this.#toolMode = hooks?.toolMode;
+    this.#pi = hooks?.pi;
+    this.#piOptions = hooks?.piOptions;
     this.#options = options;
     this.#env = env;
     this.#store = store;
@@ -958,13 +1081,44 @@ class EngineSession implements AgentSession {
     this.#sessionStartSource = hooks?.sessionStartSource ?? "startup";
     this.#hookRunner = new EngineHookRunner(options.library?.hooks, options.cwd, env, sessionId);
     this.#messages = sanitizeMessageHistory(initialMessages);
+    this.#persistCodeState = hooks?.persistCodeState === true;
+    this.#codeStore = this.#persistCodeState ? restoreCodeState(this.#messages) : Object.create(null);
     this.#allMessageCount = initialAllMessageCount ?? initialMessages.length;
     this.#turnCounter = initialTurnIndex ?? deriveMaxTurnIndex(initialMessages);
     this.#mode = options.permissionMode;
     this.#modelSelection = { model: options.model, effort: options.effort };
   }
 
+  #resolveTarget(providers: EngineProviderConfig[]) {
+    const selected = this.#modelSelection.model;
+    if (selected || !this.#pi?.provider)
+      return resolveModelTarget(selected ?? this.#pi?.model ?? null, providers, this.#pi?.configuredProviders);
+    const preferred = this.#pi.provider;
+    const provider = providers.find((candidate) => candidate.id === preferred || candidate.provider === preferred);
+    if (!provider)
+      throw new AgentFailure(
+        "model_unavailable",
+        "Pi default provider is unavailable. Configure the provider or select a model explicitly.",
+      );
+    return this.#pi.model ? modelTarget(provider, this.#pi.model) : resolveModelTarget(null, [provider]);
+  }
+
+  async #openPiExtensions() {
+    if (!this.#pi || !this.#piOptions?.native || this.#closePiExtensions || !this.#canRunPiExtensions()) return;
+    const close = await attachPiExtensions(this.#pi, this.#piOptions, this.#options.cwd, this.#env);
+    if (!this.#canRunPiExtensions()) await close?.();
+    else this.#closePiExtensions = close;
+  }
+
+  #canRunPiExtensions() {
+    return !this.#closed && this.#mode !== "read-only";
+  }
+
   async open(): Promise<void> {
+    await this.#openPiExtensions();
+    if (this.#sessionStartSource === "startup") await this.#store.create(this.#sessionId, this.#options.cwd);
+    if (this.#sessionStartSource === "fork")
+      await this.#store.rewrite(this.#sessionId, this.#options.cwd, this.#messages);
     const vaultVar = (credentialId: string, field = "bearerToken") =>
       `RAMULUS_VAULT_${credentialId.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}_${field.replace(/[^A-Za-z0-9]/g, "_").toUpperCase()}`;
 
@@ -981,6 +1135,16 @@ class EngineSession implements AgentSession {
       const timeoutMs = server.startupTimeoutSec ? server.startupTimeoutSec * 1000 : undefined;
       if (server.transport === "stdio") {
         const envMap: Record<string, string> = {};
+        let baseEnv = this.#env;
+        if (this.#pi?.servers.some((entry) => entry.server === server)) {
+          baseEnv = Object.fromEntries(
+            Object.entries(this.#env).filter(([key]) =>
+              /^(PATH|HOME|USER|LANG|SHELL|TMPDIR|TEMP|TMP|SystemRoot|USERPROFILE|APPDATA|LOCALAPPDATA|PATHEXT)$/i.test(
+                key,
+              ),
+            ),
+          );
+        }
         for (const item of server.env) {
           const val = this.#env[item.variable];
           if (!val) {
@@ -998,7 +1162,7 @@ class EngineSession implements AgentSession {
               name,
               { transport: "stdio", command: server.command, args: server.args, env: envMap, cwd: this.#options.cwd },
               {
-                baseEnv: this.#env,
+                baseEnv,
                 ...(timeoutMs ? { timeoutMs } : {}),
                 ...(disabledTools ? { disabledTools } : {}),
               },
@@ -1086,6 +1250,8 @@ class EngineSession implements AgentSession {
     await Promise.all([mcpTask, hookTask]);
 
     this.#queue.push({ type: "session.ref", ref: { executor: ID, nativeId: this.#sessionId } });
+    for (const message of this.#pi?.diagnostics ?? [])
+      this.#queue.push({ type: "status.notice", level: "warning", message });
     if (this.#title) {
       this.#queue.push({ type: "session.title", title: this.#title, source: "native" });
     }
@@ -1123,6 +1289,11 @@ class EngineSession implements AgentSession {
     if (PERMISSION_RANK[mode] < PERMISSION_RANK[prev]) {
       this.#allowedGrants.clear();
     }
+    if (mode === "read-only") {
+      const close = this.#closePiExtensions;
+      this.#closePiExtensions = undefined;
+      await close?.();
+    }
   }
 
   shouldAutoApprovePending(requestId: string, mode: PermissionMode): boolean {
@@ -1155,7 +1326,7 @@ class EngineSession implements AgentSession {
     try {
       const providers = await this.#resolveProviders(this.#env);
       if (providers.length === 0 || this.#closed || controller.signal.aborted) return null;
-      const target = resolveModelTarget(this.#modelSelection.model, providers);
+      const target = this.#resolveTarget(providers);
       const userSnippet = cleanPrompt.slice(0, 1_500);
       const replySnippet = assistantPreview?.trim()
         ? `\n\nAssistant reply excerpt:\n${assistantPreview.trim().slice(0, 500)}`
@@ -1199,7 +1370,7 @@ class EngineSession implements AgentSession {
 
   async steer(input: TurnInput): Promise<void> {
     if (!this.#turnActive) throw new AgentFailure("unsupported", "No built-in engine turn is currently running");
-    this.#steeredInputs.push(input);
+    this.#steeredInputs.push(this.#pi?.expand(input) ?? input);
   }
 
   async cancel(): Promise<void> {
@@ -1240,8 +1411,10 @@ class EngineSession implements AgentSession {
       return false;
     }
     const providers = await this.#resolveProviders(this.#env);
-    const target = resolveModelTarget(this.#modelSelection.model, providers);
+    const target = this.#resolveTarget(providers);
     const systemPrompt = buildSystemPrompt(this.#options, {
+      systemPrompt: this.#pi?.systemPrompt,
+      toolMode: this.#toolMode,
       mcpInstructions: this.#mcpPool.listServerInstructions(),
       degradedMcpServers: this.#degradedMcpServers,
       hookNotes: this.#sessionHookNotes,
@@ -1275,16 +1448,19 @@ class EngineSession implements AgentSession {
     const now = Date.now();
     // Non-destructive compaction: keep all original turns intact on disk and append a compaction checkpoint.
     const keepFromAllIndex = Math.max(0, this.#allMessageCount - split.keepRecent.length);
+    const saved = this.#persistCodeState ? restoreCodeState(split.older) : undefined;
+    const codeState = saved && Object.keys(saved).length ? { set: saved, delete: [] } : undefined;
+    await this.#store.appendCompaction(this.#sessionId, summary, keepFromAllIndex, now, codeState);
     this.#messages = sanitizeMessageHistory([
       {
         role: "user",
         text: `[Compacted context summary]\n${summary}`,
         isCompactionSummary: true,
+        ...(codeState ? { codeState } : {}),
         timestamp: now,
       },
       ...split.keepRecent,
     ]);
-    await this.#store.appendCompaction(this.#sessionId, summary, keepFromAllIndex, now);
     this.#lastReportedInputTokens = estimateMessagesTokens(systemPrompt, this.#messages);
     this.#queue.push({
       type: "context.compacted",
@@ -1298,7 +1474,7 @@ class EngineSession implements AgentSession {
       inputTokens: this.#lastReportedInputTokens,
       outputTokens: 0,
       contextTokens: this.#lastReportedInputTokens,
-      contextWindow: estimateContextWindow(target.model),
+      contextWindow: targetContextWindow(target),
     });
     return true;
   }
@@ -1395,7 +1571,7 @@ class EngineSession implements AgentSession {
     rawMessages: readonly EngineMessage[],
     supportsNativePdf: boolean,
   ): Promise<EngineMessage[]> {
-    const clean = sanitizeMessageHistory(rawMessages);
+    const clean = sanitizeMessageHistory(rawMessages).map(withoutCodeState);
     // Find the last N message indices containing media (images or PDFs).
     const mediaIndices: number[] = [];
     for (const [i, m] of clean.entries()) {
@@ -1510,6 +1686,7 @@ class EngineSession implements AgentSession {
     if (this.#closed) throw new AgentFailure("transport_lost", "Built-in engine session is closed", true);
     if (this.#turnActive || this.#compacting)
       throw new AgentFailure("protocol_error", "Previous built-in engine turn or compaction has not finished");
+    input = this.#pi?.expand(input) ?? input;
     this.#turnActive = true;
     this.#steeredInputs = [];
     const controller = new AbortController();
@@ -1577,6 +1754,7 @@ class EngineSession implements AgentSession {
     toolCallId: string,
     toolName: string,
     args: Record<string, unknown>,
+    signal: AbortSignal,
     subagentTitle?: string,
   ): Promise<"allow" | "deny" | "cancel"> {
     const requestId = `eng-perm-${randomUUID()}`;
@@ -1614,10 +1792,18 @@ class EngineSession implements AgentSession {
     );
 
     return new Promise((resolveDecision) => {
+      const onAbort = () => {
+        if (this.#pendingPermissions.delete(requestId)) {
+          this.#queue.push({ type: "request.cancelled", requestId });
+          resolveDecision("cancel");
+        }
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
       this.#pendingPermissions.set(requestId, {
         toolName,
         args,
         resolve: (answer) => {
+          signal.removeEventListener("abort", onAbort);
           if (!answer || answer.kind !== "permission") return resolveDecision("cancel");
           if (answer.optionId === "allow_session") {
             if (grant) this.#allowedGrants.add(grant.key);
@@ -1640,7 +1826,7 @@ class EngineSession implements AgentSession {
     });
   }
 
-  async #executeAskUser(args: Record<string, unknown>): Promise<BuiltinToolResult> {
+  async #executeAskUser(args: Record<string, unknown>, signal: AbortSignal): Promise<BuiltinToolResult> {
     const rawList = Array.isArray(args.questions) ? args.questions : [];
     const questions: QuestionSpec[] = [];
     for (let i = 0; i < rawList.length; i++) {
@@ -1679,7 +1865,17 @@ class EngineSession implements AgentSession {
 
     const requestId = `eng-q-${randomUUID()}`;
     const answer = await new Promise<RequestAnswer | null>((resolveAnswer) => {
-      this.#pendingQuestions.set(requestId, resolveAnswer);
+      const onAbort = () => {
+        if (this.#pendingQuestions.delete(requestId)) {
+          this.#queue.push({ type: "request.cancelled", requestId });
+          resolveAnswer(null);
+        }
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#pendingQuestions.set(requestId, (answer) => {
+        signal.removeEventListener("abort", onAbort);
+        resolveAnswer(answer);
+      });
       this.#queue.push({
         type: "question.requested",
         requestId,
@@ -1718,7 +1914,7 @@ class EngineSession implements AgentSession {
   #executeLoadSkill(args: Record<string, unknown>): BuiltinToolResult {
     const name = typeof args.name === "string" ? args.name.trim() : "";
     const reference = typeof args.reference === "string" ? args.reference.trim() : "";
-    const skills = this.#options.library?.skills ?? [];
+    const skills = (this.#options.library?.skills ?? []).filter((skill) => !skill.disableModelInvocation);
     if (!name) {
       return {
         output: `load_skill requires a skill name. Available skills: ${skills.map((s) => s.name).join(", ") || "(none)"}`,
@@ -1736,7 +1932,7 @@ class EngineSession implements AgentSession {
           "",
           ...builtinSkillRoutingSteps(builtins),
           "",
-          "Use `load_skill` for the matching guide. Reuse guidance already read. Request a named `reference` only when its condition applies. Keep required checks and approvals.",
+          "Load the matching guide on demand. Reuse guidance already read. Request a named `reference` only when its condition applies. Keep required checks and approvals.",
           ...builtins.map((s) => {
             const refKeys = Object.keys(s.references ?? {}).sort();
             const refSuffix = refKeys.length > 0 ? ` [references: ${refKeys.join(", ")}]` : "";
@@ -1763,7 +1959,8 @@ class EngineSession implements AgentSession {
       };
     }
     if (reference) {
-      const body = skill.references?.[reference];
+      const body =
+        skill.references && Object.hasOwn(skill.references, reference) ? skill.references[reference] : undefined;
       if (!body) {
         const availableRefs = Object.keys(skill.references ?? {});
         return {
@@ -1802,18 +1999,19 @@ class EngineSession implements AgentSession {
     if (ramulusTools.length > 0) {
       tools.push(...ramulusTools);
     }
-    if ((this.#options.library?.skills?.length ?? 0) > 0) {
+    if (this.#options.library?.skills.some((skill) => !skill.disableModelInvocation)) {
       tools.push(LOAD_SKILL_TOOL_DEFINITION);
     }
     if (this.#mcpPool.listServerNames().length > 0) {
       tools.push(...MCP_RESOURCE_TOOL_DEFINITIONS);
     }
     tools.push(...mcpToolDefs);
-    return tools;
+    for (const native of this.#pi?.tools.values() ?? []) tools.push(native.definition);
+    return availableTools(tools, this.#mode === "read-only", !!(this.#onPublishGenui || this.#env.RAMULUS_AGENT_TOKEN));
   }
 
   #emitUsage(
-    model: string,
+    target: ToolScope["target"],
     usage: {
       inputTokens: number;
       outputTokens: number;
@@ -1846,7 +2044,7 @@ class EngineSession implements AgentSession {
       outputTokens: usage.outputTokens,
       ...(usage.cacheReadTokens > 0 ? { cacheReadTokens: usage.cacheReadTokens } : {}),
       ...(usage.cacheWriteTokens > 0 ? { cacheWriteTokens: usage.cacheWriteTokens } : {}),
-      contextWindow: estimateContextWindow(model),
+      contextWindow: targetContextWindow(target),
       ...(usage.costUsd !== undefined && usage.costUsd !== null ? { costUsd: usage.costUsd } : {}),
     });
   }
@@ -1872,28 +2070,304 @@ class EngineSession implements AgentSession {
     return true;
   }
 
+  async #checkTool(
+    name: string,
+    args: Record<string, unknown>,
+    callId: string,
+    scope: ToolScope,
+  ): Promise<BuiltinToolResult | undefined> {
+    const { signal, subagentId } = scope;
+    if (signal.aborted) return toolError("Tool call interrupted.");
+    if ((scope.readOnly || this.#mode === "read-only") && toolBlockedInReadOnly(name, args)) {
+      return toolError(`Tool "${name}" is disabled in read-only permission mode.`);
+    }
+    if (
+      !this.#isGrantedForSession(name, args) &&
+      toolRequiresPermission(name, args, this.#options.cwd, this.#mode, this.#env)
+    ) {
+      const decision = await this.#requestPermission(callId, name, args, signal, scope.title);
+      if (decision === "cancel") {
+        if (!signal.aborted) await this.cancel();
+        return toolError("Cancelled by user");
+      }
+      if (decision === "deny") return toolError("The user denied permission for this tool call.");
+    }
+    if (this.#hookRunner.hasEvent("before-tool")) {
+      const hook = await this.#hookRunner.run(
+        "before-tool",
+        { tool_name: name, tool_input: args, ...(subagentId ? { subagent_id: subagentId } : {}) },
+        { toolName: name, signal },
+      );
+      if (hook.blocked) return toolError(hook.blockReason ?? `Tool "${name}" blocked by Library Hook.`);
+    }
+  }
+
+  async #executeTool(
+    name: string,
+    args: Record<string, unknown>,
+    callId: string,
+    scope: ToolScope,
+    nestedCallId?: string,
+  ): Promise<BuiltinToolResult> {
+    const { signal, subagentId, providers, target } = scope;
+    const readOnly = scope.readOnly || this.#mode === "read-only";
+    if (signal.aborted) return toolError("Tool call interrupted.");
+    if (readOnly && toolBlockedInReadOnly(name, args))
+      return toolError(`Tool "${name}" is disabled in read-only permission mode.`);
+    let res: BuiltinToolResult;
+    const nativeTool = this.#pi?.tools.get(name);
+    if (name === "codemode") {
+      if (nestedCallId) return toolError("Recursive codemode calls are disabled.");
+      res = await runCodeMode(args.code, {
+        signal,
+        callId,
+        store: scope.store,
+        durable: this.#persistCodeState && !subagentId,
+        tools: scope.surface.nested,
+        update: (nestedCalls) =>
+          this.#queue.push({
+            type: "tool.updated",
+            callId,
+            title: null,
+            outputDelta: null,
+            diffs: null,
+            nestedCalls,
+            subagentId,
+          }),
+        run: async (tool, input, nestedSignal, id) => {
+          const child = { ...scope, signal: nestedSignal };
+          const mode = this.#mode;
+          const rejected = await this.#checkTool(tool, input, callId, child);
+          if (PERMISSION_RANK[this.#mode] < PERMISSION_RANK[mode])
+            return toolError("Permission mode changed. Retry the tool call.");
+          return rejected ?? this.#executeTool(tool, input, callId, child, id);
+        },
+      });
+    } else if (name === "spawn_subagent") {
+      res = await this.#runSubagent({
+        subagentId: nestedCallId || callId || `sub-${randomUUID()}`,
+        parentToolCallId: callId,
+        args,
+        parentSubagentId: subagentId,
+        depth: scope.depth,
+        providers,
+        baseTarget: target,
+        mcpToolDefs: scope.mcpToolDefs,
+        signal,
+        parentReadOnly: readOnly,
+      });
+    } else if (name === "ask_user") {
+      res = await this.#executeAskUser(args, signal);
+    } else if (name === "load_skill") {
+      res = this.#executeLoadSkill(args);
+    } else if (nativeTool) {
+      res = await nativeTool.execute(args, signal);
+    } else {
+      const initialMode = this.#mode;
+      res = await executeEngineTool(name, args, {
+        cwd: this.#options.cwd,
+        env: this.#env,
+        mcpPool: this.#mcpPool,
+        signal,
+        sessionId: this.#sessionId,
+        permissionMode: this.#mode,
+        readOnly,
+        writableRoots: this.#options.writableRoots,
+        providers,
+        activeProvider: target.provider,
+        attachments: [...this.#sessionAttachments.values()],
+        onBeforeMutateFile: async (path, context) => {
+          signal.throwIfAborted();
+          await this.#onBeforeMutateFile?.(path, context);
+          signal.throwIfAborted();
+          if (PERMISSION_RANK[this.#mode] < PERMISSION_RANK[initialMode])
+            throw new Error("Permission mode changed. Retry the tool call.");
+        },
+        onPublishGenui: this.#onPublishGenui,
+        directComputerTransport: this.#directComputerTransport,
+        onOutputDelta: nestedCallId
+          ? undefined
+          : (delta: string) => {
+              this.#queue.push({
+                type: "tool.updated",
+                callId,
+                title: null,
+                outputDelta: delta,
+                diffs: null,
+                subagentId,
+              });
+              return this.#queue.drain;
+            },
+        fetch: this.#fetch,
+      });
+    }
+    if (this.#hookRunner.hasEvent("after-tool") && !signal.aborted) {
+      const afterHook = await this.#hookRunner.run(
+        "after-tool",
+        {
+          tool_name: name,
+          tool_input: args,
+          ...(subagentId ? { subagent_id: subagentId } : {}),
+          tool_response: { ok: !res.isError, exitCode: res.exitCode, output: res.output.slice(0, 4000) },
+        },
+        { toolName: name, signal },
+      );
+      if (afterHook.contextNotes.length) {
+        res = { ...res, output: `${res.output}\n\n${afterHook.contextNotes.join("\n")}` };
+      }
+    }
+    if (res.planEntries) this.#queue.push({ type: "plan.updated", entries: res.planEntries, subagentId });
+    return res;
+  }
+
+  async #runTools(
+    calls: EngineToolCall[],
+    scope: ToolScope,
+    record: (message: Extract<EngineMessage, { role: "tool" }>) => Promise<void> | void,
+    seenIds?: Set<string>,
+  ): Promise<void> {
+    const { subagentId, signal, surface } = scope;
+    const planned: Array<{
+      call: EngineToolCall;
+      callId: string;
+      args: Record<string, unknown>;
+      error: BuiltinToolResult | undefined;
+      mode: PermissionMode;
+    }> = [];
+    for (const call of calls) {
+      if (signal.aborted) break;
+      const callId = seenIds && (!call.id || seenIds.has(call.id)) ? `${subagentId}/${randomUUID()}` : call.id;
+      seenIds?.add(callId);
+      let args: Record<string, unknown> = {};
+      let error: BuiltinToolResult | undefined;
+      try {
+        const value: unknown = JSON.parse(call.argumentsJson || "{}");
+        if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Expected an object.");
+        args = value as Record<string, unknown>;
+      } catch (reason) {
+        error = toolError(`Invalid JSON arguments for tool "${call.name}": ${String(reason)}`);
+      }
+      const path = args.path ?? args.output_path ?? args.source;
+      this.#queue.push({
+        type: "tool.started",
+        callId,
+        toolKind: engineToolKind(call.name),
+        title: engineToolTitle(call.name, args),
+        input: args,
+        locations: typeof path === "string" ? [{ path, line: null }] : [],
+        subagentId,
+      });
+      if (!surface.direct.some((tool) => tool.name === call.name)) {
+        error = toolError(
+          `Tool "${call.name}" is not available directly in this session.` +
+            (surface.nested.some((tool) => tool.name === call.name) ? " Call it through codemode." : ""),
+        );
+      }
+      const mode = this.#mode;
+      error ??= await this.#checkTool(call.name, args, callId, scope);
+      planned.push({ call, callId, args, error, mode });
+    }
+    const run = async ({ call, callId, args, error, mode }: (typeof planned)[number]) => {
+      if (error) return error;
+      if (PERMISSION_RANK[this.#mode] < PERMISSION_RANK[mode])
+        return toolError("Permission mode changed. Retry the tool call.");
+      return this.#executeTool(call.name, args, callId, scope);
+    };
+    let cursor = 0;
+    while (cursor < planned.length) {
+      let end = cursor;
+      while (end < planned.length && isToolParallelSafe(planned[end]?.call.name ?? "")) end++;
+      if (end === cursor) end++;
+      const batch = planned.slice(cursor, end);
+      const results = await mapWithConcurrency(batch, MAX_PARALLEL_TOOLS, run);
+      for (const [index, { call, callId }] of batch.entries()) {
+        const result = results[index];
+        if (!result) continue;
+        this.#queue.push({
+          type: "tool.done",
+          callId,
+          status: result.isError ? "failed" : "completed",
+          output: result.output,
+          exitCode: result.exitCode,
+          diffs: result.diffs,
+          subagentId,
+          ...(result.nestedCalls ? { nestedCalls: result.nestedCalls, locations: result.locations } : {}),
+        });
+        await record({
+          role: "tool",
+          toolCallId: call.id,
+          name: call.name,
+          content: result.output,
+          ...(result.codeState ? { codeState: result.codeState } : {}),
+          isError: result.isError,
+          ...(result.images?.length ? { images: result.images } : {}),
+          timestamp: Date.now(),
+        });
+      }
+      cursor = end;
+    }
+  }
+
   async #runTurn(turnNo: number, signal: AbortSignal): Promise<void> {
     let finalStatus: "completed" | "interrupted" | "failed" = "completed";
     let activeToolCalls: EngineToolCall[] | null = null;
     const completedToolIds = new Set<string>();
 
     try {
+      await this.#openPiExtensions();
       const providers = await this.#resolveProviders(this.#env);
-      const target = resolveModelTarget(this.#modelSelection.model, providers);
+      const target = this.#resolveTarget(providers);
       const supportsNativePdf = target.provider.kind === "anthropic" || target.provider.kind === "gemini";
-      const contextWindow = estimateContextWindow(target.model);
+      const contextWindow = targetContextWindow(target);
 
+      const piServers = new Map(
+        this.#pi?.servers
+          .filter((entry) => this.#options.library?.servers.includes(entry))
+          .map((entry) => [entry.name, entry]),
+      );
+      const mcpInstructions = this.#mcpPool.listServerInstructions();
+      const instructions = new Map(mcpInstructions.map((entry) => [entry.serverName, entry.instructions]));
+      const mcpToolDefs = this.#mcpPool
+        .listTools()
+        .filter((tool) => piServers.get(tool.serverName)?.visible(tool.toolName) ?? true)
+        .map(({ qualifiedName, serverName, definition }): EngineToolDefinition => {
+          const tool: EngineToolDefinition = {
+            name: qualifiedName,
+            description: `[MCP ${serverName}] ${definition.description}`,
+            inputSchema: definition.inputSchema,
+          };
+          if (this.#toolMode !== "direct") {
+            const text = instructions.get(serverName);
+            tool.namespace = {
+              name: `mcp__${serverName.replace(/[^A-Za-z0-9_]/g, "_")}`,
+              aliases: [serverName],
+              ...(text ? { instructions: text } : {}),
+            };
+          }
+          return tool;
+        });
+      const surface = toolSurface(this.#buildToolDefinitions(mcpToolDefs), this.#toolMode, this.#pi);
+      if (this.#persistCodeState)
+        surface.prompt += "\nThe store is saved in local session history (64 KiB). Keep secrets out.";
+      const allTools = surface.direct;
       const systemPrompt = buildSystemPrompt(this.#options, {
-        mcpInstructions: this.#mcpPool.listServerInstructions(),
+        systemPrompt: this.#pi?.systemPrompt,
+        surface,
+        mcpInstructions,
         degradedMcpServers: this.#degradedMcpServers,
         hookNotes: this.#sessionHookNotes,
       });
-      const mcpToolDefs = this.#mcpPool.listTools().map((t) => ({
-        name: t.qualifiedName,
-        description: `[MCP ${t.serverName}] ${t.definition.description}`,
-        inputSchema: t.definition.inputSchema,
-      }));
-      const allTools = this.#buildToolDefinitions(mcpToolDefs);
+      const scope: ToolScope = {
+        surface,
+        signal,
+        providers,
+        target,
+        mcpToolDefs,
+        depth: 0,
+        subagentId: null,
+        readOnly: this.#mode === "read-only",
+        store: this.#codeStore,
+      };
 
       let maxTokenContinuations = 0;
       let contextOverflowCompacted = false;
@@ -1981,13 +2455,14 @@ class EngineSession implements AgentSession {
         if (result.usage.inputTokens > 0) {
           this.#lastReportedInputTokens = result.usage.inputTokens;
         }
-        this.#emitUsage(target.model, result.usage);
+        this.#emitUsage(target, result.usage);
 
         const assistantMsg: EngineMessage = {
           role: "assistant",
           text: result.text,
           ...(result.reasoning ? { reasoning: result.reasoning } : {}),
           ...(result.reasoningSignature ? { reasoningSignature: result.reasoningSignature } : {}),
+          ...(result.responseReasoning ? { responseReasoning: result.responseReasoning } : {}),
           ...(result.toolCalls.length > 0 ? { toolCalls: result.toolCalls } : {}),
           timestamp: Date.now(),
           turnIndex: turnNo,
@@ -2016,292 +2491,22 @@ class EngineSession implements AgentSession {
           return;
         }
 
-        // Phase 1: Parse arguments, emit tool.started, check permissions & before-tool hooks sequentially
         activeToolCalls = result.toolCalls;
         completedToolIds.clear();
-
-        type PlannedToolCall =
-          | { tc: EngineToolCall; status: "immediate"; result: BuiltinToolResult }
-          | { tc: EngineToolCall; status: "run"; args: Record<string, unknown> };
-
-        const planned: PlannedToolCall[] = [];
-        let cancelledByUser = false;
-
-        for (const tc of result.toolCalls) {
-          if (signal.aborted) {
-            cancelledByUser = true;
-            break;
-          }
-
-          let parsedArgs: Record<string, unknown> | null = null;
-          let parseError: string | null = null;
-          try {
-            const raw: unknown = JSON.parse(tc.argumentsJson || "{}");
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-              parsedArgs = raw as Record<string, unknown>;
-            } else {
-              parseError = "Tool arguments must be a JSON object.";
-            }
-          } catch (err) {
-            parseError = err instanceof Error ? err.message : String(err);
-          }
-
-          const safeArgs = parsedArgs ?? {};
-          const startedLocations =
-            typeof safeArgs.path === "string"
-              ? [{ path: safeArgs.path, line: null }]
-              : typeof safeArgs.output_path === "string"
-                ? [{ path: safeArgs.output_path, line: null }]
-                : typeof safeArgs.source === "string"
-                  ? [{ path: safeArgs.source, line: null }]
-                  : [];
-
-          this.#queue.push({
-            type: "tool.started",
-            callId: tc.id,
-            toolKind: engineToolKind(tc.name),
-            title: engineToolTitle(tc.name, safeArgs),
-            input: safeArgs,
-            locations: startedLocations,
-          });
-
-          if (parseError !== null) {
-            planned.push({
-              tc,
-              status: "immediate",
-              result: {
-                output: `Invalid JSON arguments for tool "${tc.name}": ${parseError}. Please retry with valid JSON.`,
-                isError: true,
-                exitCode: null,
-                diffs: null,
-                locations: [],
-              },
-            });
-            continue;
-          }
-
-          if (this.#mode === "read-only" && toolBlockedInReadOnly(tc.name, safeArgs)) {
-            planned.push({
-              tc,
-              status: "immediate",
-              result: {
-                output: `Tool "${tc.name}" is disabled in read-only permission mode.`,
-                isError: true,
-                exitCode: null,
-                diffs: null,
-                locations: [],
-              },
-            });
-            continue;
-          }
-
-          const needsApproval =
-            !this.#isGrantedForSession(tc.name, safeArgs) &&
-            toolRequiresPermission(tc.name, safeArgs, this.#options.cwd, this.#mode, this.#env);
-
-          if (needsApproval) {
-            const decision = await this.#requestPermission(tc.id, tc.name, safeArgs);
-            if (decision === "cancel") {
-              this.#queue.push({
-                type: "tool.done",
-                callId: tc.id,
-                status: "failed",
-                output: "Cancelled by user",
-                exitCode: null,
-                diffs: null,
-              });
-              cancelledByUser = true;
-              break;
-            }
-            if (decision === "deny") {
-              planned.push({
-                tc,
-                status: "immediate",
-                result: {
-                  output: "The user denied permission for this tool call.",
-                  isError: true,
-                  exitCode: null,
-                  diffs: null,
-                  locations: [],
-                },
-              });
-              continue;
-            }
-          }
-
-          if (this.#hookRunner.hasEvent("before-tool")) {
-            const hookRes = await this.#hookRunner.run(
-              "before-tool",
-              { tool_name: tc.name, tool_input: safeArgs },
-              { toolName: tc.name, signal },
-            );
-            if (hookRes.blocked) {
-              planned.push({
-                tc,
-                status: "immediate",
-                result: {
-                  output: hookRes.blockReason ?? `Tool "${tc.name}" blocked by Library Hook.`,
-                  isError: true,
-                  exitCode: null,
-                  diffs: null,
-                  locations: [],
-                },
-              });
-              continue;
-            }
-          }
-
-          planned.push({ tc, status: "run", args: safeArgs });
-        }
-
-        if (cancelledByUser || signal.aborted) {
+        await this.#runTools(result.toolCalls, scope, async (message) => {
+          await this.#appendMessage({ ...message, turnIndex: turnNo });
+          completedToolIds.add(message.toolCallId);
+        });
+        if (signal.aborted) {
           await this.#closeDanglingToolCalls(
             turnNo,
             result.toolCalls,
             completedToolIds,
             "Tool call cancelled by user.",
           );
-          activeToolCalls = null;
-          finalStatus = "interrupted";
-          this.#turnActive = false;
-          this.#queue.push({ type: "turn.done", status: "interrupted", message: null });
-          return;
-        }
-
-        // Phase 2: Execute planned tool calls — consecutive parallel-safe calls run concurrently (bounded),
-        // while mutating / interactive / stateful calls remain strictly serialized.
-        const executePlanned = async (item: PlannedToolCall): Promise<BuiltinToolResult> => {
-          if (item.status === "immediate") return item.result;
-          const { tc, args } = item;
-          if (signal.aborted) {
-            return {
-              output: "Tool call interrupted.",
-              isError: true,
-              exitCode: null,
-              diffs: null,
-              locations: [],
-            };
-          }
-          let res: BuiltinToolResult;
-          if (tc.name === "spawn_subagent") {
-            res = await this.#runSubagent({
-              callId: tc.id,
-              args,
-              parentSubagentId: null,
-              depth: 0,
-              providers,
-              baseTarget: target,
-              mcpToolDefs,
-              signal,
-            });
-          } else if (tc.name === "ask_user") {
-            res = await this.#executeAskUser(args);
-          } else if (tc.name === "load_skill") {
-            res = this.#executeLoadSkill(args);
-          } else {
-            res = await executeEngineTool(tc.name, args, {
-              cwd: this.#options.cwd,
-              env: this.#env,
-              mcpPool: this.#mcpPool,
-              signal,
-              sessionId: this.#sessionId,
-              permissionMode: this.#mode,
-              writableRoots: this.#options.writableRoots,
-              providers,
-              activeProvider: target.provider,
-              attachments: [...this.#sessionAttachments.values()],
-              onBeforeMutateFile: this.#onBeforeMutateFile,
-              onPublishGenui: this.#onPublishGenui,
-              directComputerTransport: this.#directComputerTransport,
-              onOutputDelta: (delta) => {
-                this.#queue.push({
-                  type: "tool.updated",
-                  callId: tc.id,
-                  title: null,
-                  outputDelta: delta,
-                  diffs: null,
-                });
-                return this.#queue.drain;
-              },
-              fetch: this.#fetch,
-            });
-          }
-
-          if (this.#hookRunner.hasEvent("after-tool") && !signal.aborted) {
-            const afterHook = await this.#hookRunner.run(
-              "after-tool",
-              {
-                tool_name: tc.name,
-                tool_input: args,
-                tool_response: { ok: !res.isError, exitCode: res.exitCode, output: res.output.slice(0, 4_000) },
-              },
-              { toolName: tc.name, signal },
-            );
-            if (afterHook.contextNotes.length > 0) {
-              res = {
-                ...res,
-                output: `${res.output}\n\n${afterHook.contextNotes.join("\n")}`,
-              };
-            }
-          }
-          return res;
-        };
-
-        const resultsByIndex = new Array<BuiltinToolResult>(planned.length);
-        let cursor = 0;
-        while (cursor < planned.length) {
-          const cur = planned[cursor];
-          if (!cur) break;
-          if (cur.status === "run" && isToolParallelSafe(cur.tc.name)) {
-            let end = cursor + 1;
-            while (end < planned.length) {
-              const next = planned[end];
-              if (!next || next.status !== "run" || !isToolParallelSafe(next.tc.name)) break;
-              end += 1;
-            }
-            const batch = planned.slice(cursor, end);
-            const batchResults = await mapWithConcurrency(batch, MAX_PARALLEL_TOOLS, (entry) => executePlanned(entry));
-            for (const [k, batchRes] of batchResults.entries()) {
-              resultsByIndex[cursor + k] = batchRes;
-            }
-            cursor = end;
-          } else {
-            resultsByIndex[cursor] = await executePlanned(cur);
-            cursor += 1;
-          }
-        }
-
-        // Phase 3: Emit tool.done & persist tool messages in exact original toolCalls order
-        for (const [idx, entry] of planned.entries()) {
-          const tc = entry.tc;
-          const toolRes = resultsByIndex[idx];
-          if (!toolRes) continue;
-          if (toolRes.planEntries) {
-            this.#queue.push({ type: "plan.updated", entries: toolRes.planEntries });
-          }
-          this.#queue.push({
-            type: "tool.done",
-            callId: tc.id,
-            status: toolRes.isError ? "failed" : "completed",
-            output: toolRes.output,
-            exitCode: toolRes.exitCode,
-            diffs: toolRes.diffs,
-          });
-          await this.#appendMessage({
-            role: "tool",
-            toolCallId: tc.id,
-            name: tc.name,
-            content: toolRes.output,
-            isError: toolRes.isError,
-            ...(toolRes.images?.length ? { images: toolRes.images } : {}),
-            timestamp: Date.now(),
-            turnIndex: turnNo,
-          });
-          completedToolIds.add(tc.id);
         }
         activeToolCalls = null;
       }
-
       // Reached MAX_TOOL_STEPS: perform one final tool-less wrap-up call so the user gets a coherent summary.
       if (!signal.aborted) {
         await this.#appendMessage({
@@ -2335,7 +2540,7 @@ class EngineSession implements AgentSession {
           if (wrapRes.usage.inputTokens > 0) {
             this.#lastReportedInputTokens = wrapRes.usage.inputTokens;
           }
-          this.#emitUsage(target.model, wrapRes.usage);
+          this.#emitUsage(target, wrapRes.usage);
           await this.#appendMessage({
             role: "assistant",
             text: wrapRes.text,
@@ -2393,7 +2598,9 @@ class EngineSession implements AgentSession {
   }
 
   async #runSubagent(params: {
-    callId: string;
+    parentReadOnly: boolean;
+    subagentId: string;
+    parentToolCallId: string;
     args: Record<string, unknown>;
     parentSubagentId: string | null;
     depth: number;
@@ -2402,7 +2609,7 @@ class EngineSession implements AgentSession {
     mcpToolDefs: EngineToolDefinition[];
     signal: AbortSignal;
   }): Promise<BuiltinToolResult> {
-    const { callId, args, parentSubagentId, depth, providers, baseTarget, mcpToolDefs, signal } = params;
+    const { subagentId, args, parentSubagentId, depth, providers, baseTarget, mcpToolDefs, signal } = params;
     const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
     if (!prompt) {
       return {
@@ -2460,7 +2667,9 @@ class EngineSession implements AgentSession {
       : null;
     const requestedModel =
       typeof args.model === "string" && args.model.trim() ? args.model.trim() : roleDef?.model?.trim() || null;
-    const childTarget = requestedModel ? resolveModelTarget(requestedModel, providers) : baseTarget;
+    const childTarget = requestedModel
+      ? resolveModelTarget(requestedModel, providers, this.#pi?.configuredProviders)
+      : baseTarget;
     const childEffort = roleDef?.effort ?? this.#modelSelection.effort;
     const title =
       (typeof args.title === "string" && args.title.trim() ? args.title.trim().slice(0, 80) : "") ||
@@ -2474,16 +2683,16 @@ class EngineSession implements AgentSession {
       "Subagent";
 
     const readOnlyInferred =
+      params.parentReadOnly ||
       args.read_only === true ||
       (args.read_only !== false &&
         requestedRole !== null &&
         /^(researcher|reviewer|explorer|auditor|analyst|reader)$/i.test(requestedRole));
 
-    const subagentId = callId || `sub-${randomUUID()}`;
     this.#queue.push({
       type: "subagent.started",
       subagentId,
-      parentToolCallId: callId,
+      parentToolCallId: params.parentToolCallId,
       ...(parentSubagentId ? { parentSubagentId } : {}),
       title,
       ...(requestedRole ? { role: requestedRole } : {}),
@@ -2504,10 +2713,10 @@ class EngineSession implements AgentSession {
     if (roleDef?.skills?.length && this.#options.library?.skills?.length) {
       for (const sName of roleDef.skills) {
         const sk = this.#options.library.skills.find((s) => s.name === sName);
-        if (sk) childSystemParts.push(`## Skill: ${sk.name}\n${sk.description}\n\n${sk.text}`);
+        if (sk && !sk.disableModelInvocation)
+          childSystemParts.push(`## Skill: ${sk.name}\n${sk.description}\n\n${sk.text}`);
       }
     }
-    const childSystemPrompt = childSystemParts.join("\n\n");
 
     // Scope tools according to readOnly & roleDef.mcpServers
     const allowedMcpPrefixes = roleDef?.mcpServers?.length
@@ -2521,13 +2730,34 @@ class EngineSession implements AgentSession {
     const baseBuiltins = readOnlyInferred
       ? builtinTools(this.#options.library).filter((t) => isToolReadOnly(t.name))
       : builtinTools(this.#options.library).filter((t) => t.name !== "ask_user" && t.name !== "spawn_subagent");
-    const childTools: EngineToolDefinition[] = [
+    const definitions: EngineToolDefinition[] = [
       ...baseBuiltins,
       ...(hasDirectComputerContext(this.#env, this.#directComputerTransport) ? [COMPUTER_ACTION_TOOL_DEFINITION] : []),
-      ...((this.#options.library?.skills?.length ?? 0) > 0 ? [LOAD_SKILL_TOOL_DEFINITION] : []),
+      ...(this.#options.library?.skills.some((skill) => !skill.disableModelInvocation)
+        ? [LOAD_SKILL_TOOL_DEFINITION]
+        : []),
       ...(depth + 1 < MAX_SUBAGENT_DEPTH ? [SPAWN_SUBAGENT_TOOL_DEFINITION] : []),
       ...scopedMcpDefs,
     ];
+    const surface = toolSurface(
+      availableTools(definitions, readOnlyInferred, !!(this.#onPublishGenui || this.#env.RAMULUS_AGENT_TOKEN)),
+      this.#toolMode,
+      this.#pi,
+    );
+    const childTools = surface.direct;
+    const childSystemPrompt = [...childSystemParts, surface.prompt].filter(Boolean).join("\n\n");
+    const childScope: ToolScope = {
+      surface,
+      signal: childSignal,
+      providers,
+      target: childTarget,
+      mcpToolDefs: scopedMcpDefs,
+      depth: depth + 1,
+      readOnly: readOnlyInferred,
+      subagentId,
+      title,
+      store: Object.create(null),
+    };
 
     const childMessages: EngineMessage[] = [{ role: "user", text: prompt, timestamp: Date.now() }];
     const seenChildEventCallIds = new Set<string>();
@@ -2589,7 +2819,7 @@ class EngineSession implements AgentSession {
           this.#queue.push({ type: "text.done", key: textKey, text: res.text, subagentId });
         }
         // Roll up subagent token & cost usage into Host telemetry without overwriting parent context gauge.
-        this.#emitUsage(childTarget.model, res.usage, { isSubagent: true });
+        this.#emitUsage(childTarget, res.usage, { isSubagent: true });
 
         if (res.text.trim()) lastText = res.text;
 
@@ -2598,6 +2828,7 @@ class EngineSession implements AgentSession {
           text: res.text,
           ...(res.reasoning ? { reasoning: res.reasoning } : {}),
           ...(res.reasoningSignature ? { reasoningSignature: res.reasoningSignature } : {}),
+          ...(res.responseReasoning ? { responseReasoning: res.responseReasoning } : {}),
           ...(res.toolCalls.length > 0 ? { toolCalls: res.toolCalls } : {}),
           timestamp: Date.now(),
         });
@@ -2614,291 +2845,15 @@ class EngineSession implements AgentSession {
           return { output: finalOut, isError: false, exitCode: null, diffs: null, locations: [] };
         }
 
-        // Prepare and execute child tool calls (parallel-safe tools run concurrently; collision-free event callIds)
-        const childPlanned: Array<{
-          tc: EngineToolCall;
-          eventCallId: string;
-          args: Record<string, unknown>;
-          immediate?: BuiltinToolResult;
-        }> = [];
-
-        for (const [tcIdx, tc] of res.toolCalls.entries()) {
-          const rawEventCallId = tc.id || `${subagentId}-s${step}-${tcIdx}`;
-          const eventCallId = seenChildEventCallIds.has(rawEventCallId)
-            ? `${rawEventCallId}:s${step}:${tcIdx}`
-            : rawEventCallId;
-          seenChildEventCallIds.add(eventCallId);
-          if (childSignal.aborted) {
-            const reasonMsg = timedOut
-              ? `Subagent timed out after ${Math.round(timeoutMs / 1_000)}s.`
-              : "Subagent interrupted.";
-            this.#queue.push({
-              type: "subagent.done",
-              subagentId,
-              status: "interrupted",
-              summary: timedOut ? compactEngineSummary(reasonMsg) : null,
-            });
-            return { output: reasonMsg, isError: true, exitCode: null, diffs: null, locations: [] };
-          }
-          let parsedChildArgs: Record<string, unknown> = {};
-          let parseErr: string | null = null;
-          try {
-            const raw: unknown = JSON.parse(tc.argumentsJson || "{}");
-            if (raw && typeof raw === "object" && !Array.isArray(raw)) {
-              parsedChildArgs = raw as Record<string, unknown>;
-            } else {
-              parseErr = "Tool arguments must be a JSON object.";
-            }
-          } catch (err) {
-            parseErr = err instanceof Error ? err.message : String(err);
-          }
-
-          const locs =
-            typeof parsedChildArgs.path === "string"
-              ? [{ path: parsedChildArgs.path, line: null }]
-              : typeof parsedChildArgs.output_path === "string"
-                ? [{ path: parsedChildArgs.output_path, line: null }]
-                : [];
-          this.#queue.push({
-            type: "tool.started",
-            callId: eventCallId,
-            toolKind: engineToolKind(tc.name),
-            title: engineToolTitle(tc.name, parsedChildArgs),
-            input: parsedChildArgs,
-            locations: locs,
-            subagentId,
-          });
-
-          if (parseErr !== null) {
-            childPlanned.push({
-              tc,
-              eventCallId,
-              args: parsedChildArgs,
-              immediate: {
-                output: `Invalid JSON arguments for tool "${tc.name}": ${parseErr}`,
-                isError: true,
-                exitCode: null,
-                diffs: null,
-                locations: [],
-              },
-            });
-            continue;
-          }
-
-          if ((readOnlyInferred || this.#mode === "read-only") && toolBlockedInReadOnly(tc.name, parsedChildArgs)) {
-            childPlanned.push({
-              tc,
-              eventCallId,
-              args: parsedChildArgs,
-              immediate: {
-                output: `Tool "${tc.name}" is disabled in read-only permission mode.`,
-                isError: true,
-                exitCode: null,
-                diffs: null,
-                locations: [],
-              },
-            });
-            continue;
-          }
-
-          const needsApproval =
-            !this.#isGrantedForSession(tc.name, parsedChildArgs) &&
-            toolRequiresPermission(tc.name, parsedChildArgs, this.#options.cwd, this.#mode, this.#env);
-          if (needsApproval) {
-            const decision = await this.#requestPermission(eventCallId, tc.name, parsedChildArgs, title);
-            if (decision === "cancel") {
-              this.#queue.push({
-                type: "tool.done",
-                callId: eventCallId,
-                status: "failed",
-                output: "Cancelled by user",
-                exitCode: null,
-                diffs: null,
-                subagentId,
-              });
-              this.#queue.push({
-                type: "subagent.done",
-                subagentId,
-                status: "interrupted",
-                summary: "Cancelled by user",
-              });
-              return { output: "Cancelled by user", isError: true, exitCode: null, diffs: null, locations: [] };
-            }
-            if (decision === "deny") {
-              childPlanned.push({
-                tc,
-                eventCallId,
-                args: parsedChildArgs,
-                immediate: {
-                  output: "The user denied permission for this tool call.",
-                  isError: true,
-                  exitCode: null,
-                  diffs: null,
-                  locations: [],
-                },
-              });
-              continue;
-            }
-          }
-
-          if (this.#hookRunner.hasEvent("before-tool")) {
-            const hookRes = await this.#hookRunner.run(
-              "before-tool",
-              { tool_name: tc.name, tool_input: parsedChildArgs, subagent_id: subagentId },
-              { toolName: tc.name, signal: childSignal },
-            );
-            if (hookRes.blocked) {
-              childPlanned.push({
-                tc,
-                eventCallId,
-                args: parsedChildArgs,
-                immediate: {
-                  output: hookRes.blockReason ?? `Tool "${tc.name}" blocked by Library Hook.`,
-                  isError: true,
-                  exitCode: null,
-                  diffs: null,
-                  locations: [],
-                },
-              });
-              continue;
-            }
-          }
-
-          childPlanned.push({ tc, eventCallId, args: parsedChildArgs });
-        }
-
-        const runOneChild = async (entry: (typeof childPlanned)[number]): Promise<BuiltinToolResult> => {
-          if (entry.immediate) return entry.immediate;
-          const { tc, eventCallId, args: cArgs } = entry;
-          if (childSignal.aborted) {
-            return {
-              output: timedOut
-                ? `Subagent timed out after ${Math.round(timeoutMs / 1_000)}s.`
-                : "Tool call interrupted.",
-              isError: true,
-              exitCode: null,
-              diffs: null,
-              locations: [],
-            };
-          }
-          let res: BuiltinToolResult;
-          if (tc.name === "spawn_subagent") {
-            res = await this.#runSubagent({
-              callId: eventCallId,
-              args: cArgs,
-              parentSubagentId: subagentId,
-              depth: depth + 1,
-              providers,
-              baseTarget: childTarget,
-              mcpToolDefs: scopedMcpDefs,
-              signal: childSignal,
-            });
-          } else if (tc.name === "load_skill") {
-            res = this.#executeLoadSkill(cArgs);
-          } else {
-            res = await executeEngineTool(tc.name, cArgs, {
-              cwd: this.#options.cwd,
-              env: this.#env,
-              mcpPool: this.#mcpPool,
-              signal: childSignal,
-              sessionId: this.#sessionId,
-              permissionMode: this.#mode,
-              readOnly: readOnlyInferred || this.#mode === "read-only",
-              writableRoots: this.#options.writableRoots,
-              providers,
-              activeProvider: childTarget.provider,
-              attachments: [...this.#sessionAttachments.values()],
-              onBeforeMutateFile: this.#onBeforeMutateFile,
-              onPublishGenui: this.#onPublishGenui,
-              directComputerTransport: this.#directComputerTransport,
-              onOutputDelta: (delta) => {
-                this.#queue.push({
-                  type: "tool.updated",
-                  callId: eventCallId,
-                  title: null,
-                  outputDelta: delta,
-                  diffs: null,
-                  subagentId,
-                });
-                return this.#queue.drain;
-              },
-              fetch: this.#fetch,
-            });
-          }
-
-          if (this.#hookRunner.hasEvent("after-tool") && !childSignal.aborted) {
-            const afterHook = await this.#hookRunner.run(
-              "after-tool",
-              {
-                tool_name: tc.name,
-                tool_input: cArgs,
-                subagent_id: subagentId,
-                tool_response: { ok: !res.isError, exitCode: res.exitCode, output: res.output.slice(0, 4_000) },
-              },
-              { toolName: tc.name, signal: childSignal },
-            );
-            if (afterHook.contextNotes.length > 0) {
-              res = {
-                ...res,
-                output: `${res.output}\n\n${afterHook.contextNotes.join("\n")}`,
-              };
-            }
-          }
-          return res;
-        };
-
-        const childResults = new Array<BuiltinToolResult>(childPlanned.length);
-        let cCursor = 0;
-        while (cCursor < childPlanned.length) {
-          const cur = childPlanned[cCursor];
-          if (!cur) break;
-          if (!cur.immediate && isToolParallelSafe(cur.tc.name)) {
-            let end = cCursor + 1;
-            while (end < childPlanned.length) {
-              const next = childPlanned[end];
-              if (!next || next.immediate || !isToolParallelSafe(next.tc.name)) break;
-              end += 1;
-            }
-            const batch = childPlanned.slice(cCursor, end);
-            const batchRes = await mapWithConcurrency(batch, MAX_PARALLEL_TOOLS, runOneChild);
-            for (const [k, itemRes] of batchRes.entries()) {
-              childResults[cCursor + k] = itemRes;
-            }
-            cCursor = end;
-          } else {
-            childResults[cCursor] = await runOneChild(cur);
-            cCursor += 1;
-          }
-        }
-
-        for (const [idx, entry] of childPlanned.entries()) {
-          const { tc, eventCallId } = entry;
-          const childToolRes = childResults[idx];
-          if (!childToolRes) continue;
-          if (childToolRes.planEntries) {
-            this.#queue.push({ type: "plan.updated", entries: childToolRes.planEntries, subagentId });
-          }
-          this.#queue.push({
-            type: "tool.done",
-            callId: eventCallId,
-            status: childToolRes.isError ? "failed" : "completed",
-            output: childToolRes.output,
-            exitCode: childToolRes.exitCode,
-            diffs: childToolRes.diffs,
-            subagentId,
-          });
-          childMessages.push({
-            role: "tool",
-            toolCallId: tc.id,
-            name: tc.name,
-            content: childToolRes.output,
-            isError: childToolRes.isError,
-            ...(childToolRes.images?.length ? { images: childToolRes.images } : {}),
-            timestamp: Date.now(),
-          });
-        }
+        await this.#runTools(
+          res.toolCalls,
+          childScope,
+          (message) => {
+            childMessages.push(message);
+          },
+          seenChildEventCallIds,
+        );
       }
-
       // Final tool-less wrap-up for subagent reaching MAX_SUBAGENT_STEPS
       if (!childSignal.aborted) {
         childMessages.push({
@@ -2923,7 +2878,7 @@ class EngineSession implements AgentSession {
         }).catch(() => null);
         if (wrapRes?.text.trim()) {
           lastText = wrapRes.text.trim();
-          this.#emitUsage(childTarget.model, wrapRes.usage, { isSubagent: true });
+          this.#emitUsage(childTarget, wrapRes.usage, { isSubagent: true });
         }
       }
 
@@ -2970,6 +2925,9 @@ class EngineSession implements AgentSession {
     this.#titleAbortController = null;
     this.#queue.releaseProducer();
     await this.cancel();
+    const close = this.#closePiExtensions;
+    this.#closePiExtensions = undefined;
+    await close?.().catch(() => undefined);
     await this.#mcpPool.closeAll();
     if (this.#ownsDirectComputerTransport) {
       await Promise.resolve(this.#directComputerTransport?.close?.()).catch(() => undefined);
@@ -2981,6 +2939,10 @@ class EngineSession implements AgentSession {
 export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter {
   const store = new EngineSessionStore(options.dataDir);
   const baseEnv = options.env ?? process.env;
+  const resolveProviders = async (env = baseEnv, preferred?: string) => {
+    const existing = (await options.resolveProviders?.(env)) ?? [];
+    return options.pi ? resolvePiProviders(options.pi, env, existing, preferred) : existing;
+  };
 
   const openSession = async (
     opts: EngineForkOptions,
@@ -2988,6 +2950,9 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
     forkFromId: string | null = null,
   ): Promise<AgentSession> => {
     const env = opts.env ? { ...baseEnv, ...opts.env } : baseEnv;
+    const pi = options.pi ? await loadPiProfile(opts.cwd, options.pi, env) : undefined;
+    const sessionOptions = pi ? adoptPiProfile(opts, pi) : opts;
+    let persistCodeState = options.codeModeStore === "session" && options.toolMode !== "direct";
     let sessionId: string;
     let messages: EngineMessage[] = [];
     let initialTurnIndex = 0;
@@ -2996,43 +2961,42 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
 
     if (forkFromId) {
       const fromTurnIndex = resolveForkTurnIndex(opts);
-      let sourceMessages: EngineMessage[] | undefined;
-      if (fromTurnIndex === null) {
-        sourceMessages = (await store.loadActive(forkFromId))?.messages.map((message) => ({ ...message }));
-      } else {
-        const existing = await store.load(forkFromId);
-        if (existing) sourceMessages = truncateMessagesToTurn(existing.allMessages, fromTurnIndex);
-      }
-      if (!sourceMessages) {
+      const source = fromTurnIndex === null ? await store.loadActive(forkFromId) : await store.load(forkFromId);
+      if (!source) {
         throw new AgentFailure("session_expired", `Built-in engine session to fork was not found: ${forkFromId}`);
       }
+      const sourceMessages =
+        fromTurnIndex !== null && "allMessages" in source
+          ? truncateMessagesToTurn(source.allMessages, fromTurnIndex)
+          : source.messages;
       messages = sanitizeMessageHistory(sourceMessages);
+      if (!persistCodeState || resolve(source.header.cwd) !== resolve(opts.cwd))
+        messages = messages.map(withoutCodeState);
       initialTurnIndex = deriveMaxTurnIndex(messages);
       initialAllMessageCount = messages.length;
       sessionId = `eng-${randomUUID()}`;
       if (!sessionId || sessionId === forkFromId) {
         throw new AgentFailure("protocol_error", "Built-in engine fork failed to allocate a distinct session ID");
       }
-      await store.rewrite(sessionId, opts.cwd, messages);
     } else if (resumeId) {
-      const existing = await store.loadActive(resumeId);
+      const existing = await store.loadActive(resumeId, { prepareAppend: true });
       if (!existing) throw new AgentFailure("session_expired", `Built-in engine session not found: ${resumeId}`);
       sessionId = resumeId;
-      messages = existing.messages;
+      persistCodeState &&= resolve(existing.header.cwd) === resolve(opts.cwd);
+      messages = persistCodeState ? existing.messages : existing.messages.map(withoutCodeState);
       initialTurnIndex = existing.maxTurnIndex;
       initialAllMessageCount = existing.messageCount;
       initialTitle = existing.header.title ?? null;
     } else {
       sessionId = `eng-${randomUUID()}`;
-      await store.create(sessionId, opts.cwd);
     }
 
     const session = new EngineSession(
       sessionId,
-      opts,
+      sessionOptions,
       env,
       store,
-      options.resolveProviders,
+      (sessionEnv) => resolveProviders(sessionEnv, pi?.provider),
       messages,
       initialTurnIndex,
       initialAllMessageCount,
@@ -3045,10 +3009,19 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
         maxRetries: options.maxRetries,
         initialTitle,
         sessionStartSource: forkFromId ? "fork" : resumeId ? "resume" : "startup",
+        toolMode: options.toolMode,
+        persistCodeState,
+        pi,
+        piOptions: options.pi,
       },
     );
-    await session.open();
-    return session;
+    try {
+      await session.open();
+      return session;
+    } catch (error) {
+      await session.close().catch(() => undefined);
+      throw error;
+    }
   };
 
   return {
@@ -3060,7 +3033,7 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
     async probe(signal?: AbortSignal, envOverride?: NodeJS.ProcessEnv): Promise<Readiness> {
       const now = Date.now();
       const env = envOverride ? { ...baseEnv, ...envOverride } : baseEnv;
-      const providers = await options.resolveProviders(env);
+      const providers = await resolveProviders(env);
       const effectiveSignal = signal ?? AbortSignal.timeout(8_000);
 
       if (providers.length === 0) {
@@ -3080,8 +3053,9 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
           status: "needs-login",
           version: "builtin",
           binary: null,
-          message:
-            "No model provider configured. Add an API key or adopt a local gateway (such as Magpie or Ollama) in Settings -> Accounts & Providers.",
+          message: options.pi
+            ? "No usable provider. Check Pi models.json for a supported API, base URL, chat models and available credentials, or supply resolveProviders."
+            : "No model provider configured. Add an API key or adopt a local gateway (such as Magpie or Ollama) in Settings -> Accounts & Providers.",
           loginCommand: null,
           models: [],
           auth,
@@ -3091,7 +3065,13 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
       const probeResults = await Promise.all(
         providers.map((p) => probeProviderModels(p, effectiveSignal, options.fetch)),
       );
-      const firstHealthyIdx = probeResults.findIndex((r) => !r.authFailed);
+      const defaults = options.pi ? piUserDefaults(options.pi, env) : undefined;
+      const preferredIdx = providers.findIndex(
+        (provider, index) =>
+          !probeResults[index]?.authFailed &&
+          (provider.id === defaults?.provider || provider.provider === defaults?.provider),
+      );
+      const firstHealthyIdx = preferredIdx >= 0 ? preferredIdx : probeResults.findIndex((result) => !result.authFailed);
       const authFailedResults = probeResults.filter((r) => r.authFailed);
       const authErrors = authFailedResults.map((r) => r.authError).filter((msg): msg is string => Boolean(msg));
 
@@ -3157,6 +3137,27 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
         }
       }
       if (!assignedDefault && models[0]) models[0].isDefault = true;
+      const preferred = providers[firstHealthyIdx];
+      if (defaults && preferred && (preferredIdx >= 0 || !defaults.provider)) {
+        const model = defaults.model ?? preferred.defaultModels?.[0];
+        const id = `${preferred.id}/${model}`;
+        let selected = models.find((option) => option.id === id);
+        if (!selected && model && preferred.defaultModels?.includes(model)) {
+          selected = {
+            id,
+            label: `${model} · ${preferred.label}`,
+            provider: preferred.provider,
+            efforts: inferModelEfforts(preferred.kind, model),
+            defaultEffort: null,
+            isDefault: true,
+          };
+          models.push(selected);
+        }
+        if (selected) {
+          for (const option of models) option.isDefault = option === selected;
+          if (defaults.effort) selected.nativeDefaultEffort = defaults.effort;
+        }
+      }
 
       return {
         status: "ready",
@@ -3171,7 +3172,7 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
     start: (opts) => openSession(opts, null, null),
     resume: (ref, opts) => openSession(opts, ref.nativeId, null),
     fork: (ref, opts) => openSession(opts, null, ref.nativeId),
-    async listCommands(_cwd, opts): Promise<SlashCommand[]> {
+    async listCommands(cwd, opts): Promise<SlashCommand[]> {
       const skills = opts?.library?.skills ?? [];
       const out: SlashCommand[] = [];
       const seen = new Set<string>();
@@ -3191,6 +3192,10 @@ export function createEngineAdapter(options: EngineAdapterOptions): AgentAdapter
           behavior: "insert_chip",
           availableWhileRunning: true,
         });
+      }
+      if (options.pi) {
+        const pi = await loadPiProfile(cwd, options.pi, { ...baseEnv, ...opts?.env });
+        out.push(...pi.commands.filter((command) => !seen.has(command.name.toLowerCase())));
       }
       return out;
     },
