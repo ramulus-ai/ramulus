@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 可选的 `DeviceGrant.management` 将受信权限与配对能力、维护权限分开。`ManagementRequest` 和 `ManagementReview` 分别描述设备操作和机主决定。
+
 `agent.delegate` 和 `assignment.apply` 的可选字段 `wakeParent` 用于请求异步跟进。Host 为符合条件的请求记录 `Assignment.parentWake`，取值为 `armed` 或 `pending`。字段缺失时保留原行为。待处理的跟进消息可通过 `delegationUpdates` 携带任务 ID、状态和报告 ID，供合并通知使用。
 
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
@@ -57,6 +59,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 `CloudBindingStatus.heartbeatFailure` 可区分需要重新登录、临时网络故障和目录更新被拒绝。`CloudAccountRoutes.localAccess` 接受本机操作端的 `CloudLocalSessionRequest`，返回不含刷新令牌的 `CloudLocalAccess`，独立会话则返回 `null`。
 
 带有 `routes=1` 的已认证身份响应可包含 `HostProof.tailscale`。独立签名覆盖 Host 身份、实例、随机挑战、授权 ID，以及当前 HTTPS 地址或 `null`。原身份凭证保持不变，旧客户端忽略扩展，旧 Host 不返回扩展。设备列表提供 `canAddTailscale` 时，只有操作者可请求 `UpdateDeviceGrant.addTailscale`。
+
+对于已获局域网授权的设备，已认证的 `routes=1` 响应还可携带 `HostProof.lan`。独立签名绑定 Host 身份和实例、随机挑战、授权 ID 及最多八个局域网地址。签名的 `null` 撤回之前同步的地址。旧版 Host 等未返回此字段时保留现有地址。可选字段 `RemoteHostBinding.syncedLanOrigins` 记录该状态，设备授权保持不变。
 
 [发布策略](src/release-policy.ts)定义发布工具、监督进程和工作台共享的签名策略白名单及版本。调用者提供已安装的版本、通道、平台和本地灰度分组。通过验签的策略也没有更改权限的能力。内置策略公钥的客户端与发布工具共用一把固定公钥，交接更新前必须重新获取并验证签名策略。
 

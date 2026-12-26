@@ -51,6 +51,9 @@ describe("ComposerAttachMenu", () => {
 
     const items = screen.getAllByRole("menuitem");
     expect(items).toHaveLength(7);
+    for (const item of items) {
+      expect(item.querySelector(':scope > .mi-icon-slot[aria-hidden="true"] > svg.i')).not.toBeNull();
+    }
     expect(items[0]?.querySelector("small")).toBeNull();
     expect(items[0]?.getAttribute("aria-description")).toBe("Preview after sending");
     const press = (key: string) => fireEvent.keyDown(document.activeElement ?? document.body, { key });

@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Japanese (ja) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const ja: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "新しいウィンドウ",
   "window.close": "ウィンドウを閉じる",
   "window.reopen": "閉じたウィンドウを再度開く",
@@ -823,6 +825,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "「{title}」と親 Agent を復元しました",
   "ws.primary": "メインチェックアウト",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "個人スペース",
   "ws.companionSpace": "相棒スペース",
   "ws.actions": "ワークスペースの操作",
   "ws.newAgentIn": "「{name}」で新規 Agent を作成",
@@ -7463,6 +7466,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.workspaceCount": "{n} 件のワークスペース",
   "host.detail.open": "{name} の詳細を確認",
   "host.detail.identitySection": "ID とエイリアス",
+  "host.detail.editAlias": "ホストの別名を編集",
+  "host.detail.aliasResetHint": "空欄にするとホストの既定の名前に戻ります。",
   "host.detail.aliasLabel": "ローカルエイリアス",
   "host.detail.aliasPlaceholder": "例: スタジオ Mac、オフィス Linux",
   "host.detail.aliasSaved": "エイリアスを保存しました",
@@ -7479,6 +7484,12 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "拒否済み",
   "host.detail.routeStatusUntested": "未テスト",
   "host.detail.routeMissing": "アドレスなし",
+  "host.detail.lanNotGranted": "未承認",
+  "host.detail.lanOff": "ホストでオフ",
+  "host.detail.lanPair": "ホストで LAN 接続を許可し、新しい招待でこの端末を再ペアリングしてください。",
+  "host.detail.lanRefresh": "ホストで LAN 接続を許可し、すべての経路をテストしてアドレスを更新してください。",
+  "host.detail.lanUnreachable":
+    "両方の端末が同じネットワーク上で相互に通信できることを確認し、経路を再テストしてください。",
   "host.detail.addTailscale":
     "両方のデバイスを同じ Tailnet に接続してください。ホストで Tailscale HTTPS を有効にし、「承認済みデバイス」で権限を確認してから、経路を再テストしてください。",
   "host.detail.allowTailscale": "再ペアリングせずに、このホストの Tailscale HTTPS アドレスをデバイスと共有します。",
@@ -11603,6 +11614,22 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "ディレクトリを更新できませんでした。前回の情報を表示しています。",
   "cloudAccount.hostOnline": "オンライン",
   "cloudAccount.hostOffline": "オフライン",
+  "cloudAccount.setupNeeded": "設定が必要",
+  "cloudAccount.setupOther":
+    "相手のパソコンの「設定 → Ramulus アカウント」でネットワーク間のアクセスを許可し、ここで再確認してください。",
+  "cloudAccount.setupLinux":
+    "Linux ポータブル版では、インストール先で次のコマンドを実行し、Ramulus アカウントを選択します。",
+  "cloudAccount.wakeOther": "相手のパソコンで Ramulus を起動して再確認してください。",
+  "cloudAccount.checkHost": "再確認",
+  "cloudAccount.checkingHost": "確認中…",
+  "cloudAccount.checkNamed": "{name} の接続を確認",
+  "cloudAccount.readyToConnect": "{name} に接続できます。",
+  "cloudAccount.routePending": "設定は完了しました。アカウントに接続情報が反映されるまでしばらくお待ちください。",
+  "cloudAccount.deviceReview":
+    "別のパソコンでご自身が開始したログインだけを、両方のコードが一致することを確認して承認してください。",
+  "cloudAccount.deviceSignIn": "ここでログインして、別のパソコンからのリクエストを確認してください。",
+  "cloudAccount.deviceDenied": "デバイスのログインを拒否しました。",
+  "cloudAccount.deviceRetry": "承認状態を確認できません。再試行中…",
   "cloudAccount.hostConnected": "接続済み",
   "cloudAccount.hostConnect": "接続",
   "cloudAccount.hostConnecting": "接続中…",

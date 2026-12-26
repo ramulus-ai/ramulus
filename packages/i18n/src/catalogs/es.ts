@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Spanish (es) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const es: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "Nueva ventana",
   "window.close": "Cerrar ventana",
   "window.reopen": "Reabrir ventana cerrada",
@@ -828,6 +830,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "Se restauraron “{title}” y su agente superior",
   "ws.primary": "Copia principal",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "Espacio personal",
   "ws.companionSpace": "Espacio del compañero",
   "ws.actions": "Acciones del espacio de trabajo",
   "ws.newAgentIn": "Nuevo agente en “{name}”",
@@ -7610,6 +7613,8 @@ export const es: Record<keyof typeof zhCN, string> = {
     "{n, plural, =0 {Sin espacios de trabajo} one {# espacio de trabajo} other {# espacios de trabajo}}",
   "host.detail.open": "Inspeccionar {name}",
   "host.detail.identitySection": "Identidad y alias",
+  "host.detail.editAlias": "Editar alias del Host",
+  "host.detail.aliasResetHint": "Deja el campo vacío para restaurar el nombre predeterminado del Host.",
   "host.detail.aliasLabel": "Alias local",
   "host.detail.aliasPlaceholder": "p. ej., Mac del estudio, Linux de oficina",
   "host.detail.aliasSaved": "Alias guardado",
@@ -7626,6 +7631,14 @@ export const es: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Rechazada",
   "host.detail.routeStatusUntested": "Sin probar todavía",
   "host.detail.routeMissing": "Sin dirección",
+  "host.detail.lanNotGranted": "Sin autorización",
+  "host.detail.lanOff": "Desactivada en el Host",
+  "host.detail.lanPair":
+    "Permite las conexiones LAN en el Host y vuelve a vincular este dispositivo con una nueva invitación.",
+  "host.detail.lanRefresh":
+    "Comprueba que el Host permite conexiones LAN y prueba todas las rutas para actualizar la dirección.",
+  "host.detail.lanUnreachable":
+    "Comprueba que ambos dispositivos estén en la misma red y puedan comunicarse. Vuelve a probar las rutas.",
   "host.detail.addTailscale":
     "Conecta ambos dispositivos a la misma red de Tailscale. Activa Tailscale HTTPS en el Host y revisa los permisos en Dispositivos autorizados. Vuelve a probar las rutas.",
   "host.detail.allowTailscale":
@@ -11837,6 +11850,23 @@ export const es: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "Error al actualizar el directorio. Se muestran los últimos datos disponibles.",
   "cloudAccount.hostOnline": "En línea",
   "cloudAccount.hostOffline": "Sin conexión",
+  "cloudAccount.setupNeeded": "Falta configurar",
+  "cloudAccount.setupOther":
+    "En ese equipo, abre Ajustes → Cuenta de Ramulus y permite el acceso entre redes. Vuelve aquí y comprueba de nuevo.",
+  "cloudAccount.setupLinux":
+    "En Linux portátil, ejecuta este comando en la carpeta de instalación y elige Mi cuenta de Ramulus.",
+  "cloudAccount.wakeOther": "Inicia Ramulus en ese equipo y vuelve a comprobar.",
+  "cloudAccount.checkHost": "Comprobar de nuevo",
+  "cloudAccount.checkingHost": "Comprobando…",
+  "cloudAccount.checkNamed": "Comprobar {name}",
+  "cloudAccount.readyToConnect": "Ya puedes conectar con {name}.",
+  "cloudAccount.routePending":
+    "Acceso configurado. La cuenta aún no ha confirmado la conexión. Vuelve a comprobar en un momento.",
+  "cloudAccount.deviceReview":
+    "Aprueba solo solicitudes que iniciaste en otro equipo. Verifica que los códigos coincidan.",
+  "cloudAccount.deviceSignIn": "Inicia sesión aquí para revisar la solicitud del otro equipo.",
+  "cloudAccount.deviceDenied": "Inicio de sesión del dispositivo rechazado.",
+  "cloudAccount.deviceRetry": "No se pudo comprobar la aprobación. Reintentando…",
   "cloudAccount.hostConnected": "Conectado",
   "cloudAccount.hostConnect": "Conectar",
   "cloudAccount.hostConnecting": "Conectando…",

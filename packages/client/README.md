@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — Use the selected Host’s `deviceGrant` and `deviceManagement` for paired device actions. Recover uncertain writes by receipt ID and index. The local owner uses `deviceAccess.reviewManagement` for enrollment decisions.
+
 The `@ramulus/client/release-policy` entry reads bounded public policy responses without credentials. The native client retains its verified policy and rollout bucket in origin-local storage. Install handoff requires a fresh verification. [Release policy](../../docs/en/engineering/releases.md#roll-out-a-fix-across-clients) Policy reads can retry once on HTTP 502, 503 or 504 within the original deadline. The default wait is 250 ms. If the server sends `Retry-After`, only 0 or 1 second permits an immediate or delayed retry.
 
 Node Peer Hosts supply `RouteFetch.nativeDirect` to run the same candidate exchange, Host verification, retry and selection logic as browsers. The adapter owns its ICE implementation and supplies the authenticated Relay identity for the channel binding. Local candidates can still arrive after the remote gathering phase ends. A stalled ICE search can retry early once per minute after at least 3.2 seconds and eight reference round trips. A verified UDP fallback allows this retry. With only WebSocket, both sides must also have finished exchanging candidates, have compatible mapped or global IPv6 addresses and have seen no new candidate for 2.5 seconds. A connected ICE pair keeps its normal negotiation deadline. An unanswered mux echo can advance the standby read for a pending non-streaming GET or HEAD. The SDK keeps the metering state of each verified channel separate.
@@ -51,6 +53,8 @@ For a paired foreground session using `defaultRouteFetch`, automatic mode can up
 The loopback operator client exposes `localCloudAccess` for a matching Desktop login. The persisted `hostManaged` flag prevents reusing the original login proof to refresh directly with Cloud. Independent browser and mobile sessions continue to renew separately.
 
 On connection and authenticated rechecks the directory verifies the Host’s signed Tailscale HTTPS address against the current device grant. It saves the change before probing, preserves manual route preferences and keeps Relay available if the address is unreachable. `RemoteHostBinding.syncedTailscaleOrigin` distinguishes learned addresses from invitation overrides so a delayed cloud directory cannot replace the learned address.
+
+For LAN, the directory accepts signed address updates only for the paired Host and a device grant that already allows LAN. It persists the update before testing new addresses. A cloud heartbeat that omits LAN keeps the saved address. In automatic mode on Wi-Fi, the client verifies a new private LAN address twice against the same running Host before leaving a healthy Tailscale or Relay connection. An unreachable address leaves that connection available. A manually pinned route stays pinned.
 
 Use `directory.clientForHost(key)?.maintenance` for a specific [Host](../../docs/en/architecture/host-continuity.md#web-host-maintenance). Keep the original Host identity, data epoch and grant. If confirmation loses its response, call `maintenance({ type: "status", id })` with the review ID. Never replay a write against another route or the default Host. Older Hosts may deny or lack the endpoint.
 

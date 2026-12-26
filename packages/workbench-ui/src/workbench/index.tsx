@@ -15,10 +15,11 @@ import {
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { Suspense, useEffect } from "react";
 import { formatUserError } from "../errors.ts";
+import { useHostLabels } from "../host/display-names.ts";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { AgentMark, FileIcon, Icon, SafeFavicon, syncCustomExecutorIcons } from "../icons.tsx";
-import { useStableAgents } from "../model/agent-projection.ts";
+import { useStableAgent } from "../model/agent-projection.ts";
 import { agentCopyItems, entityCopyItems, fileCopyItems } from "../model/entity-copy.ts";
 import { fileRevealItems } from "../model/file-reveal.ts";
 import { buildWorktreeForest, findWorktreeParent, formatWorkspacePath } from "../model/tree.ts";
@@ -177,12 +178,15 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   const type = keyType(key);
   const arg = keyArg(key);
   const label = useAgentLabel();
-  const stableAgents = useStableAgents();
-  const agent = type === "agent" ? stableAgents.find((a) => a.id === arg) : undefined;
+  const agent = useStableAgent(type === "agent" ? arg : undefined);
   const awaitingAgentSnapshot = useHostTree(
     (s) => type === "agent" && s.connection === "connecting" && s.host === null && s.projects.length === 0,
   );
   const project = useHostTree((s) => (type === "project" ? s.projects.find((p) => p.id === arg) : undefined));
+  const projectLabels = useHostLabels(Boolean(project?.personal));
+  const projectTitle = project?.personal
+    ? projectLabels.personal(project, api.host.directory?.sourceForProject(project.id))
+    : undefined;
   const projectWorkspaces = useHostTree((s) => (type === "project" ? s.workspaces : EMPTY_WORKSPACES));
   const agentWs = useHostTree((s) =>
     type === "agent" && agent ? s.workspaces.find((w) => w.id === agent.workspaceId) : undefined,
@@ -574,7 +578,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
       };
     case "project":
       return {
-        title: t("tab.project", { name: project?.name ?? "" }),
+        title: t("tab.project", { name: projectTitle ?? project?.name ?? "" }),
         menu: (api) => (project ? entityCopyItems(api, { kind: "project", projectId: project.id }) : []),
         ...(project
           ? { mark: <ProjectAvatar project={project} workspaces={projectWorkspaces} size="xs" /> }
@@ -589,8 +593,7 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const t = useT();
   const type = keyType(tabKey);
   const arg = keyArg(tabKey);
-  const stableAgents = useStableAgents();
-  const contextAgent = type === "context" ? stableAgents.find((a) => a.id === arg) : undefined;
+  const contextAgent = useStableAgent(type === "context" ? arg : undefined);
   const contextDirectWs = useHostTree((s) => (type === "context" ? s.workspaces.find((w) => w.id === arg) : undefined));
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
@@ -675,6 +678,7 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   const ws = useHostTree((s) => s.workspaces.find((w) => w.id === wsId));
   const workspaces = useHostTree((s) => s.workspaces);
   const project = useHostTree((s) => s.projects.find((p) => p.id === ws?.projectId));
+  const labels = useHostLabels();
   const wsSource = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
   const tabProject = useHostTree((s) =>
     tabKey && keyType(tabKey) === "project" ? s.projects.find((p) => p.id === keyArg(tabKey)) : undefined,
@@ -695,7 +699,13 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
       </span>
     );
   }
-  const crumb = resolveWorkbenchCrumb(project, ws, workspaces);
+  const personalName = labels.personal(project, wsSource);
+  const wsName = labels.workspace(ws);
+  const crumb = resolveWorkbenchCrumb(
+    project && personalName ? { ...project, name: personalName } : project,
+    wsName === ws.name ? ws : { ...ws, name: wsName },
+    workspaces,
+  );
   const wsPathTip = formatWorkspacePath(ws.path) || ws.path;
   const hideDupWsAvatar = crumb.duplicateWorkspaceAvatar && !crumb.foldBranchIntoWorkspace;
   const revealWs = () => {
@@ -714,11 +724,12 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
             type="button"
             className="crumb-btn crumb-with-av"
             data-act="crumb-project"
+            data-personal-host={personalName && ws.role === "home" ? "true" : undefined}
             data-tip={t("project.detail")}
             onClick={() => api.openTab(`project:${project.id}`, { dest: "workbench", beside: true })}
           >
             <ProjectAvatar project={project} workspaces={workspaces} size="xs" />
-            <span className="crumb-label">{project.name}</span>
+            <span className="crumb-label">{personalName ?? project.name}</span>
           </button>
           <span className="sep" data-sep="project" aria-hidden="true">
             <Icon name="chev" />
@@ -739,7 +750,7 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
         ) : (
           <WorkspaceAvatar workspace={ws} size="xs" className={hideDupWsAvatar ? "crumb-av-dup" : ""} />
         )}
-        <span className="crumb-label">{ws.name}</span>
+        <span className="crumb-label">{wsName}</span>
       </button>
       {crumb.showBranchPill && ws.branch ? (
         <button
@@ -960,8 +971,7 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
   const tier = useFormTier();
   const hideInlineArchive = tier === "mobile" || tier === "medium-sheet";
   const archiveKbd = useShortcutChord("archive-agent");
-  const stableAgents = useStableAgents();
-  const agent = tabKey && keyType(tabKey) === "agent" ? stableAgents.find((a) => a.id === keyArg(tabKey)) : undefined;
+  const agent = useStableAgent(tabKey && keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);
   const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
   const archiveWillStop = useHostTree((s) => (agent && !agent.archived ? agentArchiveHasActiveWork(agent, s) : false));
   if (tabKey && keyType(tabKey) === "term") return <TerminalTopActions localId={keyArg(tabKey)} />;
@@ -1057,7 +1067,7 @@ function useTerminalCommands() {
   const curTab = useUi((s) => activeKey(api.group(s)));
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
-  const agents = useStableAgents();
+  const activeAgent = useStableAgent(curTab?.startsWith("agent:") ? curTab.slice(6) : undefined);
   const hostTerminals = useHostTree((s) => s.terminals);
   const browserSessions = useHostTree((s) => s.browserSessions);
   const computerSessions = useHostTree((s) => s.computerSessions);
@@ -1082,7 +1092,6 @@ function useTerminalCommands() {
     };
   });
 
-  const activeAgent = curTab?.startsWith("agent:") ? agents.find((a) => a.id === curTab.slice(6)) : undefined;
   const activeWs = workspaces.find((w) => w.id === (activeAgent?.workspaceId ?? workspaceId));
   const activeProject = curTab?.startsWith("project:")
     ? projects.find((p) => p.id === curTab.slice(8))

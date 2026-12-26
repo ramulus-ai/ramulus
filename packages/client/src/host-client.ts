@@ -184,6 +184,9 @@ import {
   LocalVoiceStatus,
   MAX_BUFFERED_DOWNLOAD_BYTES,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  type ManagementRequest,
+  ManagementResult,
+  type ManagementReview,
   MarketMcpItem,
   MarketMcpPage,
   MarketPluginItem,
@@ -1055,7 +1058,9 @@ export interface HostClient {
   readonly companion?: CompanionClient;
   /** Machine-specific. Use directory.clientForHost(key), never the default Host of a merged directory. */
   maintenance?(command: HostMaintenanceCommand, signal?: AbortSignal): Promise<HostMaintenanceStatus>;
+  deviceManagement?(input: ManagementRequest, signal?: AbortSignal): Promise<ManagementResult>;
   readonly deviceAccess?: {
+    reviewManagement?(id: string, input: ManagementReview, signal?: AbortSignal): Promise<ManagementResult>;
     invite(request: InviteRequest): Promise<HostInvitation>;
     list(signal?: AbortSignal): Promise<DeviceGrant[]>;
     update?(id: string, input: UpdateDeviceGrant): Promise<DeviceGrant>;
@@ -3083,11 +3088,22 @@ export function createHostClient(options: HostClientOptions): HostClient {
       },
     }),
     ...(options.device && {
+      deviceManagement: (input: ManagementRequest, signal?: AbortSignal) =>
+        json(ManagementResult, HostAccessRoutes.management, {
+          ...operator(signal, "POST", input),
+          retry: false,
+          timeoutMs: 60_000,
+        }),
       deviceGrant: (signal?: AbortSignal) =>
         json(DeviceGrant, HostAccessRoutes.sessionGrant, { signal: signal ?? null }),
     }),
     ...((operatorAvailable || browserStepUpCapable) && {
       deviceAccess: {
+        reviewManagement: (id, input, signal) =>
+          json(ManagementResult, HostAccessRoutes.managementReview(id), {
+            ...operator(signal, "POST", input),
+            retry: false,
+          }),
         invite: (input) => json(HostInvitation, HostAccessRoutes.invitations, operator(undefined, "POST", input)),
         list: (signal) => json(z.array(DeviceGrant), HostAccessRoutes.devices, operator(signal)),
         update: (id, input) => json(DeviceGrant, HostAccessRoutes.device(id), operator(undefined, "PUT", input)),

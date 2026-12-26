@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+[受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 配对设备通过目标主机的 `deviceGrant` 和 `deviceManagement` 操作，结果不明时按回执编号与索引核对。本机机主通过 `deviceAccess.reviewManagement` 处理登记请求。
+
 `@ramulus/client/release-policy` 入口不携带凭据，限制公开策略响应的大小。原生客户端按来源在本地保存通过验签的策略和灰度分组，交接安装前重新验签。参见[跨端发布](../../docs/zh-CN/engineering/releases.md#跨端发布修复)。获取策略时若收到 502、503 或 504，可在原超时期限内重试一次，默认等待 250 毫秒。若响应指定了 `Retry-After`，仅当值为 0 或 1 秒时按指定时间重试。
 
 Node 对等 Host 通过 `RouteFetch.nativeDirect` 复用浏览器的候选交换、Host 身份验证、重试和选路逻辑。适配器负责 ICE 实现，并提供已认证的 Relay 身份用于绑定通道。即使对端收集完毕，本地仍可发送迟到的候选。ICE 停滞至少 3.2 秒且已等待八个参考往返时间后，每分钟最多提前重试一次。验证过的 UDP 中继可以支持这次重试。只有 WebSocket 时，双方还须完成候选交换，拥有同一地址族的映射或公网 IPv6 候选，且至少 2.5 秒没有新增候选。ICE 已接通时保留原协商时限。非流式 GET 或 HEAD 等待响应且多路复用回显也无应答时，SDK 可提前发起备用读取。不同通道的计量状态分别维护。
@@ -51,6 +53,8 @@ Android 原生客户端通过 `withLocalNetworkAccess` 在私网短码领取和�
 本机回环操作端通过 `localCloudAccess` 获取同一次桌面登录的访问凭据。本地持久化的 `hostManaged` 标记防止将原始登录凭据再次用于直接向云端续期。独立登录的浏览器和移动端仍分别续期。
 
 连接和已认证的复查会按当前设备授权校验 Host 签名的 Tailscale HTTPS 地址。目录先保存变更再探测，保留手动选路偏好，地址不可达时仍可使用 Relay。`RemoteHostBinding.syncedTailscaleOrigin` 区分自动同步和邀请中手动指定的地址，防止延迟的云端目录覆盖同步结果。
+
+目录只接受已配对 Host 签名且当前设备授权允许的局域网地址更新。更新先保存，再探测新地址。云端心跳漏报局域网时，保留已保存的地址。在 Wi-Fi 下使用自动模式时，客户端会对新的私有局域网地址进行两次验证，确认是同一个正在运行的 Host 实例后，再从正常的 Tailscale 或 Relay 连接切换过去。地址不可达时保留原连接，手动指定的路径保持不变。
 
 通过 `directory.clientForHost(key)?.maintenance` 维护[指定的 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host)。保留原 Host 身份、数据纪元和授权。确认响应丢失后，使用预览 ID 调用 `maintenance({ type: "status", id })`。禁止向其他路径或默认 Host 重放写请求。旧 Host 可能拒绝此接口或未实现它。
 

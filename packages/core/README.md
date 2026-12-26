@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — The optional `DeviceGrant.management` contract keeps trusted domains separate from pairing capabilities and maintenance. `ManagementRequest` and `ManagementReview` distinguish device tasks from owner decisions.
+
 The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
 
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
@@ -57,6 +59,8 @@ On Relay, an identity request can specify `Routes.snapshot` or `Routes.events` i
 `CloudBindingStatus.heartbeatFailure` optionally distinguishes a sign-in problem, a temporary network failure and a rejected directory update. `CloudAccountRoutes.localAccess` accepts a local operator’s `CloudLocalSessionRequest` and returns `CloudLocalAccess` without a refresh token, or `null` for a separate session.
 
 With `routes=1`, an authenticated identity response can include `HostProof.tailscale`. Its separate signature covers the Host identity, instance, challenge, grant ID and current HTTPS origin or `null`. The original identity proof remains unchanged. Older clients ignore the extension and older Hosts omit it. Only the operator may request `UpdateDeviceGrant.addTailscale` when the device list offers `canAddTailscale`.
+
+An authenticated `routes=1` proof can also carry `HostProof.lan` for a grant that already allows LAN. A separate signature binds the Host identity and instance, nonce, grant ID and up to eight LAN origins. A signed `null` withdraws previously learned origins. Omission leaves them unchanged, including with older Hosts. The optional `RemoteHostBinding.syncedLanOrigins` tracks this state without changing the grant.
 
 [Release policy](src/release-policy.ts) defines the signed, versioned allowlist shared by release tooling, the supervisor and Workbench. Consumers supply the installed version, channel, platform and local rollout bucket. A verified policy has no authority to change permissions. Clients built with the policy key verify against the same pinned public key as the publisher. A fresh signature is required before an update handoff.
 

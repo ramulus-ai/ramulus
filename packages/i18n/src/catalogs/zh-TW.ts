@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "新增視窗",
   "window.close": "關閉視窗",
   "window.reopen": "重新開啟最近關閉的視窗",
@@ -807,6 +809,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "已還原「{title}」及其上層 Agent",
   "ws.primary": "主要簽出",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "個人空間",
   "ws.companionSpace": "夥伴空間",
   "ws.actions": "工作區操作",
   "ws.newAgentIn": "在「{name}」中新增 Agent",
@@ -7118,6 +7121,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "host.workspaceCount": "{n} 個工作區",
   "host.detail.open": "檢視「{name}」詳情",
   "host.detail.identitySection": "身份與別名",
+  "host.detail.editAlias": "編輯主機別名",
+  "host.detail.aliasResetHint": "留空即可還原主機預設名稱。",
   "host.detail.aliasLabel": "本機別名",
   "host.detail.aliasPlaceholder": "例如：工作室 Mac、辦公室 Linux",
   "host.detail.aliasSaved": "別名已儲存",
@@ -7134,6 +7139,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "已拒絕",
   "host.detail.routeStatusUntested": "尚未測試",
   "host.detail.routeMissing": "尚無位址",
+  "host.detail.lanNotGranted": "未獲授權",
+  "host.detail.lanOff": "主機已關閉",
+  "host.detail.lanPair": "在主機上允許區域網路連線，產生新邀請，再重新配對此裝置。",
+  "host.detail.lanRefresh": "確認主機允許區域網路連線，再點「測試所有路徑」更新位址。",
+  "host.detail.lanUnreachable": "檢查兩台裝置是否在同一區域網路且允許互相存取，再重新測試路徑。",
   "host.detail.addTailscale":
     "將兩部裝置連上同一個 Tailscale 網路。在主機上啟用 Tailscale HTTPS，並在「已授權裝置」中檢查此裝置的權限，然後重新測試路徑。",
   "host.detail.allowTailscale": "將此主機的 Tailscale HTTPS 位址同步到這部裝置，無需重新配對。",
@@ -11032,6 +11042,19 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "目錄更新失敗，正在顯示上次取得的資訊。",
   "cloudAccount.hostOnline": "線上",
   "cloudAccount.hostOffline": "離線",
+  "cloudAccount.setupNeeded": "待設定",
+  "cloudAccount.setupOther": "請在那部電腦上開啟「設定 → Ramulus 帳號」，允許跨網路存取，再回到這裡檢查。",
+  "cloudAccount.setupLinux": "Linux 可攜版請在安裝目錄執行下方指令，選擇「我的 Ramulus 帳號」。",
+  "cloudAccount.wakeOther": "請先在那部電腦上啟動 Ramulus，再重新檢查。",
+  "cloudAccount.checkHost": "重新檢查",
+  "cloudAccount.checkingHost": "檢查中…",
+  "cloudAccount.checkNamed": "檢查 {name} 的連線",
+  "cloudAccount.readyToConnect": "現在可以連線到 {name} 了。",
+  "cloudAccount.routePending": "已完成設定，帳號尚未確認連線方式。請稍後再檢查。",
+  "cloudAccount.deviceReview": "請核對兩邊的登入碼，只核准你本人在另一部電腦上發起的登入。",
+  "cloudAccount.deviceSignIn": "先在這裡登入，再核對另一部電腦的登入碼。",
+  "cloudAccount.deviceDenied": "已拒絕裝置登入。",
+  "cloudAccount.deviceRetry": "暫時無法查詢核准結果，正在重試…",
   "cloudAccount.hostConnected": "已連線",
   "cloudAccount.hostConnect": "一鍵連線",
   "cloudAccount.hostConnecting": "連線中…",

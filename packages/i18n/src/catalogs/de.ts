@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // German (de) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const de: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "Neues Fenster",
   "window.close": "Fenster schließen",
   "window.reopen": "Geschlossenes Fenster wieder öffnen",
@@ -829,6 +831,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "„{title}“ und übergeordneten Agent wiederhergestellt",
   "ws.primary": "Haupt-Checkout",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "Persönlicher Bereich",
   "ws.companionSpace": "Begleiter-Bereich",
   "ws.actions": "Arbeitsbereich-Aktionen",
   "ws.newAgentIn": "Neuer Agent in „{name}“",
@@ -7636,6 +7639,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.workspaceCount": "{n, plural, =0 {Keine Arbeitsbereiche} one {# Arbeitsbereich} other {# Arbeitsbereiche}}",
   "host.detail.open": "{name} prüfen",
   "host.detail.identitySection": "Identität & Alias",
+  "host.detail.editAlias": "Host-Alias bearbeiten",
+  "host.detail.aliasResetHint": "Leer lassen, um den Standardnamen des Hosts wiederherzustellen.",
   "host.detail.aliasLabel": "Lokaler Alias",
   "host.detail.aliasPlaceholder": "z. B. Studio Mac, Büro-Linux",
   "host.detail.aliasSaved": "Alias gespeichert",
@@ -7652,6 +7657,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Abgelehnt",
   "host.detail.routeStatusUntested": "Noch nicht getestet",
   "host.detail.routeMissing": "Noch keine Adresse",
+  "host.detail.lanNotGranted": "Nicht autorisiert",
+  "host.detail.lanOff": "Am Host aus",
+  "host.detail.lanPair": "Erlaube LAN-Verbindungen auf dem Host und kopple dieses Gerät mit einer neuen Einladung.",
+  "host.detail.lanRefresh":
+    "Prüfe, ob der Host LAN-Verbindungen erlaubt. Teste dann alle Routen, um die Adresse zu aktualisieren.",
+  "host.detail.lanUnreachable":
+    "Prüfe, ob sich beide Geräte im selben Netzwerk erreichen können. Teste dann die Routen erneut.",
   "host.detail.addTailscale":
     "Verbinde beide Geräte mit demselben Tailnet. Aktiviere Tailscale HTTPS auf dem Host und prüfe die Berechtigungen unter „Autorisierte Geräte“. Teste die Routen erneut.",
   "host.detail.allowTailscale":
@@ -11857,6 +11869,23 @@ export const de: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "Aktualisierung fehlgeschlagen. Die letzten verfügbaren Daten werden angezeigt.",
   "cloudAccount.hostOnline": "Online",
   "cloudAccount.hostOffline": "Offline",
+  "cloudAccount.setupNeeded": "Einrichtung nötig",
+  "cloudAccount.setupOther":
+    "Öffne auf diesem Computer Einstellungen → Ramulus-Konto und erlaube den netzwerkübergreifenden Zugriff. Prüfe dann hier erneut.",
+  "cloudAccount.setupLinux":
+    "Unter Linux mit dem portablen Host im Installationsordner diesen Befehl ausführen und „Mein Ramulus-Konto“ wählen.",
+  "cloudAccount.wakeOther": "Starte Ramulus auf diesem Computer und prüfe erneut.",
+  "cloudAccount.checkHost": "Erneut prüfen",
+  "cloudAccount.checkingHost": "Prüfung…",
+  "cloudAccount.checkNamed": "{name} prüfen",
+  "cloudAccount.readyToConnect": "Du kannst dich jetzt mit {name} verbinden.",
+  "cloudAccount.routePending":
+    "Zugriff eingerichtet. Die Verbindung ist im Konto noch nicht bestätigt. Prüfe in Kürze erneut.",
+  "cloudAccount.deviceReview":
+    "Bestätige nur selbst angeforderte Anmeldungen auf anderen Computern. Vergleiche beide Codes.",
+  "cloudAccount.deviceSignIn": "Melde dich hier an, um die Anfrage des anderen Computers zu prüfen.",
+  "cloudAccount.deviceDenied": "Geräteanmeldung abgelehnt.",
+  "cloudAccount.deviceRetry": "Bestätigung konnte nicht geprüft werden. Neuer Versuch…",
   "cloudAccount.hostConnected": "Verbunden",
   "cloudAccount.hostConnect": "Verbinden",
   "cloudAccount.hostConnecting": "Verbinde…",

@@ -1935,6 +1935,12 @@ button.mob-title-btn:active {
   transition: transform 110ms var(--ease-standard);
 }
 
+.mob-host-retry {
+  flex: none;
+  align-self: center;
+  margin-inline-end: 6px;
+}
+
 .mob-agent-card-head {
   display: flex;
   align-items: stretch;
@@ -4466,16 +4472,26 @@ button.mob-title-btn:active {
   font-size: var(--text-nav);
 }
 
+/* The sheet body scrolls. A second scroll container here traps swipes on short phones. */
+.pop.is-sheet.attach-pop .att-view {
+  overflow: visible;
+}
 .pop.is-sheet.attach-pop .mi.opt {
   min-height: 48px;
-  padding: 9px 10px;
+  padding: 10px;
+  gap: 12px;
+}
+.pop.is-sheet.attach-pop .mi-icon-slot {
+  --mi-icon-slot-size: 36px;
 }
 
 @media (max-height: 500px) {
   .pop.is-sheet.attach-pop .mi.opt {
-    align-items: center;
     min-height: 44px;
     padding-block: 6px;
+  }
+  .pop.is-sheet.attach-pop .mi.opt > .mi-icon-slot {
+    --mi-icon-slot-size: 32px;
   }
 }
 
@@ -5158,7 +5174,7 @@ button.mob-title-btn:active {
   gap: 4px;
 }
 
-.app[data-tier="mobile"] .composer .cbar .send:disabled {
+.app[data-tier="mobile"] .composer .cbar .send:disabled:not([aria-busy="true"]) {
   opacity: 0.28;
   box-shadow: none;
 }

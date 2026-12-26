@@ -22,6 +22,8 @@ import {
   scheduledSlot,
 } from "./nightly-status.mjs";
 
+import { missedHostedMac } from "./release-capacity.mjs";
+
 const ISSUE_TITLE = "Nightly CI failed";
 const BUILD_ISSUE_TITLE = "Nightly delivery failed";
 const MISSED_ISSUE_TITLE = "Nightly deadline missed";
@@ -278,7 +280,14 @@ function repeatableBuildFailure(job) {
   return failed?.length === 1 && failed[0].conclusion === "failure" && repeatableSteps.has(failed[0].name);
 }
 
-export function canAutomaticallyRetryNightlyBuild({ run, jobs, previousAttemptJobs = [], qualification, mainSha }) {
+export function canAutomaticallyRetryNightlyBuild({
+  run,
+  jobs,
+  previousAttemptJobs = [],
+  qualification,
+  mainSha,
+  api,
+}) {
   if (
     !run ||
     run.status !== "completed" ||
@@ -295,14 +304,13 @@ export function canAutomaticallyRetryNightlyBuild({ run, jobs, previousAttemptJo
   ) {
     return false;
   }
-  const failedJobs = jobs.filter((job) =>
-    ["failure", "timed_out", "action_required", "cancelled"].includes(job?.conclusion),
-  );
-  if (!failedJobs.length || failedJobs.some((job) => job.status !== "completed" || job.conclusion !== "failure"))
-    return false;
+  if (jobs.some((job) => !job || job.status !== "completed")) return false;
+  const failedJobs = jobs.filter((job) => !["success", "skipped"].includes(job.conclusion));
+  if (!failedJobs.length) return false;
   const checkName = publicCheckJobName(qualification.regression_id, qualification.attempt, qualification.sha);
   const distributionName = distributionJobName(qualification.regression_id, qualification.attempt, qualification.sha);
-  const onlyPublicCheckFailed = failedJobs.length === 1 && failedJobs[0].name === checkName;
+  const onlyPublicCheckFailed =
+    failedJobs.length === 1 && failedJobs[0].name === checkName && failedJobs[0].conclusion === "failure";
   const distributionSucceeded = [...previousAttemptJobs, ...jobs].some(
     (job) => job?.name === distributionName && job.status === "completed" && job.conclusion === "success",
   );
@@ -315,7 +323,10 @@ export function canAutomaticallyRetryNightlyBuild({ run, jobs, previousAttemptJo
       )
     );
   }
-  return failedJobs.every(repeatableBuildFailure);
+  if (failedJobs.some((job) => job.conclusion === "cancelled")) {
+    return !!api && failedJobs.every((job) => missedHostedMac(api, run, job));
+  }
+  return failedJobs.every((job) => job.conclusion === "failure" && repeatableBuildFailure(job));
 }
 
 export function verifyBuildWorkflowRun(api, run, jobs) {
@@ -606,6 +617,7 @@ export function runNightlyAlert({
         if (!/^[0-9a-f]{40}$/.test(mainSha))
           throw new Error("Unable to verify the current main SHA before Nightly recovery");
         retryBuild = canAutomaticallyRetryNightlyBuild({
+          api,
           run: current,
           jobs,
           previousAttemptJobs: evidence.slice(jobs.length),

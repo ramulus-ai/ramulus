@@ -866,6 +866,7 @@ export class LibraryPluginService {
   }
 
   async install(options: {
+    reviewed?: { commit: string; name: string; authorize: () => void };
     source: string;
     names?: readonly string[];
     executors?: readonly ExecutorId[];
@@ -882,6 +883,17 @@ export class LibraryPluginService {
     try {
       const scanRoot = fetched.subpath ? join(fetched.rootDir, fetched.subpath) : fetched.rootDir;
       const { plugins } = this.#discoverPluginsInDir(scanRoot, fetched.rootDir);
+      if (options.reviewed) {
+        const chosen = plugins.filter((p) => p.name === options.reviewed?.name);
+        if (
+          fetched.commit !== options.reviewed.commit ||
+          chosen.length !== 1 ||
+          chosen[0]?.counts.hooks ||
+          options.replaceExisting
+        )
+          throw new Error("Plugin preview changed");
+        options.reviewed.authorize();
+      }
       if (plugins.length === 0) {
         throw new Error(`No Claude, Codex, or Pi plugins found in ${options.source}`);
       }
@@ -900,6 +912,7 @@ export class LibraryPluginService {
 
       for (const p of plugins) {
         if (nameFilter && !nameFilter.has(p.name)) continue;
+        if (options.reviewed && p.name !== options.reviewed.name) continue;
         const existingIdx = registry.findIndex((r) => r.name === p.name);
         if (existingIdx >= 0 && !options.replaceExisting) {
           skipped.push(p.name);

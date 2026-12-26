@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Portuguese (Brazil) (pt-BR) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const ptBR: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "Nova janela",
   "window.close": "Fechar janela",
   "window.reopen": "Reabrir janela fechada",
@@ -828,6 +830,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "“{title}” e seu agente pai restaurados",
   "ws.primary": "Checkout principal",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "Espaço pessoal",
   "ws.companionSpace": "Espaço do parceiro",
   "ws.actions": "Ações do espaço de trabalho",
   "ws.newAgentIn": "Novo agente em “{name}”",
@@ -7554,6 +7557,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "{n, plural, =0 {Nenhum espaço de trabalho} one {# espaço de trabalho} other {# espaços de trabalho}}",
   "host.detail.open": "Inspecionar {name}",
   "host.detail.identitySection": "Identidade e apelido",
+  "host.detail.editAlias": "Editar apelido do Host",
+  "host.detail.aliasResetHint": "Deixe em branco para restaurar o nome padrão do Host.",
   "host.detail.aliasLabel": "Apelido local",
   "host.detail.aliasPlaceholder": "ex.: Mac do Estúdio, Linux do Escritório",
   "host.detail.aliasSaved": "Apelido salvo",
@@ -7570,6 +7575,13 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Rejeitada",
   "host.detail.routeStatusUntested": "Ainda não testada",
   "host.detail.routeMissing": "Sem endereço",
+  "host.detail.lanNotGranted": "Sem autorização",
+  "host.detail.lanOff": "Desativada no Host",
+  "host.detail.lanPair": "Permita conexões LAN no Host e emparelhe este dispositivo novamente com um novo convite.",
+  "host.detail.lanRefresh":
+    "Verifique se o Host permite conexões LAN e teste todas as rotas para atualizar o endereço.",
+  "host.detail.lanUnreachable":
+    "Verifique se os dois dispositivos estão na mesma rede e conseguem se comunicar. Teste as rotas novamente.",
   "host.detail.addTailscale":
     "Conecte os dois dispositivos à mesma rede Tailscale. Ative o Tailscale HTTPS no Host e verifique as permissões em Dispositivos autorizados. Teste as rotas novamente.",
   "host.detail.allowTailscale":
@@ -11740,6 +11752,23 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "Falha ao atualizar o diretório. Exibindo os últimos dados disponíveis.",
   "cloudAccount.hostOnline": "Online",
   "cloudAccount.hostOffline": "Offline",
+  "cloudAccount.setupNeeded": "Configuração necessária",
+  "cloudAccount.setupOther":
+    "Nesse computador, abra Configurações → Conta Ramulus e permita o acesso entre redes. Volte aqui e verifique novamente.",
+  "cloudAccount.setupLinux":
+    "No Linux portátil, execute este comando na pasta de instalação e escolha Minha conta Ramulus.",
+  "cloudAccount.wakeOther": "Inicie o Ramulus nesse computador e verifique novamente.",
+  "cloudAccount.checkHost": "Verificar de novo",
+  "cloudAccount.checkingHost": "Verificando…",
+  "cloudAccount.checkNamed": "Verificar {name}",
+  "cloudAccount.readyToConnect": "Você já pode se conectar a {name}.",
+  "cloudAccount.routePending":
+    "Acesso configurado. A conta ainda não confirmou a conexão. Verifique novamente em instantes.",
+  "cloudAccount.deviceReview":
+    "Aprove apenas solicitações que você iniciou em outro computador. Confira se os códigos são iguais.",
+  "cloudAccount.deviceSignIn": "Entre aqui para revisar a solicitação do outro computador.",
+  "cloudAccount.deviceDenied": "Login no dispositivo negado.",
+  "cloudAccount.deviceRetry": "Não foi possível verificar a aprovação. Tentando novamente…",
   "cloudAccount.hostConnected": "Conectado",
   "cloudAccount.hostConnect": "Conectar",
   "cloudAccount.hostConnecting": "Conectando…",

@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+[Trusted device management](../../docs/en/architecture/remote-device-access.md) — The Host checks the active device grant and target again before committing a trusted operation. The vault holds public credentials and bounded audit records. Restart with `RAMULUS_DEVICE_MANAGEMENT=0` to disable trusted management while preserving pairings.
+
 On authenticated, unmetered Relay sessions with traversal enabled, a suffix GET for an eligible attachment or workspace preview can request `Want-Repr-Digest: sha-256=10`. The Host returns the complete file's [RFC 9530 representation digest](https://www.rfc-editor.org/rfc/rfc9530#section-3). Attachments use their stored hash. Workspace previews read the authorized file handle in 64 KiB chunks on demand and recheck its metadata and the grant before sending the response. Ordinary reads incur no extra file scan.
 
 A Node Host can advertise smaller upload credit batches in its authenticated WebSocket identity reply. For each file stream that requests them, the Host samples Relay metering when opening the request body. Metered links, unavailable policy and older clients retain ordinary credits. File size limits, authorization, revocation and storage validation still apply.
@@ -133,6 +135,8 @@ For a private Tailscale HTTPS address, check `tailscale serve status` and choose
 For a login shared with Desktop, the Host serializes session renewal and keeps the rotated refresh token in the vault. A bound Host sends a startup heartbeat after two seconds. Temporary failures retry after 30, 60 and then 120 seconds until recovery. A rejected login requires signing in again on the Host. Heartbeat transition logs omit tokens and upstream error text.
 
 Once Tailscale HTTPS is configured, connected account devices learn the address on their next authenticated route check. For an older invitation that omitted Tailscale, open **Device pairing › Authorized devices › Edit permissions**, enable **Use Tailscale HTTPS** and save. This updates the existing grant without changing its credential, expiry or workspace scope. It does not start Serve. Both ends must support address updates.
+
+Devices with LAN permission can refresh addresses over an existing Tailscale or Relay session. The Host signs the current LAN addresses on authenticated route checks. While an enabled listener is waiting for an address, the Host omits the update. Disabling LAN with no configured origin sends a signed withdrawal. If an older invitation omitted LAN, enable **Allow LAN connections**, create a fresh invitation with a LAN address and use **Re-pair / Update routes** on the device.
 
 A new Host starts with Relay off. When the user confirms cross-network access during phone pairing or account setup, the Host can register with the official Relay. It checks the stored choice before registration and again before saving credentials. Explicit opt-outs, prior settings without a choice marker, self-hosted endpoints and environment overrides prevent automatic enrollment. To change a saved choice, use Remote access.
 

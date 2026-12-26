@@ -1166,6 +1166,7 @@ export class SkillsSourceService {
   }
 
   async installFromSource(options: {
+    reviewed?: { commit: string; name: string; subpath: string; authorize: () => void };
     source: string;
     subpaths?: readonly string[];
     /** Optional single skill name/slug to isolate when installing one skill from a multi-skill repo (e.g. skills.sh). */
@@ -1210,6 +1211,11 @@ export class SkillsSourceService {
     });
     const baseRoot = fetched.baseRoot;
     const commit = fetched.commit;
+    if (options.reviewed) {
+      if (commit !== options.reviewed.commit || options.replaceExisting || options.linkLocal)
+        throw new Error("Skill preview changed");
+      options.reviewed.authorize();
+    }
     const resolvedRef = fetched.ref || parsed.ref || "main";
 
     const scanRoot = parsed.kind !== "local_dir" && parsed.subpath ? join(baseRoot, parsed.subpath) : baseRoot;
@@ -1227,6 +1233,7 @@ export class SkillsSourceService {
     for (const dir of allDirs) {
       const rel = relative(baseRoot, dir).split(sep).join("/");
       const relFromScan = relative(scanRoot, dir).split(sep).join("/");
+      if (options.reviewed && rel !== options.reviewed.subpath) continue;
       if (filterSet && !filterSet.has(rel) && !filterSet.has(relFromScan)) {
         continue;
       }
@@ -1249,6 +1256,7 @@ export class SkillsSourceService {
       ) {
         continue;
       }
+      if (options.reviewed && baseName !== options.reviewed.name) throw new Error("Skill preview changed");
       let targetName = baseName;
       let rewriteName: string | undefined;
 

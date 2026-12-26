@@ -1,8 +1,12 @@
+import { deviceMessages } from "./device-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
+  "management.partial":
+    "{count, plural, one {Записан # файл} few {Записано # файла} many {Записано # файлов} other {Записано # файла}}. Доступ завершён. Проверьте оставшиеся файлы ещё раз.",
   "window.new": "Новое окно",
   "window.close": "Закрыть окно",
   "window.reopen": "Открыть закрытое окно",
@@ -831,6 +835,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "Восстановлены «{title}» и родительский агент",
   "ws.primary": "Основная копия",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "Личное пространство",
   "ws.companionSpace": "Пространство компаньона",
   "ws.actions": "Действия с рабочей областью",
   "ws.newAgentIn": "Новый агент в «{name}»",
@@ -7379,6 +7384,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "{n, plural, =0 {Нет рабочих областей} one {# рабочая область} few {# рабочие области} many {# рабочих областей} other {# рабочей области}}",
   "host.detail.open": "Просмотреть {name}",
   "host.detail.identitySection": "Идентификация и псевдоним",
+  "host.detail.editAlias": "Изменить псевдоним хоста",
+  "host.detail.aliasResetHint": "Оставьте поле пустым, чтобы восстановить имя хоста по умолчанию.",
   "host.detail.aliasLabel": "Локальный псевдоним",
   "host.detail.aliasPlaceholder": "напр., Studio Mac, Office Linux",
   "host.detail.aliasSaved": "Псевдоним сохранён",
@@ -7395,6 +7402,14 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "Отклонён",
   "host.detail.routeStatusUntested": "Ещё не проверялся",
   "host.detail.routeMissing": "Пока нет адреса",
+  "host.detail.lanNotGranted": "Нет разрешения",
+  "host.detail.lanOff": "Отключено на хосте",
+  "host.detail.lanPair":
+    "Разрешите подключения по локальной сети на хосте и заново подключите устройство по новому приглашению.",
+  "host.detail.lanRefresh":
+    "Убедитесь, что хост разрешает подключения по локальной сети, и проверьте все маршруты, чтобы обновить адрес.",
+  "host.detail.lanUnreachable":
+    "Убедитесь, что устройства находятся в одной сети и могут обмениваться данными. Снова проверьте маршруты.",
   "host.detail.addTailscale":
     "Подключите оба устройства к одной сети Tailscale. Включите Tailscale HTTPS на хосте и проверьте права в разделе авторизованных устройств. Повторите проверку маршрутов.",
   "host.detail.allowTailscale": "Передать этому устройству адрес Tailscale HTTPS хоста без повторного сопряжения.",
@@ -11590,6 +11605,22 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "Не удалось обновить каталог. Показаны последние доступные данные.",
   "cloudAccount.hostOnline": "В сети",
   "cloudAccount.hostOffline": "Не в сети",
+  "cloudAccount.setupNeeded": "Нужна настройка",
+  "cloudAccount.setupOther":
+    "На том компьютере откройте «Настройки → Аккаунт Ramulus» и разрешите доступ из других сетей. Затем повторите проверку здесь.",
+  "cloudAccount.setupLinux":
+    "В портативной версии для Linux выполните эту команду в папке установки и выберите «Моя учётная запись Ramulus».",
+  "cloudAccount.wakeOther": "Запустите Ramulus на том компьютере и повторите проверку.",
+  "cloudAccount.checkHost": "Проверить снова",
+  "cloudAccount.checkingHost": "Проверка…",
+  "cloudAccount.checkNamed": "Проверить {name}",
+  "cloudAccount.readyToConnect": "Можно подключиться к {name}.",
+  "cloudAccount.routePending": "Доступ настроен. Подключение ещё не подтверждено в аккаунте. Проверьте чуть позже.",
+  "cloudAccount.deviceReview":
+    "Подтверждайте только начатый вами вход на другом компьютере. Убедитесь, что коды совпадают.",
+  "cloudAccount.deviceSignIn": "Войдите здесь, чтобы проверить запрос с другого компьютера.",
+  "cloudAccount.deviceDenied": "Вход на устройстве отклонён.",
+  "cloudAccount.deviceRetry": "Не удалось проверить подтверждение. Повторная попытка…",
   "cloudAccount.hostConnected": "Подключён",
   "cloudAccount.hostConnect": "Подключить",
   "cloudAccount.hostConnecting": "Подключение…",

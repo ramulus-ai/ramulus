@@ -4,7 +4,7 @@ import { useT } from "../i18n.tsx";
 import { Icon, type IconName, Kbd } from "../icons.tsx";
 import { ShellContext, useFormTier } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import type { Overlays } from "../ui/overlays.tsx";
+import { MenuIcon, type Overlays } from "../ui/overlays.tsx";
 import { useSlashCommands } from "./use-slash-commands.ts";
 
 export interface AttachMenuAction {
@@ -123,7 +123,7 @@ function ActionRow({ item, choose }: { item: AttachMenuAction; choose: (item: At
       data-attach-act={item.id}
       onClick={() => choose(item)}
     >
-      <Icon name={item.icon} cls="sm" />
+      <MenuIcon name={item.icon} />
       <span className="ot">
         <b>{item.label}</b>
         {item.value ? <small>{item.value}</small> : null}
@@ -259,7 +259,7 @@ export function ComposerAttachMenu({ attachments, insert, tools = [], goal, clos
                 data-attach-act="tools"
                 onClick={() => changeView("tools")}
               >
-                <Icon name="sliders" cls="sm" />
+                <MenuIcon name="sliders" />
                 <span className="ot">
                   <b>{t("composer.attach.tools")}</b>
                 </span>

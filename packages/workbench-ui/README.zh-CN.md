@@ -2,9 +2,17 @@
 
 [English](README.md)
 
+任务开始时，运行标记和工具高亮会短暂播放动效。动效结束后，圆弧、状态颜色、计时和新输出仍会显示进度。折叠的工具预览最多显示三行，过长的行会缩略。展开后可阅读已加载的输出。脚本工具从输出头部读取用时，展开后再准备脚本和输出面板。
+
+标签页、侧栏和托盘共用各自 Host 状态库的最新 Agent 列表与 ID 索引。只有用量变化时，列表项保持不变。每个标签页读取对应的 Agent，并继续接收标题、状态和权限变更。实时用量从 SDK 的当前状态单独读取。
+
+[受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 配对设备的资源库保留可用数据，跳过本机专属清单请求。在设备编辑页按项设置权限。操作预览绑定目标主机与授权版本。
+
 浏览器和电脑控制共用电脑设置中的光标角标和停留时间。用“检查登录页”这样的短会话标题可以区分并行任务。桌面端使用本机 Host 的原始会话 ID 绑定本地网页。远程和无头会话显示所属 Host 的实时画面。浏览器将光标绘制在网页或实时画面上方，网页内容和网页截图保持原样。手动接管后，Agent 光标会消失。
 
 标签页、页面或原生窗口隐藏时，流式消息行暂停订阅文本和工具输出增量，客户端继续接收更新。恢复显示时，消息行直接展示最新内容，后续增量沿用原有动画节奏。窗口失去焦点但仍可见时，动画继续播放。流式代码块隐藏时释放增量解析器状态。Markdown 稳定处理与可视化代码块识别会复用已检查的完整行，包括普通代码行，遇到未完成的分隔符或改写后的前缀时重新检查。
+
+流式输出期间，引用识别会保留完整行中的 ID，并随最后一行的变化替换尚未写完的匹配项。回复完成时，渲染器按原顺序保留前面的段落，附件只插入一次。
 
 玻璃背景为单侧停靠栏预留半个视口宽度（每侧上限为 40%），另计导航栏、安全区、顶栏和圆角。导航栏与带底部控件的侧栏仅在内容末端距下边缘至少 28 个 CSS 像素时免去底部渐变遮罩。不支持交叉观察器时保留渐变。
 
@@ -28,7 +36,11 @@
 
 当前路径与延迟取自设备的实际连接。目录更新滞后时会显示最后更新时间。本机账号卡片展示心跳故障，并在登录失效时提供重新登录入口，保留已有设备授权。
 
-当云端目录滞后时，账号页显示已连接设备的路径。在「我的主机 › 路径与诊断」中点击「测试所有路径」可发起已认证的复查。如果原邀请未包含 Tailscale，Host 操作者可在「已授权设备」中补充授权，无需再次邀请。
+设备登录链接会在「设置 → Ramulus 账号」中预填登录码。请核对两台设备上的登录码，再允许或拒绝登录。授权后，账号页会在短时间内自动刷新。在线但没有可用连接方式的未配对主机会显示「待设置」。在那台主机上配置远程访问后，可点「重新检查」刷新列表。只有点「一键连接」才会申请配对。批量连接会跳过尚未就绪的主机。
+
+当云端目录滞后时，账号页显示已连接设备的路径。在「我的 Host › 连接路径与诊断」中点击「测试全部路径」可发起已认证的复查。如果原邀请未包含 Tailscale，Host 操作者可在「已授权设备」中补充授权，无需再次邀请。
+
+即使 WebView 报告设备离线，顶栏和连接菜单也会依据当前 Host 仍然有效的实时会话显示已连接。局域网不可用时，展开诊断行可区分设备未获授权、主机关闭监听、暂无地址、系统拒绝本地网络访问和地址不可达。可点击「测试全部路径」刷新地址。若授权不包含局域网，请使用带有局域网地址的新邀请进行「重新配对 / 更新路径」。
 
 `preloadSavedConversation(store, storageKey)` 让 Web 和移动端在 Workbench 挂载前预取一个会话。它按选中工作区（`workbench@…`）或 Companion（`companion@…`）的焦点窗格查找当前标签页，兼容分屏布局和旧版未分组标签页。在其他页面或选中非会话标签页时跳过预取。
 
@@ -202,6 +214,8 @@ Windows 和 Linux 桌面端根据 Electron 提供的顶栏可用区域为窗口�
 
 消息流（`markdown.tsx`、`workbench/Thread.tsx`、`workbench/GoalDock.tsx`、`workbench/GoalEditorView.tsx`、`workbench/PlanDock.tsx`、`workbench/CarriedContextCard.tsx`、`workbench/InlineDiff.tsx`、`workbench/FollowUpQueue.tsx`、`workbench/rich/`、`styles/rich.css`）将流式停止控制严格收拢至输入框，提供受 `capabilities.steer` 门控的分段式 `追加`/`引导` 胶囊按钮、贴合输入框顶部的同心 `QueueDock` 帽沿托盘（逐条直接渲染无顶栏与折叠条、支持原生引导/中断切入/暂挂态的 `↑` 乐观立即发送与失败回滚、带修订号校验的行内编辑、拖拽排序与可撤销撤回）、风格一致的同心嵌合 `GoalDock` 原生目标托盘（单行状态、实时计时与按运行时能力门控的清除/暂停继续/展开圆形按钮），配套右侧分屏「编辑目标」标签页（`goal:<agentId>`，支持撤销、`⌘S`/`Ctrl+S` 保存、清除自动关闭与只读查看）、气泡下方安静的「已作为目标发送」注脚，以及目标完成后托盘自动收起并在 `.turn-foot` 内联呈现「✓ 目标已达成」回执，同时提供同心折叠的 `PlanDock` 托盘将运行中回合的计划固定在输入框上方（默认单行进度摘要、点击向上展开限高可滚动清单，并在回合结束后归档进对应 `已工作 …` `ProcessGroup`，同时保持 `⌘F` 页内查找与历史记录完整）。会话标签页还提供 5 组右键上下文菜单（上下文消息操作、会话内查找 `⌘F`、快捷命令、统一 Fork、带输入框 `ContextBundleChip` 的交接给其他 Agent、复制上下文、分屏操作、会话 ID 与关闭标签页），在文本选区与输入框上自动礼让原生菜单；同时提供面向原生分叉的 `ForkMarker` 胶囊、面向携带上下文分叉的交互式 `CarriedContextCard` 卡片（`pending` → `injected`、预设切换、行内编辑与分屏打开来源链接），以及通过输入框 `ExecChip` 实现的会话中原地切换执行器（`Prior session`/`Revert` 选择标签、带 `Skip history`/`Revert` 的待发送切换卡片、发送后安静可展开的 `.switch-divider-pill` 章节分隔条，以及检查器中的 `Prior native sessions`）。富文本内联渲染包含前缀稳定且零卸载收敛的流式 Markdown、Lezer 语法高亮 `CodeBlock`、可横向滚动的 `RichTable`（支持 Markdown/TSV 复制）、GitHub Alerts、Workspace `file:line` 跳转、随主题同步的懒加载 `InlineMermaid` 与 `InlineMath`（带货币符号与环境变量防护的 KaTeX）、默认无脚本的 `InlineHtmlCard`（默认 `sandbox=""`，可选开启 `sandbox="allow-scripts allow-forms"`，绝不启用 `allow-same-origin`，无需点击播放按钮休眠）、带引用计数的 `mediaUrlPool` + 自适应 `InlineImage`/`ImageGallery` + 传送门 `ImageLightbox`、支持分页溢出加载的 ANSI 工具日志、支持 Codex 统一 `patch` 与 MultiEdit 词级高亮的 `InlineDiff`、面向精简 `detailOmitted` `DiffRow`/`ToolRow`/`CodemodeRow` 条目的按需单条水合（`loadItemDetail` / `loadConversationItem`，折叠态凭 `addedLines`/`removedLines` 保持精确 `+N −M` 统计，展开态提供行内加载与重试）、按需执行器模型目录水合（`useEnsureExecutorModels` 接入 `ModelPicker`、`/model`、设置页与向导）及二级延迟快照切片水合（`useEnsureDeferredSnapshot` 接入 `Library`、`Spec`、`Plans`、`Settings`、`GraphView` 与 `/` 触发器）、将 TipTap 编辑器（`LazyComposerEditor.tsx`，空闲切片自动预热）、新建会话草稿与目标/编排选择器（`NewAgentDraft` + `DraftTargetPickers`/`DraftOrchPickers`，空闲预热）、提问面板（`QuestionDock.tsx`，与轻量 `question-format.ts` 分离）、配对界面（`PairingScreen`/`PairRoute`，与轻量 `connection-helpers.ts` 分离）、`LibraryCrumb`（与 `destinations/library/shared.tsx` 解耦）、懒加载 `pages.css`、编排卡片（`OrchestrationCards.tsx`）、空状态插画（`EmptyArt.tsx`）、`InlineMermaid.tsx`、`ImageLightboxModal.tsx`、`AttachmentPreviewModal.tsx`、HTML/PDF 会话导出（`export-chat.ts` 与 `genui-kit.ts`，与轻量 `rich-copy.ts` 分离）及二维码解码（`qr-decode.ts`）动态分包移出主包、非本地/移动端次级请求收敛（聚焦触发 `warmAgent`、延迟 600ms 的 `useTurnCheckpoints`）、手机远程缩略图尺寸封顶与统一移动端/手机 H5（>1.5 MiB）上传压缩（`image-policy.ts`、`image-processor.ts`）、基于 IDB 的离线附件队列与根级重连自动排空的离线幂等 `agent.answer` 审批/问答队列（`outbox-store.ts` / `Workbench.tsx` / `Conversation.tsx`）、基于 `HostState.pendingPreviews` 的零 N+1 手机端 Hub 1-tap 快捷审批条（`MobileQuickApprovalBar`）与单选提问 1-tap 快答条（`MobileQuickQuestionBar`）、手机端 Hub 卡片与已定稿 Markdown 块的视口外 `content-visibility: auto` 隔离、细粒度 `useConversation` 订阅、`⌘↑`/`⌘↓` 回合跳转，以及超过 60 个渲染单元自动启用的 `@tanstack/react-virtual` 虚拟滚动。
 
+启用多台主机时，项目树、顶部路径和 Agent 目标选择器会用所属主机的显示名标识默认的个人项目。按主机分组时，组标题已标明主机，项目仍显示原名。手动改过的项目名会保留。在远程个人项目的菜单或详情中，可通过「修改主机别名」设置或清除别名。工作台根据主机上报的系统信息简化默认远程名称，重名时添加编号。项目 ID、工作区路径与权限保持不变。
+
 Host 与执行器设置覆盖本地服务、Host 选择器与设备连接状态。Desktop 通过平台适配器管理本地服务，并在服务停止时保持 Workbench 打开。远程 Host 配对（`PairBody`）与设备邀请创建（`InviteBody`）使用多步骤引导向导（`ui/Wizard.tsx`），涵盖邀请核验、能力审查、Workspace 范围选择、基于开关的权限授予以及可分享的一次性配对码。每个 Workbench 窗格均从各自所属来源读取数据。Workspace 注册（`workbench/CreationDialogs.tsx`）采用两步引导向导（选择 Host 与目录 → 可视化项目归属与命名 → 带直达“新建 Agent”动作的就绪状态），同时完整保留持久化回执恢复；创建项目后提供直达“添加 Workspace”的完成步骤，移动 Workspace 则提供可视化项目卡片选择。
 
 运行中的会话会在输入框托盘中投影待发送跟进消息；编辑、上下移动、撤回与继续已暂挂队列均通过 Host 命令完成。失败与未知结果卡片均保留工具执行记录；恢复失败回合的原始消息会将其放回草稿供核对；检查未知回合会执行非破坏性的原生会话核查（`agent.reconcileUnknown`，`mode: "check"`），在保留未确认结果原状的同时找回已确认的回复或干净中断。
@@ -358,9 +372,9 @@ Companion 在查看头像的设备上计算视线。可见头像共用一次动�
 
 主会话派发的后台任务以小胶囊显示在对应消息下。对话和事务与委派面板中的任务、事项都使用所属伙伴的当前头像，表情随各自的状态变化。点击任务名可在事务与委派面板定位该任务。点击**更多操作**即可补充要求，手机上会打开底部抽屉。排队中和运行中的任务可以停止。任务停止或归档后只留一行状态，未收到最终结果的任务会单独标明。私有任务说明、工具输出和原始回报不进入对话。
 
-`companion-ref.ts` 优先选取正在执行的聊天或 CLI 轮次，再处理排队的追问，后台任务单独管理。`CompanionActivityLabel` 用简短的公开进度或当前阶段替换名字，保持名字的排版，完整进度可在动态菜单中查看。阅读与搜索共用客户端 SDK 提供的有序公开消息，包括每次发布的进度。桌面端的 `CompanionTalkCapsule` 在各对话窗格的滚动区上方居中显示。胶囊菜单和手机端顶部共用搜索、形象工坊和设置操作。每条发布内容都有独立的消息气泡。普通文字进度超过三行时可以原地展开。当前搜索命中、链接、产物和答复始终完整显示。动态概览只统计排队和执行中的 Worker，空闲 Worker 仍可在工作面板中管理。前台轮次继续执行时，每次发布新消息后，下方独立气泡里的三个点会重新开始跳动，同一轮连续发送多条答复时也是如此。起初只显示三个点。同一阶段持续两秒后，气泡可显示本地化的阶段名称。短暂的阶段切换不会让提示闪烁。提示只接收阶段名称，工具详情和推理内容不进入对话。头像留在顶部。三点提示在虚拟列表外显示，轮次结束或需要用户输入时消失。已挂载的消息行按正常文档流排列，调整窗口大小时换行不会导致消息重叠。需要决定的事项、产物、紧急提醒和错误恢复操作仍可见。停止按钮位于输入区，取消请求绑定到具体轮次。Host 回执先到时，界面会在内存中短暂保留已发气泡，等待消息事件接替。
+`companion-ref.ts` 优先选取正在执行的聊天或 CLI 轮次，再处理排队的追问，后台任务单独管理。`CompanionActivityLabel` 用简短的公开进度或当前阶段替换名字，保持名字的排版，完整进度可在动态菜单中查看。阅读与搜索共用客户端 SDK 提供的有序公开消息，包括每次发布的进度。桌面端和平板竖屏时，`CompanionTalkCapsule` 在各对话窗格的滚动区上方居中显示。平板横屏时，动态和菜单入口移到与侧栏筛选框对齐的当前标签。点击当前标签，或在标签获得焦点时按向下方向键，即可打开菜单。这些菜单和手机端顶部共用搜索、形象工坊和设置操作。每条发布内容都有独立的消息气泡。普通文字进度超过三行时可以原地展开。当前搜索命中、链接、产物和答复始终完整显示。动态概览只统计排队和执行中的 Worker，空闲 Worker 仍可在工作面板中管理。前台轮次继续执行时，每次发布新消息后，下方独立气泡里的三个点会重新开始跳动，同一轮连续发送多条答复时也是如此。起初只显示三个点。同一阶段持续两秒后，气泡可显示本地化的阶段名称。短暂的阶段切换不会让提示闪烁。提示只接收阶段名称，工具详情和推理内容不进入对话。头像留在顶部。三点提示在虚拟列表外显示，轮次结束或需要用户输入时消失。已挂载的消息行按正常文档流排列，调整窗口大小时换行不会导致消息重叠。需要决定的事项、产物、紧急提醒和错误恢复操作仍可见。停止按钮位于输入区，取消请求绑定到具体轮次。Host 回执先到时，界面会在内存中短暂保留已发气泡，等待消息事件接替。
 
-详情面板保留概览、事项与文件三个主标签，工作区和私有记忆收进概览，原有直达链接继续可用。设置、事项、触发器、记忆、形象工坊和执行记录遵循打开偏好。任务排队或运行时，点击顶部胶囊可选择「查看进度」。任务结束后，在消息菜单中选择「查看执行过程」。空间不足时，设置和形象工坊会占满当前栏。也可主动分栏。`CompanionTurnDetailView` 保留完整执行时间线，`CompanionDelegationCard` 处理委派提问，创建、委派和触发器向导沿用共享流程组件。
+详情面板保留概览、事项与文件三个主标签，工作区和私有记忆收进概览，原有直达链接继续可用。设置、事项、触发器、记忆、形象工坊和执行记录遵循打开偏好。任务排队或运行时，在动态菜单中选择「查看进度」。任务结束后，在消息菜单中选择「查看执行过程」。空间不足时，设置和形象工坊会占满当前栏。也可主动分栏。`CompanionTurnDetailView` 保留完整执行时间线，`CompanionDelegationCard` 处理委派提问，创建、委派和触发器向导沿用共享流程组件。
 
 全窗口新手引导（`onboarding/Onboarding.tsx`、`onboarding/OnboardingArt.tsx`、`onboarding/onboarding.css`）将步骤条（`role="tablist"`）居中放在页头。操作区固定在卡片内的滚动内容下方，左侧可跳过或退出引导，右侧可切换步骤。欢迎页提供可选的 Ramulus 账号登录入口，并在一个可滚动列表中展示 Host 返回的全部外部 Agent。最后一步会根据权限显示配置 API Key 和管理执行器的快捷入口。
 

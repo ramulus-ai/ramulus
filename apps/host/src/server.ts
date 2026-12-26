@@ -97,9 +97,14 @@ import {
   LibrarySyncKind,
   LibraryTarget,
   type LocalVoiceStatus,
+  lanRoutesPayload,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  ManagementRequest,
+  ManagementResult,
+  ManagementReview,
   McpMarketView,
   type McpOAuthStreamEvent,
+  mayTrustDevice,
   NativeImportItemSpec,
   NativeInventorySource,
   NotificationClearInput,
@@ -212,7 +217,9 @@ import { browserHttpRoutes } from "./browser/http.ts";
 import { ComputerError } from "./computer/coordinator.ts";
 import { computerHttpRoutes } from "./computer/http.ts";
 import { CloudAccountError } from "./connections/cloud-account.ts";
+import { deviceManagement } from "./connections/device-management.ts";
 import { isDirectPeerRequest, type RelayPeer } from "./connections/direct.ts";
+import { ManagementError } from "./connections/management-tasks.ts";
 import { isInternalRelayWebhookRequest, markInternalRelayWebhookRequest } from "./connections/relay-runtime.ts";
 import { RemoteAccessError } from "./connections/remote-access.ts";
 import {
@@ -2060,16 +2067,32 @@ export function createApp(
           ? host.devices.check(authorization, relay)
           : null;
       const sessionOk = Boolean(grant);
+      const shareRoutes = c.req.query("routes") === "1";
       const origin =
-        grant?.paths.includes("tailscale") && c.req.query("routes") === "1"
-          ? host.devices.tailscaleHttpsOrigin()
-          : undefined;
+        shareRoutes && grant?.paths.includes("tailscale") ? host.devices.tailscaleHttpsOrigin() : undefined;
+      let origins: string[] | null | undefined;
+      if (shareRoutes && grant?.paths.includes("lan")) {
+        const addresses = host.devices.lanOrigins();
+        if (addresses.length) origins = addresses;
+        else {
+          // A network change can temporarily leave an enabled listener without an IP.
+          const config = host.remoteAccess.getConfig();
+          if (!config.lanEnabled && !config.lanOrigin) origins = null;
+        }
+      }
       const natAllowed = Boolean(
         relay && sessionOk && c.env?.relayPeer && !host.remoteAccess.natTraversalSignal.aborted,
       );
       payload = {
         ...proof,
         sessionOk,
+        ...(grant &&
+          origins !== undefined && {
+            lan: {
+              origins,
+              signature: host.identity.signRaw(lanRoutesPayload(proof, nonce.data, grant.id, origins)),
+            },
+          }),
         ...(grant &&
           origin !== undefined && {
             tailscale: {
@@ -2282,12 +2305,52 @@ export function createApp(
     return status.success ? c.json(status.data) : fail(c, 503, "maintenance_unavailable", "Supervisor unavailable");
   });
 
+  const managementEnabled = process.env.RAMULUS_DEVICE_MANAGEMENT !== "0";
+  const localManager = (c: Context<HostEnv>) =>
+    managementEnabled &&
+    !relay &&
+    isLoopback(c) &&
+    !c.get("access")?.externalPrincipal &&
+    ["local-operator", "browser"].includes(c.get("access")?.actorKind ?? "");
+  const managementError = (c: Context, error: unknown) => {
+    if (error instanceof ManagementError) {
+      if (error.status === 429) c.header("Retry-After", "60");
+      return fail(c, error.status, error.code, "Device management request rejected");
+    }
+    return fail(c, 409, "management_unavailable", "Review the requested task on this Host");
+  };
+  app.post(HostAccessRoutes.management, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const access = c.get("access");
+    if (!managementEnabled || access?.actorKind !== "device" || access.externalPrincipal || !access.grant)
+      return fail(c, 403, "management_forbidden", "Paired device required");
+    const parsed = ManagementRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid management request");
+    try {
+      const result = await deviceManagement(host).execute(access.grant.id, parsed.data, c.req.raw.signal);
+      if (parsed.data.request.kind === "disable") invalidateSnapshotCache();
+      return c.json(ManagementResult.parse(result));
+    } catch (error) {
+      return managementError(c, error);
+    }
+  });
+  app.post(`${HostAccessRoutes.devices}/:id/management`, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!localManager(c)) return fail(c, 403, "management_forbidden", "Local device review required");
+    const parsed = ManagementReview.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid management review");
+    try {
+      return c.json(ManagementResult.parse(deviceManagement(host).review(c.req.param("id"), parsed.data)));
+    } catch (error) {
+      return managementError(c, error);
+    }
+  });
+
   app.get(HostAccessRoutes.devices, (c) => {
     const available = Boolean(host.devices.tailscaleHttpsOrigin());
     return c.json(
       host.devices.list().map((grant) => ({
         ...grant,
         hostMaintenance: grant.hostMaintenance ?? false,
+        management: localManager(c) ? (grant.management ?? null) : undefined,
         ...(available && !grant.paths.includes("tailscale") && { canAddTailscale: true }),
       })),
     );
@@ -2295,7 +2358,19 @@ export function createApp(
   app.get(HostAccessRoutes.sessionGrant, (c) => {
     const grant = grantOf(c);
     c.header("cache-control", "no-store");
-    return grant ? c.json(grant) : fail(c, 403, "device_required", "This operation requires a device grant");
+    return grant
+      ? c.json({
+          ...grant,
+          management: managementEnabled
+            ? grant.management &&
+              grant.management.dataEpoch === host.identity.identity.dataEpoch &&
+              grant.management.hostId === host.hostId &&
+              grant.management.expiresAt > Date.now()
+              ? grant.management
+              : null
+            : undefined,
+        })
+      : fail(c, 403, "device_required", "This operation requires a device grant");
   });
   app.get(HostAccessRoutes.session, (c) =>
     grantOf(c) ? c.body(null, 204) : fail(c, 403, "device_required", "This operation requires a device grant"),
@@ -2374,6 +2449,7 @@ export function createApp(
     if (!input.success) return fail(c, 400, "bad_request", "Invalid device credential format");
     const rotated = host.devices.rotateWithGrant(grant.id, authorization, input.data.token);
     if (!rotated) return fail(c, 409, "device_token_changed", "Device credential changed or could not be rotated");
+    if (grant.management) deviceManagement(host).credentialRotated(grant.id);
     c.header("x-ramulus-grant-expires-at", String(rotated.expiresAt));
     return c.body(null, 204);
   });
@@ -2389,6 +2465,13 @@ export function createApp(
     const capabilities = parsed.data.capabilities;
     if (grant.scope !== "full" && capabilities.includes("admin")) {
       return fail(c, 400, "bad_request", "Host administration requires full access scope");
+    }
+    if (parsed.data.management) {
+      if (!localManager(c)) return fail(c, 403, "management_forbidden", "Local device review required");
+      if (parsed.data.management.expectedRevision !== (grant.management?.revision ?? null))
+        return fail(c, 409, "preview_changed", "Review the current grant");
+      if (parsed.data.management.domains.length && !mayTrustDevice(grant.scope, capabilities))
+        return fail(c, 400, "invalid", "Full scope, admin and operate required");
     }
     if (parsed.data.hostMaintenance && (grant.scope !== "full" || !capabilities.includes("admin"))) {
       return fail(c, 400, "bad_request", "Host maintenance requires full Host administration");
@@ -2408,12 +2491,17 @@ export function createApp(
       return fail(c, 400, "bad_request", "Agent dispatch requires dispatch capability and valid workspace access");
     }
     const updated = host.devices.updateGrant(id, { ...parsed.data, agentDispatchWorkspaceIds: dispatch });
-    if (updated) invalidateSnapshotCache();
+    if (updated) {
+      invalidateSnapshotCache();
+      if (updated.management?.revision !== grant.management?.revision) deviceManagement(host).changed(updated, grant);
+    }
     return updated ? c.json(updated) : fail(c, 404, "not_found", "Device authorization is no longer active");
   });
   app.delete(`${HostAccessRoutes.devices}/:id`, (c) => {
     const id = c.req.param("id");
+    const previous = host.devices.liveGrant(id);
     if (!host.devices.revoke(id)) return fail(c, 404, "not_found", "Device not found");
+    deviceManagement(host).changed(null, previous);
     host.push.removeTokensForGrant(id);
     mediaStream.revokeGrant(id);
     return c.json({ ok: true });

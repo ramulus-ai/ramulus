@@ -1,7 +1,9 @@
+import { deviceMessages } from "./device-messages.ts";
 // Korean (ko) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import type { zhCN } from "./zh-CN.ts";
 
 export const ko: Record<keyof typeof zhCN, string> = {
+  ...deviceMessages,
   "window.new": "새 창",
   "window.close": "창 닫기",
   "window.reopen": "닫은 창 다시 열기",
@@ -819,6 +821,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "agent.restoredWithAncestors": "“{title}” 및 상위 Agent를 복원했습니다",
   "ws.primary": "기본 체크아웃",
   "ws.worktree": "Worktree",
+  "ws.personalSpace": "개인 공간",
   "ws.companionSpace": "동반자 공간",
   "ws.actions": "워크스페이스 작업",
   "ws.newAgentIn": "“{name}”에서 새 Agent 시작",
@@ -7358,6 +7361,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.workspaceCount": "워크스페이스 {n}개",
   "host.detail.open": "{name} 상세 보기",
   "host.detail.identitySection": "신원 및 별칭",
+  "host.detail.editAlias": "호스트 별칭 수정",
+  "host.detail.aliasResetHint": "비워 두면 호스트의 기본 이름으로 돌아갑니다.",
   "host.detail.aliasLabel": "로컬 별칭",
   "host.detail.aliasPlaceholder": "예: 작업실 Mac, 사무실 Linux",
   "host.detail.aliasSaved": "별칭이 저장되었습니다",
@@ -7374,6 +7379,11 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "host.detail.routeStatusRejected": "거부됨",
   "host.detail.routeStatusUntested": "테스트 안 함",
   "host.detail.routeMissing": "주소 없음",
+  "host.detail.lanNotGranted": "권한 없음",
+  "host.detail.lanOff": "호스트에서 꺼짐",
+  "host.detail.lanPair": "호스트에서 LAN 연결을 허용한 다음 새 초대로 이 기기를 다시 페어링하세요.",
+  "host.detail.lanRefresh": "호스트에서 LAN 연결을 허용했는지 확인한 후 모든 경로를 테스트해 주소를 새로 고치세요.",
+  "host.detail.lanUnreachable": "두 기기가 같은 네트워크에서 서로 통신할 수 있는지 확인한 후 경로를 다시 테스트하세요.",
   "host.detail.addTailscale":
     "두 기기를 같은 Tailscale 네트워크에 연결하세요. 호스트에서 Tailscale HTTPS를 켜고 승인된 기기에서 권한을 확인한 후 경로를 다시 테스트하세요.",
   "host.detail.allowTailscale": "다시 페어링하지 않고 이 호스트의 Tailscale HTTPS 주소를 기기와 공유합니다.",
@@ -11419,6 +11429,20 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "cloudAccount.directoryFailed": "디렉터리를 업데이트하지 못했습니다. 이전 정보를 표시합니다.",
   "cloudAccount.hostOnline": "온라인",
   "cloudAccount.hostOffline": "오프라인",
+  "cloudAccount.setupNeeded": "설정 필요",
+  "cloudAccount.setupOther":
+    "해당 컴퓨터의 설정 → Ramulus 계정에서 네트워크 간 접근을 허용한 후 여기에서 다시 확인하세요.",
+  "cloudAccount.setupLinux": "Linux 포터블 버전은 설치 폴더에서 아래 명령을 실행하고 내 Ramulus 계정을 선택하세요.",
+  "cloudAccount.wakeOther": "해당 컴퓨터에서 Ramulus를 시작하고 다시 확인하세요.",
+  "cloudAccount.checkHost": "다시 확인",
+  "cloudAccount.checkingHost": "확인 중…",
+  "cloudAccount.checkNamed": "{name} 연결 확인",
+  "cloudAccount.readyToConnect": "이제 {name}에 연결할 수 있습니다.",
+  "cloudAccount.routePending": "설정이 완료되었습니다. 계정에 연결 정보가 표시될 때까지 잠시 후 다시 확인하세요.",
+  "cloudAccount.deviceReview": "다른 컴퓨터에서 직접 요청한 로그인만 두 코드가 일치하는지 확인한 후 승인하세요.",
+  "cloudAccount.deviceSignIn": "여기에서 로그인한 후 다른 컴퓨터의 요청을 확인하세요.",
+  "cloudAccount.deviceDenied": "기기 로그인을 거부했습니다.",
+  "cloudAccount.deviceRetry": "승인 상태를 확인하지 못했습니다. 재시도 중…",
   "cloudAccount.hostConnected": "연결됨",
   "cloudAccount.hostConnect": "연결",
   "cloudAccount.hostConnecting": "연결 중…",
