@@ -572,6 +572,41 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     expect(await read()).toBe("first");
   });
 
+  it("ignores a late device approval after cancellation without replacing the new sign-in", async () => {
+    const adapter = createControlledAdapter("codex");
+    const approvals: (() => void)[] = [];
+    let cancellations = 0;
+    adapter.auth = {
+      startProtocolLogin: async () => ({
+        browserUrl: null,
+        deviceCode: { verificationUrl: "https://example.invalid/device", userCode: "TEST-0000", expiresAt: null },
+        completed: new Promise((resolve) => {
+          approvals.push(() => resolve({ success: true, error: null }));
+        }),
+        cancel: async () => {
+          cancellations++;
+        },
+      }),
+    };
+    const { host } = await startFixture({ adapter });
+    const auth = host.authService;
+    const start = () => auth.start({ executor: "codex", methodId: "chatgpt_device_code" });
+    const first = await start();
+    await auth.cancel(first.id);
+    const second = await start();
+    expect(second.id).not.toBe(first.id);
+    approvals[0]!();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(auth.get(first.id)).toMatchObject({ state: "cancelled", deviceCode: null, detectedAssist: null });
+    expect(auth.pending("codex")).toMatchObject({ id: second.id, state: "awaiting_device_code" });
+    await auth.cancel(first.id);
+    expect(cancellations).toBe(1);
+    expect(auth.pending("codex")?.id).toBe(second.id);
+    await auth.cancel(second.id);
+    expect(cancellations).toBe(2);
+    expect(auth.pending("codex")).toBeNull();
+  });
+
   it("enforces manage_auth on remote devices, single-flight auth sessions, and SSRF-hardened loopback callback relay", async () => {
     let cancellations = 0;
     let relayedQuery: string | null = null;

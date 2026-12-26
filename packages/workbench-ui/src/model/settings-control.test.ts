@@ -305,6 +305,41 @@ it("does not prompt or change an OS permission during preview and reports an exp
   });
   expect(openSettings).toHaveBeenCalledExactlyOnceWith("microphone");
 });
+it("checks the OS grant again after the prompt and invalidates an earlier permission preview", async () => {
+  const { api, call, confirm, authorize } = setup(null);
+  let status = "not_determined";
+  const inspect = async () => ({ permissions: [{ id: "camera", status, canRequest: true }] });
+  const request = vi.fn(async () => {
+    status = "granted";
+    return { triggered: true };
+  });
+  Object.assign(api.platform, { systemPermissions: { inspect, request } });
+  const q: SettingsQuery = {
+    target: "x",
+    action: "manage",
+    operation: { kind: "permission", id: "camera", action: "request" },
+    items: [],
+  };
+  const preview = await call(q);
+  expect(preview.result).toBe("preview");
+  const commit = () => call({ ...q, version: preview.version }, "op");
+  confirm.mockResolvedValueOnce(false);
+  expect((await commit()).result).toBe("cancelled");
+  authorize.mockResolvedValueOnce(false);
+  expect((await commit()).result).toBe("human_only");
+  expect(request).not.toHaveBeenCalled();
+  expect(await commit()).toMatchObject({
+    result: "applied",
+    persistence: "handoff",
+    resources: [{ id: "camera", value: "granted" }],
+  });
+  expect((await commit()).result).toBe("command_conflict");
+  expect(request).toHaveBeenCalledExactlyOnceWith("camera");
+  expect(await call({ ...q, operation: { kind: "permissions" } })).toMatchObject({
+    result: "read",
+    resources: [{ id: "camera", value: "granted" }],
+  });
+});
 it("distinguishes saved desktop values from OS registration and a locked channel", async () => {
   const { api, call, confirm } = setup(null);
   const prefs = {

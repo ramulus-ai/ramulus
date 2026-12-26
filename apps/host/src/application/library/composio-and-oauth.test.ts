@@ -675,6 +675,55 @@ describe("ComposioService lifecycle, SecretVault encryption, Connect Links, and 
     }
   });
 
+  it("rejects duplicate callbacks and never publishes a token returned after cancellation", async () => {
+    const { host, cleanup } = makeIsolatedHost("connector-cancel-");
+    const response = deferred<Response>();
+    let exchanges = 0;
+    const service = new McpOAuthService(host.repo, host.vault, undefined, {}, undefined, async (url) => {
+      if (String(url).endsWith("/register")) return Response.json({ client_id: "fixture-client" });
+      exchanges++;
+      // Model a provider that finishes the exchange even after the caller aborts.
+      return response.promise;
+    });
+    const bind = vi.fn();
+    const connector = new ComposioService({
+      repo: host.repo,
+      vault: host.vault,
+      hostId: host.hostId,
+      mcpOAuth: service,
+      mcpHealth: host.mcpHealth,
+      bindToCompanion: bind,
+    });
+    const discovery = vi.spyOn(service, "discoverMetadata").mockResolvedValue({
+      authorizationEndpoint: "https://example.invalid/auth",
+      tokenEndpoint: "https://example.invalid/token",
+      registrationEndpoint: "https://example.invalid/register",
+    });
+    try {
+      const flow = await connector.connectOAuth();
+      const url = new URL(flow.redirectUri);
+      url.searchParams.set("code", "example");
+      url.searchParams.set("state", flow.state);
+      const callback = () => fetch(url, { signal: AbortSignal.timeout(5000) });
+      const pending = callback();
+      await vi.waitFor(() => expect(exchanges).toBe(1));
+      expect((await callback()).status).toBe(410);
+      expect(service.cancelSignIn(flow.entryId, flow.flowId!)).toBe(true);
+      response.resolve(Response.json({ access_token: "late-token", expires_in: 3600 }));
+      expect((await pending).status).toBe(410);
+      expect(service.signInStatus(flow.entryId, flow.flowId!)?.state).toBe("cancelled");
+      expect(exchanges).toBe(1);
+      expect(service.listAccounts(flow.entryId)).toEqual([]);
+      expect(connector.findEntry()).toBeNull();
+      expect(bind).not.toHaveBeenCalled();
+    } finally {
+      response.resolve(new Response(null, { status: 503 }));
+      discovery.mockRestore();
+      service.closeAll();
+      await cleanup();
+    }
+  });
+
   it("renews a rejected OAuth token once and distinguishes a temporary outage from revoked access", async () => {
     const { host, cleanup } = makeIsolatedHost("connector-recovery-");
     let mode = "renew";
