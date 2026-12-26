@@ -467,3 +467,13 @@ Camera settings show the negotiated frame rate when available. A device limited 
 The project shelf shows covers and durations. The editor keeps a single preview above independent video, zoom, camera and caption lanes. Select a lane to change tools, drag the edges of clip and zoom intervals, or drag the camera in the canvas. The background inspector separates installed wallpapers, 36 built-in backgrounds, solid colors and image imports. Browse sources without changing the canvas. The album menu reaches collections beyond the visible tabs. Favorites and random selection work across wallpaper and built-in collections.
 
 The editor shows a continuous waveform when audio samples are available. A continuous drag on a trim handle, zoom interval or inspector slider updates the preview live and takes one undo step. The desktop area picker shares geometry with the Workbench through `@ramulus/workbench-ui/studio-region`.
+
+## Receiving settings commands
+
+An online local Workbench can receive a targeted settings request using the SDK. It validates the batch against its layout and platform, preserves existing window sharing rules and reports effective values including accessibility overrides. A new photo or an Agent change that may sync requires confirmation in this window. The most recent reversible scalar preference change has a short-lived undo record bound to the actor and window. The record expires on reload or a subsequent revision.
+
+The access section in Sync & data shows the active window ID. The local Host is selected initially when available. A paired Host requires a live `operate` grant and a choice in this window. Switching, disabling or losing the binding stops delivery. The choice stays in memory, separate from preference sync and backup. The window reviews every remote change, checks the version after confirmation and requests a final authorization before applying it.
+
+Local operators can request a sign-in handoff, browser push registration or a test notification. The receiving window confirms each action and checks the signed-in account again. Browser subscription keys stay in the browser and account service. The CLI receives a temporary reference and a dispatch count. A saved registration or accepted dispatch does not establish device delivery.
+
+Cloud previews and opaque references are scoped to the signed-in session, owner and origin. Reauthentication invalidates previous confirmations. Connector reconnects wait for the matching login flow before checking the active account. Switching to an API key cancels the pending flow first.

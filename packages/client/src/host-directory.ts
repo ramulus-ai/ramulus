@@ -3305,6 +3305,14 @@ export function createHostDirectoryStore(
     });
   }
 
+  function onSameHost(entry: Entry, id: string) {
+    if (!id.includes("~")) return id;
+    const ref = route(id);
+    if (ref.entry !== entry)
+      throw new HostRequestError(400, "cross_host_resource", "Resources belong to different Hosts");
+    return ref.value;
+  }
+
   function routeMaybeScoped(id: string | undefined) {
     if (id?.includes("~")) return route(id);
     const target = primaryEntry();
@@ -6401,6 +6409,83 @@ export function createHostDirectoryStore(
       }
       return target.store.client.recommendCapabilityRouting(options, signal);
     },
+    async resolveLaunch(workspaceId, executor, surface, options) {
+      const { entry, source, value } = route(workspaceId);
+      if (!entry.store.client.resolveLaunch)
+        throw new HostRequestError(404, "unsupported", "Launch resolution unavailable");
+      const input = options?.fromAgent ? { ...options, fromAgent: onSameHost(entry, options.fromAgent) } : options;
+      const result = await entry.store.client.resolveLaunch(value, onSameHost(entry, executor), surface, input);
+      return { ...result, workspaceId: scoped(source, result.workspaceId), executor: scoped(source, result.executor) };
+    },
+    async agentIdentity(agentId, request, signal) {
+      const { entry, source, value } = route(agentId);
+      if (!entry.store.client.agentIdentity)
+        throw new HostRequestError(404, "unsupported", "Session identity unavailable");
+      // Account references use Host-local IDs, as in scopeAgent. Only session and executor IDs are directory resources.
+      const result = await entry.store.client.agentIdentity(value, request, signal);
+      return {
+        ...result,
+        agentId: scoped(source, result.agentId),
+        workspaceId: scoped(source, result.workspaceId),
+        executor: scoped(source, result.executor),
+      };
+    },
+    async agentConfig(agentId, signal) {
+      const { entry, source, value } = route(agentId);
+      if (!entry.store.client.agentConfig)
+        throw new HostRequestError(404, "unsupported", "Session configuration unavailable");
+      const result = await entry.store.client.agentConfig(value, signal);
+      const id = (s: string) => scoped(source, s);
+      const turn = result.observedTurn,
+        pending = result.pendingSwitch;
+      return {
+        ...result,
+        agentId: id(result.agentId),
+        workspaceId: id(result.workspaceId),
+        executor: id(result.executor),
+        ...(turn ? { observedTurn: { ...turn, id: id(turn.id), executor: turn.executor && id(turn.executor) } } : {}),
+        ...(pending
+          ? { pendingSwitch: { ...pending, fromExecutor: id(pending.fromExecutor), itemId: id(pending.itemId) } }
+          : {}),
+      };
+    },
+    async libraryConsumers(entryId, signal) {
+      const { entry, value } = routeLibraryEntry(entryId);
+      if (!entry.store.client.libraryConsumers)
+        throw new HostRequestError(404, "unsupported", "Library consumer data unavailable");
+      const source = sourceId(entry.store.getState(), entry.binding);
+      const id = (s: string) => (source ? scoped(source, s) : s);
+      const result = await entry.store.client.libraryConsumers(value, signal);
+      return {
+        ...result,
+        entryId: id(result.entryId),
+        sessions: result.sessions.map((s) => ({
+          ...s,
+          agentId: id(s.agentId),
+          workspaceId: id(s.workspaceId),
+          executor: id(s.executor),
+        })),
+        companions: result.companions.map((c) => ({ ...c, companionId: id(c.companionId) })),
+        schedules: result.schedules.map((p) => ({ ...p, id: id(p.id) })),
+      };
+    },
+    async libraryResolution(workspaceId, executor, agentId, signal) {
+      const { entry, source, value } = route(workspaceId);
+      if (!entry.store.client.libraryResolution)
+        throw new HostRequestError(404, "unsupported", "Library resolution unavailable");
+      const result = await entry.store.client.libraryResolution(
+        value,
+        onSameHost(entry, executor),
+        agentId && onSameHost(entry, agentId),
+        signal,
+      );
+      return {
+        ...result,
+        workspaceId: scoped(source, result.workspaceId),
+        executor: scoped(source, result.executor),
+        entries: scopeLibraryItems(entry, result.entries),
+      };
+    },
     async libraryEffective(workspaceId, executor, signal) {
       const resource = resolve(workspaceId);
       if (!resource.entry.store.client.libraryEffective) {
@@ -7036,6 +7121,17 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryGlobalFiles(signal);
     },
+    async libraryGlobalFileChange(executor, change, signal) {
+      const target = executor.includes("~") ? route(executor).entry : libraryOwner([]);
+      if (!target.store.client.libraryGlobalFileChange)
+        throw new HostRequestError(
+          404,
+          "global_files_unavailable",
+          "Global native Agent files are unavailable on this Host",
+        );
+      const result = await target.store.client.libraryGlobalFileChange(onSameHost(target, executor), change, signal);
+      return { ...result, before: { ...result.before, executor }, after: { ...result.after, executor } };
+    },
     async libraryGlobalFileRead(executor, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
@@ -7199,6 +7295,18 @@ export function createHostDirectoryStore(
       }
       return target.store.client.libraryMcpPreinstall(value, signal);
     },
+    async libraryMcpOAuthStatus(entryId, flowId, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.libraryMcpOAuthStatus)
+        throw new HostRequestError(404, "mcp_oauth_unavailable", "MCP OAuth is unavailable on this Host");
+      return target.store.client.libraryMcpOAuthStatus(value, flowId, signal);
+    },
+    async libraryMcpOAuthCancel(entryId, flowId) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.libraryMcpOAuthCancel)
+        throw new HostRequestError(404, "mcp_oauth_unavailable", "MCP OAuth is unavailable on this Host");
+      return target.store.client.libraryMcpOAuthCancel(value, flowId);
+    },
     async libraryMcpOAuthStart(entryId, label, signal) {
       const { entry: target, value } = routeLibraryEntry(entryId);
       if (!target.store.client.libraryMcpOAuthStart) {
@@ -7288,6 +7396,13 @@ export function createHostDirectoryStore(
       }
       return { ...(await target.store.client.librarySkillFileRead(value, path, signal)), entryId };
     },
+    async librarySkillFileChange(entryId, change, signal) {
+      const { entry: target, value } = routeLibraryEntry(entryId);
+      if (!target.store.client.librarySkillFileChange) {
+        throw new HostRequestError(404, "skill_files_unavailable", "Reviewed Skill edits are unavailable on this Host");
+      }
+      return { ...(await target.store.client.librarySkillFileChange(value, change, signal)), entryId };
+    },
     async librarySkillFileWrite(entryId, input, signal) {
       const { entry: target, value } = routeLibraryEntry(entryId);
       if (!target.store.client.librarySkillFileWrite) {
@@ -7353,6 +7468,23 @@ export function createHostDirectoryStore(
         );
       }
       return target.store.client.libraryProjectImportOwn(workspaceId, input, signal);
+    },
+    async libraryPluginChange(change, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.libraryPluginChange)
+        throw new HostRequestError(404, "plugins_unavailable", "Reviewed plugin changes are unavailable on this Host");
+      const source = sourceId(target.store.getState(), target.binding);
+      const result = await target.store.client.libraryPluginChange(change, signal);
+      if (!source) return result;
+      return {
+        ...result,
+        changes: result.changes.map((c) => ({
+          ...c,
+          id: c.id && scoped(source, c.id),
+          targets: c.targets.map((t) => ({ ...t, workspaceId: t.workspaceId && scoped(source, t.workspaceId) })),
+        })),
+      };
     },
     async libraryPlugins(signal) {
       const target = activePrimaryEntry();
@@ -8333,6 +8465,30 @@ export function createHostDirectoryStore(
         throw new HostRequestError(404, "usage_unavailable", "Usage analytics are unavailable on this Host");
       }
       return target.store.client.updateUsageBudget(config, signal);
+    },
+    async previewChats(input, signal) {
+      const routed = input.workspaceId ? route(input.workspaceId) : null;
+      const target = routed ? routed.entry : activePrimaryEntry();
+      if (!target?.store.client.previewChats)
+        throw new HostRequestError(404, "import_unavailable", "Chat import review is unavailable");
+      const result = await target.store.client.previewChats(
+        routed ? { ...input, workspaceId: routed.value } : input,
+        signal,
+      );
+      const src = routed ? routed.source : sourceId(target.store.getState(), target.binding);
+      return { ...result, workspaceId: src ? scoped(src, result.workspaceId) : result.workspaceId };
+    },
+    async previewBackup(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.previewBackup)
+        throw new HostRequestError(404, "backup_unavailable", "Backup preview is unavailable");
+      return target.store.client.previewBackup(input, signal);
+    },
+    async restoreReviewed(input, version, signal) {
+      const target = activePrimaryEntry();
+      if (!target?.store.client.restoreReviewed)
+        throw new HostRequestError(404, "backup_unavailable", "Reviewed restore is unavailable");
+      return target.store.client.restoreReviewed(input, version, signal);
     },
     async importChats(input, signal) {
       const routed = input.workspaceId ? route(input.workspaceId) : null;

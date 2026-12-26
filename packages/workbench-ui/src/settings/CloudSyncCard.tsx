@@ -73,6 +73,12 @@ export function CloudSyncCard({ cloudClient: injectedClient, kdfIterationsOverri
     accountId ? loadLocalSyncState(accountId, syncStateOptions) : loadLocalSyncState("_anon", syncStateOptions),
   );
   const [showDeferred, setShowDeferred] = useState(false);
+  useEffect(() => {
+    if (!accountId) return;
+    const refresh = () => setLocalState(loadLocalSyncState(accountId, syncStateOptions));
+    window.addEventListener("ramulus:cloud-settings", refresh);
+    return () => window.removeEventListener("ramulus:cloud-settings", refresh);
+  }, [accountId, syncStateOptions]);
   const activeConflicts = localState.pendingConflicts.filter((item) => localState.enabledNamespaces[item.namespace]);
   const pendingConflicts: PendingCloudConflict[] = activeConflicts
     .filter((item) => !item.deferredAt || showDeferred)

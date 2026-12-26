@@ -276,3 +276,15 @@ The SDK requests the optional `cursorEffects` response format for Studio and cam
 Use `client.studio(workspaceId, request, signal)` for local projects and `client.studioCamera` to attach a separate WebM camera take. The directory resolves the workspace, target and optional Agent on one Host. After a lost response, read the project before retrying. `studioAssets`, `studioImportAsset` and `studioDeleteAsset` manage the Host-level Studio material library. File preview tickets serve both workspace-relative source media and scoped `.ramulus-studio/...` generated media.
 
 Use `client.studioWallpaper(workspaceId, projectId, file, signal)` to upload a selected raster file. The result contains its scoped Studio media path.
+
+## Settings and configuration reads
+
+`settingsTargets`, `settingsQuery` and `watchSettings` support discovery, previews and private delivery to an online window. Submit changes through `command("settings.apply", …)` and retain the receipt. Reconnect with a new target and re-read before another change. Use `agentConfig`, `resolveLaunch` and `libraryResolution` for session configuration, launch preferences and scoped assignment metadata. Check method and Host support before relying on these operations.
+
+Use `agentIdentity` and `libraryConsumers` for operator inspection. The directory scopes session, workspace and executor IDs to the owning Host and rejects mixed launch and comparison requests. Use that Host's client for local account references and window connections. `libraryPluginChange` without a version previews the affected entries. `libraryMcpOAuthStatus` reads one flow without starting another. `previewChats` and `previewBackup` perform server-side validation. Pass the reviewed version to `restoreReviewed`. If a method is unavailable, keep the draft and report the capability gap.
+
+On the selected Host, `bindings.review` accepts a resolution request or a proposed binding or pool change. Omit the version to inspect its impact. Send the same proposal with the returned version to commit. A stale version requires another review. Native sign-in status and cancellation use the original `agentAuth` session ID.
+
+Connector calls preserve the distinction between omitted targets and an explicit empty array. Match login results to both the entry and flow. Treat an absent native switch or logout `readback` as unknown. Use the returned member IDs to reconcile leases after an account pool update.
+
+The optional `librarySkillFileChange` method routes a reviewed edit to the Host that owns the Skill and preserves the qualified entry ID. If the Host lacks support, surface the error and keep the file intact. Never retry a conditional change through a legacy unconditional write or delete.

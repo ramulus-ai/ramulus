@@ -118,7 +118,7 @@ export function usePrefersReducedMotion(active = true): boolean {
 
 const REDUCED_TRANSPARENCY_QUERY = "(prefers-reduced-transparency: reduce)";
 
-function readReducedTransparency(): boolean {
+export function readReducedTransparency(): boolean {
   return (
     !!globalThis.matchMedia?.(REDUCED_TRANSPARENCY_QUERY)?.matches ||
     document.documentElement.dataset.nativeReducedTransparency === "true"

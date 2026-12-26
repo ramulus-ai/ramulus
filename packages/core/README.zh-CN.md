@@ -214,3 +214,15 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 预览与渲染共用视频工作室的构图、背景和连续运镜参数。可选的焦点终点坐标用于在运镜区间内平移。
 
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
+
+## 配置契约
+
+`settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
+
+操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
+
+`AccountChange` 区分查询解析与复核后的绑定或账号池修改。`AccountImpact` 报告影响范围、回退绑定与已有租约引用。版本关联提案、Host 和相关记录。`selectExecutorBinding` 依次检查工作区、项目与执行器绑定。启动时会话覆盖优先。
+
+用 `agentPreferenceOperation` 判断动作能否进入 Host 实时授权检查。`ComposioOAuthInput` 与 `ComposioApiKeyInput` 共享分配校验。`AccountReadback` 区分已确认、不匹配和未知的原生结果。`AccountImpact` 分别列出身份、启动参数和活跃租约的影响。
+
+`SkillFileChange` 通过 `expectedHash` 区分预览（省略）、新建（写入时传 `null`）以及覆盖或删除（传入已复核的哈希）。`SkillFileResult` 返回变更前后的哈希、字节数和结果，省略文件正文。

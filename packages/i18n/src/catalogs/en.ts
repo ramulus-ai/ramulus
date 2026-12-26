@@ -6767,6 +6767,13 @@ export const en: Record<keyof typeof zhCN, string> = {
 
   "set.editor": "Code & tools",
   "set.rootSub.editor": "Code editor, diff view, terminal and built-in browser",
+  "set.control.section": "CLI and Agent access to settings",
+  "set.control.allow": "Allow {host} to adjust this window?",
+  "set.control.review":
+    "This Host can read appearance and editing preferences. Confirm remote changes here. Reopening the window ends remote access. Sync settings stay unchanged.",
+  "set.control.active": "Connected · Window {id}",
+  "set.control.waiting": "Waiting for connection",
+  "set.control.off": "Access off",
   "set.sync.section": "Cross-device sync",
   "set.sync.shareBothWays":
     "Share portable settings with {host} in both directions? Other clients using this Host will receive your changes.",
@@ -12279,6 +12286,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "File change inspection, directory dispatch & Host-managed terminals",
   "builtin.skill.ramulus-history.title": "History search",
   "builtin.skill.ramulus-history.desc": "Read-only full-text search across past conversations in authorized workspaces",
+  "builtin.skill.ramulus-settings.title": "Workbench settings",
+  "builtin.skill.ramulus-settings.desc": "Check and adjust appearance, editor preferences and conversation settings",
   "builtin.skill.ramulus-library.title": "Library packages",
   "builtin.skill.ramulus-library.desc": "Inspect, validate, export & import Skills, Profiles and Suites",
   "builtin.skill.ramulus-core.title": "Core CLI & links",

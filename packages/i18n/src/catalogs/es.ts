@@ -6901,6 +6901,13 @@ export const es: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "En esta vista se aplican los atajos globales.",
   "set.editor": "Código y herramientas",
   "set.rootSub.editor": "Editor de código, vista de diffs, Terminal y Navegador integrado",
+  "set.control.section": "Acceso de la CLI y los agentes",
+  "set.control.allow": "¿Permitir que {host} ajuste esta ventana?",
+  "set.control.review":
+    "El Host podrá consultar las preferencias de apariencia y edición. Confirma los cambios remotos aquí. Al volver a abrir la ventana caduca el acceso remoto. La sincronización no cambia.",
+  "set.control.active": "Conectado · Ventana {id}",
+  "set.control.waiting": "Esperando conexión",
+  "set.control.off": "Sin acceso",
   "set.sync.section": "Sincronización entre dispositivos",
   "set.sync.shareBothWays":
     "¿Sincronizar las preferencias portátiles en ambos sentidos con {host}? Los demás clientes de este Host recibirán tus cambios.",
@@ -12439,6 +12446,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "Inspección de cambios, despacho por directorio y terminales del Host",
   "builtin.skill.ramulus-history.title": "Búsqueda en historial",
   "builtin.skill.ramulus-history.desc": "Búsqueda de texto completo de solo lectura en conversaciones anteriores",
+  "builtin.skill.ramulus-settings.title": "Ajustes del entorno",
+  "builtin.skill.ramulus-settings.desc": "Consulta y ajusta la apariencia, el editor y las conversaciones",
   "builtin.skill.ramulus-library.title": "Paquetes de Biblioteca",
   "builtin.skill.ramulus-library.desc": "Inspeccionar, validar, exportar e importar Skills, Perfiles y Suites",
   "builtin.skill.ramulus-core.title": "CLI y enlaces base",

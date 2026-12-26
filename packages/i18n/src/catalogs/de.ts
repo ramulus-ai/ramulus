@@ -6931,6 +6931,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "keys.cheatsheet.emptyContext": "In dieser Ansicht gelten globale Tastenkürzel.",
   "set.editor": "Code & Werkzeuge",
   "set.rootSub.editor": "Code-Editor, Diff-Ansicht, Terminal und integrierter Browser",
+  "set.control.section": "Einstellungszugriff für CLI und Agenten",
+  "set.control.allow": "Darf {host} dieses Fenster anpassen?",
+  "set.control.review":
+    "Der Host kann Anzeige- und Editoroptionen lesen. Bestätige Änderungen hier. Beim erneuten Öffnen endet der Fernzugriff. Die Synchronisierung bleibt unverändert.",
+  "set.control.active": "Verbunden · Fenster {id}",
+  "set.control.waiting": "Verbindung ausstehend",
+  "set.control.off": "Zugriff aus",
   "set.sync.section": "Geräteübergreifende Synchronisierung",
   "set.sync.shareBothWays":
     "Übertragbare Einstellungen mit {host} in beide Richtungen synchronisieren? Andere Clients dieses Hosts erhalten deine Änderungen.",
@@ -12463,6 +12470,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "builtin.skill.ramulus-workspace-ops.desc": "Dateiänderungen prüfen und Host-verwaltete Terminals nutzen",
   "builtin.skill.ramulus-history.title": "Verlaufssuche",
   "builtin.skill.ramulus-history.desc": "Schreibgeschützte Volltextsuche in früheren Unterhaltungen",
+  "builtin.skill.ramulus-settings.title": "Arbeitsbereich einstellen",
+  "builtin.skill.ramulus-settings.desc": "Darstellung, Editor und Unterhaltungen prüfen und anpassen",
   "builtin.skill.ramulus-library.title": "Bibliothekspakete",
   "builtin.skill.ramulus-library.desc": "Skills, Profile und Suites prüfen, exportieren und importieren",
   "builtin.skill.ramulus-core.title": "Kern-CLI & Links",
