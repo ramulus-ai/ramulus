@@ -2580,6 +2580,7 @@ describe("Conversation stream surface", () => {
     };
 
     let diffAttempts = 0;
+    let finishRetry!: () => void;
     const loadItemDetail = vi.fn(async (itemId: string, _signal?: AbortSignal) => {
       if (itemId === "i-cmp-diff" && diffAttempts === 0) {
         diffAttempts++;
@@ -2587,6 +2588,9 @@ describe("Conversation stream surface", () => {
       }
       if (itemId === "i-cmp-diff") {
         diffAttempts++;
+        await new Promise<void>((resolve) => {
+          finishRetry = resolve;
+        });
       }
     });
 
@@ -2667,6 +2671,12 @@ describe("Conversation stream surface", () => {
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     fireEvent.click(retryBtn);
     await waitFor(() => expect(diffAttempts).toBe(2));
+    const loading = screen.getByRole("button", { name: i18n.t("thread.loadingOutput") });
+    expect(loading.getAttribute("aria-busy")).toBe("true");
+    expect(loading.querySelector(".spin")).toBeTruthy();
+    expect(loading.textContent).not.toContain(i18n.t("thread.loadingOutput"));
+    finishRetry();
+    await waitFor(() => expect(screen.queryByRole("button", { name: i18n.t("thread.loadingOutput") })).toBeNull());
 
     const hydratedDiffItem: Item = {
       ...compactDiffItem,

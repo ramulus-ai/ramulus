@@ -405,7 +405,8 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
   }, [facets?.byHost, facets?.total, hostSources, hostStates, localHost]);
 
   const totalCount = facets?.byTime.all ?? facets?.total;
-  const formatCount = (n: number | undefined): string => (n !== undefined ? String(n) : "…");
+  const countMeta = (count: number | undefined) =>
+    count === undefined ? {} : { meta: String(count), metaMuted: count === 0 };
 
   const projectFacets = facets?.byProject ?? [];
   const workspaceFacets = facets?.byWorkspace ?? [];
@@ -424,8 +425,7 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
                 key={b}
                 icon={ic}
                 title={t(HISTORY_BUCKET_LABELS[b])}
-                meta={formatCount(count)}
-                metaMuted={count === 0}
+                {...countMeta(count)}
                 current={bucket === b}
                 onOpen={() => {
                   setBucket(b);
@@ -439,8 +439,7 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
             <StaticRow
               icon="tree"
               title={t("history.allProjects")}
-              meta={formatCount(totalCount)}
-              metaMuted={totalCount === 0}
+              {...countMeta(totalCount)}
               current={projectId === null}
               onOpen={() => {
                 setProjectId(null);
@@ -481,8 +480,7 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
             <StaticRow
               icon="folder"
               title={t("history.allWorkspaces")}
-              meta={formatCount(totalCount)}
-              metaMuted={totalCount === 0}
+              {...countMeta(totalCount)}
               current={workspaceId === null}
               onOpen={() => {
                 setWorkspaceId(null);
@@ -528,8 +526,7 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
             <StaticRow
               icon="agent"
               title={t("history.allAgents")}
-              meta={formatCount(totalCount)}
-              metaMuted={totalCount === 0}
+              {...countMeta(totalCount)}
               current={executor === null}
               onOpen={() => {
                 setExecutor(null);
@@ -596,8 +593,7 @@ export function HistoryBody({ onSelectMobileFilter }: { onSelectMobileFilter?: (
         <StaticRow
           icon="server"
           title={t("history.allHosts")}
-          meta={formatCount(totalCount)}
-          metaMuted={totalCount === 0}
+          {...countMeta(totalCount)}
           cls="sb-source-row"
           current={hostId === "all"}
           onOpen={() => {

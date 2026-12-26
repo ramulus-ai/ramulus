@@ -1,6 +1,7 @@
 // High-performance virtualized PDF viewer with HTTP Range streaming, continuous & single-page modes,
 // LRU rendered page bitmap cache with zero-spinner progressive zoom/resize, smooth trackpad pinch preview,
 // concurrency-bounded priority render & thumbnail queues, deferred TextLayer, CSS.highlights search, and paper tint.
+
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   GlobalWorkerOptions,
@@ -12,6 +13,7 @@ import {
   TextLayer,
 } from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "pdfjs-dist/web/pdf_viewer.css";
 import {
   type CSSProperties,
@@ -1110,13 +1112,17 @@ function PdfReader({
             />
           </label>
           <span className="preview-meta num">
-            {searching
-              ? t("preview.searching")
-              : searchQuery.trim()
-                ? searchMatches.length
-                  ? t("preview.pdfMatches", { current: searchIdx + 1, total: searchMatches.length })
-                  : t("right.noMatch")
-                : ""}
+            {searching ? (
+              <SurfacePending variant="inline" labelKey="preview.searching" />
+            ) : searchQuery.trim() ? (
+              searchMatches.length ? (
+                t("preview.pdfMatches", { current: searchIdx + 1, total: searchMatches.length })
+              ) : (
+                t("right.noMatch")
+              )
+            ) : (
+              ""
+            )}
           </span>
           <button
             type="button"

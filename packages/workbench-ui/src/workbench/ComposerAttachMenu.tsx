@@ -6,6 +6,7 @@ import { Icon, type IconName, Kbd } from "../icons.tsx";
 import { ShellContext, useFormTier } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import type { Overlays } from "../ui/overlays.tsx";
+import { LoadingDots } from "../ui/SurfacePending.tsx";
 import { useSlashCommands } from "./use-slash-commands.ts";
 
 export interface AttachMenuAction {
@@ -16,6 +17,7 @@ export interface AttachMenuAction {
   hasPopup?: "dialog" | "menu";
   kbd?: string | undefined;
   disabled?: boolean | string;
+  pending?: boolean;
   run: () => void;
 }
 
@@ -88,7 +90,7 @@ function GoalInsertMenu({
     : loading
       ? [
           ...props.insert,
-          { id: "commands-loading", label: t("composer.trigger.syncing"), icon: "term", disabled: true, run: () => {} },
+          { id: "commands-loading", label: t("composer.trigger.syncing"), icon: "term", pending: true, run: () => {} },
         ]
       : probeError
         ? [...props.insert, { id: "commands-retry", label: t("goal.retryCommands"), icon: "reload", run: forceRefresh }]
@@ -150,7 +152,7 @@ export function ComposerAttachMenu({ attachments, insert, settings = [], close }
   return (
     <div ref={rootRef} className="att-view" tabIndex={-1}>
       {actions.map((item) => {
-        const disabled = Boolean(item.disabled);
+        const disabled = Boolean(item.disabled || item.pending);
         const reason = typeof item.disabled === "string" ? item.disabled : undefined;
         return (
           <button
@@ -163,6 +165,7 @@ export function ComposerAttachMenu({ attachments, insert, settings = [], close }
             aria-haspopup={item.hasPopup}
             disabled={disabled}
             aria-disabled={disabled || undefined}
+            aria-busy={item.pending}
             data-attach-act={item.id}
             data-shortcut={item.kbd}
             title={reason}
@@ -174,7 +177,7 @@ export function ComposerAttachMenu({ attachments, insert, settings = [], close }
           >
             <Icon name={item.icon} cls="sm" />
             <span className="ot">
-              <b>{item.label}</b>
+              {item.pending ? <LoadingDots /> : <b>{item.label}</b>}
               {item.detail && !disabled ? <small>{item.detail}</small> : null}
             </span>
             {item.kbd ? <Kbd k={item.kbd} /> : null}

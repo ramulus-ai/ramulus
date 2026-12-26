@@ -46,6 +46,7 @@ import { openExternalUrl } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { getDefaultDeviceName } from "../../shell/environment.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
 import type { SettingPageId } from "../registry.ts";
 import { AccountSecurityPanel, CloudLinkedProvidersSection, CloudSessionsSection } from "./AccountSecurityPanel.tsx";
@@ -117,7 +118,10 @@ export function RamulusAccountCard({
   const [session, setSession] = useState<CloudSessionTokens | null>(() => loadStoredCloudSession());
   const [providers, setProviders] = useState<CloudProvidersDiscovery | null>(null);
   const [hosts, setHosts] = useState<CloudHostDirectoryEntry[]>(() => [...acct.hosts]);
-  const [loadingHosts, setLoadingHosts] = useState(false);
+  const [loadingHosts, setLoadingHosts] = useState(Boolean(session || hostStatus?.bound));
+  const refreshingHosts = loadingHosts || acct.loadingHosts;
+  const waitingForHosts = hosts.length === 0 && refreshingHosts;
+  const hostsUnavailable = hosts.length === 0 && Boolean(acct.lastHostsError);
 
   // Email 6-digit OTP inline state
   const [showEmailForm, setShowEmailForm] = useState(false);
@@ -228,6 +232,7 @@ export function RamulusAccountCard({
   const loadDirectoryHosts = useCallback(async () => {
     if (!session && !hostStatus?.bound) {
       setHosts([]);
+      setLoadingHosts(false);
       return;
     }
     setLoadingHosts(true);
@@ -971,7 +976,11 @@ export function RamulusAccountCard({
                 </span>
                 <span className="rm-acct-quick-copy">
                   <b>{t(isRemoteOnly ? "set.myHosts" : "set.host")}</b>
-                  <small>{t("cloudAccount.quickHostsCount", { count: hosts.length })}</small>
+                  {waitingForHosts ? (
+                    <SurfacePending variant="value" />
+                  ) : !hostsUnavailable ? (
+                    <small>{t("cloudAccount.quickHostsCount", { count: hosts.length })}</small>
+                  ) : null}
                 </span>
                 <Icon name="chev" cls="xs" />
               </button>
@@ -1114,16 +1123,20 @@ export function RamulusAccountCard({
                     </span>
                   </button>
                 ) : null}
-                <span>{loadingHosts ? "…" : String(hosts.length)}</span>
+                {waitingForHosts ? (
+                  <SurfacePending variant="value" />
+                ) : !hostsUnavailable ? (
+                  <span>{hosts.length}</span>
+                ) : null}
               </div>
             </div>
-            {acct.lastHostsError && !loadingHosts && !hostStatus?.heartbeatFailure ? (
+            {acct.lastHostsError && !refreshingHosts && !hostStatus?.heartbeatFailure ? (
               <div className="rm-acct-health" role="status">
                 <Icon name="info" cls="sm" />
                 {t("cloudAccount.directoryFailed")}
               </div>
             ) : null}
-            {hosts.length === 0 ? (
+            {waitingForHosts || hostsUnavailable ? null : hosts.length === 0 ? (
               <p className="rm-acct-sub">{t("cloudAccount.noHosts")}</p>
             ) : (
               <div className="rm-acct-host-list">

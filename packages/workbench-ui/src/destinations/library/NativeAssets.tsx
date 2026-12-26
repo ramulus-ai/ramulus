@@ -13,6 +13,7 @@ import { useShell } from "../../shell/context.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardFooter, WizardHead, WizardRail, WizardStep } from "../../ui/Wizard.tsx";
 import { AgentFilterButton } from "./AgentAssignments.tsx";
 import {
@@ -132,7 +133,7 @@ export function NativeAssets({
       {!mutation.live ? (
         <p className="notice">{t("library.offline")}</p>
       ) : !status ? (
-        <p role="status">{t("library.loading")}</p>
+        <SurfacePending variant="lines" labelKey="library.loading" />
       ) : !supported ? (
         <p role="alert" className="notice">
           {t("library.assets.upgrade")}
