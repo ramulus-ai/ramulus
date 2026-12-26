@@ -19,6 +19,7 @@ import {
   buildNightlyStatusReport,
   collectNightlyEvidence,
   nightlyDeadlineStatus,
+  scheduledRunsBySlot,
   scheduledSlot,
 } from "./nightly-status.mjs";
 
@@ -46,6 +47,7 @@ export function decideNightlyAlert({ workflowPath, run, jobs = [], qualification
     if (run?.event !== "schedule" || run?.head_branch !== "main")
       return { action: "ignore", reason: "non-scheduled-run" };
     if (run.conclusion !== "success") return { action: "failure", reason: "scheduled-regression-failed" };
+    if (qualification?.reason === "duplicate_schedule") return { action: "ignore", reason: "duplicate-schedule" };
     if (qualification?.eligible) return { action: "resolve", reason: "eligible-full-scheduled-regression-passed" };
     if (qualification?.expectedAuditOnly || qualification?.reason === "expected_audit_only") {
       return { action: "ignore", reason: "expected-audit-only-run" };
@@ -62,6 +64,8 @@ export function decideNightlyAlert({ workflowPath, run, jobs = [], qualification
   if (qualification?.expectedAuditOnly && run.event === "workflow_run" && run.conclusion === "success") {
     return { action: "ignore", reason: "expected-audit-only-run" };
   }
+  if (qualification?.reason === "duplicate_schedule" && run.event === "workflow_run" && run.conclusion === "success")
+    return { action: "ignore", reason: "duplicate-schedule" };
   if (!qualification?.eligible) {
     return { action: "failure", reason: qualification?.reason || "nightly-build-qualification-failed" };
   }
@@ -391,7 +395,9 @@ export function retryableRegression(run, jobs) {
 export function scheduledRecoveryTarget({ nightlyRuns, nightlyJobsByRun, buildRunEvidence }, mainSha) {
   if (!buildRunEvidence.available) throw new Error("Nightly Build history unavailable");
   const newestFirst = (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at);
-  const scheduled = nightlyRuns.filter((run) => run.event === "schedule" && run.head_sha === mainSha).sort(newestFirst);
+  const scheduled = [...scheduledRunsBySlot(nightlyRuns).values()]
+    .filter((run) => run.head_sha === mainSha)
+    .sort(newestFirst);
   for (const source of scheduled) {
     if (source.status !== "completed" || source.conclusion !== "success") return null;
     const jobs = nightlyJobsByRun.get(`${source.id}.${source.run_attempt}`);
@@ -654,9 +660,13 @@ export function runNightlyAlert({
   }
 
   if (decision.action === "resolve") {
-    const scheduled = api(
-      `actions/workflows/${nightlyWorkflow.id}/runs?event=schedule&status=completed&branch=main&per_page=1`,
-    ).workflow_runs?.[0];
+    // The newest trigger may have done no work or have a different SHA.
+    const recent = api(
+      `actions/workflows/${nightlyWorkflow.id}/runs?event=schedule&branch=main&per_page=100`,
+    ).workflow_runs;
+    const scheduled = [...scheduledRunsBySlot(recent).values()].sort(
+      (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at),
+    )[0];
     if (scheduled?.conclusion !== "success" || scheduled.head_sha !== qualification.sha) {
       summary.push("Kept the alert open because the latest scheduled result does not confirm this revision.");
     } else {

@@ -778,6 +778,12 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
 
   const nightly = read("nightly");
   assert.match(nightly, /schedule:\s+- cron: "23 3,11,19 \* \* \*"/);
+  assert.match(nightly, /- cron: "7 6,14,22 \* \* \*"/);
+  assert.match(nightly, /- cron: "47 0,8,16 \* \* \*"/);
+  assert.match(
+    nightly,
+    /Record duplicate Nightly trigger\s+if: github.event_name == 'schedule' && fromJSON\(needs.plan.outputs.plan\).mode == 'duplicate'/,
+  );
   assert.match(nightly, /node scripts\/ci\/nightly-plan\.mjs/);
   assert.match(nightly, /node scripts\/ci\/audit-npm\.mjs/);
   assert.match(nightly, /node scripts\/ci\/audit-cargo\.mjs/);
@@ -862,6 +868,8 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(alertScript, /rerun-failed-jobs/);
   assert.match(alertScript, /MAX_AUTOMATIC_RECOVERY_ATTEMPTS = 3/);
   const nightlyBuild = read("nightly-build");
+  assert.match(nightlyBuild, /id: mode\s+if: steps.check.outputs.eligible == 'true'/);
+  assert.match(nightlyBuild, /retention:[\s\S]*needs.qualify.outputs.eligible == 'true'/);
   assert.match(
     nightlyBuild,
     /run-name: Nightly Build regression \$\{\{ inputs\.regression_id \|\| github\.event\.workflow_run\.id \}\}\.\$\{\{ inputs\.attempt \|\| github\.event\.workflow_run\.run_attempt \}\}/,
