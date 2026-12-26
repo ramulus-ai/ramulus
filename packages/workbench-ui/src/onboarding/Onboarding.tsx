@@ -6,6 +6,7 @@ import { type HostSourceSummary, newCommandId } from "@ramulus/client";
 import { COMPANION_SPECIES, defaultPersonaForSpecies, getCompanionSpecies } from "@ramulus/companion";
 import {
   type CapabilityRoutingSettings,
+  type CloudUser,
   type CompanionAppearance,
   DEFAULT_LIBRARY_SETTINGS,
   type DiscoveredLocalService,
@@ -44,7 +45,7 @@ import { sourceDisplayName } from "../host/use-connection-state.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, ExecLogo, Icon, type IconName, Kbd, ProviderLogo } from "../icons.tsx";
-import { activeCloudUser, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { usePrefersReducedTransparency, useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { openAddCredentialDialog } from "../settings/accounts/AccountsPage.tsx";
@@ -1265,6 +1266,26 @@ export function Onboarding() {
 
 /* ── Step 1: Welcome + Connect AI ────────────────────────────────────────────── */
 
+function OnboardingAccountIdentity({ user }: { user: CloudUser }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const { avatarUrl, displayName, plan } = user;
+  return (
+    <div className="ob-account-identity">
+      <span className="rm-acct-avatar is-sm" aria-hidden="true">
+        {avatarUrl && avatarUrl !== failedUrl ? (
+          <img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setFailedUrl(avatarUrl)} />
+        ) : (
+          cloudUserInitials(displayName)
+        )}
+      </span>
+      <b className="ell" title={displayName}>
+        {displayName}
+      </b>
+      <span className="rm-acct-badge">{plan.toUpperCase()}</span>
+    </div>
+  );
+}
+
 function WelcomeAccount() {
   const api = useShell();
   const t = useT();
@@ -1275,11 +1296,7 @@ function WelcomeAccount() {
   return (
     <div className="ob-welcome-account">
       {user ? (
-        <>
-          <Icon name="shield" cls="sm" />
-          <b className="ell">{user.displayName}</b>
-          <span className="rm-acct-badge">{user.plan.toUpperCase()}</span>
-        </>
+        <OnboardingAccountIdentity user={user} />
       ) : (
         <>
           <button type="button" className="btn" aria-haspopup="dialog" onClick={() => openCloudSignInDialog(api)}>
@@ -2858,11 +2875,7 @@ function ReadyStep({
           {!cloudDisabled && cloudUser ? (
             <div className="ob-ready-cloud-card">
               <div className="ob-ready-cloud-copy">
-                <div className="ob-ready-cloud-head">
-                  <Icon name="shield" cls="xs" />
-                  <b>{cloudUser.displayName}</b>
-                  <span className="rm-acct-badge">{cloudUser.plan.toUpperCase()}</span>
-                </div>
+                <OnboardingAccountIdentity user={cloudUser} />
                 <p>{t(cloudAcct.syncState === "locked" ? "cloudSync.unlockSub" : "cloudAccount.obReadySignedInSub")}</p>
               </div>
               <div className="ob-ready-cloud-acts">

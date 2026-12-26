@@ -2908,6 +2908,9 @@ if (gotSingleInstanceLock) {
     await webAuthnReady;
     if (quitting) return;
     if (process.platform === "darwin") {
+      // Older desktop builds could leave a numeric badge on the Dock tile.
+      app.dock?.setBadge("");
+      app.on("activate", () => app.dock?.setBadge(""));
       nativeTheme.on("updated", () => {
         const reduced = nativeTheme.prefersReducedTransparency;
         for (const { win } of content.ordered()) windowMaterials.get(win)?.update(reduced);

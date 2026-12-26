@@ -312,26 +312,34 @@ describe("streamlined full-window onboarding", () => {
       render(<Workbench store={store} platform={desktopPlatform()} storageKey={null} synthetic autoOnboard />);
       const tour = within(await screen.findByRole("dialog", { name: "Ramulus 新手引导" }));
       expect(tour.queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
-      act(() =>
-        setCloudHostStatusSnapshot({
-          ...disabled,
-          enabled: true,
-          bound: true,
-          controlPlaneUrl: "https://example.invalid",
-          user: {
-            id: "test",
-            displayName: "Taylor",
-            email: "taylor@example.invalid",
-            emailVerified: true,
-            avatarUrl: null,
-            plan: "pro",
-            createdAt: 1,
-          },
-        }),
-      );
+      const bound = {
+        ...disabled,
+        enabled: true,
+        bound: true,
+        controlPlaneUrl: "https://example.invalid",
+        user: {
+          id: "test",
+          displayName: "Taylor",
+          email: "taylor@example.invalid",
+          emailVerified: true,
+          avatarUrl: "https://example.invalid/avatar.png",
+          plan: "pro",
+          createdAt: 1,
+        },
+      } satisfies CloudBindingStatus;
+      act(() => setCloudHostStatusSnapshot(bound));
       expect(tour.getByText("Taylor")).toBeTruthy();
+      expect(tour.getByText("PRO")).toBeTruthy();
+      const avatar = document.querySelector<HTMLImageElement>(".ob-welcome-account img");
+      expect(avatar?.getAttribute("src")).toBe(bound.user.avatarUrl);
+      expect(avatar?.getAttribute("referrerpolicy")).toBe("no-referrer");
+      fireEvent.error(avatar!);
+      expect(tour.getByText("TA")).toBeTruthy();
       expect(tour.queryByRole("button", { name: "登录 Ramulus 账号" })).toBeNull();
       fireEvent.click(tour.getByRole("tab", { name: "准备就绪" }));
+      expect(document.querySelector(".ob-ready-cloud-card img")?.getAttribute("src")).toBe(bound.user.avatarUrl);
+      act(() => setCloudHostStatusSnapshot({ ...bound, lastHeartbeatAt: 2, user: { ...bound.user, avatarUrl: null } }));
+      expect(tour.getByText("TA")).toBeTruthy();
       expect(tour.getByRole("button", { name: "管理账号" })).toBeTruthy();
     } finally {
       act(() => setCloudHostStatusSnapshot(null));
