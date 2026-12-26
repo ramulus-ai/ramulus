@@ -41,7 +41,11 @@ ramulus executors models codex
 
 用 `agent resolve --surface` 检查一次启动。`workbench` 包含工作区默认值，`cli` 对应命令行显式创建。`delegate`、`graph`、`handoff` 和 `fork` 可用 `--from-agent` 传入可见的来源会话，分叉必须指定来源。根据入口传入 `--profile`、`--suite` 和 `--permission-mode`。`plans` 使用计划偏好，`plan-cli` 显示命令行的安全回退，`import` 从原生历史获取模型。仅操作者可查询 `companion` 和 `companion-worker` 的 Host 默认值，查询不会访问私人对话。涉及上游依赖时还要复核完整的图预览。
 
-组合修改前先查 `ramulus schema settings plan --json`。在 `window` 指定窗口和偏好键值，在 `assignment` 指定工作区、执行器、条目 ID 和启停选择，或在 `session` 指定会话及推理强度或 Fast。运行 `ramulus settings plan --input request.json --json`。核对影响范围后，将返回的 `data.plan` 保存为 `reviewed.json`，再运行 `ramulus settings apply-plan --input reviewed.json --json`。每组最多 200 条分配，分别保留回执。沿用同一份预览会先核对原回执，再处理剩余步骤。遇到拒绝或结果未知的回执时停止。
+组合修改前先查 `ramulus schema settings plan --json`。在 `window` 指定窗口和偏好键值，在 `assignment` 指定工作区、执行器、条目 ID 和启停选择，或在 `session` 指定会话及推理强度或 Fast。
+
+1. 运行 `ramulus settings plan --input request.json --json`。预览成功后，`data.steps` 中各步骤的状态都是 `not_started`。
+2. 在 `data.plan.request` 核对目标，在 `data.impact` 核对受影响的条目。若返回同步信息，分别检查 `data.windowPreview.sync` 中的偏好同步和 `data.nativeSync` 中的 Library 原生同步。
+3. 仅将 `data.plan` 原样保存为 `reviewed.json`，再运行 `ramulus settings apply-plan --input reviewed.json --json`。每组最多 200 条分配，分别保留回执。沿用同一份预览会先核对原回执，再处理剩余步骤。遇到拒绝或结果未知的回执时停止。
 
 在“同步与数据 → CLI 与 Agent 设置访问”中，用户可以关闭本机访问，或选择一个已配对并拥有 `operate` 权限的 Host。远端需要另行授权，授权仅限当前窗口，保留原有同步 Host，每次写入都需要在窗口确认。远端可访问允许 Agent 读取的普通偏好和经确认的照片操作。浏览器、系统和管理操作仅限本机。在选定的 Host 上运行操作者 CLI。
 

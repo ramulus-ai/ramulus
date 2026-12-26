@@ -23,7 +23,9 @@ Follow `operations` in `settings describe` and check `settings actions <kind> --
 
 ## Changes across domains
 
-For a request combining ordinary preferences, workspace Library assignments and conversation effort or Fast, inspect `schema settings plan --json`. Run `settings plan --input - --json` and review the exact targets, values, revisions and sync impact. Submit the returned `data.plan` unchanged to `settings apply-plan --input - --json`. Each step has its own receipt. Report partial results separately. Check an unknown step using its command ID. Never recreate the plan to bypass a conflict or proceed after an unresolved effect.
+1. For a request combining ordinary preferences, workspace Library assignments and conversation effort or Fast, inspect `schema settings plan --json`. Pipe the request as JSON to `settings plan --input - --json`.
+2. Review `data.plan.request` for targets and values, `data.plan.revisions` and `data.impact` for resources, and `data.windowPreview.sync` and `data.nativeSync` for separate sync effects when present. A successful preview leaves each `data.steps[].status` at `not_started`. No change has run.
+3. Pipe only the unchanged `data.plan` object as JSON to `settings apply-plan --input - --json`. Check each returned `data.steps[]` status and command ID. Report partial results separately. Check an unknown step using its command ID. Never recreate the plan to bypass a conflict or proceed after an unresolved effect.
 
 ## Agent configuration
 
