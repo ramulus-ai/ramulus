@@ -28,6 +28,8 @@ import { useUi } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { agentKey } from "../workbench/keys.ts";
 import { ConnectionMetrics, DirectStatus } from "./ConnectionHealth.tsx";
+import { hasCloudRoute, recheckCloudHost } from "./cloud-host-setup.ts";
+import { useCloudHostName, useHostLabels } from "./display-names.ts";
 import {
   buildConnectionGuidance,
   type ConnectionGuidance,
@@ -39,7 +41,6 @@ import {
   missingLanRoute,
   routeLabelKey,
   rttQuality,
-  sourceDisplayName,
   sourceDotState,
   useConnectionOverview,
 } from "./use-connection-state.ts";
@@ -216,6 +217,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
   const host = useHostTree((s) => s.host);
   const connection = useHostTree((s) => s.connection);
   const connectionError = useHostTree((s) => s.connectionError);
+  const labels = useHostLabels();
   const capacityByHost = useHostTree((s) => s.capacityByHost);
   const localCapacity = useHostTree((s) => s.capacity);
   const agents = useStableAgents();
@@ -281,6 +283,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
   const canScanQr = typeof api.platform.device?.scanQrCode === "function";
   const localHostId = host?.id ?? null;
 
+  const cloudName = useCloudHostName(cloudAcct.hosts, hostSources);
   const actionableCloudHosts = useMemo(() => {
     if (!cloudUser || !api.platform.remoteHosts?.pairCloudHost) return [];
     const byId = new Map((hostSources ?? []).map((s) => [s.host?.id ?? s.key, s]));
@@ -296,6 +299,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
     if (!pairCloudHost || busyKey) return;
     setBusyKey(`cloud:${entry.hostId}`);
     try {
+      if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
       const fresh = await ensureFreshCloudSession();
       if (!fresh) {
         close();
@@ -303,7 +307,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
         return;
       }
       await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName(env.os, env.formFactor));
-      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
+      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
       close();
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -465,12 +469,17 @@ function ConnectionPopover({ close }: { close: () => void }) {
                 disabled={busyKey !== null}
                 onClick={() => void runCloudQuickConnect(entry)}
               >
-                <span className={`rm-acct-dot ${entry.online ? "is-online" : ""}`} aria-hidden="true" />
-                <span className="grow ell">{entry.name}</span>
+                <span
+                  className={`rm-acct-dot ${entry.online && hasCloudRoute(entry) ? "is-online" : ""}`}
+                  aria-hidden="true"
+                />
+                <span className="grow ell">{cloudName(entry)}</span>
                 <span className="r">
                   {busyKey === `cloud:${entry.hostId}`
-                    ? t("cloudAccount.hostConnecting")
-                    : t("cloudAccount.hostConnect")}
+                    ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                    : !hasCloudRoute(entry)
+                      ? t("cloudAccount.checkHost")
+                      : t("cloudAccount.hostConnect")}
                 </span>
               </button>
             ))}
@@ -599,7 +608,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
             key: src.key,
             local: src.local,
             enabled: src.enabled,
-            name: sourceDisplayName(src) || (src.local ? t("host.localService") : src.key),
+            name: labels.name(src) || (src.local ? t("host.localService") : src.key),
             status: rowOfflineNet && status !== "live" && status !== "unauthorized" ? "offline" : status,
             path: connectionPath(src),
             rttMs: typeof src.rttMs === "number" && Number.isFinite(src.rttMs) ? Math.round(src.rttMs) : null,
@@ -1074,14 +1083,19 @@ function ConnectionPopover({ close }: { close: () => void }) {
                 disabled={busyKey !== null || startingLocal}
                 onClick={() => void runCloudQuickConnect(entry)}
               >
-                <span className={`rm-acct-dot ${entry.online ? "is-online" : ""}`} aria-hidden="true" />
-                <span className="grow ell">{entry.name}</span>
+                <span
+                  className={`rm-acct-dot ${entry.online && hasCloudRoute(entry) ? "is-online" : ""}`}
+                  aria-hidden="true"
+                />
+                <span className="grow ell">{cloudName(entry)}</span>
                 <span className="r">
                   {busyKey === `cloud:${entry.hostId}`
-                    ? t("cloudAccount.hostConnecting")
-                    : isRepair
-                      ? t("cloudAccount.hostRepairCta")
-                      : t("cloudAccount.hostConnect")}
+                    ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                    : !hasCloudRoute(entry)
+                      ? t("cloudAccount.checkHost")
+                      : isRepair
+                        ? t("cloudAccount.hostRepairCta")
+                        : t("cloudAccount.hostConnect")}
                 </span>
               </button>
             );
