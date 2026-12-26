@@ -4526,9 +4526,6 @@ button.mob-title-btn:active {
   .pop.is-sheet.attach-pop .mi.opt > .mi-icon-slot {
     --mi-icon-slot-size: 32px;
   }
-  .pop.is-sheet.attach-pop .mi.opt .ot small {
-    display: none;
-  }
 }
 
 .pop.is-sheet.orch-pop .op-head {
