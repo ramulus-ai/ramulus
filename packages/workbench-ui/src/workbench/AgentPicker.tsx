@@ -20,6 +20,7 @@ import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { resolvePreferredModelConfig } from "../state/composer-memory.ts";
 import { rawExecutorKey } from "../state/permissions.ts";
 import type { Overlays, PopOptions } from "../ui/overlays.tsx";
+import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import { effectivePermission, executorChoices, type Gate } from "./model/composer.ts";
 import { useExecutorInventory } from "./use-executor-catalog.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
@@ -388,11 +389,7 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
     return firstEnabled >= 0 ? firstEnabled : -1;
   }, [flatRows]);
 
-  const [focusIdx, setFocusIdx] = useState(defaultFocusIdx);
-
-  useEffect(() => {
-    setFocusIdx(defaultFocusIdx);
-  }, [defaultFocusIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(defaultFocusIdx, -1);
 
   const { fade: scrollFade, onScroll: syncScrollFade } = useListScrollFade(listRef, `${sections.length}:${q}:${fixed}`);
 
@@ -501,7 +498,7 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [fixed, flatRows, focusIdx, q, setQ]);
+  }, [fixed, flatRows, focusIdx, setFocusIdx, q, setQ]);
 
   const describeSubline = (row: AgentChoiceRow): string => {
     const { exec, gate } = row;
@@ -678,8 +675,8 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
                     data-active={highlighted ? "true" : undefined}
                     data-status={status}
                     title={row.disabled ? row.disabledReason : undefined}
-                    onMouseEnter={() => {
-                      if (!row.disabled) setFocusIdx(idx);
+                    onPointerMove={(e) => {
+                      if (e.pointerType === "mouse" && !row.disabled && idx !== focusIdx) setFocusIdx(idx);
                     }}
                     onClick={() => activateRow(row)}
                   >

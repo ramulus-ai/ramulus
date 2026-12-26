@@ -776,7 +776,8 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
     ...(input.activeInstructionSetId ? { activeInstructionSetId: input.activeInstructionSetId } : {}),
     ...(input.resolveRevision ? { resolveRevision: input.resolveRevision } : {}),
   });
-  const activeEntries = input.libraryEntries.filter((e) => !e.disabled);
+  const revisions = { ...base.entryRevisions };
+  const activeEntries = input.libraryEntries.filter((e) => !e.disabled && !e.offHere);
 
   // Map library skill resource objects back to their LibraryEntry for stable revision-keyed digest caching.
   const skillEntryByResource = new Map<LibrarySkill, LibraryEntry>();
@@ -801,6 +802,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   let suite: SuitePackage | null = null;
   if (input.suiteName) {
     const libSuiteEntry = activeEntries.find((e) => e.resource.kind === "suite" && e.resource.name === input.suiteName);
+    if (libSuiteEntry) revisions[libSuiteEntry.id] = libSuiteEntry.revision;
     suite = (libSuiteEntry ? librarySuiteToPackage(libSuiteEntry) : null) ?? catalog.getSuite(input.suiteName);
   }
 
@@ -813,6 +815,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       const libProfEntry = activeEntries.find(
         (e) => e.resource.kind === "profile" && e.resource.name === effectiveProfileName,
       );
+      if (libProfEntry) revisions[libProfEntry.id] = libProfEntry.revision;
       profile =
         (libProfEntry ? libraryProfileToPackage(libProfEntry) : null) ?? catalog.getProfile(effectiveProfileName);
     }
@@ -846,6 +849,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   for (const slug of profile?.optionalLibrarySkills ?? []) {
     const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
     if (entry && entry.resource.kind === "skill") {
+      if (!seenSkills.has(entry.resource.name.toLowerCase())) revisions[entry.id] = entry.revision;
       addSkill({
         ...entry.resource,
         source: entry.resource.source ?? "library",
@@ -858,6 +862,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   for (const slug of suite?.requiresSkills ?? []) {
     const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
     if (entry && entry.resource.kind === "skill") {
+      if (!seenSkills.has(entry.resource.name.toLowerCase())) revisions[entry.id] = entry.revision;
       addSkill({
         ...entry.resource,
         source: entry.resource.source ?? "library",
@@ -913,6 +918,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       const qualified = `ramulus-${entry.resource.name}`;
       if (!seenMcp.has(qualified)) {
         seenMcp.add(qualified);
+        revisions[entry.id] = entry.revision;
         servers.push({ name: qualified, server: entry.resource.server });
       }
     }
@@ -1017,6 +1023,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   }
 
   const adoption: LibraryAdoption = {
+    entryRevisions: revisions,
     instructions,
     skills,
     servers,

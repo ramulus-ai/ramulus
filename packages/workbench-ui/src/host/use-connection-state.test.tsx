@@ -872,7 +872,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
 
       await act(async () => setOnline(false));
       expect(button?.dataset.phase).toBe("live");
-      expect(button?.classList.contains("is-pill")).toBe(false);
+      expect(button?.querySelector(".mob-host-btn-meta")).toBeNull();
       expect(container.querySelector('[data-act="host-connection"]')).toBe(button);
       expect(container.querySelector(".mob-card-list")).toBe(list);
       expect(container.querySelector(".mob-conn-banner")).toBeNull();

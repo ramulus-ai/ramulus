@@ -193,6 +193,10 @@ node scripts/release-policy.mjs plan --channel nightly --manifest manifest.json 
 
 ## 故障恢复与旧版平滑迁移
 
+在 `main` 或 `release/*` 上手动发起 Release 失败后，[Mac 运行器不足恢复流程](../../../.github/workflows/release-recovery.yml) 会检查原始预检、确切尝试次数和该分支的最新请求。只有所有失败都来自原生 Mac 打包任务，且 GitHub 明确报告未能分配运行器时，才会在原运行中重试失败任务。任务必须没有运行器、未执行任何步骤，草稿组装也必须已跳过。含首次运行在内最多尝试四次，沿用原请求中已完成的包、签名检查和环境审批。
+
+Release Mobile 仅在首个任务确认没有请求 TestFlight 上传或草稿附件更新时，才对 iOS 构建应用相同限制。签名错误、混合故障、原因不明的取消和重试耗尽须人工排查。恢复流程无法对外发布草稿、重试发布后分发或批准商店上传。
+
 - **Draft 阶段发现问题：** 直接在分支修复后重跑 `release.yml`，自动覆盖尚未公开的 Draft，不浪费版本号。
 - **`post-release.yml` 中途失败：** 先检查两个通道及各自的组件版本。选择已包含通道合并逻辑的受保护发行分支或标签，以 `tag` 参数传入待恢复的已公开标签。若发行环境允许 `main`，可执行 `gh workflow run post-release.yml --ref main -f tag=vX.Y.Z`。打包源码仍固定在已公开标签。重跑历史工作流可能覆盖整个索引。
 - **已公开版本存在缺陷：** 严禁删除或移动 `v*` 标签；从 `main` 或 `release/*` 热修分支发布更高补丁号（若仅需修 Host/CLI/SDK 可直接走 `scope=host-npm`）。

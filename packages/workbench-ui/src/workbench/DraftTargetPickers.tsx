@@ -25,6 +25,7 @@ import {
 import { ShellContext, useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import { defaultWorktreeBaseRef, useWorkspaceGitBranches } from "./model/worktree-telemetry.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
 
@@ -374,8 +375,7 @@ function WorkspacePickerPopover({
     return firstEnabled >= 0 ? firstEnabled : -1;
   }, [flatRows, currentWorkspace.id]);
 
-  const [focusIdx, setFocusIdx] = useState(defaultFocusIdx);
-  useEffect(() => setFocusIdx(defaultFocusIdx), [defaultFocusIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(defaultFocusIdx, -1);
 
   const { fade, onScroll } = useListScrollFade(listRef, `${flatRows.length}:${q}:${filterProjectId ?? ""}`);
 
@@ -438,7 +438,7 @@ function WorkspacePickerPopover({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [flatRows, focusIdx, q, filterProjectId]);
+  }, [flatRows, focusIdx, setFocusIdx, q, filterProjectId]);
 
   let cursor = 0;
 
@@ -552,7 +552,7 @@ function WorkspacePickerPopover({
                     role="menuitemradio"
                     aria-checked={checked}
                     aria-disabled={unavailable || undefined}
-                    data-active={highlighted && !isMobileTier ? "true" : undefined}
+                    data-active={highlighted ? "true" : undefined}
                     data-ws-id={w.id}
                     title={unavailable ? unavText : w.path}
                     onPointerMove={(e) => {
@@ -722,8 +722,7 @@ function ProjectPickerPopover({
     return firstEnabled >= 0 ? firstEnabled : -1;
   }, [summaries, currentProject?.id, onAddWorkspace]);
 
-  const [focusIdx, setFocusIdx] = useState(defaultFocusIdx);
-  useEffect(() => setFocusIdx(defaultFocusIdx), [defaultFocusIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(defaultFocusIdx, -1);
 
   const { fade, onScroll } = useListScrollFade(listRef, `${summaries.length}:${q}`);
 
@@ -793,7 +792,7 @@ function ProjectPickerPopover({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [summaries, focusIdx, q, currentProject?.id, onAddWorkspace]);
+  }, [summaries, focusIdx, setFocusIdx, q, currentProject?.id, onAddWorkspace]);
 
   return (
     <div ref={rootRef} className="tpk-view" tabIndex={-1}>
@@ -863,7 +862,7 @@ function ProjectPickerPopover({
                   role="menuitemradio"
                   aria-checked={checked}
                   aria-disabled={disabled || undefined}
-                  data-active={highlighted && !isMobileTier ? "true" : undefined}
+                  data-active={highlighted ? "true" : undefined}
                   data-project-id={row.project.id}
                   title={subText}
                   onPointerMove={(e) => {

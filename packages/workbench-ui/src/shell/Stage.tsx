@@ -3286,6 +3286,7 @@ const TabView = memo(function TabView(p: {
   const t = useT();
   const splitCap = useStageSplitCapability();
   const info = (p.dest.tabs as NonNullable<DestDef["tabs"]>).useInfo(p.tabKey);
+  const activeMenu = p.selected ? info.activeMenu : undefined;
   const ref = useRef<HTMLDivElement>(null);
   const prefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const agentTabId = !p.selected && p.tabKey.startsWith("agent:") ? p.tabKey.slice(6) : null;
@@ -3407,6 +3408,8 @@ const TabView = memo(function TabView(p: {
       data-pressing={longPress.pressing ? "true" : undefined}
       data-drag-armed={longPress.dragArmed ? "true" : undefined}
       aria-selected={p.selected}
+      aria-haspopup={activeMenu ? "menu" : undefined}
+      aria-label={activeMenu ? info.title : undefined}
       tabIndex={p.selected ? 0 : -1}
       title={info.tip ?? info.title}
       onPointerEnter={
@@ -3440,6 +3443,7 @@ const TabView = memo(function TabView(p: {
       onClick={(e) => {
         if ((e.target as Element).closest(".x")) return;
         api.updateGroup((g) => selectTab(g, p.paneId, p.tabKey));
+        activeMenu?.open(e.currentTarget);
       }}
       onDoubleClick={(e) => {
         if ((e.target as Element).closest(".x")) return;
@@ -3451,6 +3455,11 @@ const TabView = memo(function TabView(p: {
       }}
       onKeyDown={(e) => {
         if (e.target !== e.currentTarget || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (activeMenu && (e.key === "Enter" || e.key === " " || e.key === "ArrowDown")) {
+          e.preventDefault();
+          activeMenu.open(e.currentTarget);
+          return;
+        }
         const index = p.paneTabs.indexOf(p.tabKey);
         const count = p.paneTabs.length;
         const next = {
@@ -3472,7 +3481,8 @@ const TabView = memo(function TabView(p: {
     >
       <div className="tab-content">
         {info.mark ?? (info.icon ? <Icon name={info.icon} cls="sm" /> : null)}
-        <span className="tt">{info.title}</span>
+        <span className="tt">{activeMenu?.label ?? info.title}</span>
+        {activeMenu ? <Icon name="chev" cls="xs tab-chevron" /> : null}
         {info.badge ? <span className="tab-badge">{info.badge}</span> : null}
         {info.dirty ? (
           <span className="tab-dirty" role="img" aria-label={t("file.unsaved")} />
