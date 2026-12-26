@@ -136,6 +136,8 @@ After a Desktop Host switch, an open same-origin Web tab can still load a missin
 
 In **Settings › Host & connections › Remote access**, use **Allow LAN connections** to control the Host's LAN listeners. Create a QR code or invitation in **Device pairing**. Open **Advanced network** to configure Tailscale, a self-hosted Relay, or a custom LAN origin. A configured LAN origin can still be included in invitations for clients that connect through a reverse proxy.
 
+A new local Host listens on loopback until the operator confirms network access. The initial LAN choice is saved only if network settings are still untouched, including after Relay registration returns. First-use listeners stay limited to private IPv4 addresses and the Tailscale range across restarts and network changes. Existing manual settings, explicit opt-outs and device grants remain intact.
+
 When the primary Host listens on loopback, automatic LAN routes use the addresses where the secondary listeners successfully bound. Invitations prefer ordinary private interfaces over known container bridges and tunnels, keeping up to three LAN addresses. If an interface is still starting or a port is busy, the Host retries missing listeners after successive delays of 2, 10 and 60 seconds. Working listeners stay available. Turning off LAN access cancels the retry.
 
 Set `RAMULUS_LAN_ORIGIN` and/or `RAMULUS_TAILSCALE_ORIGIN` to the trusted HTTPS origins clients can reach. Terminate TLS at a reverse proxy or Tailscale Serve and forward the Host API and streaming responses to the Host's HTTP listener. Use a certificate trusted by the client, preserve the requested origin for same-origin Web/H5 sessions, and keep the plain HTTP listener on loopback or an explicitly trusted interface. Keep streaming response buffering disabled. The Tailscale origin uses the existing tailnet and its access rules.
@@ -236,6 +238,8 @@ For new local Agents, delegations and graph nodes, the Host resolves an omitted 
 Encrypted backups save Agent permission settings, Host preferences, usage settings, portable Library settings and entries, and eligible Skill assets. Each Host processes one archive at a time and allows one operation to wait, including scheduled exports. Additional requests receive HTTP 429 with code `backup_busy` and can be retried after an active operation finishes.
 
 ## Companion conversations
+
+[Private memory](../../docs/en/product/companion-memory.md) uses the active Main turn for conversational edits. `autoMemoryExtract` controls automatic capture and idle reviews. Expiry runs locally. Only changed memory near capacity warrants a model review. The latest private `P4` turn stores the queue time and reviewed revision so the 24-hour limit and duplicate check survive Host restarts. `autoMemoryEveryNTurns` still round-trips for compatibility and has no scheduling effect. Historical `needs_confirmation` proposals lack a base revision. Reads show only changes already applied. The Host rejects `accept_proposed` on those records and still accepts dismissal. Memory files and recovery snapshots stay in place.
 
 Hosts advertising `companion-model-pins-v1` resolve an unassigned Companion model from the executor’s explicit pin in `user_preferences` at dispatch. Individual and role settings and explicit worker requests take precedence. Removing the pin restores the executor default without rewriting Companion records. The optional `mainFast` and `workerFast` fields on `companion.defaults.update` accept a boolean or `null` to clear the override.
 

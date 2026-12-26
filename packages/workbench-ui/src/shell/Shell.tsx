@@ -61,7 +61,7 @@ import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { releaseTiming, releaseVelocity } from "../ui/gesture-motion.ts";
 import { animatePanelReveal, cancelPanelReveal, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
-import { deferredSurface, recoverableLazy } from "../ui/lazy-chunk.tsx";
+import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
 import { usePresence } from "../ui/use-presence.ts";
@@ -1732,6 +1732,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
             <FloatHeader api={api} identity={floating} title={desktopWindow.title} />
           ) : seats.compact ? (
             <>
+              {env.runtime === "pwa-standalone" && (env.os === "ios" || env.os === "ipados") ? (
+                <div className="mob-ios-status-shield" aria-hidden="true" />
+              ) : null}
               {windowsDesktop && !displayFullscreen ? <AppMenuButton native /> : null}
               <LazyMobileTopBar
                 stacked={!!pageSlide || (swipingBack && !!stackTab)}
@@ -1744,7 +1747,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 floating={mobileTopFloats}
               />
               <LazyMobileSubStrip activeKey={key} />
-              <LazyMobileHubOverlay peeking={swipingBack || !!pageSlide || touchDrag?.origin === "hub"} />
+              <Suspense fallback={mobileCoversStage ? <SurfacePending /> : null}>
+                <LazyMobileHubOverlay peeking={swipingBack || !!pageSlide || touchDrag?.origin === "hub"} />
+              </Suspense>
               {swipingBack ? <div className="mob-swipe-shadow" aria-hidden="true" /> : null}
             </>
           ) : (
