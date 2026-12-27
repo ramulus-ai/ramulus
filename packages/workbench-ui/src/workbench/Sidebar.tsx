@@ -1887,9 +1887,8 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     const canAgentUp = canReorderAgent && bucketPos > 0;
     const canAgentDown = canReorderAgent && bucketPos >= 0 && bucketPos < sameBucketIds.length - 1;
 
-    const childAncestors: AncestorGuide[] = hasNextSibling
-      ? [...ancestors, { g: d, path: isAboveActiveSibling }]
-      : [...ancestors];
+    // Top-level threads have no incoming trunk to continue through their children.
+    const childAncestors = d >= 2 && hasNextSibling ? [...ancestors, { g: d, path: isAboveActiveSibling }] : ancestors;
 
     const crossOut = crossAssignments.outgoing.get(agent.id);
     const crossOutActive = crossOut?.filter((asgn) => asgn.status !== "completed" && asgn.status !== "failed");

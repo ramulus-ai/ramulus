@@ -2528,8 +2528,6 @@ html:is(.tab-dragging, .stage-drag-active) .resizer {
   --tree-pad: 6px;
   --tree-identity: 18px;
   --tree-label-gap: 7px;
-  --tree-line: color-mix(in oklab, var(--secondary) 24%, transparent);
-  --tree-path: color-mix(in oklab, var(--brand-accent) 68%, transparent);
 }
 .sbb .row {
   --row-bg: var(--hover);
@@ -2827,58 +2825,6 @@ img.wm {
   border-radius: var(--radius-nav);
   object-fit: cover;
   display: block;
-}
-/* connector rails — injected by R.treeRails. Geometry is derived from the row, never fixed:
-   every rail of a level shares one x (the parent icon's centre); the branch is a CSS quarter
-   circle (border-left + border-bottom) whose arm always ends --tree-breath before the identity
-   and whose radius clamps to the arm, so any --indent / identity size / row height keeps a
-   closed curve; the trunk is drawn after the branch and stays straight past it. All strokes are
-   1-px borders in opaque colours, so trunk, branch, stem and through-rails snap to the same
-   device pixels at any zoom and overlapping segments never darken. Rows taller than the
-   default (wrapped notes, larger text) keep branches at their own vertical centre. */
-.sbb[data-tree="rails"] {
-  --tree-breath: 2px;
-  --tree-avail: calc(var(--indent) - var(--tree-identity) / 2);
-  --tree-arm: max(calc(var(--tree-avail) - var(--tree-breath)), min(2px, calc(var(--tree-avail) - 1px)));
-  --tree-r: min(var(--tree-arm), 6px);
-}
-.sbb[data-tree="rails"] .guide,
-.sbb[data-tree="rails"] .elbow {
-  --tree-rail-x: calc(var(--tree-pad) + var(--tree-identity) / 2 + (min(var(--g, 1), 5) - 1) * var(--indent));
-  position: absolute;
-  left: var(--tree-rail-x);
-  pointer-events: none;
-}
-.sbb[data-tree="rails"] .guide {
-  top: 0;
-  bottom: 0;
-  width: 0;
-  background: none;
-  border-left: 1px solid var(--tree-line);
-}
-.sbb[data-tree="rails"] .guide.up {
-  bottom: 50%;
-}
-.sbb[data-tree="rails"] .guide.up.end {
-  bottom: calc(50% + var(--tree-r));
-}
-.sbb[data-tree="rails"] .guide.tail {
-  top: 50%;
-}
-.sbb[data-tree="rails"] .guide.stem {
-  top: calc(50% + var(--tree-identity) / 2 + var(--tree-breath));
-}
-.sbb[data-tree="rails"] .elbow {
-  top: calc(50% - var(--tree-r));
-  height: var(--tree-r);
-  width: var(--tree-arm);
-  border: solid var(--tree-line);
-  border-width: 0 0 1px 1px;
-  border-bottom-left-radius: var(--tree-r) var(--tree-r);
-}
-.sbb[data-tree="rails"] .guide[data-path],
-.sbb[data-tree="rails"] .elbow[data-path] {
-  border-color: var(--tree-path);
 }
 /* a note row has no identity mark: its text takes the identity column, so its branch ends a breath before the words */
 .sbb[data-tree="rails"] .src-note:not([data-d="0"], [data-d="1"]) {
