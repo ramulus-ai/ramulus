@@ -78,7 +78,13 @@ import { writeClipboardText } from "./actions.tsx";
 import { CarriedContextCard, ForkMarker } from "./CarriedContextCard.tsx";
 import { CodemodeRow } from "./CodemodeRow.tsx";
 import { extractGoalCommand, formatGoalDuration } from "./GoalDock.tsx";
-import { extractExecuteInput, LiveActivityHoverPeek, ThinkHoverPeek, ToolCallHoverPeek } from "./HoverPeeks.tsx";
+import {
+  extractExecuteInput,
+  hasShellInput,
+  LiveActivityHoverPeek,
+  ThinkHoverPeek,
+  ToolCallHoverPeek,
+} from "./HoverPeeks.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
@@ -1685,6 +1691,7 @@ const ToolRowBody = memo(function ToolRowBody({
     actions.loadItemDetail,
   );
   const { isExec, verb, displayTitle, showVerb } = toolHeading(item, t);
+  const shell = hasShellInput(item);
   const durationSecs =
     !running && item.completedAt && item.completedAt > item.createdAt
       ? Math.max(0, Math.round((item.completedAt - item.createdAt) / 1000))
@@ -1693,7 +1700,7 @@ const ToolRowBody = memo(function ToolRowBody({
     key: `tool-peek:${item.id}`,
     disabled: open || isCodemode || rendersStandaloneDiffs,
     side: "auto",
-    size: isExec ? "wide" : "default",
+    size: shell ? "wide" : "default",
     ariaLabel: item.title,
     render: (ctx) => (
       <ToolCallHoverPeek item={item} actions={actions} onExpandInline={expandable ? toggle : undefined} ctx={ctx} />
@@ -1879,7 +1886,7 @@ const ToolRowBody = memo(function ToolRowBody({
         <Collapsible open={open} className="tool-out-collapse step-collapse" startingStyle>
           <div className="tool-detail">
             {item.locations.length > 0 ? <ToolLocations locations={item.locations} actions={actions} /> : null}
-            <ToolInput execute={isExec} input={item.input} title={item.title} />
+            <ToolInput execute={shell} input={item.input} title={item.title} />
             {renderedOutput ? <AnsiOutput text={renderedOutput} /> : null}
             {item.diffs.length > 0 && !running
               ? groupDiffsByPath(item.diffs).map((g) => {

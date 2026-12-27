@@ -2823,7 +2823,7 @@ describe("Conversation stream surface", () => {
         callId: "c-read",
         toolKind: "read",
         title: "Read Shell.tsx",
-        input: null,
+        input: { command: "cat Shell.tsx", cwd: "/workspace", timeout: 3000 },
         output: "ok",
         status: "completed",
         exitCode: null,
@@ -2993,6 +2993,11 @@ describe("Conversation stream surface", () => {
     expect(foldHead.querySelector(".work-digest")?.textContent).toContain("Read 1 file");
     expect(foldHead.querySelector(".work-diff .p")?.textContent).toBe("+3");
     expect(container.querySelector(".proc-body .think-wrap")).toBeTruthy();
+    const read = container.querySelector<HTMLElement>('[data-find-entry="tc-read"]')!;
+    fireEvent.click(read.querySelector(".tool")!);
+    expect(read.querySelector(".tool-in")?.textContent).toBe("# /workspace\n$ cat Shell.tsx");
+    expect(read.textContent).toContain("3000");
+    expect(read.querySelector(".out")?.textContent).toContain("ok");
 
     // The running group opens independently from the history group.
     const liveProcHead = container.querySelector<HTMLButtonElement>('.turn-group[data-active="true"] > .work-head')!;
