@@ -5,9 +5,16 @@ import { setImmediate as yieldToHost } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
   isStudioArt,
+  type StudioCaptionMark,
+  type StudioCaptionStyle,
+  type StudioClip,
+  type StudioSpeech,
   type StudioTimeline,
   studioArtSampler,
   studioBackdropPreset,
+  studioCaptionLines,
+  studioCaptionLook,
+  studioCaptionPages,
   studioPalettes,
 } from "@ramulus/core";
 import type { MediaJob } from "./media.ts";
@@ -222,11 +229,15 @@ function run(argv) {
   const json = $.NSString.stringWithContentsOfFileEncodingError($(argv[0]), $.NSUTF8StringEncoding, null);
   const cards = JSON.parse(ObjC.unwrap(json));
   const attrs = $.NSMutableDictionary.alloc.init;
-  attrs.setObjectForKey($.NSColor.whiteColor, $.NSForegroundColorAttributeName);
+  const color = (hex, alpha) => {
+    const channel = i => parseInt(hex.slice(i, i + 2), 16) / 255;
+    return $.NSColor.colorWithCalibratedRedGreenBlueAlpha(channel(1),channel(3),channel(5),alpha);
+  };
   for (let card of cards) {
+    attrs.setObjectForKey(color(card.look.text,1), $.NSForegroundColorAttributeName);
     const img = $.NSImage.alloc.initWithSize($.NSMakeSize(1000, 154));
     img.lockFocus;
-    let size = 42;
+    let size = card.look.font;
     const lines = card.lines.map(line => $(line));
     let w, h;
     do {
@@ -236,9 +247,19 @@ function run(argv) {
       size--;
     } while ((w > 948 || h > 62) && size > 5);
     const total = h * lines.length;
-    $.NSColor.colorWithCalibratedRedGreenBlueAlpha(.055,.06,.09,.87).setFill;
-    $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect((1000-w)/2-22,4,w+44,total+22),20,20).fill;
-    lines.forEach((line,i) => line.drawAtPointWithAttributes($.NSMakePoint((1000-line.sizeWithAttributes(attrs).width)/2,15+total-h*(i+1)),attrs));
+    const y = card.position === "top" ? 128-total : card.position === "center" ? (132-total)/2 : 4;
+    color(card.look.background,.87).setFill;
+    $.NSBezierPath.bezierPathWithRoundedRectXRadiusYRadius($.NSMakeRect((1000-w)/2-22,y,w+44,total+22),20,20).fill;
+    lines.forEach((line,i) => {
+      const point = $.NSMakePoint((1000-line.sizeWithAttributes(attrs).width)/2,y+11+total-h*(i+1));
+      const mark = card.mark;
+      if (!mark || mark.line !== i) return line.drawAtPointWithAttributes(point,attrs);
+      const label = $.NSMutableAttributedString.alloc.init;
+      label.mutableString.setString(line);
+      label.addAttributesRange(attrs,$.NSMakeRange(0,card.lines[i].length));
+      label.addAttributeValueRange($.NSForegroundColorAttributeName,color(card.look.accent,1),$.NSMakeRange(mark.offset,mark.length));
+      label.drawAtPoint(point);
+    });
     img.unlockFocus;
     const rep = $.NSBitmapImageRep.imageRepWithData(img.TIFFRepresentation);
     if (!rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG,$.NSDictionary.alloc.init).writeToFileAtomically($(card.file),true)) throw Error("caption");
@@ -251,34 +272,12 @@ export interface Subtitle {
   startMs: number;
   endMs: number;
   file: string;
+  mark?: StudioCaptionMark | undefined;
+  frames?: number;
 }
 
 export function captions(text: string, startMs: number, endMs: number, cwd: string): Subtitle[] {
-  const lines: string[] = [];
-  let line = "",
-    used = 0;
-  const clean = text.replace(/\s+/gu, " ").trim();
-  // Keep names, decimal numbers and punctuation together, falling back to
-  // graphemes only for a single term wider than an entire line.
-  const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  const width = (word: string) =>
-    [...graphemes.segment(word)].reduce((n, { segment }) => n + (segment.charCodeAt(0) < 128 ? 1 : 2), 0);
-  function push(word: string, units: number) {
-    if (used + units > 40 && line.trim()) {
-      lines.push(line.trim());
-      line = "";
-      used = 0;
-    }
-    if (!line && !word.trim()) return;
-    line += word;
-    used += units;
-  }
-  for (const { segment: word } of new Intl.Segmenter(undefined, { granularity: "word" }).segment(clean)) {
-    const units = width(word);
-    if (units <= 40) push(word, units);
-    else for (const { segment } of graphemes.segment(word)) push(segment, width(segment));
-  }
-  if (line) lines.push(line.trim());
+  const lines = studioCaptionLines(text).map((l) => l.text);
   const count = Math.ceil(lines.length / 2);
   const time = (i: number) => Math.round(startMs + ((endMs - startMs) * i) / count);
   return Array.from({ length: count }, (_, i) => ({
@@ -289,17 +288,66 @@ export function captions(text: string, startMs: number, endMs: number, cwd: stri
   }));
 }
 
-export async function paintCaptions(job: MediaJob, cards: Subtitle[]) {
+// Make one page schedule per original clip, before any camera-only
+// sections. Keep SRT pages separate from the highlight changes within them.
+export function captionTrack(cwd: string, timeline: StudioTimeline, speech: readonly StudioSpeech[] = []) {
+  const { fps, captionStyle } = timeline;
+  const ms = (frame: number) => Math.round((frame * 1000) / fps);
+  const tracks = new Map<string, (Subtitle & { from: number; to: number })[]>();
+  let elapsed = 0;
+  if (timeline.subtitles !== false) {
+    for (const clip of timeline.clips) {
+      const start = Math.round((elapsed * fps) / 1000);
+      elapsed += (clip.endMs - clip.startMs) / clip.rate;
+      const frames = Math.round((elapsed * fps) / 1000) - start;
+      if (!clip.caption) continue;
+      const pages = studioCaptionPages(clip, speech, captionStyle, fps, frames);
+      if (pages.length > frames) throw new Error("studio_clip_too_short");
+      tracks.set(
+        clip.id,
+        pages.flatMap((page) =>
+          page.runs.map((run) => ({
+            from: start + run.from,
+            to: start + run.to,
+            lines: page.lines,
+            startMs: ms(start + page.from),
+            endMs: ms(start + page.to),
+            file: join(cwd, `caption-${start + run.from}.png`),
+            mark: run.mark,
+          })),
+        ),
+      );
+    }
+  }
+  return (clip: StudioClip, from: number, to: number): Subtitle[] =>
+    (tracks.get(clip.id) ?? []).flatMap((card) => {
+      const frames = Math.min(to, card.to) - Math.max(from, card.from);
+      return frames > 0 ? [{ ...card, frames }] : [];
+    });
+}
+
+export function captionCues(cards: Subtitle[]) {
+  return cards.filter((card, i) => card.startMs !== cards[i - 1]?.startMs);
+}
+
+export async function paintCaptions(job: MediaJob, cards: Subtitle[], style?: StudioCaptionStyle) {
   if (!cards.length) return true;
   if (process.platform !== "darwin") return false;
   const file = join(job.cwd, "captions.json");
   try {
-    await writeFile(file, JSON.stringify(cards), { mode: 0o600 });
-    await promisify(execFile)("/usr/bin/osascript", ["-l", "JavaScript", "-e", paint, file], {
-      signal: job.signal,
-      timeout: 120000,
-      maxBuffer: 256 * 1024,
-    });
+    const look = studioCaptionLook(style);
+    // Bound the AppKit autorelease pool even on long word-timed recordings.
+    const images = [...new Map(cards.map((c) => [c.file, c])).values()];
+    for (let i = 0; i < images.length; i += 128) {
+      job.signal?.throwIfAborted();
+      const batch = images.slice(i, i + 128).map((card) => ({ ...card, look, position: style?.position }));
+      await writeFile(file, JSON.stringify(batch), { mode: 0o600 });
+      await promisify(execFile)("/usr/bin/osascript", ["-l", "JavaScript", "-e", paint, file], {
+        signal: job.signal,
+        timeout: 120000,
+        maxBuffer: 256 * 1024,
+      });
+    }
     return true;
   } catch {
     job.signal?.throwIfAborted();
@@ -313,7 +361,7 @@ function timecode(ms: number) {
 }
 
 export function srt(cards: Subtitle[]) {
-  return cards
+  return captionCues(cards)
     .map((c, i) => `${i + 1}\n${timecode(c.startMs)} --> ${timecode(c.endMs)}\n${c.lines.join("\n")}\n`)
     .join("\n");
 }

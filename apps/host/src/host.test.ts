@@ -444,6 +444,16 @@ describe("native user input", () => {
 });
 
 describe("native session goals", () => {
+  function goalEvents(host: HostInstance, agentId: string) {
+    const rows = items(host, agentId);
+    return host.repo.turns(agentId).flatMap((turn) =>
+      rows
+        .filter((item) => item.turnId === turn.id)
+        .sort((a, b) => a.order - b.order)
+        .flatMap((item) => (item.kind === "note" && item.goalEvent ? [item.goalEvent] : [])),
+    );
+  }
+
   const input = {
     executor: "fake",
     model: null,
@@ -508,6 +518,7 @@ describe("native session goals", () => {
     await until(() => session.cancels === 1);
     expect(h.host.repo.turns(agentId)).toHaveLength(1);
     expect(session.sent).toHaveLength(0);
+    expect(goalEvents(h.host, agentId)).toEqual(kind === "pause" ? ["paused"] : []);
   });
 
   it("bounds a missing native start and restores the last confirmed goal after restart without replay", async () => {
@@ -524,6 +535,7 @@ describe("native session goals", () => {
     await h.host.close();
     const restarted = setup(h.dir, goalAdapter());
     expect(restarted.host.repo.agent(agentId)?.nativeGoal).toEqual(projection(nativeId));
+    expect(goalEvents(restarted.host, agentId)).toEqual([]);
     expect(restarted.adapter.sessions).toHaveLength(0);
     await restarted.host.executors.refresh();
     const cleared = await restarted.cmd(
@@ -634,6 +646,32 @@ describe("native session goals", () => {
     },
   );
 
+  it("records goal controls during a running turn without recording usage, refresh or automatic continuations", async () => {
+    const h = setup(undefined, goalAdapter());
+    const { workspaceId } = await ready(h);
+    const created = await h.cmd("agent.create", { ...input, mentions: [], workspaceId });
+    const agentId = created.result!.agentId!;
+    await until(() => h.host.repo.agent(agentId)?.nativeGoal?.status === "active");
+    const session = h.adapter.sessions[0]!;
+    const nativeId = session.nativeRef()!.nativeId;
+    expect(goalEvents(h.host, agentId)).toEqual([]);
+    session.emit({ type: "turn.nativeAnchor", nativeTurnId: "first", goalContinuation: true });
+    session.emit({ type: "goal.updated", nativeId, goal: { ...projection(nativeId), tokensUsed: 42 } });
+    await until(() => h.host.repo.agent(agentId)?.nativeGoal?.tokensUsed === 42);
+    for (const kind of ["refresh", "pause", "resume"] as const) {
+      expect((await h.cmd("agent.goal", { agentId, nativeId, action: { kind } })).status).toBe("accepted");
+      await until(() => h.host.repo.agent(agentId)?.nativeGoal?.status === (kind === "pause" ? "paused" : "active"));
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+    session.emit({ type: "turn.nativeAnchor", nativeTurnId: "auto", goalContinuation: true });
+    await until(() => h.host.repo.latestTurn(agentId)?.nativeTurnId === "auto");
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused", "resumed"]);
+    expect(items(h.host, agentId).filter((i) => i.kind === "user_message")).toHaveLength(1);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+  });
+
   it("binds goal commands and events to the native thread and adopts continuations exactly once", async () => {
     const adapter = createControlledAdapter("fake", { ...fullCaps, goals: true });
     const start = adapter.start;
@@ -698,9 +736,11 @@ describe("native session goals", () => {
     await until(() => h.host.repo.agent(agentId)?.title === "after stale event");
     expect(h.host.repo.agent(agentId)?.nativeGoal?.status).toBe("paused");
     expect((await h.cmd("agent.goal", { agentId, nativeId, action: { kind: "resume" } })).status).toBe("accepted");
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused"]);
     s.emit({ type: "turn.nativeAnchor", nativeTurnId: "continued", goalContinuation: true });
     await until(() => h.host.runtime.isActive(agentId));
     expect(h.host.repo.latestTurn(agentId)).toMatchObject({ index: 2, nativeTurnId: "continued" });
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused", "resumed"]);
     s.emit({ type: "turn.done", status: "completed", message: null });
     await until(() => !h.host.runtime.isActive(agentId));
     expect(items(h.host, agentId).filter((i) => i.kind === "user_message")).toHaveLength(1);
@@ -802,6 +842,7 @@ describe("native session goals", () => {
       completedTurnId: resumedTurnId,
     });
     expect(actionsSeen).toEqual(["pause", "resume"]);
+    expect(goalEvents(h.host, agentId)).toEqual(["paused", "resumed"]);
   });
 });
 

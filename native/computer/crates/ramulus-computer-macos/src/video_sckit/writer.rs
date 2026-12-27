@@ -38,6 +38,7 @@ extern "C" {
     static AVVideoCompressionPropertiesKey: &'static NSString;
     static AVVideoAverageBitRateKey: &'static NSString;
     static AVVideoExpectedSourceFrameRateKey: &'static NSString;
+    static AVVideoMaxKeyFrameIntervalDurationKey: &'static NSString;
     static AVVideoMaxKeyFrameIntervalKey: &'static NSString;
     static AVVideoAllowFrameReorderingKey: &'static NSString;
 }
@@ -135,20 +136,25 @@ impl Writer {
                 VideoCodec::H264 => AVVideoCodecTypeH264,
                 VideoCodec::Hevc => AVVideoCodecTypeHEVC,
             };
-            let compression = NSDictionary::from_retained_objects(
-                &[
-                    AVVideoAverageBitRateKey,
-                    AVVideoExpectedSourceFrameRateKey,
-                    AVVideoMaxKeyFrameIntervalKey,
-                    AVVideoAllowFrameReorderingKey,
-                ],
-                &[
-                    NSNumber::new_u32(bitrate),
-                    NSNumber::new_u32(options.fps),
-                    NSNumber::new_u32(options.fps * 2),
-                    NSNumber::new_bool(false),
-                ],
-            );
+            let mut keys = vec![
+                AVVideoAverageBitRateKey,
+                AVVideoExpectedSourceFrameRateKey,
+                AVVideoMaxKeyFrameIntervalKey,
+                AVVideoAllowFrameReorderingKey,
+            ];
+            let mut values = vec![
+                NSNumber::new_u32(bitrate),
+                NSNumber::new_u32(options.fps),
+                NSNumber::new_u32(options.fps * 2),
+                NSNumber::new_bool(false),
+            ];
+            // Count alone can span minutes when ScreenCaptureKit is idle.
+            // AVFoundation exposes the duration key for H.264 only.
+            if options.studio.is_some() && matches!(options.codec, VideoCodec::H264) {
+                keys.push(AVVideoMaxKeyFrameIntervalDurationKey);
+                values.push(NSNumber::new_f64(2.0));
+            }
+            let compression = NSDictionary::from_retained_objects(&keys, &values);
             let settings = NSDictionary::<NSString, NSObject>::from_retained_objects(
                 &[
                     AVVideoCodecKey,
@@ -257,6 +263,21 @@ impl Writer {
             self.stats.frames += 1;
         }
         self.pending = Some((buffer, seconds));
+        Ok(())
+    }
+
+    // ScreenCaptureKit only delivers changes. Periodically submit the
+    // already-protected surface to let AVAssetWriter seal an idle fragment
+    // even if the process disappears before a second image arrives.
+    pub(super) fn checkpoint_idle(&mut self, until: f64) -> Result<()> {
+        let Some((buffer, previous)) = &self.pending else {
+            return Ok(());
+        };
+        let fps = f64::from(self.stats.target_fps);
+        let pts = (until * fps).floor() / fps;
+        if pts - previous >= 0.5 {
+            self.push(buffer.clone(), pts)?;
+        }
         Ok(())
     }
 
@@ -398,6 +419,29 @@ mod tests {
         writer.finish_interrupted().unwrap();
         assert!(asset_duration(&snapshot) >= 1.0);
         assert!(asset_duration(&path) > asset_duration(&snapshot));
+    }
+
+    #[test]
+    #[ignore = "requires macOS video encoding hardware"]
+    fn static_studio_recording_has_a_decodable_prefix_before_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("still.mp4");
+        let snapshot = dir.path().join("interrupted.mp4");
+        let mut opts = options(30, VideoCodec::H264);
+        opts.studio = Some(Default::default());
+        let mut writer = Writer::new(&path, 512, 512, opts).unwrap();
+        let pool = screencapturekit::CVPixelBufferPool::create(512, 512, u32::from_be_bytes(*b"420f"), 1).unwrap();
+        writer.push(super::super::tests::test_frame(&pool, 0), 0.0).unwrap();
+        for tick in 1..=60 {
+            writer.checkpoint_idle(tick as f64 * 0.18).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::copy(&path, &snapshot).unwrap();
+        let (stats, _) = writer.finish(Duration::from_secs(11), 1).unwrap();
+        assert_eq!(stats.source_frames, 1);
+        assert!((2..=23).contains(&stats.frames));
+        assert!((asset_duration(&path) - 11.0).abs() < 0.005);
+        assert!(asset_duration(&snapshot) >= 2.0);
     }
 
     #[test]

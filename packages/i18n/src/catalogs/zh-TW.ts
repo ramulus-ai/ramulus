@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "新增視窗",
   "window.close": "關閉視窗",
   "window.reopen": "重新開啟最近關閉的視窗",
@@ -170,8 +178,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "演講備註",
   "studio.notes.script": "講稿 · 僅保留在此視窗",
   "studio.notes.open": "開啟提詞器",
@@ -180,6 +187,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "關閉提詞器",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "請先儲存變更並複核口述標記，再匯出。",
+  "studio.markerCheck": "複核標記",
+  "studio.markerScan": "在本機檢查錄音中的隱私標記。保留現有剪輯和補錄。",
+  "studio.markerMissing": "音軌有缺漏，請先檢查畫面中是否有隱私內容。本機只能檢查保留下來的麥克風錄音。",
+  "studio.markerChecked": "我已檢查畫面",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "更換",
@@ -394,6 +406,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -464,6 +477,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "goal.command": "設定或管理原生目標",
   "goal.hint": "目標內容 · pause · resume · clear",
   "goal.active": "進行中",
+  "goal.waiting": "等待執行",
   "goal.paused": "已暫停",
   "goal.blocked": "受阻",
   "goal.complete": "已完成",
@@ -497,6 +511,10 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "goal.readOnlyEditHint": "目前執行環境支援原生目標狀態同步；如需修改目標內容，請在對話中使用其原生 /goal 指令。",
   "goal.turns": "回合",
   "goal.backToChat": "返回對話",
+  "goal.event.started": "啟動目標",
+  "goal.event.paused": "暫停目標",
+  "goal.event.resumed": "繼續目標",
+  "goal.copy": "複製目標",
   "goal.clearAction": "清除目標",
   "mobile.aiConsent.pair": "允許本機配對的所有 Host 將任務內容傳給第三方 AI？",
   "mobile.aiConsent.only": "僅配對",
@@ -4390,6 +4408,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "在對話旁開啟檔案、差異和相關內容，重複使用旁側窗格。手動分割保留原佈局。",
   "set.general.openModeTabSub": "在目前窗格中開啟分頁；僅在手動觸發時才分割版面。",
   "set.general.conversation": "對話",
+  "set.general.collapseCompletedWork": "完成後收合工作過程",
+  "set.general.collapseCompletedWorkSub": "將進度更新和執行步驟彙整在最終回覆上方，點一下即可展開。",
   "set.general.closeTabsOnArchive": "封存時關閉對話分頁",
   "set.general.closeTabsOnArchiveSub": "已封存的對話可從歷史中重新開啟。",
   "set.general.busy": "Agent 執行中傳送訊息",

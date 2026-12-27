@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Japanese (ja) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ja: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "新しいウィンドウ",
   "window.close": "ウィンドウを閉じる",
   "window.reopen": "閉じたウィンドウを再度開く",
@@ -176,8 +184,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "発表者ノート",
   "studio.notes.script": "原稿（このウィンドウ内のみ）",
   "studio.notes.open": "プロンプターを開く",
@@ -186,6 +193,13 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "プロンプターを閉じる",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "変更を保存し、音声マーカーを確認してから書き出してください。",
+  "studio.markerCheck": "マーカー確認",
+  "studio.markerScan":
+    "マイク録音にプライバシーマーカーがないか端末上で確認します。編集と追加のナレーションは保持されます。",
+  "studio.markerMissing":
+    "音声の一部がありません。映像に個人情報がないか確認してください。端末上で確認できるのは残っているマイク録音のみです。",
+  "studio.markerChecked": "映像を確認しました",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "変更",
@@ -401,6 +415,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -472,6 +487,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "goal.command": "ネイティブの目標を設定・管理",
   "goal.hint": "目標 · pause · resume · clear",
   "goal.active": "進行中",
+  "goal.waiting": "実行待ち",
   "goal.paused": "一時停止中",
   "goal.blocked": "ブロック中",
   "goal.complete": "完了",
@@ -506,6 +522,10 @@ export const ja: Record<keyof typeof zhCN, string> = {
     "このランタイムは目標状態をネイティブに報告します。変更するには会話でネイティブの /goal コマンドを使用してください。",
   "goal.turns": "ターン",
   "goal.backToChat": "会話に戻る",
+  "goal.event.started": "目標を開始",
+  "goal.event.paused": "目標を一時停止",
+  "goal.event.resumed": "目標を再開",
+  "goal.copy": "目標をコピー",
   "goal.clearAction": "目標を消去",
   "mobile.aiConsent.pair": "この端末とペアリングするすべての Host が外部 AI にタスク内容を送信することを許可しますか？",
   "mobile.aiConsent.only": "ペアリングのみ",
@@ -4548,6 +4568,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "会話の隣でファイルや差分を開き、そのペインを再利用します。手動の分割は維持します。",
   "set.general.openModeTabSub": "タブを現在のペインで開きます。手動で操作した場合のみ画面を分割します。",
   "set.general.conversation": "会話",
+  "set.general.collapseCompletedWork": "完了後に作業過程を折りたたむ",
+  "set.general.collapseCompletedWorkSub": "進捗と作業手順を最終回答の上にまとめます。クリックすると展開できます。",
   "set.general.closeTabsOnArchive": "アーカイブ時に会話タブを閉じる",
   "set.general.closeTabsOnArchiveSub": "アーカイブした会話は「履歴」から再度開けます。",
   "set.general.busy": "Agent 実行中の送信動作",

@@ -60,7 +60,7 @@ export function sharedPrefs(prefs: object) {
 }
 
 /** Native Mac windows and the opt-in Soft preset use independent reading tints. */
-export const softGlass = { glass: 50, stageGlass: 10, darkGlass: 25, darkStageGlass: 5 } as const;
+export const softGlass = { glass: 50, stageGlass: 10, darkGlass: 50, darkStageGlass: 10 } as const;
 
 /** Only for a window with no local record. Shared preferences come from the desktop profile. */
 export function windowPreferenceSeed(storage: Pick<Storage, "getItem"> | null | undefined, sourceId?: string) {

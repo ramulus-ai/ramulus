@@ -1588,8 +1588,9 @@
 
 /* ── Upgraded Hierarchical Task List (Narrow / Mobile / List Mode) ────────── */
 .graph-list {
+  --graph-row-gap: 8px;
   display: grid;
-  gap: 8px;
+  gap: var(--graph-row-gap);
   padding: 14px 16px 24px;
   max-width: 840px;
   width: 100%;
@@ -1618,43 +1619,35 @@
   position: relative;
   width: 18px;
   flex: none;
+  /* Composite the fork once so its junction stays as light as the trunk. */
+  color: var(--text);
+  opacity: 0.18;
 }
-.graph-tree-col.is-line::before {
-  content: "";
-  position: absolute;
-  top: -10px;
-  bottom: -10px;
-  left: 8px;
-  width: 1.5px;
-  background: color-mix(in oklab, var(--border) 85%, transparent);
-}
+.graph-tree-col.is-line::before,
 .graph-tree-col.is-elbow::before,
-.graph-tree-col.is-elbow-last::before {
+.graph-tree-col.is-elbow-last::before,
+.graph-tree-col.is-elbow::after {
   content: "";
   position: absolute;
-  top: -10px;
-  left: 8px;
-  width: 1.5px;
-  background: color-mix(in oklab, var(--border) 85%, transparent);
+  left: calc(50% - 1px);
+  top: calc(-1 * var(--graph-row-gap));
+  border-left: 1px solid;
 }
+.graph-tree-col.is-line::before,
 .graph-tree-col.is-elbow::before {
-  bottom: -8px;
+  bottom: 0;
 }
-.graph-tree-col.is-elbow-last::before {
-  height: 36px;
-}
+/* The last branch turns in one stroke. Keep the tip clear of the card
+   even when the column contracts to 14px on phones. */
 .graph-tree-col.is-elbow::after,
-.graph-tree-col.is-elbow-last::after {
-  content: "";
-  position: absolute;
-  top: 26px;
-  left: 8px;
-  width: 10px;
-  height: 10px;
-  border-bottom: 1.5px solid color-mix(in oklab, var(--border) 85%, transparent);
-  border-left: 1.5px solid color-mix(in oklab, var(--border) 85%, transparent);
-  border-bottom-left-radius: 7px;
-  transform: translateY(-8px);
+.graph-tree-col.is-elbow-last::before {
+  right: 2px;
+  bottom: calc(100% - 28px);
+  border-bottom: 1px solid;
+  border-bottom-left-radius: var(--radius-mark);
+}
+.graph-tree-col.is-elbow::after {
+  top: 20px;
 }
 
 .graph-list-card {
@@ -1797,10 +1790,22 @@
     padding: 10px 11px;
     justify-content: center;
   }
-  .graph-node-top {
+  .graph-node .graph-node-top {
     display: grid;
     grid-template-columns: 22px minmax(0, 1fr);
     gap: 6px;
+  }
+  .graph-list-main .graph-node-top {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    gap: 6px;
+  }
+  .graph-list-main .graph-node-top > strong {
+    grid-column: 2 / -1;
+  }
+  .graph-list-main .graph-node-top > .orch-pill {
+    grid-column: 2;
+    justify-self: start;
   }
   .graph-node-title-wrap {
     display: contents;

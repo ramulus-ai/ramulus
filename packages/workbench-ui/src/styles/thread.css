@@ -2353,8 +2353,7 @@ button.compact-pill:active {
 .m.tight[data-fresh="true"]:not(.turn-group) {
   animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
-/* A second step promotes the already visible first row into a group.
-   Only its heading is new. Keep the existing log at full opacity. */
+/* A new summary replaces one row in place. Keep its full height from the first frame. */
 .turn-group[data-fresh="true"] > .work-head {
   animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
 }
@@ -2440,10 +2439,6 @@ button.compact-pill:active {
   transition:
     grid-template-rows var(--motion-sheet) var(--ease-theme),
     opacity var(--motion-overlay) var(--ease-standard);
-}
-.turn-group > .proc-auto-closing {
-  opacity: 0;
-  transition-timing-function: var(--ease-theme), var(--ease-theme);
 }
 .turn-group > .act-collapse:not([data-settled]) {
   overflow: clip;
@@ -2588,15 +2583,6 @@ button.compact-pill:active {
   .m.prose[data-stream-start="true"] {
     animation: stream-start var(--motion-overlay) var(--ease-theme);
   }
-  .turn-group[data-fresh="true"][data-active="true"] > .work-head {
-    animation: group-arrive var(--motion-sheet) var(--ease-theme);
-  }
-  .turn-group[data-fresh="true"][data-active="true"] .proc-body {
-    animation: group-indent var(--motion-sheet) var(--ease-theme);
-  }
-  .turn-group:has(> .proc-auto-closing) > .work-head :is(.act-ico, .work-digest) {
-    animation: fold-settle var(--motion-sheet) var(--ease-standard);
-  }
 }
 /* Let the Markdown ink own opacity. The row just makes room for it. */
 @keyframes stream-start {
@@ -2621,29 +2607,6 @@ button.compact-pill:active {
   }
   to {
     grid-template-rows: minmax(0, 1fr);
-    overflow-y: clip;
-    opacity: 1;
-  }
-}
-@keyframes group-indent {
-  from {
-    margin-block: 0;
-    gap: 0;
-    transform: translateX(-22px);
-    border-color: transparent;
-  }
-}
-@keyframes group-arrive {
-  from {
-    min-height: 0;
-    padding-block: 0;
-    height: 0;
-    overflow-y: clip;
-    opacity: 0;
-  }
-  to {
-    min-height: 0;
-    height: 32px;
     overflow-y: clip;
     opacity: 1;
   }
@@ -3944,9 +3907,8 @@ section[data-activity="closing"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
+  /* Truncate the current action before clipping step counts or diff badges. */
+  flex: none;
   font-size: var(--text-caption);
   color: var(--secondary);
   white-space: nowrap;
@@ -5045,9 +5007,14 @@ section[data-activity="closing"] {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-toggle .i, .plan-dock-chev) {
+  & :is(.goal-summary .goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
+  }
+  /* The shelf supplies a 44px hit area independently of the icon's visual size. */
+  & .goal-copy {
+    min-width: var(--shelf-button);
+    min-height: var(--shelf-button);
   }
   /* The list glyph sits slightly below the center of its viewBox. */
   & .plan-dock .plan-dock-ico {

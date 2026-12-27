@@ -83,6 +83,94 @@ it("renders isolated documents without loading active content or device APIs", (
   }
   expect(studioDocument("camera", "zh-CN")).toContain("镜像");
 });
+it("restores window controls only after the paused camera segment is resolved", async () => {
+  const ui = createStudioWindows({ locale: () => "en", preload: "", open: vi.fn(), stopLost: vi.fn() });
+  const owner = Object.assign(new EventEmitter(), {
+    getBounds: () => ({ x: 0, y: 0, width: 10, height: 10 }),
+    isDestroyed: () => false,
+    webContents: Object.assign(new EventEmitter(), { send: vi.fn() }),
+  });
+  const win = owner as unknown as BrowserWindow;
+  const id = "vs-11111111-1111-1111-1111-111111111111";
+  const recording = { id, status: "recording", sessionId: "cs-1", window: true, camera: true };
+  try {
+    ui.update(win, recording);
+    const old = harness.spawn.mock.calls[0]![0];
+    const action = harness.on.mock.calls.find(([channel]) => channel === "studio:popup-action")![1];
+    const resume = (panel: BrowserWindow) =>
+      action({ sender: panel.webContents, senderFrame: panel.webContents.mainFrame }, "resume");
+    ui.update(win, { id, status: "paused", cameraPending: true });
+    ui.update(win, { id, status: "paused", cameraPending: true });
+    expect(old.isDestroyed()).toBe(true);
+    expect(ui.highlight()).toBe(false);
+    resume(old);
+    expect(owner.webContents.send).not.toHaveBeenCalledWith("studio:control", expect.anything());
+    ui.update(win, { id, status: "paused", cameraPending: false });
+    await Promise.resolve();
+    const hud = harness.spawn.mock.calls[1]![0];
+    expect(hud.isVisible()).toBe(true);
+    expect(hud.webContents.send).toHaveBeenCalledWith(
+      "studio:state",
+      expect.objectContaining({ paused: true, window: true, camera: true, sessionId: undefined }),
+    );
+    resume(hud);
+    expect(owner.webContents.send).toHaveBeenCalledWith("studio:control", { action: "resume", id });
+    ui.update(win, { ...recording, sessionId: "cs-2" });
+    expect(ui.ownsCapture(win, id, "cs-2")).toBe(true);
+    expect(ui.ownsCapture(win, id, "cs-1")).toBe(false);
+    ui.update(win, { id, status: "paused", cameraPending: true });
+    ui.update(win, { id: "vs-22222222-2222-2222-2222-222222222222", status: "paused" });
+    expect(harness.spawn).toHaveBeenCalledTimes(2);
+  } finally {
+    ui.dispose();
+  }
+});
+
+it.each(["renew", "stale", "cancel"])(
+  "rechecks a single display toolbar after camera finalization (%s)",
+  async (mode) => {
+    const ui = createStudioWindows({ locale: () => "en", preload: "", open: vi.fn(), stopLost: vi.fn() });
+    const owner = Object.assign(new EventEmitter(), {
+      getBounds: () => ({ x: 0, y: 0, width: 10, height: 10 }),
+      isDestroyed: () => false,
+      webContents: Object.assign(new EventEmitter(), { send: vi.fn() }),
+    });
+    const win = owner as unknown as BrowserWindow;
+    const id = "vs-11111111-1111-1111-1111-111111111111";
+    try {
+      expect(ui.claimCapture(win)).toBe(true);
+      const original = await ui.controlsId(win);
+      expect(original).toBe(883);
+      const display = { id, status: "recording", window: false, displayId: 5, camera: true };
+      ui.update(win, { ...display, sessionId: "cs-1", controlsWindowId: original });
+      const old = harness.spawn.mock.calls[0]![0];
+      ui.update(win, { id, status: "paused", cameraPending: true });
+      expect(old.isDestroyed()).toBe(true);
+      expect(ui.highlight()).toBe(false);
+      ui.update(win, { id, status: "paused", cameraPending: false });
+      await Promise.resolve();
+      const restored = harness.spawn.mock.calls[1]![0];
+      restored.getMediaSourceId = () => "window:904:0";
+      ui.update(win, { id, status: "paused" });
+      expect(restored.isVisible()).toBe(true);
+      expect(restored.isDestroyed()).toBe(false);
+      if (mode === "cancel") {
+        ui.cancelControls(win);
+        expect(restored.isDestroyed()).toBe(true);
+        return;
+      }
+      const next = await ui.controlsId(win);
+      expect(next).toBe(904);
+      ui.update(win, { ...display, sessionId: "cs-2", controlsWindowId: mode === "stale" ? original : next });
+      ui.update(win, { id, status: "recording", lowSpace: true });
+      expect(restored.isDestroyed()).toBe(mode === "stale");
+      expect(harness.spawn).toHaveBeenCalledTimes(2);
+    } finally {
+      ui.dispose();
+    }
+  },
+);
+
 it("keeps camera and recording controls independent and drops unrelated senders", async () => {
   const stopLost = vi.fn(async () => {}),
     open = vi.fn();
@@ -121,6 +209,10 @@ it("keeps camera and recording controls independent and drops unrelated senders"
   const other = {} as BrowserWindow;
   expect(ui.claimCapture(other)).toBe(false);
   expect(ui.claimCapture(win)).toBe(true);
+  expect(ui.ownsCapture(win, id, "cs-123")).toBe(true);
+  expect(ui.ownsCapture(other, id, "cs-123")).toBe(false);
+  expect(ui.ownsCapture(win, id, "cs-other")).toBe(false);
+  expect(ui.ownsCapture(win, "other", "cs-123")).toBe(false);
   ui.update(other, { id, status: "stopped" });
   expect(ui.recordingIn(other)).toBe(false);
   expect(ui.recordingIn(win)).toBe(true);
@@ -139,6 +231,7 @@ it("keeps camera and recording controls independent and drops unrelated senders"
   await Promise.resolve();
   expect(stopLost).toHaveBeenCalledTimes(1);
   expect(stopLost).toHaveBeenCalledWith("cs-123");
+  expect(ui.ownsCapture(win, id, "cs-123")).toBe(false);
   ui.update(win, { id, status: "stopped" });
   expect(ui.recordingIn(win)).toBe(true);
   expect(ui.claimCapture(win)).toBe(false);
@@ -370,7 +463,10 @@ it("keeps the excluded controller through display polls and routes workbench and
     const state = { id, status: "recording", window: false, displayId: 5, controlsWindowId: 883 };
     ui.update(win, state);
     expect(owner.webContents.setBackgroundThrottling).toHaveBeenLastCalledWith(true);
-    ui.update(win, { id, status: "recording" });
+    ui.update(win, { id, status: "recording", lowSpace: true });
+    expect(hud.webContents.send).toHaveBeenCalledWith("studio:state", expect.objectContaining({ lowSpace: true }));
+    ui.update(win, { id, status: "recording", lowSpace: false });
+    expect(hud.webContents.send).toHaveBeenCalledWith("studio:state", expect.objectContaining({ lowSpace: false }));
     hud.hide();
     ui.update(win, { ...state, count: 1 });
     expect(hud.isDestroyed()).toBe(false);

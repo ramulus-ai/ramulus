@@ -92,7 +92,7 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。
 
-`Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。
+`Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。对话记录中的 `note` 可携带可选的 `goalEvent` 字段，取值为 `started`、`paused` 或 `resumed`。旧版客户端仍可显示记录的文本。
 
 `goalState` 允许独立于 `goals` 观察目标。`SlashCommand` 可声明已验证的 `goalActions`，并在启动依赖只读模式排除的工具时标记 `goalRequiresTools`。
 
@@ -215,7 +215,13 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 ## 视频工作室
 
+`capabilities.markerReview` 表示支持带版本的操作者请求 `reviewMarkers`。请求只接受工程标识、已保存版本和可选的 `acknowledgeMissingAudio: true`。`studioMarkerIssue` 和 `studioMarkerNeedsConfirmation` 让导出预检与 Host 对待复核状态和音轨缺失采用相同规则。仅 Host 读取原始麦克风文件。
+
+第二版时间线可选用 `captionStyle` 设置字幕主题、字号、位置和逐字强调，用 `dismissedTranscript` 记录已排除的建议。缺省时保持旧时间线行为。`StudioSpeech.words` 使用源时间毫秒，区间含起点、不含终点。预览与导出共用字幕计划，校验文字对齐后将分页和强调映射到输出帧。按转写剪辑保留原始素材，复用时间线的效果变换。
+
 工作室的录制和时间线支持 30、60 和 120 帧/秒。可选字段 `capabilities.fps120` 表示支持 120 帧/秒。所选帧率是目标值，实际帧率受显示器刷新率、摄像头出帧和编码能力限制。
+
+编辑器和渲染器共用 `src/studio-output.ts` 的 `studioOutputPlan`。`timeline.fps` 仍表示编辑和 MP4 帧率。GIF 按每秒 12 帧输出，按累计时间量化到百分之一秒。`capabilities.output` 列出格式、分辨率、画质、GIF 尺寸和每秒像素上限。`studioOutputIssue` 根据当前 Host 能力和独立协商的 `fps120` 检查选项。旧工程省略 `timeline.output`。其可选字段为 `resolution`（`720p`、`1080p`、`4k`）、`quality`（`compact`、`balanced`、`high`）和 `gifSize`（长边 480 或 800 像素）。切换格式会保留另一种格式的设置。
 
 可选字段 `capabilities.pointingHand` 提供当前会话的 Host 标准手形 PNG 和归一化热点。`studioHandFrame` 计算透明留白，使预览和导出的指尖对齐。
 
@@ -225,9 +231,33 @@ Host 和草稿预览共用 `src/studio-pointer.ts` 的事件解析、片段遮�
 
 Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWindowId`。可选能力 `cameraCutout` 允许录制时为人像轨指定同名标记，未指定时保留画中画布局。Host 声明 `cameraMp4` 时，客户端可发送 MP4 封装的 H.264 人像轨。旧版 Host 仍接收 WebM。
 
-视频工作室在 `src/studio.ts` 验证源片段、布局和请求。源时间使用毫秒和左闭右开区间。缩放按片段相对输出时间计算。使用 `studioSourceAt` 反查素材时间，用 `studioTimelineValid` 检查工程引用。
+`capabilities.captureOperations` 允许本地操作者为 `start` 和带暂停版本号的 `resume` 指定 UUID 格式的 `operationId`。`studioCaptureLookup` 生成携带原请求的只读 `get`。`studioCaptureMatches` 核对返回的标识和活动会话。停录可绑定该 `sessionId`。区域录制在关闭光标效果时也携带 `inputSource`，显示器尺寸变化后需重新框选。
 
-预览与渲染共用视频工作室的构图、背景和连续运镜参数。可选的焦点终点坐标用于在运镜区间内平移。
+实测单文件的相机视频时长由 `StudioTake.cameraDurationMs` 记录，单位为毫秒。`studioCameraRange` 根据偏移与已知时长求出与剪辑的交集。`studioCameraCoverage` 按原始屏幕时间返回可用和缺失区间。旧工程没有时长和分片回执时保留原布局。
+
+同时支持 `captureControlGuard` 与 `captureOperations` 时，桌面端可在新开录或续录请求中携带 `guardControls: true`。桌面端接管活动会话后，仅原操作者可在匹配的录制查询中加入 `confirmSessionId`。普通查询不会确认控制权。与旧版交互时省略这两个字段。
+
+可选能力 `cameraAbandon` 为没有可读屏幕的中断上传提供独立的 `abandon` 命令。回执用上传标识定位已放弃的段，避免续录复用段号产生歧义。已有可读屏幕时仍使用绑定录制段的 `cancel` 命令。
+
+`StudioProject.version` 标识已保存的工程版本。`capabilities.timelineV2` 用于协商独立效果、混音和输出设置的支持情况。独立效果使用 `timeline.schemaVersion: 2` 和必填的 `effects` 数组，取代片段内的 `clip.zoom` 与 `clip.masks`。即使片段沿用旧格式，加入混音或输出设置后也可能需要兼容的读取端。详见 [Host 升级规则](../../apps/host/README.zh-CN.md#视频工作室)。
+
+临时画面计划把定时遮盖扩展到与之相交的源帧，包括跨相邻切点持续显示的画面。保存的效果时间和独立回放的素材副本保持不变。
+
+`studioTimelineV2` 在内存中把旧运镜的片段内输出时间换算为源毫秒数，将原有遮罩转为整段效果。旧运镜仍是片段内唯一启用的镜头时，预览和导出都从该片段分到的第一帧开始计时。位于两帧之间的切点保留原始素材位置。同一片段内的多个镜头和跨片段的运镜共用时间线时钟。每个效果都有独立 ID，包含一个或多个 `parts`。每个部分由 `clipId` 和左闭右开的源区间 `[fromMs, toMs)` 标识。切点归右侧片段。同一素材上源时间连续的相邻部分可共用一次运镜。`studioTimelineEdit` 将效果范围与保留片段求交，随片段延长 `extent: "clip"` 遮罩，并给不连续的副本分配新 ID。变速改变效果在成片上的时长。`studioSourceAt` 反查素材时间，`studioTimelineValid` 检查素材引用和总时长。
+
+转换按片段标识生成效果标识，删除其他片段时保留原有锁定关系。两个可选字段延续旧版切点处的运镜计算。`legacyOverrunMs` 保留运镜结束位置的舍入差值。旧运镜从片段末尾开始时，`legacyZoomEnd` 记录终点焦点。裁掉相应边界时清除该提示。两个字段都不会延长遮罩。
+
+`StudioTimeline` 拒绝新旧格式混用、未知效果类型、重复 ID、无效引用、相互重叠的运镜和超过 32 个同时生效的遮罩。禁用的运镜仍占用原有区间。`studioFrameAt` 根据编辑时间计算构图和遮挡。`studioProtectionReduced` 比较保留的源时间区间内所有不透明遮挡的覆盖并集。高亮不提供保护。`studioEffectPointer` 过滤用于指针反馈和 `studioZoomSuggestions` 的事件。每次提交替换方案时，Host 都会核验锁定状态和权限。
+
+`crop` 和 `cameraCues` 属于片段。裁剪使用归一化源坐标，输出画幅可独立设置。相机时段可以覆盖默认布局，并可设置裁剪、镜像、亮度和色温。运镜支持经典、放大镜和瞬切，可指定平移终点及 `enterMs` 和 `exitMs`。第 1 版 `StudioStyle` 仅包含允许复用的视觉设置，不含媒体引用、时间点、遮罩、设备和权限。
+
+逐字强调时，`studioCaptionWords` 核对 `StudioSpeech.words` 中的文字及源时间顺序。`studioCaptionPages` 按片段速率和可用帧数将匹配的字词映射到画面帧。无法匹配的字幕保留按句计时。第 2 版格式用 `captionStyle` 保存外观，用 `dismissedTranscript` 保存已排除的建议。`studioReviewTranscript` 在删减或变速前根据当前剪辑重新核验建议。
+
+`studioAudioPlan` 先选麦克风或内嵌声，再选来源不同的系统声或应用声。`legacy` 模式下，有主声源时第二路乘以 0.24。`equal` 模式下两路增益系数均为 1，`custom` 使用 −60 至 +12 dB 的绝对增益。静音独立控制。背景声和最多 32 段互不重叠的旁白使用成片时间和素材库中的源偏移。`studioReplaceVoiceover` 保留已确认区间两侧的原有旁白。`studioMixDynamics` 按整条时间线决定是否开启噪声门与人声避让。空缺区间送入静音，上一段人声仍能压低下一段刚开始的背景声。
+
+若补录切点落在现有淡入或淡出区间内，`fadeInRamp` 或 `fadeOutRamp` 会记录原时长和偏移。对应的淡变长度须与该区间内保留的部分一致。这些可选字段保证多次补录后仍保留原音量曲线。导入新音频前用 `studioCanReplaceVoiceover` 检查容量。
+
+`studioOutputPlan` 按各片段累计时长计算帧边界，并标出取整后不足一帧的片段。画布尺寸、帧数和质量档位用于估算体积。`StudioDelivery` 记录某一版本最终文件的实测参数。
 
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
 

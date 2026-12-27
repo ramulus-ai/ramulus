@@ -1,5 +1,7 @@
+import { studioCameraLimits } from "@ramulus/core";
 import type { CameraFile } from "./camera.ts";
-import type { CameraEvent, CameraInput } from "./camera-encoder.worker.ts";
+import type { CameraEvent, CameraInput, CameraProbe } from "./camera-encoder.worker.ts";
+import type { CameraSink } from "./camera-upload.ts";
 
 export const cameraLimit = 248 * 1024 * 1024;
 
@@ -28,6 +30,26 @@ export function prepareCameraEncoder() {
   }
 }
 
+// Exercise the worker's actual codec configuration without opening another device.
+export async function probeCameraEncoder(worker: Worker, probe: CameraProbe) {
+  return new Promise<boolean>((resolve) => {
+    const finish = (supported: boolean) => {
+      clearTimeout(timer);
+      worker.removeEventListener("message", message);
+      worker.removeEventListener("error", failed);
+      resolve(supported);
+    };
+    const message = ({ data }: MessageEvent) => {
+      if (data?.kind === "support") finish(data.supported === true);
+    };
+    const failed = () => finish(false);
+    const timer = window.setTimeout(failed, 3000);
+    worker.addEventListener("message", message);
+    worker.addEventListener("error", failed);
+    worker.postMessage(probe);
+  }).catch(() => false);
+}
+
 // Fall back only before the first encoded packet. Once recording has
 // started, keep completed MP4 fragments even if the encoder goes away.
 export function startCameraEncoder(
@@ -37,6 +59,7 @@ export function startCameraEncoder(
   offsetMs: number,
   interrupted: () => void,
   prepared = prepareCameraEncoder(),
+  sink?: CameraSink,
 ) {
   if (!prepared || prepared.failed) return;
   const { worker, Processor } = prepared;
@@ -59,7 +82,13 @@ export function startCameraEncoder(
     clearTimeout(timeout);
     worker.terminate();
     signal(false);
-    deliver({ blob: new Blob(chunks, { type: "video/mp4" }), offsetMs });
+    const result = { blob: new Blob(chunks, { type: "video/mp4" }), offsetMs };
+    if (sink)
+      void sink.seal(!failed && started).then(
+        () => deliver(result),
+        () => deliver(result),
+      );
+    else deliver(result);
     if (failed && started && !stopping) interrupted();
   };
   let timeout = window.setTimeout(() => finish(true), 3000);
@@ -70,9 +99,20 @@ export function startCameraEncoder(
         if (!stopping) clearTimeout(timeout);
         started = true;
         offsetMs += Math.max(0, Math.round(data.at - origin));
+        sink?.start(offsetMs);
         signal(true);
         break;
+      case "fragment":
+        if (!sink || !started) return finish(true);
+        void sink.store(data).then(
+          () => {
+            if (!finished) worker.postMessage("stored");
+          },
+          () => finish(true),
+        );
+        break;
       case "data":
+        if (sink) return finish(true);
         chunks.push(data.chunk);
         break;
       case "limit":
@@ -92,7 +132,16 @@ export function startCameraEncoder(
   let stream: ReadableStream<VideoFrame> | undefined;
   try {
     stream = new Processor({ track, maxBufferSize: 4 }).readable;
-    worker.postMessage({ stream, rate, bitrate, limit: cameraLimit } satisfies CameraInput, [stream]);
+    worker.postMessage(
+      {
+        stream,
+        rate,
+        bitrate,
+        limit: sink ? studioCameraLimits.maxBytes : cameraLimit,
+        fragmented: !!sink,
+      } satisfies CameraInput,
+      [stream],
+    );
   } catch {
     if (stream && !stream.locked) void stream.cancel().catch(() => {});
     finish(true);
