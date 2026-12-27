@@ -1264,12 +1264,19 @@ function StudioDialog({
     previewHidden: hidden,
     togglePreview,
   };
+  const selectedAsset = (path: string) => assets.find((asset) => asset.path === path.trim());
+  const videoName = selectedAsset(paths.screen)?.name ?? paths.screen.trim().split(/[\\/]/).at(-1);
+  const suggestedTitle =
+    videoName
+      ?.replace(/\.[^.]+$/, "")
+      .trim()
+      .slice(0, 160) || videoName?.slice(0, 160);
   const importTake = () => {
     const input: StudioRequest = {
       action: "import",
       screen: paths.screen.trim(),
       ...agentOpts,
-      title: name.trim() || paths.screen.trim().split(/[\\/]/).at(-1)?.slice(0, 160),
+      title: name.trim() || suggestedTitle,
     };
     for (const k of ["mic", "camera", "system", "subtitles"] as const) if (paths[k].trim()) input[k] = paths[k].trim();
     void request(input);
@@ -1279,6 +1286,10 @@ function StudioDialog({
       const imported: StudioAsset[] = [];
       for (const file of Array.from(files)) {
         imported.push(await client.studioImportAsset(workspace, file, file.name));
+      }
+      const [video] = imported;
+      if (assetTarget === "screen" && !paths.screen.trim() && imported.length === 1 && video?.kind === "video") {
+        setPaths((current) => (current.screen.trim() ? current : { ...current, screen: video.path }));
       }
       setAssets((currentAssets) => [
         ...imported,
@@ -1297,6 +1308,13 @@ function StudioDialog({
     void run(async () => {
       await client.studioDeleteAsset(workspace, asset.id);
       setAssets((currentAssets) => currentAssets.filter((item) => item.id !== asset.id));
+      setPaths((current) => {
+        const next = { ...current };
+        for (const key of Object.keys(next) as (keyof typeof next)[]) {
+          if (next[key].trim() === asset.path) next[key] = "";
+        }
+        return next;
+      });
     });
   const setup =
     !uncertain &&
@@ -1370,10 +1388,28 @@ function StudioDialog({
       {selected ? <small>{t("studio.permissions")}</small> : null}
     </label>
   );
+  const setupFields = (
+    <div className="vs-row vs-setup-fields">
+      <label className="vs-inline">
+        {t("common.name")}
+        <input
+          className="input"
+          value={name}
+          placeholder={step === "import" ? suggestedTitle || t("common.optional") : undefined}
+          maxLength={160}
+          onChange={(e) => setName(e.target.value)}
+        />
+      </label>
+      {picker}
+    </div>
+  );
   const processing = current?.status === "processing";
   const phase = current ? projectPhase(current, t) : t("studio.title");
   const projectHead = current ? (
-    <div className="vs-row vs-project-head">
+    <div
+      className="vs-row vs-project-head"
+      data-settled={current.status === "complete" || (current.status === "ready" && current.warnings.length === 0)}
+    >
       <button
         type="button"
         className="btn ghost"
@@ -1783,76 +1819,66 @@ function StudioDialog({
                         open={(id) => void request({ action: "get", id })}
                       />
                     </>
-                  ) : (
-                    <>
-                      <div className="vs-row vs-setup-fields">
-                        <label className="vs-inline">
-                          {t("common.name")}
-                          <input
-                            className="input"
-                            value={name}
-                            maxLength={160}
-                            onChange={(e) => setName(e.target.value)}
-                          />
-                        </label>
-                        {picker}
-                      </div>
-                      {step === "import" ? (
-                        <div className="vs-stack vs-import">
-                          <StudioAssetShelf
-                            workspace={workspace}
-                            assets={assets}
-                            busy={busy || assetState === "loading"}
-                            state={assetState}
-                            target={assetTarget}
-                            onTargetChange={setAssetTarget}
-                            onImport={importAssets}
-                            onSelect={selectAsset}
-                            onDelete={deleteAsset}
-                          />
-                          <SourceInput
-                            workspace={workspace}
-                            kind="screen"
-                            value={paths.screen}
-                            change={(value) => changePath("screen", value)}
-                          />
-                          {error ? (
-                            <div ref={alert} className="vs-alert" role="alert">
-                              {error}
-                            </div>
-                          ) : null}
-                          <Disclosure
-                            summary={t("studio.tracks")}
-                            variant="section"
-                            open={moreTracks}
-                            onToggle={setMoreTracks}
-                            bodyClassName="vs-stack"
-                          >
-                            {(["mic", "camera", "system", "subtitles"] as const).map((k) => (
-                              <SourceInput
-                                key={k}
-                                workspace={workspace}
-                                kind={k}
-                                value={paths[k]}
-                                change={(value) => changePath(k, value)}
-                              />
-                            ))}
-                          </Disclosure>
-                          <div className="vs-row vs-import-foot">
-                            <small>{t("studio.relative")}</small>
-                            <button
-                              type="button"
-                              className="btn primary"
-                              disabled={busy || !paths.screen.trim()}
-                              onClick={importTake}
-                            >
-                              <Icon name="importData" cls="sm" />
-                              {t("studio.import")}
-                            </button>
-                          </div>
+                  ) : step === "import" ? (
+                    <div className="vs-stack vs-import">
+                      <StudioAssetShelf
+                        workspace={workspace}
+                        assets={assets}
+                        busy={busy || assetState === "loading"}
+                        state={assetState}
+                        target={assetTarget}
+                        selectedPath={paths[assetTarget].trim()}
+                        onTargetChange={setAssetTarget}
+                        onImport={importAssets}
+                        onSelect={selectAsset}
+                        onDelete={deleteAsset}
+                      />
+                      <SourceInput
+                        workspace={workspace}
+                        kind="screen"
+                        value={paths.screen}
+                        assetName={selectedAsset(paths.screen)?.name}
+                        shownInShelf={assetTarget === "screen"}
+                        change={(value) => changePath("screen", value)}
+                      />
+                      {error ? (
+                        <div ref={alert} className="vs-alert" role="alert">
+                          {error}
                         </div>
                       ) : null}
-                    </>
+                      <Disclosure
+                        summary={t("studio.tracks")}
+                        variant="section"
+                        open={moreTracks}
+                        onToggle={setMoreTracks}
+                        bodyClassName="vs-stack"
+                      >
+                        {(["mic", "camera", "system", "subtitles"] as const).map((k) => (
+                          <SourceInput
+                            key={k}
+                            workspace={workspace}
+                            kind={k}
+                            value={paths[k]}
+                            assetName={selectedAsset(paths[k])?.name}
+                            change={(value) => changePath(k, value)}
+                          />
+                        ))}
+                      </Disclosure>
+                      {setupFields}
+                      <div className="vs-row vs-import-foot">
+                        <button
+                          type="button"
+                          className="btn primary"
+                          disabled={busy || !paths.screen.trim()}
+                          onClick={importTake}
+                        >
+                          {t(selected ? "studio.import" : "studio.openEditor")}
+                          <Icon name="chev" cls="sm" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    setupFields
                   )}
                 </WizardStep>
               ) : null}

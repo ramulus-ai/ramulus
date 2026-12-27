@@ -3,6 +3,7 @@ import {
   type StudioEffect,
   type StudioProject,
   type StudioRequest,
+  type StudioResult,
   StudioTimeline,
   studioEffectSpans,
   studioFrameAt,
@@ -10,7 +11,7 @@ import {
 } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
@@ -65,7 +66,7 @@ function mount(effects?: StudioEffect[], language: "en" | "zh-CN" = "en", pictur
   const confirm = vi.fn(async (_input: { body: string }) => false);
   const client = {
     createFileStreamTicket: vi.fn(async () => ({ url: "blob:sample" })),
-    studio: vi.fn(async () => ({ projects: [fixture] })),
+    studio: vi.fn(async (): Promise<Pick<StudioResult, "projects" | "pictureWindows">> => ({ projects: [fixture] })),
   };
   const source = recorded
     ? { ...fixture, takes: [{ ...fixture.takes[0]!, events: "cursor.jsonl", cursorEmbedded: false }] }
@@ -115,7 +116,10 @@ afterEach(() => {
 
 it("adds two independent zooms to one clip, keeps 4100 ms and edits only the second focus and endpoint", async () => {
   const { get, ruler, all, at, save, client } = mount();
+  expect(get(".vse-lane-zoom .vse-lane-hint").textContent).toBe("Click to add a zoom");
+  expect(get(".vse-lane-mask .vse-lane-hint").textContent).toBe("Drag to select a mask range");
   click("Add zoom");
+  expect(all(".vse-lane-zoom .vse-lane-hint")).toHaveLength(0);
   number("Scale", "2");
   fireEvent.pointerDown(get("[data-effect-lane=zoom]"), { ...pointer, clientX: 410 });
   fireEvent.pointerUp(ruler, pointer);
@@ -143,7 +147,11 @@ it("rounds the playhead readout without quantizing the decoder clock", async () 
   const { get, ruler } = mount();
   const video = get(".vse-source video") as HTMLVideoElement;
   await waitFor(() => expect(video.src).toContain("sample"));
+  expect(screen.queryByRole("spinbutton", { name: "Playhead (ms)" })).toBeNull();
+  const trigger = screen.getByRole("button", { name: /Jump to time/ });
+  fireEvent.click(trigger);
   const field = screen.getByRole("spinbutton", { name: "Playhead (ms)" }) as HTMLInputElement;
+  expect(document.activeElement).toBe(field);
   fireEvent.keyDown(ruler, { key: "ArrowRight" });
   expect(field.value).toBe("33");
   expect(video.currentTime).toBeCloseTo(1 / 30, 7);
@@ -151,12 +159,21 @@ it("rounds the playhead readout without quantizing the decoder clock", async () 
   expect(field.value).toBe("67");
   expect(video.currentTime).toBeCloseTo(2 / 30, 7);
   number("Playhead (ms)", "3120.00011");
-  expect(field.value).toBe("3120");
+  expect(document.activeElement).toBe(trigger);
+  expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(trigger);
+  const next = screen.getByRole("spinbutton", { name: "Playhead (ms)" }) as HTMLInputElement;
+  expect(next.value).toBe("3120");
+  fireEvent.change(next, { target: { value: "1200" } });
+  fireEvent.keyDown(next, { key: "Escape" });
+  expect(trigger.textContent).toBe("00:03.12");
+  expect(document.activeElement).toBe(trigger);
 });
 
 it("reports timing conflicts, snaps a multi-move drag once and restores selection on keyboard undo and redo", () => {
   const { get, ruler, all, save } = mount();
   click("Add zoom");
+  fireEvent.click(get(".vse-current-time button"));
   number("Playhead (ms)", "4100");
   fireEvent.click(get(".vse-tools [aria-label='Add zoom']"));
   number("In (ms)", "1350");
@@ -179,6 +196,22 @@ it("reports timing conflicts, snaps a multi-move drag once and restores selectio
   expect(save().effects).toEqual([moved]);
   click("Undo");
   expect(all(".vse-track[data-effect]")[0]?.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("keeps each trim slider and precise field in sync without repeating its label", () => {
+  const { request } = mount([]);
+  click("Clip properties");
+  const label = "In (ms)";
+  const field = () => screen.getByRole("spinbutton", { name: label }) as HTMLInputElement;
+  const slider = () => screen.getByRole("slider", { name: label }) as HTMLInputElement;
+  expect(screen.getAllByText(label)).toHaveLength(1);
+  expect(field().closest(".vse-slider")?.contains(slider())).toBe(true);
+  fireEvent.change(slider(), { target: { value: "310" } });
+  expect(field().value).toBe("310");
+  number(label, "762");
+  expect(slider().value).toBe("762");
+  expect(field().value).toBe("762");
+  expect(request).not.toHaveBeenCalled();
 });
 
 it("distinguishes rejoining a cut from restoring source frames after trimming", () => {
@@ -320,6 +353,7 @@ it("reserves disabled zooms, obeys locks, ignores shortcuts in inputs and never 
   seek(6000);
   fireEvent.click(get(".vse-tools [aria-label='Add zoom']"));
   expect(screen.getByRole("alert").textContent).toContain("inside a clip");
+  fireEvent.click(get(".vse-current-time button"));
   fireEvent.keyDown(screen.getByRole("spinbutton", { name: "Playhead (ms)" }), { key: "ArrowLeft" });
   expect(at()).toBe("00:06.00");
 });
@@ -452,7 +486,7 @@ it("repaints an already presented VFR picture across pure cuts without waiting f
   expect(canvas.style.visibility).toBe("hidden");
 });
 
-it("rejects stale presentation callbacks and invalidates the safe canvas immediately when a draft adds protection", async () => {
+async function mountProtectedVideo(pictures = false) {
   let callback: VideoFrameRequestCallback | undefined;
   Object.defineProperties(HTMLVideoElement.prototype, {
     requestVideoFrameCallback: {
@@ -464,43 +498,79 @@ it("rejects stale presentation callbacks and invalidates the safe canvas immedia
     },
     cancelVideoFrameCallback: { configurable: true, value: vi.fn() },
   });
-  try {
-    const { get, seek } = mount([cover]);
-    const video = get(".vse-source video") as HTMLVideoElement;
-    await waitFor(() => expect(callback).toBeDefined());
-    Object.defineProperties(video, {
-      readyState: { value: 2 },
-      seeking: { value: false },
-      videoWidth: { value: 1280 },
-      videoHeight: { value: 720 },
-    });
-    const context = { drawImage: vi.fn(), fillRect: vi.fn() };
-    vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
-    const present = (mediaTime: number) => act(() => callback?.(0, { mediaTime } as VideoFrameCallbackMetadata));
-    seek(2500);
-    present(2.5);
-    const canvas = get(".vse-protected");
-    expect(canvas.style.visibility).toBe("visible");
-    expect(context.fillRect).toHaveBeenCalledTimes(1);
-    seek(5000);
-    fireEvent.seeked(video);
-    present(2.5);
-    expect(canvas.style.visibility).toBe("hidden");
-    expect(video.style.visibility).toBe("hidden");
-    present(5);
-    expect(canvas.style.visibility).toBe("visible");
-    click("Masks and highlights");
-    context.fillRect.mockImplementation(() => {
-      throw Error("paint failed");
-    });
-    click("Cover area");
-    expect(canvas.style.visibility).toBe("hidden");
-    expect(video.style.visibility).toBe("hidden");
-  } finally {
-    cleanup();
+  onTestFinished(() => {
     Reflect.deleteProperty(HTMLVideoElement.prototype, "requestVideoFrameCallback");
     Reflect.deleteProperty(HTMLVideoElement.prototype, "cancelVideoFrameCallback");
-  }
+  });
+  const editor = mount([cover], "en", pictures);
+  const { get } = editor;
+  const video = get(".vse-source video") as HTMLVideoElement;
+  await waitFor(() => expect(callback).toBeDefined());
+  Object.defineProperties(video, {
+    readyState: { value: 2 },
+    seeking: { value: false },
+    videoWidth: { value: 1280 },
+    videoHeight: { value: 720 },
+  });
+  const context = { drawImage: vi.fn(), fillRect: vi.fn() };
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(context as unknown as CanvasRenderingContext2D);
+  const present = (mediaTime: number) => act(() => callback?.(0, { mediaTime } as VideoFrameCallbackMetadata));
+  return { ...editor, video, context, present };
+}
+
+it("waits for a verified picture at a precise in point between presentations", async () => {
+  const { get, client, video, present, seek } = await mountProtectedVideo(true);
+  const points = [250, 2000, 4000];
+  client.studio.mockResolvedValue({
+    projects: [],
+    pictureWindows: points.map((ms) =>
+      ms === 250 ? { ms, before: 700 / 3, after: 800 / 3 } : { ms, before: ms, after: ms },
+    ),
+  });
+  click("Clip properties");
+  number("In (ms)", "250");
+  const canvas = get(".vse-protected");
+  expect(video.currentTime).toBe(0.25);
+  present(0.233333);
+  expect(canvas.style.visibility).toBe("hidden");
+  await waitFor(() => expect(canvas.style.visibility).toBe("visible"));
+  expect(client.studio).toHaveBeenCalledWith(
+    "w",
+    expect.objectContaining({ action: "pictureWindows", points }),
+    expect.any(AbortSignal),
+  );
+  const count = client.studio.mock.calls.length;
+  seek(2500);
+  present(0.233333);
+  expect(canvas.style.visibility).toBe("hidden");
+  expect(video.style.visibility).toBe("hidden");
+  present(2.75);
+  expect(canvas.style.visibility).toBe("visible");
+  expect(get(".vse-mask.cover")).toBeTruthy();
+  expect(client.studio.mock.calls).toHaveLength(count);
+});
+
+it("rejects stale presentation callbacks and invalidates the safe canvas immediately when a draft adds protection", async () => {
+  const { get, video, context, present, seek } = await mountProtectedVideo();
+  seek(2500);
+  present(2.5);
+  const canvas = get(".vse-protected");
+  expect(canvas.style.visibility).toBe("visible");
+  expect(context.fillRect).toHaveBeenCalledTimes(1);
+  seek(5000);
+  fireEvent.seeked(video);
+  present(2.5);
+  expect(canvas.style.visibility).toBe("hidden");
+  expect(video.style.visibility).toBe("hidden");
+  present(5);
+  expect(canvas.style.visibility).toBe("visible");
+  click("Masks and highlights");
+  context.fillRect.mockImplementation(() => {
+    throw Error("paint failed");
+  });
+  click("Cover area");
+  expect(canvas.style.visibility).toBe("hidden");
+  expect(video.style.visibility).toBe("hidden");
 });
 
 it("cancels pending additions before the first move and restores the prior selection after interruption", () => {
@@ -599,7 +669,7 @@ it("allows a second box inside a cover and cycles on a tap without moving either
 
 it.each([true, false])("asks before automatic zooms can upgrade an existing recording (legacy %s)", async (legacy) => {
   const { confirm, request, get } = mount(legacy ? undefined : [], "en", false, true);
-  click("Analyze and edit");
+  click("Auto edit");
   const submit = get(".vse-inspector button.btn.primary");
   fireEvent.click(submit);
   if (legacy) {

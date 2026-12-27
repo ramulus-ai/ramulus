@@ -10,9 +10,10 @@ import {
   studioOutputIssue,
   studioOutputPlan,
 } from "@ramulus/core";
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { Seg } from "../settings/controls.tsx";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { segments, timecode } from "./timeline.ts";
 import "./export.css";
@@ -98,23 +99,43 @@ export function preflight(
 
 function Summary({
   value,
+  estimate,
 }: {
+  estimate?: string;
   value: Pick<StudioDelivery, "format" | "width" | "height" | "fps" | "frames" | "durationMs">;
 }) {
   const locale = useLocale();
   const t = useT();
   const number = (value: number) => value.toLocaleString(locale, { useGrouping: false, maximumFractionDigits: 2 });
+  const target = t("studio.output.target", {
+    format: value.format.toUpperCase(),
+    width: number(value.width),
+    height: number(value.height),
+    fps: number(value.fps),
+  });
+  const frames = t("studio.output.frames", { count: value.frames, duration: timecode(value.durationMs, locale) });
+  if (estimate) {
+    return (
+      <Disclosure
+        className="vse-estimate"
+        variant="section"
+        summary={
+          <>
+            <strong>{target}</strong>
+            <span>{estimate}</span>
+          </>
+        }
+      >
+        <span>{frames}</span>
+        {value.format === "mp4" ? <span>{t("studio.output.audio")}</span> : null}
+        <small>{t("studio.output.basis")}</small>
+      </Disclosure>
+    );
+  }
   return (
     <>
-      <strong>
-        {t("studio.output.target", {
-          format: value.format.toUpperCase(),
-          width: number(value.width),
-          height: number(value.height),
-          fps: number(value.fps),
-        })}
-      </strong>
-      <span>{t("studio.output.frames", { count: value.frames, duration: timecode(value.durationMs, locale) })}</span>
+      <strong>{target}</strong>
+      <span>{frames}</span>
     </>
   );
 }
@@ -146,6 +167,7 @@ function readPreset(): Preset | undefined {
 
 export type ExportCheck = ReturnType<typeof preflight>;
 export function StudioExport({
+  review,
   check,
   timeline,
   change,
@@ -154,6 +176,7 @@ export function StudioExport({
   refresh,
 }: {
   check: ExportCheck;
+  review?: ReactNode;
   timeline: StudioTimeline;
   change: (patch: Partial<StudioTimeline>) => void;
   project: StudioProject;
@@ -165,7 +188,13 @@ export function StudioExport({
   const [saved, setSaved] = useState(readPreset);
   const [saveStatus, setSaveStatus] = useState<"saved" | "saveError">();
   const { caps, fps120, plan, problem, muted, audible, noCamera, covered, missing } = check;
-  if (!plan) return <span role="alert">{t("studio.output.missing")}</span>;
+  if (!plan)
+    return (
+      <>
+        <span role="alert">{t("studio.output.missing")}</span>
+        {review}
+      </>
+    );
   const { effective, estimatedBytes } = plan;
   const gif = effective.format === "gif";
   const setOutput = (patch: StudioOutput) => {
@@ -192,15 +221,20 @@ export function StudioExport({
   const preset = (resolution: "720p" | "1080p", quality: "compact" | "balanced") => {
     const patch = { output: { ...timeline.output, resolution, quality } };
     return (
-      <button className="btn sm" type="button" disabled={!supported(patch)} onClick={() => change(patch)}>
+      <button
+        className="btn sm"
+        type="button"
+        disabled={!supported(patch)}
+        aria-pressed={timeline.output?.resolution === resolution && (timeline.output.quality ?? "balanced") === quality}
+        onClick={() => change(patch)}
+      >
         {t(quality === "compact" ? "studio.output.share" : "studio.output.present")}
       </button>
     );
   };
   return (
     <>
-      <div className="vse-options">
-        <span>{t("studio.format")}</span>
+      <div className="vse-options vse-format">
         <Seg
           label={t("studio.format")}
           value={effective.format}
@@ -210,31 +244,33 @@ export function StudioExport({
           onChange={(format) => change({ format })}
         />
       </div>
-      <div className="vse-delivery" role="status" aria-live="polite">
-        <Summary value={effective} />
-        <span>
-          {t(
-            gif
-              ? "studio.output.gif"
-              : muted
-                ? "studio.output.muted"
-                : audible
-                  ? "studio.output.audio"
+      {problem ? <span role="alert">{t(exportMessages[problem])}</span> : null}
+      {review}
+      <div className="vse-delivery vse-estimated" aria-live="polite">
+        <Summary
+          value={effective}
+          estimate={t("studio.output.estimate", {
+            min: fileSize(estimatedBytes.min),
+            max: fileSize(estimatedBytes.max),
+          })}
+        />
+        {gif || muted || !audible ? (
+          <span>
+            {t(
+              gif
+                ? "studio.output.gif"
+                : muted
+                  ? "studio.output.muted"
                   : check.hasSource
                     ? "studio.mix.muted"
                     : "studio.output.silent",
-          )}
-        </span>
-        <span>
-          {t("studio.output.estimate", { min: fileSize(estimatedBytes.min), max: fileSize(estimatedBytes.max) })}
-        </span>
-        <small>{t("studio.output.basis")}</small>
+            )}
+          </span>
+        ) : null}
       </div>
-      {problem ? <span role="alert">{t(exportMessages[problem])}</span> : null}
       {missing !== -1 ? visit(missing, t("studio.output.missing")) : null}
       {plan.shortClip !== undefined ? visit(plan.shortClip, t("studio.output.short")) : null}
       {!caps ? <span>{t("studio.output.legacy")}</span> : null}
-      {plan.upscaled ? <span>{t("studio.output.upscaled")}</span> : null}
       {project.warnings.includes("studio_camera_pending") && <span>{t("studio.studio_camera_pending")}</span>}
       {project.warnings.includes("studio_audio_missing") && <span>{t("studio.studio_audio_missing")}</span>}
       {noCamera !== -1 ? visit(noCamera, t("studio.camera_unavailable")) : null}
@@ -275,7 +311,7 @@ export function StudioExport({
             <>
               <div className="vse-options">
                 <span>{t("studio.output.purpose")}</span>
-                <div className="vs-row">
+                <div className="vse-purposes">
                   {preset("720p", "compact")}
                   {preset("1080p", "balanced")}
                 </div>
@@ -327,6 +363,7 @@ export function StudioExport({
           </div>
         </>
       )}
+      {plan.upscaled ? <small>{t("studio.output.upscaled")}</small> : null}
       <WizardToggleList>
         <WizardToggleRow
           title={t("studio.subtitles")}
@@ -341,7 +378,7 @@ export function StudioExport({
           />
         )}
       </WizardToggleList>
-      <div className="vs-row">
+      <div className="vs-row vse-output-actions">
         {refresh && (
           <button className="btn sm" type="button" onClick={refresh}>
             {t("studio.output.refresh")}

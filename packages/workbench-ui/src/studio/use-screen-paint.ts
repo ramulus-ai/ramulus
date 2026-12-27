@@ -7,7 +7,7 @@ import {
   type studioLoupeFrame,
 } from "@ramulus/core";
 import { type RefObject, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { paintLoupe, protectScreen, showScreen } from "./screen-paint.ts";
+import { hasScreenCover, paintLoupe, protectScreen, showScreen } from "./screen-paint.ts";
 
 type Props = {
   video: RefObject<HTMLVideoElement | null>;
@@ -46,12 +46,7 @@ export function useScreenPaint({
   const [failed, fail] = useState(false);
   // Never toggle the decoded element back on at a cover's out point. A late
   // frame, rapid seek or clip change could otherwise expose protected pixels.
-  const protectedTrack = useMemo(
-    () =>
-      timeline.effects?.some((e) => e.kind === "cover" && e.enabled !== false) ||
-      timeline.clips.some((c) => c.masks?.some((m) => m.kind === "cover")),
-    [timeline],
-  );
+  const protectedTrack = useMemo(() => hasScreenCover(timeline), [timeline]);
   const guarded = !!protectedTrack || !current;
   const hide = useCallback(() => {
     if (screen.current) screen.current.style.visibility = "hidden";

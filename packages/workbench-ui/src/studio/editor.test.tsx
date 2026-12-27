@@ -199,6 +199,7 @@ it("edits a single camera layout and independently styles the canvas without tou
   fireEvent.click(
     within(view.container.querySelector(".vse-rail") as HTMLElement).getByRole("button", { name: "Background" }),
   );
+  fireEvent.click(screen.getByRole("button", { name: "All" }));
   fireEvent.click(screen.getByRole("button", { name: "Tide" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
   expect(request.mock.calls[0]?.[0]).toMatchObject({
@@ -385,10 +386,16 @@ it("filters wallpapers, excludes the active random pick, and restores local favo
     const { view } = mount();
     const button = (name: string) => screen.getByRole("button", { name });
     const swatches = () => view.container.querySelectorAll(".vse-swatches button");
+    expect(swatches()).toHaveLength(12);
+    fireEvent.click(button("All"));
     expect(swatches()).toHaveLength(36);
     fireEvent.click(button("Spring"));
     expect(swatches()).toHaveLength(6);
     fireEvent.click(button("Azalea"));
+    fireEvent.click(button("Featured"));
+    expect(swatches()).toHaveLength(12);
+    expect(button("Azalea").getAttribute("aria-pressed")).toBe("true");
+    fireEvent.click(button("Spring"));
     fireEvent.click(button("Add to favorites"));
     fireEvent.click(button("Pick random wallpaper"));
     expect(button("Azalea").getAttribute("aria-pressed")).toBe("false");
@@ -582,7 +589,7 @@ it("opens only the finished preview on first reveal and preserves the editor on 
   suspend(false);
   await waitFor(() => expect(view.container.querySelector(".vs-master")).toBeTruthy());
   expect(client.createFileStreamTicket.mock.calls.map(([, path]) => path)).toEqual(["light.mp4"]);
-  fireEvent.click(screen.getByRole("button", { name: "Fine-tune" }));
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const source = view.container.querySelector(".vse-source video");
   expect(source).toBeTruthy();
   suspend(true);
@@ -596,7 +603,7 @@ it("retries rendered preview decoding without re-rendering the project", async (
     status: "complete",
     outputs: { master: "finished.mp4", preview: "light.mp4" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+  fireEvent.click(screen.getByRole("button", { name: "View export" }));
   await waitFor(() => expect(view.container.querySelector(".vs-master")).toBeTruthy());
   fireEvent.error(view.container.querySelector(".vs-master")!);
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -624,6 +631,7 @@ it("prefers installed wallpapers, preserves favorites and ignores a superseded f
     expect(image).not.toHaveBeenCalled();
     fireEvent.click(blue);
     fireEvent.click(button("Built-in"));
+    fireEvent.click(button("All"));
     fireEvent.click(button("Tide"));
     await Promise.resolve();
     expect(upload).not.toHaveBeenCalled();

@@ -48,11 +48,6 @@
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
-.vse-content > .vse-number {
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  margin-block-end: var(--space-3);
-}
 .vse .vse-number .input {
   min-width: 0;
   width: 100%;
@@ -80,6 +75,7 @@
   white-space: normal;
   justify-content: start;
   flex-wrap: wrap;
+  min-height: var(--vse-size);
   padding: var(--space-2) var(--space-3);
   font-variant-numeric: tabular-nums;
 }
@@ -88,6 +84,8 @@
   box-shadow: inset 0 0 0 1px var(--brand-accent);
 }
 .vse-effect-list time {
+  margin-inline-start: auto;
+  font-size: var(--text-caption);
   color: var(--secondary);
 }
 .vse[data-effects="true"] .vse-timeline {
@@ -99,6 +97,16 @@
 .vse[data-effects="true"] .vse-lane-mask {
   --hue: var(--status-accepted);
   height: calc(var(--rows) * var(--lane));
+}
+.vse-lane-hint {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  gap: var(--space-1);
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  padding-inline: var(--space-2);
 }
 .vse-effect-row {
   height: var(--lane);
@@ -200,7 +208,7 @@
 /* A short touch editor fits the ruler and at most three 44px lanes.
    Keep the source available while editing a camera track or captions. */
 @media (pointer: coarse) {
-  @container edit (width >= 720px) and (460px <= height < 720px) {
+  @container edit (width >= 720px) and (570px <= height < 720px) {
     .vse[data-effects="true"]
       .vse-timeline:is([data-lane="camera"], [data-lane="caption"])
       :is(.vse-lane-zoom, .vse-lane-mask),
@@ -213,7 +221,7 @@
 
 /* Leave the player and transport in view on phones and short landscape displays.
    The tool rail changes the focused track without changing the playhead. */
-@container edit (width < 720px) or (height < 460px) {
+@container edit (width < 720px) or (height < 570px) {
   .vse[data-effects="true"] .vse-timeline {
     max-height: max(calc(var(--ruler) + var(--video) + var(--space-3)), 24cqh);
     padding-block: 0;
@@ -238,6 +246,14 @@
     max-height: none;
     grid-area: 3 / 1;
     box-shadow: none;
+  }
+}
+@container edit (width < 720px) and (height >= 610px) {
+  .vse[data-effects="true"] .vse-grid[data-collapsed="false"][data-clean="false"] .vse-work {
+    grid-template-rows: minmax(0, 1fr) auto auto clamp(140px, 26cqh, 280px);
+  }
+  .vse[data-effects="true"] .vse-inspector {
+    grid-area: 4 / 1;
   }
 }
 @container edit (height < 500px) and (width < 720px) {

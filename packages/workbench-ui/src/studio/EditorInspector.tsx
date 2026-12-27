@@ -17,7 +17,7 @@ import { AudioInspector, type SoundControls } from "./AudioInspector.tsx";
 import { CaptionInspector, type TranscriptControls } from "./CaptionInspector.tsx";
 import { Backdrop, type BackdropProps } from "./EditorBackdrop.tsx";
 import { Slider, Tool } from "./EditorTools.tsx";
-import { CoverReview, EffectInspector, PrecisionClip } from "./EffectInspector.tsx";
+import { CoverReview, EffectInspector } from "./EffectInspector.tsx";
 import { type ExportCheck, StudioExport } from "./StudioExport.tsx";
 import { defaultCamera, duration, trim } from "./timeline.ts";
 import type { EffectEditor } from "./use-effect-editor.ts";
@@ -26,7 +26,7 @@ import "./pointer.css";
 export const icons = {
   frame: "palette",
   clip: "film",
-  zoom: "zoom",
+  zoom: "target",
   camera: "camera",
   caption: "type",
   audio: "volume",
@@ -49,7 +49,7 @@ export function usePanelNames() {
     cursor: t("studio.edit.pointer"),
     mask: t("studio.masks"),
     options: t("studio.edit.advanced"),
-    agent: t("studio.analyze"),
+    agent: t("studio.autoEdit"),
     export: t("studio.exportSettings"),
   } satisfies Record<Panel, string>;
 }
@@ -246,40 +246,37 @@ export function EditorInspector(props: Props) {
             </div>
             {clip.reason ? <small>{clip.reason}</small> : null}
             {props.effects ? (
-              <>
-                <div className="vs-row">
+              <div className="vse-clip-actions">
+                {timeline.clips.length > 1 ? (
                   <Tool
                     label={t("studio.effect.earlier")}
                     icon="left"
                     disabled={!i}
                     onClick={() => props.editClip?.("earlier")}
                   />
-                  <button
-                    type="button"
-                    className="btn sm"
-                    disabled={timeline.clips.length >= 2000}
-                    onClick={() => props.editClip?.("duplicate")}
-                  >
-                    {t("studio.effect.duplicate")}
-                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={timeline.clips.length >= 2000}
+                  onClick={() => props.editClip?.("duplicate")}
+                >
+                  <Icon name="copy" cls="sm" />
+                  {t("studio.effect.duplicate")}
+                </button>
+                {timeline.clips.length > 1 ? (
                   <Tool
                     label={t("studio.effect.later")}
                     icon="chev"
                     disabled={i === timeline.clips.length - 1}
                     onClick={() => props.editClip?.("later")}
                   />
-                </div>
-                <PrecisionClip
-                  key={clip.id}
-                  clip={clip}
-                  max={take.durationMs}
-                  replace={replace}
-                  jump={jump}
-                  index={i}
-                />
-              </>
+                ) : null}
+              </div>
             ) : null}
             <Slider
+              key={`${clip.id}-in`}
+              precise={!!props.effects}
               title={t("studio.in")}
               value={clip.startMs}
               max={clip.endMs - 1}
@@ -290,6 +287,8 @@ export function EditorInspector(props: Props) {
               }}
             />
             <Slider
+              key={`${clip.id}-out`}
+              precise={!!props.effects}
               title={t("studio.out")}
               value={clip.endMs}
               min={clip.startMs + 1}
@@ -585,17 +584,15 @@ export function EditorInspector(props: Props) {
           )
         ) : null}
         {panel === "export" ? (
-          <>
-            {props.effects ? <CoverReview editor={props.effects} /> : null}
-            <StudioExport
-              check={props.exportCheck}
-              timeline={timeline}
-              project={p}
-              change={change}
-              jump={jump}
-              refresh={props.refreshOutput}
-            />
-          </>
+          <StudioExport
+            review={props.effects ? <CoverReview editor={props.effects} /> : null}
+            check={props.exportCheck}
+            timeline={timeline}
+            project={p}
+            change={change}
+            jump={jump}
+            refresh={props.refreshOutput}
+          />
         ) : null}
       </fieldset>
     </>

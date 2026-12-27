@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { useLocale } from "../i18n.tsx";
+import { type ReactNode, useState } from "react";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 
 export function Tool({
@@ -34,6 +34,75 @@ export function Tool({
   );
 }
 
+// Keep partial numbers (including an empty field and IME composition) local until committed.
+export function NumberField({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  change,
+  finish,
+}: {
+  label: string;
+  value: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  change: (value: number) => void;
+  finish?: (returnFocus: boolean) => void;
+}) {
+  const t = useT();
+  const [text, setText] = useState<string>();
+  const [invalid, setInvalid] = useState(false);
+  const commit = () => {
+    if (text === undefined) return true;
+    const n = Number(text);
+    const bad = !text || !Number.isFinite(n) || (min !== undefined && n < min) || (max !== undefined && n > max);
+    setText(undefined);
+    setInvalid(bad);
+    if (!bad && n !== value) change(n);
+    return !bad;
+  };
+  return (
+    <label className="vse-number">
+      <span>{label}</span>
+      <input
+        type="number"
+        className="input"
+        aria-label={label}
+        aria-invalid={invalid}
+        inputMode="decimal"
+        value={text ?? Number(value.toFixed(5))}
+        min={min}
+        max={max}
+        step={step}
+        onChange={(e) => {
+          setInvalid(false);
+          setText(e.target.value);
+        }}
+        onBlur={() => {
+          commit();
+          finish?.(false);
+        }}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+          if (e.key === "Escape" || e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === "Escape") {
+              setText(undefined);
+              setInvalid(false);
+              finish?.(true);
+            } else if (commit()) finish?.(true);
+          }
+        }}
+      />
+      {invalid ? <small role="alert">{t("studio.effect.number")}</small> : null}
+    </label>
+  );
+}
+
 export function Slider({
   title,
   value,
@@ -42,6 +111,7 @@ export function Slider({
   step = 0.01,
   change,
   unit = "number",
+  precise = false,
 }: {
   title: string;
   value: number;
@@ -49,6 +119,7 @@ export function Slider({
   max?: number;
   step?: number;
   change: (v: number) => void;
+  precise?: boolean;
   unit?: "number" | "rate" | "percent" | "ms";
 }) {
   const locale = useLocale();
@@ -56,10 +127,17 @@ export function Slider({
     unit === "percent"
       ? value.toLocaleString(locale, { style: "percent", maximumFractionDigits: step < 0.01 ? 1 : 0 })
       : value.toLocaleString(locale, { maximumFractionDigits: 2 }) + (unit === "rate" ? "×" : "");
+  const Row = precise ? "div" : "label";
   return (
-    <label className="vse-slider">
-      <span>{title}</span>
-      <output>{fmt}</output>
+    <Row className="vse-slider">
+      {precise ? (
+        <NumberField label={title} value={value} min={min} max={max} step={step} change={change} />
+      ) : (
+        <>
+          <span>{title}</span>
+          <output>{fmt}</output>
+        </>
+      )}
       <input
         type="range"
         style={{
@@ -73,7 +151,7 @@ export function Slider({
         aria-valuetext={fmt}
         onChange={(e) => change(e.currentTarget.valueAsNumber)}
       />
-    </label>
+    </Row>
   );
 }
 

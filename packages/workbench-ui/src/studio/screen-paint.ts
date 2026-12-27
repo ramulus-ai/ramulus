@@ -1,7 +1,14 @@
-import type { StudioClip, studioLoupeFrame } from "@ramulus/core";
+import type { StudioClip, StudioTimeline, studioLoupeFrame } from "@ramulus/core";
 
 type Masks = NonNullable<StudioClip["masks"]>;
 type Lens = ReturnType<typeof studioLoupeFrame>;
+
+export function hasScreenCover(timeline: StudioTimeline) {
+  return (
+    timeline.effects?.some((e) => e.kind === "cover" && e.enabled !== false) ||
+    timeline.clips.some((c) => c.masks?.some((m) => m.kind === "cover"))
+  );
+}
 
 function context(canvas: HTMLCanvasElement) {
   const ctx = canvas.getContext("2d");

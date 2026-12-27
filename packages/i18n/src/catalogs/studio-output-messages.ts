@@ -13,8 +13,8 @@ export const studioOutputMessages = {
   "studio.output.muted": "All clips muted",
   "studio.output.silent": "No sound source · Silent AAC track",
   "studio.output.estimate": "Estimated {min}–{max}",
-  "studio.output.basis": "Based on pixels, frames and compression. Motion and detail can change file size.",
-  "studio.output.upscaled": "Output exceeds the source resolution. Enlarging the picture adds no detail.",
+  "studio.output.basis": "Motion, detail and compression affect file size.",
+  "studio.output.upscaled": "Output exceeds the source resolution. Upscaling adds no detail.",
   "studio.output.legacy": "This Host only offers basic settings. Check the downloaded file before sharing.",
   "studio.output.unsupported": "This Host cannot use these export settings. Choose available options or reset them.",
   "studio.output.rate":

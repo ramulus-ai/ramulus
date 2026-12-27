@@ -48,7 +48,7 @@ export const studioEditingMessages = {
   "studio.effect.plain": "Showing the unzoomed screen for placement.",
   "studio.effect.review": "Review covers",
   "studio.effect.reviewSource":
-    "Covers hide pixels in the finished video. Source files, project data, speech and captions can still contain sensitive information.",
+    "Covers only affect exported frames. Check source files, project data, speech and captions for private details.",
   "studio.effect.reviewAdded": "Review the newly included frames. Timed covers keep their original range.",
   "studio.effect.reduce": "Reduce privacy protection?",
   "studio.effect.exposed": "These areas may become visible in the preview and export.",
@@ -79,6 +79,7 @@ export const studioEditingMessages = {
   "studio.suggestions.reason": "Recorded clicks · {scale}×",
   "studio.suggestions.accept": "Accept",
   "studio.suggestions.reject": "Dismiss",
+  "studio.suggestions.preview": "Preview zoom",
   "studio.suggestions.stop": "End preview",
   "studio.suggestions.occupied": "Already framed · {count}",
   "studio.suggestions.protected": "Covered clicks · {count}",
