@@ -25,7 +25,11 @@ function findInDir(dir: string, predicate: (name: string) => boolean): string | 
 }
 
 /** Parses `sherpa-onnx-offline` output (structured JSON on stdout or fallback stderr) and strips SenseVoice meta tags. */
-export function parseSherpaAsrOutput(stdout: string, stderr = ""): { text: string; language: string | null } {
+export function parseSherpaAsrOutput(
+  stdout: string,
+  stderr = "",
+  onTokenTiming?: (tokens: unknown, timestamps: unknown, durations: unknown) => void,
+): { text: string; language: string | null } {
   const cleanTags = (raw: string) =>
     raw
       .replace(/<\|[^|>]+\|>/g, " ")
@@ -42,8 +46,15 @@ export function parseSherpaAsrOutput(stdout: string, stderr = ""): { text: strin
       const line = lines[i];
       if (!line || !line.startsWith("{") || !line.endsWith("}")) continue;
       try {
-        const parsed = JSON.parse(line) as { text?: unknown; lang?: unknown };
+        const parsed = JSON.parse(line) as {
+          text?: unknown;
+          lang?: unknown;
+          tokens?: unknown;
+          timestamps?: unknown;
+          durations?: unknown;
+        };
         if (typeof parsed.text === "string") {
+          onTokenTiming?.(parsed.tokens, parsed.timestamps, parsed.durations);
           const langMatch = typeof parsed.lang === "string" ? /^<\|([a-z-]+)\|>$/i.exec(parsed.lang.trim()) : null;
           return {
             text: cleanTags(parsed.text),

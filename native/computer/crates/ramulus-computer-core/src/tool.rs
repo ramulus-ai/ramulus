@@ -2851,7 +2851,10 @@ impl ToolRegistry {
                     summary.push_str(" including audio from all windows of the owning application");
                 }
                 if studio.cursor_events {
-                    summary.push_str(" including window pointer events");
+                    summary.push_str(" including pointer events inside the recording target");
+                }
+                if studio.shortcut_hints {
+                    summary.push_str(" including Save, Undo and Redo shortcut hints for this window");
                 }
                 resource["studio"] = serde_json::json!(studio);
             }

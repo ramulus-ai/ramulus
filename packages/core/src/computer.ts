@@ -4,6 +4,7 @@
 import { z } from "zod";
 import { RuntimeSessionLifecycle, RuntimeSessionOwnerKind } from "./browser.ts";
 import { Id } from "./model.ts";
+import { StudioCursorTarget } from "./studio-input.ts";
 import { boundedNonEmptyString, boundedTrimmedNullableString } from "./text-bounds.ts";
 
 // ── A. Binary Media Frame Header (Exact 32-byte Little-Endian Contract) ─────────
@@ -532,6 +533,8 @@ export type ComputerLiveStandardStage = keyof typeof standardTimingFields;
 
 export const ComputerLiveRunnerStatus = z.object({
   sessionId: Id,
+  /** Standard Agent can opt into protected changes during one active turn. */
+  standardFollow: z.boolean().optional(),
   liveRunId: Id.optional(),
   running: z.boolean(),
   state: ComputerLiveRunnerState,
@@ -1553,6 +1556,8 @@ export const ComputerCapabilities = z.object({
   studioRecording: z.boolean().optional(),
   studioApplicationAudio: z.boolean().optional(),
   studioCursorEvents: z.boolean().optional(),
+  separateCursorTargets: z.array(StudioCursorTarget).optional(),
+  studioShortcutHints: z.boolean().optional(),
   protectedRecording: z.boolean().optional(),
   pointerShape: z.boolean(),
   backgroundInput: z.boolean(),

@@ -48,6 +48,7 @@ export interface StudioBridge {
   wallpaper?: (id: string) => Promise<ArrayBuffer | null>;
   local: boolean;
   claimCapture?: () => Promise<boolean>;
+  ownsCapture?: (id: string, session: string) => Promise<boolean>;
   meter?: (n: number) => void;
   prepare: (state: unknown) => Promise<boolean>;
   conceal: (reveal?: boolean) => Promise<void>;

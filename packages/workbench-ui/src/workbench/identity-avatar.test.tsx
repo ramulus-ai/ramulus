@@ -343,8 +343,7 @@ describe("Project & Worktree identity avatars", () => {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
 
       // Threads shows the horizontal workspace rail in the All Workspaces Hub.
-      fireEvent.click(await screen.findByRole("button", { name: "工作台视图 · 工作树" }));
-      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^对话/ }));
+      await screen.findByRole("button", { name: "工作台视图 · 对话" });
       await waitFor(() => expect(document.querySelector(".mob-ws-rail")).not.toBeNull());
       expect(document.querySelectorAll(".mob-ws-rail .mob-ws-chip").length).toBeGreaterThanOrEqual(3);
 
@@ -431,7 +430,7 @@ describe("Project & Worktree identity avatars", () => {
       if (detailBtn) fireEvent.click(detailBtn);
 
       await waitFor(() => {
-        expect(container.querySelectorAll(".proj-ws-family .proj-wt-node").length).toBe(4);
+        expect(container.querySelectorAll('.proj-ws-family[data-tree="rails"] .proj-wt-node').length).toBe(4);
       });
 
       const nodes = [...container.querySelectorAll<HTMLElement>(".proj-ws-family .proj-wt-node")];
@@ -455,6 +454,32 @@ describe("Project & Worktree identity avatars", () => {
       // Last depth-1 sibling closes the g=2 trunk cleanly with an end elbow.
       expect(nodes[3]?.querySelector(':scope > svg.elbow.end[data-g="2"]')).not.toBeNull();
       expect(nodes[3]?.querySelector(':scope > i.guide.up.end[data-g="2"]')).not.toBeNull();
+
+      // A family shares column five even when the sidebar has room for a sixth.
+      let baseRef = "feat/sub-rails";
+      for (const branch of ["feat/third", "feat/fourth", "feat/fifth"]) {
+        const parent = store.getState().workspaces.find((w) => w.branch === baseRef);
+        if (!parent) throw new Error(`Missing parent ${baseRef}`);
+        await store.command("worktree.create", {
+          sourceWorkspaceId: parent.id,
+          branch,
+          createBranch: true,
+          baseRef,
+          path: null,
+          name: null,
+          projectId: "p-ramulus",
+          grantToCaller: false,
+        });
+        await waitFor(() => expect(store.getState().workspaces.some((w) => w.branch === branch)).toBe(true));
+        baseRef = branch;
+      }
+      await waitFor(() => {
+        const deepest = container.querySelectorAll('.proj-ws-family .proj-wt-node[data-d="5"]');
+        expect(deepest).toHaveLength(2);
+        expect(deepest[0]?.querySelector('.guide.tail[data-g="5"]')).not.toBeNull();
+        expect(deepest[0]?.querySelector(".guide.stem")).toBeNull();
+        expect(deepest[1]?.querySelector('.elbow.end[data-g="5"]')).not.toBeNull();
+      });
     } finally {
       store.stop();
       client.dispose();

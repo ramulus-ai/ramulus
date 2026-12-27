@@ -119,6 +119,8 @@ export interface StreamingVoiceReadiness {
 export type LocalVoiceStatusWithStreaming = LocalVoiceStatus & StreamingVoiceReadiness;
 
 export interface TranscribeAudioInput {
+  /** Internal opt-in for Studio captions. Keep timings out of dictation responses. */
+  onTokenTiming?: (tokens: unknown, timestamps: unknown, durations: unknown) => void;
   bytes: Buffer;
   mime: string;
   fileName?: string | undefined;
@@ -1394,7 +1396,7 @@ export class LocalVoiceManager {
               maxBuffer: 4 * 1024 * 1024,
               signal: input.signal,
             });
-      const parsed = parseSherpaAsrOutput(stdout, stderr);
+      const parsed = parseSherpaAsrOutput(stdout, stderr, input.onTokenTiming);
       return {
         text: this.#normalizeDictation(parsed.text, config.terms),
         language: parsed.language ?? (language === "auto" ? null : language),

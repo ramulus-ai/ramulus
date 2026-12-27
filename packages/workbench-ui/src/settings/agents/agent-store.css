@@ -154,12 +154,44 @@
   opacity: 0.7;
   font-variant-numeric: tabular-nums;
 }
-.ag-status-strip > .btn.xs.ag-update-all-btn {
-  flex: none;
+.ag-update-all {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-inline-start: auto;
-  height: 30px;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.ag-update-all > .btn.xs.ag-update-all-btn,
+.ag-update-result {
+  min-height: 30px;
+  justify-content: center;
   padding: 0 13px;
   gap: 5px;
+}
+.ag-update-all > :only-child {
+  min-inline-size: 11.5em;
+}
+.ag-update-all-btn[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
+.ag-update-result {
+  display: inline-flex;
+  align-items: center;
+  padding-block: 5px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--secondary);
+  background: color-mix(in oklab, currentColor 10%, var(--raised));
+}
+.ag-update-result[data-tone="ok"] {
+  color: var(--status-accepted);
+}
+.ag-update-result[data-tone="err"] {
+  color: var(--status-error);
 }
 
 /* ── Unified Single-Column List Rhythm & Concentric Row Craft ── */
@@ -2282,11 +2314,13 @@
   }
   .ag-status-strip {
     flex-direction: column;
+    flex-wrap: nowrap;
     align-items: stretch;
     margin-top: 12px;
     gap: 10px;
   }
   .ag-filter-pills {
+    width: 100%;
     flex-wrap: nowrap;
     overflow-x: auto;
     scrollbar-width: none;
@@ -2297,7 +2331,7 @@
   .ag-filter-pills::-webkit-scrollbar {
     display: none;
   }
-  .ag-status-strip > .btn.xs.ag-update-all-btn {
+  .ag-update-all {
     margin-inline-start: 0;
     align-self: flex-start;
   }
@@ -2423,7 +2457,8 @@
     height: 44px;
   }
   .ag-filter-pill,
-  .ag-status-strip > .btn.xs.ag-update-all-btn {
+  .ag-update-all > .btn.xs.ag-update-all-btn,
+  .ag-update-result {
     min-height: 44px;
     height: auto;
     padding: 6px 14px;
@@ -2478,7 +2513,8 @@
     height: 44px;
   }
   .ag-filter-pill,
-  .ag-status-strip > .btn.xs.ag-update-all-btn {
+  .ag-update-all > .btn.xs.ag-update-all-btn,
+  .ag-update-result {
     min-height: 44px;
     height: auto;
     padding: 6px 14px;

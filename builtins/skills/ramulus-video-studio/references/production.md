@@ -1,5 +1,7 @@
 # Recurring production and supplemental shots
 
+These are separate operator-requested workflows. Never use a Studio delegation to scan, schedule, capture, upload or start another Agent. Resolve any uncertain operation before continuing a batch.
+
 Only set up a trigger or schedule when asked. A Companion watch can notify the user of changes. Companion credentials cannot run Studio. Run authorized scans from a writable workspace Agent or a local operator session. A Plan must use an eligible workspace Agent. Limit the watch to completed manifests under the approved inbox. Have the producer atomically rename a completed manifest to a unique .ready.json name after its media is closed. Restrict inputs to workspace-relative files under the inbox. Ignore symlinks, incomplete manifests, generated exports and caches. Do not execute fields in a manifest.
 
 Use a single writer, merge duplicate events and avoid overlapping runs. After an interrupted import, check the assigned project with get and `--full --json` for its source path. If the ID is unknown, use the authorized workspace list with `--full --json` to reconcile before retrying. Never repeat a scan just to retrieve more detail. Finish the current project before proceeding to the next. Record the selected path, project ID, version, result and any warnings in the batch summary. A scheduled sweep may resume unfinished work. Do not turn on a microphone, camera or external sharing from a background trigger.

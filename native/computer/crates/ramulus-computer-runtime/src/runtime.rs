@@ -757,19 +757,14 @@ mod tests {
         let public = "runtime-recording-idle";
         let internal = runtime.compatibility_context.runtime_session_key(public);
         let prefix = format!("__cua_runtime_{}:", runtime.compatibility_context.runtime_scope_key());
-        runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
-            .await
-            .unwrap();
+        // Like Studio's direct agent.tool path, start without start_session.
         let output = tempfile::tempdir().unwrap();
         let started = runtime
-            .invoke(
+            .invoke_from_trusted_adapter(
                 "start_recording",
                 serde_json::json!({
                     "session": public,
+                    "_input_origin": "agent",
                     "output_dir": output.path(),
                     "record_video": false,
                 }),
@@ -778,6 +773,27 @@ mod tests {
             .unwrap();
         assert_ne!(started.is_error, Some(true));
         assert!(runtime.registry.recording.current_state().enabled);
+
+        // A read under the same public label must refresh both clocks.
+        assert_eq!(
+            runtime.registry.recording.current_state().owner.as_deref(),
+            Some(internal.as_str())
+        );
+        let check_started = std::time::Instant::now();
+        let before = now_unix_secs();
+        runtime.last_activity.store(before - 1, Ordering::Relaxed);
+        let state = runtime
+            .invoke_from_trusted_adapter(
+                "get_recording_state",
+                serde_json::json!({"session": public, "_input_origin": "agent"}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(state.is_error, Some(true));
+        assert_eq!(state.structured_content.unwrap()["recording"], true);
+        assert!(runtime.last_activity.load(Ordering::Relaxed) >= before);
+        assert!(ramulus_computer_core::session::session_idle_duration(&internal).unwrap() <= check_started.elapsed());
+        assert!(!ramulus_computer_core::session::has_session_activity(public));
 
         let evicted = ramulus_computer_core::session::evict_idle_with_prefix(Duration::ZERO, &prefix);
         assert!(evicted.contains(&internal));

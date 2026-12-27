@@ -40,6 +40,7 @@ import { type AgentSocketServer, resolveAgentSocketPath, startAgentSocketServer 
 import { agentSoftwareRoot } from "./agents/software.ts";
 import { createHostComputerDaemonManager } from "./computer/daemon-manager.ts";
 import { loadConfig } from "./config.ts";
+import { createLanListeners } from "./connections/lan-listeners.ts";
 import { watchHostNetwork } from "./connections/network-watch.ts";
 import { configuredDirectRoutes, startConfiguredRelay } from "./connections/relay-runtime.ts";
 import type { DevChildMessage, DevParentMessage } from "./dev/protocol.ts";
@@ -444,125 +445,34 @@ const isPrimaryLoopback =
   config.host === "127.0.0.1" || config.host === "localhost" || config.host === "::1" || config.host === "[::1]";
 const boundPort = boundAddress && typeof boundAddress !== "string" ? boundAddress.port : config.port;
 
-// Dynamic secondary LAN listeners: allow toggling "Allow LAN connections" without restarting
-// or dropping loopback Desktop SSE connections.
-interface LanListenerEntry {
-  server: ReturnType<typeof serve>;
-  detachUpgrade: () => void;
-}
-const lanListeners = new Map<string, LanListenerEntry>();
-let lanSyncChain: Promise<void> = Promise.resolve();
-let lanRetry: ReturnType<typeof setTimeout> | undefined;
-
-async function closeLanServer(entry: LanListenerEntry): Promise<void> {
-  entry.detachUpgrade();
-  if ("closeAllConnections" in entry.server) entry.server.closeAllConnections();
-  await new Promise<void>((resolve) => {
-    entry.server.close(() => resolve());
-  });
-}
-
-function syncLanListeners(enabled: boolean, attempt = 0): Promise<void> {
-  lanSyncChain = lanSyncChain
-    .catch(() => {})
-    .then(async () => {
-      clearTimeout(lanRetry);
-      if (closing) return;
-      if (!isPrimaryLoopback) {
-        host.remoteAccess.setLanActive(true);
-        return;
-      }
-      if (!enabled || boundPort <= 0) {
-        const entries = [...lanListeners.values()];
-        lanListeners.clear();
-        await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
-        host.remoteAccess.setLanActive(false);
-        return;
-      }
-      // A just-resumed interface can be listed before it accepts binds. The
-      // network fingerprint need not change again when it becomes usable.
-      const retry = () => {
-        const delay = [2_000, 10_000, 60_000][attempt];
-        if (closing || delay === undefined) return;
-        lanRetry = setTimeout(() => {
-          if (!closing && host.remoteAccess.getConfig().lanEnabled) void syncLanListeners(true, attempt + 1);
-        }, delay).unref();
-      };
-      let targetIps: Set<string>;
-      try {
-        targetIps = new Set(host.remoteAccess.lanListenerIps());
-      } catch (err) {
-        console.warn("[host] Could not enumerate LAN interfaces:", err);
-        host.remoteAccess.setLanActive(lanListeners.size > 0, [...lanListeners.keys()]);
-        retry();
-        return;
-      }
-      for (const [ip, entry] of [...lanListeners.entries()]) {
-        if (!targetIps.has(ip)) {
-          lanListeners.delete(ip);
-          await closeLanServer(entry);
-        }
-      }
-      for (const ip of targetIps) {
-        if (lanListeners.has(ip) || closing) continue;
-        let pending: LanListenerEntry["server"] | undefined;
-        try {
-          const lanServer = serve({
-            fetch(request, context) {
-              if (!app) return new Response("Host is starting", { status: 503 });
-              const current = app;
-              return dispatch(request, () => current.fetch(request, context));
-            },
-            hostname: ip,
-            port: boundPort,
-          });
-          pending = lanServer;
-          await new Promise<void>((resolve, reject) => {
-            const onListening = () => {
-              lanServer.off("error", onError);
-              resolve();
-            };
-            const onError = (err: Error) => {
-              lanServer.off("listening", onListening);
-              reject(err);
-            };
-            lanServer.once("listening", onListening);
-            lanServer.once("error", onError);
-          });
-          if (closing) {
-            await new Promise<void>((resolve) => lanServer.close(() => resolve()));
-            break;
-          }
-          configureHttpServerTimeouts(lanServer);
-          lanServer.on("error", (err) => {
-            health.record({
-              subsystem: "transport",
-              code: "lan_server_error",
-              severity: "warn",
-              detail: `${ip}:${boundPort} — ${formatHostError(err)}`,
-            });
-          });
-          const lanDetach = attachServerUpgrade(lanServer as Parameters<typeof attachServerUpgrade>[0], host);
-          lanListeners.set(ip, { server: lanServer, detachUpgrade: lanDetach });
-        } catch (err) {
-          console.warn(`[host] Could not bind LAN listener on ${ip}:${boundPort}:`, err);
-          pending?.close();
-        }
-      }
-      const bound = [...targetIps].filter((ip) => lanListeners.has(ip));
-      host.remoteAccess.setLanActive(bound.length > 0, bound);
-      if (bound.length < targetIps.size) retry();
+const lanListeners = createLanListeners({
+  port: boundPort,
+  enabled: () => host.remoteAccess.getConfig().lanEnabled,
+  listIps: () => host.remoteAccess.lanListenerIps(),
+  listen: (ip) =>
+    serve({
+      fetch(request, context) {
+        if (!app) return new Response("Host is starting", { status: 503 });
+        const current = app;
+        return dispatch(request, () => current.fetch(request, context));
+      },
+      hostname: ip,
+      port: boundPort,
+    }),
+  attach(lanServer, ip) {
+    configureHttpServerTimeouts(lanServer);
+    lanServer.on("error", (err) => {
+      health.record({
+        subsystem: "transport",
+        code: "lan_server_error",
+        severity: "warn",
+        detail: `${ip}:${boundPort} — ${formatHostError(err)}`,
+      });
     });
-  return lanSyncChain;
-}
-
-async function closeAllLanListeners(): Promise<void> {
-  clearTimeout(lanRetry);
-  await lanSyncChain.catch(() => {});
-  const entries = [...lanListeners.values()];
-  lanListeners.clear();
-  await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
-}
+    return attachServerUpgrade(lanServer as Parameters<typeof attachServerUpgrade>[0], host);
+  },
+  publish: (ips) => host.remoteAccess.setLanActive(Boolean(ips?.length), ips),
+});
 
 type RelayHandle = Awaited<ReturnType<typeof startConfiguredRelay>>;
 let relay: RelayHandle = null;
@@ -663,7 +573,8 @@ function syncRelayRuntime(): Promise<void> {
 }
 
 host.remoteAccess.setRuntimeHooks({
-  onLanEnabledChanged: (enabled) => syncLanListeners(enabled),
+  onLanEnabledChanged: (enabled) =>
+    isPrimaryLoopback ? lanListeners.sync(enabled) : host.remoteAccess.setLanActive(true),
   onRelayConfigChanged: () => syncRelayRuntime(),
   onRelayPowerWake: () => {
     void relay?.probeNow(3_000).catch(() => {});
@@ -677,7 +588,7 @@ const stopNetworkWatch = watchHostNetwork(
 
 // Restore persisted LAN listener & Relay runtimes in the background after local HTTP is mounted.
 if (host.remoteAccess.getConfig().lanEnabled && isPrimaryLoopback) {
-  void syncLanListeners(true);
+  void lanListeners.sync(true);
 }
 void syncRelayRuntime();
 
@@ -719,6 +630,7 @@ async function shutdown(signal: string, fatal = false) {
   stopSelfHotWatcher?.();
   stopSelfHotWatcher = null;
   stopNetworkWatch();
+  const lanClosed = lanListeners.close();
   detachUpgrade();
   app = undefined;
   relayApp = undefined;
@@ -732,7 +644,7 @@ async function shutdown(signal: string, fatal = false) {
   if ("closeAllConnections" in server) server.closeAllConnections();
   try {
     await hangWatchdog?.stop();
-    const results = await Promise.allSettled([listenerClosed, closeAllLanListeners(), agentSocketClosed, closeRelay()]);
+    const results = await Promise.allSettled([listenerClosed, lanClosed, agentSocketClosed, closeRelay()]);
     await host.close();
     await computerDaemon.stop().catch(() => {});
     const failures = results.filter((result) => result.status === "rejected");

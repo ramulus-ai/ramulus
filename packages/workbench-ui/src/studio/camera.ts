@@ -1,6 +1,7 @@
 import type { ComputerTarget, StudioFrameRate } from "@ramulus/core";
-import { cameraLimit, prepareCameraEncoder, startCameraEncoder } from "./camera-encoder.ts";
+import { cameraLimit, prepareCameraEncoder, probeCameraEncoder, startCameraEncoder } from "./camera-encoder.ts";
 import { startPreview } from "./camera-preview.ts";
+import type { CameraSink } from "./camera-upload.ts";
 
 export const isStudioDesktop = () =>
   (window as Window & { ramulusStudio?: { local?: boolean } }).ramulusStudio?.local === true;
@@ -15,6 +16,14 @@ type CameraSource = {
   fps: StudioFrameRate;
   id: string;
 };
+
+function encoding(source: CameraSource) {
+  const { videoWidth: width, videoHeight: height } = source.video;
+  const rate = Math.min(source.fps, source.track.getSettings().frameRate ?? source.fps);
+  const base = width * height > 1920 * 1080 ? 8_000_000 : 2_000_000;
+  const bitrate = Math.min(16_000_000, Math.round(base * Math.max(1, rate / 30)));
+  return { width, height, rate, bitrate };
+}
 
 function closeSource(source: CameraSource) {
   source.video.pause();
@@ -179,32 +188,34 @@ export class CameraTrack {
       if (this.opening === request) this.opening = undefined;
     }
   }
-  prepare() {
+  prepare(fragmented = false) {
     const source = this.source;
     if (
       !source ||
       this.end ||
       !this.ready ||
-      source.fps <= 30 ||
-      (source.track.getSettings().frameRate ?? source.fps) <= 30
+      (!fragmented && (source.fps <= 30 || (source.track.getSettings().frameRate ?? source.fps) <= 30))
     )
       return;
     this.standby ??= prepareCameraEncoder();
+    return !!this.standby && !this.standby.failed;
+  }
+  async supportsChunks() {
+    if (!this.source || !this.prepare(true) || !this.standby) return false;
+    const standby = this.standby;
+    const supported = await probeCameraEncoder(standby.worker, { kind: "probe", ...encoding(this.source) });
+    if (!supported && this.standby === standby) this.cancelPreparation();
+    return supported && this.standby === standby && this.ready;
   }
   cancelPreparation() {
     this.standby?.worker.terminate();
     this.standby = undefined;
   }
-  async start(offsetMs: number, cameraMp4 = false) {
+  async start(offsetMs: number, cameraMp4 = false, sink?: CameraSink) {
     const source = this.source;
     if (!source || !this.ready || this.opening || this.end) throw Error();
-    const pixels = source.video.videoWidth * source.video.videoHeight;
-    // Only budget for frames the camera can actually deliver. Keep a
-    // bounded final chunk for the existing in-memory upload limit.
-    const rate = Math.min(source.fps, source.track.getSettings().frameRate ?? source.fps);
-    const base = pixels > 1920 * 1080 ? 8_000_000 : 2_000_000;
-    const videoBitsPerSecond = Math.min(16_000_000, Math.round(base * Math.max(1, rate / 30)));
-    if (cameraMp4 && rate > 30) {
+    const { rate, bitrate: videoBitsPerSecond } = encoding(source);
+    if (sink || (cameraMp4 && rate > 30)) {
       const before = performance.now();
       const encoder = startCameraEncoder(
         source.track,
@@ -213,6 +224,7 @@ export class CameraTrack {
         offsetMs,
         () => this.interrupted(source),
         this.standby,
+        sink,
       );
       this.standby = undefined;
       if (encoder) {
@@ -224,6 +236,7 @@ export class CameraTrack {
       }
     }
     this.cancelPreparation();
+    if (sink) throw new Error("studio_camera_invalid");
     if (cameraMp4 && MediaRecorder.isTypeSupported(avc)) {
       try {
         return this.record(source, offsetMs, avc, videoBitsPerSecond);

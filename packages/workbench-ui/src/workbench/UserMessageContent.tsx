@@ -51,6 +51,7 @@ import { ProtocolEnvelopeBlock } from "./rich/ProtocolEnvelopeBlock.tsx";
 import { RichTable } from "./rich/RichTable.tsx";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
+import { useMessageFold } from "./use-thread-open.ts";
 
 const MENTION_START = "\uE010";
 const MENTION_END = "\uE011";
@@ -603,7 +604,7 @@ export const UserMessageContent = memo(function UserMessageContent({
   const foldAnimRef = useRef<Animation | null>(null);
   const prevRawModeRef = useRef(rawMode);
   const [modeChanged, setModeChanged] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded = false, setExpanded] = useMessageFold("prompt");
 
   useEffect(() => {
     if (prevRawModeRef.current !== rawMode) {
@@ -715,14 +716,14 @@ export const UserMessageContent = memo(function UserMessageContent({
           anim.onfinish = clear;
           anim.oncancel = clear;
 
-          // A pinned thread follows the changing height before paint. Avoid
-          // starting a competing native scroll to the old bubble bounds.
+          // The thread scroll controller tracks the fold before paint in both
+          // reading and follow modes. Only unmanaged views need a native scroll.
           const root = rootRef.current;
           const scroller = !next && root?.closest<HTMLElement>(".scroll, .companion-stream");
           if (
             root &&
             scroller &&
-            scroller.dataset.pin !== "latest" &&
+            !scroller.dataset.pin &&
             root.getBoundingClientRect().top < scroller.getBoundingClientRect().top + 12
           ) {
             root.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -732,7 +733,7 @@ export const UserMessageContent = memo(function UserMessageContent({
       if (shell) triggerHaptic(shell.platform, shell.ui, "selection");
       setExpanded(next);
     },
-    [collapsedMaxHeight, forceExpanded, shell],
+    [collapsedMaxHeight, forceExpanded, setExpanded, shell],
   );
 
   useEffect(
@@ -928,13 +929,14 @@ export const UserMessageContent = memo(function UserMessageContent({
                 srcLinksKey: string,
                 keyPrefix = "",
               ) =>
-                srcBlocks.map(({ key: blockKey, token }) => {
+                srcBlocks.map(({ key: blockKey, token }, index) => {
                   const fullKey = keyPrefix ? `${keyPrefix}:${blockKey}` : blockKey;
                   if (token.type === "code") {
                     const codeTok = token as Tokens.Code;
                     return (
                       <div key={fullKey} className="md-block">
                         <CodeBlock
+                          foldKey={`${keyPrefix}:${index}`}
                           code={restoreMentionSentinelsAsRaw(codeTok.text, slots)}
                           lang={codeTok.lang ?? ""}
                           foldThreshold={USER_CODE_FOLD_THRESHOLD}

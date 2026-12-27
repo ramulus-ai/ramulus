@@ -654,6 +654,11 @@
   color: var(--brand-accent);
 }
 @container studio (width > 450px) {
+  @media (max-height: 760px) {
+    .vs-studio .vs-shelf {
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    }
+  }
   .vs-studio .vs-shelf[data-single="true"] {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -681,6 +686,29 @@
     .vs-shelf[data-single="true"] .vs-card:hover {
       background: var(--hover);
     }
+  }
+}
+/* On short landscape screens, leave the project name and status beside
+   the thumbnail even when the shelf has room for several columns. */
+@media (max-height: 500px) {
+  .vs-studio .vs-shelf {
+    gap: var(--space-2);
+    grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+  }
+  .vs-shelf .vs-card {
+    grid-template-columns: minmax(80px, 32%) minmax(0, 1fr);
+    align-items: center;
+  }
+  .vs-card .vs-poster {
+    grid-row: span 2;
+    margin: 0;
+  }
+  .vs-poster > .i {
+    place-self: start;
+    margin: var(--space-2);
+  }
+  .vs-poster time {
+    inset: auto var(--space-1) var(--space-1) auto;
   }
 }
 @container studio (max-width: 450px) {

@@ -18,6 +18,7 @@ pub(super) struct Track {
     channels: u16,
     frames: u64,
     padded: u64,
+    gap_frames: u64,
     first_offset: Option<f64>,
     microphone: bool,
 }
@@ -32,6 +33,7 @@ impl Track {
             channels: 0,
             frames: 0,
             padded: 0,
+            gap_frames: 0,
             first_offset: None,
             microphone,
         })
@@ -120,6 +122,11 @@ impl Track {
             }
             self.out.write_all(&vec![0; gap as usize * stride])?;
             self.padded += gap;
+            // Keep startup alignment and sub-millisecond clock corrections
+            // separate from holes in the received PCM. Never inspect amplitude.
+            if self.frames > 0 && gap * 1000 > u64::from(rate) {
+                self.gap_frames += gap;
+            }
         }
         self.out.write_all(&packet[skip..])?;
         let checkpoint = self.frames == 0 || next / u64::from(rate) != self.frames / u64::from(rate);
@@ -159,7 +166,7 @@ impl Track {
         );
         Ok(
             json!({"sampleRate":self.rate,"channels":self.channels,"frames":self.frames,
-            "firstSampleOffsetMs":offset * 1000.0,"paddedFrames":self.padded}),
+            "firstSampleOffsetMs":offset * 1000.0,"paddedFrames":self.padded,"gapFrames":self.gap_frames}),
         )
     }
 }
@@ -183,6 +190,20 @@ mod tests {
         }
         track.finish(2.5).unwrap();
         assert_eq!(std::fs::metadata(path).unwrap().len(), 480_044);
+    }
+
+    #[test]
+    fn reports_missing_packets_separately_from_startup_clock_adjustments_and_silent_pcm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut track = Track::new(File::create(dir.path().join("system.wav")).unwrap(), false).unwrap();
+        let packet = [0; 960];
+        for offset in [0.7, 0.711, 1.021, 1.232, 1.242] {
+            track.append(offset, 48_000, 1, &packet).unwrap();
+        }
+        let stats = track.finish(1.252).unwrap();
+        assert_eq!(stats["frames"], 1252 * 48);
+        assert_eq!(stats["paddedFrames"], 1202 * 48);
+        assert_eq!(stats["gapFrames"], 501 * 48);
     }
 
     #[test]

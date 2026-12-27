@@ -12,7 +12,10 @@ export function cameraFrameSlot(position: number, next: number) {
 // ruler and visible frame-dependent effects need updates on every tick.
 export function createPlayhead() {
   let ms = 0;
+  let selected = 0;
+  let scrubbing = false;
   const listeners = new Set<() => void>();
+  const selections = new Set<() => void>();
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -20,13 +23,31 @@ export function createPlayhead() {
         listeners.delete(listener);
       };
     },
+    subscribeSelection(listener: () => void) {
+      selections.add(listener);
+      return () => {
+        selections.delete(listener);
+      };
+    },
     read(clip: StudioClip) {
       return Math.max(clip.startMs, Math.min(ms, clip.endMs));
     },
-    seek(next: number) {
-      if (next === ms) return;
+    index: () => selected,
+    scrubbing: () => scrubbing,
+    setScrubbing(next: boolean) {
+      if (scrubbing === next) return;
+      scrubbing = next;
+      for (const listener of listeners) listener();
+    },
+    // Publish clip and clock together. Setting them independently made a
+    // cross-cut seek decode the previous clip's out point before the target.
+    seek(next: number, index = selected) {
+      if (next === ms && index === selected) return;
+      const changed = selected !== index;
+      selected = index;
       ms = next;
       for (const listener of listeners) listener();
+      if (changed) for (const listener of selections) listener();
     },
   };
 }
@@ -71,7 +92,7 @@ export function cutSpeech(clips: StudioClip[], index: number, speech: StudioSpee
     1,
     ...keep.map((part) => {
       const { caption, ...rest } = part;
-      return caption && caption.includes(speech.text) ? rest : part;
+      return caption && caption === speech.text ? rest : part;
     }),
   );
 }
@@ -87,7 +108,10 @@ export function historyOf(present: StudioTimeline): StudioHistory {
   return { past: [], present, future: [] };
 }
 type Adjustment = { start: StudioTimeline; adjusted: StudioTimeline };
-export function edit(state: StudioHistory, action: StudioTimeline | Adjustment | "undo" | "redo"): StudioHistory {
+export function edit(
+  state: StudioHistory,
+  action: StudioTimeline | Adjustment | { reset: StudioTimeline } | "undo" | "redo",
+): StudioHistory {
   const { past, present, future } = state;
   if (action === "undo") {
     const prev = past.at(-1);
@@ -97,6 +121,7 @@ export function edit(state: StudioHistory, action: StudioTimeline | Adjustment |
     const next = future[0];
     return next ? { past: [...past, present], present: next, future: future.slice(1) } : state;
   }
+  if ("reset" in action) return historyOf(action.reset);
   // A drag previews every input but owns just one undo step. Never merge across an intervening edit.
   if ("adjusted" in action) {
     if (past.at(-1) === action.start && !future.length) return { ...state, present: action.adjusted };
@@ -117,8 +142,13 @@ export const defaultCamera = { layout: "overlay", x: 0.96, y: 0.96, size: 0.21, 
 
 /** Resolve a position on the whole edit. Only the final right edge is inclusive while scrubbing. */
 export function locate(spans: ReturnType<typeof segments>["spans"], time: number) {
-  const index = spans.findIndex((s) => time < s.end);
-  const i = index < 0 ? spans.length - 1 : index;
+  let i = 0,
+    last = spans.length - 1;
+  while (i < last) {
+    const middle = (i + last) >>> 1;
+    if (time < (spans[middle]?.end ?? Infinity)) last = middle;
+    else i = middle + 1;
+  }
   const span = spans[i];
   if (!span) return;
   const { clip, start } = span;
@@ -162,8 +192,9 @@ export function dragZoom(clip: StudioClip, part: "left" | "right" | "move", delt
 }
 
 const digits = new Map<string, Intl.NumberFormat>();
-export function timecode(ms: number, locale: string, centis = true) {
-  const n = Math.max(0, Math.round(ms / 10));
+export function timecode(ms: number, locale: string, centis: boolean | "ms" = true) {
+  const exact = Math.max(0, Math.round(ms));
+  const n = centis === "ms" ? Math.floor(exact / 10) : Math.max(0, Math.round(ms / 10));
   let format = digits.get(locale);
   if (!format) {
     format = new Intl.NumberFormat(locale, { minimumIntegerDigits: 2, useGrouping: false });
@@ -171,5 +202,5 @@ export function timecode(ms: number, locale: string, centis = true) {
   }
   const d = format.format;
   const hours = Math.floor(n / 360000);
-  return `${hours ? `${d(hours)}:` : ""}${d(Math.floor(n / 6000) % 60)}:${d(Math.floor(n / 100) % 60)}${centis ? `.${d(n % 100)}` : ""}`;
+  return `${hours ? `${d(hours)}:` : ""}${d(Math.floor(n / 6000) % 60)}:${d(Math.floor(n / 100) % 60)}${centis ? `.${d(n % 100)}` : ""}${centis === "ms" ? d(exact % 10).slice(-1) : ""}`;
 }

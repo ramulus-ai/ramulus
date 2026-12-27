@@ -7,6 +7,7 @@ const electronMock = vi.hoisted(() => {
     string,
     {
       on: ReturnType<typeof vi.fn>;
+      registerPreloadScript: ReturnType<typeof vi.fn>;
       setPermissionRequestHandler: ReturnType<typeof vi.fn>;
       setPermissionCheckHandler: ReturnType<typeof vi.fn>;
       cookies: { set: ReturnType<typeof vi.fn> };
@@ -21,11 +22,15 @@ const electronMock = vi.hoisted(() => {
   >();
   return {
     sessions,
+    executeInMainWorld: vi.fn(),
+    fromId: vi.fn(),
+    setBadgeCount: vi.fn(),
     fromPartition: vi.fn((partition: string) => {
       let ses = sessions.get(partition);
       if (!ses) {
         ses = {
           on: vi.fn(),
+          registerPreloadScript: vi.fn(),
           setPermissionRequestHandler: vi.fn(),
           setPermissionCheckHandler: vi.fn(),
           cookies: { set: vi.fn(async () => {}) },
@@ -48,7 +53,10 @@ const electronMock = vi.hoisted(() => {
 });
 
 vi.mock("electron", () => ({
+  app: { getBadgeCount: () => 6, setBadgeCount: electronMock.setBadgeCount },
+  contextBridge: { executeInMainWorld: electronMock.executeInMainWorld },
   session: { fromPartition: electronMock.fromPartition },
+  webFrameMain: { fromId: electronMock.fromId },
   clipboard: { write: electronMock.clipboardWrite },
   ClipboardItem: class {
     readonly items: Record<string, unknown>;
@@ -61,8 +69,10 @@ vi.mock("electron", () => ({
 
 import {
   browserPartition,
+  browserSession,
   createDesktopBrowserController,
   extractHtmlHeadMeta,
+  guardBrowserSubframeBadges,
   isAllowedBrowserPartition,
   isDevToolsPartition,
   parseCookiesInput,
@@ -438,6 +448,42 @@ describe("browser tab media playback", () => {
 });
 
 describe("browser webview security boundary", () => {
+  it("guards child navigations only in browser profiles and clears early Dock writes", async () => {
+    const other = Object.assign(new EventEmitter(), { session: {} });
+    guardBrowserSubframeBadges(other as never);
+    expect(other.listenerCount("did-frame-navigate")).toBe(0);
+
+    const contents = Object.assign(new EventEmitter(), { session: browserSession("persist:ramulus-browser-frames") });
+    guardBrowserSubframeBadges(contents as never);
+    const navigate = (main: boolean) =>
+      contents.emit("did-frame-navigate", {}, "https://example.org", 200, "", main, 4, 7);
+    navigate(true);
+    expect(electronMock.fromId).not.toHaveBeenCalled();
+    const navigator = Object.create({ setAppBadge: vi.fn(), clearAppBadge: vi.fn() });
+    electronMock.fromId.mockReturnValueOnce({
+      isDestroyed: () => false,
+      executeJavaScript: async (script: string) => runInContext(script, createContext({ navigator })),
+    });
+    navigate(false);
+    await Promise.resolve();
+    expect(electronMock.fromId).toHaveBeenCalledWith(4, 7);
+    expect("setAppBadge" in navigator).toBe(false);
+    expect("clearAppBadge" in navigator).toBe(false);
+    expect(electronMock.setBadgeCount.mock.calls).toEqual(process.platform === "darwin" ? [[0]] : []);
+    expect(() => navigate(false)).not.toThrow(); // The frame is already gone.
+  });
+
+  it("removes only the application badge APIs from the guest navigator", async () => {
+    await import("../preload/browser-badging.ts");
+    const { func } = electronMock.executeInMainWorld.mock.calls[0]![0];
+    const prototype = { setAppBadge: vi.fn(), clearAppBadge: vi.fn(), share: vi.fn() };
+    const navigator = Object.create(prototype);
+    runInContext(`(${func.toString()})()`, createContext({ navigator }));
+    expect("setAppBadge" in navigator).toBe(false);
+    expect("clearAppBadge" in navigator).toBe(false);
+    expect(navigator.share).toBe(prototype.share);
+  });
+
   it("strips guest preload, enforces sandbox/isolation, validates partition/src, and guards owned guests", async () => {
     const handlers = new Map<string, (win: unknown, ...args: unknown[]) => unknown>();
     const controller = createDesktopBrowserController({
@@ -477,6 +523,13 @@ describe("browser webview security boundary", () => {
     });
     expect(preventOk).not.toHaveBeenCalled();
     expect(prefs.preload).toBeUndefined();
+    const profile = electronMock.sessions.get("persist:ramulus-browser-default");
+    willAttach?.({ preventDefault: preventOk }, {}, { partition: "persist:ramulus-browser-default" });
+    const filePath = expect.stringMatching(/browser-badging\.cjs$/);
+    expect(profile?.registerPreloadScript.mock.calls).toEqual([
+      [{ type: "frame", filePath }],
+      [{ type: "service-worker", filePath }],
+    ]);
     expect(prefs).toMatchObject({
       nodeIntegration: false,
       nodeIntegrationInSubFrames: false,

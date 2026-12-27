@@ -1,10 +1,25 @@
 import { deviceMessages } from "./device-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  "studio.chunks.missing":
+    "{count, plural, one {Отсутствует # фрагмент} few {Отсутствуют # фрагмента} many {Отсутствует # фрагментов} other {Отсутствует # фрагмента}}",
+  "studio.chunks.pending":
+    "{count, plural, one {# фрагмент ожидает подтверждения} few {# фрагмента ожидают подтверждения} many {# фрагментов ожидают подтверждения} other {# фрагмента ожидают подтверждения}}",
+  ...studioEditingMessages,
+  "studio.suggestions.acceptAll":
+    "{count, plural, one {Принять # предложение} few {Принять # предложения} many {Принять # предложений} other {Принять # предложения}}",
+  ...studioOutputMessages,
+  "studio.output.frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадра}} · {duration}",
+  ...studioAudioMessages,
   "management.partial":
     "{count, plural, one {Записан # файл} few {Записано # файла} many {Записано # файлов} other {Записано # файла}}. Доступ завершён. Проверьте оставшиеся файлы ещё раз.",
   "window.new": "Новое окно",
@@ -183,8 +198,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Заметки докладчика",
   "studio.notes.script": "Текст · хранится только в этом окне",
   "studio.notes.open": "Открыть суфлёр",
@@ -193,6 +207,12 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Закрыть суфлёр",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Сохраните изменения и проверьте голосовые метки перед экспортом.",
+  "studio.markerCheck": "Проверить",
+  "studio.markerScan": "Локальная проверка записей микрофона на метки приватности сохранит монтаж и озвучку.",
+  "studio.markerMissing":
+    "Часть звука отсутствует. Проверьте видео на наличие личных данных. Локальная проверка доступна только для сохранившихся записей микрофона.",
+  "studio.markerChecked": "Видео проверено",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Изменить",
@@ -407,6 +427,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -480,6 +501,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "goal.command": "Задать или изменить цель сессии",
   "goal.hint": "Цель · pause · resume · clear",
   "goal.active": "Активна",
+  "goal.waiting": "Ожидание запуска",
   "goal.paused": "На паузе",
   "goal.blocked": "Блокировка",
   "goal.complete": "Достигнута",
@@ -514,6 +536,10 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "Эта среда передаёт статус цели нативно. Используйте команду /goal в диалоге, чтобы изменить цель.",
   "goal.turns": "Ходы",
   "goal.backToChat": "Вернуться к диалогу",
+  "goal.event.started": "Цель запущена",
+  "goal.event.paused": "Цель приостановлена",
+  "goal.event.resumed": "Выполнение цели возобновлено",
+  "goal.copy": "Скопировать цель",
   "goal.clearAction": "Очистить цель",
   "mobile.aiConsent.pair":
     "Разрешить всем Host, подключаемым на этом устройстве, передавать содержимое задач стороннему ИИ?",
@@ -838,20 +864,17 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "wb.view": "Вид рабочей области",
   "wb.view.threads": "Чаты",
   "wb.view.worktrees": "Деревья",
-  "wb.view.backWorktrees": "К рабочим деревьям",
-  "wb.view.backThreads": "К чатам",
-  "wb.view.findWorktree": "Показать в рабочих деревьях",
-  "wb.view.findThread": "Показать в чатах",
   "wb.view.clear": "Сбросить фильтры и показать",
   "wb.view.empty": "Чатов пока нет",
   "wb.view.start": "Начать новый чат",
   "wb.view.openWorktrees": "Открыть рабочие деревья",
   "wb.view.return": "В рабочую область",
-  "wb.view.question": "Как вы находите свои задачи?",
-  "wb.view.byThread": "По чатам",
-  "wb.view.byWorktree": "По деревьям",
-  "wb.view.simple": "Просто",
-  "wb.view.advanced": "Расширенно",
+  "wb.view.question": "Выберите вид рабочей области",
+  "wb.view.deviceHint": "Выбор сохраняется только на этом устройстве. Его можно изменить в любой момент.",
+  "wb.view.simple": "Лёгкий старт",
+  "wb.view.advanced": "Для опытных",
+  "wb.view.threadDescription": "Начните общение сразу. Недавние чаты появятся вверху.",
+  "wb.view.treeDescription": "Группируйте чаты по проектам и веткам Git, чтобы вести несколько задач параллельно.",
   "wb.view.threadHint": "Продолжить недавний разговор",
   "wb.view.treeHint": "Просмотреть папки и рабочие деревья Git",
   "wb.view.exampleDraft": "Проверить выпуск…",
@@ -861,6 +884,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "wb.showArchived": "Показать архивных агентов",
   "wb.foldTree": "Свернуть дерево проектов",
   "wb.restoreTree": "Восстановить дерево проектов",
+  "wb.foldProjects": "Свернуть все проекты",
+  "wb.restoreProjects": "Восстановить раскрытые проекты",
+  "wb.expandProjects": "Развернуть все проекты",
   "wb.expandAll": "Развернуть все",
   "wb.collapseAll": "Свернуть до рабочих областей",
   "wb.noAgents": "Агентов пока нет",
@@ -1572,8 +1598,8 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.liveEntry.enable": "Если Live выключен, при показе он включится на этом компьютере.",
   "computer.liveEntry.remoteDisabled": "Сначала включите режим Live на целевом компьютере.",
   "computer.liveEntry.enabled": "Режим Live включён. {reason}",
-  "computer.liveEntry.recipient": "В стандартном режиме снимок получает {agent}.",
-  "computer.liveEntry.noAgent": "В стандартном режиме перед вопросом выберите агента.",
+  "computer.liveEntry.recipient": "В стандартном режиме экран видит {agent}.",
+  "computer.liveEntry.noAgent": "Для стандартного режима выберите Codex или Pi.",
   "computer.liveEntry.start": "Начать сеанс",
   "computer.liveEntry.resume": "Вернуться к сеансу",
   "computer.liveEntry.choose": "Выбрать сеанс",
@@ -4444,6 +4470,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "Использовать соседнюю панель для файлов и изменений, сохраняя ручное разделение.",
   "set.general.openModeTabSub": "Открывает вкладки в текущей панели; разделение создаётся только вручную.",
   "set.general.conversation": "Диалог",
+  "set.general.collapseCompletedWork": "Сворачивать этапы после завершения работы",
+  "set.general.collapseCompletedWorkSub":
+    "Собирать сообщения о ходе работы и этапы в раскрываемую сводку над итоговым ответом.",
   "set.general.closeTabsOnArchive": "Закрывать вкладки диалога при архивации",
   "set.general.closeTabsOnArchiveSub": "Архивированные диалоги можно снова открыть в разделе «История».",
   "set.general.busy": "Отправка во время работы агента",
@@ -4860,9 +4889,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.wizard.currentSpace": "Текущее пространство",
   "computer.wizard.shareLive": "Поделиться",
   "computer.wizard.liveGuideHint":
-    "В реальном времени модель видит выбранную область, в стандартном режиме получает снимок при каждом вопросе. Агент указывает, вы управляете.",
+    "Live передаёт изображение модели. Во время задачи Codex или Pi получает изменения экрана и результаты действий. Управляете вы.",
   "computer.wizard.liveActHint":
-    "В реальном времени модель видит выбранную область, в стандартном режиме получает снимок при каждом вопросе. Агент может нажимать и вводить текст.",
+    "Live передаёт изображение модели. Codex или Pi получает изменения экрана и результаты действий и может нажимать и вводить текст вместе с вами.",
   "computer.wizard.liveStartFailed":
     "Сеанс открыт, но запустить Live не удалось. Повторите попытку на панели управления.",
   "computer.wizard.startSession": "Открыть сеанс",
@@ -5819,6 +5848,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "agents.store.checkUpdates": "Проверить обновления",
   "agents.store.checkingUpdates": "Проверка…",
   "agents.store.updateAll": "Обновить все",
+  "agents.store.updated": "Обновлено",
+  "agents.store.skipped": "Пропущено",
+  "agents.store.unconfirmed": "Без подтверждения",
   "agents.store.refreshAll": "Найти заново",
   "agents.store.statusFiltersLabel": "Фильтр Агентов по статусу",
   "agents.store.filterAll": "Все",
@@ -12806,7 +12838,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "Фоновый режим по-прежнему тихо делает задачи отдельно. Live выходит на экран только когда вам нужна помощь.",
   "computer.liveWizard.engineHead": "Можно играть сразу — без лишних API-ключей",
   "computer.liveWizard.engineSub":
-    "Стандартный Live-режим автоматически использует вашего Agent, локальный голос и сквозные кольца-подсказки.",
+    "Стандартный режим использует Codex или Pi, локальный голосовой ввод и подсказки на рабочем столе.",
   "computer.liveWizard.engineStandardTitle": "Доп. API-ключ не нужен — стандартный Live-режим уже готов",
   "computer.liveWizard.engineStandardDesc":
     "Сразу доступны подсказки на рабочем столе, мгновенное голосовое прерывание и совместная работа с Agent.",
@@ -12823,10 +12855,12 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "computer.liveBar.testGuideAnnotation": "Смотрите сюда — сквозная подсказка работает!",
   "computer.liveBar.testGuideSent": "Кольцо-подсказка показано на экране на 3 секунды",
   "computer.liveTask.placeholder": "Задайте вопрос об этом окне…",
+  "computer.liveTask.follow":
+    "Для каждого запроса в чате сохраняется защищённое изображение. Предыдущие изображения могут отправляться повторно. Во время задачи Codex или Pi также получает изменения экрана и результаты действий.",
   "computer.liveTask.saved":
     "Каждый запрос сохраняет защищённый снимок в чате. Предыдущие снимки могут отправляться повторно.",
   "computer.liveTask.pick": "Выбрать агента",
-  "computer.liveTask.unsupported": "Этот агент не принимает изображения. Выберите другого.",
+  "computer.liveTask.unsupported": "Выберите Codex или Pi с поддержкой изображений и уточнений во время работы.",
   "computer.liveTask.update": "Обновите хост для отправки команд в реальном времени.",
   "computer.liveTask.unknown": "Доставка не подтверждена. Повторите ту же команду для проверки.",
   "computer.liveTask.fallback": "Включён стандартный режим.",

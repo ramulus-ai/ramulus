@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import type { DestDef } from "../shell/types.ts";
 import { createGroup, panes } from "../state/layout.ts";
 import { createUiStore } from "../state/ui-store.ts";
@@ -216,6 +217,7 @@ describe("workspace switching reliability and performance", () => {
           <Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />
         </StrictMode>,
       );
+      await selectWorktrees();
       await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
       fireEvent.click(document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]')!);
       const right = document.getElementById("right-sidebar")!;
@@ -233,6 +235,8 @@ describe("workspace switching reliability and performance", () => {
         "workbench@w-main",
       );
       expect(store.getState().agents.find((a) => a.id === "a-review")?.workspaceId).toBe("w-main");
+      fireEvent.click(document.querySelector('#destination-sidebar [data-node="a:a-review"] .row-chev')!);
+      expect(title()).toBe("渲染器实验");
       select("a-sub2");
       expect(title()).toBe("渲染器实验");
       fireEvent.click(right.querySelector<HTMLButtonElement>(".rctx-wt-btn")!);
@@ -262,6 +266,7 @@ describe("workspace switching reliability and performance", () => {
 
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await selectWorktrees();
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
 

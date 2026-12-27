@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, describe, expect, it } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
-import { primaryModifier } from "../shell/navigation.test-support.ts";
+import { primaryModifier, selectWorktrees } from "../shell/navigation.test-support.ts";
+import { formatChordText } from "../state/shortcuts.ts";
 import { preloadSettings, Workbench } from "../Workbench.tsx";
 
 afterEach(() => {
@@ -16,8 +17,7 @@ function activeNewWrap(): HTMLElement | null {
 }
 
 async function openNewAgentTab() {
-  const btns = await screen.findAllByRole("button", { name: /新建 Agent/ });
-  fireEvent.click(btns[0]!);
+  fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
   await waitFor(() => expect(activeNewWrap()).not.toBeNull());
 }
 
@@ -246,6 +246,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     render(<Workbench store={store} platform={webPlatform()} storageKey="ramulus.test.stash-recover.v1" synthetic />);
+    await selectWorktrees();
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open New Agent alongside the existing conversation tab, type a draft, then close the New Agent tab
@@ -313,6 +314,7 @@ describe("New Agent memory, draft persistence, and recovery", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     render(<Workbench store={store} platform={webPlatform()} storageKey="ramulus.test.sole-stash.v1" synthetic />);
+    await selectWorktrees();
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Close all existing tabs until a single New Agent tab remains

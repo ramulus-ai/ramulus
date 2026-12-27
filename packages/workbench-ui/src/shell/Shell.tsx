@@ -19,6 +19,7 @@ import {
   useState,
 } from "react";
 import { useCompanionChromeSummary } from "../companion/companion-ref.ts";
+import { useLiveCapsule } from "../computer/live-capsule.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { ConnectionTag, LocalHostRecoveryBanner } from "../host/ConnectionControls.tsx";
 import { useHostTree } from "../host.tsx";
@@ -440,11 +441,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const hubTab = seats.compact && mobileView === "hub" ? mobileTab : null;
   const prevMobile = useRef({ compact: seats.compact, hubTab });
   useEffect(() => {
-    if (seats.compact) {
-      if (ui.getState().workbenchPeek) ui.getState().set(() => ({ workbenchPeek: null }));
-      void preloadMobileShell();
-    }
-  }, [seats.compact, ui]);
+    if (seats.compact) void preloadMobileShell();
+  }, [seats.compact]);
   const mobileTopFloats = seats.compact && mobileTopBarFloats(mobileView, mobileTab, key, isMobileSplit);
   // Immersive Computer fullscreen works across ALL tiers (Desktop, Tablet & Phone),
   // both in Workbench computer:<sid> split tabs and the dedicated Computer destination!
@@ -2217,6 +2215,7 @@ const KeepAliveStage = memo(function KeepAliveStage({
   useHostTree((s) => (s.allCompanions ?? s.companions ?? [])[0]?.companionId ?? s.primaryCompanionId ?? null);
   const scope = useUi((s) => api.scope(s));
   const destId = useUi((s) => s.dest);
+  const capsuleScope = useLiveCapsule((s) => s.owner?.scope);
   const groups = useUi((s) => s.groups);
   const browserScopesSig = useMemo(() => browserScopesSignature(groups), [groups]);
   const mruRef = useRef<{ scope: string; destId: DestId }[]>([]);
@@ -2280,7 +2279,9 @@ const KeepAliveStage = memo(function KeepAliveStage({
   const candidateMru = mruRef.current.filter(
     (entry) =>
       entry.scope !== scope &&
-      (entry.scope === visit.leaving || (entry.scope !== "workbench@-" && entry.scope !== "companion@-")),
+      (entry.scope === capsuleScope ||
+        entry.scope === visit.leaving ||
+        (entry.scope !== "workbench@-" && entry.scope !== "companion@-")),
   );
   candidateMru.unshift({ scope, destId });
 
@@ -2294,6 +2295,8 @@ const KeepAliveStage = memo(function KeepAliveStage({
     const leavingEntry = candidateMru.find((e) => e.scope === visit.leaving);
     if (leavingEntry) keepEntry(leavingEntry);
   }
+  const capsuleEntry = candidateMru.find((entry) => entry.scope === capsuleScope);
+  if (capsuleEntry) keepEntry(capsuleEntry);
   // Pin recently visited scopes that still hold open Browser tabs before evicting them.
   let pinnedBrowsers = browserScopeSet.has(scope) ? 1 : 0;
   for (const entry of candidateMru) {

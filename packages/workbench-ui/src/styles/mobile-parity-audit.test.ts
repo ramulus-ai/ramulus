@@ -148,7 +148,12 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
     expect(thread).toMatch(/\.new-target-location\s*\{[^}]*background: var\(--draft-control,/);
     expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
-    expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
+    expect(tray).toContain("width: calc(min(100%, var(--new-measure)) - 2 * var(--tray-inset))");
+    expect(mobile).toMatch(/\.new-composer-tray\s*\{\s*--tray-inset:/);
+    const corners = tray.split(".new-composer-tray::after {")[1]?.split("}")[0];
+    expect(corners).toContain("width: calc(var(--radius-composer) - var(--tray-inset))");
+    expect(corners).toContain("mask-image: radial-gradient(");
+    expect(corners).toContain("pointer-events: none");
     for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
   });
 
