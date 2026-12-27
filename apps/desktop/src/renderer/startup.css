@@ -1,5 +1,5 @@
-/* Scoped startup surface shown before the shared Workbench mounts.
-   All tokens are --boot-* prefixed and gated on :has(.boot-shell) so zero rules bleed after React mounts. */
+/* Keep startup styles independent of descendant changes in the mounted Workbench.
+   A relational selector on html can invalidate the entire sidebar on each tab switch. */
 :root,
 :root[data-theme="neutral"][data-appearance="light"] {
   --boot-bg: #f4f5f7;
@@ -127,8 +127,8 @@
   }
 }
 
-html:has(.boot-shell),
-html:has(.boot-shell) body {
+html[data-booting],
+html[data-booting] body {
   margin: 0;
   height: 100%;
   background: var(--boot-fill, var(--boot-bg));
@@ -140,7 +140,7 @@ html:has(.boot-shell) body {
 }
 
 /* Paint the translucent tint once so its density matches the mounted window chrome. */
-html[data-native-translucency]:has(.boot-shell) body {
+html[data-native-translucency][data-booting] body {
   background: transparent;
 }
 
@@ -155,7 +155,7 @@ html[data-native-translucency]:has(.boot-shell) body {
 }
 
 /* A quiet preview under the emblem, with the same crop as the mounted wallpaper. */
-html[data-backdrop="custom"]:has(.boot-shell) {
+html[data-backdrop="custom"][data-booting] {
   background: var(--boot-bg);
 }
 [data-backdrop="custom"] .boot-shell {

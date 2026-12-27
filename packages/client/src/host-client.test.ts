@@ -1609,6 +1609,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
         calls.push({ url, method, auth });
 
         if (url.endsWith("/api/usage/summary?range=30d")) return Response.json(sampleUsage);
+        if (url.endsWith("/api/usage/summary?range=7d&includeQuotas=0")) return Response.json(sampleUsage);
         if (url.endsWith("/api/usage/budget") && method === "PUT") {
           return Response.json({ monthlyLimitUsd: 75, warnAtPercent: 85 });
         }
@@ -1625,6 +1626,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getUsageSummary!("30d")).resolves.toEqual(sampleUsage);
+    await expect(client.getUsageSummary!({ range: "7d", includeQuotas: false })).resolves.toEqual(sampleUsage);
     await expect(client.updateUsageBudget!({ monthlyLimitUsd: 75, warnAtPercent: 85 })).resolves.toEqual({
       monthlyLimitUsd: 75,
       warnAtPercent: 85,
@@ -1649,6 +1651,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(calls.every((c) => c.auth === "Ramulus-Host op-secret")).toBe(true);
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/usage/summary?range=30d",
+      "GET http://127.0.0.1:4317/api/usage/summary?range=7d&includeQuotas=0",
       "PUT http://127.0.0.1:4317/api/usage/budget",
       "POST http://127.0.0.1:4317/api/data/import",
       "POST http://127.0.0.1:4317/api/data/backup/export",

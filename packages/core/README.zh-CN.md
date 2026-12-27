@@ -50,6 +50,8 @@ Library 预览可携带条目 ID 与修订号。原生交付状态可包含已�
 
 问题和阻塞式问题预览通过 `skipPolicy` 声明可跳过整组（`request`），或同时支持整组和逐题跳过（`individual`）。省略时保留原行为。`answers: null` 表示明确跳过整组，空对象仍表示提交空表单。部分作答时，`[]` 表示明确跳过该题。整组跳过在历史中记录为 `status: "cancelled"` 和 `skipped: true`，部分跳过则保留在答案映射中。
 
+只有 `RemoteAccessStatus.lanSetupPending` 明确为真时，客户端才可默认勾选局域网连接。提交时使用 `RemoteAccessConfigUpdate.setupLan`，或在开通中继时同时传入 `RelayProvisionInput.setupLan` 和 `onlyIfPending`。省略此选择时，局域网配置保持不变。若 Host 提示选择已过时，请重新读取设置再试。
+
 只有 `RemoteAccessStatus.relaySetupPending` 明确为真时，客户端才可默认选择首次开通。`RelayProvisionInput.onlyIfPending` 要求 Host 拒绝已过时的开通请求。`RemoteAccessConfigUpdate.declineRelaySetup` 记录用户拒绝开通的选择，保留现有路径。旧版 Host 缺少该状态字段，沿用手动设置。
 
 `RemoteAccessConfig.allowNatTraversal` 与 `RemoteHostBinding.allowNatTraversal` 分别控制 Host 和设备两端的应用自动直连，未设置时均默认开启。`PendingRedemption` 在注册期间保留本地选择，线上 `RedeemInvite` 格式不变。设备必须先在已验证的 Relay 会话中收到肯定的 `HostProof.natTraversal`，才能向 `HostAccessRoutes.directOffer` 提交仅含数据通道的 `DirectOffer`。
@@ -154,6 +156,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 `UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
 
+`UsageSummaryQuery.includeQuotas` 默认为 true。设为 false 时，Host 可返回 `quotas` 为空列表的汇总，客户端可独立读取账号额度。
+
 [浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
@@ -179,6 +183,8 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 标准档各计时序列可选，单位为毫秒。`steerWait` 统计纠正取图前等待原回合的时间。`attachmentSave` 统计创建附件的时间。`sessionReady` 与 `attachmentResolve` 可以重叠。`nativeSend` 与 `nativeSteer` 计至适配器确认。`steerEcho` 从纠正派发计至原生会话回传匹配的输入标识。回传可能早于确认。`steerFirstText` 从回传计至主助手关联消息中的首段非空文字。没有匹配的回传时不记录这两项。`turnFirstText` 和 `turnElapsed` 从原始派发计至回合首段有效文字及回合结束，改口不会重置。输入级 `feedback` 从取图前起算，包含受理等待。各重叠区间不能直接相加。
 
 可选的 `feedbackCoverage` 按本次运行统计输入。已匹配数 `matched` 减去估计数 `estimated` 即为准确关联数。其余输入分为待定、缺测和已取消。反馈耗时窗口保留最近 64 个匹配样本，包含估计值。查看分位数时应结合覆盖情况识别缺测。
+
+声明支持 `ComputerLiveRunnerStatus.standardFollow` 的 Host 允许在 `agent.create` 和 `agent.send` 中为指定的实时协同会话及运行传入可选的 `computerLiveFollow`。仅支持图片输入和回合内追加消息的 Codex 与 Pi 可用。活动回合的 `AgentSession.observeLive` 接收内嵌的受保护图片和不可信上下文，可附带操作结果优先标记。返回 false 表示暂时忙碌，Host 会重新采样，不排队积压旧画面。Host 未声明该能力时客户端省略此字段，旧客户端仍然仅随明确指令发送截图。
 
 实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。
 
@@ -258,6 +264,8 @@ Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWi
 ## 配置契约
 
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
+
+`general.workbenchView` 作用于当前设备，默认使用对话。旧键 `general.mobileWorkbenchView` 仍接受 `threads` 和 `worktrees`，读取时返回当前设备实际使用的视图。
 
 操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
 

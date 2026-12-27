@@ -4,6 +4,8 @@
 
 仅管理会话可调用 `/api/system/cli/native/` 下的设备清单、画面与日志读取和显式操作接口。Host 复核当前目标并使用固定参数数组，画面与日志不进入持久事件。当前实例的有界内存回执用于恢复丢失的响应。重启后需重新检查设备或安装状态，不可重放结果未知的手势。
 
+对于 Android 设备，[ADB 设备模块](src/runtime/android-devices.ts) 在每次截图、读取日志或发送手势前都会核对序列号和传输 ID。设备重新连接后，如果传输 ID 发生变化，请重新选择设备。只有模拟器控制台命令单独使用序列号。[@Arvindvincentz](https://github.com/Arvindvincentz) 是 [#365](https://github.com/ramulus-ai/ramulus/pull/365) 中提出的 Android 投屏与控制流程的共同作者。Host 使用 [#475](https://github.com/ramulus-ai/ramulus/pull/475) 引入的统一实现。
+
 在 macOS 上，Host 使用 Xcode 的 simctl 发现模拟器、管理开关机、读取日志，并提供备用截图路径。仅在读取画面时复用同一 Xcode 和设备集下已启动的 iOS 目标清单，最长 30 秒。每次截图仍需目标 UDID 对应的设备在线。输入前重新确认启动状态，使用可选的第三方工具 AXe。安装程序校验固定版本 AXe 2.3.0 通用包的摘要和发布者签名，通过后在私有命令目录中创建链接，不覆盖同名工具。使用自定义设备集时，两个工具都明确使用 `SIMULATOR_DEVICE_SET_PATH` 指定的绝对路径。Host 核对唯一活动屏幕和像素尺寸，将坐标转换为逻辑点，并将输入绑定到屏幕的编号与 UUID。回执仅确认操作已发出。丢失回执时禁止重放。
 
 选择模拟器后可复用经签名核验的 AXe 进程，按需截图并发送输入。每个 Host 最多保留两条管道，按可执行文件身份、Xcode、设备集和 UDID 隔离。每条管道同时只处理一条命令，闲置八秒后关闭。两次读取之间不会抓屏。对未旋转的单屏设备，抓屏前后核对屏幕身份。旋转后显式指定屏幕编号和 UUID。Host 校验返回的尺寸与 PNG 文件头，读取失败时改用 simctl。输入前始终重新核实已启动的 UDID，操作失败或结果未知时不会重放。
@@ -204,7 +206,9 @@ pnpm host
 
 在「设置 › 本机与连接 › 远程访问」中，使用「允许局域网连接」控制 Host 的局域网监听，再从「设备配对」创建二维码或邀请。在「高级网络设置」中可以配置 Tailscale、自建 Relay 或自定义局域网源地址。邀请仍可包含已配置的局域网源地址，供客户端通过反向代理连接。
 
-当 Host 主监听位于本机回环地址时，自动局域网路由只使用已成功绑定的辅助监听地址。邀请优先采用普通私有网卡地址，其次是已知的容器网桥和隧道地址，最多保留三个局域网地址。网卡尚未就绪或端口被占用时，Host 依次等待 2 秒、10 秒、60 秒后重试尚未成功的监听，已工作的监听保持可用。关闭局域网访问会取消重试。
+新建的本地 Host 默认只监听回环地址，直到操作者确认开启网络访问。Host 只在网络设置尚未被修改时保存首次局域网选择，并在中继注册返回后再次检查。首次设置开启的监听仅使用私有 IPv4 地址和 Tailscale 网段，重启或切换网络后仍遵守此限制。已有手动设置、明确关闭的选择和设备授权保持不变。
+
+当 Host 主监听位于本机回环地址时，自动局域网路由只使用已成功绑定的辅助监听地址。邀请优先采用普通私有网卡地址，其次是已知的容器网桥和隧道地址，最多保留三个局域网地址。网卡尚未就绪或端口被占用时，Host 先等待 2 秒再重试，下一次等待 10 秒，之后每分钟重试一次，直到绑定成功。监听意外关闭时，Host 会撤下对应地址并重试。其他正常监听保持可用。关闭局域网访问会取消重试。
 
 将 `RAMULUS_LAN_ORIGIN` 和/或 `RAMULUS_TAILSCALE_ORIGIN` 设为客户端可达的受信任 HTTPS 源地址。通过反向代理或 Tailscale Serve 终结 TLS，并将 Host API 与流式响应转发至 Host 的 HTTP 监听端口。请使用客户端信任的证书、为同源 Web/H5 会话保留原始请求源、将明文 HTTP 监听器限定在回环或显式受信任接口上，并关闭流式响应缓冲。Tailscale 源地址直接沿用现有 tailnet 及其访问控制策略。
 
@@ -305,6 +309,8 @@ Agent 权限偏好保存在 Host SQLite 中，通过快照和 `host.permissions.
 
 ## 伙伴对话
 
+[私有记忆](../../docs/zh-CN/product/companion-memory.md)由主会话当轮更新。`autoMemoryExtract` 控制自动记忆和空闲整理。过期归档在本地完成。只有记忆内容发生变化且文件快满时，才会自动调用模型整理。最近一次私有 `P4` 整理记录中保存了入队时间和记忆版本，Host 重启后仍会遵守 24 小时间隔并跳过已整理的版本。为兼容旧版，Host 仍读写 `autoMemoryEveryNTurns`，调度不再使用它。旧的 `needs_confirmation` 提案没有基准版本，查询只展示已生效的修改。Host 拒绝对这些提案执行 `accept_proposed`，仍允许关闭提示。记忆文件与恢复快照原样保留。
+
 声明 `companion-model-pins-v1` 的 Host 在分派任务时，如果伙伴尚未指定模型，会使用 `user_preferences` 中相应执行器的固定配置。单个伙伴、角色设置和显式的工作任务请求优先。取消固定后恢复执行器默认值，伙伴记录保持不变。`companion.defaults.update` 新增可选字段 `mainFast` 和 `workerFast`，传入布尔值可设置加速选项，传入 `null` 可清除该选项。
 
 聊天或 CLI 中的主会话启动 Worker 时，Host 根据当前令牌绑定的轮次记录该轮最近一条公开消息的 ID。后续指令和状态变更沿用这个关联。私下唤醒主会话时，每条追问都会与对应 Worker 轮次的回报一起传递，方便主会话核对追问的答案，避免重复之前的结果。若轮次结束时只收到阶段性回报，`latestProgress` 保留进度，`reportSummary` 留空。
@@ -372,7 +378,8 @@ Host 在运行时接受初始目标后最多等待 30 秒确认回合启动。�
 
 - **进程与传输保护（`src/runtime/resilience.ts`、`src/main.ts`、`src/server.ts`）**：`HostHealthRegistry` 以有界、限频方式追踪子系统降级与自愈事件，并在 `GET /api/system/doctor`（`ramulus host doctor`）中暴露。进程级 `unhandledRejection`/`uncaughtException` 守卫隔离瞬态异步故障，仅在 OOM 或未捕获异常风暴（`30s` 内 `>= 8` 次）时触发带硬截止时间（`HOST_SHUTDOWN_DEADLINE_MS`）的优雅关闭。HTTP、LAN、隧道、Agent 套接字、WebSocket、MCP OAuth、子进程 `stdin`（`EPIPE`）与文件系统监听器均绑定持久错误处理器，SSE 槽位计数幂等释放，`close()` 对本地语音工作进程施加硬超时并与 PTY Execution Holder 优雅脱离。
 - **原子 `agent.sock` 交接与持久化 PTY Execution Holder（`src/agent-socket.ts`、`src/workspace/pty-holder-daemon.ts`、`src/workspace/pty-holder-client.ts`、`src/workspace/terminals.ts`）**：`agent.sock` 通过 `@ramulus/host-service/ipc-endpoint` 原子发布，绝不误删活跃套接字或在退出时删除规范路径。交互式 PTY 终端默认由懒启动、空闲自动退出的常驻 PTY Holder 托管（`RAMULUS_PTY_HOLDER=auto|off`，打包产物为 `host/pty-holder.mjs`），采用双向 HMAC 认证与 `(hostId, dataEpoch)` 时间线护栏，使终端会话与单调 scrollback 游标跨越 Host 重启与升级保持存活，不可用时自动无缝回退进程内 `node-pty`（详见 [Host 执行层架构](../../docs/zh-CN/architecture/host-execution-layer.md)）。
-- **存储隔离、FTS5 自动修复、数据库压缩与资源上限（`src/storage/safe-json.ts`、`src/storage/db.ts`、`src/storage/compaction.ts`、`src/runtime/memory-pressure.ts`、`src/browser/coordinator.ts`）**：行级 JSON 反序列化在遇到损坏行时记录显式 `HostHealthRegistry` 告警并跳过（仅对 `device_grants`/`device_invites` 执行失效关闭），避免拖垮启动、`host.snapshot()`、`observeLocalActivity()` 或 SSE 回放。主库 `host.db` 与 `vault.key` 永不静默清空（损坏的 `vault.key` 会被隔离归档）。派生的 FTS5 索引写入在 SQLite `SAVEPOINT` 内运行，确保索引损坏绝不回滚主 Agent/对话事务；`repairFtsIndexIfCorrupt()` 在启动时及有界运行时故障（每小时最多修复 2 次）下自动重建损坏的 `conv_fts`/`conv_fts_aux`/`doc_fts` 索引。SQLite 按本机内存保守缩放 `PRAGMA mmap_size`（`64–512 MiB`），在 `edit`/`write` 工具条目已携带权威 `diffs` 时剥离重复的 `tool_call.input` 文本负载（`stripRedundantEditToolInput`）；错峰周期维护执行有界 `<= 40ms` 历史 `tool_call` 分批压缩（`compactLegacyToolItemsBatch`）、结算 7 天后异步清理通过验证的迁移备份（`pruneAgedPreMigrationBackups`）、非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`（WAL 达到 64 MiB 后在写入暂停时尝试 `TRUNCATE`）、有界 FTS5 增量 `merge` 与 `PRAGMA incremental_vacuum`；操作者也可在离线状态下执行 `ramulus host compact-db [--dry-run] [--prune-backups]`（严格校验 `instance.lease` 互斥租约），一次性压缩全部历史 `tool_call`、将旧库切换至 `PRAGMA auto_vacuum = INCREMENTAL` 并通过 `VACUUM` 回收滞留空闲页。空闲温热 ACP 会话池（`AgentRuntime`）按主机内存自适应上限与 TTL（`<= 16 GiB` 为 3 个 / 4 分钟），并在系统内存压力升高时主动驱逐空闲子进程（经 macOS `kern.memorystatus_vm_pressure_level` / Linux `/proc/meminfo` 探测：`warning` 收紧至 1 个、`critical` 立即清空为 0）；无头 Chromium 驱动施加磁盘/媒体缓存上限（`64 MiB` / `32 MiB`）、收紧空闲休眠与任务关闭时长（`5m` / `10m`），并在周期维护中安全清理超限的非活跃 `browser-profiles` 缓存目录而不触碰 Cookie 或会话。
+- **存储隔离、FTS5 自动修复、数据库压缩与资源上限（`src/storage/safe-json.ts`、`src/storage/db.ts`、`src/storage/compaction.ts`、`src/runtime/memory-pressure.ts`、`src/browser/coordinator.ts`）**：行级 JSON 反序列化在遇到损坏行时记录显式 `HostHealthRegistry` 告警并跳过（仅对 `device_grants`/`device_invites` 执行失效关闭），避免拖垮启动、`host.snapshot()`、`observeLocalActivity()` 或 SSE 回放。主库 `host.db` 与 `vault.key` 永不静默清空（损坏的 `vault.key` 会被隔离归档）。派生的 FTS5 索引写入在 SQLite `SAVEPOINT` 内运行，确保索引损坏绝不回滚主 Agent/对话事务；`repairFtsIndexIfCorrupt()` 在启动时及有界运行时故障（每小时最多修复 2 次）下自动重建损坏的 `conv_fts`/`conv_fts_aux`/`doc_fts` 索引。SQLite 按本机内存保守缩放 `PRAGMA mmap_size`（`64–512 MiB`），在 `edit`/`write` 工具条目已携带权威 `diffs` 时剥离重复的 `tool_call.input` 文本负载（`stripRedundantEditToolInput`）；错峰周期维护执行有界 `<= 40ms` 历史 `tool_call` 分批压缩（`compactLegacyToolItemsBatch`）、结算 7 天后异步清理通过验证的迁移备份（`pruneAgedPreMigrationBackups`）、非阻塞 `PRAGMA wal_checkpoint(PASSIVE)`（WAL 达到 64 MiB 后在写入暂停时尝试 `TRUNCATE`）、有界 FTS5 增量 `merge` 与 `PRAGMA incremental_vacuum`；操作者也可在离线状态下执行 `ramulus host compact-db [--dry-run] [--prune-backups]`（严格校验 `instance.lease` 互斥租约），一次性压缩全部历史 `tool_call`、将旧库切换至 `PRAGMA auto_vacuum = INCREMENTAL` 并通过 `VACUUM` 回收滞留空闲页。空闲温热 ACP 会话池（`AgentRuntime`）按主机内存自适应上限与 TTL（`<= 16 GiB` 为 3 个 / 4 分钟），并在系统内存压力升高时主动驱逐空闲子进程（经 macOS `kern.memorystatus_vm_pressure_level` / Linux `/proc/meminfo` 探测：`warning` 收紧至 1 个、`critical` 立即清空为 0）。
+- **无头浏览器存储**（`src/browser/profile-cache.ts`）。Host 将 Chromium 的磁盘和媒体缓存上限分别设为 64 MiB 和 32 MiB，并要求支持该选项的浏览器跳过 Optimization Guide 模型下载。空闲休眠和任务关闭的默认时长分别为 5 分钟和 10 分钟。Host 每 10 分钟执行一次维护，先清空单个闲置配置中合计超过 256 MiB 的可重建缓存，再按各配置最后一次写入缓存的时间从早到晚清理，直到闲置缓存总量降至 1 GiB 以内。预算涵盖 HTTP、代码、GPU 和着色器缓存、下载的预测模型与组件安装包缓存。活跃或被锁定的配置、已安装组件、Cookie、历史记录、站点存储和桌面端分区均不在清理范围内。下次访问时可能需要重新下载缓存的资源。
 
 将目录注册为新 Project 时，Host 会先校验目录有效性，再将 Project 与其首个 Workspace 在同一事务内提交。
 
@@ -402,6 +409,8 @@ Windows 上，Host 在应用账号隔离前确定安装目录。版本检查、P
 
 `GET /api/usage/quotas` 在与用量汇总相同的读权限下返回各账号的独立配额。两项读取均聚合原生账号、隔离配置档、网关订阅、Vault 元数据与近期原生配额快照，但纯配额接口跳过轮次、费用与预算聚合以降低开销。
 
+`GET /api/usage/summary?includeQuotas=0` 跳过实时额度探测。省略该参数时仍返回合并结果。近 7、30、90 天均按传入的 UTC 偏移计算并包含当天，月度预算始终按自然月计算。每轮的输入和输出来自上报的用量，仅有上下文占用时无法推算这两个数值。已有记录保持不变。
+
 针对同一隔离账号配置档的并发探测会共享同一次原生探测；Host 在保存账号摘要前会复核该配置档依然存在且与被探测配置一致。
 
 隔离账号登录结束后，Host 会让旧检测失效，重新检查选定档案。检测失败或结果不确定时，不会确认登录成功。默认 CLI 账号未登录时，已验证且可用的隔离账号仍可发起对话。指定档案缺失或与 Agent 不匹配时，Host 会停止派发，避免使用其他账号。
@@ -420,7 +429,11 @@ Host 在组合根中注册带版本的 Agent 与 Computer 扩展。在 macOS、W
 
 底层 Computer 输入仅接受当前持有该会话控制租约的操作方。人工操作需传入 Host 返回的租约 ID。经授权的 Agent 未传租约 ID 时，Host 会按既定策略自动代为申请。
 
+不同窗口可以并行接收输入。对于支持后台操作的窗口，Agent 的辅助功能操作使用后台投递，不自动切到前台。操作间隙，同一窗口的其他已授权会话可接手空闲的隐式 Agent 租约。操作尚未完成、按键或鼠标按钮仍按下、等待审批、显式租约或人工控制都会阻止这种交接。同一目标上的操作会使其他会话的旧帧引用失效。每个会话重新获取自己的受保护画面，不接收其他会话的输入内容。人工接管仍然优先。
+
 在实时操作模式下，用户可通过 `POST /api/computer/sessions/:id/lease?liveGesture=1` 在查看器中临时输入。人工输入优先于 Agent 操作，释放、断连或到期后结束。查看器无法通过续期将临时输入转为显式接管。等待交接、等待审批、已暂停或已有人工租约时，Host 会拒绝该请求。携带租约 ID 的物理抢占仅影响对应控制者，全局停止通知仍对所有目标生效。
+
+采集期间若出现更新的画面或共享窗口移动，标准模式可在准备指令前重新读取一次受保护的画面。实时模式丢弃过期样本，按设定频率继续采集。助手需要重新确认目标和用户已经完成的步骤。系统不会重放基于旧画面的输入。
 
 Computer 会话绑定已有目标。Host 不会在打开会话时创建屏幕或移动窗口，也不会把失效的目标恢复到其他显示器。参见[目标选择与升级](../../docs/zh-CN/architecture/computer-control.md#目标选择与升级)。
 
@@ -440,7 +453,11 @@ Computer 会话绑定已有目标。Host 不会在打开会话时创建屏幕或
 
 标准模式和实时模式共用画面描述。view 比较受保护的图像字节和几何信息。两次都有控件采样时，controlsChanged 单独报告控件变化。即使图片完全相同，控件也可能已变化。两项信号都不能证明操作成功。
 
-标准模式在采集所请求的截图时并行读取窗口控件。只有在组装受保护的输入时已就绪的控件提示才会交给 Agent。Host 以上一次已受理的输入为比较依据，忽略失败的提交和较早采集的迟到回执。本次运行只保留用于比较的帧引用和本地指纹，打断或停止时清除。对话中仍保留原始文字和图片。仅有画面变化不会向 Agent 发送消息。
+标准模式在采集所请求的截图时并行读取窗口控件。只有在组装受保护的输入时已就绪的控件提示才会交给 Agent。Host 以上一次已受理的输入为比较依据，忽略失败的提交和较早采集的迟到回执。本次运行只保留用于比较的帧引用和本地指纹，打断或停止时清除。对话中仍保留原始文字和图片。没有明确启用持续同步时，画面变化本身不会触发消息。
+
+Host 声明支持 `standardFollow` 时，人工请求带上 `computerLiveFollow: true` 可为本次 Codex 或 Pi 回合启用受保护的更新。原生执行器受理请求后开始采样。像素、几何信息、光标、可见控件或输入结果发生变化时可以触发新的观察。Host 合并连续移动，内存中最多保留 32 组待发事件，同时提供序号和溢出数量。事件描述操作者类型、操作和结果，省略输入原文、键值、剪贴板内容及原始辅助功能数据。有遮罩的目标还会省略输入坐标和控件提示。物理操作通过受保护画面和抢占信号体现。
+
+原生队列忙碌时，Host 仍持续采样。操作回执优先，推理期间连续变化的发送间隔逐步拉长，工具启动或结束时加快同步。被拒绝或已过期的样本不会推进操作帧。Host 不会在对话中为这些更新新增附件或用户消息。原生会话历史和模型服务可能保留已发送的图片。每次共享仅发给一个任务。改口会替换先前的订阅。交接、人工接管和审批优先于自动操作。即使查看器仍开启，回合结束也会停止观察。原生提交失败时不会自动重发。
 
 带受保护图片的回合沿用用户文字生成的本地标题，跳过可能携带图片的原生标题生成请求。新增画面计数衡量交给 Agent 的新图片数量。原生执行器向模型服务发送对话历史时，可能再次携带先前的图片。
 

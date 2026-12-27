@@ -104,7 +104,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(miniature).not.toMatch(/\.disp-prev-pane\s*\{[^}]*transition:[^;]*background/);
     expect(preview).toMatch(/\.glass-label::before\s*\{[^}]*content: attr\(data-reserve\);[^}]*visibility: hidden/);
     expect(shell).toMatch(
-      /(?:^|\})\s*\.stage\s*>\s*\[data-mode-layer\]\[data-stage-active="false"\]\s*\{[^}]*content-visibility: hidden;[^}]*opacity: 0;/,
+      /^\s*\.stage\s*>\s*\[data-mode-layer\]\[data-stage-active="false"\]\s*\{[^}]*content-visibility: hidden;[^}]*opacity: 0;/m,
     );
   });
 
@@ -148,7 +148,12 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
     expect(thread).toMatch(/\.new-target-location\s*\{[^}]*background: var\(--draft-control,/);
     expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
-    expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
+    expect(tray).toContain("width: calc(min(100%, var(--new-measure)) - 2 * var(--tray-inset))");
+    expect(mobile).toMatch(/\.new-composer-tray\s*\{\s*--tray-inset:/);
+    const corners = tray.split(".new-composer-tray::after {")[1]?.split("}")[0];
+    expect(corners).toContain("width: calc(var(--radius-composer) - var(--tray-inset))");
+    expect(corners).toContain("mask-image: radial-gradient(");
+    expect(corners).toContain("pointer-events: none");
     for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
   });
 
@@ -219,7 +224,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
   it("keeps the window tint between rounded panes and paints each stage edge once", () => {
     const shell = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
     expect(shell).toMatch(
-      /:not\(\[data-settings="on"\]\):has\([^)]*\[data-stage-active="true"\] > \[data-split-layout\]\)::before\s*\{[^}]*background: transparent/,
+      /:not\(\[data-settings="on"\]\)\[data-stage-split\]::before\s*\{[^}]*background: transparent/,
     );
     expect(shell).toMatch(/\.pane-slot > \.pane-tint\s*\{[^}]*overflow: clip/);
     expect(shell).toMatch(/\.pane-tint::before\s*\{[^}]*var\(--stage-fill\)[^}]*var\(--glass-chrome\)/);
@@ -301,6 +306,29 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     )?.[1];
     expect(header).toContain("var(--mob-status-fade)");
     expect(header).not.toContain("inset 0 1px");
+
+    // iOS standalone PWAs preserve full top safe-area clearance and expose a >10px real DOM fixed
+    // sampler strip with opaque background-color + background-clip: text so WebKit's top-edge hit-test
+    // suppresses the iOS 26+ scroll-edge blur over .mob-top without painting over floating glass pills.
+    expect(mobile).toMatch(
+      /:root\[data-tier="mobile"\]:is\(\[data-os="ios"\], \[data-os="ipados"\]\)\[data-runtime="pwa-standalone"\]\s*\{[^}]*--mob-top-pad-t:\s*max\(6px,\s*var\(--sat-eff\)\);/,
+    );
+    const shield = /\.mob-ios-status-shield\s*\{([^}]+)\}/.exec(mobile)?.[1];
+    expect(shield).toContain("position: fixed;");
+    expect(shield).toContain("height: calc(12px / var(--css-zoom, 1));");
+    expect(shield).toContain("background-color: var(--surface);");
+    expect(shield).toContain("background-clip: text;");
+    expect(shield).toContain("pointer-events: none;");
+
+    // Floating bottom nav keeps a consistent ~6.55:1 aspect ratio across portrait phone widths,
+    // iOS scales bottom clearance proportionally with the pill height (~0.54x), and iOS standalone
+    // PWAs pin .app to bottom: 0 while the soft keyboard is closed to prevent a blank chin.
+    expect(mobile).toContain("--mob-bnav-h: clamp(56px, calc(min(420px, var(--vp-w, 100vw) - 16px) / 6.55), 64px);");
+    expect(mobile).toContain("--mob-bottom-pad: max(calc(10px + var(--sab)), calc(4px + var(--sab-corner)));");
+    expect(mobile).toMatch(/:root\[data-tier="mobile"\]\[data-os="ios"\]\s*\{[^}]*--mob-bottom-pad:\s*max\(/);
+    expect(mobile).toMatch(
+      /:root:is\(\[data-os="ios"\], \[data-os="ipados"\]\)\[data-runtime="pwa-standalone"\]:not\(\[data-kb-open="true"\]\)\s+\.app\[data-tier="mobile"\]\[data-keyboard-viewport\]\s*\{[^}]*bottom:\s*0;[^}]*height:\s*auto;/,
+    );
   });
 
   it("wires Capacitor SystemBars --safe-area-inset-* into base.css and forbids direct env(safe-area-inset-*) elsewhere", () => {
@@ -732,6 +760,11 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(threadCss).toMatch(/\.prose-a :not\(\.rich-table-scroll\) > table th\s*\{[^}]*white-space:\s*nowrap;/);
     expect(threadCss).toMatch(/\.prose-a th,\s*\n\.prose-a td\s*\{[^}]*overflow-wrap:\s*break-word;/);
     expect(richCss).toMatch(/\.rich-table tbody td\s*\{[^}]*overflow-wrap:\s*break-word;/);
+    expect(richCss).toMatch(/\.rich-table :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*break-word;/);
+    expect(richCss).toContain("container-name: richtable;");
+    expect(richCss).toMatch(/@container richtable \(max-width:\s*560px\)/);
+    expect(richCss).toContain('.rich-table-frame[data-fade-right="true"]::after');
+    expect(richCss).toMatch(/:where\(:root\[data-tier="mobile"\]\) \.rich-table-scroll\s*\{[^}]*max-height:\s*clamp\(/);
     expect(richCss).toMatch(/\.prose-u :not\(\.rich-table-scroll\) > table\s*\{[^}]*overflow-x:\s*auto;/);
     expect(richCss).toMatch(/\.prose-u :not\(\.rich-table-scroll\) > table th\s*\{[^}]*white-space:\s*nowrap;/);
     expect(richCss).toMatch(

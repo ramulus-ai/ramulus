@@ -128,9 +128,7 @@ function isAgentSort(v: unknown): v is AgentSort {
   return typeof v === "string" && (AGENT_SORTS as readonly string[]).includes(v);
 }
 
-function isThreadSort(v: unknown): v is UiState["threadSort"] {
-  return isAgentSort(v) && v !== "manual";
-}
+export const DEFAULT_SIDEBAR_SORT: AgentSort = "recent";
 
 export const DISPLAY_ZOOM_MIN = 0.5;
 export const DISPLAY_ZOOM_MAX = 2.5;
@@ -194,7 +192,7 @@ export interface SidebarOrderPrefs {
   projects: string[];
   /** Custom display order of Workspace IDs keyed by Project ID. */
   workspaces: Record<string, string[]>;
-  /** Custom display order of sibling Agent IDs keyed by container (`w:<workspaceId>` or `a:<parentId>`). */
+  /** Custom display order of sibling Agent IDs keyed by container (`p:<projectId>`, `w:<workspaceId>` or `a:<parentId>`). */
   agents: Record<string, string[]>;
 }
 
@@ -576,10 +574,8 @@ export interface Prefs {
   webLinks: "auto" | "internal" | "external";
   /** Maximum visible rows in each pane's tab strip on this device. */
   tabRows: 1 | 2 | 3;
-  /** Window-local. An unset choice keeps the existing tree on upgrade. */
+  /** Device-local across layouts and windows. An unset choice follows the default. */
   workbenchView: WorkbenchView | null;
-  /** The phone Hub remembers its own presentation across resizes. */
-  mobileWorkbenchView: WorkbenchView;
   /** Close Workbench conversation tabs when their Agent is archived. */
   closeTabsOnArchive: boolean;
   /** Default action of the send key while an Agent is running (Settings › General). */
@@ -984,7 +980,8 @@ export interface UiState {
   sbw: number;
   rbw: number;
   rtab: Partial<Record<DestId, string>>;
-  inspectedWorktreeId: string | null;
+  /** A temporary sibling preview belongs only to the tab and checkout that opened it. */
+  inspectedWorktree: { tabKey: string | null; source: string; target: string } | null;
   /** Current Workspace of the Workbench destination (window groups are per Workspace). */
   ws: string | null;
   groups: Record<string, Group>;
@@ -994,8 +991,6 @@ export interface UiState {
   changeTab: Record<string, "changes" | "commits">;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
-  threadSort: Exclude<AgentSort, "manual">;
-  workbenchPeek: WorkbenchView | null;
   showArchived: boolean;
   drafts: Record<string, string>;
   /** Persisted inline mention tokens keyed by composer target so atomic pills survive tab switches & reloads. */
@@ -1119,7 +1114,6 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     webLinks: "auto",
     tabRows: 2,
     workbenchView: null,
-    mobileWorkbenchView: "worktrees",
     closeTabsOnArchive: true,
     sendBusy: "steer",
     sendKey: "enter",
@@ -1204,7 +1198,7 @@ function belongsToSyncScope(id: string, scope?: SyncHostScope): boolean {
 
 function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string | null {
   if (!scope) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     const raw = stripIdForSyncScope(key.slice(2), scope);
     return raw ? `${key.slice(0, 2)}${raw}` : null;
   }
@@ -1213,7 +1207,7 @@ function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): stri
 
 function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string {
   if (!scope || scope.hostPrefix === null) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     return `${key.slice(0, 2)}${qualifyIdForSyncScope(key.slice(2), scope)}`;
   }
   return qualifyIdForSyncScope(key, scope);
@@ -1221,7 +1215,7 @@ function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): st
 
 function containerKeyBelongsToSyncScope(key: string, scope?: SyncHostScope): boolean {
   if (!scope) return true;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (key.startsWith("p:") || key.startsWith("w:") || key.startsWith("a:")) {
     return belongsToSyncScope(key.slice(2), scope);
   }
   return belongsToSyncScope(key, scope);
@@ -1420,11 +1414,12 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
     locale,
     openMode: isOpenMode(p.openMode) ? p.openMode : fallback.openMode,
     webLinks: p.webLinks === "external" || p.webLinks === "internal" ? p.webLinks : "auto",
-    workbenchView: p.workbenchView === "threads" || p.workbenchView === "worktrees" ? p.workbenchView : null,
-    mobileWorkbenchView:
-      p.mobileWorkbenchView === "threads" || p.mobileWorkbenchView === "worktrees"
-        ? p.mobileWorkbenchView
-        : fallback.mobileWorkbenchView,
+    workbenchView:
+      p.workbenchView === undefined
+        ? fallback.workbenchView
+        : p.workbenchView === "threads" || p.workbenchView === "worktrees"
+          ? p.workbenchView
+          : null,
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
     sendBusy,
@@ -1841,7 +1836,7 @@ function defaultComposer(): ComposerPrefs {
   };
 }
 
-import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed } from "../windows.ts";
+import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed, windowStorageKey } from "../windows.ts";
 export interface UiStore extends StoreApi<UiState> {
   flush?(): boolean;
   /** Synchronously flushes any pending debounced persistence writes and cleans up listeners/timers. */
@@ -1864,8 +1859,7 @@ type ExcludedUiKeys =
   | "nav"
   | "sheet"
   | "rightSheet"
-  | "inspectedWorktreeId"
-  | "workbenchPeek"
+  | "inspectedWorktree"
   | "dockPriority"
   | "browsing"
   | "mobileTab"
@@ -1901,7 +1895,6 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   changeTab: true,
   wbStatus: true,
   wbSort: true,
-  threadSort: true,
   showArchived: true,
   submissions: true,
   planSubmissions: true,
@@ -1996,6 +1989,9 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   const p = Object.fromEntries(
     PERSISTED_KEYS.filter((key) => Object.hasOwn(persisted, key)).map((key) => [key, persisted[key]]),
   ) as Partial<PersistedUiState>;
+  // Older windows saved one sort per view. Start with the last visible list's choice.
+  const legacySort = "threadSort" in persisted ? persisted.threadSort : undefined;
+  const sort = p.prefs?.workbenchView !== "worktrees" && isAgentSort(legacySort) ? legacySort : p.wbSort;
   const rawBrowserData = p.browserData;
   const { portraitTrackpad, ...computerPrefs } = (p.computerPrefs ?? {}) as Partial<ComputerLocalPrefs> & {
     portraitTrackpad?: boolean;
@@ -2073,6 +2069,13 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       ([k]) => !k.startsWith("goals:") && !k.startsWith("goalx:") && !k.startsWith("wiki:"),
     ),
   );
+  // Agent disclosures follow the conversation. Project and directory folds still belong to each list.
+  for (const [key, expanded] of Object.entries(cleanedOpen)) {
+    if (!key.startsWith("threads:a:") && !key.startsWith("threads:asess:")) continue;
+    const shared = `workbench:${key.slice("threads:".length)}`;
+    if (p.prefs?.workbenchView !== "worktrees" || !(shared in cleanedOpen)) cleanedOpen[shared] = expanded;
+    delete cleanedOpen[key];
+  }
   const rawGroups = p.groups && typeof p.groups === "object" && !Array.isArray(p.groups) ? p.groups : current.groups;
   const groups = Object.fromEntries(
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
@@ -2115,9 +2118,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
         : current.changeTab,
-    workbenchPeek: null,
-    threadSort: isThreadSort(p.threadSort) ? p.threadSort : current.threadSort,
-    wbSort: isAgentSort(p.wbSort) ? p.wbSort : current.wbSort,
+    wbSort: isAgentSort(sort) ? sort : current.wbSort,
     sbw: typeof p.sbw === "number" && Number.isFinite(p.sbw) ? Math.max(232, p.sbw) : current.sbw,
     rbw: typeof p.rbw === "number" && Number.isFinite(p.rbw) ? Math.max(248, p.rbw) : current.rbw,
     dest,
@@ -2243,7 +2244,7 @@ export function createUiStore(
     sbw: 296,
     rbw: 316,
     rtab: {},
-    inspectedWorktreeId: null,
+    inspectedWorktree: null,
     ws: null,
     groups: {},
     closed: [],
@@ -2251,9 +2252,7 @@ export function createUiStore(
     filter: {},
     changeTab: {},
     wbStatus: "all",
-    wbSort: DEFAULT_AGENT_SORT,
-    threadSort: "recent",
-    workbenchPeek: null,
+    wbSort: DEFAULT_SIDEBAR_SORT,
     showArchived: false,
     drafts: loadPersistedDrafts(storageKey),
     draftTokens: loadPersistedDraftTokens(storageKey),
@@ -2305,9 +2304,6 @@ export function createUiStore(
         const patch = fn(s);
         let nextPatch = patch;
         if (patch.prefs && patch.prefs !== s.prefs) {
-          if (s.workbenchPeek && patch.prefs.workbenchView !== s.prefs.workbenchView) {
-            nextPatch = { ...nextPatch, workbenchPeek: null };
-          }
           if (patch.prefs.prefsUpdatedAt === s.prefs.prefsUpdatedAt && !syncedPrefsEqual(s.prefs, patch.prefs)) {
             nextPatch = { ...nextPatch, prefs: { ...patch.prefs, prefsUpdatedAt: Date.now() } };
           }
@@ -2334,6 +2330,13 @@ export function createUiStore(
   const persisted = readPersistedUiState(storageKey);
   const desktop = options?.desktopWindow;
   const shared = desktop ? readPersistedUiState(sharedWindowKey) : null;
+  // Older profiles kept views per window and stored the old phone default even on desktops.
+  // Prefer the initial window when adopting that choice into the shared Desktop profile.
+  const adoptWindowView = desktop && shared && shared.prefs?.workbenchView === undefined;
+  const legacyPhoneView =
+    persisted?.prefs && typeof persisted.prefs === "object" && "mobileWorkbenchView" in persisted.prefs
+      ? persisted.prefs.mobileWorkbenchView
+      : undefined;
   const seed = persisted
     ? undefined
     : (windowPreferenceSeed(safeLocalStorage(), options?.preferencesFrom) ??
@@ -2341,7 +2344,20 @@ export function createUiStore(
   const store = createStore<UiState>()((set) => {
     const local = mergePersistedUiState(persisted, init(set));
     if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
-    if (!desktop) return local;
+    if (!desktop) {
+      if (
+        local.mobileView === "hub" &&
+        local.prefs.workbenchView === null &&
+        (legacyPhoneView === "threads" || legacyPhoneView === "worktrees")
+      ) {
+        local.prefs.workbenchView = legacyPhoneView;
+      }
+      return local;
+    }
+    if (adoptWindowView && storageKey !== windowStorageKey()) {
+      const initialView = readPersistedUiState(windowStorageKey())?.prefs?.workbenchView;
+      if (initialView === "threads" || initialView === "worktrees") local.prefs.workbenchView = initialView;
+    }
     if (!shared) {
       try {
         safeLocalStorage()?.setItem(
@@ -2405,6 +2421,11 @@ export function createUiStore(
       const basePayload: Record<string, unknown> = existing
         ? { ...extractPersistedUiState(state), ...existing }
         : { ...extractPersistedUiState(state) };
+      if ("threadSort" in basePayload) {
+        delete basePayload.threadSort;
+        basePayload.wbSort = state.wbSort;
+        basePayload.open = boundOpenMap(state.open);
+      }
       for (const k of keysToWrite) {
         if (k === "prefs") {
           basePayload.prefs = { ...sanitizePrefs(existing?.prefs, state.prefs), ...pendingPrefs };
@@ -2512,8 +2533,6 @@ export function createUiStore(
         openMode: cur.prefs.openMode,
         webLinks: cur.prefs.webLinks,
         tabRows: cur.prefs.tabRows,
-        workbenchView: cur.prefs.workbenchView,
-        mobileWorkbenchView: cur.prefs.mobileWorkbenchView,
         rail: {
           ...(pendingPrefs.rail ?? merged.prefs.rail),
           visible: cur.prefs.rail.visible,
@@ -2578,6 +2597,11 @@ export function createUiStore(
     }
   }
   attach();
+  if (adoptWindowView || (!desktop && legacyPhoneView !== undefined)) {
+    pendingPrefs.workbenchView = initialState.prefs.workbenchView;
+    dirtyKeys.add("prefs");
+    flushUi();
+  }
   return Object.assign(store, { dispose, attach, flush: flushNow });
 }
 

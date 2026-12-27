@@ -119,7 +119,7 @@
   height: 11px;
 }
 
-:root[data-form-factor="tablet"] .app:has(> .stage > [data-stage-active="true"] > [data-split-layout]) .sb {
+:root[data-form-factor="tablet"] .app[data-stage-split] .sb {
   --split-inset: 7px;
 }
 
@@ -407,6 +407,7 @@
 }
 
 .sb .sbb[data-tree] .sh {
+  --sb-action-hover: color-mix(in oklab, var(--text) 7%, transparent);
   padding: 10px 6px 5px;
   gap: 4px;
   font-size: var(--text-caption, 12px);
@@ -430,8 +431,8 @@
 }
 
 .sb .sbb[data-tree] .sh .ibtn {
-  width: 24px;
-  height: 24px;
+  width: var(--sb-action-size, 24px);
+  height: var(--sb-action-size, 24px);
   border-radius: var(--radius-round);
   color: var(--secondary);
 }
@@ -451,7 +452,7 @@
 
 @media (hover: hover) and (pointer: fine) {
   .sb .sbb[data-tree] .sh .ibtn:hover {
-    background: color-mix(in oklab, var(--text) 7%, transparent);
+    background: var(--sb-action-hover);
     color: var(--text);
   }
 }
@@ -1656,12 +1657,12 @@
 }
 
 .sbb[data-tree="rails"] .row:not([data-d="0"], [data-d="1"]) > .row-pill {
-  margin-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  margin-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
 .sbb[data-tree="rails"] .guide,
 .sbb[data-tree="rails"] .elbow {
-  --tree-rail-x: calc(var(--rail-origin) + (min(var(--g, 2), 5) - 2) * var(--rail-step));
+  --tree-rail-x: calc(var(--rail-origin) + (var(--g, 2) - 2) * var(--rail-step));
   --rail-c: var(--tree-line);
   position: absolute;
   left: var(--tree-rail-x);
@@ -1679,7 +1680,8 @@
 }
 
 .sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="4"],
-.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"] {
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"],
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="6"] {
   --rail-c: var(--tree-line-deep);
 }
 
@@ -1752,12 +1754,13 @@
 }
 
 .sbb[data-tree="rails"] svg.elbow path {
+  /* The elbow already fades its color. Interpolating stroke width also
+     invalidates SVG layout on every frame of a selection change. */
   fill: none;
   stroke: currentColor;
   stroke-width: 1.2;
   stroke-linecap: round;
   vector-effect: non-scaling-stroke;
-  transition: stroke-width var(--motion-surface) var(--ease-standard);
 }
 
 /* Illuminated active lineage path from Workspace → Parent → Selected Agent */
@@ -1787,7 +1790,7 @@
 }
 
 .sbb[data-tree="folder"] .row > .row-pill {
-  margin-left: calc(min(var(--d, 0), 5) * var(--folder-indent));
+  margin-left: calc(var(--d, 0) * var(--folder-indent));
   padding: 0 8px 0 5px;
   gap: 7px;
 }
@@ -1845,7 +1848,7 @@
 }
 
 .sbb[data-tree="folder"] .guide {
-  left: calc((min(var(--g, 2), 5) - 2) * var(--folder-indent) + 15px);
+  left: calc((var(--g, 2) - 2) * var(--folder-indent) + 15px);
   width: 1px;
   background: color-mix(in oklab, var(--border) 82%, transparent);
 }
@@ -1871,7 +1874,7 @@
 }
 
 .sbb[data-tree="rails"] .src-note.sb-inline-empty:not([data-d="0"], [data-d="1"]) {
-  padding-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  padding-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
 .sb-inline-card {
@@ -2423,8 +2426,21 @@
     opacity: 1;
     transform: none;
   }
-  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child) {
+  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov > .hov-in {
+    gap: max(12px, var(--space-3));
+  }
+  .sbb[data-tree] .row.proj[data-has-hov] > .row-pill {
+    min-height: 44px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn {
+    width: 32px;
+    height: 32px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn::after {
+    inset: -6px;
   }
   .sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
   .sbb[data-tree] .row > .row-pill:has(> .hov:focus-within) > .row-meta-slot {
@@ -2521,7 +2537,7 @@
     background: color-mix(in oklab, var(--status-live) 14%, transparent);
     pointer-events: none;
     opacity: 0;
-    animation: sb-sess-breathe 2.2s ease-in-out 2;
+    animation: var(--live-animation, sb-sess-breathe 2.2s ease-in-out infinite);
   }
 }
 
@@ -2598,6 +2614,11 @@
     border-radius: var(--radius-round);
     border: 1.25px solid var(--sess-accent);
     opacity: 0;
+  }
+  .sb-sess-mark[data-tone="acting"] .sb-sess-dot::after {
+    animation: var(--live-animation, sb-sess-sonar 2.1s cubic-bezier(0.2, 0.7, 0.3, 1) infinite);
+  }
+  .sb-sess-mark[data-tone="attention"] .sb-sess-dot::after {
     animation: sb-sess-sonar 2.1s cubic-bezier(0.2, 0.7, 0.3, 1) 2;
   }
 }
@@ -3317,7 +3338,7 @@
     padding: 0 8px 16px;
   }
 
-  .sb .sbb[data-tree] .sh {
+  .sb .sbb[data-tree] .sh:not(.sb-proj-head) {
     padding-block: 7px 3px;
   }
 
@@ -3380,58 +3401,73 @@
   }
 }
 
-/* Revealing a deep conversation must leave the view selector within reach. */
 .sb .sbb[data-sb-dest="workbench"] {
-  --wb-view-height: 30px;
-  scroll-padding-block-start: calc(var(--wb-view-height) + 12px);
-  scroll-padding-block-end: 14px;
+  scroll-padding-block: 12px 14px;
 }
 .sb .sbb[data-tree] .sb-proj-head {
-  position: sticky;
-  top: 0;
-  z-index: var(--z-sticky);
-  background: var(--glass-chrome);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
+  --sb-action-size: 26px;
   padding-inline: 0;
+  padding-block-end: 6px;
   gap: 2px;
 }
 .wb-view-menu {
+  position: relative;
+  isolation: isolate;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
-  min-height: var(--wb-view-height, 30px);
-  padding-inline: 8px 6px;
+  min-height: 30px;
+  padding-inline: 6px;
   border-radius: var(--radius-pill);
   margin-inline-end: auto;
-  font-size: var(--text-control);
+  font-size: var(--text-meta);
   letter-spacing: normal;
-  font-weight: 600;
-  color: var(--text);
+  font-weight: var(--weight-medium);
+  color: var(--secondary);
+  transition: color var(--motion-feedback) var(--ease-standard);
+}
+/* Match the toolbar buttons without shrinking the pointer or touch target. */
+.wb-view-menu::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset-inline: 0;
+  height: var(--sb-action-size, 100%);
+  border-radius: inherit;
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 .wb-view-menu > .i {
-  flex: none;
-  color: var(--secondary);
-}
-.wb-view-menu > .i:last-child {
   transition: rotate var(--motion-feedback) var(--ease-standard);
 }
-.wb-view-menu[aria-expanded="true"] > .i:last-child {
+.wb-view-menu[aria-expanded="true"] > .i {
   rotate: 180deg;
-}
-.wb-view-menu:is(:active, [aria-expanded="true"]) {
-  background: var(--selection);
 }
 @media (hover: hover) and (pointer: fine) {
   .wb-view-menu:hover {
-    background: var(--hover);
+    color: var(--text);
+  }
+  .wb-view-menu:hover::before {
+    background: var(--sb-action-hover, var(--hover));
   }
 }
+.wb-view-menu:is(:active, [aria-expanded="true"]) {
+  color: var(--text);
+}
+.wb-view-menu:is(:active, [aria-expanded="true"])::before {
+  background: var(--selection);
+}
+.wb-view-options:not(.is-sheet) .mi {
+  gap: 8px;
+  font-size: var(--text-meta);
+}
+.wb-view-options:not(.is-sheet) .mi-icon-slot > .i {
+  width: var(--chrome-icon);
+  height: var(--chrome-icon);
+}
 @media (pointer: coarse) {
-  .sb .sbb[data-sb-dest="workbench"] {
-    --wb-view-height: 42px;
+  .wb-view-menu {
+    min-height: 44px;
   }
 }
 .sbb[data-tree] .row.agent .lbl .s:has(.sb-agent-location) {
@@ -3457,12 +3493,14 @@
   padding-inline-start: 6px;
   min-height: calc(var(--row-sidebar) + 8px);
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree]
+  .row.agent.sb-thread
+  .lbl:has(.sb-agent-location, .sb-thread-time, .sb-agent-sess-summary, .sb-orch-pill, .kid-count) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px;
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl .s:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree] .row.agent.sb-thread .lbl > .s {
   grid-column: 1 / -1;
   max-width: 100%;
   font-family: inherit;
@@ -3489,7 +3527,7 @@
 .sbb[data-tree] .row.sb-thread-inline .lbl {
   container: thread-label / inline-size;
 }
-/* Keep the execution location readable. Status marks and the disclosure stay available. */
+/* Keep the thread location readable. Status marks and the disclosure stay available. */
 @container thread-label (width < 152px) {
   .sb-thread-inline .s:has(.sb-agent-location) .sb-agent-sess-summary,
   .sb-thread-inline .s:has(.sb-orch-pill) .sb-thread-time {

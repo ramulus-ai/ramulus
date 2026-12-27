@@ -50,6 +50,8 @@ The optional `QuestionMode` on `question.requested` and conversation questions d
 
 `skipPolicy` on a question or blocking preview advertises whole-request skipping (`request`) or whole and per-question skipping (`individual`). Omission preserves the original behavior. A question answer with `answers: null` explicitly skips the request. An empty map still submits an empty form. In a partial answer, `[]` marks an explicitly skipped ID. History uses `status: "cancelled"` with `skipped: true` for a user skip and keeps partial skips in the answer map.
 
+Only `RemoteAccessStatus.lanSetupPending: true` permits preselecting LAN. Confirm the choice with `RemoteAccessConfigUpdate.setupLan` or include `RelayProvisionInput.setupLan` with `onlyIfPending`. An omitted choice leaves LAN unchanged. If the Host reports a stale choice, reload settings before retrying.
+
 `RemoteAccessStatus.relaySetupPending` permits first-use enrollment only when explicitly true. `RelayProvisionInput.onlyIfPending` asks the Host to reject stale enrollment. `RemoteAccessConfigUpdate.declineRelaySetup` records a refusal without modifying any active route. Older Hosts omit the status flag and retain manual setup.
 
 `RemoteAccessConfig.allowNatTraversal` and `RemoteHostBinding.allowNatTraversal` control the Host and device ends of the automatic application path. Each defaults to on when unset. `PendingRedemption` stores the local choice during registration. `RedeemInvite` stays unchanged on the wire. A device needs an affirmative `HostProof.natTraversal` inside its verified Relay session before sending a data-only `DirectOffer` to `HostAccessRoutes.directOffer`.
@@ -154,6 +156,8 @@ Account summaries in `McpHealthReport` cover the server’s MCP OAuth accounts a
 
 `UsageExecutorQuota` describes a single account, profile or gateway entry. The quota list and usage summary share this contract.
 
+`UsageSummaryQuery.includeQuotas` defaults to true. When false, the Host can return a summary with an empty `quotas` list so clients can fetch account quotas independently.
+
 [Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
 
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
@@ -179,6 +183,8 @@ The optional `ComputerVisionCaptureMetrics` describes one successful image pull.
 Standard Live timing series are optional and use milliseconds. `steerWait` covers waiting for the active turn before capture. `attachmentSave` covers attachment creation. `sessionReady` and `attachmentResolve` overlap. `nativeSend` and `nativeSteer` end at adapter acknowledgment. `steerEcho` starts at correction dispatch and ends when the native session echoes the input ID. The echo may arrive before the acknowledgment. `steerFirstText` measures from that echo to the first nonblank text in a linked root assistant message. Both series require a matching echo. `turnFirstText` and `turnElapsed` start at the original send and describe the entire turn, even after a correction. The input-level `feedback` clock starts before capture and includes admission waits. Do not add overlapping intervals.
 
 Optional `feedbackCoverage` counts inputs over the current run. Subtract `estimated` from `matched` to count exact matches. The other inputs are pending, missing or cancelled. The feedback timing window contains the last 64 matches, including estimates. Read coverage alongside the percentiles to identify incomplete samples.
+
+A Host advertising `ComputerLiveRunnerStatus.standardFollow` accepts the optional `computerLiveFollow` flag on `agent.create` and `agent.send` for a specific Live session and run. Only Codex and Pi with image input and steering qualify. An active `AgentSession.observeLive` accepts a protected inline image and untrusted context, including a priority hint for action results. A false return indicates backpressure. The Host samples again instead of queueing the old view. Clients omit the flag when the Host lacks this capability. Older callers keep explicit stills only.
 
 A Live receipt can include the user message `itemId` for a new turn or a correction. Sessions that signal `expectsSteerEcho` require a matching `turn.steerEcho` in addition to acceptance before the Host allows automated input to resume after a correction. An adapter can accept `inputItemId` with `steer`, emit `turn.steerEcho` on a matching native echo and report `afterInputId` on assistant text. A null value indicates an unverified boundary. The Host can project a verified link as `computerLiveInputId` on the assistant message. All fields are optional.
 
@@ -258,6 +264,8 @@ The curves and colors for built-in Studio backgrounds live in `src/studio-art.ts
 ## Configuration contracts
 
 `settings.ts` defines the explicit preference keys, scopes, allowed values and target message contracts. Add each new writable key with its settings item and validation rule. `configuration.ts` defines limited session, launch and Library views. Keep credential content and native instruction text out of these views.
+
+`general.workbenchView` is device-scoped and defaults to Threads. The legacy `general.mobileWorkbenchView` key still accepts `threads` and `worktrees` and reports the effective device choice.
 
 The operator views `SessionIdentity` and `LibraryConsumers` distinguish a proposed account from a lease and a recorded adoption from a future assignment. `PluginImpact` carries an opaque review version. `McpHealthReport` keeps the observed tool list separate from the enabled subset. An unknown enabled subset is nullable. The optional `LibraryEntry.serverRedacted` marks a partial, read-only projection of protected connection settings. `McpLoginStatus` exposes the flow ID, state and expiry only.
 

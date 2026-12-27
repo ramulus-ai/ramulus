@@ -488,6 +488,40 @@ function scenario(text, turnId) {
     call("completed", "resume", "resumeAgent", [a], { agentsStates: { [a]: { status: "running" } } });
     call("completed", "last", "wait", [], { agentsStates: { [a]: { status: "completed", message: "A again" } } });
     complete(turnId, "completed");
+  } else if (text === "subagent-reconnect") {
+    // The new app-server didn't see the original spawn or thread/started.
+    const call = (tool, rid, state, failed = false) => {
+      const item = { type: "collabAgentToolCall", id: tool + rid, tool, receiverThreadIds: [rid] };
+      if (tool === "sendInput" || tool === "followupTask") item.prompt = `Continue ${rid}`;
+      notify("item/started", { ...base, item: { ...item, status: "inProgress" } });
+      notify("item/completed", {
+        ...base,
+        item: { ...item, status: failed ? "failed" : "completed", agentsStates: state ? { [rid]: state } : {} },
+      });
+    };
+    for (const rid of [
+      "interrupted",
+      "missing",
+      "resume-failed",
+      "input-failed",
+      "not-found",
+      "unrelated",
+      "closed",
+      "cancelled",
+    ]) {
+      const prior = rid === "interrupted" ? { status: "interrupted" } : null;
+      if (rid !== "unrelated") call("resumeAgent", rid, prior, rid === "resume-failed");
+      if (rid === "closed") call("closeAgent", rid, { status: "shutdown" });
+      if (rid === "cancelled") call("interruptAgent", rid, { status: "interrupted" });
+      call(
+        rid === "missing" ? "followupTask" : "sendInput",
+        rid,
+        rid === "not-found" ? { status: "notFound" } : prior,
+        rid === "input-failed",
+      );
+      call("closeAgent", rid, { status: "completed", message: `Report ${rid}` });
+    }
+    complete(turnId, "completed");
   } else if (text === "subagent-reattach") {
     const rid = "reattached";
     const call = { type: "collabAgentToolCall", id: "resume", tool: "resumeAgent", receiverThreadIds: [rid] };
@@ -728,6 +762,21 @@ function scenario(text, turnId) {
     notify("item/completed", { ...base, item: { ...item, id: "cmp-2" } });
     complete(turnId, "completed");
     report(775042, 0, 0, 4200);
+  } else if (text === "multi-step-usage") {
+    const report = (totalTokens, inputTokens, outputTokens, cachedInputTokens, reasoningOutputTokens) =>
+      notify("thread/tokenUsage/updated", {
+        ...base,
+        tokenUsage: {
+          total: { totalTokens },
+          last: { inputTokens, outputTokens, cachedInputTokens, reasoningOutputTokens },
+          modelContextWindow: 200000,
+        },
+      });
+    report(101100, 1000, 100, 800, 60);
+    report(101100, 1000, 100, 800, 60);
+    report(102320, 1200, 20, 900, 10);
+    report(101100, 1000, 100, 800, 60);
+    complete(turnId, "completed");
   } else if (text === "wrong-turn-usage") {
     notify("thread/tokenUsage/updated", {
       threadId,
@@ -1170,6 +1219,12 @@ onFrames((frame) => {
         status: params.turnId === activeTurn && !process.env.FAKE_ENDED_TURN ? "applied" : "targetUnavailable",
       });
     case "turn/steer":
+      if (process.env.FAKE_STEER_CONTENT)
+        notify("item/started", {
+          threadId,
+          turnId: activeTurn,
+          item: { type: "userMessage", id: "fallback", content: params.input },
+        });
       if (process.env.FAKE_STEER_BOUNDARY) {
         const base = { threadId, turnId: activeTurn };
         const start = (item) => notify("item/started", { ...base, item });

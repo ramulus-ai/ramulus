@@ -9,7 +9,9 @@ export interface Rail {
   path: boolean;
 }
 
-const TREE_CAP = 5;
+// A worktree can occupy column four. Reserve separate columns for its
+// conversation and direct children before sharing the last visible column.
+export const TREE_CAP = 6;
 
 export interface AncestorGuide {
   g: number;

@@ -100,6 +100,8 @@ Nightly pins the selected Host for preference reads and conditional writes. A PA
 
 `getUsageQuotas` reads account and subscription details for one Host. The Workbench caches the list for 30 seconds per Host and grant. Executor, profile and Vault events invalidate it.
 
+`getUsageSummary({ includeQuotas: false })` requests totals without waiting for account probes. Older Hosts may still return quotas. A terminal turn event carrying usage marks that Host’s cached summaries stale across date ranges and sources.
+
 Does not perform authorized writes.
 
 Workspace file-index invalidations may carry changed workspace-relative paths. File trees refresh the affected directory listings. When a watcher confirms that a file is absent or reports its size, subscribers with matching listing rows can reuse them. Unscoped filesystem events request workspace-wide revalidation.
@@ -226,6 +228,8 @@ After a stream drops, the store resumes from its last applied durable event. A m
 The phone inbox calls `HostStore.restoreCachedCompanionDraft` to read a preview from the current Host, data epoch and grant. The read shares invalidation with the conversation cache. It never loads a transcript or sends a read receipt.
 
 Companion detail subscriptions track each Companion’s messages, trigger runs, notifications and cached memory. A change to one Companion preserves the scoped projections for other Companions on the same Host. Tree subscribers also receive the shared defaults and the records used by the graph and permissions views.
+
+Overlapping memory overview reads share one request per Companion within the current Host and authorization scope. When an update overtakes a read, the store checks the revision and recent runs before caching the response. Archive changes also invalidate the view when the active memory revision stays the same.
 
 Overlapping turn, Worker and permission reads share requests per Companion. Newer events win over late HTTP responses. Queued follow-ups and background events cannot replace a running chat’s phase. A successful send receipt clears durable retry state immediately. An observed conversation can retain one read-only copy of the sent bubble in memory for up to 1.5 seconds while the matching message arrives. A missed echo schedules a read through normal conversation recovery.
 

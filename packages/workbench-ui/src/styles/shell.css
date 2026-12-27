@@ -93,7 +93,7 @@
   }
   /* A fitted split owns the whole rectangular opening. A shared rounded
      fill here would bridge adjacent corners and tint the divider twice. */
-  &:not([data-settings="on"]):has(> .stage > [data-stage-active="true"] > [data-split-layout])::before {
+  &:not([data-settings="on"])[data-stage-split]::before {
     border-radius: 0;
     background: transparent;
   }
@@ -3021,6 +3021,9 @@ img.wm {
   transition: var(--defer-content-skip);
   contain-intrinsic-size: auto 800px;
 }
+.stage > [data-stage-scope][data-stage-active="false"][data-still]:not([data-mode-layer]) {
+  transition: none;
+}
 /* Keep-alive scopes holding open Browser tabs preserve their exact viewport box while hidden so
    embedded `<webview>` OOPIFs never collapse/resize or flash when switching workspaces/modes. */
 .stage > [data-stage-scope][data-has-browser="true"][data-stage-active="false"]:not([data-mode-layer]) {
@@ -3028,21 +3031,20 @@ img.wm {
   contain-intrinsic-size: none;
   opacity: 0;
 }
+/* Use the same content box at rest and during motion. With auto end lines
+   an absolute, inactive scope expands into the stage padding, rewrapping
+   messages and clamping scrollTop before the browser can skip the pane. */
+.stage[data-mode-switch="true"] {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  isolation: isolate;
+}
+.stage[data-mode-switch="true"] > [data-stage-scope] {
+  grid-area: 1 / 1 / 2 / 2;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .stage[data-mode-switch="true"] {
-    display: grid;
-    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-    isolation: isolate;
-  }
-  /* Lock every scope wrapper to grid cell 1/1 so switching away from a mode fade never creates an implicit 2nd column. */
-  .stage[data-mode-switch="true"] > [data-stage-scope] {
-    grid-area: 1 / 1;
-  }
   /* Only the incoming page paints during the reveal. This also prevents
      double text when switching between fully opaque pages. */
-  .stage > [data-mode-layer] {
-    grid-area: 1 / 1;
-  }
   .stage > [data-mode-layer][data-stage-active="false"] {
     pointer-events: none;
     content-visibility: hidden;
@@ -3414,7 +3416,6 @@ img.wm {
   user-select: none;
   transition:
     background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-standard);
 }
@@ -3506,6 +3507,13 @@ img.wm {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Animate the title locally. Tweening inherited color on the entire tab
+   recalculates the badge, logo and controls on every frame of a switch. */
+@media (prefers-reduced-motion: no-preference) {
+  .tab .tt {
+    transition: color var(--motion-feedback) var(--ease-standard);
+  }
 }
 .tab .x {
   width: 18px;
@@ -3661,7 +3669,7 @@ img.wm {
 .tmark[data-state="starting"] .tdot,
 .tmark[data-state="working"] .tdot {
   background: var(--status-running);
-  animation: tdot-pulse 1.2s ease-in-out 3;
+  animation: var(--live-animation, tdot-pulse 1.2s ease-in-out infinite);
 }
 .tmark[data-state="unread"] .tdot {
   background: var(--brand-accent);
@@ -3887,7 +3895,7 @@ img.wm {
 }
 /* Still panels have no keyframes to pause. A retiring pane is already
    offscreen and should never rewrap behind the visible one either. */
-.pane-body > [data-tab-panel][data-inactive="true"]:not(:has([data-tab-keyframes])),
+.pane-body > [data-tab-panel][data-inactive="true"]:not([data-pausing]),
 .pane-body > [data-tab-panel][data-inactive="true"][data-merged] {
   transition: none;
 }
@@ -3964,6 +3972,9 @@ img.wm {
 :root[data-window-inactive="true"] *,
 :root[data-window-inactive="true"] *::before,
 :root[data-window-inactive="true"] *::after {
+  /* Release live loops and their compositor layers. Other animations pause
+     so revealing a panel doesn't replay its entrance or attention cues. */
+  --live-animation: none;
   animation-play-state: paused !important;
   will-change: auto !important;
 }
@@ -5404,7 +5415,7 @@ html.touch-dragging * {
     padding: 0;
     background: none;
   }
-  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child) {
+  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
   }
   .sbb[data-tree="folder"] .row.ws {
@@ -5943,43 +5954,4 @@ html.touch-dragging * {
 }
 .conn-pop-cloud-row > .btn {
   flex: none;
-}
-
-.tabs .conversation-heading,
-.tabs .conversation-locate {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--space-2);
-  border-radius: var(--radius-pill);
-  padding: var(--space-1) var(--space-2);
-  min-height: var(--tab-h);
-  color: var(--text);
-  font-weight: 600;
-  transition: background var(--motion-feedback) var(--ease-standard);
-}
-.tabs .conversation-heading:is([aria-expanded="true"], [data-context-menu-open]) {
-  background: var(--chrome-selection);
-}
-
-.tabs .conversation-heading .i.xs {
-  transform: rotate(90deg);
-  color: var(--secondary);
-}
-.tabs .conversation-locate {
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--secondary);
-  background: var(--chrome-track);
-  max-width: 42%;
-  flex-shrink: 0;
-  gap: var(--space-1);
-}
-.tabs .conversation-locate .i {
-  flex: none;
-}
-@media (hover: hover) and (pointer: fine) {
-  .tabs :is(.conversation-heading, .conversation-locate):hover {
-    background: var(--hover);
-  }
 }

@@ -86,7 +86,7 @@ export interface ShellApi {
   group(s?: UiState, dest?: DestId): Group;
   updateGroup(fn: (g: Group) => Group, dest?: DestId): void;
   activeKey(): string | null;
-  requestCompanionPreview(enter: () => void): void;
+  requestCompanionPreview(enter: () => void, cancel?: () => void): void;
   go(dest: DestId): void;
   splitPane(side: Side, paneId?: string): void;
   openTab(
@@ -711,9 +711,9 @@ export function createShellApi(o: {
     group,
     updateGroup,
     activeKey: () => (dests[get().dest].Single ? null : activeKey(group())),
-    requestCompanionPreview(enter) {
+    requestCompanionPreview(enter, cancel) {
       if (get().companionPreviewAccepted) return enter();
-      if (confirmingCompanion) return;
+      if (confirmingCompanion) return cancel?.();
       confirmingCompanion = true;
       // A cold launch can request the preview during mount. Let StrictMode finish
       // replaying effects before registering the confirmation with the overlay.
@@ -725,7 +725,7 @@ export function createShellApi(o: {
           ok: o.t("companion.preview.try"),
         });
         confirmingCompanion = false;
-        if (!accepted) return;
+        if (!accepted) return cancel?.();
         get().set(() => ({ companionPreviewAccepted: true }));
         enter();
       });
@@ -910,7 +910,7 @@ export function createShellApi(o: {
                     : null,
               }
             : {}),
-          ...(nextWs !== s.ws ? { ws: nextWs, inspectedWorktreeId: null } : {}),
+          ...(nextWs !== s.ws ? { ws: nextWs, inspectedWorktree: null } : {}),
           ...(matchedCompanion
             ? {
                 selectedCompanionRef: {
@@ -1245,7 +1245,7 @@ export function createShellApi(o: {
           const ws = to.scope.slice("workbench@".length);
           valid = ws === "-" || st.workspaces.some((w) => w.id === ws && !w.archived);
           patch.ws = ws === "-" ? null : ws;
-          patch.inspectedWorktreeId = null;
+          patch.inspectedWorktree = null;
         } else if (to.scope?.startsWith("companion@")) {
           const id = to.scope.slice("companion@".length);
           const match = (st.allCompanions ?? st.companions ?? []).find(
@@ -1312,7 +1312,7 @@ export function createShellApi(o: {
       });
     },
     setWs(ws) {
-      get().set((s) => (s.ws === ws && s.inspectedWorktreeId === null ? {} : { ws, inspectedWorktreeId: null }));
+      get().set((s) => (s.ws === ws && s.inspectedWorktree === null ? {} : { ws, inspectedWorktree: null }));
     },
     setRight(open) {
       const tier = currentFormTier(undefined, api);
@@ -1326,7 +1326,7 @@ export function createShellApi(o: {
         get().set((s) => ({
           rightSheet: open,
           ...(open && tier === "mobile" && s.mobileView === "hub" && s.mobileTab === "workbench" && s.mobileScopeId
-            ? { ws: s.mobileScopeId, inspectedWorktreeId: null }
+            ? { ws: s.mobileScopeId, inspectedWorktree: null }
             : {}),
           ...(open ? { sheet: false, browsing: null } : {}),
         }));
