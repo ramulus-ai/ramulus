@@ -7,7 +7,7 @@
 // - Retains recorded audio on failure for 1-click retry without re-speaking
 // - Diagnoses insecure HTTP, missing model/engine, denied mic, and Chrome cloud `network` errors cleanly
 // - Offers audio-file upload/capture fallback even when plain HTTP blocks live getUserMedia
-import type { VoiceTranscribeResult } from "@ramulus/core";
+import type { LocalVoiceStatus, VoiceTranscribeResult } from "@ramulus/core";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostStore } from "../host.tsx";
@@ -36,7 +36,7 @@ import {
   type VoiceHostCandidate,
 } from "./voice-stt-router.ts";
 
-export type VoiceDictationPhase = "idle" | "starting" | "listening" | "transcribing" | "error";
+export type VoiceDictationPhase = "idle" | "starting" | "listening" | "transcribing" | "polishing" | "error";
 
 export type VoiceDictationErrorCode =
   | "insecure_context"
@@ -96,11 +96,13 @@ export interface VoiceDictationController {
   bargeInActive: boolean;
   silenceWarning: boolean;
   error: VoiceDictationErrorState | null;
+  rawTranscript: string;
   toggle: () => void;
   finish: () => void;
   cancel: () => void;
   retry: () => void;
   dismissError: () => void;
+  skipPolish: () => void;
   transcribeFile: (file: File) => void;
 }
 
@@ -233,6 +235,7 @@ interface RetainedRecording {
   language: string;
   candidate: VoiceHostCandidate;
   modelLabel: string | null;
+  voiceStatus?: LocalVoiceStatus;
 }
 
 function isElectronDesktop(platformKind?: string): boolean {
@@ -348,6 +351,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const [bargeInActive, setBargeInActive] = useState(false);
   const [silenceWarning, setSilenceWarning] = useState(false);
   const [error, setError] = useState<VoiceDictationErrorState | null>(null);
+  const [rawTranscript, setRawTranscript] = useState("");
 
   const mountedRef = useRef(true);
   const phaseRef = useRef<VoiceDictationPhase>(phase);
@@ -366,9 +370,12 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const bargeInTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const wavRecorderRef = useRef<WavRecorderHandle | null>(null);
   const dictationRef = useRef<IncrementalDictation | null>(null);
-  const wavMetaRef = useRef<{ candidate: VoiceHostCandidate; language: string; modelLabel: string | null } | null>(
-    null,
-  );
+  const wavMetaRef = useRef<{
+    candidate: VoiceHostCandidate;
+    language: string;
+    modelLabel: string | null;
+    status?: LocalVoiceStatus;
+  } | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const trackEndedCleanupRef = useRef<(() => void) | null>(null);
@@ -377,6 +384,10 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   const osSessionRef = useRef<OsRecognitionSession | null>(null);
   const wakeLockRef = useRef<WakeLockSentinelLike | null>(null);
   const transcribeAbortRef = useRef<AbortController | null>(null);
+  const polishAbortRef = useRef<AbortController | null>(null);
+  const polishPendingRef = useRef<{ raw: VoiceTranscribeResult; rec: RetainedRecording; sessionId: number } | null>(
+    null,
+  );
   const retainedRef = useRef<RetainedRecording | null>(null);
   const startedAtRef = useRef<number>(0);
   const listeningSinceRef = useRef<number>(0);
@@ -567,6 +578,16 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           // ignore
         }
       }
+
+      const polishCtrl = polishAbortRef.current;
+      polishAbortRef.current = null;
+      if (abortActive && polishCtrl) {
+        try {
+          polishCtrl.abort();
+        } catch {
+          // ignore
+        }
+      }
     },
     [detachTrackEndedGuard, releaseWakeLock],
   );
@@ -641,6 +662,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     setIsRemoteTarget(false);
     setElapsedMs(0);
     setError(null);
+    setRawTranscript("");
     resetVisuals();
   }, [cleanupHardware, resetVisuals, targetKey]);
 
@@ -690,6 +712,59 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     setPhase("error");
     setSilenceWarning(false);
   }, []);
+
+  const commitTranscript = useCallback(
+    (result: VoiceTranscribeResult, text: string, raw: string, sessionId: number) => {
+      if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
+      polishPendingRef.current = null;
+      polishAbortRef.current = null;
+      retainedRef.current = null;
+      setRawTranscript("");
+      const metadata = { ...result, text, rawText: raw, polished: text !== raw } as VoiceTranscribeResult;
+      onCommitRef.current(text, metadata);
+      triggerHaptic(api.platform, api.ui, "light");
+      setPhase("idle");
+      setMode(null);
+      setElapsedMs(0);
+      resetVisuals();
+    },
+    [api.platform, api.ui, resetVisuals],
+  );
+
+  const finalizeTranscript = useCallback(
+    async (result: VoiceTranscribeResult, rec: RetainedRecording, sessionId: number) => {
+      const raw = result.text.trim();
+      const config = rec.voiceStatus?.config;
+      const polish = rec.candidate.client.polishVoiceText;
+      if (!config?.polishEnabled || !config.polishExecutor || !polish || computerSessionIdRef.current) {
+        commitTranscript(result, raw, raw, sessionId);
+        return;
+      }
+      if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
+      setRawTranscript(raw);
+      setPhase("polishing");
+      const ctrl = new AbortController();
+      polishAbortRef.current = ctrl;
+      const pending = { raw: result, rec, sessionId };
+      polishPendingRef.current = pending;
+      try {
+        const polished = await polish(
+          { text: raw, ...(result.language ? { language: result.language } : {}) },
+          ctrl.signal,
+        );
+        if (polishPendingRef.current !== pending || ctrl.signal.aborted) return;
+        const text = polished.text.trim() || raw;
+        commitTranscript(result, text, raw, sessionId);
+      } catch {
+        if (polishPendingRef.current !== pending || ctrl.signal.aborted) return;
+        polishPendingRef.current = null;
+        polishAbortRef.current = null;
+        api.overlays.toast(t("chat.dictatePolishFallback"), { kind: "info" });
+        commitTranscript(result, raw, raw, sessionId);
+      }
+    },
+    [api.overlays, commitTranscript, t],
+  );
 
   const submitRecording = useCallback(
     (rec: RetainedRecording, sessionId: number, dictation?: IncrementalDictation | null) => {
@@ -753,13 +828,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             });
             return;
           }
-          retainedRef.current = null;
-          onCommitRef.current(text, res);
-          triggerHaptic(api.platform, api.ui, "light");
-          setPhase("idle");
-          setMode(null);
-          setElapsedMs(0);
-          resetVisuals();
+          void finalizeTranscript(res, rec, sessionId);
         })
         .catch((err) => {
           if (!mountedRef.current || sessionSeqRef.current !== sessionId) return;
@@ -786,7 +855,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
           });
         });
     },
-    [api.platform, api.ui, failWith, resetVisuals, t],
+    [failWith, finalizeTranscript, resetVisuals, t],
   );
 
   const startBrowserRecognition = useCallback(
@@ -1423,7 +1492,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
         }
         hasRealMeterRef.current = true;
         wavRecorderRef.current = wavRec;
-        wavMetaRef.current = { candidate: plan.candidate, language, modelLabel };
+        wavMetaRef.current = { candidate: plan.candidate, language, modelLabel, status: plan.status };
         listeningSinceRef.current = Date.now();
         attachTrackEndedGuard(stream, sessionId);
         setPhase("listening");
@@ -1516,6 +1585,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
               language,
               candidate: plan.candidate,
               modelLabel,
+              voiceStatus: plan.status,
             },
             sessionId,
           );
@@ -1599,7 +1669,13 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   );
 
   const begin = useCallback(() => {
-    if (disabled || phaseRef.current === "starting" || phaseRef.current === "transcribing") return;
+    if (
+      disabled ||
+      phaseRef.current === "starting" ||
+      phaseRef.current === "transcribing" ||
+      phaseRef.current === "polishing"
+    )
+      return;
 
     const sessionId = ++sessionSeqRef.current;
     cleanupHardware(true);
@@ -1785,6 +1861,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
               language: meta.language,
               candidate: meta.candidate,
               modelLabel: meta.modelLabel,
+              ...(meta.status ? { voiceStatus: meta.status } : {}),
             },
             sessionId,
             dictationRef.current,
@@ -1868,11 +1945,24 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
   ]);
   finishRef.current = finish;
 
+  const skipPolish = useCallback(() => {
+    const pending = polishPendingRef.current;
+    if (!pending) return;
+    polishPendingRef.current = null;
+    polishAbortRef.current?.abort();
+    polishAbortRef.current = null;
+    commitTranscript(pending.raw, pending.raw.text.trim(), pending.raw.text.trim(), pending.sessionId);
+  }, [commitTranscript]);
+
   const cancel = useCallback(() => {
+    polishPendingRef.current = null;
+    polishAbortRef.current?.abort();
+    polishAbortRef.current = null;
     sessionSeqRef.current += 1;
     cleanupHardware(true);
     retainedRef.current = null;
     setError(null);
+    setRawTranscript("");
     setPhase("idle");
     setMode(null);
     setElapsedMs(0);
@@ -1881,6 +1971,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
 
   const dismissError = useCallback(() => {
     retainedRef.current = null;
+    setRawTranscript("");
     setError(null);
     setPhase("idle");
     setMode(null);
@@ -1907,7 +1998,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
       return;
     }
     // Ignore impatient re-taps during mic/Host warmup so startup isn't accidentally aborted; explicit Cancel still works.
-    if (cur === "starting" || cur === "transcribing" || disabled) return;
+    if (cur === "starting" || cur === "transcribing" || cur === "polishing" || disabled) return;
     begin();
   }, [begin, disabled, finish]);
 
@@ -1940,6 +2031,7 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
             language: plan.readiness.language || "auto",
             candidate: plan.candidate,
             modelLabel: shortModelName(plan.readiness.activeModel?.id),
+            voiceStatus: plan.status,
           },
           sessionId,
         );
@@ -1992,11 +2084,13 @@ export function useVoiceDictation(options: VoiceDictationOptions): VoiceDictatio
     bargeInActive,
     silenceWarning,
     error,
+    rawTranscript,
     toggle,
     finish,
     cancel,
     retry,
     dismissError,
+    skipPolish,
     transcribeFile,
   };
 }

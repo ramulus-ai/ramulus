@@ -7,6 +7,7 @@ import type {
   LocalVoiceStatus,
   Snapshot,
   SystemDoctorReport,
+  VoicePolishResult,
   VoiceTranscribeResult,
 } from "@ramulus/core";
 
@@ -27,6 +28,7 @@ export interface DesktopLocalHostClient {
     input: { audio: Uint8Array; mime?: string; fileName?: string; language?: string },
     signal?: AbortSignal,
   ): Promise<VoiceTranscribeResult>;
+  polishVoiceText?(input: { text: string; language?: string }, signal?: AbortSignal): Promise<VoicePolishResult>;
   computer: {
     emergencyStop(
       sessionId?: string | "all",
@@ -113,6 +115,14 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
         signal,
       }),
     getVoiceStatus: (signal) => requestJson<LocalVoiceStatus>("/api/voice/status", { operator: true, signal }),
+    async polishVoiceText(input, signal) {
+      return requestJson<VoicePolishResult>("/api/voice/polish", {
+        method: "POST",
+        body: JSON.stringify(input),
+        operator: true,
+        signal,
+      });
+    },
     async transcribeVoiceAudio(input, signal) {
       const headers: Record<string, string> = { accept: "application/json" };
       if (token) headers.authorization = `Ramulus-Host ${token}`;

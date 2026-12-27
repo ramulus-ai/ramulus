@@ -346,6 +346,8 @@ import {
   VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
+  type VoicePolishRequest,
+  VoicePolishResult,
   VoiceRoutes,
   type VoiceSynthesizeRequest,
   VoiceTranscribeResult,
@@ -1641,6 +1643,7 @@ export interface HostClient {
   ): Promise<LocalTtsModelStatus>;
   deleteTtsModel?(id: LocalTtsModelId, signal?: AbortSignal): Promise<{ ok: boolean }>;
   transcribeVoiceAudio?(input: VoiceTranscribeInput, signal?: AbortSignal): Promise<VoiceTranscribeResult>;
+  polishVoiceText?(req: VoicePolishRequest, signal?: AbortSignal): Promise<VoicePolishResult>;
   synthesizeVoiceSpeech?(
     input: VoiceSynthesizeRequest,
     signal?: AbortSignal,
@@ -4876,6 +4879,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const parsed = OkResponse.safeParse(await measureBody(res, res.json()));
       return parsed.success ? parsed.data : { ok: true };
     },
+    polishVoiceText: (input, signal) =>
+      json(VoicePolishResult, VoiceRoutes.polish, {
+        ...voiceOperator(signal, "POST", input),
+        retry: false,
+        timeoutMs: 20_000,
+      }),
     transcribeVoiceAudio: (input, signal) => {
       if ("audioBlob" in input && input.audioBlob instanceof Blob && typeof FormData !== "undefined") {
         const form = new FormData();

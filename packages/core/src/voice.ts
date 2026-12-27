@@ -295,6 +295,12 @@ const voiceConfigFields = z.object({
   ttsQwenKeepWarm: z.boolean().optional(),
   /** Optional explicit OS/browser speechSynthesis voice name when `ttsProvider === "system"`. */
   ttsVoice: z.string().trim().max(160).nullable(),
+  /** Optional AI cleanup using a ready external Agent. */
+  polishEnabled: z.boolean(),
+  polishExecutor: z.string().trim().min(1).max(120).nullable(),
+  polishModel: z.string().trim().min(1).max(160).nullable(),
+  polishEffort: z.string().trim().min(1).max(40).nullable(),
+  polishInstructions: z.string().trim().max(1000).optional(),
 });
 
 export const VoiceConfig = voiceConfigFields.extend({
@@ -309,6 +315,10 @@ export const VoiceConfig = voiceConfigFields.extend({
   ttsLocalModelId: voiceConfigFields.shape.ttsLocalModelId.default(KOKORO_TTS_MODEL_ID),
   ttsLocalSpeakerId: voiceConfigFields.shape.ttsLocalSpeakerId.default(KOKORO_DEFAULT_SPEAKER_ID),
   ttsVoice: voiceConfigFields.shape.ttsVoice.default(null),
+  polishEnabled: voiceConfigFields.shape.polishEnabled.default(false),
+  polishExecutor: voiceConfigFields.shape.polishExecutor.default(null),
+  polishModel: voiceConfigFields.shape.polishModel.default(null),
+  polishEffort: voiceConfigFields.shape.polishEffort.default(null),
 });
 export type VoiceConfig = z.infer<typeof VoiceConfig>;
 
@@ -363,6 +373,22 @@ export const VoiceTranscribeResult = z.object({
   modelId: responseSttModelId,
 });
 export type VoiceTranscribeResult = z.infer<typeof VoiceTranscribeResult>;
+
+export const VoicePolishRequest = z.object({
+  text: z.string().trim().min(1).max(12_000),
+  language: z.string().trim().min(2).max(16).optional(),
+});
+export type VoicePolishRequest = z.infer<typeof VoicePolishRequest>;
+
+export const VoicePolishResult = z.object({
+  text: z.string(),
+  rawText: z.string(),
+  polished: z.boolean(),
+  durationMs: z.number().int().nonnegative(),
+  executor: z.string().nullable(),
+  model: z.string().nullable(),
+});
+export type VoicePolishResult = z.infer<typeof VoicePolishResult>;
 
 export const VoiceSynthesizeRequest = z.object({
   text: z.string().trim().min(1).max(6_000),
@@ -572,4 +598,5 @@ export const VoiceRoutes = {
   deleteTtsModel: (id: string) => `/api/voice/tts-models/${encodeURIComponent(id)}`,
   transcribe: "/api/voice/transcribe",
   synthesize: "/api/voice/synthesize",
+  polish: "/api/voice/polish",
 } as const;

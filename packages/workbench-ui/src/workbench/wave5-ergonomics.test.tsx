@@ -979,6 +979,10 @@ describe("Composer local-first Voice Dictation", () => {
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      polishEnabled: false,
+      polishExecutor: null,
+      polishModel: null,
+      polishEffort: null,
     },
     models: [
       {

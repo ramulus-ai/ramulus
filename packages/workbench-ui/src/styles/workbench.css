@@ -3106,3 +3106,21 @@ button.approval-path-pill.is-clickable {
     transition: none;
   }
 }
+
+.voice-dock-preview {
+  flex: 1 1 160px;
+  min-width: 72px;
+  max-width: min(45vw, 360px);
+  color: var(--text);
+  font-size: var(--text-caption);
+  opacity: 0.78;
+}
+.voice-dock[data-state="polishing"] .voice-dock-text {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+@media (max-width: 520px) {
+  .voice-dock-preview {
+    max-width: 42vw;
+  }
+}

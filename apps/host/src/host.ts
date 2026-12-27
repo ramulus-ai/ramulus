@@ -153,6 +153,7 @@ import { ensureHostCliShim, resolveCliEntry } from "./util/cli-shim.ts";
 import { newId } from "./util/ids.ts";
 import { LocalVoiceManager, type VoiceExecFileFn } from "./voice/stt-manager.ts";
 import type { EdgeSynthesizeFn } from "./voice/tts-service.ts";
+import { VoicePolishService } from "./voice/voice-polish.ts";
 import { invalidateChangesCache } from "./workspace/changes-cache.ts";
 import { CheckpointService } from "./workspace/checkpoints.ts";
 import {
@@ -240,6 +241,7 @@ export interface HostInstance {
   composio: ComposioService;
   skillsSource: SkillsSourceService;
   voice: LocalVoiceManager;
+  voicePolish: VoicePolishService;
   usage: UsageAnalyticsService;
   dataPortability: DataPortabilityService;
   onLibraryChanged: () => void;
@@ -409,6 +411,8 @@ export interface HostOptions {
   voiceEdgeSynthesize?: EdgeSynthesizeFn;
   voiceExtractArchive?: (archivePath: string, destDir: string) => Promise<void>;
   voiceAutoInstallRuntime?: boolean;
+  /** Injectable timeout for ephemeral AI dictation polish tests. */
+  voicePolishTimeoutMs?: number;
   /** Optional custom fetch for scheduled WebDAV backup tests. */
   backupFetch?: typeof fetch;
   /** Optional ACP Registry URL / fetch overrides for deterministic tests. */
@@ -1069,6 +1073,12 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   customAgentsRef = customAgents;
   authResolver.setExecutorInfo((id) => executors.info(id));
   authResolver.setCustomApiKeyEnvVarResolver((id) => customAgents.getCustomApiKeyEnvVar(id));
+  const voicePolish = new VoicePolishService({
+    voice,
+    executors,
+    authResolver,
+    ...(options.voicePolishTimeoutMs !== undefined ? { timeoutMs: options.voicePolishTimeoutMs } : {}),
+  });
   health.runIsolated("startup", "custom_agents_hydrate", () => customAgents.hydrateOnStart());
   const profileCatalog = new ProfileCatalog();
   const explicitNativeSyncHome =
@@ -2787,6 +2797,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     composio,
     skillsSource,
     voice,
+    voicePolish,
     usage,
     dataPortability,
     onLibraryChanged,

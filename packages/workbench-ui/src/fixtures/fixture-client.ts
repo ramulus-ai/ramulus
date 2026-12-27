@@ -7599,6 +7599,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ...(patch.ttsLocalModelId !== undefined ? { ttsLocalModelId: patch.ttsLocalModelId } : {}),
         ...(patch.ttsLocalSpeakerId !== undefined ? { ttsLocalSpeakerId: patch.ttsLocalSpeakerId } : {}),
         ...(patch.ttsVoice !== undefined ? { ttsVoice: patch.ttsVoice } : {}),
+        ...(patch.polishEnabled !== undefined ? { polishEnabled: patch.polishEnabled } : {}),
+        ...(patch.polishExecutor !== undefined ? { polishExecutor: patch.polishExecutor } : {}),
+        ...(patch.polishModel !== undefined ? { polishModel: patch.polishModel } : {}),
+        ...(patch.polishEffort !== undefined ? { polishEffort: patch.polishEffort } : {}),
+        ...(patch.polishInstructions !== undefined ? { polishInstructions: patch.polishInstructions } : {}),
       };
       syncActiveVoiceModels();
       return clone(fixtureVoiceConfig);
@@ -7729,6 +7734,20 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       }
       syncActiveVoiceModels();
       return { ok: true };
+    },
+    async polishVoiceText(input) {
+      await wait();
+      return {
+        text: input.text
+          .replace(/\b(uh|um)\b/gi, "")
+          .replace(/\s+/g, " ")
+          .trim(),
+        rawText: input.text,
+        polished: true,
+        durationMs: 120,
+        executor: "codex",
+        model: "default",
+      };
     },
     async transcribeVoiceAudio(input): Promise<VoiceTranscribeResult> {
       await wait();

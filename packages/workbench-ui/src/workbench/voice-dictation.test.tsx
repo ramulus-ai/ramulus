@@ -39,6 +39,10 @@ function makeVoiceStatus(overrides: Partial<LocalVoiceStatus> = {}): LocalVoiceS
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      polishEnabled: false,
+      polishExecutor: null,
+      polishModel: null,
+      polishEffort: null,
     },
     models: [
       {
@@ -364,6 +368,121 @@ describe("Remote & Multi-Host Voice Dictation", () => {
       expect(transcribeSpy).toHaveBeenCalledTimes(2);
       const firstArg = transcribeSpy.mock.calls[0]?.[0];
       expect(firstArg && "audioBlob" in firstArg && firstArg.audioBlob instanceof Blob).toBe(true);
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("shows the polishing phase, previews raw text, and lets the user commit raw text", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(
+      makeVoiceStatus({
+        config: {
+          ...makeVoiceStatus().config,
+          polishEnabled: true,
+          polishExecutor: "codex",
+        },
+      }),
+    );
+    vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+      text: "uh raw dictated text",
+      language: "en",
+      durationMs: 120,
+      engine: "sherpa_onnx",
+      modelId: "sensevoice-small-int8",
+    });
+    let resolvePolish!: (value: Awaited<ReturnType<NonNullable<HostClient["polishVoiceText"]>>>) => void;
+    const polish = vi.spyOn(client, "polishVoiceText").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePolish = resolve;
+        }),
+    );
+
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+      configurable: true,
+    });
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob(["recorded-audio"], { type: this.mimeType }) });
+        this.onstop?.();
+      }
+    }
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+
+    const { ui, dispose } = renderComposer(client, { locale: "en" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+      await waitFor(() => expect(screen.getByText("Recording…")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(screen.getByText("Polishing…")).toBeTruthy());
+      expect(screen.getByText("uh raw dictated text")).toBeTruthy();
+      expect(screen.getByRole("button", { name: "Use raw" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "Use raw" }));
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("uh raw dictated text"));
+      expect(polish).toHaveBeenCalledTimes(1);
+      expect(resolvePolish).toBeDefined();
+    } finally {
+      dispose();
+      client.dispose();
+    }
+  });
+
+  it("keeps raw dictation and shows a non-blocking notice when polish fails", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    invalidateCachedVoiceStatus(client);
+    vi.spyOn(client, "getVoiceStatus").mockResolvedValue(
+      makeVoiceStatus({ config: { ...makeVoiceStatus().config, polishEnabled: true, polishExecutor: "codex" } }),
+    );
+    vi.spyOn(client, "transcribeVoiceAudio").mockResolvedValue({
+      text: "raw survives timeout",
+      language: "en",
+      durationMs: 120,
+      engine: "sherpa_onnx",
+      modelId: "sensevoice-small-int8",
+    });
+    vi.spyOn(client, "polishVoiceText").mockRejectedValue(new Error("timeout"));
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia: vi.fn(async () => ({ getTracks: () => [{ stop: vi.fn() }] })) },
+      configurable: true,
+    });
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = "inactive";
+      mimeType = "audio/webm";
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      start() {
+        this.state = "recording";
+      }
+      stop() {
+        this.state = "inactive";
+        this.ondataavailable?.({ data: new Blob(["recorded-audio"], { type: this.mimeType }) });
+        this.onstop?.();
+      }
+    }
+    vi.stubGlobal("MediaRecorder", FakeMediaRecorder);
+    const { ui, dispose } = renderComposer(client, { locale: "en" });
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+      await waitFor(() => expect(screen.getByText("Recording…")).toBeTruthy());
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+      await waitFor(() => expect(ui.getState().drafts["agent:a1"]).toContain("raw survives timeout"));
+      expect(screen.getByText("Polish failed, so the raw transcript was inserted.")).toBeTruthy();
     } finally {
       dispose();
       client.dispose();

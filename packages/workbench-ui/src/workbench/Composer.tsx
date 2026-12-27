@@ -1696,7 +1696,12 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       voiceDictation.finish();
       return;
     }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
+    if (
+      voiceDictation.phase === "starting" ||
+      voiceDictation.phase === "transcribing" ||
+      voiceDictation.phase === "polishing"
+    )
+      return;
 
     const trimmedSlash = draft.trim();
     // Native command-only runtimes accept different stop verbs. Staging never sends

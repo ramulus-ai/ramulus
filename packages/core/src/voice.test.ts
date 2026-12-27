@@ -5,9 +5,25 @@ import {
   VOICE_TERM_MAX_ALIASES,
   VOICE_TERM_MAX_CHARS,
   VOICE_TERMS_MAX,
+  VoiceConfig,
+  VoiceConfigUpdate,
   VoiceTerm,
   VoiceTerms,
 } from "./voice.ts";
+
+describe("voice polish configuration", () => {
+  it("defaults missing polish fields only when reading a full configuration", () => {
+    expect(VoiceConfig.parse({})).toMatchObject({
+      polishEnabled: false,
+      polishExecutor: null,
+      polishModel: null,
+      polishEffort: null,
+    });
+    expect(VoiceConfigUpdate.parse({ language: "zh" })).toEqual({ language: "zh" });
+    expect(VoiceConfigUpdate.parse({ polishEffort: null })).toEqual({ polishEffort: null });
+    expect(VoiceConfigUpdate.parse({ polishEnabled: true })).toEqual({ polishEnabled: true });
+  });
+});
 
 describe("voice vocabulary contracts", () => {
   it("keeps regular legacy vocabularies editable and detects each extended feature", () => {

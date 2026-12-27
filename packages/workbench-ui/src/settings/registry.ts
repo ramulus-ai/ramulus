@@ -1082,6 +1082,14 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     keywords: ["hotwords", "vocabulary", "pronunciation", "热词", "词表", "发音"],
   },
   {
+    id: "voice.aiPolish",
+    page: "voice",
+    label: "voice.aiPolishSection",
+    anchor: "voice.aiPolishSection",
+    scope: "host",
+    keywords: ["ai polish", "dictation polish", "punctuation", "fillers", "润色", "语音润色", "标点", "口语词"],
+  },
+  {
     id: "voice.models",
     page: "voice",
     label: "voice.modelsSection",

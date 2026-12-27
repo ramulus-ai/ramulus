@@ -190,6 +190,7 @@ import {
   type VoiceConfig,
   VoiceConfigUpdate,
   VoiceDownloadMirror,
+  VoicePolishRequest,
   VoiceRoutes,
   VoiceSynthesizeRequest,
   type VoiceTranscribeResult,
@@ -10185,6 +10186,19 @@ export function createApp(
     }
     return null;
   };
+  app.post(VoiceRoutes.polish, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const denied = requireTranscription(c);
+    if (denied) return denied;
+    const parsed = VoicePolishRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", formatZodIssue(parsed.error, "Invalid voice polish request"));
+    return c.json(
+      await host.voicePolish.polish({
+        text: parsed.data.text,
+        ...(parsed.data.language ? { language: parsed.data.language } : {}),
+        signal: c.req.raw.signal,
+      }),
+    );
+  });
   app.post(VoiceRoutes.preview, limitBody(260000), async (c) => {
     const denied = requireTranscription(c);
     if (denied) return denied;

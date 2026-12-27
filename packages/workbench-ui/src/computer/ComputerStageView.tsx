@@ -2143,9 +2143,11 @@ export function ComputerStageView({
       ? t("chat.dictateStarting")
       : voice.phase === "transcribing"
         ? t("chat.dictateTranscribing")
-        : voice.phase === "error"
-          ? localVoice.error?.message || t("computer.liveBar.state.error")
-          : null;
+        : voice.phase === "polishing"
+          ? t("chat.dictatePolishing")
+          : voice.phase === "error"
+            ? localVoice.error?.message || t("computer.liveBar.state.error")
+            : null;
   const liveSpeech = voice.interimText || (canUseLiveMic && localCaption?.sessionId === sessionId && localCaption.text);
   const liveTranscriptSnippet = (
     liveSpeech ||
@@ -4114,7 +4116,12 @@ export function ComputerStageView({
                     data-tip={voice.phase === "listening" ? t("chat.dictateDone") : t("sysPerm.item.microphone")}
                     aria-description={task.standard ? task.sharingNotice : undefined}
                     aria-pressed={voice.phase === "listening"}
-                    aria-busy={voice.phase === "starting" || voice.phase === "transcribing" || undefined}
+                    aria-busy={
+                      voice.phase === "starting" ||
+                      voice.phase === "transcribing" ||
+                      voice.phase === "polishing" ||
+                      undefined
+                    }
                     disabled={
                       !canUseLiveMic ||
                       (!task.ready && voice.phase !== "listening") ||

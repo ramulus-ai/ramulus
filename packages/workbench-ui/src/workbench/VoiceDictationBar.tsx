@@ -41,14 +41,16 @@ export function VoiceDictationButton({
   const voiceKbd = useShortcutChord("voice-dictate");
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const listening = voice.phase === "listening";
-  const busy = voice.phase === "starting" || voice.phase === "transcribing";
+  const busy = voice.phase === "starting" || voice.phase === "transcribing" || voice.phase === "polishing";
   const label = listening
     ? t("chat.dictateStop")
     : voice.phase === "transcribing"
       ? t("chat.dictateTranscribing")
       : voice.phase === "starting"
         ? t("chat.dictateStarting")
-        : t("chat.dictateStart");
+        : voice.phase === "polishing"
+          ? t("chat.dictatePolishing")
+          : t("chat.dictateStart");
 
   return (
     <button
@@ -101,6 +103,7 @@ export function VoiceDictationBar({
   const isListening = voice.phase === "listening";
   const isStarting = voice.phase === "starting";
   const isTranscribing = voice.phase === "transcribing";
+  const isPolishing = voice.phase === "polishing";
   const isError = voice.phase === "error";
 
   const targetBadge =
@@ -116,9 +119,11 @@ export function VoiceDictationBar({
       ? voice.isRemoteTarget && voice.targetHostName
         ? t("chat.dictateTranscribingHost", { host: voice.targetHostName })
         : t("chat.dictateTranscribing")
-      : isListening
-        ? voice.interimText || (voice.silenceWarning ? t("chat.dictateSilenceHint") : t("chat.dictating"))
-        : (voice.error?.message ?? "");
+      : isPolishing
+        ? t("chat.dictatePolishing")
+        : isListening
+          ? voice.interimText || (voice.silenceWarning ? t("chat.dictateSilenceHint") : t("chat.dictating"))
+          : (voice.error?.message ?? "");
 
   const doneLabel = voice.mode === "os_dictation" ? t("chat.dictateStop") : t("chat.dictateDone");
 
@@ -181,6 +186,7 @@ export function VoiceDictationBar({
               <>
                 <span className="spin voice-dock-spin" aria-hidden="true" />
                 <span className="voice-dock-text">{statusText}</span>
+                {isPolishing ? <span className="voice-dock-preview ell">{voice.rawTranscript}</span> : null}
                 {isTranscribing && voice.elapsedMs >= 1000 ? (
                   <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
                 ) : null}
@@ -198,6 +204,16 @@ export function VoiceDictationBar({
             >
               <Icon name="check" cls="xs" />
               <span>{doneLabel}</span>
+            </button>
+          ) : isPolishing ? (
+            <button
+              type="button"
+              className="btn xs primary voice-dock-done"
+              aria-label={t("chat.dictateUseRaw")}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={voice.skipPolish}
+            >
+              <span>{t("chat.dictateUseRaw")}</span>
             </button>
           ) : (
             <span className="voice-dock-spacer" aria-hidden="true" />
@@ -237,7 +253,7 @@ export function VoiceDictationBar({
             {waveNode}
             <span className="voice-dock-timer num">{formatDictationDuration(voice.elapsedMs)}</span>
           </>
-        ) : isStarting || isTranscribing ? (
+        ) : isStarting || isTranscribing || isPolishing ? (
           <>
             <span className="spin voice-dock-spin" aria-hidden="true" />
             {isTranscribing && voice.elapsedMs >= 1000 ? (
@@ -254,6 +270,7 @@ export function VoiceDictationBar({
       <span ref={captionRef} className={`voice-dock-text${isListening && voice.interimText ? " is-interim" : ""}`}>
         {statusText}
       </span>
+      {isPolishing ? <span className="voice-dock-preview ell">{voice.rawTranscript}</span> : null}
 
       {!isError && targetBadge ? (
         <span className="voice-dock-target" title={targetBadge}>
@@ -295,18 +312,31 @@ export function VoiceDictationBar({
               ) : null}
             </button>
           </>
-        ) : isStarting || isTranscribing ? (
-          <button
-            type="button"
-            className="voice-dock-cancel"
-            aria-label={t("chat.dictateCancel")}
-            data-tip={t("chat.dictateCancel")}
-            data-kbd={isVirtualKb ? undefined : "Esc"}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={voice.cancel}
-          >
-            <Icon name="x" cls="xs" />
-          </button>
+        ) : isStarting || isTranscribing || isPolishing ? (
+          <>
+            {isPolishing ? (
+              <button
+                type="button"
+                className="btn xs primary voice-dock-action"
+                aria-label={t("chat.dictateUseRaw")}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={voice.skipPolish}
+              >
+                <span>{t("chat.dictateUseRaw")}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="voice-dock-cancel"
+              aria-label={t("chat.dictateCancel")}
+              data-tip={t("chat.dictateCancel")}
+              data-kbd={isVirtualKb ? undefined : "Esc"}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={voice.cancel}
+            >
+              <Icon name="x" cls="xs" />
+            </button>
+          </>
         ) : isError && voice.error ? (
           <>
             {voice.error.canRetry ? (

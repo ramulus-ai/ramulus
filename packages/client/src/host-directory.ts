@@ -8459,6 +8459,14 @@ export function createHostDirectoryStore(
     async prepareVoiceDictation(signal) {
       return (await activePrimaryEntry()?.store.client.prepareVoiceDictation?.(signal)) ?? false;
     },
+    async polishVoiceText(input, signal) {
+      const target = activePrimaryEntry();
+      if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");
+      if (!target.store.client.polishVoiceText) {
+        throw new HostRequestError(404, "voice_unavailable", "Voice polish is unavailable on this Host");
+      }
+      return target.store.client.polishVoiceText(input, signal);
+    },
     async transcribeVoiceAudio(input, signal) {
       const target = activePrimaryEntry();
       if (!target) throw new HostRequestError(503, "host_disconnected", "No connected Host is currently available");

@@ -4,6 +4,7 @@
 import { HostRequestError } from "@ramulus/client";
 import {
   EDGE_TTS_VOICES,
+  type ExecutorInfo,
   hasKokoroPair,
   isLocalTtsActive,
   KOKORO_EN_TTS_MODEL_ID,
@@ -25,18 +26,22 @@ import {
   type VoiceTranscribeResult,
   type VoiceTtsProvider,
 } from "@ramulus/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
+import { rawExecutorKey } from "../state/permissions.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { ExecChip } from "../workbench/AgentPicker.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
+import { ModelChip } from "../workbench/ModelPicker.tsx";
+import { defaultModel, resolveModel } from "../workbench/model/composer.ts";
 import { useVoiceDictation } from "../workbench/use-voice-dictation.ts";
 import { VoiceDictationBar } from "../workbench/VoiceDictationBar.tsx";
 import {
@@ -118,6 +123,8 @@ interface SttTestResult {
   durationMs: number | null;
   engine: string;
   modelId: string | null;
+  rawText?: string;
+  polished?: boolean;
 }
 
 export function VoiceSettingsPage({
@@ -133,6 +140,7 @@ export function VoiceSettingsPage({
   const t = useT();
   const locale = useLocale();
   const sources = useHostTree((s) => s.hostSources);
+  const rawExecutors = useHostTree((s) => s.executors);
   const [localHostKey, setLocalHostKey] = useState(
     () => sources?.find((s) => s.local)?.key ?? sources?.[0]?.key ?? "local",
   );
@@ -177,6 +185,12 @@ export function VoiceSettingsPage({
   const [voices, setVoices] = useState<SystemVoiceOption[]>(() => readSpeechVoices());
   const [qwenStyleDraft, setQwenStyleDraft] = useState<string>(() => status?.config.ttsQwenStyle ?? "");
   const [sttTestResult, setSttTestResult] = useState<SttTestResult | null>(null);
+  const [showRawTestResult, setShowRawTestResult] = useState(false);
+  const [polishInstructionsDraft, setPolishInstructionsDraft] = useState(() => status?.config.polishInstructions ?? "");
+  const [polishRulesOpen, setPolishRulesOpen] = useState(false);
+  const [polishNudgeDismissed, setPolishNudgeDismissed] = useState(false);
+  const [sttRecentlyDownloaded, setSttRecentlyDownloaded] = useState(false);
+  const polishRulesPanelId = useId();
 
   const sttAudioFileRef = useRef<HTMLInputElement>(null);
   const qwenStyleFocusedRef = useRef(false);
@@ -191,9 +205,38 @@ export function VoiceSettingsPage({
       trackedTasksRef.current = new Map();
       setRequests(new Map());
       setSttTestResult(null);
+      setShowRawTestResult(false);
+      setPolishInstructionsDraft("");
+      setPolishRulesOpen(false);
+      setPolishNudgeDismissed(false);
+      setSttRecentlyDownloaded(false);
     }
     if (!qwenStyleFocusedRef.current) setQwenStyleDraft(serverQwenStyle);
   }, [effectiveKey, serverQwenStyle]);
+
+  useEffect(() => {
+    setPolishInstructionsDraft(status?.config.polishInstructions ?? "");
+  }, [status?.config.polishInstructions]);
+
+  const config = status?.config ?? VoiceConfig.parse({});
+
+  const hostExecutors = useMemo<readonly ExecutorInfo[]>(
+    () => (api.host.directory?.executors ? api.host.directory.executors(effectiveKey) : rawExecutors),
+    [api.host.directory, effectiveKey, rawExecutors],
+  );
+  const readyPolishExecutors = useMemo(
+    () => hostExecutors.filter((exec) => exec.kind === "external" && exec.readiness.status === "ready"),
+    [hostExecutors],
+  );
+  const selectedPolishExecutor = useMemo(
+    () =>
+      readyPolishExecutors.find((exec) => exec.id === config.polishExecutor) ??
+      readyPolishExecutors.find((exec) => rawExecutorKey(exec.id) === config.polishExecutor) ??
+      null,
+    [config.polishExecutor, readyPolishExecutors],
+  );
+  const firstReadyPolishExecutor = readyPolishExecutors[0] ?? null;
+  const polishModel = resolveModel(selectedPolishExecutor ?? undefined, config.polishModel, config.polishEffort);
 
   const activeSpeech = useActiveSpeechState();
   const previewSpeaking = activeSpeech.id === VOICE_PREVIEW_ID;
@@ -217,7 +260,10 @@ export function VoiceSettingsPage({
         durationMs: full?.durationMs ?? null,
         engine: full?.engine ?? "os_dictation",
         modelId: full?.modelId ?? null,
+        ...(full && "rawText" in full && typeof full.rawText === "string" ? { rawText: full.rawText } : {}),
+        ...(full && "polished" in full && full.polished === true ? { polished: true } : {}),
       });
+      setShowRawTestResult(false);
     },
   });
 
@@ -268,6 +314,7 @@ export function VoiceSettingsPage({
           if (model && !model.downloading) {
             tracked.delete(key);
             if (model.installed) {
+              setSttRecentlyDownloaded(true);
               api.overlays.toast(t("voice.downloadDone", { name: task.label }), { kind: "ok" });
             } else if (model.error) {
               api.overlays.toast(t("voice.downloadFailed", { name: task.label, message: model.error }), {
@@ -385,8 +432,6 @@ export function VoiceSettingsPage({
   );
   const recommendQwen = ttsModels.find((model) => model.recommended)?.id === QWEN_TTS_MODEL_ID;
 
-  const config = status?.config ?? VoiceConfig.parse({});
-
   const canEdit = !readOnly && !grantReadOnly;
 
   const patchConfig = async (patch: VoiceConfigUpdate, key: string, activeModelName?: string) => {
@@ -485,6 +530,7 @@ export function VoiceSettingsPage({
         tracked.set(`${kind}:${model.id}`, { kind, label });
         api.overlays.toast(t("voice.downloadStarted", { name: label }), { kind: "info" });
       } else if (updated.installed) {
+        if (kind === "stt") setSttRecentlyDownloaded(true);
         api.overlays.toast(t("voice.downloadDone", { name: label }), { kind: "ok" });
       } else if (updated.error) {
         api.overlays.toast(t("voice.downloadFailed", { name: label, message: updated.error }), { kind: "err" });
@@ -631,6 +677,53 @@ export function VoiceSettingsPage({
   const recommendedSttModel = models.find((m) => m.recommended) ?? models[0] ?? null;
   const anySttDownloading = models.some(isDownloading);
   const recommendedSttDownloading = recommendedSttModel ? isDownloading(recommendedSttModel) : false;
+  const canNudgePolish = !config.polishEnabled && !polishNudgeDismissed && firstReadyPolishExecutor !== null && canEdit;
+  const showHeroPolishNudge = canNudgePolish && (anySttDownloading || sttRecentlyDownloaded);
+  const hasPolishInstructions = polishInstructionsDraft.trim().length > 0;
+
+  const handleEnableAiPolish = (fromNudge = false) => {
+    if (firstReadyPolishExecutor && (fromNudge || !selectedPolishExecutor)) {
+      const next = defaultModel(firstReadyPolishExecutor);
+      return patchConfig(
+        {
+          polishEnabled: true,
+          polishExecutor: rawExecutorKey(firstReadyPolishExecutor.id),
+          polishModel: next.model,
+          polishEffort: null,
+        },
+        "polishEnabled",
+      );
+    }
+    return patchConfig({ polishEnabled: true }, "polishEnabled");
+  };
+
+  const renderPolishNudge = (placement: "hero" | "models") =>
+    firstReadyPolishExecutor ? (
+      <div className={`voice-polish-nudge is-${placement}`} data-polish-nudge={placement} role="status">
+        <Icon name="sparkles" cls="xs voice-polish-nudge-ic" />
+        <span className="voice-polish-nudge-text">
+          {t("voice.aiPolishNudge", { agent: firstReadyPolishExecutor.name })}
+        </span>
+        <div className="voice-polish-nudge-acts">
+          <button
+            type="button"
+            className="btn xs primary voice-polish-nudge-btn"
+            disabled={savingKey === "polishEnabled"}
+            onClick={() => void handleEnableAiPolish(true)}
+          >
+            {t("voice.aiPolishNudgeBtn")}
+          </button>
+          <button
+            type="button"
+            className="ibtn xs voice-polish-nudge-close"
+            aria-label={t("common.close")}
+            onClick={() => setPolishNudgeDismissed(true)}
+          >
+            <Icon name="x" cls="xs" />
+          </button>
+        </div>
+      </div>
+    ) : null;
 
   const installedTtsModels = ttsModels.filter((m) => m.installed);
   const installedTtsCount = installedTtsModels.length;
@@ -663,7 +756,11 @@ export function VoiceSettingsPage({
   const sttReady = Boolean(activeSttModel && sttEngineReady);
   const hostDisplay = isLocalHost ? t("voice.hostLocalLabel") : hostSourceLabel(activeSource, "Host");
 
-  const sttLive = sttTest.phase === "listening" || sttTest.phase === "transcribing" || sttTest.phase === "starting";
+  const sttLive =
+    sttTest.phase === "listening" ||
+    sttTest.phase === "transcribing" ||
+    sttTest.phase === "polishing" ||
+    sttTest.phase === "starting";
   const sttHeroTone = sttLive ? "live" : sttReady ? "ready" : anySttDownloading || runtimeInstalling ? "busy" : "setup";
   const sttHeroTitle = sttReady
     ? t("voice.sttReadyTitle")
@@ -928,7 +1025,7 @@ export function VoiceSettingsPage({
                       <button
                         type="button"
                         className="btn sm primary"
-                        disabled={sttTest.phase === "transcribing"}
+                        disabled={sttTest.phase === "transcribing" || sttTest.phase === "polishing"}
                         onClick={() => sttAudioFileRef.current?.click()}
                       >
                         <Icon name="clip" cls="xs" />
@@ -938,11 +1035,13 @@ export function VoiceSettingsPage({
                       <button
                         type="button"
                         className={`btn sm${sttTest.phase === "listening" ? " danger" : " primary"}`}
-                        disabled={sttTest.phase === "transcribing"}
+                        disabled={sttTest.phase === "transcribing" || sttTest.phase === "polishing"}
                         aria-pressed={sttTest.phase === "listening"}
                         onClick={sttTest.toggle}
                       >
-                        {sttTest.phase === "transcribing" || sttTest.phase === "starting" ? (
+                        {sttTest.phase === "transcribing" ||
+                        sttTest.phase === "polishing" ||
+                        sttTest.phase === "starting" ? (
                           <span className="spin" />
                         ) : (
                           <Icon name={sttTest.phase === "listening" ? "stop" : "mic"} cls="xs" />
@@ -952,7 +1051,9 @@ export function VoiceSettingsPage({
                             ? t("voice.sttTestStopBtn")
                             : sttTest.phase === "transcribing"
                               ? t("chat.dictateTranscribing")
-                              : t("voice.sttTestBtn")}
+                              : sttTest.phase === "polishing"
+                                ? t("chat.dictatePolishing")
+                                : t("voice.sttTestBtn")}
                         </span>
                       </button>
                     )
@@ -980,6 +1081,8 @@ export function VoiceSettingsPage({
                 </div>
               </div>
 
+              {showHeroPolishNudge ? renderPolishNudge("hero") : null}
+
               {isInsecureOrigin ? <div className="voice-stt-inline-note">{t("voice.sttInsecureNote")}</div> : null}
 
               <VoiceDictationBar voice={sttTest} hideSettingsAction />
@@ -998,7 +1101,26 @@ export function VoiceSettingsPage({
                       </button>
                     </div>
                   </div>
-                  <p className="voice-stt-preview-text">{sttTestResult.text}</p>
+                  {sttTestResult.polished && sttTestResult.rawText ? (
+                    <fieldset className="voice-stt-compare">
+                      <legend className="sr-only">{t("voice.aiPolishCompareRaw")}</legend>
+                      <div className="voice-stt-compare-actions">
+                        <span className="tag ok">{t("voice.aiPolishPolished")}</span>
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          onClick={() => setShowRawTestResult((value) => !value)}
+                        >
+                          {t("voice.aiPolishCompareRaw")}
+                        </button>
+                      </div>
+                      <p className="voice-stt-preview-text">
+                        {showRawTestResult ? sttTestResult.rawText : sttTestResult.text}
+                      </p>
+                    </fieldset>
+                  ) : (
+                    <p className="voice-stt-preview-text">{sttTestResult.text}</p>
+                  )}
                 </section>
               ) : null}
             </div>
@@ -1082,6 +1204,136 @@ export function VoiceSettingsPage({
                 save={(terms) => patchConfig({ terms }, "terms")}
               />
             ) : null}
+
+            <div
+              className={`set-row voice-polish-row${config.polishEnabled ? " is-enabled" : ""}`}
+              data-setting="voice.aiPolishSection"
+              tabIndex={-1}
+            >
+              <div className="voice-polish-head">
+                <div className="rt">
+                  <b>{t("voice.aiPolishSection")}</b>
+                  <span className="set-sub">{t("voice.aiPolishEnableSub")}</span>
+                </div>
+                <div className="ctl">
+                  <button
+                    type="button"
+                    className="switch"
+                    role="switch"
+                    aria-label={t("voice.aiPolishEnable")}
+                    aria-checked={config.polishEnabled}
+                    disabled={!canEdit || savingKey === "polishEnabled"}
+                    onClick={() =>
+                      void (config.polishEnabled
+                        ? patchConfig({ polishEnabled: false }, "polishEnabled")
+                        : handleEnableAiPolish(false))
+                    }
+                  />
+                </div>
+              </div>
+              {config.polishEnabled ? (
+                <div className="voice-polish-body">
+                  <div className="voice-polish-bar" data-setting="voice.aiPolishExecutor" tabIndex={-1}>
+                    <ExecChip
+                      className="btn sm"
+                      side="bottom"
+                      align="start"
+                      executors={readyPolishExecutors}
+                      exec={selectedPolishExecutor}
+                      execId={selectedPolishExecutor?.id ?? config.polishExecutor}
+                      disabled={!canEdit || readyPolishExecutors.length === 0}
+                      allowReselect
+                      onPick={(picked) => {
+                        const next = defaultModel(picked);
+                        void patchConfig(
+                          {
+                            polishExecutor: rawExecutorKey(picked.id),
+                            polishModel: next.model,
+                            polishEffort: null,
+                          },
+                          "polishExecutor",
+                        );
+                      }}
+                    />
+                    {selectedPolishExecutor ? (
+                      <ModelChip
+                        className="btn sm"
+                        side="bottom"
+                        align="start"
+                        initialView="browse"
+                        workspaceId={effectiveKey}
+                        exec={selectedPolishExecutor}
+                        modelId={polishModel.modelId}
+                        effort={polishModel.effort}
+                        resolveTierForModel={(model) => ({
+                          effort: model.id === polishModel.modelId ? config.polishEffort : null,
+                          fast: false,
+                        })}
+                        onPick={(choice) =>
+                          void patchConfig(
+                            {
+                              polishExecutor: rawExecutorKey(selectedPolishExecutor.id),
+                              polishModel: choice.model === undefined ? polishModel.modelId : choice.model,
+                              polishEffort: choice.effort === undefined ? config.polishEffort : choice.effort,
+                            },
+                            "polishModel",
+                          )
+                        }
+                      />
+                    ) : null}
+                    <button
+                      type="button"
+                      className={`btn sm ghost voice-polish-rules-btn${polishRulesOpen ? " is-open" : ""}`}
+                      aria-expanded={polishRulesOpen}
+                      aria-controls={polishRulesPanelId}
+                      onClick={() => setPolishRulesOpen((open) => !open)}
+                    >
+                      <Icon name="chev" cls="xs voice-polish-rules-chev" />
+                      <span>{t("voice.aiPolishInstructions")}</span>
+                      {hasPolishInstructions ? <i className="voice-polish-rules-dot" aria-hidden="true" /> : null}
+                    </button>
+                  </div>
+                  {polishRulesOpen ? (
+                    <div className="voice-polish-instructions" id={polishRulesPanelId}>
+                      <label>
+                        <span className="sr-only">{t("voice.aiPolishInstructions")}</span>
+                        <textarea
+                          className="input"
+                          value={polishInstructionsDraft}
+                          maxLength={1000}
+                          rows={2}
+                          placeholder={t("voice.aiPolishInstructionsPlaceholder")}
+                          disabled={!canEdit}
+                          onChange={(event) => setPolishInstructionsDraft(event.currentTarget.value)}
+                          onBlur={() => {
+                            const next = polishInstructionsDraft.trim();
+                            if (next !== (config.polishInstructions ?? "")) {
+                              void patchConfig({ polishInstructions: next }, "polishInstructions");
+                            }
+                          }}
+                        />
+                      </label>
+                    </div>
+                  ) : null}
+                  {readyPolishExecutors.length === 0 || (config.polishExecutor && !selectedPolishExecutor) ? (
+                    <div className="voice-polish-unavailable" role="status">
+                      <Icon name="info" cls="xs" />
+                      <span>{t("voice.aiPolishUnavailable")}</span>
+                      {onNavigate ? (
+                        <button
+                          type="button"
+                          className="link-btn voice-polish-agents-link"
+                          onClick={() => onNavigate("agents")}
+                        >
+                          {t("set.agents")}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
             <div className="voice-disc-anchor" data-setting="voice.modelsSection" tabIndex={-1}>
               <Disclosure
                 variant="section"
@@ -1093,6 +1345,7 @@ export function VoiceSettingsPage({
                 trailing={<span className="tag num">{`${installedSttCount}/${models.length}`}</span>}
               >
                 <div className="voice-models-list">
+                  {canNudgePolish ? renderPolishNudge("models") : null}
                   {models.map((model) => {
                     const isBusyDownloading = isDownloading(model);
                     const modelError = downloadError(model);

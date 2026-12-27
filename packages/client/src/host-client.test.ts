@@ -1223,6 +1223,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" as const,
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    polishEnabled: false,
+    polishExecutor: null,
+    polishModel: null,
+    polishEffort: null,
   };
 
   const sampleVoiceStatus = {
@@ -1338,6 +1342,16 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
             modelId: "sensevoice-small-int8",
           });
         }
+        if (url.endsWith("/api/voice/polish")) {
+          return Response.json({
+            text: "Hello Ramulus.",
+            rawText: "hello ramulus",
+            polished: true,
+            durationMs: 12,
+            executor: "codex",
+            model: "gpt-5",
+          });
+        }
         if (url.endsWith("/api/voice/synthesize")) {
           return new Response(new Uint8Array([0xff, 0xf3, 0x64, 0xc4]), {
             status: 200,
@@ -1378,6 +1392,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
       engine: "sherpa_onnx",
       modelId: "sensevoice-small-int8",
     });
+    const polishSignal = new AbortController().signal;
+    await expect(
+      client.polishVoiceText!({ text: "hello ramulus", language: "en" }, polishSignal),
+    ).resolves.toMatchObject({ text: "Hello Ramulus.", rawText: "hello ramulus", polished: true });
     const synth = await client.synthesizeVoiceSpeech!({ text: "你好 Ramulus", provider: "edge_neural" });
     expect(synth.mime).toBe("audio/mpeg");
     expect(synth.provider).toBe("edge_neural");
@@ -1394,6 +1412,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
       "POST http://127.0.0.1:4317/api/voice/tts-models/kokoro-int8-multi-lang-v1_1/download",
       "DELETE http://127.0.0.1:4317/api/voice/tts-models/kokoro-int8-multi-lang-v1_1",
       "POST http://127.0.0.1:4317/api/voice/transcribe",
+      "POST http://127.0.0.1:4317/api/voice/polish",
       "POST http://127.0.0.1:4317/api/voice/synthesize",
     ]);
   });

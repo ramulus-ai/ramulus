@@ -3968,6 +3968,9 @@
 .voice-disc-anchor {
   border-top: 1px solid var(--hairline, var(--border));
 }
+.voice-disc-anchor > .rm-disc.set-disc-in-group {
+  border-top: 0;
+}
 .voice-models-list {
   display: flex;
   flex-direction: column;
@@ -6549,4 +6552,167 @@
   display: flex;
   justify-content: flex-end;
   padding-top: 8px;
+}
+
+/* Integrated AI dictation polish row & model-download guidance */
+.set-row.voice-polish-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  border-top: 1px solid var(--hairline, var(--border));
+}
+.voice-polish-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+}
+.voice-polish-head > .rt {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.voice-polish-head > .ctl {
+  position: relative;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.voice-polish-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.voice-polish-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.voice-polish-bar .btn {
+  min-height: 30px;
+}
+.voice-polish-rules-btn {
+  gap: 5px;
+  color: var(--secondary);
+}
+.voice-polish-rules-btn.is-open {
+  color: var(--text);
+  background: color-mix(in oklab, var(--text) 5%, transparent);
+}
+.voice-polish-rules-chev {
+  flex: none;
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+.voice-polish-rules-btn[aria-expanded="true"] .voice-polish-rules-chev {
+  transform: rotate(90deg);
+}
+.voice-polish-rules-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-round);
+  background: var(--brand-accent);
+  flex: none;
+}
+.voice-polish-instructions {
+  display: block;
+}
+.voice-polish-instructions label {
+  display: block;
+}
+.voice-polish-instructions textarea {
+  width: 100%;
+  max-width: none;
+  height: auto;
+  min-height: 60px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  line-height: 1.45;
+  resize: vertical;
+}
+.voice-polish-unavailable {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--text-caption);
+  color: var(--secondary);
+  line-height: 1.45;
+}
+.voice-polish-unavailable > .i {
+  flex: none;
+  color: var(--status-attention);
+}
+.voice-polish-agents-link {
+  font-size: var(--text-caption);
+}
+.voice-polish-nudge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in oklab, var(--brand-accent) 24%, var(--hairline, var(--border)));
+  background: color-mix(in oklab, var(--brand-accent) 6.5%, var(--raised));
+  font-size: var(--text-caption);
+  line-height: 1.4;
+  color: var(--text);
+}
+.voice-polish-nudge-ic {
+  flex: none;
+  color: var(--brand-accent);
+}
+.voice-polish-nudge-text {
+  flex: 1 1 180px;
+  min-width: 0;
+  text-wrap: pretty;
+}
+.voice-polish-nudge-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-inline-start: auto;
+}
+.voice-polish-nudge-btn {
+  padding-inline: 11px;
+}
+.voice-polish-nudge-close {
+  color: var(--secondary);
+}
+@container settings (max-width: 520px) {
+  .voice-polish-nudge {
+    flex-wrap: wrap;
+    padding: 8px 10px 8px 12px;
+  }
+  .voice-polish-nudge-acts {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+@media (pointer: coarse) {
+  .voice-polish-bar .btn,
+  .voice-polish-nudge-btn,
+  .voice-polish-nudge-close {
+    min-height: 44px;
+  }
+  .voice-polish-nudge-close {
+    min-width: 44px;
+  }
+}
+.voice-stt-compare {
+  display: grid;
+  gap: 8px;
+  border: 0;
+  padding: 0;
+  margin: 0;
+}
+.voice-stt-compare-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }

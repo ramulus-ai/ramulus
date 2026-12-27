@@ -30,6 +30,10 @@ function config(terms: Array<{ term: string; aliases?: string[]; pronunciation?:
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    polishEnabled: false,
+    polishExecutor: null,
+    polishModel: null,
+    polishEffort: null,
   };
 }
 

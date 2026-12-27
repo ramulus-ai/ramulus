@@ -39,6 +39,7 @@ import {
   type Snapshot,
   type StreamDelta,
   type TerminalInfo,
+  VoiceRoutes,
   type Workspace,
 } from "@ramulus/core";
 import { CommandError } from "../command-error.ts";
@@ -1614,6 +1615,7 @@ export class AgentAccessService {
     if (path === Routes.capacity) return true;
     if (path.startsWith("/api/avatars/github/") && method === "GET") return true;
     if (path === Routes.commands && method === "POST") return true;
+    if (path === VoiceRoutes.polish && method === "POST") return true;
     if (path.startsWith("/api/receipts/") && method === "GET") return true;
     if (path === Routes.events && method === "GET") return true;
     if (
@@ -2672,6 +2674,8 @@ export class AgentAccessService {
       return true;
     }
     if (path === Routes.commands && method === "POST") return true;
+    // The endpoint itself enforces the human-only boundary. Let scoped tokens reach it so they receive the canonical 403 code.
+    if (path === VoiceRoutes.polish && method === "POST") return true;
     if (path === Routes.events && method === "GET") return true;
     if ((path === Routes.snapshot || path === Routes.executorModels) && method === "GET") return true;
     if (path.startsWith("/api/receipts/") && method === "GET") return true;

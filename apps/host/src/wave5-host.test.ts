@@ -22,6 +22,7 @@ import {
   VOICE_KOKORO_ACCEPT,
   VOICE_TERMS_MAX,
   VOICE_VOCABULARY_ACCEPT,
+  type VoicePolishResult,
   VoiceRoutes,
   VoiceTranscribeResult,
 } from "@ramulus/core";
@@ -196,6 +197,83 @@ describe("Wave 5 Host Backend", () => {
         });
       },
     );
+
+    it("serves the human-only polish route and forwards validated text", async () => {
+      const h = await startHarness();
+      const polish = vi.spyOn(h.host.voicePolish, "polish").mockResolvedValue({
+        text: "Hello.",
+        rawText: " hello ",
+        polished: true,
+        durationMs: 2,
+        executor: "fake",
+        model: "model",
+      } satisfies VoicePolishResult);
+      const ok = await fetch(h.origin + VoiceRoutes.polish, {
+        method: "POST",
+        headers: { ...h.operator, "content-type": "application/json" },
+        body: JSON.stringify({ text: " hello ", language: "en" }),
+      });
+      expect(ok.status).toBe(200);
+      expect(await ok.json()).toMatchObject({ text: "Hello.", rawText: " hello " });
+      expect(polish).toHaveBeenCalledWith(
+        expect.objectContaining({ text: "hello", language: "en", signal: expect.any(AbortSignal) }),
+      );
+
+      const invalid = await fetch(h.origin + VoiceRoutes.polish, {
+        method: "POST",
+        headers: { ...h.operator, "content-type": "application/json" },
+        body: JSON.stringify({ text: "" }),
+      });
+      expect(invalid.status).toBe(400);
+
+      const workspace = h.host.repo.workspaces()[0];
+      const created = await executeCommand(
+        {
+          repo: h.host.repo,
+          executors: h.host.executors,
+          runtime: h.host.runtime,
+          hostId: h.host.hostId,
+          scheduler: h.host.scheduler,
+          resolveWorkspaceDirectory: h.host.resolveWorkspaceDirectory,
+        },
+        {
+          commandId: "voice-polish-human-only-agent",
+          type: "agent.create",
+          workspaceId: workspace!.id,
+          executor: "ramulus",
+          model: null,
+          effort: null,
+          permissionMode: "ask",
+          parentId: null,
+          text: "test",
+          mentions: [],
+        },
+      );
+      expect(created.status).toBe("accepted");
+      const agentToken = h.host.agentAccess.issueSessionToken(created.result!.agentId!);
+      const denied = await fetch(h.origin + VoiceRoutes.polish, {
+        method: "POST",
+        headers: { authorization: `Ramulus-Agent ${agentToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
+      });
+      expect(denied.status).toBe(403);
+      expect((await denied.json()).error.code).toBe("human_only");
+
+      const companionToken = h.host.agentAccess.issueCompanionToken({
+        companionId: "companion-ramulus",
+        turnId: "voice-polish-companion-turn",
+        role: "main",
+        workspaceGrants: [],
+        computerScope: null,
+      }).token;
+      const companionDenied = await fetch(h.origin + VoiceRoutes.polish, {
+        method: "POST",
+        headers: { authorization: `Ramulus-Agent ${companionToken}`, "content-type": "application/json" },
+        body: JSON.stringify({ text: "hello" }),
+      });
+      expect(companionDenied.status).toBe(403);
+      expect((await companionDenied.json()).error.code).toBe("human_only");
+    });
 
     it("advertises MLX only from Apple Silicon Hosts and rejects explicit unavailable models", async () => {
       const h = await startHarness();

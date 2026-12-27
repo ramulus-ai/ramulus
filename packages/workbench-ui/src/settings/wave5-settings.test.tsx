@@ -458,6 +458,127 @@ describe("Wave 5 Settings Pages (Voice, Usage, Data Portability & About)", () =>
     }
   });
 
+  it("integrates AI dictation polish inside the STT section with compact inline chips, custom rules, and model-download guidance", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStatus = await fixture.getVoiceStatus!();
+    const updateSpy = vi.fn(fixture.updateVoiceConfig!.bind(fixture));
+    const client: HostClient = {
+      ...fixture,
+      getVoiceStatus: async () => ({
+        ...baseStatus,
+        models: baseStatus.models.map((m) => ({ ...m, installed: false, active: false, localPath: null })),
+        config: {
+          ...baseStatus.config,
+          polishEnabled: false,
+          polishExecutor: null,
+          polishModel: null,
+          polishEffort: null,
+        },
+      }),
+      updateVoiceConfig: updateSpy,
+    };
+    const app = mountWithClient(client);
+    try {
+      const dlg = await openSettingsPage("语音与朗读");
+      await within(dlg).findByText("尚未下载离线识别模型");
+
+      const sttSection = dlg.querySelector<HTMLElement>('[data-setting="voice.sttSection"]')!;
+      expect(sttSection).not.toBeNull();
+
+      // AI polish lives directly inside voice.sttSection — NOT as a separate SetSection
+      const polishRow = sttSection.querySelector<HTMLElement>('[data-setting="voice.aiPolishSection"]');
+      expect(polishRow).not.toBeNull();
+      expect(polishRow!.classList.contains("set-section")).toBe(false);
+      expect(dlg.querySelectorAll('[data-setting="voice.aiPolishSection"]')).toHaveLength(1);
+      expect(within(polishRow!).getByText("AI 语音润色")).toBeTruthy();
+
+      // Model-download guidance strip surfaces inside auto-expanded modelsSection when polish is off and a ready executor exists
+      const modelsAnchor = sttSection.querySelector<HTMLElement>('[data-setting="voice.modelsSection"]')!;
+      const nudge = modelsAnchor.querySelector<HTMLElement>('[data-polish-nudge="models"]');
+      expect(nudge).not.toBeNull();
+      const enableBtn = within(nudge!).getByRole("button", { name: "顺便开启" });
+      fireEvent.click(enableBtn);
+
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            polishEnabled: true,
+            polishExecutor: expect.any(String),
+            polishEffort: null,
+          }),
+        ),
+      );
+
+      // Once enabled, nudge disappears and compact inline ExecChip + ModelChip + Custom instructions toggle appear
+      await waitFor(() => {
+        expect(modelsAnchor.querySelector('[data-polish-nudge="models"]')).toBeNull();
+        expect(polishRow!.querySelector('[data-setting="voice.aiPolishExecutor"]')).not.toBeNull();
+      });
+
+      const rulesToggle = within(polishRow!).getByRole("button", { name: "自定义规则" });
+      expect(rulesToggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(rulesToggle);
+      expect(rulesToggle.getAttribute("aria-expanded")).toBe("true");
+
+      const instructions = await within(polishRow!).findByRole("textbox");
+      fireEvent.change(instructions, { target: { value: "Keep product names unchanged." } });
+      fireEvent.blur(instructions);
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenCalledWith({ polishInstructions: "Keep product names unchanged." }),
+      );
+
+      // Turning AI polish back off collapses the inline bar cleanly
+      const toggle = within(polishRow!).getByRole("switch", { name: "启用 AI 语音润色" });
+      fireEvent.click(toggle);
+      await waitFor(() => expect(updateSpy).toHaveBeenCalledWith({ polishEnabled: false }));
+      await waitFor(() => {
+        expect(polishRow!.querySelector('[data-setting="voice.aiPolishExecutor"]')).toBeNull();
+      });
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
+  it("leaves polish effort automatic on enable and executor or model selection until the user picks a tier", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const updateSpy = vi.fn(fixture.updateVoiceConfig!.bind(fixture));
+    const app = mountWithClient({ ...fixture, updateVoiceConfig: updateSpy });
+    try {
+      const dlg = await openSettingsPage("语音与朗读");
+      const toggle = await within(dlg).findByRole("switch", { name: "启用 AI 语音润色" });
+      fireEvent.click(toggle);
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenCalledWith({
+          polishEnabled: true,
+          polishExecutor: "codex",
+          polishModel: "gpt-5-codex",
+          polishEffort: null,
+        }),
+      );
+
+      fireEvent.click(await within(dlg).findByRole("button", { name: "执行器：Codex" }));
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Claude Code/ }));
+      await waitFor(() =>
+        expect(updateSpy).toHaveBeenLastCalledWith({
+          polishExecutor: "claude",
+          polishModel: "claude-sonnet-4-5",
+          polishEffort: null,
+        }),
+      );
+
+      fireEvent.click(await within(dlg).findByRole("button", { name: /Claude Sonnet 4\.5/ }));
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /Claude Opus 4\.1/ }));
+      const selection = { polishExecutor: "claude", polishModel: "claude-opus-4-1" };
+      await waitFor(() => expect(updateSpy).toHaveBeenLastCalledWith({ ...selection, polishEffort: null }));
+      fireEvent.click(await screen.findByRole("button", { name: "中" }));
+      await waitFor(() => expect(updateSpy).toHaveBeenLastCalledWith({ ...selection, polishEffort: "medium" }));
+    } finally {
+      app.dispose();
+      fixture.dispose();
+    }
+  });
+
   it("shows a calm read-only notice on HTTP 403 in VoiceSettingsPage", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const client: HostClient = {

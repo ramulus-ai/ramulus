@@ -934,7 +934,12 @@ export const CompanionComposer = memo(function CompanionComposer({
       voiceDictation.finish();
       return;
     }
-    if (voiceDictation.phase === "starting" || voiceDictation.phase === "transcribing") return;
+    if (
+      voiceDictation.phase === "starting" ||
+      voiceDictation.phase === "transcribing" ||
+      voiceDictation.phase === "polishing"
+    )
+      return;
 
     setComposerError(null);
     try {
