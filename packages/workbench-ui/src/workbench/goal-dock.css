@@ -147,7 +147,6 @@
   text-align: start;
   border-radius: var(--radius-pill);
   cursor: pointer;
-  transition: background var(--motion-feedback) var(--ease-standard);
 }
 
 .goal-mark {
@@ -158,10 +157,18 @@
   height: 22px;
   border-radius: var(--radius-round);
   color: var(--goal-ink);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
 }
 
-.goal-dock[data-state="paused"] .goal-mark {
-  color: var(--secondary);
+button.goal-summary:focus-visible {
+  outline: none;
+}
+
+button.goal-summary:focus-visible .goal-mark {
+  outline: var(--focus-ring-width) solid var(--focus);
+  outline-offset: 1px;
 }
 
 .goal-status {
@@ -174,8 +181,14 @@
   white-space: nowrap;
 }
 
-.goal-dock[data-state="paused"] .goal-status {
-  color: var(--secondary);
+.goal-dock[data-state] .goal-status {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+  color: var(--goal-ink);
+}
+
+.goal-dock[data-state="active"]:not([data-executing]) {
+  --goal-ink: var(--secondary);
 }
 
 .goal-dock:is([data-state="blocked"], [data-state="budgetLimited"], [data-state="usageLimited"]) .goal-status {
@@ -189,6 +202,7 @@
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+  transition: color var(--motion-feedback) var(--ease-standard);
 }
 
 .goal-trail {
@@ -198,6 +212,9 @@
 
 .goal-timer {
   flex: none;
+  box-sizing: content-box;
+  min-inline-size: 7ch;
+  text-align: end;
   font-size: var(--text-caption);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
@@ -220,7 +237,11 @@
   gap: var(--shelf-action-gap, 2px);
 }
 
-.goal-busy-slot,
+/* Match the optical center of the single-line label and elapsed time. */
+.goal-dock[data-state] :is(.goal-mark, .goal-icon-btn) .i {
+  margin-block-end: 1px;
+}
+
 .goal-icon-btn {
   display: inline-grid;
   place-items: center;
@@ -231,8 +252,7 @@
   margin-inline: var(--button-inset);
 }
 
-.goal-icon-btn:last-child,
-.goal-busy-slot {
+.goal-icon-btn:last-child {
   margin-inline-end: calc(var(--button-inset) - var(--shelf-end, 0px));
 }
 
@@ -254,14 +274,14 @@
   cursor: default;
 }
 
-/* Highlighted circular Play / Resume button when goal is paused or waiting. */
-.goal-icon-btn.goal-toggle[data-resume="true"] {
-  color: var(--text);
-  background: color-mix(in oklab, var(--text) 9%, transparent);
+.goal-dock[aria-busy] .goal-icon-btn:disabled {
+  opacity: 1;
+  cursor: progress;
 }
 
-:root[data-appearance="dark"] .goal-icon-btn.goal-toggle[data-resume="true"] {
-  background: color-mix(in oklab, var(--text) 13%, transparent);
+/* The play path is centered at y=11.5 in the 24-unit viewBox. Match pause at y=12. */
+.goal-toggle .ic-play {
+  translate: 0 0.5px;
 }
 
 .goal-icon-btn:active:not(:disabled) {
@@ -489,6 +509,21 @@
   margin-top: 6px;
 }
 
+.decided[data-goal-event] {
+  align-items: center;
+  gap: var(--space-2);
+  margin-block: var(--space-2);
+}
+
+.decided[data-goal-event] > .i {
+  margin-top: 0;
+}
+
+.decided[data-goal-event] time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .goal-achieved-receipt {
   position: relative;
   display: inline-flex;
@@ -537,6 +572,7 @@
     margin-inline-end: calc(var(--button-inset) - var(--shelf-end, 0px));
   }
   .goal-count,
+  .goal-copy,
   .goal-icon-acts:has(.goal-expand-btn) [data-goal-action="clear"],
   .goal-icon-acts:has(.goal-toggle) .goal-expand-btn {
     display: none;
@@ -566,15 +602,17 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .goal-summary:hover {
-    background: var(--hover);
+  button.goal-summary:hover .goal-mark {
+    background: color-mix(in oklab, var(--goal-ink) 10%, transparent);
   }
-  .goal-icon-btn:hover:not(:disabled) {
-    background: var(--hover);
+  .dock-in > .goal-dock button.goal-summary:hover .goal-title {
     color: var(--text);
   }
-  .goal-icon-btn.goal-toggle[data-resume="true"]:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--text) 15%, transparent);
+  .goal-icon-btn:hover:not(:disabled) {
+    color: var(--text);
+    &:not(.goal-toggle) {
+      background: var(--hover);
+    }
   }
   .cbar .chip.goal-mode:hover {
     background: color-mix(in oklab, var(--text) 11%, transparent);
@@ -599,7 +637,8 @@
 @media (prefers-reduced-motion: reduce) {
   .cbar .chip.goal-mode,
   .goal-dock,
-  .goal-summary,
+  .goal-mark,
+  .goal-title,
   .goal-icon-btn,
   .goal-achieved-receipt {
     transition: none;

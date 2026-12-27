@@ -478,6 +478,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "goal.command": "Definir ou gerenciar um objetivo nativo",
   "goal.hint": "Objetivo · pause · resume · clear",
   "goal.active": "Ativo",
+  "goal.waiting": "Aguardando execução",
   "goal.paused": "Pausado",
   "goal.blocked": "Bloqueado",
   "goal.complete": "Concluído",
@@ -512,6 +513,10 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Este runtime relata o estado da meta nativamente. Use o comando nativo /goal na conversa para modificá-la.",
   "goal.turns": "Turnos",
   "goal.backToChat": "Voltar à conversa",
+  "goal.event.started": "Meta iniciada",
+  "goal.event.paused": "Meta pausada",
+  "goal.event.resumed": "Meta retomada",
+  "goal.copy": "Copiar meta",
   "goal.clearAction": "Limpar meta",
   "mobile.aiConsent.pair":
     "Permitir que todos os Hosts pareados neste dispositivo enviem tarefas a serviços de IA de terceiros?",

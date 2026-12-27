@@ -5024,9 +5024,14 @@ section[data-activity="closing"] {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-toggle .i, .plan-dock-chev) {
+  & :is(.goal-summary .goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
+  }
+  /* The shelf supplies a 44px hit area independently of the icon's visual size. */
+  & .goal-copy {
+    min-width: var(--shelf-button);
+    min-height: var(--shelf-button);
   }
   /* The list glyph sits slightly below the center of its viewBox. */
   & .plan-dock .plan-dock-ico {

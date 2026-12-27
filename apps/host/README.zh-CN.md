@@ -302,7 +302,7 @@ MCP 路由器只检查连接池中的服务，连接池清空后停止清理计�
 
 做 24 小时空闲验证时，在专用验证机上运行 `pnpm accept:env up --name idle24 --mode host-only --seed workspace --ttl 25h --json`。预热后，用系统工具记录 Host 的 PID、累计 CPU 时间、常驻内存、文件描述符数量和空闲唤醒次数。每小时记录一次，另记系统睡眠和唤醒时间。用已认证的 `GET /api/health` 检查可用性，避免轮询遥测接口唤醒采样。结束时确认同一个 Host 仍有响应，调用一次 `GET /api/runtime/telemetry` 检查新样本，打开并关闭一个终端，确认空闲的 Holder 在五分钟后退出，最后运行 `pnpm accept:env down --name idle24`。
 
-`agent.goal` 和 `agent.create.startAsGoal` 要求由用户操作。Host 按当前原生会话校验目标更新，随 Agent 持久化最近确认的目标并通过 `agent.upserted` 同步。重置或切换原生会话时会移除旧目标。原生自动继续时，Host 会记录新回合，不会添加用户消息。继续时机由原生运行时决定。
+`agent.goal` 和 `agent.create.startAsGoal` 要求由用户操作。Host 按当前原生会话校验目标更新，随 Agent 持久化最近确认的目标并通过 `agent.upserted` 同步。重置或切换原生会话时会移除旧目标。原生自动继续时，Host 会记录新回合，不会添加用户消息。继续时机由原生运行时决定。Host 将用户的目标操作记为对话事件。暂停需经原生运行时确认。从空闲状态启动或继续时，需等原生回合开始。自动续跑和用量更新不会新增操作记录。
 
 Host 在运行时接受初始目标后最多等待 30 秒确认回合启动。结果未知时保留已确认的状态，不自动重放。只有工作区探测结果能预热共享命令缓存。实时命令目录绑定原生会话、有效认证和已采用的技能。
 

@@ -480,6 +480,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "goal.command": "Задать или изменить цель сессии",
   "goal.hint": "Цель · pause · resume · clear",
   "goal.active": "Активна",
+  "goal.waiting": "Ожидание запуска",
   "goal.paused": "На паузе",
   "goal.blocked": "Блокировка",
   "goal.complete": "Достигнута",
@@ -514,6 +515,10 @@ export const ru: Record<keyof typeof zhCN, string> = {
     "Эта среда передаёт статус цели нативно. Используйте команду /goal в диалоге, чтобы изменить цель.",
   "goal.turns": "Ходы",
   "goal.backToChat": "Вернуться к диалогу",
+  "goal.event.started": "Цель запущена",
+  "goal.event.paused": "Цель приостановлена",
+  "goal.event.resumed": "Выполнение цели возобновлено",
+  "goal.copy": "Скопировать цель",
   "goal.clearAction": "Очистить цель",
   "mobile.aiConsent.pair":
     "Разрешить всем Host, подключаемым на этом устройстве, передавать содержимое задач стороннему ИИ?",
