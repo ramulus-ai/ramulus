@@ -70,7 +70,10 @@ export default defineConfig({
       externalizeDeps: false,
       minify: "esbuild",
       rollupOptions: {
-        input: { index: resolve(import.meta.dirname, "src/preload/index.ts") },
+        input: {
+          index: resolve(import.meta.dirname, "src/preload/index.ts"),
+          "browser-badging": resolve(import.meta.dirname, "src/preload/browser-badging.ts"),
+        },
         // Sandboxed preload scripts must be CommonJS.
         output: { format: "cjs", entryFileNames: "[name].cjs" },
       },

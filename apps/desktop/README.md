@@ -35,6 +35,8 @@ The main process keeps named login windows, POST targets and script-created blan
 
 Site decisions live in private per-profile files under `browser-permissions/`. File access asks for the requested path each time. Standard upload fields and file drop targets use Chromium’s native handling. Downloads use Electron’s save dialog. Only the main process holds download paths, retry URLs and native handles. The manager keeps recent transfers for the current run. Clearing records leaves downloaded files on disk.
 
+Browser tabs, offscreen pages and their service workers share the Desktop app icon. These profiles omit the web `setAppBadge` and `clearAppBadge` methods so a page cannot change the Dock count. Site notification permissions work independently.
+
 ### Desktop integration
 
 The [AI account center](../../docs/en/product/ai-account-center.md) uses the trusted renderer bridge `magpieApp` on macOS. It accepts only `check` and `open`. The main process discovers the registered application and verifies its signed bundle identifier and developer team on each request. Only `open` launches the verified application. No renderer URL, file path or account data goes to the application. A missing installation or verification failure leaves manual recovery available.

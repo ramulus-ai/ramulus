@@ -686,8 +686,8 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     });
   }, [api, pendingAgentDeepLinkRef, store]);
 
-  // Desktop shows individual tray items. Only mobile and web publish an app icon count.
-  const setBadge = platform.kind === "desktop" ? undefined : platform.notifications?.setBadgeCount;
+  // Demo and fixture data must never set or clear the real app icon, even on unmount.
+  const setBadge = api.synthetic || platform.kind === "desktop" ? undefined : platform.notifications?.setBadgeCount;
   const updateTrayState = platform.desktop?.updateTrayState;
   const trayProjects = useHostTree((s) => (updateTrayState ? s.projects : undefined));
   const setDesktopLocale = platform.desktop?.setLocale;

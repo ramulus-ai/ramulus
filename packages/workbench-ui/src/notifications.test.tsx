@@ -178,6 +178,35 @@ describe("Notifications & multi-platform deep-link / routing upgrades", () => {
     store.stop();
   });
 
+  it.each(["web", "mobile"] as const)(
+    "keeps synthetic %s data off the app icon, including on unmount",
+    async (kind) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client, { treeCacheKey: null });
+      const setBadgeCount = vi.fn(async (_count: number) => {});
+      const platform = { ...webPlatform(), kind, notifications: { setBadgeCount } };
+      const view = render(<Workbench store={store} platform={platform} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        // Leave the page mounted past the 120 ms badge debounce before checking cleanup.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        });
+        expect(setBadgeCount).not.toHaveBeenCalled();
+        view.unmount();
+        expect(setBadgeCount).not.toHaveBeenCalled();
+
+        const live = render(<Workbench store={store} platform={platform} storageKey={null} />);
+        await waitFor(() => expect(setBadgeCount.mock.calls.some(([count]) => count > 0)).toBe(true));
+        live.unmount();
+        expect(setBadgeCount).toHaveBeenLastCalledWith(0);
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("updates PWA app badge without adding a count prefix to document.title", async () => {
     const prevTitle = document.title;
     const setAppBadge = vi.fn(async () => {});
