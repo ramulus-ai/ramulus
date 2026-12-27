@@ -10,6 +10,7 @@ import {
 } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -919,6 +920,7 @@ function mountRecorder(
   studio: ReturnType<typeof vi.fn>,
   studioCamera = vi.fn(),
   studioCameraChunks?: ReturnType<typeof vi.fn>,
+  onCommit?: () => void,
 ) {
   const state = { agents: [], workspaces: [{ id: "w", name: "Demo" }] };
   const confirm = vi.fn(async () => false);
@@ -945,7 +947,13 @@ function mountRecorder(
     <I18nProvider i18n={i18n}>
       <HostProvider store={api.host}>
         <ShellContext.Provider value={api}>
-          <Outlet />
+          {onCommit ? (
+            <Profiler id="recorder" onRender={onCommit}>
+              <Outlet />
+            </Profiler>
+          ) : (
+            <Outlet />
+          )}
         </ShellContext.Provider>
       </HostProvider>
     </I18nProvider>,
@@ -1100,8 +1108,8 @@ it("honors a stop pressed during a slow marker exactly once", async () => {
   expect(studio).toHaveBeenLastCalledWith("w", { action: "stop", id: "p", autoEdit: true });
 });
 
-it.each(["saved", "failed", "replaced", "paused"])(
-  "applies one deferred toolbar pause only to the original recording after a %s marker",
+it.each(["saved", "failed", "replaced", "paused", "early"])(
+  "applies a deferred toolbar pause once on the original recording (marker %s)",
   async (outcome) => {
     let settle = () => {};
     const marker = new Promise<void>((resolve) => {
@@ -1119,12 +1127,24 @@ it.each(["saved", "failed", "replaced", "paused"])(
         capabilities: { captureOperations: true },
       };
     });
-    mountRecorder(studio);
-    await screen.findByRole("button", { name: "Stop and edit" });
-    act(() => {
+    const queuePause = () => {
       for (const action of ["mark", "pause", "pause"])
         window.dispatchEvent(new CustomEvent("ramulus:studio-control", { detail: { id: "p", action } }));
-    });
+    };
+    if (outcome === "early") {
+      // Dispatch as soon as the recorder commits, before its idle effect runs.
+      let sent = false;
+      mountRecorder(studio, undefined, undefined, () => {
+        if (sent || !screen.queryByRole("button", { name: "Stop and edit" })) return;
+        sent = true;
+        queuePause();
+      });
+      await waitFor(() => expect(studio).toHaveBeenCalledTimes(2));
+    } else {
+      mountRecorder(studio);
+      await screen.findByRole("button", { name: "Stop and edit" });
+      act(queuePause);
+    }
     expect(studio).toHaveBeenCalledTimes(2);
     await act(async () => {
       settle();
