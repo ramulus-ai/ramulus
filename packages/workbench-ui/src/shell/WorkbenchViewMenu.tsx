@@ -50,6 +50,7 @@ export function WorkbenchViewMenu({
         api.overlays.menu(event.currentTarget, items, {
           cls: "wb-view-options",
           toggle: true,
+          dismissOnAnchorScroll: true,
           align: "start",
           focus: tier === "mobile" || event.detail === 0,
           onClose: () => setOpen(false),
