@@ -446,6 +446,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         },
         agents: {
           "w:mac~ws-alpha": ["mac~a-1"],
+          "p:mac~proj-1": ["mac~a-1"],
           "w:linux~ws-beta": ["linux~a-9"],
         },
       },
@@ -467,7 +468,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(pushed.data.sidebarOrder).toEqual({
       projects: ["proj-1"],
       workspaces: { "proj-1": ["ws-alpha"] },
-      agents: { "w:ws-alpha": ["a-1"] },
+      agents: { "w:ws-alpha": ["a-1"], "p:proj-1": ["a-1"] },
     });
 
     // Pulling a doc from `mac` re-qualifies `mac~` entries while preserving local `linux~` entries untouched
@@ -494,7 +495,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         sidebarOrder: {
           projects: ["proj-1", "proj-2"],
           workspaces: { "proj-1": ["ws-alpha"] },
-          agents: { "w:ws-alpha": ["a-1", "a-2"] },
+          agents: { "w:ws-alpha": ["a-1", "a-2"], "p:proj-1": ["a-2", "a-1"] },
         },
       },
     };
@@ -510,6 +511,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(merged.sidebarOrder.workspaces["linux~proj-9"]).toEqual(["linux~ws-beta"]);
     expect(merged.sidebarOrder.workspaces["mac~proj-1"]).toEqual(["mac~ws-alpha"]);
     expect(merged.sidebarOrder.agents["w:linux~ws-beta"]).toEqual(["linux~a-9"]);
+    expect(merged.sidebarOrder.agents["p:mac~proj-1"]).toEqual(["mac~a-2", "mac~a-1"]);
     expect(merged.sidebarOrder.agents["w:mac~ws-alpha"]).toEqual(["mac~a-1", "mac~a-2"]);
   });
 
