@@ -5415,7 +5415,7 @@ html.touch-dragging * {
     padding: 0;
     background: none;
   }
-  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child) {
+  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
   }
   .sbb[data-tree="folder"] .row.ws {
@@ -5954,43 +5954,4 @@ html.touch-dragging * {
 }
 .conn-pop-cloud-row > .btn {
   flex: none;
-}
-
-.tabs .conversation-heading,
-.tabs .conversation-locate {
-  display: inline-flex;
-  min-width: 0;
-  align-items: center;
-  gap: var(--space-2);
-  border-radius: var(--radius-pill);
-  padding: var(--space-1) var(--space-2);
-  min-height: var(--tab-h);
-  color: var(--text);
-  font-weight: 600;
-  transition: background var(--motion-feedback) var(--ease-standard);
-}
-.tabs .conversation-heading:is([aria-expanded="true"], [data-context-menu-open]) {
-  background: var(--chrome-selection);
-}
-
-.tabs .conversation-heading .i.xs {
-  transform: rotate(90deg);
-  color: var(--secondary);
-}
-.tabs .conversation-locate {
-  font-size: var(--text-caption);
-  font-weight: 500;
-  color: var(--secondary);
-  background: var(--chrome-track);
-  max-width: 42%;
-  flex-shrink: 0;
-  gap: var(--space-1);
-}
-.tabs .conversation-locate .i {
-  flex: none;
-}
-@media (hover: hover) and (pointer: fine) {
-  .tabs :is(.conversation-heading, .conversation-locate):hover {
-    background: var(--hover);
-  }
 }

@@ -2425,8 +2425,21 @@
     opacity: 1;
     transform: none;
   }
-  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child) {
+  .sbb[data-tree] .row:not(.sb-thread-inline) > .row-pill > .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov > .hov-in {
+    gap: max(12px, var(--space-3));
+  }
+  .sbb[data-tree] .row.proj[data-has-hov] > .row-pill {
+    min-height: 44px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn {
+    width: 32px;
+    height: 32px;
+  }
+  .sbb[data-tree] .row.proj > .row-pill > .hov .ibtn::after {
+    inset: -6px;
   }
   .sbb[data-tree] .row.menu-open > .row-pill > .row-meta-slot,
   .sbb[data-tree] .row > .row-pill:has(> .hov:focus-within) > .row-meta-slot {
@@ -3499,12 +3512,14 @@
   padding-inline-start: 6px;
   min-height: calc(var(--row-sidebar) + 8px);
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree]
+  .row.agent.sb-thread
+  .lbl:has(.sb-agent-location, .sb-thread-time, .sb-agent-sess-summary, .sb-orch-pill, .kid-count) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 2px;
 }
-.sbb[data-tree] .row.agent.sb-thread .lbl .s:has(.sb-agent-location, .sb-thread-time) {
+.sbb[data-tree] .row.agent.sb-thread .lbl > .s {
   grid-column: 1 / -1;
   max-width: 100%;
   font-family: inherit;
@@ -3531,7 +3546,7 @@
 .sbb[data-tree] .row.sb-thread-inline .lbl {
   container: thread-label / inline-size;
 }
-/* Keep the execution location readable. Status marks and the disclosure stay available. */
+/* Keep the thread location readable. Status marks and the disclosure stay available. */
 @container thread-label (width < 152px) {
   .sb-thread-inline .s:has(.sb-agent-location) .sb-agent-sess-summary,
   .sb-thread-inline .s:has(.sb-orch-pill) .sb-thread-time {
