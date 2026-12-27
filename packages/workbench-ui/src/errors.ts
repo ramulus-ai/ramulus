@@ -280,7 +280,8 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
     };
   }
 
-  if (err instanceof HostRequestError) {
+  // Account changes can arrive in a rejected command receipt or an HTTP error.
+  if (err && typeof err === "object" && "code" in err) {
     switch (err.code) {
       case "account_referenced":
         return { kind: "domain", message: t("accountChoice.referenced"), retryable: false };
@@ -290,6 +291,11 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
       case "pool_changed":
       case "credential_changed":
         return { kind: "domain", message: t("accountChoice.drift"), retryable: false };
+    }
+  }
+
+  if (err instanceof HostRequestError) {
+    switch (err.code) {
       case "studio_invalid_timeline":
         return { kind: "invalid_input", message: t("studio.invalid"), retryable: false };
       case "studio_busy":

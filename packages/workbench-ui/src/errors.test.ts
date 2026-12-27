@@ -23,6 +23,15 @@ describe("formatUserError & classifyUserError", () => {
     expect(formatUserError(legacy, zh)).toBe(zh("cloudAccount.setupOther"));
   });
 
+  it("localizes rejected account selections for both command receipts and HTTP errors", () => {
+    const rejection = { code: "account_changed", message: "The selected account changed. Review it before sending." };
+    for (const error of [rejection, new HostRequestError(409, rejection.code, rejection.message)]) {
+      expect(formatUserError(error, zh)).toBe(zh("accountChoice.drift"));
+      expect(formatUserError(error, en)).toBe(en("accountChoice.drift"));
+      expect(classifyUserError(error, zh).retryable).toBe(false);
+    }
+  });
+
   it("explains how to renew a handoff from a different client", () => {
     const message = "Confirm the account handoff before sending this message.";
     expect(formatUserError(message, zh)).toBe(zh("accountChoice.confirmAgain"));
