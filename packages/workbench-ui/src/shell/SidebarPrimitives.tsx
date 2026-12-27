@@ -15,6 +15,7 @@ import { Icon, type IconName } from "../icons.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 import { getActiveCssZoom } from "./context.ts";
+import { TREE_CAP } from "./rails.ts";
 import { measureAfterLayout } from "./stage-motion.ts";
 import { TreeRails } from "./TreeRow.tsx";
 
@@ -639,7 +640,11 @@ export function SidebarInlineEmpty({
   rails?: { cls: string; g: number; path: boolean }[];
 }) {
   return (
-    <div className={`src-note sb-inline-empty${err ? " err" : ""}`} style={{ "--d": d } as CSSProperties} data-d={d}>
+    <div
+      className={`src-note sb-inline-empty${err ? " err" : ""}`}
+      style={{ "--d": Math.min(d, TREE_CAP) } as CSSProperties}
+      data-d={d}
+    >
       <TreeRails rails={rails} />
       <div className="sb-inline-card">
         <span className="sb-inline-text" title={typeof text === "string" ? text : undefined}>

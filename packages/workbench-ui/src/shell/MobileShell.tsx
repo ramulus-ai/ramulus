@@ -1887,7 +1887,15 @@ export function MobileSubStrip({ activeKey }: { activeKey?: string | null }) {
   );
 }
 
-function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeof useAgentLabel> }) {
+function MobileSubAgentRow({
+  sub,
+  label,
+  displayTitle,
+}: {
+  sub: Agent;
+  label: ReturnType<typeof useAgentLabel>;
+  displayTitle?: string | undefined;
+}) {
   const api = useShell();
   const displayAgent = agentForList(sub);
   const subStatusCls = sub.attention ? "att" : sub.state === "running" ? "run" : sub.state === "failed" ? "err" : "";
@@ -1901,6 +1909,7 @@ function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeo
     <button
       type="button"
       className="mob-subagent-row"
+      aria-label={displayTitle ? label.row(displayAgent, 0) : undefined}
       data-mobile-agent-id={sub.id}
       data-native-subagent={sub.nativeSubagent ? "true" : undefined}
       {...subMenu}
@@ -1924,7 +1933,7 @@ function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeo
         <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
       </span>
       <span className="mob-subagent-copy">
-        <span className="mob-subagent-title ell">{sub.title}</span>
+        <span className="mob-subagent-title ell">{displayTitle ?? sub.title}</span>
         {subRole && subRole.toLowerCase() !== sub.title.trim().toLowerCase() ? (
           <span className="mob-subagent-role mono">{subRole}</span>
         ) : null}
@@ -2476,7 +2485,9 @@ const MobileAgentCard = memo(function MobileAgentCard({
                 <SubagentList
                   agents={subAgents}
                   keepVisible={(sub) => agentKey(sub.id) === currentSub}
-                  renderAgent={(sub) => <MobileSubAgentRow key={sub.id} sub={sub} label={label} />}
+                  renderAgent={(sub, _index, _hasNext, displayTitle) => (
+                    <MobileSubAgentRow key={sub.id} sub={sub} label={label} displayTitle={displayTitle} />
+                  )}
                 />
               </div>
             </Collapsible>

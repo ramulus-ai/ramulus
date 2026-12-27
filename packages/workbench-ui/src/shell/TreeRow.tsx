@@ -17,7 +17,7 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { getActiveCssZoom, ShellContext } from "./context.ts";
 import { isTouchContextMenu, triggerHaptic } from "./environment.ts";
-import type { Rail } from "./rails.ts";
+import { type Rail, TREE_CAP } from "./rails.ts";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
 import { openKeyboardMenu } from "./use-press-menu.ts";
 
@@ -26,6 +26,8 @@ export const TAB_DRAG_TYPE = "application/x-ramulus-tab";
 export interface TreeRowProps {
   d: number;
   title: string;
+  /** A shorter visible label. Keep title for previews, drag and accessibility. */
+  displayTitle?: string | undefined;
   node?: string;
   cls?: string;
   expandable?: boolean;
@@ -70,7 +72,7 @@ export interface TreeRowProps {
   onLongPress?: (point: { x: number; y: number }, anchor: HTMLElement) => void;
 }
 
-const FOLDER_GUIDE_COLUMNS = [1, 2, 3, 4, 5] as const;
+const FOLDER_GUIDE_COLUMNS = Array.from({ length: TREE_CAP }, (_, i) => i + 1);
 
 /** Renders vertical guide spines and smooth cubic-Bézier branch elbows for rails trees. */
 export function TreeRails({ rails }: { rails?: readonly Rail[] | undefined }) {
@@ -181,7 +183,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     haptic: (cue) => triggerHaptic(shell?.platform, shell?.ui, cue),
   });
   const style = {
-    "--d": d,
+    "--d": Math.min(d, TREE_CAP),
     ...(p.index !== undefined ? { "--i": Math.min(p.index, 10) } : {}),
   } as CSSProperties;
   const click = (e: MouseEvent) => {
@@ -221,7 +223,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   ) : null;
   const label = (
     <span className="lbl">
-      <span className="t">{p.title}</span>
+      <span className="t">{p.displayTitle ?? p.title}</span>
       {count}
       {p.sub ? <span className="s">{p.sub}</span> : null}
     </span>
@@ -323,7 +325,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   } as const;
   const rails = <TreeRails rails={p.rails} />;
   if (p.folder) {
-    const guides = FOLDER_GUIDE_COLUMNS.slice(0, Math.max(0, Math.min(d, 5))).map((col) => (
+    const guides = FOLDER_GUIDE_COLUMNS.slice(0, Math.max(0, d)).map((col) => (
       <span
         key={`guide-${col}`}
         className="guide"

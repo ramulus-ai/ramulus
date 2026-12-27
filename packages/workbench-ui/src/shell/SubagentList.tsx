@@ -9,6 +9,54 @@ import { TreeRow, type TreeRowProps } from "./TreeRow.tsx";
 
 const PAGE_SIZE = 5;
 
+// A batch often shares a long introduction. Compare the whole sibling set
+// before paging so opening another page never changes the visible labels.
+const MIN_INTRO = 12;
+function siblingTitles(agents: readonly Agent[], locale: ReturnType<typeof useLocale>) {
+  const groups = new Map<string, Agent[]>();
+  const labels = new Map<string, string>();
+  for (const agent of agents) {
+    if (!agent.nativeSubagent || agent.titleSource === "user") continue;
+    const key = agent.title.slice(0, MIN_INTRO);
+    const group = groups.get(key);
+    if (group) group.push(agent);
+    else groups.set(key, [agent]);
+  }
+  for (const group of groups.values()) {
+    if (group.length < 2) continue;
+    let prefix = group[0]?.title ?? "";
+    const byTitle = new Map<string, Agent[]>();
+    for (const agent of group) {
+      const { title } = agent;
+      const existing = byTitle.get(title);
+      if (existing) {
+        existing.push(agent);
+        continue;
+      }
+      byTitle.set(title, [agent]);
+      let i = 0;
+      while (i < prefix.length && title[i] === prefix[i]) i++;
+      prefix = prefix.slice(0, i);
+    }
+    // Stop at a separator so a shared partial word, path or #number stays intact.
+    let cut = prefix.length;
+    while (cut >= MIN_INTRO && !/[\s，。！？：；,;!?]/u.test(prefix.charAt(cut - 1))) cut--;
+    const trim = byTitle.size > 1 && cut >= MIN_INTRO && group.every(({ title }) => title.slice(cut).trim());
+    for (const [title, siblings] of byTitle) {
+      const label = trim ? title.slice(cut).trim() : title;
+      if (siblings.length > 1) {
+        // Truncated briefs can be identical. Keep numbers tied to dispatch
+        // order even when a status change moves a row to the top of the list.
+        siblings.sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
+        for (const [i, { id }] of siblings.entries()) labels.set(id, `${formatNumber(i + 1, locale)} · ${label}`);
+      } else if (trim) {
+        for (const { id } of siblings) labels.set(id, label.replace(/^(#\d+)。\s*/u, "$1 "));
+      }
+    }
+  }
+  return labels;
+}
+
 export function SubagentList({
   agents,
   keepVisible,
@@ -18,11 +66,12 @@ export function SubagentList({
   agents: readonly Agent[];
   keepVisible: (agent: Agent, index: number) => boolean;
   tree?: Pick<TreeRowProps, "d" | "rails" | "node">;
-  renderAgent: (agent: Agent, index: number, hasNext: boolean) => ReactNode;
+  renderAgent: (agent: Agent, index: number, hasNext: boolean, displayTitle?: string) => ReactNode;
 }) {
   const t = useT();
   const locale = useLocale();
   const [limit, setLimit] = useState(PAGE_SIZE);
+  const titles = siblingTitles(agents, locale);
   let nativeCount = 0;
   let remaining = 0;
   let nextLimit = limit;
@@ -43,7 +92,9 @@ export function SubagentList({
     visible.push({ agent, index });
   });
   if (!remaining && !canCollapse) {
-    const rows = agents.map((agent, index) => renderAgent(agent, index, index < agents.length - 1));
+    const rows = agents.map((agent, index) =>
+      renderAgent(agent, index, index < agents.length - 1, titles.get(agent.id)),
+    );
     return tree ? <FlipList orderKey={agents.map((agent) => agent.id).join("|")}>{rows}</FlipList> : rows;
   }
 
@@ -77,7 +128,7 @@ export function SubagentList({
       <SidebarPresenceList
         items={visible}
         getKey={({ agent }) => agent.id}
-        renderItem={({ item }) => renderAgent(item.agent, item.index, true)}
+        renderItem={({ item }) => renderAgent(item.agent, item.index, true, titles.get(item.agent.id))}
       />
       {tree ? (
         <TreeRow

@@ -1657,12 +1657,12 @@
 }
 
 .sbb[data-tree="rails"] .row:not([data-d="0"], [data-d="1"]) > .row-pill {
-  margin-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  margin-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
 .sbb[data-tree="rails"] .guide,
 .sbb[data-tree="rails"] .elbow {
-  --tree-rail-x: calc(var(--rail-origin) + (min(var(--g, 2), 5) - 2) * var(--rail-step));
+  --tree-rail-x: calc(var(--rail-origin) + (var(--g, 2) - 2) * var(--rail-step));
   --rail-c: var(--tree-line);
   position: absolute;
   left: var(--tree-rail-x);
@@ -1680,7 +1680,8 @@
 }
 
 .sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="4"],
-.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"] {
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="5"],
+.sbb[data-tree="rails"] :is(.guide, .elbow)[data-g="6"] {
   --rail-c: var(--tree-line-deep);
 }
 
@@ -1789,7 +1790,7 @@
 }
 
 .sbb[data-tree="folder"] .row > .row-pill {
-  margin-left: calc(min(var(--d, 0), 5) * var(--folder-indent));
+  margin-left: calc(var(--d, 0) * var(--folder-indent));
   padding: 0 8px 0 5px;
   gap: 7px;
 }
@@ -1847,7 +1848,7 @@
 }
 
 .sbb[data-tree="folder"] .guide {
-  left: calc((min(var(--g, 2), 5) - 2) * var(--folder-indent) + 15px);
+  left: calc((var(--g, 2) - 2) * var(--folder-indent) + 15px);
   width: 1px;
   background: color-mix(in oklab, var(--border) 82%, transparent);
 }
@@ -1873,7 +1874,7 @@
 }
 
 .sbb[data-tree="rails"] .src-note.sb-inline-empty:not([data-d="0"], [data-d="1"]) {
-  padding-left: calc(var(--rail-origin) + (min(var(--d, 2), 5) - 2) * var(--rail-step) + var(--rail-offset));
+  padding-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
 }
 
 .sb-inline-card {

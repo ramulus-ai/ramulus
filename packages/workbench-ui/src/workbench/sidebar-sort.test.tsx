@@ -332,11 +332,12 @@ describe("Workbench sidebar connectors", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "全部展开" }));
     const rows = [...container.querySelectorAll(".row.agent")];
     expect(rows).toHaveLength(6);
-    for (const row of rows.slice(3, 5)) {
-      expect(row.querySelectorAll('.guide.tail[data-g="5"]')).toHaveLength(1);
-      expect(row.querySelector(".guide.stem")).toBeNull();
-    }
-    expect(rows[5]?.querySelector('.guide.up.end[data-g="5"]')).toBeTruthy();
+    expect(rows[3]?.querySelector('.guide.stem[data-g="6"]')).toBeTruthy();
+    expect(rows[4]?.querySelectorAll('.guide.tail[data-g="6"]')).toHaveLength(1);
+    expect(rows[4]?.querySelector(".guide.stem")).toBeNull();
+    expect(rows[4]?.querySelector(".apath")).toBeNull();
+    expect(rows[5]?.querySelector(".apath")?.textContent).toContain("Child 4");
+    expect(rows[5]?.querySelector('.guide.up.end[data-g="6"]')).toBeTruthy();
     expect(rows[5]?.querySelector(".guide.tail")).toBeNull();
   });
 
@@ -788,6 +789,45 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
       ]);
     });
     expect(liveSessionTabKeys()).toEqual(["browser:br-user-1", "browser:br-old", "browser:br-mid", "browser:br-new"]);
+  });
+
+  it("distinguishes native briefs across pages without shortening user titles or accessible names", () => {
+    const parent = makeAgent({ id: "parent", title: "Parent" });
+    const intro = "请并行检查以下模块并分别报告。分工 ";
+    const child = (id: string, title: string, createdAt: number, overrides: Partial<Agent> = {}) =>
+      makeAgent({
+        id,
+        title,
+        parentId: parent.id,
+        createdAt,
+        state: "done",
+        nativeSubagent: { nativeId: id, ownerAgentId: parent.id },
+        ...overrides,
+      });
+    const { container } = renderSidebar([
+      parent,
+      child("one", `${intro}#10。存储`, 1),
+      child("renamed", `${intro}自定义`, 2, { titleSource: "user" }),
+      child("dup1", "Identical assignment", 3),
+      child("dup2", "Identical assignment", 4, { pinned: true }),
+      child("single", "Short", 5),
+      child("two", `${intro}#11。网络`, 6),
+      child("delegated", `${intro}委派`, 7, { nativeSubagent: null }),
+    ]);
+    fireEvent.click(container.querySelector('[data-node="a:parent"] .row-chev')!);
+    const row = (id: string) => container.querySelector(`[data-node="a:${id}"]`);
+    const label = (id: string) => row(id)?.querySelector(".t")?.textContent;
+    expect(label("one")).toBe("#10 存储");
+    expect(row("one")?.getAttribute("aria-label")).toContain(intro);
+    expect(label("renamed")).toBe(`${intro}自定义`);
+    expect(label("dup1")).toBe("1 · Identical assignment");
+    expect(label("dup2")).toBe("2 · Identical assignment");
+    expect(label("single")).toBe("Short");
+    expect(label("delegated")).toBe(`${intro}委派`);
+    expect(row("two")).toBeNull();
+    fireEvent.click(container.querySelector(".sb-subagent-pager")!);
+    expect(label("one")).toBe("#10 存储");
+    expect(label("two")).toBe("#11 网络");
   });
 
   it("pages native siblings in fives without hiding selected, actionable or delegated rows", () => {
