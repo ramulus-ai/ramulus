@@ -3,6 +3,7 @@ import type { StudioOutputCapabilities, StudioProject, StudioRequest } from "@ra
 import { createI18n } from "@ramulus/i18n";
 import { translate } from "@ramulus/i18n/runtime";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider, type T } from "../i18n.tsx";
@@ -299,7 +300,7 @@ it("blocks private markers, missing takes and unsupported GIF encoding, with a l
   expect(screen.getByText(/静音 AAC 音轨/)).toBeTruthy();
 });
 
-it("uses a status read after a lost render response and never creates a second job on reconnect", async () => {
+it.each(["immediate", "later"])("uses one status read after a lost render response on %s reconnect", async (timing) => {
   const state = { agents: [], workspaces: [{ id: "w", name: "Demo" }] };
   let queued = false;
   const studio = vi.fn(async (_workspace: string, input: StudioRequest) => {
@@ -321,11 +322,24 @@ it("uses a status read after a lost render response and never creates a second j
   function Outlet() {
     return useStudioOutlet(api);
   }
+  let sent = false;
+  const reconnect = () => {
+    if (sent || !screen.queryByText(/Connection dropped before confirmation/)) return;
+    sent = true;
+    expect(button("Export MP4").disabled).toBe(true);
+    window.dispatchEvent(new Event("online"));
+  };
   render(
     <I18nProvider i18n={createI18n("en")}>
       <HostProvider store={api.host}>
         <ShellContext.Provider value={api}>
-          <Outlet />
+          {timing === "immediate" ? (
+            <Profiler id="export" onRender={reconnect}>
+              <Outlet />
+            </Profiler>
+          ) : (
+            <Outlet />
+          )}
         </ShellContext.Provider>
       </HostProvider>
     </I18nProvider>,
@@ -333,10 +347,12 @@ it("uses a status read after a lost render response and never creates a second j
   act(() => openStudioDialog(api, "w", null, project.id));
   fireEvent.click(await screen.findByRole("button", { name: "Export settings" }));
   fireEvent.click(button("Export MP4"));
-  await screen.findByText(/Connection dropped before confirmation/);
-  expect(button("Export MP4").disabled).toBe(true);
-  fireEvent(window, new Event("online"));
+  if (timing === "later") {
+    await screen.findByText(/Connection dropped before confirmation/);
+    act(reconnect);
+  }
   await screen.findByText("Checking the final file");
+  expect(sent).toBe(true);
   expect(studio.mock.calls.map(([, input]) => input.action)).toEqual(["list", "render", "get"]);
   expect(studio.mock.calls.at(-1)?.[1]).toEqual({ action: "get", id: project.id });
 });

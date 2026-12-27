@@ -197,6 +197,8 @@ Codex 和 Claude Code 使用 `requiresUserInput` 标记 MCP 的交互确认。�
 
 Codex 将 `thread/goal/get`、`set`（含保留状态的 `edit`）、`clear` 和两种变更通知映射为[会话目标](../../docs/zh-CN/architecture/native-capabilities.md#会话目标)。Pi（`@schovest/pi-goal`）与具备结构化目标状态回传的 ACP 运行时（`grok` 的 `_x.ai/session/update` `goal_updated`、`codebuddy` 的 `goalSnapshotReplay` 与 `session_info_update` `_meta["codebuddy.ai/goal*"]`，以及 `devin` 的 `_meta["cognition.ai/goal"]`）会将原生 `NativeGoal` 快照与按动作声明的 `controls` 投影到工作台，并通过各自 RPC / ACP 原生执行受支持的 `updateGoal` 操作。其余通过 Claude Code 与 ACP 发现的命令式目标（`/goal`、`/autopilot`、Goose `/grind`）沿原生提示词通道发送，各运行时自行定义可用操作与扩展。
 
+Codex 在确认暂停或继续时，可能同时上报旧状态下的用量。若命令执行期间收到的状态更新与回执冲突，适配器会回读一次当前目标。回读期间仍会接收原生回合的启动通知，不会重放命令或额外发送提示。
+
 Pi 从 `get_entries` 的当前分支读取 `@schovest/pi-goal` 状态，并在 Pi 保存新会话文件后才发布会话引用。Claude Code 将已确认的任务工具结果投影为计划。ACP 区分明确的空目录、认证失败与超时。Hermes 1.0.2 网关的编辑器菜单缺少 `/goal` 时，适配器会按已验证的特征补录该入口。
 
 |                     | codex                                                  | claude                                               | opencode                                                               | gemini                                    | pi                              |

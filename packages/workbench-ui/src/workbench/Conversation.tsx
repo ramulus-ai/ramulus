@@ -85,6 +85,7 @@ import { canEnableFullAutopilot, enableFullAutopilot } from "./full-autopilot.ts
 import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
+import { noteLabel } from "./labels.ts";
 import {
   buildAgentAuthMenuItems,
   EMPTY_ACCOUNT_POOLS,
@@ -254,6 +255,7 @@ function collectLocalFindHits(
   matcher: ReturnType<typeof createLocalMatcher>,
   scope: ConversationSearchScope,
   turnIndexById: ReadonlyMap<string, number>,
+  t: ReturnType<typeof useT>,
   out: FindHit[] = [],
 ): FindHit[] {
   const { q, test } = matcher;
@@ -362,7 +364,7 @@ function collectLocalFindHits(
         break;
       }
       case "note": {
-        if (allowMsg && matchesNeedle(e.item.text, q)) {
+        if (allowMsg && matchesNeedle(noteLabel(t, e.item), q)) {
           out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
         }
         break;
@@ -1837,7 +1839,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       }
       return [];
     }
-    return collectLocalFindHits(entries, matcher, findScope, turnIndexById);
+    return collectLocalFindHits(entries, matcher, findScope, turnIndexById, t);
   }, [
     entries,
     findOpen,
@@ -1845,6 +1847,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     matcher,
     remoteFind,
     remoteFindFailed,
+    t,
     trimmedFindQuery,
     turnIndexById,
     useRemoteFind,
@@ -3460,10 +3463,22 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
   const hasPendingNativeFork = Boolean(agent?.pendingNativeFork);
   const forkingTurnId = activeFork?.fromTurnId ?? null;
-  const completedGoal =
-    agent?.nativeGoal?.status === "complete" && agent.nativeGoal.nativeId === (agent.nativeRef?.nativeId ?? null)
-      ? agent.nativeGoal
-      : null;
+  // Hand completion off to the thread only once the matching answer has a footer.
+  // A goal can finish before its reply, after a tool call, or outside the loaded window.
+  const goalReceipt = useMemo(() => {
+    const goal = agent?.nativeGoal;
+    if (goal?.status !== "complete" || goal.nativeId !== agent?.nativeRef?.nativeId) return null;
+    const id = goal.completedTurnId;
+    const turnId = id ? threadConv?.turns.findLast((turn) => turn.id === id || turn.nativeTurnId === id)?.id : null;
+    if (id && !turnId) return null;
+    const answer = entries.findLast(
+      (entry) =>
+        entry.k === "prose" &&
+        entry.foot &&
+        (id ? entry.item.turnId === turnId : !threadConv?.hasNewer && entry.foot.latest),
+    );
+    return answer ? { entryId: answer.id, goal } : null;
+  }, [agent?.nativeGoal, agent?.nativeRef?.nativeId, entries, threadConv?.hasNewer, threadConv?.turns]);
   const meta: ThreadMeta = useMemo(
     () => ({
       unresolvedTurnId: unresolvedRun?.turnId ?? null,
@@ -3481,16 +3496,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       checkpointsByTurn,
       turnBranches,
       nativeTasks,
-      completedGoal,
+      goalReceipt,
     }),
     [
       activeFindEntryId,
       busyReq,
       checkingTurn,
       checkpointsByTurn,
-      completedGoal,
       findMatchEntryIds,
       forkingTurnId,
+      goalReceipt,
       hasPendingNativeFork,
       nativeTasks,
       pendingApprovalCount,
@@ -5436,6 +5451,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           accountProfile={hostProfiles.find((p) => p.id === isolatedProfileId)}
           onCompact={onCompact}
           nativeGoal={agent.nativeGoal ?? null}
+          agentState={agent.state}
+          goalInThread={goalReceipt !== null}
           nativeId={agent.nativeRef?.nativeId ?? null}
           onReview={onReview}
           onFork={onFork}

@@ -2,6 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFile, type FileHandle, mkdir, open, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import type { CodemodeStoreWrites } from "@earendil-works/pi-codemode";
 import {
   type NativeHistoryToolSummary,
   type NativeHistoryTurn,
@@ -35,6 +36,7 @@ export interface StoredSessionHeader {
 
 export interface StoredCompactionRecord {
   type: "compaction";
+  codeState?: CodemodeStoreWrites;
   summary: string;
   keepFromMessageIndex: number;
   timestamp: number;
@@ -182,6 +184,7 @@ function parseSessionLine(line: string, fallbackCreatedAt: number): ParsedSessio
       return {
         type: "compaction",
         summary: obj.summary,
+        ...(obj.codeState ? { codeState: obj.codeState as CodemodeStoreWrites } : {}),
         keepFromMessageIndex: obj.keepFromMessageIndex,
         timestamp: toIntTimestamp(obj.timestamp) ?? fallbackCreatedAt,
         ...(validResumePrefix(obj.prefix, obj.keepFromMessageIndex) ? { prefix: obj.prefix } : {}),
@@ -1016,6 +1019,7 @@ export class EngineSessionStore {
     summary: string,
     keepFromMessageIndex: number,
     timestamp = Date.now(),
+    codeState?: CodemodeStoreWrites,
   ): Promise<void> {
     await mkdir(this.#dir, { recursive: true, mode: 0o700 });
     const filePath = this.#filePath(sessionId);
@@ -1033,6 +1037,7 @@ export class EngineSessionStore {
     const record: StoredCompactionRecord = {
       type: "compaction",
       summary,
+      ...(codeState ? { codeState } : {}),
       keepFromMessageIndex: Math.max(0, Math.trunc(keepFromMessageIndex)),
       timestamp,
       ...(prefix.messageCount === keepFromMessageIndex ? { prefix } : {}),
@@ -1146,13 +1151,14 @@ export class EngineSessionStore {
         role: "user",
         text: `[Compacted context summary]\n${checkpoint.summary}`,
         isCompactionSummary: true,
+        ...(checkpoint.codeState ? { codeState: checkpoint.codeState } : {}),
         timestamp: checkpoint.timestamp,
       });
     }
     return { header, messages, allMessages, maxTurnIndex: deriveMaxTurnIndex(allMessages) };
   }
 
-  async loadActive(sessionId: string) {
+  async loadActive(sessionId: string, options?: { prepareAppend?: boolean }) {
     const filePath = this.#filePath(sessionId);
     let fh: FileHandle | undefined;
     try {
@@ -1195,8 +1201,13 @@ export class EngineSessionStore {
           role: "user",
           text: `[Compacted context summary]\n${actual.summary}`,
           isCompactionSummary: true,
+          ...(actual.codeState ? { codeState: actual.codeState } : {}),
           timestamp: actual.timestamp,
         });
+      }
+      if (options?.prepareAppend && size > 0 && (await readRange(fh, size - 1, 1))[0] !== 10) {
+        await appendFile(filePath, "\n", { mode: 0o600 });
+        this.#metaCache.delete(filePath);
       }
       return { header: state.header, messages, messageCount: state.messageCount, maxTurnIndex: state.maxTurn };
     } catch (error) {

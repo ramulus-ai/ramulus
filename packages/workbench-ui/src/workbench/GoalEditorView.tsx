@@ -9,7 +9,13 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { formatGoalDuration, goalStatusLabelKey, useGoalActions, useLiveGoalSeconds } from "./GoalDock.tsx";
+import {
+  formatGoalDuration,
+  goalStatusLabelKey,
+  useGoalActions,
+  useGoalWaiting,
+  useLiveGoalSeconds,
+} from "./GoalDock.tsx";
 import { agentKey, goalKey } from "./keys.ts";
 import { useNow } from "./use-now.ts";
 import "./goal-editor.css";
@@ -72,7 +78,8 @@ export function GoalEditorView({ agentId, paneId }: { agentId: string; paneId: s
   }, [agentId, api, goal, paneId]);
 
   const relativeNow = useNow(Boolean(goal), 30_000);
-  const liveSeconds = useLiveGoalSeconds(goal, Boolean(goal?.status === "active" && executing));
+  const waiting = useGoalWaiting(goal, agent?.state, live);
+  const liveSeconds = useLiveGoalSeconds(goal, Boolean(goal?.status === "active" && executing && live));
   const dirty = Boolean(goal && draft !== goal.objective);
   const trimmed = draft.trim();
   const canSave = Boolean(
@@ -121,7 +128,7 @@ export function GoalEditorView({ agentId, paneId }: { agentId: string; paneId: s
   const completed = goal.status === "complete";
   const limited = goal.status === "budgetLimited";
   const canToggle = !completed && (active ? canPause : limited ? canBudget : canResume);
-  const statusLabel = t(goalStatusLabelKey(goal.status));
+  const statusLabel = t(waiting ? "goal.waiting" : goalStatusLabelKey(goal.status));
   const elapsed = formatGoalDuration(liveSeconds, locale);
   const n = (v: number) => formatNumber(v, locale);
   const usage = goal.tokenBudget ? `${n(goal.tokensUsed)} / ${n(goal.tokenBudget)}` : n(goal.tokensUsed);
@@ -160,10 +167,10 @@ export function GoalEditorView({ agentId, paneId }: { agentId: string; paneId: s
                 type="button"
                 className="btn sm primary gedit-save"
                 disabled={!canSave}
-                aria-busy={actions.busy || undefined}
+                aria-busy={actions.pending === "edit" || undefined}
                 onClick={() => void handleSave()}
               >
-                {actions.busy ? <span className="spin" /> : null}
+                {actions.pending === "edit" ? <span className="spin" /> : null}
                 <span>{t("common.save")}</span>
               </button>
             </>

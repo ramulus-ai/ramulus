@@ -11,7 +11,48 @@
 
 保留的 `ask_user` 工具支持逐题和整组跳过。跳过整组时返回非错误的工具结果。取消回合仍沿用原有中断流程。
 
-提供 Host 采纳快照时，只有启用 `ramulus-genui` 才会提示使用可视化并公布 `create_genui` 工具。未传快照的独立调用保持原有默认行为。
+可视化工具需要发布回调或会话令牌。调用方提供 Library 快照时，快照还须包含已启用的内置 `ramulus-genui` 技能。
+
+## Code Mode
+
+引擎默认只向模型发送一个工具定义 `codemode`。脚本可以调用 `tools.ask_user`、`tools.update_plan`、`tools.spawn_subagent`，有可用技能时还可以调用 `tools.load_skill`。文件、命令、Python、网络、图片和 MCP 工具使用同一入口。子 Agent 也通过这个入口调用各自权限范围内的工具。在适配器上设置 `toolMode: "direct"` 可沿用原来的平铺工具接口。
+
+工具的 `code` 参数接收 JavaScript 异步函数体。用 `return await api("read")` 查看签名，用 `return await api({ query: "search" })` 搜索工具。这段脚本只向模型返回包名和依赖数量。
+
+```js
+const manifest = JSON.parse(await tools.read({ path: "package.json" }));
+return { name: manifest.name, dependencies: Object.keys(manifest.dependencies ?? {}).length };
+```
+
+- Pi 的 `read`、`write`、`edit`、`bash`、`grep`、`find` 和 `ls` 映射到对应的引擎工具，也可继续使用原名。`read` 返回不带行号的文本或图片块，`bash` 返回 `{ output, exit_code }`，MCP 结果包含 `content`、`structuredContent` 和 `isError`。用 `image(block)` 展示图片。
+- Pi 的 QuickJS 工作线程无法直接使用 Node、文件系统或网络。每次嵌套调用都经过会话的工具筛选、权限、审批和钩子。工具事件报告嵌套进度、位置和文件差异。请等待所有调用结束。独立读取最多四路并发，写入按顺序执行。脚本失败不会撤销已完成的操作。重试前请检查中断操作的实际结果。
+- 每段脚本有 32 MiB 虚拟机内存，最多调用工具 64 次、查询工具 64 次。默认时限 120 秒，最长 300 秒。可在首行写入 Pi 的 `// @options: {"timeout_ms":30000,"max_output_tokens":2000}` 调低默认的 32,000 字符输出预算。
+- 每次更新计划都会立即发出 `plan.updated` 事件。使用 `return await tools.ask_user({ questions: [{ prompt: "选择哪个文件？" }] })` 将回答传回模型。等待回答和子 Agent 的时间计入脚本时限。脚本结束时会取消尚未完成的请求。
+- 用 `store(key, value)` 和 `load(key)` 共享小型 JSON 数据。压缩上下文后，可用 `await storedKeys()` 查看之前脚本保存的键名。用 `store(key, undefined)` 删除，最多保留 128 个键。仅在脚本成功后提交更改，子任务各自隔离。
+- 适配器默认使用 `codeModeStore: "memory"`，恢复或分叉会话时从空存储开始。设置 `codeModeStore: "session"` 可将最多 64 KiB 的 JSON 写入本地会话日志。同一工作区内恢复或分叉会话时，会还原所选轮次的状态，压缩上下文后仍可恢复。只有脚本主动输出的存储内容才会进入模型请求。删除后旧值仍会留在日志中，请勿持久化凭据或敏感输入。脚本源码和主动输出的内容始终属于会话记录。
+
+## 复用 Pi 配置
+
+Pi 导入须显式启用，仅读取原配置。传入 `pi: {}` 会使用 `PI_CODING_AGENT_DIR` 或默认的 `~/.pi/agent`，也可用 `agentDir` 指定目录。用 `loadPiProfile(cwd, pi)` 可预览资源，预览期间不会启动服务器或执行扩展。
+
+```ts
+import { createEngineAdapter, loadPiProfile } from "@ramulus/engine";
+
+const pi = { agentDir };
+const profile = await loadPiProfile(cwd, pi);
+const adapter = createEngineAdapter({ dataDir, pi });
+const session = await adapter.start({ cwd, permissionMode: "ask", model: null, effort: null });
+```
+
+- Pi SDK 解析设置、已启用的技能、提示词模板和已安装包中的资源，跳过缺失的包。可查看 `profile.diagnostics`、`profile.commands` 和 `profile.extensions`。只有当 `trustedProject` 解析后与当前工作区完全一致时才读取项目 `.pi` 资源。请先审查该项目的配置和资源。引擎原有的工作区 `AGENTS.md` 加载逻辑独立生效。
+- `settings.json` 提供默认供应商、模型、思考级别、`defaultTools` 工具选择和技能命令偏好。显式模型设置及已有的同名供应商、技能和服务器优先。`SYSTEM.md` 替换基础角色，全局指令和 `APPEND_SYSTEM.md` 追加到提示词。技能以精简目录呈现，支持加载 `references/` 下大小和数量受限的 Markdown 参考文件。用 `/skill:name` 显式调用技能，用 `/template "第一个参数" 第二个参数` 调用模板。模板支持位置参数、全部参数、默认值和切片替换。
+- 在 Pi 设置中调整 `codemode.inlineBudget` 可在初始提示词中展示更多工具声明。默认预算为零。`read` 可用时始终展示其签名。Pi 的 `defaultTools` 会保留会话控制能力，模型可直接调用的工具由适配器的 `toolMode` 决定。用 `await api("docs")` 查询 MCP 服务器的工具，用 `await describeNamespace("mcp__docs")` 获取完整的服务器指令。
+- `profile.configuredProviders` 列出已配置的供应商 ID，包括缺少凭据或可用路由的供应商。显式选择不可用的供应商时，引擎会报错，避免把对话发往其他网关。
+- 在 `profile.models` 中查看支持的聊天模型。Pi SDK 将内建模型目录与用户目录的 `models.json` 合并，支持按模型设置 API 地址、请求头、用量上限和 `modelOverrides`。支持 `openai-completions`、`openai-responses`、`anthropic-messages` 和 `google-generative-ai`。Responses 和自定义 OpenAI 兼容设置使用 Pi 的流式适配器。混合路由、按模型设置请求头以及 Responses 使用配置中的模型目录进行探测。目录中存在模型并不代表已验证网络连通性。
+- 若默认供应商是 `openai`、`anthropic`、`google`、`deepseek`、`groq`、`openrouter` 或 `xai`，没有模型配置文件时也能使用对应的 API 密钥环境变量。Google 使用 `GEMINI_API_KEY`。自定义地址若需要认证，请显式配置凭据。密钥和请求头支持字面量及 `$API_KEY` 等环境变量引用。排除取密命令和 Ramulus 凭据引用。Pi 的 OAuth、`auth.json`、供应商扩展和其他 API 仍由 Pi 管理。已有引擎供应商可通过 `resolveProviders` 提供。Pi 默认供应商不可用时需显式选择模型。
+- 设置 `allowMcpServers: ["docs"]`，可在会话启动时连接已审查的 `mcp.json` 条目。引擎支持标准输入输出和流式 HTTP，排除隐藏工具。标准输入输出服务的变量使用环境变量引用。暂不支持自定义运行目录、取密命令和 OAuth。受信任项目可以替换已允许的服务器定义，启用前请核对其命令和地址。
+- 从 `profile.extensions` 中选取并审查文件绝对路径，在 `pi` 中传入 `native: { extensions: [reviewedFile], allow: ["lookup"] }`。可写会话会启动独立的 Node 工作线程，使用内存中的 Pi 会话和受限的环境变量，只加载选定的文件。在 Code Mode 中调用 `await tools.pi__lookup(args)`，Pi 会校验参数并运行工具钩子。关闭会话或切换为只读时，引擎会停止工作线程。**请仅加载受信任的代码。** 注册和启动发生在单次工具审批之前，工作线程能在 QuickJS 沙箱外使用原生 Node 能力。
+- 若要复用同一工作区的 Pi `ExtensionToolContext`，传入 `native: { context: ctx, allow: ["lookup"] }`，由调用方管理其生命周期。两种方式都通过 `ctx.executeTool` 调用并支持取消，只读会话均禁用原生工具。当前接入范围为扩展工具，Pi 界面、命令和供应商插件仍需原生运行时。
 
 ## 能力
 

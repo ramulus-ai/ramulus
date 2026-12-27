@@ -37,11 +37,17 @@ import { CommandLine, HostPicker, PageHead } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
 import { AcpRegistrySheet } from "./AcpRegistrySheet.tsx";
 import { AgentActionPill, freshManagedVersion } from "./AgentActionPill.tsx";
-import { AgentSoftwareMeta, AgentTransferInline, softwareProvenanceLabel } from "./AgentSoftware.tsx";
+import { AgentSoftwareMeta, AgentTransferInline, AgentUpdateAll, softwareProvenanceLabel } from "./AgentSoftware.tsx";
 import { openAuthWizard } from "./AuthWizard.tsx";
 import { openCustomAcpWizard } from "./CustomAcpWizard.tsx";
 import { statusChip } from "./readiness.ts";
-import { canManageAgentAuth, canManageAgentSoftware, softwareBusy, useAgentSoftware } from "./use-agent-software.ts";
+import {
+  canManageAgentAuth,
+  canManageAgentSoftware,
+  softwareBusy,
+  summarizeUpdateBatch,
+  useAgentSoftware,
+} from "./use-agent-software.ts";
 import { useWebStepUpStatus } from "./use-step-up.ts";
 
 const CAPS: [keyof ExecutorInfo["capabilities"], MessageKey][] = [
@@ -485,6 +491,7 @@ export function AgentsPage({
     const available: ExecutorInfo[] = [];
     const ready: ExecutorInfo[] = [];
     const updatable: ExecutorInfo[] = [];
+    const updateTargets: AgentSoftwareStatus[] = [];
     const needsLogin: ExecutorInfo[] = [];
     const errored: ExecutorInfo[] = [];
     const custom: ExecutorInfo[] = [];
@@ -496,7 +503,10 @@ export function AgentsPage({
       if (isInst) {
         installed.push(e);
         if (e.readiness.status === "ready" || e.readiness.status === "partial") ready.push(e);
-        if (st?.updateAvailable && st.canUpdate && canSoftware) updatable.push(e);
+        if (st?.updateAvailable && st.canUpdate && canSoftware) {
+          updatable.push(e);
+          if (!softwareBusy(st) && st.phase !== "queued_until_idle") updateTargets.push(st);
+        }
         if (e.readiness.status === "needs-login") needsLogin.push(e);
         if (e.readiness.status === "error" || (st && (software.errors[st.executor] ?? st.error))) {
           errored.push(e);
@@ -509,7 +519,7 @@ export function AgentsPage({
       }
     }
 
-    return { installed, available, ready, updatable, needsLogin, errored, custom };
+    return { installed, available, ready, updatable, updateTargets, needsLogin, errored, custom };
   }, [allExternal, softwareByExecutor, canSoftware, software.errors]);
 
   const filterPills = useMemo(() => {
@@ -600,7 +610,9 @@ export function AgentsPage({
   const hasRegistry = Boolean(targetClient.acpRegistry);
   const hasCustom = Boolean(canSoftware && targetClient.customAgents);
   const hasBothAddOptions = hasRegistry && hasCustom;
-  const showStatusStrip = filterPills.length > 0 || (classified.updatable.length > 0 && canSoftware);
+  const batch = summarizeUpdateBatch(software.batch, softwareByExecutor);
+  const showStatusStrip = filterPills.length > 0 || batch !== null;
+  const updateCount = classified.updateTargets.length || (!batch ? classified.updatable.length : 0);
 
   const setupMessage = (e: ExecutorInfo) => {
     if (e.manifest?.tier !== "custom" && e.readiness.status === "needs-login") {
@@ -1491,7 +1503,7 @@ export function AgentsPage({
             <button
               type="button"
               className="btn sm"
-              disabled={software.checkingAll || !connected}
+              disabled={software.checkingAll || batch?.busy || !connected}
               onClick={() => void software.checkAll()}
             >
               <Icon
@@ -1600,18 +1612,13 @@ export function AgentsPage({
             <span />
           )}
 
-          {classified.updatable.length > 0 && canSoftware ? (
-            <button
-              type="button"
-              className="btn xs primary ag-update-all-btn"
-              disabled={software.updatingAll || !connected}
-              onClick={() => void software.updateAll()}
-            >
-              <Icon name="sparkles" cls="xs" />
-              {software.updatingAll
-                ? t("agents.store.updatingAll")
-                : `${t("agents.store.updateAll")} (${classified.updatable.length})`}
-            </button>
+          {canSoftware && (classified.updatable.length > 0 || batch) ? (
+            <AgentUpdateAll
+              batch={batch}
+              count={updateCount}
+              disabled={!connected || software.checkingAll || !classified.updateTargets.length}
+              onUpdate={() => void software.updateAll(classified.updateTargets)}
+            />
           ) : null}
         </div>
       ) : null}

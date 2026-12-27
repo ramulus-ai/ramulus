@@ -1035,10 +1035,21 @@ onFrames((frame) => {
         notify("thread/goal/cleared", { threadId: "another" });
         return reply({ goal: stale });
       }
+      // The resumed turn starts during reconciliation, before any status echo.
+      if (process.env.FAKE_GOAL_PROGRESS_FIRST && goal?.status === "active" && !activeTurn) {
+        activeTurn = `turn-${++turnN}`;
+        notify("turn/started", { threadId, turn: turnObj(activeTurn, "inProgress") });
+        complete(activeTurn, "completed");
+      }
       return reply({ goal });
     }
     case "thread/goal/set": {
       if (process.env.FAKE_GOAL_DELAYED_ECHO && goal) notify("thread/goal/updated", { threadId, goal });
+      const progressFirst = process.env.FAKE_GOAL_PROGRESS_FIRST && goal && !params.objective;
+      if (progressFirst) {
+        goal = { ...goal, timeUsedSeconds: goal.timeUsedSeconds + 1 };
+        notify("thread/goal/updated", { threadId, goal });
+      }
       goal = { tokensUsed: 0, timeUsedSeconds: 0, tokenBudget: null, ...goal, ...params };
       if (process.env.FAKE_GOAL_PUSH_FIRST) notify("thread/goal/updated", { threadId, goal });
       if (process.env.FAKE_GOAL_INVALID) return reply({ goal: { ...goal, tokensUsed: -1 } });
@@ -1053,6 +1064,7 @@ onFrames((frame) => {
         return;
       }
       reply({ goal });
+      if (progressFirst) return;
       if (!process.env.FAKE_GOAL_DELAYED_ECHO) notify("thread/goal/updated", { threadId, goal });
       if (params.status === "active" && !activeTurn) {
         activeTurn = `turn-${++turnN}`;

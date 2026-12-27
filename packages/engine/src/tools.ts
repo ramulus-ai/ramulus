@@ -12,13 +12,14 @@ import {
   GenuiSurfaceMeta as GenuiSurfaceMetaSchema,
   type Location,
   lintGenuiHtml,
+  type NestedToolCall,
   type PermissionMode,
   type PlanEntry,
   type ResolvedAttachment,
   Routes,
   type ToolKind,
 } from "@ramulus/core";
-import type { McpClientPool, McpContentBlock } from "@ramulus/mcp-client";
+import type { McpClientPool } from "@ramulus/mcp-client";
 import { COMPUTER_ACTION_TOOL_NAME, executeComputerAction, isComputerActionReadOnlyArgs } from "./computer-tool.ts";
 import { type GeneratedImageSize, generateProviderImage } from "./providers.ts";
 import { runPythonScript } from "./python-tool.ts";
@@ -57,6 +58,9 @@ const SHELL_CHAIN_RE = /[;&|`\n\r]|\$\(|>\s*\/|<\(/;
 
 export interface BuiltinToolResult {
   output: string;
+  codeState?: import("@earendil-works/pi-codemode").CodemodeStoreWrites;
+  nestedCalls?: NestedToolCall[];
+  structuredContent?: unknown;
   isError: boolean;
   exitCode: number | null;
   diffs: FileDiff[] | null;
@@ -574,6 +578,7 @@ export function engineToolKind(name: string): ToolKind {
       return "fetch";
     case "run_command":
     case "run_python":
+    case "codemode":
     case COMPUTER_ACTION_TOOL_NAME:
       return "execute";
     case "spawn_subagent":
@@ -658,6 +663,7 @@ function extractPathArgs(name: string, args: Record<string, unknown>): string[] 
 }
 
 const READ_ONLY_ALLOWED_TOOLS = new Set([
+  "codemode",
   "read_file",
   "read_image",
   "list_files",
@@ -695,6 +701,7 @@ export function toolRequiresPermission(
     return mode === "read-only" || mode === "ask";
   }
   if (
+    name === "codemode" ||
     name === "update_plan" ||
     name === "spawn_subagent" ||
     name === "ask_user" ||
@@ -849,12 +856,14 @@ function checkSensitiveGuard(
   return null;
 }
 
-function truncateToolText(text: string, maxChars = MAX_TOOL_OUTPUT_CHARS): string {
+export function truncateToolText(text: string, maxChars = MAX_TOOL_OUTPUT_CHARS): string {
   if (text.length <= maxChars) return text;
   return `${text.slice(0, maxChars)}\n[... output truncated: showing ${maxChars} of ${text.length} chars]`;
 }
 
-function extractMcpImages(content: readonly McpContentBlock[]): EngineImagePart[] {
+export function extractToolImages(
+  content: readonly { type: string; data?: unknown; mimeType?: unknown }[],
+): EngineImagePart[] {
   const images: EngineImagePart[] = [];
   for (const block of content) {
     if (images.length >= MAX_MCP_IMAGES_PER_CALL) break;
@@ -1507,13 +1516,14 @@ export async function executeEngineTool(
 
   if (options.mcpPool.hasTool(name)) {
     const res = await options.mcpPool.callTool(name, args, options.signal);
-    const images = extractMcpImages(res.content);
+    const images = extractToolImages(res.content);
     const rawText =
       res.text ||
       (res.structuredContent !== undefined ? JSON.stringify(res.structuredContent, null, 2) : "") ||
       (images.length > 0 ? `[Returned ${images.length} image(s)]` : "(empty response)");
     return {
       output: truncateToolText(rawText),
+      structuredContent: { content: res.content, structuredContent: res.structuredContent, isError: res.isError },
       isError: res.isError,
       exitCode: null,
       diffs: null,
@@ -1526,6 +1536,24 @@ export async function executeEngineTool(
   const sessionId = options.sessionId ?? "";
 
   try {
+    options.signal.throwIfAborted();
+    if (name !== COMPUTER_ACTION_TOOL_NAME) {
+      for (const key of ["path", "source", "destination", "output_path", "cwd"]) {
+        if (args[key] !== undefined && typeof args[key] !== "string")
+          throw new Error(`${name} requires a string for ${key}.`);
+      }
+    }
+    if (name === "write_file" && typeof args.content !== "string")
+      throw new Error("write_file requires string content.");
+    if (name === "edit_file") {
+      const edits = args.edits === undefined ? [args] : args.edits;
+      if (
+        !Array.isArray(edits) ||
+        !edits.length ||
+        edits.some((item) => typeof item?.old_text !== "string" || typeof item.new_text !== "string")
+      )
+        throw new Error("edit_file requires old_text and new_text for every replacement.");
+    }
     switch (name) {
       case "read_file": {
         const rawTarget = resolve(options.cwd, String(args.path ?? ""));
@@ -1730,7 +1758,7 @@ export async function executeEngineTool(
         const denied = checkSensitiveGuard(rawTarget, canonicalTarget, mode, options.env);
         if (denied) return denied;
 
-        const content = String(args.content ?? "");
+        const content = String(args.content);
         const prev = await readFile(canonicalTarget, "utf8").catch(() => null);
         await mkdir(dirname(canonicalTarget), { recursive: true });
         await options.onBeforeMutateFile?.(displayTarget, { cwd: options.cwd, sessionId });
