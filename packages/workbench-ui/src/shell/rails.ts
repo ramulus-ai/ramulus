@@ -28,6 +28,7 @@ export function buildRowRails({
   childrenContainActive,
   ancestors,
   isRow = true,
+  columnLimit = TREE_CAP,
 }: {
   d: number;
   hasNextSibling: boolean;
@@ -37,18 +38,19 @@ export function buildRowRails({
   childrenContainActive: boolean;
   ancestors: readonly AncestorGuide[];
   isRow?: boolean;
+  columnLimit?: number;
 }): Rail[] {
   const out: Rail[] = [];
   const expanded = isRow && hasExpandedChildren;
   if (d >= 2) {
-    const own = Math.min(d, TREE_CAP);
-    const sharedColumn = expanded && own === TREE_CAP;
+    const own = Math.min(d, columnLimit);
+    const sharedColumn = expanded && own === columnLimit;
     const thru = new Map<number, boolean>();
     let down = hasNextSibling || sharedColumn;
     let upPath = isSelfOnPath || isAboveActiveSibling;
     let downPath = isAboveActiveSibling || (sharedColumn && childrenContainActive);
     for (const anc of ancestors) {
-      const c = Math.min(anc.g, TREE_CAP);
+      const c = Math.min(anc.g, columnLimit);
       if (c === own) {
         down = true;
         upPath ||= anc.path;
@@ -62,7 +64,7 @@ export function buildRowRails({
     out.push({ cls: `guide up${down ? "" : " end"}`, g: own, path: upPath });
     if (down) out.push({ cls: "guide tail", g: own, path: downPath });
   }
-  if (d >= 1 && d < TREE_CAP && expanded) {
+  if (d >= 1 && d < columnLimit && expanded) {
     out.push({ cls: "guide stem", g: d + 1, path: childrenContainActive });
   }
   return out;

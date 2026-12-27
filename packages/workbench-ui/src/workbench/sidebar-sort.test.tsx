@@ -323,6 +323,19 @@ describe("Workbench sidebar connectors", () => {
     expect(list.scrollTop).toBe(360);
   });
 
+  it("starts each thread's rails at its own icon without continuing a trunk between roots", () => {
+    const { container, ui } = renderSidebar([
+      makeAgent({ id: "root", title: "First", updatedAt: 300 }),
+      makeAgent({ id: "child", title: "Child", parentId: "root", updatedAt: 200 }),
+      makeAgent({ id: "other", title: "Second", updatedAt: 100 }),
+    ]);
+    act(() => chooseWorkbenchView(ui, "threads"));
+    fireEvent.click(container.querySelector('[data-node="a:root"] .row-chev')!);
+    const child = container.querySelector('[data-node="a:child"]');
+    expect(child?.querySelector('.elbow.end[data-g="2"]')).toBeTruthy();
+    expect(child?.querySelector('.guide[data-g="1"]')).toBeNull();
+  });
+
   it("continues the last visible column through deep agents and stops at the leaf", () => {
     const agents = Array.from({ length: 6 }, (_, i) =>
       makeAgent({ id: `child-${i}`, title: `Child ${i}`, parentId: i ? `child-${i - 1}` : null }),
