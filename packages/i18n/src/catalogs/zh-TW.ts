@@ -4390,6 +4390,8 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "在對話旁開啟檔案、差異和相關內容，重複使用旁側窗格。手動分割保留原佈局。",
   "set.general.openModeTabSub": "在目前窗格中開啟分頁；僅在手動觸發時才分割版面。",
   "set.general.conversation": "對話",
+  "set.general.collapseCompletedWork": "完成後收合工作過程",
+  "set.general.collapseCompletedWorkSub": "將進度更新和執行步驟彙整在最終回覆上方，點一下即可展開。",
   "set.general.closeTabsOnArchive": "封存時關閉對話分頁",
   "set.general.closeTabsOnArchiveSub": "已封存的對話可從歷史中重新開啟。",
   "set.general.busy": "Agent 執行中傳送訊息",

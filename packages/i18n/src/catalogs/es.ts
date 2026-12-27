@@ -4639,6 +4639,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.general.openModeTabSub":
     "Abre las pestañas en el panel actual; solo divide la vista cuando se activa manualmente.",
   "set.general.conversation": "Conversación",
+  "set.general.collapseCompletedWork": "Contraer los pasos al terminar",
+  "set.general.collapseCompletedWorkSub":
+    "Agrupa los avances y los pasos en un resumen desplegable sobre la respuesta final.",
   "set.general.closeTabsOnArchive": "Cerrar pestañas de conversación al archivar",
   "set.general.closeTabsOnArchiveSub": "Vuelve a abrir las conversaciones archivadas desde Historial.",
   "set.general.busy": "Envío mientras un Agente está en ejecución",

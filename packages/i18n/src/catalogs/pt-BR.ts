@@ -4615,6 +4615,9 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "Reutilize o painel ao lado da conversa para arquivos e diferenças. As divisões manuais são mantidas.",
   "set.general.openModeTabSub": "Abre abas no painel atual; divide apenas quando acionado manualmente.",
   "set.general.conversation": "Conversa",
+  "set.general.collapseCompletedWork": "Recolher as etapas ao concluir",
+  "set.general.collapseCompletedWorkSub":
+    "Agrupa o progresso e as etapas em um resumo expansível acima da resposta final.",
   "set.general.closeTabsOnArchive": "Fechar abas da conversa ao arquivar",
   "set.general.closeTabsOnArchiveSub": "Reabra conversas arquivadas no Histórico.",
   "set.general.busy": "Envio enquanto um Agente está em execução",

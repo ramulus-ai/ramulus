@@ -4544,6 +4544,9 @@ export const en: Record<keyof typeof zhCN, string> = {
     "Open files, diffs and related items beside the conversation. Reuse that pane and preserve manual splits.",
   "set.general.openModeTabSub": "Opens tabs in the current pane; splits only when triggered manually.",
   "set.general.conversation": "Conversation",
+  "set.general.collapseCompletedWork": "Collapse work after completion",
+  "set.general.collapseCompletedWorkSub":
+    "Group progress updates and steps into one expandable summary above the final reply.",
   "set.general.closeTabsOnArchive": "Close conversation tabs on archive",
   "set.general.closeTabsOnArchiveSub": "Reopen archived conversations from History.",
   "set.general.busy": "Sending while an Agent runs",

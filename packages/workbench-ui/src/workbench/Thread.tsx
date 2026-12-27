@@ -1,6 +1,6 @@
 // Conversation entries: user · prose · think · tool · process · plan · approval · question · fail · note ·
 // unknownTurn · live — a unified 2-level model where contiguous reasoning/tool runs of 2+ steps share one
-// chronological ProcessGroup, expanded for live work and folded when opening history.
+// chronological ProcessGroup, collapsed by default throughout the turn.
 
 import {
   type Agent,
@@ -459,35 +459,30 @@ function Elapsed({ since, cls }: { since: number; cls: string }) {
 /** A saved turn keeps its own disclosure and speech state, separate from the live tab. */
 const SnapshotContext = createContext<{ hostScopeId: string | undefined } | null>(null);
 
-/** Granular disclosure subscription: toggling one item re-renders ONLY that single item. */
-function useThreadOpen(agentId: string, id: string, dflt = false): [boolean, () => void] {
-  const snapshot = useContext(SnapshotContext);
-  const [stored, setStored] = useThreadOpenState(snapshot ? null : `thread:${agentId}:${id}`);
-  const open = stored ?? dflt;
-  const toggle = useCallback(() => setStored(!open), [open, setStored]);
-  return [open, toggle];
+function threadOpenKey(agentId: string, id: string) {
+  return `thread:${agentId}:${id}`;
 }
 
 /** Disclosure state that synchronously auto-expands when an active find hit lands inside without mutating stored prefs. */
 function useFindAwareOpen(
   agentId: string,
   id: string,
-  dflt: boolean,
   autoExpandKey: string | null | undefined,
 ): [boolean, () => void] {
-  const [storedOpen, toggleStored] = useThreadOpen(agentId, id, dflt);
+  const snapshot = useContext(SnapshotContext);
+  const [storedOpen, setStored] = useThreadOpenState(snapshot ? null : threadOpenKey(agentId, id));
   const [suppressedKey, setSuppressedKey] = useState<string | null>(null);
   const effectiveKey = autoExpandKey ?? null;
   const autoOpen = effectiveKey !== null && suppressedKey !== effectiveKey;
-  const open = storedOpen || autoOpen;
+  const open = !!storedOpen || autoOpen;
   const toggle = useCallback(() => {
     if (autoOpen && !storedOpen) {
       setSuppressedKey(effectiveKey);
       return;
     }
     if (suppressedKey !== null) setSuppressedKey(null);
-    toggleStored();
-  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, toggleStored]);
+    setStored(!storedOpen);
+  }, [autoOpen, effectiveKey, storedOpen, suppressedKey, setStored]);
   return [open, toggle];
 }
 
@@ -1285,12 +1280,7 @@ const DiffRow = memo(function DiffRow({
 }) {
   const t = useT();
   const workspaces = actions.workspaces;
-  const [open, toggle] = useFindAwareOpen(
-    actions.agent.id,
-    `diff:${itemId}:${diff.path}:${diffIndex}`,
-    false,
-    autoExpandKey,
-  );
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `diff:${itemId}:${diff.path}:${diffIndex}`, autoExpandKey);
   const { triggerProps: diffHoverProps } = useHoverCard({
     key: `diff-peek:${itemId}:${diffIndex}`,
     disabled: open || !toolItem,
@@ -1621,7 +1611,7 @@ const ToolRowBody = memo(function ToolRowBody({
   const workspaces = actions.workspaces;
   const running = item.status === "running";
   const failed = item.status === "failed";
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `tool:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `tool:${item.id}`, autoExpandKey);
   const [fullOut, setFullOut] = useState<{ text: string; offset: number; hasMore: boolean; loading: boolean } | null>(
     null,
   );
@@ -2007,7 +1997,7 @@ const ThinkBody = memo(function ThinkBody({
   autoExpandKey,
 }: ThinkProps & { item: ThinkEntryLike["item"] }) {
   const t = useT();
-  const [o, toggle] = useFindAwareOpen(actions.agent.id, `think:${e.id}`, false, autoExpandKey);
+  const [o, toggle] = useFindAwareOpen(actions.agent.id, `think:${e.id}`, autoExpandKey);
   const live = item.streaming;
   const preview = live ? textExcerpt(item.text) : e.preview;
   const livePeek = useMemo(() => {
@@ -2208,17 +2198,35 @@ function ProcessSteps({
   steps,
   actions,
   meta,
-  seenSteps,
   active,
   open,
 }: {
   steps: readonly ProcessStep[];
   actions: ThreadActions;
   meta: ThreadMeta;
-  seenSteps: ReadonlySet<string> | null;
   active: boolean;
   open: boolean;
 }) {
+  // Only animate steps that arrive while the reader has the group open.
+  const [seenSteps, setSeenSteps] = useState(() => new Set(active ? steps.map((step) => step.id) : []));
+  const streamHidden = useStreamHidden(active);
+  const wasHidden = useRef(streamHidden);
+  const catchingUp = streamHidden || wasHidden.current;
+  const unseenStepIds = useMemo(
+    () => (active ? steps.filter((s) => !seenSteps.has(s.id)).map((s) => s.id) : []),
+    [active, steps, seenSteps],
+  );
+  useEffect(() => {
+    wasHidden.current = streamHidden;
+    if (unseenStepIds.length === 0) return;
+    const remember = () => setSeenSteps((seen) => new Set([...seen, ...unseenStepIds]));
+    if (catchingUp) {
+      remember();
+      return;
+    }
+    const timer = setTimeout(remember, 320);
+    return () => clearTimeout(timer);
+  }, [catchingUp, streamHidden, unseenStepIds]);
   const tasks = meta.nativeTasks;
   const api = useShell();
   const hidden = useTabHidden();
@@ -2227,7 +2235,7 @@ function ProcessSteps({
   return (
     <div className="act-body proc-body">
       {steps.map((step) => {
-        const isFresh = seenSteps !== null && !seenSteps.has(step.id);
+        const isFresh = active && !catchingUp && !seenSteps.has(step.id);
         const findState = itemFindState(step.id, meta);
         const autoExpandKey = itemAutoExpandKey(step.id, meta);
         if (step.k === "tool") {
@@ -2263,8 +2271,27 @@ function ProcessSteps({
             </DeferredTool>
           );
         }
+        if (step.k === "prose") {
+          return (
+            <ProseEntry
+              key={step.id}
+              e={step}
+              actions={actions}
+              fresh={false}
+              canRestore={false}
+              findState={findState}
+            />
+          );
+        }
         return step.k === "plan" ? (
-          <Plan key={step.id} item={step.item} fresh={isFresh} findState={findState} nested />
+          <Plan
+            key={step.id}
+            item={step.item}
+            fresh={isFresh}
+            findState={findState}
+            autoExpandKey={autoExpandKey}
+            nested
+          />
         ) : (
           <Think
             key={step.id}
@@ -2297,81 +2324,7 @@ function ProcessGroup({
   autoExpandKey?: string | null | undefined;
 }) {
   const t = useT();
-  const api = useShell();
-  // An idle gap is still active. Only inspect explicit child choices when the
-  // segment ends, so an open output or diff survives the incoming reply.
-  const [wasActive, setWasActive] = useState(e.active);
-  const [keepOpen, setKeepOpen] = useState(false);
-  const [autoFold, setAutoFold] = useState(false);
-  if (wasActive !== e.active) {
-    setWasActive(e.active);
-    setAutoFold(!e.active);
-    const choices = api.ui.getState().open;
-    const prefix = `thread:${actions.agent.id}:`;
-    // A reader halfway through a long trace would lose the entire reading
-    // anchor if completion removed those rows underneath them.
-    const bookmark = readScrollMemory(actions.agent.id);
-    const reading = !bookmark?.pinned && bookmark?.anchor?.entryId;
-    setKeepOpen(
-      !e.active &&
-        e.steps.some((step) => {
-          if (step.id === reading) return true;
-          if (step.k === "plan") return false;
-          if (choices[`${prefix}${step.k}:${step.id}`]) return true;
-          return (
-            step.k === "tool" &&
-            step.item.diffs.length > 0 &&
-            groupDiffsByPath(step.item.diffs).some((diff, i) => choices[`${prefix}diff:${step.id}:${diff.path}:${i}`])
-          );
-        }),
-    );
-  }
-  const [open, toggle] = useFindAwareOpen(
-    actions.agent.id,
-    e.id,
-    (e.active && !e.computerLive) || keepOpen,
-    autoExpandKey,
-  );
-  if (open && autoFold) setAutoFold(false);
-
-  // Track which step IDs existed on first sight so newly spawned steps glide in once,
-  // then retire into `seenSteps` so virtualizer remounts never replay entrance animations.
-  const seenStepsRef = useRef<Set<string> | null>(null);
-  if (e.active && seenStepsRef.current === null) {
-    // When a single row becomes a group, keep that first row visible and
-    // let the second arrive like any later step. History mounts stay still.
-    const promoting = fresh && e.steps.length === 2;
-    seenStepsRef.current = new Set((promoting ? e.steps.slice(0, 1) : e.steps).map((s) => s.id));
-  }
-  const seenSteps = e.active ? seenStepsRef.current : null;
-  const hidden = useStreamHidden(e.active);
-  const wasHidden = useRef(hidden);
-  const catchingUp = hidden || wasHidden.current;
-  const unseenStepIds = useMemo(
-    () => (seenSteps ? e.steps.filter((s) => !seenSteps.has(s.id)).map((s) => s.id) : []),
-    [e.steps, seenSteps],
-  );
-  const [, setSeenStepsEpoch] = useState(0);
-  useEffect(() => {
-    wasHidden.current = hidden;
-    if (!seenSteps || unseenStepIds.length === 0) return;
-    if (catchingUp) {
-      for (const id of unseenStepIds) seenSteps.add(id);
-      return;
-    }
-    const timer = setTimeout(() => {
-      let added = false;
-      for (const id of unseenStepIds) {
-        if (!seenSteps.has(id)) {
-          seenSteps.add(id);
-          added = true;
-        }
-      }
-      if (added) setSeenStepsEpoch((v) => v + 1);
-    }, 320);
-    return () => clearTimeout(timer);
-  }, [catchingUp, hidden, seenSteps, unseenStepIds]);
-
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, e.id, autoExpandKey);
   const tasks = meta.nativeTasks;
   const hiddenTasks = !open && tasks ? e.steps.reduce((count, step) => count + (tasks.byItem.get(step.id) ?? 0), 0) : 0;
   const archivedPlan = useMemo(() => {
@@ -2387,7 +2340,7 @@ function ProcessGroup({
         return p.total > 0 ? t("plan.summary", { done: p.done, total: p.total }) : "";
       })()
     : "";
-  const isPureReasoning = e.stats.stepCount === 0 && !archivedPlan;
+  const isPureReasoning = e.reasoningCount === e.steps.length;
   const countsDigest = formatWorkCounts(t, e.stats);
   const workDigest = [countsDigest, planDigest].filter(Boolean).join(" · ");
   let primaryTitle: string;
@@ -2450,21 +2403,8 @@ function ProcessGroup({
           <Icon name="chev" cls="chv xs" />
         </span>
       </button>
-      <Collapsible
-        open={open}
-        className={
-          open ? "act-collapse" : autoFold ? "act-collapse proc-closing proc-auto-closing" : "act-collapse proc-closing"
-        }
-        startingStyle
-      >
-        <ProcessSteps
-          steps={e.steps}
-          actions={actions}
-          meta={meta}
-          seenSteps={catchingUp ? null : seenSteps}
-          active={e.active}
-          open={open}
-        />
+      <Collapsible open={open} className={open ? "act-collapse" : "act-collapse proc-closing"} startingStyle>
+        <ProcessSteps steps={e.steps} actions={actions} meta={meta} active={e.active} open={open} />
       </Collapsible>
     </div>
   );
@@ -2486,7 +2426,7 @@ function Plan({
   nested?: boolean;
 }) {
   const t = useT();
-  const [open, toggle] = useFindAwareOpen(agentId ?? item.agentId, `plan:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(agentId ?? item.agentId, `plan:${item.id}`, autoExpandKey);
   const { total, done, ratio, allDone } = planProgress(item.entries);
   if (total === 0) return null;
 
@@ -2751,7 +2691,7 @@ function QuestionEntry({
 }) {
   const t = useT();
   const locale = useLocale();
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `q:${item.id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `q:${item.id}`, autoExpandKey);
   const first = item.questions[0];
   if (item.status === "pending") {
     return (
@@ -2887,7 +2827,7 @@ function CompactNote({
 }) {
   const t = useT();
   const locale = useLocale();
-  const [open, toggle] = useFindAwareOpen(actions.agent.id, `compact:${id}`, false, autoExpandKey);
+  const [open, toggle] = useFindAwareOpen(actions.agent.id, `compact:${id}`, autoExpandKey);
   const { before, after, summary } = compact;
   const tokens = (value: string) => (/^\d+$/.test(value) ? formatNumber(Number(value), locale) : value);
   const range =
@@ -2946,7 +2886,9 @@ function Live({
   const showReconnect = useDelayedPending(reconnecting, LIVE_MIN_DWELL_MS);
   // A held phase may outlive its tool. Don't borrow the next phase's
   // visibility flag and flash the old path again between calls.
-  const showDetail = a === e.activity && !e.detailVisibleAbove;
+  const processId = e.detailProcessId;
+  const processOpen = useUi((s) => processId && s.open[threadOpenKey(e.turn.agentId, processId)]);
+  const showDetail = a === e.activity && !e.detailVisibleAbove && !processOpen;
   const reasoning = useStreamingItem(e.reasoning, a.kind === "thinking");
   const waiting = showReconnect || a.kind === "approval" || a.kind === "question";
   const replying = a.kind === "replying";
@@ -4679,7 +4621,7 @@ export function estimateUnitHeight(unit: ThreadUnit, containerWidth = DEFAULT_VI
       return Math.min(1400, Math.max(60, 28 + estLines * 25 + fenceBoost + tableBoost + (unit.entry.foot ? 28 : 0)));
     }
     case "process":
-      return unit.entry.active ? 44 + unit.entry.steps.length * (narrow ? 36 : 30) : 44;
+      return 44;
     case "tool":
       return narrow ? 44 : 38;
     case "live":
@@ -5327,14 +5269,6 @@ const VirtualizedThreadUnits = forwardRef<
   const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
-  // The final reply replaces the live row before the group finishes
-  // shrinking. Its previous virtual height can lag the visible track by
-  // hundreds of pixels. Release the floor before that first paint too.
-  useLayoutEffect(() => {
-    if (tail && !fold && !tabHidden && listRef.current?.getElementsByClassName("proc-auto-closing").length) {
-      setFold({ firstKey, indexes: indexes.slice() });
-    }
-  }, [firstKey, fold, indexes, tabHidden, tail]);
   // Only the outer spacer needs the changing heights, except for iOS holds.
   const firstMargin = Math.min(0, before);
   const measureElement = virtualizer.measureElement;
@@ -5394,7 +5328,7 @@ const VirtualizedThreadUnits = forwardRef<
         }
       }}
       style={{
-        // Live previews and automatic folds shrink between virtual measurements.
+        // Live previews and closing disclosures shrink between virtual measurements.
         // Let the mounted tail set the bottom while the thread follows it.
         minHeight:
           liveTail || indexes === foldWindow || (foldWindow && pinned && last?.index === units.length - 1)

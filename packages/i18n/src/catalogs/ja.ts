@@ -4548,6 +4548,8 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "会話の隣でファイルや差分を開き、そのペインを再利用します。手動の分割は維持します。",
   "set.general.openModeTabSub": "タブを現在のペインで開きます。手動で操作した場合のみ画面を分割します。",
   "set.general.conversation": "会話",
+  "set.general.collapseCompletedWork": "完了後に作業過程を折りたたむ",
+  "set.general.collapseCompletedWorkSub": "進捗と作業手順を最終回答の上にまとめます。クリックすると展開できます。",
   "set.general.closeTabsOnArchive": "アーカイブ時に会話タブを閉じる",
   "set.general.closeTabsOnArchiveSub": "アーカイブした会話は「履歴」から再度開けます。",
   "set.general.busy": "Agent 実行中の送信動作",

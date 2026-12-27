@@ -4504,6 +4504,8 @@ export const zhCN = {
   "set.general.openModeSplitSub": "对话旁打开文件、差异和关联内容，后续复用资料窗格。手动分屏保留原布局。",
   "set.general.openModeTabSub": "打开或跳转时始终在当前窗格新增标签页，仅手动分屏时拆分布局。",
   "set.general.conversation": "对话",
+  "set.general.collapseCompletedWork": "完成后收起工作过程",
+  "set.general.collapseCompletedWorkSub": "将中间进展和执行步骤汇总到最终回复上方，点击即可展开。",
   "set.general.closeTabsOnArchive": "归档时关闭对话标签页",
   "set.general.closeTabsOnArchiveSub": "已归档的对话可从历史记录重新打开。",
   "set.general.busy": "运行中发送消息",

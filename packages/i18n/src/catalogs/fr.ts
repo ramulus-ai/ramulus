@@ -4664,6 +4664,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Réutiliser le volet voisin pour les fichiers et les différences, en conservant les divisions manuelles.",
   "set.general.openModeTabSub": "Ouvre les onglets dans le volet actuel ; divise uniquement sur action manuelle.",
   "set.general.conversation": "Conversation",
+  "set.general.collapseCompletedWork": "Replier les étapes une fois le travail terminé",
+  "set.general.collapseCompletedWorkSub":
+    "Regrouper la progression et les étapes dans un résumé dépliable au-dessus de la réponse finale.",
   "set.general.closeTabsOnArchive": "Fermer les onglets de conversation à l’archivage",
   "set.general.closeTabsOnArchiveSub": "Rouvrez les conversations archivées depuis l’Historique.",
   "set.general.busy": "Envoi pendant l’exécution d’un Agent",

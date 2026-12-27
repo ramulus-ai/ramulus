@@ -139,8 +139,7 @@ function releasePreviewSpace(preview: PreviewSpace, scroller: HTMLElement) {
   setPreviewSpace(preview, scroller, 0);
 }
 
-// A preview can disappear a commit before its process group folds. Hold the
-// same reading position through both changes, outside the measured column.
+// Hold the reading position outside the measured column when a preview disappears.
 function updatePreviewSpace(
   preview: PreviewSpace,
   column: HTMLElement,
@@ -148,16 +147,10 @@ function updatePreviewSpace(
   height: number,
   following: boolean,
   reset: boolean,
-  foldingBottom: number,
 ) {
   const previousHeight = preview.height;
   if (reset || (!following && !preview.space)) {
     preview.height = 0;
-  } else if (following && foldingBottom > height) {
-    // The group already shrinks gradually. Only carry space from an actual
-    // preview. A second inset would snap away as soon as the column fits.
-    preview.limit = preview.space;
-    preview.height = preview.space ? Math.min(foldingBottom, height + preview.space) : 0;
   } else if (
     preview.height > height &&
     column.querySelector('.tail-collapse[data-open="false"], .peek-collapse[data-open="false"]')
@@ -173,8 +166,8 @@ function updatePreviewSpace(
     !preview.space &&
     column.querySelector(".turn-group[data-fresh][data-active]")
   ) {
-    // A second step replaces the standalone preview with a growing group.
-    // Keep the status at its old baseline until the new heading fills the gap.
+    // A second step replaces the standalone preview with a single summary.
+    // Keep the status at its old baseline until new content fills the gap.
     preview.status = column.querySelector<HTMLElement>(".live") ?? undefined;
   } else if (height >= preview.height - 1) {
     // A fractional last frame of the detail exit is not a missing preview.
@@ -1185,7 +1178,6 @@ export function useThreadScroll({
     };
     // Reuse a live collection instead of querying the conversation on every streamed line.
     const closingGroups = colEl?.getElementsByClassName("proc-closing");
-    const autoFolds = colEl?.getElementsByClassName("proc-auto-closing");
     const toolPreviews = colEl?.getElementsByClassName("tool-tail");
     const thoughtPreviews = colEl?.getElementsByClassName("think-peek");
     // Lazy cards higher in a non-virtual thread can finish loading well
@@ -1227,9 +1219,7 @@ export function useThreadScroll({
         // A manually closing group still contains its live preview for the
         // entire exit. Reserving it again makes the status jump at unmount.
         const reset =
-          !!disclosureRef.current ||
-          (!!closingGroups?.length && !autoFolds?.length) ||
-          (stickyRef.current && isKeyboardAnimating());
+          !!disclosureRef.current || !!closingGroups?.length || (stickyRef.current && isKeyboardAnimating());
         if (!reset && !stickyRef.current && !scrollbarDraggingRef.current && preview.height > 0) {
           // A wider shell can resize the scroller without changing the reading column.
           const height = box?.blockSize ?? preview.height - preview.space;
@@ -1242,7 +1232,6 @@ export function useThreadScroll({
             box.blockSize,
             stickyRef.current && !scrollbarDraggingRef.current,
             resized || reset,
-            autoFolds?.length && liveBookmarkRef.current.scrollTop > 0 ? liveBookmarkRef.current.scrollTop + ch : 0,
           );
         }
         if (preview.space) schedulePreviewRelease();

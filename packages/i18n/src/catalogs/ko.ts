@@ -4502,6 +4502,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "대화 옆에 파일과 변경 사항을 열고 창을 다시 사용합니다. 수동 분할은 유지합니다.",
   "set.general.openModeTabSub": "현재 패널에 새 탭으로 열며, 수동으로 실행할 때만 화면을 분할합니다.",
   "set.general.conversation": "대화",
+  "set.general.collapseCompletedWork": "완료 후 작업 과정 접기",
+  "set.general.collapseCompletedWorkSub": "진행 상황과 작업 단계를 최종 답변 위에 펼쳐 볼 수 있는 요약으로 묶습니다.",
   "set.general.closeTabsOnArchive": "보관 시 대화 탭 닫기",
   "set.general.closeTabsOnArchiveSub": "보관된 대화는 기록에서 다시 열 수 있습니다.",
   "set.general.busy": "Agent 실행 중 메시지 전송",

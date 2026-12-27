@@ -4444,6 +4444,9 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "Использовать соседнюю панель для файлов и изменений, сохраняя ручное разделение.",
   "set.general.openModeTabSub": "Открывает вкладки в текущей панели; разделение создаётся только вручную.",
   "set.general.conversation": "Диалог",
+  "set.general.collapseCompletedWork": "Сворачивать этапы после завершения работы",
+  "set.general.collapseCompletedWorkSub":
+    "Собирать сообщения о ходе работы и этапы в раскрываемую сводку над итоговым ответом.",
   "set.general.closeTabsOnArchive": "Закрывать вкладки диалога при архивации",
   "set.general.closeTabsOnArchiveSub": "Архивированные диалоги можно снова открыть в разделе «История».",
   "set.general.busy": "Отправка во время работы агента",

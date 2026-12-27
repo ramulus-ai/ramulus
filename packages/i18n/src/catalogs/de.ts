@@ -4647,6 +4647,9 @@ export const de: Record<keyof typeof zhCN, string> = {
     "Dateien und Änderungen neben dem Chat öffnen. Den Bereich wiederverwenden und manuelle Teilungen beibehalten.",
   "set.general.openModeTabSub": "Öffnet Tabs im aktuellen Bereich; geteilt wird nur bei manueller Auslösung.",
   "set.general.conversation": "Unterhaltung",
+  "set.general.collapseCompletedWork": "Arbeitsschritte nach Abschluss einklappen",
+  "set.general.collapseCompletedWorkSub":
+    "Fortschrittsmeldungen und Schritte in einer aufklappbaren Übersicht über der letzten Antwort bündeln.",
   "set.general.closeTabsOnArchive": "Unterhaltungs-Tabs beim Archivieren schließen",
   "set.general.closeTabsOnArchiveSub": "Archivierte Unterhaltungen lassen sich im Verlauf wieder öffnen.",
   "set.general.busy": "Senden während ein Agent läuft",
