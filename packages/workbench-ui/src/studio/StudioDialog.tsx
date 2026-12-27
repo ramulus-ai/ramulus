@@ -19,7 +19,7 @@ import {
   studioProtectionReduced,
   studioRequestFits,
 } from "@ramulus/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import type { T } from "../i18n.tsx";
@@ -790,7 +790,9 @@ function StudioDialog({
   }, [busy, client, error, projects, shelfVisible, t, workspace]);
   // Desktop controls can act even while another application is frontmost.
   const [refresh, setRefresh] = useState(0);
-  useEffect(() => {
+  // The connection can return as soon as the unconfirmed state is visible.
+  // Subscribe before paint so that first online event triggers a status read.
+  useLayoutEffect(() => {
     if (!current || !error || busy || (current.status !== "processing" && unconfirmed !== current.id)) return;
     const reconnect = () => {
       void run(async () => {
