@@ -488,6 +488,40 @@ function scenario(text, turnId) {
     call("completed", "resume", "resumeAgent", [a], { agentsStates: { [a]: { status: "running" } } });
     call("completed", "last", "wait", [], { agentsStates: { [a]: { status: "completed", message: "A again" } } });
     complete(turnId, "completed");
+  } else if (text === "subagent-reconnect") {
+    // The new app-server didn't see the original spawn or thread/started.
+    const call = (tool, rid, state, failed = false) => {
+      const item = { type: "collabAgentToolCall", id: tool + rid, tool, receiverThreadIds: [rid] };
+      if (tool === "sendInput" || tool === "followupTask") item.prompt = `Continue ${rid}`;
+      notify("item/started", { ...base, item: { ...item, status: "inProgress" } });
+      notify("item/completed", {
+        ...base,
+        item: { ...item, status: failed ? "failed" : "completed", agentsStates: state ? { [rid]: state } : {} },
+      });
+    };
+    for (const rid of [
+      "interrupted",
+      "missing",
+      "resume-failed",
+      "input-failed",
+      "not-found",
+      "unrelated",
+      "closed",
+      "cancelled",
+    ]) {
+      const prior = rid === "interrupted" ? { status: "interrupted" } : null;
+      if (rid !== "unrelated") call("resumeAgent", rid, prior, rid === "resume-failed");
+      if (rid === "closed") call("closeAgent", rid, { status: "shutdown" });
+      if (rid === "cancelled") call("interruptAgent", rid, { status: "interrupted" });
+      call(
+        rid === "missing" ? "followupTask" : "sendInput",
+        rid,
+        rid === "not-found" ? { status: "notFound" } : prior,
+        rid === "input-failed",
+      );
+      call("closeAgent", rid, { status: "completed", message: `Report ${rid}` });
+    }
+    complete(turnId, "completed");
   } else if (text === "subagent-reattach") {
     const rid = "reattached";
     const call = { type: "collabAgentToolCall", id: "resume", tool: "resumeAgent", receiverThreadIds: [rid] };
@@ -1001,10 +1035,21 @@ onFrames((frame) => {
         notify("thread/goal/cleared", { threadId: "another" });
         return reply({ goal: stale });
       }
+      // The resumed turn starts during reconciliation, before any status echo.
+      if (process.env.FAKE_GOAL_PROGRESS_FIRST && goal?.status === "active" && !activeTurn) {
+        activeTurn = `turn-${++turnN}`;
+        notify("turn/started", { threadId, turn: turnObj(activeTurn, "inProgress") });
+        complete(activeTurn, "completed");
+      }
       return reply({ goal });
     }
     case "thread/goal/set": {
       if (process.env.FAKE_GOAL_DELAYED_ECHO && goal) notify("thread/goal/updated", { threadId, goal });
+      const progressFirst = process.env.FAKE_GOAL_PROGRESS_FIRST && goal && !params.objective;
+      if (progressFirst) {
+        goal = { ...goal, timeUsedSeconds: goal.timeUsedSeconds + 1 };
+        notify("thread/goal/updated", { threadId, goal });
+      }
       goal = { tokensUsed: 0, timeUsedSeconds: 0, tokenBudget: null, ...goal, ...params };
       if (process.env.FAKE_GOAL_PUSH_FIRST) notify("thread/goal/updated", { threadId, goal });
       if (process.env.FAKE_GOAL_INVALID) return reply({ goal: { ...goal, tokensUsed: -1 } });
@@ -1019,6 +1064,7 @@ onFrames((frame) => {
         return;
       }
       reply({ goal });
+      if (progressFirst) return;
       if (!process.env.FAKE_GOAL_DELAYED_ECHO) notify("thread/goal/updated", { threadId, goal });
       if (params.status === "active" && !activeTurn) {
         activeTurn = `turn-${++turnN}`;
@@ -1185,6 +1231,12 @@ onFrames((frame) => {
         status: params.turnId === activeTurn && !process.env.FAKE_ENDED_TURN ? "applied" : "targetUnavailable",
       });
     case "turn/steer":
+      if (process.env.FAKE_STEER_CONTENT)
+        notify("item/started", {
+          threadId,
+          turnId: activeTurn,
+          item: { type: "userMessage", id: "fallback", content: params.input },
+        });
       if (process.env.FAKE_STEER_BOUNDARY) {
         const base = { threadId, turnId: activeTurn };
         const start = (item) => notify("item/started", { ...base, item });

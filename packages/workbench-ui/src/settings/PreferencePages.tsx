@@ -36,7 +36,7 @@ import {
   type RailPresetId,
   useUi,
 } from "../state/ui-store.ts";
-import { chooseWorkbenchView } from "../state/workbench-view.ts";
+import { chooseWorkbenchView, savedWorkbenchView } from "../state/workbench-view.ts";
 import { glassPatch, glassPreset } from "../theme-chrome.ts";
 import { transitionThemePrefs } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -188,7 +188,6 @@ export function General() {
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const showTouchPrefs = env.formFactor !== "desktop";
   const showOpenMode = env.formFactor !== "phone";
-  const tier = useFormTier();
   const mac = isMacPlatform();
 
   return (
@@ -270,12 +269,12 @@ export function General() {
         <Row setting="wb.view" title={t("wb.view")}>
           <Seg
             label={t("wb.view")}
-            value={tier === "mobile" ? prefs.mobileWorkbenchView : (prefs.workbenchView ?? "worktrees")}
+            value={savedWorkbenchView(prefs)}
             options={[
               ["threads", t("wb.view.threads")],
               ["worktrees", t("wb.view.worktrees")],
             ]}
-            onChange={(view) => chooseWorkbenchView(api.ui, view, tier === "mobile")}
+            onChange={(view) => chooseWorkbenchView(api.ui, view)}
           />
         </Row>
         <Row setting="set.general.tabRows" title={t("set.general.tabRows")} sub={t("set.general.tabRowsSub")}>
@@ -344,6 +343,23 @@ export function General() {
       <WorktreeDiscoverySection />
 
       <SetSection setting="set.general.conversation" title={t("set.general.conversation")}>
+        <Row
+          setting="set.general.collapseCompletedWork"
+          title={t("set.general.collapseCompletedWork")}
+          sub={t("set.general.collapseCompletedWorkSub")}
+        >
+          <button
+            type="button"
+            className="switch"
+            role="switch"
+            aria-checked={prefs.collapseCompletedWork}
+            aria-label={t("set.general.collapseCompletedWork")}
+            onClick={() => {
+              set({ collapseCompletedWork: !prefs.collapseCompletedWork });
+              triggerHaptic(api.platform, api.ui, "selection");
+            }}
+          />
+        </Row>
         <Row
           setting="set.general.closeTabsOnArchive"
           title={t("set.general.closeTabsOnArchive")}

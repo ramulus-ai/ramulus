@@ -70,6 +70,8 @@ describe("on-screen recording selector", () => {
       error: "",
     };
     expect(validPickerState(s)).toBe(true);
+    expect(validPickerState({ ...s, camera: true, cameraLimited: true })).toBe(true);
+    expect(validPickerState({ ...s, camera: true, cameraLimited: "yes" })).toBe(false);
     expect(validPickerState({ ...s, fps: 120 })).toBe(false);
     expect(validPickerState({ ...s, fps120: true, fps: 120 })).toBe(true);
     expect(validPickerState({ ...s, fps120: true, fps: 90 })).toBe(false);

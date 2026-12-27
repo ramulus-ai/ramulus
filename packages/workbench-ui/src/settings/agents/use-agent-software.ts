@@ -1,4 +1,4 @@
-import type { AgentSoftwareClient, HostSourceSummary, HostStore } from "@ramulus/client";
+import type { AgentSoftwareClient, AgentSoftwareUpdateAllResult, HostSourceSummary, HostStore } from "@ramulus/client";
 import type { AgentSoftwareExecutor, AgentSoftwareRequest, AgentSoftwareStatus, Host } from "@ramulus/core";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../../errors.ts";
@@ -81,13 +81,55 @@ export function softwareCancellation(
     : null;
 }
 
+interface UpdateBatch {
+  targets: readonly AgentSoftwareStatus[];
+  result: AgentSoftwareUpdateAllResult | null;
+}
+
+// Update All acknowledges the first wave. Later waves and final outcomes arrive
+// through the same software statuses as individual updates.
+export function summarizeUpdateBatch(batch: UpdateBatch | null, statuses: ReadonlyMap<string, AgentSoftwareStatus>) {
+  if (!batch) return null;
+  const { targets, result } = batch;
+  let progress: number | null = null;
+  const counts = { updated: 0, queued: 0, failed: 0, cancelled: 0, skipped: 0, running: 0 };
+  for (const target of targets) {
+    const id = target.executor;
+    const status = statuses.get(id);
+    if (result?.skipped.includes(id)) {
+      counts.skipped++;
+    } else if (
+      status?.operation === "update" &&
+      (target.operation !== "update" || status.operationId !== target.operationId || status.phase !== target.phase)
+    ) {
+      if (status.phase === "complete") counts.updated++;
+      else if (status.phase === "queued_until_idle") counts.queued++;
+      else if (status.phase === "failed" || status.phase === "cancelled") counts[status.phase]++;
+      else if (softwareBusy(status)) {
+        counts.running++;
+        if (targets.length === 1) progress = status.progress;
+      }
+    } else if (result?.queued.includes(id) && status?.operationId === target.operationId) {
+      counts.queued++;
+    } else if (result?.started.includes(id) && status?.operationId === target.operationId) {
+      counts.running++;
+    }
+  }
+  const busy = !result || counts.running > 0;
+  // The Host may still start another wave. Don't count unchanged rows as successful or explicitly skipped.
+  const unconfirmed =
+    targets.length - counts.updated - counts.queued - counts.failed - counts.cancelled - counts.skipped;
+  return { ...counts, progress, busy, total: targets.length, unconfirmed: busy ? 0 : unconfirmed };
+}
+
 interface SoftwareView {
   statuses: AgentSoftwareStatus[] | null;
+  streamAtRead?: readonly AgentSoftwareStatus[] | undefined;
   listError: string | null;
   errors: Partial<Record<AgentSoftwareExecutor, string>>;
   pending: Set<AgentSoftwareExecutor>;
   checkingAll: boolean;
-  updatingAll: boolean;
+  batch: UpdateBatch | null;
   reconciling: boolean;
 }
 
@@ -97,7 +139,7 @@ const initialView: SoftwareView = {
   errors: {},
   pending: new Set(),
   checkingAll: false,
-  updatingAll: false,
+  batch: null,
   reconciling: false,
 };
 const FALLBACK_POLL_INTERVAL_MS = 2_500;
@@ -107,7 +149,7 @@ const SOFTWARE_CACHE_STALE_MS = 15_000;
 interface SoftwareSession {
   refresh(force?: boolean): Promise<void>;
   checkAll(): Promise<void>;
-  updateAll(): Promise<void>;
+  updateAll(targets: readonly AgentSoftwareStatus[]): Promise<void>;
   request(executor: AgentSoftwareExecutor, request: AgentSoftwareRequest): Promise<void>;
 }
 
@@ -129,6 +171,8 @@ export function useAgentSoftware(
   const liveStreamActive = Boolean(options?.liveStreamActive);
   const liveStreamActiveRef = useRef(liveStreamActive);
   liveStreamActiveRef.current = liveStreamActive;
+  const streamRef = useRef(liveStreamStatuses);
+  streamRef.current = liveStreamStatuses;
 
   const [view, setView] = useState<SoftwareView>(() => {
     const cached =
@@ -177,6 +221,7 @@ export function useAgentSoftware(
       if (read || lifetime.signal.aborted) return;
       clearTimeout(timer);
       const controller = new AbortController();
+      const streamAtRead = force ? streamRef.current : undefined;
       read = controller;
       try {
         const statuses =
@@ -189,7 +234,7 @@ export function useAgentSoftware(
               })
             : await client.list(controller.signal);
         if (!controller.signal.aborted) {
-          publish({ statuses, listError: null, reconciling: false });
+          publish({ statuses, streamAtRead, listError: null, reconciling: false });
         }
       } catch (error) {
         if (!controller.signal.aborted) publish({ listError: formatUserError(error) });
@@ -205,7 +250,7 @@ export function useAgentSoftware(
       refresh,
       async checkAll() {
         if (current.checkingAll || lifetime.signal.aborted) return;
-        publish({ checkingAll: true, listError: null });
+        publish({ checkingAll: true, listError: null, batch: null });
         try {
           const statuses = await client.checkAll(lifetime.signal);
           if (!lifetime.signal.aborted) {
@@ -220,18 +265,20 @@ export function useAgentSoftware(
           if (!lifetime.signal.aborted) publish({ checkingAll: false });
         }
       },
-      async updateAll() {
-        if (current.updatingAll || lifetime.signal.aborted) return;
-        publish({ updatingAll: true, listError: null });
+      async updateAll(targets) {
+        if (!targets.length || current.batch?.result === null || lifetime.signal.aborted) return;
+        read?.abort();
+        read = null;
+        publish({ batch: { targets, result: null }, listError: null });
         try {
-          await client.updateAll(lifetime.signal);
-          if (!lifetime.signal.aborted) void refresh(true);
+          const result = await client.updateAll(lifetime.signal);
+          if (lifetime.signal.aborted) return;
+          publish({ batch: { targets, result } });
+          void refresh(true);
         } catch (error) {
           if (!lifetime.signal.aborted) {
-            publish({ listError: formatUserError(error) });
+            publish({ batch: null, listError: formatUserError(error) });
           }
-        } finally {
-          if (!lifetime.signal.aborted) publish({ updatingAll: false });
         }
       },
       async request(executor, request) {
@@ -241,7 +288,12 @@ export function useAgentSoftware(
         read = null;
         const nextPending = new Set(current.pending);
         nextPending.add(executor);
-        publish({ pending: nextPending, errors: { ...current.errors, [executor]: undefined } });
+        const newOperation = request.action !== "cancel" && current.batch?.targets.some((s) => s.executor === executor);
+        publish({
+          pending: nextPending,
+          errors: { ...current.errors, [executor]: undefined },
+          ...(newOperation ? { batch: null } : {}),
+        });
         try {
           const result = await client.request(executor, request, lifetime.signal);
           if (lifetime.signal.aborted) return;
@@ -286,10 +338,12 @@ export function useAgentSoftware(
     if (!base) return [...liveStreamStatuses];
     const map = new Map(base.map((s) => [s.executor, s]));
     for (const ev of liveStreamStatuses) {
+      // A forced read supersedes the retained SSE rows it started with, never events received during the read.
+      if (view.streamAtRead?.includes(ev)) continue;
       map.set(ev.executor, ev);
     }
     return [...map.values()];
-  }, [view.statuses, liveStreamStatuses]);
+  }, [view.statuses, view.streamAtRead, liveStreamStatuses]);
 
   // Keep SWR cache warm with live SSE software updates so reopening Settings renders instantaneously.
   useEffect(() => {
@@ -304,7 +358,7 @@ export function useAgentSoftware(
     pending: client && connected ? ([...view.pending][0] ?? null) : null,
     refresh: () => session.current?.refresh(true),
     checkAll: () => session.current?.checkAll(),
-    updateAll: () => session.current?.updateAll(),
+    updateAll: (targets: readonly AgentSoftwareStatus[]) => session.current?.updateAll(targets),
     request: (executor: AgentSoftwareExecutor, request: AgentSoftwareRequest) =>
       session.current?.request(executor, request),
   };

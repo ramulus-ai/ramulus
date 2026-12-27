@@ -93,15 +93,16 @@ describe("phone Workbench presentation", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
-      expect(el(".wb-view-menu")?.dataset.view).toBe("worktrees");
+      expect(el(".wb-view-menu")?.dataset.view).toBe("threads");
+      fireEvent.click(el(".mob-sort-trigger")!);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "手动排序" }));
       const originalIds = ids();
       expect(originalIds).toContain("a-review");
-      await choose(/^对话 从最近的对话接着聊$/);
-      expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeTruthy();
-      expect(el(`${linked} .mob-ws-cap`)).toBeNull();
+      expect(el(`${linked} .mob-ws-cap > .ell`)?.textContent).toBe("Ramulus · rebuild-desktop-renderer");
       expect(el('[data-mobile-agent-id="a-wiki"] .mob-ws-cap')?.textContent).toContain("main");
       await choose(/^工作树 按项目和工作树查找对话$/);
+      expect(el(".mob-sort-trigger")?.textContent).toBe("手动排序");
       expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeNull();
       expect(el(`${group} ${linked} .mob-ws-cap`)).toBeNull();
@@ -140,7 +141,6 @@ describe("phone Workbench presentation", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
-      await choose(/^对话/);
       const child = el('.mob-subagent-row[data-mobile-agent-id="a-cite"]')!;
       fireEvent.pointerDown(child, { pointerType: "mouse", button: 2 });
       fireEvent.contextMenu(child, { button: 2 });
@@ -185,6 +185,7 @@ describe("phone Workbench presentation", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
+      await choose(/^工作树/);
       fireEvent.click(el(".mob-scope-pill")!);
       const scope = await screen.findByRole("button", { name: /^渲染器实验/, pressed: false });
       fireEvent.click(scope);

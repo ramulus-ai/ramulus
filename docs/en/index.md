@@ -15,6 +15,7 @@
 - [Work model](product/work-model.md) — Project → Workspace → Agent
 - [Companion memory](product/companion-memory.md) — recall, updates and quiet housekeeping
 - [Threads and Worktrees](product/thread-worktree-views.md) — switch views on phones, tablets and desktops
+- [Video Studio](../site/en/guides/video-studio.md) — record a demo, edit and protect the picture, mix audio and verify a local export
 
 ## Architecture
 
@@ -46,6 +47,7 @@
 - [Toolchain](engineering/toolchain.md) — languages, runtimes, frameworks and pins
 - [Internationalization](engineering/i18n.md) — `@ramulus/i18n` runtime, `"system"` locale negotiation, ICU plurals, UI switchers, cross-surface boundaries, and static gates
 - [Verification](engineering/verification.md) — tests and UI verification
+- [Video Studio feasibility experiments](engineering/video-studio-research.md) — synthetic trials and limits of proposed features
 - [Releases and app updates](engineering/releases.md) — preview builds, tags, update reminders and recovery
 - [Nightly builds and updates](engineering/nightly-builds.md) — regression checks, side-by-side installation and update isolation
 - [Nightly recovery and evidence](engineering/nightly-recovery.md) — delivery checks, bounded retries and withdrawal

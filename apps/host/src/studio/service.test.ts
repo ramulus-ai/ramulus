@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StudioAsset, StudioAssetList, type StudioRequest, StudioResult, studioRoute } from "@ramulus/core";
 import { expect, it } from "vitest";
+import { executeCommand } from "../application/commands.ts";
 import { createHost } from "../host.ts";
 import { createApp } from "../server.ts";
 import { createControlledAdapter } from "../testing/controlled-adapter.ts";
@@ -14,28 +15,132 @@ import { StudioStore } from "./store.ts";
 it("treats silent PCM as weak evidence rather than an instruction to remove the screen", () => {
   expect(speechRanges(Buffer.alloc(32000))).toEqual([]);
 });
+function studioTestHost(dir: string) {
+  const personalDir = join(dir, "personal");
+  return createHost(
+    {
+      home: dir,
+      dataDir: join(dir, "host"),
+      personalDir,
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: "Studio test",
+    },
+    {
+      adapters: [createControlledAdapter("codex")],
+      probeOnStart: false,
+      nativeUsage: { enabled: false },
+      env: { ...process.env, RAMULUS_VAULT_FILE_ONLY: "1" },
+    },
+  );
+}
+
+it("A16 applies version, lock, protection and schema checks at the Agent HTTP boundary", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "studio-agent-test-"));
+  const host = studioTestHost(dir);
+  try {
+    const ws = host.repo.workspaces()[0]!;
+    await host.executors.refresh();
+    const created = await executeCommand(host, {
+      type: "agent.create",
+      commandId: "studio-guard-agent",
+      workspaceId: ws.id,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      parentId: null,
+      text: "Review the synthetic Studio project",
+      mentions: [],
+    });
+    expect(created.status).toBe("accepted");
+    const token = host.agentAccess.issueSessionToken(created.result!.agentId!);
+    const app = createApp(host, { agentSocket: true });
+    const store = new StudioStore(host.config.dataDir, ws.id, ws.path);
+    const locked = { id: "anchor", take: "screen", startMs: 0, endMs: 800, rate: 1, locked: true };
+    const next = { id: "active", take: "screen", startMs: 800, endMs: 6000, rate: 1 };
+    const cover = {
+      id: "mask",
+      kind: "cover",
+      origin: "manual",
+      extent: "range",
+      x: 0.4,
+      y: 0.4,
+      width: 0.4,
+      height: 0.15,
+      parts: [{ clipId: "active", fromMs: 2000, toMs: 4000 }],
+    } as const;
+    const initial = await store.save(
+      {
+        id: "vs-11111111-1111-4111-8111-111111111111",
+        workspaceId: ws.id,
+        title: "Studio validation",
+        version: 0,
+        status: "ready",
+        updatedAt: 0,
+        markers: [],
+        warnings: [],
+        speech: [],
+        takes: [
+          {
+            id: "screen",
+            screen: "synthetic.mp4",
+            width: 1280,
+            height: 720,
+            durationMs: 6000,
+            hasAudio: false,
+            markers: [],
+          },
+        ],
+        timeline: {
+          schemaVersion: 2,
+          clips: [locked, next],
+          aspect: "16:9",
+          fps: 30,
+          effects: [{ ...cover, parts: [...cover.parts] }],
+        },
+      },
+      true,
+    );
+    const { id, timeline, version } = await store.save({ ...initial, title: "Current" }, true);
+    const send = (input: unknown) =>
+      app.request(`http://localhost${studioRoute(ws.id)}?timelineV2=1&cursorEffects=1&fps120=1`, {
+        method: "POST",
+        headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+    const before = await store.get(id);
+    expect((await send({ action: "get", id })).status).toBe(200);
+    const write = { action: "save", id, version, timeline, operationId: "guard" };
+    for (const [patch, status, code] of [
+      [{ version: initial.version }, 409, "studio_version_conflict"],
+      [{ timeline: { ...timeline, clips: [{ ...locked, caption: "Changed" }, next] } }, 409, "studio_locked"],
+      [{ timeline: { ...timeline, effects: [] } }, 403, "studio_locked"],
+      [
+        { timeline: { ...timeline, effects: [{ ...cover, parts: [{ clipId: "active", fromMs: 4000, toMs: 4000 }] }] } },
+        400,
+        "studio_invalid_request",
+      ],
+      [{ timeline: { ...timeline, effects: [{ ...cover, kind: "unknown" }] } }, 400, "studio_invalid_request"],
+    ] as const) {
+      const response = await send({ ...write, ...patch });
+      const body = await response.json();
+      expect(body).toMatchObject({ error: { code } });
+      expect(response.status).toBe(status);
+      expect(await store.get(id)).toEqual(before);
+    }
+  } finally {
+    await host.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 30000);
+
 it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
   "routes a real workspace import through the Host, enforces revision and source scope, renders a playable version",
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "studio-test-"));
-    const personalDir = join(dir, "personal");
-    const host = createHost(
-      {
-        home: dir,
-        dataDir: join(dir, "host"),
-        personalDir,
-        host: "127.0.0.1",
-        port: 0,
-        webDist: null,
-        hostName: "Studio test",
-      },
-      {
-        adapters: [createControlledAdapter("codex")],
-        probeOnStart: false,
-        nativeUsage: { enabled: false },
-        env: { ...process.env, RAMULUS_VAULT_FILE_ONLY: "1" },
-      },
-    );
+    const host = studioTestHost(dir);
     try {
       const app = createApp(host);
       const ws = host.repo.workspaces()[0]!;

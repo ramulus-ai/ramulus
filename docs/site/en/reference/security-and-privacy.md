@@ -39,6 +39,7 @@ Skills supply guidance and **grant zero permissions**. Regardless of what an LLM
 
 - Master encryption keys for `SecretVault` live in your OS Keychain (`dev.ramulus.host.vault`).
 - Registered secret values are scrubbed automatically from logs, command error details, exported transcripts, History search indexing, and redacted mobile push payloads.
+- In [Video Studio](../guides/video-studio.md), opaque covers protect the selected pixels in the edited picture. Check camera footage, audio, captions and earlier copies separately. Keep source files, input tracks and draft JSON private. An Agent cannot start Studio capture, unlock edits or approve reduced coverage. Review the selected file before sharing it.
 
 ## Reporting a Security Vulnerability
 

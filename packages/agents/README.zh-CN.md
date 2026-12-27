@@ -132,6 +132,8 @@ Gemini CLI 的 ACP 路径会派发 `AfterAgent` 并使用自身的工具执行�
 
 当原生模型目录支持已配置的推理档位时，Claude Code 和 OpenCode 会通过 `nativeDefaultEffort` 报告该档位。用户的显式选择优先。若 OpenCode 只报告通用的 `default` 变体，适配器会按顺序读取所配置模型的变体后缀、推理选项或旧版默认变体，并通过 ACP 选择匹配的档位。清除手动选择后会恢复原生默认值，用户配置文件保持不变。Pi 以 RPC 返回的实际状态为准，只有模型的 `thinkingLevelMap` 支持时才会提供 `xhigh` 或 `max`。
 
+标准实时协同可向当前原生回合发送受保护的观察。Codex 使用带预期回合标识和唯一客户端标识的 `turn/steer`，收到匹配的根消息后才允许继续发送。旧版服务端可以通过唯一文本标记回传。Pi 使用 RPC `steer`，在根级 `message_start` 中匹配标记。图片因工具运行而等待时，Pi 为操作结果额外预留一个位置。只有取消整个回合时才会清除 Pi 待处理的引导消息。两个适配器都保留原生队列设置，观察更新不会被计为操作者改口。图片以内嵌方式传输，可能出现在原生历史中。
+
 实时协同中改口时，Codex 通过 `turn/steer` 的 `clientUserMessageId` 传递 Host 消息标识。原生用户消息出现 `clientId` 字段后，即便首条消息的值为空，会话也会声明 `expectsSteerEcho`。旧版服务端省略此字段时，仍沿用原生确认机制。适配器等待同一线程和回合中匹配的 `userMessage.clientId`，再等新的助手消息开始。输入匹配时适配器会立即发出 `turn.steerEcho`，无须等待追加指令调用返回。只有新的助手消息能携带 `afterInputId`。再次改口会重置关联。普通追加指令不发送此标识。
 
 适配器通过 `tasks.updated` 上报所属原生会话的活跃作业。子 Agent 保留独立生命周期。工具返回、命令耗时和回合结束都不能证明进程的执行结果。
@@ -194,6 +196,8 @@ Codex 和 Claude Code 使用 `requiresUserInput` 标记 MCP 的交互确认。�
 ## 能力矩阵
 
 Codex 将 `thread/goal/get`、`set`（含保留状态的 `edit`）、`clear` 和两种变更通知映射为[会话目标](../../docs/zh-CN/architecture/native-capabilities.md#会话目标)。Pi（`@schovest/pi-goal`）与具备结构化目标状态回传的 ACP 运行时（`grok` 的 `_x.ai/session/update` `goal_updated`、`codebuddy` 的 `goalSnapshotReplay` 与 `session_info_update` `_meta["codebuddy.ai/goal*"]`，以及 `devin` 的 `_meta["cognition.ai/goal"]`）会将原生 `NativeGoal` 快照与按动作声明的 `controls` 投影到工作台，并通过各自 RPC / ACP 原生执行受支持的 `updateGoal` 操作。其余通过 Claude Code 与 ACP 发现的命令式目标（`/goal`、`/autopilot`、Goose `/grind`）沿原生提示词通道发送，各运行时自行定义可用操作与扩展。
+
+Codex 在确认暂停或继续时，可能同时上报旧状态下的用量。若命令执行期间收到的状态更新与回执冲突，适配器会回读一次当前目标。回读期间仍会接收原生回合的启动通知，不会重放命令或额外发送提示。
 
 Pi 从 `get_entries` 的当前分支读取 `@schovest/pi-goal` 状态，并在 Pi 保存新会话文件后才发布会话引用。Claude Code 将已确认的任务工具结果投影为计划。ACP 区分明确的空目录、认证失败与超时。Hermes 1.0.2 网关的编辑器菜单缺少 `/goal` 时，适配器会按已验证的特征补录该入口。
 

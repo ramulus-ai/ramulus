@@ -633,6 +633,50 @@ pub(crate) enum VideoRequest {
     Targeted(video::VideoOptions),
 }
 
+// Only V2 Studio starts are tied to a control connection. Keep the exact
+// generation through cancellation, queued replies and socket shutdown.
+pub(crate) struct StudioRecordingGuard {
+    session: Arc<RecordingSession>,
+    pub generation: u64,
+}
+
+tokio::task_local! {
+    static STUDIO_START: std::cell::RefCell<Option<StudioRecordingGuard>>;
+}
+
+impl StudioRecordingGuard {
+    pub async fn scope<F: std::future::Future>(dispatch: F) -> (F::Output, Option<Self>) {
+        STUDIO_START
+            .scope(std::cell::RefCell::new(None), async {
+                let result = dispatch.await;
+                (result, STUDIO_START.with(std::cell::RefCell::take))
+            })
+            .await
+    }
+
+    pub fn arm(session: &Arc<RecordingSession>, generation: u64) {
+        let _ = STUDIO_START.try_with(|slot| {
+            slot.replace(Some(Self {
+                session: session.clone(),
+                generation,
+            }))
+        });
+    }
+}
+
+impl Drop for StudioRecordingGuard {
+    fn drop(&mut self) {
+        let session = self.session.clone();
+        let generation = self.generation;
+        // Finalizing a movie can block on the encoder.
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || {
+                let _ = session.stop(StopBy::Generation(generation));
+            });
+        }
+    }
+}
+
 /// Persistent recording session state owned by one tool registry.
 pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
@@ -729,7 +773,8 @@ pub struct RecordingState {
     pub output_dir: Option<String>,
     pub next_turn: u32,
     pub last_error: Option<String>,
-    /// Whether a video subprocess is currently running.
+    pub studio_interruption: Option<video::StudioInterruption>,
+    /// False after a terminal Studio failure, even before the owner drains it.
     pub video_active: bool,
     /// Path to the most recently finalized video file, if any. Populated
     /// after a stop; cleared on next start.
@@ -818,6 +863,7 @@ impl RecordingSession {
             state_budget,
             redactions,
         )
+        .map(|_| ())
     }
 
     pub(crate) fn start_configured(
@@ -827,7 +873,7 @@ impl RecordingSession {
         owner: Option<&str>,
         state_budget: Option<StateCaptureBudget>,
         redactions: Redactions,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<u64> {
         let (record_video, options) = match request {
             VideoRequest::Trajectory { record_video } => (record_video, None),
             VideoRequest::Targeted(options) => (true, Some(options)),
@@ -916,7 +962,7 @@ impl RecordingSession {
             cursor,
             redactions,
         });
-        Ok(())
+        Ok(inner.generation)
     }
 
     /// Finalize the recording `by` selects: stop its video and cursor sampler
@@ -947,12 +993,15 @@ impl RecordingSession {
             Recorder::Live(live) => (Some(live), None),
             Recorder::Idle { last_video } => (None, last_video.as_ref()),
         };
+        let backend = live.and_then(|l| l.video.as_deref());
+        let studio_interruption = backend.and_then(|b| b.studio_interruption());
         RecordingState {
             enabled: live.is_some(),
             output_dir: live.map(|l| l.dir.to_string_lossy().into_owned()),
             next_turn: live.map_or(1, |l| l.next_turn),
             last_error: inner.last_error.clone(),
-            video_active: live.is_some_and(|l| l.video.is_some()),
+            video_active: backend.is_some() && studio_interruption.is_none(),
+            studio_interruption,
             duration_ms: last_video.map(|m| m.duration_ms),
             video_stats: inner.last_video_stats,
             last_video_path: last_video.map(|m| m.path.to_string_lossy().into_owned()),
@@ -1715,6 +1764,50 @@ mod tests {
             cursor: None,
             redactions: Redactions::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn lost_studio_reply_stops_only_its_own_recording_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(RecordingSession::new());
+        let install = |generation| {
+            let mut inner = session.inner.lock().unwrap();
+            inner.generation = generation;
+            inner.recorder = Recorder::Live(live_at(dir.path()));
+        };
+        install(1);
+        let (_, guard) = StudioRecordingGuard::scope(async {
+            StudioRecordingGuard::arm(&session, 1);
+        })
+        .await;
+        assert!(guard.is_some());
+        install(2);
+        drop(guard);
+        use crate::tool::Tool;
+        let stop = crate::recording_tools::StopRecordingTool::new(session.clone());
+        for stale in [serde_json::json!(1), serde_json::json!("invalid")] {
+            let result = stop.invoke(serde_json::json!({"studio_generation":stale})).await;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(session.current_state().generation, Some(2));
+        }
+        let (armed, ready) = tokio::sync::oneshot::channel();
+        let live = session.clone();
+        let dispatch = tokio::spawn(StudioRecordingGuard::scope(async move {
+            StudioRecordingGuard::arm(&live, 2);
+            let _ = armed.send(());
+            std::future::pending::<()>().await;
+        }));
+        ready.await.unwrap();
+        assert_eq!(session.current_state().generation, Some(2));
+        dispatch.abort();
+        let _ = dispatch.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while session.current_state().enabled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]
@@ -2935,6 +3028,50 @@ mod tests {
         }
         std::fs::remove_dir(&turn).expect("remove private turn directory");
         std::fs::remove_dir(&output_dir).expect("remove private recording directory");
+    }
+
+    #[tokio::test]
+    async fn interrupted_studio_video_stays_owned_until_its_generation_drains() {
+        use crate::tool::Tool;
+        struct Interrupted;
+        impl VideoBackend for Interrupted {
+            fn studio_interruption(&self) -> Option<video::StudioInterruption> {
+                Some(video::StudioInterruption::Audio)
+            }
+
+            fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
+                anyhow::bail!("private writer failure")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let session = Arc::new(RecordingSession::new());
+        {
+            let mut inner = session.inner.lock().unwrap();
+            inner.generation = 4;
+            inner.recorder = Recorder::Live(Live {
+                owner: Some("studio".into()),
+                video: Some(Box::new(Interrupted)),
+                ..live_at(dir.path())
+            });
+        }
+        let read = crate::recording_tools::GetRecordingStateTool::new(session.clone());
+        for _ in 0..2 {
+            let result = read.invoke(serde_json::json!({})).await.structured_content.unwrap();
+            assert_eq!(result["recording"], true);
+            assert_eq!(result["video_active"], false);
+            assert_eq!(result["studio_generation"], 4);
+            assert_eq!(result["studio_interruption"], "audio");
+            assert_eq!(result["owner"], "studio");
+            assert!(!result.to_string().contains("private writer"));
+            assert!(!dir.path().join("session.json").exists());
+            session.stop(StopBy::Generation(3)).unwrap();
+        }
+        assert!(session.stop(StopBy::Generation(4)).is_err());
+        let state = session.current_state();
+        assert!(!state.enabled);
+        assert!(state.studio_interruption.is_none());
+        session.stop(StopBy::Generation(4)).unwrap();
     }
 
     #[test]

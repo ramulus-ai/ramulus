@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, Semaphore};
 
 use crate::cursor_shape::{ResizeAxis, SystemCursorShape};
 use crate::pointer_shape::{pointer_shape_backend, ScreenRect};
+use crate::recording::StudioRecordingGuard;
 use crate::stream_engine::{StreamConfigUpdate, StreamEngine, StreamEngineEvent, StreamOpenInfo, StreamOpenParams};
 
 pub const CONTROL_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -92,7 +93,15 @@ pub struct DaemonCapabilities {
     #[serde(default)]
     pub studio_recording: bool,
     #[serde(default)]
+    pub studio_display_geometry: bool,
+    #[serde(default)]
+    pub studio_microphone_selection: bool,
+    #[serde(default)]
     pub studio_cursor_events: bool,
+    #[serde(default)]
+    pub separate_cursor_targets: Vec<String>,
+    #[serde(default)]
+    pub studio_shortcut_hints: bool,
     #[serde(default)]
     pub studio_application_audio: bool,
     /// Targeted video passes through the same privacy policy as preview.
@@ -1592,6 +1601,7 @@ fn jsonrpc_notify_bytes(notification: &RpcNotification) -> Vec<u8> {
 struct ControlReply {
     bytes: Vec<u8>,
     pending_open: Option<(Arc<StreamEngine>, String)>,
+    pending_studio: Option<StudioRecordingGuard>,
 }
 
 impl From<Vec<u8>> for ControlReply {
@@ -1599,6 +1609,7 @@ impl From<Vec<u8>> for ControlReply {
         Self {
             bytes,
             pending_open: None,
+            pending_studio: None,
         }
     }
 }
@@ -1673,11 +1684,22 @@ where
 
     // Writer task: serializes outgoing responses & server notifications cleanly.
     let writer_task = tokio::spawn(async move {
+        let mut studio: Option<StudioRecordingGuard> = None;
         while let Some(mut reply) = out_rx.recv().await {
             if write_control_frame(&mut writer, &reply.bytes).await.is_err() {
                 break;
             }
             reply.pending_open = None;
+            // The Host forgets active recordings on IPC loss. Hold ownership
+            // until disconnect, even when the write reached the kernel.
+            if let Some(started) = reply.pending_studio.take() {
+                if studio
+                    .as_ref()
+                    .is_none_or(|active| active.generation < started.generation)
+                {
+                    studio = Some(started);
+                }
+            }
         }
     });
 
@@ -1758,7 +1780,13 @@ where
                 continue;
             }
             // A notification cannot receive or later close its new stream.
-            if method == "stream.open" {
+            if method == "stream.open"
+                || (method == "agent.tool"
+                    && params["name"] == "start_recording"
+                    && params
+                        .pointer("/args/video_options/studio")
+                        .is_some_and(Value::is_object))
+            {
                 continue;
             }
             // One-way notification from client; enqueue ordered input synchronously
@@ -1793,11 +1821,22 @@ where
         {
             let mut guard = in_flight.lock().await;
             let handle = tokio::spawn(async move {
+                let mut pending_studio = None;
                 let outcome = match ordered_input {
                     Some(Ok(rx)) => rx
                         .await
                         .unwrap_or_else(|_| Err(RpcError::internal("session input worker terminated"))),
                     Some(Err(err)) => Err(err),
+                    None if m == "agent.tool" && params["name"] == "start_recording" => {
+                        let (result, guard) = StudioRecordingGuard::scope(srv.dispatch_rpc(&m, params, &flag)).await;
+                        if result
+                            .as_ref()
+                            .is_ok_and(|v| v["structuredContent"]["recording"] == true && v["isError"] != true)
+                        {
+                            pending_studio = guard;
+                        }
+                        result
+                    }
                     None => srv.dispatch_rpc(&m, params, &flag).await,
                 };
                 // Arm the guard before yielding to a concurrent cancel/disconnect.
@@ -1816,6 +1855,7 @@ where
                         Err(err) => jsonrpc_err_bytes(id_for_task, err),
                     },
                     pending_open,
+                    pending_studio,
                 };
                 // Keep the request cancellable while the writer queue is full.
                 let permit = tx.reserve().await;

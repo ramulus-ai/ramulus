@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // French (fr) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const fr: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "Nouvelle fenêtre",
   "window.close": "Fermer la fenêtre",
   "window.reopen": "Rouvrir la fenêtre fermée",
@@ -179,8 +187,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Notes du présentateur",
   "studio.notes.script": "Texte · conservé uniquement dans cette fenêtre",
   "studio.notes.open": "Ouvrir le prompteur",
@@ -189,6 +196,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Fermer le prompteur",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Enregistrez vos modifications et vérifiez les repères vocaux avant l’export.",
+  "studio.markerCheck": "Vérifier",
+  "studio.markerScan":
+    "Recherchez les repères privés dans les enregistrements du micro en local. Le montage et les voix off seront conservés.",
+  "studio.markerMissing":
+    "Une partie du son manque. Vérifiez que la vidéo ne contient aucune information privée. Seuls les enregistrements du micro conservés peuvent être analysés en local.",
+  "studio.markerChecked": "J’ai vérifié la vidéo",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Changer",
@@ -406,6 +420,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -481,6 +496,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "goal.command": "Définir ou gérer un objectif natif",
   "goal.hint": "Objectif · pause · resume · clear",
   "goal.active": "En cours",
+  "goal.waiting": "En attente",
   "goal.paused": "En pause",
   "goal.blocked": "Bloqué",
   "goal.complete": "Atteint",
@@ -515,6 +531,10 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Cet environnement signale nativement l’état de l’objectif. Utilisez sa commande /goal dans la conversation pour le modifier.",
   "goal.turns": "Tours",
   "goal.backToChat": "Retour à la conversation",
+  "goal.event.started": "Objectif démarré",
+  "goal.event.paused": "Objectif mis en pause",
+  "goal.event.resumed": "Objectif repris",
+  "goal.copy": "Copier l’objectif",
   "goal.clearAction": "Effacer l’objectif",
   "mobile.aiConsent.pair":
     "Autoriser tous les Hosts jumelés sur cet appareil à envoyer le contenu des tâches à une IA tierce ?",
@@ -838,20 +858,17 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "wb.view": "Vue de travail",
   "wb.view.threads": "Fils",
   "wb.view.worktrees": "Worktrees",
-  "wb.view.backWorktrees": "Retour aux worktrees",
-  "wb.view.backThreads": "Retour aux fils",
-  "wb.view.findWorktree": "Afficher dans les worktrees",
-  "wb.view.findThread": "Afficher dans les fils",
   "wb.view.clear": "Effacer les filtres et afficher",
   "wb.view.empty": "Aucun fil",
   "wb.view.start": "Créer un fil",
   "wb.view.openWorktrees": "Ouvrir les worktrees",
   "wb.view.return": "Retour à l’espace de travail",
-  "wb.view.question": "Comment retrouvez-vous une tâche ?",
-  "wb.view.byThread": "Par fil",
-  "wb.view.byWorktree": "Par worktree",
-  "wb.view.simple": "Simple",
+  "wb.view.question": "Choisissez votre vue de travail",
+  "wb.view.deviceHint": "Ce choix reste sur cet appareil. Vous pouvez le modifier à tout moment.",
+  "wb.view.simple": "Prise en main facile",
   "wb.view.advanced": "Avancé",
+  "wb.view.threadDescription": "Lancez une discussion. Les fils récents arrivent en tête.",
+  "wb.view.treeDescription": "Classez les fils par projet et branche Git pour gérer plusieurs tâches en parallèle.",
   "wb.view.threadHint": "Reprenez une discussion récente",
   "wb.view.treeHint": "Parcourez les dossiers et les worktrees Git",
   "wb.view.exampleDraft": "Vérifier la version…",
@@ -861,6 +878,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "wb.showArchived": "Afficher les Agents archivés",
   "wb.foldTree": "Replier l’arborescence des projets",
   "wb.restoreTree": "Rétablir l’arborescence des projets",
+  "wb.foldProjects": "Replier tous les projets",
+  "wb.restoreProjects": "Rétablir les projets dépliés",
+  "wb.expandProjects": "Déplier tous les projets",
   "wb.expandAll": "Tout développer",
   "wb.collapseAll": "Tout réduire aux espaces de travail",
   "wb.noAgents": "Aucun Agent pour le moment",
@@ -1561,8 +1581,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "computer.liveEntry.enable": "Le partage active Live sur cet ordinateur si nécessaire.",
   "computer.liveEntry.remoteDisabled": "Activez Live sur l’ordinateur cible avant le partage.",
   "computer.liveEntry.enabled": "Live est activé. {reason}",
-  "computer.liveEntry.recipient": "En mode standard, {agent} reçoit la capture.",
-  "computer.liveEntry.noAgent": "En mode standard, choisissez un agent avant de poser une question.",
+  "computer.liveEntry.recipient": "En mode standard, {agent} voit cet écran.",
+  "computer.liveEntry.noAgent": "Choisissez Codex ou Pi en mode standard.",
   "computer.liveEntry.start": "Démarrer le direct",
   "computer.liveEntry.resume": "Revenir au direct",
   "computer.liveEntry.choose": "Choisir une session en direct",
@@ -4664,6 +4684,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Réutiliser le volet voisin pour les fichiers et les différences, en conservant les divisions manuelles.",
   "set.general.openModeTabSub": "Ouvre les onglets dans le volet actuel ; divise uniquement sur action manuelle.",
   "set.general.conversation": "Conversation",
+  "set.general.collapseCompletedWork": "Replier les étapes une fois le travail terminé",
+  "set.general.collapseCompletedWorkSub":
+    "Regrouper la progression et les étapes dans un résumé dépliable au-dessus de la réponse finale.",
   "set.general.closeTabsOnArchive": "Fermer les onglets de conversation à l’archivage",
   "set.general.closeTabsOnArchiveSub": "Rouvrez les conversations archivées depuis l’Historique.",
   "set.general.busy": "Envoi pendant l’exécution d’un Agent",
@@ -5083,9 +5106,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "computer.wizard.currentSpace": "Espace actuel",
   "computer.wizard.shareLive": "Partager",
   "computer.wizard.liveGuideHint":
-    "En temps réel, le modèle voit la vue partagée. En mode standard, il reçoit une capture par question. L’agent vous guide, vous gardez la main.",
+    "Live partage la vue avec le modèle. Codex ou Pi reçoit les changements et les résultats des actions pendant la tâche. Vous gardez la main.",
   "computer.wizard.liveActHint":
-    "En temps réel, le modèle voit la vue partagée. En mode standard, il reçoit une capture par question. L’agent peut cliquer et saisir du texte.",
+    "Live partage la vue avec le modèle. Codex ou Pi reçoit les changements et les résultats des actions et peut cliquer et écrire avec vous.",
   "computer.wizard.liveStartFailed": "La session est ouverte. Relancez Live depuis la barre d’outils.",
   "computer.wizard.startSession": "Ouvrir la session",
   "computer.wizard.noTargets": "Aucune fenêtre ni aucun écran disponible. Ouvrez une fenêtre et actualisez la liste.",
@@ -6063,6 +6086,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "agents.store.checkUpdates": "Vérifier les mises à jour",
   "agents.store.checkingUpdates": "Vérification…",
   "agents.store.updateAll": "Tout mettre à jour",
+  "agents.store.updated": "Mis à jour",
+  "agents.store.skipped": "Ignorés",
+  "agents.store.unconfirmed": "Non confirmé",
   "agents.store.refreshAll": "Redétecter",
   "agents.store.statusFiltersLabel": "Filtrer les Agents par statut",
   "agents.store.filterAll": "Tous",
@@ -13133,8 +13159,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "computer.liveWizard.workflowSub":
     "L’arrière-plan continue de traiter vos tâches discrètement. Le mode Direct vous rejoint à l’écran uniquement quand vous le souhaitez.",
   "computer.liveWizard.engineHead": "Démarrez tout de suite — aucune clé API supplémentaire",
-  "computer.liveWizard.engineSub":
-    "Le mode Direct standard réutilise automatiquement votre Agent connecté, la voix locale et les repères transparents au clic.",
+  "computer.liveWizard.engineSub": "Le mode standard utilise Codex ou Pi avec la voix locale et les repères du bureau.",
   "computer.liveWizard.engineStandardTitle": "Aucune clé API supplémentaire — le mode Direct standard est prêt",
   "computer.liveWizard.engineStandardDesc":
     "Prêt à l’emploi avec cercles de guidage sur le bureau, interruption vocale instantanée et collaboration Agent.",
@@ -13151,10 +13176,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "computer.liveBar.testGuideAnnotation": "Regardez ici — le guidage transparent fonctionne !",
   "computer.liveBar.testGuideSent": "Cercle guide affiché à l’écran pendant 3 secondes",
   "computer.liveTask.placeholder": "Posez une question sur cette fenêtre…",
+  "computer.liveTask.follow":
+    "Chaque demande enregistre une image protégée dans la discussion. Les images précédentes peuvent être renvoyées. Pendant la tâche, Codex ou Pi reçoit aussi les changements de vue et les résultats des actions.",
   "computer.liveTask.saved":
     "Chaque demande enregistre une image protégée dans le chat. Les images précédentes peuvent être renvoyées.",
   "computer.liveTask.pick": "Choisir un agent",
-  "computer.liveTask.unsupported": "Cet agent ne peut pas recevoir d’images. Choisissez-en un autre.",
+  "computer.liveTask.unsupported":
+    "Choisissez Codex ou Pi avec prise en charge des images et des consignes en cours de tâche.",
   "computer.liveTask.update": "Mettez à jour l’hôte pour envoyer des consignes en direct.",
   "computer.liveTask.unknown": "Envoi non confirmé. Réessayez la même consigne pour vérifier.",
   "computer.liveTask.fallback": "Mode standard actif.",

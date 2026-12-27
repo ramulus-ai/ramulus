@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Spanish (es) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const es: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "Nueva ventana",
   "window.close": "Cerrar ventana",
   "window.reopen": "Reabrir ventana cerrada",
@@ -179,8 +187,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Notas del orador",
   "studio.notes.script": "Guion · solo en esta ventana",
   "studio.notes.open": "Abrir teleprónter",
@@ -189,6 +196,13 @@ export const es: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Cerrar teleprónter",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Guarda los cambios y revisa las marcas de voz antes de exportar.",
+  "studio.markerCheck": "Revisar marcas",
+  "studio.markerScan":
+    "Busca marcas privadas en las grabaciones del micrófono en este dispositivo. Se conservan la edición y la voz en off.",
+  "studio.markerMissing":
+    "Falta parte del audio. Comprueba si el vídeo contiene información privada. Solo se pueden revisar localmente las grabaciones de micrófono que se conservaron.",
+  "studio.markerChecked": "Ya revisé el vídeo",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Cambiar",
@@ -405,6 +419,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -477,6 +492,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "goal.command": "Definir o gestionar un objetivo nativo",
   "goal.hint": "Objetivo · pause · resume · clear",
   "goal.active": "En curso",
+  "goal.waiting": "En espera",
   "goal.paused": "En pausa",
   "goal.blocked": "Bloqueado",
   "goal.complete": "Logrado",
@@ -511,6 +527,10 @@ export const es: Record<keyof typeof zhCN, string> = {
     "Este entorno informa el estado del objetivo de forma nativa. Usa su comando /goal en la conversación para modificarlo.",
   "goal.turns": "Turnos",
   "goal.backToChat": "Volver a la conversación",
+  "goal.event.started": "Objetivo iniciado",
+  "goal.event.paused": "Objetivo en pausa",
+  "goal.event.resumed": "Objetivo reanudado",
+  "goal.copy": "Copiar objetivo",
   "goal.clearAction": "Borrar objetivo",
   "mobile.aiConsent.pair":
     "¿Permitir que todos los Hosts vinculados en este dispositivo envíen las tareas a IA de terceros?",
@@ -832,20 +852,17 @@ export const es: Record<keyof typeof zhCN, string> = {
   "wb.view": "Vista de trabajo",
   "wb.view.threads": "Hilos",
   "wb.view.worktrees": "Worktrees",
-  "wb.view.backWorktrees": "Volver a los worktrees",
-  "wb.view.backThreads": "Volver a los hilos",
-  "wb.view.findWorktree": "Mostrar en worktrees",
-  "wb.view.findThread": "Mostrar en hilos",
   "wb.view.clear": "Borrar filtros y mostrar",
   "wb.view.empty": "Aún no hay hilos",
   "wb.view.start": "Iniciar un hilo",
   "wb.view.openWorktrees": "Abrir worktrees",
   "wb.view.return": "Volver al área de trabajo",
-  "wb.view.question": "¿Cómo buscas una tarea anterior?",
-  "wb.view.byThread": "Por hilo",
-  "wb.view.byWorktree": "Por worktree",
-  "wb.view.simple": "Simple",
+  "wb.view.question": "Elige la vista de trabajo",
+  "wb.view.deviceHint": "Puedes cambiarla cuando quieras. Solo se guarda en este dispositivo.",
+  "wb.view.simple": "Fácil de usar",
   "wb.view.advanced": "Avanzado",
+  "wb.view.threadDescription": "Empieza a chatear. Los hilos recientes aparecen primero.",
+  "wb.view.treeDescription": "Organiza los hilos por proyecto y rama de Git para gestionar tareas en paralelo.",
   "wb.view.threadHint": "Retoma una conversación reciente",
   "wb.view.treeHint": "Explora carpetas y worktrees de Git",
   "wb.view.exampleDraft": "Revisa la versión…",
@@ -855,6 +872,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "wb.showArchived": "Mostrar agentes archivados",
   "wb.foldTree": "Contraer el árbol de proyectos",
   "wb.restoreTree": "Restaurar el árbol de proyectos",
+  "wb.foldProjects": "Contraer todos los proyectos",
+  "wb.restoreProjects": "Restaurar los proyectos expandidos",
+  "wb.expandProjects": "Expandir todos los proyectos",
   "wb.expandAll": "Expandir todo",
   "wb.collapseAll": "Contraer a espacios de trabajo",
   "wb.noAgents": "Aún no hay agentes",
@@ -1553,8 +1573,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.liveEntry.enable": "Si Live está desactivado, se activará al compartir en este equipo.",
   "computer.liveEntry.remoteDisabled": "Activa Live en el equipo de destino antes de compartir.",
   "computer.liveEntry.enabled": "Live ya está activo. {reason}",
-  "computer.liveEntry.recipient": "En el modo estándar, {agent} recibe la captura.",
-  "computer.liveEntry.noAgent": "En el modo estándar, elige un agente antes de preguntar.",
+  "computer.liveEntry.recipient": "En modo estándar, {agent} ve esta pantalla.",
+  "computer.liveEntry.noAgent": "Elige Codex o Pi para el modo estándar.",
   "computer.liveEntry.start": "Iniciar en vivo",
   "computer.liveEntry.resume": "Volver al directo",
   "computer.liveEntry.choose": "Elegir sesión en vivo",
@@ -4639,6 +4659,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "set.general.openModeTabSub":
     "Abre las pestañas en el panel actual; solo divide la vista cuando se activa manualmente.",
   "set.general.conversation": "Conversación",
+  "set.general.collapseCompletedWork": "Contraer los pasos al terminar",
+  "set.general.collapseCompletedWorkSub":
+    "Agrupa los avances y los pasos en un resumen desplegable sobre la respuesta final.",
   "set.general.closeTabsOnArchive": "Cerrar pestañas de conversación al archivar",
   "set.general.closeTabsOnArchiveSub": "Vuelve a abrir las conversaciones archivadas desde Historial.",
   "set.general.busy": "Envío mientras un Agente está en ejecución",
@@ -5057,9 +5080,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.wizard.currentSpace": "Espacio actual",
   "computer.wizard.shareLive": "Compartir",
   "computer.wizard.liveGuideHint":
-    "En tiempo real, el modelo ve la vista compartida. En modo estándar recibe una captura por pregunta. El agente señala y tú controlas.",
+    "Live comparte la vista con el modelo. Durante la tarea, Codex o Pi recibe los cambios y resultados de las acciones. Tú tienes el control.",
   "computer.wizard.liveActHint":
-    "En tiempo real, el modelo ve la vista compartida. En modo estándar recibe una captura por pregunta. El agente puede hacer clic y escribir.",
+    "Live comparte la vista con el modelo. Codex o Pi recibe los cambios y resultados de las acciones y puede hacer clic y escribir contigo.",
   "computer.wizard.liveStartFailed":
     "La sesión se abrió, pero Live no se inició. Vuelve a intentarlo desde la barra de herramientas.",
   "computer.wizard.startSession": "Abrir sesión",
@@ -6027,6 +6050,9 @@ export const es: Record<keyof typeof zhCN, string> = {
   "agents.store.checkUpdates": "Buscar actualizaciones",
   "agents.store.checkingUpdates": "Buscando…",
   "agents.store.updateAll": "Actualizar todo",
+  "agents.store.updated": "Actualizados",
+  "agents.store.skipped": "Omitidos",
+  "agents.store.unconfirmed": "Sin confirmar",
   "agents.store.refreshAll": "Volver a detectar",
   "agents.store.statusFiltersLabel": "Filtrar agentes por estado",
   "agents.store.filterAll": "Todos",
@@ -13048,8 +13074,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.liveWizard.workflowSub":
     "El modo en segundo plano sigue ejecutando tareas en silencio. Live entra en tu pantalla solo cuando pides ayuda.",
   "computer.liveWizard.engineHead": "Empieza ya, sin claves API adicionales",
-  "computer.liveWizard.engineSub":
-    "El modo Live estándar reutiliza tu Agent conectado, voz local y anillos guía transparentes al clic.",
+  "computer.liveWizard.engineSub": "El modo estándar usa Codex o Pi con voz local y guías de escritorio.",
   "computer.liveWizard.engineStandardTitle": "Sin clave API extra — el modo Live estándar ya está listo",
   "computer.liveWizard.engineStandardDesc":
     "Funciona de inmediato con círculos guía en pantalla, interrupción por voz y colaboración con Agent.",
@@ -13066,10 +13091,12 @@ export const es: Record<keyof typeof zhCN, string> = {
   "computer.liveBar.testGuideAnnotation": "Mira aquí: la guía sin bloqueo funciona",
   "computer.liveBar.testGuideSent": "Anillo guía mostrado en pantalla durante 3 segundos",
   "computer.liveTask.placeholder": "Pregunta sobre esta ventana…",
+  "computer.liveTask.follow":
+    "Cada solicitud guarda una imagen protegida en el chat. Se pueden reenviar imágenes anteriores. Durante la tarea, Codex o Pi también recibe los cambios de pantalla y los resultados de las acciones.",
   "computer.liveTask.saved":
     "Cada petición guarda una imagen protegida en el chat. Las imágenes anteriores pueden volver a enviarse.",
   "computer.liveTask.pick": "Elegir agente",
-  "computer.liveTask.unsupported": "Este agente no acepta imágenes. Elige otro.",
+  "computer.liveTask.unsupported": "Elige Codex o Pi con imágenes e instrucciones durante la ejecución.",
   "computer.liveTask.update": "Actualiza el Host para enviar instrucciones en vivo.",
   "computer.liveTask.unknown": "Envío sin confirmar. Reintenta la misma instrucción para comprobarlo.",
   "computer.liveTask.fallback": "Modo estándar activo.",

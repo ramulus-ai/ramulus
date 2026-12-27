@@ -53,6 +53,7 @@ import {
   compareAgents,
   indexAgents,
   orderWorkspacesAsFamilies,
+  projectRootComparator,
   sortProjects,
   visibleKids,
   workspacesOf,
@@ -84,6 +85,7 @@ import {
   type TextScale,
   useUi,
 } from "../state/ui-store.ts";
+import { workbenchView } from "../state/workbench-view.ts";
 import { transitionThemePrefs } from "../theme-transition.ts";
 import { BottomSheet, type SheetDetent } from "../ui/BottomSheet.tsx";
 import { CoachHint } from "../ui/CoachHint.tsx";
@@ -1885,7 +1887,15 @@ export function MobileSubStrip({ activeKey }: { activeKey?: string | null }) {
   );
 }
 
-function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeof useAgentLabel> }) {
+function MobileSubAgentRow({
+  sub,
+  label,
+  displayTitle,
+}: {
+  sub: Agent;
+  label: ReturnType<typeof useAgentLabel>;
+  displayTitle?: string | undefined;
+}) {
   const api = useShell();
   const displayAgent = agentForList(sub);
   const subStatusCls = sub.attention ? "att" : sub.state === "running" ? "run" : sub.state === "failed" ? "err" : "";
@@ -1899,6 +1909,7 @@ function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeo
     <button
       type="button"
       className="mob-subagent-row"
+      aria-label={displayTitle ? label.row(displayAgent, 0) : undefined}
       data-mobile-agent-id={sub.id}
       data-native-subagent={sub.nativeSubagent ? "true" : undefined}
       {...subMenu}
@@ -1922,7 +1933,7 @@ function MobileSubAgentRow({ sub, label }: { sub: Agent; label: ReturnType<typeo
         <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
       </span>
       <span className="mob-subagent-copy">
-        <span className="mob-subagent-title ell">{sub.title}</span>
+        <span className="mob-subagent-title ell">{displayTitle ?? sub.title}</span>
         {subRole && subRole.toLowerCase() !== sub.title.trim().toLowerCase() ? (
           <span className="mob-subagent-role mono">{subRole}</span>
         ) : null}
@@ -2474,7 +2485,9 @@ const MobileAgentCard = memo(function MobileAgentCard({
                 <SubagentList
                   agents={subAgents}
                   keepVisible={(sub) => agentKey(sub.id) === currentSub}
-                  renderAgent={(sub) => <MobileSubAgentRow key={sub.id} sub={sub} label={label} />}
+                  renderAgent={(sub, _index, _hasNext, displayTitle) => (
+                    <MobileSubAgentRow key={sub.id} sub={sub} label={label} displayTitle={displayTitle} />
+                  )}
                 />
               </div>
             </Collapsible>
@@ -2673,13 +2686,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const hostSourceCount = useHostTree((s) => s.hostSources?.length ?? 0);
   const conn = useConnectionOverview();
   const status = useUi((s) => s.wbStatus);
-  const view = useUi((s) => s.prefs.mobileWorkbenchView);
+  const view = useUi(workbenchView);
   const tree = view === "worktrees";
   // Filters reveal matching rows without overwriting the folds in the full tree.
   const savedOpen = useUi((s) => (tree && status === "all" ? s.open : null));
   const [filteredOpen, setFilteredOpen] = useState<Record<string, boolean>>({});
   const disclosures = tree ? (savedOpen ?? filteredOpen) : null;
-  const sort = useUi((s) => (tree ? s.wbSort : s.threadSort));
+  const sort = useUi((s) => s.wbSort);
   const sidebarOrder = useUi((s) => s.prefs.sidebarOrder);
   const showArchived = useUi((s) => s.showArchived);
   const activeWs = useMobileScope(workspaces);
@@ -2791,17 +2804,18 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     [scopedAgents, sort, sidebarOrder.agents, recentTimestamps, assignments, displayWorktrees],
   );
   const rootAgents = useMemo(() => {
-    const entries = [...idx.roots.entries()];
+    const visible = (agent: Agent) => showArchived || !agent.archived;
     if (sort === "manual") {
-      const wsRank = new Map(railWorkspaces.map((w, i) => [w.id, i]));
-      entries.sort(
-        ([a], [b]) => (wsRank.get(a) ?? Number.MAX_SAFE_INTEGER) - (wsRank.get(b) ?? Number.MAX_SAFE_INTEGER),
+      return families.flatMap(({ project, entries }) =>
+        entries
+          .flatMap(({ ws }) => (idx.roots.get(ws.id) ?? []).filter(visible))
+          .sort(projectRootComparator(sort, sidebarOrder.agents[`p:${project.id}`], recentTimestamps)),
       );
     }
-    const allRoots = entries.flatMap(([, list]) => list.filter((a) => showArchived || !a.archived));
-    if (sort !== "manual") allRoots.sort((a, b) => compareAgents(a, b, sort, undefined, recentTimestamps));
-    return allRoots;
-  }, [idx, sort, railWorkspaces, recentTimestamps, showArchived]);
+    return [...idx.roots.values()]
+      .flatMap((list) => list.filter(visible))
+      .sort((a, b) => compareAgents(a, b, sort, undefined, recentTimestamps));
+  }, [idx, sort, families, sidebarOrder.agents, recentTimestamps, showArchived]);
 
   const displayRootAgents = useMemo(() => {
     if (!mobileScopeAll || !assignments?.length) return rootAgents;
@@ -3013,14 +3027,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     const personalName = labels.personal(proj, wsSource);
     const hostName = wsSource && !wsSource.local && hostSourceCount >= 2 ? labels.name(wsSource) : null;
     const projectLabel = personalName && hostName ? null : (personalName ?? proj?.name);
-    const workspaceName = ws && labels.workspace(ws);
-    const wsName =
-      tree || displayWorktree
-        ? null
-        : mobileScopeAll && workspaceName && projectLabel && !sameCrumbName(projectLabel, workspaceName)
-          ? `${projectLabel} · ${workspaceName}`
-          : (workspaceName ?? null);
-    const wsBranch = wsName && ws?.branch && !sameCrumbName(ws.name, ws.branch) ? ws.branch : null;
+    const workspaceName = ws && ((displayWorktree && ws.branch) || labels.workspace(ws));
+    const wsName = tree
+      ? null
+      : mobileScopeAll && workspaceName && projectLabel && !sameCrumbName(projectLabel, workspaceName)
+        ? `${projectLabel} · ${workspaceName}`
+        : (workspaceName ?? null);
+    const wsBranch = wsName && ws?.branch && !sameCrumbName(workspaceName, ws.branch) ? ws.branch : null;
 
     return (
       <MobileAgentCard
@@ -3162,17 +3175,15 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                     </div>
                   </div>
                   <div className="mob-ws-ctx-acts">
-                    {tree ? (
-                      <button
-                        className="mob-ibtn soft"
-                        type="button"
-                        data-act="new-in-worktree"
-                        aria-label={t("wb.view.start")}
-                        onClick={() => startInWorkspace(activeWs.id)}
-                      >
-                        <Icon name="plus" cls="sm" />
-                      </button>
-                    ) : null}
+                    <button
+                      className="mob-ibtn soft"
+                      type="button"
+                      data-act="new-in-worktree"
+                      aria-label={t("wb.view.start")}
+                      onClick={() => startInWorkspace(activeWs.id)}
+                    >
+                      <Icon name="plus" cls="sm" />
+                    </button>
                     {api.dests.workbench.right ? (
                       <button
                         type="button"
@@ -3309,13 +3320,11 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                   aria-haspopup="menu"
                   onClick={(e) =>
                     api.overlays.menu(e.currentTarget, [
-                      ...AGENT_SORTS.filter((mode) => tree || mode !== "manual").map((mode: AgentSort) => ({
+                      ...AGENT_SORTS.map((mode: AgentSort) => ({
                         label: t(`wb.sort.${mode}`),
                         checked: sort === mode,
                         run: () => {
-                          api.ui
-                            .getState()
-                            .set(() => (!tree && mode !== "manual" ? { threadSort: mode } : { wbSort: mode }));
+                          api.ui.getState().set(() => ({ wbSort: mode }));
                           if (mode === "recent" || mode === "attention") flushRecentSort();
                         },
                       })),
@@ -3384,7 +3393,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                     ) : showFab ? (
                       <button type="button" className="btn primary" onClick={() => startInWorkspace(activeWsId)}>
                         <Icon name="plus" cls="sm" />
-                        <span>{t("wb.newAgent")}</span>
+                        <span>{t("wb.view.start")}</span>
                       </button>
                     ) : undefined
                   }
