@@ -675,6 +675,7 @@ function MessageMoreButton({
 }) {
   const api = useShell();
   const t = useT();
+  const locale = useLocale();
   const { text, turnId } = entry.item;
   if (!text || (entry.k === "prose" && entry.item.streaming)) return null;
 
@@ -707,7 +708,7 @@ function MessageMoreButton({
     }
     if (restore) items.push({ label: t("msg.restoreHere"), icon: "reset", run: () => restore(turnId) });
     const agent = committed && api.host.getState().agents.find((a) => a.id === entry.item.agentId);
-    if (liveUsage) items.unshift({ group: usageLabels(t, liveUsage).join(" · ") }, { sep: true });
+    if (liveUsage) items.unshift({ group: usageLabels(t, liveUsage, locale).join(" · ") }, { sep: true });
     if (agent) items.push({ sep: true }, ...agentCopyItems(api, agent));
     api.overlays.menu(ev.currentTarget, items, { align: entry.k === "user" ? "end" : "start" });
   };
@@ -2903,19 +2904,15 @@ function Live({
   );
 }
 
-function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-  return String(n);
-}
-
-function usageLabels(t: ReturnType<typeof useT>, usage: NonNullable<Turn["usage"]>) {
-  const labels = [
-    t("chat.usage.in", { count: formatTokens(usage.inputTokens) }),
-    t("chat.usage.out", { count: formatTokens(usage.outputTokens) }),
-  ];
-  if ("cacheReadTokens" in usage && usage.cacheReadTokens)
-    labels.push(t("chat.usage.cached", { count: formatTokens(usage.cacheReadTokens) }));
+function usageLabels(
+  t: ReturnType<typeof useT>,
+  usage: NonNullable<Turn["usage"]>,
+  locale: ReturnType<typeof useLocale>,
+) {
+  const labels = [t("chat.usage.in", { count: formatNumber(usage.inputTokens, locale) })];
+  if (usage.cacheReadTokens)
+    labels.push(t("chat.usage.cached", { count: formatNumber(usage.cacheReadTokens, locale) }));
+  labels.push(t("chat.usage.out", { count: formatNumber(usage.outputTokens, locale) }));
   if ("costUsd" in usage && usage.costUsd) labels.push(`$${usage.costUsd.toFixed(4)}`);
   return labels;
 }
@@ -3848,7 +3845,7 @@ const ProseEntryBody = memo(function ProseEntryBody({
           {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
           {usage ? (
             <span className="turn-usage-line">
-              {usageLabels(t, usage).map((label) => (
+              {usageLabels(t, usage, locale).map((label) => (
                 <span key={label}>{label}</span>
               ))}
             </span>
@@ -4627,6 +4624,12 @@ function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor):
   return scroller.scrollTop + (rect.top - viewport.top) / scale - offset;
 }
 
+interface VirtualThreadWindow {
+  items: VirtualItem[];
+  indexes: number[];
+  height: number;
+}
+
 const VirtualizedThreadUnits = forwardRef<
   ThreadViewHandle,
   {
@@ -4664,8 +4667,7 @@ const VirtualizedThreadUnits = forwardRef<
   const widthBucketRef = useRef(threadWidthBucket(DEFAULT_VIRTUAL_RECT.width));
   const [mountedScrollEl, setMountedScrollEl] = useState<HTMLDivElement | null>(() => scrollRef.current);
   const [scrollMargin, setScrollMargin] = useState(0);
-  const lastValidItemsRef = useRef<VirtualItem[]>([]);
-  const lastTotalSizeRef = useRef(0);
+  const lastWindow = useRef<VirtualThreadWindow | null>(null);
   const refineRafRef = useRef<number | null>(null);
   const agentIdRef = useRef(actions.agent.id);
   agentIdRef.current = actions.agent.id;
@@ -5115,15 +5117,31 @@ const VirtualizedThreadUnits = forwardRef<
 
   const liveItems = virtualizer.getVirtualItems();
   const liveTotalSize = virtualizer.getTotalSize();
-  if (liveItems.length > 0 && !tabHidden) {
-    lastValidItemsRef.current = liveItems;
-    lastTotalSizeRef.current = liveTotalSize;
+  // Detaching the scroller loses the space below the list. Its temporary
+  // clamped range mounts extra Markdown rows on hide and drops them on reveal.
+  // Preserve the measured tail until reattachment, unless the history changed.
+  const previous = lastWindow.current;
+  let windowRows: VirtualThreadWindow;
+  if (
+    previous &&
+    !virtualizer.scrollElement &&
+    previous.items.at(-1)?.index === units.length - 1 &&
+    previous.items.every((item) => units[item.index]?.key === item.key)
+  ) {
+    windowRows = previous;
+  } else if (liveItems.length) {
+    // Keep the virtualizer's stable index array across measurement updates.
+    windowRows = { items: liveItems, indexes: virtualizer.getVirtualIndexes(), height: liveTotalSize };
+    if (!tabHidden) lastWindow.current = windowRows;
+  } else {
+    const items = previous?.items.filter((item) => item.index < units.length) ?? [];
+    windowRows = {
+      items,
+      indexes: items.map((item) => item.index),
+      height: Math.max(liveTotalSize, previous?.height ?? 0),
+    };
   }
-
-  // Keep the same positioned container structure across keep-alive display:none hides so entries
-  // never unmount/remount or replay entrance animations when switching tabs.
-  const vItems = liveItems.length > 0 ? liveItems : lastValidItemsRef.current.filter((vi) => vi.index < units.length);
-  const totalHeight = liveItems.length > 0 ? liveTotalSize : Math.max(liveTotalSize, lastTotalSizeRef.current);
+  const { items: vItems, indexes, height: totalHeight } = windowRows;
   // Releasing the old minimum in a synchronous row correction would resize
   // the observed parent column inside ResizeObserver delivery. Defer only
   // this floor, never the row offsets or the reader's scroll adjustment.
@@ -5139,10 +5157,7 @@ const VirtualizedThreadUnits = forwardRef<
   const liveTail = pinned && last?.index === units.length - 1 && tail?.kind === "single" && tail.entry.k === "live";
   const before = first ? first.start - scrollMargin : 0;
   const after = last ? Math.max(0, totalHeight - (last.end - scrollMargin)) : totalHeight;
-  // The virtualizer publishes new measurements on each frame of a row
-  // transition. Its index list stays stable until the visible range changes.
   // Only the outer spacer needs the changing heights, except for iOS holds.
-  const indexes = liveItems.length ? virtualizer.getVirtualIndexes() : vItems.map((vi) => vi.index);
   const firstMargin = Math.min(0, before);
   const measureElement = virtualizer.measureElement;
   const rows = useMemo(() => {

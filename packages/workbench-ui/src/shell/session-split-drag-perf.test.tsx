@@ -13,6 +13,7 @@ import { I18nProvider, type T } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createGroup, dropKey, moveTab, panes, splitWith, swapSplitChildren } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { chooseWorkbenchView } from "../state/workbench-view.ts";
 import type { Overlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { BrowserDevToolsPanel } from "../workbench/browser/BrowserDevToolsPanel.tsx";
@@ -278,6 +279,26 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     return { api, host, client, stage, mounts, unmounts, seenPaneByKey, prefetch };
   }
 
+  it("only lets a visible split own the shell tint and sidebar inset", () => {
+    const { api, host, client, stage } = createTrackedStage(["agent:a", "agent:b"]);
+    try {
+      const view = (hidden: boolean) => <div className="app">{stage(hidden)}</div>;
+      const { container, rerender } = render(view(false));
+      const shell = container.querySelector(".app")!;
+      expect(shell.hasAttribute("data-stage-split")).toBe(false);
+      act(() => api.updateGroup((g) => splitWith(g, "agent:b", "left", "p1", (prefix) => `${prefix}2`)));
+      expect(shell.hasAttribute("data-stage-split")).toBe(true);
+      rerender(view(true));
+      expect(shell.querySelector("[data-split-layout]")).toBeTruthy();
+      expect(shell.hasAttribute("data-stage-split")).toBe(false);
+      rerender(view(false));
+      expect(shell.hasAttribute("data-stage-split")).toBe(true);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("skips outgoing idle layouts and keeps a returning file at full opacity", () => {
     const { host, client, stage, unmounts, prefetch } = createTrackedStage(["agent:a", "file:book.pdf"]);
     try {
@@ -296,6 +317,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       select("agent:a");
       expect(file.querySelector("[data-tab-keyframes]")).toBeNull();
       expect(file.hasAttribute("inert")).toBe(true);
+      expect(file.hasAttribute("data-pausing")).toBe(false);
       select("file:book.pdf");
       expect(prefetch).toHaveBeenCalledOnce();
       expect(file.hasAttribute("inert")).toBe(false);
@@ -309,7 +331,9 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       content.dispatchEvent(new Event("animationcancel", { bubbles: true }));
       select("agent:a");
       expect(content.getAttribute("data-tab-keyframes")).toBe("1");
+      expect(file.hasAttribute("data-pausing")).toBe(true);
       select("file:book.pdf");
+      expect(file.hasAttribute("data-pausing")).toBe(false);
       content.dispatchEvent(new Event("animationend", { bubbles: true }));
       expect(file.querySelector("[data-tab-keyframes]")).toBeNull();
     } finally {
@@ -322,6 +346,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
     const keys = ["agent:a", "agent:b", "agent:c", "agent:d"];
     const { api, host, client, stage, unmounts } = createTrackedStage(keys);
     try {
+      chooseWorkbenchView(api.ui, "worktrees");
       render(stage(false));
       for (const key of keys) fireEvent.click(document.querySelector(`.tab[data-key="${key}"]`)!);
       const panel = (key: string) => document.querySelector<HTMLElement>(`[data-tab-panel="${key}"]`)!;
@@ -1143,6 +1168,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       expect(
         document.querySelectorAll("[data-split-layout] .grp-layout .split > .pane-slot > .pane-tint"),
       ).toHaveLength(2);
+      expect(document.querySelector(".app")?.hasAttribute("data-stage-split")).toBe(true);
       expect(domMoves).toEqual([]);
       expect(wv.isConnected).toBe(true);
 
@@ -1177,6 +1203,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       }
       expect(panes(api.group().root)).toHaveLength(1);
       expect(document.querySelector("[data-split-layout]")).toBeNull();
+      expect(document.querySelector(".app")?.hasAttribute("data-stage-split")).toBe(false);
       expect(domMoves).toEqual([]);
       expect(wv.isConnected).toBe(true);
 

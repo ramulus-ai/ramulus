@@ -578,10 +578,8 @@ export interface Prefs {
   webLinks: "auto" | "internal" | "external";
   /** Maximum visible rows in each pane's tab strip on this device. */
   tabRows: 1 | 2 | 3;
-  /** Window-local. An unset choice keeps the existing tree on upgrade. */
+  /** Device-local across layouts and windows. An unset choice follows the default. */
   workbenchView: WorkbenchView | null;
-  /** The phone Hub remembers its own presentation across resizes. */
-  mobileWorkbenchView: WorkbenchView;
   /** Close Workbench conversation tabs when their Agent is archived. */
   closeTabsOnArchive: boolean;
   /** Default action of the send key while an Agent is running (Settings › General). */
@@ -986,7 +984,8 @@ export interface UiState {
   sbw: number;
   rbw: number;
   rtab: Partial<Record<DestId, string>>;
-  inspectedWorktreeId: string | null;
+  /** A temporary sibling preview belongs only to the tab and checkout that opened it. */
+  inspectedWorktree: { tabKey: string | null; source: string; target: string } | null;
   /** Current Workspace of the Workbench destination (window groups are per Workspace). */
   ws: string | null;
   groups: Record<string, Group>;
@@ -997,7 +996,7 @@ export interface UiState {
   wbStatus: StatusFilter;
   wbSort: AgentSort;
   threadSort: Exclude<AgentSort, "manual">;
-  workbenchPeek: WorkbenchView | null;
+  workbenchPeek: "worktrees" | null;
   showArchived: boolean;
   drafts: Record<string, string>;
   /** Persisted inline mention tokens keyed by composer target so atomic pills survive tab switches & reloads. */
@@ -1119,7 +1118,6 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     webLinks: "auto",
     tabRows: 2,
     workbenchView: null,
-    mobileWorkbenchView: "worktrees",
     closeTabsOnArchive: true,
     sendBusy: "steer",
     sendKey: "enter",
@@ -1420,11 +1418,12 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
     locale,
     openMode: isOpenMode(p.openMode) ? p.openMode : fallback.openMode,
     webLinks: p.webLinks === "external" || p.webLinks === "internal" ? p.webLinks : "auto",
-    workbenchView: p.workbenchView === "threads" || p.workbenchView === "worktrees" ? p.workbenchView : null,
-    mobileWorkbenchView:
-      p.mobileWorkbenchView === "threads" || p.mobileWorkbenchView === "worktrees"
-        ? p.mobileWorkbenchView
-        : fallback.mobileWorkbenchView,
+    workbenchView:
+      p.workbenchView === undefined
+        ? fallback.workbenchView
+        : p.workbenchView === "threads" || p.workbenchView === "worktrees"
+          ? p.workbenchView
+          : null,
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
     sendBusy,
@@ -1841,7 +1840,7 @@ function defaultComposer(): ComposerPrefs {
   };
 }
 
-import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed } from "../windows.ts";
+import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed, windowStorageKey } from "../windows.ts";
 export interface UiStore extends StoreApi<UiState> {
   flush?(): boolean;
   /** Synchronously flushes any pending debounced persistence writes and cleans up listeners/timers. */
@@ -1864,7 +1863,7 @@ type ExcludedUiKeys =
   | "nav"
   | "sheet"
   | "rightSheet"
-  | "inspectedWorktreeId"
+  | "inspectedWorktree"
   | "workbenchPeek"
   | "dockPriority"
   | "browsing"
@@ -2243,7 +2242,7 @@ export function createUiStore(
     sbw: 296,
     rbw: 316,
     rtab: {},
-    inspectedWorktreeId: null,
+    inspectedWorktree: null,
     ws: null,
     groups: {},
     closed: [],
@@ -2333,6 +2332,13 @@ export function createUiStore(
   const persisted = readPersistedUiState(storageKey);
   const desktop = options?.desktopWindow;
   const shared = desktop ? readPersistedUiState(sharedWindowKey) : null;
+  // Older profiles kept views per window and stored the old phone default even on desktops.
+  // Prefer the initial window when adopting that choice into the shared Desktop profile.
+  const adoptWindowView = desktop && shared && shared.prefs?.workbenchView === undefined;
+  const legacyPhoneView =
+    persisted?.prefs && typeof persisted.prefs === "object" && "mobileWorkbenchView" in persisted.prefs
+      ? persisted.prefs.mobileWorkbenchView
+      : undefined;
   const seed = persisted
     ? undefined
     : (windowPreferenceSeed(safeLocalStorage(), options?.preferencesFrom) ??
@@ -2340,7 +2346,20 @@ export function createUiStore(
   const store = createStore<UiState>()((set) => {
     const local = mergePersistedUiState(persisted, init(set));
     if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
-    if (!desktop) return local;
+    if (!desktop) {
+      if (
+        local.mobileView === "hub" &&
+        local.prefs.workbenchView === null &&
+        (legacyPhoneView === "threads" || legacyPhoneView === "worktrees")
+      ) {
+        local.prefs.workbenchView = legacyPhoneView;
+      }
+      return local;
+    }
+    if (adoptWindowView && storageKey !== windowStorageKey()) {
+      const initialView = readPersistedUiState(windowStorageKey())?.prefs?.workbenchView;
+      if (initialView === "threads" || initialView === "worktrees") local.prefs.workbenchView = initialView;
+    }
     if (!shared) {
       try {
         safeLocalStorage()?.setItem(
@@ -2511,8 +2530,6 @@ export function createUiStore(
         openMode: cur.prefs.openMode,
         webLinks: cur.prefs.webLinks,
         tabRows: cur.prefs.tabRows,
-        workbenchView: cur.prefs.workbenchView,
-        mobileWorkbenchView: cur.prefs.mobileWorkbenchView,
         rail: {
           ...(pendingPrefs.rail ?? merged.prefs.rail),
           visible: cur.prefs.rail.visible,
@@ -2532,6 +2549,7 @@ export function createUiStore(
       store.setState({
         onboarded,
         prefs: nextPrefs,
+        ...(nextPrefs.workbenchView !== cur.prefs.workbenchView ? { workbenchPeek: null } : {}),
         browserData: nextBrowserData,
       });
     } catch {
@@ -2577,6 +2595,11 @@ export function createUiStore(
     }
   }
   attach();
+  if (adoptWindowView || (!desktop && legacyPhoneView !== undefined)) {
+    pendingPrefs.workbenchView = initialState.prefs.workbenchView;
+    dirtyKeys.add("prefs");
+    flushUi();
+  }
   return Object.assign(store, { dispose, attach, flush: flushNow });
 }
 

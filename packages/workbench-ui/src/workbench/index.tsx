@@ -30,9 +30,10 @@ import type { DestDef, PaletteItem, TabInfo } from "../shell/types.ts";
 import { activeKey, allKeys, findPane } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
-import { locateConversation, workbenchView } from "../state/workbench-view.ts";
+import { locateConversation, savedWorkbenchView, workbenchView } from "../state/workbench-view.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import {
@@ -151,7 +152,13 @@ function terminalMarkState(runtime: TerminalRuntime): TerminalMarkState {
 
 function TerminalMark({ state, label }: { state: TerminalMarkState; label: string }) {
   return (
-    <span className="tmark" data-state={state} role="img" aria-label={label}>
+    <span
+      ref={state === "starting" || state === "working" ? trackMotionVisibility : undefined}
+      className="tmark"
+      data-state={state}
+      role="img"
+      aria-label={label}
+    >
       <Icon name="term" cls="sm" />
       {state !== "idle" && state !== "exited" ? <span className="tdot" aria-hidden="true" /> : null}
     </span>
@@ -1006,7 +1013,7 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
   const t = useT();
   const tier = useFormTier();
-  const view = useUi((s) => (tier === "mobile" ? s.prefs.mobileWorkbenchView : workbenchView(s)));
+  const view = useUi((s) => (tier === "mobile" ? savedWorkbenchView(s.prefs) : workbenchView(s)));
   const showInlineArchive = view === "threads" || (tier !== "mobile" && tier !== "medium-sheet");
   const archiveKbd = useShortcutChord("archive-agent");
   const agent = useStableAgent(tabKey && keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);

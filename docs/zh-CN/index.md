@@ -14,6 +14,7 @@
 - [第一阶段](product/phase-1.md) — 第一阶段的范围与里程碑
 - [AI 账号与对话选用](product/ai-account-center.md) — 选择登录、核对费用与配置备用
 - [工作模型](product/work-model.md) — Project → Workspace → Agent
+- [Companion 记忆](product/companion-memory.md) — 回忆、更新与静默整理
 - [对话与工作树视图](product/thread-worktree-views.md) — 手机、平板和电脑的视图切换与首次使用
 
 ## 架构

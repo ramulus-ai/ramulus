@@ -416,6 +416,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
           openFileListeners.delete(listener);
         };
       },
+      ...(bridge.onQuickEntryRequest ? { onQuickEntryRequest: bridge.onQuickEntryRequest } : {}),
       onQuickEntrySubmit: quickEntries.subscribe,
     },
     consumePendingDeepLinks: () => {

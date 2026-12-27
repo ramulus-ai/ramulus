@@ -14,6 +14,7 @@
 - [Phase 1](product/phase-1.md) — scope and milestones of the first phase
 - [AI accounts and conversation routing](product/ai-account-center.md) — select a login, review fees and configure backups
 - [Work model](product/work-model.md) — Project → Workspace → Agent
+- [Companion memory](product/companion-memory.md) — recall, updates and quiet housekeeping
 - [Threads and Worktrees](product/thread-worktree-views.md) — switch views on phones, tablets and desktops
 
 ## Architecture

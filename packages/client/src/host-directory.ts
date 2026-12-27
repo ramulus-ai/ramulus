@@ -25,6 +25,7 @@ import {
   type CompanionDelegation,
   type CompanionInstanceConfig,
   type CompanionMatter,
+  type CompanionMemoryOverview,
   type CompanionMemoryRun,
   type CompanionNotificationDelivery,
   type CompanionPendingPermission,
@@ -398,6 +399,7 @@ const NON_TREE_STATE_KEYS = new Set<string>([
   "companionTriggers",
   "companionTriggerRuns",
   "companionMemoryRuns",
+  "companionMemoryUpdates",
   "companionHotMemory",
   "companionNotifications",
 ] satisfies (keyof HostState)[]);
@@ -411,6 +413,13 @@ function scopeCompanionList<T extends { companionId: string }>(
   scopeId: (id: string) => string,
 ): T[] {
   return list.map((item) => scopeCompanionValue(item, scopeId));
+}
+
+function scopeMemoryOverview(
+  overview: CompanionMemoryOverview,
+  scopeId: (id: string) => string,
+): CompanionMemoryOverview {
+  return { ...scopeCompanionValue(overview, scopeId), recentRuns: scopeCompanionList(overview.recentRuns, scopeId) };
 }
 
 function scopeCompanionConversation(
@@ -736,6 +745,11 @@ export function createHostDirectoryStore(
   const wsFilesInvalidatedListeners = new Set<WorkspaceFilesInvalidatedListener>();
 
   function forwardResourceInvalidation(entry: Entry, prefixOrTag: string, invOpts?: ResourceInvalidationOptions) {
+    if (prefixOrTag === "usageSummary:") {
+      const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
+      resources.invalidate(`usageSummary:${scope}:`, invOpts);
+      return;
+    }
     if (prefixOrTag === "accountQuotas:") {
       const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
       resources.invalidate(`accountQuotas:${scope}`, { ...invOpts, exact: true });
@@ -931,6 +945,7 @@ export function createHostDirectoryStore(
   const memoCompanionTriggers = createMemo<Readonly<Record<string, readonly CompanionTriggerRule[]>>>();
   const memoCompanionTriggerRuns = createMemo<Readonly<Record<string, readonly CompanionTriggerRun[]>>>();
   const memoCompanionMemoryRuns = createMemo<Readonly<Record<string, readonly CompanionMemoryRun[]>>>();
+  const memoCompanionMemoryUpdates = createMemo<NonNullable<HostState["companionMemoryUpdates"]>>();
   const memoCompanionNotifications = createMemo<Readonly<Record<string, readonly CompanionNotificationDelivery[]>>>();
   const memoCompanionOutbox = createMemo<Readonly<Record<string, readonly CompanionOutboxItem[]>>>();
   const memoCompanionDrafts = createMemo<Readonly<Record<string, CompanionLocalDraft>>>();
@@ -1641,6 +1656,12 @@ export function createHostDirectoryStore(
         id,
         scopeCompanionList,
       ),
+      companionMemoryUpdates: projectCompanionRecords(
+        raw.companionMemoryUpdates,
+        old?.companionMemoryUpdates,
+        cached?.companionMemoryUpdates,
+        id,
+      ),
       companionMemoryRuns: projectCompanionRecords(
         raw.companionMemoryRuns,
         old?.companionMemoryRuns,
@@ -1674,7 +1695,10 @@ export function createHostDirectoryStore(
         old?.companionHotMemory,
         cached?.companionHotMemory,
         id,
-        scopeCompanionValue,
+        (record, scopeId) => ({
+          ...scopeCompanionValue(record, scopeId),
+          overview: record.overview && scopeMemoryOverview(record.overview, scopeId),
+        }),
       ),
       assignments:
         cached && old?.assignments === raw.assignments
@@ -2093,6 +2117,13 @@ export function createHostDirectoryStore(
       () =>
         only ? (only.companionTriggerRuns ?? {}) : Object.assign({}, ...many.map((s) => s.companionTriggerRuns ?? {})),
     );
+    const companionMemoryUpdates = memoCompanionMemoryUpdates(
+      many.map((s) => s.companionMemoryUpdates),
+      () =>
+        only
+          ? (only.companionMemoryUpdates ?? {})
+          : Object.assign({}, ...many.map((s) => s.companionMemoryUpdates ?? {})),
+    );
     const companionMemoryRuns = memoCompanionMemoryRuns(
       many.map((s) => s.companionMemoryRuns),
       () =>
@@ -2308,6 +2339,7 @@ export function createHostDirectoryStore(
       companionTriggers,
       companionTriggerRuns,
       companionMemoryRuns,
+      companionMemoryUpdates,
       companionNotifications,
       companionOutbox,
       companionDrafts,
@@ -6244,11 +6276,7 @@ export function createHostDirectoryStore(
         async memory(companionId, opts) {
           const { entry, source, value } = resolveCompanionTarget(companionId);
           const ov = await requireCompanionClient(entry).memory(value, opts);
-          return {
-            ...ov,
-            companionId: sc(source, ov.companionId),
-            recentRuns: ov.recentRuns.map((r) => ({ ...r, companionId: sc(source, r.companionId) })),
-          };
+          return scopeMemoryOverview(ov, (id) => sc(source, id));
         },
         async memoryFile(companionId, path, signal) {
           const { entry, source, value } = resolveCompanionTarget(companionId);
@@ -9162,13 +9190,7 @@ export function createHostDirectoryStore(
     async loadCompanionHotMemory(companionId) {
       const { entry, source, value } = route(companionId);
       const ov = (await entry.store.loadCompanionHotMemory?.(value)) ?? null;
-      return ov
-        ? {
-            ...ov,
-            companionId: scoped(source, ov.companionId),
-            recentRuns: ov.recentRuns.map((r) => ({ ...r, companionId: scoped(source, r.companionId) })),
-          }
-        : null;
+      return ov ? scopeMemoryOverview(ov, (id) => scoped(source, id)) : null;
     },
     async loadCompanionDelegations(companionId) {
       const { entry, value } = route(companionId);

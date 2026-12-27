@@ -7,6 +7,7 @@ import {
   type AgentAdapter,
   type AgentCapabilities,
   type AgentEvent,
+  type AgentLiveObservation,
   type AgentProtocolLoginHandle,
   type AgentSession,
   type AuthMethodDescriptor,
@@ -1388,6 +1389,7 @@ class CodexSession implements AgentSession {
   }
   // Only the most recent steer can open a caption. A delta alone cannot
   // distinguish a new answer from an earlier message arriving late.
+  #liveObservationId: string | null = null;
   #steerBoundary: { inputId: string; echoed: boolean; messageId: string } | null = null;
   readonly #settledTurns = new Set<string>();
   #finishHydration: (() => void) | null = null;
@@ -1401,6 +1403,7 @@ class CodexSession implements AgentSession {
   #pendingModel = false;
   /** Last cumulative `tokenUsage.total.totalTokens` observed on this thread (filters stale fork/interrupt replays). */
   #lastTotalTokens: number | null = null;
+  #turnUsage = { input: 0, output: 0, read: 0, write: 0, reasoning: 0 };
   /** Last observed context occupancy on this thread (for `tokensBefore` on compaction). */
   #lastContextTokens: number | null = null;
   #emittedCompactionTurns = new Set<string>();
@@ -1969,7 +1972,9 @@ class CodexSession implements AgentSession {
 
   #beginTurn() {
     this.#core.beginTurn();
+    this.#turnUsage = { input: 0, output: 0, read: 0, write: 0, reasoning: 0 };
     this.#steerBoundary = null;
+    this.#liveObservationId = null;
     this.#terminalCandidates.clear();
     this.#turnId = null;
     this.#emittedTurnAnchor = null;
@@ -2066,6 +2071,27 @@ class CodexSession implements AgentSession {
       nativeTurnId: turnId,
       ...(this.#turnModel ? { runtimeModel: this.#turnModel } : {}),
     });
+  }
+
+  async observeLive({ text, image }: AgentLiveObservation): Promise<boolean> {
+    const turnId = this.#turnId;
+    if (!turnId || !this.#core.turnActive || this.#interruptWanted || this.#core.closing || this.#liveObservationId)
+      return false;
+    // Do not move the operator's correction boundary or stage passive frames on disk.
+    const id = randomUUID();
+    this.#liveObservationId = id;
+    const reply = await this.#call("turn/steer", {
+      threadId: this.#threadId,
+      expectedTurnId: turnId,
+      clientUserMessageId: id,
+      input: [
+        { type: "text", text: `[Live observation ${id}]\n${text}`, text_elements: [] },
+        { type: "image", url: `data:${image.mimeType};base64,${image.data}` },
+      ],
+    });
+    if (str(obj(reply).turnId) && obj(reply).turnId !== turnId)
+      throw new AgentError("protocol_error", "Unexpected Live turn");
+    return true;
   }
 
   async steer(input: TurnInput, options?: { inputItemId: string }): Promise<void> {
@@ -3488,7 +3514,19 @@ class CodexSession implements AgentSession {
         const boundary = this.#steerBoundary;
         if (method === "item/started" && eventTurnId === this.#turnId && notifThreadId === this.#threadId) {
           if (item.type === "userMessage" && "clientId" in item) this.#hasClientIds = true;
-          if (boundary && item.type === "userMessage") {
+          // Older servers can omit clientId. Only the unique marker in a
+          // root user item of this exact turn can substitute for it.
+          if (
+            this.#liveObservationId &&
+            item.type === "userMessage" &&
+            (item.clientId === this.#liveObservationId ||
+              (!item.clientId &&
+                (str(item.text) || contentText(item.content)).startsWith(
+                  `[Live observation ${this.#liveObservationId}]`,
+                )))
+          ) {
+            this.#liveObservationId = null;
+          } else if (boundary && item.type === "userMessage") {
             const matches = item.clientId === boundary.inputId;
             if (matches && !boundary.echoed) core.emit({ type: "turn.steerEcho", inputItemId: boundary.inputId });
             boundary.echoed = matches;
@@ -3610,7 +3648,8 @@ class CodexSession implements AgentSession {
           if (totalTokens !== null) this.#lastTotalTokens = totalTokens;
           return;
         }
-        if (totalTokens !== null && this.#lastTotalTokens !== null && totalTokens === this.#lastTotalTokens) {
+        if (eventTurnId && this.#settledTurns.has(eventTurnId)) return;
+        if (totalTokens !== null && this.#lastTotalTokens !== null && totalTokens <= this.#lastTotalTokens) {
           return;
         }
         if (this.#interruptWanted && !this.#turnProducedActivity) {
@@ -3622,14 +3661,25 @@ class CodexSession implements AgentSession {
         const cacheRead = Math.max(0, Math.trunc(num(last.cachedInputTokens) ?? 0));
         const cacheWrite = Math.max(0, Math.trunc(num(last.cacheWriteInputTokens) ?? 0));
         const reasoningTokens = Math.max(0, Math.trunc(num(last.reasoningOutputTokens ?? last.reasoningTokens) ?? 0));
-        if (inputTokens > 0) this.#lastContextTokens = inputTokens + outputTokens;
+        // The thread total includes earlier turns (and inherited history on resume).
+        // Each advancing sample contributes one request to this turn's snapshot.
+        const contextTokens = inputTokens + outputTokens;
+        if (!contextTokens) return;
+        this.#lastContextTokens = contextTokens;
+        const turn = this.#turnUsage;
+        turn.input += inputTokens;
+        turn.output += outputTokens;
+        turn.read += cacheRead;
+        turn.write += cacheWrite;
+        turn.reasoning += reasoningTokens;
         core.emit({
           type: "usage",
-          inputTokens,
-          outputTokens,
-          ...(cacheRead > 0 ? { cacheReadTokens: cacheRead } : {}),
-          ...(cacheWrite > 0 ? { cacheWriteTokens: cacheWrite } : {}),
-          ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+          ...(turn.input + turn.output > contextTokens ? { scope: "turn", contextTokens } : {}),
+          inputTokens: turn.input,
+          outputTokens: turn.output,
+          ...(turn.read > 0 ? { cacheReadTokens: turn.read } : {}),
+          ...(turn.write > 0 ? { cacheWriteTokens: turn.write } : {}),
+          ...(turn.reasoning > 0 ? { reasoningTokens: turn.reasoning } : {}),
           contextWindow,
         });
         return;

@@ -134,6 +134,8 @@ Gemini CLI 的 ACP 路径会派发 `AfterAgent` 并使用自身的工具执行�
 
 当原生模型目录支持已配置的推理档位时，Claude Code 和 OpenCode 会通过 `nativeDefaultEffort` 报告该档位。用户的显式选择优先。若 OpenCode 只报告通用的 `default` 变体，适配器会按顺序读取所配置模型的变体后缀、推理选项或旧版默认变体，并通过 ACP 选择匹配的档位。清除手动选择后会恢复原生默认值，用户配置文件保持不变。Pi 以 RPC 返回的实际状态为准，只有模型的 `thinkingLevelMap` 支持时才会提供 `xhigh` 或 `max`。
 
+标准实时协同可向当前原生回合发送受保护的观察。Codex 使用带预期回合标识和唯一客户端标识的 `turn/steer`，收到匹配的根消息后才允许继续发送。旧版服务端可以通过唯一文本标记回传。Pi 使用 RPC `steer`，在根级 `message_start` 中匹配标记。图片因工具运行而等待时，Pi 为操作结果额外预留一个位置。只有取消整个回合时才会清除 Pi 待处理的引导消息。两个适配器都保留原生队列设置，观察更新不会被计为操作者改口。图片以内嵌方式传输，可能出现在原生历史中。
+
 实时协同中改口时，Codex 通过 `turn/steer` 的 `clientUserMessageId` 传递 Host 消息标识。原生用户消息出现 `clientId` 字段后，即便首条消息的值为空，会话也会声明 `expectsSteerEcho`。旧版服务端省略此字段时，仍沿用原生确认机制。适配器等待同一线程和回合中匹配的 `userMessage.clientId`，再等新的助手消息开始。输入匹配时适配器会立即发出 `turn.steerEcho`，无须等待追加指令调用返回。只有新的助手消息能携带 `afterInputId`。再次改口会重置关联。普通追加指令不发送此标识。
 
 适配器通过 `tasks.updated` 上报所属原生会话的活跃作业。子 Agent 保留独立生命周期。工具返回、命令耗时和回合结束都不能证明进程的执行结果。
@@ -148,6 +150,8 @@ Gemini CLI 的 ACP 路径会派发 `AfterAgent` 并使用自身的工具执行�
 工作区会话发现从 Kilo、MiniMax Code、Cline 的 SQLite 数据库及 Gemini CLI、CodeBuddy 的会话文件读取元数据。当 SQLite 很快返回繁忙或锁定错误时，适配器会以只读方式重试一次。若争用持续，则返回可重试错误，避免再启动一个 CLI。旧版数据库结构仍可回退到 ACP。回放和恢复仍由原生协议处理。支持改名的 Cline 版本通过 `history --json update` 回写显式标题。用量扫描新增 Kilo、MiniMax Code、Factory Droid 和 CodeBuddy，Host 根据已跟踪会话对原生记录去重。
 
 Codex 手动与自动压缩均从 `thread/tokenUsage/updated` 读取重新计算的窗口用量。输入和输出均为零时，`last.totalTokens` 给出窗口用量，累计值可能保持不变。适配器将生成摘要的请求消耗与压缩后的窗口用量分开处理。
+
+Codex 将每次新的模型调用计入当前轮次，忽略重复上报的线程累计值。Claude 优先采用最终结果中的整轮用量。两者的输入均包含缓存读取与写入，最近一次请求的用量另用于计算上下文占用。
 
 Codex 以原生线程 ID 标识子任务。如果线程 ID 延迟返回，适配器会按调用 ID 暂存创建时的指令和模型，收到线程 ID 后再关联。等待、列举和关闭操作不会创建子任务或更改其名称。即使追加指令的回执包含上一次的结果，子任务也会保留原标题并单独记录新指令。
 

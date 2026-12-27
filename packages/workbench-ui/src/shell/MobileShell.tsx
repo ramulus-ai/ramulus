@@ -84,6 +84,7 @@ import {
   type TextScale,
   useUi,
 } from "../state/ui-store.ts";
+import { savedWorkbenchView } from "../state/workbench-view.ts";
 import { transitionThemePrefs } from "../theme-transition.ts";
 import { BottomSheet, type SheetDetent } from "../ui/BottomSheet.tsx";
 import { CoachHint } from "../ui/CoachHint.tsx";
@@ -2673,7 +2674,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const hostSourceCount = useHostTree((s) => s.hostSources?.length ?? 0);
   const conn = useConnectionOverview();
   const status = useUi((s) => s.wbStatus);
-  const view = useUi((s) => s.prefs.mobileWorkbenchView);
+  const view = useUi((s) => savedWorkbenchView(s.prefs));
   const tree = view === "worktrees";
   // Filters reveal matching rows without overwriting the folds in the full tree.
   const savedOpen = useUi((s) => (tree && status === "all" ? s.open : null));
@@ -3001,7 +3002,8 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   };
 
   const renderCard = (agent: Agent) => {
-    const ws = wsById.get(displayWorktrees.get(agent.id) ?? agent.workspaceId);
+    const displayWorktree = displayWorktrees.get(agent.id);
+    const ws = wsById.get(displayWorktree ?? agent.workspaceId);
     const proj = ws ? projById.get(ws.projectId) : undefined;
     const wsSource = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
     const wsConn = ws ? (api.host.connectionForWorkspace?.(ws.id) ?? wsSource?.connection ?? "live") : "live";
@@ -3013,21 +3015,19 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     const hostName = wsSource && !wsSource.local && hostSourceCount >= 2 ? labels.name(wsSource) : null;
     const projectLabel = personalName && hostName ? null : (personalName ?? proj?.name);
     const workspaceName = ws && labels.workspace(ws);
-    const execution = ws && ws.id !== agent.workspaceId ? wsById.get(agent.workspaceId) : undefined;
-    const wsName = execution
-      ? t("wb.view.execution", { name: execution.branch || labels.workspace(execution) })
-      : tree
+    const wsName =
+      tree || displayWorktree
         ? null
         : mobileScopeAll && workspaceName && projectLabel && !sameCrumbName(projectLabel, workspaceName)
           ? `${projectLabel} · ${workspaceName}`
           : (workspaceName ?? null);
-    const wsBranch = !execution && ws?.branch && !sameCrumbName(ws.name, ws.branch) ? ws.branch : null;
+    const wsBranch = wsName && ws?.branch && !sameCrumbName(ws.name, ws.branch) ? ws.branch : null;
 
     return (
       <MobileAgentCard
         key={agent.id}
         agent={agent}
-        ws={execution ?? ws}
+        ws={ws}
         wsName={wsName}
         wsBranch={wsBranch}
         wsSource={wsSource}
