@@ -1669,6 +1669,14 @@ button.inline-material:active {
   height: 24px;
   margin: 2px -4px -12px 0;
 }
+:is(.m.user:has(+ .m.user), .thread-vrow[data-before-user] > .m.user) .msg-acts {
+  /* Keep the ring clear of the bubbles above and below. */
+  --focus-ring-offset: -2px;
+  @media (hover: none), (pointer: coarse) {
+    height: var(--thread-hit-size, 44px);
+    gap: 16px;
+  }
+}
 .m.user:focus-within .msg-acts {
   opacity: 1;
   transform: translateY(0);
@@ -1861,10 +1869,6 @@ button.inline-material:active {
     opacity: 1;
     transform: translateY(0);
     pointer-events: auto;
-  }
-  :is(.m.user:has(+ .m.user), .thread-vrow[data-before-user] > .m.user) .msg-acts {
-    height: var(--thread-hit-size, 44px);
-    gap: 16px;
   }
   .m.user > .bubble {
     cursor: default;
