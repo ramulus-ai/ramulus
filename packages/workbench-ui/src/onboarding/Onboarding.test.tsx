@@ -148,8 +148,8 @@ describe("streamlined full-window onboarding", () => {
       fireEvent.click(screen.getByRole("button", { name: "深色" }));
       await waitFor(() => expect(document.documentElement.dataset.appearance).toBe("dark"));
 
-      expect(glass.getAttribute("aria-valuetext")).toBe("25%");
-      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.05");
+      expect(glass.getAttribute("aria-valuetext")).toBe("50%");
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.1");
       fireEvent.click(within(dialog).getByRole("button", { name: "通透" }));
       expect(glass.getAttribute("aria-valuetext")).toBe("90%");
       fireEvent.click(within(dialog).getByRole("button", { name: "实色" }));

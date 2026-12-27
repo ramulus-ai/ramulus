@@ -265,7 +265,7 @@ describe("window ownership", () => {
   it("seeds new windows from their opener once, without taking layout or drafts", () => {
     const from = createUiStore(windowStorageKey(main.id), { desktopWindow: true, nativeGlass: true });
     stores.push(from);
-    expect(from.getState().prefs).toMatchObject({ glass: 50, stageGlass: 10, darkGlass: 25, darkStageGlass: 5 });
+    expect(from.getState().prefs).toMatchObject({ glass: 50, stageGlass: 10, darkGlass: 50, darkStageGlass: 10 });
     const local = {
       glass: 0,
       stageGlass: null,
