@@ -81,6 +81,7 @@ describe("Direct Disco promotion", () => {
     return { path, verify, beforeConnect, beforePromotion, changed, iceState };
   }
   it("does not let a late route proof consume a scheduled retry", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
     const { path, verify, beforeConnect } = fixture();
     let finish!: () => void;
     beforeConnect.mockImplementationOnce(
