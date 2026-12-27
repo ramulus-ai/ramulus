@@ -96,6 +96,17 @@ function mount(
   const view = render(editor(suspended));
   return { request, client, local, lowBandwidthMode, view, suspend: (value: boolean) => view.rerender(editor(value)) };
 }
+
+// The microphone mounts after the screen ticket resolves. A visible video
+// can appear before the microphone requests its own ticket.
+function expectPreviewTickets(client: ReturnType<typeof mount>["client"]) {
+  expect(client.createFileStreamTicket.mock.calls.map(([, path]) => path).sort()).toEqual([
+    "camera.webm",
+    "demo.mp4",
+    "input.wav",
+  ]);
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -144,6 +155,7 @@ it("keeps focus on the same canvas while changing tool, creating a zoom, undoing
   const source = await waitFor(() => {
     const v = view.container.querySelector("video");
     expect(v?.src).toContain("demo.mp4");
+    expectPreviewTickets(client);
     return v;
   });
   const strips = view.container.querySelectorAll(".vse-lane-zoom .vse-track");
@@ -160,7 +172,7 @@ it("keeps focus on the same canvas while changing tool, creating a zoom, undoing
     id: "p",
     timeline: { clips: [{ zoom: first.zoom }, { zoom: { scale: 1.5 } }] },
   });
-  expect(client.createFileStreamTicket.mock.calls.map(([, p]) => p)).toHaveLength(3);
+  expectPreviewTickets(client);
 });
 it("restores full width outside a measured single-file camera at double speed", () => {
   const clip: StudioClip = { ...first, camera: { layout: "split", x: 0.5, y: 0.5, size: 0.25 } };
@@ -452,7 +464,10 @@ it("previews a local collection and sends only the wallpaper selected for the pr
 
 it("renews only the failed track without resetting the playhead or the draft", async () => {
   const { client, view } = mount();
-  await waitFor(() => expect(view.container.querySelector("video[data-camera]")).toBeTruthy());
+  await waitFor(() => {
+    expect(view.container.querySelector("video[data-camera]")).toBeTruthy();
+    expectPreviewTickets(client);
+  });
   const screenTrack = view.container.querySelector(".vse-source video") as HTMLVideoElement;
   fireEvent.keyDown(document.body, { key: "ArrowRight", shiftKey: true });
   expect(screenTrack.currentTime).toBeCloseTo(3);
@@ -793,11 +808,7 @@ it("retries malformed pointer events without reloading the video or resetting th
     read,
   );
   const button = await screen.findByRole("button", { name: "Retry" });
-  // The audio element mounts after the screen ticket resolves. Pointer
-  // parsing may finish first, so wait for all three original sources.
-  const paths = () => client.createFileStreamTicket.mock.calls.map(([, path]) => path).sort();
-  const sources = ["camera.webm", "demo.mp4", "input.wav"];
-  await waitFor(() => expect(paths()).toEqual(sources));
+  await waitFor(() => expectPreviewTickets(client));
   const video = view.container.querySelector(".vse-source video");
   expect(video).toBeTruthy();
   const padding = () => screen.getByRole("slider", { name: "Padding" });
@@ -805,7 +816,7 @@ it("retries malformed pointer events without reloading the video or resetting th
   fireEvent.click(button);
   await waitFor(() => expect(view.container.querySelector(".vse-pointer-track > circle")).toBeTruthy());
   expect(view.container.querySelector("[data-cursor]")).toBeTruthy();
-  expect(paths()).toEqual(sources);
+  expectPreviewTickets(client);
   expect(view.container.querySelector(".vse-source video")).toBe(video);
   expect(padding().getAttribute("aria-valuetext")).toBe("5.5%");
   expect(read).toHaveBeenCalledTimes(2);
