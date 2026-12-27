@@ -1236,6 +1236,7 @@ if (process.platform === "darwin") {
 }
 handle("studio:prepare", (win, state) => studioWindows.prepare(win, state));
 handle("studio:claim-capture", (win) => studioWindows.claimCapture(win));
+handle("studio:owns-capture", (win, id: unknown, session: unknown) => studioWindows.ownsCapture(win, id, session));
 handle("studio:notes-id", (win, canExclude) => studioWindows.notesId(win, canExclude === true));
 handle("studio:cancel-controls", (win) => studioWindows.cancelControls(win));
 handle("studio:controls-id", (win) => studioWindows.controlsId(win));

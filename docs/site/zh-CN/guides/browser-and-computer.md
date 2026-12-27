@@ -36,6 +36,8 @@ Workbench 与 `ramulus browser` CLI 共享以下能力：
   - 仅限人类操作者触发的 **紧急停止（Emergency Stop）** 与 **人工交接恢复**。
   - 支持 MP4 操作录像，用于可审计的端到端 GUI 验收。
 
+制作带讲解的演示时，可在本地工作区打开[视频工作室](video-studio.md)。操作者可以选取录制区域、麦克风和摄像头，定时遮盖隐私字段并复查导出文件。在工作室选择「录制」开始设置。实时控制和录制各有独立入口。
+
 ### 上游开源致谢
 
 `native/computer/` 下的跨平台 Rust 驱动基于开源项目 [`trycua/cua`](https://github.com/trycua/cua)（`libs/cua-driver/rust`，MIT License，Copyright (c) 2025 Cua AI, Inc.）独立 Fork 演化，并在其上整合了 Ramulus 的三路低时延串流、租约安全控制与 Workbench 交互层。完整的上游 MIT 版权声明保留于 [`THIRD_PARTY_NOTICES.md`](https://github.com/ramulus-ai/ramulus/blob/main/THIRD_PARTY_NOTICES.md)。Ramulus 为独立开源项目，与 Cua AI, Inc. 无从属或背书关系。

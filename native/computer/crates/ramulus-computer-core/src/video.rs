@@ -39,9 +39,27 @@ pub struct VideoMetadata {
     pub finalized: bool,
 }
 
+// Only these categories may cross the recording boundary. Native errors
+// can include window names, device identifiers and filesystem paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StudioInterruption {
+    Screen,
+    Target,
+    Microphone,
+    Audio,
+    Input,
+}
+
 /// One active capture session. Owned by `RecordingSession` for the
 /// session's lifetime; `stop()` consumes it and finalizes the file.
 pub trait VideoBackend: Send {
+    /// Read the first terminal Studio failure without blocking a callback or
+    /// consuming the handle. The owner still needs to finalize the prefix.
+    fn studio_interruption(&self) -> Option<StudioInterruption> {
+        None
+    }
+
     fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata>;
 
     fn stop_with_stats(self: Box<Self>) -> anyhow::Result<(VideoMetadata, Option<VideoStats>)> {
@@ -86,13 +104,36 @@ pub struct VideoOptions {
 #[serde(default, deny_unknown_fields)]
 pub struct StudioOptions {
     pub microphone: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone_name: Option<String>,
     pub system_audio: bool,
     /// With a single-window filter, ScreenCaptureKit records the whole owning app.
     pub application_audio: bool,
     pub region: Option<RecordingRegion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_display: Option<RecordingDisplay>,
     pub excluded_window_ids: Vec<u32>,
     pub cursor_events: bool,
     pub hide_cursor: bool,
+    /// Explicitly selected, finite shortcut actions on a verified window only.
+    pub shortcut_hints: bool,
+}
+
+/// Global logical bounds and backing scale observed when the user selected the display.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingDisplay {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub pixel_scale: f64,
+}
+
+impl RecordingDisplay {
+    pub fn matches(&self, frame: (f64, f64, f64, f64), scale: f64) -> bool {
+        (self.x, self.y, self.width, self.height) == frame && self.pixel_scale == scale
+    }
 }
 
 /// Integer points relative to the top left of the selected display.
@@ -107,23 +148,44 @@ pub struct RecordingRegion {
 
 impl StudioOptions {
     pub fn validate(&self, target: VideoTarget) -> Result<(), &'static str> {
+        if let Some(display) = self.expected_display {
+            if !matches!(target, VideoTarget::Display { .. })
+                || !(display.width > 0. && display.height > 0. && display.pixel_scale > 0.)
+            {
+                return Err("Invalid Studio display geometry");
+            }
+        }
+        if let Some(name) = &self.microphone_name {
+            if !self.microphone
+                || name.trim().is_empty()
+                || name.chars().count() > 256
+                || name.contains(char::is_control)
+            {
+                return Err("Expected a selected microphone and a valid device name");
+            }
+        }
         if self.application_audio && !matches!(target,VideoTarget::Window{window_id,pid} if window_id>0 && pid>0) {
             return Err("Application audio requires a verified window and owner");
         }
         if self.excluded_window_ids.len() > 32 || self.excluded_window_ids.contains(&0) {
             return Err("Expected at most 32 positive excluded window IDs");
         }
-        if self.hide_cursor && !self.cursor_events {
-            return Err("Separate cursor rendering requires cursor events");
+        // Older window clients can request click metadata on an embedded
+        // pointer. Studio itself and every display require a paired request.
+        if (self.hide_cursor && !self.cursor_events)
+            || (self.cursor_events && !self.hide_cursor && matches!(target, VideoTarget::Display { .. }))
+        {
+            return Err("Independent pointer capture requires a hidden embedded cursor and cursor events");
+        }
+        if self.shortcut_hints && !matches!(target, VideoTarget::Window { window_id, pid } if window_id > 0 && pid > 0)
+        {
+            return Err("Shortcut hints require a verified window and owner");
         }
         match target {
             VideoTarget::Window { .. }
                 if self.system_audio || self.region.is_some() || !self.excluded_window_ids.is_empty() =>
             {
                 return Err("System audio, crop and excluded windows require an explicit display target");
-            }
-            VideoTarget::Display { .. } if self.cursor_events => {
-                return Err("Pointer events require a verified window")
             }
             _ => {}
         }
@@ -240,6 +302,21 @@ mod tests {
         let parse = |target: &serde_json::Value, studio: serde_json::Value| {
             VideoOptions::parse(&json!({"target":target,"fps":60,"codec":"h264","studio":studio}))
         };
+        let expected = json!({"x": -1600, "y": 10, "width": 1600, "height": 1200, "pixel_scale": 2});
+        assert!(parse(&window, json!({"expected_display":expected})).is_err());
+        let geometry = parse(&display, json!({"expected_display":expected, "region":region}))
+            .unwrap()
+            .studio
+            .unwrap()
+            .expected_display
+            .unwrap();
+        assert!(geometry.matches((-1600., 10., 1600., 1200.), 2.));
+        assert!(!geometry.matches((-1600., 10., 2000., 1200.), 2.));
+        assert!(!geometry.matches((0., 10., 1600., 1200.), 2.));
+        assert!(!geometry.matches((-1600., 10., 1600., 1200.), 1.));
+        assert!(parse(&window, json!({"microphone_name":"USB Mic"})).is_err());
+        assert!(parse(&window, json!({"microphone":true,"microphone_name":"USB Mic"})).is_ok());
+        assert!(parse(&display, json!({"microphone":true,"microphone_name":"\0"})).is_err());
         assert!(parse(&window, json!({"system_audio":true})).is_err());
         assert!(!parse(&window, json!({})).unwrap().studio.unwrap().application_audio);
         assert!(parse(&window, json!({"application_audio":true, "microphone":true})).is_ok());
@@ -260,6 +337,21 @@ mod tests {
         .is_ok());
         assert!(parse(&display, json!({"cursor_events":true})).is_err());
         assert!(parse(&window, json!({"hide_cursor":true})).is_err());
+        assert!(parse(&window, json!({"cursor_events":true})).is_ok());
+        assert!(parse(&display, json!({"cursor_events":true,"hide_cursor":true})).is_ok());
+        assert!(parse(
+            &display,
+            json!({"cursor_events":true,"hide_cursor":true,"region":region,"excluded_window_ids":[3]})
+        )
+        .is_ok());
+        assert!(parse(
+            &display,
+            json!({"cursor_events":true,"hide_cursor":true,"region":region,"system_audio":true})
+        )
+        .is_err());
+        assert!(parse(&display, json!({"shortcut_hints":true})).is_err());
+        assert!(parse(&window, json!({"shortcut_hints":true})).is_ok());
+        assert!(parse(&window, json!({"shortcut_hints":["cmd+s"]})).is_err());
         assert!(parse(&display, json!({"excluded_window_ids":[0]})).is_err());
         assert!(parse(&display, json!({"excluded_window_ids":vec![3;33]})).is_err());
         assert!(parse(&display, json!({"systemAudio":true})).is_err());

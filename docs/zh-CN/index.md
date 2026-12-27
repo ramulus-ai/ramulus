@@ -16,6 +16,7 @@
 - [工作模型](product/work-model.md) — Project → Workspace → Agent
 - [Companion 记忆](product/companion-memory.md) — 回忆、更新与静默整理
 - [对话与工作树视图](product/thread-worktree-views.md) — 手机、平板和电脑的视图切换与首次使用
+- [视频工作室](../site/zh-CN/guides/video-studio.md) — 录制演示、剪辑与保护画面、混音和核验本地成片
 
 ## 架构
 
@@ -47,6 +48,7 @@
 - [工具链](engineering/toolchain.md) — 语言、运行时、框架与版本锁定
 - [国际化架构](engineering/i18n.md) — `@ramulus/i18n` 运行时、`"system"` 语种协商、ICU 复数、语言切换器、跨端边界与静态门禁
 - [验证](engineering/verification.md) — 测试与 UI 验证
+- [视频工作室可行性实验](engineering/video-studio-research.md) — 候选功能的合成样本实验与适用边界
 - [发版与应用更新](engineering/releases.md) — 试打包、标签发布、更新提醒和故障恢复
 - [Nightly 构建与更新](engineering/nightly-builds.md) — 回归检查、并行安装与更新隔离
 - [Nightly 恢复与取证](engineering/nightly-recovery.md) — 分发检查、有限重试与撤回

@@ -274,6 +274,29 @@ describe("sidebar tree model", () => {
 });
 
 describe("rebuilt destination sidebars", () => {
+  it("dismisses heading menus when the sidebar scrolls but allows scrolling inside the menu", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const view = await screen.findByRole("button", { name: "工作台视图 · 对话" });
+      const list = view.closest(".sbb")!;
+      const triggers = list.querySelectorAll('.sb-proj-head [aria-haspopup="menu"]');
+      expect(triggers).toHaveLength(4);
+      for (const trigger of triggers) {
+        fireEvent.click(trigger);
+        fireEvent.scroll(screen.getByRole("menu"));
+        expect(trigger.getAttribute("aria-expanded")).toBe("true");
+        fireEvent.scroll(list);
+        expect(trigger.getAttribute("aria-expanded")).toBe("false");
+        expect(screen.queryByRole("menu")).toBeNull();
+      }
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("shows the checked view without focusing another row on a pointer click and keeps keyboard navigation", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);

@@ -580,6 +580,7 @@ export interface Prefs {
   workbenchView: WorkbenchView | null;
   /** Close Workbench conversation tabs when their Agent is archived. */
   closeTabsOnArchive: boolean;
+  collapseCompletedWork: boolean;
   /** Default action of the send key while an Agent is running (Settings › General). */
   sendBusy: BusySend;
   /** Which keyboard chord sends a message (`enter` vs `mod-enter`). */
@@ -1115,6 +1116,7 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     tabRows: 2,
     workbenchView: null,
     closeTabsOnArchive: true,
+    collapseCompletedWork: true,
     sendBusy: "steer",
     sendKey: "enter",
     shortcuts: defaultShortcutPrefs(),
@@ -1309,6 +1311,7 @@ export const SYNCED_PREF_KEYS = [
   "sidebarOrder",
   "sendBusy",
   "closeTabsOnArchive",
+  "collapseCompletedWork",
   "composer",
   "editor",
   "terminal",
@@ -1422,6 +1425,8 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
           : null,
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
+    collapseCompletedWork:
+      typeof p.collapseCompletedWork === "boolean" ? p.collapseCompletedWork : fallback.collapseCompletedWork,
     sendBusy,
     sendKey: p.sendKey === "mod-enter" ? "mod-enter" : p.sendKey === "enter" ? "enter" : fallback.sendKey,
     shortcuts: p.shortcuts !== undefined ? sanitizeShortcutPrefs(p.shortcuts) : fallback.shortcuts,
@@ -1549,6 +1554,7 @@ export function extractSyncedPrefs(
     typography: portableTypography,
     rail: portableRail,
     sidebarOrder: extractPortableSidebarOrder(prefs.sidebarOrder, scope),
+    collapseCompletedWork: prefs.collapseCompletedWork,
     sendBusy: prefs.sendBusy,
     closeTabsOnArchive: prefs.closeTabsOnArchive,
     composer: portableComposer,
@@ -1698,6 +1704,8 @@ export function applySyncedPrefs(local: Prefs, doc: UserPreferencesDocument, sco
     typography: mergedTypography,
     rail: mergedRail,
     sidebarOrder: mergedSidebarOrder,
+    collapseCompletedWork:
+      raw.collapseCompletedWork !== undefined ? incoming.collapseCompletedWork : local.collapseCompletedWork,
     sendBusy: raw.sendBusy !== undefined ? incoming.sendBusy : local.sendBusy,
     closeTabsOnArchive: raw.closeTabsOnArchive !== undefined ? incoming.closeTabsOnArchive : local.closeTabsOnArchive,
     composer: mergedComposer,

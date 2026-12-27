@@ -26,6 +26,7 @@ import {
   type StudioProject,
   StudioRequest,
   type StudioResult,
+  studioAgentAction,
   studioDuration,
 } from "@ramulus/core";
 import { z } from "zod";
@@ -656,6 +657,8 @@ function studioRow(project: StudioProject) {
     title: preview(project.title),
     takeCount: project.takes.length,
     clipCount: project.timeline.clips.length,
+    effectCount: project.timeline.effects?.length,
+    operationId: project.lastOperation?.id,
     durationMs: Math.round(studioDuration(project.timeline)),
     attention: status === "failed" || status === "review" ? status : null,
   };
@@ -668,7 +671,24 @@ function studioOutcome(
   parsed: ParsedArgs,
   env: NodeJS.ProcessEnv,
 ): CommandOutcome {
-  const { projects, capabilities, scan } = result;
+  const { projects, capabilities, scan, edit } = result;
+  if (action === "pictureWindows" && result.pictureWindows) {
+    const count = result.pictureWindows.length;
+    return {
+      data: result,
+      summary: () => ({
+        data: result,
+        text: cliText(`Source frame boundaries · ${count}`, `源帧边界 · ${count}`, env),
+      }),
+    };
+  }
+  if (action === "suggest" && result.suggestions) {
+    const count = result.suggestions.effects.length;
+    return {
+      data: result,
+      summary: () => ({ data: result, text: cliText(`Zoom suggestions · ${count}`, `运镜建议 · ${count}`, env) }),
+    };
+  }
   if (action === "list") {
     const list = listing(projects, parsed, env, workspace, studioRow, {
       priority: (p) => (p.status === "failed" || p.status === "review" ? 0 : 1),
@@ -711,7 +731,19 @@ function studioOutcome(
             env,
           ),
         );
-      return { data: { projects: rows, capabilities, scan }, text: lines.join("\n") };
+      if (edit) {
+        const range = (r?: { startMs: number; endMs: number }) => (r ? `[${r.startMs}, ${r.endMs}) ms` : "—");
+        lines.push(
+          [edit.action, edit.operationId, `v${edit.baseVersion} → v${edit.version}`].filter(Boolean).join("  "),
+        );
+        for (const item of edit.changes)
+          lines.push(
+            [item.target, item.id, item.fields.join(", "), range(item.before), "→", range(item.after)]
+              .filter(Boolean)
+              .join("  "),
+          );
+      }
+      return { data: { projects: rows, capabilities, scan, edit }, text: lines.join("\n") };
     },
   };
 }
@@ -723,14 +755,16 @@ export function registerComputerCommands(registry: CommandRegistry): void {
     view: "summary",
     inputSchema: StudioRequest,
     summary: cliText(
-      "Video Studio edits and exports. Recording controls require a local operator.",
-      "视频工作室剪辑和导出。录制控制仅供本地操作员使用。",
+      "Video Studio edits and exports. Check version and capabilities with get. Recording and delegation require a local operator.",
+      "视频工作室剪辑和导出。先用 get 核对版本与能力。仅本地操作员可以录制或委托。",
     ),
     usage: "ramulus computer studio --input <json|file|-> [--workspace <id>] [--json] [--full]",
     examples: [
       "ramulus schema computer studio --json",
       'ramulus computer studio --input \'{"action":"get","id":"vs-demo"}\' --json --output-version 2',
       'ramulus computer studio --input \'{"action":"get","id":"vs-demo"}\' --full --json',
+      'ramulus computer studio --input \'{"action":"suggest","id":"vs-demo","version":4}\' --json',
+      'ramulus computer studio --input \'{"action":"get","id":"vs-demo","operation":{"action":"save","version":4,"operationId":"edit-42"}}\' --json',
       "ramulus computer studio --input request.json --json",
     ],
     flags: [
@@ -781,13 +815,25 @@ export function registerComputerCommands(registry: CommandRegistry): void {
           message: cliText("Provide a workspace and a valid Studio request", "请提供工作区和有效的 Studio 请求", env),
         });
       const action = input.data.action;
+      if (Buffer.byteLength(JSON.stringify(input.data)) > 4 * 1024 * 1024)
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "studio_invalid_request",
+          message: cliText("The Studio request exceeds 4 MiB.", "工作室请求超过 4 MiB。", env),
+        });
+      if (isAgentMode(env) && !studioAgentAction(input.data))
+        throw new CliError({
+          exitCode: EXIT_AUTH,
+          code: "studio_forbidden",
+          message: cliText("This Studio action requires a local operator.", "此工作室操作需要本地操作员执行。", env),
+        });
       if (listLimit(parsed) !== undefined && action !== "list")
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "invalid_limit",
           message: cliText("Use --limit only with list.", "只有 list 支持 --limit。", env),
         });
-      const read = action === "list" || action === "get";
+      const read = action === "list" || action === "get" || action === "suggest" || action === "pictureWindows";
       if (!read && (selector === "current" || selector.startsWith("branch:")))
         throw new CliError({
           exitCode: EXIT_USAGE,
@@ -803,7 +849,34 @@ export function registerComputerCommands(registry: CommandRegistry): void {
             message: cliText("Select a workspace on the target Host.", "请指定目标 Host 上的工作区。", env),
           });
         const ws = read ? await runComputer(() => selectWorkspace(selector, target, env)) : selector;
-        const result = await runComputer(() => target.client.studio(ws, input.data));
+        const result = await target.client.studio(ws, input.data).catch((error: unknown) => {
+          if (
+            read ||
+            error instanceof CliError ||
+            (error instanceof HostRequestError && error.code !== "outcome_unknown" && error.status < 500)
+          )
+            return mapComputerError(error);
+          // Studio writes are not Computer input leases or /api/commands
+          // receipts. Return a read-only lookup, without any timeline data.
+          const request = input.data;
+          const operation =
+            (request.action === "save" || request.action === "render") && request.operationId
+              ? { action: request.action, version: request.version, operationId: request.operationId }
+              : undefined;
+          const lookup = "id" in request ? { action: "get", id: request.id, operation } : { action: "list" };
+          throw new CliError({
+            exitCode: EXIT_UNKNOWN,
+            code: "outcome_unknown",
+            message: cliText("Unable to confirm the Studio request.", "无法确认工作室请求的结果。", env),
+            hint: cliText(
+              "Check the original result on the same Host and workspace before retrying. Keep the original request.",
+              "请保留原请求，先在同一 Host 和工作区核对原结果，再决定是否重试。",
+              env,
+            ),
+            detail: { workspaceId: ws, lookup },
+            retryable: false,
+          });
+        });
         return studioOutcome(result, action, ws, parsed, env);
       } finally {
         target.close();

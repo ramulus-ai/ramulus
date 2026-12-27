@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // French (fr) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const fr: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "Nouvelle fenêtre",
   "window.close": "Fermer la fenêtre",
   "window.reopen": "Rouvrir la fenêtre fermée",
@@ -179,8 +187,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Notes du présentateur",
   "studio.notes.script": "Texte · conservé uniquement dans cette fenêtre",
   "studio.notes.open": "Ouvrir le prompteur",
@@ -189,6 +196,13 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Fermer le prompteur",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Enregistrez vos modifications et vérifiez les repères vocaux avant l’export.",
+  "studio.markerCheck": "Vérifier",
+  "studio.markerScan":
+    "Recherchez les repères privés dans les enregistrements du micro en local. Le montage et les voix off seront conservés.",
+  "studio.markerMissing":
+    "Une partie du son manque. Vérifiez que la vidéo ne contient aucune information privée. Seuls les enregistrements du micro conservés peuvent être analysés en local.",
+  "studio.markerChecked": "J’ai vérifié la vidéo",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Changer",
@@ -406,6 +420,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -4664,6 +4679,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Réutiliser le volet voisin pour les fichiers et les différences, en conservant les divisions manuelles.",
   "set.general.openModeTabSub": "Ouvre les onglets dans le volet actuel ; divise uniquement sur action manuelle.",
   "set.general.conversation": "Conversation",
+  "set.general.collapseCompletedWork": "Replier les étapes une fois le travail terminé",
+  "set.general.collapseCompletedWorkSub":
+    "Regrouper la progression et les étapes dans un résumé dépliable au-dessus de la réponse finale.",
   "set.general.closeTabsOnArchive": "Fermer les onglets de conversation à l’archivage",
   "set.general.closeTabsOnArchiveSub": "Rouvrez les conversations archivées depuis l’Historique.",
   "set.general.busy": "Envoi pendant l’exécution d’un Agent",

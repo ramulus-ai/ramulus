@@ -438,6 +438,22 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(siblingSpinner).toMatch(/margin-block-start:\s*-5px/);
   });
 
+  it("keeps the same stroke through a tree branch on hover and during live sessions", () => {
+    const sidebarCss = readFileSync(resolve(SRC_ROOT, "styles/sidebar.css"), "utf8");
+    const projectCss = readFileSync(resolve(SRC_ROOT, "styles/orchestration.css"), "utf8");
+
+    expect(sidebarCss).toMatch(
+      /\.guide\s*\{[^}]*background: var\(--rail-c\);[^}]*scale: var\(--tree-stroke-width\) 1;/,
+    );
+    expect(sidebarCss).toMatch(/svg\.elbow\s*\{[^}]*color: var\(--rail-c\);/);
+    expect(sidebarCss).toContain("stroke-width: var(--tree-stroke-width);");
+    expect(sidebarCss).toContain("scale: var(--tree-path-width) 1;");
+    expect(sidebarCss).toContain("stroke-width: var(--tree-path-width);");
+    for (const css of [sidebarCss, projectCss]) {
+      expect(css).not.toMatch(/(?::hover|\.is-acting|\.is-forking)[^{]*\.elbow[^{]*\{[^}]*(?:--rail-c|color|stroke):/);
+    }
+  });
+
   it("keeps docked tablet seams distinct and connector rails legible on high-density screens", () => {
     const sidebarCss = readFileSync(resolve(SRC_ROOT, "styles/sidebar.css"), "utf8");
 
@@ -448,9 +464,9 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(shellCss).toContain(':root[data-form-factor="tablet"] .app[data-left-seat="dock"] .sb');
     expect(shellCss).toContain("box-shadow: inset -1px 0 var(--glass-divider);");
 
-    expect(sidebarCss).toContain(':root[data-form-factor="tablet"] .sbb[data-tree="rails"]');
+    expect(sidebarCss).toContain(':root[data-form-factor="tablet"] [data-tree="rails"]');
     expect(sidebarCss).toContain("--tree-line: color-mix(in oklab, var(--text) 18%, transparent);");
-    expect(sidebarCss).toContain("stroke-width: 1.2;");
+    expect(sidebarCss).toContain("--tree-stroke-width: 1.2;");
     expect(sidebarCss).toContain('.sbb[data-tree="rails"] .row > .row-pill');
     expect(sidebarCss).toContain(':root[data-form-factor="tablet"][data-pointer="coarse"]');
     expect(sidebarCss).toContain("max-width: 34%;");

@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Korean (ko) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ko: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "새 창",
   "window.close": "창 닫기",
   "window.reopen": "닫은 창 다시 열기",
@@ -174,8 +182,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "발표자 노트",
   "studio.notes.script": "대본 · 이 창에서만 유지",
   "studio.notes.open": "프롬프터 열기",
@@ -184,6 +191,12 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "프롬프터 닫기",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "변경 사항을 저장하고 음성 마커를 확인한 뒤 내보내세요.",
+  "studio.markerCheck": "마커 확인",
+  "studio.markerScan": "기기에서 마이크 녹음의 비공개 마커를 확인합니다. 편집 내용과 추가 녹음은 유지됩니다.",
+  "studio.markerMissing":
+    "오디오 일부가 누락되었습니다. 영상에 개인 정보가 없는지 확인하세요. 기기에서는 남아 있는 마이크 녹음만 확인할 수 있습니다.",
+  "studio.markerChecked": "영상을 확인했습니다",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "변경",
@@ -398,6 +411,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
@@ -4502,6 +4516,8 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "set.general.openModeSplitSub": "대화 옆에 파일과 변경 사항을 열고 창을 다시 사용합니다. 수동 분할은 유지합니다.",
   "set.general.openModeTabSub": "현재 패널에 새 탭으로 열며, 수동으로 실행할 때만 화면을 분할합니다.",
   "set.general.conversation": "대화",
+  "set.general.collapseCompletedWork": "완료 후 작업 과정 접기",
+  "set.general.collapseCompletedWorkSub": "진행 상황과 작업 단계를 최종 답변 위에 펼쳐 볼 수 있는 요약으로 묶습니다.",
   "set.general.closeTabsOnArchive": "보관 시 대화 탭 닫기",
   "set.general.closeTabsOnArchiveSub": "보관된 대화는 기록에서 다시 열 수 있습니다.",
   "set.general.busy": "Agent 실행 중 메시지 전송",

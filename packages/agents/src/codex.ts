@@ -1448,6 +1448,9 @@ class CodexSession implements AgentSession {
   #collabInputs = new Map<string, { prompt: string; model: string }>();
   // When attaching to an existing thread we have no in-memory turn cursor.
   #resumedAt = new Map<string, number>();
+  // A successful resume may only report the child's previous (interrupted)
+  // turn. Wait for the same parent to submit new work before opening a card.
+  #pendingResumes = new Map<string, string | null>();
   #settledChildren = new Set<string>();
   #subagents = new Map<
     string,
@@ -1996,6 +1999,7 @@ class CodexSession implements AgentSession {
     this.#seenQuestionMessages.clear();
     this.#startedTools.clear();
     this.#collabInputs.clear();
+    this.#pendingResumes.clear();
     this.#settledChildren.clear();
     this.#suppressedWaitTools.clear();
     this.#fileChanges.clear();
@@ -3915,13 +3919,21 @@ class CodexSession implements AgentSession {
       }
       const state = obj(states[rid]);
       const status = str(state.status);
+      if (completed && tool === "resumeAgent") {
+        if (!child && !failed && status !== "notFound" && status !== "errored")
+          this.#pendingResumes.set(rid, parentSubagentId);
+        else this.#pendingResumes.delete(rid);
+      }
+      if (tool === "closeAgent" || tool === "interruptAgent") this.#pendingResumes.delete(rid);
       // sendInput returns the receiver's *previous* state. Its result cannot
       // settle the new turn or replace the title and original spawn link.
       if (followUp) {
+        const resumed = this.#pendingResumes.get(rid) === parentSubagentId;
+        if (resumed) this.#pendingResumes.delete(rid);
         if (
           !failed &&
           status !== "notFound" &&
-          (child || status === "running" || status === "pendingInit" || status === "completed") &&
+          (child || resumed || status === "running" || status === "pendingInit" || status === "completed") &&
           (child?.status !== "running" || !child.promptEmitted)
         ) {
           this.#ensureCodexSubagent(rid, { parentSubagentId, prompt });

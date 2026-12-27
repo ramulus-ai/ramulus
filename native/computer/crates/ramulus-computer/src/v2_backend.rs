@@ -1140,6 +1140,10 @@ fn modifiers_to_strings(mods: &[Modifier]) -> Vec<String> {
 #[async_trait]
 impl IpcV2Backend for DaemonIpcV2Backend {
     async fn hello(&self) -> DaemonHelloResult {
+        #[cfg(target_os = "macos")]
+        let (cursor_targets, shortcut_hints) = ramulus_computer_macos::video_sckit::studio_inputs();
+        #[cfg(not(target_os = "macos"))]
+        let (cursor_targets, shortcut_hints) = (Vec::new(), false);
         DaemonHelloResult {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: 2,
@@ -1156,9 +1160,13 @@ impl IpcV2Backend for DaemonIpcV2Backend {
                 #[cfg(not(target_os = "macos"))]
                 studio_recording: false,
                 #[cfg(target_os = "macos")]
-                studio_cursor_events: ramulus_computer_macos::video_sckit::supports_studio_recording(),
+                studio_microphone_selection: ramulus_computer_macos::video_sckit::supports_studio_recording(),
                 #[cfg(not(target_os = "macos"))]
-                studio_cursor_events: false,
+                studio_microphone_selection: false,
+                studio_display_geometry: cfg!(target_os = "macos"),
+                studio_cursor_events: !cursor_targets.is_empty(),
+                separate_cursor_targets: cursor_targets,
+                studio_shortcut_hints: shortcut_hints,
                 #[cfg(target_os = "macos")]
                 studio_application_audio: ramulus_computer_macos::video_sckit::supports_studio_recording(),
                 #[cfg(not(target_os = "macos"))]

@@ -290,6 +290,26 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
       case "pool_changed":
       case "credential_changed":
         return { kind: "domain", message: t("accountChoice.drift"), retryable: false };
+      case "studio_invalid_timeline":
+        return { kind: "invalid_input", message: t("studio.invalid"), retryable: false };
+      case "studio_busy":
+        return { kind: "invalid_input", message: t("studio.effects.inUse"), retryable: true };
+      case "studio_protection_review":
+        return { kind: "invalid_input", message: t("studio.effects.reviewInfo"), retryable: false };
+      case "studio_locked":
+        return { kind: "invalid_input", message: t("studio.effects.locked"), retryable: false };
+      case "studio_version_conflict":
+        return { kind: "invalid_input", message: t("studio.effects.conflict"), retryable: false };
+      case "studio_upgrade_required":
+        return { kind: "invalid_input", message: t("studio.effects.requiresUpdate"), retryable: false };
+      case "studio_mic_unavailable":
+        return { kind: "domain", message: t("studio.micLost"), retryable: true };
+      case "studio_audio_unavailable":
+        return { kind: "domain", message: t("studio.mix.unavailable"), retryable: true };
+      case "studio_input_stop_unknown":
+        return { kind: "domain", message: t("studio.input.stopUnknown"), retryable: false };
+      case "studio_input_unavailable":
+        return { kind: "domain", message: t("studio.input.unavailable"), retryable: true };
       case "studio_invalid_media":
         return { kind: "invalid_input", message: t("studio.invalidMedia"), retryable: false };
       case "ai_sharing_disabled":

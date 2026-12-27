@@ -285,13 +285,27 @@ When the verified Host instance reports that its Computer daemon is unavailable,
 
 ## Video Studio
 
-Studio requests and camera uploads include `fps120=1` so 120 fps projects keep their frame rate in responses. Offer 120 fps only when the Host returns `capabilities.fps120`. Hosts without this flag support the existing 30 and 60 fps choices.
+Offer `reviewMarkers` only when the Host advertises `timelineV2` and `markerReview`. Use the saved project ID and version. Send `acknowledgeMissingAudio: true` only after the operator reviews the video for gaps. Read the resulting project with `get` if the response is lost. Review runs locally and produces no export.
 
-The SDK requests the optional `cursorEffects` response format for Studio and camera uploads. Check `result.capabilities.cursorEffects` before offering advanced cursor edits. Older Hosts can still handle requests that omit the new fields.
+Use `client.studio(workspaceId, request, signal)` for a local project. The Host directory checks that the workspace, capture target and optional Agent resolve to one Host. Studio requests and single-file camera uploads negotiate `timelineV2=1`, `cursorEffects=1`, `fps120=1` and `shortcutHints=1`. Read the returned `capabilities` again after changing Hosts. These flags describe what the client can read. They grant no access.
 
-Use `client.studio(workspaceId, request, signal)` for local projects and `client.studioCamera` to attach a separate WebM camera take. The directory resolves the workspace, target and optional Agent on one Host. After a lost response, read the project before retrying. `studioAssets`, `studioImportAsset` and `studioDeleteAsset` manage the Host-level Studio material library. File preview tickets serve both workspace-relative source media and scoped `.ramulus-studio/...` generated media.
+Check `timelineV2` before sending independent effects, a mix or advanced output settings. Check `output` for supported formats, dimensions and quality tiers. Offer advanced pointer edits and 120 fps only with `cursorEffects` and `fps120` respectively. A missing `separateCursorTargets` allows only the older window option when `cursorEvents` is true. An empty list disables all separate pointers. `shortcutHints` controls capture and `shortcutDisplay` controls display. Check `microphoneSelection` before naming a device.
 
-Use `client.studioWallpaper(workspaceId, projectId, file, signal)` to upload a selected raster file. The result contains its scoped Studio media path.
+If `capabilities.pictureWindows` is true, the local operator can request `pictureWindows` with the project ID, version, take ID and source times in milliseconds. Use the returned frame limits for preview only. Resolve a lost render response with its original operation. The receipt identifies the edit revision and a matching project can include the verified delivery one version later.
+
+Use `get` for the complete project and `suggest` with its `id` and `version` for read-only zoom candidates. Send the full timeline and base revision on `save` and `render`. For a reduction in coverage, an operator must review the specific timeline with `reviewEdit` and supply its `reviewId`. Use a fresh `operationId` per write. If the reply is lost, read `lastOperation`, status, version and `outputs.delivery` before retrying. An unmatched operation remains uncertain. See the [Host rules](../../apps/host/README.md#video-studio) for version conflicts and older readers.
+
+With `capabilities.captureOperations`, use a fresh UUID for `operationId` and keep the full `start` or versioned `resume` request. If an acknowledgement is lost, the SDK looks up that operation once. On `outcome_unknown` or caller cancellation, query `studioCaptureLookup(input)` on the same Host with the same operator. Never replay a device request. Bind a subsequent stop to the verified project and `sessionId`. An older Host requires operator selection.
+
+Negotiate `captureControlGuard` alongside `captureOperations` before opting into `guardControls`. The automatic recovery lookup keeps the guard armed. Only after the Desktop bridge has verified ownership, send the same lookup with `confirmSessionId` set to that live session. Retrying confirmation is safe. No request extends the initial 15 seconds.
+
+For local camera fragments, require both `capabilities.cameraChunks` and `client.studioCameraChunks`. Request `capture.cameraChunks`, then use the returned `cameraUpload` with `init`, `append`, `status` and `finalize`. Only `append` carries a binary body. The SDK checks the declared length, project and upload ID. Reconcile `received` and `missing` before retransmission. Finishing a prefix or cancelling a pending track requires an explicit decision for the current take and revision. `client.studioCamera` remains the single-file path for WebM and, with `cameraMp4`, MP4.
+
+When a failed take has no readable screen, first retry recovery with `get`. Offer `abandon` only with `capabilities.cameraAbandon` and explicit operator confirmation. Send the current `id`, `version`, `uploadId`, `sessionId` and the reviewed `status.bytes` as `confirmedBytes`. A changed revision or newly confirmed data requires another review. After a lost reply, check `status` for that upload before taking further action.
+
+Pass `{ studioTrack: true, signal }` to `createFileStreamTicket` for auxiliary media. Compatible Hosts limit each open-ended HTTP range to 2 MiB so other tracks can start. The flag never changes download behavior.
+
+`studioAssets`, `studioImportAsset` and `studioDeleteAsset` manage the Host-level library, including user audio. `client.studioWallpaper(workspaceId, projectId, file, signal)` imports a selected bitmap and returns its project path. File preview tickets serve workspace-relative sources and scoped `.ramulus-studio/...` media.
 
 ## Settings and configuration reads
 

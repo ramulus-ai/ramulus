@@ -172,8 +172,10 @@ import {
   StepUpVerifyInput,
   type StreamDelta,
   StreamProfile,
+  StudioCameraCommand,
   StudioRequest,
   SystemDoctorRoutes,
+  studioCameraLimits,
   TailscaleServeEnableInput,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
@@ -530,7 +532,8 @@ const isBinaryAvatarUpload = (c: Context) => {
 const isAttachmentUploadPath = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/attachments$/.test(path) || /^\/api\/companions\/[^/]+\/attachments$/.test(path);
 const isCompanionAvatarUploadPath = (path: string) => /^\/api\/companions\/[^/]+\/avatar$/.test(path);
-const isStudioUpload = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera|wallpaper)$/.test(path);
+const isStudioUpload = (path: string) =>
+  /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera(?:\/chunks)?|wallpaper)$/.test(path);
 const isVoiceTranscribePath = (path: string) => path === VoiceRoutes.transcribe;
 
 function isLoopbackOrigin(origin: string | undefined): boolean {
@@ -1716,6 +1719,8 @@ export function createApp(
         "access-control-allow-methods": "GET, HEAD, POST, PUT, PATCH, DELETE",
         "access-control-max-age": "7200",
       };
+      if (isStudioUpload(c.req.path) && c.req.path.endsWith("/camera/chunks"))
+        headers["access-control-allow-headers"] += ", x-studio-camera";
       if (operatorOnly) headers.vary = "origin";
       if (allowOrigin !== undefined) headers["access-control-allow-origin"] = allowOrigin;
       return c.body(null, 204, headers);
@@ -6765,15 +6770,21 @@ export function createApp(
       return fail(c, 403, "studio_forbidden", "Studio requires a local workspace");
     const parsed = StudioRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "studio_invalid_request", "Invalid Studio request");
-    const read = parsed.data.action === "list" || parsed.data.action === "get";
+    const read =
+      parsed.data.action === "list" ||
+      parsed.data.action === "get" ||
+      parsed.data.action === "suggest" ||
+      parsed.data.action === "pictureWindows";
     const root = read ? workspaceRoot(c) : writableWorkspaceRoot(c);
     if (!access.agentPrincipal && parsed.data.action === "list" && !host.computerIpc.helloInfo())
       await host.computer.status(c.req.raw.signal).catch(() => null);
+    const timelineV2 = c.req.query("timelineV2") === "1";
     const cursorEffects = c.req.query("cursorEffects") === "1";
+    const shortcuts = c.req.query("shortcutHints") === "1";
     const fps120 =
       c.req.query("fps120") === "1" ||
       ("capture" in parsed.data && parsed.data.capture.fps === 120) ||
-      ("timeline" in parsed.data && parsed.data.timeline.fps === 120);
+      ("timeline" in parsed.data && parsed.data.timeline?.fps === 120);
     return c.json(
       await studioResponse(
         await studioFor(host).request(
@@ -6787,10 +6798,14 @@ export function createApp(
           },
           cursorEffects,
           fps120,
+          timelineV2,
+          shortcuts,
         ),
         cursorEffects,
         !access.agentPrincipal && ["browser", "local-operator"].includes(access.actorKind),
         fps120,
+        timelineV2,
+        shortcuts,
       ),
     );
   });
@@ -6840,10 +6855,43 @@ export function createApp(
       ),
     );
   });
-  app.post("/api/workspaces/:id/studio/camera", limitBody(256 * 1024 * 1024), async (c) => {
+  const cameraOperator = (c: Context<HostEnv>) => {
     const a = c.get("access");
-    if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
-      return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
+    return a &&
+      !a.agentPrincipal &&
+      !a.companionPrincipal &&
+      !a.externalPrincipal &&
+      !a.grant &&
+      (a.actorKind === "browser" || a.actorKind === "local-operator")
+      ? a
+      : null;
+  };
+  app.post("/api/workspaces/:id/studio/camera/chunks", limitBody(studioCameraLimits.maxBytes), async (c) => {
+    const a = cameraOperator(c);
+    if (!a) return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
+    const root = writableWorkspaceRoot(c);
+    const binary = c.req.header("content-type") === "application/octet-stream";
+    const parsed = StudioCameraCommand.safeParse(
+      binary
+        ? await Promise.resolve()
+            .then(() => JSON.parse(c.req.header("x-studio-camera") ?? ""))
+            .catch(() => null)
+        : await c.req.json().catch(() => null),
+    );
+    if (!parsed.success || (parsed.data.action === "append") !== binary)
+      return fail(c, 400, "studio_camera_invalid", "Invalid camera command");
+    return c.json(
+      await studioFor(host).cameraChunks(
+        c.req.param("id"),
+        root,
+        parsed.data,
+        { kind: a.actorKind, actorId: a.authorityId },
+        binary ? await c.req.arrayBuffer() : undefined,
+      ),
+    );
+  });
+  app.post("/api/workspaces/:id/studio/camera", limitBody(256 * 1024 * 1024), async (c) => {
+    if (!cameraOperator(c)) return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
     const root = writableWorkspaceRoot(c);
     return c.json(
       await studioResponse(
@@ -6854,10 +6902,13 @@ export function createApp(
           c.req.query("takeId") ?? "",
           await c.req.arrayBuffer(),
           Number(c.req.query("offsetMs")),
+          c.req.query("timelineV2") === "1",
         ),
         c.req.query("cursorEffects") === "1",
         true,
         c.req.query("fps120") === "1",
+        c.req.query("timelineV2") === "1",
+        c.req.query("shortcutHints") === "1",
       ),
     );
   });
@@ -10542,7 +10593,7 @@ export function createApp(
       c.req.header("range") ?? null,
       c.req.header("if-none-match") ?? null,
       c.req.raw.signal,
-      { download: c.req.query("download") === "1" },
+      { download: c.req.query("download") === "1", studioTrack: c.req.query("studioTrack") === "1" },
     );
     if (out.body === null) return c.body(null, out.status, out.headers);
     return c.body(out.body as ReadableStream, out.status, out.headers);

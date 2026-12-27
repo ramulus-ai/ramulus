@@ -1,0 +1,23 @@
+.vse .vse-delivery {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  padding: var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--vse-fill);
+  font-size: var(--text-meta);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.vse .vse-delivery small {
+  font-size: var(--text-caption);
+  color: var(--secondary);
+}
+.vse .vse-finished .vse-delivery {
+  flex-flow: row wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: var(--space-2) var(--space-4);
+}

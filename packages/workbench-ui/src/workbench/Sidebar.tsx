@@ -53,7 +53,7 @@ import {
 } from "../model/tree.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
+import { type AncestorGuide, buildRowRails, TREE_CAP } from "../shell/rails.ts";
 import {
   FlipList,
   type SegmentOption,
@@ -1171,7 +1171,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                   ]
                 : []),
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           )
         }
       >
@@ -1201,7 +1201,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 run: () => api.actions.addWorkspace(),
               },
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           );
         }}
       >
@@ -1247,7 +1247,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 },
               },
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           )
         }
       >
@@ -1784,6 +1784,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
 
   const renderAgentBranch = ({
     agent,
+    displayTitle,
     siblings,
     containerKey,
     d,
@@ -1794,6 +1795,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     flat,
   }: {
     agent: Agent;
+    displayTitle?: string | undefined;
     siblings: readonly Agent[];
     containerKey: string;
     d: number;
@@ -1885,9 +1887,8 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     const canAgentUp = canReorderAgent && bucketPos > 0;
     const canAgentDown = canReorderAgent && bucketPos >= 0 && bucketPos < sameBucketIds.length - 1;
 
-    const childAncestors: AncestorGuide[] = hasNextSibling
-      ? [...ancestors, { g: d, path: isAboveActiveSibling }]
-      : [...ancestors];
+    // Top-level threads have no incoming trunk to continue through their children.
+    const childAncestors = d >= 2 && hasNextSibling ? [...ancestors, { g: d, path: isAboveActiveSibling }] : ancestors;
 
     const crossOut = crossAssignments.outgoing.get(agent.id);
     const crossOutActive = crossOut?.filter((asgn) => asgn.status !== "completed" && asgn.status !== "failed");
@@ -1983,9 +1984,9 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
             data-side={agentDropSide}
             style={
               {
-                "--d": d,
+                "--d": Math.min(d, TREE_CAP),
                 "--drop-indent":
-                  "calc(var(--rail-origin, 16px) + (min(var(--d, 2), 5) - 2) * var(--rail-step, 20px) + var(--rail-offset, 10px))",
+                  "calc(var(--rail-origin, 16px) + (var(--d, 2) - 2) * var(--rail-step, 20px) + var(--rail-offset, 10px))",
               } as CSSProperties
             }
             aria-hidden="true"
@@ -1993,6 +1994,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
         ) : null}
         <SidebarAgentRow
           agent={agent}
+          displayTitle={displayTitle}
           thread={isTopLevelAgent(agent, idx.byId) ? threadActions : undefined}
           location={agentLocation(agent)}
           deferDetails={
@@ -2018,7 +2020,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
           isSelfActive={isSelfActive}
           attentionCount={n}
           collapsedKidsMeta={collapsedKidsMeta}
-          parentTitle={d > 5 && agent.parentId ? idx.byId.get(agent.parentId)?.title : undefined}
+          parentTitle={d > TREE_CAP && agent.parentId ? idx.byId.get(agent.parentId)?.title : undefined}
           forkTitle={fork?.title}
           crossOutTone={crossOutTone}
           crossOutCount={crossOutCount}
@@ -2076,9 +2078,10 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                       ancestors: childAncestors,
                     }),
                   }}
-                  renderAgent={(kid, ki, hasNext) =>
+                  renderAgent={(kid, ki, hasNext, title) =>
                     renderAgentBranch({
                       agent: kid,
+                      displayTitle: title,
                       siblings: kids,
                       containerKey: agentContainerKey(kid.workspaceId, agent.id, true),
                       d: d + 1,

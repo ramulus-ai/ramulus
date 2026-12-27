@@ -50,13 +50,13 @@ export function WorkbenchViewMenu({
         api.overlays.menu(event.currentTarget, items, {
           cls: "wb-view-options",
           toggle: true,
+          dismissOnAnchorScroll: true,
           align: "start",
           focus: tier === "mobile" || event.detail === 0,
           onClose: () => setOpen(false),
         });
       }}
     >
-      <Icon name={view === "threads" ? "annotate" : "branch"} cls="sm" />
       <span className="ell">{label}</span>
       <Icon name="down" cls="xs" />
     </button>

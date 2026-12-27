@@ -35,6 +35,9 @@ import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
 import { ProjectWorktreeDiscoveryCard } from "./WorktreeDiscoveryDialog.tsx";
 import { openWorktreeWizard } from "./WorktreeWizard.tsx";
 
+// Family cards have wider steps than the sidebar and share their fifth column.
+const PROJECT_TREE_CAP = 5;
+
 export function ProjectDetail({ projectId }: { projectId: string }) {
   const api = useShell();
   const t = useT();
@@ -156,7 +159,7 @@ export function ProjectDetail({ projectId }: { projectId: string }) {
       ? (agents.find((a) => a.id === ws.createdByAgentId) ??
         agents.find((a) => unscopeIdentifier(a.id) === unscopeIdentifier(ws.createdByAgentId ?? "")))
       : undefined;
-    const clampedDepth = Math.min(4, depth);
+    const clampedDepth = Math.min(PROJECT_TREE_CAP - 1, depth);
     const showBranchSub = Boolean(ws.branch && (!ws.worktree || ws.name !== ws.branch));
     const isDerivedWt = Boolean(ws.worktree && !ws.primary);
     return (
@@ -344,7 +347,7 @@ export function ProjectDetail({ projectId }: { projectId: string }) {
           };
           const renderFamilyNode = (item: ForestItem, idx: number) => {
             const d0 = item.depth;
-            const clampedWtDepth = Math.min(4, d0);
+            const clampedWtDepth = Math.min(PROJECT_TREE_CAP - 1, d0);
             const rowD = 1 + clampedWtDepth;
             const nextItem = familyNodes[idx + 1];
             const hasDirectChild = nextItem !== undefined && nextItem.depth > d0;
@@ -352,11 +355,12 @@ export function ProjectDetail({ projectId }: { projectId: string }) {
             const ancestors: AncestorGuide[] = [];
             for (let ancLevel = 1; ancLevel < d0; ancLevel++) {
               if (hasLaterSiblingAt(idx, ancLevel)) {
-                ancestors.push({ g: 1 + Math.min(4, ancLevel), path: false });
+                ancestors.push({ g: 1 + ancLevel, path: false });
               }
             }
             const rails = buildRowRails({
               d: rowD,
+              columnLimit: PROJECT_TREE_CAP,
               hasNextSibling,
               isSelfOnPath: false,
               isAboveActiveSibling: false,
@@ -378,7 +382,7 @@ export function ProjectDetail({ projectId }: { projectId: string }) {
             );
           };
           return (
-            <div key={root.ws.id} className="proj-ws-family">
+            <div key={root.ws.id} className="proj-ws-family" data-tree="rails">
               {renderFamilyNode(root, 0)}
               <div className="proj-ws-family-kids">{children.map((child, ci) => renderFamilyNode(child, ci + 1))}</div>
             </div>

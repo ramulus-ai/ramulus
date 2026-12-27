@@ -5,10 +5,10 @@ import {
   type StudioPointingHand,
   type StudioTake,
   type StudioTimeline,
-  studioClipPointer,
   studioCursorMotion,
   studioCursorShapes,
   studioCursorSize,
+  studioEffectPointer,
   studioHandFrame,
   studioPointerLimit,
   studioPointerSampler,
@@ -66,11 +66,13 @@ export function usePointerTrack(
   index: number,
 ) {
   const { width, height } = take;
-  const { startMs, endMs, masks } = clip;
-  const track = useMemo(
-    () => (events ? studioClipPointer(events, { startMs, endMs, masks }) : undefined),
-    [events, startMs, endMs, masks],
-  );
+  const { id, startMs, endMs } = clip;
+  const track = useMemo(() => {
+    const source = timeline.clips[index];
+    if (!events || !source || source.id !== id) return;
+    const range = source.startMs === startMs && source.endMs === endMs ? source : { ...source, startMs, endMs };
+    return studioEffectPointer(events, range, timeline);
+  }, [events, id, startMs, endMs, timeline, index]);
   const smooth = !clip.cursorRaw && timeline.cursorSmooth !== false;
   const level = timeline.cursorEffects?.smoothing;
   const positions = useMemo(
@@ -97,7 +99,7 @@ export function PointerPreview({
   zoom,
   lens,
 }: {
-  track: ReturnType<typeof studioClipPointer>;
+  track: ReturnType<typeof studioEffectPointer>;
   pointingHand: StudioPointingHand | undefined;
   sample: ReturnType<typeof studioCursorMotion>;
   take: StudioTake;

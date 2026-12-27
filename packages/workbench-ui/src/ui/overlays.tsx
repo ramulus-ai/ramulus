@@ -83,6 +83,8 @@ export interface PopOptions {
   lockX?: boolean;
   /** Clicking the same anchor while its popover is already open dismisses it instead of reopening. */
   toggle?: boolean;
+  /** Dismiss when an ancestor of the anchor scrolls. Scrolling the menu itself stays local. */
+  dismissOnAnchorScroll?: boolean;
   /** Re-resolve the anchor if the original element unmounts mid-session (e.g. avatar moving between dock, rail, and topbar). */
   resolveAnchor?: () => { anchor: HTMLElement; side?: Side; align?: Align } | null;
   onClose?: () => void;
@@ -661,6 +663,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
       // cannot move the anchor; re-placing would temporarily expand maxHeight and reset scrollTop.
       if (target instanceof Node && el.contains(target)) return;
       if (!opts.point && target instanceof Node && target !== document && !target.contains(activeAnchor)) return;
+      if (opts.dismissOnAnchorScroll && !opts.point) return close(true);
       reposition(false);
     };
     const onObserve = () => reposition(false);

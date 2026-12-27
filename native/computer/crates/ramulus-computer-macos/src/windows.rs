@@ -269,6 +269,22 @@ fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
 }
 
+/// Include the desktop so an empty part of the selected display still has
+/// a verifiable owner. A broken row must never remove a recording exclusion.
+pub(crate) fn recording_surfaces() -> Option<Vec<WindowDescription>> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
+    // SAFETY: CFArray takes ownership of the non-null Copy result.
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let rows: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+    rows.iter().map(|item| parse_description(*item)).collect()
+}
+
 /// Every window `options` selects, as WindowServer describes it.
 fn descriptions(options: u32) -> Vec<WindowDescription> {
     use core_foundation::{
