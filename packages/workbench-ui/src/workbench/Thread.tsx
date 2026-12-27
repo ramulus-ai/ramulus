@@ -88,7 +88,7 @@ import {
 import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
-import { formatCompactDuration, formatHumanDuration, formatWorkCounts, verbKey } from "./labels.ts";
+import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
 import {
   approvalGuidanceKey,
   approvalReason,
@@ -313,7 +313,7 @@ export interface ThreadMeta {
   findAutoExpandEntryIds?: ReadonlySet<string> | null;
   checkpointsByTurn?: ReadonlyMap<string, TurnCheckpoint> | null;
   turnBranches?: ReadonlyMap<string, TurnBranchInfo> | null;
-  completedGoal?: NativeGoal | null | undefined;
+  goalReceipt?: { entryId: string; goal: NativeGoal } | null;
 }
 
 function sameTurnBranch(a: TurnBranchInfo | undefined, b: TurnBranchInfo | undefined): boolean {
@@ -3790,6 +3790,7 @@ const ProseEntryBody = memo(function ProseEntryBody({
   const wasStreamingRef = useRef(e.item.streaming);
   if (e.item.streaming) wasStreamingRef.current = true;
   const usage = !e.foot?.computerLive && e.foot?.usage;
+  const goalDuration = completedGoal?.timeUsedSeconds ?? 0;
   const [localForking, setLocalForking] = useState(false);
   const forking = localForking || Boolean(forkingTurn);
   const [reverting, setReverting] = useState(false);
@@ -3927,15 +3928,17 @@ const ProseEntryBody = memo(function ProseEntryBody({
             <button
               type="button"
               className="goal-achieved-receipt"
+              aria-label={
+                goalDuration > 0
+                  ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
+                  : undefined
+              }
               disabled={!actions.openGoalEditor}
               onClick={() => actions.openGoalEditor?.()}
             >
               <Icon name="check" cls="xs" />
-              <span>
-                {completedGoal.timeUsedSeconds > 0
-                  ? t("goal.achievedIn", { duration: formatGoalDuration(completedGoal.timeUsedSeconds, locale) })
-                  : t("goal.achieved")}
-              </span>
+              <span>{t("goal.achieved")}</span>
+              {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
             </button>
           ) : null}
           {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
@@ -4014,6 +4017,8 @@ interface EntryViewProps {
   showBranchOnUser?: boolean | undefined;
   completedGoal?: NativeGoal | null | undefined;
 }
+
+const goalEventIcons = { started: "goal", paused: "pause", resumed: "play" } as const;
 
 const EntryView = memo(
   function EntryView({
@@ -4134,7 +4139,7 @@ const EntryView = memo(
             findState={findState}
           />
         );
-      case "note":
+      case "note": {
         if (e.compaction) {
           return (
             <CompactNote
@@ -4146,17 +4151,21 @@ const EntryView = memo(
             />
           );
         }
+        const event = e.item.goalEvent;
         return (
           <div
             className="decided"
+            data-goal-event={event}
             data-find-entry={e.id}
             data-find-hit={findState}
             data-fresh={fresh ? "true" : undefined}
           >
-            <Icon name="info" />
-            <span>{e.item.text}</span>
+            <Icon name={event ? goalEventIcons[event] : "info"} />
+            <span>{noteLabel(t, e.item)}</span>
+            {event ? <time>{clock(t, e.item.createdAt)}</time> : null}
           </div>
         );
+      }
       case "delegation": {
         const activeDelegId =
           meta.activeFindEntryId && e.items.some((it) => it.id === meta.activeFindEntryId)
@@ -4269,6 +4278,10 @@ function sameTaskStatus(entry: Entry, a?: ThreadTasks, b?: ThreadTasks) {
   return entry.k === "tool" ? same(entry.id) : entry.steps.every((step) => same(step.id));
 }
 
+function goalForEntry(entry: Entry, meta: ThreadMeta) {
+  return entry.k === "prose" && meta.goalReceipt?.entryId === entry.id ? meta.goalReceipt.goal : null;
+}
+
 // ThreadMeta is shared by the list, but each entry consumes only a small subset of it. Compare
 // those inputs per unit so an active task or find highlight does not invalidate the whole history.
 function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): boolean {
@@ -4296,7 +4309,7 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
     ) {
       return false;
     }
-    if (entry.k === "prose" && previous.completedGoal !== next.completedGoal) return false;
+    if (goalForEntry(entry, previous) !== goalForEntry(entry, next)) return false;
   }
   if (entry.k === "approval") {
     if (previous.requestErrors[entry.item.requestId] !== next.requestErrors[entry.item.requestId]) return false;
@@ -4347,13 +4360,6 @@ function renderEntry(
       ? meta.turnBranches?.get(e.item.turnId)
       : undefined;
   const showBranchOnUser = e.k === "user" && !e.optimistic && Boolean(branch) && !turnsWithProseFoot.has(e.item.turnId);
-  const completedGoal =
-    e.k === "prose" &&
-    e.foot &&
-    meta.completedGoal &&
-    (meta.completedGoal.completedTurnId ? e.item.turnId === meta.completedGoal.completedTurnId : e.foot.latest)
-      ? meta.completedGoal
-      : null;
   return (
     <EntryView
       key={stableKey}
@@ -4374,7 +4380,7 @@ function renderEntry(
       findSubSig={findSubSig}
       branch={branch}
       showBranchOnUser={showBranchOnUser}
-      completedGoal={completedGoal}
+      completedGoal={goalForEntry(e, meta)}
     />
   );
 }

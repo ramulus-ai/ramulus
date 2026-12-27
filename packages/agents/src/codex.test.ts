@@ -238,6 +238,19 @@ describe("codex adapter", () => {
     });
   });
 
+  it("reconciles goal pause and resume across usage pushes and adopts the next native turn once", async () => {
+    const { session, events, fx } = await open({ FAKE_GOAL_PROGRESS_FIRST: "1" });
+    await session.updateGoal!({ kind: "set", objective: "ship" });
+    await events.waitFor("turn.done");
+    expect(await session.updateGoal!({ kind: "pause" })).toMatchObject({ status: "paused", timeUsedSeconds: 1 });
+    expect(await session.updateGoal!({ kind: "resume" })).toMatchObject({ status: "active", timeUsedSeconds: 2 });
+    await EventLog.until(() => events.of("turn.done").length === 2);
+    expect(events.of("turn.nativeAnchor").map((event) => event.nativeTurnId)).toEqual(["turn-1", "turn-2"]);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/set")).toHaveLength(3);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/get")).toHaveLength(2);
+    expect(fx.inbound().some((frame) => frame.method === "turn/start")).toBe(false);
+  });
+
   it.each(["finish", "continue"])("preserves child hydration at goal turn boundaries (%s)", async (mode) => {
     const { session, events } = await open({ FAKE_GOAL_HYDRATE: mode });
     await session.updateGoal!({ kind: "set", objective: "ship" });

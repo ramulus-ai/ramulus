@@ -496,6 +496,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "goal.command": "Définir ou gérer un objectif natif",
   "goal.hint": "Objectif · pause · resume · clear",
   "goal.active": "En cours",
+  "goal.waiting": "En attente",
   "goal.paused": "En pause",
   "goal.blocked": "Bloqué",
   "goal.complete": "Atteint",
@@ -530,6 +531,10 @@ export const fr: Record<keyof typeof zhCN, string> = {
     "Cet environnement signale nativement l’état de l’objectif. Utilisez sa commande /goal dans la conversation pour le modifier.",
   "goal.turns": "Tours",
   "goal.backToChat": "Retour à la conversation",
+  "goal.event.started": "Objectif démarré",
+  "goal.event.paused": "Objectif mis en pause",
+  "goal.event.resumed": "Objectif repris",
+  "goal.copy": "Copier l’objectif",
   "goal.clearAction": "Effacer l’objectif",
   "mobile.aiConsent.pair":
     "Autoriser tous les Hosts jumelés sur cet appareil à envoyer le contenu des tâches à une IA tierce ?",

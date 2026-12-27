@@ -291,6 +291,8 @@ export interface ComposerProps {
   accountProfile?: AgentProfile | undefined;
   onCompact?: (instructions?: string) => Promise<void> | void;
   nativeGoal?: Agent["nativeGoal"];
+  agentState?: Agent["state"];
+  goalInThread?: boolean;
   nativeId?: string | null;
   onReview?: (target: ReviewTarget) => Promise<string | null> | void;
   onFork?: ((title?: string) => Promise<string | null> | void) | undefined;
@@ -973,7 +975,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
   const armedCommand = resolvedLeading?.command ?? null;
   const nativeGoal = p.nativeGoal?.nativeId === p.nativeId ? p.nativeGoal : null;
-  const activeGoalShelf = nativeGoal && nativeGoal.status !== "complete" ? nativeGoal : null;
+  const shelfGoal = p.goalInThread ? null : nativeGoal;
   const goals = useGoalActions(p.agentId, p.nativeId, nativeGoal, { paneId: p.paneId, openOnRefresh: true });
   const confirmingGoal = useRef(false);
   const canRunArmed = Boolean(
@@ -2601,13 +2603,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         {p.agentId ? (
           <>
             <ActivitySlot key={`goal:${p.agentId}`}>
-              {activeGoalShelf && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
+              {shelfGoal && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
                 <GoalDock
-                  goal={activeGoalShelf}
+                  goal={shelfGoal}
                   actions={goals}
                   disabled={!submission.live || Boolean(p.blocked)}
                   readOnly={!exec.capabilities.goals}
-                  executing={Boolean(p.running && submission.live)}
+                  agentState={p.agentState}
                   onOpenEditor={goals.openEditor}
                 />
               ) : null}
@@ -2619,7 +2621,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             </ActivitySlot>
           </>
         ) : null}
-        {goalDraft && (!activeGoalShelf || !goalDraft.args || goalToolsUnavailable) ? (
+        {goalDraft && (!shelfGoal || !goalDraft.args || goalToolsUnavailable) ? (
           <GoalCommandPreview
             {...goalDraft}
             mode={!!goalMode}

@@ -313,6 +313,8 @@ interface Run {
   changingGoal?: "activate" | "modify" | undefined;
   /** Short window after an explicit goal-resume command during which a `goalState` adapter may adopt its resumed turn. */
   goalResumeArmedUntil?: number | undefined;
+  /** A resume from idle is visible in history only when its native turn actually begins. */
+  pendingGoalResume?: string | undefined;
   /** True while manual or queued `agent.compact` is running on this session. */
   compacting: boolean;
   /** Latest turn ID associated with an active compaction, allowing follow-ups to queue behind it. */
@@ -3069,6 +3071,7 @@ export class AgentRuntime {
         ...(meta?.origin !== "auto_resume" && agent.autoResumeState ? { autoResumeState: null } : {}),
       });
       this.repo.afterCommit(() => {
+        r.pendingGoalResume = undefined;
         r.turn = active;
         this.touchIdle(agentId);
         queueMicrotask(() => void this.deliver(agentId, active, input));
@@ -4657,6 +4660,19 @@ export class AgentRuntime {
       throw new RuntimeError("busy", "Send the pending conversation context before setting a goal");
   }
 
+  private recordGoalEvent(
+    agentId: string,
+    turn: ActiveTurn | null,
+    goalEvent: NonNullable<ItemOf<"note">["goalEvent"]>,
+  ) {
+    const note = { kind: "note" as const, goalEvent, text: `Goal ${goalEvent}` };
+    if (turn) this.addItem(agentId, note, turn);
+    else {
+      const latest = this.repo.latestTurn(agentId);
+      if (latest) this.appendItemToTurn(agentId, latest.id, note);
+    }
+  }
+
   async updateGoal(command: CommandOf<"agent.goal">) {
     this.assertGoalAvailable(command);
     const { agentId, nativeId, action } = command;
@@ -4688,6 +4704,10 @@ export class AgentRuntime {
       )
         throw new RuntimeError("busy", "Native session changed");
       if (!session.updateGoal) throw new RuntimeError("unsupported", "Native goals unavailable");
+      // The native anchor can arrive before the RPC reply. Arm once, before dispatch.
+      const resume = activating && action.kind !== "set";
+      const fromIdle = resume && !run.turn;
+      if (fromIdle) run.pendingGoalResume = ref.nativeId;
       const goal = await session.updateGoal(action);
       if (
         run.session !== session ||
@@ -4696,7 +4716,18 @@ export class AgentRuntime {
         (goal && goal.nativeId !== ref.nativeId)
       )
         throw new RuntimeError("transport_lost", "Native session changed while updating its goal");
+      if (goal?.status !== "active") run.pendingGoalResume = undefined;
+      if (action.kind === "pause" && goal?.status === "paused" && latest.nativeGoal?.status !== "paused") {
+        this.repo.write(() => this.recordGoalEvent(agentId, run.turn, "paused"));
+      } else if (goal?.status === "active" && action.kind === "set") {
+        this.repo.write(() => this.recordGoalEvent(agentId, run.turn, "started"));
+      } else if (goal?.status === "active" && resume && !fromIdle && latest.nativeGoal?.status !== "active") {
+        this.repo.write(() => this.recordGoalEvent(agentId, run.turn, "resumed"));
+      }
       return { agentId, hasGoal: String(goal !== null) };
+    } catch (error) {
+      if (activating) run.pendingGoalResume = undefined;
+      throw error;
     } finally {
       run.changingGoal = undefined;
       this.touchIdle(agentId);
@@ -4763,8 +4794,10 @@ export class AgentRuntime {
     this.repo.write(() => {
       expireMessageQuestions(this.repo, agentId);
       this.repo.saveTurn(turn);
+      if (r.pendingGoalResume === ref.nativeId) this.recordGoalEvent(agentId, active, "resumed");
       this.updateAgent(agentId, { state: "running", attention: null });
       this.repo.afterCommit(() => {
+        r.pendingGoalResume = undefined;
         r.turn = active;
         this.touchIdle(agentId);
         this.agentHooks?.onTurnStarted?.(agentId);
@@ -6717,6 +6750,9 @@ export class AgentRuntime {
         ev.type === "question.requested" ||
         ev.type === "subagent.started")
     ) {
+      if (t.initialGoal && t.dispatched && (!t.nativeDelivered || t.goalStartTimer)) {
+        this.repo.write(() => this.recordGoalEvent(agentId, t, "started"));
+      }
       t.nativeDelivered = true;
       if (t.goalStartTimer) {
         clearTimeout(t.goalStartTimer);
@@ -6857,6 +6893,7 @@ export class AgentRuntime {
         )
           return;
         const stoppedBeforeStart = t?.goalStartTimer && ev.goal?.status !== "active";
+        if (ev.goal?.status !== "active" && r.changingGoal !== "activate") r.pendingGoalResume = undefined;
         const prevGoal = agent.nativeGoal ?? null;
         let nextGoal: NativeGoal | null = ev.goal;
         if (nextGoal?.status === "complete" && nextGoal.completedTurnId === undefined) {
