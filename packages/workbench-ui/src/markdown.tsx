@@ -2461,6 +2461,7 @@ const MarkdownBlock = memo(
   function MarkdownBlock({
     block,
     blockIndex,
+    segmentOffset,
     links,
     linksKey,
     isBlockStreaming,
@@ -2470,6 +2471,7 @@ const MarkdownBlock = memo(
   }: {
     block: MarkdownBlockToken;
     blockIndex: number;
+    segmentOffset?: number;
     links: MarkdownLinks;
     linksKey: string;
     isBlockStreaming: boolean;
@@ -2702,7 +2704,13 @@ const MarkdownBlock = memo(
       }
       return (
         <StableMdBlock enter={enter}>
-          <CodeBlock code={codeTok.text} lang={langRaw} streaming={isBlockStreaming} onCopy={onCopy} />
+          <CodeBlock
+            code={codeTok.text}
+            lang={langRaw}
+            streaming={isBlockStreaming}
+            foldKey={`${segmentOffset ?? 0}:${blockIndex}`}
+            onCopy={onCopy}
+          />
         </StableMdBlock>
       );
     }
@@ -2848,6 +2856,7 @@ const MarkdownBlock = memo(
   (prev, next) =>
     prev.options === next.options &&
     prev.blockIndex === next.blockIndex &&
+    prev.segmentOffset === next.segmentOffset &&
     prev.isBlockStreaming === next.isBlockStreaming &&
     prev.fenceClosed === next.fenceClosed &&
     prev.linksKey === next.linksKey &&
@@ -3350,6 +3359,7 @@ const MarkdownBody = memo(function MarkdownBody({
             key={`seg-${segOffset}-b-${blockOffset}`}
             block={b}
             blockIndex={bIdx}
+            segmentOffset={segOffset}
             links={parsed.links}
             linksKey={parsed.linksKey}
             isBlockStreaming={isLastBlock}

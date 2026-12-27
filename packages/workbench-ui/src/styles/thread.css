@@ -2654,12 +2654,29 @@ button.compact-pill:active {
   align-items: center;
   min-width: 0;
 }
+/* Match the reserved row to a folded tool even at large text scales.
+   Leave room for the line box's fractional ascent and descent. */
+.proc-pending,
 .tool {
+  min-height: max(28px, calc(1.5 * var(--text-meta)));
+}
+.proc-pending {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  padding-left: 24px;
+}
+.proc-pending[data-verb]::before {
+  content: attr(data-verb);
+  flex: none;
+  color: var(--text);
+  font: 500 var(--text-meta) var(--font-sans);
+}
+.tool {
   font-size: var(--text-meta);
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
   width: calc(100% + 14px);
   min-width: 0;
@@ -2726,15 +2743,19 @@ button.compact-pill:active {
   font-weight: 500;
   flex: none;
 }
+.proc-pending,
 .tool .tg {
   font: var(--text-caption) var(--font-mono);
   color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1 1 auto;
   min-width: 0;
 }
+.tool .tg {
+  flex: 1 1 auto;
+}
+.proc-pending.is-cmd,
 .tool .tg.is-cmd {
   color: var(--text);
 }

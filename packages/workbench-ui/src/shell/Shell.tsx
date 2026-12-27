@@ -441,11 +441,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const hubTab = seats.compact && mobileView === "hub" ? mobileTab : null;
   const prevMobile = useRef({ compact: seats.compact, hubTab });
   useEffect(() => {
-    if (seats.compact) {
-      if (ui.getState().workbenchPeek) ui.getState().set(() => ({ workbenchPeek: null }));
-      void preloadMobileShell();
-    }
-  }, [seats.compact, ui]);
+    if (seats.compact) void preloadMobileShell();
+  }, [seats.compact]);
   const mobileTopFloats = seats.compact && mobileTopBarFloats(mobileView, mobileTab, key, isMobileSplit);
   // Immersive Computer fullscreen works across ALL tiers (Desktop, Tablet & Phone),
   // both in Workbench computer:<sid> split tabs and the dedicated Computer destination!

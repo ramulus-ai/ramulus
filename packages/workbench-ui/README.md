@@ -436,7 +436,7 @@ The optional `platform.desktop.windows` adapter supplies an immutable launch ide
 
 ## Window and wallpaper preferences
 
-[Threads and Worktrees](../../docs/en/product/thread-worktree-views.md) share a device preference across layouts and windows in one local profile. Threads is the default. The view stays outside Host preference sync. Clicking a branch in Threads reveals its worktree in the current window until you return or choose a view.
+[Threads and Worktrees](../../docs/en/product/thread-worktree-views.md) share a device preference across layouts and windows in one local profile. Threads is the default. The view stays outside Host preference sync. On desktops and tablets, both views use the same tab strip. Switching views preserves open tabs, their order and the active pane. Both lists use the same sort choice and conversation disclosures. A project order spans workspaces, with existing workspace orders as the fallback. Project counts include only visible top-level conversations.
 
 Desktop copies window-local preferences from the opener once. Each window keeps its active translucency and zoom while other windows change settings. On save, only edited preference fields replace the stored values. When a background is hidden by solid surfaces, Settings offers Soft without changing the sliders until selected. Photos use a 25% frame with a solid reading stage. Compact layouts always follow the main slider and preserve separate desktop overrides. Custom wallpaper bytes stay in IndexedDB. A local storage revision signals replacement or removal to other windows sharing the same origin and storage partition.
 

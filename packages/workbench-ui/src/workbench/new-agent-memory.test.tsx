@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { primaryModifier, selectWorktrees } from "../shell/navigation.test-support.ts";
+import { formatChordText } from "../state/shortcuts.ts";
 import { preloadSettings, Workbench } from "../Workbench.tsx";
 
 afterEach(() => {
@@ -17,7 +18,7 @@ function activeNewWrap(): HTMLElement | null {
 }
 
 async function openNewAgentTab() {
-  fireEvent.click(await screen.findByRole("button", { name: /^(开始新对话|新建 Agent) / }));
+  fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
   await waitFor(() => expect(activeNewWrap()).not.toBeNull());
 }
 
