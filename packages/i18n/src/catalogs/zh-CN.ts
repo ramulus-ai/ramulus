@@ -8039,6 +8039,7 @@ export const zhCN = {
   "updater.important": "重要更新",
   "updater.webEffect": "刷新当前页面即可更新。其他标签页和正在运行的智能体不受影响。",
   "updater.desktopEffect": "重启后更新，主机上的智能体会继续运行。",
+  "updater.waitForRestart": "更新期间请勿重新打开 Ramulus。主机上的智能体会继续运行。",
   "updater.notes": "查看更新说明",
   "updater.later": "稍后",
   "updater.refresh": "立即刷新",

@@ -8101,6 +8101,8 @@ export const de: Record<keyof typeof zhCN, string> = {
   "updater.important": "Wichtiges Update",
   "updater.webEffect": "Lade diesen Tab neu, um das Update anzuwenden. Andere Tabs und laufende Agenten bleiben aktiv.",
   "updater.desktopEffect": "Starte zum Installieren neu. Die Agenten auf dem Host laufen weiter.",
+  "updater.waitForRestart":
+    "Öffne Ramulus erst wieder, wenn das Update abgeschlossen ist. Die Agenten auf dem Host laufen weiter.",
   "updater.notes": "Versionshinweise",
   "updater.later": "Später",
   "updater.refresh": "Neu laden",

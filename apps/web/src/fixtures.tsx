@@ -657,7 +657,7 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
             transfer: { transferred: 75600000, total: 180000000, bytesPerSecond: 4530000 },
             channel: prefs.updateChannel,
           }
-        : requestedState === "downloaded"
+        : requestedState === "downloaded" || requestedState === "installing" || requestedState === "unchanged"
           ? {
               state: "downloaded",
               currentVersion: "0.9.0",
@@ -675,6 +675,19 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
                 currentVersion: "0.1.0",
                 channel: prefs.updateChannel,
               };
+  if (requestedState === "installing" || requestedState === "unchanged") {
+    updateStatus = {
+      ...updateStatus,
+      state: requestedState === "installing" ? "downloaded" : "available",
+      upgradeAttempt: {
+        result: requestedState === "installing" ? "pending" : "unchanged",
+        source: { version: "0.9.0", channel: "stable", architecture: "darwin-arm64", sha: "a".repeat(40) },
+        target: { version: "1.0.0", channel: "stable", architecture: "darwin-arm64", sha: "b".repeat(40) },
+        validatedDigest: { sha256: "c".repeat(64), sha512: btoa("d".repeat(64)) },
+        attemptedAt: Date.now(),
+      },
+    };
+  }
   const listeners = new Set<(status: DesktopUpdateStatus) => void>();
   const emit = (next: DesktopUpdateStatus) => {
     updateStatus = next;

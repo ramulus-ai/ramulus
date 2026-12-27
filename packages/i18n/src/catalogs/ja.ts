@@ -7921,6 +7921,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "updater.important": "重要な更新",
   "updater.webEffect": "このタブを再読み込みして更新します。他のタブや実行中のエージェントには影響しません。",
   "updater.desktopEffect": "再起動してインストールします。ホスト上のエージェントは動作を続けます。",
+  "updater.waitForRestart": "更新が完了するまで Ramulus を開かないでください。ホスト上のエージェントは動作を続けます。",
   "updater.notes": "リリースノート",
   "updater.later": "後で",
   "updater.refresh": "再読み込み",

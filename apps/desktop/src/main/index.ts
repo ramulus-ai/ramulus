@@ -65,6 +65,7 @@ import {
   desktopRuntimeIdentity,
   resolveDesktopDistribution,
   resolveDesktopRuntimeEnvironment,
+  resolveDesktopUpdateTarget,
 } from "./distribution.ts";
 import { createDesktopFileIoController, type LocalHostFileContext } from "./file-io.ts";
 import { frontendPatches } from "./frontend-patch.ts";
@@ -108,6 +109,7 @@ import {
 import { installOverlayMenu, titleBarOverlay } from "./title-bar-overlay.ts";
 import { createDesktopTrayController, type DesktopTrayController, type DesktopTrayLocalHostNotice } from "./tray.ts";
 import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts";
+import { shouldYieldToInstaller } from "./update-handoff.ts";
 import { createDesktopUpdaterController } from "./updater.ts";
 import { createMicaMaterial, createWindowMaterial, MAC_WINDOW_VIBRANCY, supportsMica } from "./window-material.ts";
 import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
@@ -185,12 +187,28 @@ if (typeof crashReporter?.start === "function") {
   }
 }
 
-const gotSingleInstanceLock =
-  typeof app.requestSingleInstanceLock === "function" ? app.requestSingleInstanceLock() : true;
-if (!gotSingleInstanceLock) {
+const ownsInstance = typeof app.requestSingleInstanceLock === "function" ? app.requestSingleInstanceLock() : true;
+// A second launch can arrive before the first process exits or while the native
+// installer is still replacing it. Neither may consume the pending restart check.
+const updateHistory =
+  ownsInstance && app.isPackaged && !localPreview && !process.mas && !process.windowsStore
+    ? loadDesktopUpdateHistory(desktopData)
+    : {};
+const shouldStartDesktop =
+  ownsInstance &&
+  !shouldYieldToInstaller(updateHistory.installAttempt, {
+    version: APP_VERSION,
+    sha: import.meta.env.VITE_RAMULUS_BUILD_SHA || "",
+    channel: DESKTOP_DISTRIBUTION,
+    architecture: resolveDesktopUpdateTarget(process.platform, process.arch) ?? "",
+  });
+if (ownsInstance && !shouldStartDesktop) {
+  // No windows or services have started. Release the old bundle immediately.
+  app.exit(0);
+} else if (!ownsInstance) {
   app.quit?.();
 }
-const desktopHangWatchdog = gotSingleInstanceLock
+const desktopHangWatchdog = shouldStartDesktop
   ? installHangWatchdog({
       role: "desktop-main",
       reportDir: join(desktopData, "diagnostics", "hang-reports"),
@@ -233,7 +251,7 @@ if (typeof protocol?.registerSchemesAsPrivileged === "function") {
 }
 const sandboxFrames = createSandboxFrameStore();
 
-if (!localPreview && gotSingleInstanceLock && typeof app.setAsDefaultProtocolClient === "function") {
+if (!localPreview && shouldStartDesktop && typeof app.setAsDefaultProtocolClient === "function") {
   try {
     if (process.defaultApp && process.argv.length >= 2 && process.argv[1]) {
       const entry = resolve(process.argv[1]);
@@ -901,9 +919,9 @@ const updaterController = createDesktopUpdaterController({
       existsSync(join(process.resourcesPath, "app-update.yml")) &&
       (process.platform !== "linux" || isAbsolute(process.env.APPIMAGE ?? "")),
   ),
-  currentVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.0.0",
+  currentVersion: APP_VERSION,
   initialPolicy: shellPrefs,
-  history: loadDesktopUpdateHistory(desktopData),
+  history: shouldStartDesktop ? updateHistory : {},
   saveHistory: (history) => saveDesktopUpdateHistory(desktopData, history),
   getLocale: () => currentLocale,
   onStatusChange: (status) => {
@@ -1077,7 +1095,7 @@ function enqueueArgvItems(argv: readonly string[], skipScriptArg: boolean, inclu
   }
 }
 
-if (gotSingleInstanceLock) {
+if (shouldStartDesktop) {
   enqueueArgvItems(process.argv, !app.isPackaged || Boolean(process.defaultApp), Boolean(process.versions.electron));
 
   app.on?.("second-instance", (_event, argv) => {
@@ -2234,7 +2252,16 @@ handle("ramulus:desktop-updater-check", () => updaterController.check());
 handle("ramulus:desktop-updater-download", (_win, channel: string, version: string) =>
   updaterController.download(channel, version),
 );
-handle("ramulus:desktop-updater-install", async () => {
+let installRequest: Promise<boolean> | undefined;
+handle("ramulus:desktop-updater-install", () => {
+  // The floating notice and Settings can request installation from different windows.
+  installRequest ??= installDesktopUpdate().finally(() => {
+    installRequest = undefined;
+  });
+  return installRequest;
+});
+async function installDesktopUpdate() {
+  if (quitting || updaterController.status().state !== "downloaded") return false;
   if (
     !(await new Promise<boolean>((resolve) => {
       if (!content.requestQuit(resolve)) resolve(true);
@@ -2262,20 +2289,22 @@ handle("ramulus:desktop-updater-install", async () => {
     computerStopped = true;
     stoppedForInstall = true;
   }
+  if (quitting) return false;
   if (!(await updaterController.revalidateForInstall())) {
-    if (stoppedForInstall) {
+    if (stoppedForInstall && !quitting) {
       computerStopped = false;
       embeddedComputer.start();
     }
     return false;
   }
+  if (quitting) return false;
   const started = updaterController.install();
   if (!started && stoppedForInstall) {
     computerStopped = false;
     embeddedComputer.start();
   }
   return started;
-});
+}
 handle("ramulus:desktop-updater-dismiss", () => updaterController.dismiss());
 
 handle("ramulus:consume-pending-deep-links", (win) => {
@@ -3001,7 +3030,7 @@ function kickLocalHostBootstrap(mode: "startup" | "session" = "startup") {
   })();
 }
 
-if (gotSingleInstanceLock) {
+if (shouldStartDesktop) {
   const webAuthnReady = configureBrowserWebAuthn(app, DESKTOP_APP_ID);
   app.whenReady().then(async () => {
     await webAuthnReady;

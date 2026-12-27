@@ -8076,6 +8076,8 @@ export const es: Record<keyof typeof zhCN, string> = {
   "updater.important": "Actualización importante",
   "updater.webEffect": "Recarga esta pestaña para actualizar. Las otras pestañas y los agentes seguirán activos.",
   "updater.desktopEffect": "Reinicia para instalar. Los agentes del host seguirán activos.",
+  "updater.waitForRestart":
+    "Espera a que termine la actualización para volver a abrir Ramulus. Los agentes del host seguirán activos.",
   "updater.notes": "Notas de la versión",
   "updater.later": "Más tarde",
   "updater.refresh": "Recargar ahora",

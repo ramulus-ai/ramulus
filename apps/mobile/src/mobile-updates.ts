@@ -26,6 +26,8 @@ export interface AndroidApkUpdate {
   showDownloads(): Promise<void>;
 }
 
+class HandoffTimeout extends Error {}
+
 // A stalled native call must not pin the shared updater in a busy state.
 async function bounded<T>(work: Promise<T>) {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -33,7 +35,7 @@ async function bounded<T>(work: Promise<T>) {
     return await Promise.race([
       work,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Error("Update timed out")), REQUEST_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new HandoffTimeout("Update timed out")), REQUEST_TIMEOUT_MS);
       }),
     ]);
   } finally {
@@ -339,7 +341,9 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
         if (inspecting === id) inspecting = undefined;
         return;
       }
-      result = await bounded(bridge.status({ ...apk, open: true })).catch(() => ({ phase: "failed" as const }));
+      if (!document.hidden) {
+        result = await bounded(bridge.status({ ...apk, open: true })).catch(() => ({ phase: "failed" as const }));
+      }
     }
     if (inspecting === id) inspecting = undefined;
     if (id === generation) track(apk, result, open);
@@ -543,34 +547,42 @@ export function createMobileUpdates(options: MobileUpdateOptions) {
     },
     ...(bridge ? { showDownloads: () => bounded(bridge.showDownloads()) } : {}),
     async openUpdate() {
-      if (opening || disposed || (state.state === "available" && state.download?.phase === "downloading")) return;
+      if (opening || disposed || document.hidden) return;
+      if (state.state === "error" && !options.checkRollout) return openWebsite();
+      if (state.state !== "available" || state.download?.phase === "downloading") return;
       opening = true;
       try {
-        if (download && state.state === "available" && state.download?.phase === "ready") {
+        if (download && state.download?.phase === "ready") {
           await inspect(download, true);
           return;
         }
         if (options.checkRollout && !(await allowed(generation))) return;
-        const retry = download && state.state === "available" && state.download;
+        const retry = download && state.download;
         const attempts = retry ? targets.filter((target) => target.source === "download") : targets;
         // On retry, prefer the other pinned URL when the release provides a mirror.
         if (retry && attempts[0]?.source === "download" && attempts[0].apk === download) attempts.reverse();
         for (const target of attempts) {
-          if (disposed) return;
+          if (disposed || document.hidden) return;
           if (bridge && target.source === "download") {
             const id = ++generation;
             const result = await bounded(bridge.start(target.apk)).catch(() => ({ phase: "failed" as const }));
-            if (id === generation) track(target.apk, result, true);
+            if (id !== generation || disposed) return;
+            // Download Manager may have finished just as a previous call timed
+            // out or was cancelled. start() never opens an existing file.
+            if (result.phase === "ready" && !document.hidden) await inspect(target.apk, true);
+            else track(target.apk, result, true);
             return;
           }
           try {
             await bounded(Browser.open({ url: target.url }));
             return;
-          } catch {
-            // Legacy shells without a native APK bridge retain the browser fallback chain.
+          } catch (error) {
+            // A timeout leaves the native handoff unresolved. Only an explicit
+            // rejection permits trying another store or the direct APK.
+            if (error instanceof HandoffTimeout) throw error;
           }
         }
-        if (!disposed) openWebsite();
+        if (!disposed && !document.hidden) openWebsite();
       } finally {
         opening = false;
       }

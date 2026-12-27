@@ -7847,6 +7847,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "updater.important": "Важное обновление",
   "updater.webEffect": "Обновите эту вкладку. Остальные вкладки и запущенные агенты продолжат работу.",
   "updater.desktopEffect": "Перезапустите приложение для установки. Агенты на хосте продолжат работу.",
+  "updater.waitForRestart": "Не открывайте Ramulus до завершения обновления. Агенты на хосте продолжат работу.",
   "updater.notes": "Что нового",
   "updater.later": "Позже",
   "updater.refresh": "Обновить",

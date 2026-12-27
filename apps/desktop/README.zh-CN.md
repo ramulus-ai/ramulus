@@ -195,6 +195,8 @@ Host、H.264 编码器和本地存储均支持时，工作室边录边上传人�
 
 在 macOS 上，使用受信任的已签名 Nightly 应用、目标版本清单和适用于本机的 ZIP 运行 `node apps/desktop/scripts/smoke-nightly-mac-update.mjs <reference.app> <manifest.json> <update.zip>`。测试在独立 Electron 进程中执行产品验签逻辑，并检查解包出的 `app.asar` 是否清理完毕。原有应用保持不变。
 
+交给系统安装后的五分钟内，如果再次打开的旧版与待确认记录完全匹配，且安装程序仍在运行，桌面端会在创建窗口前退出。macOS 检查当前应用包对应的 ShipIt 任务，Windows 检查当前会话中对应目标版本的 NSIS 安装程序。找不到安装程序或检查超时均可正常启动。之后启动的构建若与目标完全匹配，会更正过早记录的失败，并重新检查 Host 健康状态。
+
 安装更新前，Desktop 会在本机私有目录写入更新尝试记录，包含来源与目标版本、完整源码 SHA、通道、架构和已验证安装包摘要。下次启动时，它会比对当前构建，并记录 `success`、`unchanged`、`unexpected` 或 `unknown`。启动恢复后还会记录受管 Host 的健康状态。未成功的结果会显示在更新提示中，提供手动「重试」操作和源码差异链接。定时检查不会重复安装失败的版本；用户可重新检查、下载并重试。生产环境使用的验证器位于 `src/main/update-install.ts`；`pnpm --filter @ramulus/desktop test -- src/main/updater.test.ts src/main/preferences.test.ts` 覆盖结果分类、相同 SHA 重建、摘要持久化、Rosetta 安装包选择与失败恢复。
 
 Vite 将桌面端依赖打包到 `out/`。打包前，electron-builder 钩子检查入口及其导入，随后跳过向 `app.asar` 复制工作区依赖树的步骤。Host 从 `resources/host/node_modules` 加载原生模块。

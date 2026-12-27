@@ -8017,6 +8017,8 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "updater.important": "Atualização importante",
   "updater.webEffect": "Recarregue esta aba para atualizar. As outras abas e os agentes continuarão ativos.",
   "updater.desktopEffect": "Reinicie para instalar. Os agentes no host continuarão em execução.",
+  "updater.waitForRestart":
+    "Aguarde o fim da atualização para reabrir o Ramulus. Os agentes no host continuarão em execução.",
   "updater.notes": "Notas da versão",
   "updater.later": "Depois",
   "updater.refresh": "Recarregar",

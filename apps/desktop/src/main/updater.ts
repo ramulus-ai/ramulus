@@ -24,7 +24,12 @@ import {
   validateOfficialUpdateInfo,
 } from "./official-updates.ts";
 import { downloadUpdatePackage, UpdateDownloadError } from "./update-download.ts";
-import { classifyDesktopUpgradeAttempt, isSafeDesktopBuildSha, isSafeDesktopUpdateDigest } from "./update-install.ts";
+import {
+  classifyDesktopUpgradeAttempt,
+  desktopUpgradeAttemptFailed,
+  isSafeDesktopBuildSha,
+  isSafeDesktopUpdateDigest,
+} from "./update-install.ts";
 import {
   type DesktopUpdateTarget,
   resolveDesktopUpdateTarget,
@@ -191,8 +196,10 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   // The executing slice identifies this installation. Rosetta may target a different slice on restart.
   const currentArchitecture = resolveDesktopUpdateTarget(platform, arch, glibc)?.target;
   let startupAttemptNeedsHostHealth = false;
-  if (history.installAttempt?.result === "pending") {
-    startupAttemptNeedsHostHealth = true;
+  if (
+    history.installAttempt &&
+    (history.installAttempt.result === "pending" || desktopUpgradeAttemptFailed(history.installAttempt))
+  ) {
     const attempt = classifyDesktopUpgradeAttempt(
       history.installAttempt,
       isSafeDesktopBuildSha(options.buildSha) && currentArchitecture
@@ -204,15 +211,22 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           }
         : {},
     );
-    history.installAttempt = attempt;
-    if (attempt.result === "success") {
-      delete history.pending;
-      delete history.reviewed;
-    } else {
-      // Do not let scheduled checks restart a package that failed to take effect.
-      history.reviewed = `${history.channel ?? attempt.target.channel}:${attempt.target.version}`;
+    // Older versions and interrupted probes may have recorded a failure before
+    // the swap finished. Only a later exact match can correct that outcome.
+    if (history.installAttempt.result === "pending" || attempt.result === "success") {
+      startupAttemptNeedsHostHealth = true;
+      delete attempt.hostHealth;
+      history.installAttempt = attempt;
+      const key = `${history.channel ?? attempt.target.channel}:${attempt.target.version}`;
+      if (attempt.result === "success") {
+        if (history.pending === key) delete history.pending;
+        if (history.reviewed === key) delete history.reviewed;
+      } else {
+        // Do not let scheduled checks restart a package that failed to take effect.
+        history.reviewed = key;
+      }
+      options.saveHistory?.(history);
     }
-    options.saveHistory?.(history);
   }
   let state: DesktopRuntimeUpdateStatus = {
     state: canUpdate ? "idle" : "unsupported",
@@ -254,6 +268,15 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
     state.state === "downloaded" && state.urgency !== "important" && autoInstall() && !dismissed() && !installing;
 
   function status(): DesktopRuntimeUpdateStatus {
+    let attempt = history.installAttempt;
+    if (attempt && desktopUpgradeAttemptFailed(attempt)) {
+      try {
+        if (compareVersions(currentVersion, attempt.target.version) === 1) attempt = undefined;
+      } catch {
+        // A malformed historical version must not prevent startup.
+        attempt = undefined;
+      }
+    }
     // Keep routine background patches in Settings. Show errors and important updates in the shell.
     const quiet =
       backgroundTransfer &&
@@ -272,15 +295,15 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
       pausedUntil() <= Date.now();
     return {
       ...state,
-      ...(history.installAttempt
+      ...(attempt
         ? {
             upgradeAttempt: {
-              ...history.installAttempt,
-              ...(history.installAttempt.result === "unchanged"
+              ...attempt,
+              ...(attempt.result === "unchanged"
                 ? { message: copy().updaterInstallUnchanged }
-                : history.installAttempt.result === "unexpected"
+                : attempt.result === "unexpected"
                   ? { message: copy().updaterInstallUnexpected }
-                  : history.installAttempt.result === "unknown"
+                  : attempt.result === "unknown"
                     ? { message: copy().updaterInstallUnknown }
                     : {}),
             },
@@ -840,10 +863,12 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         return false;
       }
       history.installAttempt = attempt;
+      startupAttemptNeedsHostHealth = false;
       installing = true;
       validatedInstallVersion = undefined;
       validatedInstallUntil = 0;
       updater.autoRunAppAfterInstall = relaunch;
+      publish();
       options.onBeforeInstall?.();
       updater.quitAndInstall(platform === "win32", relaunch);
       return installing;

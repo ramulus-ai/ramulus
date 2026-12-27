@@ -8139,6 +8139,8 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "updater.important": "Mise à jour importante",
   "updater.webEffect": "Rechargez cet onglet pour mettre à jour. Les autres onglets et les agents restent actifs.",
   "updater.desktopEffect": "Redémarrez pour installer. Les agents sur l’hôte restent actifs.",
+  "updater.waitForRestart":
+    "Attendez la fin de la mise à jour avant de rouvrir Ramulus. Les agents sur l’hôte restent actifs.",
   "updater.notes": "Notes de version",
   "updater.later": "Plus tard",
   "updater.refresh": "Recharger",

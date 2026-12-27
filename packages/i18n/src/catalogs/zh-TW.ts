@@ -7557,6 +7557,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "updater.important": "重要更新",
   "updater.webEffect": "重新整理此分頁即可更新。其他分頁和執行中的智慧體不受影響。",
   "updater.desktopEffect": "重新啟動後更新，主機上的智慧體會繼續執行。",
+  "updater.waitForRestart": "更新期間請勿重新開啟 Ramulus。主機上的智慧體會繼續執行。",
   "updater.notes": "查看更新說明",
   "updater.later": "稍後",
   "updater.refresh": "立即重新整理",

@@ -8050,6 +8050,8 @@ export const en: Record<keyof typeof zhCN, string> = {
   "updater.important": "Important update",
   "updater.webEffect": "Refresh this tab to update. Other tabs and running agents stay open.",
   "updater.desktopEffect": "Restart to install. Agents on the Host will keep running.",
+  "updater.waitForRestart":
+    "Please leave Ramulus closed until the update finishes. Agents on the Host will keep running.",
   "updater.notes": "Release notes",
   "updater.later": "Later",
   "updater.refresh": "Refresh now",

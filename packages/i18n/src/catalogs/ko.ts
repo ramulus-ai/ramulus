@@ -7807,6 +7807,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "updater.important": "중요 업데이트",
   "updater.webEffect": "이 탭을 새로고침하면 업데이트됩니다. 다른 탭과 실행 중인 에이전트는 유지됩니다.",
   "updater.desktopEffect": "다시 시작하여 설치하세요. 호스트의 에이전트는 계속 실행됩니다.",
+  "updater.waitForRestart": "업데이트가 끝날 때까지 Ramulus를 다시 열지 마세요. 호스트의 에이전트는 계속 실행됩니다.",
   "updater.notes": "릴리스 노트",
   "updater.later": "나중에",
   "updater.refresh": "지금 새로고침",
