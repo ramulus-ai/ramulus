@@ -14,7 +14,7 @@ import { I18nProvider } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { StudioEditor } from "./StudioEditor.tsx";
-import { dragTrim, dragZoom, locate, segments, timecode } from "./timeline.ts";
+import { createPlayhead, dragTrim, dragZoom, locate, segments, timecode } from "./timeline.ts";
 
 const first: StudioClip = {
   id: "c1",
@@ -67,7 +67,12 @@ function mount(
     readFilePreview,
     createFileStreamTicket: vi.fn(async (_ws: string, path: string) => ({ url: `blob:${path}` })),
   };
-  const api = { host: { client } } as unknown as ShellApi;
+  const local = vi.fn(() => false);
+  const lowBandwidthMode = vi.fn(() => "auto");
+  const api = {
+    host: { client, isLocalResource: local },
+    ui: { getState: () => ({ prefs: { lowBandwidthMode: lowBandwidthMode() } }) },
+  } as unknown as ShellApi;
   const editor = (paused: boolean) => (
     <I18nProvider i18n={createI18n("en")}>
       <ShellContext.Provider value={api}>
@@ -89,11 +94,23 @@ function mount(
     </I18nProvider>
   );
   const view = render(editor(suspended));
-  return { request, client, view, suspend: (value: boolean) => view.rerender(editor(value)) };
+  return { request, client, local, lowBandwidthMode, view, suspend: (value: boolean) => view.rerender(editor(value)) };
 }
+
+// The microphone mounts after the screen ticket resolves. A visible video
+// can appear before the microphone requests its own ticket.
+function expectPreviewTickets(client: ReturnType<typeof mount>["client"]) {
+  expect(client.createFileStreamTicket.mock.calls.map(([, path]) => path).sort()).toEqual([
+    "camera.webm",
+    "demo.mp4",
+    "input.wav",
+  ]);
+}
+
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 it.each([false, true])("gates 120 fps export on Host support (%s)", (supported) => {
   const { request } = mount(undefined, project, false, undefined, false, undefined, supported);
@@ -138,6 +155,7 @@ it("keeps focus on the same canvas while changing tool, creating a zoom, undoing
   const source = await waitFor(() => {
     const v = view.container.querySelector("video");
     expect(v?.src).toContain("demo.mp4");
+    expectPreviewTickets(client);
     return v;
   });
   const strips = view.container.querySelectorAll(".vse-lane-zoom .vse-track");
@@ -154,8 +172,26 @@ it("keeps focus on the same canvas while changing tool, creating a zoom, undoing
     id: "p",
     timeline: { clips: [{ zoom: first.zoom }, { zoom: { scale: 1.5 } }] },
   });
-  expect(client.createFileStreamTicket.mock.calls.map(([, p]) => p)).toHaveLength(3);
+  expectPreviewTickets(client);
 });
+it("restores full width outside a measured single-file camera at double speed", () => {
+  const clip: StudioClip = { ...first, camera: { layout: "split", x: 0.5, y: 0.5, size: 0.25 } };
+  const { view } = mount(undefined, {
+    ...project,
+    takes: [{ ...project.takes[0]!, cameraOffsetMs: 1600, cameraDurationMs: 1200 }],
+    timeline: { ...project.timeline, clips: [clip, second] },
+  });
+  const width = () => Number.parseFloat(view.container.querySelector<HTMLElement>(".vse-cutout")!.style.width);
+  const full = width();
+  expect(full).toBeGreaterThan(66);
+  const seek = screen.getByRole("slider", { name: "Seek in timeline" });
+  fireEvent.change(seek, { target: { value: "300" } });
+  expect(width()).toBeLessThan(full);
+  fireEvent.change(seek, { target: { value: "900" } });
+  expect(width()).toBe(full);
+  expect(view.container.querySelectorAll(".vse-lane-camera .vse-track")).toHaveLength(1);
+});
+
 it("edits a single camera layout and independently styles the canvas without touching other segments", () => {
   const { view, request } = mount();
   fireEvent.click(view.container.querySelectorAll(".vse-lane-camera .vse-track")[1]!);
@@ -242,6 +278,37 @@ it("supports cancelling a zoom move by pointer or keyboard, and commits the next
   });
 });
 
+it("hints read-ahead only on local screen drags and clears it on idle, release and capture loss", async () => {
+  const { surface, ruler, view, local, lowBandwidthMode } = mountRuler();
+  const video = view.container.querySelector<HTMLVideoElement>(".vse-source video")!;
+  const hint = () => video.getAttribute("preload");
+  const move = (clientX: number) => fireEvent.pointerMove(surface, { ...primary, clientX });
+  await waitFor(() => expect(video.src).toContain("demo.mp4"));
+  fireEvent.pointerDown(ruler, { ...primary, clientX: 100 });
+  move(110);
+  expect(hint()).toBeNull();
+  local.mockReturnValue(true);
+  lowBandwidthMode.mockReturnValue("on");
+  move(120);
+  expect(hint()).toBeNull();
+  lowBandwidthMode.mockReturnValue("auto");
+  move(140);
+  expect(hint()).toBe("auto");
+  await waitFor(() => expect(hint()).toBeNull());
+  move(180);
+  expect(hint()).toBe("auto");
+  fireEvent.lostPointerCapture(surface, primary);
+  expect(hint()).toBeNull();
+  for (const end of [fireEvent.pointerCancel, fireEvent.pointerUp]) {
+    fireEvent.pointerDown(ruler, { ...primary, clientX: 200 });
+    expect(hint()).toBeNull();
+    move(230);
+    expect(hint()).toBe("auto");
+    end(surface, primary);
+    expect(hint()).toBeNull();
+  }
+});
+
 it("scrubs across seams, navigates by frame and second, and inserts an effect at the clicked time", () => {
   const { surface, ruler, outputTime, save, request } = mountRuler();
   const empty = surface.querySelector(".vse-lane-zoom [data-empty=true]")!;
@@ -290,7 +357,10 @@ it("keeps camera clicks out of the undo history and snaps the dragged camera to 
     return el!;
   });
   vi.spyOn(surface, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 800, 450));
-  vi.spyOn(camera, "getBoundingClientRect").mockReturnValue(new DOMRect(600, 250, 168, 168));
+  // A cropped video can extend past the draggable camera window on both axes.
+  const cameraWindow = camera.closest<HTMLElement>(".vse-camera")!;
+  vi.spyOn(cameraWindow, "getBoundingClientRect").mockReturnValue(new DOMRect(600, 250, 168, 168));
+  vi.spyOn(camera, "getBoundingClientRect").mockReturnValue(new DOMRect(480, 170, 384, 270));
   Object.defineProperty(camera, "setPointerCapture", { value: vi.fn() });
   const start = { ...primary, clientX: 684, clientY: 334 };
   const end = { ...primary, clientX: 404, clientY: 223 };
@@ -394,7 +464,10 @@ it("previews a local collection and sends only the wallpaper selected for the pr
 
 it("renews only the failed track without resetting the playhead or the draft", async () => {
   const { client, view } = mount();
-  await waitFor(() => expect(view.container.querySelector("video[data-camera]")).toBeTruthy());
+  await waitFor(() => {
+    expect(view.container.querySelector("video[data-camera]")).toBeTruthy();
+    expectPreviewTickets(client);
+  });
   const screenTrack = view.container.querySelector(".vse-source video") as HTMLVideoElement;
   fireEvent.keyDown(document.body, { key: "ArrowRight", shiftKey: true });
   expect(screenTrack.currentTime).toBeCloseTo(3);
@@ -415,6 +488,32 @@ it("renews only the failed track without resetting the playhead or the draft", a
     "camera.webm",
     "demo.mp4",
   ]);
+});
+
+it("previews the same odd-sized cutout square before mirroring the camera window", async () => {
+  const camera = {
+    layout: "cutout" as const,
+    size: 0.25,
+    x: 1,
+    y: 0,
+    mirror: true,
+    crop: { x: 0.75, y: 0.75, width: 0.25, height: 0.25 },
+  };
+  const { view } = mount(undefined, {
+    ...project,
+    timeline: { ...project.timeline, schemaVersion: 2, effects: [], clips: [{ ...second, camera }] },
+  });
+  await waitFor(() => expect(view.container.querySelector("video[data-camera]")).toBeTruthy());
+  const face = view.container.querySelector<HTMLVideoElement>("video[data-camera]")!;
+  Object.defineProperties(face, { videoWidth: { value: 120 }, videoHeight: { value: 241 } });
+  fireEvent.loadedMetadata(face);
+  // Source (90, 195) through (120, 225) fills the window.
+  expect(parseFloat(face.style.width)).toBeCloseTo(400);
+  expect(parseFloat(face.style.height)).toBeCloseTo((241 / 30) * 100);
+  expect(parseFloat(face.style.left)).toBeCloseTo(-300);
+  expect(parseFloat(face.style.top)).toBeCloseTo(-650);
+  expect(face.parentElement?.style.transform).toBe("scaleX(-1)");
+  expect(face.style.transform).toBe("");
 });
 
 it("corrects camera drift without restarting a seek and still follows explicit scrubbing", async () => {
@@ -581,6 +680,23 @@ it("keeps the decoded frame and stream ticket when playback needs a user gesture
   const { view, client } = mount();
   const video = view.container.querySelector<HTMLVideoElement>(".vse-source video")!;
   await waitFor(() => expect(video.src).toContain("demo.mp4"));
+  // This test denies the video gesture after a successful mixer startup.
+  // happy-dom lacks a Web Audio implementation.
+  vi.stubGlobal(
+    "AudioContext",
+    class {
+      state = "running";
+      createGain() {
+        return { connect: vi.fn(), disconnect: vi.fn() };
+      }
+      createAnalyser() {
+        return this.createGain();
+      }
+      close() {}
+    },
+  );
+  await waitFor(() => expect(view.container.querySelector("audio")).toBeTruthy());
+  fireEvent.canPlay(view.container.querySelector("audio")!);
   const play = vi.spyOn(video, "play").mockRejectedValue(new DOMException("Gesture required", "NotAllowedError"));
   fireEvent.click(view.container.querySelector(".vse-hit")!);
   await waitFor(() => expect(play).toHaveBeenCalled());
@@ -692,11 +808,17 @@ it("retries malformed pointer events without reloading the video or resetting th
     read,
   );
   const button = await screen.findByRole("button", { name: "Retry" });
-  const requests = client.createFileStreamTicket.mock.calls.length;
+  await waitFor(() => expectPreviewTickets(client));
+  const video = view.container.querySelector(".vse-source video");
+  expect(video).toBeTruthy();
+  const padding = () => screen.getByRole("slider", { name: "Padding" });
+  fireEvent.change(padding(), { target: { value: "0.055" } });
   fireEvent.click(button);
   await waitFor(() => expect(view.container.querySelector(".vse-pointer-track > circle")).toBeTruthy());
   expect(view.container.querySelector("[data-cursor]")).toBeTruthy();
-  expect(client.createFileStreamTicket).toHaveBeenCalledTimes(requests);
+  expectPreviewTickets(client);
+  expect(view.container.querySelector(".vse-source video")).toBe(video);
+  expect(padding().getAttribute("aria-valuetext")).toBe("5.5%");
   expect(read).toHaveBeenCalledTimes(2);
 });
 
@@ -792,4 +914,27 @@ it("anchors the Host hand on the recorded point and switches back to a fixed sty
   expect(view.container.querySelector(".vse-pointer-track image")).toBeNull();
   expect(view.container.querySelector('[data-cursor="classic"]')).toBeTruthy();
   expect(read).toHaveBeenCalledOnce();
+});
+
+it("publishes a cross-cut seek and its clip selection once, including a repeated source time", () => {
+  const head = createPlayhead();
+  const seen: number[][] = [];
+  const clip = project.timeline.clips[0]!;
+  const cuts: number[] = [];
+  const unsubscribe = head.subscribeSelection(() => cuts.push(head.index()));
+  const stop = head.subscribe(() => seen.push([head.index(), head.read(clip)]));
+  const ms = clip.startMs + 150;
+  head.seek(ms, 1);
+  head.seek(ms, 2);
+  head.seek(ms);
+  head.seek(ms + 15);
+  stop();
+  unsubscribe();
+  head.seek(ms, 0);
+  expect(cuts).toEqual([1, 2]);
+  expect(seen).toEqual([
+    [1, ms],
+    [2, ms],
+    [2, ms + 15],
+  ]);
 });

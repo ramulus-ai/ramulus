@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { Workbench } from "../Workbench.tsx";
+import * as mobileShell from "./lazy-mobile-shell.tsx";
 
 const original = [window.innerWidth, window.innerHeight] as const;
 function resize(width: number, height: number) {
@@ -30,22 +31,81 @@ async function choose(name: RegExp) {
 }
 
 describe("phone Workbench presentation", () => {
+  it("keeps a single launch mark while the pending Hub covers the Stage and releases it on resize", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    // The test setup preloads the mobile module. Suspend its Hub slot for this first visit.
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const hub = vi.spyOn(mobileShell, "LazyMobileHubOverlay").mockImplementation(() => {
+      throw pending;
+    });
+    const mark = ".app > .surface-pending .surface-pending-mark";
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(document.querySelectorAll(mark)).toHaveLength(1));
+      const stage = el(".stage");
+      expect(stage).toBeTruthy();
+      act(() => resize(820, 1180));
+      await waitFor(() => expect(el(mark)).toBeNull());
+      expect(el(".stage")).toBe(stage);
+      act(() => resize(390, 844));
+      await waitFor(() => expect(el(mark)).toBeTruthy());
+      hub.mockRestore();
+      await act(async () => finish());
+      await waitFor(() => expect(el(linked)).toBeTruthy());
+      expect(el(mark)).toBeNull();
+    } finally {
+      hub.mockRestore();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("offers recovery when the mobile shell chunk fails after the first commit", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const top = vi.spyOn(mobileShell, "LazyMobileTopBar").mockImplementation(() => {
+      throw new TypeError("Failed to fetch dynamically imported module: /assets/mobile.js");
+    });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const alert = await screen.findByRole("alert");
+      expect(alert.querySelectorAll("button")).toHaveLength(2);
+      top.mockRestore();
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      await waitFor(() => expect(el(linked)).toBeTruthy());
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      top.mockRestore();
+      log.mockRestore();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("regroups the same conversations and retains folds, filters, swipe controls and the new-thread target", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
-      expect(el(".wb-view-menu")?.dataset.view).toBe("worktrees");
+      expect(el(".wb-view-menu")?.dataset.view).toBe("threads");
+      fireEvent.click(el(".mob-sort-trigger")!);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "手动排序" }));
       const originalIds = ids();
       expect(originalIds).toContain("a-review");
-      await choose(/^对话 · 简洁/);
-      expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeTruthy();
-      await choose(/^工作树 · 专业/);
+      expect(el(`${linked} .mob-ws-cap > .ell`)?.textContent).toBe("Ramulus · rebuild-desktop-renderer");
+      expect(el('[data-mobile-agent-id="a-wiki"] .mob-ws-cap')?.textContent).toContain("main");
+      await choose(/^工作树 按项目和工作树查找对话$/);
+      expect(el(".mob-sort-trigger")?.textContent).toBe("手动排序");
       expect(ids()).toEqual(originalIds);
       expect(el(".mob-ws-rail")).toBeNull();
-      expect(el(`${group} ${linked}`)?.textContent).toContain("在 main 运行");
+      expect(el(`${group} ${linked} .mob-ws-cap`)).toBeNull();
       expect(el(`${group} ${linked}`)?.closest(".swipe-row")).toBeTruthy();
       const toggle = el(`${group} .mob-tree-label`)!;
       fireEvent.click(toggle);
@@ -81,7 +141,6 @@ describe("phone Workbench presentation", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
-      await choose(/^对话/);
       const child = el('.mob-subagent-row[data-mobile-agent-id="a-cite"]')!;
       fireEvent.pointerDown(child, { pointerType: "mouse", button: 2 });
       fireEvent.contextMenu(child, { button: 2 });
@@ -126,6 +185,7 @@ describe("phone Workbench presentation", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(el(linked)).toBeTruthy());
+      await choose(/^工作树/);
       fireEvent.click(el(".mob-scope-pill")!);
       const scope = await screen.findByRole("button", { name: /^渲染器实验/, pressed: false });
       fireEvent.click(scope);

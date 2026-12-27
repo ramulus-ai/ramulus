@@ -43,6 +43,7 @@ Start with [npm and a local PWA](getting-started/quickstart.md#npm), open [ramul
 | Run parallel agents across stacked Git worktrees | [Workbench & Git Worktrees](guides/workbench-and-worktrees.md) |
 | Coordinate recursive multi-agent DAGs, forks & visibility | [Multi-Agent Orchestration](guides/orchestration.md) |
 | Connect phone, tablet & multiple Hosts (self-host today + Cloud roadmap) | [Multi-Host & Self-Hosted Relay](guides/multi-host-and-relay.md) |
+| Record a demo, edit captions and audio, and check an MP4 or GIF | [Video Studio](guides/video-studio.md) |
 | Explore themes, palettes, layout craft & personalization | [Appearance & Personalization](guides/appearance-and-personalization.md) |
 | Inspect 33 CLI command families, exit codes & Pinned Agent Mode | [CLI Reference](reference/cli.md) |
 | Review authorization redlines and encryption guarantees | [Security, Permissions & Privacy](reference/security-and-privacy.md) |

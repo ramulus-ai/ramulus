@@ -1,7 +1,73 @@
 import type { AgentSoftwareStatus } from "@ramulus/core";
+import { formatNumber } from "@ramulus/i18n/runtime";
 import { Fragment, type ReactNode } from "react";
-import { useT } from "../../i18n.tsx";
-import { softwareBusy } from "./use-agent-software.ts";
+import { useLocale, useT } from "../../i18n.tsx";
+import { Icon } from "../../icons.tsx";
+import { softwareBusy, type summarizeUpdateBatch } from "./use-agent-software.ts";
+
+export function AgentUpdateAll({
+  batch,
+  count,
+  disabled,
+  onUpdate,
+}: {
+  batch: ReturnType<typeof summarizeUpdateBatch>;
+  count: number;
+  disabled: boolean;
+  onUpdate: () => void;
+}) {
+  const t = useT();
+  const locale = useLocale();
+  const busy = batch?.busy;
+  const summary =
+    batch && !busy
+      ? [
+          batch.updated && `${t("agents.store.updated")} (${batch.updated})`,
+          batch.queued && `${t("agents.store.pill.queued")} (${batch.queued})`,
+          batch.skipped && `${t("agents.store.skipped")} (${batch.skipped})`,
+          batch.unconfirmed && `${t("agents.store.unconfirmed")} (${batch.unconfirmed})`,
+          batch.cancelled && `${t("agentSoftware.phase.cancelled")} (${batch.cancelled})`,
+          batch.failed && `${t("agentSoftware.phase.failed")} (${batch.failed})`,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : null;
+  const done = batch && batch.updated === batch.total;
+  const queued = batch && batch.queued === batch.total;
+  return (
+    <div className="ag-update-all" role="status" aria-atomic="true">
+      {summary && batch ? (
+        <span
+          className="ag-update-result"
+          data-tone={done ? "ok" : batch.failed ? "err" : "muted"}
+          data-tip={batch.queued ? t("agentSoftware.phase.queued_until_idle") : undefined}
+        >
+          <Icon name={done ? "check" : batch.queued && !batch.failed ? "clock" : "info"} cls="xs" />
+          {summary}
+        </span>
+      ) : null}
+      {busy || (count > 0 && !queued) ? (
+        <button
+          type="button"
+          className="btn xs primary ag-update-all-btn"
+          aria-busy={busy || undefined}
+          disabled={busy || disabled}
+          onClick={onUpdate}
+        >
+          <Icon name={busy ? "reload" : "sparkles"} cls={busy ? "xs ag-spin" : "xs"} />
+          {busy ? t("agents.store.updatingAll") : `${t("agents.store.updateAll")} (${count})`}
+          {busy && batch.progress !== null ? (
+            <span className="num">{formatNumber(batch.progress / 100, locale, { style: "percent" })}</span>
+          ) : busy && batch.total > 1 ? (
+            <span className="num">
+              {batch.updated}/{batch.total}
+            </span>
+          ) : null}
+        </button>
+      ) : null}
+    </div>
+  );
+}
 
 export function softwareProvenanceLabel(
   t: ReturnType<typeof useT>,

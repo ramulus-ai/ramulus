@@ -5,7 +5,11 @@
 //! a normal silent MP4. The manifest is committed only after all tracks close.
 
 mod audio;
+mod input_scope;
 mod pointer;
+mod shortcuts;
+pub(super) use pointer::Tracks;
+pub(super) use shortcuts::shortcut_access;
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -17,10 +21,38 @@ use anyhow::{anyhow, ensure, Result};
 use ramulus_computer_core::blackout::BlackoutConfig;
 use ramulus_computer_core::video::{StudioOptions, VideoTarget};
 use screencapturekit::cg::CGRect;
+use screencapturekit::cm::{CMClock, CMTime};
 use screencapturekit::prelude::{CMSampleBuffer, SCStreamOutputType};
 use serde_json::json;
 
 use crate::stream_source::{blackout_generation, global_blackout_masker};
+
+// A window can switch documents without changing its owner or geometry.
+// Match titles like the Host and never include them in errors or sidecars.
+fn protected_window(cfg: &BlackoutConfig, window: &crate::windows::WindowDescription) -> bool {
+    if !cfg.is_active() || cfg.blocked_apps.is_empty() {
+        return false;
+    }
+    if cfg.matches_app(&window.app_name) {
+        return true;
+    }
+    let title = window.title.to_lowercase();
+    let owner = window.app_name.to_lowercase();
+    cfg.blocked_apps.iter().any(|entry| {
+        let pattern = entry.trim().to_lowercase();
+        !pattern.is_empty() && (title.contains(&pattern) || owner.contains(&pattern))
+    })
+}
+
+fn validate_window_masks(target: VideoTarget, cfg: &BlackoutConfig) -> Result<()> {
+    if matches!(target, VideoTarget::Window { .. }) && cfg.is_active() {
+        ensure!(
+            !cfg.custom_rects.iter().any(|rect| rect.display_id.is_some()),
+            "cannot project a display mask onto a moving window"
+        );
+    }
+    Ok(())
+}
 
 // A desktop-independent window filter scopes frames to one window but sound to
 // its entire owning application. No screen geometry can redact that audio.
@@ -55,8 +87,9 @@ impl ApplicationAudio {
             "application audio requires a verified visible window owner"
         );
         ensure!(
-            (!cfg.is_active() || cfg.custom_rects.is_empty())
-                && !cfg.matches_app(&desc.app_name)
+            (!cfg.is_active()
+                || (cfg.custom_rects.is_empty() && (cfg.blocked_apps.is_empty() || !self.bundle.trim().is_empty())))
+                && !protected_window(cfg, desc)
                 && !cfg.matches_app(&self.application)
                 && !cfg.matches_app(&self.bundle),
             "application audio is unavailable on a protected window"
@@ -77,15 +110,28 @@ pub(super) struct Studio {
     system: Option<audio::Track>,
     application: Option<ApplicationAudio>,
     cursor: Option<pointer::Sampler>,
-    pending_cursor: Option<(File, pointer::Window)>,
+    pending_cursor: Option<(Option<File>, pointer::Scope)>,
     options: StudioOptions,
     generation: u64,
     first_screen_ms: Option<u64>,
-    geometry: Option<(u32, CGRect)>,
+    geometry: Option<pointer::Display>,
+    protected_target: Option<(u32, i32)>,
 }
+
+pub(super) use ramulus_computer_core::video::StudioInterruption as Interruption;
 
 fn create(path: &Path) -> Result<File> {
     Ok(OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?)
+}
+
+fn publish(root: &Path, name: &str, data: &serde_json::Value) -> Result<()> {
+    let tmp = root.join(format!("{name}.partial"));
+    let mut file = create(&tmp)?;
+    writeln!(file, "{data}")?;
+    file.sync_all()?;
+    std::fs::rename(tmp, root.join(name))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
 }
 
 impl Studio {
@@ -96,6 +142,7 @@ impl Studio {
         frame: CGRect,
         pixels: (u32, u32),
         application: Option<ApplicationAudio>,
+        blocked: Vec<i32>,
     ) -> Result<Self> {
         options.validate(target).map_err(|msg| anyhow!(msg))?;
         ensure!(
@@ -115,6 +162,10 @@ impl Studio {
         for name in [
             "studio.json",
             "studio.json.partial",
+            "studio.clock.json",
+            "studio.clock.json.partial",
+            "studio.interrupted",
+            "studio.interrupted.partial",
             "recording.mp4",
             "cursor.jsonl",
             "mic.wav",
@@ -127,6 +178,13 @@ impl Studio {
         }
         let generation = blackout_generation();
         let cfg = global_blackout_masker().config();
+        validate_window_masks(target, &cfg)?;
+        let protected_target = match target {
+            VideoTarget::Window { window_id, pid } if cfg.is_active() && !cfg.blocked_apps.is_empty() => {
+                Some((window_id, pid))
+            }
+            _ => None,
+        };
         if let Some(owner) = &application {
             owner.verify()?;
         }
@@ -136,37 +194,22 @@ impl Studio {
                 "system audio cannot be isolated on a protected display"
             );
         }
-        let mut pending_cursor = None;
-        let mut geometry = None;
-        match target {
-            VideoTarget::Window { window_id, pid } if options.cursor_events => {
-                ensure!(
-                    cfg.resolve_custom_regions(pixels.0, pixels.1, None).is_empty(),
-                    "cursor events are unavailable on a masked window"
-                );
-                let desc = crate::windows::describe_window(window_id)
-                    .ok_or_else(|| anyhow!("recording window disappeared"))?;
-                ensure!(
-                    desc.pid == pid && desc.is_on_screen && desc.layer == 0 && !cfg.matches_app(&desc.app_name),
-                    "window cursor sampling unavailable"
-                );
-                ensure!(
-                    (desc.bounds.width - frame.size.width).abs() <= 0.5
-                        && (desc.bounds.height - frame.size.height).abs() <= 0.5,
-                    "ambiguous window geometry"
-                );
-                let source = pointer::Window {
-                    id: window_id,
-                    pid,
-                    width: frame.size.width,
-                    height: frame.size.height,
-                    pixels,
-                };
-                pending_cursor = Some((create(&root.join("cursor.jsonl"))?, source));
+        let pending_cursor = if options.cursor_events || options.shortcut_hints {
+            let scope = pointer::Scope::prepare(target, frame, pixels, &options, generation, blocked)?;
+            let file = options
+                .cursor_events
+                .then(|| create(&root.join("cursor.jsonl")))
+                .transpose()?;
+            Some((file, scope))
+        } else {
+            None
+        };
+        let geometry = match target {
+            VideoTarget::Display { display_id } if options.region.is_some() || options.cursor_events => {
+                Some(pointer::Display::for_frame(display_id, frame)?)
             }
-            VideoTarget::Display { display_id } if options.region.is_some() => geometry = Some((display_id, frame)),
-            _ => {}
-        }
+            _ => None,
+        };
         let mic = if options.microphone {
             Some(audio::Track::new(create(&root.join("mic.wav"))?, true)?)
         } else {
@@ -188,37 +231,70 @@ impl Studio {
             generation,
             first_screen_ms: None,
             geometry,
+            protected_target,
         })
     }
 
-    pub fn verify_scope(&self) -> Result<()> {
-        if self.system.is_some() || self.options.cursor_events {
-            ensure!(
-                self.generation == blackout_generation(),
-                "recording protection policy changed"
-            );
+    pub fn verify_scope(&mut self) -> Result<()> {
+        if let Some(sampler) = &mut self.cursor {
+            sampler.verify_running()?;
         }
+        ensure!(
+            self.generation == blackout_generation(),
+            "recording protection policy changed"
+        );
         if let Some(owner) = &self.application {
             owner.verify()?;
-        }
-        if let Some((id, frame)) = self.geometry {
-            let geom =
-                crate::display::input_display_geometry(Some(id)).ok_or_else(|| anyhow!("display disappeared"))?;
+        } else if let Some((id, pid)) = self.protected_target {
+            let window = crate::windows::describe_window(id).ok_or_else(|| anyhow!("recording window unavailable"))?;
             ensure!(
-                (geom.x, geom.y, geom.width, geom.height)
-                    == (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
-                "display geometry changed during region capture"
+                window.pid == pid
+                    && window.is_on_screen
+                    && !protected_window(&global_blackout_masker().config(), &window),
+                "recording window unavailable"
             );
+        }
+        if let Some(display) = &self.geometry {
+            display.verify()?;
         }
         Ok(())
     }
 
+    /// Translate the first protected video's presentation time to the
+    /// monotonic sampling clock. Do not subtract an assumed encoder latency.
+    pub fn origin(&self, pts: f64) -> Result<Instant> {
+        #[link(name = "CoreMedia", kind = "framework")]
+        extern "C" {
+            fn CMClockGetTime(clock: *const std::ffi::c_void) -> CMTime;
+        }
+        let clock = CMClock::host_time_clock();
+        // SAFETY: clock owns a retained host clock for the duration of the call.
+        let host_time = unsafe { CMClockGetTime(clock.as_ptr()) };
+        let now = Instant::now();
+        host_time
+            .as_seconds()
+            .and_then(|time| input_scope::clock_offset(time, pts))
+            .and_then(|lag| now.checked_sub(lag))
+            .ok_or_else(|| anyhow!("cannot verify Studio sample clock"))
+    }
+
     pub fn first_screen(&mut self, start: Instant) -> Result<()> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
-        self.first_screen_ms = Some(now.saturating_sub(start.elapsed()).as_millis() as u64);
-        if let Some((file, window)) = self.pending_cursor.take() {
-            self.cursor = Some(pointer::Sampler::start(file, start, window)?);
+        let ms = now
+            .checked_sub(start.elapsed())
+            .ok_or_else(|| anyhow!("invalid screen clock"))?
+            .as_millis() as u64;
+        if let Some((file, scope)) = self.pending_cursor.take() {
+            self.cursor = Some(pointer::Sampler::start(file, start, scope)?);
         }
+        // Commit the origin before reporting readiness. It attests only to
+        // timing, never to the presence or integrity of other tracks.
+        publish(
+            &self.root,
+            "studio.clock.json",
+            &json!({"version": 1, "screenStartedAtMs": ms}),
+        )?;
+        self.first_screen_ms = Some(ms);
         Ok(())
     }
 
@@ -229,7 +305,6 @@ impl Studio {
     }
 
     pub fn audio(&mut self, sample: &CMSampleBuffer, ty: SCStreamOutputType, origin: f64) -> Result<()> {
-        self.verify_scope()?;
         let track = match ty {
             SCStreamOutputType::Microphone => self.mic.as_mut(),
             SCStreamOutputType::Audio => self.system.as_mut(),
@@ -240,40 +315,98 @@ impl Studio {
             .push(sample, origin)
     }
 
-    pub fn stop_cursor(&mut self) -> Result<u64> {
-        let count = if let Some(mut task) = self.cursor.take() {
-            task.end()?
-        } else {
-            0
-        };
-        if self.options.cursor_events && count == 0 {
-            std::fs::remove_file(self.root.join("cursor.jsonl"))?;
-            ensure!(
-                !self.options.hide_cursor,
-                "no verified window cursor samples for separate rendering"
-            );
-        }
-        Ok(count)
+    pub fn stop_cursor(&mut self) -> Result<pointer::Tracks> {
+        self.cursor
+            .take()
+            .map(|mut task| task.end())
+            .transpose()
+            .map(Option::unwrap_or_default)
     }
 
-    pub fn finish(self, duration: Duration, count: u64) -> Result<()> {
+    pub fn scope_failure(&self) -> Interruption {
+        if self.options.cursor_events || self.options.shortcut_hints {
+            Interruption::Input
+        } else {
+            Interruption::Target
+        }
+    }
+
+    pub fn interrupt(&self, reason: Interruption) {
+        if publish(
+            &self.root,
+            "studio.interrupted",
+            &json!({"version": 1, "reason": reason}),
+        )
+        .is_err()
+        {
+            // Even an empty legacy marker lets the Host drain a failed writer.
+            let _ = create(&self.root.join("studio.interrupted"));
+        }
+    }
+
+    pub fn finish_interrupted(self, duration: Duration) {
+        // Each WAV has its own playable prefix, even if another track failed.
+        for track in [self.mic, self.system].into_iter().flatten() {
+            let _ = track.finish(duration.as_secs_f64());
+        }
+    }
+
+    pub fn finish(mut self, duration: Duration, tracks: pointer::Tracks) -> Result<()> {
         self.verify_scope()?;
-        let mic = self.mic.map(|t| t.finish(duration.as_secs_f64())).transpose()?;
-        let system = self.system.map(|t| t.finish(duration.as_secs_f64())).transpose()?;
-        let manifest = json!({"version":1,"screenStartedAtMs":self.first_screen_ms,"durationMs":duration.as_millis() as u64,
-            "mic":mic,"system":system,"applicationAudio":self.options.application_audio,"cursorEvents":count,"cursorEmbedded":!self.options.hide_cursor,"region":self.options.region});
-        let tmp = self.root.join("studio.json.partial");
-        let mut file = create(&tmp)?;
-        writeln!(file, "{manifest}")?;
-        file.sync_all()?;
-        std::fs::rename(tmp, self.root.join("studio.json"))?;
-        Ok(())
+        // An immediate pause can beat the watchdog. Flush both independent
+        // prefixes and publish the failed track before returning the error.
+        let seal = |track: audio::Track| track.finish(duration.as_secs_f64());
+        let mic = self.mic.take().map(seal).transpose();
+        let system = self.system.take().map(seal).transpose();
+        let mic = mic.inspect_err(|_| self.interrupt(Interruption::Microphone))?;
+        let system = system.inspect_err(|_| self.interrupt(Interruption::Audio))?;
+        let mut manifest = json!({"version":1,"screenStartedAtMs":self.first_screen_ms,"durationMs":duration.as_millis() as u64,
+            "mic":mic,"system":system,"applicationAudio":self.options.application_audio,"cursorEvents":tracks.count,"cursorEmbedded":!self.options.hide_cursor,"region":self.options.region});
+        if self.options.shortcut_hints {
+            let end = duration.as_millis() as u64;
+            manifest["shortcuts"] = tracks
+                .hints
+                .items
+                .into_iter()
+                .filter_map(|(ms, until, action)| {
+                    let until = until.min(end);
+                    (ms < until).then(|| json!({"ms":ms,"endMs":until,"action":action.label()}))
+                })
+                .collect::<Vec<_>>()
+                .into();
+        }
+        publish(&self.root, "studio.json", &manifest)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_never_projects_display_masks_into_window_coordinates() {
+        use ramulus_computer_core::blackout::{BlackoutMode, BlackoutRect};
+        let mut cfg = BlackoutConfig {
+            custom_rects: vec![BlackoutRect {
+                x: 0.,
+                y: 0.,
+                width: 0.2,
+                height: 0.2,
+                display_id: Some(9),
+                normalized: true,
+                label: None,
+            }],
+            ..Default::default()
+        };
+        let window = VideoTarget::Window { window_id: 7, pid: 11 };
+        assert!(validate_window_masks(window, &cfg).is_err());
+        assert!(validate_window_masks(VideoTarget::Display { display_id: 9 }, &cfg).is_ok());
+        cfg.mode = BlackoutMode::Off;
+        assert!(validate_window_masks(window, &cfg).is_ok());
+        cfg.mode = BlackoutMode::MaskOnly;
+        cfg.custom_rects[0].display_id = None;
+        assert!(validate_window_masks(window, &cfg).is_ok());
+    }
 
     #[test]
     fn studio_application_audio_rejects_masks_owner_changes_and_inactive_windows() {
@@ -330,6 +463,13 @@ mod tests {
             assert!(source.validate(&window, &cfg).is_err());
         }
         cfg.blocked_apps = vec!["Other app".into()];
+        let mut document = window.clone();
+        document.title = "Public document".into();
+        assert!(source.validate(&document, &cfg).is_ok());
+        document.title = "Account — OTHER APP".into();
+        assert!(source.validate(&document, &cfg).is_err());
+        let unknown = ApplicationAudio::new(7, 11, "Sample App".into(), String::new());
+        assert!(unknown.validate(&window, &cfg).is_err());
         assert!(source.validate(&window, &cfg).is_ok());
         cfg.custom_rects = vec![BlackoutRect {
             x: 0.,
@@ -360,11 +500,75 @@ mod tests {
                 VideoTarget::Window { window_id: 7, pid: 22 },
                 CGRect::new(0., 0., 120., 120.),
                 (240, 240),
-                owner
+                owner,
+                Vec::new()
             )
             .is_err());
         }
         assert!(!dir.path().join("system.wav").exists());
+    }
+
+    #[test]
+    fn studio_checkpoints_the_first_frame_and_reports_loss_without_input_tracks() {
+        for (microphone, reason, label) in [
+            (false, Interruption::Screen, "screen"),
+            (false, Interruption::Target, "target"),
+            (true, Interruption::Microphone, "microphone"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut studio = Studio::prepare(
+                &dir.path().join("recording.mp4"),
+                StudioOptions {
+                    microphone,
+                    ..Default::default()
+                },
+                VideoTarget::Display { display_id: 42 },
+                CGRect::new(0., 0., 120., 120.),
+                (240, 240),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let read = |name| {
+                serde_json::from_slice::<serde_json::Value>(&std::fs::read(dir.path().join(name)).unwrap()).unwrap()
+            };
+            assert!(studio.origin(f64::NAN).is_err());
+            let origin = Instant::now() - Duration::from_millis(250);
+            let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+            studio.first_screen(origin).unwrap();
+            let ms = studio.first_screen_ms.unwrap();
+            assert!(ms > 0 && ms <= before - 249);
+            assert_eq!(read("studio.clock.json"), json!({"version":1,"screenStartedAtMs":ms}));
+            studio.interrupt(reason);
+            assert_eq!(read("studio.interrupted"), json!({"version":1,"reason":label}));
+            assert!(!dir.path().join("studio.json").exists());
+        }
+    }
+
+    #[test]
+    fn studio_reports_a_failed_microphone_seal_when_pause_beats_the_watchdog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut studio = Studio::prepare(
+            &dir.path().join("recording.mp4"),
+            StudioOptions {
+                microphone: true,
+                ..Default::default()
+            },
+            VideoTarget::Display { display_id: 42 },
+            CGRect::new(0., 0., 120., 120.),
+            (240, 240),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        studio.first_screen(Instant::now()).unwrap();
+        assert!(studio.finish(Duration::from_millis(725), Default::default()).is_err());
+        let interrupted = std::fs::read(dir.path().join("studio.interrupted")).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&interrupted).unwrap(),
+            json!({"version":1,"reason":"microphone"})
+        );
+        assert!(!dir.path().join("studio.json").exists());
     }
 
     #[test]
@@ -379,6 +583,7 @@ mod tests {
                 CGRect::new(0., 0., 120., 120.),
                 (240, 240),
                 None,
+                Vec::new(),
             )
         };
         let mut studio = open().unwrap();
@@ -386,11 +591,14 @@ mod tests {
         studio.first_screen(Instant::now()).unwrap();
         assert!(studio.ready());
         assert!(!dir.path().join("studio.json").exists());
-        studio.finish(Duration::from_millis(725), 0).unwrap();
+        studio.finish(Duration::from_millis(725), Default::default()).unwrap();
         let data: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("studio.json")).unwrap()).unwrap();
         assert_eq!(data["durationMs"], 725);
         assert!(data["screenStartedAtMs"].is_u64());
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("studio.clock.json")).unwrap()).unwrap();
+        assert_eq!(data["screenStartedAtMs"], checkpoint["screenStartedAtMs"]);
         assert_eq!(data["cursorEmbedded"], true);
         assert!(data["mic"].is_null() && data["system"].is_null());
         assert!(!dir.path().join("cursor.jsonl").exists());

@@ -238,6 +238,19 @@ describe("codex adapter", () => {
     });
   });
 
+  it("reconciles goal pause and resume across usage pushes and adopts the next native turn once", async () => {
+    const { session, events, fx } = await open({ FAKE_GOAL_PROGRESS_FIRST: "1" });
+    await session.updateGoal!({ kind: "set", objective: "ship" });
+    await events.waitFor("turn.done");
+    expect(await session.updateGoal!({ kind: "pause" })).toMatchObject({ status: "paused", timeUsedSeconds: 1 });
+    expect(await session.updateGoal!({ kind: "resume" })).toMatchObject({ status: "active", timeUsedSeconds: 2 });
+    await EventLog.until(() => events.of("turn.done").length === 2);
+    expect(events.of("turn.nativeAnchor").map((event) => event.nativeTurnId)).toEqual(["turn-1", "turn-2"]);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/set")).toHaveLength(3);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/get")).toHaveLength(2);
+    expect(fx.inbound().some((frame) => frame.method === "turn/start")).toBe(false);
+  });
+
   it.each(["finish", "continue"])("preserves child hydration at goal turn boundaries (%s)", async (mode) => {
     const { session, events } = await open({ FAKE_GOAL_HYDRATE: mode });
     await session.updateGoal!({ kind: "set", objective: "ship" });
@@ -844,6 +857,45 @@ rl.on("line", (line) => {
     expect(events.of("question.requested")[1]?.requestId).not.toBe(request.requestId);
   });
 
+  it.each(["FAKE_STEER_BOUNDARY", "FAKE_STEER_CONTENT"])(
+    "attaches passive images to the active Codex turn without claiming an operator echo (%s)",
+    async (echo) => {
+      const { session, events, fx } = await open({ [echo]: "1" });
+      const view = { text: "Live view", image: { mimeType: "image/png" as const, data: "AQID" } };
+      expect(await session.observeLive!(view)).toBe(false);
+      await session.send(text("hang"));
+      await events.waitFor("permission.requested");
+      expect(await session.observeLive!(view)).toBe(true);
+      expect(await session.observeLive!(view)).toBe(true);
+      const frames = fx.inbound().filter((f) => f.method === "turn/steer");
+      expect(frames).toHaveLength(2);
+      expect(frames[0]?.params).toMatchObject({
+        expectedTurnId: expect.any(String),
+        clientUserMessageId: expect.any(String),
+        input: [
+          { type: "text", text: expect.stringContaining(view.text) },
+          { type: "image", url: "data:image/png;base64,AQID" },
+        ],
+      });
+      expect(events.of("turn.steerEcho")).toEqual([]);
+      await session.cancel();
+      await events.waitFor("turn.done");
+      expect(await session.observeLive!(view)).toBe(false);
+    },
+  );
+
+  it("coalesces Codex observations while preserving explicit steering", async () => {
+    const { session, events, fx } = await open();
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    const view = { text: "Live view", image: { mimeType: "image/png" as const, data: "AQID" } };
+    expect(await session.observeLive!(view)).toBe(true);
+    expect(await session.observeLive!(view)).toBe(false);
+    await session.steer!(text("Operator correction"), { inputItemId: "manual" });
+    expect(fx.inbound().filter((f) => f.method === "turn/steer")).toHaveLength(2);
+    await session.cancel();
+  });
+
   it("links only a new message started after the native steer echo, even before the RPC returns", async () => {
     const { session, events, fx } = await open({ FAKE_STEER_BOUNDARY: "1" });
     await session.send(text("hang"));
@@ -1120,6 +1172,27 @@ rl.on("line", (line) => {
       { tokensBefore: 387521, tokensAfter: 6198 },
       { tokensBefore: 6198, tokensAfter: null },
     ]);
+  });
+
+  it("accumulates unique requests per turn while keeping the latest window separate", async () => {
+    const { session, events } = await open();
+    await session.send(text("multi-step-usage"));
+    await events.waitFor("turn.done");
+    expect(events.of("usage")).toMatchObject([
+      { inputTokens: 1000, outputTokens: 100 },
+      {
+        scope: "turn",
+        inputTokens: 2200,
+        outputTokens: 120,
+        cacheReadTokens: 1700,
+        reasoningTokens: 70,
+        contextTokens: 1220,
+      },
+    ]);
+    events.events.length = 0;
+    await session.send(text("wrong-turn-usage"));
+    await events.waitFor("turn.done");
+    expect(events.of("usage")).toMatchObject([{ inputTokens: 100, outputTokens: 20 }]);
   });
 
   it("drops stale tokenUsage replays on interrupted turns, wrong turnIds, and unchanged cumulative totals", async () => {
@@ -1514,6 +1587,25 @@ rl.on("line", (line) => {
       prompt: "Check again",
     });
     expect(events.of("subagent.done").map((e) => e.summary)).toEqual(["All migrations valid.", "New result"]);
+  });
+
+  it("reattaches an interrupted child only after a successful resume and follow-up without a fresh state", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-reconnect"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => [e.subagentId, e.prompt])).toEqual([
+      ["interrupted", "Continue interrupted"],
+      ["missing", "Continue missing"],
+    ]);
+    expect(
+      events
+        .of("subagent.done")
+        .map((e) => [e.subagentId, e.status, e.output])
+        .sort(),
+    ).toEqual([
+      ["interrupted", "completed", "Report interrupted"],
+      ["missing", "completed", "Report missing"],
+    ]);
   });
 
   it.each(["missing", "same", "late", "fallback"])(

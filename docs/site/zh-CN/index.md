@@ -43,6 +43,7 @@ Agent 的命令行工具和终端在 Host 电脑上运行。请保持这台电�
 | 在多级 Git Worktree 中并行驱动多个 Agent | [Workbench 与 Git Worktree](guides/workbench-and-worktrees.md) |
 | 了解递归式多 Agent 编排、DAG 可视性与上下文分叉 | [多 Agent 编排](guides/orchestration.md) |
 | 用手机/平板连多台电脑与服务器（现已支持自部署 + 云端演进） | [多 Host 与自建 Relay](guides/multi-host-and-relay.md) |
+| 录制演示、编辑字幕和音频、核验 MP4 或 GIF | [视频工作室](guides/video-studio.md) |
 | 探索主题配色、多端排版与个性化设计 | [外观与个性化定制](guides/appearance-and-personalization.md) |
 | 查阅 33 组 CLI 命令、退出码与 Pinned Agent Mode | [CLI 参考手册](reference/cli.md) |
 | 审查权限红线、隔离机制与零知识加密保障 | [安全、权限与隐私架构](reference/security-and-privacy.md) |

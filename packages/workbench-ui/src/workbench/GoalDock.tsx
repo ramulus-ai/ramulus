@@ -1,4 +1,5 @@
 import {
+  type AgentState,
   isGoalCommand,
   type Mention,
   type NativeGoal,
@@ -7,15 +8,18 @@ import {
   type SlashCommand,
 } from "@ramulus/core";
 import { formatNumber, type Locale } from "@ramulus/i18n/runtime";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { runCommand } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useShell } from "../shell/context.ts";
+import { copyClientText } from "../platform-io.ts";
+import { ShellContext, useShell } from "../shell/context.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { ActivitySection } from "./ActivitySection.tsx";
 import { goalKey } from "./keys.ts";
 import { formatCompactDuration } from "./labels.ts";
+import { CopyActionButton, useCopyFeedback } from "./preview/Controls.tsx";
 import { useNow } from "./use-now.ts";
 import "./goal-dock.css";
 
@@ -108,6 +112,14 @@ export function goalStatusLabelKey(status: NativeGoal["status"]) {
     case "complete":
       return "goal.complete" as const;
   }
+}
+
+// An active goal can outlive a turn. Don't claim execution until the Host
+// has observed it, or flash an idle label between consecutive native turns.
+export function useGoalWaiting(goal: NativeGoal | null, state: AgentState | undefined, live: boolean) {
+  // The previous turn can still be marked interrupted until Codex starts the next one.
+  const awaitingTurn = state === "idle" || state === "interrupted" || state === "pending";
+  return useDelayedPending(live && goal?.status === "active" && awaitingTurn, 350);
 }
 
 /** Keep prompt commands on their original wire protocol, including argument case. */
@@ -244,7 +256,7 @@ export function useGoalActions(
   const api = useShell();
   const t = useT();
   const lock = useRef(false);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<NativeGoalAction["kind"] | null>(null);
   const [expandedThread, setExpandedThread] = useState<string | null>(null);
   const open = Boolean(nativeId && expandedThread === nativeId);
   const setOpen = (value: boolean) => setExpandedThread(value ? (nativeId ?? null) : null);
@@ -271,7 +283,7 @@ export function useGoalActions(
         }))
       )
         return false;
-      setBusy(true);
+      setPending(action.kind);
       const result = await runCommand(api.host, "agent.goal", { agentId, nativeId: nativeId ?? null, action });
       if (result.error) {
         api.overlays.toast(result.error, { kind: "err" });
@@ -292,7 +304,7 @@ export function useGoalActions(
       return true;
     } finally {
       lock.current = false;
-      setBusy(false);
+      setPending(null);
     }
   }
 
@@ -325,7 +337,25 @@ export function useGoalActions(
     });
   }
 
-  return { busy, open, setOpen, run, editBudget, openEditor };
+  return { busy: pending !== null, pending, open, setOpen, run, editBudget, openEditor };
+}
+
+function GoalCopyButton({ objective }: { objective: string }) {
+  const api = useContext(ShellContext);
+  const t = useT();
+  const { copied, markCopied } = useCopyFeedback(objective);
+  return (
+    <CopyActionButton
+      cls="goal-icon-btn goal-copy"
+      label={t("goal.copy")}
+      copiedLabel={t("msg.copied")}
+      copied={copied}
+      onClick={async () => {
+        if (await copyClientText(objective, api?.platform)) markCopied();
+        else api?.overlays.toast(t("common.copyFailed"), { kind: "err" });
+      }}
+    />
+  );
 }
 
 export function GoalDock({
@@ -333,17 +363,20 @@ export function GoalDock({
   actions,
   disabled,
   readOnly = false,
-  executing = false,
+  agentState,
   onOpenEditor,
 }: {
   goal: NativeGoal;
-  actions: Pick<ReturnType<typeof useGoalActions>, "busy" | "open" | "setOpen" | "run" | "editBudget">;
+  actions: Pick<ReturnType<typeof useGoalActions>, "pending" | "open" | "setOpen" | "run" | "editBudget">;
   disabled: boolean;
   readOnly?: boolean;
-  executing?: boolean;
+  agentState?: AgentState | undefined;
   onOpenEditor?: (() => void) | undefined;
 }) {
-  const { busy, open, setOpen, run, editBudget } = actions;
+  const { pending, open, setOpen, run, editBudget } = actions;
+  const busy = pending !== null;
+  const showProgress = useDelayedPending(busy);
+  const toggling = pending === "pause" || pending === "resume" || pending === "budget";
   const t = useT();
   const locale = useLocale();
   const active = goal.status === "active";
@@ -360,7 +393,12 @@ export function GoalDock({
   const canToggle = !completed && (active ? canPause : limited ? canBudget : canResume);
   const hasInlinePanelActions = canBudget || canRefresh || canClear;
 
-  const statusLabel = t(goalStatusLabelKey(goal.status));
+  const executing = agentState === "running" && !disabled;
+  const waiting = useGoalWaiting(goal, agentState, !disabled);
+  const paused = goal.status === "paused";
+  const mark = completed ? "check" : waiting ? "clock" : paused ? "pause" : "goal";
+  const statusLabel = t(waiting ? "goal.waiting" : goalStatusLabelKey(goal.status));
+  const statusHint = paused || waiting || completed ? statusLabel : undefined;
   const liveSeconds = useLiveGoalSeconds(goal, active && executing);
   const elapsed = formatGoalDuration(liveSeconds, locale);
   const n = (v: number) => formatNumber(v, locale);
@@ -382,18 +420,19 @@ export function GoalDock({
         <button
           type="button"
           className="goal-summary"
-          title={onOpenEditor ? expandLabel : undefined}
+          title={onOpenEditor && !statusHint ? expandLabel : undefined}
+          data-tip={statusHint}
           aria-expanded={onOpenEditor ? undefined : inlineOpen}
           onClick={() => (onOpenEditor ? onOpenEditor() : setOpen(!open))}
         >
           <span className="goal-mark" aria-hidden="true">
-            <Icon name={completed ? "check" : "goal"} cls="sm" />
-          </span>
-          <span className={active && onOpenEditor ? "sr-only" : "goal-status"} role="status">
-            {statusLabel}
+            <Icon name={mark} cls="sm" />
           </span>
           <span className="goal-title" dir="auto">
             {inlineOpen ? null : goal.objective}
+          </span>
+          <span className={active || paused || completed ? "sr-only" : "goal-status"} role="status">
+            {statusLabel}
           </span>
         </button>
 
@@ -403,56 +442,60 @@ export function GoalDock({
               {usage}
             </span>
           ) : null}
-          <span className="goal-timer num" title={elapsed}>
+          <span className="goal-timer" title={elapsed}>
             {formatCompactDuration(liveSeconds)}
           </span>
-          {busy ? (
-            <span className="goal-busy-slot" aria-hidden="true">
-              <span className="spin" />
-            </span>
-          ) : (
-            <div className="goal-icon-acts">
-              {canClear ? (
-                <button
-                  type="button"
-                  className="goal-icon-btn"
-                  data-goal-action="clear"
-                  disabled={disabled}
-                  aria-label={t("goal.clearAction")}
-                  data-tip={t("goal.clearAction")}
-                  onClick={() => void run({ kind: "clear" })}
-                >
-                  <Icon name="trash" cls="xs" />
-                </button>
-              ) : null}
-              {canToggle ? (
-                <button
-                  type="button"
-                  className="goal-icon-btn goal-toggle"
-                  data-goal-action={active ? "pause" : limited ? "budget" : "resume"}
-                  data-resume={!active ? "true" : undefined}
-                  disabled={disabled}
-                  aria-label={toggleLabel}
-                  data-tip={toggleLabel}
-                  onClick={() => (limited ? editBudget() : void run({ kind: active ? "pause" : "resume" }))}
-                >
+          <div className="goal-icon-acts">
+            {canClear ? (
+              <button
+                type="button"
+                className="goal-icon-btn"
+                data-goal-action="clear"
+                disabled={disabled || busy}
+                aria-busy={pending === "clear" || undefined}
+                aria-label={t("goal.clearAction")}
+                data-tip={t("goal.clearAction")}
+                onClick={() => void run({ kind: "clear" })}
+              >
+                {showProgress && pending === "clear" ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
+                  <Icon name="trash" cls="sm" />
+                )}
+              </button>
+            ) : null}
+            {completed ? <GoalCopyButton objective={goal.objective} /> : null}
+            {canToggle ? (
+              <button
+                type="button"
+                className="goal-icon-btn goal-toggle"
+                data-goal-action={active ? "pause" : limited ? "budget" : "resume"}
+                disabled={disabled || busy}
+                aria-busy={toggling || undefined}
+                aria-label={toggleLabel}
+                data-tip={toggleLabel}
+                onClick={() => (limited ? editBudget() : void run({ kind: active ? "pause" : "resume" }))}
+              >
+                {showProgress && toggling ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
                   <Icon name={active ? "pause" : limited ? "edit" : "play"} cls="sm" />
-                </button>
-              ) : null}
-              {onOpenEditor ? (
-                <button
-                  type="button"
-                  className="goal-icon-btn goal-expand-btn"
-                  data-goal-action="expand"
-                  aria-label={expandLabel}
-                  data-tip={expandLabel}
-                  onClick={onOpenEditor}
-                >
-                  <Icon name="fullscreen" cls="xs" />
-                </button>
-              ) : null}
-            </div>
-          )}
+                )}
+              </button>
+            ) : null}
+            {onOpenEditor ? (
+              <button
+                type="button"
+                className="goal-icon-btn goal-expand-btn"
+                data-goal-action="expand"
+                aria-label={expandLabel}
+                data-tip={expandLabel}
+                onClick={onOpenEditor}
+              >
+                <Icon name="fullscreen" cls="sm" />
+              </button>
+            ) : null}
+          </div>
         </div>
       </div>
 

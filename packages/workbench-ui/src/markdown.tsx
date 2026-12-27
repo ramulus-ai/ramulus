@@ -63,6 +63,7 @@ import { workbenchPerfEnd, workbenchPerfStart } from "./perf-instrumentation.ts"
 import type { ShellApi } from "./shell/api.ts";
 import { ShellContext } from "./shell/context.ts";
 import { hoverCard } from "./ui/HoverCard.tsx";
+import { trackMotionVisibility } from "./ui/motion-visibility.ts";
 import { FileChipHoverPeek } from "./workbench/FileChipPeek.tsx";
 import { renderInlineTokenSvgHtml } from "./workbench/inline-token-icons.tsx";
 import { CodeBlock } from "./workbench/rich/CodeBlock.tsx";
@@ -2233,6 +2234,13 @@ const UnifiedHtmlBlock = memo(
       prevHtmlRef.current = html;
     }, [html, instant, isLiveTail]);
 
+    // Inline chips in Markdown are HTML, so track the stable block once while
+    // it contains a running entity, even as the streaming tail changes.
+    const hasRunningEntity = !!entityIndex && html.includes('data-tone="run"');
+    useEffect(() => {
+      if (hasRunningEntity) return trackMotionVisibility(hostRef.current);
+    }, [hasRunningEntity]);
+
     useEffect(() => {
       if (isLiveTail || !needsInkFlattenRef.current || !html) return;
       const host = hostRef.current;
@@ -2453,6 +2461,7 @@ const MarkdownBlock = memo(
   function MarkdownBlock({
     block,
     blockIndex,
+    segmentOffset,
     links,
     linksKey,
     isBlockStreaming,
@@ -2462,6 +2471,7 @@ const MarkdownBlock = memo(
   }: {
     block: MarkdownBlockToken;
     blockIndex: number;
+    segmentOffset?: number;
     links: MarkdownLinks;
     linksKey: string;
     isBlockStreaming: boolean;
@@ -2694,7 +2704,13 @@ const MarkdownBlock = memo(
       }
       return (
         <StableMdBlock enter={enter}>
-          <CodeBlock code={codeTok.text} lang={langRaw} streaming={isBlockStreaming} onCopy={onCopy} />
+          <CodeBlock
+            code={codeTok.text}
+            lang={langRaw}
+            streaming={isBlockStreaming}
+            foldKey={`${segmentOffset ?? 0}:${blockIndex}`}
+            onCopy={onCopy}
+          />
         </StableMdBlock>
       );
     }
@@ -2840,6 +2856,7 @@ const MarkdownBlock = memo(
   (prev, next) =>
     prev.options === next.options &&
     prev.blockIndex === next.blockIndex &&
+    prev.segmentOffset === next.segmentOffset &&
     prev.isBlockStreaming === next.isBlockStreaming &&
     prev.fenceClosed === next.fenceClosed &&
     prev.linksKey === next.linksKey &&
@@ -3342,6 +3359,7 @@ const MarkdownBody = memo(function MarkdownBody({
             key={`seg-${segOffset}-b-${blockOffset}`}
             block={b}
             blockIndex={bIdx}
+            segmentOffset={segOffset}
             links={parsed.links}
             linksKey={parsed.linksKey}
             isBlockStreaming={isLastBlock}

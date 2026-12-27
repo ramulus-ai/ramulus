@@ -21,7 +21,7 @@ import {
 } from "@ramulus/core";
 import { BrowserFramePump } from "@ramulus/core/viewer-timing";
 import { BrowserWindow, session, type WebContents } from "electron";
-import { browserPartition } from "./browser.ts";
+import { browserPartition, browserSession } from "./browser.ts";
 import { BrowserScreencast, type BrowserSurface, nativeSurface } from "./browser-screencast.ts";
 import { webLink } from "./renderer-url.ts";
 
@@ -563,7 +563,7 @@ export async function startDesktopBrowserBridge(
       // the command cooldown restores background throttling.
       paintWhenInitiallyHidden: false,
       webPreferences: {
-        partition,
+        session: browserSession(partition),
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,

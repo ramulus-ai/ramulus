@@ -165,6 +165,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     ];
     const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
 
+    expect(searchSettings("折叠", baseCtx).some((h) => h.target === "set.general.collapseCompletedWork")).toBe(true);
     expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
@@ -211,6 +212,18 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(prefs.sendBusy).toBe("steer");
     expect(prefs.syncEnabled).toBe(false);
     expect(prefs).not.toHaveProperty("draftSyncEnabled");
+  });
+
+  it("defaults to folding completed work and preserves a disabled choice across older snapshots", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.collapseCompletedWork).toBe(true);
+    const doc = extractSyncedPrefs({ ...prefs, collapseCompletedWork: false });
+    const local = applySyncedPrefs(prefs, doc);
+    expect(local.collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: {} }).collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: { collapseCompletedWork: "true" } }).collapseCompletedWork).toBe(
+      false,
+    );
   });
 
   it("extracts/applies strictly portable preferences while keeping device-local appearance, locale, notifications, layout, and input settings isolated", () => {
@@ -446,6 +459,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         },
         agents: {
           "w:mac~ws-alpha": ["mac~a-1"],
+          "p:mac~proj-1": ["mac~a-1"],
           "w:linux~ws-beta": ["linux~a-9"],
         },
       },
@@ -467,7 +481,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(pushed.data.sidebarOrder).toEqual({
       projects: ["proj-1"],
       workspaces: { "proj-1": ["ws-alpha"] },
-      agents: { "w:ws-alpha": ["a-1"] },
+      agents: { "w:ws-alpha": ["a-1"], "p:proj-1": ["a-1"] },
     });
 
     // Pulling a doc from `mac` re-qualifies `mac~` entries while preserving local `linux~` entries untouched
@@ -494,7 +508,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         sidebarOrder: {
           projects: ["proj-1", "proj-2"],
           workspaces: { "proj-1": ["ws-alpha"] },
-          agents: { "w:ws-alpha": ["a-1", "a-2"] },
+          agents: { "w:ws-alpha": ["a-1", "a-2"], "p:proj-1": ["a-2", "a-1"] },
         },
       },
     };
@@ -510,6 +524,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(merged.sidebarOrder.workspaces["linux~proj-9"]).toEqual(["linux~ws-beta"]);
     expect(merged.sidebarOrder.workspaces["mac~proj-1"]).toEqual(["mac~ws-alpha"]);
     expect(merged.sidebarOrder.agents["w:linux~ws-beta"]).toEqual(["linux~a-9"]);
+    expect(merged.sidebarOrder.agents["p:mac~proj-1"]).toEqual(["mac~a-2", "mac~a-1"]);
     expect(merged.sidebarOrder.agents["w:mac~ws-alpha"]).toEqual(["mac~a-1", "mac~a-2"]);
   });
 
@@ -1017,6 +1032,76 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
+  it("previews color samples locally until a native selection, pause or blur", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      const root = document.documentElement;
+      const color = within(dlg).getByLabelText("自定义色") as HTMLInputElement;
+      for (const value of ["#334457", "#883367", "#666666"]) fireEvent.input(color, { target: { value } });
+      expect(color.value).toBe("#666666");
+      expect(root.dataset.accentCustom).toBeUndefined();
+      fireEvent.change(color);
+      expect(root.style.getPropertyValue("--accent-custom")).toBe("#666666");
+      expect(root.dataset.accentMono).toBe("true");
+      fireEvent.input(color, { target: { value: "#226b54" } });
+      await waitFor(() => expect(root.style.getPropertyValue("--accent-custom")).toBe("#226b54"));
+      expect(root.dataset.accentMono).toBeUndefined();
+
+      fireEvent.click(within(dlg).getByRole("button", { name: "松玉" }));
+      const base = dlg.querySelector<HTMLInputElement>(".cts-editor input[type=color]")!;
+      const hex = dlg.querySelector<HTMLInputElement>(".cts-hex-input")!;
+      const rev = root.dataset.customThemeRev;
+      fireEvent.input(base, { target: { value: "#87aa46" } });
+      fireEvent.input(base, { target: { value: "#4563ca" } });
+      expect(hex.value).toBe("#4563ca");
+      expect(root.dataset.customThemeRev).toBe(rev);
+      fireEvent.blur(base);
+      expect(root.dataset.customThemeRev).not.toBe(rev);
+      expect(hex.value).toBe("#4563ca");
+
+      const slider = within(dlg).getByLabelText("对比度与层次");
+      const prev = root.dataset.customThemeRev;
+      fireEvent.pointerDown(slider, { pointerId: 1, button: 0 });
+      fireEvent.input(slider, { target: { value: "88" } });
+      expect(slider.getAttribute("aria-valuetext")).toBe("88%");
+      expect(root.dataset.customThemeRev).toBe(prev);
+      fireEvent.pointerUp(slider, { pointerId: 1 });
+      expect(root.dataset.customThemeRev).not.toBe(prev);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("leaves short hex values editable and only creates overrides for actual color edits", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      fireEvent.click(within(dlg).getByRole("button", { name: "松玉" }));
+      fireEvent.click(within(dlg).getByText(/高级槽位微调/));
+      const hex = within(dlg).getByLabelText("主画布 十六进制色值") as HTMLInputElement;
+      const tuned = () => dlg.querySelectorAll(".cts-slot.is-tuned").length;
+      fireEvent.blur(hex);
+      expect(tuned()).toBe(0);
+      for (const value of ["#", "#1", "#16", "#167", "#167b", "#167ba"]) {
+        fireEvent.change(hex, { target: { value } });
+        expect(hex.value).toBe(value);
+        expect(tuned()).toBe(0);
+      }
+      fireEvent.change(hex, { target: { value: "#167ba3" } });
+      expect(tuned()).toBe(1);
+      expect(document.getElementById("ramulus-custom-theme")?.textContent).toContain("--surface:#167ba3");
+      fireEvent.change(hex, { target: { value: "#abc" } });
+      fireEvent.keyDown(hex, { key: "Enter" });
+      expect(hex.value).toBe("#aabbcc");
+      fireEvent.change(hex, { target: { value: "#aa12" } });
+      fireEvent.blur(hex);
+      expect(hex.value).toBe("#aabbcc");
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("changes the native material only across the opaque boundary, including stage-only and reduced transparency", async () => {
     const setTranslucency = vi.fn(async (enabled: boolean) => enabled);
     const app = mountWorkbench(null, { ...webPlatform(), window: { translucency: true, setTranslucency } });
@@ -1227,6 +1312,38 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     });
   });
 
+  it("keeps translucency drags local until a pause or release and applies keyboard edits immediately", async () => {
+    const app = mountWorkbench();
+    try {
+      const dialog = await openAppearanceSettings();
+      const frame = within(dialog).getByRole("slider", { name: "透明度" });
+      const stage = within(dialog).getByRole("slider", { name: "主区透明度" });
+      const style = document.documentElement.style;
+      const tints = () => [style.getPropertyValue("--glass-surface"), style.getPropertyValue("--stage-tl")];
+      const pointer = { pointerId: 3, button: 0 };
+      fireEvent.pointerDown(frame, pointer);
+      for (const value of ["25", "40", "75"]) fireEvent.input(frame, { target: { value } });
+      expect(frame.getAttribute("aria-valuetext")).toBe("75%");
+      expect(frame.closest(".sl")?.querySelector("output")?.textContent).toBe("75%");
+      expect(tints()).toEqual(["0", "0"]);
+      fireEvent.pointerUp(frame, pointer);
+      expect(tints()).toEqual(["0.75", "0.4"]);
+
+      fireEvent.pointerDown(stage, pointer);
+      fireEvent.input(stage, { target: { value: "60" } });
+      expect(tints()).toEqual(["0.75", "0.4"]);
+      await waitFor(() => expect(tints()).toEqual(["0.75", "0.6"]));
+      fireEvent.input(stage, { target: { value: "0" } });
+      expect(tints()).toEqual(["0.75", "0.6"]);
+      fireEvent.pointerCancel(stage, pointer);
+      expect(tints()).toEqual(["0.75", "0"]);
+      fireEvent.change(stage, { target: { value: "5" } });
+      expect(tints()).toEqual(["0.75", "0.05"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("keeps theme boot storage untouched during slider changes and distinguishes zoom from translucency", async () => {
     const key = "ramulus.test.glass-cache";
     const app = mountWorkbench(key);
@@ -1260,10 +1377,10 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(values()).toEqual(["50", "10"]);
       fireEvent.change(get("主区透明度"), { target: { value: "65" } });
       fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
-      await waitFor(() => expect(values()).toEqual(["25", "5"]));
+      await waitFor(() => expect(values()).toEqual(["50", "10"]));
       fireEvent.change(get("透明度"), { target: { value: "90" } });
       fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));
-      expect(values()).toEqual(["25", "5"]);
+      expect(values()).toEqual(["50", "10"]);
       fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expect(values()).toEqual(["50", "65"]));
       fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));

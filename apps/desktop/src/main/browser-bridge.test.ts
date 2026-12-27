@@ -272,8 +272,10 @@ const mockState = vi.hoisted(() => {
   return {
     windows,
     FakeBrowserWindow,
+    registerPreloadScript: vi.fn(),
     webRequestCounters,
     reset() {
+      this.registerPreloadScript.mockClear();
       windows.length = 0;
       hangDebuggerBeforeNav = true;
       hangDebuggerAlways = false;
@@ -298,6 +300,7 @@ vi.mock("electron", () => ({
   BrowserWindow: mockState.FakeBrowserWindow,
   session: {
     fromPartition: () => ({
+      registerPreloadScript: mockState.registerPreloadScript,
       webRequest: {
         onBeforeRequest: () => {
           mockState.webRequestCounters.onBeforeRequest += 1;
@@ -607,6 +610,21 @@ describe("Desktop Browser Live Bridge", () => {
     expect(snapshot.status).toBe(200);
     expect(rec.events.filter((event) => event === "repaint")).toHaveLength(2);
     expect(rec.events.at(-1)).toBe("capturePage");
+  });
+
+  it("isolates the application badge before navigating an offscreen browser", async () => {
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => null });
+    const response = await postBridge(activeBridge, "/session/ensure", {
+      sessionId: "br-badge",
+      profileId: "badge",
+      url: "http://127.0.0.1:54262/fixtures.html",
+    });
+    expect(response.status).toBe(200);
+    const filePath = expect.stringMatching(/browser-badging\.cjs$/);
+    expect(mockState.registerPreloadScript.mock.calls).toEqual([
+      [{ type: "frame", filePath }],
+      [{ type: "service-worker", filePath }],
+    ]);
   });
 
   it("uses non-blocking onSendHeaders (never blocking onBeforeRequest), supports native /session/input, and downscales + hashes /session/screenshot", async () => {

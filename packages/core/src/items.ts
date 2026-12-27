@@ -236,7 +236,13 @@ export const Item = z.discriminatedUnion("kind", [
     nativeCode: z.string().nullable().optional(),
     retryAfterSec: z.number().int().nonnegative().nullable().optional(),
   }),
-  z.object({ ...base, kind: z.literal("note"), text: z.string() }),
+  z.object({
+    ...base,
+    kind: z.literal("note"),
+    text: z.string(),
+    /** A confirmed native goal control. Older clients can display the plain note text. */
+    goalEvent: z.enum(["started", "paused", "resumed"]).optional(),
+  }),
   z.object({
     ...base,
     kind: z.literal("delegation"),

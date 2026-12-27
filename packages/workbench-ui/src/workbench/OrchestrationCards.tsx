@@ -5,7 +5,6 @@ import {
   type Agent,
   type AgentReport,
   type Assignment,
-  type AssignmentStatus,
   degradeRamulusMarkup,
   type ItemOf,
   type RoleArchetype,
@@ -27,14 +26,17 @@ import { EntityIdChip, SessionIdBadge } from "./EntityIdChip.tsx";
 import { InlineAgentQuestion } from "./InlineAgentQuestion.tsx";
 import { formatCompactDuration, verbKey } from "./labels.ts";
 import { localizePermissionOption, pendingApprovalText } from "./model/approval-guidance.ts";
+import {
+  type DisplayAssignmentStatus,
+  effectiveSubagentStatus,
+  resolveDelegationStatus,
+} from "./model/child-status.ts";
 import { activityOf } from "./model/entries.ts";
+import { type CardTone, OrchestrationDot, RunningSegment } from "./OrchestrationStatus.tsx";
 import { parsePathWithLocation } from "./rich/workspace-href.ts";
 import type { ThreadActions } from "./Thread.tsx";
 import { useNow } from "./use-now.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
-
-type CardTone = "ok" | "run" | "att" | "err" | "muted";
-type DisplayAssignmentStatus = AssignmentStatus | "awaiting_approval" | "awaiting_question" | "idle" | "interrupted";
 
 const MAX_VISIBLE_BATCH_ROWS = 5;
 
@@ -46,60 +48,6 @@ function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => string): A
     seen.set(base, count);
     return { key: count === 1 ? base : `${base}#${count}`, value };
   });
-}
-
-function resolveDelegationStatus(
-  item: ItemOf<"delegation">,
-  live: Assignment | undefined,
-  targetAgent: Agent | undefined,
-): { status: DisplayAssignmentStatus; needsAttention: boolean; isRunning: boolean } {
-  const base: AssignmentStatus = live?.status ?? item.status;
-  const isLocal = item.scope !== "cross-host";
-  const blockerKind = live?.blockerDetail?.kind ?? null;
-  const attention =
-    targetAgent?.attention ?? (blockerKind === "approval" || blockerKind === "question" ? blockerKind : null);
-
-  if (attention === "approval" && (base === "running" || base === "blocked" || base === "queued")) {
-    return { status: "awaiting_approval", needsAttention: true, isRunning: false };
-  }
-  if (attention === "question" && (base === "running" || base === "blocked" || base === "queued")) {
-    return { status: "awaiting_question", needsAttention: true, isRunning: false };
-  }
-
-  // Truthful cross-check against local child Agent state so a dead/finished child never falsely pulses "running".
-  if (isLocal && base === "running" && targetAgent) {
-    if (targetAgent.archived) {
-      return { status: "cancelled", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "idle" || targetAgent.state === "done") {
-      return { status: "completed", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "failed") {
-      return { status: "failed", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "interrupted") {
-      return { status: "cancelled", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "unknown") {
-      return { status: "unknown", needsAttention: true, isRunning: false };
-    }
-    if (targetAgent.state === "waiting") {
-      return { status: "blocked", needsAttention: true, isRunning: false };
-    }
-  }
-
-  const needsAttention =
-    base === "blocked" ||
-    base === "pending_gate" ||
-    base === "unknown" ||
-    base === "partial" ||
-    Boolean(targetAgent?.attention);
-
-  return {
-    status: base,
-    needsAttention,
-    isRunning: base === "running",
-  };
 }
 
 function assignmentTone(status: DisplayAssignmentStatus | string): CardTone {
@@ -743,7 +691,7 @@ export function DelegationCard({
         <header className="orch-head">
           <span className={`orch-exec-tile is-${tone}`} aria-hidden="true">
             <ExecLogo executor={item.executor} />
-            <span className={`orch-corner-dot is-${tone}${isRunning ? " is-pulse" : ""}`} />
+            <OrchestrationDot tone={tone} running={isRunning} />
           </span>
           <div className="orch-head-copy">
             <div className="orch-title-row">
@@ -903,9 +851,7 @@ export function DelegationCard({
           {total > 0 ? (
             <div className="orch-progress-track" aria-hidden="true">
               {doneCount > 0 ? <span className="orch-progress-seg is-ok" style={{ flexGrow: doneCount }} /> : null}
-              {runningCount > 0 ? (
-                <span className="orch-progress-seg is-run" style={{ flexGrow: runningCount }} />
-              ) : null}
+              {runningCount > 0 ? <RunningSegment count={runningCount} /> : null}
               {attnCount > 0 ? <span className="orch-progress-seg is-att" style={{ flexGrow: attnCount }} /> : null}
               {failedCount > 0 ? <span className="orch-progress-seg is-err" style={{ flexGrow: failedCount }} /> : null}
               {total - doneCount - runningCount - attnCount - failedCount > 0 ? (
@@ -973,7 +919,7 @@ export function DelegationCard({
             <div key={item.assignmentId} className="orch-deleg-row" data-tone={rowTone}>
               <span className="orch-exec-dot" aria-hidden="true">
                 <ExecLogo executor={item.executor} />
-                <span className={`orch-corner-dot is-${rowTone}${isRunning ? " is-pulse" : ""}`} />
+                <OrchestrationDot tone={rowTone} running={isRunning} />
               </span>
               <div className="orch-deleg-main">
                 <div className="orch-deleg-top">
@@ -1654,20 +1600,6 @@ function subagentStatusLabel(t: ReturnType<typeof useT>, status: ItemOf<"subagen
         : t("orch.subagent.interrupted");
 }
 
-function effectiveSubagentStatus(
-  item: ItemOf<"subagent">,
-  live: { state: string } | undefined,
-): ItemOf<"subagent">["status"] {
-  if (!live) return item.status;
-  if (live.state === "running" || live.state === "waiting" || live.state === "pending") return "running";
-  if (live.state === "failed") return "failed";
-  if (live.state === "interrupted") return "interrupted";
-  if (live.state === "done" || live.state === "idle") {
-    return item.status === "running" ? "completed" : item.status;
-  }
-  return item.status;
-}
-
 /** Leaf elapsed timer for a projected native subagent using its live Turn bounds (or card timestamps). */
 function SubagentElapsed({
   childId,
@@ -1845,7 +1777,7 @@ export function SubagentCard({
           {row.executor ? (
             <span className={`orch-exec-tile is-${row.tone}`} aria-hidden="true">
               <ExecLogo executor={row.executor} />
-              <span className={`orch-corner-dot is-${row.tone}${row.isRunning ? " is-pulse" : ""}`} />
+              <OrchestrationDot tone={row.tone} running={row.isRunning} />
             </span>
           ) : (
             <span className={`orch-tile is-${row.tone}`} aria-hidden="true">
@@ -1977,9 +1909,7 @@ export function SubagentCard({
           {total > 0 ? (
             <div className="orch-progress-track" aria-hidden="true">
               {doneCount > 0 ? <span className="orch-progress-seg is-ok" style={{ flexGrow: doneCount }} /> : null}
-              {runningCount > 0 ? (
-                <span className="orch-progress-seg is-run" style={{ flexGrow: runningCount }} />
-              ) : null}
+              {runningCount > 0 ? <RunningSegment count={runningCount} /> : null}
               {failedCount > 0 ? <span className="orch-progress-seg is-err" style={{ flexGrow: failedCount }} /> : null}
               {total - doneCount - runningCount - failedCount > 0 ? (
                 <span
@@ -1998,7 +1928,7 @@ export function SubagentCard({
             {row.executor ? (
               <span className="orch-exec-dot" aria-hidden="true">
                 <ExecLogo executor={row.executor} />
-                <span className={`orch-corner-dot is-${row.tone}${row.isRunning ? " is-pulse" : ""}`} />
+                <OrchestrationDot tone={row.tone} running={row.isRunning} />
               </span>
             ) : (
               <span className={`orch-tile is-${row.tone}`} aria-hidden="true">

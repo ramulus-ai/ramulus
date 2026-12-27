@@ -42,11 +42,28 @@ function run() {
 }
 `;
 
+export function personMatteInput(camera: string, startMs: number, sourceFilter: string, frames: number) {
+  return [
+    ...fileInput,
+    "-ss",
+    String(startMs / 1000),
+    "-noaccurate_seek",
+    "-i",
+    camera,
+    "-map",
+    "0:v:0",
+    "-vf",
+    `${sourceFilter},scale=320:320,setsar=1`,
+    "-frames:v",
+    String(frames),
+  ];
+}
+
 export async function personMatte(
   job: MediaJob,
   camera: string,
   startMs: number,
-  rate: number,
+  sourceFilter: string,
   fps: number,
   frames: number,
 ) {
@@ -68,18 +85,7 @@ export async function personMatte(
   const base = ["-v", "error", "-nostdin", "-y", "-threads", "2", "-filter_threads", "1"];
   const read = start("ffmpeg", [
     ...base,
-    ...fileInput,
-    "-ss",
-    String(startMs / 1000),
-    "-noaccurate_seek",
-    "-i",
-    camera,
-    "-map",
-    "0:v:0",
-    "-vf",
-    `settb=AVTB,setpts=PTS/${rate},fps=${fps}:start_time=0,scale=320:320:force_original_aspect_ratio=increase,crop=320:320`,
-    "-frames:v",
-    String(frames),
+    ...personMatteInput(camera, startMs, sourceFilter, frames),
     "-pix_fmt",
     "bgr24",
     "-c:v",

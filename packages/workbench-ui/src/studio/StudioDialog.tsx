@@ -1,6 +1,25 @@
-import type { StudioAsset, StudioCapture, StudioProject, StudioRequest, StudioResult } from "@ramulus/core";
-import { isBuiltinSkillEnabled } from "@ramulus/core";
-import { useCallback, useEffect, useRef, useState } from "react";
+import type {
+  StudioAsset,
+  StudioCameraConfirmation,
+  StudioCapture,
+  StudioCaptureRequest,
+  StudioProject,
+  StudioRequest,
+  StudioResult,
+} from "@ramulus/core";
+import {
+  isBuiltinSkillEnabled,
+  studioAudioBlocksAnalysis,
+  studioCameraLimits,
+  studioCaptureLookup,
+  studioCaptureMatches,
+  studioInputMatches,
+  studioMarkerIssue,
+  studioNeedsUpgrade,
+  studioProtectionReduced,
+  studioRequestFits,
+} from "@ramulus/core";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
 import type { T } from "../i18n.tsx";
@@ -13,22 +32,46 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { WizardStep } from "../ui/Wizard.tsx";
 import { saveMediaFile } from "../workbench/rich/media-actions.ts";
+import { type CameraDecision, CameraRecovery, RecordingCheckpoint } from "./CameraRecovery.tsx";
 import { CameraSettings, useCameras } from "./CameraSettings.tsx";
 import { CaptureSetup } from "./CaptureSetup.tsx";
 import { type CameraFile, CameraTrack, cameraHeights } from "./camera.ts";
+import { cameraCacheReady, releaseConfirmedCameraCaches } from "./camera-cache.ts";
+import { CameraUpload, emptyProgress } from "./camera-upload.ts";
+import { recoverDraft } from "./drafts.ts";
+import { breaksLock } from "./effects.ts";
 import { recorder, type StudioStep, studioOutlet } from "./float.ts";
 import { ProjectShelf, SourceInput, StudioAssetShelf } from "./ProjectShelf.tsx";
 import { StudioEditor } from "./StudioEditor.tsx";
+import { exportMessages, projectPhase } from "./StudioExport.tsx";
 import { StudioNotes } from "./StudioNotes.tsx";
 import "./studio.css";
 
+// A discarded first segment leaves a receipt but no editable footage.
+function emptyCancellation(p: StudioProject) {
+  return p.status === "cancelled" && !!p.abandonedCamera && !p.takes.length && !p.cameraUpload && !p.pendingRecording;
+}
+
 const messages = new Map<string, Parameters<T>[0]>([
+  ...Object.entries(exportMessages),
   ["studio_invalid_wallpaper", "studio.shelf.wallpaper"],
   ["studio_marker_review", "studio.markerReview"],
   ["studio_marker_private", "studio.markerPrivate"],
+  ["studio_window_protected", "studio.window.protected"],
+  ["studio_region_changed", "studio.region.changed"],
+  ["studio_input_interrupted", "studio.input.interrupted"],
+  ["studio_shortcuts_empty", "studio.input.empty"],
+  ["studio_shortcut_render", "studio.input.paint"],
+  ["cursor_unavailable", "studio.input.cursorMissing"],
+  ["studio_mic_interrupted", "studio.mix.micInterrupted"],
+  ["studio_system_audio_gap", "studio.mix.systemGap"],
+  ["studio_mic_unavailable", "studio.micLost"],
   ["studio_audio_missing", "studio.studio_audio_missing"],
   ["studio_system_audio_protected", "studio.systemProtected"],
   ["studio_camera_pending", "studio.studio_camera_pending"],
+  ["studio_camera_partial", "studio.chunks.partial"],
+  ["studio_storage_low", "studio.chunks.space"],
+  ["studio_disk_space", "studio.chunks.full"],
   ["studio_transcription_unavailable", "studio.studio_transcription_unavailable"],
   ["clicks_unavailable", "studio.clicks_unavailable"],
   ["clicks_limited", "studio.clicks_limited"],
@@ -37,6 +80,10 @@ const messages = new Map<string, Parameters<T>[0]>([
   ["cursor_embedded", "studio.cursor_embedded"],
   ["audio_duration_mismatch", "studio.audio_duration_mismatch"],
   ["black_intervals", "studio.black_intervals"],
+  ["unexpected_silence", "studio.mix.unexpected"],
+  ["muted_audio", "studio.mix.muted"],
+  ["no_audio_source", "studio.mix.empty"],
+  ["studio_audio_unavailable", "studio.mix.unavailable"],
   ["silent_audio", "studio.silent_audio"],
   ["check_loudness", "studio.check_loudness"],
   ["preview_oversized", "studio.preview_oversized"],
@@ -55,6 +102,64 @@ const message = (code: string, t: T) => {
   const key = messages.get(code);
   return key ? t(key) : code;
 };
+function StudioWarnings({ project }: { project: StudioProject }) {
+  const t = useT();
+  const codes = project.warnings;
+  const firstCode = codes[0];
+  if (firstCode === undefined) return null;
+  const issue = studioMarkerIssue(project);
+  const label = (code: string) =>
+    code === "studio_marker_review" && issue === code ? t("studio.markerPending") : message(code, t);
+  const warning = (code: string) => (
+    <small key={code}>
+      {label(code)}
+      {code === "studio_camera_partial" ? <RecordingCheckpoint project={project} code={code} /> : null}
+    </small>
+  );
+  // Keep privacy and input loss visible on narrow screens. Never collapse
+  // live storage alerts, camera recovery actions or unrelated warnings.
+  if (
+    project.spokenMarkers &&
+    codes.length > 1 &&
+    !project.cameraUpload &&
+    project.status !== "recording" &&
+    project.status !== "paused" &&
+    codes.every((w) =>
+      [
+        "studio_marker_review",
+        "studio_marker_private",
+        "studio_transcription_unavailable",
+        "studio_mic_interrupted",
+        "studio_system_audio_gap",
+        "studio_audio_missing",
+        "audio_duration_mismatch",
+      ].includes(w),
+    )
+  ) {
+    const first = issue && codes.includes(issue) ? issue : firstCode;
+    return (
+      <div className="vse-input-warnings" role="status">
+        <Disclosure summary={label(first)}>{codes.filter((code) => code !== first).map(warning)}</Disclosure>
+      </div>
+    );
+  }
+  return (
+    <div className="vs-warnings" role="status">
+      {codes.map(warning)}
+    </div>
+  );
+}
+
+function studioError(err: unknown, t: T) {
+  const code =
+    err && typeof err === "object" && "code" in err && typeof err.code === "string"
+      ? err.code
+      : err instanceof Error
+        ? err.message
+        : "";
+  if (code === "studio_camera_invalid" || code === "studio_track_missing") return t("studio.chunks.interrupted");
+  return messages.has(code) ? message(code, t) : formatUserError(err, t);
+}
 // A single mounted owner keeps camera, upload retries and editor state alive
 // while the user works elsewhere. Reopening reveals that owner in place.
 const opened = new WeakMap<ShellApi, (quick: boolean) => void>();
@@ -87,8 +192,10 @@ export function openStudioDialog(api: ShellApi, workspace: string, agentId: stri
 type Control =
   "workbench" | "restart" | "pause" | "resume" | "stop" | "mark" | "save" | "togglePreview" | "disableCamera";
 type Upload = { project: StudioProject; take: string; file: CameraFile; analyze?: StudioRequest | undefined };
-function changed(project: StudioProject, capture?: StudioCapture) {
-  window.dispatchEvent(new CustomEvent("ramulus:studio-changed", { detail: { project, capture } }));
+function changed(project: StudioProject, capture?: StudioCapture, cameraStatus?: string, cameraWarning?: boolean) {
+  window.dispatchEvent(
+    new CustomEvent("ramulus:studio-changed", { detail: { project, capture, cameraStatus, cameraWarning } }),
+  );
 }
 
 function StudioDialog({
@@ -132,7 +239,26 @@ function StudioDialog({
   const selected = agents.find((a) => a.id === agent);
   const localWallpapers = useRef(new Map<string, File[]>());
   const [projects, setProjects] = useState<StudioProject[]>([]);
-  const [caps, setCaps] = useState<StudioResult["capabilities"]>();
+  // Never offer encoder choices from a previously connected Host while the
+  // replacement client's list is still pending.
+  const [negotiated, setNegotiated] = useState<{
+    client: typeof client;
+    workspace: string;
+    caps: StudioResult["capabilities"];
+  }>();
+  const caps = negotiated?.client === client && negotiated.workspace === workspace ? negotiated.caps : undefined;
+  const setCaps = useCallback(
+    (caps: StudioResult["capabilities"]) => {
+      setNegotiated({ client, workspace, caps });
+    },
+    [client, workspace],
+  );
+  const [unconfirmed, setUnconfirmed] = useState<string>();
+  const [uncertain, setUncertain] = useState<{
+    client: typeof client;
+    input: StudioCaptureRequest;
+    stop: boolean;
+  }>();
   const [current, setCurrent] = useState<StudioProject>();
   const [step, setStep] = useState<StudioStep>(initialQuick ? "record" : "recent");
   const [paths, setPaths] = useState({ screen: "", camera: "", mic: "", system: "", subtitles: "" });
@@ -143,12 +269,32 @@ function StudioDialog({
   const [name, setName] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [pending, setPending] = useState<Upload>();
+  const [localUpload, setPending] = useState<Upload>();
+  const [chunkCapable, setChunkCapable] = useState(false);
+  const [singleFile, setSingleFile] = useState(false);
+  const [cameraProgress, setCameraProgress] = useState(emptyProgress);
+  const [pauseSession, setPauseSession] = useState<string>();
+  const transfer = useRef<{ id: string; uploader: CameraUpload } | null>(null);
+  const chunkPending = !!current?.cameraUpload && current.status !== "recording";
+  const lastTake = current?.takes.at(-1);
+  const legacyRecovery =
+    current &&
+    !current.cameraUpload &&
+    !current.pendingRecording &&
+    current.status !== "recording" &&
+    caps?.cameraChunks &&
+    lastTake &&
+    !lastTake.camera &&
+    current.warnings.includes("studio_camera_pending");
+  const legacy =
+    localUpload ?? (legacyRecovery && current && lastTake ? { project: current, take: lastTake.id } : undefined);
+  const pending = !!legacy || chunkPending;
   const owned = useRef<string | null>(null);
   const detachedCamera = useRef<Promise<CameraFile> | undefined>(undefined);
   const closing = useRef(false);
   const [windowSelected, setWindowSelected] = useState(false);
   const [capture, setCapture] = useState<StudioCapture>();
+  const resumeButton = useRef<HTMLButtonElement>(null);
   const [hidden, setHidden] = useState(false);
   const [fps, setFps] = useState<StudioCapture["fps"]>(30);
   const [hasCamera, setHasCamera] = useState(false);
@@ -174,6 +320,43 @@ function StudioDialog({
     return true;
   }, [t]);
 
+  const uploadFor = useCallback(
+    (project: StudioProject) => {
+      const upload = project.cameraUpload;
+      if (!upload) throw new Error(t("studio.chunks.invalid"));
+      if (transfer.current?.id === upload.uploadId) return transfer.current.uploader;
+      setCameraProgress(emptyProgress);
+      const uploader = new CameraUpload(
+        client,
+        workspace,
+        project,
+        (progress) => {
+          if (transfer.current?.id !== upload.uploadId || !mounted.current) return;
+          setCameraProgress(progress);
+          const liveProject = live.current;
+          if (liveProject?.sessionId === upload.sessionId) {
+            changed(
+              liveProject,
+              undefined,
+              progress.issue
+                ? t(`studio.chunks.${progress.issue}`)
+                : t("studio.chunks.camera", {
+                    time: `${((progress.confirmation?.recoverableMs ?? 0) / 1000).toLocaleString(locale)}s`,
+                  }),
+              !!progress.issue,
+            );
+          }
+        },
+        () => {
+          if (mounted.current && live.current?.sessionId === upload.sessionId) setPauseSession(upload.sessionId);
+        },
+      );
+      transfer.current = { id: upload.uploadId, uploader };
+      return uploader;
+    },
+    [client, workspace, t, locale],
+  );
+
   const apply = useCallback(
     (data: StudioResult, recording?: StudioCapture, background = false) => {
       const p = data.projects[0];
@@ -182,17 +365,39 @@ function StudioDialog({
       const wasLive = live.current?.id === p.id;
       live.current = capturing ? p : undefined;
       if (capturing || wasLive) changed(p, recording);
-      if (wasLive && !capturing && owned.current === p.id && !busyRef.current) {
-        camera.release();
+      if (wasLive && p.status !== "recording" && owned.current === p.id && !busyRef.current) {
+        detachedCamera.current ??= camera.finish();
         setHasCamera(false);
       }
       setCaps(data.capabilities);
+      setUnconfirmed((id) => (p.id === id ? undefined : id));
       setProjects((list) => [p, ...list.filter((item) => item.id !== p.id)]);
-      if (p.status === "processing" && (background || wasLive)) setMinimized(true);
-      setCurrent(p);
+      if (p.status === "processing" && ((background && !data.capabilities.timelineV2) || wasLive)) setMinimized(true);
+      if (emptyCancellation(p)) {
+        setAgent("");
+        setCapture(undefined);
+        setCurrent(undefined);
+        setStep("recent");
+        setExpanded(true);
+        setMinimized(false);
+      } else setCurrent(p);
       return p;
     },
-    [camera, t],
+    [camera, setCaps, t],
+  );
+  const resolveCamera = useCallback(
+    async (p: StudioProject, choice: CameraDecision, reviewed?: StudioCameraConfirmation) => {
+      const uploader = uploadFor(p);
+      const result = await uploader.finish(p, choice, reviewed);
+      const data = await client.studio(workspace, { action: "get", id: p.id });
+      const refreshed = apply(data);
+      if (refreshed.version < result.version || refreshed.cameraUpload?.uploadId === p.cameraUpload?.uploadId)
+        throw new Error(t("studio.studio_camera_pending"));
+      transfer.current = null;
+      detachedCamera.current = undefined;
+      return result.state === "complete" && refreshed.version === result.version;
+    },
+    [uploadFor, client, workspace, apply, t],
   );
   const upload = useCallback(
     async (u: Upload, confirmed?: StudioResult) => {
@@ -200,8 +405,9 @@ function StudioDialog({
       const result =
         confirmed ?? (await client.studioCamera(workspace, u.project.id, u.take, u.file.blob, u.file.offsetMs));
       setPending(undefined);
-      apply(result);
-      if (u.analyze) apply(await client.studio(workspace, u.analyze), undefined, true);
+      const attached = apply(result);
+      if (u.analyze && !studioAudioBlocksAnalysis(attached))
+        apply(await client.studio(workspace, u.analyze), undefined, true);
     },
     [client, workspace, t, apply],
   );
@@ -211,22 +417,34 @@ function StudioDialog({
       detachedCamera.current = recording;
       setHasCamera(false);
       const options = agentId ? { agentId } : {};
+      const session = caps?.captureOperations && p.sessionId ? { sessionId: p.sessionId } : {};
       const data = await client
         .studio(
           workspace,
           pause
-            ? { action: "pause", id: p.id }
-            : { action: "stop", id: p.id, autoEdit: autoEdit && !recording, ...options },
+            ? { action: "pause", id: p.id, ...session }
+            : { action: "stop", id: p.id, autoEdit: autoEdit && !recording, ...options, ...session },
         )
         .catch(async (err) => {
           // A failed response does not imply that the driver is still recording.
           // Reconcile before asking for retry, retaining the precise camera blob.
           const recovery = await client.studio(workspace, { action: "get", id: p.id });
           const outcome = recovery.projects[0];
-          if (!outcome || outcome.status === p.status || outcome.status === "failed") throw err;
+          if (!outcome || outcome.status === p.status || (outcome.status === "failed" && !outcome.cameraUpload))
+            throw err;
           return recovery;
         });
       const saved = apply(data);
+      if (saved.cameraUpload) {
+        await recording;
+        detachedCamera.current = undefined;
+        if (saved.status === "recording" || saved.takes.length < saved.cameraUpload.segment)
+          throw new Error(t("studio.studio_camera_pending"));
+        const complete = await resolveCamera(saved, "complete");
+        if (complete && autoEdit && !pause && saved.status === "ready" && !studioAudioBlocksAnalysis(saved))
+          apply(await client.studio(workspace, { action: "analyze", id: p.id, ...options }), undefined, true);
+        return;
+      }
       if (!recording) return;
       const take = saved.takes.at(-1);
       if (!take || p.takes.some((item) => item.id === take.id)) throw new Error(t("studio.cameraLost"));
@@ -240,7 +458,7 @@ function StudioDialog({
       detachedCamera.current = undefined;
       await upload(u);
     },
-    [camera, client, workspace, apply, upload, t],
+    [camera, client, workspace, apply, upload, t, resolveCamera, caps?.captureOperations],
   );
   const retryUpload = (u: Upload) =>
     void run(async () => {
@@ -248,12 +466,12 @@ function StudioDialog({
       const already = result.projects[0]?.takes.some((take) => take.id === u.take && take.camera);
       await upload(u, already ? result : undefined);
     });
-  const keepScreen = async (u: Upload) => {
+  const keepScreen = async (u: Pick<Upload, "project" | "take">) => {
     if (
-      u.file.blob.size &&
+      (localUpload?.file.blob.size || !localUpload) &&
       !(await api.overlays.confirm({
         title: t("studio.keepScreen"),
-        body: t("studio.cameraDiscard"),
+        body: t("studio.chunks.drop", { take: u.project.takes.length }),
         ok: t("studio.keepScreen"),
         danger: true,
       }))
@@ -261,6 +479,22 @@ function StudioDialog({
       return;
     if (!mounted.current) return;
     void run(async () => {
+      if (caps?.cameraChunks && client.studioCameraChunks) {
+        const check = await client.studio(workspace, { action: "get", id: u.project.id });
+        const p = check.projects[0];
+        if (p?.takes.at(-1)?.id !== u.take || !p) throw new Error(t("studio.cameraLost"));
+        if (p.warnings.includes("studio_camera_pending")) {
+          await client.studioCameraChunks(workspace, {
+            action: "discard",
+            id: p.id,
+            version: p.version,
+            takeId: u.take,
+          });
+          apply(await client.studio(workspace, { action: "get", id: p.id }));
+        } else apply(check);
+        setPending(undefined);
+        return;
+      }
       // The Host cannot resume a take with a missing camera. Finalize the
       // paused project first and retain the local file if that request fails.
       if (u.project.status === "paused") {
@@ -273,9 +507,15 @@ function StudioDialog({
   const onExit = useRef(() => {});
   onExit.current = () => {
     const p = live.current;
-    if (p && owned.current === p.id && !busyRef.current && !closing.current) {
+    if (
+      p &&
+      !(p.status === "paused" && p.cameraUpload) &&
+      owned.current === p.id &&
+      !busyRef.current &&
+      !closing.current
+    ) {
       closing.current = true;
-      void finish(p, false, false).catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
+      void finish(p, false, false).catch((err) => api.overlays.toast(studioError(err, t), { kind: "err" }));
     } else camera.release();
   };
   useEffect(() => {
@@ -299,8 +539,9 @@ function StudioDialog({
       try {
         await fn();
       } catch (err) {
-        setError(formatUserError(err, t));
-        if (!mounted.current) api.overlays.toast(formatUserError(err, t), { kind: "err" });
+        const detail = studioError(err, t);
+        setError(detail);
+        if (!mounted.current) api.overlays.toast(detail, { kind: "err" });
       } finally {
         busyRef.current = false;
         setBusy(false);
@@ -309,46 +550,202 @@ function StudioDialog({
     },
     [api, t],
   );
+  useEffect(() => {
+    if (!current || current.status === "recording" || busy || !caps?.cameraChunks) return;
+    void releaseConfirmedCameraCaches(current).catch(() => {});
+  }, [current, caps?.cameraChunks, busy]);
+  useEffect(() => {
+    if (!current?.cameraUpload || busy || (!chunkPending && owned.current === current.id)) return;
+    let stale = false;
+    void (async () => {
+      const ack = await uploadFor(current).inspect();
+      if (!stale && ["complete", "prefix", "cancelled"].includes(ack.state)) {
+        const result = await client.studio(workspace, { action: "get", id: current.id });
+        if (!stale) apply(result);
+      }
+    })().catch((err) => {
+      if (!stale) setError(studioError(err, t));
+    });
+    return () => {
+      stale = true;
+    };
+  }, [chunkPending, current, client, workspace, uploadFor, busy, apply, t]);
+
+  const cameraDecision = (choice: CameraDecision) => {
+    if (!current?.cameraUpload || busyRef.current) return;
+    const project = current;
+    const upload = current.cameraUpload;
+    void run(async () => {
+      const data = await client.studio(workspace, { action: "get", id: project.id });
+      const latest = data.projects[0];
+      if (
+        !latest ||
+        latest.cameraUpload?.uploadId !== project.cameraUpload?.uploadId ||
+        latest.version !== project.version ||
+        (choice === "abandon"
+          ? !data.capabilities.cameraAbandon || latest.takes.length >= upload.segment
+          : latest.takes.length < upload.segment)
+      ) {
+        apply(data);
+        return;
+      }
+      await resolveCamera(latest, choice, cameraProgress.confirmation);
+      if (choice === "abandon" && !latest.takes.length)
+        api.overlays.toast(t("studio.chunks.abandoned"), { kind: "ok" });
+    });
+  };
+
+  const [staleRevision, setStaleRevision] = useState<{ id: string; version: number }>();
+  async function reconcileConflict(id: string, version: number, error: unknown) {
+    if (!error || typeof error !== "object" || !("code" in error) || error.code !== "studio_version_conflict")
+      return false;
+    setStaleRevision({ id, version });
+    const latest = await client.studio(workspace, { action: "get", id }).catch(() => undefined);
+    const project = latest?.projects[0];
+    if (!latest || !project || project.id !== id || project.version === version) return false;
+    const conflict = recoverDraft(api.host, JSON.stringify([workspace, id]), project)?.conflict;
+    apply(latest);
+    return !!conflict;
+  }
   const request = (input: StudioRequest) =>
     run(async () => {
-      const data = await client.studio(workspace, input);
+      if ((input.action === "save" || input.action === "render") && caps?.timelineV2 && current?.id === input.id) {
+        const operationId = crypto.randomUUID();
+        const unlock = breaksLock(current.timeline, input.timeline);
+        const reduced = studioProtectionReduced(current.timeline, input.timeline);
+        const reviewed = unlock || reduced;
+        if (!studioRequestFits({ ...input, operationId, ...(reviewed ? { reviewId: operationId } : {}) })) {
+          setError(t("studio.effects.tooLarge"));
+          return;
+        }
+        if (
+          studioNeedsUpgrade(input.timeline) &&
+          !studioNeedsUpgrade(current.timeline) &&
+          !(await api.overlays.confirm({
+            title: t("studio.effects.upgrade"),
+            body: t("studio.effects.upgradeInfo"),
+            ok: t("studio.effects.upgrade"),
+          }))
+        )
+          return;
+        if (reviewed) {
+          if (
+            unlock &&
+            !(await api.overlays.confirm({
+              title: t("studio.effects.unlockTitle"),
+              body: t("studio.effects.unlockInfo"),
+              ok: t("studio.effects.unlockOK"),
+              danger: true,
+            }))
+          )
+            return;
+          if (
+            reduced &&
+            !(await api.overlays.confirm({
+              title: t("studio.effects.reviewTitle"),
+              body: t("studio.effects.reviewInfo"),
+              ok: t("studio.effects.reviewOK"),
+              danger: true,
+            }))
+          )
+            return;
+          if (!mounted.current) return;
+          const check = await client
+            .studio(workspace, {
+              action: "reviewEdit",
+              id: current.id,
+              version: input.version,
+              timeline: input.timeline,
+              ...(unlock ? { unlock: true } : {}),
+            })
+            .catch(async (error: unknown) => {
+              if (await reconcileConflict(current.id, current.version, error)) return undefined;
+              throw error;
+            });
+          if (!check) return;
+          if (!check.reviewId) {
+            setError(t("studio.invalid"));
+            return;
+          }
+          input = { ...input, reviewId: check.reviewId };
+        }
+        if (!mounted.current) return;
+        input = { ...input, operationId };
+      }
+      const data = await client.studio(workspace, input).catch(async (error) => {
+        const code = error && typeof error === "object" && "code" in error ? String(error.code) : "";
+        // The SDK already checked the original operation after an ambiguous
+        // response. Only a version conflict calls for a new project snapshot.
+        if (
+          (input.action === "reviewMarkers" ||
+            ((input.action === "save" || input.action === "render") && input.operationId)) &&
+          code === "studio_version_conflict"
+        ) {
+          if (await reconcileConflict(input.id, input.version, error)) return undefined;
+        }
+        if (
+          (input.action === "render" || input.action === "save" || input.action === "reviewMarkers") &&
+          !code.startsWith("studio_")
+        ) {
+          setUnconfirmed(input.id);
+          setError(t("err.outcomeUnknown"));
+          return undefined;
+        }
+        throw error;
+      });
+      if (!data) return;
       const project = data.projects[0];
       if (project && (project.status === "recording" || project.status === "paused") && !(await claimCapture())) return;
       return apply(data, undefined, input.action !== "get");
     });
   const [reload, setReload] = useState(0);
+  const home = !current && step === "recent";
+  const shelfVisible = home && !minimized;
+  const listed = useRef<{ client: typeof client; workspace: string } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry explicitly invalidates the project list.
   useEffect(() => {
+    // Other clients can import, record or render while this editor is open.
+    // Refresh cached cards on return, but only restore a session on first load.
+    const opening = listed.current?.client !== client || listed.current.workspace !== workspace;
+    // A list cannot establish which capture a lost response belonged to.
+    if (uncertain || (!opening && !shelfVisible)) return;
     const ac = new AbortController();
     setError("");
     // Let an immediate unmount cancel the read before it reaches the Host.
     void Promise.resolve()
       .then(() => (ac.signal.aborted ? undefined : client.studio(workspace, { action: "list" }, ac.signal)))
       .then(async (data) => {
-        if (!data || ac.signal.aborted) return;
-        const found =
-          data.projects.find((p) => p.status === "recording" || p.status === "paused") ??
-          data.projects.find((p) => p.id === initialId);
+        if (!data || ac.signal.aborted || busyRef.current || live.current) return;
+        const liveProjects = data.projects.filter((p) => p.status === "recording" || p.status === "paused");
+        const found = opening
+          ? (data.projects.find((p) => p.id === initialId) ??
+            (liveProjects.length === 1 && !liveProjects[0]?.lastOperation ? liveProjects[0] : undefined))
+          : undefined;
         if (found && (found.status === "recording" || found.status === "paused")) {
           if (!(await claimCapture()) || ac.signal.aborted) return;
         }
+        listed.current = { client, workspace };
         setProjects(data.projects);
+        if (data.capabilities.cameraChunks) {
+          for (const item of data.projects.filter(emptyCancellation))
+            void releaseConfirmedCameraCaches(item).catch(() => {});
+        }
         setCaps(data.capabilities);
         if (found) apply({ ...data, projects: [found] });
-        if (initialQuick && (found || !data.capabilities.recording)) {
+        if (opening && initialQuick && (found || liveProjects.length || !data.capabilities.recording)) {
           setExpanded(true);
           setStep("recent");
           if (!found)
             void recorder()
               ?.leave(true)
-              .catch((err) => setError(formatUserError(err, t)));
+              .catch((err) => setError(studioError(err, t)));
         }
       })
       .catch((err) => {
-        if (!ac.signal.aborted) setError(formatUserError(err, t));
+        if (!ac.signal.aborted && !busyRef.current && !live.current) setError(studioError(err, t));
       });
     return () => ac.abort();
-  }, [client, workspace, initialId, apply, t, reload, initialQuick, claimCapture]);
+  }, [client, workspace, initialId, apply, t, reload, initialQuick, claimCapture, setCaps, shelfVisible]);
   // Opening the shelf or native picker never needs an asset-library read.
   useEffect(() => {
     if (!caps || current || step !== "import") return;
@@ -367,9 +764,9 @@ function StudioDialog({
       });
     return () => ac.abort();
   }, [caps, client, current, step, workspace]);
-  // When the user returns to Projects, only refresh cards with unfinished jobs.
+  // While Projects stays open, poll only cards with unfinished jobs.
   useEffect(() => {
-    if (step !== "recent" || current || busy || minimized || error) return;
+    if (!shelfVisible || busy || error) return;
     const jobs = projects.filter((p) => p.status === "processing" || p.progress === "codex");
     if (!jobs.length) return;
     const ac = new AbortController();
@@ -383,19 +780,33 @@ function StudioDialog({
         }
         setProjects((list) => list.map((p) => updates.get(p.id) ?? p));
       } catch (err) {
-        if (!ac.signal.aborted) setError(formatUserError(err, t));
+        if (!ac.signal.aborted) setError(studioError(err, t));
       }
     }, 3200);
     return () => {
       window.clearTimeout(timer);
       ac.abort();
     };
-  }, [busy, client, current, error, minimized, projects, step, t, workspace]);
+  }, [busy, client, error, projects, shelfVisible, t, workspace]);
   // Desktop controls can act even while another application is frontmost.
   const [refresh, setRefresh] = useState(0);
+  // The connection can return as soon as the unconfirmed state is visible.
+  // Subscribe before paint so that first online event triggers a status read.
+  useLayoutEffect(() => {
+    if (!current || !error || busy || (current.status !== "processing" && unconfirmed !== current.id)) return;
+    const reconnect = () => {
+      void run(async () => {
+        const data = await client.studio(workspace, { action: "get", id: current.id });
+        apply(data);
+      });
+    };
+    window.addEventListener("online", reconnect);
+    return () => window.removeEventListener("online", reconnect);
+  }, [client, current, error, busy, run, apply, unconfirmed, workspace]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry restarts polling after network failure.
   useEffect(() => {
-    if (!current || (current.status !== "processing" && current.progress !== "codex" && !active) || busy) return;
+    if (uncertain || !current || (current.status !== "processing" && current.progress !== "codex" && !active) || busy)
+      return;
     const ac = new AbortController();
     const id = window.setTimeout(() => {
       void client
@@ -403,20 +814,26 @@ function StudioDialog({
         .then((data) => {
           if (!ac.signal.aborted && !busyRef.current) {
             const next = data.projects[0];
-            if (next && next.status === current.status && next.updatedAt === current.updatedAt) {
+            if (
+              next &&
+              next.status === current.status &&
+              next.updatedAt === current.updatedAt &&
+              next.warnings.includes("studio_storage_low") === current.warnings.includes("studio_storage_low")
+            ) {
+              setCaps(data.capabilities);
               setRefresh((v) => v + 1);
             } else apply(data);
           }
         })
         .catch((err) => {
-          if (!ac.signal.aborted) setError(formatUserError(err, t));
+          if (!ac.signal.aborted) setError(studioError(err, t));
         });
     }, 1600);
     return () => {
       window.clearTimeout(id);
       ac.abort();
     };
-  }, [current, client, workspace, apply, t, busy, refresh, active]);
+  }, [current, client, workspace, apply, t, busy, refresh, active, setCaps, uncertain]);
   useEffect(() => {
     const hide = () => {
       if (camera.ready) {
@@ -446,6 +863,13 @@ function StudioDialog({
     try {
       if (!(await camera.open(id, height, !hidden, rate))) return false;
       if (!mounted.current || !camera.ready) return false;
+      const chunks =
+        !!caps?.cameraChunks &&
+        !!client.studioCameraChunks &&
+        (await cameraCacheReady(studioCameraLimits.offlineBytes)) &&
+        (await camera.supportsChunks());
+      if (!mounted.current || !camera.ready) return false;
+      setChunkCapable(chunks);
       setCameraId(camera.device?.id ?? id);
       setResolution(height);
       setHasCamera(true);
@@ -455,8 +879,43 @@ function StudioDialog({
       throw new Error(t(camera.ready ? "studio.device.switchFailed" : "studio.cameraLost"));
     }
   }
+  const confirmControls = useCallback(
+    async (input: StudioCaptureRequest, project: StudioProject) => {
+      const lookup = studioCaptureLookup(input);
+      const session = project.sessionId;
+      if (!input.guardControls || !lookup || !session) return;
+      const current = () => mounted.current && live.current?.sessionId === session;
+      // apply() sent studio:state first. Only Desktop can attest that it
+      // installed the exact session's loss handler. SDK recovery reads alone
+      // must never let a headless recorder continue.
+      for (let attempt = 0; attempt < 2 && current(); attempt++) {
+        try {
+          if (!(await recorder()?.ownsCapture?.(project.id, session)) || !current()) break;
+          const reply = await client.studio(workspace, { ...lookup, confirmSessionId: session });
+          if (studioCaptureMatches(reply, workspace, input) && reply.projects[0]?.sessionId === session) return;
+        } catch {
+          // Retrying this confirmation cannot start or extend a recording.
+        }
+      }
+      if (current()) setError(t("studio.capture.controlsLost"));
+    },
+    [client, workspace, t],
+  );
   const launch = (next: StudioCapture) =>
     run(async () => {
+      if (uncertain) return;
+      // Recheck the display geometry before resuming a region recording.
+      if (next.region && current?.status === "paused") {
+        const target = (await client.computer.listTargets({})).find((item) => item.id === next.targetId);
+        if (!next.inputSource || !target || !studioInputMatches(next.inputSource, target)) {
+          setExpanded(true);
+          setMinimized(false);
+          await recorder()
+            ?.conceal(true)
+            .catch(() => {});
+          throw new Error(t("studio.region.changed"));
+        }
+      }
       if (!next.camera) release();
       if (next.camera && !camera.ready) {
         // Only a paused take can legitimately start without an open camera.
@@ -464,6 +923,11 @@ function StudioDialog({
         if (!(await openCamera(cameraId, resolution, next.fps))) return;
       }
       if (next.camera) await camera.setFrameRate(next.fps);
+      const chunks = next.camera && chunkCapable && !singleFile && !!caps?.cameraChunks;
+      if (chunks && (!(await camera.supportsChunks()) || !(await cameraCacheReady(studioCameraLimits.offlineBytes)))) {
+        setChunkCapable(false);
+        throw new Error(t("studio.chunks.legacy"));
+      }
       // ScreenCaptureKit needs the current preview's native window ID on every take.
       // Never reuse a previous take's ID after a pause or device switch.
       const {
@@ -471,9 +935,11 @@ function StudioDialog({
         notesWindowId: _oldNotes,
         controlsWindowId: _oldControls,
         cameraCutout: _oldCutout,
+        cameraChunks: _oldChunks,
         ...fresh
       } = next;
       next = next.camera && caps?.cameraCutout && cutout ? { ...fresh, cameraCutout: true } : fresh;
+      if (chunks) next = { ...next, cameraChunks: true };
       if (!next.targetId.startsWith("window:")) {
         const notesWindowId = await recorder()?.notesId?.(!!caps?.region);
         if (notesWindowId) next = { ...next, notesWindowId };
@@ -490,11 +956,24 @@ function StudioDialog({
           setHidden(true);
         }
       }
-      const input: StudioRequest =
+      const operation = caps?.captureOperations
+        ? {
+            operationId: crypto.randomUUID(),
+            ...(caps.captureControlGuard && recorder()?.ownsCapture ? { guardControls: true as const } : {}),
+          }
+        : {};
+      const input: StudioCaptureRequest =
         current?.status === "paused"
-          ? { action: "resume", id: current.id, capture: next }
+          ? {
+              action: "resume",
+              id: current.id,
+              capture: next,
+              ...operation,
+              ...(caps?.captureOperations ? { version: current.version } : {}),
+            }
           : {
               action: "start",
+              ...operation,
               capture: next,
               title:
                 name.trim() ||
@@ -509,19 +988,65 @@ function StudioDialog({
       if (next.camera && !camera.ready) throw new Error(t("studio.cameraLost"));
       if (!(await claimCapture())) return;
       const bridge = recorder();
-      if (caps?.controlsExclusion && !next.targetId.startsWith("window:")) {
-        const id = await bridge?.controlsId?.().catch(() => null);
+      if (!next.targetId.startsWith("window:")) {
+        const id = caps?.controlsExclusion ? await bridge?.controlsId?.().catch(() => null) : null;
         if (id) next = { ...next, controlsWindowId: id };
+        // A paused toolbar can be on the target display. Dismiss it before
+        // resuming if this Host cannot exclude the current native window.
+        else if (current?.status === "paused") await bridge?.cancelControls?.();
       }
-      if (!mounted.current) return;
-      if (next.camera && caps?.cameraMp4) camera.prepare();
-      const result = await client.studio(workspace, { ...input, capture: next }).catch(async (err) => {
+      // The preview can end while the native toolbar is being resolved.
+      // Recheck after the last await, before dispatching any screen request.
+      if (!mounted.current || (next.camera && !camera.ready)) {
+        if (next.controlsWindowId && current?.status !== "paused") await bridge?.cancelControls?.().catch(() => {});
+        if (!mounted.current) return;
+        throw new Error(t("studio.cameraLost"));
+      }
+      if (next.camera && caps?.cameraMp4 && !chunks) camera.prepare();
+      // Keep the original display geometry locally even on a strict legacy Host.
+      const { inputSource: _source, ...legacyCapture } = next;
+      input.capture =
+        !caps?.captureOperations && caps?.separateCursorTargets === undefined && !caps?.shortcutHints
+          ? legacyCapture
+          : next;
+      if (current?.status === "paused") finishingAfter.current = { id: current.id };
+      let result: StudioResult;
+      try {
+        result = await client.studio(workspace, input);
+        if (input.operationId && !studioCaptureMatches(result, workspace, input)) throw new Error("outcome_unknown");
+      } catch (err) {
         camera.cancelPreparation();
-        if (next.controlsWindowId) await bridge?.cancelControls?.().catch(() => {});
-        throw err;
-      });
+        const rejected =
+          err &&
+          typeof err === "object" &&
+          "status" in err &&
+          [400, 401, 403, 404, 409, 413, 422, 429].includes(Number(err.status));
+        if (rejected) {
+          if (next.controlsWindowId && current?.status !== "paused") await bridge?.cancelControls?.().catch(() => {});
+          throw err;
+        }
+        // The screen may be live. Preserve the controls and the exact lookup,
+        // but never open a camera later on the strength of a delayed read.
+        release();
+        owned.current = null;
+        setUncertain({ client, input, stop: !!input.operationId && !!finishingAfter.current?.action });
+        finishingAfter.current = null;
+        setExpanded(true);
+        setMinimized(false);
+        await bridge?.conceal(true).catch(() => {});
+        return;
+      }
+      if (result.projects[0]?.status !== "recording") {
+        release();
+        apply(result);
+        return;
+      }
       setCapture(next);
+      detachedCamera.current = undefined;
+      setCameraProgress(emptyProgress);
       const p = apply(result, next);
+      void confirmControls(input, p);
+      finishingAfter.current ??= { id: p.id };
       owned.current = p.id;
       if (bridge?.prepare) {
         // Only show the Workbench fallback if native controls may be unavailable.
@@ -531,15 +1056,66 @@ function StudioDialog({
       }
       if (next.camera && mounted.current) {
         try {
+          if (chunks && !p.cameraUpload) throw new Error(t("studio.chunks.legacy"));
           await camera.start(
             Math.max(0, Date.now() - (p.captureStartedAt ?? p.updatedAt)),
             result.capabilities.cameraMp4,
+            p.cameraUpload ? uploadFor(p) : undefined,
           );
         } catch {
+          setSingleFile(true);
           await finish(p, false, false);
           throw new Error(t("studio.cameraLost"));
         }
       }
+    });
+  // Retry reads only. A requested stop is consumed once, after the Host has
+  // proved the original request and the exact live session is known.
+  useEffect(() => {
+    if (!uncertain || busy || client !== uncertain.client) return;
+    const { input, stop } = uncertain;
+    const lookup = studioCaptureLookup(input);
+    if (!lookup) return;
+    const ac = new AbortController();
+    let timer: number;
+    const check = async () => {
+      const result = await client.studio(workspace, lookup, ac.signal).catch(() => undefined);
+      if (ac.signal.aborted || busyRef.current) return;
+      if (!result || !studioCaptureMatches(result, workspace, input)) {
+        timer = window.setTimeout(check, 3000);
+        return;
+      }
+      void run(async () => {
+        setUncertain(undefined);
+        const recovered = { ...input.capture, camera: false };
+        setCapture(recovered);
+        const p = apply(result, recovered);
+        if (p.status !== "recording") return;
+        owned.current = p.id;
+        if (stop) await finish(p, false, false);
+        else {
+          void confirmControls(input, p);
+          if (input.capture.camera) setError(t("studio.cameraLost"));
+        }
+      });
+    };
+    void check();
+    return () => {
+      ac.abort();
+      window.clearTimeout(timer);
+    };
+  }, [uncertain, busy, client, workspace, run, apply, finish, confirmControls, t]);
+  const inspectProjects = () =>
+    void run(async () => {
+      const data = await client.studio(workspace, { action: "list" });
+      // The operator must choose the actual project on a legacy Host.
+      setProjects(data.projects);
+      setCaps(data.capabilities);
+      live.current = undefined;
+      setCurrent(undefined);
+      setCapture(undefined);
+      setUncertain(undefined);
+      setStep("recent");
     });
   function disableCamera() {
     // Preserve footage up to the end of the camera track, even when the
@@ -557,29 +1133,53 @@ function StudioDialog({
     }
   }
   onCameraLost.current = () => {
+    if (live.current?.status === "recording" && transfer.current?.id === live.current.cameraUpload?.uploadId)
+      transfer.current?.uploader.deviceLost();
     disableCamera();
     setError(t("studio.cameraLost"));
   };
   // Native controls remain clickable while a marker or a pause is saving.
-  // Remember one terminal action for this project only, never replay a stop.
-  const finishingAfter = useRef<{ id: string; action?: "stop" | "save" } | null>(null);
+  // A marker may delay one pause on its original session. The first terminal
+  // action supersedes that pause, including a device-loss pause.
+  const finishingAfter = useRef<{
+    id: string;
+    marker?: { sessionId: string | undefined };
+    action?: "pause" | "stop" | "save";
+  } | null>(null);
   const control = (action: Control) => {
     if (action === "workbench") {
       setExpanded(true);
       setMinimized(false);
       return;
     }
+    if (uncertain) {
+      if (uncertain.input.operationId && (action === "stop" || action === "save"))
+        setUncertain({ ...uncertain, stop: true });
+      return;
+    }
     if (!active || !current) return;
     if (busyRef.current || pending) {
       const queued = finishingAfter.current;
-      if (queued?.id === current.id && (action === "stop" || action === "save")) queued.action ??= action;
+      if (queued?.id !== current.id || queued.action === "stop" || queued.action === "save") return;
+      if (action === "stop" || action === "save" || (action === "pause" && queued.marker)) queued.action = action;
       return;
     }
     if (action === "mark" && current.status === "recording") {
-      finishingAfter.current = { id: current.id };
+      finishingAfter.current = { id: current.id, marker: { sessionId: current.sessionId } };
       void run(async () => apply(await client.studio(workspace, { action: "mark", id: current.id })));
     }
-    if (action === "resume" && current.status === "paused" && capture) void launch(capture);
+    if (action === "resume" && current.status === "paused") {
+      // Only the current setup owns input consent, readiness and countdown.
+      if (expanded && !minimized) resumeButton.current?.click();
+      else {
+        setExpanded(true);
+        setMinimized(false);
+        void recorder()
+          ?.conceal?.(true)
+          .catch((err) => setError(studioError(err, t)));
+      }
+      return;
+    }
     if (action === "restart" && capture)
       void run(async () => {
         await finish(current, false, false);
@@ -604,11 +1204,23 @@ function StudioDialog({
   const controlRef = useRef(control);
   controlRef.current = control;
   useEffect(() => {
-    if (busy || pending) return;
+    // A toolbar event can start a marker after this render but before this
+    // effect runs. Leave its queued action for the commit that finishes it.
+    if (busy || busyRef.current || pending) return;
     const queued = finishingAfter.current;
     finishingAfter.current = null;
-    if (queued?.action && queued.id === current?.id && active) controlRef.current(queued.action);
-  }, [busy, pending, current?.id, active]);
+    if (pauseSession) setPauseSession(undefined);
+    if (!current || !active) return;
+    if (
+      queued?.action &&
+      queued.id === current.id &&
+      (!queued.marker || queued.marker.sessionId === current.sessionId)
+    ) {
+      controlRef.current(queued.action);
+    } else if (pauseSession && current.sessionId === pauseSession && current.status === "recording") {
+      controlRef.current("pause");
+    }
+  }, [busy, pending, current, active, pauseSession]);
   useEffect(() => {
     const handler = (e: Event) => {
       const detail = (e as CustomEvent<{ id: string; action: Control }>).detail;
@@ -642,6 +1254,7 @@ function StudioDialog({
     cameras,
     cameraId,
     resolution,
+    cameraLimited: hasCamera && (!caps?.cameraChunks || !chunkCapable || singleFile),
     cameraActual: device?.frameRate
       ? `${device.actual} · ${device.frameRate.toLocaleString(locale, { maximumFractionDigits: 2 })} fps`
       : (device?.actual ?? ""),
@@ -686,9 +1299,12 @@ function StudioDialog({
       setAssets((currentAssets) => currentAssets.filter((item) => item.id !== asset.id));
     });
   const setup =
-    !!caps && (!current || current.status === "paused") && (step === "record" || current?.status === "paused");
+    !uncertain &&
+    !!caps &&
+    (!current || current.status === "paused") &&
+    (step === "record" || current?.status === "paused");
   useEffect(() => {
-    if (busy || !mounted.current) return;
+    if (busy || uncertain || !mounted.current) return;
     if (saveAndClose.current && !active && !pending && !error && current?.status === "ready") {
       saveAndClose.current = false;
       api.overlays.toast(t("file.savedToast", { name: current.title }), { kind: "ok" });
@@ -699,14 +1315,14 @@ function StudioDialog({
       setExpanded(true);
       void recorder()
         ?.leave(true)
-        .catch((err) => setError(formatUserError(err, t)));
+        .catch((err) => setError(studioError(err, t)));
     }
-  }, [active, api, busy, caps, close, current, error, expanded, pending, t]);
+  }, [active, api, busy, caps, close, current, error, expanded, pending, t, uncertain]);
 
   function navigate(next: StudioStep) {
     if (step !== next) {
       release();
-      if (expanded && step === "record") void bridge?.leave(false).catch((err) => setError(formatUserError(err, t)));
+      if (expanded && step === "record") void bridge?.leave(false).catch((err) => setError(studioError(err, t)));
       setAgent("");
       setCapture(undefined);
       setError("");
@@ -721,7 +1337,7 @@ function StudioDialog({
     setExpanded(true);
     navigate(next);
     const transition = next === "record" ? bridge?.conceal(true) : bridge?.leave(true);
-    void transition?.catch((err) => setError(formatUserError(err, t)));
+    void transition?.catch((err) => setError(studioError(err, t)));
   }
   useEffect(() => {
     opened.set(api, (quick) => {
@@ -730,7 +1346,7 @@ function StudioDialog({
         if (!expanded && !active)
           void recorder()
             ?.conceal(true)
-            .catch((err) => setError(formatUserError(err, t)));
+            .catch((err) => setError(studioError(err, t)));
         setExpanded(true);
         setMinimized(false);
       }
@@ -755,11 +1371,7 @@ function StudioDialog({
     </label>
   );
   const processing = current?.status === "processing";
-  const phase = processing
-    ? t(current.progress === "render" ? "studio.shelf.rendering" : "studio.shelf.processing")
-    : current
-      ? t(`studio.${current.status}`)
-      : t("studio.title");
+  const phase = current ? projectPhase(current, t) : t("studio.title");
   const projectHead = current ? (
     <div className="vs-row vs-project-head">
       <button
@@ -780,7 +1392,26 @@ function StudioDialog({
       <strong className="ell" title={current.title}>
         {current.title}
       </strong>
-      {!processing ? <span role="status">{phase}</span> : null}
+      {!processing || (caps?.timelineV2 && current.timeline.clips.length > 0) ? (
+        <span role="status">{phase}</span>
+      ) : null}
+      {processing && caps?.timelineV2 && current.timeline.clips.length ? (
+        <button
+          type="button"
+          className="btn sm"
+          disabled={busy}
+          onClick={() =>
+            void request({
+              action: "cancel",
+              id: current.id,
+              version: current.version,
+              operationId: current.lastOperation?.id,
+            })
+          }
+        >
+          {t("common.cancel")}
+        </button>
+      ) : null}
     </div>
   ) : null;
   const notices = current ? (
@@ -788,28 +1419,28 @@ function StudioDialog({
       {current.error ? (
         <div className="vs-alert" role="alert">
           {message(current.error, t)}
+          <RecordingCheckpoint project={current} code={current.error} />
         </div>
       ) : null}
-      {current.warnings.length ? (
-        <div className="vs-warnings" role="status">
-          {current.warnings.map((w) => (
-            <small key={w}>{message(w, t)}</small>
-          ))}
-        </div>
-      ) : null}
+      <StudioWarnings project={current} />
       {current.status === "review" && current.progress === "codex" ? <small>{t("studio.codex")}</small> : null}
     </>
   ) : null;
   const compact = minimized;
-  const resumeStatus = error || current?.status === "failed" ? "error" : current?.status;
-  const resumeText = pending
-    ? t(busy ? "studio.savingCamera" : "studio.studio_camera_pending")
-    : error
-      ? t("common.retry")
-      : current
-        ? phase
-        : t(`studio.${step}`);
-  const visible = expanded || (!!pending && !busy);
+  const lowSpace = current?.warnings.includes("studio_storage_low");
+  const resumeStatus = error || lowSpace || current?.status === "failed" ? "error" : current?.status;
+  const resumeText = uncertain
+    ? t("studio.capture.check")
+    : lowSpace
+      ? t("studio.chunks.space")
+      : pending
+        ? t(busy ? "studio.savingCamera" : "studio.studio_camera_pending")
+        : error
+          ? t("common.retry")
+          : current
+            ? phase
+            : t(`studio.${step}`);
+  const visible = expanded || chunkPending || (pending && !busy);
   const importing = !!caps && !current && step === "import";
   const alert = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -829,11 +1460,13 @@ function StudioDialog({
       opener.focus({ preventScroll: true });
   }, [visible, compact, opener]);
   const dismiss = () => {
-    if (active) control("save");
+    if (uncertain) return;
+    if (chunkPending && !busy) close();
+    else if (active) control("save");
     else if (!pending && !busy) close();
   };
   const minimize = () => setMinimized(true);
-  const home = !current && step === "recent";
+  const shelf = home ? projects.filter((p) => !emptyCancellation(p)) : [];
   return (
     <>
       {compact && visible ? (
@@ -856,7 +1489,7 @@ function StudioDialog({
               </span>
             </span>
           </button>
-          {active && !pending && (current?.status === "recording" || capture) ? (
+          {!uncertain && active && !pending && (current?.status === "recording" || capture) ? (
             <button
               className="ibtn"
               type="button"
@@ -868,12 +1501,16 @@ function StudioDialog({
               <Icon name={current?.status === "recording" ? "pause" : "play"} />
             </button>
           ) : null}
-          {active && !pending ? (
+          {uncertain?.input.operationId ? (
+            <button className="btn primary" type="button" disabled={uncertain.stop} onClick={() => control("save")}>
+              {t("studio.capture.stop")}
+            </button>
+          ) : !uncertain && active && !pending ? (
             <button className="btn primary" type="button" disabled={busy} onClick={() => control("stop")}>
               {t("studio.stop")}
             </button>
           ) : null}
-          {!pending ? (
+          {!uncertain && !pending ? (
             <button
               type="button"
               className="ibtn"
@@ -927,7 +1564,7 @@ function StudioDialog({
           }}
         >
           <div className="dlg-h">
-            {caps && !current && !home ? (
+            {!uncertain && caps && !current && !home ? (
               <button
                 className="ibtn"
                 type="button"
@@ -959,25 +1596,75 @@ function StudioDialog({
             >
               <Icon name="minus" cls="sm" />
             </button>
-            {!pending ? (
+            {!uncertain && !legacy ? (
               <button
                 className="ibtn"
                 type="button"
                 disabled={busy}
-                title={active ? t("studio.closeBehavior") : t("common.close")}
-                aria-label={active ? t("studio.onlySave") : t("common.close")}
+                title={active && !pending ? t("studio.closeBehavior") : t("common.close")}
+                aria-label={active && !pending ? t("studio.onlySave") : t("common.close")}
                 onClick={dismiss}
               >
-                <Icon name={active ? "download" : "x"} cls="sm" />
+                <Icon name={active && !pending ? "download" : "x"} cls="sm" />
               </button>
             ) : null}
           </div>
           <div className="dlg-b">
             <div
-              className={`vs-studio${current && !pending && !active && current.status !== "processing" ? " vs-is-editing" : ""}`}
+              className={`vs-studio${current && !pending && !active && (current.status !== "processing" || (caps?.timelineV2 && !!current.timeline.clips.length)) ? " vs-is-editing" : ""}`}
               aria-busy={busy}
             >
-              {error && !pending && !importing ? (
+              {uncertain ? (
+                <div className="vs-stack vs-recovery">
+                  <strong role="alert">
+                    {t(
+                      !uncertain.input.operationId
+                        ? "studio.capture.legacy"
+                        : uncertain.stop
+                          ? "studio.capture.stopping"
+                          : "studio.capture.unknown",
+                    )}
+                  </strong>
+                  {error ? <small role="alert">{error}</small> : null}
+                  <div className="vs-row">
+                    {uncertain.input.operationId ? (
+                      <>
+                        <button
+                          className="btn primary"
+                          type="button"
+                          disabled={busy || uncertain.stop}
+                          onClick={() => control("save")}
+                        >
+                          {t("studio.capture.stop")}
+                        </button>
+                        <button
+                          className="btn"
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setUncertain({ ...uncertain })}
+                        >
+                          {t("studio.capture.check")}
+                        </button>
+                      </>
+                    ) : null}
+                    {uncertain.stop ? (
+                      <button
+                        className="btn"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => setUncertain({ ...uncertain, stop: false })}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                    ) : (
+                      <button className="btn" type="button" disabled={busy} onClick={inspectProjects}>
+                        {t("studio.recent")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+              {error && !uncertain && !pending && !importing ? (
                 <div ref={alert} className="vs-row vs-alert" role="alert">
                   {error}
                   <button
@@ -998,20 +1685,30 @@ function StudioDialog({
                 </div>
               ) : null}
               {!caps && !error ? <SurfacePending variant="inline" /> : null}
-              {pending ? (
+              {current?.cameraUpload ? (
+                <CameraRecovery
+                  project={current}
+                  progress={cameraProgress}
+                  busy={busy}
+                  error={chunkPending ? error : ""}
+                  canAbandon={!!caps?.cameraAbandon}
+                  onDecision={cameraDecision}
+                />
+              ) : null}
+              {legacy ? (
                 <div className="vs-stack vs-recovery">
                   <div className="vs-row">
                     <Icon name="camera" />
                     <strong role="status">{t(busy ? "studio.savingCamera" : "studio.studio_camera_pending")}</strong>
-                    <span className="ell">{pending.project.title}</span>
+                    <span className="ell">{legacy.project.title}</span>
                   </div>
                   {!busy ? (
                     <>
                       {error ? <small role="alert">{error}</small> : null}
                       <div className="vs-row">
-                        {pending.file.blob.size ? (
+                        {localUpload?.file.blob.size ? (
                           <>
-                            <button type="button" className="btn primary" onClick={() => retryUpload(pending)}>
+                            <button type="button" className="btn primary" onClick={() => retryUpload(localUpload)}>
                               <Icon name="reload" cls="sm" />
                               {t("common.retry")}
                             </button>
@@ -1020,8 +1717,8 @@ function StudioDialog({
                               className="btn"
                               onClick={() =>
                                 void saveMediaFile({
-                                  filename: `${pending.take}-camera.${pending.file.blob.type === "video/mp4" ? "mp4" : "webm"}`,
-                                  blob: pending.file.blob,
+                                  filename: `${localUpload.take}-camera.${localUpload.file.blob.type === "video/mp4" ? "mp4" : "webm"}`,
+                                  blob: localUpload.file.blob,
                                   // Use the shared Blob download path. Desktop byte IPC
                                   // caps at 100 MiB and would copy the entire recording.
                                   platform: {},
@@ -1036,7 +1733,7 @@ function StudioDialog({
                             </button>
                           </>
                         ) : null}
-                        <button type="button" className="btn ghost" onClick={() => void keepScreen(pending)}>
+                        <button type="button" className="btn ghost" onClick={() => void keepScreen(legacy)}>
                           {t("studio.keepScreen")}
                         </button>
                       </div>
@@ -1044,7 +1741,7 @@ function StudioDialog({
                   ) : null}
                 </div>
               ) : null}
-              {caps && !current && expanded ? (
+              {!uncertain && caps && !current && expanded ? (
                 <WizardStep stepKey={step}>
                   {step === "recent" ? (
                     <>
@@ -1074,14 +1771,14 @@ function StudioDialog({
                         </button>
                       </div>
                       {!caps.recording ? <small className="vs-capability">{t("studio.unavailable")}</small> : null}
-                      {projects.length ? (
+                      {shelf.length ? (
                         <h4 className="vs-recent">
-                          {t("studio.recent")} <span>{projects.length.toLocaleString(locale)}</span>
+                          {t("studio.recent")} <span>{shelf.length.toLocaleString(locale)}</span>
                         </h4>
                       ) : null}
                       <ProjectShelf
                         workspace={workspace}
-                        projects={projects}
+                        projects={shelf}
                         busy={busy}
                         open={(id) => void request({ action: "get", id })}
                       />
@@ -1159,8 +1856,13 @@ function StudioDialog({
                   )}
                 </WizardStep>
               ) : null}
-              {current && active && expanded && !pending ? (
+              {!uncertain && current && active && expanded && !pending ? (
                 <div className="vs-stack">
+                  {lowSpace ? (
+                    <div className="vs-alert" role="alert">
+                      {t("studio.chunks.space")}
+                    </div>
+                  ) : null}
                   <div className="vs-row">
                     <strong>{t(`studio.${current.status}`)}</strong>
                     <Elapsed project={current} />
@@ -1203,10 +1905,13 @@ function StudioDialog({
                       {t("studio.stop")}
                     </button>
                   </div>
+                  {current.status === "paused" && current.warnings.includes("studio_system_audio_gap") ? (
+                    <small role="status">{t("studio.mix.systemGap")}</small>
+                  ) : null}
                   {owned.current === current.id ? <small>{t("studio.closeBehavior")}</small> : null}
                 </div>
               ) : null}
-              {!pending && (setup || active) ? (
+              {!uncertain && !pending && (setup || active) ? (
                 <StudioNotes
                   active={current?.status === "recording"}
                   disabled={setup ? !windowSelected : !capture?.targetId.startsWith("window:")}
@@ -1216,14 +1921,47 @@ function StudioDialog({
                 <CaptureSetup
                   caps={caps}
                   previous={capture}
+                  resumeButton={resumeButton}
+                  refreshCapabilities={() =>
+                    void run(async () => {
+                      const { capabilities } = await client.studio(workspace, { action: "list" });
+                      if (mounted.current) setCaps(capabilities);
+                    })
+                  }
                   suspended={compact}
                   fps={fps}
                   setFps={(rate) => {
                     if (busyRef.current || fps === rate) return;
                     setFps(rate);
-                    if (camera.ready) void run(() => camera.setFrameRate(rate));
+                    if (camera.ready)
+                      void run(async () => {
+                        await camera.setFrameRate(rate);
+                        if (
+                          caps.cameraChunks &&
+                          client.studioCameraChunks &&
+                          (await cameraCacheReady(studioCameraLimits.offlineBytes))
+                        )
+                          setChunkCapable(await camera.supportsChunks());
+                      });
                   }}
-                  cameraSettings={expanded && hasCamera ? <CameraSettings {...cameraSettings} /> : null}
+                  cameraSettings={
+                    expanded && hasCamera ? (
+                      <>
+                        <CameraSettings {...cameraSettings} />
+                        {cameraSettings.cameraLimited ? <small role="status">{t("studio.chunks.legacy")}</small> : null}
+                        {caps?.cameraChunks && chunkCapable ? (
+                          <button
+                            type="button"
+                            className="btn"
+                            disabled={busy}
+                            onClick={() => setSingleFile(!singleFile)}
+                          >
+                            {t(singleFile ? "studio.chunks.mode" : "studio.chunks.useLegacy")}
+                          </button>
+                        ) : null}
+                      </>
+                    ) : null
+                  }
                   quick={
                     !expanded
                       ? {
@@ -1247,13 +1985,13 @@ function StudioDialog({
               ) : null}
               {current && !active && expanded && !pending ? (
                 <>
-                  {processing ? (
+                  {processing && (!caps?.timelineV2 || !current.timeline.clips.length) ? (
                     <>
                       {projectHead}
                       {notices}
                     </>
                   ) : null}
-                  {current.status === "processing" ? (
+                  {current.status === "processing" && (!caps?.timelineV2 || !current.timeline.clips.length) ? (
                     <div className="vs-processing" role="status">
                       <Icon name="film" />
                       <strong>{phase}</strong>
@@ -1273,8 +2011,24 @@ function StudioDialog({
                     <StudioEditor
                       key={`${current.id}:${current.version}`}
                       project={current}
+                      mixEditing={caps?.timelineV2 === true}
                       fps120={caps?.fps120 === true}
+                      timelineV2={caps?.timelineV2 === true}
+                      pictureWindows={caps?.pictureWindows === true}
+                      editOperations={caps?.editOperations === true && caps.timelineV2 === true}
+                      markerReview={caps?.markerReview === true && caps.timelineV2 === true}
+                      outputCapabilities={caps?.output}
+                      staleRevision={staleRevision?.id === current.id && staleRevision.version === current.version}
+                      awaitingStatus={!caps || unconfirmed === current.id}
+                      refreshOutput={() =>
+                        void run(async () => {
+                          const data = await client.studio(workspace, { action: "get", id: current.id });
+                          if (unconfirmed === current.id) apply(data);
+                          else setCaps(data.capabilities);
+                        })
+                      }
                       pointerEditing={caps?.cursorEffects === true}
+                      shortcutDisplay={caps?.shortcutDisplay === true}
                       pointingHand={caps?.pointingHand}
                       heading={projectHead}
                       notices={notices}

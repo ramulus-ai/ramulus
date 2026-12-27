@@ -50,6 +50,8 @@ Library 预览可携带条目 ID 与修订号。原生交付状态可包含已�
 
 问题和阻塞式问题预览通过 `skipPolicy` 声明可跳过整组（`request`），或同时支持整组和逐题跳过（`individual`）。省略时保留原行为。`answers: null` 表示明确跳过整组，空对象仍表示提交空表单。部分作答时，`[]` 表示明确跳过该题。整组跳过在历史中记录为 `status: "cancelled"` 和 `skipped: true`，部分跳过则保留在答案映射中。
 
+只有 `RemoteAccessStatus.lanSetupPending` 明确为真时，客户端才可默认勾选局域网连接。提交时使用 `RemoteAccessConfigUpdate.setupLan`，或在开通中继时同时传入 `RelayProvisionInput.setupLan` 和 `onlyIfPending`。省略此选择时，局域网配置保持不变。若 Host 提示选择已过时，请重新读取设置再试。
+
 只有 `RemoteAccessStatus.relaySetupPending` 明确为真时，客户端才可默认选择首次开通。`RelayProvisionInput.onlyIfPending` 要求 Host 拒绝已过时的开通请求。`RemoteAccessConfigUpdate.declineRelaySetup` 记录用户拒绝开通的选择，保留现有路径。旧版 Host 缺少该状态字段，沿用手动设置。
 
 `RemoteAccessConfig.allowNatTraversal` 与 `RemoteHostBinding.allowNatTraversal` 分别控制 Host 和设备两端的应用自动直连，未设置时均默认开启。`PendingRedemption` 在注册期间保留本地选择，线上 `RedeemInvite` 格式不变。设备必须先在已验证的 Relay 会话中收到肯定的 `HostProof.natTraversal`，才能向 `HostAccessRoutes.directOffer` 提交仅含数据通道的 `DirectOffer`。
@@ -90,7 +92,7 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。
 
-`Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。
+`Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。对话记录中的 `note` 可携带可选的 `goalEvent` 字段，取值为 `started`、`paused` 或 `resumed`。旧版客户端仍可显示记录的文本。
 
 `goalState` 允许独立于 `goals` 观察目标。`SlashCommand` 可声明已验证的 `goalActions`，并在启动依赖只读模式排除的工具时标记 `goalRequiresTools`。
 
@@ -154,6 +156,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 
 `UsageExecutorQuota` 描述单个账号、Profile 或网关条目，额度列表与用量摘要共享这一契约。
 
+`UsageSummaryQuery.includeQuotas` 默认为 true。设为 false 时，Host 可返回 `quotas` 为空列表的汇总，客户端可独立读取账号额度。
+
 [浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
@@ -179,6 +183,8 @@ Computer 统计信封可连同守护进程的输出帧率一起携带采集与�
 标准档各计时序列可选，单位为毫秒。`steerWait` 统计纠正取图前等待原回合的时间。`attachmentSave` 统计创建附件的时间。`sessionReady` 与 `attachmentResolve` 可以重叠。`nativeSend` 与 `nativeSteer` 计至适配器确认。`steerEcho` 从纠正派发计至原生会话回传匹配的输入标识。回传可能早于确认。`steerFirstText` 从回传计至主助手关联消息中的首段非空文字。没有匹配的回传时不记录这两项。`turnFirstText` 和 `turnElapsed` 从原始派发计至回合首段有效文字及回合结束，改口不会重置。输入级 `feedback` 从取图前起算，包含受理等待。各重叠区间不能直接相加。
 
 可选的 `feedbackCoverage` 按本次运行统计输入。已匹配数 `matched` 减去估计数 `estimated` 即为准确关联数。其余输入分为待定、缺测和已取消。反馈耗时窗口保留最近 64 个匹配样本，包含估计值。查看分位数时应结合覆盖情况识别缺测。
+
+声明支持 `ComputerLiveRunnerStatus.standardFollow` 的 Host 允许在 `agent.create` 和 `agent.send` 中为指定的实时协同会话及运行传入可选的 `computerLiveFollow`。仅支持图片输入和回合内追加消息的 Codex 与 Pi 可用。活动回合的 `AgentSession.observeLive` 接收内嵌的受保护图片和不可信上下文，可附带操作结果优先标记。返回 false 表示暂时忙碌，Host 会重新采样，不排队积压旧画面。Host 未声明该能力时客户端省略此字段，旧客户端仍然仅随明确指令发送截图。
 
 实时协同的新回合和回合内纠正回执均可包含用户消息的 `itemId`。会话声明 `expectsSteerEcho` 时，Host 须收到原生确认和匹配的 `turn.steerEcho` 才允许自动操作在纠正后恢复。适配器可以在 `steer` 时接收 `inputItemId`，在原生会话回传匹配的标识时发出 `turn.steerEcho`，在助手文字事件中返回 `afterInputId`。值为 `null` 表示未确认输入边界。Host 可将核实后的关联写入助手消息的 `computerLiveInputId`。这些字段均可省略。
 
@@ -209,7 +215,13 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 ## 视频工作室
 
+`capabilities.markerReview` 表示支持带版本的操作者请求 `reviewMarkers`。请求只接受工程标识、已保存版本和可选的 `acknowledgeMissingAudio: true`。`studioMarkerIssue` 和 `studioMarkerNeedsConfirmation` 让导出预检与 Host 对待复核状态和音轨缺失采用相同规则。仅 Host 读取原始麦克风文件。
+
+第二版时间线可选用 `captionStyle` 设置字幕主题、字号、位置和逐字强调，用 `dismissedTranscript` 记录已排除的建议。缺省时保持旧时间线行为。`StudioSpeech.words` 使用源时间毫秒，区间含起点、不含终点。预览与导出共用字幕计划，校验文字对齐后将分页和强调映射到输出帧。按转写剪辑保留原始素材，复用时间线的效果变换。
+
 工作室的录制和时间线支持 30、60 和 120 帧/秒。可选字段 `capabilities.fps120` 表示支持 120 帧/秒。所选帧率是目标值，实际帧率受显示器刷新率、摄像头出帧和编码能力限制。
+
+编辑器和渲染器共用 `src/studio-output.ts` 的 `studioOutputPlan`。`timeline.fps` 仍表示编辑和 MP4 帧率。GIF 按每秒 12 帧输出，按累计时间量化到百分之一秒。`capabilities.output` 列出格式、分辨率、画质、GIF 尺寸和每秒像素上限。`studioOutputIssue` 根据当前 Host 能力和独立协商的 `fps120` 检查选项。旧工程省略 `timeline.output`。其可选字段为 `resolution`（`720p`、`1080p`、`4k`）、`quality`（`compact`、`balanced`、`high`）和 `gifSize`（长边 480 或 800 像素）。切换格式会保留另一种格式的设置。
 
 可选字段 `capabilities.pointingHand` 提供当前会话的 Host 标准手形 PNG 和归一化热点。`studioHandFrame` 计算透明留白，使预览和导出的指尖对齐。
 
@@ -219,15 +231,41 @@ Host 和草稿预览共用 `src/studio-pointer.ts` 的事件解析、片段遮�
 
 Host 声明 `controlsExclusion` 后，工作室客户端才会发送 `controlsWindowId`。可选能力 `cameraCutout` 允许录制时为人像轨指定同名标记，未指定时保留画中画布局。Host 声明 `cameraMp4` 时，客户端可发送 MP4 封装的 H.264 人像轨。旧版 Host 仍接收 WebM。
 
-视频工作室在 `src/studio.ts` 验证源片段、布局和请求。源时间使用毫秒和左闭右开区间。缩放按片段相对输出时间计算。使用 `studioSourceAt` 反查素材时间，用 `studioTimelineValid` 检查工程引用。
+`capabilities.captureOperations` 允许本地操作者为 `start` 和带暂停版本号的 `resume` 指定 UUID 格式的 `operationId`。`studioCaptureLookup` 生成携带原请求的只读 `get`。`studioCaptureMatches` 核对返回的标识和活动会话。停录可绑定该 `sessionId`。区域录制在关闭光标效果时也携带 `inputSource`，显示器尺寸变化后需重新框选。
 
-预览与渲染共用视频工作室的构图、背景和连续运镜参数。可选的焦点终点坐标用于在运镜区间内平移。
+实测单文件的相机视频时长由 `StudioTake.cameraDurationMs` 记录，单位为毫秒。`studioCameraRange` 根据偏移与已知时长求出与剪辑的交集。`studioCameraCoverage` 按原始屏幕时间返回可用和缺失区间。旧工程没有时长和分片回执时保留原布局。
+
+同时支持 `captureControlGuard` 与 `captureOperations` 时，桌面端可在新开录或续录请求中携带 `guardControls: true`。桌面端接管活动会话后，仅原操作者可在匹配的录制查询中加入 `confirmSessionId`。普通查询不会确认控制权。与旧版交互时省略这两个字段。
+
+可选能力 `cameraAbandon` 为没有可读屏幕的中断上传提供独立的 `abandon` 命令。回执用上传标识定位已放弃的段，避免续录复用段号产生歧义。已有可读屏幕时仍使用绑定录制段的 `cancel` 命令。
+
+`StudioProject.version` 标识已保存的工程版本。`capabilities.timelineV2` 用于协商独立效果、混音和输出设置的支持情况。独立效果使用 `timeline.schemaVersion: 2` 和必填的 `effects` 数组，取代片段内的 `clip.zoom` 与 `clip.masks`。即使片段沿用旧格式，加入混音或输出设置后也可能需要兼容的读取端。详见 [Host 升级规则](../../apps/host/README.zh-CN.md#视频工作室)。
+
+临时画面计划把定时遮盖扩展到与之相交的源帧，包括跨相邻切点持续显示的画面。保存的效果时间和独立回放的素材副本保持不变。
+
+`studioTimelineV2` 在内存中把旧运镜的片段内输出时间换算为源毫秒数，将原有遮罩转为整段效果。旧运镜仍是片段内唯一启用的镜头时，预览和导出都从该片段分到的第一帧开始计时。位于两帧之间的切点保留原始素材位置。同一片段内的多个镜头和跨片段的运镜共用时间线时钟。每个效果都有独立 ID，包含一个或多个 `parts`。每个部分由 `clipId` 和左闭右开的源区间 `[fromMs, toMs)` 标识。切点归右侧片段。同一素材上源时间连续的相邻部分可共用一次运镜。`studioTimelineEdit` 将效果范围与保留片段求交，随片段延长 `extent: "clip"` 遮罩，并给不连续的副本分配新 ID。变速改变效果在成片上的时长。`studioSourceAt` 反查素材时间，`studioTimelineValid` 检查素材引用和总时长。
+
+转换按片段标识生成效果标识，删除其他片段时保留原有锁定关系。两个可选字段延续旧版切点处的运镜计算。`legacyOverrunMs` 保留运镜结束位置的舍入差值。旧运镜从片段末尾开始时，`legacyZoomEnd` 记录终点焦点。裁掉相应边界时清除该提示。两个字段都不会延长遮罩。
+
+`StudioTimeline` 拒绝新旧格式混用、未知效果类型、重复 ID、无效引用、相互重叠的运镜和超过 32 个同时生效的遮罩。禁用的运镜仍占用原有区间。`studioFrameAt` 根据编辑时间计算构图和遮挡。`studioProtectionReduced` 比较保留的源时间区间内所有不透明遮挡的覆盖并集。高亮不提供保护。`studioEffectPointer` 过滤用于指针反馈和 `studioZoomSuggestions` 的事件。每次提交替换方案时，Host 都会核验锁定状态和权限。
+
+`crop` 和 `cameraCues` 属于片段。裁剪使用归一化源坐标，输出画幅可独立设置。相机时段可以覆盖默认布局，并可设置裁剪、镜像、亮度和色温。运镜支持经典、放大镜和瞬切，可指定平移终点及 `enterMs` 和 `exitMs`。第 1 版 `StudioStyle` 仅包含允许复用的视觉设置，不含媒体引用、时间点、遮罩、设备和权限。
+
+逐字强调时，`studioCaptionWords` 核对 `StudioSpeech.words` 中的文字及源时间顺序。`studioCaptionPages` 按片段速率和可用帧数将匹配的字词映射到画面帧。无法匹配的字幕保留按句计时。第 2 版格式用 `captionStyle` 保存外观，用 `dismissedTranscript` 保存已排除的建议。`studioReviewTranscript` 在删减或变速前根据当前剪辑重新核验建议。
+
+`studioAudioPlan` 先选麦克风或内嵌声，再选来源不同的系统声或应用声。`legacy` 模式下，有主声源时第二路乘以 0.24。`equal` 模式下两路增益系数均为 1，`custom` 使用 −60 至 +12 dB 的绝对增益。静音独立控制。背景声和最多 32 段互不重叠的旁白使用成片时间和素材库中的源偏移。`studioReplaceVoiceover` 保留已确认区间两侧的原有旁白。`studioMixDynamics` 按整条时间线决定是否开启噪声门与人声避让。空缺区间送入静音，上一段人声仍能压低下一段刚开始的背景声。
+
+若补录切点落在现有淡入或淡出区间内，`fadeInRamp` 或 `fadeOutRamp` 会记录原时长和偏移。对应的淡变长度须与该区间内保留的部分一致。这些可选字段保证多次补录后仍保留原音量曲线。导入新音频前用 `studioCanReplaceVoiceover` 检查容量。
+
+`studioOutputPlan` 按各片段累计时长计算帧边界，并标出取整后不足一帧的片段。画布尺寸、帧数和质量档位用于估算体积。`StudioDelivery` 记录某一版本最终文件的实测参数。
 
 内置背景的曲线和色彩定义位于 `src/studio-art.ts`。鼠标外观、平滑和静止隐藏均为可选时间线字段。未设置这些字段的旧时间线保留原有行为。
 
 ## 配置契约
 
 `settings.ts` 定义显式偏好键、范围、取值和目标消息契约。新增可写键时同时声明设置项和校验规则。`configuration.ts` 定义会话、启动及资源库的受限视图，禁止包含凭据内容和原生指令正文。
+
+`general.workbenchView` 作用于当前设备，默认使用对话。旧键 `general.mobileWorkbenchView` 仍接受 `threads` 和 `worktrees`，读取时返回当前设备实际使用的视图。
 
 操作者视图 `SessionIdentity` 和 `LibraryConsumers` 分别区分候选账号与已有租约、采用记录与未来分配。`PluginImpact` 携带不透明的复核版本。`McpHealthReport` 分别表示已观测工具和启用的子集，未知的启用清单可为 `null`。可选字段 `LibraryEntry.serverRedacted` 标记受保护连接设置的只读摘要。`McpLoginStatus` 只包含流程 ID、状态与过期时间。
 

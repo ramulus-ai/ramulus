@@ -102,6 +102,8 @@ Nightly 读取偏好和条件写入时会固定所选 Host。带 `baseRevision` 
 
 `getUsageQuotas` 用于读取单个 Host 的账号与订阅用量详情。Workbench 按 Host 与授权上下文将该列表缓存 30 秒，并在执行器、Profile 或 Vault 事件到达时使其失效。
 
+`getUsageSummary({ includeQuotas: false })` 请求汇总时无需等待账号探测。旧版 Host 仍可能返回额度。收到带用量的轮次结束事件时，客户端会将该 Host 各时间范围和来源的缓存汇总标记为过期。
+
 本包本身不执行授权写入操作。
 
 Workspace 文件索引失效事件可能携带发生变更的 Workspace 相对路径。文件树会定向刷新受影响的目录列表；当文件监听器确认文件不存在或回报其大小时，持有匹配列表行的订阅方可复用这些行。不带路径范围的文件系统事件则会请求全 Workspace 重新校验。
@@ -227,6 +229,8 @@ Changes 以 `HostState.changesByWorkspace` 投影。Host 存储按 Workspace 去
 
 Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通知与缓存记忆。单个 Companion 的变化不会影响同一 Host 上其他 Companion 的作用域投影。树订阅者还会收到共享默认配置，以及图视图和权限视图所需的记录。
 
+同一 Host 和授权范围内，针对同一伙伴记忆概览的并发读取会共用一个请求。若读取期间收到更新，SDK 会核对版本与近期记录后再写入缓存。归档变化即使没有改变当前记忆的版本，也会触发视图更新。
+
 同一伙伴的轮次、Worker 和权限读取会复用并发请求。迟到的 HTTP 响应不会覆盖较新的事件。排队追问和后台事件不会替换正在运行的聊天状态。发送成功后立即清除持久化重试记录。正在查看的会话可在内存中保留一份只读的已发气泡，最多等待匹配消息 1.5 秒。未收到对应事件时，会按会话恢复流程重新读取。
 
 当 SDK 无法取得匹配回执时，`CommandOutcomeUnknownError` 会附带原始 `commandId`。确定性的执行前拒绝（`400`、`401`、`403`、`404`、`409`、`413`、`422`、`429`）直接以 `HostRequestError` 抛出，其中 `401` / `host_identity_*` 失败会使存储失效并清空对应作用域缓存。请将命令 ID 与原始输入一并保留：使用 `getReceipt()` 或目录层按来源隔离的恢复 API 查询该回执而不重新执行命令；若要显式重发，必须使用原始权限、命令 ID 与负载。若匹配回执的 `error.code` 为 `outcome_unknown`，则说明原生 Agent 副作用仍未确定。
@@ -279,13 +283,27 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 ## 视频工作室
 
-工作室请求和摄像头上传都带有 `fps120=1`，以便响应保留工程的 120 帧/秒设置。仅在 Host 返回 `capabilities.fps120` 时提供 120 帧/秒选项。旧版 Host 仍可使用原有的 30 和 60 帧/秒选项。
+仅在 Host 声明 `timelineV2` 和 `markerReview` 时提供 `reviewMarkers`。使用已保存的工程标识和版本。音轨有缺失时，只有操作者核对过画面后才能发送 `acknowledgeMissingAudio: true`。如果响应丢失，用 `get` 读取工程状态。复核在本机执行，不生成导出文件。
 
-SDK 在工作室请求和摄像头上传时协商可选的 `cursorEffects` 响应格式。提供高级指针编辑前先检查 `result.capabilities.cursorEffects`。旧版 Host 仍可处理不含新增字段的请求。
+使用 `client.studio(workspaceId, request, signal)` 操作本地工程。Host 目录会检查工作区、录制目标和可选 Agent 是否属于同一 Host。工作室请求和单文件人像上传都协商 `timelineV2=1`、`cursorEffects=1`、`fps120=1` 和 `shortcutHints=1`。切换 Host 后应重新读取响应中的 `capabilities`。这些标记仅表明客户端能读取哪些内容，不授予访问权限。
 
-使用 `client.studio(workspaceId, request, signal)` 操作本地工程，使用 `client.studioCamera` 附加独立的 WebM 人像轨。目录把工作区、录制目标和可选 Agent 解析到同一 Host。响应丢失时先读取工程再重试。使用 `studioAssets`、`studioImportAsset` 和 `studioDeleteAsset` 管理 Host 级 Studio 素材库。文件预览票据同时读取工作区源媒体和受限的 `.ramulus-studio/...` 自动生成媒体。
+发送独立效果、混音或高级输出设置前先检查 `timelineV2`。通过 `output` 查询支持的格式、尺寸和质量档位。高级指针编辑和 120 帧/秒分别要求 `cursorEffects` 和 `fps120`。缺少 `separateCursorTargets` 时，只有 `cursorEvents` 为真才可使用原有的窗口模式。空列表表示所有目标均无法单独录制指针。`shortcutHints` 控制快捷键提示的采集，`shortcutDisplay` 控制显示。指定麦克风名称前要检查 `microphoneSelection`。
 
-通过 `client.studioWallpaper(workspaceId, projectId, file, signal)` 上传选定的位图，结果包含受限的 Studio 媒体路径。
+当 `capabilities.pictureWindows` 为真时，本地操作员可以提交工程标识、版本、录制段标识和源时间毫秒值，请求 `pictureWindows`。返回的源帧边界仅用于预览。渲染响应丢失时按原操作查询。回执标识编辑版本，匹配的工程可携带随后一个版本的已核验成片。
+
+通过 `get` 读取完整工程，将其 `id` 和 `version` 传给只读的 `suggest` 获取运镜候选。`save` 和 `render` 需提交完整时间线及基准版本。若减少遮挡覆盖，操作者需通过 `reviewEdit` 复核本次时间线并提交对应的 `reviewId`。每次新写入使用新的 `operationId`。响应丢失时先读取 `lastOperation`、状态、版本和 `outputs.delivery`，再决定是否重试。操作标识无法匹配时，结果仍未确定。版本冲突和旧客户端的处理见 [Host 规则](../../apps/host/README.zh-CN.md#视频工作室)。
+
+当 Host 返回 `capabilities.captureOperations` 时，为 `operationId` 生成新 UUID，并保存完整的 `start` 或带版本的 `resume` 请求。回执丢失时，SDK 自动查询一次原操作。收到 `outcome_unknown` 或调用方已取消时，由同一操作者在同一 Host 上查询 `studioCaptureLookup(input)`。禁止重放设备请求。停录需绑定核实过的工程和 `sessionId`。旧 Host 需要操作者选择工程。
+
+启用 `guardControls` 前同时核对 `captureControlGuard` 和 `captureOperations`。自动查回结果时保护仍然有效。只有桌面桥接确认接管后，才在同一查询中加入活动会话的 `confirmSessionId`。确认可以重试，初始 15 秒期限不会延长。
+
+本地人像分片上传要求同时支持 `capabilities.cameraChunks` 和 `client.studioCameraChunks`。请求 `capture.cameraChunks` 后，使用返回的 `cameraUpload` 依次执行 `init`、`append`、`status` 和 `finalize`。只有 `append` 携带二进制请求体。SDK 核对声明的长度、工程和上传 ID。重传前先比对 `received` 和 `missing`。仅保留从头连续的部分或放弃待处理的人像轨，都需要针对当前录制段及版本明确选择。`client.studioCamera` 仍用于单文件上传，支持 WebM，具备 `cameraMp4` 时也支持 MP4。
+
+若中断段没有可读屏幕，先用 `get` 重试恢复。仅当支持 `capabilities.cameraAbandon` 且操作者已明确确认时才可请求 `abandon`。发送当前的 `id`、`version`、`uploadId`、`sessionId`，并将确认时的 `status.bytes` 作为 `confirmedBytes`。版本变化或新增已确认分片时须重新核对。若回执丢失，先查该次上传的 `status` 再决定下一步。
+
+为辅助轨调用 `createFileStreamTicket` 时传入 `{ studioTrack: true, signal }`。支持此选项的 Host 对仅指定起点的 HTTP 范围每次最多返回 2 MiB，方便其他轨道启动。此选项不影响下载。
+
+`studioAssets`、`studioImportAsset` 和 `studioDeleteAsset` 管理 Host 级素材库，包含用户音频。`client.studioWallpaper(workspaceId, projectId, file, signal)` 导入选定的位图并返回工程路径。文件预览票据支持工作区相对路径的源文件和受限的 `.ramulus-studio/...` 媒体。
 
 ## 设置与配置读取
 

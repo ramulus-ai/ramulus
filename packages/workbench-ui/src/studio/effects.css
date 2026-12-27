@@ -1,0 +1,253 @@
+.vse-protected {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  visibility: hidden;
+  pointer-events: none;
+}
+.vse-effect-heading,
+.vse-effect-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.45;
+}
+.vse-effect-notice {
+  padding-inline: var(--space-3) var(--space-1);
+  color: var(--text);
+  background: var(--raised);
+  border-radius: var(--radius-control);
+  box-shadow: var(--vse-lift);
+  font-size: var(--text-meta);
+  max-height: 20cqh;
+  overflow: auto;
+}
+.vse-effect-notice .ibtn,
+.vse-effect-heading .ibtn {
+  flex: none;
+}
+.vse-effect-heading strong {
+  font-weight: var(--weight-medium);
+  text-align: center;
+  text-wrap: balance;
+}
+.vse-pair {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(92px, 100%), 1fr));
+  gap: var(--space-2);
+}
+.vse .vse-number {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  font-size: var(--text-meta);
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+.vse-content > .vse-number {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  margin-block-end: var(--space-3);
+}
+.vse .vse-number .input {
+  min-width: 0;
+  width: 100%;
+  border-radius: var(--radius-pill);
+  padding-inline: var(--space-2);
+  font-size: var(--text-meta);
+  color: var(--text);
+}
+.vse-number [role="alert"] {
+  color: var(--status-error);
+  grid-column: 1 / -1;
+}
+.vse-effect-list {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+  max-height: 16rem;
+  overflow: auto;
+  padding: var(--space-1);
+  overscroll-behavior: contain;
+}
+.vse-effect-list .btn {
+  min-width: 0;
+  height: auto;
+  white-space: normal;
+  justify-content: start;
+  flex-wrap: wrap;
+  padding: var(--space-2) var(--space-3);
+  font-variant-numeric: tabular-nums;
+}
+.vse-effect-list .btn[aria-pressed="true"] {
+  background: var(--chrome-selection);
+  box-shadow: inset 0 0 0 1px var(--brand-accent);
+}
+.vse-effect-list time {
+  color: var(--secondary);
+}
+.vse[data-effects="true"] .vse-timeline {
+  max-height: 35cqh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  grid-auto-rows: max-content;
+}
+.vse[data-effects="true"] .vse-lane-mask {
+  --hue: var(--status-accepted);
+  height: calc(var(--rows) * var(--lane));
+}
+.vse-effect-row {
+  height: var(--lane);
+  position: relative;
+  touch-action: none;
+}
+.vse-lane-zoom .vse-effect-row {
+  height: 100%;
+  touch-action: pan-x;
+}
+.vse-effect-row .vse-track[data-kind="highlight"] {
+  --hue: var(--status-attention);
+}
+.vse-effect-row .vse-track[data-disabled="true"] {
+  background: var(--vse-fill);
+  border: 1px dashed var(--secondary);
+  color: var(--secondary);
+}
+.vse-surface[data-drag="mask"][data-range="false"] .vse-lane-mask .vse-track[aria-pressed="true"],
+.vse-surface[data-drag="mask"][data-range="true"] .vse-lane-mask::after,
+.vse-mask-range {
+  left: var(--drag-from, var(--from));
+  width: var(--drag-length, var(--length));
+  box-shadow: var(--elevation-overlay);
+}
+.vse-surface[data-drag="mask"][data-range="true"] .vse-lane-mask::after,
+.vse-mask-range {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  pointer-events: none;
+  background: color-mix(in oklab, var(--hue) 15%, transparent);
+  border: 1px dashed var(--hue);
+  border-radius: var(--radius-nav);
+  z-index: 2;
+}
+.vse .vse-box-editor {
+  touch-action: none;
+}
+.vse-box {
+  position: absolute;
+  box-shadow:
+    0 0 0 1px var(--button-text),
+    0 0 0 3px var(--brand-accent);
+  cursor: move;
+}
+.vse-box[data-cover="true"] {
+  background: black;
+}
+.vse-box i {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  transform: translate(-50%, -50%);
+  touch-action: none;
+}
+.vse-box i::before {
+  content: "";
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-round);
+  background: var(--raised);
+  box-shadow: 0 0 0 2px var(--brand-accent);
+}
+.vse-plain {
+  position: absolute;
+  inset: var(--space-1) auto auto;
+  background: var(--raised);
+  border-radius: var(--radius-pill);
+  padding: var(--space-1) var(--space-3);
+  pointer-events: none;
+}
+.vse[data-effects="true"] .vse-guide time {
+  white-space: nowrap;
+}
+@media (pointer: coarse) {
+  .vse[data-effects="true"] .vse-timeline {
+    --ruler: 44px;
+    --lane: 44px;
+    --video: 44px;
+  }
+  .vse[data-effects="true"] :is(.vse-content .btn, .vse-number .input, .vse-options .seg button) {
+    min-height: 44px;
+  }
+  .vse .vse-box i {
+    width: 44px;
+    height: 44px;
+  }
+  .vse-box i::before {
+    width: 11px;
+    height: 11px;
+  }
+  .vse[data-effects="true"] .vse-track i[data-part] {
+    width: min(44px, 30%);
+  }
+}
+/* A short touch editor fits the ruler and at most three 44px lanes.
+   Keep the source available while editing a camera track or captions. */
+@media (pointer: coarse) {
+  @container edit (width >= 720px) and (460px <= height < 720px) {
+    .vse[data-effects="true"]
+      .vse-timeline:is([data-lane="camera"], [data-lane="caption"])
+      :is(.vse-lane-zoom, .vse-lane-mask),
+    .vse[data-effects="true"] .vse-timeline:not([data-lane="camera"]) .vse-lane-camera,
+    .vse[data-effects="true"] .vse-timeline:not([data-lane="caption"]) .vse-lane-caption {
+      display: none;
+    }
+  }
+}
+
+/* Leave the player and transport in view on phones and short landscape displays.
+   The tool rail changes the focused track without changing the playhead. */
+@container edit (width < 720px) or (height < 460px) {
+  .vse[data-effects="true"] .vse-timeline {
+    max-height: max(calc(var(--ruler) + var(--video) + var(--space-3)), 24cqh);
+    padding-block: 0;
+  }
+  .vse[data-effects="true"] .vse-timeline:not([data-lane="clip"]) .vse-lane-clip,
+  .vse[data-effects="true"] .vse-timeline:not([data-lane="zoom"]) .vse-lane-zoom,
+  .vse[data-effects="true"] .vse-timeline:not([data-lane="mask"]) .vse-lane-mask,
+  .vse[data-effects="true"] .vse-timeline:not([data-lane="camera"]) .vse-lane-camera,
+  .vse[data-effects="true"] .vse-timeline:not([data-lane="caption"]) .vse-lane-caption {
+    display: none;
+  }
+  .vse[data-effects="true"] .vse-time-scale {
+    top: 0;
+  }
+}
+@container edit (width < 720px) and (height >= 500px) {
+  .vse[data-effects="true"] .vse-grid[data-collapsed="false"][data-clean="false"] .vse-work {
+    grid-template-rows: minmax(0, 1fr) auto clamp(120px, 26cqh, 280px);
+  }
+  .vse[data-effects="true"] .vse-inspector {
+    position: static;
+    max-height: none;
+    grid-area: 3 / 1;
+    box-shadow: none;
+  }
+}
+@container edit (height < 500px) and (width < 720px) {
+  .vse[data-effects="true"] .vse-inspector {
+    inset: 0 0 auto auto;
+    width: min(60%, var(--vse-inspector));
+    max-height: calc(100% - var(--vse-size) - var(--space-3));
+    background: var(--raised);
+  }
+  .vse[data-effects="true"] .vse-grid[data-collapsed="false"] .vse-player {
+    margin-right: min(60%, var(--vse-inspector));
+  }
+}

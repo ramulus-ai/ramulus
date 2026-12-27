@@ -36,6 +36,8 @@ Key capabilities available to both Workbench UI and `ramulus browser` CLI:
   - Instant **Emergency Stop** and **Human Handoff** resume strictly reserved for human operators.
   - MP4 session recording for auditable GUI automation verification.
 
+For a narrated walkthrough, open [Video Studio](video-studio.md) in a local workspace. The operator can select a recording area, microphone and camera, add timed covers over private fields and review the exported file. Choose **Record** in Studio to start setup. Live control and recording have separate controls.
+
 ### Upstream Attribution
 
 The cross-platform Rust driver under `native/computer/` originates as an independent MIT-licensed fork of [`trycua/cua`](https://github.com/trycua/cua) (`libs/cua-driver/rust`, Copyright (c) 2025 Cua AI, Inc.) and builds Ramulus's streaming, control, and Workbench layers on top. Full upstream MIT copyright notices are preserved in [`THIRD_PARTY_NOTICES.md`](https://github.com/ramulus-ai/ramulus/blob/main/THIRD_PARTY_NOTICES.md). Ramulus is an independent open-source project and is not affiliated with or endorsed by Cua AI, Inc.

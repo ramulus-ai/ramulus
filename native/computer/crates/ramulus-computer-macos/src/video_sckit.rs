@@ -148,6 +148,18 @@ pub fn supports_studio_recording() -> bool {
         && AnyClass::get(c"SCStreamConfiguration").is_some_and(|config| config.responds_to(sel!(setCaptureMicrophone:)))
 }
 
+/// Non-prompting preflight only. The recorder repeats these checks for the
+/// selected surface and throughout the take, independently of daemon.hello.
+pub fn studio_inputs() -> (Vec<String>, bool) {
+    if !supports_studio_recording() || !crate::permissions::current_status().all_granted() {
+        return (Vec::new(), false);
+    }
+    (
+        vec!["window".into(), "display".into(), "region".into()],
+        studio::shortcut_access(),
+    )
+}
+
 pub struct SckitVideoBackendFactory;
 
 impl VideoBackendFactory for SckitVideoBackendFactory {

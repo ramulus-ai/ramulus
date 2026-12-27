@@ -36,7 +36,7 @@ import {
   type RailPresetId,
   useUi,
 } from "../state/ui-store.ts";
-import { chooseWorkbenchView } from "../state/workbench-view.ts";
+import { chooseWorkbenchView, savedWorkbenchView } from "../state/workbench-view.ts";
 import { glassPatch, glassPreset } from "../theme-chrome.ts";
 import { transitionThemePrefs } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -46,6 +46,7 @@ import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { StageTranslucencySlider } from "../ui/StageTranslucencySlider.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
+import { useColorInput } from "../ui/use-color-input.ts";
 import { CustomThemesSection } from "./CustomThemeStudio.tsx";
 import { PageHead, Row, Seg, SetSection } from "./controls.tsx";
 import { DesktopSettingsSection } from "./DesktopSettingsSection.tsx";
@@ -70,6 +71,26 @@ function useAppearancePrefs(): [AppearancePrefs, (p: Partial<Prefs>) => void] {
     }),
   );
   return [prefs, (p) => api.ui.getState().set((s) => ({ prefs: { ...s.prefs, ...p } }))];
+}
+
+function CustomAccentPicker({ color, onCommit }: { color: string | null; onCommit: (hex: string) => void }) {
+  const t = useT();
+  const initial = color ?? "#276952";
+  const picker = useColorInput(initial, onCommit);
+  const custom = color !== null || picker.value !== initial;
+  const active = custom && !ACCENT_SWATCHES.some((s) => s.hex === picker.value);
+  return (
+    <label className="accent-custom-pick" data-tip={t("set.appearance.accentCustom")}>
+      <input {...picker} aria-label={t("set.appearance.accentCustom")} />
+      <span
+        className={`accent-swatch is-custom${active ? " is-active" : ""}`}
+        style={custom ? { backgroundColor: picker.value } : undefined}
+        aria-hidden="true"
+      >
+        <Icon name="plus" cls="xs" />
+      </span>
+    </label>
+  );
 }
 
 function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; defaultOpacity: number }) {
@@ -167,7 +188,6 @@ export function General() {
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const showTouchPrefs = env.formFactor !== "desktop";
   const showOpenMode = env.formFactor !== "phone";
-  const tier = useFormTier();
   const mac = isMacPlatform();
 
   return (
@@ -249,12 +269,12 @@ export function General() {
         <Row setting="wb.view" title={t("wb.view")}>
           <Seg
             label={t("wb.view")}
-            value={tier === "mobile" ? prefs.mobileWorkbenchView : (prefs.workbenchView ?? "worktrees")}
+            value={savedWorkbenchView(prefs)}
             options={[
               ["threads", t("wb.view.threads")],
               ["worktrees", t("wb.view.worktrees")],
             ]}
-            onChange={(view) => chooseWorkbenchView(api.ui, view, tier === "mobile")}
+            onChange={(view) => chooseWorkbenchView(api.ui, view)}
           />
         </Row>
         <Row setting="set.general.tabRows" title={t("set.general.tabRows")} sub={t("set.general.tabRowsSub")}>
@@ -323,6 +343,23 @@ export function General() {
       <WorktreeDiscoverySection />
 
       <SetSection setting="set.general.conversation" title={t("set.general.conversation")}>
+        <Row
+          setting="set.general.collapseCompletedWork"
+          title={t("set.general.collapseCompletedWork")}
+          sub={t("set.general.collapseCompletedWorkSub")}
+        >
+          <button
+            type="button"
+            className="switch"
+            role="switch"
+            aria-checked={prefs.collapseCompletedWork}
+            aria-label={t("set.general.collapseCompletedWork")}
+            onClick={() => {
+              set({ collapseCompletedWork: !prefs.collapseCompletedWork });
+              triggerHaptic(api.platform, api.ui, "selection");
+            }}
+          />
+        </Row>
         <Row
           setting="set.general.closeTabsOnArchive"
           title={t("set.general.closeTabsOnArchive")}
@@ -637,7 +674,7 @@ export function Appearance() {
                     aria-pressed={active}
                     data-tip={sw.hex === null ? t("set.appearance.accentDefault") : sw.hex}
                     aria-label={sw.hex === null ? t("set.appearance.accentDefault") : sw.id}
-                    onClick={() => set({ accentColor: sw.hex })}
+                    onClick={() => !active && set({ accentColor: sw.hex })}
                   >
                     {sw.hex === null ? (
                       <Icon name="palette" cls="xs" />
@@ -647,23 +684,7 @@ export function Appearance() {
                   </button>
                 );
               })}
-              <label className="accent-custom-pick" data-tip={t("set.appearance.accentCustom")}>
-                <input
-                  type="color"
-                  aria-label={t("set.appearance.accentCustom")}
-                  value={prefs.accentColor ?? "#276952"}
-                  onChange={(e) => set({ accentColor: e.target.value })}
-                />
-                <span
-                  className={`accent-swatch is-custom${
-                    prefs.accentColor && !ACCENT_SWATCHES.some((s) => s.hex === prefs.accentColor) ? " is-active" : ""
-                  }`}
-                  style={prefs.accentColor ? { backgroundColor: prefs.accentColor } : undefined}
-                  aria-hidden="true"
-                >
-                  <Icon name="plus" cls="xs" />
-                </span>
-              </label>
+              <CustomAccentPicker color={prefs.accentColor} onCommit={(accentColor) => set({ accentColor })} />
             </fieldset>
           </Row>
         ) : null}

@@ -56,9 +56,15 @@ export function pickerListeners(main: HTMLElement) {
       required(target.querySelector("b")).textContent = headline;
       const agent = s.agents.find((a) => a.id === s.agentId);
       required(target.querySelector("small")).textContent = [
+        s.camera && s.cameraLimited
+          ? cn
+            ? "人像每段限 248 MiB，请分段暂停"
+            : "Camera 248 MiB · Pause between takes"
+          : "",
         selection ? `${width} × ${height}` : "",
         `${s.fps} fps`,
         s.canCursor && s.separateCursor ? (cn ? "独立指针" : "Cursor") : "",
+        s.canShortcuts && s.shortcutHints ? s.shortcutLabel : "",
         s.workspace,
         agent ? "Codex" : "",
       ]
@@ -151,13 +157,7 @@ export function pickerListeners(main: HTMLElement) {
     const cursor = button("cursor");
     cursor.disabled ||= !s.canCursor;
     cursor.setAttribute("aria-pressed", String(!!s.canCursor && s.separateCursor));
-    cursor.title = s.canCursor
-      ? cn
-        ? "单独录制指针与点击"
-        : "Editable cursor and clicks"
-      : cn
-        ? "单独录制指针需要受支持的窗口"
-        : "Editable cursor requires a supported window";
+    cursor.title = s.cursorDescription || (cn ? "单独录制指针与点击" : "Editable cursor and clicks");
     const sound = button("system");
     sound.disabled = s.pending || counting;
     const mode = s.applicationAudio

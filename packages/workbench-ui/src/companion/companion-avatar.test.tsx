@@ -3,7 +3,7 @@
 // 4-tier Custom Avatar rendering (still, stickers, spritesheet, layered_svg),
 // and LookStudio + CustomAvatarWorkshop interactive workflows.
 import { createHostStore } from "@ramulus/client";
-import { encodeCompanionShareCode, LEGACY_8X11_SPRITESHEET_SPEC } from "@ramulus/companion";
+import { COMPANION_ACCESSORIES, encodeCompanionShareCode, LEGACY_8X11_SPRITESHEET_SPEC } from "@ramulus/companion";
 import { type CompanionAppearance, type CompanionCustomAvatar, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -181,6 +181,19 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
     expect(container.querySelector(".companion-acc-bandaid")).not.toBeNull();
   });
 
+  it("keeps only the paints used by a thumbnail, including shared accessory gradients", () => {
+    const { container, rerender } = render(<CompanionAvatar appearance={DEFAULT_COMPANION_APPEARANCE} size={24} />);
+    for (const accessoryIds of [...COMPANION_ACCESSORIES.map(({ id }) => [id]), ["crown", "flower", "star"]]) {
+      rerender(<CompanionAvatar appearance={{ ...DEFAULT_COMPANION_APPEARANCE, accessoryIds }} size={24} />);
+      const ids = Array.from(container.querySelectorAll('[id*="-acc-"]'), (el) => el.id);
+      const refs = Array.from(container.querySelectorAll("[fill], [stroke]")).flatMap((el) =>
+        ["fill", "stroke"].flatMap((attr) => el.getAttribute(attr)?.match(/^url\(#(.+-acc-.+)\)$/)?.[1] ?? []),
+      );
+      expect(ids.sort()).toEqual([...new Set(refs)].sort());
+      expect(container.querySelector('[id$="-shadow"]')).toBeNull();
+    }
+  });
+
   it("uses compact single-SVG rendering in calm mode and renders HTML overlays per pose", () => {
     const { container, rerender } = render(
       <CompanionAvatar appearance={DEFAULT_COMPANION_APPEARANCE} state="idle" motion="calm" size={32} />,
@@ -290,6 +303,29 @@ describe("Multi-layer GPU CompanionAvatar puppet engine", () => {
 });
 
 describe("LookStudio & CustomAvatarWorkshop interactive workflows", () => {
+  it("previews eye and accent colors without sending intermediate samples to the Host", async () => {
+    const { host } = mountLookStudio();
+    fireEvent.click(await screen.findByText("精调配色与神态"));
+    const command = vi.spyOn(host, "command");
+    const edits = () => command.mock.calls.filter(([kind]) => kind === "companion.configure");
+    for (const [label, field, value] of [
+      ["点缀色", "customAccentColor", "#683375"],
+      ["瞳色", "customEyeColor", "#1b4728"],
+    ] as const) {
+      const picker = screen.getByLabelText(label) as HTMLInputElement;
+      const before = edits().length;
+      fireEvent.input(picker, { target: { value: "#456763" } });
+      fireEvent.input(picker, { target: { value } });
+      expect(picker.value).toBe(value);
+      expect(edits()).toHaveLength(before);
+      fireEvent.change(picker);
+      await waitFor(() =>
+        expect(host.getState().companionConfigs?.["companion-ramulus"]?.appearance[field]).toBe(value),
+      );
+      expect(edits()).toHaveLength(before + 1);
+    }
+  });
+
   it("starts with the isolated subject and applies each preset frame through the Host configuration", async () => {
     const { host } = mountLookStudio("en");
     const subject = await screen.findByRole("button", { name: "Isolate subject" });

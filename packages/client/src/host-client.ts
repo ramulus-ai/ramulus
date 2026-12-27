@@ -316,13 +316,18 @@ import {
   type StreamProfile,
   StudioAsset,
   StudioAssetList,
+  StudioCameraCommand,
+  StudioCameraConfirmation,
   type StudioRequest,
   StudioResult,
+  StudioTimeline,
   SuitePackage,
   SuitePreview,
   SystemDoctorReport,
   SystemDoctorRoutes,
   studioAssetsRoute,
+  studioCaptureLookup,
+  studioCaptureMatches,
   studioRoute,
   type TailscaleServeEnableInput,
   TerminalBuffer,
@@ -1765,6 +1770,12 @@ export interface HostClient {
   studioImportAsset(workspaceId: string, file: Blob, name: string, signal?: AbortSignal): Promise<StudioAsset>;
   studioDeleteAsset(workspaceId: string, assetId: string, signal?: AbortSignal): Promise<void>;
   studioWallpaper(workspaceId: string, projectId: string, file: Blob, signal?: AbortSignal): Promise<{ path: string }>;
+  studioCameraChunks?(
+    workspaceId: string,
+    input: StudioCameraCommand,
+    data?: Blob,
+    signal?: AbortSignal,
+  ): Promise<StudioCameraConfirmation>;
   studioCamera(
     workspaceId: string,
     id: string,
@@ -1810,7 +1821,7 @@ export interface HostClient {
   createFileStreamTicket?(
     workspaceId: string,
     path: string,
-    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean },
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean; studioTrack?: boolean },
   ): Promise<ResolvedMediaStream | null>;
   readFilePreviewRange?(
     workspaceId: string,
@@ -4934,6 +4945,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const qs = new URLSearchParams();
         if (query.range) qs.set("range", query.range);
         if (query.source) qs.set("source", query.source);
+        if (query.includeQuotas === false) qs.set("includeQuotas", "0");
         if (typeof query.tzOffsetMinutes === "number" && Number.isFinite(query.tzOffsetMinutes)) {
           qs.set("tzOffset", String(Math.trunc(query.tzOffsetMinutes)));
         }
@@ -5710,13 +5722,97 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     listFiles: (ws, path, signal) => json(z.array(FileEntry), Routes.files(ws) + q(path), { signal: signal ?? null }),
     workspaceTree: (ws, signal) => jsonConditional(WorkspaceTree, Routes.workspaceTree(ws), { signal: signal ?? null }),
-    studio: (ws, input, signal) =>
-      json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1`, {
-        method: "POST",
-        body: JSON.stringify(input),
-        signal: signal ?? null,
-        timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
-      }),
+    async studio(ws, input, signal) {
+      const submit = (payload: StudioRequest) =>
+        json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1&timelineV2=1&shortcutHints=1`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+          signal: signal ?? null,
+          timeoutMs:
+            payload.action === "get" && payload.captureOperation
+              ? 5000
+              : "capture" in payload && payload.operationId
+                ? 15000
+                : BINARY_TRANSFER_TIMEOUT_MS,
+        });
+      if (input.action === "get" && input.captureOperation) {
+        const result = await submit(input);
+        if (
+          input.id === studioCaptureLookup(input.captureOperation)?.id &&
+          studioCaptureMatches(result, ws, input.captureOperation)
+        )
+          return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio capture did not match");
+      }
+      if ("capture" in input) {
+        const lookup = studioCaptureLookup(input);
+        if (!lookup) return submit(input);
+        try {
+          const result = await submit(input);
+          if (studioCaptureMatches(result, ws, input)) return result;
+        } catch (error) {
+          if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+            throw error;
+          if (signal?.aborted) throw error;
+        }
+        // The capture can already be running. Never send another start or
+        // adopt a similar project from list, even if the first lookup fails.
+        const recovered = await submit(lookup).catch(() => undefined);
+        if (recovered && studioCaptureMatches(recovered, ws, input)) return recovered;
+        throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio capture", undefined, {
+          id: lookup.id,
+          operationId: input.operationId,
+        });
+      }
+      const matches = (
+        result: StudioResult,
+        id: string,
+        { action, version, operationId }: NonNullable<Extract<StudioRequest, { action: "get" }>["operation"]>,
+      ) => {
+        const project = result.projects[0];
+        const edit = result.edit;
+        return (
+          result.projects.length === 1 &&
+          project?.id === id &&
+          project.workspaceId === ws &&
+          project.lastOperation?.id === operationId &&
+          (project.version === version + 1 ||
+            (action === "render" &&
+              project.version === version + 2 &&
+              project.outputs?.delivery?.version === project.version)) &&
+          ((!result.capabilities.editOperations && !edit) ||
+            (edit?.id === id &&
+              edit.operationId === operationId &&
+              edit.action === action &&
+              edit.baseVersion === version &&
+              edit.version === version + 1))
+        );
+      };
+      if (input.action === "get" && input.operation) {
+        const result = await submit(input);
+        if (result.capabilities.editOperations && matches(result, input.id, input.operation)) return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio operation did not match");
+      }
+      if ((input.action !== "save" && input.action !== "render") || !input.operationId) return submit(input);
+      const { id, action, version, operationId } = input;
+      const operation = { action, version, operationId };
+      const timeline = StudioTimeline.parse(input.timeline);
+      const confirmed = (result: StudioResult) =>
+        matches(result, id, operation) && JSON.stringify(result.projects[0]?.timeline) === JSON.stringify(timeline);
+      try {
+        const result = await submit({ ...input, timeline });
+        if (confirmed(result)) return result;
+      } catch (error) {
+        if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+          throw error;
+        if (signal?.aborted) throw error;
+      }
+      // Studio has its own operation record. A lost acknowledgement permits
+      // one read with the original authority, never a second submission.
+      const recovered = await submit({ action: "get", id, operation }).catch(() => undefined);
+      if (recovered?.capabilities.editOperations && confirmed(recovered)) return recovered;
+      throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio edit", undefined, { id, operation });
+    },
     studioAssets: (ws, signal) =>
       json(StudioAssetList, studioAssetsRoute(ws), { signal: signal ?? null }).then((v) => v.assets),
     studioImportAsset: (ws, file, name, signal) => {
@@ -5743,10 +5839,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       }),
+    async studioCameraChunks(ws, input, data, signal) {
+      const command = StudioCameraCommand.parse(input);
+      if (command.action === "append" ? command.part.bytes !== data?.size : data !== undefined)
+        throw new HostRequestError(400, "studio_camera_invalid", "Invalid camera payload");
+      const path = `${studioRoute(ws)}/camera/chunks`;
+      const result = await json(StudioCameraConfirmation, path, {
+        method: "POST",
+        ...(data
+          ? {
+              body: data,
+              headers: { "content-type": "application/octet-stream", "x-studio-camera": JSON.stringify(command) },
+            }
+          : { body: JSON.stringify(command) }),
+        signal: signal ?? null,
+        timeoutMs: command.action === "finalize" ? BINARY_TRANSFER_TIMEOUT_MS : LOCAL_BINARY_TRANSFER_TIMEOUT_MS,
+      });
+      if (result.id !== command.id || ("uploadId" in command && result.uploadId !== command.uploadId))
+        throw new HostRequestError(409, "studio_camera_invalid", "Unmatched camera confirmation");
+      return result;
+    },
     studioCamera: (ws, id, takeId, blob, offsetMs, signal) =>
       json(
         StudioResult,
-        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, cursorEffects: "1", fps120: "1", offsetMs: String(Math.round(offsetMs)) })}`,
+        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, cursorEffects: "1", fps120: "1", timelineV2: "1", shortcutHints: "1", offsetMs: String(Math.round(offsetMs)) })}`,
         {
           method: "POST",
           body: blob,
@@ -5941,11 +6057,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     async createFileStreamTicket(ws, path, signalOrOptions) {
       const opts = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : signalOrOptions;
-      return requestMediaTicket(
+      const ticket = await requestMediaTicket(
         Routes.filePreviewTicket(ws),
         opts?.download ? { path, download: true } : { path },
         opts?.signal,
       );
+      if (!ticket || !opts?.studioTrack || opts.download) return ticket;
+      const url = new URL(ticket.url);
+      url.searchParams.set("studioTrack", "1");
+      return { ...ticket, url: url.toString() };
     },
     async readFilePreviewRange(ws, path, range, signal) {
       const format = binaryFilePreview(path);

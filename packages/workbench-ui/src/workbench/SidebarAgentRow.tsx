@@ -16,7 +16,7 @@ import { type T, useLocale } from "../i18n.tsx";
 import { AgentMark, ExecLogo, Icon } from "../icons.tsx";
 import { agentForList } from "../model/tree.ts";
 import { useShell } from "../shell/context.ts";
-import { type AncestorGuide, buildRowRails } from "../shell/rails.ts";
+import { type AncestorGuide, buildRowRails, TREE_CAP } from "../shell/rails.ts";
 import { treeRowKeyDown } from "../shell/TreeRow.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
@@ -48,6 +48,7 @@ interface AgentRowActions {
 
 interface AgentRowProps {
   agent: Agent;
+  displayTitle?: string | undefined;
   location?: string | undefined;
   thread?: "hover" | "inline" | undefined;
   actions: AgentRowActions;
@@ -123,6 +124,7 @@ export function SidebarAgentRow({ deferDetails, ...props }: AgentRowProps & { de
     return (
       <PendingLeaf
         agent={props.agent}
+        displayTitle={props.displayTitle}
         d={props.d}
         actions={props.actions}
         attentionCount={props.attentionCount}
@@ -137,12 +139,13 @@ export function SidebarAgentRow({ deferDetails, ...props }: AgentRowProps & { de
 // constructing the preview, tree rails, status artwork or action buttons.
 function PendingLeaf({
   agent,
+  displayTitle,
   d,
   actions,
   attentionCount,
   moveAgent,
   restoreFocus,
-}: Pick<AgentRowProps, "agent" | "d" | "actions" | "attentionCount" | "moveAgent"> & {
+}: Pick<AgentRowProps, "agent" | "displayTitle" | "d" | "actions" | "attentionCount" | "moveAgent"> & {
   restoreFocus: RefObject<HTMLElement | null>;
 }) {
   const api = useShell();
@@ -157,7 +160,7 @@ function PendingLeaf({
       data-leaf=""
       aria-level={d + 1}
       aria-label={actions.label.row(agentForList(agent), attentionCount)}
-      style={{ "--d": d } as CSSProperties}
+      style={{ "--d": Math.min(d, TREE_CAP) } as CSSProperties}
       onFocus={(event) => {
         restoreFocus.current = event.currentTarget.parentElement;
       }}
@@ -176,7 +179,7 @@ function PendingLeaf({
       <span className="row-pill">
         <span className="idtw" aria-hidden="true" />
         <span className="lbl">
-          <span className="t">{agent.title}</span>
+          <span className="t">{displayTitle ?? agent.title}</span>
         </span>
       </span>
     </div>
@@ -192,6 +195,7 @@ function ThreadTime({ at }: { at: number }) {
 const AgentRowView = memo(function AgentRowView({
   thread,
   agent,
+  displayTitle,
   location,
   actions,
   d,
@@ -410,6 +414,7 @@ const AgentRowView = memo(function AgentRowView({
       leaf
       rails={rowRails}
       title={agent.title}
+      displayTitle={displayTitle}
       node={`a:${agent.id}`}
       cls={stateCls}
       expandable={hasAttachedChildren}

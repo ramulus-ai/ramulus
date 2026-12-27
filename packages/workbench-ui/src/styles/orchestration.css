@@ -72,7 +72,7 @@
   height: 6px;
   border-radius: var(--radius-round);
   background: currentColor;
-  animation: orch-pulse 1.5s ease-in-out infinite;
+  animation: var(--live-animation, orch-pulse 1.5s ease-in-out infinite);
 }
 @keyframes orch-pulse {
   0%,
@@ -152,32 +152,18 @@
   border: 1px solid var(--hairline);
 }
 
-/* ── Worktree family cross-tree pills & ProjectDetail concentric family cards ──
-   Reuses the Sidebar's native `TreeRails` cubic-Bézier rail geometry (zero horizontal divider, zero ::before hacks).
-   1:1 pixel-center alignment across desktop/tablet worktree nesting:
-     d=1 Root (30px avatar): pad-left 10px + 15px = 25px (--proj-rail-origin)
-     d=2 Child (20px avatar): rail 25px -> Bezier ends 33px -> 2px breath -> pill left 35px + pad 6px + 10px = 51px (+26)
-     d=3 Grandchild: rail 51px -> Bezier ends 59px -> 2px breath -> pill left 61px + pad 6px + 10px = 77px (+26) */
+/* Worktree families use the shared TreeRails geometry. The root icon is
+   centered at 10 + 15px, with each child another 10 + 6 + 10px in. */
 .proj-ws-family {
-  --proj-rail-origin: 25px;
-  --proj-rail-step: 26px;
-  --proj-rail-offset: 10px;
-  --tree-line: color-mix(in oklab, var(--text) 14%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 11%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 42%, transparent);
+  --rail-origin: 25px;
+  --rail-step: 26px;
+  --rail-offset: 10px;
   display: flex;
   flex-direction: column;
   padding: 6px;
   border-radius: var(--radius-card);
   border: 1px solid color-mix(in oklab, var(--border) 76%, transparent);
   background: color-mix(in oklab, var(--raised) 76%, transparent);
-}
-:root[data-appearance="dark"] .proj-ws-family {
-  --tree-line: color-mix(in oklab, var(--text) 16%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 12%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 9%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 48%, transparent);
 }
 .proj-ws-family-kids {
   display: flex;
@@ -198,53 +184,13 @@
   padding: 8px 10px;
 }
 .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
-  margin-left: calc(
-    var(--proj-rail-origin) +
-    (min(var(--d, 2), 5) - 2) *
-    var(--proj-rail-step) +
-    var(--proj-rail-offset)
-  );
+  margin-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
   gap: 10px;
   border-radius: var(--radius-nav);
   padding: 7px 10px 7px 6px;
 }
 .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child .proj-ws-top b {
   font-weight: 500;
-}
-.proj-ws-family .guide,
-.proj-ws-family .elbow {
-  --tree-rail-x: calc(var(--proj-rail-origin) + (min(var(--g, 2), 5) - 2) * var(--proj-rail-step));
-  --rail-c: var(--tree-line);
-  position: absolute;
-  left: var(--tree-rail-x);
-  pointer-events: none;
-  transition:
-    background-color var(--motion-surface) var(--ease-standard),
-    color var(--motion-surface) var(--ease-standard),
-    opacity var(--motion-surface) var(--ease-standard);
-}
-.proj-ws-family :is(.guide, .elbow)[data-g="3"] {
-  --rail-c: var(--tree-line-sub);
-}
-.proj-ws-family :is(.guide, .elbow)[data-g="4"],
-.proj-ws-family :is(.guide, .elbow)[data-g="5"] {
-  --rail-c: var(--tree-line-deep);
-}
-.proj-ws-family .guide {
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  border: 0;
-  background: var(--rail-c);
-}
-.proj-ws-family .guide.up {
-  bottom: calc(50% + 7px);
-}
-.proj-ws-family .guide.up.end {
-  bottom: calc(50% + 9px);
-}
-.proj-ws-family .guide.tail {
-  top: calc(50% - 7px);
 }
 /* Organic stem emerging cleanly right beneath the parent's avatar */
 .proj-ws-family .proj-wt-node[data-d="1"] > .guide.stem {
@@ -253,38 +199,9 @@
 .proj-ws-family .proj-wt-node:not([data-d="1"]) > .guide.stem {
   top: calc(50% + 13px);
 }
-/* Cubic-Bézier SVG branch elbow (1:1 with sidebar.css viewBox="0 0 9 12") */
-.proj-ws-family svg.elbow {
-  top: calc(50% - 9px);
-  width: 9px;
-  height: 12px;
-  border: 0;
-  color: var(--rail-c);
-  overflow: visible;
-  clip-path: inset(0 -2px -2px -2px);
-}
-.proj-ws-family svg.elbow.mid {
-  clip-path: inset(2px -2px -2px -2px);
-}
-.proj-ws-family svg.elbow path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.1;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
 @media (hover: hover) and (pointer: fine) {
   .proj-ws-family .proj-ws-row.is-in-family:hover {
     background: color-mix(in oklab, var(--text) 5%, transparent);
-  }
-  .proj-ws-family .proj-wt-node:hover > .elbow {
-    --rail-c: var(--tree-line-hover);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .proj-ws-family .guide,
-  .proj-ws-family .elbow {
-    transition: none;
   }
 }
 .proj-hero-card .proj-hero-acts {
@@ -292,36 +209,16 @@
   justify-content: flex-start;
 }
 :root[data-tier="mobile"] .proj-ws-family {
-  --proj-rail-origin: 23px;
-  --proj-rail-step: 24px;
-  --proj-rail-offset: 9px;
-  --proj-elbow-y: 21px;
+  --rail-origin: 23px;
+  --rail-step: 24px;
+  --rail-offset: 9px;
+  --tree-elbow-y: 21px;
 }
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family {
   padding: 10px 8px;
 }
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
-  margin-left: calc(
-    var(--proj-rail-origin) +
-    (min(var(--d, 2), 5) - 2) *
-    var(--proj-rail-step) +
-    var(--proj-rail-offset)
-  );
   padding: 10px 8px 10px 5px;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.up {
-  height: calc(var(--proj-elbow-y) - 7px);
-  bottom: auto;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.up.end {
-  height: calc(var(--proj-elbow-y) - 9px);
-  bottom: auto;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.tail {
-  top: calc(var(--proj-elbow-y) - 7px);
-}
-:root[data-tier="mobile"] .proj-ws-family svg.elbow {
-  top: calc(var(--proj-elbow-y) - 9px);
 }
 /* Start mobile parent stems beneath wrapped action pills so rails never cross buttons */
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .guide.stem {

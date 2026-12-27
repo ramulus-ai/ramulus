@@ -27,15 +27,14 @@ export function WorkbenchViewMenu({
       aria-label={`${t("wb.view")} · ${label}`}
       aria-expanded={open}
       aria-haspopup="menu"
-      onMouseDown={(event) => event.preventDefault()}
       onClick={(event) => {
         setOpen(true);
         const items: MenuItem[] = (["threads", "worktrees"] as const).map((choice) => ({
-          label: [t(`wb.view.${choice}`), t(choice === "threads" ? "wb.view.simple" : "wb.view.advanced")].join(" · "),
+          label: t(`wb.view.${choice}`),
           sub: t(choice === "threads" ? "wb.view.threadHint" : "wb.view.treeHint"),
           icon: choice === "threads" ? "annotate" : "branch",
           checked: choice === view,
-          run: () => chooseWorkbenchView(api.ui, choice, tier === "mobile"),
+          run: () => chooseWorkbenchView(api.ui, choice),
         }));
         if (groupMode) {
           items.push({ sep: true });
@@ -48,10 +47,16 @@ export function WorkbenchViewMenu({
             });
           }
         }
-        api.overlays.menu(event.currentTarget, items, { toggle: true, align: "start", onClose: () => setOpen(false) });
+        api.overlays.menu(event.currentTarget, items, {
+          cls: "wb-view-options",
+          toggle: true,
+          dismissOnAnchorScroll: true,
+          align: "start",
+          focus: tier === "mobile" || event.detail === 0,
+          onClose: () => setOpen(false),
+        });
       }}
     >
-      <Icon name={view === "threads" ? "annotate" : "branch"} cls="sm" />
       <span className="ell">{label}</span>
       <Icon name="down" cls="xs" />
     </button>

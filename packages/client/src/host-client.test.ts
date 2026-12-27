@@ -59,6 +59,8 @@ it("negotiates the high-rate Studio timeline on project and camera responses", a
     const url = new URL(String(path));
     expect(url.searchParams.get("cursorEffects")).toBe("1");
     expect(url.searchParams.get("fps120")).toBe("1");
+    expect(url.searchParams.get("timelineV2")).toBe("1");
+    expect(url.searchParams.get("shortcutHints")).toBe("1");
   }
 });
 
@@ -1607,6 +1609,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
         calls.push({ url, method, auth });
 
         if (url.endsWith("/api/usage/summary?range=30d")) return Response.json(sampleUsage);
+        if (url.endsWith("/api/usage/summary?range=7d&includeQuotas=0")) return Response.json(sampleUsage);
         if (url.endsWith("/api/usage/budget") && method === "PUT") {
           return Response.json({ monthlyLimitUsd: 75, warnAtPercent: 85 });
         }
@@ -1623,6 +1626,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getUsageSummary!("30d")).resolves.toEqual(sampleUsage);
+    await expect(client.getUsageSummary!({ range: "7d", includeQuotas: false })).resolves.toEqual(sampleUsage);
     await expect(client.updateUsageBudget!({ monthlyLimitUsd: 75, warnAtPercent: 85 })).resolves.toEqual({
       monthlyLimitUsd: 75,
       warnAtPercent: 85,
@@ -1647,6 +1651,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(calls.every((c) => c.auth === "Ramulus-Host op-secret")).toBe(true);
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/usage/summary?range=30d",
+      "GET http://127.0.0.1:4317/api/usage/summary?range=7d&includeQuotas=0",
       "PUT http://127.0.0.1:4317/api/usage/budget",
       "POST http://127.0.0.1:4317/api/data/import",
       "POST http://127.0.0.1:4317/api/data/backup/export",
@@ -1903,6 +1908,10 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
         body: "{}",
       },
     ]);
+
+    const auxiliary = await direct.createFileStreamTicket!("w1", "videos/demo.mp4", { studioTrack: true });
+    expect(auxiliary?.url).toBe("http://127.0.0.1:4317/media-stream/tkt-file-12345?studioTrack=1");
+    expect(calls.at(-1)).toEqual(calls[0]);
 
     // Relay route or non-HTTP baseUrl returns null immediately without calling fetch.
     const relayFetch = vi.fn<typeof fetch>();

@@ -17,6 +17,7 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { useLiveCapsule } from "../computer/live-capsule.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useT } from "../i18n.tsx";
 import { Icon, Kbd } from "../icons.tsx";
@@ -41,14 +42,12 @@ import {
 } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { newId, useShortcutChord, useUi } from "../state/ui-store.ts";
-import { showThreadTitle, workbenchView } from "../state/workbench-view.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import type { WindowDropEvent } from "../windows.ts";
 import type { ShellApi } from "./api.ts";
-import { ConversationHeader, LocateConversation } from "./ConversationHeader.tsx";
 import {
   getActiveCssZoom,
   type StageSplitCapability,
@@ -161,12 +160,19 @@ function attachPreservingState(parent: HTMLElement, child: HTMLElement): void {
 
 function createTabHost(): HTMLDivElement {
   const host = document.createElement("div");
+  trackPanelKeyframes(host);
+  return host;
+}
+
+export function trackPanelKeyframes(host: HTMLDivElement) {
+  const scope = host.hasAttribute("data-stage-scope");
   // Track keyframes on their owning nodes. A virtual row can unmount without
   // bubbling animationcancel. Querying getAnimations() on switch forces style
   // resolution for the entire outgoing pane.
   const track = (event: AnimationEvent) => {
     const target = event.target;
-    if (!(target instanceof Element)) return;
+    // The tab owns its descendants even when moved between split panes.
+    if (!(target instanceof Element) || (scope && target.closest("[data-tab-panel]"))) return;
     const count = Number(target.getAttribute("data-tab-keyframes")) + (event.type === "animationstart" ? 1 : -1);
     if (count > 0) target.setAttribute("data-tab-keyframes", String(count));
     else target.removeAttribute("data-tab-keyframes");
@@ -174,18 +180,30 @@ function createTabHost(): HTMLDivElement {
   host.addEventListener("animationstart", track);
   host.addEventListener("animationend", track);
   host.addEventListener("animationcancel", track);
-  return host;
+  return () => {
+    host.removeEventListener("animationstart", track);
+    host.removeEventListener("animationend", track);
+    host.removeEventListener("animationcancel", track);
+  };
 }
 
 function applyTabHostAttrs(hostEl: HTMLDivElement, tabKey: string, isActive: boolean, isFlex: boolean): void {
   if (hostEl.dataset.tabPanel !== tabKey) hostEl.dataset.tabPanel = tabKey;
   if (isActive) {
-    if (hostEl.dataset.inactive !== undefined) delete hostEl.dataset.inactive;
+    if (hostEl.dataset.inactive !== undefined) {
+      delete hostEl.dataset.inactive;
+      hostEl.removeAttribute("data-pausing");
+    }
     if (hostEl.hasAttribute("aria-hidden")) hostEl.removeAttribute("aria-hidden");
     if (hostEl.hasAttribute("inert")) hostEl.removeAttribute("inert");
     if ("inert" in hostEl && hostEl.inert) hostEl.inert = false;
   } else {
-    if (hostEl.dataset.inactive !== "true") hostEl.dataset.inactive = "true";
+    if (hostEl.dataset.inactive !== "true") {
+      // Check only on deactivation. A live :has([data-tab-keyframes])
+      // invalidates unrelated ancestor styles on every keyframe start/end.
+      hostEl.toggleAttribute("data-pausing", Boolean(hostEl.querySelector("[data-tab-keyframes]")));
+      hostEl.dataset.inactive = "true";
+    }
     if (hostEl.getAttribute("aria-hidden") !== "true") hostEl.setAttribute("aria-hidden", "true");
     if (!hostEl.hasAttribute("inert")) hostEl.setAttribute("inert", "");
     if ("inert" in hostEl && !hostEl.inert) hostEl.inert = true;
@@ -582,11 +600,11 @@ export const Stage = memo(function Stage({
 }) {
   const api = useShell();
   const t = useT();
-  const activeScope = useUi((s) => api.scope(s));
-  const scope = pinnedScope ?? activeScope;
+  const scope = useUi((s) => pinnedScope ?? api.scope(s));
+  const capsuleSession = useLiveCapsule((s) => (s.owner?.scope === scope ? s.owner.sessionId : null));
   const browserLanding = useUi((state) => (!hidden && dest.id === "workbench" ? state.browserLanding : null));
   const stored = useUi((s) => s.groups[scope]);
-  const ws = useUi((s) => s.ws);
+  const ws = useUi((s) => (scope.startsWith("workbench@") || scope.startsWith("companion@") ? null : s.ws));
   const tier = useFormTier();
   const env = useDeviceEnvironment();
   const cssZoom = useCssZoom();
@@ -663,6 +681,16 @@ export const Stage = memo(function Stage({
     remember(group.root);
   }, [group.focus, group.root]);
   const fitted = fitStage(group, mobile ? 0 : bounds.w, bounds.h, recentFocus.current);
+  const splitLayout = !dest.Single && !mobile && fitted.root.kind === "split";
+  // Publish only the visible, fitted split. A shell-wide :has() watching
+  // stage descendants invalidates unrelated navigation on every tab change.
+  useLayoutEffect(() => {
+    if (hidden || !splitLayout) return;
+    const shell = grpRef.current?.closest(".app");
+    if (!shell) return;
+    shell.setAttribute("data-stage-split", "");
+    return () => shell.removeAttribute("data-stage-split");
+  }, [hidden, splitLayout]);
   const tucked = new Set([...fitted.folded.values()].flat().map((p) => p.id));
   const mobilePairView = !dest.Single && mobile ? resolveMobileSplitPair(group) : null;
   const mobilePair = Boolean(mobile && splitCap.mode === "mobile-pair" && mobilePairView?.kind === "pair");
@@ -739,15 +767,9 @@ export const Stage = memo(function Stage({
     }
     if (prevTopoRef.current === null) {
       prevTopoRef.current = topoSig;
-      if (typeof requestAnimationFrame === "function") {
-        const rafId = requestAnimationFrame(() => {
-          if (grpRef.current && !isShellResizing()) {
-            paneRectsRef.current = capturePaneRects(grpRef.current);
-          }
-        });
-        return () => cancelAnimationFrame(rafId);
-      }
-      paneRectsRef.current = capturePaneRects(grpEl);
+      // The resize observer below delivers the initial geometry after layout,
+      // including on reveal. Avoid a second pre-paint layout on every switch.
+      if (typeof ResizeObserver === "undefined") paneRectsRef.current = capturePaneRects(grpEl);
       return;
     }
     const nextRects =
@@ -764,17 +786,12 @@ export const Stage = memo(function Stage({
     const grpEl = grpRef.current;
     if (!grpEl || hidden || dest.Single || typeof ResizeObserver === "undefined") return;
     let pendingMeasure = false;
-    let rafId: number | null = null;
     const scheduleMeasure = () => {
       if (isShellResizing()) {
         pendingMeasure = true;
         return;
       }
-      if (rafId !== null) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        if (grpRef.current) paneRectsRef.current = capturePaneRects(grpRef.current);
-      });
+      paneRectsRef.current = capturePaneRects(grpEl);
     };
     const ro = new ResizeObserver(scheduleMeasure);
     ro.observe(grpEl);
@@ -785,7 +802,6 @@ export const Stage = memo(function Stage({
       }
     });
     return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
       ro.disconnect();
       stopResize();
     };
@@ -1348,6 +1364,7 @@ export const Stage = memo(function Stage({
 
     const keepSet = new Set<string>([...nextMru, ...nextBrowserMru]);
     if (key) keepSet.add(key);
+    if (capsuleSession) keepSet.add(`computer:${capsuleSession}`);
     const mountedTabs = key && Render ? pane.tabs.filter((k) => keepSet.has(k)) : [];
     for (const tabKey of mountedTabs) {
       const isActive = tabKey === key;
@@ -1606,7 +1623,7 @@ export const Stage = memo(function Stage({
       ref={grpRef}
       className="grp"
       data-multi={String(multi)}
-      data-split-layout={!mobile && fitted.root.kind === "split" ? "" : undefined}
+      data-split-layout={splitLayout ? "" : undefined}
       data-flat-panes={flatPanes ? "true" : undefined}
       data-mobile-single={mobile && !mobilePair && group.root.kind === "split" ? "true" : undefined}
       data-mobile-pair={mobilePair ? mobileSplitDir : undefined}
@@ -2343,7 +2360,6 @@ const Pane = memo(function Pane(p: {
   const splitRightKbd = useShortcutChord("split-right");
   const splitDownKbd = useShortcutChord("split-down");
   const closeGroupKbd = useShortcutChord("close-group");
-  const closeTabKbd = useShortcutChord("close-tab");
   const tabs = dest.tabs;
   const key = pane.tabs[pane.act];
   const Render = tabs?.Render;
@@ -2356,9 +2372,6 @@ const Pane = memo(function Pane(p: {
   const prevPaneIdRef = useRef(pane.id);
   const wasSplitRef = useRef(multi);
   const tabRows = useUi((s) => s.prefs.tabRows);
-  const view = useUi(workbenchView);
-  const conversation = tier !== "mobile" && dest.id === "workbench" && key?.startsWith("agent:");
-  const titled = conversation && !p.foldedTabs?.length && showThreadTitle(pane.tabs, multi, view);
   const tabOrderSig = pane.tabs.join("\0");
   // A mounted FileView revalidates on reveal. Speculative pointer-down
   // reads would mint a second stream ticket even when its source is fresh.
@@ -2440,7 +2453,7 @@ const Pane = memo(function Pane(p: {
       headerHeightRef.current = strip.parentElement?.offsetHeight ?? headerHeightRef.current;
       tabOffsetsRef.current = animateTabStripFlip(strip, tabOffsetsRef.current, replacedTo);
     });
-  }, [pane.id, paneHidden, replacedTo, tabOrderSig, tabRows, tier, multi, titled]);
+  }, [pane.id, paneHidden, replacedTo, tabOrderSig, tabRows, tier, multi]);
 
   const updateStripOverflow = useCallback(() => {
     const strip = stripRef.current;
@@ -2526,14 +2539,14 @@ const Pane = memo(function Pane(p: {
   // synchronous commit-phase document layout during tab switch.
   useEffect(() => {
     const strip = stripRef.current;
-    if (!strip || !key || paneHidden || tier === "mobile" || titled) return;
+    if (!strip || !key || paneHidden || tier === "mobile") return;
     const raf = requestAnimationFrame(() => {
       const active = strip.querySelector<HTMLElement>('.tab[aria-selected="true"]');
       if (active) revealTab(strip, active);
       updateStripOverflow();
     });
     return () => cancelAnimationFrame(raf);
-  }, [key, paneHidden, tier, updateStripOverflow, titled]);
+  }, [key, paneHidden, tier, updateStripOverflow]);
 
   const closeLabel = t(multi && !key ? "shell.closeSplitPane" : "shell.closeGroup");
   const split = (side: "right" | "down") => api.splitPane(side, pane.id);
@@ -2647,54 +2660,47 @@ const Pane = memo(function Pane(p: {
         )
       ) : null}
       <div className="tabs" style={{ "--tab-rows": tabRows } as CSSProperties}>
-        <div className="strip" role={titled ? undefined : "tablist"} data-rows={titled ? 1 : tabRows} ref={stripRef}>
-          {titled && key && tabs ? (
-            <ConversationHeader tabs={tabs} pane={pane} tabKey={key} />
-          ) : (
-            <>
-              {myHint?.caretX !== undefined ? (
-                <i
-                  className="drop-caret on"
-                  style={
-                    {
-                      "--caret-x": `${myHint.caretX}px`,
-                      "--caret-y": `${(myHint.caretY ?? 0) + 4}px`,
-                    } as CSSProperties
-                  }
-                />
-              ) : null}
-              {p.foldedTabs?.flatMap((other) =>
-                other.tabs.map((k) => (
-                  <TabView
-                    key={`folded:${other.id}:${k}`}
-                    tabKey={k}
-                    paneId={other.id}
-                    paneTabs={other.tabs}
-                    mountedFile={mountedFile(other.id, k)}
-                    selected={false}
-                    beforeSelected={false}
-                    dest={dest}
-                    startDrag={p.startTabDrag}
-                  />
-                )),
-              )}
-              {pane.tabs.map((k, i) => (
-                <TabView
-                  key={k}
-                  tabKey={k}
-                  paneId={pane.id}
-                  paneTabs={pane.tabs}
-                  mountedFile={mountedFile(pane.id, k)}
-                  selected={i === pane.act}
-                  beforeSelected={i + 1 === pane.act}
-                  dest={dest}
-                  startDrag={p.startTabDrag}
-                />
-              ))}
-            </>
+        <div className="strip" role="tablist" data-rows={tabRows} ref={stripRef}>
+          {myHint?.caretX !== undefined ? (
+            <i
+              className="drop-caret on"
+              style={
+                {
+                  "--caret-x": `${myHint.caretX}px`,
+                  "--caret-y": `${(myHint.caretY ?? 0) + 4}px`,
+                } as CSSProperties
+              }
+            />
+          ) : null}
+          {p.foldedTabs?.flatMap((other) =>
+            other.tabs.map((k) => (
+              <TabView
+                key={`folded:${other.id}:${k}`}
+                tabKey={k}
+                paneId={other.id}
+                paneTabs={other.tabs}
+                mountedFile={mountedFile(other.id, k)}
+                selected={false}
+                beforeSelected={false}
+                dest={dest}
+                startDrag={p.startTabDrag}
+              />
+            )),
           )}
+          {pane.tabs.map((k, i) => (
+            <TabView
+              key={k}
+              tabKey={k}
+              paneId={pane.id}
+              paneTabs={pane.tabs}
+              mountedFile={mountedFile(pane.id, k)}
+              selected={i === pane.act}
+              beforeSelected={i + 1 === pane.act}
+              dest={dest}
+              startDrag={p.startTabDrag}
+            />
+          ))}
         </div>
-        {conversation && !titled && focused ? <LocateConversation /> : null}
         <div className="tacts">
           {tabs?.newTabItems ? (
             <button
@@ -2744,15 +2750,14 @@ const Pane = memo(function Pane(p: {
           <button
             type="button"
             className="ibtn"
-            data-act={titled ? "close-tab" : "close-group"}
-            data-tip={titled ? t("shell.closeTabCurrent") : key ? t("shell.closeGroupTip") : closeLabel}
-            data-kbd={titled ? closeTabKbd : closeGroupKbd}
-            aria-label={titled ? t("shell.closeTabCurrent") : closeLabel}
+            data-act="close-group"
+            data-tip={key ? t("shell.closeGroupTip") : closeLabel}
+            data-kbd={closeGroupKbd}
+            aria-label={closeLabel}
             disabled={!pane.tabs.length && !multi}
             onClick={(e) => {
               if (e.detail >= 2) return;
-              if (titled && key) api.closeTab(key, pane.id);
-              else api.closeGroup(pane.id);
+              api.closeGroup(pane.id);
             }}
           >
             <Icon name="x" cls="sm" />
