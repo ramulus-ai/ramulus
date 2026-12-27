@@ -1202,7 +1202,9 @@ function StudioDialog({
   const controlRef = useRef(control);
   controlRef.current = control;
   useEffect(() => {
-    if (busy || pending) return;
+    // A toolbar event can start a marker after this render but before this
+    // effect runs. Leave its queued action for the commit that finishes it.
+    if (busy || busyRef.current || pending) return;
     const queued = finishingAfter.current;
     finishingAfter.current = null;
     if (pauseSession) setPauseSession(undefined);
