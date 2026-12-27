@@ -75,7 +75,7 @@
 
 ## 升级与恢复
 
-能力标记为 `ExecutorInfo.accountRoutingVersion`。使用新入口前请先升级主机。跟随默认的草稿可以通过 `agent.create` 的可选字段 `expectedDefault` 提交绑定编号、时间戳、目标版本和可核实的共享登录身份。主机在接收和调度时核对预览，不创建对话覆盖。指定档案、凭据或池时可在对话覆盖中传入 `expectedRevision`。只有交接授权有效的其他身份才计入可自动切换的备用数。
+能力标记为 `ExecutorInfo.accountRoutingVersion`。使用新入口前请先升级主机。跟随默认的草稿可以通过 `agent.create` 的可选字段 `expectedDefault` 提交绑定编号、时间戳、目标版本和可核实的共享登录身份。主机在接收和调度时核对预览，不创建对话覆盖。指定档案、凭据或池时可在对话覆盖中传入 `expectedRevision`。如果目标已删除或版本变化，主机会在创建对话前拒绝首条消息，保留草稿供用户重新选择。只有交接授权有效的其他身份才计入可自动切换的备用数。
 
 旧客户端缺少对应版本时不能覆盖已复核策略。`AccountPool.policy`、配置版本、`Agent.accountHistory`、`Agent.accountTransfer`、原生会话版本、`Turn.accountAttempts` 和 `Turn.poolRecovery` 均为增量 JSON 字段，无需迁移数据库结构。SDK 为一次绑定、池写入或共享切换使用一个命令编号，丢失响应后读取回执。待确认的回执不能证明操作成功。
 

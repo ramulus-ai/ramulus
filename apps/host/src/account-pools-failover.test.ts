@@ -1043,6 +1043,59 @@ describe("Account Pools, Sticky Leases, Auto-Failover, Context Handoff, and Secu
     expect(switchCount).toBe(2);
     expect(active).toBe("B");
   });
+  it("keeps a reviewed draft out of dispatch when its pool, profile or credential changed or disappeared", async () => {
+    const { client, wsId, adapter, authorizeTeam } = await startPoolFixture();
+    const profile = await client.profiles.create({
+      name: "Team",
+      executor: "codex",
+      mode: "managed",
+      cloneBaseConfig: false,
+    });
+    authorizeTeam([profile]);
+    const pool = await client.pools.create({
+      executor: "codex",
+      name: "Reviewed",
+      members: [{ target: { kind: "isolated_profile", profileId: profile.id } }],
+    });
+    const credential = await client.vault.create({
+      label: "Reviewed key",
+      kind: "api_key",
+      provider: "openai",
+      secrets: { apiKey: "example-credential-for-test" },
+    });
+    const input = {
+      workspaceId: wsId,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "auto" as const,
+      parentId: null,
+      text: "Keep this draft",
+      mentions: [],
+    };
+    for (const authBindingOverride of [
+      { kind: "account_pool", poolId: "removed", expectedRevision: null },
+      { kind: "account_pool", poolId: pool.id, expectedRevision: "stale" },
+      { kind: "isolated_profile", profileId: "removed", expectedRevision: null },
+      { kind: "isolated_profile", profileId: profile.id, expectedRevision: "stale" },
+      { kind: "host_credential", credentialId: "removed", expectedRevision: null },
+      { kind: "host_credential", credentialId: credential.id, expectedRevision: "stale" },
+    ] as const) {
+      const result = await client.command("agent.create", { ...input, authBindingOverride });
+      expect(result).toMatchObject({ status: "rejected", error: { code: "account_changed" } });
+    }
+    expect((await client.snapshot()).agents).toHaveLength(0);
+    expect(adapter.sessions).toHaveLength(0);
+    const accepted = await client.command("agent.create", {
+      ...input,
+      authBindingOverride: { kind: "account_pool", poolId: pool.id, expectedRevision: pool.configRevision ?? null },
+    });
+    expect(accepted.status).toBe("accepted");
+    const session = await adapter.waitForSend(1);
+    expect(session.options.env?.CODEX_HOME).toBe(profile.directory);
+    finishTurn(session, "Done");
+  });
+
   it("recovers a dropped first send and deduplicates the original command on the same isolated account", async () => {
     const fixture = await startPoolFixture({ executor: "codex" });
     const profile = await fixture.client.profiles.create({
