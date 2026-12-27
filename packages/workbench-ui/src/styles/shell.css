@@ -3416,7 +3416,6 @@ img.wm {
   user-select: none;
   transition:
     background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-standard);
 }
@@ -3508,6 +3507,13 @@ img.wm {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+/* Animate the title locally. Tweening inherited color on the entire tab
+   recalculates the badge, logo and controls on every frame of a switch. */
+@media (prefers-reduced-motion: no-preference) {
+  .tab .tt {
+    transition: color var(--motion-feedback) var(--ease-standard);
+  }
 }
 .tab .x {
   width: 18px;
