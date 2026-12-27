@@ -838,8 +838,6 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "wb.view": "Vue de travail",
   "wb.view.threads": "Fils",
   "wb.view.worktrees": "Worktrees",
-  "wb.view.backThreads": "Retour aux fils",
-  "wb.view.findWorktree": "Afficher dans les worktrees",
   "wb.view.clear": "Effacer les filtres et afficher",
   "wb.view.empty": "Aucun fil",
   "wb.view.start": "Créer un fil",

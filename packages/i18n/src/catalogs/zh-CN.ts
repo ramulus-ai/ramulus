@@ -905,8 +905,6 @@ export const zhCN = {
   "wb.view": "工作台视图",
   "wb.view.threads": "对话",
   "wb.view.worktrees": "工作树",
-  "wb.view.backThreads": "回到对话视图",
-  "wb.view.findWorktree": "在工作树中定位",
   "wb.view.clear": "清除筛选并定位",
   "wb.view.empty": "还没有对话",
   "wb.view.start": "开始新对话",

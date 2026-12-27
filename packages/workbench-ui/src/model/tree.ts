@@ -105,6 +105,24 @@ export interface CompareAgentsOptions {
   unrankedPlacement?: "start" | "end";
 }
 
+function compareBuckets(a: Agent, b: Agent): number {
+  return Number(a.archived) - Number(b.archived) || Number(b.pinned) - Number(a.pinned);
+}
+
+/** Both views read the same project order. Without one, preserve the existing manual order within each workspace. */
+export function projectRootComparator(
+  sort: AgentSort,
+  order: readonly string[] | undefined,
+  recentUpdatedAt: ReadonlyMap<string, number> | undefined,
+) {
+  const ranks = sort === "manual" ? buildRankMap(order) : undefined;
+  return (a: Agent, b: Agent) => {
+    // A project drag can rank just one bucket. Leave other buckets in their workspace order.
+    if (sort === "manual" && !ranks?.has(a.id) && !ranks?.has(b.id)) return compareBuckets(a, b);
+    return compareAgents(a, b, sort, ranks, recentUpdatedAt);
+  };
+}
+
 export function compareAgents(
   a: Agent,
   b: Agent,
@@ -113,10 +131,8 @@ export function compareAgents(
   recentUpdatedAt?: ReadonlyMap<string, number>,
   options?: CompareAgentsOptions,
 ): number {
-  const arch = Number(a.archived) - Number(b.archived);
-  if (arch !== 0) return arch;
-  const pin = Number(b.pinned) - Number(a.pinned);
-  if (pin !== 0) return pin;
+  const bucket = compareBuckets(a, b);
+  if (bucket !== 0) return bucket;
   const createdCmp = options?.createdDirection === "asc" ? a.createdAt - b.createdAt : b.createdAt - a.createdAt;
   if (sort === "manual" && rankMap && rankMap.size > 0) {
     const ra = rankMap.get(a.id);
