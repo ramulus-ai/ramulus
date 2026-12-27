@@ -296,7 +296,8 @@ export function EditorTimebar({
     return { startMs: (left - client / 2) * ms, endMs: (left + 1.5 * client) * ms };
   }, [v2, left, client, total, scale]);
   const slots = Math.max(2, Math.floor((scale * client) / 92));
-  const raw = total / slots;
+  // Keep whole seconds at fit for short recordings. Zoom in to reveal subsecond ticks.
+  const raw = scale === 1 && total >= 2000 ? Math.max(1000, total / slots) : total / slots;
   const unit = 10 ** Math.floor(Math.log10(Math.max(1, raw)));
   const step = ([1, 2, 5, 10].find((k) => k * unit >= raw) ?? 10) * unit;
   const center = useRef(false);

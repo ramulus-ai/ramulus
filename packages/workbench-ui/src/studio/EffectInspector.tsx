@@ -1,133 +1,12 @@
-import { type StudioClip, type StudioEffectSpan, type StudioZoomEffect, studioEffectRange } from "@ramulus/core";
-import { useState, useSyncExternalStore } from "react";
+import { type StudioEffectSpan, type StudioZoomEffect, studioEffectRange } from "@ramulus/core";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { Seg } from "../settings/controls.tsx";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
-import { Slider, Tool } from "./EditorTools.tsx";
+import { NumberField, Slider, Tool } from "./EditorTools.tsx";
 import type { Mask } from "./effects.ts";
-import { type Playhead, timecode, trim } from "./timeline.ts";
+import { timecode } from "./timeline.ts";
 import type { EffectEditor } from "./use-effect-editor.ts";
-
-// Keep partial numbers (including an empty field and IME composition) local until committed.
-function NumberField({
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  change,
-}: {
-  label: string;
-  value: number;
-  min?: number;
-  max?: number;
-  step?: number;
-  change: (value: number) => void;
-}) {
-  const t = useT();
-  const [text, setText] = useState<string>();
-  const [invalid, setInvalid] = useState(false);
-  const commit = () => {
-    if (text === undefined) return;
-    const n = Number(text);
-    const bad = !text || !Number.isFinite(n) || (min !== undefined && n < min) || (max !== undefined && n > max);
-    setText(undefined);
-    setInvalid(bad);
-    if (!bad && n !== value) change(n);
-  };
-  return (
-    <label className="vse-number">
-      <span>{label}</span>
-      <input
-        type="number"
-        className="input"
-        aria-label={label}
-        aria-invalid={invalid}
-        inputMode="decimal"
-        value={text ?? Number(value.toFixed(5))}
-        min={min}
-        max={max}
-        step={step}
-        onChange={(e) => {
-          setInvalid(false);
-          setText(e.target.value);
-        }}
-        onBlur={commit}
-        onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
-          if (e.key === "Escape" || e.key === "Enter") {
-            e.preventDefault();
-            e.stopPropagation();
-            if (e.key === "Escape") {
-              setText(undefined);
-              setInvalid(false);
-            } else commit();
-          }
-        }}
-      />
-      {invalid ? <small role="alert">{t("studio.effect.number")}</small> : null}
-    </label>
-  );
-}
-
-export function PlayheadField({
-  clock,
-  read,
-  seek,
-  total,
-}: {
-  clock: Playhead;
-  read: () => number;
-  seek: (ms: number) => void;
-  total: number;
-}) {
-  const t = useT();
-  // Pointer coordinates and exact frame steps can yield fractional milliseconds.
-  // Round this readout only, leaving the source clock and frame mapping intact.
-  const ms = useSyncExternalStore(clock.subscribe, () => Math.round(read()));
-  return <NumberField label={t("studio.effect.seek")} value={ms} min={0} max={Math.ceil(total)} change={seek} />;
-}
-
-export function PrecisionClip({
-  clip,
-  max,
-  replace,
-  jump,
-  index,
-}: {
-  clip: StudioClip;
-  max: number;
-  replace: (c: Partial<StudioClip>) => void;
-  jump: (index: number, ms?: number) => void;
-  index: number;
-}) {
-  const t = useT();
-  return (
-    <div className="vse-pair">
-      <NumberField
-        label={t("studio.in")}
-        value={clip.startMs}
-        min={0}
-        max={clip.endMs - 1}
-        change={(ms) => {
-          replace(trim(clip, ms, clip.endMs));
-          jump(index, ms);
-        }}
-      />
-      <NumberField
-        label={t("studio.out")}
-        value={clip.endMs}
-        min={clip.startMs + 1}
-        max={max}
-        change={(ms) => {
-          replace(trim(clip, clip.startMs, ms));
-          jump(index, ms);
-        }}
-      />
-    </div>
-  );
-}
 
 function ZoomSettings({
   editor,
@@ -287,6 +166,7 @@ function EffectList({ spans, editor }: { spans: StudioEffectSpan[]; editor: Effe
     <div className="vse-effect-list">
       {spans.map((s) => {
         const e = s.effect;
+        const precision = s.startMs % 10 || s.endMs % 10 ? "ms" : true;
         return (
           <button
             type="button"
@@ -301,7 +181,7 @@ function EffectList({ spans, editor }: { spans: StudioEffectSpan[]; editor: Effe
               {t(e.kind === "cover" ? "studio.mask" : e.kind === "highlight" ? "studio.highlight" : "studio.zoom")}
             </span>
             <time>
-              {timecode(s.startMs, locale, "ms")} – {timecode(s.endMs, locale, "ms")}
+              {timecode(s.startMs, locale, precision)}–{timecode(s.endMs, locale, precision)}
             </time>
           </button>
         );
@@ -314,11 +194,14 @@ export function CoverReview({ editor }: { editor: EffectEditor }) {
   const t = useT();
   const covers = editor.index.masks.filter(({ effect }) => effect.kind === "cover" && effect.enabled !== false);
   return covers.length ? (
-    <>
-      <strong>{t("studio.effect.review")}</strong>
+    <div className="vse-options vse-review">
+      <strong>
+        <Icon name="shield" cls="sm" />
+        {t("studio.effect.review")}
+      </strong>
       <small>{t("studio.effect.reviewSource")}</small>
       <EffectList spans={covers} editor={editor} />
-    </>
+    </div>
   ) : null;
 }
 
@@ -348,7 +231,7 @@ export function EffectInspector({
         </button>
       ) : (
         <>
-          <div className="vs-row">
+          <div className="vse-mask-actions">
             {(["cover", "highlight"] as const).map((kind) => (
               <button type="button" key={kind} className="btn sm" onClick={() => editor.addMask(kind)}>
                 <Icon name="plus" cls="sm" />
@@ -356,7 +239,7 @@ export function EffectInspector({
               </button>
             ))}
           </div>
-          <small>{t("studio.effect.draw")}</small>
+          {!effect && !range ? <small>{t("studio.effect.draw")}</small> : null}
           {range ? (
             <div className="vs-row">
               <time>

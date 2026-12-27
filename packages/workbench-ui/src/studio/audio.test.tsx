@@ -485,7 +485,7 @@ it("selects the exact take by keyboard, cycles channels without seeking and undo
   const ruler = get(".vse-surface");
   expect(voice.getAttribute("aria-label")).toContain("00:01.500 – 00:03.500");
   fireEvent.click(voice, { detail: 0 });
-  const at = () => (screen.getByLabelText("Playhead (ms)") as HTMLInputElement).value;
+  const at = () => (get(".vse-scrubber") as HTMLInputElement).value;
   expect(at()).toBe("1500");
   expect(voice.getAttribute("aria-pressed")).toBe("true");
   const controls = get(".vse-voice-1500");
@@ -509,7 +509,7 @@ it("opens audio controls at the pointer time and cancels a cross-cut scrub clean
   vi.spyOn(ruler, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 100));
   Object.defineProperty(ruler, "setPointerCapture", { value: vi.fn() });
   const pointer = { pointerId: 4, isPrimary: true, button: 0 };
-  const at = () => (screen.getByLabelText("Playhead (ms)") as HTMLInputElement).value;
+  const at = () => (get(".vse-scrubber") as HTMLInputElement).value;
   const background = get('[data-source="background"]');
   const scroll = vi.fn();
   Object.defineProperty(get('[data-mix-control="material"]'), "scrollIntoView", { value: scroll });

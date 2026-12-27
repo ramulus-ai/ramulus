@@ -954,6 +954,76 @@ function mountRecorder(
   return { api, confirm, listTargets };
 }
 
+async function openImport() {
+  const capabilities = { recording: false };
+  const studio = vi.fn(async (_workspace: string, input: StudioRequest) => ({
+    projects: input.action === "import" ? [project] : [],
+    capabilities,
+  }));
+  const { api } = mountRecorder(studio);
+  const upload = vi.fn(async (_workspace: string, file: File) => ({
+    id: file.name,
+    kind: file.type === "video/mp4" ? "video" : "audio",
+    name: file.name,
+    size: file.size,
+    path: file.name === "Garden tour.mp4" ? "assets/opaque123.mp4" : "assets/second",
+    referencedBy: 0,
+  }));
+  Object.assign(api.host.client, {
+    studioImportAsset: upload,
+    studioDeleteAsset: vi.fn(async () => {}),
+    createFileStreamTicket: vi.fn(async () => ({ url: "blob:source" })),
+  });
+  fireEvent.click(await screen.findByRole("button", { name: "Import video" }));
+  const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+  await waitFor(() => expect(button("Add files").disabled).toBe(false));
+  const choose = (...files: File[]) =>
+    fireEvent.change(document.querySelector(".vs-assets input")!, { target: { files } });
+  const video = new File(["sample"], "Garden tour.mp4", { type: "video/mp4" });
+  return { studio, button, video, choose };
+}
+
+it("selects one uploaded video and submits its display name separately from the Host path", async () => {
+  const { video, button, choose, studio } = await openImport();
+  expect(button("Open editor").disabled).toBe(true);
+  choose(video);
+  await waitFor(() => expect(button(video.name).getAttribute("aria-pressed")).toBe("true"));
+  expect(screen.getByPlaceholderText("Garden tour")).toBeTruthy();
+  expect(screen.getAllByText(video.name)).toHaveLength(1);
+  expect(button("Browse workspace for Screen video").getAttribute("aria-expanded")).toBe("false");
+  expect(screen.queryByDisplayValue("assets/opaque123.mp4")).toBeNull();
+  fireEvent.click(button("Clear Screen video"));
+  expect(button("Open editor").disabled).toBe(true);
+  fireEvent.click(button(video.name));
+  fireEvent.click(button("Open editor"));
+  await waitFor(() =>
+    expect(studio).toHaveBeenCalledWith("w", {
+      action: "import",
+      title: "Garden tour",
+      screen: "assets/opaque123.mp4",
+    }),
+  );
+});
+
+it("leaves batch imports unassigned, clears deleted selections and keeps the user's edits during upload", async () => {
+  const { button, video, choose, studio } = await openImport();
+  const audio = new File(["speech"], "Voice.wav", { type: "audio/wav" });
+  choose(video, audio);
+  await waitFor(() => expect(button(video.name).getAttribute("aria-pressed")).toBe("false"));
+  expect(button("Open editor").disabled).toBe(true);
+  fireEvent.click(button(video.name));
+  fireEvent.click(button("Remove from Studio library · Garden tour.mp4"));
+  await waitFor(() => expect(button("Open editor").disabled).toBe(true));
+  fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: "Custom title" } });
+  choose(video);
+  fireEvent.change(screen.getByRole("textbox", { name: "Screen video" }), { target: { value: "local.mov" } });
+  await waitFor(() => expect(button(video.name).getAttribute("aria-pressed")).toBe("false"));
+  fireEvent.click(button("Open editor"));
+  await waitFor(() =>
+    expect(studio).toHaveBeenCalledWith("w", { action: "import", title: "Custom title", screen: "local.mov" }),
+  );
+});
+
 it("refreshes the shelf on return without opening a capture started in another client", async () => {
   const other: StudioProject = { ...project, id: "other", title: "Other capture", status: "paused" };
   const studio = vi.fn(async (_workspace: string, _input: StudioRequest) => ({

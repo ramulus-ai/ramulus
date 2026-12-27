@@ -13,7 +13,7 @@ In a local workspace, open **+ → Tools & commands → Video Studio** in the co
 
 ## Start with a screen recording
 
-**Import** lets you choose a file from the Studio library, add material from your device or enter a workspace-relative path. Add microphone, system audio, camera and SRT or WebVTT tracks if you have them. Keep files imported by path in place. Studio stores generated media and library imports privately on the Host.
+In **Import video**, choose a library item, select **Add files** to import from this device, or **Browse workspace** to use an existing file. You can also enter a workspace-relative path. Adding one video selects it automatically if the screen track is empty. Keep the suggested project name or enter your own, then choose **Open editor** for local editing. Add microphone, system audio, camera and SRT or WebVTT tracks if you have them. Keep files imported by path in place. Studio stores generated media and library imports privately on the Host.
 
 On Desktop, **Record** opens the floating toolbar. Check the workspace and outlined window, display or region. Adjust the region by dragging its handles or entering dimensions. Choose a countdown and frame rate, then confirm the target to start. The camera can deliver fewer frames per second than the screen.
 
@@ -56,6 +56,8 @@ If the recording window disappears while starting or resuming, a compatible Desk
 ## Frame two actions without splitting the clip
 
 Try a six-second demo with a button at the start and a result near the end. With a compatible Host, keep a single video clip throughout.
+
+For precise timing, select the current time beside the playback controls, enter milliseconds and press Enter. Escape cancels the change.
 
 1. Place the playhead at 0 ms, choose **Zoom → Add zoom**, set 2× and click the button in the preview to focus it.
 2. Move to 4100 ms and add another 2× zoom. Choose the result as its focus. To pan, choose the end focus and pick a second point.
@@ -104,7 +106,7 @@ Review an upgrade prompt before saving advanced edits. Older clients may no long
 
 With timeline focus, use Left and Right to step a frame, Shift with either arrow to move a second, and `[` or `]` to move between effects. Delete removes the selection. Escape cancels an active adjustment. On a narrow screen, open the relevant track’s controls and use the time fields for fine adjustments.
 
-Open **Export settings** and check the planned dimensions, frame count, duration and sound. Use **Review covers** to revisit protected intervals. After switching Hosts, choose **Check Host again**. Use **Reset export settings** to clear unsupported output options. Resolve missing sources, pending camera footage or clips shorter than one frame before rendering.
+Choose **Export**, then MP4 or GIF. Expand the size estimate to check the frame count, duration and encoding. Check the audio and use **Review covers** to revisit protected intervals. **Back to editor** returns to the previous tool without starting an export. After switching Hosts, choose **Check Host again**. Use **Reset export settings** to clear unsupported output options. Resolve missing sources, pending camera footage or clips shorter than one frame before rendering.
 
 | Format | Delivery |
 | --- | --- |
@@ -113,4 +115,4 @@ Open **Export settings** and check the planned dimensions, frame count, duration
 
 For MP4, **Share · 720p** selects Compact and **Present · 1080p** selects Balanced. The size range is an estimate. Motion and detail affect compression, and enlarging a source adds no detail. Choose **Save these settings** to keep one combination on this device.
 
-Choose **Render** and wait for the final file check. If the connection drops, reopen the project to check the original job before retrying. Inspect **Master** and **Review report** for the same revision, including measured size, frame count, timing, audio and warnings. A missing optional preview can leave a usable master. An MP4 can have an AAC track with no audible sound. Check the source, mutes and levels if you expected to hear audio. Review the actual file before sharing, especially the first and last covered frames. Earlier exports without a verification record need a manual check.
+Choose **Export MP4** or **Export GIF** in the panel and wait for the final file check. On older Hosts, use **Render** in the toolbar. If the connection drops, reopen the project to check the original job before retrying. Inspect **Master** and **Review report** for the same revision, including measured size, frame count, timing, audio and warnings. A missing optional preview can leave a usable master. An MP4 can have an AAC track with no audible sound. Check the source, mutes and levels if you expected to hear audio. Review the actual file before sharing, especially the first and last covered frames. Earlier exports without a verification record need a manual check.
