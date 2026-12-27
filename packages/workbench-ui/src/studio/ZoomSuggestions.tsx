@@ -91,7 +91,11 @@ export function ZoomSuggestions({
     commit(next);
     setResult({ base: next, data: { ...data, effects: data.effects.filter((e) => !ids.has(e.id)) } });
   };
-  if (!project.takes.some((take) => take.events)) return <p className="vs-muted">{t("studio.suggestions.noEvents")}</p>;
+  if (!project.takes.some((take) => take.events)) {
+    return timeline.effects?.some((effect) => effect.kind === "zoom") ? null : (
+      <p className="vs-muted">{t("studio.suggestions.noEvents")}</p>
+    );
+  }
   return (
     <section className="vse-section" aria-label={t("studio.suggestions.title")}>
       <div className="vs-row">
@@ -160,7 +164,7 @@ export function ZoomSuggestions({
                       seek((startMs + endMs) / 2);
                     }}
                   >
-                    {t(selected ? "studio.suggestions.stop" : "studio.preview")}
+                    {t(selected ? "studio.suggestions.stop" : "studio.suggestions.preview")}
                   </button>
                   <button type="button" className="btn" onClick={() => decide([effect], true)}>
                     {t("studio.suggestions.accept")}

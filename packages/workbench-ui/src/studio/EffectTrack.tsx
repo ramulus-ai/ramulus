@@ -22,6 +22,10 @@ export const EffectTrack = memo(function EffectTrack({
   const t = useT(),
     locale = useLocale();
   const rows = lane === "zoom" ? [editor.index.zooms] : editor.index.maskRows;
+  const hint =
+    !blocked &&
+    (lane === "zoom" ? !editor.index.zooms.length : !editor.index.masks.length && !editor.range) &&
+    editor.index.clips.some(({ clip }) => !clip.locked);
   const style = ({ startMs, endMs }: EffectRange) =>
     ({
       "--from": `${(startMs * 100) / total}%`,
@@ -33,6 +37,12 @@ export const EffectTrack = memo(function EffectTrack({
       data-effect-lane={lane}
       style={{ "--rows": rows.length } as CSSProperties}
     >
+      {hint ? (
+        <span className="vse-lane-hint">
+          {lane === "zoom" ? <Icon name="plus" cls="sm" /> : null}
+          <span className="ell">{t(lane === "zoom" ? "studio.zoomHint" : "studio.maskHint")}</span>
+        </span>
+      ) : null}
       {rows.map((row, i) => (
         <div key={String(i)} className="vse-effect-row">
           {row.map((span) => {

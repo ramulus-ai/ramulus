@@ -2,7 +2,9 @@ import { type StudioPictureWindow, type StudioTimeline, studioCoverPoints, studi
 import { useEffect, useMemo, useState } from "react";
 import { useShell } from "../shell/context.ts";
 
-// Resolve only the protection boundaries for the current source, never one
+import { hasScreenCover } from "./screen-paint.ts";
+
+// Resolve the protection and clip boundaries for the current source, never one
 // request per playhead tick or pointer move. Keep this separate from edits.
 export function usePictureWindows(
   workspace: string,
@@ -14,7 +16,20 @@ export function usePictureWindows(
   editing: boolean,
 ) {
   const { host } = useShell();
-  const points = useMemo(() => (takeId ? studioCoverPoints(timeline, takeId).join(",") : ""), [timeline, takeId]);
+  const points = useMemo(() => {
+    if (!takeId) return "";
+    const times = new Set(studioCoverPoints(timeline, takeId));
+    // A trim or split can land inside a picture whose presentation timestamp
+    // precedes the clip. Only trust that picture after the Host verifies its
+    // duration. Keep cover boundaries first within the pictureWindows limit.
+    if (supported && (times.size || hasScreenCover(timeline))) {
+      for (const clip of timeline.clips) {
+        if (times.size >= 132_000) break;
+        if (clip.take === takeId && clip.startMs > 0) times.add(clip.startMs);
+      }
+    }
+    return [...times].sort((a, b) => a - b).join(",");
+  }, [timeline, takeId, supported]);
   const request = useMemo(
     () =>
       !points || !takeId

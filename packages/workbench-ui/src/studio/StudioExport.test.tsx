@@ -2,7 +2,7 @@
 import type { StudioOutputCapabilities, StudioProject, StudioRequest } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { translate } from "@ramulus/i18n/runtime";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
@@ -138,11 +138,39 @@ it("preflights added audio on the output clock and respects channel and clip mut
   });
 });
 
+it("returns to the last tool without submitting or losing the export draft", () => {
+  const { request } = mount();
+  fireEvent.click(button("Clip properties"));
+  fireEvent.click(button("Export settings"));
+  fireEvent.click(button("GIF"));
+  fireEvent.click(button("Back to editor"));
+  expect(button("Clip properties").getAttribute("aria-pressed")).toBe("true");
+  expect(document.activeElement).toBe(button("Export settings"));
+  fireEvent.click(button("Export settings"));
+  expect(button("GIF").getAttribute("aria-pressed")).toBe("true");
+  expect(request).not.toHaveBeenCalled();
+});
+
 it("preflights before submission, displays a silent looping GIF and restores the original MP4 settings", () => {
   const { request } = mount();
-  fireEvent.click(button("Render"));
+  const settings = button("Export settings");
+  expect(settings.textContent).toBe("Export");
+  fireEvent.click(settings);
+  expect(settings.getAttribute("aria-expanded")).toBe("true");
+  expect(button("Back to editor")).toBe(settings);
+  fireEvent.keyDown(screen.getByRole("complementary", { name: "Export settings" }), { key: "Escape" });
+  expect(document.activeElement).toBe(settings);
+  expect(settings.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(settings);
+  fireEvent.click(settings);
+  expect(screen.queryByRole("button", { name: "Export MP4" })).toBeNull();
+  fireEvent.click(settings);
   expect(request).not.toHaveBeenCalled();
-  expect(screen.getByText("MP4 · 1280 × 720 · 60 fps")).toBeTruthy();
+  const summary = screen.getByText("MP4 · 1280 × 720 · 60 fps").closest("summary")!;
+  expect(summary).toBeTruthy();
+  expect(summary.closest("details")!.open).toBe(false);
+  fireEvent.click(summary);
+  expect(summary.closest("details")!.open).toBe(true);
   expect(screen.getByText("No sound source · Silent AAC track")).toBeTruthy();
   fireEvent.click(button("GIF"));
   expect(screen.getByText("GIF · 800 × 450 · 12 fps")).toBeTruthy();
@@ -151,14 +179,14 @@ it("preflights before submission, displays a silent looping GIF and restores the
   expect(screen.queryByRole("group", { name: "Frame rate" })).toBeNull();
   expect(screen.queryByText("Normalize loudness")).toBeNull();
   expect(screen.queryByText("MP4 quality")).toBeNull();
-  fireEvent.click(button("Render"));
+  fireEvent.click(button("Export GIF"));
   expect(request.mock.calls[0]?.[0]).toMatchObject({
     action: "render",
     timeline: { ...project.timeline, format: "gif" },
   });
   fireEvent.click(button("MP4"));
   expect(button("60").getAttribute("aria-pressed")).toBe("true");
-  fireEvent.click(button("Render"));
+  fireEvent.click(button("Export MP4"));
   expect(request.mock.calls[1]?.[0]).toMatchObject({
     action: "render",
     timeline: { ...project.timeline, format: "mp4" },
@@ -177,14 +205,14 @@ it("retains unsupported settings across a capability downgrade, permits draft sa
   expect(button("120").disabled).toBe(true);
   expect(button("4K").disabled).toBe(true);
   expect(screen.getByText(/cannot render 120 fps/)).toBeTruthy();
-  expect(button("Render").disabled).toBe(true);
+  expect(button("Export MP4").disabled).toBe(true);
   fireEvent.click(button("Save"));
   expect(request.mock.calls[0]?.[0]).toMatchObject({
     action: "save",
     timeline: { fps: 120, output: { resolution: "4k", quality: "high" } },
   });
   fireEvent.click(button("30"));
-  expect(button("Render").disabled).toBe(true);
+  expect(button("Export MP4").disabled).toBe(true);
   fireEvent.click(button("Check Host again"));
   expect(refresh).toHaveBeenCalledOnce();
   switchHost(undefined, false);
@@ -198,6 +226,8 @@ it("saves a non-sensitive combination locally and validates it again before appl
   fireEvent.click(button("Export settings"));
   const before = screen.getByText(/^Estimated /).textContent;
   fireEvent.click(button("Share · 720p"));
+  expect(button("Share · 720p").getAttribute("aria-pressed")).toBe("true");
+  expect(button("Present · 1080p").getAttribute("aria-pressed")).toBe("false");
   expect(screen.getByText(/^Estimated /).textContent).not.toBe(before);
   fireEvent.click(button("Save these settings"));
   expect(JSON.parse(localStorage.getItem("ramulus.studio.output.v1")!)).toEqual({
@@ -211,7 +241,7 @@ it("saves a non-sensitive combination locally and validates it again before appl
   expect(button("Use saved settings").disabled).toBe(true);
   switchHost(caps, true);
   fireEvent.click(button("Use saved settings"));
-  fireEvent.click(button("Render"));
+  fireEvent.click(button("Export MP4"));
   expect(request.mock.calls[0]?.[0]).toMatchObject({
     timeline: { output: { resolution: "720p", quality: "compact" } },
   });
@@ -238,17 +268,17 @@ it("renders the final GIF, measured bytes and report, hiding the proxy and any s
     timeline: { ...project.timeline, format: "gif" as const },
   };
   const { stream, view } = mount(ready);
-  fireEvent.click(button("Preview"));
+  fireEvent.click(button("View export"));
   await waitFor(() =>
     expect(view.container.querySelector("img.vs-master")?.getAttribute("src")).toBe("blob:final.gif"),
   );
   expect(stream.mock.calls.some(([, path]) => path === "intermediate.mp4")).toBe(false);
   expect(screen.getByText("Verified revision 3 · 24,000 bytes")).toBeTruthy();
   expect(button("Review report")).toBeTruthy();
-  fireEvent.click(button("Fine-tune"));
+  fireEvent.click(button("Edit"));
   fireEvent.click(button("Export settings"));
   fireEvent.click(button("480"));
-  expect(screen.queryByRole("button", { name: "Preview" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "View export" })).toBeNull();
   expect(currentOutputs({ ...ready, status: "failed" })).toBeUndefined();
   expect(currentOutputs({ ...ready, version: 4 })).toBeUndefined();
 });
@@ -258,17 +288,14 @@ it("blocks private markers, missing takes and unsupported GIF encoding, with a l
     "studio_marker_private",
   );
   expect(preflight({ ...project, takes: [] }, project.timeline, caps, true).problem).toBe("studio_unknown_take");
-  const { switchHost, view } = mount(project, "zh-CN");
-  const opener = view.container.querySelector(".vse-export button:last-child")!;
+  const { switchHost } = mount(project, "zh-CN");
+  const opener = button("导出设置");
   fireEvent.click(opener);
   fireEvent.click(button("GIF"));
   expect(screen.getByText("无限循环 · 无声")).toBeTruthy();
   switchHost({ ...caps, formats: ["mp4"] }, false);
   expect(screen.getByText(/缺少该格式的编码/)).toBeTruthy();
-  expect(
-    (within(view.container.querySelector(".vse-export") as HTMLElement).getAllByRole("button")[0] as HTMLButtonElement)
-      .disabled,
-  ).toBe(true);
+  expect(button("导出 GIF").disabled).toBe(true);
   fireEvent.click(button("MP4"));
   expect(screen.getByText(/静音 AAC 音轨/)).toBeTruthy();
 });
@@ -299,7 +326,7 @@ it.each(["immediate", "later"])("uses one status read after a lost render respon
   const reconnect = () => {
     if (sent || !screen.queryByText(/Connection dropped before confirmation/)) return;
     sent = true;
-    expect(button("Render").disabled).toBe(true);
+    expect(button("Export MP4").disabled).toBe(true);
     window.dispatchEvent(new Event("online"));
   };
   render(
@@ -319,7 +346,7 @@ it.each(["immediate", "later"])("uses one status read after a lost render respon
   );
   act(() => openStudioDialog(api, "w", null, project.id));
   fireEvent.click(await screen.findByRole("button", { name: "Export settings" }));
-  fireEvent.click(button("Render"));
+  fireEvent.click(button("Export MP4"));
   if (timing === "later") {
     await screen.findByText(/Connection dropped before confirmation/);
     act(reconnect);
@@ -394,7 +421,7 @@ it("keeps a local edit across a job version bump and isolates a later conflict",
   expect(screen.getByText(/draft is based on v4/)).toBeTruthy();
   expect(button("Save draft JSON")).toBeTruthy();
   expect(button("Save").disabled).toBe(true);
-  expect(button("Render").disabled).toBe(true);
+  expect(button("Export settings").disabled).toBe(true);
   fireEvent.click(button("Edit latest version"));
   await waitFor(() => expect(screen.queryByText(/draft is based/)).toBeNull());
   expect(view.container.querySelector(".vse-source video")).toBeTruthy();
@@ -457,7 +484,7 @@ it("keeps privacy checks separate from a delegated edit and requires acknowledge
   const { request, confirm } = mount(pending, "en", true);
   expect(preflight(pending, pending.timeline, caps, true).problem).toBe("studio_marker_review");
   expect(screen.queryByRole("button", { name: "Render" })).toBeNull();
-  expect(screen.queryByRole("button", { name: "Analyze and edit" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Auto edit" })).toBeNull();
   confirm.mockResolvedValueOnce(false);
   await act(async () => {
     fireEvent.click(button("Check markers"));
@@ -502,7 +529,8 @@ it("does not offer a privacy bypass for private speech, an older Host, or a pend
   ] as const) {
     const { view } = mount({ ...pending, warnings: [...pending.warnings, warning] }, "en", available);
     expect(screen.queryByRole("button", { name: "Check markers" })).toBeNull();
-    expect(button("Render").disabled).toBe(true);
+    fireEvent.click(button("Export settings"));
+    expect(button("Export MP4").disabled).toBe(true);
     view.unmount();
   }
   const scanned = { ...pending, speech: [{ take: "t", text: "demo", startMs: 0, endMs: 1000 }] };
@@ -511,11 +539,11 @@ it("does not offer a privacy bypass for private speech, an older Host, or a pend
 
 it("binds delegated edits to the saved version, selected clip and visible grants", () => {
   const { request } = mount(project, "en", true);
-  fireEvent.click(button("Analyze and edit"));
+  fireEvent.click(button("Auto edit"));
   fireEvent.click(button("Current clip"));
   fireEvent.click(screen.getAllByRole("button", { name: "Save" }).at(-1)!);
   expect(screen.queryByText("Upgrade the timeline format")).toBeNull();
-  fireEvent.click(screen.getAllByRole("button", { name: "Analyze and edit" }).at(-1)!);
+  fireEvent.click(button("Analyze and edit"));
   expect(request).toHaveBeenCalledWith({
     action: "analyze",
     id: project.id,
@@ -527,7 +555,7 @@ it("binds delegated edits to the saved version, selected clip and visible grants
 
 it("explains why legacy Hosts cannot enforce an assignment", () => {
   const { request } = mount(project, "en", false);
-  fireEvent.click(button("Analyze and edit"));
+  fireEvent.click(button("Auto edit"));
   expect(screen.getByText(/cannot enforce an editing scope/)).toBeTruthy();
   expect(request).not.toHaveBeenCalled();
 });

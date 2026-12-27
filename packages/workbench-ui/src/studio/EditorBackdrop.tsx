@@ -36,7 +36,21 @@ const collections = {
   glass: ["satin", "aurora", "pulse", "river", "prism", "ribbons"],
   soft: ["mint", "dusk", "apricot", "ocean", "glow", "graphite"],
 } as const satisfies Record<string, readonly Preset[]>;
-const categories = ["all", "flow", "spring", "sunset", "peaks", "glass", "soft"] as const;
+const featured = [
+  "mint",
+  "dusk",
+  "peach",
+  "sorbet",
+  "lagoon",
+  "indigo",
+  "graphite",
+  "aurora",
+  "satin",
+  "alpenglow",
+  "summit",
+  "fjord",
+] satisfies Preset[];
+const categories = ["featured", "all", "flow", "spring", "sunset", "peaks", "glass", "soft"] as const;
 const allWallpapers = Object.values(collections).flat();
 const favoritesKey = "ramulus.studio.favoriteWallpapers.v1";
 function readFavorites(): string[] {
@@ -143,7 +157,7 @@ function Gallery({
     };
   }, [list]);
   const [album, setAlbum] = useState<Category>();
-  const [group, setGroup] = useState<Category>("all");
+  const [group, setGroup] = useState<Category>("featured");
   const strip = useRef<HTMLDivElement>(null);
   const [favorites, setFavorites] = useState(readFavorites);
   const available = useMemo(() => [...new Set(images?.map((i) => albumKey(i.source)))], [images]);
@@ -204,19 +218,23 @@ function Gallery({
       // Keep the gallery usable for the session when storage is unavailable.
     }
   };
+  const selectedPreset = allWallpapers.find((p) => p === active);
   const presets: readonly (Preset | DesktopWallpaper)[] =
-    category === "all"
-      ? allWallpapers
-      : category === "favorites"
-        ? [...photos, ...allWallpapers.filter((p) => favorites.includes(p))]
-        : isAlbum(category)
-          ? photos
-          : collections[category];
+    category === "featured"
+      ? selectedPreset && !featured.some((item) => item === selectedPreset)
+        ? [...featured.slice(0, -1), selectedPreset]
+        : featured
+      : category === "all"
+        ? allWallpapers
+        : category === "favorites"
+          ? [...photos, ...allWallpapers.filter((p) => favorites.includes(p))]
+          : isAlbum(category)
+            ? photos
+            : collections[category];
   const others = presets.filter((p) => (typeof p === "string" ? p : p.id) !== active);
   const select = (item: Preset | DesktopWallpaper) => (typeof item === "string" ? choose(item) : pick(item));
 
   const modes: Source[] = installed ? ["wallpapers", "builtin", "color", "image"] : ["builtin", "color", "image"];
-  const selectedPreset = allWallpapers.find((p) => p === active);
   const caption = current?.name ?? (selectedPreset ? presetName(t, selectedPreset) : categoryName(category));
   return (
     <div className="vse-gallery vse-library">
@@ -270,7 +288,7 @@ function Gallery({
             </button>
           ) : null}
           {presets.length ? (
-            <div className="vse-swatches">
+            <div className="vse-swatches" data-featured={category === "featured"}>
               {presets.map((preset) => {
                 if (typeof preset !== "string")
                   return (

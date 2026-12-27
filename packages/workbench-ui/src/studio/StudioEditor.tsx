@@ -36,8 +36,7 @@ import { type AudioSelection, AudioSelector, audioRows } from "./AudioTrack.tsx"
 import { createMixMonitor } from "./audio-mixer.ts";
 import { EditorInspector, icons, type Panel, usePanelNames } from "./EditorInspector.tsx";
 import { EditorTimebar, type TrimPreview } from "./EditorTimebar.tsx";
-import { SplitIcon, StepIcon, Tool } from "./EditorTools.tsx";
-import { PlayheadField } from "./EffectInspector.tsx";
+import { NumberField, SplitIcon, StepIcon, Tool } from "./EditorTools.tsx";
 import type { EffectRange } from "./effects.ts";
 import { useDraftGuard } from "./use-draft-guard.ts";
 import { useEffectEditor } from "./use-effect-editor.ts";
@@ -68,10 +67,82 @@ import {
 import { useTranscriptAudition } from "./use-transcript-audition.ts";
 import { type ZoomAudition, ZoomSuggestions } from "./ZoomSuggestions.tsx";
 
-function PlaybackTime({ clock, read }: { clock: Playhead; read: () => number }) {
+function revealTool(button: HTMLButtonElement | null) {
+  button?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+}
+
+function PlaybackTime({
+  clock,
+  read,
+  seek,
+  pause,
+  total,
+}: {
+  clock: Playhead;
+  read: () => number;
+  seek: ((ms: number) => void) | undefined;
+  pause: () => void;
+  total: number;
+}) {
   const locale = useLocale();
+  const t = useT();
   const ms = useSyncExternalStore(clock.subscribe, read);
-  return <time>{timecode(ms, locale)}</time>;
+  const [editing, setEditing] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const restoreFocus = useRef(false);
+  const enabled = !!seek;
+  useLayoutEffect(() => {
+    if (!editing) {
+      if (restoreFocus.current) trigger.current?.focus({ preventScroll: true });
+      restoreFocus.current = false;
+      return;
+    }
+    if (!enabled) return setEditing(false);
+    const input = popup.current?.querySelector("input");
+    if (!input) return;
+    input.focus({ preventScroll: true });
+    input.select();
+  }, [editing, enabled]);
+  const formatted = timecode(ms, locale);
+  const time = <time>{formatted}</time>;
+  if (!seek) return time;
+  return (
+    <div className="vse-current-time">
+      <button
+        type="button"
+        ref={trigger}
+        title={t("studio.effect.seek")}
+        aria-label={t("studio.jumpTo", { time: formatted })}
+        aria-expanded={editing}
+        onMouseDown={(event) => {
+          if (editing) event.preventDefault();
+        }}
+        onClick={() => {
+          pause();
+          if (editing) popup.current?.querySelector("input")?.blur();
+          else setEditing(true);
+        }}
+      >
+        {time}
+      </button>
+      {editing ? (
+        <div className="vse-jump" ref={popup}>
+          <NumberField
+            label={t("studio.effect.seek")}
+            value={Math.round(ms)}
+            min={0}
+            max={Math.ceil(total)}
+            change={seek}
+            finish={(returnFocus) => {
+              restoreFocus.current = returnFocus;
+              setEditing(false);
+            }}
+          />
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 type EditorView = {
@@ -220,6 +291,7 @@ function EditorBody({
   const [instructions, setInstructions] = useState("");
   const outputs = timeline === baseline.current && currentOutputs(p);
   const [showEditor, setShowEditor] = useState(!previewFirst || !outputs);
+  const switchView = t(showEditor ? "studio.viewOutput" : "studio.fine");
   const [json, setJson] = useState<string>();
   const [invalidJson, setInvalidJson] = useState(false);
   const [revision, setRevision] = useState(p.version);
@@ -433,6 +505,33 @@ function EditorBody({
     !p.pendingRecording &&
     !p.warnings.includes("studio_camera_pending") &&
     (exportCheck.problem === "studio_marker_review" || exportCheck.problem === "studio_transcription_unavailable");
+  const exportToggle = useRef<HTMLButtonElement>(null);
+  const priorPanel = useRef<Panel | null>(null);
+  const inspectExport = !!outputCapabilities && !needsReview;
+  const exportOpen = showEditor && !collapsed && panel === "export";
+  useLayoutEffect(() => {
+    if (exportOpen && exportToggle.current?.matches(":focus-visible"))
+      inspector.current?.focus({ preventScroll: true });
+  }, [exportOpen]);
+  const exportAction = (
+    <button
+      type="button"
+      className="btn sm primary"
+      disabled={blocked || !!adjustment || (needsReview ? draft || !canSave : !canRender)}
+      title={exportCheck.problem ? t(exportMessages[exportCheck.problem]) : undefined}
+      onClick={() => {
+        if (needsReview) void reviewMarkers();
+        else render("render");
+      }}
+    >
+      <Icon name={needsReview ? "lock" : "download"} cls="sm" />
+      {inspectExport
+        ? t("studio.exportFile", {
+            format: (exportCheck.plan?.effective.format ?? timeline.format ?? "mp4").toUpperCase(),
+          })
+        : t(needsReview ? "studio.markerCheck" : "studio.render")}
+    </button>
+  );
   const reviewMarkers = async () => {
     if (!needsReview || draft || !canSave || blocked || adjustment || gesture.current) return;
     setPlaying(false);
@@ -504,6 +603,11 @@ function EditorBody({
   const show = (target: Panel) => {
     if (showEditor && !collapsed && panel === target) setCollapsed(true);
     else open(target);
+  };
+  const closeExport = () => {
+    if (priorPanel.current) open(priorPanel.current);
+    else setCollapsed(true);
+    exportToggle.current?.focus({ preventScroll: true });
   };
   const play = () => {
     if (transcript.active) return transcript.stop();
@@ -670,6 +774,12 @@ function EditorBody({
       setWide(false);
       return;
     }
+    if (e.key === "Escape" && exportOpen) {
+      e.preventDefault();
+      e.stopPropagation();
+      closeExport();
+      return;
+    }
     if (!showEditor || !clip || !take) return;
     const onTimeline = target instanceof Element && !!target.closest(".vse-surface");
     if (e.metaKey || e.ctrlKey) {
@@ -749,14 +859,23 @@ function EditorBody({
     ...(take?.events ? ["cursor" as const] : []),
     "mask",
   ];
+  const shortNames: Partial<Record<Panel, string>> = {
+    clip: t("studio.clipTab"),
+    mask: t("studio.effect.maskLane"),
+  };
   const choose = (target: Panel) => (
-    <Tool
+    <button
+      type="button"
       key={target}
-      label={labels[target]}
-      active={!collapsed && panel === target}
-      icon={icons[target]}
+      ref={!collapsed && panel === target ? revealTool : undefined}
+      aria-label={labels[target]}
+      title={labels[target]}
+      aria-pressed={!collapsed && panel === target}
       onClick={() => show(target)}
-    />
+    >
+      <Icon name={icons[target]} />
+      <span>{shortNames[target] ?? labels[target]}</span>
+    </button>
   );
   return (
     <div className="vse" ref={root} data-effects={timelineV2}>
@@ -792,15 +911,15 @@ function EditorBody({
                 <button
                   className="btn sm vse-switch-view"
                   type="button"
-                  title={t(showEditor ? "studio.preview" : "studio.fine")}
-                  aria-label={t(showEditor ? "studio.preview" : "studio.fine")}
+                  title={switchView}
+                  aria-label={switchView}
                   onClick={() => {
                     setPlaying(false);
                     setShowEditor(!showEditor);
                   }}
                 >
                   <Icon name={showEditor ? "read" : "sliders"} cls="sm" />
-                  <span>{t(showEditor ? "studio.preview" : "studio.fine")}</span>
+                  <span>{switchView}</span>
                 </button>
               ) : null}
               {showEditor ? (
@@ -838,38 +957,54 @@ function EditorBody({
               ) : null}
               <button
                 type="button"
-                className="btn sm"
+                className="btn sm vse-save"
                 disabled={blocked || !!adjustment || !canSave || p.status === "processing" || !draft}
                 onClick={() => render("save")}
               >
                 {t("common.save")}
               </button>
-              <div className="vse-export">
+              {inspectExport ? (
                 <button
                   type="button"
-                  className="btn sm primary"
-                  disabled={blocked || !!adjustment || (needsReview ? draft || !canSave : !canRender)}
-                  title={exportCheck.problem ? t(exportMessages[exportCheck.problem]) : undefined}
+                  ref={exportToggle}
+                  className={exportOpen ? "btn sm vse-open-export" : "btn sm primary vse-open-export"}
+                  aria-label={exportOpen ? t("studio.backToEdit") : labels.export}
+                  title={exportOpen ? t("studio.backToEdit") : labels.export}
+                  aria-expanded={exportOpen}
+                  disabled={conflict}
                   onClick={() => {
-                    if (needsReview) void reviewMarkers();
-                    else if (outputCapabilities && (panel !== "export" || collapsed || !showEditor)) open("export");
-                    else render("render");
+                    if (exportOpen) return closeExport();
+                    priorPanel.current = showEditor && !collapsed && panel !== "export" ? panel : null;
+                    open("export");
                   }}
                 >
-                  <Icon name={needsReview ? "lock" : "up"} cls="sm" />
-                  {t(needsReview ? "studio.markerCheck" : "studio.render")}
+                  <Icon name={exportOpen ? "left" : "download"} cls="sm" />
+                  {exportOpen ? (
+                    <>
+                      <span className="vse-return">{t("studio.backToEdit")}</span>
+                      <span className="vse-return-short">{t("common.edit")}</span>
+                    </>
+                  ) : (
+                    t("studio.export")
+                  )}
                 </button>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  onClick={() => show("export")}
-                  aria-label={labels.export}
-                  disabled={conflict}
-                  title={labels.export}
-                >
-                  <Icon name="down" cls="sm" />
-                </button>
-              </div>
+              ) : (
+                <div className="vse-export">
+                  {exportAction}
+                  <button
+                    type="button"
+                    ref={exportToggle}
+                    className="btn sm primary"
+                    onClick={() => show("export")}
+                    aria-label={labels.export}
+                    aria-expanded={exportOpen}
+                    disabled={conflict}
+                    title={labels.export}
+                  >
+                    <Icon name="down" cls="sm" />
+                  </button>
+                </div>
+              )}
             </div>
           </div>
           {notices}
@@ -955,12 +1090,16 @@ function EditorBody({
               <div className="vse-tools">
                 <Tool
                   label={t("studio.edit.addZoom")}
-                  icon="zoom"
+                  cls="vse-action"
                   disabled={blocked || clip.locked}
                   onClick={zoomAtPlayhead}
-                />
-                <Tool label={t("studio.splitAt")} disabled={blocked || !canSplit} onClick={split}>
+                >
+                  <Icon name="zoom" />
+                  <span>{t("studio.edit.addZoom")}</span>
+                </Tool>
+                <Tool cls="vse-action" label={t("studio.splitAt")} disabled={blocked || !canSplit} onClick={split}>
                   <SplitIcon />
+                  <span>{t("studio.splitAt")}</span>
                 </Tool>
                 <Tool
                   label={t(
@@ -1036,6 +1175,13 @@ function EditorBody({
                 />
                 <div className="vse-transport">
                   <PlaybackTime
+                    total={total}
+                    pause={() => setPlaying(false)}
+                    seek={
+                      effects && !blocked && !trimming && !suspended && !transcript.active && !adjustment
+                        ? scrub
+                        : undefined
+                    }
                     clock={transcript.player?.clock ?? clock}
                     read={
                       transcript.read ??
@@ -1082,13 +1228,22 @@ function EditorBody({
                 </div>
               </div>
               <div className="vse-rail">{controls.map(choose)}</div>
-              <aside className="vse-inspector" ref={inspector} hidden={collapsed}>
+              <aside
+                className="vse-inspector"
+                ref={inspector}
+                aria-label={labels[panel]}
+                tabIndex={-1}
+                hidden={collapsed}
+              >
                 <div className="vse-inspector-title">
-                  <strong>{labels[panel]}</strong>
+                  <strong className="ell">{labels[panel]}</strong>
+                  {inspectExport && exportOpen ? <div className="vse-confirm-export">{exportAction}</div> : null}
                   {focusedBus && rows.length > 1 ? (
                     <AudioSelector rows={rows} bus={focusedBus} choose={(bus) => revealSound({ bus, target: bus })} />
                   ) : null}
-                  <Tool icon="x" label={t("common.close")} onClick={() => setCollapsed(true)} />
+                  {!(inspectExport && exportOpen) ? (
+                    <Tool icon="x" label={t("common.close")} onClick={() => setCollapsed(true)} />
+                  ) : null}
                 </div>
                 <fieldset
                   disabled={blocked}
@@ -1110,7 +1265,6 @@ function EditorBody({
                     if (event.target === slider.current?.input) endAdjustment();
                   }}
                 >
-                  {effects ? <PlayheadField clock={clock} read={at} seek={scrub} total={total} /> : null}
                   <Inspector
                     effects={effects}
                     editClip={editClip}
