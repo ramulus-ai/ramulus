@@ -488,6 +488,40 @@ function scenario(text, turnId) {
     call("completed", "resume", "resumeAgent", [a], { agentsStates: { [a]: { status: "running" } } });
     call("completed", "last", "wait", [], { agentsStates: { [a]: { status: "completed", message: "A again" } } });
     complete(turnId, "completed");
+  } else if (text === "subagent-reconnect") {
+    // The new app-server didn't see the original spawn or thread/started.
+    const call = (tool, rid, state, failed = false) => {
+      const item = { type: "collabAgentToolCall", id: tool + rid, tool, receiverThreadIds: [rid] };
+      if (tool === "sendInput" || tool === "followupTask") item.prompt = `Continue ${rid}`;
+      notify("item/started", { ...base, item: { ...item, status: "inProgress" } });
+      notify("item/completed", {
+        ...base,
+        item: { ...item, status: failed ? "failed" : "completed", agentsStates: state ? { [rid]: state } : {} },
+      });
+    };
+    for (const rid of [
+      "interrupted",
+      "missing",
+      "resume-failed",
+      "input-failed",
+      "not-found",
+      "unrelated",
+      "closed",
+      "cancelled",
+    ]) {
+      const prior = rid === "interrupted" ? { status: "interrupted" } : null;
+      if (rid !== "unrelated") call("resumeAgent", rid, prior, rid === "resume-failed");
+      if (rid === "closed") call("closeAgent", rid, { status: "shutdown" });
+      if (rid === "cancelled") call("interruptAgent", rid, { status: "interrupted" });
+      call(
+        rid === "missing" ? "followupTask" : "sendInput",
+        rid,
+        rid === "not-found" ? { status: "notFound" } : prior,
+        rid === "input-failed",
+      );
+      call("closeAgent", rid, { status: "completed", message: `Report ${rid}` });
+    }
+    complete(turnId, "completed");
   } else if (text === "subagent-reattach") {
     const rid = "reattached";
     const call = { type: "collabAgentToolCall", id: "resume", tool: "resumeAgent", receiverThreadIds: [rid] };

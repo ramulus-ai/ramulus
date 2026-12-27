@@ -511,6 +511,31 @@ describe("HTTP Range 206, thumbnails, and signed media streaming", () => {
     expect(r416.status).toBe(416);
     expect(r416.headers["content-range"]).toBe("bytes */32");
 
+    const blockSize = 2 * 1024 * 1024;
+    writeFileSync(join(root, "aux.wav"), Buffer.alloc(blockSize + 16));
+    const aux = svc.issueWorkspaceTicket({
+      root,
+      rel: "aux.wav",
+      mime: "audio/wav",
+      maxBytes: binaryFileStreamMaxBytes("audio"),
+      size: blockSize + 16,
+      etag: '"aux"',
+      grantId: null,
+    });
+    for (const [range, options, expected] of [
+      ["bytes=0-", { studioTrack: true }, blockSize],
+      [`bytes=${blockSize}-`, { studioTrack: true }, 16],
+      ["bytes=0-", { studioTrack: true, download: true }, blockSize + 16],
+      ["bytes=0-", {}, blockSize + 16],
+      ["bytes=0-2097158", { studioTrack: true }, blockSize + 7],
+      ["bytes=-8", { studioTrack: true }, 8],
+    ] as const) {
+      const part = await svc.serveRequest(aux.ticket, "GET", range, null, ac.signal, options);
+      expect(part.status).toBe(206);
+      expect(part.headers["content-length"]).toBe(String(expected));
+      expect((await new Response(part.body).arrayBuffer()).byteLength).toBe(expected);
+    }
+
     // SVG stays image/svg+xml with strict sandbox CSP.
     const rSvg = await svc.serveRequest(svgTicket.ticket, "GET", null, null, ac.signal);
     expect(rSvg.status).toBe(200);

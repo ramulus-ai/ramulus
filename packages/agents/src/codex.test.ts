@@ -1589,6 +1589,25 @@ rl.on("line", (line) => {
     expect(events.of("subagent.done").map((e) => e.summary)).toEqual(["All migrations valid.", "New result"]);
   });
 
+  it("reattaches an interrupted child only after a successful resume and follow-up without a fresh state", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-reconnect"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => [e.subagentId, e.prompt])).toEqual([
+      ["interrupted", "Continue interrupted"],
+      ["missing", "Continue missing"],
+    ]);
+    expect(
+      events
+        .of("subagent.done")
+        .map((e) => [e.subagentId, e.status, e.output])
+        .sort(),
+    ).toEqual([
+      ["interrupted", "completed", "Report interrupted"],
+      ["missing", "completed", "Report missing"],
+    ]);
+  });
+
   it.each(["missing", "same", "late", "fallback"])(
     "keeps only the new child output with %s history timing",
     async (mode) => {

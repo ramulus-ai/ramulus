@@ -285,7 +285,7 @@ export class MediaStreamTicketService {
     rangeHeader: string | null,
     ifNoneMatch: string | null,
     signal: AbortSignal,
-    options?: { download?: boolean },
+    options?: { download?: boolean; studioTrack?: boolean },
   ): Promise<MediaStreamResponse> {
     if (method !== "GET" && method !== "HEAD") {
       return { status: 405, headers: { allow: "GET, HEAD", "cache-control": "no-store" }, body: null };
@@ -322,8 +322,23 @@ export class MediaStreamTicketService {
 
     if (entry.kind === "workspace") {
       try {
+        // Parallel paused decoders can hold every available HTTP connection
+        // on a large open-ended Range. Let auxiliary tracks yield a connection
+        // between reads. Preserve explicit ranges, downloads and other clients.
+        let requested = rangeHeader;
+        if (
+          method === "GET" &&
+          options?.studioTrack &&
+          !downloadMode &&
+          /^(video|audio)\//.test(entry.mime) &&
+          rangeHeader
+        ) {
+          const start = Number(/^bytes=(\d+)-$/i.exec(rangeHeader.trim())?.[1]);
+          const end = start + 2 * 1024 * 1024 - 1;
+          if (Number.isSafeInteger(end)) requested = `bytes=${start}-${end}`;
+        }
         const result = await openPreviewRange(entry.root, entry.rel, signal, {
-          rangeHeader,
+          rangeHeader: requested,
           ifNoneMatch,
           headOnly,
           maxBytesOverride: entry.maxBytes,

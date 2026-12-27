@@ -1551,7 +1551,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(metrics.getTop()).toBe(1110);
   });
 
-  it("absorbs a missing preview without accumulating the full height of a folding group", () => {
+  it("absorbs a missing preview until new content fills the gap", () => {
     vi.useFakeTimers();
     const { column, scroller, metrics, resize, view, rerender } = renderPreviewThread();
     act(() => vi.advanceTimersByTime(500));
@@ -1564,36 +1564,13 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     metrics.set({ scrollHeight: 1440 });
     expect(resize(1370)).toBe("70px");
     expect(metrics.getTop()).toBe(1000);
-    const group = document.createElement("div");
-    group.className = "proc-closing proc-auto-closing";
-    column.append(group);
     expect(resize(1397)).toBe("43px");
-    expect(resize(1310)).toBe("43px");
-    expect(resize(1220)).toBe("43px");
-    group.remove();
-    expect(resize(1280)).toBe("");
+    expect(resize(1440)).toBe("");
     act(() => vi.advanceTimersByTime(500));
     expect(metrics.getTop()).toBe(1000);
     rerender(view({ running: false }));
     expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
     expect(scroller.style.getPropertyValue("--thread-preview-space")).toBe("");
-  });
-
-  it("keeps the latest status near the composer throughout a large auto-fold", () => {
-    vi.useFakeTimers();
-    const { column, scroller, metrics, resize } = renderPreviewThread();
-    const closing = document.createElement("div");
-    closing.className = "proc-closing proc-auto-closing";
-    column.replaceChildren(closing);
-    for (const height of [1400, 1290, 1200, 480, 451, 436, 412]) {
-      metrics.set({ scrollHeight: Math.max(440, height), scrollTop: Math.max(0, height - 440) });
-      expect(resize(height)).toBe("");
-      expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
-    }
-    closing.remove();
-    act(() => vi.advanceTimersByTime(750));
-    expect(scroller.style.getPropertyValue("--thread-preview-space")).toBe("");
-    expect(scroller.style.getPropertyValue("--thread-preview-floor")).toBe("");
   });
 
   it("releases unused fold space while work continues and handles another preview in the same turn", () => {
@@ -3211,7 +3188,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     }
   });
 
-  it.each([true, false])("only auto-folds a completed group outside the reading anchor (reading %s)", (reading) => {
+  it.each([true, false])("keeps the chosen group state on completion (reading inside %s)", (reading) => {
     vi.useFakeTimers();
     const { scroller, entries, view } = virtualHistory();
     const history: Entry[] = entries;
@@ -3221,7 +3198,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     scroller.scrollTop = 1200;
     fireEvent.scroll(scroller);
     const button = scroller.querySelector(".work-head")!;
-    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    if (reading) fireEvent.click(button);
     saveScrollMemory("batch", {
       pinned: false,
       scrollTop: 1200,
@@ -3231,7 +3209,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view(0));
     expect(button.getAttribute("aria-expanded")).toBe(String(reading));
     const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
-    if (!reading) expect(list.style.minHeight).toBe("");
+    if (!reading) expect(list.style.minHeight).not.toBe("");
     act(() => vi.advanceTimersByTime(500));
     expect(list.style.minHeight).not.toBe("");
   });
@@ -3398,6 +3376,10 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
     const { unmount, rerender } = render(view(true), { container: scroller });
     const group = scroller.querySelector(".turn-group")!;
+    // Only an expanded group can grow as new tool rows arrive.
+    fireEvent.click(group.querySelector(".work-head")!);
+    act(() => vi.advanceTimersByTime(500));
+    expect(group.getAttribute("data-open")).toBe("true");
     const row = group.closest(".thread-vrow")!;
     const list = row.closest<HTMLElement>(".thread-vlist")!;
     // A running tail can shrink between two virtual measurements. Its
@@ -3796,7 +3778,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(metrics.getTop()).toBe(420);
   });
 
-  it("estimates live expanded stacks and live strips accurately and retires Tools data-fresh after entrance", () => {
+  it("estimates a collapsed live group as one row and animates only steps added after opening", () => {
     vi.useFakeTimers();
     const runningTools: Item[] = Array.from({ length: 6 }, (_, i) => ({
       id: `tc-${i}`,
@@ -3831,7 +3813,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(liveEntry).toBeTruthy();
 
     const liveProcEst = estimateUnitHeight({ kind: "single", key: procEntry!.id, entry: procEntry! }, 390);
-    expect(liveProcEst).toBeGreaterThanOrEqual(36 * runningTools.length);
+    expect(liveProcEst).toBe(44);
     expect(estimateUnitHeight({ kind: "single", key: "live:t1", entry: liveEntry! }, 390)).toBe(42);
 
     const actions: ThreadActions = {
@@ -3860,7 +3842,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const ui = createUiStore(null);
 
-    function Harness({ items }: { items: Item[] }) {
+    function Harness({ items, find }: { items: Item[]; find: string | null }) {
       const overlays = useOverlays();
       const api = useMemo(
         () =>
@@ -3878,21 +3860,45 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       const nextEntries = useMemo(() => buildEntries([turn], items), [items]);
       return (
         <ShellContext.Provider value={api}>
-          <ThreadView entries={nextEntries} actions={actions} meta={meta} freshIds={new Set()} />
+          <ThreadView
+            entries={nextEntries}
+            actions={actions}
+            meta={{ ...meta, activeFindEntryId: find }}
+            freshIds={new Set()}
+          />
         </ShellContext.Provider>
       );
     }
 
-    const { container, rerender } = render(
+    const view = (items: Item[], find: string | null = null) => (
       <I18nProvider i18n={i18n}>
         <UiContext.Provider value={ui}>
           <OverlayProvider>
-            <Harness items={runningTools} />
+            <Harness items={items} find={find} />
           </OverlayProvider>
         </UiContext.Provider>
-      </I18nProvider>,
+      </I18nProvider>
     );
 
+    const { container, rerender } = render(view(runningTools.slice(0, 2)));
+    const head = container.querySelector<HTMLButtonElement>(".turn-group > .work-head")!;
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".proc-body")).toBeNull();
+    rerender(view(runningTools));
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    expect(container.querySelector(".proc-body")).toBeNull();
+
+    // A search hit reveals the matching step without changing the reader's choice.
+    rerender(view(runningTools, "tc-3"));
+    expect(head.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[data-find-entry="tc-3"] [aria-expanded="true"]')).toBeTruthy();
+    rerender(view(runningTools));
+    expect(head.getAttribute("aria-expanded")).toBe("false");
+    act(() => vi.advanceTimersByTime(400));
+    expect(container.querySelector(".proc-body")).toBeNull();
+
+    fireEvent.click(head);
+    expect(container.querySelector(".proc-body [data-fresh]")).toBeNull();
     const appended: Item = {
       id: "tc-new",
       agentId: "a-tools-fresh",
@@ -3910,17 +3916,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       locations: [],
       diffs: [],
     };
-    act(() => {
-      rerender(
-        <I18nProvider i18n={i18n}>
-          <UiContext.Provider value={ui}>
-            <OverlayProvider>
-              <Harness items={[...runningTools, appended]} />
-            </OverlayProvider>
-          </UiContext.Provider>
-        </I18nProvider>,
-      );
-    });
+    rerender(view([...runningTools, appended]));
     expect(container.querySelector('[data-find-entry="tc-new"]')?.getAttribute("data-fresh")).toBe("true");
 
     act(() => {

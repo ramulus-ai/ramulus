@@ -106,6 +106,7 @@ import {
   activePlanOf,
   buildEntries,
   clearFirstPrompt,
+  collapseCompletedWork,
   type Entry,
   entryKey,
   formatToolInput,
@@ -338,7 +339,11 @@ function collectLocalFindHits(
       }
       case "process": {
         for (const step of e.steps) {
-          if (step.k === "think") {
+          if (step.k === "prose") {
+            if (allowMsg && test(step.item, () => step.item.text)) {
+              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
+            }
+          } else if (step.k === "think") {
             if (allowThink && test(step.item, () => step.item.text)) {
               out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
             }
@@ -1111,7 +1116,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     sendingOptimistically: boolean;
   } | null>(null);
   const entryChangeHint = conversationHint;
-  const entries = useMemo(() => {
+  const timeline = useMemo(() => {
     const turns = threadConv?.turns ?? EMPTY_TURNS;
     const items = threadConv?.items ?? EMPTY_ITEMS;
     const previous = entryBuildCacheRef.current;
@@ -1183,11 +1188,28 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   ]);
   const stableNativeTasksRef = useRef<ThreadMeta["nativeTasks"]>(undefined);
   const nativeTasks = useMemo(() => {
-    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, entries, live) : undefined;
+    const next = agent && !threadConv?.hasNewer ? threadTasks(agent, timeline, live) : undefined;
     if (sameThreadTasks(stableNativeTasksRef.current, next)) return stableNativeTasksRef.current;
     stableNativeTasksRef.current = next;
     return next;
-  }, [agent, entries, live, threadConv?.hasNewer]);
+  }, [agent, timeline, live, threadConv?.hasNewer]);
+  const followUps = useMemo(() => pendingFollowUps(controls), [controls]);
+  const collapseWork = useUi((s) => s.prefs.collapseCompletedWork);
+  const busyTurnId =
+    !threadConv?.hasNewer && (hostRunning || nativeTasks?.unlinked.length) ? latestTurn?.id : undefined;
+  const entries = useMemo(
+    () =>
+      collapseWork
+        ? collapseCompletedWork(timeline, {
+            busyItems: nativeTasks?.byItem,
+            busyTurnId,
+            agents: allAgents,
+            assignments,
+            followUps,
+          })
+        : timeline,
+    [collapseWork, timeline, nativeTasks, busyTurnId, allAgents, assignments, followUps],
+  );
   const activePlanCacheRef = useRef<{
     turns: readonly Turn[];
     items: readonly Item[];
@@ -1220,7 +1242,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     return lastEntryIds.current;
   }, [entries]);
 
-  const followUps = useMemo(() => pendingFollowUps(controls), [controls]);
   const optimisticFollowUp = useMemo(() => {
     if (hostRunning && submission && submission.command.type === "agent.send" && submission.command.mode === "queue") {
       const cmd = submission.command;

@@ -4,6 +4,7 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { currentOutputs, projectPhase } from "./StudioExport.tsx";
 import { useStudioMedia } from "./studio-media.tsx";
 import { timecode } from "./timeline.ts";
 
@@ -22,7 +23,8 @@ function ProjectCard({
     locale = useLocale();
   const ref = useRef<HTMLButtonElement>(null);
   const [seen, setSeen] = useState(false);
-  const poster = p.outputs?.cover ?? p.timeline.wallpaper;
+  const delivered = p.outputs?.delivery ? currentOutputs(p) : p.outputs;
+  const poster = delivered?.cover ?? p.timeline.wallpaper;
   useEffect(() => {
     const node = ref.current;
     if (!node || !poster || seen) return;
@@ -39,7 +41,7 @@ function ProjectCard({
     observer.observe(node);
     return () => observer.disconnect();
   }, [poster, seen]);
-  const cover = useStudioMedia(workspace, seen ? poster : undefined, p.outputs?.cover ? "stream" : "thumbnail");
+  const cover = useStudioMedia(workspace, seen ? poster : undefined, delivered?.cover ? "stream" : "thumbnail");
   return (
     <button ref={ref} type="button" className="vs-card" data-status={p.status} disabled={busy} onClick={open}>
       <span className="vs-poster" style={{ background: studioBackdrop(p.timeline) }}>
@@ -48,9 +50,7 @@ function ProjectCard({
       </span>
       <b className="ell">{p.title}</b>
       <small>
-        <span>
-          {p.status === "processing" && p.progress === "render" ? t("studio.shelf.rendering") : t(`studio.${p.status}`)}
-        </span>
+        <span>{projectPhase(p, t)}</span>
         {new Date(p.updatedAt).toLocaleDateString(locale, { month: "short", day: "numeric" })}
       </small>
     </button>

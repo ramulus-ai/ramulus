@@ -165,6 +165,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     ];
     const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
 
+    expect(searchSettings("折叠", baseCtx).some((h) => h.target === "set.general.collapseCompletedWork")).toBe(true);
     expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
@@ -211,6 +212,18 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(prefs.sendBusy).toBe("steer");
     expect(prefs.syncEnabled).toBe(false);
     expect(prefs).not.toHaveProperty("draftSyncEnabled");
+  });
+
+  it("defaults to folding completed work and preserves a disabled choice across older snapshots", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.collapseCompletedWork).toBe(true);
+    const doc = extractSyncedPrefs({ ...prefs, collapseCompletedWork: false });
+    const local = applySyncedPrefs(prefs, doc);
+    expect(local.collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: {} }).collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: { collapseCompletedWork: "true" } }).collapseCompletedWork).toBe(
+      false,
+    );
   });
 
   it("extracts/applies strictly portable preferences while keeping device-local appearance, locale, notifications, layout, and input settings isolated", () => {
@@ -1364,10 +1377,10 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(values()).toEqual(["50", "10"]);
       fireEvent.change(get("主区透明度"), { target: { value: "65" } });
       fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
-      await waitFor(() => expect(values()).toEqual(["25", "5"]));
+      await waitFor(() => expect(values()).toEqual(["50", "10"]));
       fireEvent.change(get("透明度"), { target: { value: "90" } });
       fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));
-      expect(values()).toEqual(["25", "5"]);
+      expect(values()).toEqual(["50", "10"]);
       fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expect(values()).toEqual(["50", "65"]));
       fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));

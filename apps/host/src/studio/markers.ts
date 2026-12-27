@@ -1,6 +1,17 @@
 // Studio commands are a closed, opt-in vocabulary. They never execute actions,
 // parse free-form instructions, or reinterpret text from an imported sidecar.
-import type { StudioClip, StudioSpeech, StudioTake } from "@ramulus/core";
+import {
+  type StudioClip,
+  type StudioPointerSample,
+  type StudioSpeech,
+  type StudioTake,
+  type StudioTimeline,
+  type StudioZoomEffect,
+  type StudioZoomSuggestion,
+  studioEffectPointer,
+  studioTimelineV2,
+  studioZoomSuggestions,
+} from "@ramulus/core";
 
 const commands = /^剪辑标记[，,。.:：、]?(上一句重来|放大这里|保留这一段|刚才是隐私)[。.!！]?$/u;
 const nearbyMs = 3000;
@@ -47,40 +58,95 @@ function silence(clip: StudioClip, reason: string) {
   clip.reason = reason;
 }
 
-function localZoom(clips: StudioClip[], sentence: StudioSpeech) {
-  // Only use already verified local click framing. Never invent a position.
-  let focus: StudioClip["zoom"];
-  for (const clip of clips) {
-    const z = clip.zoom;
-    if (!z || z.scale <= 1 || clip.take !== sentence.take) continue;
-    const start = clip.startMs + (z.startMs ?? 0) * clip.rate;
-    const end = z.endMs === undefined ? clip.endMs : clip.startMs + z.endMs * clip.rate;
-    if (start > sentence.endMs + nearbyMs || end < sentence.startMs - nearbyMs) continue;
-    if (focus && Math.hypot(focus.x - z.x, focus.y - z.y) > 0.08) return;
-    focus = z;
+const nativeMic = (take: StudioTake) => take.mic && take.screenStartedAtMs != null;
+
+// Only for freshly transcribed microphone audio. Saved subtitles need the
+// additional native source check below.
+export function privateMicrophoneCue(sentence: StudioSpeech) {
+  return command(sentence) === "刚才是隐私";
+}
+
+export function hasPrivateStudioMarker(speech: StudioSpeech[], takes: StudioTake[]) {
+  const native = new Set(takes.filter(nativeMic).map((t) => t.id));
+  return speech.some((s) => native.has(s.take) && privateMicrophoneCue(s));
+}
+
+// Only borrow a verified press from this uninterrupted occurrence. Manual
+// lenses and the origin field of a saved effect are not evidence of a click.
+function localZoom(
+  t: StudioTimeline,
+  marker: StudioClip,
+  candidates: StudioZoomSuggestion[],
+  samples: StudioPointerSample[],
+) {
+  if (marker.cursorHidden || marker.zoom || marker.endMs - marker.startMs < 300) return;
+  if (t.effects?.some((e) => e.kind === "zoom" && e.parts.some((p) => p.clipId === marker.id))) return;
+  const i = t.clips.indexOf(marker);
+  const eligible = (c: StudioClip | undefined) => c?.take === marker.take && !c.locked && !c.cursorHidden;
+  let first = i,
+    last = i;
+  while (first > 0 && eligible(t.clips[first - 1]) && t.clips[first - 1]?.endMs === t.clips[first]?.startMs) first--;
+  while (
+    last + 1 < t.clips.length &&
+    eligible(t.clips[last + 1]) &&
+    t.clips[last]?.endMs === t.clips[last + 1]?.startMs
+  )
+    last++;
+  const run = t.clips.slice(first, last + 1);
+  const ids = new Set(run.map((c) => c.id));
+  let focus: StudioZoomSuggestion | undefined;
+  for (const candidate of candidates) {
+    const { sourceMs, clipId, effect } = candidate;
+    if (!ids.has(clipId) || sourceMs > marker.endMs + nearbyMs || sourceMs < marker.startMs - nearbyMs) continue;
+    if (focus && Math.hypot(focus.effect.x - effect.x, focus.effect.y - effect.y) > 0.08) return;
+    focus ??= candidate;
   }
-  return focus;
+  if (!focus) return;
+  const { x, y } = focus.effect;
+  const crop = marker.crop;
+  if (crop && (x < crop.x || y < crop.y || x > crop.x + crop.width || y > crop.y + crop.height)) return;
+  const from = Math.min(marker.startMs, focus.sourceMs),
+    to = Math.max(marker.endMs, focus.sourceMs);
+  for (const c of run) {
+    if (c.endMs <= from || c.startMs > to) continue;
+    const track = studioEffectPointer(samples, c, t);
+    if (track.events.some((e) => e.kind === "leave" && e.ms >= from && e.ms < to)) return;
+    if (
+      track.masks.some(
+        (m) =>
+          (m.fromMs ?? 0) < to &&
+          (m.toMs ?? Infinity) > from &&
+          x >= m.x &&
+          x <= m.x + m.width &&
+          y >= m.y &&
+          y <= m.y + m.height,
+      )
+    )
+      return;
+  }
+  return focus.effect;
 }
 
 export function applyStudioMarkers(
-  clips: StudioClip[],
+  timeline: StudioTimeline,
   speech: StudioSpeech[],
   takes: StudioTake[],
-): { clips: StudioClip[]; warnings: string[]; private: boolean } {
-  // Only native microphone recordings have a capture clock. An import can
-  // contain a microphone file and still derive its text from an external SRT.
-  const source = new Map(takes.filter((t) => t.mic && t.screenStartedAtMs != null).map((t) => [t.id, t]));
+  tracks: ReadonlyMap<string, StudioPointerSample[]>,
+  useEffects = timeline.schemaVersion === 2,
+): { timeline: StudioTimeline; warnings: string[]; private: boolean } {
+  // Imports can carry an external SRT even when they have a microphone file.
+  const source = new Map(takes.filter(nativeMic).map((t) => [t.id, t]));
+  if (hasPrivateStudioMarker(speech, takes)) return { timeline, warnings: ["studio_marker_private"], private: true };
   const byTake = new Map<string, StudioSpeech[]>();
   for (const sentence of speech) {
     if (!source.has(sentence.take)) continue;
-    // Review the entire local project before exposing any transcript or derived
-    // data. This also applies to locked, hidden or previously removed spans.
-    if (command(sentence) === "刚才是隐私") return { clips, warnings: ["studio_marker_private"], private: true };
     const list = byTake.get(sentence.take) ?? [];
     list.push(sentence);
     byTake.set(sentence.take, list);
   }
-  const result = clips.map((c) => ({ ...c }));
+  const result = timeline.clips.map((c) => ({ ...c }));
+  const marked: StudioTimeline = { ...timeline, clips: result };
+  const zooms: StudioZoomEffect[] = [];
   let review = false;
   for (const [id, lines] of byTake) {
     const take = source.get(id);
@@ -99,6 +165,7 @@ export function applyStudioMarkers(
       review = true;
       continue;
     }
+    let candidates: StudioZoomSuggestion[] | undefined;
     // Resolve "keep" before any retake, even if the keep instruction occurs later.
     for (const intent of ["保留这一段", "上一句重来", "放大这里"]) {
       for (const [index, s] of lines.entries()) {
@@ -120,12 +187,21 @@ export function applyStudioMarkers(
           continue;
         }
         if (intent === "放大这里") {
-          const z = localZoom(clips, s);
+          const samples = tracks.get(id) ?? [];
+          candidates ??= studioZoomSuggestions(marked, id, samples).suggestions;
+          const z = localZoom(marked, marker, candidates, samples);
           if (!z) {
             review = true;
             continue;
           }
-          marker.zoom ??= { x: z.x, y: z.y, scale: z.scale };
+          if (useEffects) {
+            if (zooms.some((e) => e.id === z.id)) {
+              review = true;
+              continue;
+            }
+            const part = { clipId: marker.id, fromMs: marker.startMs, toMs: marker.endMs };
+            zooms.push({ ...z, parts: [part] });
+          } else marker.zoom = { x: z.x, y: z.y, scale: z.scale };
         } else {
           const previous = lines[index - 1];
           const prior = previous && isolate(result, previous);
@@ -167,5 +243,10 @@ export function applyStudioMarkers(
       }
     }
   }
-  return { clips: result, warnings: review ? ["studio_marker_review"] : [], private: false };
+  const v2 = zooms.length ? studioTimelineV2(marked) : undefined;
+  return {
+    timeline: v2 ? { ...v2, effects: [...v2.effects, ...zooms] } : marked,
+    warnings: review ? ["studio_marker_review"] : [],
+    private: false,
+  };
 }
