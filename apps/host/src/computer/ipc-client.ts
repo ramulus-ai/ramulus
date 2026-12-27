@@ -20,6 +20,7 @@ import {
   type ComputerTarget,
   type CursorPoseAction,
   decodeComputerFrameHeader,
+  type StudioCursorTarget,
   trimAndClampText,
 } from "@ramulus/core";
 
@@ -61,8 +62,12 @@ export interface DaemonHelloInfo {
   capabilities: {
     targetedRecording?: boolean;
     studioRecording?: boolean;
+    studioDisplayGeometry?: boolean;
+    studioMicrophoneSelection?: boolean;
     studioApplicationAudio?: boolean;
     studioCursorEvents?: boolean;
+    separateCursorTargets?: StudioCursorTarget[];
+    studioShortcutHints?: boolean;
     protectedRecording?: boolean;
     pointerShape: boolean;
     backgroundInput: boolean;

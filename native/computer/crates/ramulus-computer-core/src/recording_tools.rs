@@ -41,6 +41,31 @@ impl StartRecordingTool {
     }
 }
 
+fn studio_options_schema() -> Value {
+    json!({
+        "type":"object", "additionalProperties":false,
+        "description":"Opt in to Studio recording on macOS 15+. Microphone, application and display-wide system audio require explicit authorization. Use cursor_events with hide_cursor only for authorized separateCursorTargets. Window shortcut hints require separate explicit authorization and studioShortcutHints.",
+        "properties": {
+            "microphone":{"type":"boolean"},
+            "microphone_name":{"type":"string","minLength":1,"maxLength":256},
+            "system_audio":{"type":"boolean"},
+            "application_audio":{"type":"boolean","default":false,"description":"Capture the entire app owning the selected window, including sound from other windows of that app."},
+            "cursor_events":{"type":"boolean"},
+            "hide_cursor":{"type":"boolean"},
+            "shortcut_hints":{"type":"boolean","default":false,"description":"Only Save, Undo and Redo on verified, non-editable controls of the focused target window."},
+            "excluded_window_ids":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":1}},
+            "expected_display":{"type":"object","additionalProperties":false,"required":["x","y","width","height","pixel_scale"],"properties":{
+                "x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number","exclusiveMinimum":0},
+                "height":{"type":"number","exclusiveMinimum":0},"pixel_scale":{"type":"number","exclusiveMinimum":0}
+            }},
+            "region":{"type":"object","additionalProperties":false,"required":["x","y","width","height"],"properties":{
+                "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
+                "width":{"type":"integer","minimum":2},"height":{"type":"integer","minimum":2}
+            }}
+        }
+    })
+}
+
 static START_REC_DEF: OnceLock<ToolDef> = OnceLock::new();
 
 #[async_trait]
@@ -160,22 +185,7 @@ impl Tool for StartRecordingTool {
                             "fps": {"type":"integer","enum":[30,60,120]},
                             "codec": {"type":"string","enum":["h264","hevc"]},
                             "quality": {"type":"string","enum":["standard","high"],"default":"standard"},
-                            "studio": {
-                                "type":"object", "additionalProperties":false,
-                                "description":"Opt in to Studio recording on macOS 15+. Microphone, application and display-wide system audio require explicit authorization. Cursor events are window-local only.",
-                                "properties": {
-                                    "microphone":{"type":"boolean"},
-                                    "system_audio":{"type":"boolean"},
-                                    "application_audio":{"type":"boolean","default":false,"description":"Capture the entire app owning the selected window, including sound from other windows of that app."},
-                                    "cursor_events":{"type":"boolean"},
-                                    "hide_cursor":{"type":"boolean"},
-                                    "excluded_window_ids":{"type":"array","maxItems":32,"items":{"type":"integer","minimum":1}},
-                                    "region":{"type":"object","additionalProperties":false,"required":["x","y","width","height"],"properties":{
-                                        "x":{"type":"integer","minimum":0},"y":{"type":"integer","minimum":0},
-                                        "width":{"type":"integer","minimum":2},"height":{"type":"integer","minimum":2}
-                                    }}
-                                }
-                            }
+                            "studio": studio_options_schema()
                         },
                         "additionalProperties": false
                     },
@@ -253,6 +263,7 @@ impl Tool for StartRecordingTool {
             },
             None => VideoRequest::Trajectory { record_video },
         };
+        let studio = matches!(&request, VideoRequest::Targeted(options) if options.studio.is_some());
         match self.session.start_configured(
             output_dir.as_deref().unwrap(),
             request,
@@ -260,8 +271,14 @@ impl Tool for StartRecordingTool {
             state_budget,
             redactions,
         ) {
-            Ok(()) => {
+            Ok(generation) => {
+                if studio {
+                    crate::recording::StudioRecordingGuard::arm(&self.session, generation);
+                }
                 let state = self.session.current_state();
+                if state.generation != Some(generation) {
+                    return ToolResult::error("Recording changed during startup");
+                }
                 // When the caller asked for video and it failed (e.g. macOS
                 // ffmpeg TCC prompt deadlock), surface the actual error
                 // prominently — the per-turn capture still runs, but the
@@ -287,7 +304,19 @@ impl Tool for StartRecordingTool {
                     state.output_dir.as_deref().unwrap_or("?"),
                     video_note
                 );
-                ToolResult::text(msg).with_structured(recording_state_json(&state))
+                let mut receipt = recording_state_json(&state);
+                if studio {
+                    receipt["studio_generation"] = json!(generation);
+                }
+                ToolResult::text(msg).with_structured(receipt)
+            }
+            Err(e) if studio => {
+                let code = match e.to_string().as_str() {
+                    "studio_mic_unavailable" => "studio_mic_unavailable",
+                    "studio_region_changed" => "studio_region_changed",
+                    _ => "recording_unavailable",
+                };
+                ToolResult::error(code).with_structured(json!({"started":false, "code":code}))
             }
             Err(e) => ToolResult::error(format!("Failed to start recording: {e}")),
         }
@@ -318,7 +347,8 @@ impl Tool for StopRecordingTool {
                 so the mp4's moov atom is finalized (the file is playable). Calling \
                 stop on an already-stopped session is a no-op. The response carries \
                 `last_video_path` pointing at the finalized mp4 (when video was on).\n\n\
-                A manual `stop_recording` is **unconditional** — it stops whatever \
+                With studio_generation, stop only the take identified by the start receipt. \
+                A manual `stop_recording` without it is **unconditional** — it stops whatever \
                 recording is active regardless of which session started it. \
                 Ownership-scoped teardown (so one client disconnecting can't stop a \
                 recording a later client started) is handled by the registry's \
@@ -326,7 +356,7 @@ impl Tool for StopRecordingTool {
                 .into(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {"studio_generation": {"type":"integer","minimum":1}},
                 "additionalProperties": false
             }),
             read_only: false,
@@ -336,12 +366,20 @@ impl Tool for StopRecordingTool {
         })
     }
 
-    async fn invoke(&self, _args: Value) -> ToolResult {
-        // Manual stop tears down whatever recording is live. Session-scoped
-        // teardown is the registry-owned session-end hook's `StopBy::Owner`.
-        match self.session.stop(StopBy::Anyone) {
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let by = match args.get("studio_generation") {
+            Some(value) => match value.as_u64().filter(|n| *n != 0) {
+                Some(generation) => StopBy::Generation(generation),
+                None => return ToolResult::error("Invalid Studio recording generation"),
+            },
+            None => StopBy::Anyone,
+        };
+        match self.session.stop(by) {
             Ok(()) => {
                 let state = self.session.current_state();
+                if matches!(by, StopBy::Generation(_)) && state.enabled {
+                    return ToolResult::error("Studio recording changed").with_structured(json!({"recording":false}));
+                }
                 let video_note = state
                     .last_video_path
                     .as_deref()
@@ -623,7 +661,7 @@ impl Tool for ReplayTrajectoryTool {
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 fn recording_state_json(state: &RecordingState) -> Value {
-    json!({
+    let mut result = json!({
         // "recording" mirrors the Swift field name for parity.
         "recording": state.enabled,
         "enabled": state.enabled,
@@ -639,7 +677,12 @@ fn recording_state_json(state: &RecordingState) -> Value {
         // proxy-exit teardown drives ownership via the daemon `session_end`
         // signal rather than reading this back.
         "owner": state.owner,
-    })
+    });
+    if let (Some(reason), Some(generation)) = (state.studio_interruption, state.generation) {
+        result["studio_interruption"] = json!(reason);
+        result["studio_generation"] = json!(generation);
+    }
+    result
 }
 
 /// Upper bound on `start_recording`'s `redact_values` list.

@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Portuguese (Brazil) (pt-BR) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ptBR: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "Nova janela",
   "window.close": "Fechar janela",
   "window.reopen": "Reabrir janela fechada",
@@ -179,8 +187,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Notas do apresentador",
   "studio.notes.script": "Roteiro · mantido apenas nesta janela",
   "studio.notes.open": "Abrir teleprompter",
@@ -189,6 +196,13 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Fechar teleprompter",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Salve as alterações e verifique os marcadores de voz antes de exportar.",
+  "studio.markerCheck": "Verificar",
+  "studio.markerScan":
+    "Verifique os marcadores privados nas gravações do microfone neste dispositivo. A edição e a narração serão mantidas.",
+  "studio.markerMissing":
+    "Falta parte do áudio. Confira se o vídeo contém informações privadas. Apenas as gravações do microfone preservadas podem ser verificadas localmente.",
+  "studio.markerChecked": "Revisei o vídeo",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Trocar",
@@ -406,6 +420,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",

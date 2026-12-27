@@ -6,6 +6,12 @@
 
 仓库级构建、检查、打包、测试与验证脚本。当根目录 `package.json` 中的脚本逻辑超出单行命令时，应沉淀到此目录。
 
+安装本地 FFmpeg 和 FFprobe 后，运行 `node scripts/studio-fixtures.mjs generate <new-directory>` 可生成 6 秒的 Garden 视频、带标记版本、指针事件、独立麦克风和系统测试音及测量清单。运行 `node scripts/studio-fixtures.mjs inspect <file> [F1|A01|A03|A04|A06|A12]` 可检查文件，并按需断言预期结果。A01 测量第 1 至第 4 秒的第一声道。A03 检查 GIF 延时和循环。A04 检查 1080p30 的 MP4。A06 和 A12 接收已应用运镜的时间线 JSON。这些探测不操作编辑器，也不采集真实设备输入。
+
+运行 `node scripts/studio-recording-fixture.mjs inspect <成片> <屏幕矩形> <相机矩形> <秒数>`。两个矩形分别选在成片对应亮块的内部，用成片像素填写 `x,y,width,height`。三个秒数用逗号分隔，间隔至少 2 秒。每处仅解码前后各约一秒。正数表示相对屏幕滞后。三处声音和相机偏差都可明确测得且均在 ±80 毫秒以内才通过。对原始校准片使用 `912,492,96,96 - 1,5,9` 时，由于没有相机证据，预期退出码为 1。运行 `node --test scripts/studio-recording-fixture.test.mjs` 检查合成对照样例。
+
+使用 `node scripts/studio-recording-fixture.mjs generate F5.mp4` 生成 12 秒的 1080p30 循环校准片。四个靶心的横坐标为 96 或 1824，纵坐标为 96 或 984。九个方块从左到右按二进制高位在前显示从零开始的帧号。第 1、5 和 9 秒时，中心小方块亮起 200 毫秒，同时发出低音量的 1 kHz 短音。请使用独立测试窗口和合成素材。长录实测需明确授权，录制屏幕、拍到同一亮块的相机画面和一路声音。在最终合成片的起点附近、中间和末尾附近各选一次脉冲，计时扣除暂停时长。
+
 `pr-visual.mjs`（`pnpm pr:visual`）生成私有预览，按明确请求发布选定的附件，并检查 PR 正文。详见 [PR 视觉证据](../docs/zh-CN/engineering/verification.md#pr-视觉证据)。
 
 在 macOS 上，可对运行中的桌面端及其 Host 执行 `node scripts/desktop-resources.mjs --main <electron-pid> --host <host-pid> > samples.jsonl`。默认每 60 秒读取一次进程计数器，持续 24 小时。短测可用 `--seconds 120 --interval 5`。每条样本分别报告主进程、渲染进程组、GPU 进程和 Host 的累计覆盖时间、单核 CPU 百分比与 RSS 合计值（MiB）。GPU 进程的 CPU 指标只反映其占用的 CPU 时间。需另行记录被测版本和工作负载。目标进程被替换、任一组覆盖率低于 90% 或超出可选预算时，采样脚本以失败状态退出。`--max-cpu` 限制各组平均 CPU 百分比之和，`--max-growth` 限制总 RSS 终值相对初值的增量（MiB）。进程变化或采样长时间中断的区间不计入 CPU 统计。停止采样不会关闭桌面端或 Host。

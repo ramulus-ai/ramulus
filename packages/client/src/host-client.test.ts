@@ -59,6 +59,8 @@ it("negotiates the high-rate Studio timeline on project and camera responses", a
     const url = new URL(String(path));
     expect(url.searchParams.get("cursorEffects")).toBe("1");
     expect(url.searchParams.get("fps120")).toBe("1");
+    expect(url.searchParams.get("timelineV2")).toBe("1");
+    expect(url.searchParams.get("shortcutHints")).toBe("1");
   }
 });
 
@@ -1903,6 +1905,10 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
         body: "{}",
       },
     ]);
+
+    const auxiliary = await direct.createFileStreamTicket!("w1", "videos/demo.mp4", { studioTrack: true });
+    expect(auxiliary?.url).toBe("http://127.0.0.1:4317/media-stream/tkt-file-12345?studioTrack=1");
+    expect(calls.at(-1)).toEqual(calls[0]);
 
     // Relay route or non-HTTP baseUrl returns null immediately without calling fetch.
     const relayFetch = vi.fn<typeof fetch>();

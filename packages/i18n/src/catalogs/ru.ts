@@ -1,10 +1,19 @@
 import { deviceMessages } from "./device-messages.ts";
 // Russian (ru) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
 import { libraryMessages } from "./ru-library.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  "studio.output.frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадра}} · {duration}",
+  ...studioAudioMessages,
   "management.partial":
     "{count, plural, one {Записан # файл} few {Записано # файла} many {Записано # файлов} other {Записано # файла}}. Доступ завершён. Проверьте оставшиеся файлы ещё раз.",
   "window.new": "Новое окно",
@@ -183,8 +192,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Заметки докладчика",
   "studio.notes.script": "Текст · хранится только в этом окне",
   "studio.notes.open": "Открыть суфлёр",
@@ -193,6 +201,12 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Закрыть суфлёр",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Сохраните изменения и проверьте голосовые метки перед экспортом.",
+  "studio.markerCheck": "Проверить",
+  "studio.markerScan": "Локальная проверка записей микрофона на метки приватности сохранит монтаж и озвучку.",
+  "studio.markerMissing":
+    "Часть звука отсутствует. Проверьте видео на наличие личных данных. Локальная проверка доступна только для сохранившихся записей микрофона.",
+  "studio.markerChecked": "Видео проверено",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Изменить",
@@ -407,6 +421,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",
