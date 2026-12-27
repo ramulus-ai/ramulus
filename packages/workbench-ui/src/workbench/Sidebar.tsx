@@ -1171,7 +1171,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                   ]
                 : []),
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           )
         }
       >
@@ -1201,7 +1201,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 run: () => api.actions.addWorkspace(),
               },
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           );
         }}
       >
@@ -1247,7 +1247,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 },
               },
             ],
-            { align: "end" },
+            { align: "end", dismissOnAnchorScroll: true },
           )
         }
       >

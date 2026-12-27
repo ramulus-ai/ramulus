@@ -3401,22 +3401,11 @@
   }
 }
 
-/* Keep the sticky heading flush with the scrollport so tree rails can't peek above it. */
 .sb .sbb[data-sb-dest="workbench"] {
-  --wb-view-height: 30px;
-  padding-block-start: 0;
-  scroll-padding-block-start: calc(var(--wb-view-height) + 12px);
-  scroll-padding-block-end: 14px;
+  scroll-padding-block: 12px 14px;
 }
 .sb .sbb[data-tree] .sb-proj-head {
   --sb-action-size: 26px;
-  container: wb-view-header / inline-size;
-  position: sticky;
-  top: 0;
-  z-index: var(--z-sticky);
-  background: var(--glass-chrome);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
   padding-inline: 0;
   padding-block-end: 6px;
   gap: 2px;
@@ -3428,7 +3417,7 @@
   align-items: center;
   gap: 4px;
   min-width: 0;
-  min-height: var(--wb-view-height, 30px);
+  min-height: 30px;
   padding-inline: 6px;
   border-radius: var(--radius-pill);
   margin-inline-end: auto;
@@ -3448,19 +3437,10 @@
   border-radius: inherit;
   transition: background var(--motion-feedback) var(--ease-standard);
 }
-.wb-view-menu > .i:first-child {
-  margin-inline-end: 1px;
-}
-/* Give the view name priority over its icon alongside the four toolbar actions. */
-@container wb-view-header (width < 240px) {
-  .wb-view-menu > .i:first-child {
-    display: none;
-  }
-}
-.wb-view-menu > .i:last-child {
+.wb-view-menu > .i {
   transition: rotate var(--motion-feedback) var(--ease-standard);
 }
-.wb-view-menu[aria-expanded="true"] > .i:last-child {
+.wb-view-menu[aria-expanded="true"] > .i {
   rotate: 180deg;
 }
 @media (hover: hover) and (pointer: fine) {
@@ -3486,8 +3466,8 @@
   height: var(--chrome-icon);
 }
 @media (pointer: coarse) {
-  .sb .sbb[data-sb-dest="workbench"] {
-    --wb-view-height: 44px;
+  .wb-view-menu {
+    min-height: 44px;
   }
 }
 .sbb[data-tree] .row.agent .lbl .s:has(.sb-agent-location) {
