@@ -693,7 +693,7 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       new URL("../../../builtins/skills/ramulus-video-studio/references/timeline.md", import.meta.url),
       "utf8",
     );
-    const examples = [...guide.matchAll(/\x60{3}json\n([\s\S]*?)\n\x60{3}/g)].map((match) =>
+    const examples = [...guide.matchAll(/\x60{3}json\r?\n([\s\S]*?)\r?\n\x60{3}/g)].map((match) =>
       StudioRequest.parse(JSON.parse(match[1]!)),
     );
     expect(examples.map((input) => input.action)).toEqual(["analyze", "save", "get"]);

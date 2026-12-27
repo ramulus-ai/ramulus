@@ -40,7 +40,7 @@ function siblingTitles(agents: readonly Agent[], locale: ReturnType<typeof useLo
     }
     // Stop at a separator so a shared partial word, path or #number stays intact.
     let cut = prefix.length;
-    while (cut >= MIN_INTRO && !/[\s，。！？：；,;!?]/u.test(prefix.charAt(cut - 1))) cut--;
+    while (cut >= MIN_INTRO && !/[\s\uFF0C\u3002\uFF01\uFF1F\uFF1A\uFF1B,;!?]/u.test(prefix.charAt(cut - 1))) cut--;
     const trim = byTitle.size > 1 && cut >= MIN_INTRO && group.every(({ title }) => title.slice(cut).trim());
     for (const [title, siblings] of byTitle) {
       const label = trim ? title.slice(cut).trim() : title;

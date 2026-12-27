@@ -10,7 +10,13 @@ import type { zhCN } from "./zh-CN.ts";
 
 export const ru: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  "studio.chunks.missing":
+    "{count, plural, one {Отсутствует # фрагмент} few {Отсутствуют # фрагмента} many {Отсутствует # фрагментов} other {Отсутствует # фрагмента}}",
+  "studio.chunks.pending":
+    "{count, plural, one {# фрагмент ожидает подтверждения} few {# фрагмента ожидают подтверждения} many {# фрагментов ожидают подтверждения} other {# фрагмента ожидают подтверждения}}",
   ...studioEditingMessages,
+  "studio.suggestions.acceptAll":
+    "{count, plural, one {Принять # предложение} few {Принять # предложения} many {Принять # предложений} other {Принять # предложения}}",
   ...studioOutputMessages,
   "studio.output.frames": "{count, plural, one {# кадр} few {# кадра} many {# кадров} other {# кадра}} · {duration}",
   ...studioAudioMessages,
