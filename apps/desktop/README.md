@@ -35,6 +35,8 @@ The main process keeps named login windows, POST targets and script-created blan
 
 Site decisions live in private per-profile files under `browser-permissions/`. File access asks for the requested path each time. Standard upload fields and file drop targets use Chromium’s native handling. Downloads use Electron’s save dialog. Only the main process holds download paths, retry URLs and native handles. The manager keeps recent transfers for the current run. Clearing records leaves downloaded files on disk.
 
+Browser tabs, offscreen pages and their service workers share the Desktop app icon. These profiles omit the web `setAppBadge` and `clearAppBadge` methods so a page cannot change the Dock count. Site notification permissions work independently.
+
 ### Desktop integration
 
 **Settings → Appearance → Ambient backdrop** offers Mica on Windows 11 22H2 and later. Windows draws it from the desktop wallpaper and can substitute a solid color. Switching to another backdrop or setting both translucency controls to zero restores the opaque window background and releases Mica. Linux uses the built-in backdrops and local photos independently of the window manager. Solid remains the default on both platforms.

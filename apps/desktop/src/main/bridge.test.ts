@@ -113,6 +113,7 @@ const native = vi.hoisted(() => {
   const setPath = vi.fn();
   const fromPartition = vi.fn(() => ({
     on: vi.fn(),
+    registerPreloadScript: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
     cookies: { set: vi.fn() },
@@ -385,7 +386,7 @@ describe("Desktop renderer bridge", () => {
     vi.stubEnv("RAMULUS_HOME", files);
     vi.stubEnv("RAMULUS_COMPUTER_BIN", join(files, "missing-ramulus-computer"));
     await import("./index.ts");
-    launchBadges = [...native.effects.setDockBadge.mock.calls];
+    launchBadges = [...native.effects.setBadgeCount.mock.calls];
     const [path] = native.win.loadFile.mock.calls[0] ?? [];
     if (!path) throw new Error("Renderer was not loaded");
     entry = pathToFileURL(path).href;
@@ -413,11 +414,11 @@ describe("Desktop renderer bridge", () => {
   });
 
   it("clears legacy Dock badges on launch and activation only on macOS", () => {
-    const calls = native.effects.setDockBadge.mock.calls;
+    const calls = native.effects.setBadgeCount.mock.calls;
     const mac = process.platform === "darwin";
-    expect(launchBadges).toEqual(mac ? [[""]] : []);
+    expect(launchBadges).toEqual(mac ? [[0]] : []);
     for (const activate of native.appListeners.get("activate") ?? []) activate();
-    expect(calls).toEqual(mac ? [[""]] : []);
+    expect(calls).toEqual(mac ? [[0]] : []);
   });
 
   it("provisions alpha at creation only for the macOS main window", () => {
