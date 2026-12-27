@@ -1236,7 +1236,7 @@ button.pill:active:not(:disabled) {
 .st[data-s="done"] .ink.chk {
   stroke-dasharray: 9;
   stroke-dashoffset: 0;
-  animation: st-chk-draw 260ms var(--ic-ease-out) both;
+  animation: st-chk-draw 260ms var(--ic-ease-out);
 }
 
 @keyframes st-chk-draw {

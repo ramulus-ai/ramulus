@@ -2820,6 +2820,36 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(scroller.querySelector('[data-unit-key="40"]')).toBe(current);
   });
 
+  it("keeps the same tail rows while detaching and reattaching a tab with space below the list", () => {
+    const { scroller, entries, view } = virtualHistory();
+    const { rerender } = render(view(0), { container: scroller });
+    const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
+    Object.defineProperty(list, "offsetParent", { value: scroller });
+    scroller.scrollTop = 3100;
+    fireEvent.scroll(scroller);
+    const rows = Array.from(list.children);
+    expect(rows.at(-1)?.getAttribute("data-index")).toBe("59");
+    const mutations = new MutationObserver(() => {});
+    mutations.observe(list, { childList: true });
+    rerender(view(0, true));
+    rerender(view(0));
+    expect(mutations.takeRecords()).toHaveLength(0);
+    mutations.disconnect();
+    expect(Array.from(list.children)).toEqual(rows);
+
+    // A message arriving in the background must still replace the saved range.
+    rerender(view(0, true));
+    const last = entries.at(-1)!;
+    entries.push({ ...last, id: "60", item: { ...last.item, id: "60", order: 60, text: "New reply" } });
+    rerender(view(0, true));
+    rerender(view(0));
+    expect(list.lastElementChild?.getAttribute("data-unit-key")).toBe("60");
+    expect(list.lastElementChild?.textContent).toContain("New reply");
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+    expect(list.firstElementChild).not.toBe(rows[0]);
+  });
+
   it("mounts around the bookmarked message after a reading tab is evicted", () => {
     const { scroller, view } = virtualHistory();
     saveScrollMemory("batch", { pinned: false, scrollTop: 120, anchor: { entryId: "45", offset: -12 } });
