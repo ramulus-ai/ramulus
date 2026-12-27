@@ -875,7 +875,13 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
         snapshot: async (signal?: AbortSignal) => {
           const snap = await base.snapshot(signal);
           const target = snap.agents.find(
-            (a) => !a.archived && a.state === "done" && a.executor === "codex" && !a.forkOf,
+            (a) =>
+              !a.archived &&
+              !a.parentId &&
+              !a.nativeSubagent &&
+              a.state === "done" &&
+              a.executor === "codex" &&
+              !a.forkOf,
           );
           const template = snap.agentProfiles?.[0];
           if (!template?.lastAccountSummary) throw new Error("Missing profile");
@@ -949,7 +955,7 @@ describe("Conversation account stream hygiene & non-stream switching", () => {
       expect(pooledAgent).toBeDefined();
       if (!pooledAgent) return;
 
-      fireEvent.click(await screen.findByText(pooledAgent.title));
+      fireEvent.click(await screen.findByText(pooledAgent.title, { selector: ".row.agent .t" }));
       const poolPill = await screen.findByTestId("conv-pool-pill");
       expect(poolPill.textContent).toContain(pending ? "待交接 · Backup Work" : "Primary OAuth · Codex Team Pool");
 
