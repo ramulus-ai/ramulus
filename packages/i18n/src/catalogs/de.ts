@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // German (de) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const de: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "Neues Fenster",
   "window.close": "Fenster schließen",
   "window.reopen": "Geschlossenes Fenster wieder öffnen",
@@ -178,8 +186,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "Sprechernotizen",
   "studio.notes.script": "Text · nur in diesem Fenster verfügbar",
   "studio.notes.open": "Teleprompter öffnen",
@@ -188,6 +195,13 @@ export const de: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "Teleprompter schließen",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "Änderungen speichern und Sprachmarken vor dem Export prüfen.",
+  "studio.markerCheck": "Marken prüfen",
+  "studio.markerScan":
+    "Mikrofonaufnahmen lokal auf private Markierungen prüfen. Schnitte und Nachvertonung bleiben erhalten.",
+  "studio.markerMissing":
+    "Ton fehlt teilweise. Prüfe das Video auf private Inhalte. Nur vorhandene Mikrofonaufnahmen können lokal geprüft werden.",
+  "studio.markerChecked": "Video geprüft",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "Ändern",
@@ -403,6 +417,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",

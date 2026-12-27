@@ -142,25 +142,36 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
       projects: [attached],
     } = await upload();
     expect(attached?.takes[0]?.cameraOffsetMs).toBe(500);
+    expect(attached?.takes[0]?.cameraDurationMs).toBeGreaterThan(1900);
+    expect(attached?.takes[0]?.cameraReceipt).toBeUndefined();
     expect(attached?.timeline.clips[0]?.camera?.layout).toBe("overlay");
     expect(attached?.takes[0]?.camera).toMatch(/seekable\.webm$/);
     await expect(upload()).rejects.toMatchObject({ code: "studio_camera_invalid" });
     await store.save({ ...recovered!, status: "ready", warnings: ["studio_camera_pending"] });
     const mp4 = new Uint8Array(await readFile(path)).buffer;
+    await expect(service.camera("w", root, p.id, "take-1", mp4, 2000)).rejects.toMatchObject({
+      code: "studio_camera_invalid",
+    });
+    expect((await store.get(p.id)).warnings).toContain("studio_camera_pending");
     const result = await service.camera("w", root, p.id, "take-1", mp4, 125);
     expect(result.projects[0]?.takes[0]).toMatchObject({
       camera: expect.stringMatching(/seekable\.mp4$/),
       cameraOffsetMs: 125,
+      cameraDurationMs: 2000,
     });
+    await store.save({ ...recovered!, status: "ready", warnings: ["studio_camera_pending"] });
+    const short = await service.camera("w", root, p.id, "take-1", mp4, -500);
+    expect(short.projects[0]?.warnings).toContain("studio_camera_partial");
     const sub = join(root, "test.srt");
     await writeFile(sub, "1\n00:00:00,000 --> 00:00:01,000\n测试\n");
     const data = await service.request(
       "w",
       root,
-      { action: "import", screen: await store.path(path), subtitles: "test.srt" },
+      { action: "import", screen: await store.path(path), camera: await store.path(path), subtitles: "test.srt" },
       human,
     );
     expect(data.projects[0]?.speech[0]?.text).toBe("测试");
+    expect(data.projects[0]?.takes[0]?.cameraDurationMs).toBe(2000);
   },
   20000,
 );

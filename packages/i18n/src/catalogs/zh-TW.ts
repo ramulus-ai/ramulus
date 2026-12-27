@@ -1,9 +1,17 @@
 import { deviceMessages } from "./device-messages.ts";
+import { studioAudioMessages } from "./studio-audio-messages.ts";
 // Traditional Chinese (zh-TW) catalog. Same keys as zh-CN (typechecked); ICU message syntax.
+import { studioCaptionMessages } from "./studio-caption-messages.ts";
+import { studioEditingMessages } from "./studio-editing-messages.ts";
+import { studioInputMessages } from "./studio-input-messages.ts";
+import { studioOutputMessages } from "./studio-output-messages.ts";
 import type { zhCN } from "./zh-CN.ts";
 
 export const zhTW: Record<keyof typeof zhCN, string> = {
   ...deviceMessages,
+  ...studioEditingMessages,
+  ...studioOutputMessages,
+  ...studioAudioMessages,
   "window.new": "新增視窗",
   "window.close": "關閉視窗",
   "window.reopen": "重新開啟最近關閉的視窗",
@@ -170,8 +178,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.region.reset": "Reset",
   "studio.region.help": "Drag to select, move or resize. Nudge with the arrow keys. Hold Shift for larger steps.",
   "studio.region.cursor": "Separate cursor",
-  "studio.region.cursorHint":
-    "Hide the original pointer and redraw from window events to smooth movement. Missed events can leave gaps.",
+  ...studioInputMessages,
   "studio.notes.title": "演講備註",
   "studio.notes.script": "講稿 · 僅保留在此視窗",
   "studio.notes.open": "開啟提詞器",
@@ -180,6 +187,11 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.notes.close": "關閉提詞器",
   "studio.spoken": "Spoken edit markers",
   "studio.spokenHint": "Interpret standalone Chinese edit cues in locally transcribed microphone audio.",
+  "studio.markerPending": "請先儲存變更並複核口述標記，再匯出。",
+  "studio.markerCheck": "複核標記",
+  "studio.markerScan": "在本機檢查錄音中的隱私標記。保留現有剪輯和補錄。",
+  "studio.markerMissing": "音軌有缺漏，請先檢查畫面中是否有隱私內容。本機只能檢查保留下來的麥克風錄音。",
+  "studio.markerChecked": "我已檢查畫面",
   "studio.markerReview": "Check uncertain spoken markers. Original clips were retained.",
   "studio.markerPrivate": "Private marker detected. Automatic editing and export are blocked. Import a redacted copy.",
   "studio.quick.change": "更換",
@@ -394,6 +406,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "studio.out": "Out (ms)",
   "studio.rate": "Speed",
   "studio.mute": "Mute",
+  ...studioCaptionMessages,
   "studio.caption": "Clip caption",
   "studio.zoom": "Zoom",
   "studio.classic": "Smooth",

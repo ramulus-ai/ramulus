@@ -1,10 +1,22 @@
 // No edits based solely on silence: a silent screen may contain the only demonstration.
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { type StudioClip, type StudioSpeech, type StudioTake, studioClipPointer } from "@ramulus/core";
+import {
+  type StudioClip,
+  type StudioPointerSample,
+  type StudioResult,
+  type StudioSpeech,
+  type StudioTake,
+  type StudioTimeline,
+  type StudioZoomEffect,
+  studioTimelineEdit,
+  studioTimelineV2,
+  studioZoomSuggestions,
+} from "@ramulus/core";
 import { type LocalVoiceManager, wrapPcm16kMonoWav } from "../voice/stt-manager.ts";
 import { VoiceActivityDetector } from "../voice/vad.ts";
 import { fileInput } from "./media.ts";
+import { studioTokenTiming } from "./subtitles.ts";
 
 const run = promisify(execFile);
 const byteMs = 32;
@@ -62,14 +74,27 @@ export async function transcribeTake(
         const b = Math.min(a + 15000, range.end, take.durationMs - base);
         if (b - a < 100) continue;
         signal.throwIfAborted();
+        let timing: [unknown, unknown, unknown] | undefined;
         const r = await voice.transcribeAudio({
+          onTokenTiming: (...tokens) => {
+            timing = tokens;
+          },
           bytes: wrapPcm16kMonoWav(stdout.subarray(a * byteMs, b * byteMs)),
           mime: "audio/wav",
           fileName: "studio.wav",
           signal,
         });
-        if (r.text.trim())
-          out.push({ take: take.id, startMs: base + a, endMs: base + b, text: r.text.trim().slice(0, 1200) });
+        if (r.text.trim()) {
+          const cue: StudioSpeech = {
+            take: take.id,
+            startMs: base + a,
+            endMs: base + b,
+            text: r.text.trim().slice(0, 1200),
+          };
+          const words = timing && studioTokenTiming(cue, ...timing);
+          if (words) cue.words = words;
+          out.push(cue);
+        }
       }
     }
   }
@@ -98,41 +123,109 @@ export function roughCut(takes: StudioTake[], speech: StudioSpeech[]): StudioCli
   return clips;
 }
 
-// Select one verified cluster per editable clip. An adjacent take, cut
-// or covered click must never pull the camera toward discarded material.
-export function focusClicks(clips: StudioClip[], take: string, events: { ms: number; x: number; y: number }[]) {
-  const presses = events.map((e) => ({ ...e, kind: "down" as const }));
-  for (const clip of clips) {
-    if (clip.take !== take || clip.locked || clip.zoom) continue;
-    type Group = { start: number; end: number; x: number; y: number; count: number };
-    let current: Group | undefined, best: Group | undefined;
-    const consider = (group: Group | undefined) => {
-      if (!group || (best && group.count <= best.count)) return best;
-      const start = Math.max(clip.startMs, group.start - 450 * clip.rate);
-      const end = Math.min(clip.endMs, group.end + 1300 * clip.rate);
-      return end - start >= 300 * clip.rate ? group : best;
-    };
-    for (const click of studioClipPointer(presses, clip).clicks) {
-      if (
-        current &&
-        (click.ms - current.end) / clip.rate < 1250 &&
-        Math.hypot(current.x - click.x, current.y - click.y) < 0.16
-      ) {
-        current.end = click.ms;
-        current.count++;
-      } else {
-        best = consider(current);
-        current = { start: click.ms, end: click.ms, x: click.x, y: click.y, count: 1 };
+// Split only an intact source on its first transcription. Keep clip instances,
+// layout, rate, user text and effect identities attached to their source frames.
+export function roughCutTimeline(timeline: StudioTimeline, takes: StudioTake[], speech: StudioSpeech[]) {
+  if (!speech.length || timeline.dismissedZooms?.length) return timeline;
+  const ids = new Set(timeline.clips.map((c) => c.id));
+  const locked = new Set(timeline.effects?.filter((e) => e.locked).flatMap((e) => e.parts.map((p) => p.clipId)));
+  const origins = new Map<string, string>();
+  let serial = 0;
+  const clips = timeline.clips.flatMap((c) => {
+    const take = takes.find((t) => t.id === c.take);
+    if (
+      !take ||
+      c.locked ||
+      locked.has(c.id) ||
+      c.zoom ||
+      c.startMs !== 0 ||
+      c.endMs !== take.durationMs ||
+      c.rate !== 1 ||
+      c.caption !== undefined ||
+      c.reason ||
+      c.muted ||
+      timeline.clips.some((other) => other !== c && other.take === c.take)
+    )
+      return [c];
+    const lines = speech.filter((s) => s.take === c.take);
+    if (
+      !lines.length ||
+      lines.some((s, i) => s.startMs < (lines[i - 1]?.endMs ?? 0) || s.startMs >= s.endMs || s.endMs > take.durationMs)
+    )
+      return [c];
+    return roughCut([take], lines).map(({ startMs, endMs, caption }, i) => {
+      let id = c.id;
+      if (i) {
+        do {
+          id = `speech_${++serial}`;
+        } while (ids.has(id));
+        ids.add(id);
+        origins.set(id, c.id);
       }
-    }
-    best = consider(current);
-    if (!best) continue;
-    clip.zoom = {
-      scale: 1.45,
-      x: best.x,
-      y: best.y,
-      startMs: Math.max(0, (best.start - clip.startMs) / clip.rate - 450),
-      endMs: Math.min((clip.endMs - clip.startMs) / clip.rate, (best.end - clip.startMs) / clip.rate + 1300),
-    };
+      return { ...c, id, startMs, endMs, ...(caption ? { caption } : {}) };
+    });
+  });
+  if (clips.length > 2000 || (clips.every((c, i) => c === timeline.clips[i]) && clips.length === timeline.clips.length))
+    return timeline;
+  return studioTimelineEdit(timeline, clips, origins);
+}
+
+type Tracks = ReadonlyMap<string, StudioPointerSample[]>;
+type Skipped = NonNullable<StudioResult["suggestions"]>["skipped"];
+
+// Preview and automatic application use exactly the same decisions. Only
+// return eligible effects to the caller, never discarded event coordinates.
+export function suggestStudioZooms(timeline: StudioTimeline, tracks: Tracks) {
+  const skipped: Skipped = { protected: 0, locked: 0, occupied: 0, short: 0, dismissed: 0 };
+  const groups = [];
+  for (const [take, samples] of tracks) {
+    const found = studioZoomSuggestions(timeline, take, samples);
+    for (const item of found.suggestions) groups.push(item);
+    for (const key of Object.keys(skipped) as (keyof Skipped)[]) skipped[key] += found.skipped[key];
   }
+  const effects: StudioZoomEffect[] = groups.sort((a, b) => a.startMs - b.startMs).map((s) => s.effect);
+  return { effects, skipped };
+}
+
+export function applyStudioZooms(
+  timeline: StudioTimeline,
+  tracks: Tracks,
+  useEffects: boolean,
+  decisions?: ReturnType<typeof suggestStudioZooms>,
+) {
+  if (!useEffects) {
+    const clips = timeline.clips.map((c) => ({ ...c }));
+    let applied = false;
+    for (const [take, samples] of tracks) if (focusClicks(clips, take, samples)) applied = true;
+    return applied ? { ...timeline, clips, clickEffect: timeline.clickEffect ?? ("ripple" as const) } : timeline;
+  }
+  const { effects } = decisions ?? suggestStudioZooms(timeline, tracks);
+  if (!effects.length) return timeline;
+  const upgraded = studioTimelineV2(timeline);
+  return {
+    ...upgraded,
+    effects: [...upgraded.effects, ...effects],
+    clickEffect: timeline.clickEffect ?? ("ripple" as const),
+  };
+}
+
+// Legacy timelines can represent one lens per clip. Select the busiest
+// eligible group without discarding leave events or deriving presses from moves.
+export function focusClicks(
+  clips: StudioClip[],
+  take: string,
+  events: (StudioPointerSample | { ms: number; x: number; y: number })[],
+) {
+  const samples = events.map((e) => ("kind" in e ? e : { ...e, kind: "down" as const }));
+  let applied = false;
+  for (const clip of clips) {
+    if (clip.take !== take || clip.locked || clip.cursorHidden || clip.zoom) continue;
+    const { suggestions } = studioZoomSuggestions({ clips: [clip], fps: 30, aspect: "source" }, take, samples);
+    const best = suggestions.sort((a, b) => b.count - a.count)[0];
+    if (!best) continue;
+    const { x, y, scale } = best.effect;
+    clip.zoom = { x, y, scale, startMs: best.startMs, endMs: best.endMs };
+    applied = true;
+  }
+  return applied;
 }
