@@ -56,7 +56,6 @@ export function WorkbenchViewMenu({
         });
       }}
     >
-      <Icon name={view === "threads" ? "annotate" : "branch"} cls="sm" />
       <span className="ell">{label}</span>
       <Icon name="down" cls="xs" />
     </button>
