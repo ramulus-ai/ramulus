@@ -33,6 +33,15 @@ function activePaneScope(dest: string, tabKey: string | null): ShortcutScope | n
   return null;
 }
 
+function isEditableShortcutTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(
+    target.closest(
+      "input, textarea, select, [contenteditable='true'], [contenteditable=''], [role='textbox'], .ProseMirror, .cm-editor",
+    ),
+  );
+}
+
 export function ShortcutCheatsheet() {
   const api = useShell();
   const t = useT();
@@ -116,6 +125,7 @@ export function ShortcutCheatsheet() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "?" && !e.metaKey && !e.ctrlKey && !e.altKey && isEditableShortcutTarget(e.target)) return;
       if (
         e.key === "Escape" ||
         resolveShortcutEvent(e, shortcuts) === "shortcuts-cheatsheet" ||

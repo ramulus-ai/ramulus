@@ -34,7 +34,7 @@ const pages: Record<string, string[]> = {
     "general.encryptedBackup",
     "system.backupSchedule",
   ],
-  voice: ["voice.stt", "voice.terms", "voice.models", "voice.tts"],
+  voice: ["voice.stt", "voice.terms", "voice.aiPolish", "voice.models", "voice.tts"],
   usage: ["usage.quotas", "usage.daily", "usage.breakdown", "usage.budget"],
   appearance: ["appearance.customThemes"],
   typography: ["typo.presets"],
