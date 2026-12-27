@@ -36,7 +36,7 @@ import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { workbenchDest } from "./index.tsx";
-import { buildEntries } from "./model/entries.ts";
+import { buildEntries, type Entry } from "./model/entries.ts";
 import {
   clearThreadHeightCacheForTests,
   estimateUnitHeight,
@@ -2761,7 +2761,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     scroller.scrollTo = (arg: ScrollToOptions | number = {}, y?: number) => {
       scroller.scrollTop = typeof arg === "number" ? (y ?? 0) : (arg.top ?? 0);
     };
-    const entries = Array.from({ length: 60 }, (_, i) => ({
+    const entries: Entry[] = Array.from({ length: 60 }, (_, i) => ({
       k: "note" as const,
       id: String(i),
       compaction: withSummary && i === 59 ? { before: null, after: null, summary: "Earlier work" } : null,
@@ -2779,7 +2779,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const ui = createUiStore(null);
     const thread = (start: number, hasMore: boolean) => (
       <I18nProvider i18n={createI18n("en")}>
-        <ShellContext.Provider value={{ ui } as ShellApi}>
+        <ShellContext.Provider value={{ ui, platform: webPlatform() } as ShellApi}>
           <ThreadView
             entries={entries.slice(start)}
             hasMore={hasMore}
@@ -2805,6 +2805,30 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
     return { scroller, entries, view };
   }
+
+  it("keeps consecutive user spacing at the virtual window edge and stops before auto-resume", () => {
+    const { scroller, entries, view } = virtualHistory();
+    const user = (id: string): Extract<Entry, { k: "user" }> => ({
+      k: "user",
+      id,
+      item: { kind: "user_message", id, agentId: "batch", turnId: "t", order: 1, createdAt: 1, text: id, mentions: [] },
+    });
+    entries[0] = user("one");
+    entries[1] = user("two");
+    entries[2] = { ...user("resume"), turnOrigin: "auto_resume" };
+    const { rerender } = render(view(0), { container: scroller });
+    const rows = () => scroller.querySelectorAll(".thread-vrow");
+    expect(rows()[0]?.hasAttribute("data-before-user")).toBe(true);
+    expect(rows()[1]?.hasAttribute("data-before-user")).toBe(false);
+
+    const edge = rows().length - 1;
+    expect(edge + 1).toBeLessThan(entries.length);
+    entries[edge] = user("visible");
+    entries[edge + 1] = user("outside");
+    rerender(view(0));
+    expect(scroller.querySelector('[data-unit-key="outside"]')).toBeNull();
+    expect(scroller.querySelector('[data-unit-key="visible"]')?.hasAttribute("data-before-user")).toBe(true);
+  });
 
   it("starts virtualizing when a short cached thread gains a paging cursor, before the first prepend", () => {
     const { scroller, view } = virtualHistory();

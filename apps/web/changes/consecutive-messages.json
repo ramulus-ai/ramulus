@@ -1,0 +1,5 @@
+{
+  "level": "quiet",
+  "en": "Messages you send in a row sit closer together. Their actions still appear below each message.",
+  "zh-CN": "连续发送的消息间距更紧凑，操作按钮仍在每条消息下方显示。"
+}

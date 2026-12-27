@@ -5150,6 +5150,10 @@ const VirtualizedThreadUnits = forwardRef<
       const prevUnit = index > 0 ? units[index - 1] : undefined;
       const prevHasProseFoot =
         prevUnit?.kind === "single" && prevUnit.entry.k === "prose" && Boolean(prevUnit.entry.foot);
+      // Keep the row's measured spacing stable when its neighbor leaves the virtual window.
+      const nextUnit = units[index + 1];
+      const beforeUser =
+        nextUnit?.kind === "single" && nextUnit.entry.k === "user" && nextUnit.entry.turnOrigin !== "auto_resume";
       const isPrepended = unitIsPrepended(unit, prependedIds);
       const tailSlot = revealTail && index >= tailRevealStart ? String(index - tailRevealStart) : undefined;
       return (
@@ -5160,6 +5164,7 @@ const VirtualizedThreadUnits = forwardRef<
           data-unit-key={unit.key}
           data-vrow-first={index === 0 ? "true" : undefined}
           data-after-prose-foot={prevHasProseFoot ? "true" : undefined}
+          data-before-user={beforeUser ? "true" : undefined}
           data-prepended={isPrepended ? "true" : undefined}
           data-tail-reveal={tailSlot}
           ref={measureElement}

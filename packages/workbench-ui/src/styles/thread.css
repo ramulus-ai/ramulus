@@ -575,6 +575,9 @@
   margin-bottom: 6px;
 }
 .m.user {
+  /* The footer contributes 14px. Leave another 14px for the 24px actions
+     plus 2px on either side, even while they are hidden. */
+  --user-followup-margin: 14px;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -599,6 +602,16 @@
 }
 .thread-vrow[data-after-prose-foot="true"] > .m.user:first-child {
   margin-top: 0;
+}
+.m.user:has(+ .m.user) {
+  margin-bottom: var(--user-followup-margin);
+}
+.m.user + .m.user {
+  margin-top: var(--user-followup-margin);
+}
+/* Virtual row margins add instead of collapsing. The next row contributes 10px. */
+.thread-vrow[data-before-user] > .m.user {
+  margin-bottom: calc(var(--user-followup-margin) - 10px);
 }
 .bubble {
   max-width: 86%;
@@ -1836,6 +1849,10 @@ button.inline-material:active {
   color: var(--status-error);
 }
 @media (hover: none), (pointer: coarse) {
+  .m.user {
+    /* On touch the footer only takes up space when opened. */
+    --user-followup-margin: 18px;
+  }
   .m.user .msg-acts {
     display: none;
   }
@@ -1844,6 +1861,10 @@ button.inline-material:active {
     opacity: 1;
     transform: translateY(0);
     pointer-events: auto;
+  }
+  :is(.m.user:has(+ .m.user), .thread-vrow[data-before-user] > .m.user) .msg-acts {
+    height: var(--thread-hit-size, 44px);
+    gap: 16px;
   }
   .m.user > .bubble {
     cursor: default;
