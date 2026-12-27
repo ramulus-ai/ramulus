@@ -1228,8 +1228,10 @@ export function agentMenuItems(
           if (nextPinned) {
             const allAgents = api.host.getState().agents;
             const hasParentInTree = Boolean(a.parentId && allAgents.some((x) => x.id === a.parentId));
-            const ck = agentContainerKey(a.workspaceId, a.parentId, hasParentInTree);
+            const container = agentContainerKey(a.workspaceId, a.parentId, hasParentInTree);
+            const projectKey = ws && !hasParentInTree && `p:${ws.projectId}`;
             api.ui.getState().set((s) => {
+              const ck = projectKey && s.prefs.sidebarOrder.agents[projectKey] ? projectKey : container;
               const promoted = promoteIdInOrder(s.prefs.sidebarOrder.agents[ck], a.id);
               if (!promoted) return {};
               return {

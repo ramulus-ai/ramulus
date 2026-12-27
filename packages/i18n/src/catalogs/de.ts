@@ -836,8 +836,6 @@ export const de: Record<keyof typeof zhCN, string> = {
   "wb.view": "Ansicht des Arbeitsbereichs",
   "wb.view.threads": "Chats",
   "wb.view.worktrees": "Worktrees",
-  "wb.view.backThreads": "Zurück zu Chats",
-  "wb.view.findWorktree": "In Worktrees anzeigen",
   "wb.view.clear": "Filter löschen und anzeigen",
   "wb.view.empty": "Noch keine Chats",
   "wb.view.start": "Neuen Chat starten",

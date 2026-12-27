@@ -831,8 +831,6 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "wb.view": "ワークベンチの表示",
   "wb.view.threads": "会話",
   "wb.view.worktrees": "作業ツリー",
-  "wb.view.backThreads": "会話に戻る",
-  "wb.view.findWorktree": "作業ツリーで表示",
   "wb.view.clear": "絞り込みを解除して表示",
   "wb.view.empty": "まだ会話がありません",
   "wb.view.start": "新しい会話を開始",
