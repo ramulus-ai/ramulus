@@ -82,6 +82,8 @@ describe("Direct Disco promotion", () => {
   }
   it("does not let a late route proof consume a scheduled retry", async () => {
     const { path, verify, beforeConnect } = fixture();
+    // Exercise the full 18-second backoff after jitter and millisecond rounding.
+    vi.spyOn(Math, "random").mockReturnValue(0.99999);
     let finish!: () => void;
     beforeConnect.mockImplementationOnce(
       () =>
@@ -99,7 +101,11 @@ describe("Direct Disco promotion", () => {
       await vi.advanceTimersByTimeAsync(1);
       expect(settled).toHaveBeenCalledOnce();
       expect(path.diagnostics()).toMatchObject({ state: "retrying", reason: "timeout", stage: "authorizing" });
+      expect(path.diagnostics().retryAt).toBe(Date.now() + 18_000);
       await vi.advanceTimersByTimeAsync(18_000);
+      expect(beforeConnect).toHaveBeenCalledTimes(2);
+      expect(path.state).toBe("checking");
+      await vi.advanceTimersByTimeAsync(100);
       expect(path.state).toBe("active");
       finish();
       await vi.advanceTimersByTimeAsync(500);
