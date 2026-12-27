@@ -601,7 +601,7 @@
   > .row-pill
   > .hov
   > .hov-in
-  > :not(:last-child) {
+  > :not(:last-child, .sb-project-create) {
   display: none;
 }
 

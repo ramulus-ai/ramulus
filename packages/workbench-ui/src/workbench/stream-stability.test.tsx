@@ -36,7 +36,7 @@ import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { Conversation } from "./Conversation.tsx";
 import { workbenchDest } from "./index.tsx";
-import { buildEntries } from "./model/entries.ts";
+import { buildEntries, type Entry } from "./model/entries.ts";
 import {
   clearThreadHeightCacheForTests,
   estimateUnitHeight,
@@ -49,6 +49,7 @@ import {
   advanceThreadFollow,
   clearScrollMemoryForTests,
   followReplyLines,
+  hasReadingFold,
   readScrollMemory,
   rememberVirtualCorrection,
   saveScrollMemory,
@@ -1221,7 +1222,11 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const { metrics, resize, scroller, controller } = renderPreviewThread();
     vi.advanceTimersByTime(1000);
     // Rewrapping existing messages adds several screens without a single new message.
-    metrics.set({ clientWidth: 390, scrollHeight: 3680 });
+    // A virtual swap can deliver its intermediate clamp before ResizeObserver.
+    scroller.dataset.threadVirtualized = "true";
+    metrics.set({ clientWidth: 390, scrollHeight: 3680, scrollTop: 930 });
+    fireEvent.scroll(scroller);
+    expect(controller().pinned).toBe(true);
     resize(3680);
     expect(metrics.getTop()).toBe(3240);
     expect(controller().pinned).toBe(true);
@@ -1369,6 +1374,22 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     metrics.set({ scrollHeight: 1520 });
     resize(1520);
     expect(metrics.getTop()).toBe(1080);
+  });
+
+  it("recovers an intermediate clamp during a virtual fold but yields to an actual upward gesture", () => {
+    vi.useFakeTimers();
+    const { scroller, metrics, controller } = renderPreviewThread();
+    scroller.dataset.threadVirtualized = "true";
+    act(() => vi.advanceTimersByTime(500));
+    metrics.set({ scrollHeight: 1240, scrollTop: 725 });
+    fireEvent.scroll(scroller);
+    expect(controller().pinned).toBe(true);
+    expect(scroller.scrollTop).toBe(800);
+    fireEvent.wheel(scroller, { deltaY: -70 });
+    metrics.set({ scrollHeight: 1100, scrollTop: 590 });
+    fireEvent.scroll(scroller);
+    expect(controller().pinned).toBe(false);
+    expect(scroller.scrollTop).toBe(590);
   });
 
   it("recognizes a delayed virtual correction without ignoring the next upward gesture", () => {
@@ -1893,6 +1914,62 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(ctrl.pinned).toBe(false);
   });
 
+  it.each(["act-line work-head", "auto-resume-capsule-head", "tool"])(
+    "moves a tall %s with its track even after a slow mount and a reversal",
+    (cls) => {
+      vi.useFakeTimers();
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      let ctrl!: ReturnType<typeof useThreadScroll>;
+      function Harness() {
+        ctrl = useThreadScroll({ agentId: "slow-fold", ready: true });
+        return (
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <button type="button" className={cls} aria-expanded="false">
+                Details
+              </button>
+              <div className={cls.startsWith("auto") ? "auto-resume-capsule-collapse" : "collapsible"}>
+                <div />
+              </div>
+            </div>
+          </div>
+        );
+      }
+      const view = render(<Harness />);
+      const el = ctrl.scrollRef.current!;
+      const metrics = mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 1000 });
+      const button = view.getByRole("button");
+      const track = button.nextElementSibling!;
+      let height = 0;
+      Object.defineProperty(track, "offsetHeight", { get: () => height });
+      Object.defineProperty(track.firstElementChild!, "scrollHeight", { value: 6000 });
+      vi.spyOn(button, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, 928 - el.scrollTop, 100, 28));
+      const resize = (h: number) =>
+        act(() => {
+          height = h;
+          metrics.set({ scrollHeight: 1000 + h });
+          for (const ro of MockResizeObserver.instances) ro.trigger();
+        });
+      resize(0);
+      fireEvent.click(button);
+      // React was still rendering the rows when the old click deadline expired.
+      vi.setSystemTime(Date.now() + 800);
+      act(() => vi.advanceTimersToNextFrame());
+      resize(1500);
+      expect(el.scrollTop).toBe(675);
+      expect(ctrl.pinned).toBe(false);
+      resize(3000);
+      expect(el.scrollTop).toBe(750);
+      button.setAttribute("aria-expanded", "true");
+      fireEvent.click(button);
+      resize(1500);
+      expect(el.scrollTop).toBe(675);
+      resize(0);
+      expect(el.scrollTop).toBe(600);
+      expect(ctrl.pinned).toBe(true);
+    },
+  );
+
   it("follows a long prompt's fold without a second glide and stops on an upward gesture", () => {
     vi.useFakeTimers();
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
@@ -1934,6 +2011,78 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(el.scrollTop).toBe(980);
     expect(ctrl.pinned).toBe(false);
   });
+
+  it.each(["user-fold-btn", "rich-fold-btn", "cm-pill-btn"])(
+    "anchors a %s in history across a reversal and yields to scrolling",
+    (cls) => {
+      vi.useFakeTimers();
+      globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+      let ctrl!: ReturnType<typeof useThreadScroll>;
+      function Harness() {
+        ctrl = useThreadScroll({ agentId: "history-fold", ready: true });
+        return (
+          <div ref={ctrl.scrollRef}>
+            <div ref={ctrl.colRef}>
+              <button type="button" className={cls} aria-expanded="false">
+                <span>Toggle</span>
+              </button>
+            </div>
+          </div>
+        );
+      }
+      const view = render(<Harness />);
+      const el = ctrl.scrollRef.current!;
+      const button = view.getByRole("button");
+      const metrics = mockScrollMetrics(el, { clientHeight: 400, scrollHeight: 1600 });
+      Object.defineProperty(el, "offsetHeight", { value: 400 });
+      vi.spyOn(el, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 80, 800, 500));
+      let footerTop = 700;
+      vi.spyOn(button, "getBoundingClientRect").mockImplementation(
+        () => new DOMRect(0, 80 + (footerTop - el.scrollTop) * 1.25, 100, 32),
+      );
+      const resize = (growth: number) =>
+        act(() => {
+          footerTop = 700 + growth;
+          metrics.set({ scrollHeight: 1600 + growth });
+          for (const ro of MockResizeObserver.instances) ro.trigger();
+        });
+      resize(0);
+      fireEvent.wheel(el, { deltaY: -700 });
+      el.scrollTop = 500;
+      fireEvent.scroll(el);
+      fireEvent.click(view.getByText("Toggle"));
+      expect(hasReadingFold(el)).toBe(true);
+      resize(1400);
+      expect(el.scrollTop).toBe(1900);
+      expect(ctrl.pinned).toBe(false);
+
+      // The next click sees an intermediate layout before the observer has run.
+      button.setAttribute("aria-expanded", "true");
+      footerTop += 50;
+      fireEvent.click(button);
+      resize(500);
+      expect(el.scrollTop).toBe(1000);
+      resize(0);
+      expect(el.scrollTop).toBe(500);
+      expect(readScrollMemory("history-fold")?.scrollTop).toBe(500);
+
+      fireEvent.wheel(el, { deltaY: 80 });
+      expect(hasReadingFold(el)).toBe(false);
+      el.scrollTop = 580;
+      fireEvent.scroll(el);
+      resize(300);
+      expect(el.scrollTop).toBe(580);
+
+      fireEvent.click(button);
+      act(() => ctrl.detachForNavigation());
+      expect(hasReadingFold(el)).toBe(false);
+      fireEvent.click(button);
+      act(() => vi.advanceTimersByTime(500));
+      expect(hasReadingFold(el)).toBe(false);
+      resize(0);
+      expect(el.scrollTop).toBe(580);
+    },
+  );
 
   it("hides jump pill immediately when a folded turn or resize collapses content to fit the viewport", () => {
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
@@ -2753,7 +2902,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(mobileEst).toBeGreaterThan(desktopEst * 1.4);
   });
 
-  function virtualHistory(withSummary = false, prependedIds?: ReadonlySet<string>) {
+  function virtualHistory(withSummary = false, prependedIds?: ReadonlySet<string>, pinned = false) {
     globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
     const scroller = document.createElement("div");
     document.body.append(scroller);
@@ -2779,9 +2928,10 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     const ui = createUiStore(null);
     const thread = (start: number, hasMore: boolean) => (
       <I18nProvider i18n={createI18n("en")}>
-        <ShellContext.Provider value={{ ui } as ShellApi}>
+        <ShellContext.Provider value={{ ui, platform: webPlatform() } as ShellApi}>
           <ThreadView
             entries={entries.slice(start)}
+            pinned={pinned}
             hasMore={hasMore}
             actions={{ agent: { id: "batch" } } as ThreadActions}
             meta={{
@@ -2803,7 +2953,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
         <TabVisibilityContext.Provider value={hidden}>{thread(start, hasMore)}</TabVisibilityContext.Provider>
       </UiContext.Provider>
     );
-    return { scroller, entries, view };
+    return { scroller, entries, view, ui };
   }
 
   it("starts virtualizing when a short cached thread gains a paging cursor, before the first prepend", () => {
@@ -2818,6 +2968,36 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view(0));
     expect(scroller.querySelector(".thread-vlist")).toBe(list);
     expect(scroller.querySelector('[data-unit-key="40"]')).toBe(current);
+  });
+
+  it("keeps the same tail rows while detaching and reattaching a tab with space below the list", () => {
+    const { scroller, entries, view } = virtualHistory();
+    const { rerender } = render(view(0), { container: scroller });
+    const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
+    Object.defineProperty(list, "offsetParent", { value: scroller });
+    scroller.scrollTop = 3100;
+    fireEvent.scroll(scroller);
+    const rows = Array.from(list.children);
+    expect(rows.at(-1)?.getAttribute("data-index")).toBe("59");
+    const mutations = new MutationObserver(() => {});
+    mutations.observe(list, { childList: true });
+    rerender(view(0, true));
+    rerender(view(0));
+    expect(mutations.takeRecords()).toHaveLength(0);
+    mutations.disconnect();
+    expect(Array.from(list.children)).toEqual(rows);
+
+    // A message arriving in the background must still replace the saved range.
+    rerender(view(0, true));
+    const last = entries.at(-1)!;
+    entries.push({ ...last, id: "60", item: { ...last.item, id: "60", order: 60, text: "New reply" } });
+    rerender(view(0, true));
+    rerender(view(0));
+    expect(list.lastElementChild?.getAttribute("data-unit-key")).toBe("60");
+    expect(list.lastElementChild?.textContent).toContain("New reply");
+    scroller.scrollTop = 500;
+    fireEvent.scroll(scroller);
+    expect(list.firstElementChild).not.toBe(rows[0]);
   });
 
   it("mounts around the bookmarked message after a reading tab is evicted", () => {
@@ -2862,6 +3042,28 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     expect(scroller.scrollTop).toBe(1180);
   });
 
+  it("does not subtract an overscan shrink again after the browser clamped the pinned tail", () => {
+    vi.useFakeTimers();
+    const { scroller, view } = virtualHistory(false, undefined, true);
+    render(view(0), { container: scroller });
+    scroller.scrollTop = 3500;
+    fireEvent.scroll(scroller);
+    const row = scroller.querySelector<HTMLElement>(".thread-vrow")!;
+    const ro = MockResizeObserver.instances.find((observer) => observer.targets.has(row))!;
+    const entry: ResizeObserverEntry = {
+      target: row,
+      borderBoxSize: [{ blockSize: 36, inlineSize: 780 }],
+      contentBoxSize: [],
+      contentRect: row.getBoundingClientRect(),
+      devicePixelContentBoxSize: [],
+    };
+    act(() => {
+      ro.cb([entry], ro as unknown as ResizeObserver);
+      vi.advanceTimersToNextFrame();
+    });
+    expect(scroller.scrollTop).toBe(3500);
+  });
+
   it("keeps nearby rows mounted across a tail disclosure and releases its height guard on reversal", () => {
     vi.useFakeTimers();
     const { scroller, view } = virtualHistory(true);
@@ -2887,6 +3089,193 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     act(() => vi.advanceTimersByTime(250));
     expect(list.style.minHeight).not.toBe("");
     expect(list.firstElementChild).not.toBe(rows[0]);
+  });
+
+  it("releases the virtual height during a history fold only while the mounted rows cover the viewport", () => {
+    vi.useFakeTimers();
+    const { scroller, entries, view } = virtualHistory();
+    entries[24]!.compaction = { before: null, after: null, summary: "Earlier work" };
+    render(view(0), { container: scroller });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+    const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
+    expect(list.lastElementChild?.getAttribute("data-index")).not.toBe("59");
+    fireEvent.click(list.querySelector("button.compact-pill")!);
+    expect(list.style.minHeight).toBe("");
+    scroller.scrollTop = 2700;
+    fireEvent.scroll(scroller);
+    expect(list.style.minHeight).not.toBe("");
+    expect(list.lastElementChild?.getAttribute("data-index")).toBe("59");
+  });
+
+  function toolGroup(count: number, active: boolean) {
+    const turn: Turn = {
+      id: "t",
+      agentId: "batch",
+      index: 1,
+      status: active ? "running" : "completed",
+      startedAt: 0,
+      endedAt: active ? null : count,
+      message: null,
+    };
+    const items = Array.from({ length: count }, (_, i) => i + 1).map(
+      (i): Item => ({
+        kind: "tool_call",
+        id: `step${i}`,
+        agentId: "batch",
+        turnId: "t",
+        order: i,
+        createdAt: i,
+        callId: String(i),
+        toolKind: "read",
+        title: "Read",
+        input: {},
+        output: "OK",
+        status: "completed",
+        exitCode: 0,
+        locations: [],
+        diffs: [],
+      }),
+    );
+    return buildEntries([turn], items).find((entry) => entry.k === "process")!;
+  }
+
+  it("prioritizes the visible end of a long process without losing open tools or restarting on reversal", () => {
+    vi.useFakeTimers();
+    const observed = new Map<Element, () => void>();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private notify: (entries: { target: Element; isIntersecting: boolean }[]) => void;
+        constructor(notify: (entries: { target: Element; isIntersecting: boolean }[]) => void) {
+          this.notify = notify;
+        }
+        observe(target: Element) {
+          observed.set(target, () => this.notify([{ target, isIntersecting: true }]));
+        }
+        unobserve(target: Element) {
+          observed.delete(target);
+        }
+        disconnect() {
+          observed.clear();
+        }
+      },
+    );
+    try {
+      const { scroller, entries, view, ui } = virtualHistory();
+      const history: Entry[] = entries;
+      history[24] = toolGroup(80, false);
+      ui.getState().set(() => ({ open: { "thread:batch:tool:step70": true } }));
+      render(view(0), { container: scroller });
+      scroller.scrollTop = 1200;
+      fireEvent.scroll(scroller);
+      const head = scroller.querySelector(".work-head")!;
+      const step = (i: number) => scroller.querySelector(`[data-find-entry="step${i}"]`)!;
+      saveScrollMemory("batch", {
+        pinned: false,
+        scrollTop: scroller.scrollTop,
+        anchor: { entryId: "step36", offset: -8 },
+      });
+      fireEvent.click(head);
+      const first = step(1);
+      expect(first.querySelector(".tool")).toBeTruthy();
+      expect(step(36).querySelector(".tool")).toBeTruthy();
+      expect(step(51).querySelector(".tool")).toBeTruthy();
+      expect(step(70).querySelector(".tool")?.getAttribute("aria-expanded")).toBe("true");
+      expect(step(80).querySelector(".tool")).toBeNull();
+      expect(step(80).textContent).toBe("Read");
+      act(() => observed.get(step(80))!());
+      const last = step(80);
+      expect(last.querySelector(".tool")).toBeTruthy();
+      expect(step(79).querySelector(".tool")).toBeNull();
+      const late = observed.get(step(79))!;
+      fireEvent.click(head);
+      expect(observed.size).toBe(0);
+      act(late);
+      expect(step(79).querySelector(".tool")).toBeNull();
+      act(() => vi.advanceTimersByTime(100));
+      fireEvent.click(head);
+      act(() => vi.advanceTimersByTime(400));
+      expect(step(79).querySelector(".tool")).toBeNull();
+      act(() => vi.advanceTimersByTime(600));
+      expect(scroller.querySelectorAll(".proc-body .tool")).toHaveLength(80);
+      expect(step(1)).toBe(first);
+      expect(step(80)).toBe(last);
+      expect(observed.size).toBe(0);
+      fireEvent.click(head);
+      act(() => vi.advanceTimersByTime(600));
+      expect(scroller.querySelector(".proc-body")).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([true, false])("only auto-folds a completed group outside the reading anchor (reading %s)", (reading) => {
+    vi.useFakeTimers();
+    const { scroller, entries, view } = virtualHistory();
+    const history: Entry[] = entries;
+    const group = toolGroup(2, true);
+    history[24] = group;
+    const { rerender } = render(view(0), { container: scroller });
+    scroller.scrollTop = 1200;
+    fireEvent.scroll(scroller);
+    const button = scroller.querySelector(".work-head")!;
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    saveScrollMemory("batch", {
+      pinned: false,
+      scrollTop: 1200,
+      anchor: { entryId: reading ? "step2" : "23", offset: 0 },
+    });
+    history[24] = { ...group, active: false };
+    rerender(view(0));
+    expect(button.getAttribute("aria-expanded")).toBe(String(reading));
+    const list = scroller.querySelector<HTMLElement>(".thread-vlist")!;
+    if (!reading) expect(list.style.minHeight).toBe("");
+    act(() => vi.advanceTimersByTime(500));
+    expect(list.style.minHeight).not.toBe("");
+  });
+
+  it("restores manual message and code folds when their virtual rows return", () => {
+    vi.useFakeTimers();
+    const { scroller, entries, view } = virtualHistory();
+    const history: Entry[] = entries;
+    const text = "An example line\n".repeat(120);
+    const details = { agentId: "batch", turnId: "t", createdAt: 1 };
+    history[24] = {
+      k: "user",
+      id: "u",
+      item: { ...details, id: "u", order: 24, kind: "user_message", mentions: [], text },
+    };
+    history[25] = {
+      k: "prose",
+      id: "p",
+      foot: null,
+      item: {
+        ...details,
+        id: "p",
+        order: 25,
+        kind: "agent_message",
+        streaming: false,
+        text: `~~~txt\n${text}~~~\n\n~~~txt\n${text}~~~`,
+      },
+    };
+    render(view(0), { container: scroller });
+    const scroll = (top: number) => {
+      scroller.scrollTop = top;
+      fireEvent.scroll(scroller);
+    };
+    scroll(1200);
+    fireEvent.click(scroller.querySelector(".user-fold-bar button")!);
+    fireEvent.click(scroller.querySelector(".rich-fold-btn")!);
+    act(() => vi.advanceTimersByTime(500));
+    scroll(0);
+    expect(scroller.querySelector(".user-fold-bar")).toBeNull();
+    scroll(1200);
+    expect(scroller.querySelector(".user-fold-bar button")?.getAttribute("aria-expanded")).toBe("true");
+    expect(Array.from(scroller.querySelectorAll(".rich-fold-btn"), (btn) => btn.getAttribute("aria-expanded"))).toEqual(
+      ["true", "false"],
+    );
   });
 
   it("preserves pending scroll travel and every row correction in a batched history prepend", () => {

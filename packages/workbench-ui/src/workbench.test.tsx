@@ -221,7 +221,7 @@ describe("<Workbench> with the fixture client", () => {
     await selectWorktrees();
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
+      fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
       fireEvent.click(await screen.findByRole("button", { name: "历史对话" }));
 
       // Opens fast Ramulus Workspace History dialog without spawning external CLI native-session discovery!
