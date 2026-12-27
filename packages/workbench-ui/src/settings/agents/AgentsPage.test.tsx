@@ -6,7 +6,7 @@ import { createFixtureClient } from "../../fixtures/index.ts";
 import type { PlatformKind } from "../../platform.ts";
 import { preloadSettings, Workbench } from "../../Workbench.tsx";
 import { preloadSettingsCss } from "../SettingsPages.tsx";
-import { useAgentSoftware } from "./use-agent-software.ts";
+import { summarizeUpdateBatch, useAgentSoftware } from "./use-agent-software.ts";
 import "./AgentsPage.tsx";
 
 // Keep cold module transforms outside the interaction assertions, as in the other Settings suites.
@@ -150,6 +150,65 @@ async function openAgents({
 }
 
 describe("Unified Agents Page in Settings", () => {
+  it("keeps Update All visible from submission through installation and confirms only the finished update", async () => {
+    let start!: () => void;
+    const reply = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const updateAll = vi.fn(async () => {
+      await reply;
+      return { started: ["codex"], queued: [], skipped: [] };
+    });
+    let status = CODEX;
+    const list = vi.fn(async () => [status]);
+    const view = await openAgents({ agentSoftware: { list, request: vi.fn(), updateAll, checkAll: list } });
+    try {
+      const button = await screen.findByRole("button", { name: "全部更新 (1)" });
+      fireEvent.click(button);
+      const pending = screen.getByRole("button", { name: "正在批量更新…" });
+      expect(pending.getAttribute("aria-busy")).toBe("true");
+      expect(pending.hasAttribute("disabled")).toBe(true);
+      fireEvent.click(pending);
+      expect(updateAll).toHaveBeenCalledTimes(1);
+
+      status = { ...CODEX, operation: "update", phase: "installing", progress: 57 };
+      await act(async () => start());
+      expect(list).toHaveBeenCalledTimes(2);
+      expect(pending.isConnected).toBe(true);
+      expect(pending.textContent).toContain("57%");
+      expect(pending.hasAttribute("disabled")).toBe(true);
+      expect(screen.queryByText("已更新 (1)")).toBeNull();
+
+      status = { ...status, phase: "complete", comparison: "current", updateAvailable: false, progress: 100 };
+      fireEvent.click(view.container.querySelector(".ag-tool-icon")!);
+      const result = await screen.findByText("已更新 (1)");
+      expect(result.closest('[role="status"]')).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /全部更新/ })).toBeNull();
+    } finally {
+      view.close();
+    }
+  });
+
+  it("leaves a retry available after rejection and distinguishes a skipped update from success", async () => {
+    const list = async () => [CODEX];
+    const updateAll = vi
+      .fn<AgentSoftwareClient["updateAll"]>()
+      .mockRejectedValueOnce(new Error("Update refused"))
+      .mockResolvedValueOnce({ started: [], queued: [], skipped: ["codex"] });
+    const view = await openAgents({ agentSoftware: { list, request: vi.fn(), updateAll, checkAll: list } });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: "全部更新 (1)" }));
+      await screen.findByText(/Update refused/);
+      fireEvent.click(screen.getByRole("button", { name: "全部更新 (1)" }));
+      await screen.findByText("已跳过 (1)");
+      expect(screen.queryByText(/Update refused/)).toBeNull();
+      expect(screen.getByRole("button", { name: "全部更新 (1)" }).hasAttribute("disabled")).toBe(false);
+      expect(updateAll).toHaveBeenCalledTimes(2);
+    } finally {
+      view.close();
+    }
+  });
+
   it("announces probing once without repeating a visible label across the row and detail sheet", async () => {
     let finish!: () => void;
     const wait = new Promise<void>((resolve) => {
@@ -346,7 +405,7 @@ describe("Unified Agents Page in Settings", () => {
     try {
       const main = view.container.querySelector<HTMLElement>(".set-main");
       if (!main) throw new Error("Missing .set-main");
-      expect(await within(main).findByRole("button", { name: "全部更新 (1)" })).toBeTruthy();
+      expect((await within(main).findByRole("button", { name: "全部更新 (1)" })).hasAttribute("disabled")).toBe(true);
 
       // Installed row renders ONLY the App Store morphing circular ring pill + inline live transfer subtitle (no horizontal bar)
       const codexRow = main.querySelector<HTMLElement>('[data-setting="agents.codex"]');
@@ -585,6 +644,54 @@ describe("Unified Agents Page in Settings", () => {
       view.close();
     }
   });
+});
+
+it("tracks queued and later-wave updates without counting a previous attempt or unrelated rows", () => {
+  const before = { ...CODEX, operation: "update" as const, phase: "failed" as const };
+  const batch = {
+    targets: [before, CLAUDE, OPENCODE],
+    result: { started: ["codex"], queued: ["claude"], skipped: ["other"] },
+  };
+  const statuses = new Map([
+    ["codex", before],
+    ["claude", CLAUDE],
+    ["opencode", OPENCODE],
+  ]);
+  expect(summarizeUpdateBatch(batch, statuses)).toMatchObject({ busy: true, queued: 1, failed: 0, skipped: 0 });
+  statuses.set("codex", { ...CODEX, operation: "update", phase: "complete", operationId: null });
+  statuses.set("opencode", { ...OPENCODE, operation: "update", phase: "verifying" });
+  expect(summarizeUpdateBatch(batch, statuses)).toMatchObject({ busy: true, updated: 1, queued: 1, total: 3 });
+  statuses.set("opencode", { ...OPENCODE, operation: "update", phase: "failed" });
+  statuses.set("claude", { ...CLAUDE, operation: "update", phase: "cancelled" });
+  expect(summarizeUpdateBatch(batch, statuses)).toMatchObject({
+    busy: false,
+    updated: 1,
+    failed: 1,
+    cancelled: 1,
+    queued: 0,
+    skipped: 0,
+  });
+});
+
+it("uses the post-submit list over a retained event and keeps newer streamed progress", async () => {
+  const active = makeStatus({ ...CODEX, operation: "update", phase: "downloading", progress: 42 });
+  const list = vi.fn<AgentSoftwareClient["list"]>().mockResolvedValueOnce([CODEX]).mockResolvedValue([active]);
+  const client = {
+    list,
+    request: vi.fn(),
+    checkAll: list,
+    updateAll: async () => ({ started: ["codex"], queued: [], skipped: [] }),
+  };
+  const { result, rerender } = renderHook(
+    (events) => useAgentSoftware(client, true, events, { liveStreamActive: true }),
+    { initialProps: [CODEX] },
+  );
+  await act(async () => {});
+  await act(async () => result.current.updateAll([CODEX]));
+  expect(result.current.statuses?.[0]?.progress).toBe(42);
+  rerender([{ ...active, progress: 78 }]);
+  expect(result.current.statuses?.[0]?.progress).toBe(78);
+  expect(list).toHaveBeenCalledTimes(2);
 });
 
 it("reconciles an ambiguous write and stops polling on exit", async () => {
