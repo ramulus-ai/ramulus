@@ -2355,9 +2355,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const byName = new Map(
         libraryEntries.filter((e) => e.resource.kind === "mcp").map((e) => [`ramulus-${e.resource.name}`, e]),
       );
+      const effectiveServers = deduped.servers.map((item) => ({
+        name: item.name,
+        server: resolveEffectiveMcpServer(item.server),
+      }));
 
       const baseUrl = getLocalHostBaseUrl();
-      if (!baseUrl) return deduped;
+      // Direct launches still need local overrides and active header accounts
+      // resolved before the optional HTTP router path is considered.
+      if (!baseUrl) return { ...deduped, servers: effectiveServers };
 
       const rewriteOAuthProxy = (item: (typeof effectiveServers)[number]): (typeof effectiveServers)[number] => {
         const match = byName.get(item.name);
@@ -2404,13 +2410,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         return pluginServer ? { ...deduped, servers: [pluginServer] } : deduped;
       }
 
-      const effectiveServers = [
-        ...deduped.servers.map((item) => ({
-          name: item.name,
-          server: resolveEffectiveMcpServer(item.server),
-        })),
-        ...(pluginServer ? [pluginServer] : []),
-      ];
+      effectiveServers.push(...(pluginServer ? [pluginServer] : []));
 
       if (settings.mcpRouter.enabled && executorSupportsHttpMcp) {
         const directServers: typeof deduped.servers = [];
