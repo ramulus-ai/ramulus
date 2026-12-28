@@ -24,7 +24,14 @@ export function validWatchPaths(paths: string[]) {
 
 function directoryId(path: string) {
   const info = lstatSync(path, { bigint: true });
-  if (!info.isDirectory() || realpathSync.native(path) !== path || (info.mode & 0o077n) !== 0n)
+  // Windows ACLs do not map to POSIX permission bits. Keep the canonical-path
+  // and directory-identity checks there, while enforcing private mode bits on
+  // Unix where they are meaningful.
+  if (
+    !info.isDirectory() ||
+    realpathSync.native(path) !== path ||
+    (process.platform !== "win32" && (info.mode & 0o077n) !== 0n)
+  )
     throw Error("unsafe_directory");
   return `${info.dev}/${info.ino}`;
 }
