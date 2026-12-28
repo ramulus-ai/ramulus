@@ -4578,10 +4578,11 @@ export function createApp(
       if (!isLoopback(c)) {
         return c.json({ error: "Agent plugin MCP is loopback-only" }, 403);
       }
+      const bearerToken = authHeader?.match(/^Bearer\s+([A-Za-z0-9_-]{32,128})$/i)?.[1];
       const agentHeader = authHeader?.startsWith("Ramulus-Agent ")
         ? authHeader
-        : /^Bearer\s+([A-Za-z0-9_-]{32,128})$/i.test(authHeader ?? "")
-          ? `Ramulus-Agent ${authHeader!.replace(/^Bearer\s+/i, "")}`
+        : bearerToken
+          ? `Ramulus-Agent ${bearerToken}`
           : undefined;
       const principal = host.agentAccess.verifyHeader(agentHeader);
       if (!principal) return c.json({ error: "Invalid or expired Agent MCP token" }, 401);
