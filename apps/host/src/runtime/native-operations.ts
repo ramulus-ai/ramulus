@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { NativeApkRequest, NativeOperation, NativeRequest, NativeResult, NativeUpload } from "@ramulus/core";
+import { avdHome, deviceFiles, installApk } from "./android-devices.ts";
 import { manageAvd } from "./device-avds.ts";
 import { uploadFile } from "./device-files.ts";
-import { avdHome, controlDevice, deviceFiles, installApk, inventory, SimulatorScreens } from "./native-devices.ts";
+import { controlDevice, inventory, SimulatorScreens } from "./native-devices.ts";
 import { installNative } from "./native-installer.ts";
 
 type Key = Pick<NativeRequest, "instance" | "commandId">;

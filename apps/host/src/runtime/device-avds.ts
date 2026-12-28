@@ -53,7 +53,14 @@ async function stoppedProfile(home: string, name: string) {
   if ((await realpath(ini)) !== ini) throw new Error("unavailable");
   const path = (await readFile(ini, "utf8")).match(/^path=(.+)$/m)?.[1]?.trim();
   const expected = join(root, `${name}.avd`);
-  if (!path || resolve(path) !== expected || (await realpath(path)) !== expected) throw new Error("unavailable");
+  // The configured home can itself be an alias (for example on macOS).
+  // Only accept its direct child and still reject redirected profiles.
+  if (
+    !path ||
+    (resolve(path) !== expected && resolve(path) !== resolve(home, `${name}.avd`)) ||
+    (await realpath(path)) !== expected
+  )
+    throw new Error("unavailable");
   const config = join(expected, "config.ini");
   if ((await realpath(config)) !== config || (await exists(join(expected, "hardware-qemu.ini.lock"))))
     throw new Error("unavailable");

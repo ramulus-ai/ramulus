@@ -25,7 +25,7 @@
 }
 
 .sb .sb-top {
-  padding: 2px 10px var(--sb-top-end, 8px);
+  padding: 2px 10px 8px;
   gap: 6px;
 }
 
@@ -406,7 +406,6 @@
   padding: 2px 10px 20px;
 }
 
-.sb .wb-view-slot .sh,
 .sb .sbb[data-tree] .sh {
   --sb-action-hover: color-mix(in oklab, var(--text) 7%, transparent);
   padding: 10px 6px 5px;
@@ -431,7 +430,6 @@
   color: var(--secondary);
 }
 
-.sb .wb-view-slot .sh .ibtn,
 .sb .sbb[data-tree] .sh .ibtn {
   width: var(--sb-action-size, 24px);
   height: var(--sb-action-size, 24px);
@@ -453,7 +451,6 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sb .wb-view-slot .sh .ibtn:hover,
   .sb .sbb[data-tree] .sh .ibtn:hover {
     background: var(--sb-action-hover);
     color: var(--text);
@@ -2288,14 +2285,12 @@
   .sb .sb-top > .seg.lite.sb-seg button::after {
     inset: -8px 0;
   }
-  .sb .wb-view-slot .sh .ibtn,
   .sb .sbb[data-tree] .sh .ibtn {
     width: 26px;
     height: 26px;
     min-width: 26px;
     min-height: 26px;
   }
-  .sb .wb-view-slot .sh .ibtn::after,
   .sb .sbb[data-tree] .sh .ibtn::after {
     content: "";
     position: absolute;
@@ -2358,14 +2353,12 @@
   .sb .sb-top > .seg.lite.sb-seg button::after {
     inset: -8px 0;
   }
-  .sb .wb-view-slot .sh .ibtn,
   .sb .sbb[data-tree] .sh .ibtn {
     width: 26px;
     height: 26px;
     min-width: 26px;
     min-height: 26px;
   }
-  .sb .wb-view-slot .sh .ibtn::after,
   .sb .sbb[data-tree] .sh .ibtn::after {
     content: "";
     position: absolute;
@@ -3312,12 +3305,8 @@
    low-priority path metadata. */
 :root[data-form-factor="tablet"][data-pointer="coarse"] {
   .sb .sb-top {
-    padding: 0 8px var(--sb-top-end, 4px);
+    padding: 0 8px 4px;
     gap: 2px;
-  }
-
-  .sb .wb-view-slot .sb-proj-head {
-    padding-block-start: 6px;
   }
 
   .sb .sb-filter:not(.lead) {
@@ -3395,22 +3384,13 @@
   }
 }
 
-/* The fixed heading owns the space before the first project row. */
-.sb .sb-top[data-sb-dest="workbench"] {
-  --sb-top-end: 0px;
-}
 .sb .sbb[data-sb-dest="workbench"] {
   scroll-padding-block: 12px 14px;
 }
-.sb .sbb[data-sb-dest="workbench"] {
-  padding-block-start: 0;
-  scroll-padding-block: var(--space-2) 14px;
-}
-.sb .wb-view-slot .sb-proj-head {
+.sb .sbb[data-tree] .sb-proj-head {
   --sb-action-size: 26px;
-  --wb-view-height: 30px;
-  container: wb-view-header / inline-size;
-  padding: 8px 0 6px;
+  padding-inline: 0;
+  padding-block-end: 6px;
   gap: 2px;
 }
 .wb-view-menu {
@@ -3471,9 +3451,6 @@
 @media (pointer: coarse) {
   .wb-view-menu {
     min-height: 44px;
-  }
-  .sb .wb-view-slot .sb-proj-head {
-    --wb-view-height: 44px;
   }
 }
 .sbb[data-tree] .row.agent .lbl .s:has(.sb-agent-location) {

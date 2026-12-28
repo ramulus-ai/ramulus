@@ -281,9 +281,10 @@ import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extension
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
 import { hostPerfEnd, hostPerfStart } from "./perf-instrumentation.ts";
+import { previewDevice, videoDevice } from "./runtime/android-devices.ts";
 import { buildDoctorReport } from "./runtime/doctor.ts";
 import { inspectNativeCli } from "./runtime/native-cli.ts";
-import { inventory, previewDevice, readDevice, videoDevice } from "./runtime/native-devices.ts";
+import { inventory, readDevice } from "./runtime/native-devices.ts";
 import { installPlans } from "./runtime/native-installer.ts";
 import { nativeOperations } from "./runtime/native-operations.ts";
 import { SecretVaultError } from "./security/vault.ts";

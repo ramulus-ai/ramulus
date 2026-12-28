@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NativeAvdName, type NativeInventory, NativeRequest } from "@ramulus/core";
@@ -22,7 +22,10 @@ it.skipIf(process.platform === "win32")(
     const root = mkdtempSync(join(tmpdir(), "native-avds-"));
     try {
       const env = { ANDROID_HOME: root, ANDROID_AVD_HOME: root, PATH: root, HOME: root };
-      const profile = join(root, "Phone.avd");
+      const home = join(root, "home");
+      symlinkSync(root, home, "dir");
+      env.ANDROID_AVD_HOME = home;
+      const profile = join(home, "Phone.avd");
       mkdirSync(profile);
       writeFileSync(join(root, "Phone.ini"), `path=${profile}`);
       writeFileSync(join(profile, "config.ini"), "hw.device.name=pixel_6");
@@ -35,7 +38,7 @@ it.skipIf(process.platform === "win32")(
       };
       const discover = vi.fn(async () => before);
       const remove = { kind: "avdDelete", id: "avd:Phone", confirmName: "Phone" } as const;
-      expect(await manageAvd(env, root, { ...remove, confirmName: "phone" }, discover)).toBe("unavailable");
+      expect(await manageAvd(env, home, { ...remove, confirmName: "phone" }, discover)).toBe("unavailable");
       discover.mockResolvedValueOnce({
         ...before,
         devices: [
@@ -49,25 +52,30 @@ it.skipIf(process.platform === "win32")(
           },
         ],
       });
-      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      expect(await manageAvd(env, home, remove, discover)).toBe("unavailable");
       discover.mockResolvedValueOnce({ ...before, issues: ["adb"] });
-      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      expect(await manageAvd(env, home, remove, discover)).toBe("unavailable");
       expect(
         await manageAvd(
           env,
-          root,
+          home,
           { kind: "avdImage", id: "avd:image", image: "system-images;android-30;default;x86_64" },
           discover,
         ),
       ).toBe("unavailable");
+      const alias = join(root, "Redirect.avd");
+      symlinkSync(profile, alias, "dir");
+      writeFileSync(join(root, "Phone.ini"), `path=${alias}`);
+      expect(await manageAvd(env, home, remove, discover)).toBe("unavailable");
+      writeFileSync(join(root, "Phone.ini"), `path=${profile}`);
       const lock = join(profile, "hardware-qemu.ini.lock");
       writeFileSync(lock, "");
-      expect(await manageAvd(env, root, remove, discover)).toBe("unavailable");
+      expect(await manageAvd(env, home, remove, discover)).toBe("unavailable");
       rmSync(lock);
       const image = (await avdTools(env))!.install!;
-      expect(await manageAvd(env, root, { kind: "avdImage", id: "avd:image", image }, discover)).toBe("manual");
+      expect(await manageAvd(env, home, { kind: "avdImage", id: "avd:image", image }, discover)).toBe("manual");
       discover.mockResolvedValueOnce(before).mockResolvedValueOnce({ ...before, devices: [] });
-      expect(await manageAvd(env, root, remove, discover)).toBe("ok");
+      expect(await manageAvd(env, home, remove, discover)).toBe("ok");
       expect(readFileSync(join(root, "calls"), "utf8").trim().split("\n")).toEqual([
         `--sdk_root=${root} --install ${image}`,
         "delete avd -n Phone",
