@@ -416,6 +416,7 @@ it("keeps trace filters, offset and access checks at the HTTP boundary, includin
   writeFileSync(path, [null, 42, [], ...entries].map((entry) => JSON.stringify(entry)).join("\n"));
   const dispatcher = new CompanionDispatcher({
     dataDir,
+    traceReader: new CompanionTraceReader(),
     registry: { requireCompanion: vi.fn() },
     repo: { companionTurn: () => ({ companionId: "c" }) },
   } as unknown as ConstructorParameters<typeof CompanionDispatcher>[0]);

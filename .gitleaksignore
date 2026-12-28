@@ -72,3 +72,7 @@ dfcde9ea480dd4d38ee8a42294349bd183e23a65:apps/cli/src/commands/agents-orchestrat
 # Original worktree ownership test only. Two synthetic Git repository IDs.
 662be9a1b9bbdddc49ac7b13e171da1518009d4c:packages/workbench-ui/src/workbench/model/agent-ownership.test.ts:generic-api-key:59
 662be9a1b9bbdddc49ac7b13e171da1518009d4c:packages/workbench-ui/src/workbench/model/agent-ownership.test.ts:generic-api-key:85
+
+# Original test fixtures only. Synthetic repository ID and the RFC 6455 example handshake nonce.
+c6d0743676727a0e827aa1c304767fe8d09162b1:apps/host/src/application/worktree-discovery.test.ts:generic-api-key:91
+c6d0743676727a0e827aa1c304767fe8d09162b1:native/computer/crates/ramulus-media-transport/src/server.rs:generic-api-key:1081

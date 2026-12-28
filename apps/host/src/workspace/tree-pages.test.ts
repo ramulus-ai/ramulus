@@ -2,8 +2,8 @@ import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { readWorkspaceTree, WorkspaceTreeWalk } from "./files.ts";
 import { WorkspaceTreePages } from "./tree-pages.ts";
+import { readWorkspaceTree, WorkspaceTreeWalk } from "./tree-walk.ts";
 
 const roots: string[] = [];
 const signal = new AbortController().signal;

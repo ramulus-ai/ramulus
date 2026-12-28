@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { WorkspaceTree } from "@ramulus/core";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
-import { type ReadWorkspaceTreeOptions, readWorkspaceTree, staleTreeCursor, WorkspaceTreeWalk } from "./files.ts";
+import { type ReadWorkspaceTreeOptions, readWorkspaceTree, staleTreeCursor, WorkspaceTreeWalk } from "./tree-walk.ts";
 
 type TreePage = { tree: WorkspaceTree & { nextCursor?: string }; etag: string };
 type Cursor = { key: string; firstCursor: string; walk: WorkspaceTreeWalk; timer: ReturnType<typeof setTimeout> };

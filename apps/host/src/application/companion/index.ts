@@ -29,6 +29,7 @@ import type {
   CommandStore,
   CompanionCommandContext,
   CompanionHostModule,
+  CompanionTraceStore,
   RelayWebhookPayload,
   RelayWebhookResult,
 } from "../ports.ts";
@@ -141,6 +142,7 @@ function stringifyResult(obj: Record<string, unknown> | null): Record<string, st
 
 export function createCompanionHostModule(options: {
   repo: CommandStore;
+  traceReader: CompanionTraceStore;
   executors: Executors;
   agentAccess: AgentAccessService;
   authResolver: AuthResolver;
@@ -202,6 +204,7 @@ export function createCompanionHostModule(options: {
 
   const dispatcher = new CompanionDispatcher({
     repo: options.repo,
+    traceReader: options.traceReader,
     registry,
     sync,
     executors: options.executors,

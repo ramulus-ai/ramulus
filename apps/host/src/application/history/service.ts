@@ -40,7 +40,6 @@ import {
   resolveTimeBucketRange,
   type Workspace,
 } from "@ramulus/core";
-import { REPLAY_READ_BYTES } from "../../storage/conversation-delta.ts";
 import type { Db } from "../../storage/db.ts";
 import type { Repo } from "../../storage/repo.ts";
 import type { AgentAccessService, AgentPrincipal } from "../agents/access.ts";
@@ -59,6 +58,7 @@ const SHORT_QUERY_CONV_DOC_LIMIT = 1_500;
 const SEARCH_BASE_TTL_MS = 60_000;
 const SEARCH_FULL_SESSION_LIMIT = 20_000;
 const SEARCH_INDEX_BUDGET = 64 * 1024 * 1024;
+const SEARCH_PAGE_READ_BYTES = 512 * 1024;
 const SANITIZED_PLACEHOLDERS_LOWER = "[redacted private key][data_uri_omitted]…[truncated]…";
 
 function formatHistoryPreview(content: string): string | null {
@@ -2633,7 +2633,7 @@ export class HistoryService {
           });
           pending.delete(row.position);
           bytes += Buffer.byteLength(row.data) + (overlayItem ? Buffer.byteLength(combined) : 0);
-          if (bytes >= REPLAY_READ_BYTES) break;
+          if (bytes >= SEARCH_PAGE_READ_BYTES) break;
         }
         if (pending.size === before || !pending.size) break;
         await setImmediate();

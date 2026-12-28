@@ -88,7 +88,7 @@ it("reserves archived aliases and unavailable paths and adopts a shared candidat
     mkdirSync(fresh);
     const git = {
       gitCommonDir: join(root, ".git"),
-      repoKey: "0123456789abcdef",
+      repoKey: "a".repeat(16),
       primaryPath: root,
       headCommit: null,
       detached: false,

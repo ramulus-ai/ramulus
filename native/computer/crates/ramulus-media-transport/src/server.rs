@@ -1076,9 +1076,10 @@ mod tests {
         register(&server, "blocked");
         let (local, mut peer) = tokio::io::duplex(32);
         let task = handshake(&server, local);
+        let nonce = tokio_tungstenite::tungstenite::handshake::client::generate_key();
         let request = format!(
             "GET /media HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {nonce}\r\nSec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Protocol: {WS_PROTOCOL_FLOW_V2}, {TICKET_PROTOCOL_PREFIX}blocked\r\n\r\n"
         );
         peer.write_all(request.as_bytes()).await.unwrap();

@@ -1333,22 +1333,23 @@ describe("HostDirectory multi-Host History federation, offline fallback, timeout
         s.hostSources?.find((h) => h.key === "h-remote-live")?.connection === "live",
     );
 
-    // Pre-populate cached conversation for the OFFLINE Host's agent so offline search finds message content!
-    await dirStore.cache!.putConversation(
-      {
-        hostId: "h-remote-offline",
-        dataEpoch: remoteOffline.binding.dataEpoch,
-        grantId: remoteOffline.binding.grant.id,
-      },
-      {
-        agentId: "a-off",
-        turns: [makeTurn("a-off", 1)],
-        items: [makeUserItem("a-off", 1, "Testing SQLite WAL recovery on ARM64")],
-        hasMore: false,
-        oldestTurnIndex: 1,
-        seq: 1,
-      },
-    );
+    // Seed the same authorization generation used by the offline Host's store.
+    const offlineId = dirStore.getState().agents.find((a) => a.id.endsWith("~a-off"))!.id;
+    const offlineScope = dirStore.scopeForResource!(offlineId)!;
+    expect(offlineScope).toMatchObject({
+      hostId: "h-remote-offline",
+      dataEpoch: remoteOffline.binding.dataEpoch,
+      grantId: remoteOffline.binding.grant.id,
+      generation: expect.any(String),
+    });
+    await dirStore.cache!.putConversation(offlineScope, {
+      agentId: "a-off",
+      turns: [makeTurn("a-off", 1)],
+      items: [makeUserItem("a-off", 1, "Testing SQLite WAL recovery on ARM64")],
+      hasMore: false,
+      oldestTurnIndex: 1,
+      seq: 1,
+    });
 
     // Aggregated archivedAgentTotal across live Hosts
     expect(dirStore.getState().archivedAgentTotal).toBe(20);

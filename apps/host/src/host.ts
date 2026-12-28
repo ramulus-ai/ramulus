@@ -131,6 +131,7 @@ import { type ProcessIdentityRef, ResourceTelemetryCollector } from "./runtime/r
 import { SecretVault } from "./security/vault.ts";
 import { AttachmentStore } from "./storage/attachments.ts";
 import { compactLegacyToolItemsBatch } from "./storage/compaction.ts";
+import { CompanionTraceReader } from "./storage/companion-traces.ts";
 import {
   countPendingAgents,
   type MigrationProgressEvent,
@@ -1252,6 +1253,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   });
   const companion = createCompanionHostModule({
     relayUploadsEnabled: () => env.RAMULUS_RELAY_UPLOADS === "1",
+    traceReader: new CompanionTraceReader(),
     repo,
     executors,
     agentAccess,

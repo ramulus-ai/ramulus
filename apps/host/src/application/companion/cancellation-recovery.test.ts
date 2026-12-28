@@ -14,6 +14,7 @@ import {
 } from "@ramulus/core";
 import { Hono } from "hono";
 import { afterEach, expect, it, vi } from "vitest";
+import { CompanionTraceReader } from "../../storage/companion-traces.ts";
 import { openDb } from "../../storage/db.ts";
 import { Repo } from "../../storage/repo.ts";
 import { CommandError } from "../command-error.ts";
@@ -69,6 +70,7 @@ function fixture(peers?: {
       });
     const service = createCompanionHostModule({
       repo,
+      traceReader: new CompanionTraceReader(),
       peers,
       dataDir: root,
       companionsDir: root,

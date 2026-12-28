@@ -1,7 +1,13 @@
 import { createHash, type Hash } from "node:crypto";
-import type { BigIntStats, WriteStream } from "node:fs";
+import type { BigIntStats } from "node:fs";
 import { type FileHandle, open, stat } from "node:fs/promises";
 import { setImmediate } from "node:timers/promises";
+import type {
+  CompanionTracePage,
+  CompanionTraceReadOptions,
+  CompanionTraceStore,
+  CompanionTraceWriter,
+} from "../application/ports.ts";
 
 const CHUNK = 64 * 1024;
 const PREFIX_CHUNK = 512 * 1024;
@@ -33,15 +39,8 @@ type TraceIndex = {
   complete: Point;
   digest: Hash;
 };
-type Page = { entries: unknown[]; total: number; hasMore: boolean; generation?: string };
 type Build = { version: BigIntStats; task: Promise<TraceIndex>; controller: AbortController; readers: number };
-type Options = {
-  offset?: number;
-  limit?: number;
-  signal?: AbortSignal;
-  matches?: (value: unknown) => boolean;
-  counts?: TraceReadCounts;
-};
+type Options = CompanionTraceReadOptions & { counts?: TraceReadCounts };
 
 class TraceChanged extends Error {}
 
@@ -80,7 +79,6 @@ async function readChunk(
 }
 
 type TracePrefix = Pick<TraceIndex, "complete" | "digest">;
-type TraceWriter = Pick<WriteStream, "bytesWritten" | "once">;
 
 // A writer's byte counter accounts for growth, but an in-place edit can
 // change any earlier record without changing that counter or the file size.
@@ -161,13 +159,13 @@ async function scan(
 // The dispatcher owns one reader. Only byte positions and counts survive a
 // request, never trace bodies or access decisions. LRU and per-file caps bound
 // retained memory. Untrusted growth must prove the old prefix before reuse.
-export class CompanionTraceReader {
+export class CompanionTraceReader implements CompanionTraceStore {
   private readonly indexes = new Map<string, TraceIndex>();
   private readonly builds = new Map<string, Build>();
-  private readonly writers = new Map<string, TraceWriter>();
+  private readonly writers = new Map<string, CompanionTraceWriter>();
   private readonly shutdown = new AbortController();
 
-  trackWriter(path: string, stream: TraceWriter): void {
+  trackWriter(path: string, stream: CompanionTraceWriter): void {
     this.writers.set(path, stream);
     stream.once("close", () => {
       if (this.writers.get(path) === stream) this.writers.delete(path);
@@ -180,7 +178,7 @@ export class CompanionTraceReader {
     this.writers.clear();
   }
 
-  async read(path: string, options: Options = {}): Promise<Page> {
+  async read(path: string, options: Options = {}): Promise<CompanionTracePage> {
     const signal = options.signal ? AbortSignal.any([options.signal, this.shutdown.signal]) : this.shutdown.signal;
     const offset = Math.max(0, Math.trunc(options.offset ?? 0));
     const limit = Math.min(500, Math.max(1, Math.trunc(options.limit ?? 100)));

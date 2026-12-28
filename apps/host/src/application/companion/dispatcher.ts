@@ -50,7 +50,6 @@ import {
 } from "@ramulus/core";
 import { type ProfileCatalog, resolveCompanionAdoption } from "@ramulus/profile";
 import type { AttachmentStore } from "../../storage/attachments.ts";
-import { CompanionTraceReader } from "../../storage/companion-traces.ts";
 import { INLINE_TOOL_OUTPUT_MAX_BYTES, ToolOutputSpill } from "../../storage/tool-outputs.ts";
 import { newId } from "../../util/ids.ts";
 import type { AgentAccessService } from "../agents/access.ts";
@@ -58,7 +57,7 @@ import type { AuthResolver } from "../agents/auth-resolver.ts";
 import { readComposerMemory } from "../agents/execution-defaults.ts";
 import type { Executors } from "../agents/executors.ts";
 import { CommandError } from "../command-error.ts";
-import type { CommandStore } from "../ports.ts";
+import type { CommandStore, CompanionTracePage, CompanionTraceStore } from "../ports.ts";
 import { resolveCompanionExecution } from "./defaults.ts";
 import type { CompanionRegistryService } from "./registry.ts";
 import {
@@ -355,7 +354,7 @@ export class CompanionDispatcher {
   private readonly warmDelegateSessions = new Map<string, WarmSessionEntry>();
   private readonly pendingWakes = new Map<string, PendingWakeState>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
-  private readonly traceReader = new CompanionTraceReader();
+  private readonly traceReader: CompanionTraceStore;
   private readonly turnContextCache = new Map<string, Record<string, unknown>>();
   private closed = false;
   private closing: Promise<void> | undefined;
@@ -366,6 +365,7 @@ export class CompanionDispatcher {
 
   constructor(options: {
     repo: CommandStore;
+    traceReader: CompanionTraceStore;
     registry: CompanionRegistryService;
     sync: CompanionWorkspaceSyncService;
     executors: Executors;
@@ -381,6 +381,7 @@ export class CompanionDispatcher {
     privateWakeCoalesceMs?: number;
   }) {
     this.repo = options.repo;
+    this.traceReader = options.traceReader;
     this.registry = options.registry;
     this.sync = options.sync;
     this.executors = options.executors;
@@ -3549,7 +3550,7 @@ export class CompanionDispatcher {
     companionId: string,
     turnId: string,
     opts: { offset?: number; limit?: number; filter?: string; signal?: AbortSignal } = {},
-  ): Promise<{ turnId: string; entries: unknown[]; total: number; hasMore: boolean; generation?: string }> {
+  ): Promise<CompanionTracePage & { turnId: string }> {
     const checkTurn = () => {
       this.registry.requireCompanion(companionId);
       const turn = this.repo.companionTurn(turnId);

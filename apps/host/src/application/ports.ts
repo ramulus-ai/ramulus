@@ -295,6 +295,31 @@ interface RelayWebhookHandler {
   listPublicHooks?(): Array<{ publicHookId: string; offlinePolicy: "reject_503" | "relay_buffer" }>;
 }
 
+export interface CompanionTraceWriter {
+  readonly bytesWritten: number;
+  once(event: "close", listener: () => void): void;
+}
+
+export interface CompanionTraceReadOptions {
+  offset?: number;
+  limit?: number;
+  signal?: AbortSignal;
+  matches?: (value: unknown) => boolean;
+}
+
+export interface CompanionTracePage {
+  entries: unknown[];
+  total: number;
+  hasMore: boolean;
+  generation?: string;
+}
+
+export interface CompanionTraceStore {
+  trackWriter(path: string, stream: CompanionTraceWriter): void;
+  read(path: string, options?: CompanionTraceReadOptions): Promise<CompanionTracePage>;
+  close(): void;
+}
+
 export interface CompanionCommandContext {
   /** The exact receipt owner, including local browser sessions. */
   receiptOwner?: string;

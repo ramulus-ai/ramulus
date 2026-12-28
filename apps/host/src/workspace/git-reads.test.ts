@@ -445,6 +445,30 @@ describe("changes generations", () => {
       const warm = await a.workspaceChanges(id);
       expect(warm.files[0]?.area).toBe("unstaged");
       const versions = vi.spyOn(host.workspaceWatcher, "readVersion");
+      // Reading the watcher version only starts a request. Each late reader
+      // must finish validating the captured checkout before staging invalidates it.
+      const checks: Promise<boolean>[] = [];
+      const cache = await import("./changes-cache.ts");
+      const original = cache.cachedChanges;
+      vi.spyOn(cache, "cachedChanges").mockImplementationOnce((root, key, fresh, signal, compute, canJoin, retry) =>
+        original(
+          root,
+          key,
+          fresh,
+          signal,
+          compute,
+          () => {
+            const validate = canJoin?.() ?? false;
+            if (typeof validate !== "function") return validate;
+            return (reader) => {
+              const result = validate(reader);
+              checks.push(result);
+              return result;
+            };
+          },
+          retry,
+        ),
+      );
       const before = starts();
       const scan = holdFirstScan();
       const closing = new AbortController();
@@ -452,13 +476,14 @@ describe("changes generations", () => {
       try {
         await scan.captured();
         const second = b.workspaceChanges(id, undefined, { fresh: true });
-        await vi.waitFor(() => expect(versions).toHaveBeenCalledTimes(2));
-        await new Promise<void>((resolve) => setImmediate(resolve));
+        await vi.waitFor(() => expect(checks).toHaveLength(1));
         const third = c.workspaceChanges(id, undefined, { fresh: true });
-        await vi.waitFor(() => expect(versions).toHaveBeenCalledTimes(3));
+        await vi.waitFor(() => expect(checks).toHaveLength(2));
+        expect(versions).toHaveBeenCalledTimes(3);
         const cancelled = expect(first).rejects.toMatchObject({ name: "AbortError" });
         closing.abort();
         await cancelled;
+        expect(await Promise.all(checks)).toEqual([true, true]);
         expect(scan.signals.size).toBe(1);
         expect([...scan.signals][0]?.aborted).toBe(false);
         expect(starts() - before).toBe(3);

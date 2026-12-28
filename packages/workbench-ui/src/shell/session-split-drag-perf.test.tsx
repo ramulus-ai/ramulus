@@ -311,15 +311,18 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       };
       select("file:book.pdf");
       expect(prefetch).toHaveBeenCalledOnce();
+      expect(prefetch).toHaveBeenNthCalledWith(1, host, "file:book.pdf", "commit");
       const file = document.querySelector<HTMLElement>('[data-tab-panel="file:book.pdf"]')!;
       const animate = vi.fn();
       file.animate = animate;
       select("agent:a");
+      expect(prefetch).toHaveBeenNthCalledWith(2, host, "agent:a", "commit");
       expect(file.querySelector("[data-tab-keyframes]")).toBeNull();
       expect(file.hasAttribute("inert")).toBe(true);
       expect(file.hasAttribute("data-pausing")).toBe(false);
       select("file:book.pdf");
-      expect(prefetch).toHaveBeenCalledOnce();
+      // The Agent module was warmed, but the mounted PDF needs no second preload.
+      expect(prefetch).toHaveBeenCalledTimes(2);
       expect(file.hasAttribute("inert")).toBe(false);
       expect(animate).not.toHaveBeenCalled();
       expect(unmounts.size).toBe(0);
