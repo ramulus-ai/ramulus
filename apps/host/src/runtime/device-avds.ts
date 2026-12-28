@@ -141,7 +141,9 @@ export async function manageAvd(
     if (!image || !tools.images.includes(image) || !profile || !destination) return "unavailable";
     args = ["create", "avd", "-n", destination, "-k", image, "-d", profile];
   }
-  await nativeRun(env, tool.file, args, { stdin: "no\n", timeout: 90000 });
+  // Only creation can ask about a custom hardware profile. Other commands
+  // may exit before a write to their unused stdin completes.
+  await nativeRun(env, tool.file, args, { timeout: 90000, ...(args[0] === "create" ? { stdin: "no\n" } : {}) });
   const after = await discover();
   if (after.issues.includes("emulator")) return "unknown";
   const present = (name: string) => after.devices.some((d) => (d.kind === "avd" && d.name === name) || d.avd === name);

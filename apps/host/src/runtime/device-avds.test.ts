@@ -30,7 +30,11 @@ it.skipIf(process.platform === "win32")(
       writeFileSync(join(root, "Phone.ini"), `path=${profile}`);
       writeFileSync(join(profile, "config.ini"), "hw.device.name=pixel_6");
       for (const name of ["avdmanager", "sdkmanager"])
-        writeFileSync(join(root, name), `#!/bin/sh\necho "$@" >> "${root}/calls"\n`, { mode: 0o755 });
+        writeFileSync(
+          join(root, name),
+          `#!/bin/sh\nif read -r answer; then exit 1; fi\necho "$@" >> "${root}/calls"\n`,
+          { mode: 0o755 },
+        );
       const before: NativeInventory = {
         instance: "test",
         devices: [{ kind: "avd", id: "avd:Phone", name: "Phone", state: "stopped", detail: "android-36" }],

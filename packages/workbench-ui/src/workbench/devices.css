@@ -1073,7 +1073,7 @@
 .device-controls .ibtn {
   color: var(--secondary);
 }
-.device-controls .ibtn:is(:hover, :focus-visible):enabled {
+.device-controls .ibtn:focus-visible:enabled {
   color: var(--text);
 }
 .device-keyboard {
@@ -1237,6 +1237,9 @@
   }
 }
 @media (hover: hover) and (pointer: fine) {
+  .device-controls .ibtn:hover:enabled {
+    color: var(--text);
+  }
   .device-picker .mi[aria-checked="true"]:hover {
     background: var(--selection);
   }
