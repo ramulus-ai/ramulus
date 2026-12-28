@@ -243,6 +243,7 @@ export interface HostInstance {
     readChanges: typeof readChanges;
     stagedPluginFile: typeof stagedPluginFile;
     applyStagedEdit: typeof applyStagedEdit;
+    fileOps?: import("./application/plugins/ports.ts").PluginFileOperations;
   }): void;
   nativeSync: NativeSyncService;
   mcpOAuth: McpOAuthService;
@@ -1732,7 +1733,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     if (dir.status !== "available") throw Error("scope_changed");
     return dir.path;
   };
-  const pluginService = new PluginService({
+  const pluginOptions: import("./application/plugins/context.ts").PluginOptions = {
     scheduling: schedulingRepo,
     isolateTurnHook: (task) => health.runIsolated("plugins", "turn_hook_changed", task),
     repo,
@@ -1904,7 +1905,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         })
       ).files;
     },
-  });
+  };
+  const pluginService = new PluginService(pluginOptions);
   pluginService.recover();
   const scheduler = new Scheduler(
     schedulingRepo,
@@ -3107,6 +3109,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     pluginService,
     bindPluginWorkspace(handlers) {
       activeWorkspaceHandlers = handlers;
+      if (handlers.fileOps) pluginOptions.fileOps = handlers.fileOps;
     },
     nativeSync,
     mcpOAuth,

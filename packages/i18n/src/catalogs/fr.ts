@@ -13770,7 +13770,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "plugins.fileModified": "Modifié",
   "plugins.replaceSourceNotice": "L’enregistrement remplace le brouillon entier. La version installée reste active.",
   "plugins.packageLimit":
-    "{count, number} fichiers sélectionnés. Retirez {extra, number} pour respecter la limite de {limit, number}.",
+    "{count, number} fichiers sélectionnés. Retirez {extra, plural, one {# fichier} other {# fichiers}} pour respecter la limite de {limit, number}.",
   "plugins.importInvalid":
     "Choisissez un fichier .ts ou .tsx, une archive exportée ou un dossier avec une seule entrée plugin.ts ou plugin.tsx.",
   "plugins.forChanges": "Extensions pour les modifications",

@@ -13636,7 +13636,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.modelUnknown": "Das Gateway hat die Anfrage möglicherweise erhalten. Sie wird nicht erneut gesendet.",
   "plugins.modelCompleted": "Das Gateway hat geantwortet. Die Antwort war nur in der vorherigen Sitzung verfügbar.",
   "plugins.modelReceiving":
-    "Antwort wird empfangen · {bytes, number} Byte. Ein Abbruch stoppt die Anfrage möglicherweise nicht.",
+    "Antwort wird empfangen · {bytes, plural, one {# Byte} other {# Bytes}}. Ein Abbruch stoppt die Anfrage möglicherweise nicht.",
   "plugins.modelSending":
     "Warten auf das Gateway. Bereits gesendete Anfragen lassen sich eventuell nicht mehr abbrechen.",
   "plugins.modelDeclined": "Keine Nachricht gesendet. Prüfe vor dem nächsten Versuch die Änderungen und das Konto.",
@@ -13699,7 +13699,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "plugins.fileModified": "Geändert",
   "plugins.replaceSourceNotice": "Speichern ersetzt den gesamten Entwurf. Die installierte Version bleibt aktiv.",
   "plugins.packageLimit":
-    "{count, number} Dateien ausgewählt. Entferne {extra, number}, um das Limit von {limit, number} einzuhalten.",
+    "{count, number} Dateien ausgewählt. Entferne {extra, plural, one {# Datei} other {# Dateien}}, um das Limit von {limit, number} einzuhalten.",
   "plugins.importInvalid":
     "Wähle eine .ts- oder .tsx-Datei, ein exportiertes Paket oder einen Ordner mit genau einer Einstiegsdatei plugin.ts oder plugin.tsx.",
   "plugins.forChanges": "Plugins für Änderungen",

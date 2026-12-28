@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import type { PluginActor, PluginContext } from "./context.ts";
 import { PluginWorkspaceBatches } from "./workspace-batches.ts";
+import { pluginFileOperations } from "../../plugins/plugin-files.ts";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -24,7 +25,10 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "ramulus-plugin-workspace-batch-"));
   roots.push(root);
   const ctx = {
-    options: { workspaceRoot: (workspace: string) => (workspace === "workspace" ? root : undefined) },
+    options: {
+      workspaceRoot: (workspace: string) => (workspace === "workspace" ? root : undefined),
+      fileOps: pluginFileOperations,
+    },
     now: Date.now,
   } as unknown as PluginContext;
   const batches = new PluginWorkspaceBatches(ctx);

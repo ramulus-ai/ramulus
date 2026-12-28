@@ -79,7 +79,11 @@ export function hasPluginCapability(actor: PluginActor, capability: PluginCapabi
 /** The distribution policy is the first, immutable ceiling for every bridge. */
 export function pluginChannelSupports(actor: PluginActor, capability: PluginCapability) {
   const policy = pluginSessionPolicy(actor);
-  return policy.distributionId !== "unknown" && policy.capabilities.includes(capability);
+  // A paired device does not carry a distribution attestation for the Agent
+  // process running on this Host. It may still use the explicitly shipped
+  // read-only builtin action. Private scripts and host tools remain denied by
+  // the unknown policy's capability set.
+  return policy.capabilities.includes(capability) && (policy.distributionId !== "unknown" || !!pluginDevice(actor));
 }
 export interface PluginOptions {
   repo: CommandStore;
@@ -111,6 +115,7 @@ export interface PluginOptions {
   scripts?: import("./scripts.ts").PluginScriptRuntime;
   trusted?: import("./trusted-runtime.ts").TrustedRuntime;
   operations?: import("./operations.ts").RegisteredOperations;
+  fileOps?: import("./ports.ts").PluginFileOperations;
   workspaceRoot?: (id: string) => string;
   recoveryWarning?: () => void;
   now?: () => number;

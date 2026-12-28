@@ -13681,7 +13681,7 @@ export const es: Record<keyof typeof zhCN, string> = {
   "plugins.fileModified": "Modificado",
   "plugins.replaceSourceNotice": "Al guardar se reemplazará todo el borrador. La versión instalada seguirá activa.",
   "plugins.packageLimit":
-    "Hay {count, number} archivos. Elimina {extra, number} para respetar el límite de {limit, number}.",
+    "Hay {count, number} archivos. Elimina {extra, plural, one {# archivo} other {# archivos}} para respetar el límite de {limit, number}.",
   "plugins.importInvalid":
     "Elige un archivo .ts o .tsx, un paquete exportado o una carpeta con una sola entrada plugin.ts o plugin.tsx.",
   "plugins.forChanges": "Plugins para cambios",

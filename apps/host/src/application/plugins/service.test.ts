@@ -7306,7 +7306,9 @@ it.runIf(supportsDarwinRuntime())(
 );
 
 it("binds a selected directory and rejects a stale batch before any file is changed", async () => {
-  const { client, workspaceId, git } = await fixture({ pluginScripts: createDarwinScriptRuntime() });
+  const { client, workspaceId, git } = await fixture({
+    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
+  });
   mkdirSync(join(git, "src"));
   const sourcePath = join(git, "src", "entry.ts");
   writeFileSync(sourcePath, "export const value = 1;\n");
@@ -7392,7 +7394,9 @@ it("binds a selected directory and rejects a stale batch before any file is chan
 }, 30000);
 
 it("allows a create-then-replace plan and requires versions for existing entries", async () => {
-  const { client, workspaceId, git } = await fixture({ pluginScripts: createDarwinScriptRuntime() });
+  const { client, workspaceId, git } = await fixture({
+    pluginScripts: { runtime: "quickjs-wasm-v1", execute: vi.fn() },
+  });
   const api = client.plugins!;
   const root = await api.openWorkspaceRoot(workspaceId, "");
   const operations = [

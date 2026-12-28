@@ -26,7 +26,6 @@ import {
   validTestTarget,
 } from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
-import { readWorkspaceTree } from "../../workspace/files.ts";
 import { CommandError } from "../command-error.ts";
 import { type PluginAccess, PluginBroker } from "./access.ts";
 import { sharedTools } from "./agent-tools.ts";
@@ -1969,7 +1968,9 @@ export class PluginRuns {
         } else {
           const root = this.#ctx.options.workspaceRoot?.(workspaceId);
           if (!root) reject("unsupported_channel");
-          const snapshot = await readWorkspaceTree(root, {
+          const fileOps = this.#ctx.options.fileOps;
+          if (!fileOps) reject("unsupported_channel");
+          const snapshot = await fileOps.readWorkspaceTree(root, {
             maxFiles: 5000,
             maxDepth: 10,
             signal: controller.signal,

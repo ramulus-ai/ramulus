@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { lstat, readdir, stat } from "node:fs/promises";
 import {
   PluginWorkspaceBatchRequest,
   type PluginWorkspaceChange,
@@ -9,17 +8,6 @@ import {
   PluginWorkspaceRootRequest,
 } from "@ramulus/core";
 import { newId } from "../../util/ids.ts";
-import {
-  createEntry,
-  deleteEntry,
-  FileAccessError,
-  readText,
-  readWorkspaceTree,
-  renameEntry,
-  resolveMutationTarget,
-  resolveWorkspaceDirectory,
-  writeText,
-} from "../../workspace/files.ts";
 import { digestOf } from "./build.ts";
 import { type PluginActor, type PluginContext, reject, requirePluginCapability } from "./context.ts";
 
@@ -91,16 +79,17 @@ export class PluginWorkspaceBatches {
   async #root(actor: PluginActor, workspace: string, request: PluginWorkspaceRootRequest) {
     this.#sweep(this.#ctx.now());
     this.#allowed(actor);
+    const files = this.#files();
     const workspaceRoot = this.#ctx.options.workspaceRoot?.(workspace);
     if (!workspaceRoot) reject("unsupported_channel");
-    const selected = await resolveWorkspaceDirectory(workspaceRoot, request.rootPath).catch((error) => {
+    const selected = await files.resolveWorkspaceDirectory(workspaceRoot, request.rootPath).catch((error) => {
       this.#fileError(error);
     });
-    const identity = await stat(selected.abs).catch(() => null);
+    const identity = await files.stat(selected.abs).catch(() => null);
     if (!identity) reject("scope_changed");
     const now = this.#ctx.now();
     const rootDigest = stableDigest([selected.root, selected.abs, identity.dev, identity.ino]);
-    const snapshot = await readWorkspaceTree(selected.abs, { maxFiles: 5000, maxDepth: 10 });
+    const snapshot = await files.readWorkspaceTree(selected.abs, { maxFiles: 5000, maxDepth: 10 });
     const handle = newId("pws");
     const record: RootRecord = {
       handle,
@@ -186,7 +175,7 @@ export class PluginWorkspaceBatches {
       this.#fileError(error);
     }
     const current = await this.#assertRoot(root);
-    const snapshot = await readWorkspaceTree(current.selectedRoot, { maxFiles: 5000, maxDepth: 10 });
+    const snapshot = await this.#files().readWorkspaceTree(current.selectedRoot, { maxFiles: 5000, maxDepth: 10 });
     return {
       handle: root.handle,
       requestDigest,
@@ -222,12 +211,13 @@ export class PluginWorkspaceBatches {
   }
 
   async #assertRoot(root: RootRecord) {
+    const files = this.#files();
     const currentWorkspace = this.#ctx.options.workspaceRoot?.(root.workspaceId);
     if (!currentWorkspace) reject("unsupported_channel");
-    const selected = await resolveWorkspaceDirectory(currentWorkspace, root.rootPath).catch((error) => {
+    const selected = await files.resolveWorkspaceDirectory(currentWorkspace, root.rootPath).catch((error) => {
       this.#fileError(error);
     });
-    const identity = await stat(selected.abs).catch(() => null);
+    const identity = await files.stat(selected.abs).catch(() => null);
     if (
       !identity ||
       selected.root !== root.workspaceRoot ||
@@ -240,6 +230,7 @@ export class PluginWorkspaceBatches {
   }
 
   async #prepare(root: RootRecord, operations: readonly PluginWorkspaceOperation[]) {
+    const files = this.#files();
     const current = await this.#assertRoot(root);
     const touched = new Set<string>();
     const shadowed = new Set<string>();
@@ -263,10 +254,10 @@ export class PluginWorkspaceBatches {
       }
       touched.add(key);
       if (operation.type === "create") {
-        const target = await resolveMutationTarget(current.selectedRoot, operation.path).catch((error) => {
+        const target = await files.resolveMutationTarget(current.selectedRoot, operation.path).catch((error) => {
           this.#fileError(error);
         });
-        if (shadowed.has(operation.path) || virtual.has(operation.path) || (await lstat(target.abs).catch(() => null)))
+        if (shadowed.has(operation.path) || virtual.has(operation.path) || (await files.lstat(target.abs).catch(() => null)))
           reject("scope_changed");
         virtual.set(operation.path, {
           kind: operation.kind,
@@ -284,13 +275,13 @@ export class PluginWorkspaceBatches {
       }
       if (operation.type === "rename") {
         const source = await inspect(operation.from);
-        const dest = await resolveMutationTarget(current.selectedRoot, operation.to).catch((error) => {
+        const dest = await files.resolveMutationTarget(current.selectedRoot, operation.to).catch((error) => {
           this.#fileError(error);
         });
         if (
           shadowed.has(operation.to) ||
           virtual.has(operation.to) ||
-          (!virtual.has(operation.to) && (await lstat(dest.abs).catch(() => null)))
+          (!virtual.has(operation.to) && (await files.lstat(dest.abs).catch(() => null)))
         )
           reject("scope_changed");
         // Existing entries must be revalidated by the caller. A newly-created
@@ -321,10 +312,10 @@ export class PluginWorkspaceBatches {
       }
       if (operation.type === "replace" && source.kind !== "file") reject("scope_changed");
       if (operation.type === "delete" && source.kind === "dir" && !virtual.has(operation.path)) {
-        const target = await resolveMutationTarget(current.selectedRoot, operation.path).catch((error) => {
+        const target = await files.resolveMutationTarget(current.selectedRoot, operation.path).catch((error) => {
           this.#fileError(error);
         });
-        const entries = await readdir(target.abs);
+        const entries = await files.readDirectory(target.abs);
         if (entries.length) reject("scope_changed");
       } else if (operation.type === "delete" && source.kind === "dir") {
         // A directory created or renamed earlier in the same plan is empty by
@@ -354,23 +345,24 @@ export class PluginWorkspaceBatches {
     }
     return {
       changes,
-      treeDigest: stableDigest((await readWorkspaceTree(current.selectedRoot, { maxFiles: 5000, maxDepth: 10 })).etag),
+      treeDigest: stableDigest((await files.readWorkspaceTree(current.selectedRoot, { maxFiles: 5000, maxDepth: 10 })).etag),
     };
   }
 
   async #inspect(root: string, path: string) {
-    const target = await resolveMutationTarget(root, path).catch((error) => {
+    const files = this.#files();
+    const target = await files.resolveMutationTarget(root, path).catch((error) => {
       this.#fileError(error);
     });
-    const value = await lstat(target.abs).catch(() => null);
+    const value = await files.lstat(target.abs).catch(() => null);
     if (!value || value.isSymbolicLink()) reject("scope_changed");
     if (value.isFile()) {
-      const content = await readText(root, path);
+      const content = await files.readText(root, path);
       if (content.text === null || content.truncated) reject("scope_changed");
       return { abs: target.abs, kind: "file" as const, version: content.version, text: content.text, fresh: false };
     }
     if (value.isDirectory()) {
-      const entries = await readdir(target.abs);
+      const entries = await files.readDirectory(target.abs);
       return {
         abs: target.abs,
         kind: "dir" as const,
@@ -384,20 +376,29 @@ export class PluginWorkspaceBatches {
   }
 
   async #applyOne(root: string, operation: PluginWorkspaceOperation) {
+    const files = this.#files();
     if (operation.type === "create") {
-      await createEntry(root, operation.path, operation.kind, operation.kind === "file" ? (operation.text ?? "") : "");
+      await files.createEntry(root, operation.path, operation.kind, operation.kind === "file" ? (operation.text ?? "") : "");
     } else if (operation.type === "replace") {
-      await writeText(root, operation.path, operation.text, operation.expectedVersion);
+      await files.writeText(root, operation.path, operation.text, operation.expectedVersion);
     } else if (operation.type === "rename") {
-      await renameEntry(root, operation.from, operation.to, operation.expectedVersion);
+      await files.renameEntry(root, operation.from, operation.to, operation.expectedVersion);
     } else {
-      await deleteEntry(root, operation.path, operation.expectedVersion);
+      await files.deleteEntry(root, operation.path, operation.expectedVersion);
     }
   }
 
+  #files() {
+    const files = this.#ctx.options.fileOps;
+    if (!files) reject("unsupported_channel");
+    return files;
+  }
+
   #fileError(error: unknown): never {
-    if (error instanceof FileAccessError) {
-      if (error.code === "file_conflict" || error.status === 404 || error.status === 403) reject("scope_changed");
+    if (error && typeof error === "object" && "code" in error && "status" in error) {
+      const fileError = error as { code?: unknown; status?: unknown };
+      if (fileError.code === "file_conflict" || fileError.status === 404 || fileError.status === 403)
+        reject("scope_changed");
       reject("permission_denied");
     }
     reject("scope_changed");

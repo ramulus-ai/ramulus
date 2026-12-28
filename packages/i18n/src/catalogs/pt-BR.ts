@@ -13558,7 +13558,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "plugins.fileModified": "Modificado",
   "plugins.replaceSourceNotice": "Salvar substitui o rascunho inteiro. A versão instalada continua ativa.",
   "plugins.packageLimit":
-    "{count, number} arquivos selecionados. Remova {extra, number} para ficar dentro do limite de {limit, number}.",
+    "{count, number} arquivos selecionados. Remova {extra, plural, one {# arquivo} other {# arquivos}} para ficar dentro do limite de {limit, number}.",
   "plugins.importInvalid":
     "Escolha um arquivo .ts ou .tsx, um pacote exportado ou uma pasta com uma única entrada plugin.ts ou plugin.tsx.",
   "plugins.forChanges": "Plugins para alterações",

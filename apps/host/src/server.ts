@@ -345,6 +345,7 @@ import { ServiceProxyError } from "./workspace/service-proxy.ts";
 import { resolveSiteIconQuery, SITE_ICON_CSP } from "./workspace/site-icon.ts";
 import { TerminalUnavailableError } from "./workspace/terminals.ts";
 import { withGitAbortSignal } from "./workspace/worktree.ts";
+import { pluginFileOperations } from "./plugins/plugin-files.ts";
 
 const gzipAsync = promisify(gzip);
 const brotliRawAsync = promisify(brotliCompress);
@@ -11126,7 +11127,13 @@ export function createApp(
     return new Response(encoding === "gzip" ? stream.pipeThrough(new CompressionStream("gzip")) : stream, { headers });
   });
 
-  const bind = () => host.bindPluginWorkspace({ readChanges, stagedPluginFile, applyStagedEdit });
+  const bind = () =>
+    host.bindPluginWorkspace({
+      readChanges,
+      stagedPluginFile,
+      applyStagedEdit,
+      fileOps: pluginFileOperations,
+    });
   if (options.stageBindings) options.stageBindings(bind);
   else bind();
   return app;

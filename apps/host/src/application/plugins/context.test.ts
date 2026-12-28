@@ -22,4 +22,7 @@ it("takes plugin bridge capabilities from the channel and both authenticated sco
   expect(hasPluginCapability(webAgent, "workspace.files.write")).toBe(true);
   expect(hasPluginCapability(webAgent, "tool.invoke")).toBe(false);
   expect(() => requirePluginCapability({ ...base, kind: "device" }, "workspace.files.write")).toThrow();
+  const pairedAgent: PluginActor = { ...base, id: "agent:paired", kind: "agent", deviceGrant: "grant-1" };
+  expect(pluginChannelSupports(pairedAgent, "workspace.changes.read")).toBe(true);
+  expect(pluginChannelSupports(pairedAgent, "workspace.files.read")).toBe(false);
 });

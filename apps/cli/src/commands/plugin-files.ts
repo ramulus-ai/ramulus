@@ -36,7 +36,7 @@ export class DraftFiles {
   readonly #dirs = new Map<string, string>();
   readonly #paths: string[];
   constructor(parent: string, paths: string[], initial: ReadonlyMap<string, string>) {
-    if (!validWatchPaths(paths) || !constants.O_NOFOLLOW) throw Error("invalid_source");
+    if (!validWatchPaths(paths)) throw Error("invalid_source");
     mkdirSync(parent, { recursive: true, mode: 0o700 });
     const base = realpathSync.native(parent);
     if (lstatSync(parent).isSymbolicLink()) throw Error("unsafe_directory");
@@ -106,7 +106,10 @@ export class DraftFiles {
         bytes > pluginSourceLimits.bytes
       )
         throw Error("invalid_source");
-      const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+      // O_NOFOLLOW is unavailable on Windows. The surrounding lstat, realpath,
+      // directory identity and post-open inode checks retain the boundary checks
+      // there, while Unix still gets the kernel-level no-follow guarantee.
+      const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
       try {
         const stable = () => {
           const current = fstatSync(fd, { bigint: true });

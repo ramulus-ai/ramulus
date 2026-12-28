@@ -7,6 +7,33 @@ import type {
   PluginProposal,
 } from "@ramulus/core";
 
+export interface PluginFileStat {
+  isFile(): boolean;
+  isDirectory(): boolean;
+  isSymbolicLink(): boolean;
+  dev: number;
+  ino: number;
+  size: number;
+  mtimeMs: number;
+}
+
+export interface PluginFileOperations {
+  resolveWorkspaceDirectory(root: string, rel?: string): Promise<{ root: string; abs: string; rel: string }>;
+  resolveMutationTarget(root: string, rel: string): Promise<{ root: string; abs: string; rel: string }>;
+  readWorkspaceTree(
+    root: string,
+    options?: { maxFiles?: number; maxDepth?: number; signal?: AbortSignal },
+  ): Promise<{ tree: { files: string[]; truncated: boolean }; etag: string }>;
+  readText(root: string, rel: string): Promise<{ text: string | null; truncated: boolean; version: string }>;
+  lstat(path: string): Promise<PluginFileStat | null>;
+  stat(path: string): Promise<PluginFileStat | null>;
+  readDirectory(path: string): Promise<string[]>;
+  createEntry(root: string, rel: string, kind: "file" | "dir", text?: string): Promise<unknown>;
+  writeText(root: string, rel: string, text: string, expectedVersion?: string): Promise<unknown>;
+  renameEntry(root: string, fromRel: string, toRel: string, expectedVersion?: string): Promise<unknown>;
+  deleteEntry(root: string, rel: string, expectedVersion?: string): Promise<unknown>;
+}
+
 /** JSON metadata on a committed Library generation. Never sent to an Agent. */
 export interface BundleMember {
   key: string;

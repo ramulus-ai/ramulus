@@ -13434,7 +13434,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.fileModified": "Изменён",
   "plugins.replaceSourceNotice": "При сохранении заменяется весь черновик. Установленная версия продолжит работу.",
   "plugins.packageLimit":
-    "Выбрано файлов {count, number} при лимите {limit, number}. Уберите лишние файлы ({extra, number}).",
+    "Выбрано файлов {count, number} при лимите {limit, number}. Уберите лишние файлы ({extra, plural, one {# файл} few {# файла} many {# файлов} other {# файла}}).",
   "plugins.importInvalid":
     "Выберите файл .ts или .tsx, экспортированный пакет или папку с единственной точкой входа plugin.ts или plugin.tsx.",
   "plugins.forChanges": "Плагины для изменений",
