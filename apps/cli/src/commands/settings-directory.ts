@@ -55,6 +55,8 @@ const pages: Record<string, string[]> = {
     "host.computer.streaming",
     "host.computer.mobile",
     "host.computer.safety",
+    "host.computer.permissions",
+    "host.computer.emergency",
     "host.computer.blocklist",
     "host.computer.live",
     "host.computer.cursor",
